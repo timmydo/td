@@ -212,9 +212,8 @@ fn provision_home(
     options: &mut Options,
     deadline: Instant,
 ) -> Result<()> {
-    use td_engine::cpio::{self, Entry, Kind};
+    use td_engine::cpio::{Entry, Kind};
     let initial = child(admission, &options.work, "fixture-initramfs.cpio")?;
-    let length = fs::copy(&options.selector, &initial).map_err(|e| error(admission, e))?;
     let script = b"#!/bin/sh
 set -e
 /bin/mount -t devtmpfs devtmpfs /dev
@@ -226,11 +225,15 @@ set -e
 echo TD-DESKTOP-HOME-READY
 /bin/reboot -f
 ";
-    let appendix = cpio::build(&[Entry {
-        name: "desktop-provision",
-        mode: 0o700,
-        kind: Kind::File(script),
-    }])?;
+    let appendix = boot::fixture_archive(
+        admission,
+        &[Entry {
+            name: "desktop-provision",
+            mode: 0o700,
+            kind: Kind::File(script),
+        }],
+    )?;
+    let length = fs::copy(&options.selector, &initial).map_err(|e| error(admission, e))?;
     boot::append_archive(
         &initial,
         usize::try_from(length).map_err(|e| error(admission, e))?,
@@ -238,15 +241,17 @@ echo TD-DESKTOP-HOME-READY
     )
     .map_err(|e| error(admission, e))?;
     let original = std::mem::replace(&mut options.selector, initial);
-    let mut guest = super::native::Desktop::spawn(
+    let guest = super::native::Desktop::spawn(
+        admission,
         vmm,
         options,
         0,
         deadline,
         // Filesystem info messages can split the serial success marker.
         "rdinit=/desktop-provision panic=1 quiet",
-    )?;
+    );
     options.selector = original;
+    let mut guest = guest?;
     guest.until(WAIT, |line| {
         Ok((line == "TD-DESKTOP-HOME-READY").then_some(()))
     })?;
@@ -291,12 +296,12 @@ pub(crate) fn run(
         "bin/td-ssh-keygen",
     )?;
     for name in ["key", "host"] {
-        boot::native_server::keypair(&keygen, &child(admission, work, name)?)?;
+        boot::native_server::keypair(admission, &keygen, &child(admission, work, name)?)?;
     }
     let identity = boot::RunVolume::generate_root_owned(PathBuf::from(
         runner.builder_command().get_program(),
     ))?;
-    let selector = boot::provision_selector(&template, work, &identity)?;
+    let selector = boot::provision_selector(admission, &template, work, &identity)?;
     let disk = child(admission, work, "volume.btrfs")?;
     boot::create_persistent_volume_layout(
         &deployment,
@@ -332,6 +337,7 @@ pub(crate) fn run(
     provision_home(admission, vmm, &mut options, deadline)?;
     let (server, client) = UnixDatagram::pair().map_err(|e| error(admission, e))?;
     let mut guest = super::native::Desktop::spawn_link(
+        admission,
         vmm,
         &options,
         1,
@@ -346,6 +352,7 @@ pub(crate) fn run(
     options.kernel = peer_kernel;
     options.selector = peer_initrd;
     let mut peer = super::native::Desktop::spawn_link(
+        admission,
         vmm,
         &options,
         2,
@@ -561,7 +568,7 @@ fi
         )
         .map_err(no_storage)?;
     }
-    let archive = td_engine::cpio::build(&entries)?;
+    let archive = boot::fixture_archive(admission, &entries)?;
     let path = child(admission, work, "client.cpio")?;
     let mut base = File::open(initrd).map_err(|e| error(admission, e))?;
     let length = std::io::copy(

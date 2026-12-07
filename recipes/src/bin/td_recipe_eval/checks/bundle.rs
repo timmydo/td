@@ -166,7 +166,7 @@ pub(crate) fn run(
     // needed it. The bundle publishes it under the name its launcher passes to
     // `-initrd`, so rename rather than teach every reader two names for one
     // file. Same directory, so this cannot cross a filesystem.
-    let provisioned = provision_selector(&selector, &scratch.dir, &identity)?;
+    let provisioned = provision_selector(runner.admission, &selector, &scratch.dir, &identity)?;
     let staged_initrd = scratch.dir.join(INITRD_NAME);
     fs::rename(&provisioned, &staged_initrd).map_err(|e| {
         format!(

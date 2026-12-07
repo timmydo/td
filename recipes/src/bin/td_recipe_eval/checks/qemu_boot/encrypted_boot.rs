@@ -19,6 +19,7 @@ use super::recovery_screen::KeyGlyphs;
 use super::serial_shell::{AnswerLine, ConsoleAnswer, ConsoleAnswers};
 use super::setup_input::KeyCell;
 use super::*;
+use td_engine::allocation::Alloc;
 
 /// What this oracle builds: the system and the guest fixture.
 pub(crate) const TARGETS: &[&str] = &["system-x86-64", "td-install-qemu-test"];
@@ -1019,6 +1020,7 @@ impl Machine<'_> {
     #[allow(clippy::too_many_arguments)]
     fn boot_installed(
         &self,
+        admission: &Alloc,
         disk: &TargetDisk,
         state: &Path,
         leg: &str,
@@ -1052,6 +1054,7 @@ impl Machine<'_> {
         plan.keep_console = Some(console.as_path());
         println!("   [{LABEL}] {leg}");
         let booted = boot_source(
+            admission,
             &self.bench.qemu,
             BootSource::Firmware {
                 code: &self.bench.code,
@@ -1176,7 +1179,12 @@ fn wizard(runner: &RecipeCheckRunner, bench: &Bench, tpm: &Path) -> Result<Strin
     };
     let dir = bench.scratch.dir.join("wizard");
     fs::create_dir(&dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
-    let medium = build_iso::live_medium(&bench.selector, &bench.store_deployment, &dir)?;
+    let medium = build_iso::live_medium(
+        runner.admission,
+        &bench.selector,
+        &bench.store_deployment,
+        &dir,
+    )?;
     if medium.id != bench.id {
         return Err(format!(
             "the live medium's deployment {} is not the bench's {}",
@@ -1200,18 +1208,21 @@ fn wizard(runner: &RecipeCheckRunner, bench: &Bench, tpm: &Path) -> Result<Strin
         },
     };
     println!("   [{LABEL}] the default wizard under swtpm, with a display and keyboard");
-    let driven = live::drive_wizard(&live::LiveRun {
-        monitor: super::native_live::Monitor::Qemu(&bench.qemu),
-        code: &bench.code,
-        vars: &vars,
-        iso: &iso,
-        target: &disk,
-        wizard: &wizard,
-        tpm_socket: Some(emulator.socket.as_path()),
-        keep_console: Some(&console),
-        scratch: &bench.scratch.dir,
-        label: LABEL,
-    })
+    let driven = live::drive_wizard(
+        runner.admission,
+        &live::LiveRun {
+            monitor: super::native_live::Monitor::Qemu(&bench.qemu),
+            code: &bench.code,
+            vars: &vars,
+            iso: &iso,
+            target: &disk,
+            wizard: &wizard,
+            tpm_socket: Some(emulator.socket.as_path()),
+            keep_console: Some(&console),
+            scratch: &bench.scratch.dir,
+            label: LABEL,
+        },
+    )
     .map_err(|error| encrypted::redacted(&emulator.diagnostic(&error)));
     drop(wizard);
     let raw = take_console(&console);
@@ -1286,6 +1297,7 @@ fn install_leg<'a>(
     let booted = bench
         .host()
         .boot_with(
+            runner.admission,
             &iso,
             &vars,
             &disk,
@@ -1396,6 +1408,7 @@ fn first_boot(
     let installed = machine.installed();
     let steps = install::session_steps(&installed, &nonce, None)?;
     let (result, result_raw) = machine.boot_installed(
+        runner.admission,
         disk,
         &machine.state.dir,
         leg,
@@ -1446,6 +1459,7 @@ fn second_boot(
     let installed = machine.installed();
     let steps = install::session_steps(&installed, &nonce, Some(&kept))?;
     let (result, result_raw) = machine.boot_installed(
+        runner.admission,
         disk,
         &machine.state.dir,
         leg,
@@ -1541,6 +1555,7 @@ fn reinstall(
     let console = console_path(machine.bench, leg);
     let emulator = machine.emulator(&state, leg)?;
     let booted = machine.bench.host().boot_with(
+        runner.admission,
         &iso,
         &vars,
         &disk,
@@ -1599,6 +1614,7 @@ fn reinstall(
         let name = format!("{leg}-{}", if first { "first" } else { "second" });
         let steps = install::session_steps(&machine.installed(), &nonce, Some(&kept))?;
         let (result, raw) = machine.boot_installed(
+            runner.admission,
             &disk,
             &state,
             &name,
@@ -1657,6 +1673,7 @@ fn interrupted(
         let leg = format!("{name}-{attempt}");
         let disk = pristine.copy_to(&machine.bench.scratch.dir, &format!("{leg}.img"))?;
         let (result, result_raw) = machine.boot_installed(
+            runner.admission,
             &disk,
             &machine.state.dir,
             &leg,
@@ -1712,6 +1729,7 @@ fn interrupted(
     // The next boot completes what the cut left, and boots the system.
     let resumed = format!("{leg}-resumed");
     let (completed, completed_raw) = machine.boot_installed(
+        runner.admission,
         &disk,
         &machine.state.dir,
         &resumed,
@@ -1775,6 +1793,7 @@ fn live(
     let dir = machine.bench.scratch.dir.join("live");
     fs::create_dir(&dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
     let medium = build_iso::live_medium(
+        runner.admission,
         &machine.bench.selector,
         &machine.bench.store_deployment,
         &dir,
@@ -1794,6 +1813,7 @@ fn live(
     plan.keep_console = Some(console.as_path());
     println!("   [{LABEL}] the live medium on the installed machine");
     let booted = boot_source(
+        runner.admission,
         &machine.bench.qemu,
         BootSource::Firmware {
             code: &machine.bench.code,
@@ -1861,6 +1881,7 @@ fn headers(
     let emulator = machine.emulator(&machine.state.dir, "headers-guest")?;
     println!("   [{LABEL}] a guest builds orphan and superseded header states");
     let booted = machine.bench.host().boot_with(
+        runner.admission,
         &iso,
         &vars,
         &disk,
@@ -1894,6 +1915,7 @@ fn headers(
         return Err(format!("the guest built {}", state.describe()));
     }
     let (booted, booted_raw) = machine.boot_installed(
+        runner.admission,
         &disk,
         &machine.state.dir,
         "headers-boot",
@@ -1976,6 +1998,7 @@ fn changed(
         line: change.line(),
     };
     let (recovered, recovered_raw) = machine.boot_installed(
+        runner.admission,
         &disk,
         &state,
         name,
@@ -2051,6 +2074,7 @@ fn changed(
     }
     let next = format!("{name}-resealed");
     let (unattended, unattended_raw) = machine.boot_installed(
+        runner.admission,
         &disk,
         &state,
         &next,
@@ -2155,6 +2179,7 @@ fn inspect_disk(
          the keys"
     );
     let booted = machine.bench.host().boot_with(
+        runner.admission,
         &iso,
         &vars,
         disk,

@@ -521,7 +521,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
     let scratch = Scratch {
         dir: create_qmp_scratch_dir(&env::temp_dir(), &SEQ)?,
     };
-    let initramfs = provision_selector(&selector, &scratch.dir, &identity)?;
+    let initramfs = provision_selector(runner.admission, &selector, &scratch.dir, &identity)?;
     let (mkfs, btrfs) = build_btrfs_tools(runner)?;
     let volume = scratch.dir.join("login-system.btrfs");
     create_persistent_volume(
@@ -565,6 +565,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
             .scratch_dir()
             .join(format!("login-system-{phase}.log"));
         let result = boot_source(
+            runner.admission,
             &qemu,
             BootSource::Suspendable {
                 kernel: &kernel,

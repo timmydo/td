@@ -476,11 +476,11 @@ recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	allocating-conversi
 recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	allocation-macro	17
 recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	unchecked-growth-or-clone	8
 recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	allocating-constructor	10
-recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	allocating-conversion	229
-recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	allocation-macro	348
+recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	allocating-conversion	228
+recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	allocation-macro	339
 recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	direct-reservation	2
 recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	heap-owner	8
-recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	unchecked-growth-or-clone	60
+recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	unchecked-growth-or-clone	57
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/build_iso.rs	allocating-conversion	12
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/build_iso.rs	allocation-macro	28
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/build_iso.rs	unchecked-growth-or-clone	2
@@ -518,9 +518,9 @@ recipes/src/bin/td_recipe_eval/checks/qemu_boot/recovery_screen.rs	allocation-ma
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/recovery_screen.rs	unchecked-growth-or-clone	1
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/release_delivery.rs	allocating-conversion	10
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/release_delivery.rs	allocation-macro	10
-recipes/src/bin/td_recipe_eval/checks/qemu_boot/secret.rs	allocating-conversion	32
-recipes/src/bin/td_recipe_eval/checks/qemu_boot/secret.rs	allocation-macro	60
-recipes/src/bin/td_recipe_eval/checks/qemu_boot/secret.rs	unchecked-growth-or-clone	10
+recipes/src/bin/td_recipe_eval/checks/qemu_boot/secret.rs	allocating-conversion	30
+recipes/src/bin/td_recipe_eval/checks/qemu_boot/secret.rs	allocation-macro	55
+recipes/src/bin/td_recipe_eval/checks/qemu_boot/secret.rs	unchecked-growth-or-clone	7
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/secret/login_system.rs	allocating-conversion	15
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/secret/login_system.rs	allocation-macro	17
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/serial_shell.rs	allocating-conversion	2

@@ -115,14 +115,14 @@ fn create_private(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-enum Input {
+enum Input<'a> {
     Pipe(ChildStdin),
-    Native(native::Desktop),
+    Native(native::Desktop<'a>),
 }
 
-struct Guest {
+struct Guest<'a> {
     child: Child,
-    input: Input,
+    input: Input<'a>,
     lines: Option<Receiver<String>>,
     reader: Option<JoinHandle<Result<()>>>,
     qmp: Option<Qmp>,
@@ -130,7 +130,7 @@ struct Guest {
     sequence: u64,
 }
 
-impl Drop for Guest {
+impl Drop for Guest<'_> {
     fn drop(&mut self) {
         self.lines.take();
         let _ = self.child.kill();
@@ -189,7 +189,7 @@ fn overlay_drive(disk: &Path) -> OsString {
     super::drive_arg_with_format(disk, false, crate::checks::vm_profile::DRIVE_ID, "qcow2")
 }
 
-impl Guest {
+impl<'a> Guest<'a> {
     fn start(options: &Options, pass: u64, deadline: Instant) -> Result<Self> {
         Self::healthy(
             options,
@@ -318,7 +318,7 @@ impl Guest {
         mut child: Child,
         log: File,
         deadline: Instant,
-        input: impl FnOnce(&mut Child) -> Result<Input>,
+        input: impl FnOnce(&mut Child) -> Result<Input<'a>>,
     ) -> Result<Self> {
         let pipes = (|| {
             let input = input(&mut child)?;
@@ -564,15 +564,16 @@ impl Guest {
         mut accept: impl FnMut(&[u8]) -> Result<bool>,
     ) -> Result<Vec<u8>> {
         let end = self.deadline.min(Instant::now() + budget);
+        let mut bytes = Vec::new();
         loop {
             let exchange = self.exchange_deadline()?;
-            let bytes = match &self.input {
-                Input::Native(desktop) => desktop.capture(path, exchange)?,
+            match &self.input {
+                Input::Native(desktop) => desktop.capture(path, exchange, &mut bytes)?,
                 Input::Pipe(_) => {
                     let filename = qmp_json_path(path)?;
                     self.qmp()?.exchange_until(&format!("{{\"execute\":\"screendump\",\"arguments\":{{\"filename\":{filename}}}}}"), exchange)
                         .map_err(|error| format!("capture {what}: {error}"))?;
-                    read_capture(path)?
+                    bytes = read_capture(path)?;
                 }
             };
             if accept(ppm(&bytes)?)? {
@@ -1356,7 +1357,12 @@ pub(crate) fn run_deploy_rollback(
     let identity = super::RunVolume::generate()?;
     let scratch = super::release_delivery::fixture_temp::TempDir::new("td-rollback")
         .map_err(|e| format!("create rollback fixture: {e}"))?;
-    let initramfs = super::provision_selector(&selector_template, scratch.path(), &identity)?;
+    let initramfs = super::provision_selector(
+        runner.admission,
+        &selector_template,
+        scratch.path(),
+        &identity,
+    )?;
     let volume = scratch.path().join("rollback.btrfs");
     let fixture = super::create_persistent_volume_layout(
         &deployment,
@@ -1396,9 +1402,10 @@ pub(crate) fn run_deploy_rollback(
         .ok_or("oracle deadline overflow")?;
     let run = || -> Result<()> {
         let mut ready = None;
-        let mut guest = native::Desktop::boot(vmm, &options, 1, deadline, |line| {
-            hostname_ready(&mut ready, line)
-        })?;
+        let mut guest =
+            native::Desktop::boot(runner.admission, vmm, &options, 1, deadline, |line| {
+                hostname_ready(&mut ready, line)
+            })?;
         let old = ready.ok_or("the first boot reported no TD-HOSTNAME-READY")?;
         if old == NEW_HOSTNAME {
             return Err("the fixture already has the oracle's name".into());
@@ -1412,9 +1419,10 @@ pub(crate) fn run_deploy_rollback(
         guest.command("sync")?;
         guest.stop()?;
         let mut ready = None;
-        let mut guest = native::Desktop::boot(vmm, &options, 2, deadline, |line| {
-            hostname_ready(&mut ready, line)
-        })?;
+        let mut guest =
+            native::Desktop::boot(runner.admission, vmm, &options, 2, deadline, |line| {
+                hostname_ready(&mut ready, line)
+            })?;
         if ready.as_deref() != Some(old.as_str()) {
             return Err("the second boot did not keep the old name".into());
         }
@@ -1427,9 +1435,10 @@ pub(crate) fn run_deploy_rollback(
         guest.command("sync")?;
         guest.stop()?;
         let mut ready = None;
-        let mut guest = native::Desktop::boot(vmm, &options, 3, deadline, |line| {
-            hostname_ready(&mut ready, line)
-        })?;
+        let mut guest =
+            native::Desktop::boot(runner.admission, vmm, &options, 3, deadline, |line| {
+                hostname_ready(&mut ready, line)
+            })?;
         if ready.as_deref() != Some(NEW_HOSTNAME) {
             return Err(format!(
                 "the boot after the change reported {ready:?}, not TD-HOSTNAME-READY {NEW_HOSTNAME}"

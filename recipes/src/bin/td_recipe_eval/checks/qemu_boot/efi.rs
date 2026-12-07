@@ -1,5 +1,6 @@
 //! Host firmware oracle; its disposable disk never names an operator device.
 use super::*;
+use td_engine::allocation::Alloc;
 const DISK_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 const FALLBACK_MARKER: &str = "TD-EFI-FALLBACK-OK";
 const MAX_INPUT: u64 = 256 * 1024 * 1024;
@@ -9,28 +10,33 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
     use native_server::child;
     let scratch =
         release_delivery::fixture_temp::TempDir::new_in(runner.scratch_dir(), "efi-layout")
-            .map_err(|e| error("create EFI layout fixture", e))?;
+            .map_err(|e| error(runner.admission, "create EFI layout fixture", e))?;
     let root = scratch.path();
     let (code, vars) = native_server::firmware(runner, root)?;
     const OPTION: &str = "td.efi-options=1";
-    let entry = child(root, "entry.fd")?;
+    let entry = child(runner.admission, root, "entry.fd")?;
     copy_input(&vars, &entry)?;
     boot_entry(&entry, "td installed disk", OPTION)?;
     let (kernel, initramfs) = build_kernel(runner)?;
     runner.prepare_recipe_target("td-install")?;
     let built = runner.build_plan("td-install")?;
     let installer = child(
+        runner.admission,
         &runner.ladder_out_from(&built, "td-install")?,
         "bin/td-install",
     )?;
-    let populated = child(root, "boot.img")?;
-    let empty = child(root, "empty.img")?;
-    let fallback = child(root, "fallback.img")?;
+    let populated = child(runner.admission, root, "boot.img")?;
+    let empty = child(runner.admission, root, "empty.img")?;
+    let fallback = child(runner.admission, root, "fallback.img")?;
     write_disk(&installer, &populated, Some((&kernel, &initramfs)))?;
 
-    let endpoints = native_console::Endpoints::new("td-gop")?;
+    let endpoints = native_console::Endpoints::new(runner.admission, "td-gop")?;
     let mut directory = [0; native_console::FD_PATH_BYTES];
-    let screen = child(endpoints.sockets(&mut directory)?, "screen")?;
+    let screen = child(
+        runner.admission,
+        endpoints.sockets(&mut directory)?,
+        "screen",
+    )?;
     let boot = |phase: &str,
                 primary: &Path,
                 access: &str,
@@ -51,13 +57,14 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             .args(["--memory-mib", memory, access])
             .arg(primary);
         if marker == FALLBACK_MARKER {
-            endpoints.grant(&mut command)?;
+            endpoints.grant(runner.admission, &mut command)?;
             command.args(["--screen", "screen"]);
         }
         if with_fallback {
             command.arg("--seed-ro").arg(&fallback);
         }
         let result = native_console::boot_to_marker_then(
+            runner.admission,
             command,
             marker,
             boot_timeout(),
@@ -65,14 +72,16 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             |end| {
                 if marker == FALLBACK_MARKER {
                     let deadline = end.min(Instant::now() + Duration::from_secs(8));
+                    let mut frame = Vec::new();
                     loop {
-                        let frame = native_console::screen(&screen, deadline)?;
+                        native_console::screen(runner.admission, &screen, deadline, &mut frame)?;
                         if frame.starts_with(b"P6\n1280 800\n255\n\x63\x42\x21\x35\x57\x79") {
                             break;
                         }
                         let left = deadline.saturating_duration_since(Instant::now());
                         if left.is_zero() {
                             return Err(error(
+                                runner.admission,
                                 phase,
                                 "firmware scanout missed the two guest pixels",
                             ));
@@ -84,7 +93,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
                 Ok(())
             },
         )
-        .map_err(|reason| error(phase, reason))?;
+        .map_err(|reason| native_console::context(runner.admission, phase, reason))?;
         if marker == FALLBACK_MARKER
             && !result
                 .console
@@ -92,6 +101,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
                 .any(|line| line.contains("[drm] fb0: simpledrmdrmfb frame buffer device"))
         {
             return Err(error(
+                runner.admission,
                 phase,
                 "Linux did not bind simpledrm to the firmware framebuffer",
             ));
@@ -100,9 +110,10 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             .console
             .lines()
             .find_map(|line| line.strip_prefix("Kernel command line: "))
-            .ok_or_else(|| error(phase, "missing Linux command line"))?;
+            .ok_or_else(|| error(runner.admission, phase, "missing Linux command line"))?;
         if options.split_ascii_whitespace().any(|word| word == OPTION) != (template == entry) {
             return Err(error(
+                runner.admission,
                 phase,
                 "Linux command line disagrees with private firmware variables",
             ));
@@ -117,7 +128,11 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             .lines()
             .any(|line| reports_marker(line, other))
         {
-            return Err(error(phase, "both boot disks reported userspace"));
+            return Err(error(
+                runner.admission,
+                phase,
+                "both boot disks reported userspace",
+            ));
         }
         Ok(())
     };
@@ -145,8 +160,8 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         MARKER,
         &entry,
     )?;
-    let rescue_initrd = child(root, "fallback.cpio")?;
-    fallback_initramfs(&initramfs, &rescue_initrd)?;
+    let rescue_initrd = child(runner.admission, root, "fallback.cpio")?;
+    fallback_initramfs(runner.admission, &initramfs, &rescue_initrd)?;
     write_disk(&installer, &fallback, Some((&kernel, &rescue_initrd)))?;
     write_disk(&installer, &empty, None)?;
     boot(
@@ -169,32 +184,39 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
     Ok(())
 }
 
-fn fallback_initramfs(source: &Path, destination: &Path) -> Result<(), String> {
-    use td_engine::cpio::{self, Entry, Kind};
-    copy_input(source, destination)?;
-    let length = fs::metadata(destination)
-        .map_err(|e| native_console::error("fallback initramfs metadata", e))?
-        .len();
-    let length = usize::try_from(length)
-        .map_err(|e| native_console::error("fallback initramfs length", e))?;
-    let init = td_engine::allocation::format(format_args!(
-        "#!/bin/sh\nset -e\n/bin/td-util mkdir -p /proc\n/bin/td-init mount -t proc proc /proc\n\
+fn fallback_initramfs(admission: &Alloc, source: &Path, destination: &Path) -> Result<(), String> {
+    use td_engine::cpio::{Entry, Kind};
+    const BEFORE: &str = "#!/bin/sh\nset -e\n/bin/td-util mkdir -p /proc\n/bin/td-init mount -t proc proc /proc\n\
          while read -r field value unit; do\n\
            if [ \"$field\" = MemTotal: ] && [ \"$unit\" = kB ] && [ \"$value\" -gt 3670016 ]; then\n\
              /bin/td-init mount -t devtmpfs dev /dev\n\
              printf '\\041\\102\\143\\000\\171\\127\\065\\000' > /dev/fb0\n\
-             echo {FALLBACK_MARKER}\n\
+             echo ";
+    const AFTER: &str = "\n\
              exec /bin/td-util sleep 600\n\
            fi\n\
-         done < /proc/meminfo\nexec /bin/td-init reboot -f\n"
-    ))
+         done < /proc/meminfo\nexec /bin/td-init reboot -f\n";
+    let mut storage = [0; BEFORE.len() + FALLBACK_MARKER.len() + AFTER.len()];
+    let init = td_engine::allocation::format_into(
+        &mut storage,
+        format_args!("{BEFORE}{FALLBACK_MARKER}{AFTER}"),
+    )
     .map_err(|_| String::new())?;
-    let archive = cpio::build(&[Entry {
-        name: "init",
-        mode: 0o755,
-        kind: Kind::File(init.as_bytes()),
-    }])?;
-    append_initramfs(destination, length, &archive)
+    let archive = fixture_archive(
+        admission,
+        &[Entry {
+            name: "init",
+            mode: 0o755,
+            kind: Kind::File(init.as_bytes()),
+        }],
+    )?;
+    copy_input(source, destination)?;
+    let length = fs::metadata(destination)
+        .map_err(|e| native_console::error(admission, "fallback initramfs metadata", e))?
+        .len();
+    let length = usize::try_from(length)
+        .map_err(|e| native_console::error(admission, "fallback initramfs length", e))?;
+    append_initramfs(admission, destination, length, &archive)
 }
 
 pub(crate) fn firmware(qemu: &str) -> Result<(PathBuf, PathBuf), String> {
@@ -601,6 +623,22 @@ pub(super) fn pflash_arg(path: &Path, unit: u8, read_only: bool) -> OsString {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_archive_refusal_leaves_the_destination_available_for_retry() {
+        use super::super::release_delivery::fixture_temp::TempDir;
+        let root = TempDir::new("efi-fallback-storage").unwrap();
+        let source = root.path().join("source");
+        let dest = root.path().join("dest");
+        fs::write(&source, b"abc").unwrap();
+        assert_eq!(
+            fallback_initramfs(&Alloc::new(0), &source, &dest),
+            Err(String::new())
+        );
+        assert!(!dest.exists());
+        fallback_initramfs(&Alloc::new(1), &source, &dest).unwrap();
+        assert!(fs::read(&dest).unwrap().starts_with(b"abc\x00070701"));
+    }
 
     #[test]
     fn flash_paths_preserve_literal_commas_and_units() {

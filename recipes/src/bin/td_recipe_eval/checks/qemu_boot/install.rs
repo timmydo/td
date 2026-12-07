@@ -1,6 +1,7 @@
 //! Native guest installation into an exclusively created, disposable disk.
 use super::serial_shell::ShellStep;
 use super::*;
+use td_engine::allocation::Alloc;
 use td_engine::cpio::{Entry, Kind};
 
 pub(super) use td_recipe::td_install_qemu_protocol as protocol;
@@ -217,7 +218,7 @@ pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 pub(super) type PackedFile = (String, u32, Vec<u8>);
 
 pub(super) fn initramfs<'a>(
-    admission: &td_engine::allocation::Alloc,
+    admission: &Alloc,
     base: &[u8],
     common: &'a [PackedFile],
     phase: &str,
@@ -352,14 +353,15 @@ enum FixtureMachine<'a> {
 impl FixtureMachine<'_> {
     fn boot(
         &self,
+        admission: &Alloc,
         source: BootSource<'_>,
         plan: BootPlan<'_>,
         root: &Path,
         timeout: Duration,
     ) -> Result<BootResult, String> {
         match self {
-            Self::Qemu(qemu) => boot_source(qemu, source, plan, root, timeout),
-            Self::Native(vmm) => native::boot(vmm, source, plan, timeout, false),
+            Self::Qemu(qemu) => boot_source(admission, qemu, source, plan, root, timeout),
+            Self::Native(vmm) => native::boot(admission, vmm, source, plan, timeout, false),
         }
     }
 }
@@ -474,6 +476,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
                 efi::copy_input(&vars_template, &vars)?;
                 println!("   [{label}] installing through {case} media");
                 let result = machine.boot(
+                    runner.admission,
                     BootSource::Firmware {
                         code: &code,
                         vars: &vars,
@@ -523,6 +526,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
             );
             println!("   [{label}] refusing duplicate volume identity before selection");
             let result = machine.boot(
+                runner.admission,
                 BootSource::Firmware {
                     code: &code,
                     vars: &vars,
@@ -560,6 +564,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
                 println!("   [{label}] cold installed boot {count}, {name} media detached");
                 let expected = format!("{marker} {id}");
                 let result = machine.boot(
+                    runner.admission,
                     BootSource::Firmware {
                         code: &code,
                         vars: &vars,
@@ -604,6 +609,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
             .join(format!("interrupted-{name}-{phase}-vars.fd"));
         efi::copy_input(&vars_template, &vars)?;
         machine.boot(
+            runner.admission,
             BootSource::Firmware {
                 code: &code,
                 vars: &vars,
@@ -684,6 +690,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
         efi::copy_input(&vars_template, &vars)?;
         println!("   [{label}] checking {case} refusal through {name} media");
         let result = machine.boot(
+            runner.admission,
             BootSource::Firmware {
                 code: &code,
                 vars: &vars,
@@ -820,6 +827,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
     let target_before = target.fingerprint()?;
     println!("   [native-install] checking formatter refusals on mounted writable source media");
     let protected = native::boot_writable_source(
+        runner.admission,
         vmm,
         &kernel,
         &protected_live,
@@ -1823,7 +1831,9 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
     } = LiveInstaller::load(runner)?;
     let owned =
         release_delivery::fixture_temp::TempDir::new_in(runner.scratch_dir(), "installed-system")
-            .map_err(|e| native_console::error("create native installation directory", e))?;
+            .map_err(|e| {
+            native_console::error(runner.admission, "create native installation directory", e)
+        })?;
     let scratch = owned.path();
     let (code, vars_template) = native_server::firmware(runner, scratch)?;
     let (mkfs, _) = build_btrfs_tools(runner)?;
@@ -1880,6 +1890,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
             "   [native-install-system] installing {payload_bytes} bytes through {name} media"
         );
         let result = native::boot(
+            runner.admission,
             vmm,
             BootSource::Firmware {
                 code: &code,
@@ -1918,6 +1929,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
             Some(&id),
         )?;
         let first = cold_boots_inner(
+            runner.admission,
             native_live::Monitor::Native(vmm),
             &Firmware {
                 code: &code,
@@ -1945,8 +1957,12 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
         if name == "raw" {
             // Use the installed selector and the same writable volume in the
             // application boot, after observing both stock firmware boots.
-            let provisioned =
-                provision_selector_as(&selector, scratch, SelectorRole::Installed(&uuid))?;
+            let provisioned = provision_selector_as(
+                runner.admission,
+                &selector,
+                scratch,
+                SelectorRole::Installed(&uuid),
+            )?;
             let app_timeout = boot_timeout();
             let tokens = format!(
                 "{AUTOTEST_CMDLINE_TOKEN} {}",
@@ -1961,6 +1977,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
             let tokens = feed::append(&tokens, feed::native::ENDPOINT);
             app_plan.extra_append = &tokens;
             let result = native_live::boot(
+                runner.admission,
                 vmm,
                 BootSource::Direct {
                     kernel: &deployment.join("bzImage"),
@@ -2139,6 +2156,7 @@ pub(super) struct Installed<'a> {
 /// be the healthy `installed` system, with a fresh machine identity first
 /// and the same one after. Returns the first boot.
 pub(super) fn cold_boots_inner(
+    admission: &Alloc,
     monitor: native_live::Monitor<'_>,
     firmware: &Firmware<'_>,
     target: &TargetDisk,
@@ -2184,6 +2202,7 @@ pub(super) fn cold_boots_inner(
         boot_plan.shell = steps.as_deref();
         println!("   [{label}] cold system boot {count}, {name} media detached");
         let result = monitor.boot(
+            admission,
             BootSource::Firmware {
                 code: firmware.code,
                 vars: &vars,
@@ -3181,6 +3200,7 @@ mod tests {
         let missing = scratch.path().join("missing");
         for attachment in [FirmwareAttachment::Usb, FirmwareAttachment::Optical] {
             let result = boot_source(
+                &Alloc::UNLIMITED,
                 "/nonexistent-qemu-must-not-run",
                 BootSource::Firmware {
                     code: &missing,
@@ -3679,7 +3699,7 @@ mod tests {
         ] {
             assert_eq!(
                 crate::check_runner::native_boot_cli(
-                    &td_engine::allocation::Alloc::UNLIMITED,
+                    &Alloc::UNLIMITED,
                     "qemu-install-system",
                     &args
                 )
@@ -3909,6 +3929,7 @@ mod tests {
         let target = TargetDisk::create(scratch.path(), "target.img").unwrap();
         let absent = Path::new("/td-install-fixture-absent");
         let result = boot_source(
+            &Alloc::UNLIMITED,
             "/td-install-fixture-no-qemu",
             BootSource::Firmware {
                 code: absent,

@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use std::{fs::File, os::unix::net::UnixDatagram, time::SystemTime};
+use td_engine::allocation::Alloc;
 
 /// How long a state may take to follow its key, or the ready marker, under
 /// TCG: a review reads the medium's deployment, the rest is one frame.
@@ -236,6 +237,7 @@ impl<'a> SetupInputController<'a> {
         )
     }
     pub(super) fn native(
+        admission: &Alloc,
         keyboard: &'a std::path::Path,
         screen: &'a std::path::Path,
         target: File,
@@ -243,11 +245,11 @@ impl<'a> SetupInputController<'a> {
     ) -> Result<Self, String> {
         // Every accepted write to this regular-file backing updates its mtime,
         // including a write of identical bytes. Wind it back before boot.
-        target
-            .set_modified(SystemTime::UNIX_EPOCH)
-            .map_err(|e| native_console::error("set installer disk write baseline", e))?;
+        target.set_modified(SystemTime::UNIX_EPOCH).map_err(|e| {
+            native_console::error(admission, "set installer disk write baseline", e)
+        })?;
         let tx = UnixDatagram::unbound()
-            .map_err(|e| native_console::error("create keyboard sender", e))?;
+            .map_err(|e| native_console::error(admission, "create keyboard sender", e))?;
         Ok(Self::with_controls(
             Controls::Native {
                 tx,
@@ -270,12 +272,17 @@ impl<'a> SetupInputController<'a> {
 
     /// Acts on every step whose state td-setup has since said; true once
     /// the whole script has run.
-    pub(super) fn progress(&mut self, evidence: &ConsoleEvidence) -> Result<bool, String> {
-        self.progress_at(evidence, Instant::now())
+    pub(super) fn progress(
+        &mut self,
+        admission: &Alloc,
+        evidence: &ConsoleEvidence,
+    ) -> Result<bool, String> {
+        self.progress_at(admission, evidence, Instant::now())
     }
 
     pub(super) fn progress_at(
         &mut self,
+        admission: &Alloc,
         evidence: &ConsoleEvidence,
         now: Instant,
     ) -> Result<bool, String> {
@@ -319,8 +326,9 @@ impl<'a> SetupInputController<'a> {
                 .checked_add(found)
                 .and_then(|index| index.checked_add(1))
                 .ok_or("setup evidence index overflow")?;
-            if step.untouched && self.target_written()? {
+            if step.untouched && self.target_written(admission)? {
                 return Err(native_console::error(
+                    admission,
                     "installer disk",
                     "written before wizard consent",
                 ));
@@ -338,13 +346,13 @@ impl<'a> SetupInputController<'a> {
                     }
                     let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
                     for key in keys {
-                        self.press_until(key, deadline)?;
+                        self.press_until(admission, key, deadline)?;
                     }
                 }
                 Act::ReadKey(glyphs, cell) => {
-                    let digits = self.read_key(glyphs)?;
+                    let digits = self.read_key(admission, glyphs)?;
                     cell.borrow_mut().digits = Some(digits);
-                    self.press("ret")?;
+                    self.press(admission, "ret")?;
                 }
             }
             self.step = self.step.saturating_add(1);
@@ -353,26 +361,36 @@ impl<'a> SetupInputController<'a> {
         Ok(true)
     }
 
-    fn press_until(&mut self, key: &str, deadline: Instant) -> Result<(), String> {
+    fn press_until(
+        &mut self,
+        admission: &Alloc,
+        key: &str,
+        deadline: Instant,
+    ) -> Result<(), String> {
         match &mut self.controls {
             Controls::Native { tx, keyboard, .. } => {
-                native_input::key(tx, keyboard, &[key], deadline)
+                native_input::key(admission, tx, keyboard, &[key], deadline)
             }
             Controls::Qmp { path, qmp, .. } => {
-                connection(path, qmp, deadline)?.press_until(key, deadline)
+                connection(admission, path, qmp, deadline)?.press_until(key, deadline)
             }
         }
     }
-    fn press(&mut self, key: &str) -> Result<(), String> {
-        self.press_until(key, qmp_deadline(QMP_IO_TIMEOUT)?)
+    fn press(&mut self, admission: &Alloc, key: &str) -> Result<(), String> {
+        self.press_until(admission, key, qmp_deadline(QMP_IO_TIMEOUT)?)
     }
 
     /// The recovery key the display shows, read with `glyphs` from
     /// captures until one shows it: a misread fails at once.
-    fn read_key(&mut self, glyphs: &KeyGlyphs) -> Result<Box<[u8; DIGITS]>, String> {
+    fn read_key(
+        &mut self,
+        admission: &Alloc,
+        glyphs: &KeyGlyphs,
+    ) -> Result<Box<[u8; DIGITS]>, String> {
         let until = after(Instant::now(), KEY_SHOWN_TIMEOUT)?;
+        let mut capture = Vec::new();
         loop {
-            let capture = self.screen()?;
+            self.screen(admission, &mut capture)?;
             if let Some(digits) = glyphs.read(ppm(&capture)?)? {
                 return Ok(Box::new(digits));
             }
@@ -387,14 +405,16 @@ impl<'a> SetupInputController<'a> {
     }
 
     /// The display as QEMU scans it out now.
-    fn screen(&mut self) -> Result<Vec<u8>, String> {
+    fn screen(&mut self, admission: &Alloc, bytes: &mut Vec<u8>) -> Result<(), String> {
         let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
         let (path, capture, qmp) = match &mut self.controls {
-            Controls::Native { screen, .. } => return native_console::screen(screen, deadline),
+            Controls::Native { screen, .. } => {
+                return native_console::screen(admission, screen, deadline, bytes);
+            }
             Controls::Qmp { path, capture, qmp } => (path, capture, qmp),
         };
         let filename = qmp_json_path(capture)?;
-        connection(path, qmp, deadline)?
+        connection(admission, path, qmp, deadline)?
             .exchange_until(
                 &format!(
                     "{{\"execute\":\"screendump\",\"arguments\":{{\"filename\":{filename}}}}}"
@@ -402,19 +422,20 @@ impl<'a> SetupInputController<'a> {
                 deadline,
             )
             .map_err(|error| format!("capture the secure attention screen: {error}"))?;
-        read_capture(capture)
+        *bytes = read_capture(capture)?;
+        Ok(())
     }
 
-    fn target_written(&mut self) -> Result<bool, String> {
+    fn target_written(&mut self, admission: &Alloc) -> Result<bool, String> {
         match &mut self.controls {
             Controls::Native { target, .. } => target
                 .metadata()
                 .and_then(|m| m.modified())
                 .map(|mtime| mtime != SystemTime::UNIX_EPOCH)
-                .map_err(|e| native_console::error("stat installer disk", e)),
+                .map_err(|e| native_console::error(admission, "stat installer disk", e)),
             Controls::Qmp { path, qmp, .. } => {
                 let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
-                Ok(connection(path, qmp, deadline)?
+                Ok(connection(admission, path, qmp, deadline)?
                     .drive_writes_until(super::install::TARGET_DRIVE_ID, deadline)?
                     != 0)
             }
@@ -428,6 +449,7 @@ impl<'a> SetupInputController<'a> {
 }
 
 fn connection<'a>(
+    admission: &Alloc,
     path: &std::path::Path,
     qmp: &'a mut Option<Qmp>,
     deadline: Instant,
@@ -436,7 +458,7 @@ fn connection<'a>(
         *qmp = Some(Qmp::connect_until(path, deadline)?);
     }
     qmp.as_mut()
-        .ok_or_else(|| native_console::error("wizard input", "missing QMP connection"))
+        .ok_or_else(|| native_console::error(admission, "wizard input", "missing QMP connection"))
 }
 
 #[cfg(test)]
@@ -451,14 +473,19 @@ mod tests {
         let path = dir.path().join("disk");
         let disk = File::create_new(&path)?;
         disk.write_all_at(&[0x5a], 0)?;
-        let mut controls =
-            SetupInputController::native(dir.path(), dir.path(), disk.try_clone()?, &[])?;
-        assert!(!controls.target_written()?);
+        let mut controls = SetupInputController::native(
+            &Alloc::UNLIMITED,
+            dir.path(),
+            dir.path(),
+            disk.try_clone()?,
+            &[],
+        )?;
+        assert!(!controls.target_written(&Alloc::UNLIMITED)?);
         let mut byte = [0];
         disk.read_exact_at(&mut byte, 0)?;
-        assert!(!controls.target_written()?);
+        assert!(!controls.target_written(&Alloc::UNLIMITED)?);
         disk.write_all_at(&byte, 0)?;
-        assert!(controls.target_written()?);
+        assert!(controls.target_written(&Alloc::UNLIMITED)?);
         Ok(())
     }
 

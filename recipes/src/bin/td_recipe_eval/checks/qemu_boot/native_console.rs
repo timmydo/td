@@ -3,9 +3,54 @@ use super::install::{interrupted_lengths, protocol};
 use super::*;
 use std::os::{fd::OwnedFd, unix::net::UnixStream};
 use td_engine::allocation;
+use td_engine::allocation::Alloc;
+const SERIAL_BYTES: usize = 1024 * 1024;
+const FRAME_BYTES: usize = b"P6\n1280 800\n255\n".len() + 1280 * 800 * 3;
 
-pub(super) fn error(context: &str, cause: impl std::fmt::Display) -> String {
-    allocation::format(format_args!("{context}: {cause}")).unwrap_or_default()
+pub(super) fn error(
+    admission: &allocation::Alloc,
+    context: &str,
+    cause: impl std::fmt::Display,
+) -> String {
+    allocation::format_in(admission, format_args!("{context}: {cause}")).unwrap_or_default()
+}
+
+pub(super) fn append_console(
+    admission: &allocation::Alloc,
+    text: &mut String,
+    prefix: &str,
+    bytes: &[u8],
+    invalid: &str,
+) -> Result<(), String> {
+    let len = bytes
+        .utf8_chunks()
+        .try_fold(prefix.len(), |len, chunk| {
+            len.checked_add(chunk.valid().len())?
+                .checked_add(if chunk.invalid().is_empty() {
+                    0
+                } else {
+                    invalid.len()
+                })
+        })
+        .ok_or_else(String::new)?;
+    allocation::reserve_string_in(admission, text, len).map_err(|_| String::new())?;
+    let mut append =
+        |s: &str| allocation::push_str_in(admission, text, s).map_err(|_| String::new());
+    append(prefix)?;
+    for chunk in bytes.utf8_chunks() {
+        append(chunk.valid())?;
+        if !chunk.invalid().is_empty() {
+            append(invalid)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn context(admission: &Alloc, context: &str, reason: String) -> String {
+    if reason.is_empty() {
+        return reason;
+    }
+    allocation::format_in(admission, format_args!("{context}: {reason}")).unwrap_or(reason)
 }
 
 /// Keep the exact directory alive on both sides. Client lookups use our
@@ -25,15 +70,15 @@ pub(super) fn fd_path<'a>(file: &'a File, storage: &'a mut [u8]) -> Result<&'a P
 }
 
 impl Endpoints {
-    pub(super) fn new(tag: &str) -> Result<Self, String> {
+    pub(super) fn new(admission: &Alloc, tag: &str) -> Result<Self, String> {
         use std::os::unix::fs::OpenOptionsExt;
         let owner = super::release_delivery::fixture_temp::TempDir::new(tag)
-            .map_err(|e| error("create endpoint directory", e))?;
+            .map_err(|e| error(admission, "create endpoint directory", e))?;
         let directory = OpenOptions::new()
             .read(true)
             .custom_flags(0x10000 | 0x20000)
             .open(owner.path())
-            .map_err(|e| error("open endpoint directory", e))?;
+            .map_err(|e| error(admission, "open endpoint directory", e))?;
         Ok(Self { owner, directory })
     }
     pub(super) fn files(&self) -> &Path {
@@ -42,12 +87,12 @@ impl Endpoints {
     pub(super) fn sockets<'a>(&'a self, storage: &'a mut [u8]) -> Result<&'a Path, String> {
         fd_path(&self.directory, storage)
     }
-    pub(super) fn grant(&self, command: &mut Command) -> Result<(), String> {
+    pub(super) fn grant(&self, admission: &Alloc, command: &mut Command) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt;
         let info = self
             .directory
             .metadata()
-            .map_err(|e| error("stat endpoint directory", e))?;
+            .map_err(|e| error(admission, "stat endpoint directory", e))?;
         let mut dev = [0; 20];
         let mut ino = [0; 20];
         let device = allocation::format_into(&mut dev, format_args!("{}", info.dev()))
@@ -69,40 +114,53 @@ pub(super) enum AfterMarker {
 }
 
 pub(super) fn boot_to_marker(
+    admission: &Alloc,
     command: Command,
     marker: &str,
     timeout: Duration,
     end: AfterMarker,
 ) -> Result<BootResult, String> {
-    boot_to_marker_then(command, marker, timeout, end, |_| Ok(()))
+    boot_to_marker_then(admission, command, marker, timeout, end, |_| Ok(()))
 }
 
 pub(super) fn boot_to_marker_then(
+    admission: &Alloc,
     mut command: Command,
     marker: &str,
     timeout: Duration,
     end: AfterMarker,
     inspect: impl FnOnce(Instant) -> Result<(), String>,
 ) -> Result<BootResult, String> {
-    let (mut serial, output) = UnixStream::pair().map_err(|e| error("guest serial", e))?;
+    let mut bytes =
+        allocation::with_capacity_in(admission, SERIAL_BYTES).map_err(|_| String::new())?;
+    let (mut serial, output) =
+        UnixStream::pair().map_err(|e| error(admission, "guest serial", e))?;
     let start = Instant::now();
     let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::from(OwnedFd::from(output)))
         .spawn()
-        .map_err(|e| error("start td-vmm", e))?;
+        .map_err(|e| error(admission, "start td-vmm", e))?;
     drop(command);
     let mut guest = native_server::Guest(child);
-    let mut bytes = Vec::new();
-    if let Err(reason) = capture(&mut serial, &mut bytes, marker, start, timeout) {
+    let result = capture(
+        admission,
+        &mut serial,
+        &mut bytes,
+        SERIAL_BYTES,
+        marker,
+        start,
+        timeout,
+    );
+    if let Err(reason) = result {
+        if reason.is_empty() {
+            return Err(reason);
+        }
         let tail = bytes
             .get(bytes.len().saturating_sub(6000)..)
             .unwrap_or_default();
         let mut report = reason;
-        allocation::push_str(&mut report, "\n").map_err(|_| String::new())?;
-        for chunk in tail.utf8_chunks() {
-            allocation::push_str(&mut report, chunk.valid()).map_err(|_| String::new())?;
-        }
+        let _ = append_console(admission, &mut report, "\n", tail, "");
         return Err(report);
     }
     inspect(
@@ -114,10 +172,11 @@ pub(super) fn boot_to_marker_then(
         AfterMarker::RequirePowerCut => guest.stop().map(|()| false),
         AfterMarker::AllowReset => guest.stop_or_reset(),
     }
-    .map_err(|e| error("reap guest at marker", e))?;
+    .map_err(|e| error(admission, "reap guest at marker", e))?;
     let mut evidence = ConsoleEvidence::default();
     latch_console_evidence_from(&mut evidence, &bytes, marker.as_bytes(), true);
-    let console = String::from_utf8(bytes).map_err(|e| error("invalid guest console", e))?;
+    let console =
+        String::from_utf8(bytes).map_err(|e| error(admission, "invalid guest console", e))?;
     Ok(BootResult {
         evidence,
         exited_clean: reset,
@@ -130,80 +189,118 @@ pub(super) fn boot_to_marker_then(
 }
 
 /// Read one complete 1280×800 scanout and require EOF under one deadline.
-pub(super) fn screen(path: &Path, end: Instant) -> Result<Vec<u8>, String> {
+pub(super) fn screen(
+    admission: &Alloc,
+    path: &Path,
+    end: Instant,
+    bytes: &mut Vec<u8>,
+) -> Result<(), String> {
+    let bytes = frame_storage(admission, bytes)?;
+    read_frame(admission, path, end, bytes)
+}
+
+pub(super) fn frame_storage<'a>(
+    admission: &Alloc,
+    storage: &'a mut Vec<u8>,
+) -> Result<&'a mut [u8], String> {
+    allocation::resize_in(admission, storage, FRAME_BYTES, 0).map_err(|_| String::new())?;
+    Ok(storage.as_mut_slice())
+}
+
+pub(super) fn reserve_frame(admission: &Alloc) -> Result<Vec<u8>, String> {
+    allocation::with_capacity_in(admission, FRAME_BYTES).map_err(|_| String::new())
+}
+
+pub(super) fn read_frame(
+    admission: &Alloc,
+    path: &Path,
+    end: Instant,
+    bytes: &mut [u8],
+) -> Result<(), String> {
     let time_left = || {
         end.checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
-            .ok_or_else(|| error("native display", "deadline reached"))
+            .ok_or_else(|| error(admission, "native display", "deadline reached"))
     };
     let mut socket =
-        UnixStream::connect(path).map_err(|e| error("connect to native display", e))?;
-    const FRAME: usize = b"P6\n1280 800\n255\n".len() + 1280 * 800 * 3;
-    let mut bytes = td_engine::allocation::filled(FRAME, 0).map_err(|_| String::new())?;
-    let mut tail = bytes.as_mut_slice();
+        UnixStream::connect(path).map_err(|e| error(admission, "connect to native display", e))?;
+    let mut tail = &mut *bytes;
     while !tail.is_empty() {
         socket
             .set_read_timeout(Some(time_left()?))
-            .map_err(|e| error("set display timeout", e))?;
-        let n = socket.read(tail).map_err(|e| error("read display", e))?;
+            .map_err(|e| error(admission, "set display timeout", e))?;
+        let n = socket
+            .read(tail)
+            .map_err(|e| error(admission, "read display", e))?;
         if n == 0 {
-            return Err(error("native display", "incomplete PPM"));
+            return Err(error(admission, "native display", "incomplete PPM"));
         }
         tail = tail
             .get_mut(n..)
-            .ok_or_else(|| error("native display", "invalid read"))?;
+            .ok_or_else(|| error(admission, "native display", "invalid read"))?;
     }
     socket
         .set_read_timeout(Some(time_left()?))
-        .map_err(|e| error("set display timeout", e))?;
+        .map_err(|e| error(admission, "set display timeout", e))?;
     match socket.read(&mut [0]) {
         Ok(0) => (),
-        Ok(_) => return Err(error("native display", "oversized PPM")),
-        Err(e) => return Err(error("finish display capture", e)),
+        Ok(_) => return Err(error(admission, "native display", "oversized PPM")),
+        Err(e) => return Err(error(admission, "finish display capture", e)),
     }
     if !bytes.starts_with(b"P6\n1280 800\n255\n") {
-        return Err(error("native display", "unexpected PPM header"));
+        return Err(error(admission, "native display", "unexpected PPM header"));
     }
-    Ok(bytes)
+    Ok(())
 }
 
 // Scan each complete line once, retaining the framed inventory and journal
 // for the same validators used by the other installer machines.
 fn capture(
+    admission: &Alloc,
     serial: &mut UnixStream,
     bytes: &mut Vec<u8>,
+    limit: usize,
     marker: &str,
     start: Instant,
     timeout: Duration,
 ) -> Result<(), String> {
+    allocation::reserve_vec_exact(admission, bytes, limit.saturating_sub(bytes.len()))
+        .map_err(|_| String::new())?;
     let mut chunk = [0; 8192];
-    let mut line_start = 0;
+    let mut line_start = bytes.len();
     loop {
+        let old = bytes.len();
+        let count = chunk.len().min(limit.saturating_sub(old));
+        if count == 0 {
+            return Err(error(
+                admission,
+                "serial limit exceeded waiting for",
+                marker,
+            ));
+        }
         let remaining = timeout
             .checked_sub(start.elapsed())
             .filter(|d| !d.is_zero())
-            .ok_or("guest timed out")?;
+            .ok_or_else(|| {
+                allocation::string_in(admission, "guest timed out").unwrap_or_default()
+            })?;
         serial
             .set_read_timeout(Some(remaining))
-            .map_err(|e| error("serial timeout", e))?;
-        let n = match serial.read(&mut chunk) {
+            .map_err(|e| error(admission, "serial timeout", e))?;
+        let n = match serial.read(chunk.get_mut(..count).ok_or_else(String::new)?) {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            other => other.map_err(|e| error("read serial", e))?,
+            other => other.map_err(|e| error(admission, "read serial", e))?,
         };
         if n == 0 {
-            return Err(error("guest closed serial before", marker));
+            return Err(error(admission, "guest closed serial before", marker));
         }
-        if bytes.len() + n > 1024 * 1024 {
-            return Err(error("serial limit exceeded waiting for", marker));
-        }
-        let old = bytes.len();
-        allocation::extend_from_slice(bytes, chunk.get(..n).ok_or("invalid serial read")?)
+        allocation::extend_from_slice_in(admission, bytes, chunk.get(..n).ok_or_else(String::new)?)
             .map_err(|_| String::new())?;
         let window = bytes
             .get(old.saturating_sub(KERNEL_PANIC.len() - 1)..)
-            .ok_or("invalid serial offset")?;
+            .ok_or_else(String::new)?;
         if contains(window, KERNEL_PANIC) {
-            return Err(error("kernel panic waiting for", marker));
+            return Err(error(admission, "kernel panic waiting for", marker));
         }
         for i in old..bytes.len() {
             if bytes.get(i) == Some(&b'\n') {
@@ -221,7 +318,11 @@ fn capture(
                 }
                 if line.is_some_and(|line| reports_marker(line, protocol::REFUSAL_COMPLETE_MARKER))
                 {
-                    return Err(error("installer refused while waiting for", marker));
+                    return Err(error(
+                        admission,
+                        "installer refused while waiting for",
+                        marker,
+                    ));
                 }
             }
         }
@@ -233,11 +334,142 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::unwrap_used)]
+    fn serial_marker_must_fit_and_leaves_the_following_byte_unread() {
+        for count in [4, 5] {
+            let (mut reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(b"DONE\nX").unwrap();
+            let mut bytes = Vec::with_capacity(count);
+            let result = allocation::with_reservation_limit(0, || {
+                capture(
+                    &Alloc::new(0),
+                    &mut reader,
+                    &mut bytes,
+                    count,
+                    "DONE",
+                    Instant::now(),
+                    Duration::from_secs(1),
+                )
+            });
+            assert_eq!(result.is_ok(), count == 5);
+            assert_eq!(bytes, b"DONE\n".get(..count).unwrap());
+            let mut tail = [0];
+            reader.read_exact(&mut tail).unwrap();
+            assert_eq!(tail[0], if count == 5 { b'X' } else { b'\n' });
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn serial_capture_reserves_the_callers_byte_limit_before_reading() {
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(b"DONE\n").unwrap();
+        let mut bytes = Vec::with_capacity(4);
+        let mut run = |policy: &Alloc| {
+            capture(
+                policy,
+                &mut reader,
+                &mut bytes,
+                5,
+                "DONE",
+                Instant::now(),
+                Duration::from_secs(1),
+            )
+        };
+        assert_eq!(run(&Alloc::new(0)), Err(String::new()));
+        assert_eq!(run(&Alloc::new(1)), Ok(()));
+        assert_eq!(bytes, b"DONE\n");
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn repeated_frames_reuse_exact_display_storage_and_refuse_before_connecting() {
+        use super::super::release_delivery::fixture_temp::TempDir;
+        use std::os::unix::net::UnixListener;
+        let root = TempDir::new("native-display-storage").unwrap();
+        let path = root.path().join("screen");
+        let end = Instant::now() + Duration::from_secs(10);
+        let denied = Alloc::new(0);
+        let mut buffer = Vec::with_capacity(FRAME_BYTES - 1);
+        assert_eq!(screen(&denied, &path, end, &mut buffer), Err(String::new()));
+        assert!(buffer.is_empty());
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let one = Alloc::new(1);
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| -> std::io::Result<()> {
+                for color in [3, 7] {
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((s, _)) => break s,
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                    && Instant::now() < end =>
+                            {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    };
+                    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                    let header = b"P6\n1280 800\n255\n";
+                    stream.write_all(header)?;
+                    stream.write_all(&vec![color; FRAME_BYTES - header.len()])?;
+                }
+                Ok(())
+            });
+            allocation::with_reservation_limit(0, || {
+                screen(&one, &path, end, &mut buffer).unwrap();
+                assert_eq!(buffer.last(), Some(&3));
+                let first = buffer.as_ptr();
+                screen(&denied, &path, end, &mut buffer).unwrap();
+                assert_eq!(buffer.last(), Some(&7));
+                assert_eq!(buffer.as_ptr(), first);
+            });
+            server.join().unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn lossy_console_growth_preserves_existing_text_on_refusal() {
+        allocation::with_reservation_limit(0, || {
+            let mut text = String::from("boot");
+            let bytes = b"guest\xff failed";
+            let len = "\nguest� failed".len();
+            text.shrink_to_fit();
+            assert_eq!(
+                append_console(&Alloc::new(0), &mut text, "\n", bytes, "�"),
+                Err(String::new())
+            );
+            assert_eq!(text, "boot");
+            assert!(append_console(&Alloc::new(1), &mut text, "\n", bytes, "�").is_ok());
+            assert_eq!(text.len(), 4 + len);
+            assert_eq!(text, "boot\nguest� failed");
+        });
+    }
+
+    #[test]
+    fn diagnostic_context_returns_the_owned_reason_when_storage_is_refused() {
+        let one = Alloc::new(1);
+        assert!(context(&one, "phase", String::new()).is_empty());
+        let reason = String::from("stopped");
+        let original = reason.as_ptr();
+        let result = context(&Alloc::new(0), "phase", reason);
+        assert_eq!(result.as_ptr(), original);
+        assert_eq!(result, "stopped");
+        assert_eq!(
+            context(&Alloc::UNLIMITED, "phase", result),
+            "phase: stopped"
+        );
+        assert!(allocation::string_in(&one, "still available").is_ok());
+    }
+
+    #[test]
     #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
     fn endpoint_grant_names_the_pinned_directory_without_reservations() {
         use std::os::unix::fs::MetadataExt;
         allocation::with_reservation_limit(0, || {
-            let endpoints = Endpoints::new("td-endpoint-grant").unwrap();
+            let endpoints = Endpoints::new(&Alloc::UNLIMITED, "td-endpoint-grant").unwrap();
             let mut storage = [0; FD_PATH_BYTES];
             let path = endpoints.sockets(&mut storage).unwrap();
             let info = std::fs::metadata(path).unwrap();
@@ -248,7 +480,7 @@ mod tests {
                 .is_empty());
             assert!(endpoints.sockets(&mut storage[..len]).is_ok());
             let mut command = Command::new("td-vmm");
-            endpoints.grant(&mut command).unwrap();
+            endpoints.grant(&Alloc::UNLIMITED, &mut command).unwrap();
             let args: Vec<_> = command.get_args().collect();
             assert_eq!(
                 args,
@@ -309,8 +541,10 @@ mod tests {
             drop(writer);
             assert_eq!(
                 capture(
+                    &Alloc::UNLIMITED,
                     &mut reader,
                     &mut Vec::new(),
+                    input.len(),
                     marker,
                     Instant::now(),
                     Duration::from_secs(2)

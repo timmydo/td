@@ -32,6 +32,7 @@ use super::recovery_screen::KeyGlyphs;
 use super::setup_input::{typed, Act, KeyCell, SetupStep, INSTALL_TIMEOUT, STEP_TIMEOUT};
 use super::*;
 use std::rc::Rc;
+use td_engine::allocation::Alloc;
 
 const TD_SETUP_LIVE_MARKER: &str = td_recipe::shared::TD_SETUP_LIVE_MARKER;
 /// The live volume is half of RAM and the live session runs on the rest.
@@ -110,7 +111,7 @@ pub(super) struct LiveRun<'a> {
 
 /// Boots `run`, prints what td-setup showed, and requires the live session
 /// to have carried the wizard to its restart.
-pub(super) fn drive_wizard(run: &LiveRun<'_>) -> Result<BootResult, String> {
+pub(super) fn drive_wizard(admission: &Alloc, run: &LiveRun<'_>) -> Result<BootResult, String> {
     let wizard = run.wizard;
     let script = script(wizard)?;
     let timeout = boot_timeout();
@@ -120,6 +121,7 @@ pub(super) fn drive_wizard(run: &LiveRun<'_>) -> Result<BootResult, String> {
         td_recipe::shared::SETUP_INPUT_CMDLINE_TOKEN
     );
     let result = run.monitor.boot(
+        admission,
         BootSource::LiveSetup {
             code: run.code,
             vars: run.vars,
@@ -222,7 +224,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         id,
         selector: live,
         payloads,
-    } = live_medium(&selector, &assembled, &scratch.dir)?;
+    } = live_medium(runner.admission, &selector, &assembled, &scratch.dir)?;
     let iso = scratch.dir.join("live.iso");
     media::write_image_with_payloads(&iso, &kernel, &live, &payloads)?;
     let mut payload_bytes = 0u64;
@@ -238,18 +240,21 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
     let capacity = system_target_capacity(payload_bytes)?;
     let target = TargetDisk::with_capacity(&scratch.dir, target_name, capacity)?;
     println!("   [native-boot-live] booting deployment {id} live from its medium through firmware");
-    let live_session = drive_wizard(&LiveRun {
-        monitor,
-        code: &code,
-        vars: &vars,
-        iso: &iso,
-        target: &target,
-        wizard: &LIVE_WIZARD,
-        tpm_socket: None,
-        keep_console: None,
-        scratch: &scratch.dir,
-        label: "native-boot-live",
-    })?;
+    let live_session = drive_wizard(
+        runner.admission,
+        &LiveRun {
+            monitor,
+            code: &code,
+            vars: &vars,
+            iso: &iso,
+            target: &target,
+            wizard: &LIVE_WIZARD,
+            tpm_socket: None,
+            keep_console: None,
+            scratch: &scratch.dir,
+            label: "native-boot-live",
+        },
+    )?;
     require_build_reported(&live_session, "the live session")?;
     require_partitioned(&scratch.dir.join(target_name), capacity)?;
     // The medium is detached: the disk the wizard installed boots alone
@@ -257,6 +262,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
     let uuid = image_volume_identity(&scratch.dir.join(target_name))?;
     let zone_on_bar = |pixels: &[u8]| zone_text.ends(pixels);
     let before_reinstall = cold_boots_inner(
+        runner.admission,
         monitor,
         &Firmware {
             code: &code,
@@ -291,22 +297,26 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         storage: WizardStorage::Reinstall,
         ..LIVE_WIZARD
     };
-    drive_wizard(&LiveRun {
-        monitor,
-        code: &code,
-        vars: &vars,
-        iso: &iso,
-        target: &target,
-        wizard: &reinstall_wizard,
-        tpm_socket: None,
-        keep_console: None,
-        scratch: &scratch.dir,
-        label: "native-reinstall-live",
-    })?;
+    drive_wizard(
+        runner.admission,
+        &LiveRun {
+            monitor,
+            code: &code,
+            vars: &vars,
+            iso: &iso,
+            target: &target,
+            wizard: &reinstall_wizard,
+            tpm_socket: None,
+            keep_console: None,
+            scratch: &scratch.dir,
+            label: "native-reinstall-live",
+        },
+    )?;
     if image_volume_identity(&scratch.dir.join(target_name))? != uuid {
         return Err("reinstall changed the existing volume UUID".into());
     }
     cold_boots_inner(
+        runner.admission,
         monitor,
         &Firmware {
             code: &code,

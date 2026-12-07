@@ -1,6 +1,6 @@
 use super::guest_screens::{GuestScreens, Screen};
 use super::*;
-use td_engine::cpio::{self, Entry, Kind};
+use td_engine::cpio::{Entry, Kind};
 
 #[path = "../../../../fixtures/secret_vm.rs"]
 #[allow(dead_code)]
@@ -95,25 +95,22 @@ pub(crate) fn run_system(
     let scratch = Scratch {
         dir: create_qmp_scratch_dir(&env::temp_dir(), &SEQ)?,
     };
-    let initramfs = provision_selector(&selector, &scratch.dir, &identity)?;
+    let initramfs = provision_selector(runner.admission, &selector, &scratch.dir, &identity)?;
     // This provisioned selector is private host fixture input. The shipping
     // selector remains without a measurement policy.
-    let policy = cpio::build(&[Entry {
-        name: "etc/td/boot-measurement",
-        mode: 0o644,
-        kind: Kind::File(b"td-selector-pcr11-v1\n"),
-    }])?;
+    let policy = fixture_archive(
+        runner.admission,
+        &[Entry {
+            name: "etc/td/boot-measurement",
+            mode: 0o644,
+            kind: Kind::File(b"td-selector-pcr11-v1\n"),
+        }],
+    )?;
     let length = fs::metadata(&initramfs)
         .map_err(|e| format!("stat selector: {e}"))?
         .len();
     let length = usize::try_from(length).map_err(|_| "selector is too large")?;
-    let mut appendix = vec![0; cpio::alignment_padding(length)];
-    appendix.extend_from_slice(&policy);
-    OpenOptions::new()
-        .append(true)
-        .open(&initramfs)
-        .and_then(|mut file| file.write_all(&appendix))
-        .map_err(|e| format!("append selector measurement policy: {e}"))?;
+    append_initramfs(runner.admission, &initramfs, length, &policy)?;
 
     let (mkfs, btrfs) = build_btrfs_tools(runner)?;
     let volume = scratch.dir.join("secret-system.btrfs");
@@ -143,6 +140,7 @@ pub(crate) fn run_system(
         };
         println!("[qemu-secret-system] {phase}: stock firstboot and supervised desktop");
         let result = boot_with_timeout(
+            runner.admission,
             &qemu,
             &kernel,
             &initramfs,
@@ -379,6 +377,7 @@ pub(crate) fn run(
         }
         println!("[qemu-secret] {name}: {test}");
         let result = boot_with_timeout(
+            runner.admission,
             &qemu,
             &kernel,
             &archive,
@@ -486,24 +485,44 @@ fn case_archive(
     contents: &[(&str, Vec<u8>)],
     name: &str,
 ) -> Result<PathBuf, String> {
-    let mut entries: Vec<Entry<'_>> = contents
-        .iter()
-        .map(|(name, bytes)| Entry {
-            name,
-            mode: 0o755,
-            kind: Kind::File(bytes),
-        })
-        .collect();
-    entries.push(Entry {
-        name: "case",
-        mode: 0o444,
-        kind: Kind::File(name.as_bytes()),
-    });
-    let archive = runner.scratch_dir().join(format!("secret-{name}.cpio"));
-    let mut file = File::create(&archive).map_err(|e| format!("create fixture archive: {e}"))?;
+    use td_engine::allocation::{push_in, with_capacity_in};
+    let mut entries = with_capacity_in(
+        runner.admission,
+        contents.len().checked_add(1).ok_or_else(String::new)?,
+    )
+    .map_err(|_| String::new())?;
+    for (name, bytes) in contents {
+        push_in(
+            runner.admission,
+            &mut entries,
+            Entry {
+                name,
+                mode: 0o755,
+                kind: Kind::File(bytes),
+            },
+        )
+        .map_err(|_| String::new())?;
+    }
+    push_in(
+        runner.admission,
+        &mut entries,
+        Entry {
+            name: "case",
+            mode: 0o444,
+            kind: Kind::File(name.as_bytes()),
+        },
+    )
+    .map_err(|_| String::new())?;
+    let appendix = fixture_archive(runner.admission, &entries)?;
+    let filename =
+        td_engine::allocation::format_in(runner.admission, format_args!("secret-{name}.cpio"))
+            .map_err(|_| String::new())?;
+    let archive = fixture_path(runner.admission, runner.scratch_dir(), &filename)?;
+    let mut file = File::create(&archive)
+        .map_err(|e| native_console::error(runner.admission, "create fixture archive", e))?;
     file.write_all(base)
-        .and_then(|_| file.write_all(&cpio::build(&entries).map_err(std::io::Error::other)?))
-        .map_err(|e| format!("write fixture archive: {e}"))?;
+        .and_then(|_| file.write_all(&appendix))
+        .map_err(|e| native_console::error(runner.admission, "write fixture archive", e))?;
     Ok(archive)
 }
 
@@ -583,6 +602,7 @@ fn run_powercuts(
         let tokens = format!("td.hid-fixture=1 td.login-cut={phase}");
         println!("[qemu-secret] {name} {phase}: {test}");
         let result = boot_with_timeout(
+            runner.admission,
             qemu,
             kernel,
             &archive,

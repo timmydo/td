@@ -10,6 +10,7 @@
 //! installed system is not booted: selector release is increment 6.
 use super::install::{self, protocol, LiveInstaller, TargetDisk};
 use super::*;
+use td_engine::allocation::Alloc;
 
 /// What this oracle builds: the system and the guest fixture.
 pub(crate) const TARGETS: &[&str] = &["system-x86-64", "td-install-qemu-test"];
@@ -46,7 +47,7 @@ pub(crate) fn options(args: &[String]) -> Result<Option<PathBuf>, String> {
 /// medium parts and the encrypted target's capacity, in a scratch
 /// directory removed when the bench is dropped.
 pub(super) struct Bench<'a> {
-    admission: &'a td_engine::allocation::Alloc,
+    admission: &'a Alloc,
     pub(super) qemu: String,
     pub(super) code: PathBuf,
     pub(super) vars_template: PathBuf,
@@ -216,7 +217,14 @@ pub(crate) fn run(runner: &RecipeCheckRunner, tpm: &Path) -> Result<(), String> 
         let vars = firmware("no-tpm")?;
         println!("   [qemu-install-encrypted] no TPM: the review must be unencrypted");
         let started = Instant::now();
-        let result = host.boot(&iso, &vars, &target, protocol::NO_TPM_MARKER, None)?;
+        let result = host.boot(
+            runner.admission,
+            &iso,
+            &vars,
+            &target,
+            protocol::NO_TPM_MARKER,
+            None,
+        )?;
         validate_no_tpm(&result)?;
         if target.fingerprint()? != before {
             return Err("the no-TPM leg changed its disk".into());
@@ -260,6 +268,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, tpm: &Path) -> Result<(), String> 
         println!("   [qemu-install-encrypted] {what} under swtpm: unencrypted, installed");
         let result = host
             .boot_with(
+                runner.admission,
                 &iso,
                 &vars,
                 &target,
@@ -299,6 +308,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, tpm: &Path) -> Result<(), String> 
         );
         let result = host
             .boot(
+                runner.admission,
                 &iso,
                 &vars,
                 &target,
@@ -343,6 +353,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, tpm: &Path) -> Result<(), String> 
         println!("   [qemu-install-encrypted] power cut before the recovery key is acknowledged");
         let result = host
             .boot(
+                runner.admission,
                 &iso,
                 &vars,
                 &target,
@@ -393,13 +404,24 @@ impl Host<'_> {
     /// lines, so they are redacted here, as nowhere else.
     fn boot(
         &self,
+        admission: &Alloc,
         iso: &Path,
         vars: &Path,
         target: &TargetDisk,
         marker: &str,
         socket: Option<&Path>,
     ) -> Result<BootResult, String> {
-        self.boot_with(iso, vars, target, marker, socket, None, None, Devices::ALL)
+        self.boot_with(
+            admission,
+            iso,
+            vars,
+            target,
+            marker,
+            socket,
+            None,
+            None,
+            Devices::ALL,
+        )
     }
 
     /// `boot`, the guest's private virtio port written to `side_channel`
@@ -407,6 +429,7 @@ impl Host<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn boot_with(
         &self,
+        admission: &Alloc,
         iso: &Path,
         vars: &Path,
         target: &TargetDisk,
@@ -422,6 +445,7 @@ impl Host<'_> {
         plan.keep_console = console;
         plan.devices = devices;
         boot_source(
+            admission,
             self.qemu,
             BootSource::Firmware {
                 code: self.code,

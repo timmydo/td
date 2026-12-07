@@ -171,7 +171,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, lock: File) -> Result<(), String> 
     // UUID, so the bootable path cannot exist without it — the same helper the
     // headless modes use, rather than a second copy-then-append here.
     let identity = RunVolume::generate()?;
-    let boot_init = provision_selector(&selector, &images.dir, &identity)?;
+    let boot_init = provision_selector(runner.admission, &selector, &images.dir, &identity)?;
     let boot_disk = images.dir.join("system.btrfs");
     create_persistent_volume(
         &deployment,

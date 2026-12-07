@@ -5,41 +5,44 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+use td_engine::allocation::Alloc;
 
-fn left(end: Instant) -> Result<Duration, String> {
+fn left(admission: &Alloc, end: Instant) -> Result<Duration, String> {
     end.checked_duration_since(Instant::now())
         .filter(|t| !t.is_zero())
-        .ok_or_else(|| error("native input", "deadline reached"))
+        .ok_or_else(|| error(admission, "native input", "deadline reached"))
 }
 
 pub(super) fn send(
+    admission: &Alloc,
     tx: &UnixDatagram,
     path: &Path,
     bytes: &[u8],
     end: Instant,
 ) -> Result<(), String> {
-    tx.set_write_timeout(Some(left(end)?))
-        .map_err(|e| error("set native input timeout", e))?;
+    tx.set_write_timeout(Some(left(admission, end)?))
+        .map_err(|e| error(admission, "set native input timeout", e))?;
     if tx
         .send_to(bytes, path)
-        .map_err(|e| error("send native input", e))?
+        .map_err(|e| error(admission, "send native input", e))?
         != bytes.len()
     {
-        return Err(error("native input", "short datagram"));
+        return Err(error(admission, "native input", "short datagram"));
     }
     Ok(())
 }
 
 pub(super) fn line(
+    admission: &Alloc,
     tx: &UnixDatagram,
     path: &Path,
     command: &str,
     end: Instant,
 ) -> Result<(), String> {
     for chunk in command.as_bytes().chunks(4096) {
-        send(tx, path, chunk, end)?;
+        send(admission, tx, path, chunk, end)?;
     }
-    send(tx, path, b"\n", end)
+    send(admission, tx, path, b"\n", end)
 }
 
 fn scan(key: &str) -> Option<(u8, u8)> {
@@ -69,19 +72,27 @@ fn scan(key: &str) -> Option<(u8, u8)> {
 }
 
 pub(super) fn key(
+    admission: &Alloc,
     tx: &UnixDatagram,
     path: &Path,
     keys: &[&str],
     end: Instant,
 ) -> Result<(), String> {
     let emit = |key: &str, release| {
-        let (extended, code) = scan(key).ok_or_else(|| error("unsupported native key", key))?;
-        send(tx, path, &[extended | u8::from(release), code], end)
+        let (extended, code) =
+            scan(key).ok_or_else(|| error(admission, "unsupported native key", key))?;
+        send(
+            admission,
+            tx,
+            path,
+            &[extended | u8::from(release), code],
+            end,
+        )
     };
     for key in keys {
         emit(key, false)?;
     }
-    std::thread::sleep(left(end)?.min(Duration::from_millis(40)));
+    std::thread::sleep(left(admission, end)?.min(Duration::from_millis(40)));
     for key in keys.iter().rev() {
         emit(key, true)?;
     }
@@ -97,47 +108,61 @@ pub(super) struct Seat {
     buttons: u8,
 }
 impl Seat {
-    pub fn new(root: &Path) -> Result<Self, String> {
+    pub fn new(admission: &Alloc, root: &Path) -> Result<Self, String> {
         Ok(Self {
-            tx: UnixDatagram::unbound().map_err(|e| error("create desktop input socket", e))?,
-            keyboard: super::native_server::child(root, "keyboard")?,
-            pointer: super::native_server::child(root, "pointer")?,
+            tx: UnixDatagram::unbound()
+                .map_err(|e| error(admission, "create desktop input socket", e))?,
+            keyboard: super::native_server::child(admission, root, "keyboard")?,
+            pointer: super::native_server::child(admission, root, "pointer")?,
             x: 0,
             y: 0,
             buttons: 0,
         })
     }
-    pub fn key(&self, keys: &[&str], end: Instant) -> Result<(), String> {
-        key(&self.tx, &self.keyboard, keys, end)
+    pub fn key(&self, admission: &Alloc, keys: &[&str], end: Instant) -> Result<(), String> {
+        key(admission, &self.tx, &self.keyboard, keys, end)
     }
-    fn report(&self, wheel: i8, end: Instant) -> Result<(), String> {
+    fn report(&self, admission: &Alloc, wheel: i8, end: Instant) -> Result<(), String> {
         let [xl, xh] = self.x.to_le_bytes();
         let [yl, yh] = self.y.to_le_bytes();
         send(
+            admission,
             &self.tx,
             &self.pointer,
             &[xl, xh, yl, yh, self.buttons, wheel as u8],
             end,
         )
     }
-    pub fn move_to(&mut self, x: u16, y: u16, end: Instant) -> Result<(), String> {
+    pub fn move_to(
+        &mut self,
+        admission: &Alloc,
+        x: u16,
+        y: u16,
+        end: Instant,
+    ) -> Result<(), String> {
         self.x = x;
         self.y = y;
-        self.report(0, end)
+        self.report(admission, 0, end)
     }
-    pub fn button(&mut self, name: &str, down: bool, end: Instant) -> Result<(), String> {
+    pub fn button(
+        &mut self,
+        admission: &Alloc,
+        name: &str,
+        down: bool,
+        end: Instant,
+    ) -> Result<(), String> {
         let mask = match name {
             "left" => 1,
             "right" => 2,
-            "wheel-down" if down => return self.report(-1, end),
+            "wheel-down" if down => return self.report(admission, -1, end),
             "wheel-down" => return Ok(()),
-            _ => return Err(error("unknown pointer button", name)),
+            _ => return Err(error(admission, "unknown pointer button", name)),
         };
         if down {
             self.buttons |= mask;
         } else {
             self.buttons &= !mask;
         }
-        self.report(0, end)
+        self.report(admission, 0, end)
     }
 }

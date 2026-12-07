@@ -6,10 +6,10 @@ use std::os::unix::fs::FileExt;
 pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
     let scratch =
         release_delivery::fixture_temp::TempDir::new_in(runner.scratch_dir(), "hybrid-media")
-            .map_err(|e| native_console::error("create media fixture", e))?;
+            .map_err(|e| native_console::error(runner.admission, "create media fixture", e))?;
     let (code, vars) = native_server::firmware(runner, scratch.path())?;
     let (kernel, initramfs) = build_kernel(runner)?;
-    let disk = native_server::child(scratch.path(), "boot.iso")?;
+    let disk = native_server::child(runner.admission, scratch.path(), "boot.iso")?;
     write_image(&disk, &kernel, &initramfs)?;
     let boot = |name: &str, attachment: &str, image: &Path| {
         println!(
@@ -24,12 +24,13 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             .args(["--memory-mib", "512", attachment])
             .arg(image);
         native_console::boot_to_marker(
+            runner.admission,
             command,
             MARKER,
             boot_timeout(),
             native_console::AfterMarker::AllowReset,
         )
-        .map_err(|e| native_console::error(name, e))?;
+        .map_err(|e| native_console::context(runner.admission, name, e))?;
         Ok::<(), String>(())
     };
     boot("optical", "--cdrom-ro", &disk)?;
@@ -37,9 +38,9 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
 
     // OVMF can discover El Torito even through a raw disk. Isolate each
     // path on private media while keeping the shared ESP at the same offset.
-    let optical = native_server::child(scratch.path(), "optical-only.iso")?;
+    let optical = native_server::child(runner.admission, scratch.path(), "optical-only.iso")?;
     isolate_discovery(&disk, &optical)
-        .map_err(|e| native_console::error("isolate hybrid boot paths", e))?;
+        .map_err(|e| native_console::error(runner.admission, "isolate hybrid boot paths", e))?;
     boot("El Torito only", "--cdrom-ro", &optical)?;
     boot("GPT only", "--disk-ro", &disk)?;
     println!("PASS: the hybrid ISO reached {MARKER} as optical and raw disk media, and through El Torito and GPT independently");
@@ -77,6 +78,7 @@ pub(super) fn optical_drive_arg(path: &Path) -> OsString {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use td_engine::allocation::Alloc;
 
     #[test]
     fn optical_paths_preserve_commas_and_non_utf8_bytes() {
@@ -92,6 +94,7 @@ mod tests {
         for attachment in [FirmwareAttachment::Optical, FirmwareAttachment::Usb] {
             let absent = Path::new("/td-media-test-must-not-open");
             let result = boot_source(
+                &Alloc::UNLIMITED,
                 "/td-media-test-must-not-execute",
                 BootSource::Firmware {
                     code: absent,

@@ -190,7 +190,7 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, options: &Pub
     let identity = boot::RunVolume::generate_root_owned(PathBuf::from(
         runner.builder_command().get_program(),
     ))?;
-    let selector = boot::provision_selector(&template, work, &identity)?;
+    let selector = boot::provision_selector(runner.admission, &template, work, &identity)?;
     let volume = work.join("volume.btrfs");
     boot::create_persistent_volume_layout(
         &options.base,

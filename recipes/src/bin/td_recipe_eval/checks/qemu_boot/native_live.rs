@@ -3,6 +3,7 @@ use super::*;
 use native_console::error;
 use native_server::{child, Guest};
 use std::os::unix::net::UnixDatagram;
+use td_engine::allocation::Alloc;
 
 #[derive(Clone, Copy)]
 pub(super) enum Monitor<'a> {
@@ -13,38 +14,40 @@ pub(super) enum Monitor<'a> {
 impl Monitor<'_> {
     pub(super) fn boot(
         self,
+        admission: &Alloc,
         source: BootSource<'_>,
         plan: BootPlan<'_>,
         scratch: &Path,
         timeout: Duration,
     ) -> Result<BootResult, String> {
         match self {
-            Self::Qemu(qemu) => boot_source(qemu, source, plan, scratch, timeout),
-            Self::Native(vmm) => boot(vmm, source, plan, timeout, None),
+            Self::Qemu(qemu) => boot_source(admission, qemu, source, plan, scratch, timeout),
+            Self::Native(vmm) => boot(admission, vmm, source, plan, timeout, None),
         }
     }
 }
 
 pub(super) fn boot(
+    admission: &Alloc,
     vmm: &Path,
     source: BootSource<'_>,
     plan: BootPlan<'_>,
     timeout: Duration,
     link: Option<UnixDatagram>,
 ) -> Result<BootResult, String> {
-    let endpoints = native_console::Endpoints::new("td-live")?;
+    let endpoints = native_console::Endpoints::new(admission, "td-live")?;
     let root = endpoints.files();
     let mut directory = [0; native_console::FD_PATH_BYTES];
     let sockets = endpoints.sockets(&mut directory)?;
     let mut command = Command::new(vmm);
     let disk = plan.disk.as_ref().ok_or("native desktop requires a disk")?;
-    let screen = child(sockets, "screen")?;
-    let keyboard = child(sockets, "keyboard")?;
-    let serial = child(sockets, "serial")?;
-    let slot = child(sockets, "pci-slot")?;
+    let screen = child(admission, sockets, "screen")?;
+    let keyboard = child(admission, sockets, "keyboard")?;
+    let serial = child(admission, sockets, "serial")?;
+    let slot = child(admission, sockets, "pci-slot")?;
     let audio_path = plan
         .capture_firefox_audio
-        .then(|| child(root, "firefox.wav"))
+        .then(|| child(admission, root, "firefox.wav"))
         .transpose()?;
     let ceiling = audio_path
         .as_ref()
@@ -57,7 +60,7 @@ pub(super) fn boot(
             target,
             script,
         } => {
-            let copy = child(root, "vars.fd")?;
+            let copy = child(admission, root, "vars.fd")?;
             efi::copy_input(vars, &copy)?;
             efi::boot_entry(&copy, LIVE_ENTRY, &firmware_options(plan.extra_append))?;
             command
@@ -71,9 +74,9 @@ pub(super) fn boot(
             let file = OpenOptions::new()
                 .write(true)
                 .open(&target.path)
-                .map_err(|e| error("open private installer disk", e))?;
+                .map_err(|e| error(admission, "open private installer disk", e))?;
             Some(setup_input::SetupInputController::native(
-                &keyboard, &screen, file, script,
+                admission, &keyboard, &screen, file, script,
             )?)
         }
         BootSource::Firmware {
@@ -88,7 +91,13 @@ pub(super) fn boot(
                 (FirmwareAttachment::InstalledFixtureReordered, Some(decoy)) => {
                     command.arg("--disk-ro").arg(&decoy.path);
                 }
-                _ => return Err(error("native cold boot", "unsupported disk arrangement")),
+                _ => {
+                    return Err(error(
+                        admission,
+                        "native cold boot",
+                        "unsupported disk arrangement",
+                    ))
+                }
             }
             command.arg("--install-target").arg(disk.path);
             None
@@ -100,10 +109,10 @@ pub(super) fn boot(
                 .arg(initramfs)
                 .arg(kernel_append(plan.extra_append));
             if matches!(source, BootSource::DirectReordered { .. }) {
-                let decoy = child(root, "preceding.raw")?;
+                let decoy = child(admission, root, "preceding.raw")?;
                 File::create_new(&decoy)
                     .and_then(|f| f.set_len(1024 * 1024))
-                    .map_err(|e| error("create preceding disk", e))?;
+                    .map_err(|e| error(admission, "create preceding disk", e))?;
                 command.arg("--disk-ro").arg(decoy).arg("--install-target");
             } else {
                 command.arg("--disk-rw");
@@ -128,12 +137,14 @@ pub(super) fn boot(
             }
             None
         }
-        _ => return Err(error("native desktop", "requires firmware")),
+        _ => return Err(error(admission, "native desktop", "requires firmware")),
     };
-    let log = child(root, "console")?;
-    let output = File::create_new(&log).map_err(|e| error("create native console", e))?;
-    let tx = UnixDatagram::unbound().map_err(|e| error("create native serial sender", e))?;
-    endpoints.grant(&mut command)?;
+    let log = child(admission, root, "console")?;
+    let output =
+        File::create_new(&log).map_err(|e| error(admission, "create native console", e))?;
+    let tx =
+        UnixDatagram::unbound().map_err(|e| error(admission, "create native serial sender", e))?;
+    endpoints.grant(admission, &mut command)?;
     command.args([
         "--memory-mib",
         plan.mem,
@@ -151,21 +162,15 @@ pub(super) fn boot(
     let end = start
         .checked_add(timeout)
         .ok_or("native desktop deadline overflow")?;
-    let mut guest = Guest(
-        command
-            .stdin(
-                link.map(|socket| Stdio::from(std::os::fd::OwnedFd::from(socket)))
-                    .unwrap_or_else(Stdio::null),
-            )
-            .stdout(output)
-            .spawn()
-            .map_err(|e| error("boot native desktop", e))?,
-    );
     let mut evidence = ConsoleEvidence::for_input(plan.physical_input);
     let mut physical = if plan.physical_input.is_some() {
-        let mut ctl = PhysicalInputController::new(child(sockets, "screen")?);
+        let mut ctl = PhysicalInputController::new(admission, child(admission, sockets, "screen")?);
         ctl.boot_deadline = Some(end);
-        ctl.qmp = Some(PhysicalSeat::Native(native_input::Seat::new(sockets)?));
+        ctl.qmp = Some(PhysicalSeat::Native {
+            admission,
+            seat: native_input::Seat::new(admission, sockets)?,
+            frame: native_console::reserve_frame(admission)?,
+        });
         Some(ctl)
     } else {
         None
@@ -175,26 +180,48 @@ pub(super) fn boot(
     let mut restart = None;
     let mut shell = plan.shell.map(serial_shell::SerialShell::new);
     let mut display = match plan.screen {
-        Some(expect) => Some(ScreenWatch::native(expect, child(sockets, "screen")?)),
+        Some(expect) => {
+            let mut watch = ScreenWatch::native(expect, child(admission, sockets, "screen")?);
+            watch.frame = native_console::reserve_frame(admission)?;
+            Some(watch)
+        }
         None => None,
     };
+    let mut guest = Guest(
+        command
+            .stdin(
+                link.map(|socket| Stdio::from(std::os::fd::OwnedFd::from(socket)))
+                    .unwrap_or_else(Stdio::null),
+            )
+            .stdout(output)
+            .spawn()
+            .map_err(|e| error(admission, "boot native desktop", e))?,
+    );
     let check_log = || {
         let size = fs::metadata(&log)
-            .map_err(|e| error("stat native UART log", e))?
+            .map_err(|e| error(admission, "stat native UART log", e))?
             .len();
         if let Some((path, limit)) = audio_path.as_ref().zip(ceiling) {
             match fs::metadata(path) {
                 Ok(meta) if meta.len() > limit => {
-                    return Err(error("native audio exceeded on-disk byte limit", limit))
+                    return Err(error(
+                        admission,
+                        "native audio exceeded on-disk byte limit",
+                        limit,
+                    ))
                 }
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(error("stat native audio", e))
+                    return Err(error(admission, "stat native audio", e))
                 }
                 _ => (),
             }
         }
         if size > MAX_CONSOLE_BYTES {
-            return Err(error("native UART exceeded on-disk byte limit", size));
+            return Err(error(
+                admission,
+                "native UART exceeded on-disk byte limit",
+                size,
+            ));
         }
         Ok(())
     };
@@ -203,7 +230,7 @@ pub(super) fn boot(
         let marker = plan.target_marker.as_bytes();
         drain_console(&log, &mut file, &mut bytes, marker, false, &mut evidence)?;
         if evidence.kernel_panic {
-            return Err(error("native desktop", "guest kernel panic"));
+            return Err(error(admission, "native desktop", "guest kernel panic"));
         }
         if let Some(input) = &mut physical {
             input.progress(&mut evidence)?;
@@ -211,21 +238,21 @@ pub(super) fn boot(
         if let Some(asked) = restart {
             setup_input::restart_progress(&evidence, asked, Instant::now())?;
         } else if let Some(controller) = &mut setup {
-            if controller.progress(&evidence)? {
+            if controller.progress(admission, &evidence)? {
                 evidence.td_setup_script_complete = true;
                 restart = Some(Instant::now());
             }
         }
         if let Some(shell) = &mut shell {
             shell.poll_with(
-                &mut |line| native_input::line(&tx, &serial, line, end),
+                &mut |line| native_input::line(admission, &tx, &serial, line, end),
                 &mut |operation| {
                     let record: &[u8] = match operation {
                         SlotAction::Attach => b"attach",
                         SlotAction::Detach => b"detach",
                     };
                     tx.send_to(record, &slot)
-                        .map_err(|e| error("signal PCIe slot", e))?;
+                        .map_err(|e| error(admission, "signal PCIe slot", e))?;
                     Ok(())
                 },
                 evidence.target,
@@ -242,22 +269,26 @@ pub(super) fn boot(
                         .min(end),
                 );
             }
-            display.poll(evidence.target)?;
+            display.poll(admission, evidence.target)?;
         }
         if Instant::now() >= end {
-            return Err(error("native desktop timed out", plan.target_marker));
+            return Err(error(
+                admission,
+                "native desktop timed out",
+                plan.target_marker,
+            ));
         }
         if let Some(status) = guest
             .0
             .try_wait()
-            .map_err(|e| error("wait for native desktop", e))?
+            .map_err(|e| error(admission, "wait for native desktop", e))?
         {
             check_log()?;
             drain_console_to_eof(&log, &mut file, &mut bytes, marker, &mut evidence)?;
             if status.success() && !plan.kill_on_marker {
                 return Ok(true);
             }
-            return Err(error("native desktop exited early", status));
+            return Err(error(admission, "native desktop exited early", status));
         }
         if plan.kill_on_marker
             && evidence.target
@@ -266,29 +297,37 @@ pub(super) fn boot(
         {
             guest
                 .stop()
-                .map_err(|e| error("stop installed desktop", e))?;
+                .map_err(|e| error(admission, "stop installed desktop", e))?;
             check_log()?;
             drain_console_to_eof(&log, &mut file, &mut bytes, marker, &mut evidence)?;
             return Ok(false);
         }
         std::thread::sleep(Duration::from_millis(40));
     })();
+    if result.as_ref().is_err_and(String::is_empty) {
+        return Err(String::new());
+    }
     let console = match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(error) => {
             // Either edge of the retained UART window can split a scalar.
             let mut text = String::new();
-            for part in error.as_bytes().utf8_chunks() {
-                td_engine::allocation::push_str(&mut text, part.valid())
-                    .map_err(|_| String::new())?;
-                if !part.invalid().is_empty() {
-                    td_engine::allocation::push_str(&mut text, "�").map_err(|_| String::new())?;
-                }
+            if let Err(refused) =
+                native_console::append_console(admission, &mut text, "", error.as_bytes(), "�")
+            {
+                return Err(result.err().unwrap_or(refused));
             }
             text
         }
     };
-    let reset = result.map_err(|e| error(&e, tail(&console, 100)))?;
+    let reset = result.map_err(|mut reason| {
+        let _ = td_engine::allocation::write_fmt_in(
+            admission,
+            &mut reason,
+            format_args!(": {}", ConsoleLines(last_lines(&console, 100))),
+        );
+        reason
+    })?;
     if let Some(shell) = &shell {
         shell.verify(&console)?;
     }

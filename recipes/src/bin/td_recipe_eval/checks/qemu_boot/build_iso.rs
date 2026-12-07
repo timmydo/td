@@ -14,6 +14,7 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
+use td_engine::allocation::Alloc;
 
 use super::{
     build_system, create_scratch_dir, media, provision_live_selector, Scratch, VerifiedSelector,
@@ -266,7 +267,7 @@ pub(crate) fn run_retaining(
         id,
         selector: live,
         payloads,
-    } = live_medium(&selector, &deployment, &scratch.dir)?;
+    } = live_medium(runner.admission, &selector, &deployment, &scratch.dir)?;
 
     let staged = staged_path(&options.out)?;
     refuse_stale(&staged)?;
@@ -324,13 +325,14 @@ pub(crate) struct LiveMedium {
 /// Provision the live selector for the verified deployment, in `dir`, and
 /// name the deployment's files under their medium names.
 pub(crate) fn live_medium(
+    admission: &Alloc,
     selector: &VerifiedSelector,
     deployment: &Path,
     dir: &Path,
 ) -> Result<LiveMedium, String> {
     let id = crate::sha256::sha256_file(&deployment.join(MANIFEST_NAME))
         .map_err(|error| format!("hash the deployment manifest: {error}"))?;
-    let selector = provision_live_selector(selector, dir)?;
+    let selector = provision_live_selector(admission, selector, dir)?;
     let payloads = MEDIA_DEPLOYMENT_FILES
         .iter()
         .map(|(iso, name)| (*iso, deployment.join(name)))

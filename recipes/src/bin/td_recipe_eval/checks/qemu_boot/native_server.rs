@@ -12,6 +12,7 @@ use super::{
     SYSTEM_STATE_WRITABLE_MARKER, TD_FIRSTBOOT_HOST_KEY_PREFIX, TD_FIRSTBOOT_NEW_MARKER,
     TD_FIRSTBOOT_STABLE_MARKER,
 };
+use td_engine::allocation::Alloc;
 mod peer;
 pub(super) use peer::{child, keypair, output};
 use std::io::{self, Read};
@@ -27,19 +28,21 @@ use td_recipe::{
     td_boot_protocol as protocol,
 };
 
-fn error(context: &str, cause: impl std::fmt::Display) -> String {
-    td_engine::allocation::format(format_args!("{context}: {cause}")).unwrap_or_default()
-}
+use super::native_console::error;
 
 pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
     let inputs = ImageInputs::build(runner)?;
     let scratch = TempDir::new_in(runner.scratch_dir(), "native-server")
-        .map_err(|e| error("create server fixture", e))?;
+        .map_err(|e| error(runner.admission, "create server fixture", e))?;
     let identity = root_owned_identity(runner)?;
     published(runner, vmm, scratch.path(), &inputs, &identity)?;
-    let selector = provision_selector(&inputs.selector, scratch.path(), &identity)?;
-    let parent = scratch.to_str().ok_or("non-UTF-8 server scratch path")?;
-    let volume = PathBuf::from(line(format_args!("{parent}/server.btrfs"))?);
+    let selector = provision_selector(
+        runner.admission,
+        &inputs.selector,
+        scratch.path(),
+        &identity,
+    )?;
+    let volume = child(runner.admission, scratch.path(), "server.btrfs")?;
     let fixture = create_persistent_volume_layout(
         &inputs.deployment,
         &inputs.mkfs,
@@ -54,12 +57,16 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         None,
         None,
     )?;
-    let selection = line(format_args!(
-        "{} {}",
-        protocol::SELECTED_CURRENT_MARKER,
-        fixture.initial_id
-    ))?;
+    let selection = line(
+        runner.admission,
+        format_args!(
+            "{} {}",
+            protocol::SELECTED_CURRENT_MARKER,
+            fixture.initial_id
+        ),
+    )?;
     let machine = Machine {
+        runner,
         vmm,
         source: Source::Linux {
             kernel: &inputs.kernel,
@@ -97,7 +104,10 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             End::Cut,
         )?;
         if original_key.as_ref().is_some_and(|first| first != &key) {
-            return Err(message("host key changed after power loss"));
+            return Err(message(
+                runner.admission,
+                "host key changed after power loss",
+            ));
         }
         original_key = Some(key);
     }
@@ -118,12 +128,13 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         None,
         Some(&mut delivery),
     )?;
-    machine.clouds(runner, scratch.path(), &inputs, &identity, &probe)?;
-    machine.nocloud(runner, scratch.path(), &fixture.initial_id)?;
-    let trial = PathBuf::from(line(format_args!("{parent}/healthy-trial.btrfs"))?);
+    machine.clouds(scratch.path(), &inputs, &identity, &probe)?;
+    machine.nocloud(scratch.path(), &fixture.initial_id)?;
+    let trial = child(runner.admission, scratch.path(), "healthy-trial.btrfs")?;
     let key = machine.transactions(&fixture.initial_id, &fixture.alternate_id, &trial)?;
     if original_key == Some(key) {
         return Err(message(
+            runner.admission,
             "independent server volumes reported the same host key",
         ));
     }
@@ -136,12 +147,18 @@ pub(super) fn firmware(
 ) -> Result<(PathBuf, PathBuf), String> {
     let firmware = peer::output(runner, "ovmf-test-firmware")?;
     let expand = |source, destination, length| {
-        let bytes = td_engine::bzip2::decompress_file(&peer::child(&firmware, source)?)?;
+        let bytes =
+            td_engine::bzip2::decompress_file(&peer::child(runner.admission, &firmware, source)?)?;
         if bytes.len() != length {
-            return Err(error("unexpected OVMF image length", source));
+            return Err(error(
+                runner.admission,
+                "unexpected OVMF image length",
+                source,
+            ));
         }
-        let path = peer::child(root, destination)?;
-        std::fs::write(&path, bytes).map_err(|e| error("write private OVMF image", e))?;
+        let path = peer::child(runner.admission, root, destination)?;
+        std::fs::write(&path, bytes)
+            .map_err(|e| error(runner.admission, "write private OVMF image", e))?;
         Ok(path)
     };
     let code = expand("code.fd.bz2", "code.fd", 3_653_632)?;
@@ -159,16 +176,18 @@ fn published(
     use super::server_image::{compose, Format, DEFAULT_DISK_GIB};
     use crate::checks::provisioned_account::ProvisionedAccount;
     let scratch = TempDir::new_in(parent, "published")
-        .map_err(|e| error("create published image fixture", e))?;
+        .map_err(|e| error(runner.admission, "create published image fixture", e))?;
     let root = scratch.path();
     let (code, vars) = firmware(runner, root)?;
-    let disk_dir = TempDir::new_in(root, "disk").map_err(|e| error("create disk fixture", e))?;
+    let disk_dir = TempDir::new_in(root, "disk")
+        .map_err(|e| error(runner.admission, "create disk fixture", e))?;
     let root = disk_dir.path();
     let peer = peer::Peer::published(runner, root, "grace", None)?;
     let account =
         ProvisionedAccount::new(super::server::STEM, "grace", peer.public_key.trim_end())?;
-    let disk = peer::child(root, "server.img")?;
+    let disk = peer::child(runner.admission, root, "server.img")?;
     let id = compose(
+        runner.admission,
         inputs,
         identity,
         &account,
@@ -177,9 +196,16 @@ fn published(
         root,
         &disk,
     )?;
-    let selected = line(format_args!("{} {id}", protocol::SELECTED_CURRENT_MARKER))?;
-    let partition = line(format_args!("TD-BOOT-VOLUME {} /dev/vda2", identity.uuid))?;
+    let selected = line(
+        runner.admission,
+        format_args!("{} {id}", protocol::SELECTED_CURRENT_MARKER),
+    )?;
+    let partition = line(
+        runner.admission,
+        format_args!("TD-BOOT-VOLUME {} /dev/vda2", identity.uuid),
+    )?;
     let machine = Machine {
+        runner,
         vmm,
         source: Source::Ovmf {
             code: &code,
@@ -204,20 +230,24 @@ fn published(
         SERVER_HEALTH_STEADY_MARKER,
     ];
     {
-        let seeded_dir =
-            TempDir::new_in(root, "seeded").map_err(|e| error("create seeded disk fixture", e))?;
+        let seeded_dir = TempDir::new_in(root, "seeded")
+            .map_err(|e| error(runner.admission, "create seeded disk fixture", e))?;
         let seeded_root = seeded_dir.path();
-        let baked = peer::child(root, "metadata")?;
+        let baked = peer::child(runner.admission, root, "metadata")?;
         let seeded_peer = peer::Peer::published(runner, seeded_root, "grace", Some(&baked))?;
         if seeded_peer.public_key == peer.public_key {
-            return Err(message("NoCloud and baked SSH keys must differ"));
+            return Err(message(
+                runner.admission,
+                "NoCloud and baked SSH keys must differ",
+            ));
         }
-        let seed = peer::child(seeded_root, "seed.iso")?;
+        let seed = peer::child(runner.admission, seeded_root, "seed.iso")?;
         super::server::write_server_seed(&seed, seeded_peer.public_key.trim_end())?;
-        let digest = crate::sha256::sha256_file(&seed).map_err(|e| error("hash seed", e))?;
-        let copy = peer::child(seeded_root, "server.img")?;
+        let digest = crate::sha256::sha256_file(&seed)
+            .map_err(|e| error(runner.admission, "hash seed", e))?;
+        let copy = peer::child(runner.admission, seeded_root, "server.img")?;
         crate::checks::bundle::copy_sparse_new(&disk, &copy)
-            .map_err(|e| error("copy published disk before first boot", e))?;
+            .map_err(|e| error(runner.admission, "copy published disk before first boot", e))?;
         let expected = super::server::seeded_markers("/dev/vdb");
         let metadata = expected.each_ref().map(String::as_str);
         Machine {
@@ -228,23 +258,33 @@ fn published(
             ..machine
         }
         .boot("", &markers, End::Cut)?;
-        if crate::sha256::sha256_file(&seed).map_err(|e| error("rehash seed", e))? != digest {
-            return Err(message("published disk boot modified its NoCloud seed"));
+        if crate::sha256::sha256_file(&seed)
+            .map_err(|e| error(runner.admission, "rehash seed", e))?
+            != digest
+        {
+            return Err(message(
+                runner.admission,
+                "published disk boot modified its NoCloud seed",
+            ));
         }
     }
     machine.boot("", &markers, End::Cut)?;
     let iso_dir = TempDir::new_in(scratch.path(), "optical")
-        .map_err(|e| error("create optical fixture", e))?;
+        .map_err(|e| error(runner.admission, "create optical fixture", e))?;
     let root = iso_dir.path();
     let peer = peer::Peer::published(runner, root, "hedy", None)?;
     let account = ProvisionedAccount::new(super::server::STEM, "hedy", peer.public_key.trim_end())?;
-    let iso = peer::child(root, "server.iso")?;
-    let id = super::server_image::compose_iso(inputs, &account, root, &iso)?;
-    let deployment = line(format_args!(
-        "{}{id} volume ",
-        super::encrypted_boot::LIVE_DEPLOYMENT_PREFIX
-    ))?;
-    let digest = crate::sha256::sha256_file(&iso).map_err(|e| error("hash optical medium", e))?;
+    let iso = peer::child(runner.admission, root, "server.iso")?;
+    let id = super::server_image::compose_iso(runner.admission, inputs, &account, root, &iso)?;
+    let deployment = line(
+        runner.admission,
+        format_args!(
+            "{}{id} volume ",
+            super::encrypted_boot::LIVE_DEPLOYMENT_PREFIX
+        ),
+    )?;
+    let digest = crate::sha256::sha256_file(&iso)
+        .map_err(|e| error(runner.admission, "hash optical medium", e))?;
     let live = Machine {
         source: Source::Ovmf {
             code: &code,
@@ -273,8 +313,14 @@ fn published(
         ],
         End::Cut,
     )?;
-    if crate::sha256::sha256_file(&iso).map_err(|e| error("rehash optical medium", e))? != digest {
-        return Err(message("published optical medium changed"));
+    if crate::sha256::sha256_file(&iso)
+        .map_err(|e| error(runner.admission, "rehash optical medium", e))?
+        != digest
+    {
+        return Err(message(
+            runner.admission,
+            "published optical medium changed",
+        ));
     }
     Ok(())
 }
@@ -284,22 +330,26 @@ const CLOUD_ACCOUNT: &str = "ada";
 impl Machine<'_> {
     fn clouds(
         &self,
-        runner: &RecipeCheckRunner,
         parent: &Path,
         inputs: &ImageInputs,
         identity: &super::RunVolume,
         probe: &Path,
     ) -> Result<(), String> {
+        let runner = self.runner;
         use crate::checks::provisioned_account::ProvisionedAccount;
-        let scratch =
-            TempDir::new_in(parent, "cloud").map_err(|e| error("create cloud fixture", e))?;
+        let scratch = TempDir::new_in(parent, "cloud")
+            .map_err(|e| error(runner.admission, "create cloud fixture", e))?;
         let root = scratch.path();
-        let provisioned = peer::child(root, "provisioned")?;
-        let keygen = peer::child(&peer::output(runner, "td-ssh")?, "bin/td-ssh-keygen")?;
-        let public = peer::keypair(&keygen, &provisioned)?;
+        let provisioned = peer::child(runner.admission, root, "provisioned")?;
+        let keygen = peer::child(
+            runner.admission,
+            &peer::output(runner, "td-ssh")?,
+            "bin/td-ssh-keygen",
+        )?;
+        let public = peer::keypair(runner.admission, &keygen, &provisioned)?;
         let account =
             ProvisionedAccount::new(super::server::STEM, CLOUD_ACCOUNT, public.trim_end())?;
-        let volume = peer::child(root, "cloud.btrfs")?;
+        let volume = peer::child(runner.admission, root, "cloud.btrfs")?;
         let fixture = create_persistent_volume_layout(
             &inputs.deployment,
             &inputs.mkfs,
@@ -314,16 +364,22 @@ impl Machine<'_> {
             Some(&account),
             None,
         )?;
-        let selected = line(format_args!(
-            "{} {}",
-            protocol::SELECTED_CURRENT_MARKER,
-            fixture.initial_id
-        ))?;
-        let healthy = line(format_args!(
-            "{AUTOTEST_CMDLINE_TOKEN} {} {}",
-            autotest_wait_token(super::boot_timeout()),
-            td_recipe::shared::NOCLOUD_KEY_CHECK_TOKEN
-        ))?;
+        let selected = line(
+            runner.admission,
+            format_args!(
+                "{} {}",
+                protocol::SELECTED_CURRENT_MARKER,
+                fixture.initial_id
+            ),
+        )?;
+        let healthy = line(
+            runner.admission,
+            format_args!(
+                "{AUTOTEST_CMDLINE_TOKEN} {} {}",
+                autotest_wait_token(super::boot_timeout()),
+                td_recipe::shared::NOCLOUD_KEY_CHECK_TOKEN
+            ),
+        )?;
         let mut original = None;
         for (cloud, firstboot, records) in [
             (
@@ -344,17 +400,21 @@ impl Machine<'_> {
                 ][..],
             ),
         ] {
-            let dir = TempDir::new_in(root, cloud).map_err(|e| error("create peer fixture", e))?;
+            let dir = TempDir::new_in(root, cloud)
+                .map_err(|e| error(runner.admission, "create peer fixture", e))?;
             let peer = peer::Peer::prepare(
                 runner,
                 dir.path(),
                 CLOUD_ACCOUNT,
                 Some((cloud, &provisioned)),
             )?;
-            let readback = line(format_args!(
-                "{}  /run/td-metadata-authorized-keys",
-                crate::sha256::hex_digest(peer.public_key.as_bytes())
-            ))?;
+            let readback = line(
+                runner.admission,
+                format_args!(
+                    "{}  /run/td-metadata-authorized-keys",
+                    crate::sha256::hex_digest(peer.public_key.as_bytes())
+                ),
+            )?;
             let machine = Machine {
                 volume: &volume,
                 peer: Some(&peer),
@@ -374,30 +434,29 @@ impl Machine<'_> {
                 End::Cut,
             )?;
             if original.is_some_and(|old| old != key) {
-                return Err(message("host key changed between cloud boots"));
+                return Err(message(
+                    runner.admission,
+                    "host key changed between cloud boots",
+                ));
             }
             original = Some(key);
         }
         Ok(())
     }
 
-    fn nocloud(
-        &self,
-        runner: &RecipeCheckRunner,
-        parent: &Path,
-        initial: &str,
-    ) -> Result<(), String> {
-        let scratch =
-            TempDir::new_in(parent, "nocloud").map_err(|e| error("create NoCloud fixture", e))?;
-        let parent = scratch.to_str().ok_or("non-UTF-8 NoCloud scratch path")?;
-        let volume = PathBuf::from(line(format_args!("{parent}/seeded.btrfs"))?);
-        let seed = PathBuf::from(line(format_args!("{parent}/seed.iso"))?);
+    fn nocloud(&self, parent: &Path, initial: &str) -> Result<(), String> {
+        let runner = self.runner;
+        let scratch = TempDir::new_in(parent, "nocloud")
+            .map_err(|e| error(runner.admission, "create NoCloud fixture", e))?;
+        let volume = child(runner.admission, scratch.path(), "seeded.btrfs")?;
+        let seed = child(runner.admission, scratch.path(), "seed.iso")?;
         let peer = peer::Peer::prepare(runner, scratch.path(), "tester", None)?;
         let key = peer.public_key.trim_end();
         super::server::write_server_seed(&seed, key)?;
-        let digest = crate::sha256::sha256_file(&seed).map_err(|e| error("hash seed", e))?;
+        let digest = crate::sha256::sha256_file(&seed)
+            .map_err(|e| error(runner.admission, "hash seed", e))?;
         crate::checks::bundle::copy_sparse_new(self.volume, &volume)
-            .map_err(|e| error("copy fresh server volume", e))?;
+            .map_err(|e| error(runner.admission, "copy fresh server volume", e))?;
         let expected = super::server::seeded_markers("/dev/vdb");
         let metadata = expected.each_ref().map(String::as_str);
         let seeded = Machine {
@@ -407,21 +466,27 @@ impl Machine<'_> {
             peer: Some(&peer),
             ..*self
         };
-        let healthy = line(format_args!(
-            "{AUTOTEST_CMDLINE_TOKEN} {} {} {}",
-            autotest_wait_token(super::boot_timeout()),
-            td_recipe::shared::NOCLOUD_KEY_CHECK_TOKEN,
-            td_recipe::shared::ISOLATED_NETWORK_TOKEN
-        ))?;
-        let contents = line(format_args!("{key}\n"))?;
-        let readback = line(format_args!(
-            "{}  /run/td-metadata-authorized-keys",
-            crate::sha256::hex_digest(contents.as_bytes())
-        ))?;
-        let selected = line(format_args!(
-            "{} {initial}",
-            protocol::SELECTED_CURRENT_MARKER
-        ))?;
+        let healthy = line(
+            runner.admission,
+            format_args!(
+                "{AUTOTEST_CMDLINE_TOKEN} {} {} {}",
+                autotest_wait_token(super::boot_timeout()),
+                td_recipe::shared::NOCLOUD_KEY_CHECK_TOKEN,
+                td_recipe::shared::ISOLATED_NETWORK_TOKEN
+            ),
+        )?;
+        let contents = line(runner.admission, format_args!("{key}\n"))?;
+        let readback = line(
+            runner.admission,
+            format_args!(
+                "{}  /run/td-metadata-authorized-keys",
+                crate::sha256::hex_digest(contents.as_bytes())
+            ),
+        )?;
+        let selected = line(
+            runner.admission,
+            format_args!("{} {initial}", protocol::SELECTED_CURRENT_MARKER),
+        )?;
         seeded.boot(
             &healthy,
             &[
@@ -436,43 +501,57 @@ impl Machine<'_> {
             ],
             End::Cut,
         )?;
-        if crate::sha256::sha256_file(&seed).map_err(|e| error("rehash seed", e))? != digest {
-            return Err(message("server modified the read-only NoCloud seed"));
+        if crate::sha256::sha256_file(&seed)
+            .map_err(|e| error(runner.admission, "rehash seed", e))?
+            != digest
+        {
+            return Err(message(
+                runner.admission,
+                "server modified the read-only NoCloud seed",
+            ));
         }
         Ok(())
     }
 
     fn read_only_recovery(&self, previous: &str) -> Result<(), String> {
+        let admission = self.runner.admission;
         let Source::Linux {
             kernel,
             selector,
             btrfs,
         } = self.source
         else {
-            return Err(message("read-only trial requires a direct-boot fixture"));
+            return Err(message(
+                admission,
+                "read-only trial requires a direct-boot fixture",
+            ));
         };
         let parent = self.volume.parent().ok_or("missing trial directory")?;
-        let initrd = child(parent, "replay-initramfs.cpio")?;
-        let length =
-            std::fs::copy(selector, &initrd).map_err(|e| error("copy replay initramfs", e))?;
+        let initrd = child(admission, parent, "replay-initramfs.cpio")?;
         // A power cut can leave the install in the Btrfs tree log. Unmount
         // this private clone cleanly without selecting or starting a deployment.
-        let archive = td_engine::cpio::build(&[td_engine::cpio::Entry {
-            name: "init",
-            mode: 0o755,
-            kind: td_engine::cpio::Kind::File(
-                b"#!/bin/td-boot initramfs
+        let archive = super::fixture_archive(
+            admission,
+            &[td_engine::cpio::Entry {
+                name: "init",
+                mode: 0o755,
+                kind: td_engine::cpio::Kind::File(
+                    b"#!/bin/td-boot initramfs
 set -e
 /bin/mount -t btrfs -o rw,nodev,nosuid,noexec /dev/vda /volume
 /bin/umount /volume
 echo TD-BTRFS-REPLAY-COMPLETE
 exec /bin/reboot -f
 ",
-            ),
-        }])?;
+                ),
+            }],
+        )?;
+        let length = std::fs::copy(selector, &initrd)
+            .map_err(|e| error(admission, "copy replay initramfs", e))?;
         super::append_initramfs(
+            admission,
             &initrd,
-            usize::try_from(length).map_err(|e| error("replay initramfs size", e))?,
+            usize::try_from(length).map_err(|e| error(admission, "replay initramfs size", e))?,
             &archive,
         )?;
         Machine {
@@ -489,18 +568,22 @@ exec /bin/reboot -f
             End::Reboot,
             DiskAccess::ReadWrite,
         )?;
-        let digest =
-            crate::sha256::sha256_file(self.volume).map_err(|e| error("hash pending disk", e))?;
+        let digest = crate::sha256::sha256_file(self.volume)
+            .map_err(|e| error(admission, "hash pending disk", e))?;
         self.run(
             "",
             &[protocol::BOOKKEEPING_UNAVAILABLE_MARKER, previous],
             End::Cut,
             DiskAccess::ReadOnly,
         )?;
-        if crate::sha256::sha256_file(self.volume).map_err(|e| error("rehash pending disk", e))?
+        if crate::sha256::sha256_file(self.volume)
+            .map_err(|e| error(admission, "rehash pending disk", e))?
             != digest
         {
-            return Err(message("read-only recovery modified the pending disk"));
+            return Err(message(
+                admission,
+                "read-only recovery modified the pending disk",
+            ));
         }
         Ok(())
     }
@@ -511,17 +594,27 @@ exec /bin/reboot -f
         candidate: &str,
         trial: &Path,
     ) -> Result<Fingerprint, String> {
+        let admission = self.runner.admission;
         if initial == candidate {
-            return Err(message("transaction fixture has identical deployments"));
+            return Err(message(
+                admission,
+                "transaction fixture has identical deployments",
+            ));
         }
         let current = protocol::SELECTED_CURRENT_MARKER;
-        let select_initial = line(format_args!("{current} {initial}"))?;
-        let select_candidate = line(format_args!("{current} {candidate}"))?;
-        let healthy = line(format_args!(
-            "{AUTOTEST_CMDLINE_TOKEN} {}",
-            autotest_wait_token(super::boot_timeout())
-        ))?;
-        let install = line(format_args!("{healthy} {DEPLOY_INSTALL_CMDLINE_TOKEN}"))?;
+        let select_initial = line(admission, format_args!("{current} {initial}"))?;
+        let select_candidate = line(admission, format_args!("{current} {candidate}"))?;
+        let healthy = line(
+            admission,
+            format_args!(
+                "{AUTOTEST_CMDLINE_TOKEN} {}",
+                autotest_wait_token(super::boot_timeout())
+            ),
+        )?;
+        let install = line(
+            admission,
+            format_args!("{healthy} {DEPLOY_INSTALL_CMDLINE_TOKEN}"),
+        )?;
         let key = self.boot(
             &install,
             &[
@@ -535,13 +628,13 @@ exec /bin/reboot -f
             ],
             End::Cut,
         )?;
-        let previous = line(format_args!(
-            "{} {initial}",
-            protocol::SELECTED_PREVIOUS_MARKER
-        ))?;
+        let previous = line(
+            admission,
+            format_args!("{} {initial}", protocol::SELECTED_PREVIOUS_MARKER),
+        )?;
         // Keep the power-cut original for the failed-boot sequence.
         crate::checks::bundle::copy_sparse_new(self.volume, trial)
-            .map_err(|e| error("copy installed candidate disk", e))?;
+            .map_err(|e| error(admission, "copy installed candidate disk", e))?;
         let successful = Machine {
             volume: trial,
             ..*self
@@ -549,9 +642,12 @@ exec /bin/reboot -f
         successful.read_only_recovery(&previous)?;
         successful.acknowledge(&healthy, candidate, &select_candidate, key)?;
 
-        let fail = line(format_args!("{healthy} {BOOT_FAIL_TARGET_CMDLINE_TOKEN}"))?;
+        let fail = line(
+            admission,
+            format_args!("{healthy} {BOOT_FAIL_TARGET_CMDLINE_TOKEN}"),
+        )?;
         for remaining in (0..protocol::DEFAULT_BOOT_ATTEMPTS).rev() {
-            let consumed = attempt_record(candidate, remaining)?;
+            let consumed = attempt_record(admission, candidate, remaining)?;
             let seen = self.boot(
                 &fail,
                 &[
@@ -565,13 +661,16 @@ exec /bin/reboot -f
                 End::Reboot,
             )?;
             if seen != key {
-                return Err(message("candidate changed the machine host key"));
+                return Err(message(admission, "candidate changed the machine host key"));
             }
         }
-        let exhausted = line(format_args!(
-            "{} {candidate} -> {initial}",
-            protocol::ATTEMPTS_EXHAUSTED_MARKER
-        ))?;
+        let exhausted = line(
+            admission,
+            format_args!(
+                "{} {candidate} -> {initial}",
+                protocol::ATTEMPTS_EXHAUSTED_MARKER
+            ),
+        )?;
         let seen = self.boot(
             &healthy,
             &[
@@ -585,7 +684,7 @@ exec /bin/reboot -f
             End::Cut,
         )?;
         if seen != key {
-            return Err(message("rollback changed the machine host key"));
+            return Err(message(admission, "rollback changed the machine host key"));
         }
         Ok(key)
     }
@@ -597,7 +696,8 @@ exec /bin/reboot -f
         selected: &str,
         key: Fingerprint,
     ) -> Result<(), String> {
-        let consumed = attempt_record(candidate, protocol::DEFAULT_BOOT_ATTEMPTS - 1)?;
+        let admission = self.runner.admission;
+        let consumed = attempt_record(admission, candidate, protocol::DEFAULT_BOOT_ATTEMPTS - 1)?;
         let pending = [
             consumed.as_str(),
             selected,
@@ -609,26 +709,32 @@ exec /bin/reboot -f
         let [_, acknowledged @ ..] = &pending;
         for markers in [pending.as_slice(), acknowledged.as_slice()] {
             if self.boot(healthy, markers, End::Cut)? != key {
-                return Err(message("healthy candidate changed the machine host key"));
+                return Err(message(
+                    admission,
+                    "healthy candidate changed the machine host key",
+                ));
             }
         }
         Ok(())
     }
 }
 
-fn attempt_record(candidate: &str, remaining: u8) -> Result<String, String> {
-    line(format_args!(
-        "{} {candidate} remaining={remaining}",
-        protocol::ATTEMPT_CONSUMED_MARKER
-    ))
+fn attempt_record(admission: &Alloc, candidate: &str, remaining: u8) -> Result<String, String> {
+    line(
+        admission,
+        format_args!(
+            "{} {candidate} remaining={remaining}",
+            protocol::ATTEMPT_CONSUMED_MARKER
+        ),
+    )
 }
 
-fn message(text: &str) -> String {
-    td_engine::allocation::string(text).unwrap_or_default()
+fn message(admission: &Alloc, text: &str) -> String {
+    td_engine::allocation::string_in(admission, text).unwrap_or_default()
 }
 
-fn line(args: std::fmt::Arguments<'_>) -> Result<String, String> {
-    td_engine::allocation::format(args).map_err(|_| String::new())
+fn line(admission: &Alloc, args: std::fmt::Arguments<'_>) -> Result<String, String> {
+    td_engine::allocation::format_in(admission, args).map_err(|_| String::new())
 }
 
 const RAM_VOLUME: &str = "TD-BOOT-VOLUME";
@@ -662,6 +768,7 @@ enum Source<'a> {
 }
 
 struct Machine<'a> {
+    runner: &'a RecipeCheckRunner<'a>,
     vmm: &'a Path,
     source: Source<'a>,
     volume: &'a Path,
@@ -672,8 +779,9 @@ struct Machine<'a> {
 
 impl Machine<'_> {
     fn boot(&self, token: &str, markers: &[&str], end: End) -> Result<Fingerprint, String> {
+        let admission = self.runner.admission;
         self.run(token, markers, end, DiskAccess::ReadWrite)?
-            .ok_or_else(|| message("boot reported no host key"))
+            .ok_or_else(|| message(admission, "boot reported no host key"))
     }
 
     fn run(
@@ -683,12 +791,13 @@ impl Machine<'_> {
         end: End,
         access: DiskAccess,
     ) -> Result<Option<Fingerprint>, String> {
+        let admission = self.runner.admission;
         let disk = match access {
             DiskAccess::ReadOnly => "--disk-ro",
             DiskAccess::ReadWrite => "--disk-rw",
         };
         let (mut serial, guest) =
-            UnixStream::pair().map_err(|e| error("create serial channel", e))?;
+            UnixStream::pair().map_err(|e| error(admission, "create serial channel", e))?;
         let mut command = Command::new(self.vmm);
         let medium = match self.source {
             Source::Linux {
@@ -717,7 +826,7 @@ impl Machine<'_> {
             .stdout(Stdio::from(OwnedFd::from(guest)));
         let link = if self.peer.is_some() {
             let (server, client) =
-                UnixDatagram::pair().map_err(|e| error("create Ethernet link", e))?;
+                UnixDatagram::pair().map_err(|e| error(admission, "create Ethernet link", e))?;
             command
                 .args(["--net", "pair-server"])
                 .stdin(Stdio::from(OwnedFd::from(server)));
@@ -735,11 +844,15 @@ impl Machine<'_> {
         ) {
             (Some(peer), Some(cloud), Some(link)) => {
                 command.args(["--cloud", cloud]);
-                Some(peer.serve(self.vmm, link, cloud)?)
+                Some(peer.serve(admission, self.vmm, link, cloud)?)
             }
             _ => None,
         };
-        let mut child = Guest(command.spawn().map_err(|e| error("start td-vmm", e))?);
+        let mut child = Guest(
+            command
+                .spawn()
+                .map_err(|e| error(admission, "start td-vmm", e))?,
+        );
         drop(command);
         let start = Instant::now();
         let timeout = super::boot_timeout();
@@ -747,8 +860,8 @@ impl Machine<'_> {
             Source::Ovmf { .. } => Checks::Published(self.metadata),
             Source::Linux { .. } => Checks::Fixture(self.metadata),
         };
-        let key = observe(&mut serial, markers, end, start, timeout, checks)
-            .map_err(|e| error(token, e))?;
+        let key = observe(admission, &mut serial, markers, end, start, timeout, checks)
+            .map_err(|e| super::native_console::context(admission, token, e))?;
         match (end, self.peer.zip(link)) {
             (End::Cut, Some((peer, link))) => {
                 let fingerprint = key
@@ -756,31 +869,31 @@ impl Machine<'_> {
                     .ok_or("server did not report its SSH host key")?;
                 serial
                     .set_read_timeout(None)
-                    .map_err(|e| error("server console timeout", e))?;
+                    .map_err(|e| error(admission, "server console timeout", e))?;
                 std::thread::scope(|scope| {
                     let mut reader = &serial;
                     let drain = std::thread::Builder::new()
                         .spawn_scoped(scope, move || io::copy(&mut reader, &mut io::sink()))
-                        .map_err(|e| error("start server console drain", e))?;
+                        .map_err(|e| error(admission, "start server console drain", e))?;
                     let login = (|| {
                         if let Some(service) = service.as_mut() {
-                            service.finish()?;
+                            service.finish(admission)?;
                         }
-                        peer.login(self.vmm, link, fingerprint)
+                        peer.login(admission, self.vmm, link, fingerprint)
                     })();
                     let cut = child.stop();
                     // Also release the reader if a failed power cut left the writer open.
                     let _ = serial.shutdown(std::net::Shutdown::Read);
                     let drained = std::thread::ScopedJoinHandle::join(drain)
-                        .map_err(|_| message("server console drain panicked"))?;
+                        .map_err(|_| message(admission, "server console drain panicked"))?;
                     login?;
-                    cut.map_err(|e| error("cut power", e))?;
-                    drained.map_err(|e| error("drain server console", e))?;
+                    cut.map_err(|e| error(admission, "cut power", e))?;
+                    drained.map_err(|e| error(admission, "drain server console", e))?;
                     Ok::<_, String>(())
                 })?;
             }
-            (End::Cut, None) => child.stop().map_err(|e| error("cut power", e))?,
-            (End::Reboot, _) => child.wait_reset(start, timeout)?,
+            (End::Cut, None) => child.stop().map_err(|e| error(admission, "cut power", e))?,
+            (End::Reboot, _) => child.wait_reset(admission, start, timeout)?,
         }
         if let Source::Linux { btrfs, .. } = self.source {
             check_persistent_volume(btrfs, self.volume)?;
@@ -792,20 +905,25 @@ impl Machine<'_> {
 pub(super) struct Guest(pub(super) Child);
 
 impl Guest {
-    fn wait_reset(&mut self, start: Instant, timeout: Duration) -> Result<(), String> {
+    fn wait_reset(
+        &mut self,
+        admission: &Alloc,
+        start: Instant,
+        timeout: Duration,
+    ) -> Result<(), String> {
         loop {
             if let Some(status) = self
                 .0
                 .try_wait()
-                .map_err(|e| error("wait for guest reset", e))?
+                .map_err(|e| error(admission, "wait for guest reset", e))?
             {
                 if !status.success() {
-                    return Err(error("guest reset", status));
+                    return Err(error(admission, "guest reset", status));
                 }
                 return Ok(());
             }
             if start.elapsed() >= timeout {
-                return Err(message("td-vmm did not exit on guest reset"));
+                return Err(message(admission, "td-vmm did not exit on guest reset"));
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -849,6 +967,7 @@ enum Checks<'a> {
 // Only complete serial lines count. Retain at most one marker-sized prefix
 // and discard the rest of an oversized line through its newline.
 fn observe(
+    admission: &Alloc,
     serial: &mut UnixStream,
     markers: &[&str],
     end: End,
@@ -873,17 +992,17 @@ fn observe(
         let remaining = timeout
             .checked_sub(start.elapsed())
             .filter(|t| !t.is_zero())
-            .ok_or_else(|| error("guest timed out waiting for", waiting))?;
+            .ok_or_else(|| error(admission, "guest timed out waiting for", waiting))?;
         serial
             .set_read_timeout(Some(remaining))
-            .map_err(|e| error("serial timeout", e))?;
+            .map_err(|e| error(admission, "serial timeout", e))?;
         let available = chunk.get_mut(overlap..).ok_or("invalid serial overlap")?;
         let count = match serial.read(available) {
             Ok(0) if next.is_none() => break,
-            Ok(0) => return Err(error("serial closed while waiting for", waiting)),
+            Ok(0) => return Err(error(admission, "serial closed while waiting for", waiting)),
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(error(waiting, e)),
+            Err(e) => return Err(error(admission, waiting, e)),
         };
         // A panic also resets this machine. Detect it even across reads or in an unfinished line.
         let total = overlap + count;
@@ -900,7 +1019,7 @@ fn observe(
                 if let Some(slot) = line.get_mut(length) {
                     *slot = b'\n';
                     let terminated = line.get(..=length).ok_or("invalid serial line")?;
-                    if records.accept(terminated, next)? {
+                    if records.accept(admission, terminated, next)? {
                         next = expected.next();
                     }
                 }
@@ -914,6 +1033,7 @@ fn observe(
         }
         if panic_at.is_some() {
             return Err(error(
+                admission,
                 "guest kernel panicked while waiting for",
                 next.unwrap_or("guest reset"),
             ));
@@ -922,23 +1042,28 @@ fn observe(
         chunk.copy_within(total - overlap..total, 0);
     }
     if let Some(marker) = super::server::desktop_marker(&records.evidence) {
-        return Err(error("server started a desktop service", marker));
+        return Err(error(admission, "server started a desktop service", marker));
     }
     if markers.last() == Some(&SERVER_HEALTH_STEADY_MARKER) {
         if let Some(missing) = records.expected_metadata().get(records.metadata) {
-            return Err(error("server did not report metadata record", missing));
+            return Err(error(
+                admission,
+                "server did not report metadata record",
+                missing,
+            ));
         }
         match checks {
             Checks::Published(_)
                 if !(records.evidence.initramfs_freed && records.evidence.sshd) =>
             {
                 return Err(message(
+                    admission,
                     "published server did not free its initramfs and start sshd",
                 ));
             }
             Checks::Fixture(_) => {
                 if let Some(marker) = super::server::missing_runtime_marker(&records.evidence) {
-                    return Err(error("healthy server did not report", marker));
+                    return Err(error(admission, "healthy server did not report", marker));
                 }
             }
             Checks::Published(_) => {}
@@ -977,7 +1102,12 @@ impl Records<'_> {
         self.seeded.unwrap_or(super::server::UNSEEDED)
     }
 
-    fn accept(&mut self, terminated: &[u8], expected: Option<&str>) -> Result<bool, String> {
+    fn accept(
+        &mut self,
+        admission: &Alloc,
+        terminated: &[u8],
+        expected: Option<&str>,
+    ) -> Result<bool, String> {
         let record = terminated
             .strip_suffix(b"\n")
             .ok_or("unterminated boot record")?;
@@ -990,7 +1120,7 @@ impl Records<'_> {
         );
         if let Some(rest) = terminated.strip_prefix(TD_FIRSTBOOT_HOST_KEY_PREFIX.as_bytes()) {
             if self.key.is_some() {
-                return Err(message("duplicate host key"));
+                return Err(message(admission, "duplicate host key"));
             }
             let key = super::sha256_fingerprint(rest)
                 .filter(|s| {
@@ -999,7 +1129,7 @@ impl Records<'_> {
                         .is_some_and(|tail| tail.is_empty() || super::is_kernel_record(tail))
                 })
                 .and_then(|s| s.as_bytes().try_into().ok())
-                .ok_or_else(|| message("invalid host key fingerprint"))?;
+                .ok_or_else(|| message(admission, "invalid host key fingerprint"))?;
             self.key = Some(key);
         }
         let text = std::str::from_utf8(record).unwrap_or_default();
@@ -1016,7 +1146,7 @@ impl Records<'_> {
                 .get(self.metadata)
                 .is_some_and(|marker| super::reports_marker(text, marker))
             {
-                return Err(error("unexpected server metadata", text));
+                return Err(error(admission, "unexpected server metadata", text));
             }
             self.metadata += 1;
         }
@@ -1031,24 +1161,25 @@ impl Records<'_> {
                 || !size.parse::<u64>().is_ok_and(|kib| kib > 0)
                 || !td_recipe::td_install_qemu_protocol::is_v4_volume_uuid(uuid)
             {
-                return Err(message("invalid live RAM volume record"));
+                return Err(message(admission, "invalid live RAM volume record"));
             }
             self.live_uuid = Some(
                 uuid.as_bytes()
                     .try_into()
-                    .map_err(|_| message("invalid live UUID"))?,
+                    .map_err(|_| message(admission, "invalid live UUID"))?,
             );
             println!("native-boot-server: {text}");
             return Ok(true);
         }
         if let Some(uuid) = &self.live_uuid {
             if let Some(volume) = text.strip_prefix("TD-BOOT-VOLUME ") {
-                let uuid = std::str::from_utf8(uuid).map_err(|_| message("invalid live UUID"))?;
+                let uuid = std::str::from_utf8(uuid)
+                    .map_err(|_| message(admission, "invalid live UUID"))?;
                 if !volume
                     .strip_prefix(uuid)
                     .is_some_and(|path| super::reports_marker(path, " /dev/ram0"))
                 {
-                    return Err(message("unexpected live boot volume"));
+                    return Err(message(admission, "unexpected live boot volume"));
                 }
                 println!("native-boot-server: {text}");
                 return Ok(expected == Some(RAM_VOLUME));
@@ -1083,6 +1214,7 @@ impl Records<'_> {
             .any(|marker| marker.as_bytes() == verb || super::reports_marker(text, marker))
         {
             return Err(error(
+                admission,
                 "unexpected boot record",
                 std::str::from_utf8(record).unwrap_or("non-UTF-8"),
             ));
@@ -1123,6 +1255,7 @@ mod tests {
             writer.write_all(console.as_bytes())?;
             drop(writer);
             let result = observe(
+                &Alloc::UNLIMITED,
                 &mut reader,
                 &[protocol::BOOKKEEPING_UNAVAILABLE_MARKER, previous],
                 End::Cut,
@@ -1143,27 +1276,34 @@ mod tests {
         let live = format!("{expected}{uuid} ram-disk-kib 1005122\r\n");
         assert!(records
             .accept(
+                &Alloc::UNLIMITED,
                 live.as_bytes(),
                 Some("td-boot: live deployment other volume ")
             )
             .is_err());
         let malformed = live.replace("1005122", "1005122junk");
         assert!(records
-            .accept(malformed.as_bytes(), Some(expected))
+            .accept(&Alloc::UNLIMITED, malformed.as_bytes(), Some(expected))
             .is_err());
         let interleaved = live.replace("1005122", "1005122Btrfs: mounted");
         assert!(records
-            .accept(interleaved.as_bytes(), Some(expected))
+            .accept(&Alloc::UNLIMITED, interleaved.as_bytes(), Some(expected))
             .unwrap());
         for wrong in [
             format!("{RAM_VOLUME} {uuid} /dev/sr0\n"),
             format!("{RAM_VOLUME} 15f9e92f-89d5-4a77-81c2-7ae9ddff71d2 /dev/ram0\n"),
         ] {
-            assert!(records.accept(wrong.as_bytes(), Some(RAM_VOLUME)).is_err());
+            assert!(records
+                .accept(&Alloc::UNLIMITED, wrong.as_bytes(), Some(RAM_VOLUME))
+                .is_err());
         }
         let bound = format!("{RAM_VOLUME} {uuid} /dev/ram0\n");
-        assert!(records.accept(bound.as_bytes(), Some(RAM_VOLUME)).unwrap());
-        assert!(!records.accept(bound.as_bytes(), Some("later")).unwrap());
+        assert!(records
+            .accept(&Alloc::UNLIMITED, bound.as_bytes(), Some(RAM_VOLUME))
+            .unwrap());
+        assert!(!records
+            .accept(&Alloc::UNLIMITED, bound.as_bytes(), Some("later"))
+            .unwrap());
     }
 
     #[test]
@@ -1171,15 +1311,21 @@ mod tests {
         let mut records = Records::default();
         let selected = "TD-BOOT-SELECTED-CURRENT candidate";
         let consumed = "TD-BOOT-ATTEMPT-CONSUMED candidate remaining=2\n";
-        assert!(records.accept(consumed.as_bytes(), Some(selected)).is_err());
-        assert!(records.accept(b"TD-CLOUD-METADATA-NONE\n", None).is_err());
+        assert!(records
+            .accept(&Alloc::UNLIMITED, consumed.as_bytes(), Some(selected))
+            .is_err());
+        assert!(records
+            .accept(&Alloc::UNLIMITED, b"TD-CLOUD-METADATA-NONE\n", None)
+            .is_err());
         for marker in super::super::server::UNSEEDED {
             assert!(!records
-                .accept(format!("{marker}\r\n").as_bytes(), None)
+                .accept(&Alloc::UNLIMITED, format!("{marker}\r\n").as_bytes(), None)
                 .unwrap());
         }
         assert_eq!(records.metadata, super::super::server::UNSEEDED.len());
-        assert!(records.accept(b"TD-METADATA-NONE\n", None).is_err());
+        assert!(records
+            .accept(&Alloc::UNLIMITED, b"TD-METADATA-NONE\n", None)
+            .is_err());
     }
 
     #[test]
@@ -1187,23 +1333,35 @@ mod tests {
         let mut records = Records::default();
         let fingerprint = "SHA256:4lqaECIkRUNj0elPdI5ADeldChXHFOGuogerW1L1iAU";
         let key = format!("{TD_FIRSTBOOT_HOST_KEY_PREFIX}{fingerprint}btrfs: mounted\r\n");
-        assert!(!records.accept(key.as_bytes(), None).unwrap());
+        assert!(!records
+            .accept(&Alloc::UNLIMITED, key.as_bytes(), None)
+            .unwrap());
         assert_eq!(records.key.unwrap().as_slice(), fingerprint.as_bytes());
         let selected = "TD-BOOT-ATTEMPT-CONSUMED candidate remaining=2";
         assert!(records
             .accept(
+                &Alloc::UNLIMITED,
                 format!("{selected}btrfs: mounted\n").as_bytes(),
                 Some(selected)
             )
             .unwrap());
         assert!(records
-            .accept(format!("{selected}0\n").as_bytes(), Some(selected))
+            .accept(
+                &Alloc::UNLIMITED,
+                format!("{selected}0\n").as_bytes(),
+                Some(selected)
+            )
             .is_err());
         assert!(records
-            .accept(b"TD-BOOT-SUCCESS-OKbtrfs: mounted\n", None)
+            .accept(
+                &Alloc::UNLIMITED,
+                b"TD-BOOT-SUCCESS-OKbtrfs: mounted\n",
+                None
+            )
             .is_err());
         assert!(Records::default()
             .accept(
+                &Alloc::UNLIMITED,
                 format!("{TD_FIRSTBOOT_HOST_KEY_PREFIX}{fingerprint}x\n").as_bytes(),
                 None
             )
@@ -1220,6 +1378,7 @@ mod tests {
             writer.write_all(ending)?;
             drop(writer);
             let result = observe(
+                &Alloc::UNLIMITED,
                 &mut reader,
                 &["done"],
                 End::Reboot,
@@ -1241,6 +1400,7 @@ mod tests {
         writer.write_all(b"TD-PEER-PTY-OK\nKernel panic - not syncing\nTD-PEER-REKEY-COPY-OK\n")?;
         drop(writer);
         let result = observe(
+            &Alloc::UNLIMITED,
             &mut reader,
             &["TD-PEER-PTY-OK", "TD-PEER-REKEY-COPY-OK"],
             End::Reboot,
@@ -1265,6 +1425,7 @@ mod tests {
             )?;
             drop(writer);
             let result = observe(
+                &Alloc::UNLIMITED,
                 &mut reader,
                 &[SERVER_HEALTH_REBOOT_MARKER, SYSTEM_SHUTDOWN_MARKER],
                 End::Reboot,
@@ -1277,12 +1438,17 @@ mod tests {
         let mut records = Records::default();
         assert!(records
             .accept(
+                &Alloc::UNLIMITED,
                 b"TD-BOOT-ATTEMPT-CONSUMED a remaining=2\n",
                 Some("TD-BOOT-ATTEMPT-CONSUMED a remaining=1")
             )
             .is_err());
         assert!(records
-            .accept(b"TD-FIRSTBOOT-HOSTKEY SHA256:bad\n", None)
+            .accept(
+                &Alloc::UNLIMITED,
+                b"TD-FIRSTBOOT-HOSTKEY SHA256:bad\n",
+                None
+            )
             .is_err());
         Ok(())
     }
@@ -1296,6 +1462,7 @@ mod tests {
         writer.write_all(b"st\r\nsecond")?;
         drop(writer);
         assert!(observe(
+            &Alloc::UNLIMITED,
             &mut reader,
             &["first", "second"],
             End::Cut,
@@ -1307,6 +1474,7 @@ mod tests {
         let (mut reader, mut writer) = UnixStream::pair()?;
         writer.write_all(b"first\r\nsecond\n")?;
         assert!(observe(
+            &Alloc::UNLIMITED,
             &mut reader,
             &["first", "second"],
             End::Cut,
@@ -1316,6 +1484,7 @@ mod tests {
         )
         .is_ok());
         assert!(observe(
+            &Alloc::UNLIMITED,
             &mut writer,
             &["absent"],
             End::Cut,

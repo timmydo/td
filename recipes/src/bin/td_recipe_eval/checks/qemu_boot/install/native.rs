@@ -1,8 +1,10 @@
 //! Boot the installer fixture through pinned OVMF on KVM.
 use super::super::native_console::{boot_to_marker, error, AfterMarker};
 use super::*;
+use td_engine::allocation::Alloc;
 
 pub(super) fn boot(
+    admission: &Alloc,
     vmm: &Path,
     source: BootSource<'_>,
     plan: BootPlan<'_>,
@@ -16,7 +18,7 @@ pub(super) fn boot(
         installation_target,
     } = source
     else {
-        return Err(error("native-install", "expected firmware boot"));
+        return Err(error(admission, "native-install", "expected firmware boot"));
     };
     let disk = plan.disk.ok_or("missing installer boot medium")?;
     let mut command = Command::new(vmm);
@@ -28,7 +30,11 @@ pub(super) fn boot(
     let sector_size = match (attachment, installation_target) {
         (FirmwareAttachment::Optical | FirmwareAttachment::NativeRawSource, Some(target)) => {
             if !disk.read_only {
-                return Err(error("native-install", "expected read-only source media"));
+                return Err(error(
+                    admission,
+                    "native-install",
+                    "expected read-only source media",
+                ));
             }
             let medium = if matches!(attachment, FirmwareAttachment::Optical) {
                 "--cdrom-ro"
@@ -53,6 +59,7 @@ pub(super) fn boot(
         (FirmwareAttachment::InstalledFixtureReordered, Some(decoy)) => {
             if disk.sector_size.bytes() != decoy.sector_size.bytes() {
                 return Err(error(
+                    admission,
                     "native-install",
                     "reordered disks need matching geometry",
                 ));
@@ -64,20 +71,27 @@ pub(super) fn boot(
                 .arg(disk.path);
             disk.sector_size
         }
-        _ => return Err(error("native-install", "unsupported disk arrangement")),
+        _ => {
+            return Err(error(
+                admission,
+                "native-install",
+                "unsupported disk arrangement",
+            ))
+        }
     };
     if matches!(sector_size, SectorSize::Bytes4096) {
         command.args(["--install-sector-size", "4096"]);
     }
     let _endpoints = if keyboard_console {
-        let root = native_console::Endpoints::new("td-install-console")?;
-        root.grant(&mut command)?;
+        let root = native_console::Endpoints::new(admission, "td-install-console")?;
+        root.grant(admission, &mut command)?;
         command.args(["--screen", "screen", "--keyboard", "keyboard"]);
         Some(root)
     } else {
         None
     };
     boot_to_marker(
+        admission,
         command,
         plan.target_marker,
         timeout,
@@ -86,6 +100,7 @@ pub(super) fn boot(
 }
 
 pub(super) fn boot_writable_source(
+    admission: &Alloc,
     vmm: &Path,
     kernel: &Path,
     initramfs: &Path,
@@ -104,6 +119,7 @@ pub(super) fn boot_writable_source(
         .arg("--install-target")
         .arg(&target.path);
     boot_to_marker(
+        admission,
         command,
         protocol::MEDIA_RELEASED_MARKER,
         timeout,

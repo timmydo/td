@@ -16,6 +16,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
+use td_engine::allocation::Alloc;
 
 use super::build_iso::{live_medium, publish, refuse_stale, staged_path, Admitted, LiveMedium};
 use super::{
@@ -320,8 +321,9 @@ pub(crate) fn run(
         .checked_mul(GIB)
         .ok_or("the disk size overflows")?;
     let id = match options.format {
-        Format::Iso => compose_iso(&inputs, account, &scratch.dir, &staged)?,
+        Format::Iso => compose_iso(runner.admission, &inputs, account, &scratch.dir, &staged)?,
         format => compose(
+            runner.admission,
             &inputs,
             &identity,
             account,
@@ -395,6 +397,7 @@ pub(crate) enum Format {
 /// account as a provision, which td-boot's live seed stages into the RAM
 /// volume's `@var`.
 pub(crate) fn compose_iso(
+    admission: &Alloc,
     inputs: &ImageInputs,
     account: &ProvisionedAccount,
     scratch: &Path,
@@ -404,7 +407,7 @@ pub(crate) fn compose_iso(
         id,
         selector,
         mut payloads,
-    } = live_medium(&inputs.selector, &inputs.deployment, scratch)?;
+    } = live_medium(admission, &inputs.selector, &inputs.deployment, scratch)?;
     let provision = scratch.join("provision");
     fs::write(&provision, account.provision())
         .map_err(|error| format!("write {}: {error}", provision.display()))?;
@@ -429,6 +432,7 @@ pub(crate) fn compose_iso(
 /// Write the image to `out`, which must not exist, returning the
 /// deployment id. `scratch` holds the volume until it is copied in.
 pub(crate) fn compose(
+    admission: &Alloc,
     inputs: &ImageInputs,
     identity: &RunVolume,
     account: &ProvisionedAccount,
@@ -460,7 +464,7 @@ pub(crate) fn compose(
         Some(account),
         None,
     )?;
-    let selector = provision_selector(&inputs.selector, scratch, identity)?;
+    let selector = provision_selector(admission, &inputs.selector, scratch, identity)?;
     let id = crate::sha256::sha256_file(&inputs.deployment.join(protocol::MANIFEST_NAME))
         .map_err(|error| format!("hash the deployment manifest: {error}"))?;
 

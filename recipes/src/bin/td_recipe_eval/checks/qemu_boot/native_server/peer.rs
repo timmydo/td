@@ -14,10 +14,11 @@ use std::{
     process::{Command, Stdio},
     time::Instant,
 };
+use td_engine::allocation::Alloc;
 use td_engine::cpio::{Entry, Kind};
 
 /// Bytes that are not their own neighbours, so a dropped or repeated block shows.
-fn payload(admission: &td_engine::allocation::Alloc) -> Result<Vec<u8>, String> {
+fn payload(admission: &Alloc) -> Result<Vec<u8>, String> {
     let mut bytes = td_engine::allocation::filled_vec(admission, 2 * 1024 * 1024, 0)
         .map_err(|_| String::new())?;
     let mut state = 0xcbf2_9ce4_8422_2325u64;
@@ -130,14 +131,15 @@ pub(super) struct Service {
     start: Instant,
 }
 impl Service {
-    pub(super) fn finish(&mut self) -> Result<(), String> {
+    pub(super) fn finish(&mut self, admission: &Alloc) -> Result<(), String> {
         // The server has reached steady health. Cut the peer, then drain all
         // queued records so a rejection after the last expected request fails.
         self.guest
             .stop()
-            .map_err(|e| error("stop metadata peer", e))?;
+            .map_err(|e| error(admission, "stop metadata peer", e))?;
         let timeout = super::super::boot_timeout();
         observe(
+            admission,
             &mut self.serial,
             &["TD-CLOUD-PEER-EXCHANGES-OK"],
             End::Reboot,
@@ -157,10 +159,7 @@ pub(super) struct Peer {
     session_marker: Option<&'static str>,
 }
 
-pub(in super::super) fn child(parent: &Path, leaf: &str) -> Result<PathBuf, String> {
-    let parent = parent.to_str().ok_or("non-UTF-8 native fixture path")?;
-    line(format_args!("{parent}/{leaf}")).map(PathBuf::from)
-}
+pub(in super::super) use super::super::fixture_path as child;
 
 pub(in super::super) fn output(
     runner: &RecipeCheckRunner,
@@ -179,7 +178,11 @@ fn file<'a>(name: &'a str, mode: u32, bytes: &'a [u8]) -> Entry<'a> {
     }
 }
 
-pub(in super::super) fn keypair(keygen_path: &Path, private: &Path) -> Result<String, String> {
+pub(in super::super) fn keypair(
+    admission: &Alloc,
+    keygen_path: &Path,
+    private: &Path,
+) -> Result<String, String> {
     let ok = Command::new(keygen_path)
         .env_clear()
         .args([
@@ -195,11 +198,12 @@ pub(in super::super) fn keypair(keygen_path: &Path, private: &Path) -> Result<St
         .arg(private)
         .stdin(Stdio::null())
         .status()
-        .map_err(|e| error("generate SSH client key", e))?;
+        .map_err(|e| error(admission, "generate SSH client key", e))?;
     if !ok.success() {
-        return Err(error("generate SSH client key", ok));
+        return Err(error(admission, "generate SSH client key", ok));
     }
-    fs::read_to_string(private.with_extension("pub")).map_err(|e| error("read public key", e))
+    fs::read_to_string(private.with_extension("pub"))
+        .map_err(|e| error(admission, "read public key", e))
 }
 
 impl Peer {
@@ -210,65 +214,82 @@ impl Peer {
         cloud: Option<(&'static str, &Path)>,
     ) -> Result<Self, String> {
         let (kernel, base) = super::super::build_kernel(runner)?;
-        let read = |path: &Path| fs::read(path).map_err(|e| error("read SSH peer input", e));
+        let read = |path: &Path| {
+            fs::read(path).map_err(|e| error(runner.admission, "read SSH peer input", e))
+        };
         let tools = output(runner, "td-ssh")?;
-        let ssh = read(&child(&tools, "bin/td-ssh")?)?;
-        let keygen_path = child(&tools, "bin/td-ssh-keygen")?;
+        let ssh = read(&child(runner.admission, &tools, "bin/td-ssh")?)?;
+        let keygen_path = child(runner.admission, &tools, "bin/td-ssh-keygen")?;
         let keygen = read(&keygen_path)?;
-        let netd = read(&child(&output(runner, "td-netd")?, "bin/td-netd")?)?;
-        let private = child(root, "metadata")?;
-        let public_key = keypair(&keygen_path, &private)?;
+        let netd = read(&child(
+            runner.admission,
+            &output(runner, "td-netd")?,
+            "bin/td-netd",
+        )?)?;
+        let private = child(runner.admission, root, "metadata")?;
+        let public_key = keypair(runner.admission, &keygen_path, &private)?;
         let secret = read(&private)?;
         let dir = |name| Entry {
             name,
             mode: 0o755,
             kind: Kind::Directory,
         };
-        let archive = td_engine::cpio::build(&[
-            dir("root"),
-            dir("etc"),
-            dir("run"),
-            dir("sys"),
-            dir("proc"),
-            file("peer-init", 0o755, INIT),
-            file("root/account", 0o644, account.as_bytes()),
-            file("bin/td-ssh", 0o755, &ssh),
-            file("bin/td-ssh-keygen", 0o755, &keygen),
-            file("bin/td-netd", 0o755, &netd),
-            file("root/metadata", 0o600, &secret),
-            file("etc/passwd", 0o644, b"root:x:0:0:root:/root:/bin/sh\n"),
-        ])?;
-        let initrd = child(root, "peer.cpio")?;
-        let mut input = fs::File::open(base).map_err(|e| error("open diskless initramfs", e))?;
+        let archive = super::super::fixture_archive(
+            runner.admission,
+            &[
+                dir("root"),
+                dir("etc"),
+                dir("run"),
+                dir("sys"),
+                dir("proc"),
+                file("peer-init", 0o755, INIT),
+                file("root/account", 0o644, account.as_bytes()),
+                file("bin/td-ssh", 0o755, &ssh),
+                file("bin/td-ssh-keygen", 0o755, &keygen),
+                file("bin/td-netd", 0o755, &netd),
+                file("root/metadata", 0o600, &secret),
+                file("etc/passwd", 0o644, b"root:x:0:0:root:/root:/bin/sh\n"),
+            ],
+        )?;
+        let initrd = child(runner.admission, root, "peer.cpio")?;
+        let mut input = fs::File::open(base)
+            .map_err(|e| error(runner.admission, "open diskless initramfs", e))?;
         let mut dest = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .mode(0o600)
             .open(&initrd)
-            .map_err(|e| error("create private client archive", e))?;
-        let len = io::copy(&mut input, &mut dest).map_err(|e| error("copy client initramfs", e))?;
+            .map_err(|e| error(runner.admission, "create private client archive", e))?;
+        let len = io::copy(&mut input, &mut dest)
+            .map_err(|e| error(runner.admission, "copy client initramfs", e))?;
         super::super::append_initramfs(
+            runner.admission,
             &initrd,
-            usize::try_from(len).map_err(|e| error("client archive size", e))?,
+            usize::try_from(len).map_err(|e| error(runner.admission, "client archive size", e))?,
             &archive,
         )?;
         if let Some((_, baked)) = cloud {
             let fixture = output(runner, "td-cloud-fixture")?;
-            let binary = read(&child(&fixture, "bin/td-cloud-fixture")?)?;
+            let binary = read(&child(runner.admission, &fixture, "bin/td-cloud-fixture")?)?;
             let provisioned = read(baked)?;
-            let extra = td_engine::cpio::build(&[
-                file("cloud-init", 0o755, CLOUD_INIT),
-                file("bin/td-cloud-fixture", 0o755, &binary),
-                file("root/metadata.pub", 0o644, public_key.as_bytes()),
-                file("root/provisioned", 0o600, &provisioned),
-            ])?;
+            let extra = super::super::fixture_archive(
+                runner.admission,
+                &[
+                    file("cloud-init", 0o755, CLOUD_INIT),
+                    file("bin/td-cloud-fixture", 0o755, &binary),
+                    file("root/metadata.pub", 0o644, public_key.as_bytes()),
+                    file("root/provisioned", 0o600, &provisioned),
+                ],
+            )?;
             let offset = dest
                 .metadata()
-                .map_err(|e| error("stat peer archive", e))?
+                .map_err(|e| error(runner.admission, "stat peer archive", e))?
                 .len();
             super::super::append_initramfs(
+                runner.admission,
                 &initrd,
-                usize::try_from(offset).map_err(|e| error("peer archive size", e))?,
+                usize::try_from(offset)
+                    .map_err(|e| error(runner.admission, "peer archive size", e))?,
                 &extra,
             )?;
         }
@@ -289,52 +310,74 @@ impl Peer {
     ) -> Result<Self, String> {
         let archive = {
             let payload = payload(runner.admission)?;
-            td_engine::cpio::build(&[file("root/session-payload", 0o400, &payload)])?
+            super::super::fixture_archive(
+                runner.admission,
+                &[file("root/session-payload", 0o400, &payload)],
+            )?
         };
         let mut peer = Self::prepare(runner, root, account, None)?;
-        peer.append_archive(&archive)?;
+        peer.append_archive(runner.admission, &archive)?;
         drop(archive);
         peer.session_marker = Some("TD-PEER-REKEY-COPY-OK");
         if let Some(baked) = baked {
-            let read =
-                |path: &Path| fs::read(path).map_err(|e| error("read stock SSH peer input", e));
-            let ssh = read(&child(&output(runner, "openssh-x86-64")?, "bin/ssh")?)?;
+            let read = |path: &Path| {
+                fs::read(path).map_err(|e| error(runner.admission, "read stock SSH peer input", e))
+            };
+            let ssh = read(&child(
+                runner.admission,
+                &output(runner, "openssh-x86-64")?,
+                "bin/ssh",
+            )?)?;
             let glibc = child(
+                runner.admission,
                 &output(runner, "glibc-x86-64")?,
                 crate::checks::rust_toolchain::GLIBC_STAGE,
             )?;
-            let loader = read(&child(&glibc, "lib/ld-linux-x86-64.so.2")?)?;
-            let libc = read(&child(&glibc, "lib/libc.so.6")?)?;
+            let loader = read(&child(
+                runner.admission,
+                &glibc,
+                "lib/ld-linux-x86-64.so.2",
+            )?)?;
+            let libc = read(&child(runner.admission, &glibc, "lib/libc.so.6")?)?;
             let secret = read(baked)?;
-            peer.append_archive(&td_engine::cpio::build(&[
-                file("run/openssh", 0o755, &ssh),
-                file("run/ld-linux-x86-64.so.2", 0o755, &loader),
-                file("run/libc.so.6", 0o755, &libc),
-                file("root/provisioned", 0o600, &secret),
-            ])?)?;
+            peer.append_archive(
+                runner.admission,
+                &super::super::fixture_archive(
+                    runner.admission,
+                    &[
+                        file("run/openssh", 0o755, &ssh),
+                        file("run/ld-linux-x86-64.so.2", 0o755, &loader),
+                        file("run/libc.so.6", 0o755, &libc),
+                        file("root/provisioned", 0o600, &secret),
+                    ],
+                )?,
+            )?;
             peer.session_marker = Some("TD-PEER-OPENSSH-REKEY-COPY-OK");
         }
         Ok(peer)
     }
 
-    fn append_archive(&self, archive: &[u8]) -> Result<(), String> {
+    fn append_archive(&self, admission: &Alloc, archive: &[u8]) -> Result<(), String> {
         let len = fs::metadata(&self.initrd)
-            .map_err(|e| error("stat peer archive", e))?
+            .map_err(|e| error(admission, "stat peer archive", e))?
             .len();
         super::super::append_initramfs(
+            admission,
             &self.initrd,
-            usize::try_from(len).map_err(|e| error("peer archive size", e))?,
+            usize::try_from(len).map_err(|e| error(admission, "peer archive size", e))?,
             archive,
         )
     }
 
     fn spawn(
         &self,
+        admission: &Alloc,
         vmm: &Path,
         append: &str,
         link: UnixDatagram,
     ) -> Result<(UnixStream, Guest), String> {
-        let (serial, guest) = UnixStream::pair().map_err(|e| error("create client console", e))?;
+        let (serial, guest) =
+            UnixStream::pair().map_err(|e| error(admission, "create client console", e))?;
         let child = Guest(
             Command::new(vmm)
                 .arg(&self.kernel)
@@ -343,26 +386,29 @@ impl Peer {
                 .stdin(Stdio::from(OwnedFd::from(link)))
                 .stdout(Stdio::from(OwnedFd::from(guest)))
                 .spawn()
-                .map_err(|e| error("start SSH client guest", e))?,
+                .map_err(|e| error(admission, "start SSH client guest", e))?,
         );
         Ok((serial, child))
     }
 
     pub(super) fn serve(
         &self,
+        admission: &Alloc,
         vmm: &Path,
         link: &UnixDatagram,
         provider: &str,
     ) -> Result<Service, String> {
-        let args = line(format_args!(
-            "console=ttyS0 panic=1 rdinit=/cloud-init provider={provider}"
-        ))?;
+        let args = line(
+            admission,
+            format_args!("console=ttyS0 panic=1 rdinit=/cloud-init provider={provider}"),
+        )?;
         let link = link
             .try_clone()
-            .map_err(|e| error("clone Ethernet endpoint", e))?;
-        let (mut serial, guest) = self.spawn(vmm, &args, link)?;
+            .map_err(|e| error(admission, "clone Ethernet endpoint", e))?;
+        let (mut serial, guest) = self.spawn(admission, vmm, &args, link)?;
         let start = Instant::now();
         observe(
+            admission,
             &mut serial,
             &["TD-CLOUD-PEER-LISTENING"],
             End::Cut,
@@ -379,17 +425,26 @@ impl Peer {
 
     pub(super) fn login(
         &self,
+        admission: &Alloc,
         vmm: &Path,
         link: UnixDatagram,
         key: &Fingerprint,
     ) -> Result<(), String> {
-        let (mut serial, mut child) =
-            self.spawn(vmm, "console=ttyS0 panic=1 rdinit=/peer-init", link)?;
-        let key = std::str::from_utf8(key).map_err(|e| error("server fingerprint", e))?;
-        let expected = line(format_args!("TD-PEER-HOSTKEY {key}"))?;
+        let key =
+            std::str::from_utf8(key).map_err(|e| error(admission, "server fingerprint", e))?;
+        let mut buffer = [0; "TD-PEER-HOSTKEY ".len() + super::super::SHA256_FINGERPRINT_LEN];
+        let expected =
+            td_engine::allocation::format_into(&mut buffer, format_args!("TD-PEER-HOSTKEY {key}"))
+                .map_err(|_| String::new())?;
+        let (mut serial, mut child) = self.spawn(
+            admission,
+            vmm,
+            "console=ttyS0 panic=1 rdinit=/peer-init",
+            link,
+        )?;
         let start = Instant::now();
         let timeout = super::super::boot_timeout();
-        let basic = ["TD-PEER-LOGIN-OK", &expected, "TD-PEER-STRANGER-REFUSED"];
+        let basic = ["TD-PEER-LOGIN-OK", expected, "TD-PEER-STRANGER-REFUSED"];
         let [login, key, refusal] = basic;
         let published = [
             login,
@@ -401,6 +456,7 @@ impl Peer {
             self.session_marker.unwrap_or_default(),
         ];
         observe(
+            admission,
             &mut serial,
             if self.session_marker.is_some() {
                 &published
@@ -412,12 +468,40 @@ impl Peer {
             timeout,
             super::Checks::Fixture(None),
         )?;
-        child.wait_reset(start, timeout)
+        child.wait_reset(admission, start, timeout)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn fixture_path_keeps_valid_bytes_and_refuses_without_storage() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+        use td_engine::allocation::{with_reservation_limit, Alloc};
+        with_reservation_limit(0, || {
+            let parent = Path::new("/oracle/work");
+            let one = Alloc::new(1);
+            assert_eq!(
+                super::child(&one, parent, "peer").unwrap(),
+                Path::new("/oracle/work/peer")
+            );
+            assert_eq!(super::child(&one, parent, "peer").unwrap_err(), "");
+            let binary = Path::new(OsStr::from_bytes(b"/oracle/\xff/"));
+            assert_eq!(super::child(&one, binary, "peer").unwrap_err(), "");
+            assert_eq!(
+                super::child(&Alloc::new(1), binary, "peer")
+                    .unwrap()
+                    .as_os_str()
+                    .as_bytes(),
+                b"/oracle/\xff/peer"
+            );
+            assert_eq!(
+                super::child(&Alloc::new(1), Path::new(""), "peer").unwrap(),
+                Path::new("peer")
+            );
+        });
+    }
     #[test]
     fn the_transfer_crosses_the_rekey_limit_and_shows_a_moved_block() {
         use td_engine::allocation::{with_reservation_limit, Alloc};
@@ -438,13 +522,15 @@ mod tests {
         use crate::checks::qemu_boot::release_delivery::fixture_temp::TempDir;
         use td_engine::allocation::{with_reservation_limit, Alloc};
         let root = TempDir::new("peer-storage-refusal").unwrap();
-        let denied = Alloc::new(0);
-        let mut runner = crate::check_runner::shared_test_runner(root.path());
-        runner.admission = &denied;
-        let result = with_reservation_limit(0, || {
-            super::Peer::published(&runner, root.path(), "td", None)
-        });
-        assert_eq!(result.err(), Some(String::new()));
-        assert_eq!(root.path().read_dir().unwrap().count(), 0);
+        for attempts in 0..=1 {
+            let denied = Alloc::new(attempts);
+            let mut runner = crate::check_runner::shared_test_runner(root.path());
+            runner.admission = &denied;
+            let result = with_reservation_limit(0, || {
+                super::Peer::published(&runner, root.path(), "td", None)
+            });
+            assert_eq!(result.err(), Some(String::new()));
+            assert_eq!(root.path().read_dir().unwrap().count(), 0);
+        }
     }
 }

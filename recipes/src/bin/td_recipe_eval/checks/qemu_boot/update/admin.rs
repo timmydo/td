@@ -6,6 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use td_engine::allocation::Alloc;
 
 mod local;
 pub(crate) mod public;
@@ -256,10 +257,7 @@ fn shutdown(mut guest: Guest) -> Result<()> {
     }
 }
 
-pub(crate) fn from_checkout(
-    admission: &td_engine::allocation::Alloc,
-    builder: &Path,
-) -> Result<()> {
+pub(crate) fn from_checkout(admission: &Alloc, builder: &Path) -> Result<()> {
     let failed = |e: std::io::Error| {
         td_engine::allocation::format_in(admission, format_args!("native-admin-update: {e}"))
             .unwrap_or_default()
@@ -274,10 +272,7 @@ pub(crate) fn from_checkout(
     checkout_status(admission, status)
 }
 
-fn checkout_status(
-    admission: &td_engine::allocation::Alloc,
-    status: std::process::ExitStatus,
-) -> Result<()> {
+fn checkout_status(admission: &Alloc, status: std::process::ExitStatus) -> Result<()> {
     use crate::check_runner::{command_diagnostic, HOST_GAP, PROVENANCE_REJECTED};
     match status.code() {
         Some(0) => Ok(()),
@@ -310,7 +305,7 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -
     let identity = boot::RunVolume::generate_root_owned(PathBuf::from(
         runner.builder_command().get_program(),
     ))?;
-    let selector = boot::provision_selector(&template, work, &identity)?;
+    let selector = boot::provision_selector(runner.admission, &template, work, &identity)?;
     let volume = work.join("volume.btrfs");
     boot::create_persistent_volume_layout(
         &deployment,
@@ -338,7 +333,8 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -
     };
     let deadline = Instant::now() + options.timeout;
     let result = (|| {
-        let mut guest = super::native::Desktop::boot(vmm, &options, 1, deadline, |_| Ok(()))?;
+        let mut guest =
+            super::native::Desktop::boot(runner.admission, vmm, &options, 1, deadline, |_| Ok(()))?;
         guest.command("mkdir -p /var/home/tester/.td-admin-oracle && chmod 700 /var/home/tester/.td-admin-oracle && cp /run/td-volume/td/admin-fixture/client /var/home/tester/.td-admin-oracle/client && chmod 700 /var/home/tester/.td-admin-oracle/client")?;
         local::run(&mut guest, work)?;
         let lines = guest.command(&format!("{CLIENT} exercise"))?;
@@ -364,7 +360,8 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -
         println!("TD-ADMIN-PUBLIC-LINE");
         guest.send(&format!("{CLIENT} reboot"))?;
         shutdown(guest)?;
-        let mut guest = super::native::Desktop::boot(vmm, &options, 2, deadline, |_| Ok(()))?;
+        let mut guest =
+            super::native::Desktop::boot(runner.admission, vmm, &options, 2, deadline, |_| Ok(()))?;
         let cmdline = guest.scalar("cat /proc/cmdline", |line| super::kernel_id(line).is_some())?;
         if super::kernel_id(&cmdline) != Some(first.as_str()) {
             return Err("downloaded candidate did not boot".into());
@@ -376,6 +373,7 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -
         shutdown(guest)?;
         for (pass, remaining) in [(3, 2), (4, 1), (5, 0)] {
             super::native::Desktop::spawn(
+                runner.admission,
                 vmm,
                 &options,
                 pass,
@@ -385,9 +383,10 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -
             .failed_boot(&second, remaining)?;
         }
         let mut evidence = super::RollbackEvidence::default();
-        let guest = super::native::Desktop::boot(vmm, &options, 6, deadline, |line| {
-            evidence.observe(line, &second, &first, true)
-        })?;
+        let guest =
+            super::native::Desktop::boot(runner.admission, vmm, &options, 6, deadline, |line| {
+                evidence.observe(line, &second, &first, true)
+            })?;
         evidence.finish(true)?;
         guest.stop()?;
         println!("PASS: native-admin-update: local H approval, status-only primary account and U, guest SSH update, expiry, interrupted HTTP/cache resume, root rotation/rollback refusal, default reboot, health and automatic rollback");

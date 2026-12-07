@@ -42,6 +42,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+use td_engine::allocation::Alloc;
 
 use crate::check_runner::{is_executable, RecipeCheckRunner};
 
@@ -816,6 +817,7 @@ struct FirefoxAudioEvidence {
 }
 
 fn kernel_probe(
+    admission: &Alloc,
     vmm: &Path,
     images: (PathBuf, PathBuf),
     memory: &str,
@@ -833,6 +835,7 @@ fn kernel_probe(
         command.arg("--disk-ro").arg(path);
     }
     native_console::boot_to_marker(
+        admission,
         command,
         marker,
         boot_timeout(),
@@ -841,16 +844,30 @@ fn kernel_probe(
 }
 
 pub(crate) fn run_kernel(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
-    kernel_probe(vmm, build_kernel(runner)?, "256", None, MARKER)?;
+    kernel_probe(
+        runner.admission,
+        vmm,
+        build_kernel(runner)?,
+        "256",
+        None,
+        MARKER,
+    )?;
     println!("PASS: the kernel ran its td-sh initramfs ({MARKER})");
     Ok(())
 }
 
 pub(crate) fn run_erofs(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
     let scratch = release_delivery::fixture_temp::TempDir::new_in(runner.scratch_dir(), "erofs")
-        .map_err(|e| native_console::error("create EROFS fixture", e))?;
+        .map_err(|e| native_console::error(runner.admission, "create EROFS fixture", e))?;
     let disk = build_probe_image(runner, scratch.path())?;
-    kernel_probe(vmm, build_kernel(runner)?, "256", Some(&disk), EROFS_MARKER)?;
+    kernel_probe(
+        runner.admission,
+        vmm,
+        build_kernel(runner)?,
+        "256",
+        Some(&disk),
+        EROFS_MARKER,
+    )?;
     println!("PASS: td-sh read the sentinel from the read-only EROFS disk ({EROFS_MARKER})");
     Ok(())
 }
@@ -878,7 +895,8 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
     // its guest root does not own.
     let identity =
         RunVolume::generate_root_owned(PathBuf::from(runner.builder_command().get_program()))?;
-    let init_cpio = provision_selector(&selector, runner.scratch_dir(), &identity)?;
+    let init_cpio =
+        provision_selector(runner.admission, &selector, runner.scratch_dir(), &identity)?;
     let volume = runner.scratch_dir().join("system-volume.btrfs");
     let fixture = create_persistent_volume_layout(
         &deployment,
@@ -924,6 +942,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
         false,
     )?;
     validate_system_boot(
+        runner.admission,
         "simpledrm",
         &first,
         PersistencePhase::Write,
@@ -931,7 +950,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
         "install",
         SelectionExpectation::Current,
     )?;
-    validate_firefox_input(&first, true)?;
+    validate_firefox_input(runner.admission, &first, true)?;
     validate_firefox_seccomp_audit(&first, false)?;
     require_selected_deployment(
         &first,
@@ -985,6 +1004,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
         return Err("reordered system boot did not resolve its UUID on /dev/vdb".into());
     }
     validate_system_boot(
+        runner.admission,
         "simpledrm",
         &healthy_candidate,
         PersistencePhase::Read,
@@ -1033,6 +1053,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
         false,
     )?;
     validate_system_boot(
+        runner.admission,
         "simpledrm",
         &stable_candidate,
         PersistencePhase::Read,
@@ -1081,6 +1102,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
         false,
     )?;
     validate_system_boot(
+        runner.admission,
         "simpledrm",
         &seccomp_audit,
         PersistencePhase::Read,
@@ -1088,7 +1110,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
         "outer-seccomp audit",
         SelectionExpectation::Current,
     )?;
-    validate_firefox_input(&seccomp_audit, false)?;
+    validate_firefox_input(runner.admission, &seccomp_audit, false)?;
     validate_firefox_seccomp_audit(&seccomp_audit, true)?;
     require_selected_deployment(
         &seccomp_audit,
@@ -1139,6 +1161,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
         false,
     )?;
     validate_system_boot(
+        runner.admission,
         "simpledrm",
         &failure_install,
         PersistencePhase::Write,
@@ -1232,6 +1255,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
         false,
     )?;
     validate_system_boot(
+        runner.admission,
         "simpledrm",
         &automatic_rollback,
         PersistencePhase::Read,
@@ -1270,6 +1294,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
         false,
     )?;
     validate_system_boot(
+        runner.admission,
         "simpledrm",
         &stable_rollback,
         PersistencePhase::Read,
@@ -1332,6 +1357,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
         false,
     )?;
     validate_system_boot(
+        runner.admission,
         "simpledrm",
         &fallback,
         PersistencePhase::None,
@@ -1520,14 +1546,16 @@ impl SystemMachine<'_> {
         plan: BootPlan<'_>,
         scratch: &Path,
     ) -> Result<BootResult, String> {
+        let admission = self.runner.admission;
         if !feed::serves(true, plan.extra_append) {
-            return native_live::boot(self.vmm, source, plan, boot_timeout(), None);
+            return native_live::boot(admission, self.vmm, source, plan, boot_timeout(), None);
         }
         let root = release_delivery::fixture_temp::TempDir::new_in(scratch, "system-feed")
-            .map_err(|e| native_console::error("create system feed fixture", e))?;
+            .map_err(|e| native_console::error(admission, "create system feed fixture", e))?;
         let (_peer, link) = feed::native::start(self.runner, self.vmm, self.mkfs, root.path())?;
         let tokens = feed::append(plan.extra_append, feed::native::ENDPOINT);
         native_live::boot(
+            admission,
             self.vmm,
             source,
             BootPlan {
@@ -1677,7 +1705,11 @@ fn validate_failed_target_boot(result: &BootResult, ordinal: &str) -> Result<(),
     Ok(())
 }
 
-fn validate_firefox_input(result: &BootResult, expect_audio_capture: bool) -> Result<(), String> {
+fn validate_firefox_input(
+    admission: &Alloc,
+    result: &BootResult,
+    expect_audio_capture: bool,
+) -> Result<(), String> {
     for (seen, marker, description) in [
         (
             result.evidence.td_terminal_authority_armed,
@@ -1817,12 +1849,18 @@ fn validate_firefox_input(result: &BootResult, expect_audio_capture: bool) -> Re
             ));
         }
     }
-    firefox_audio_outcome(&result.firefox_audio, expect_audio_capture, &result.console)
+    firefox_audio_outcome(
+        admission,
+        &result.firefox_audio,
+        expect_audio_capture,
+        &result.console,
+    )
 }
 
 /// The WAV oracle's verdict as the input boot needs it: verified, and at the
 /// level the volume keys left, exactly when it was requested.
 fn firefox_audio_outcome(
+    admission: &Alloc,
     audio: &FirefoxAudioCapture,
     expect_audio_capture: bool,
     console: &str,
@@ -1846,7 +1884,7 @@ fn firefox_audio_outcome(
                 audio.right_transient_runs
             );
             // Printed first, so a level that fails keeps the other measurements.
-            firefox_audio_keyed_level(audio.left_ac_rms, audio.right_ac_rms)?;
+            firefox_audio_keyed_level(admission, audio.left_ac_rms, audio.right_ac_rms)?;
         }
         (FirefoxAudioCapture::Invalid(error), _) => {
             return Err(format!(
@@ -1929,6 +1967,7 @@ enum IdentityPhase {
 }
 
 fn validate_system_boot(
+    admission: &Alloc,
     expected_driver: &str,
     result: &BootResult,
     persistence: PersistencePhase,
@@ -2501,15 +2540,17 @@ fn validate_system_boot(
         ));
     }
     if !result.evidence.td_agent_workspace {
-        return Err(td_engine::allocation::format(format_args!(
+        return Err(td_engine::allocation::format_in(admission, format_args!(
             "workspace account oracle ({TD_AGENT_WORKSPACE_MARKER}) is absent: inspect /var/log/svc/agent-workspace-evidence.log and /var/log/svc/workspace-intake.log; last serial output:\n{}",
-            tail(&result.console, 80)
+            ConsoleLines(last_lines(&result.console, 80))
         )).unwrap_or_default());
     }
     if !result.evidence.td_sandbox_account {
         // Refused, the complaint is empty, which still fails the boot.
-        return Err(td_engine::allocation::format(format_args!(
-            "the {ordinal} boot reached the greeter, but the sandbox account marker \
+        return Err(td_engine::allocation::format_in(
+            admission,
+            format_args!(
+                "the {ordinal} boot reached the greeter, but the sandbox account marker \
              ({TD_SANDBOX_ACCOUNT_MARKER:?}) was absent — td-sandbox's create, share, network, \
              adopt or delete through root's workspace intake, the commands run as the \
              sandbox's own account with its granted directory executable and nothing else of \
@@ -2519,8 +2560,9 @@ fn validate_system_boot(
              \"Workspace launch intake\"; \
              td-sandbox/DESIGN.md); a failure after the intake answered is in \
              /var/log/svc/workspace-intake.log. Last serial output:\n{}",
-            tail(&result.console, 80)
-        ))
+                ConsoleLines(last_lines(&result.console, 80))
+            ),
+        )
         .unwrap_or_default());
     }
     if !result.evidence.td_firefox_content {
@@ -2928,6 +2970,7 @@ pub(crate) fn run_session(runner: &RecipeCheckRunner) -> Result<(), String> {
         bzimage.display(), init_cpio.display(), disk.display()
     );
     let result = boot(
+        runner.admission,
         &qemu,
         &bzimage,
         &init_cpio,
@@ -2958,7 +3001,7 @@ pub(crate) fn run_session(runner: &RecipeCheckRunner) -> Result<(), String> {
         "   [qemu-boot-session] elapsed: {:.2}s",
         result.elapsed.as_secs_f64()
     );
-    validate_session_boot(&result)?;
+    validate_session_boot(runner.admission, &result)?;
     check_persistent_volume(&btrfs, &disk)?;
     println!(
         "PASS: one system session proves firstboot identity, immutable root, \
@@ -3088,11 +3131,14 @@ pub(crate) fn run_audio(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), St
     let (bzimage, init_cpio, disk, _btrfs) = build_persistent_system(runner)?;
     let captures =
         release_delivery::fixture_temp::TempDir::new_in(runner.scratch_dir(), "native-audio")
-            .map_err(|e| native_console::error("create native audio captures", e))?;
-    let primary_wav = native_server::child(captures.path(), "primary.wav")?;
-    let secondary_wav = native_server::child(captures.path(), "secondary.wav")?;
+            .map_err(|e| {
+                native_console::error(runner.admission, "create native audio captures", e)
+            })?;
+    let primary_wav = native_server::child(runner.admission, captures.path(), "primary.wav")?;
+    let secondary_wav = native_server::child(runner.admission, captures.path(), "secondary.wav")?;
     let steps = audio_switch_steps();
     let result = native_live::Monitor::Native(vmm).boot(
+        runner.admission,
         BootSource::Direct {
             kernel: &bzimage,
             initramfs: &init_cpio,
@@ -3358,11 +3404,14 @@ pub(crate) fn run_audio_hotplug(runner: &RecipeCheckRunner, vmm: &Path) -> Resul
     let (bzimage, init_cpio, disk, _btrfs) = build_persistent_system(runner)?;
     let captures =
         release_delivery::fixture_temp::TempDir::new_in(runner.scratch_dir(), "native-hotplug")
-            .map_err(|e| native_console::error("create native hotplug captures", e))?;
-    let primary_wav = native_server::child(captures.path(), "boot.wav")?;
-    let secondary_wav = native_server::child(captures.path(), "removable.wav")?;
+            .map_err(|e| {
+                native_console::error(runner.admission, "create native hotplug captures", e)
+            })?;
+    let primary_wav = native_server::child(runner.admission, captures.path(), "boot.wav")?;
+    let secondary_wav = native_server::child(runner.admission, captures.path(), "removable.wav")?;
     let steps = audio_hotplug_steps();
     let result = native_live::Monitor::Native(vmm).boot(
+        runner.admission,
         BootSource::Direct {
             kernel: &bzimage,
             initramfs: &init_cpio,
@@ -3437,8 +3486,9 @@ pub(crate) fn run_audio_hotplug(runner: &RecipeCheckRunner, vmm: &Path) -> Resul
     Ok(())
 }
 
-fn validate_session_boot(result: &BootResult) -> Result<(), String> {
+fn validate_session_boot(admission: &Alloc, result: &BootResult) -> Result<(), String> {
     validate_system_boot(
+        admission,
         "virtio_gpu",
         result,
         PersistencePhase::None,
@@ -3490,6 +3540,7 @@ pub(crate) fn run_net(runner: &RecipeCheckRunner) -> Result<(), String> {
     let wait_token = autotest_wait_token(boot_timeout());
     let tokens = format!("{AUTOTEST_CMDLINE_TOKEN} {wait_token} {NETTEST_CMDLINE_TOKEN}");
     let result = boot(
+        runner.admission,
         &qemu,
         &bzimage,
         &init_cpio,
@@ -3618,7 +3669,14 @@ pub(crate) fn run_net(runner: &RecipeCheckRunner) -> Result<(), String> {
 }
 
 pub(crate) fn run_kexec(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
-    let result = kernel_probe(vmm, build_spike(runner)?, "512", None, KEXEC_STAGE2_MARKER)?;
+    let result = kernel_probe(
+        runner.admission,
+        vmm,
+        build_spike(runner)?,
+        "512",
+        None,
+        KEXEC_STAGE2_MARKER,
+    )?;
     if !result
         .console
         .lines()
@@ -3626,6 +3684,7 @@ pub(crate) fn run_kexec(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), St
         .any(|l| reports_marker(l, KEXEC_STAGE1_MARKER))
     {
         return Err(native_console::error(
+            runner.admission,
             "missing outer kernel marker before handoff",
             KEXEC_STAGE1_MARKER,
         ));
@@ -3846,7 +3905,8 @@ fn build_persistent_system(
     let (mkfs, btrfs) = build_btrfs_tools(runner)?;
     let seccomp_probe = build_td_jail_seccomp_probe(runner)?;
     let identity = RunVolume::generate()?;
-    let initramfs = provision_selector(&selector, runner.scratch_dir(), &identity)?;
+    let initramfs =
+        provision_selector(runner.admission, &selector, runner.scratch_dir(), &identity)?;
     let volume = runner.scratch_dir().join("system-volume.btrfs");
     create_persistent_volume_layout(
         &deployment,
@@ -3993,7 +4053,7 @@ pub(crate) fn create_release_volume(
 enum VolumeLayout<'a> {
     Desktop {
         keys: &'a Path,
-        admission: &'a td_engine::allocation::Alloc,
+        admission: &'a Alloc,
     },
     Basic,
     Admin(PathBuf),
@@ -4427,11 +4487,13 @@ fn volume_uuid(bytes: [u8; 16]) -> String {
 /// manifest — appending before that check would invalidate it, and appending
 /// after is what makes the boot artifact this run's rather than the recipe's.
 pub(crate) fn provision_selector(
+    admission: &Alloc,
     selector: &VerifiedSelector,
     destination_dir: &Path,
     identity: &RunVolume,
 ) -> Result<PathBuf, String> {
     provision_selector_as(
+        admission,
         selector,
         destination_dir,
         SelectorRole::Installed(identity.uuid()),
@@ -4455,10 +4517,11 @@ pub(crate) fn stage_stock_selector_template(
 /// Install media boot the deployment they carry (td-install/MEDIA.md "Live
 /// boot"): the live marker, and no volume identity.
 pub(crate) fn provision_live_selector(
+    admission: &Alloc,
     selector: &VerifiedSelector,
     destination_dir: &Path,
 ) -> Result<PathBuf, String> {
-    provision_selector_as(selector, destination_dir, SelectorRole::Live)
+    provision_selector_as(admission, selector, destination_dir, SelectorRole::Live)
 }
 
 /// What a provisioned selector boots.
@@ -4471,6 +4534,7 @@ enum SelectorRole<'a> {
 }
 
 fn provision_selector_as(
+    admission: &Alloc,
     selector: &VerifiedSelector,
     destination_dir: &Path,
     role: SelectorRole,
@@ -4479,25 +4543,39 @@ fn provision_selector_as(
         SelectorRole::Installed(_) => "selector-initramfs-trusted.cpio",
         SelectorRole::Live => "selector-initramfs-live.cpio",
     };
-    let provisioned = destination_dir.join(filename);
+    let provisioned = fixture_path(admission, destination_dir, filename)?;
+    let archive = selector_identity_archive(admission, role)?;
     match fs::remove_file(&provisioned) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
-            return Err(format!(
-                "remove stale provisioned selector {}: {error}",
-                provisioned.display()
-            ))
+            return Err(td_engine::allocation::format_in(
+                admission,
+                format_args!(
+                    "remove stale provisioned selector {}: {error}",
+                    provisioned.display()
+                ),
+            )
+            .unwrap_or_default())
         }
     }
-    fs::copy(&selector.0, &provisioned).map_err(|e| {
-        format!(
-            "copy selector {} -> {}: {e}",
-            selector.0.display(),
-            provisioned.display()
+    let copied = fs::copy(&selector.0, &provisioned).map_err(|e| {
+        td_engine::allocation::format_in(
+            admission,
+            format_args!(
+                "copy selector {} -> {}: {e}",
+                selector.0.display(),
+                provisioned.display()
+            ),
         )
-    })?;
-    append_selector_identity(&provisioned, role)?;
+        .unwrap_or_default()
+    });
+    if let Err(error) =
+        copied.and_then(|_| append_selector_archive(admission, &provisioned, &archive))
+    {
+        let _ = fs::remove_file(&provisioned);
+        return Err(error);
+    }
     Ok(provisioned)
 }
 
@@ -4516,64 +4594,102 @@ fn provision_selector_as(
 /// The directory entries are emitted rather than assumed: neither phase of
 /// `build_initramfs_spec` creates `/etc`, and a missing parent is silent too —
 /// `filp_open` failing is `return 0` (`init/initramfs.c:394-396`).
-fn append_selector_identity(initramfs: &Path, role: SelectorRole) -> Result<(), String> {
-    use td_engine::cpio::{Entry, Kind};
-
+fn append_selector_archive(
+    admission: &Alloc,
+    initramfs: &Path,
+    archive: &[u8],
+) -> Result<(), String> {
     // The caller's copy came from a store output, and `fs::copy` preserves the
     // source's mode — which `copy_canonical` fixed at 0444 for a non-executable
     // file (`builder/src/main.rs:806-807`). So the copy is read-only and the
     // append below is EACCES for any non-root runner. Widened here rather than
     // at each caller because callers copy, and because a private scratch
     // file is the only thing this is ever handed.
-    let mode = fs::metadata(initramfs)
-        .map_err(|e| format!("stat staged initramfs {}: {e}", initramfs.display()))?
-        .permissions()
-        .mode();
-    fs::set_permissions(initramfs, fs::Permissions::from_mode(mode | 0o200)).map_err(|e| {
-        format!(
-            "make the staged initramfs {} writable: {e}",
-            initramfs.display()
+    let info = fs::metadata(initramfs).map_err(|e| {
+        td_engine::allocation::format_in(
+            admission,
+            format_args!("stat staged initramfs {}: {e}", initramfs.display()),
         )
+        .unwrap_or_default()
     })?;
+    let mode = info.permissions().mode();
+    fs::set_permissions(initramfs, fs::Permissions::from_mode(mode | 0o200)).map_err(|e| {
+        td_engine::allocation::format_in(
+            admission,
+            format_args!(
+                "make the staged initramfs {} writable: {e}",
+                initramfs.display()
+            ),
+        )
+        .unwrap_or_default()
+    })?;
+    let length = usize::try_from(info.len())
+        .map_err(|e| native_console::error(admission, "initramfs length", e))?;
+    append_initramfs(admission, initramfs, length, archive)
+}
 
-    let length = fs::metadata(initramfs)
-        .map_err(|e| format!("stat initramfs {}: {e}", initramfs.display()))?
-        .len();
-    let length = usize::try_from(length)
-        .map_err(|_| format!("initramfs {} is too large", initramfs.display()))?;
-
-    let uuid_line;
+fn selector_identity_archive(admission: &Alloc, role: SelectorRole) -> Result<Vec<u8>, String> {
+    use td_engine::cpio::{Entry, Kind};
+    let mut uuid_line = [0; 36 + 1];
     let (path, bytes): (&str, &[u8]) = match role {
         SelectorRole::Installed(uuid) => {
-            uuid_line = format!("{uuid}\n");
-            (td_boot_protocol::VOLUME_UUID_PATH, uuid_line.as_bytes())
+            let line = td_engine::allocation::format_into(&mut uuid_line, format_args!("{uuid}\n"))
+                .map_err(|_| String::new())?;
+            (td_boot_protocol::VOLUME_UUID_PATH, line.as_bytes())
         }
         SelectorRole::Live => (
             td_boot_protocol::LIVE_MEDIA_MARKER_PATH,
             td_boot_protocol::LIVE_MEDIA_MARKER,
         ),
     };
-    let mut entries = Vec::new();
-    for parent in path_parents(path) {
-        entries.push(Entry {
-            name: parent,
-            mode: 0o755,
-            kind: Kind::Directory,
-        });
-    }
-    entries.push(Entry {
-        name: path,
-        mode: 0o644,
-        kind: Kind::File(bytes),
-    });
-
-    append_initramfs(initramfs, length, &td_engine::cpio::build(&entries)?)
+    let mut parents = path_parents(path);
+    let (Some(top), Some(subdir), None) = (parents.next(), parents.next(), parents.next()) else {
+        return Err(native_console::error(
+            admission,
+            "unexpected selector path",
+            path,
+        ));
+    };
+    let dir = |name| Entry {
+        name,
+        mode: 0o755,
+        kind: Kind::Directory,
+    };
+    fixture_archive(
+        admission,
+        &[
+            dir(top),
+            dir(subdir),
+            Entry {
+                name: path,
+                mode: 0o644,
+                kind: Kind::File(bytes),
+            },
+        ],
+    )
 }
 
-fn append_initramfs(path: &Path, length: usize, archive: &[u8]) -> Result<(), String> {
+fn append_initramfs(
+    admission: &Alloc,
+    path: &Path,
+    length: usize,
+    archive: &[u8],
+) -> Result<(), String> {
     append_archive(path, length, archive).map_err(|e| {
-        td_engine::allocation::format(format_args!("append archive to {}: {e}", path.display()))
-            .unwrap_or_default()
+        td_engine::allocation::format_in(
+            admission,
+            format_args!("append archive to {}: {e}", path.display()),
+        )
+        .unwrap_or_default()
+    })
+}
+
+fn fixture_archive(
+    admission: &Alloc,
+    entries: &[td_engine::cpio::Entry<'_>],
+) -> Result<Vec<u8>, String> {
+    td_engine::cpio::build_prefixed(&[], entries, |bytes| {
+        td_engine::allocation::with_capacity_in(admission, bytes).map_err(|_| String::new())
     })
 }
 
@@ -4618,17 +4734,9 @@ fn fixture_path(
 /// Derived from the path rather than written beside it, so moving a member
 /// cannot leave the parent list behind — which the kernel would report by
 /// creating nothing at all.
-fn path_parents(path: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut at = 0usize;
-    while let Some(slash) = path.get(at..).and_then(|rest| rest.find('/')) {
-        at = at.saturating_add(slash);
-        if let Some(prefix) = path.get(..at) {
-            out.push(prefix);
-        }
-        at = at.saturating_add(1);
-    }
-    out
+fn path_parents(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/')
+        .filter_map(move |(at, _)| path.get(..at))
 }
 
 fn create_bootable_candidate(deployment: &Path, destination: &Path) -> Result<String, String> {
@@ -5133,6 +5241,7 @@ const SCREEN_INTERVAL: Duration = Duration::from_secs(1);
 /// until the plan's check accepts a capture.
 struct ScreenWatch<'a> {
     native: bool,
+    frame: Vec<u8>,
     expect: ScreenExpect<'a>,
     path: PathBuf,
     capture: PathBuf,
@@ -5149,9 +5258,18 @@ impl<'a> ScreenWatch<'a> {
         let capture = path.with_file_name("screen.ppm");
         Self {
             native: false,
+            capture,
+            ..Self::native(expect, path)
+        }
+    }
+
+    fn native(expect: ScreenExpect<'a>, path: PathBuf) -> Self {
+        Self {
+            native: true,
+            frame: Vec::new(),
             expect,
             path,
-            capture,
+            capture: PathBuf::new(),
             qmp: None,
             next: None,
             until: None,
@@ -5160,18 +5278,11 @@ impl<'a> ScreenWatch<'a> {
         }
     }
 
-    fn native(expect: ScreenExpect<'a>, path: PathBuf) -> Self {
-        Self {
-            native: true,
-            ..Self::new(expect, path)
-        }
-    }
-
     /// At most one capture per call, once `target` is seen. A capture that
     /// fails or differs is retried until the deadline, so a display still
     /// settling is not yet a failure, and a QEMU that died meanwhile is
     /// reported by its exit rather than by its socket.
-    fn poll(&mut self, target: bool) -> Result<(), String> {
+    fn poll(&mut self, admission: &Alloc, target: bool) -> Result<(), String> {
         if self.seen || !target {
             return Ok(());
         }
@@ -5187,37 +5298,49 @@ impl<'a> ScreenWatch<'a> {
             }
         };
         if now >= until {
-            return Err(format!(
-                "the display did not show {} within {}s of the marker{}",
-                self.expect.what,
-                SCREEN_TIMEOUT.as_secs(),
-                self.failure()
-            ));
+            let (prefix, detail) = self.failure();
+            return Err(td_engine::allocation::format_in(
+                admission,
+                format_args!(
+                    "the display did not show {} within {}s of the marker{prefix}{detail}",
+                    self.expect.what,
+                    SCREEN_TIMEOUT.as_secs(),
+                ),
+            )
+            .unwrap_or_else(|_| self.failed.take().unwrap_or_default()));
         }
         if self.next.is_some_and(|next| now < next) {
             return Ok(());
         }
+        if self.native {
+            native_console::frame_storage(admission, &mut self.frame)?;
+        }
         self.next = now.checked_add(SCREEN_INTERVAL);
-        match self.capture_matches(until) {
+        match self.capture_matches(admission, until) {
             // Only a capture judged within the deadline counts.
             Ok(matched) => {
                 self.seen = matched && Instant::now() < until;
+                if self.seen {
+                    self.frame = Vec::new();
+                }
                 self.failed = None;
             }
             Err(error) => {
                 self.qmp = None;
-                self.failed = Some(error);
+                if !error.is_empty() {
+                    self.failed = Some(error);
+                }
             }
         }
         Ok(())
     }
 
     /// One capture, its QMP I/O bounded by the watch's own deadline.
-    fn capture_matches(&mut self, until: Instant) -> Result<bool, String> {
+    fn capture_matches(&mut self, admission: &Alloc, until: Instant) -> Result<bool, String> {
         let deadline = qmp_deadline(QMP_IO_TIMEOUT)?.min(until);
         if self.native {
-            let frame = native_console::screen(&self.path, deadline)?;
-            return (self.expect.check)(update::ppm(&frame)?);
+            native_console::read_frame(admission, &self.path, deadline, &mut self.frame)?;
+            return (self.expect.check)(update::ppm(&self.frame)?);
         }
         if self.qmp.is_none() {
             self.qmp = Some(Qmp::connect_until(&self.path, deadline)?);
@@ -5238,10 +5361,10 @@ impl<'a> ScreenWatch<'a> {
     }
 
     /// The latest capture's failure, as a clause, if it failed.
-    fn failure(&self) -> String {
+    fn failure(&self) -> (&str, &str) {
         self.failed
-            .as_ref()
-            .map(|error| format!("; its last capture failed: {error}"))
+            .as_deref()
+            .map(|error| ("; its last capture failed: ", error))
             .unwrap_or_default()
     }
 }
@@ -5252,13 +5375,22 @@ impl<'a> ScreenWatch<'a> {
 /// so a non-UTF-8 serial byte can't empty the capture, and trimmed to the last CAP bytes so
 /// a flooding boot can't balloon memory or make the poll quadratic.
 fn boot(
+    admission: &Alloc,
     qemu: &str,
     bzimage: &Path,
     initramfs: &Path,
     plan: BootPlan<'_>,
     scratch_base: &Path,
 ) -> Result<BootResult, String> {
-    boot_with_timeout(qemu, bzimage, initramfs, plan, scratch_base, boot_timeout())
+    boot_with_timeout(
+        admission,
+        qemu,
+        bzimage,
+        initramfs,
+        plan,
+        scratch_base,
+        boot_timeout(),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -5309,6 +5441,7 @@ enum BootSource<'a> {
 }
 
 fn boot_with_timeout(
+    admission: &Alloc,
     qemu: &str,
     bzimage: &Path,
     initramfs: &Path,
@@ -5317,6 +5450,7 @@ fn boot_with_timeout(
     timeout: Duration,
 ) -> Result<BootResult, String> {
     boot_source(
+        admission,
         qemu,
         BootSource::Direct {
             kernel: bzimage,
@@ -5349,6 +5483,7 @@ fn announce_accel(accel: &crate::checks::accel::AccelPlan) {
 }
 
 fn boot_source(
+    admission: &Alloc,
     qemu: &str,
     source: BootSource<'_>,
     plan: BootPlan<'_>,
@@ -5836,7 +5971,7 @@ fn boot_source(
     let mut physical_input = qmp_path
         .clone()
         .filter(|_| plan.physical_input.is_some())
-        .map(PhysicalInputController::new);
+        .map(|path| PhysicalInputController::new(admission, path));
     let mut screen = plan
         .screen
         .zip(qmp_path.clone())
@@ -5884,6 +6019,9 @@ fn boot_source(
             if let Err(error) = controller.progress(&mut evidence) {
                 let _ = child.kill();
                 let _ = child.wait();
+                if error.is_empty() {
+                    return Err(error);
+                }
                 let console = String::from_utf8_lossy(&buf);
                 return Err(format!(
                     "drive staged Firefox physical input: {error}. Last serial output:\n{}",
@@ -5908,7 +6046,7 @@ fn boot_source(
             .as_mut()
             .filter(|_| !evidence.td_setup_script_complete)
         {
-            match controller.progress(&evidence) {
+            match controller.progress(admission, &evidence) {
                 Ok(true) => {
                     evidence.td_setup_script_complete = true;
                     restart_asked = Some(Instant::now());
@@ -5917,6 +6055,9 @@ fn boot_source(
                 Err(error) => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if error.is_empty() {
+                        return Err(error);
+                    }
                     let console = String::from_utf8_lossy(&buf);
                     return Err(format!(
                         "drive the installer wizard: {error}. Last compositor and setup \
@@ -5928,9 +6069,12 @@ fn boot_source(
             }
         }
         if let Some(watch) = screen.as_mut() {
-            if let Err(error) = watch.poll(evidence.target) {
+            if let Err(error) = watch.poll(admission, evidence.target) {
                 let _ = child.kill();
                 let _ = child.wait();
+                if error.is_empty() {
+                    return Err(error);
+                }
                 let console = String::from_utf8_lossy(&buf);
                 return Err(format!(
                     "{error}. Last serial output:\n{}",
@@ -6168,10 +6312,10 @@ fn boot_source(
         .as_ref()
         .filter(|watch| !watch.seen && (watch.until.is_some() || evidence.target))
     {
+        let (prefix, detail) = watch.failure();
         return Err(format!(
-            "{reason}; the display never showed {}{}. Last serial output:\n{}",
+            "{reason}; the display never showed {}{prefix}{detail}. Last serial output:\n{}",
             watch.expect.what,
-            watch.failure(),
             tail(&console, 80)
         ));
     }
@@ -6885,7 +7029,11 @@ fn validate_tone_shape(
 /// Whether the tone played at the level the volume keys left: each channel's
 /// AC RMS within `FIREFOX_AUDIO_KEYED_RMS_TOLERANCE` of the unity tone's
 /// times the cubic taper td-audio applies to its output.
-fn firefox_audio_keyed_level(left_ac_rms: f64, right_ac_rms: f64) -> Result<(), String> {
+fn firefox_audio_keyed_level(
+    admission: &Alloc,
+    left_ac_rms: f64,
+    right_ac_rms: f64,
+) -> Result<(), String> {
     let expected = FIREFOX_AUDIO_UNITY_AC_RMS * FIREFOX_AUDIO_KEYED_LEVEL.powi(3);
     let (low, high) = (
         expected * (1.0 - FIREFOX_AUDIO_KEYED_RMS_TOLERANCE),
@@ -6897,12 +7045,15 @@ fn firefox_audio_keyed_level(left_ac_rms: f64, right_ac_rms: f64) -> Result<(), 
     {
         return Ok(());
     }
-    Err(td_engine::allocation::format(format_args!(
-        "QEMU WAV per-channel AC RMS is {left_ac_rms:.1}/{right_ac_rms:.1}, not the \
+    Err(td_engine::allocation::format_in(
+        admission,
+        format_args!(
+            "QEMU WAV per-channel AC RMS is {left_ac_rms:.1}/{right_ac_rms:.1}, not the \
          {expected:.1} the volume keys' {:.0}% output plays a quarter-gain tone at \
          ({low:.1}-{high:.1})",
-        FIREFOX_AUDIO_KEYED_LEVEL * 100.0
-    ))
+            FIREFOX_AUDIO_KEYED_LEVEL * 100.0
+        ),
+    )
     .unwrap_or_default())
 }
 
@@ -8790,35 +8941,47 @@ fn terminal_clipboard_coordinates(
     ))
 }
 
-enum PhysicalSeat {
+enum PhysicalSeat<'a> {
     Qmp(Qmp),
-    Native(native_input::Seat),
+    Native {
+        admission: &'a Alloc,
+        seat: native_input::Seat,
+        frame: Vec<u8>,
+    },
 }
-impl PhysicalSeat {
+impl PhysicalSeat<'_> {
     fn key_chord_until(&mut self, keys: &[&str], end: Instant) -> Result<(), String> {
         match self {
             Self::Qmp(q) => q.key_chord_until(keys, end),
-            Self::Native(n) => n.key(keys, end),
+            Self::Native {
+                admission, seat: n, ..
+            } => n.key(admission, keys, end),
         }
     }
     fn move_absolute_until(&mut self, x: u16, y: u16, end: Instant) -> Result<(), String> {
         match self {
             Self::Qmp(q) => q.move_absolute_until(x, y, end),
-            Self::Native(n) => n.move_to(x, y, end),
+            Self::Native {
+                admission, seat: n, ..
+            } => n.move_to(admission, x, y, end),
         }
     }
     fn button_state_until(&mut self, button: &str, down: bool, end: Instant) -> Result<(), String> {
         match self {
             Self::Qmp(q) => q.button_state_until(button, down, end),
-            Self::Native(n) => n.button(button, down, end),
+            Self::Native {
+                admission, seat: n, ..
+            } => n.button(admission, button, down, end),
         }
     }
     fn button_until(&mut self, button: &str, end: Instant) -> Result<(), String> {
         match self {
             Self::Qmp(q) => q.button_until(button, end),
-            Self::Native(n) => {
-                n.button(button, true, end)?;
-                n.button(button, false, end)
+            Self::Native {
+                admission, seat: n, ..
+            } => {
+                n.button(admission, button, true, end)?;
+                n.button(admission, button, false, end)
             }
         }
     }
@@ -8830,8 +8993,11 @@ impl PhysicalSeat {
     ) -> Result<(), String> {
         match self {
             Self::Qmp(q) => q.capture_portal_frame_until(path, presentation, end),
-            Self::Native(_) => {
-                validate_portal_frame(&native_console::screen(path, end)?, presentation)
+            Self::Native {
+                admission, frame, ..
+            } => {
+                native_console::screen(admission, path, end, frame)?;
+                validate_portal_frame(frame, presentation)
             }
         }
     }
@@ -8892,10 +9058,11 @@ impl PhysicalSeat {
     }
 }
 
-struct PhysicalInputController {
+struct PhysicalInputController<'a> {
+    admission: &'a Alloc,
     boot_deadline: Option<Instant>,
     path: PathBuf,
-    qmp: Option<PhysicalSeat>,
+    qmp: Option<PhysicalSeat<'a>>,
     phase: PhysicalInputPhase,
     terminal_focus_floor: Option<u32>,
     clipboard_focus_retries: u8,
@@ -8905,9 +9072,10 @@ struct PhysicalInputController {
     volume_until: Option<Instant>,
 }
 
-impl PhysicalInputController {
-    fn new(path: PathBuf) -> Self {
+impl<'a> PhysicalInputController<'a> {
+    fn new(admission: &'a Alloc, path: PathBuf) -> Self {
         Self {
+            admission,
             path,
             qmp: None,
             boot_deadline: None,
@@ -8920,6 +9088,7 @@ impl PhysicalInputController {
     }
 
     fn progress(&mut self, evidence: &mut ConsoleEvidence) -> Result<(), String> {
+        let admission = self.admission;
         let outer = self.boot_deadline;
         let exchange_deadline = || {
             let end = qmp_deadline(QMP_IO_TIMEOUT)?;
@@ -8999,13 +9168,16 @@ impl PhysicalInputController {
         if self.phase == PhysicalInputPhase::Volume {
             if evidence.td_volume_unavailable {
                 // Refused, the complaint is empty, which still fails the boot.
-                return Err(td_engine::allocation::format(format_args!(
+                return Err(td_engine::allocation::format_in(
+                    admission,
+                    format_args!(
                     "the compositor's volume key found no audio ({TD_VOLUME_UNAVAILABLE_MARKER})"
-                ))
+                ),
+                )
                 .unwrap_or_default());
             }
             if evidence.td_volume_unexpected {
-                return Err(td_engine::allocation::format(format_args!(
+                return Err(td_engine::allocation::format_in(admission, format_args!(
                     "the compositor's volume key left a level other than the steps from {:?} {:?}{}; \
                      the console tail has its TD-VOLUME line",
                     evidence.volume_from,
@@ -9028,20 +9200,24 @@ impl PhysicalInputController {
                     .and_then(|step| evidence.volume_from.steps().get(step))
                     .copied()
                     .unwrap_or_default();
-                return Err(td_engine::allocation::format(format_args!(
+                return Err(td_engine::allocation::format_in(
+                    admission,
+                    format_args!(
                     "volume-down press {} of {FIREFOX_AUDIO_VOLUME_STEPS} was not applied within \
                      {}s: no {WAYLAND_CONSOLE_PREFIX}{marker:?} line",
                     self.volume_pressed,
                     TD_VOLUME_KEYS_TIMEOUT.as_secs()
-                ))
+                ),
+                )
                 .unwrap_or_default());
             }
             if applied {
                 let deadline = exchange_deadline()?;
                 let qmp = self.qmp.as_mut().ok_or_else(|| {
-                    td_engine::allocation::format(format_args!(
-                        "QMP controller disappeared before the volume keys"
-                    ))
+                    td_engine::allocation::format_in(
+                        admission,
+                        format_args!("QMP controller disappeared before the volume keys"),
+                    )
                     .unwrap_or_default()
                 })?;
                 if self.volume_pressed < FIREFOX_AUDIO_VOLUME_STEPS {
@@ -9850,15 +10026,41 @@ impl Drop for Scratch {
 }
 
 /// Last `n` lines, for error context.
+fn last_lines(text: &str, n: usize) -> &str {
+    let Some(skip) = n.checked_sub(1) else {
+        return "";
+    };
+    let last = text.strip_suffix('\n').unwrap_or(text);
+    let start = last
+        .rmatch_indices('\n')
+        .nth(skip)
+        .map_or(0, |(i, _)| i + 1);
+    text.get(start..).unwrap_or_default()
+}
+
+struct ConsoleLines<'a>(&'a str);
+
+impl std::fmt::Display for ConsoleLines<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, line) in self.0.lines().enumerate() {
+            if i > 0 {
+                f.write_str("\n")?;
+            }
+            f.write_str(line)?;
+        }
+        Ok(())
+    }
+}
+
 fn tail(text: &str, n: usize) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(n);
-    lines.get(start..).map(|s| s.join("\n")).unwrap_or_default()
+    let lines: Vec<&str> = last_lines(text, n).lines().collect();
+    lines.join("\n")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    static TEST_ADMISSION: Alloc = Alloc::UNLIMITED;
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixListener;
 
@@ -10949,9 +11151,9 @@ mod tests {
             .join(format!("td-screen-watch-{}", std::process::id()))
             .join("qmp.sock");
         let mut watch = ScreenWatch::new(expect, socket);
-        watch.poll(false).unwrap();
+        watch.poll(&TEST_ADMISSION, false).unwrap();
         assert!(watch.until.is_none() && watch.next.is_none());
-        watch.poll(true).unwrap();
+        watch.poll(&TEST_ADMISSION, true).unwrap();
         assert!(!watch.seen && watch.until.is_some());
         assert!(watch
             .failed
@@ -10959,7 +11161,7 @@ mod tests {
             .unwrap()
             .starts_with("connect QMP socket"));
         watch.until = Some(Instant::now());
-        let error = watch.poll(true).unwrap_err();
+        let error = watch.poll(&TEST_ADMISSION, true).unwrap_err();
         assert!(
             error.starts_with(
                 "the display did not show the bar within 120s of the marker; \
@@ -11032,7 +11234,7 @@ mod tests {
             }
             commands
         });
-        let mut controller = PhysicalInputController::new(path);
+        let mut controller = PhysicalInputController::new(&TEST_ADMISSION, path);
         let mut evidence = ConsoleEvidence::default();
         controller.progress(&mut evidence).unwrap();
         assert_eq!(controller.phase, PhysicalInputPhase::AuthorityArm);
@@ -11073,7 +11275,7 @@ mod tests {
             (0, TD_TERMINAL_AUTHORITY_ARMED_MARKER),
             (1, TD_TERMINAL_AUTHORITY_READY_MARKER),
         ] {
-            assert!(validate_firefox_input(&result, false)
+            assert!(validate_firefox_input(&TEST_ADMISSION, &result, false)
                 .unwrap_err()
                 .contains(marker));
             if field == 0 {
@@ -11082,11 +11284,11 @@ mod tests {
                 result.evidence.td_terminal_authority_ready = true;
             }
         }
-        assert!(validate_firefox_input(&result, false)
+        assert!(validate_firefox_input(&TEST_ADMISSION, &result, false)
             .unwrap_err()
             .contains(TD_TERMINAL_AUTHORITY_MARKER));
         result.evidence.td_terminal_authority = true;
-        assert!(!validate_firefox_input(&result, false)
+        assert!(!validate_firefox_input(&TEST_ADMISSION, &result, false)
             .unwrap_err()
             .contains(TD_TERMINAL_AUTHORITY_MARKER));
     }
@@ -11140,7 +11342,8 @@ mod tests {
     /// latch only as whole wayland lines.
     #[test]
     fn a_volume_key_with_no_audio_ends_the_input_boot() {
-        let mut controller = PhysicalInputController::new(PathBuf::from("/nonexistent"));
+        let mut controller =
+            PhysicalInputController::new(&TEST_ADMISSION, PathBuf::from("/nonexistent"));
         controller.phase = PhysicalInputPhase::Volume;
         controller.volume_pressed = 1;
         let mut evidence = ConsoleEvidence {
@@ -11216,7 +11419,8 @@ mod tests {
     /// ends the boot naming the volume step, not Firefox's input.
     #[test]
     fn a_volume_press_never_applied_is_named() {
-        let mut controller = PhysicalInputController::new(PathBuf::from("/nonexistent"));
+        let mut controller =
+            PhysicalInputController::new(&TEST_ADMISSION, PathBuf::from("/nonexistent"));
         controller.phase = PhysicalInputPhase::Volume;
         controller.volume_pressed = 2;
         controller.volume_until = Instant::now().checked_add(Duration::from_secs(60));
@@ -11234,7 +11438,8 @@ mod tests {
         assert!(error.contains("other than the steps from Unity"), "{error}");
 
         // A boot whose keys start at the kept level names its own steps.
-        let mut controller = PhysicalInputController::new(PathBuf::from("/nonexistent"));
+        let mut controller =
+            PhysicalInputController::new(&TEST_ADMISSION, PathBuf::from("/nonexistent"));
         controller.phase = PhysicalInputPhase::Volume;
         controller.volume_pressed = 2;
         controller.volume_until = Some(Instant::now());
@@ -11334,10 +11539,12 @@ mod tests {
             })
         };
         let keyed = FIREFOX_AUDIO_UNITY_AC_RMS * FIREFOX_AUDIO_KEYED_LEVEL.powi(3);
-        assert!(firefox_audio_outcome(&at(keyed), true, "").is_ok());
-        let error = firefox_audio_outcome(&at(FIREFOX_AUDIO_UNITY_AC_RMS), true, "").unwrap_err();
+        assert!(firefox_audio_outcome(&TEST_ADMISSION, &at(keyed), true, "").is_ok());
+        let error =
+            firefox_audio_outcome(&TEST_ADMISSION, &at(FIREFOX_AUDIO_UNITY_AC_RMS), true, "")
+                .unwrap_err();
         assert!(error.contains("80%"), "{error}");
-        assert!(firefox_audio_outcome(&at(keyed), false, "").is_err());
+        assert!(firefox_audio_outcome(&TEST_ADMISSION, &at(keyed), false, "").is_err());
     }
 
     /// The tone's level says which output level played: the keyed level's
@@ -11345,14 +11552,17 @@ mod tests {
     #[test]
     fn the_tone_plays_at_the_level_the_volume_keys_left() {
         let at = |level: f64| FIREFOX_AUDIO_UNITY_AC_RMS * level * level * level;
-        assert!(firefox_audio_keyed_level(at(0.80), at(0.80)).is_ok());
-        assert!(firefox_audio_keyed_level(at(0.80) * 1.05, at(0.80) * 0.95).is_ok());
+        assert!(firefox_audio_keyed_level(&TEST_ADMISSION, at(0.80), at(0.80)).is_ok());
+        assert!(
+            firefox_audio_keyed_level(&TEST_ADMISSION, at(0.80) * 1.05, at(0.80) * 0.95).is_ok()
+        );
         for wrong in [1.0, 0.85, 0.75] {
-            let error = firefox_audio_keyed_level(at(wrong), at(wrong)).unwrap_err();
+            let error =
+                firefox_audio_keyed_level(&TEST_ADMISSION, at(wrong), at(wrong)).unwrap_err();
             assert!(error.contains("80%"), "{error}");
         }
         assert!(
-            firefox_audio_keyed_level(at(0.80), at(1.0)).is_err(),
+            firefox_audio_keyed_level(&TEST_ADMISSION, at(0.80), at(1.0)).is_err(),
             "each channel"
         );
         // The landing run's measured unity tone is the constant's.
@@ -11400,7 +11610,7 @@ mod tests {
 
         // A guest input unit that gave up ends the boot at once, in any
         // phase, before any key is sent.
-        let mut gave_up = PhysicalInputController::new(path.clone());
+        let mut gave_up = PhysicalInputController::new(&TEST_ADMISSION, path.clone());
         gave_up.phase = PhysicalInputPhase::FirefoxPasteArm;
         // A retry this phase would key on is pending too: a check placed
         // after the keying would reach for the absent QMP socket instead.
@@ -11413,7 +11623,7 @@ mod tests {
         assert!(error.contains(TD_FIREFOX_INPUT_FAILED_MARKER), "{error}");
         assert!(gave_up.qmp.is_none());
 
-        let mut controller = PhysicalInputController::new(path);
+        let mut controller = PhysicalInputController::new(&TEST_ADMISSION, path);
         controller.phase = PhysicalInputPhase::Arm;
         let mut evidence = ConsoleEvidence::default();
         controller.progress(&mut evidence).unwrap();
@@ -12132,7 +12342,8 @@ mod tests {
         // passes whatever the code does about permissions, and did.
         fs::set_permissions(&initramfs, fs::Permissions::from_mode(0o444)).unwrap();
 
-        append_selector_identity(&initramfs, SelectorRole::Live).unwrap();
+        let archive = selector_identity_archive(&TEST_ADMISSION, SelectorRole::Live).unwrap();
+        append_selector_archive(&TEST_ADMISSION, &initramfs, &archive).unwrap();
         let bytes = fs::read(&initramfs).unwrap();
 
         let members = appendix_members(&bytes, BASE_LEN);
@@ -12183,7 +12394,8 @@ mod tests {
         ] {
             let initramfs = dir.join("selector.cpio");
             fs::write(&initramfs, BASE).unwrap();
-            append_selector_identity(&initramfs, role).unwrap();
+            let archive = selector_identity_archive(&TEST_ADMISSION, role).unwrap();
+            append_selector_archive(&TEST_ADMISSION, &initramfs, &archive).unwrap();
             let members = appendix_members(&fs::read(&initramfs).unwrap(), BASE.len());
             let names: Vec<&str> = members.iter().map(|(n, _, _)| n.as_str()).collect();
             assert_eq!(names, wanted);
@@ -12227,7 +12439,13 @@ mod tests {
         let out = dir.join("images");
         fs::create_dir(&out).unwrap();
         let identity = RunVolume::generate().unwrap();
-        let booted = provision_selector(&VerifiedSelector(store.clone()), &out, &identity).unwrap();
+        let booted = provision_selector(
+            &TEST_ADMISSION,
+            &VerifiedSelector(store.clone()),
+            &out,
+            &identity,
+        )
+        .unwrap();
 
         assert_ne!(
             booted, store,
@@ -12283,9 +12501,31 @@ mod tests {
     }
 
     #[test]
+    fn refusing_selector_storage_preserves_the_existing_boot_image() {
+        let root = release_delivery::fixture_temp::TempDir::new("selector-storage").unwrap();
+        let source = root.path().join("original.cpio");
+        let boot = root.path().join("selector-initramfs-live.cpio");
+        fs::write(&source, b"base").unwrap();
+        fs::write(&boot, b"previous boot image").unwrap();
+        let selector = VerifiedSelector(source);
+        for attempts in 0..2 {
+            assert_eq!(
+                provision_live_selector(&Alloc::new(attempts), &selector, root.path()),
+                Err(String::new())
+            );
+            assert_eq!(fs::read(&boot).unwrap(), b"previous boot image");
+        }
+        assert_eq!(
+            provision_live_selector(&Alloc::new(2), &selector, root.path()).unwrap(),
+            boot
+        );
+        assert!(fs::read(boot).unwrap().starts_with(b"base070701"));
+    }
+
+    #[test]
     fn path_parents_are_every_proper_prefix_shallowest_first() {
-        assert_eq!(path_parents("etc/td/volume-uuid"), vec!["etc", "etc/td"]);
-        assert!(path_parents("top").is_empty());
+        assert!(path_parents("etc/td/volume-uuid").eq(["etc", "etc/td"]));
+        assert!(path_parents("top").next().is_none());
     }
 
     /// `(name, mode, data)` for each member of the appendix, walked from the
@@ -13132,6 +13372,7 @@ mod tests {
             firefox_audio: FirefoxAudioCapture::NotRequested,
         };
         let complaint = validate_system_boot(
+            &TEST_ADMISSION,
             "virtio_gpu",
             &result,
             PersistencePhase::None,
@@ -13148,6 +13389,7 @@ mod tests {
         let mut without = result;
         without.evidence.td_jail_kill_reaps = false;
         let complaint = validate_system_boot(
+            &TEST_ADMISSION,
             "virtio_gpu",
             &without,
             PersistencePhase::None,
@@ -13175,14 +13417,14 @@ mod tests {
         };
         result.evidence.shutdown = true;
         result.console = "TD-PRIMARY-PROFILE-READY tester\n".into();
-        assert_eq!(validate_session_boot(&result), Ok(()));
+        assert_eq!(validate_session_boot(&TEST_ADMISSION, &result), Ok(()));
         for console in [
             "",
             "TD-PRIMARY-PROFILE-READY alice\n",
             "TD-PRIMARY-PROFILE-READY tester\nTD-PRIMARY-PROFILE-READY tester\n",
         ] {
             let original = std::mem::replace(&mut result.console, console.into());
-            assert!(validate_session_boot(&result)
+            assert!(validate_session_boot(&TEST_ADMISSION, &result)
                 .unwrap_err()
                 .contains("expected primary account"));
             result.console = original;
@@ -13190,7 +13432,7 @@ mod tests {
         for (consumed, exhausted) in [(true, false), (false, true)] {
             result.evidence.attempt_consumed = consumed;
             result.evidence.attempts_exhausted = exhausted;
-            assert!(validate_session_boot(&result)
+            assert!(validate_session_boot(&TEST_ADMISSION, &result)
                 .unwrap_err()
                 .contains("boot-attempt budget"));
         }
@@ -13209,9 +13451,9 @@ mod tests {
             firefox_audio: FirefoxAudioCapture::NotRequested,
         };
         result.evidence.shutdown = true;
-        assert_eq!(validate_session_boot(&result), Ok(()));
+        assert_eq!(validate_session_boot(&TEST_ADMISSION, &result), Ok(()));
         result.evidence.initramfs_freed = false;
-        let refused = validate_session_boot(&result).unwrap_err();
+        let refused = validate_session_boot(&TEST_ADMISSION, &result).unwrap_err();
         assert!(refused.contains(INITRAMFS_FREED_MARKER), "{refused}");
     }
 
@@ -13228,6 +13470,7 @@ mod tests {
         };
         let validate = |result: &BootResult| {
             validate_system_boot(
+                &TEST_ADMISSION,
                 "virtio_gpu",
                 result,
                 PersistencePhase::None,
@@ -13280,6 +13523,7 @@ mod tests {
         result.evidence.shutdown = true;
         let validate = |result: &BootResult| {
             validate_system_boot(
+                &TEST_ADMISSION,
                 "virtio_gpu",
                 result,
                 PersistencePhase::None,
@@ -13316,6 +13560,7 @@ mod tests {
         result.evidence.shutdown = true;
         let validate = |result: &BootResult| {
             validate_system_boot(
+                &TEST_ADMISSION,
                 "virtio_gpu",
                 result,
                 PersistencePhase::None,
@@ -13642,6 +13887,7 @@ mod tests {
             firefox_audio: FirefoxAudioCapture::NotRequested,
         };
         validate_system_boot(
+            &TEST_ADMISSION,
             "virtio_gpu",
             &result,
             PersistencePhase::None,
@@ -13669,6 +13915,7 @@ mod tests {
         };
         let validate = |result: &BootResult| {
             validate_system_boot(
+                &TEST_ADMISSION,
                 "virtio_gpu",
                 result,
                 PersistencePhase::None,
@@ -14427,10 +14674,38 @@ mod tests {
 
     #[test]
     fn tail_keeps_last_n_lines() {
+        assert_eq!(tail("a\r\nb\r\nc\r", 2), "b\nc\r");
+        assert_eq!(tail("a\r\nb\r\n", 0), "");
         assert_eq!(tail("a\nb\nc\nd", 2), "c\nd");
         assert_eq!(tail("a\nb", 5), "a\nb"); // fewer lines than requested
         assert_eq!(tail("solo", 1), "solo");
         assert_eq!(tail("", 3), "");
+    }
+
+    #[test]
+    fn a_native_watch_refuses_unavailable_frame_storage_without_retrying() {
+        let expect = ScreenExpect {
+            what: "test display",
+            check: &|_| Ok(false),
+        };
+        let mut watch = ScreenWatch::native(expect, PathBuf::new());
+        assert_eq!(watch.poll(&Alloc::new(0), false), Ok(()));
+        assert_eq!(watch.poll(&Alloc::new(0), true), Err(String::new()));
+        assert!(watch.frame.is_empty());
+        let one = Alloc::new(1);
+        assert_eq!(watch.poll(&one, true), Ok(()));
+        let backing = watch.frame.as_ptr();
+        assert!(!watch.frame.is_empty());
+        assert!(watch.failed.is_none());
+        watch.failed = Some("previous display failure".into());
+        watch.next = None;
+        assert_eq!(watch.poll(&one, true), Ok(()));
+        assert_eq!(watch.frame.as_ptr(), backing);
+        watch.until = Some(Instant::now());
+        assert_eq!(
+            watch.poll(&one, true),
+            Err("previous display failure".into())
+        );
     }
 
     #[test]
@@ -15058,30 +15333,33 @@ mod tests {
         let mut evidence = ConsoleEvidence::default();
         evidence.td_setup_shown = vec![(1, "page=a".into())];
         // Nothing is driven before the live session says it is ready.
-        assert_eq!(first.progress(&evidence), Ok(false));
+        assert_eq!(first.progress(&TEST_ADMISSION, &evidence), Ok(false));
         assert_eq!(first.awaiting(), Some("page=a"));
         evidence.target = true;
         evidence.td_setup_shown.clear();
-        assert_eq!(first.progress(&evidence), Ok(false));
+        assert_eq!(first.progress(&TEST_ADMISSION, &evidence), Ok(false));
         // `b` said before `a` does not answer the step after `a`.
         evidence.td_setup_shown = vec![(1, "page=b".into()), (2, "page=a".into())];
-        assert_eq!(first.progress(&evidence), Ok(false));
+        assert_eq!(first.progress(&TEST_ADMISSION, &evidence), Ok(false));
         assert_eq!(first.awaiting(), Some("page=b"));
         evidence.td_setup_shown.push((3, "page=b extra=1".into()));
-        assert_eq!(first.progress(&evidence), Ok(true));
+        assert_eq!(first.progress(&TEST_ADMISSION, &evidence), Ok(true));
         assert_eq!(first.awaiting(), None);
         // A state that does not follow within the step timeout fails.
         let mut later = controller();
         let mut waiting = ConsoleEvidence::default();
         waiting.target = true;
         let start = Instant::now();
-        assert_eq!(later.progress_at(&waiting, start), Ok(false));
         assert_eq!(
-            later.progress_at(&waiting, start + Duration::from_secs(300)),
+            later.progress_at(&TEST_ADMISSION, &waiting, start),
+            Ok(false)
+        );
+        assert_eq!(
+            later.progress_at(&TEST_ADMISSION, &waiting, start + Duration::from_secs(300)),
             Ok(false)
         );
         assert!(later
-            .progress_at(&waiting, start + Duration::from_secs(301))
+            .progress_at(&TEST_ADMISSION, &waiting, start + Duration::from_secs(301))
             .unwrap_err()
             .contains("did not show \"page=a\" within 300s"));
         // A failed or unknown installation fails the drive at once; the
@@ -15091,15 +15369,18 @@ mod tests {
             let mut failed = ConsoleEvidence::default();
             failed.target = true;
             failed.td_setup_shown = vec![(1, "page=a".into()), (2, state.into())];
-            assert!(later.progress(&failed).unwrap_err().contains(state));
+            assert!(later
+                .progress(&TEST_ADMISSION, &failed)
+                .unwrap_err()
+                .contains(state));
             let mut later = controller();
             failed.td_setup_shown = vec![(1, "page=a".into())];
-            assert_eq!(later.progress(&failed), Ok(false));
+            assert_eq!(later.progress(&TEST_ADMISSION, &failed), Ok(false));
         }
         // A lost line fails the drive at once.
         let mut later = controller();
         evidence.td_setup_lost = Some("lost".into());
-        assert!(later.progress(&evidence).is_err());
+        assert!(later.progress(&TEST_ADMISSION, &evidence).is_err());
         // A step's every token must be the state's.
         assert!(setup_input::matches("page=a x=1 y=2", "page=a y=2"));
         assert!(!setup_input::matches("page=a x=1", "page=a x=12"));
@@ -15165,6 +15446,7 @@ mod tests {
             (live, token, false),
         ] {
             let error = boot_source(
+                &TEST_ADMISSION,
                 "/nonexistent/qemu",
                 source,
                 plan(append, read_only),
@@ -15237,6 +15519,7 @@ mod tests {
                 initramfs: kernel,
             };
             let error = boot_source(
+                &TEST_ADMISSION,
                 "/nonexistent/qemu",
                 source,
                 plan,
