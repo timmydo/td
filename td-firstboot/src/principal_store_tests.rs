@@ -1374,28 +1374,58 @@ fn a_launch_prepares_an_existing_sandbox_row_and_adds_none() {
     let mut again = Vec::new();
     assert_eq!(
         directory
-            .prepare_account(Kind::Sandbox, "default", |uid| {
-                again.push(uid);
-                Ok(())
-            })
+            .prepare_account(
+                &crate::allocation::Alloc::UNLIMITED,
+                Kind::Sandbox,
+                "default",
+                |uid| {
+                    again.push(uid);
+                    Ok(())
+                }
+            )
             .unwrap(),
         uid
     );
     assert_eq!(again, [uid]);
+    crate::allocation::with_reservation_limit(0, || {
+        let mut admitted = false;
+        for attempts in 0..16 {
+            let policy = crate::allocation::Alloc::new(attempts);
+            let error = directory
+                .prepare_account(&policy, Kind::Sandbox, "missing", |_| {
+                    panic!("unexpected account")
+                })
+                .unwrap_err();
+            if !error.is_empty() {
+                assert_eq!(error, "sandbox missing has no account");
+                assert!(attempts > 0);
+                admitted = true;
+                break;
+            }
+        }
+        assert!(admitted);
+    });
     for (kind, name) in [
         (Kind::Sandbox, "tools"),
         (Kind::Workspace, "default"),
         (Kind::Application, "default"),
     ] {
         let refused = directory
-            .prepare_account(kind, name, |_| Err("prepared".into()))
+            .prepare_account(&crate::allocation::Alloc::UNLIMITED, kind, name, |_| {
+                Err("prepared".into())
+            })
             .unwrap_err();
         assert!(refused.contains("has no account"), "{refused}");
     }
     assert_eq!(account_ledger(&directory), before);
     // A failed preparation is the launch's failure; the row stays.
     assert!(directory
-        .prepare_account(Kind::Sandbox, "default", |_| Err("no cgroup".into()))
+        .prepare_account(
+            &crate::allocation::Alloc::UNLIMITED,
+            Kind::Sandbox,
+            "default",
+            |_| Err("no cgroup".into())
+        )
         .is_err());
     assert_eq!(account_ledger(&directory), before);
     temp.cleanup().unwrap();
@@ -1476,15 +1506,77 @@ fn a_sandbox_allocation_avoids_rows_ids_and_left_homes() {
 #[test]
 fn only_a_sessions_sandbox_or_workspace_is_allocatable_as_a_workload() {
     let registry = Registry::parse(SESSION).unwrap();
-    workload_allocatable(&registry, 1000, Kind::Sandbox, "default").unwrap();
-    workload_allocatable(&registry, 1000, Kind::Workspace, "agent-1").unwrap();
+    let (_root, dir) = allocation_fixture(&registry, None);
+    crate::allocation::with_reservation_limit(0, || {
+        for attempts in [0, 1] {
+            let policy = || crate::allocation::Alloc::new(attempts);
+            let ledger = dir
+                .prepare_account(&policy(), Kind::Sandbox, "missing", |_| {
+                    panic!("prepared absent account")
+                })
+                .unwrap_err();
+            let session = workload_allocatable(&policy(), &registry, 1001, Kind::Sandbox, "build")
+                .unwrap_err();
+            let slot = workload_allocatable(&policy(), &registry, 1000, Kind::Workspace, "unknown")
+                .unwrap_err();
+            for (error, prefix) in [
+                (ledger, "the workload account ledger is absent"),
+                (session, "workload allocation names another session"),
+                (slot, "a workspace's account is one of td-agent's slots"),
+            ] {
+                if attempts == 0 {
+                    assert!(error.is_empty());
+                } else {
+                    assert!(error.starts_with(prefix), "{error}");
+                }
+            }
+        }
+    });
+    crate::allocation::with_reservation_limit(0, || {
+        let mut admitted = false;
+        for attempts in 0..16 {
+            let policy = crate::allocation::Alloc::new(attempts);
+            let error = workload_allocatable(&policy, &registry, 1000, Kind::Application, "photo")
+                .unwrap_err();
+            if !error.is_empty() {
+                assert!(error.starts_with("application accounts"), "{error}");
+                assert!(attempts > 0);
+                admitted = true;
+                break;
+            }
+        }
+        assert!(admitted);
+    });
+    workload_allocatable(
+        &crate::allocation::Alloc::UNLIMITED,
+        &registry,
+        1000,
+        Kind::Sandbox,
+        "default",
+    )
+    .unwrap();
+    workload_allocatable(
+        &crate::allocation::Alloc::UNLIMITED,
+        &registry,
+        1000,
+        Kind::Workspace,
+        "agent-1",
+    )
+    .unwrap();
     for (owner, kind, name) in [
         (1001, Kind::Sandbox, "default"),
         (1001, Kind::Workspace, "agent-1"),
         (1000, Kind::Application, "photo"),
     ] {
         assert!(
-            workload_allocatable(&registry, owner, kind, name).is_err(),
+            workload_allocatable(
+                &crate::allocation::Alloc::UNLIMITED,
+                &registry,
+                owner,
+                kind,
+                name
+            )
+            .is_err(),
             "{owner} {kind:?}"
         );
     }
@@ -1498,8 +1590,22 @@ fn only_a_sessions_sandbox_or_workspace_is_allocatable_as_a_workload() {
 fn a_workspace_account_is_one_of_td_agents_slots() {
     let registry = Registry::parse(SESSION).unwrap();
     for name in ["agent-1", "agent-960", "review-1", "review-64"] {
-        workload_allocatable(&registry, 1000, Kind::Workspace, name).unwrap();
-        workload_allocatable(&registry, 1000, Kind::Sandbox, name).unwrap();
+        workload_allocatable(
+            &crate::allocation::Alloc::UNLIMITED,
+            &registry,
+            1000,
+            Kind::Workspace,
+            name,
+        )
+        .unwrap();
+        workload_allocatable(
+            &crate::allocation::Alloc::UNLIMITED,
+            &registry,
+            1000,
+            Kind::Sandbox,
+            name,
+        )
+        .unwrap();
     }
     for name in [
         "agent-0",
@@ -1512,10 +1618,24 @@ fn a_workspace_account_is_one_of_td_agents_slots() {
         "agent",
         "junk-1",
     ] {
-        let refused = workload_allocatable(&registry, 1000, Kind::Workspace, name).unwrap_err();
+        let refused = workload_allocatable(
+            &crate::allocation::Alloc::UNLIMITED,
+            &registry,
+            1000,
+            Kind::Workspace,
+            name,
+        )
+        .unwrap_err();
         assert!(refused.contains("td-agent's slots"), "{name}: {refused}");
     }
-    workload_allocatable(&registry, 1000, Kind::Sandbox, "default").unwrap();
+    workload_allocatable(
+        &crate::allocation::Alloc::UNLIMITED,
+        &registry,
+        1000,
+        Kind::Sandbox,
+        "default",
+    )
+    .unwrap();
 }
 
 /// `directory`'s allocation of the workspace `name`, as `allocate_sandbox`.
@@ -1566,16 +1686,26 @@ fn a_workspace_allocation_takes_a_workload_uid_once() {
     let mut again = Vec::new();
     assert_eq!(
         directory
-            .prepare_account(Kind::Workspace, "agent-1", |uid| {
-                again.push(uid);
-                Ok(())
-            })
+            .prepare_account(
+                &crate::allocation::Alloc::UNLIMITED,
+                Kind::Workspace,
+                "agent-1",
+                |uid| {
+                    again.push(uid);
+                    Ok(())
+                }
+            )
             .unwrap(),
         98305
     );
     assert_eq!(again, [98305]);
     let refused = directory
-        .prepare_account(Kind::Workspace, "review-1", |_| Err("prepared".into()))
+        .prepare_account(
+            &crate::allocation::Alloc::UNLIMITED,
+            Kind::Workspace,
+            "review-1",
+            |_| Err("prepared".into()),
+        )
         .unwrap_err();
     assert!(refused.contains("has no account"), "{refused}");
     assert_eq!(account_ledger(&directory), before);

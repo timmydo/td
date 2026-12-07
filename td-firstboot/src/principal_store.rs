@@ -805,6 +805,7 @@ impl Directory {
     /// at all.
     fn prepare_account(
         &self,
+        admission: &crate::allocation::Alloc,
         kind: Kind,
         name: &str,
         prepare: impl FnOnce(u32) -> Result<(), String>,
@@ -812,10 +813,16 @@ impl Directory {
         let _lock = self.lock()?;
         let text = self
             .read_as(workload_accounts::FILE_NAME, ACCOUNTS_MODE, ACCOUNTS_LIMIT)?
-            .ok_or("the workload account ledger is absent")?;
+            .ok_or_else(|| {
+                crate::allocation::string_in(admission, "the workload account ledger is absent")
+                    .unwrap_or_default()
+            })?;
         let uid = Ledger::parse(&text)?.uid_of(kind, name).ok_or_else(|| {
-            crate::allocation::format(format_args!("{} {name} has no account", kind.as_str()))
-                .unwrap_or_default()
+            crate::allocation::format_in(
+                admission,
+                format_args!("{} {name} has no account", kind.as_str()),
+            )
+            .unwrap_or_default()
         })?;
         prepare(uid)?;
         Ok(uid)
@@ -1066,30 +1073,39 @@ pub(crate) fn allocate_application(
 /// rows makes only slots td-agent adopts. An application's is
 /// `allocate_application`'s.
 fn workload_allocatable(
+    admission: &crate::allocation::Alloc,
     registry: &Registry,
     owner: u32,
     kind: Kind,
     name: &str,
 ) -> Result<(), String> {
     if !registry.sessions().any(|session| session.owner == owner) {
-        return Err("workload allocation names another session".into());
+        return Err(crate::allocation::string_in(
+            admission,
+            "workload allocation names another session",
+        )
+        .unwrap_or_default());
     }
     if !matches!(kind, Kind::Sandbox | Kind::Workspace) {
-        return Err(crate::allocation::format(format_args!(
-            "{} accounts are not allocated here; only a sandbox's or a workspace's is",
-            kind.as_str()
-        ))
+        return Err(crate::allocation::format_in(
+            admission,
+            format_args!(
+                "{} accounts are not allocated here; only a sandbox's or a workspace's is",
+                kind.as_str()
+            ),
+        )
         .unwrap_or_default());
     }
     // The text below names the pools' sizes.
     const _: () =
         assert!(workload_accounts::AGENT_SLOTS == 960 && workload_accounts::REVIEW_SLOTS == 64);
     if kind == Kind::Workspace && workload_accounts::workspace_slot(name).is_none() {
-        return Err(
+        return Err(crate::allocation::string_in(
+            admission,
             "a workspace's account is one of td-agent's slots, agent-1 through agent-960 \
-             or review-1 through review-64"
-                .into(),
-        );
+             or review-1 through review-64",
+        )
+        .unwrap_or_default());
     }
     Ok(())
 }
@@ -1108,6 +1124,7 @@ fn workload_allocatable(
 /// ids and retained reservations an application's allocation avoids, and
 /// every workspace scratch tree left. No caller supplies a uid.
 pub(crate) fn allocate_workload(
+    admission: &crate::allocation::Alloc,
     owner: u32,
     kind: Kind,
     name: &str,
@@ -1118,7 +1135,7 @@ pub(crate) fn allocate_workload(
     let directory = state_directory()?;
     let prior = directory.verify_enrolled(&desired)?;
     prior.verify_installed_accounts(&desired)?;
-    workload_allocatable(&desired, owner, kind, name)?;
+    workload_allocatable(admission, &desired, owner, kind, name)?;
     let outside = || outside_ids(delegated);
     directory.allocate_account(kind, name, outside, |_, _, _| Ok(()), prepare)
 }
@@ -1129,6 +1146,7 @@ pub(crate) fn allocate_workload(
 /// session `owner`'s `kind` workload `name`, never added, and `prepare` run
 /// with its uid under the principal lock. A missing row refuses.
 pub(crate) fn prepare_workload(
+    admission: &crate::allocation::Alloc,
     owner: u32,
     kind: Kind,
     name: &str,
@@ -1138,8 +1156,8 @@ pub(crate) fn prepare_workload(
     let directory = state_directory()?;
     let prior = directory.verify_enrolled(&desired)?;
     prior.verify_installed_accounts(&desired)?;
-    workload_allocatable(&desired, owner, kind, name)?;
-    directory.prepare_account(kind, name, prepare)
+    workload_allocatable(admission, &desired, owner, kind, name)?;
+    directory.prepare_account(admission, kind, name, prepare)
 }
 
 /// The ids outside the state directory a new row avoids, read under the

@@ -313,8 +313,10 @@ impl ApplicationSelection {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
-    match run(args.get(1..).unwrap_or(&[])) {
+    let admission = allocation::Alloc::UNLIMITED;
+    let result =
+        collect_args(&admission, std::env::args().skip(1)).and_then(|args| run(&admission, &args));
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::Usage(message)) => {
             emit_err(&format!("td-firstboot: {message}\n{}", usage()));
@@ -369,15 +371,28 @@ fn usage() -> String {
     )
 }
 
-fn run(args: &[String]) -> Result<(), Failure> {
-    run_with_primary(args, principals::primary_account::load)
+fn collect_args(
+    admission: &allocation::Alloc,
+    args: impl Iterator<Item = String>,
+) -> Result<Vec<String>, Failure> {
+    let mut words = Vec::new();
+    for word in args {
+        allocation::push_in(admission, &mut words, word)
+            .map_err(|_| Failure::Failed(String::new()))?;
+    }
+    Ok(words)
+}
+
+fn run(admission: &allocation::Alloc, args: &[String]) -> Result<(), Failure> {
+    run_with_primary(admission, args, principals::primary_account::load)
 }
 
 fn run_with_primary(
+    admission: &allocation::Alloc,
     args: &[String],
     load: impl FnOnce() -> std::io::Result<principals::primary_account::PrimaryAccount>,
 ) -> Result<(), Failure> {
-    let config = match parse(args)? {
+    let config = match parse_in(admission, args)? {
         Invocation::EnsureLoginDirectory(root) => {
             return login_directory::ensure(&root)
                 .map_err(|reason| Failure::Failed(format!("login directory refused: {reason}")));
@@ -448,25 +463,26 @@ fn run_with_primary(
                 &name,
                 application_runtime::delegated_uids,
                 |uid, fresh| {
-                    application_state::create(&name, uid, fresh)?;
-                    application_runtime::ensure(uid, fresh)
+                    application_state::create(admission, &name, uid, fresh)?;
+                    application_runtime::ensure(admission, uid, fresh)
                 },
             )
             .map_err(Failure::Failed)?;
-            return emit(&format!("{ALLOCATED_MARKER}\t{uid}\n")).map_err(Failure::Failed);
+            return emit_args(format_args!("{ALLOCATED_MARKER}\t{uid}\n")).map_err(Failure::Failed);
         }
         Invocation::AllocateWorkload(owner, kind, name) => {
             // An empty home of its own, a workspace's scratch tree and its
             // delegation; /sys/fs/cgroup is volatile, so the root launch
             // that runs it ensures the delegation again each boot.
             let uid = principal_store::allocate_workload(
+                admission,
                 owner,
                 kind,
                 &name,
                 application_runtime::delegated_uids,
                 |uid, fresh| {
-                    application_state::create_workload(kind, uid, fresh)?;
-                    application_runtime::ensure(uid, fresh)
+                    application_state::create_workload(admission, kind, uid, fresh)?;
+                    application_runtime::ensure(admission, uid, fresh)
                 },
             )
             .map_err(Failure::Failed)?;
@@ -479,9 +495,9 @@ fn run_with_primary(
             // A launch's: the row must exist; its home's and scratch
             // tree's modes and its delegation, which the volatile hierarchy
             // loses at shutdown, are made again.
-            let uid = principal_store::prepare_workload(owner, kind, &name, |uid| {
-                application_state::create_workload(kind, uid, false)?;
-                application_runtime::ensure(uid, false)
+            let uid = principal_store::prepare_workload(admission, owner, kind, &name, |uid| {
+                application_state::create_workload(admission, kind, uid, false)?;
+                application_runtime::ensure(admission, uid, false)
             })
             .map_err(Failure::Failed)?;
             // As `allocate-workload`'s, written as it is formatted.
@@ -558,8 +574,8 @@ fn run_with_primary(
                         "active application lacks its configured human migration home".into(),
                     )
                 })?;
-            application_state::prepare(former, name, uid).map_err(Failure::Failed)?;
-            application_runtime::prepare(uid).map_err(Failure::Failed)?;
+            application_state::prepare(admission, former, name, uid).map_err(Failure::Failed)?;
+            application_runtime::prepare(admission, uid).map_err(Failure::Failed)?;
             emit(&format!(
                 "TD-APPLICATION-STATE-READY owner={owner} app={name} uid={uid}\n"
             ))
@@ -680,7 +696,10 @@ enum Invocation {
 /// NAME`, td-authd's grant requests and its workload deletion. The
 /// path's rules and which kinds take which verb are the table writer's,
 /// checked when it is changed.
-fn grant_table_invocation(args: &[String]) -> Result<Invocation, Failure> {
+fn grant_table_invocation(
+    admission: &allocation::Alloc,
+    args: &[String],
+) -> Result<Invocation, Failure> {
     let usage = || {
         Failure::Usage(
             "grant-table requires OWNER list KIND NAME, OWNER grant KIND NAME ro|rw PATH, \
@@ -702,23 +721,31 @@ fn grant_table_invocation(args: &[String]) -> Result<Invocation, Failure> {
         ("list", []) => principal_store::GrantVerb::List,
         ("grant", [access, path]) => principal_store::GrantVerb::Grant(
             workload_grants::Access::parse(access).ok_or_else(usage)?,
-            path.clone(),
+            operand(admission, path)?,
         ),
-        ("revoke", [path]) => principal_store::GrantVerb::Revoke(path.clone()),
+        ("revoke", [path]) => principal_store::GrantVerb::Revoke(operand(admission, path)?),
         ("network", [network]) => principal_store::GrantVerb::Network(
             workload_grants::Network::parse(network).ok_or_else(usage)?,
         ),
         ("clear", []) => principal_store::GrantVerb::Clear,
         _ => return Err(usage()),
     };
-    Ok(Invocation::GrantTable(uid, kind, name.clone(), verb))
+    Ok(Invocation::GrantTable(
+        uid,
+        kind,
+        operand(admission, name)?,
+        verb,
+    ))
 }
 
 /// `allocate-workload OWNER KIND NAME` or `prepare-workload OWNER KIND
 /// NAME`: a canonical session owner, a known kind and a name in the
 /// ledger's grammar. Which kinds are allocated or prepared is
 /// `principal_store`'s rule: a sandbox's or a workspace's account.
-fn workload_invocation(args: &[String]) -> Result<Invocation, Failure> {
+fn workload_invocation(
+    admission: &allocation::Alloc,
+    args: &[String],
+) -> Result<Invocation, Failure> {
     let [verb, owner, kind, name] = args else {
         return Err(Failure::Usage(
             "allocate-workload and prepare-workload require OWNER KIND NAME".into(),
@@ -731,7 +758,7 @@ fn workload_invocation(args: &[String]) -> Result<Invocation, Failure> {
     if !workload_accounts::valid_name(name) {
         return Err(Failure::Usage("invalid workload account name".into()));
     }
-    let name = allocation::string(name).map_err(|_| Failure::Failed(String::new()))?;
+    let name = operand(admission, name)?;
     match verb.as_str() {
         "allocate-workload" => Ok(Invocation::AllocateWorkload(uid, kind, name)),
         "prepare-workload" => Ok(Invocation::PrepareWorkload(uid, kind, name)),
@@ -742,10 +769,13 @@ fn workload_invocation(args: &[String]) -> Result<Invocation, Failure> {
 /// A session owner's uid as td-authd spells it: canonical decimal in the
 /// human range.
 fn session_owner(owner: &str) -> Option<u32> {
+    if owner.starts_with('0') || !owner.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
     owner
         .parse::<u32>()
         .ok()
-        .filter(|uid| (1000..=65533).contains(uid) && uid.to_string() == *owner)
+        .filter(|uid| (1000..=65533).contains(uid))
 }
 
 /// Wire reply printed by grant-table for td-authd.
@@ -779,7 +809,20 @@ impl std::fmt::Display for principal_store::GrantReply {
     }
 }
 
-fn parse(args: &[String]) -> Result<Invocation, Failure> {
+/// A decimal uid or a delegation name fits 32 ASCII bytes, including its prefix.
+fn account_component(
+    buffer: &mut [u8; 32],
+    value: impl std::fmt::Display,
+) -> std::io::Result<&str> {
+    allocation::format_into(buffer, format_args!("{value}"))
+        .map_err(|_| std::io::ErrorKind::InvalidData.into())
+}
+
+fn operand(admission: &allocation::Alloc, value: &str) -> Result<String, Failure> {
+    allocation::string_in(admission, value).map_err(|_| Failure::Failed(String::new()))
+}
+
+fn parse_in(admission: &allocation::Alloc, args: &[String]) -> Result<Invocation, Failure> {
     for (verb, invocation) in [
         (
             "ensure-login-directory",
@@ -896,12 +939,9 @@ fn parse(args: &[String]) -> Result<Invocation, Failure> {
             let [_, owner, name] = args else {
                 return Err(Failure::Usage(format!("{verb} requires OWNER APP")));
             };
-            let uid = owner
-                .parse::<u32>()
-                .map_err(|_| Failure::Usage("invalid application owner".into()))?;
-            if !(1000..=65533).contains(&uid)
-                || uid.to_string() != *owner
-                || name.len() > 64
+            let uid = session_owner(owner)
+                .ok_or_else(|| Failure::Usage("invalid application owner".into()))?;
+            if name.len() > 64
                 || !name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
                 || !name.bytes().all(|byte| {
                     byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._-".contains(&byte)
@@ -909,18 +949,18 @@ fn parse(args: &[String]) -> Result<Invocation, Failure> {
             {
                 return Err(Failure::Usage("invalid application identity".into()));
             }
-            return Ok(invocation(uid, name.clone()));
+            return Ok(invocation(uid, operand(admission, name)?));
         }
     }
 
     if args.first().is_some_and(|first| first == "grant-table") {
-        return grant_table_invocation(args);
+        return grant_table_invocation(admission, args);
     }
     if args
         .first()
         .is_some_and(|first| first == "allocate-workload" || first == "prepare-workload")
     {
-        return workload_invocation(args);
+        return workload_invocation(admission, args);
     }
 
     if args
@@ -1932,6 +1972,14 @@ fn emit_err(text: &str) {
 }
 
 #[cfg(test)]
+static TEST_ADMISSION: allocation::Alloc = allocation::Alloc::UNLIMITED;
+
+#[cfg(test)]
+fn parse(args: &[String]) -> Result<Invocation, Failure> {
+    parse_in(&TEST_ADMISSION, args)
+}
+
+#[cfg(test)]
 mod hostname_tests {
     use super::*;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2107,6 +2155,84 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn workload_and_grant_operands_spend_the_invocation_allowance() {
+        for (words, copies) in [
+            (&["prepare-workload", "1000", "workspace", "agent-1"][..], 1),
+            (&["allocate-workload", "1000", "sandbox", "build"][..], 1),
+            (&["allocate-application", "1000", "photo"][..], 1),
+            (&["check-launch-application", "1000", "photo"][..], 1),
+            (
+                &[
+                    "grant-table",
+                    "1000",
+                    "revoke",
+                    "sandbox",
+                    "build",
+                    "Documents",
+                ][..],
+                2,
+            ),
+            (&["grant-table", "1000", "list", "sandbox", "build"][..], 1),
+            (
+                &["grant-table", "1000", "network", "sandbox", "build", "off"][..],
+                1,
+            ),
+            (&["grant-table", "1000", "clear", "sandbox", "build"][..], 1),
+            (
+                &[
+                    "grant-table",
+                    "1000",
+                    "grant",
+                    "sandbox",
+                    "build",
+                    "ro",
+                    "Documents",
+                ][..],
+                2,
+            ),
+        ] {
+            let args: Vec<_> = words.iter().map(|s| String::from(*s)).collect();
+            allocation::with_reservation_limit(0, || {
+                for n in 0..copies {
+                    assert!(
+                        matches!(parse_in(&allocation::Alloc::new(n), &args), Err(Failure::Failed(s)) if s.is_empty())
+                    );
+                }
+                assert!(parse_in(&allocation::Alloc::new(copies), &args).is_ok());
+                assert!(
+                    matches!(collect_args(&allocation::Alloc::new(0), args.iter().cloned()), Err(Failure::Failed(s)) if s.is_empty())
+                );
+                let prepared = (1..=args.len())
+                    .find_map(|attempts| {
+                        let root = allocation::Alloc::new(attempts);
+                        collect_args(&root, args.iter().cloned())
+                            .ok()
+                            .map(|input| (root, input))
+                    })
+                    .unwrap();
+                assert!(
+                    matches!(parse_in(&prepared.0, &prepared.1), Err(Failure::Failed(s)) if s.is_empty())
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn account_components_fit_the_longest_named_delegation() {
+        let mut storage = [0; 32];
+        assert_eq!(
+            account_component(&mut storage, u32::MAX).unwrap(),
+            "4294967295"
+        );
+        assert_eq!(
+            account_component(&mut storage, workload_accounts::delegation(131071).unwrap())
+                .unwrap(),
+            "td-workload-131071"
+        );
+        assert!(account_component(&mut storage, "a".repeat(33)).is_err());
     }
 
     /// A workload allocation names a canonical owner, a known kind and a
@@ -2565,11 +2691,11 @@ mod tests {
             "alice:x:1000:1001:Alice:/home/alice:/bin/sh\n",
         ] {
             let expected = principals::primary_account::parse(passwd).unwrap_err().to_string();
-            let result = run_with_primary(&args, || principals::primary_account::parse(passwd));
+            let result = run_with_primary(&TEST_ADMISSION, &args, || principals::primary_account::parse(passwd));
             assert!(matches!(result, Err(Failure::Failed(error)) if error == expected));
             assert!(!state.exists(), "invalid primary created state");
         }
-        let result = run_with_primary(&args, || {
+        let result = run_with_primary(&TEST_ADMISSION, &args, || {
             Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
         });
         assert!(matches!(result, Err(Failure::Failed(_))));
@@ -3242,7 +3368,10 @@ mod principal_arguments {
             assert!(matches!(parse(&args), Err(Failure::Usage(_))));
         }
         let args = ["render-primary-sshd", "/td-missing-primary-sshd-root"].map(str::to_owned);
-        assert!(matches!(run(&args), Err(Failure::Failed(_))));
+        assert!(matches!(
+            run(&TEST_ADMISSION, &args),
+            Err(Failure::Failed(_))
+        ));
     }
 
     /// The in-boot render is one fixed word: no root, no other operand.
@@ -3287,7 +3416,7 @@ mod principal_arguments {
             "ensure-login-directory".to_owned(),
             root.display().to_string(),
         ];
-        let Err(Failure::Failed(message)) = run(&args) else {
+        let Err(Failure::Failed(message)) = run(&TEST_ADMISSION, &args) else {
             panic!("a root without var/lib must be refused");
         };
         let lib = root.join("var/lib");
@@ -3301,7 +3430,7 @@ mod principal_arguments {
             "check-login-directory".to_owned(),
             root.display().to_string(),
         ];
-        let Err(Failure::Failed(message)) = run(&args) else {
+        let Err(Failure::Failed(message)) = run(&TEST_ADMISSION, &args) else {
             panic!("a missing directory must be invalid");
         };
         assert!(

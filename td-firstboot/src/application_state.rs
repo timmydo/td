@@ -69,14 +69,18 @@ struct Place<'a> {
     chain: &'a [&'a str],
     root: Owner,
     ids: &'a dyn Ownership,
+    admission: &'a crate::allocation::Alloc,
 }
 
-const LIVE: Place<'static> = Place {
-    top: "/",
-    chain: &["var", "lib", "td"],
-    root: (0, 0),
-    ids: &Inodes,
-};
+fn live(admission: &crate::allocation::Alloc) -> Place<'_> {
+    Place {
+        top: "/",
+        chain: &["var", "lib", "td"],
+        root: (0, 0),
+        ids: &Inodes,
+        admission,
+    }
+}
 
 fn root_child(
     ids: &dyn Ownership,
@@ -179,18 +183,27 @@ fn migration_lock(ids: &dyn Ownership, base: &File, root: Owner) -> io::Result<F
 /// Called by root at sysinit, before either the human or app processes start.
 /// The caller has validated the immutable account and durable UID reservation.
 pub(crate) fn prepare(
+    admission: &crate::allocation::Alloc,
     former: &ApplicationHome,
     application: &str,
     uid: u32,
 ) -> Result<ApplicationHome, String> {
     if former.gid == 0 || former.gid == u32::MAX {
-        return Err("application migration requires a nonzero, non-sentinel human gid".into());
+        return Err(crate::allocation::string_in(
+            admission,
+            "application migration requires a nonzero, non-sentinel human gid",
+        )
+        .unwrap_or_default());
     }
     if !(1000..=65533).contains(&former.uid) {
-        return Err("invalid application state identity".into());
+        return Err(
+            crate::allocation::string_in(admission, "invalid application state identity")
+                .unwrap_or_default(),
+        );
     }
-    validate(application, uid)?;
-    boot(&LIVE, former, application, uid, (uid, uid))?;
+    validate(application, uid)
+        .map_err(|reason| crate::allocation::string_in(admission, reason).unwrap_or_default())?;
+    boot(&live(admission), former, application, uid, (uid, uid))?;
     Ok(ApplicationHome {
         home: crate::principals::application_home(uid),
         uid,
@@ -234,10 +247,16 @@ fn migrates(uid: u32) -> bool {
 /// completed. For a `fresh` account, whose ledger row this install added,
 /// any existing home is refused: allocation avoided every uid with a home,
 /// so this is a defence. The caller holds the principal lock.
-pub(crate) fn create(application: &str, uid: u32, fresh: bool) -> Result<(), String> {
-    validate(application, uid)?;
+pub(crate) fn create(
+    admission: &crate::allocation::Alloc,
+    application: &str,
+    uid: u32,
+    fresh: bool,
+) -> Result<(), String> {
+    validate(application, uid)
+        .map_err(|reason| crate::allocation::string_in(admission, reason).unwrap_or_default())?;
     home(
-        &LIVE,
+        &live(admission),
         Purpose::Application {
             application,
             former: None,
@@ -255,6 +274,7 @@ pub(crate) fn create(application: &str, uid: u32, fresh: bool) -> Result<(), Str
 /// account refuses any existing home, as `create` does. The account also gets its
 /// scratch directories. The caller holds the principal lock.
 pub(crate) fn create_workload(
+    admission: &crate::allocation::Alloc,
     kind: crate::workload_accounts::Kind,
     uid: u32,
     fresh: bool,
@@ -262,9 +282,12 @@ pub(crate) fn create_workload(
     if !crate::workload_accounts::WORKLOAD_UIDS.contains(&uid)
         || kind == crate::workload_accounts::Kind::Application
     {
-        return Err("invalid workload account uid".into());
+        return Err(
+            crate::allocation::string_in(admission, "invalid workload account uid")
+                .unwrap_or_default(),
+        );
     }
-    workload(&LIVE, (uid, uid), fresh)
+    workload(&live(admission), (uid, uid), fresh)
 }
 
 /// `create_workload`'s preparation below `place`.
@@ -290,9 +313,9 @@ fn scratch(place: &Place, account: Owner, fresh: bool) -> Result<(), String> {
     let shared = (root.0, account.1);
     let result = (|| {
         let base = root_chain(place, crate::workload_accounts::SCRATCH)?;
-        let name = crate::allocation::format(format_args!("{}", account.0))
-            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-        let tree = match directory(&at(&base, &name)) {
+        let mut storage = [0; 32];
+        let name = crate::account_component(&mut storage, account.0)?;
+        let tree = match directory(&at(&base, name)) {
             Ok(_) if fresh => {
                 return Err(invalid("a new account's scratch tree already exists"));
             }
@@ -306,7 +329,7 @@ fn scratch(place: &Place, account: Owner, fresh: bool) -> Result<(), String> {
                 existing
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                root_child(ids, &base, &name, 0o700, root)?
+                root_child(ids, &base, name, 0o700, root)?
             }
             Err(error) => return Err(error),
         };
@@ -348,10 +371,13 @@ fn scratch(place: &Place, account: Owner, fresh: bool) -> Result<(), String> {
         base.sync_all()
     })();
     result.map_err(|error| {
-        crate::allocation::format(format_args!(
-            "prepare workload account {} scratch tree: {error}",
-            account.0
-        ))
+        crate::allocation::format_in(
+            place.admission,
+            format_args!(
+                "prepare workload account {} scratch tree: {error}",
+                account.0
+            ),
+        )
         .unwrap_or_default()
     })
 }
@@ -378,7 +404,7 @@ impl Purpose<'_> {
     }
 }
 
-fn validate(application: &str, uid: u32) -> Result<(), String> {
+fn validate(application: &str, uid: u32) -> Result<(), &'static str> {
     if !crate::workload_accounts::APPLICATION_UIDS.contains(&uid)
         || application.len() > 64
         || !application
@@ -389,7 +415,7 @@ fn validate(application: &str, uid: u32) -> Result<(), String> {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._-".contains(&byte)
         })
     {
-        return Err("invalid application state identity".into());
+        return Err("invalid application state identity");
     }
     Ok(())
 }
@@ -557,8 +583,9 @@ fn home(place: &Place, purpose: Purpose, account: Owner, fresh: bool) -> Result<
             Purpose::Application { .. } => Some(migration_lock(ids, &base, root)?),
             Purpose::Workload => None,
         };
-        let name = account.0.to_string();
-        let transition = personal_transition(place, &base, &name, purpose, account)?;
+        let mut storage = [0; 32];
+        let name = crate::account_component(&mut storage, account.0)?;
+        let transition = personal_transition(place, &base, name, purpose, account)?;
         let purpose = match (purpose, &transition) {
             (Purpose::Application { application, .. }, Some(receipt))
                 if receipt_exists(ids, receipt, "done", root)? =>
@@ -570,7 +597,7 @@ fn home(place: &Place, purpose: Purpose, account: Owner, fresh: bool) -> Result<
             }
             _ => purpose,
         };
-        match directory(&at(&base, &name)) {
+        match directory(&at(&base, name)) {
             Ok(_) if fresh => {
                 return Err(invalid("a new account's home already exists"));
             }
@@ -597,7 +624,7 @@ fn home(place: &Place, purpose: Purpose, account: Owner, fresh: bool) -> Result<
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        let private = root_child(ids, &base, &name, 0o700, root)?;
+        let private = root_child(ids, &base, name, 0o700, root)?;
         match purpose {
             Purpose::Application {
                 application,
@@ -626,13 +653,15 @@ fn home(place: &Place, purpose: Purpose, account: Owner, fresh: bool) -> Result<
         Ok(())
     })();
     result.map_err(|error| match purpose {
-        Purpose::Application { application, .. } => {
-            format!("prepare application {application} state: {error}")
-        }
-        Purpose::Workload => crate::allocation::format(format_args!(
-            "prepare workload account {} home: {error}",
-            account.0
-        ))
+        Purpose::Application { application, .. } => crate::allocation::format_in(
+            place.admission,
+            format_args!("prepare application {application} state: {error}"),
+        )
+        .unwrap_or_default(),
+        Purpose::Workload => crate::allocation::format_in(
+            place.admission,
+            format_args!("prepare workload account {} home: {error}", account.0),
+        )
         .unwrap_or_default(),
     })
 }
@@ -938,6 +967,105 @@ mod tests {
         human: ApplicationHome,
     }
 
+    #[test]
+    fn a_published_workload_can_be_prepared_with_no_remaining_attempts() {
+        let homes = Homes::new();
+        let empty = crate::allocation::Alloc::new(0);
+        let place = Place {
+            admission: &empty,
+            ..homes.place()
+        };
+        crate::allocation::with_reservation_limit(0, || {
+            workload(&place, WORKLOAD, true).unwrap();
+            let marker = homes.scratch_tree().join("tmp/preserved");
+            fs::write(&marker, b"keep").unwrap();
+            workload(&place, WORKLOAD, false).unwrap();
+            assert_eq!(fs::read(&marker).unwrap(), b"keep");
+            let refused = workload(&place, WORKLOAD, true).unwrap_err();
+            assert!(refused.is_empty());
+            assert_eq!(fs::read(&marker).unwrap(), b"keep");
+        });
+    }
+
+    #[test]
+    fn invalid_account_inputs_refuse_before_touching_state() {
+        use crate::workload_accounts::Kind;
+        let homes = Homes::new();
+        let mut former = homes.human.clone();
+        crate::allocation::with_reservation_limit(0, || {
+            for attempts in [0, 1] {
+                let policy = || crate::allocation::Alloc::new(attempts);
+                former.gid = 0;
+                let gid_error = prepare(&policy(), &former, "photo", ACCOUNT.0).unwrap_err();
+                former.gid = HUMAN.1;
+                former.uid = 0;
+                let owner_error = prepare(&policy(), &former, "photo", ACCOUNT.0).unwrap_err();
+                former.uid = HUMAN.0;
+                let app_error = create(&policy(), "/", ACCOUNT.0, true).unwrap_err();
+                let workload_error =
+                    create_workload(&policy(), Kind::Application, WORKLOAD.0, false).unwrap_err();
+                for (actual, reason) in [
+                    (
+                        gid_error,
+                        "application migration requires a nonzero, non-sentinel human gid",
+                    ),
+                    (owner_error, "invalid application state identity"),
+                    (app_error, "invalid application state identity"),
+                    (workload_error, "invalid workload account uid"),
+                ] {
+                    assert_eq!(actual, if attempts == 0 { "" } else { reason });
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn existing_account_errors_come_from_the_caller_allowance() {
+        let homes = Homes::new();
+        homes.create(true).unwrap();
+        homes.workload(true).unwrap();
+        crate::allocation::with_reservation_limit(0, || {
+            for (phase, prefix) in [
+                "prepare workload account 98304 home:",
+                "prepare workload account 98304 scratch tree:",
+                "prepare application photo state:",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let mut admitted = false;
+                for attempts in 0..32 {
+                    let policy = crate::allocation::Alloc::new(attempts);
+                    let place = Place {
+                        admission: &policy,
+                        ..homes.place()
+                    };
+                    let result = match phase {
+                        0 => home(&place, Purpose::Workload, WORKLOAD, true),
+                        1 => scratch(&place, WORKLOAD, true),
+                        _ => home(
+                            &place,
+                            Purpose::Application {
+                                application: "photo",
+                                former: None,
+                            },
+                            homes.account,
+                            true,
+                        ),
+                    };
+                    let error = result.unwrap_err();
+                    if !error.is_empty() {
+                        assert!(error.starts_with(prefix), "{error}");
+                        assert!(attempts > 0);
+                        admitted = true;
+                        break;
+                    }
+                }
+                assert!(admitted, "{prefix}");
+            }
+        });
+    }
+
     impl Homes {
         fn new() -> Self {
             let temp = td_fs::TempDir::new("td-app-homes").unwrap();
@@ -965,6 +1093,7 @@ mod tests {
                 chain: &[],
                 root: self.root,
                 ids: &self.ids,
+                admission: &crate::TEST_ADMISSION,
             }
         }
 
@@ -1472,13 +1601,13 @@ mod tests {
         for kind in [Kind::Sandbox, Kind::Workspace] {
             for uid in [0, 1000, 65536, 98303, 131072, u32::MAX] {
                 assert_eq!(
-                    create_workload(kind, uid, true).unwrap_err(),
+                    create_workload(&crate::TEST_ADMISSION, kind, uid, true).unwrap_err(),
                     "invalid workload account uid"
                 );
             }
         }
         assert_eq!(
-            create_workload(Kind::Application, 98304, true).unwrap_err(),
+            create_workload(&crate::TEST_ADMISSION, Kind::Application, 98304, true).unwrap_err(),
             "invalid workload account uid"
         );
     }

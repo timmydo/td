@@ -165,18 +165,36 @@ const RUNTIME_DELEGATION: &str = "td-runtimes";
 
 /// The immutable account and durable reservation must already be validated.
 /// Startup precedes every human/app process; this never repairs a live tree.
-pub(crate) fn prepare(uid: u32) -> Result<(), String> {
+pub(crate) fn prepare(admission: &crate::allocation::Alloc, uid: u32) -> Result<(), String> {
     if !APPLICATION_UIDS.contains(&uid) {
-        return Err("invalid application runtime uid".into());
+        return Err(
+            crate::allocation::string_in(admission, "invalid application runtime uid")
+                .unwrap_or_default(),
+        );
     }
-    delegate(
-        &format!("{APPLICATION_DELEGATION_PREFIX}{uid}"),
-        uid,
-        "application",
-    )
-    .map_err(|error| format!("prepare application uid {uid} cgroup: {error}"))?;
-    crate::principal_store::prepare_application_runtime(uid)
-        .map_err(|error| format!("prepare application uid {uid} runtime: {error}"))
+    let name = delegation(uid).ok_or_else(|| {
+        crate::allocation::string_in(admission, "invalid application runtime uid")
+            .unwrap_or_default()
+    })?;
+    let mut storage = [0; 32];
+    let name = crate::account_component(&mut storage, name).map_err(|error| {
+        crate::allocation::format_in(admission, format_args!("format cgroup name: {error}"))
+            .unwrap_or_default()
+    })?;
+    delegate(name, uid, "application").map_err(|error| {
+        crate::allocation::format_in(
+            admission,
+            format_args!("prepare application uid {uid} cgroup: {error}"),
+        )
+        .unwrap_or_default()
+    })?;
+    crate::principal_store::prepare_application_runtime(uid).map_err(|error| {
+        crate::allocation::format_in(
+            admission,
+            format_args!("prepare application uid {uid} runtime: {error}"),
+        )
+        .unwrap_or_default()
+    })
 }
 
 /// An account allocated while the session runs, an application's at its
@@ -191,20 +209,43 @@ pub(crate) fn prepare(uid: u32) -> Result<(), String> {
 /// as a defence: allocation avoided every uid with either. A retry, the row
 /// already published, completes root's interrupted creation. The caller
 /// holds the principal lock.
-pub(crate) fn ensure(uid: u32, fresh: bool) -> Result<(), String> {
-    let name = delegation(uid).ok_or("invalid workload account uid")?;
-    let name = crate::allocation::format(format_args!("{name}")).map_err(|_| String::new())?;
-    let found = delegated(&name).map_err(|error| format!("inspect {name}: {error}"))?;
+pub(crate) fn ensure(
+    admission: &crate::allocation::Alloc,
+    uid: u32,
+    fresh: bool,
+) -> Result<(), String> {
+    let name = delegation(uid).ok_or_else(|| {
+        crate::allocation::string_in(admission, "invalid workload account uid").unwrap_or_default()
+    })?;
+    let mut storage = [0; 32];
+    let name = crate::account_component(&mut storage, name).map_err(|error| {
+        crate::allocation::format_in(admission, format_args!("format cgroup name: {error}"))
+            .unwrap_or_default()
+    })?;
+    let found = delegated(name).map_err(|error| {
+        crate::allocation::format_in(admission, format_args!("inspect {name}: {error}"))
+            .unwrap_or_default()
+    })?;
     let runtime = crate::principal_store::application_runtime_owner(uid)?;
-    let steps = ensure_steps(uid, fresh, found, runtime)?;
+    let steps = ensure_steps(admission, uid, fresh, found, runtime)?;
     let label = steps.label;
     if steps.delegate {
-        delegate(&name, uid, label)
-            .map_err(|error| format!("prepare {label} uid {uid} cgroup: {error}"))?;
+        delegate(name, uid, label).map_err(|error| {
+            crate::allocation::format_in(
+                admission,
+                format_args!("prepare {label} uid {uid} cgroup: {error}"),
+            )
+            .unwrap_or_default()
+        })?;
     }
     if steps.runtime {
-        crate::principal_store::prepare_application_runtime(uid)
-            .map_err(|error| format!("prepare {label} uid {uid} runtime: {error}"))?;
+        crate::principal_store::prepare_application_runtime(uid).map_err(|error| {
+            crate::allocation::format_in(
+                admission,
+                format_args!("prepare {label} uid {uid} runtime: {error}"),
+            )
+            .unwrap_or_default()
+        })?;
     }
     Ok(())
 }
@@ -228,6 +269,7 @@ struct Steps {
 /// none is made for it, as a defence: a fresh account refuses one it owns,
 /// and any account one of another owner, which allocation avoided.
 fn ensure_steps(
+    admission: &crate::allocation::Alloc,
     uid: u32,
     fresh: bool,
     delegation: Option<(u32, u32)>,
@@ -238,11 +280,19 @@ fn ensure_steps(
     } else if WORKLOAD_UIDS.contains(&uid) {
         "workload account"
     } else {
-        return Err("invalid workload account uid".into());
+        return Err(
+            crate::allocation::string_in(admission, "invalid workload account uid")
+                .unwrap_or_default(),
+        );
     };
-    pending(runtime, uid, fresh).map_err(|error| format!("/run/user/{uid}: {error}"))?;
-    let delegate =
-        pending(delegation, uid, fresh).map_err(|error| format!("{label} cgroup: {error}"))?;
+    pending(runtime, uid, fresh).map_err(|error| {
+        crate::allocation::format_in(admission, format_args!("/run/user/{uid}: {error}"))
+            .unwrap_or_default()
+    })?;
+    let delegate = pending(delegation, uid, fresh).map_err(|error| {
+        crate::allocation::format_in(admission, format_args!("{label} cgroup: {error}"))
+            .unwrap_or_default()
+    })?;
     Ok(Steps {
         label,
         delegate,
@@ -254,14 +304,12 @@ fn ensure_steps(
 /// needs preparing: an absent one or root's interrupted creation does; one
 /// already published to `uid` does not, unless the account is `fresh`,
 /// whose leftover it refuses; any other owner refuses.
-fn pending(found: Option<(u32, u32)>, uid: u32, fresh: bool) -> Result<bool, String> {
+fn pending(found: Option<(u32, u32)>, uid: u32, fresh: bool) -> Result<bool, &'static str> {
     match found {
         None | Some((0, 0)) => Ok(true),
         Some(owner) if owner == (uid, uid) && !fresh => Ok(false),
-        Some(owner) if owner == (uid, uid) => {
-            Err("a new account's directory already exists".into())
-        }
-        Some(_) => Err("belongs to another account".into()),
+        Some(owner) if owner == (uid, uid) => Err("a new account's directory already exists"),
+        Some(_) => Err("belongs to another account"),
     }
 }
 
@@ -411,23 +459,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn invalid_runtime_requests_and_owner_conflicts_use_the_operation_allowance() {
+        crate::allocation::with_reservation_limit(0, || {
+            for attempts in 0..16 {
+                let policy = || crate::allocation::Alloc::new(attempts);
+                let wrong_uid = prepare(&policy(), 0).unwrap_err();
+                let wrong_account = ensure(&policy(), 0, true).unwrap_err();
+                let foreign = Some((1000, 1000));
+                let cgroup = ensure_steps(&policy(), 98304, false, foreign, None).unwrap_err();
+                let runtime = ensure_steps(&policy(), 66560, false, None, foreign).unwrap_err();
+                assert!(ensure_steps(&policy(), 98304, false, None, None).is_ok());
+                let values = [
+                    (wrong_uid, "invalid application runtime uid"),
+                    (wrong_account, "invalid workload account uid"),
+                    (
+                        cgroup,
+                        "workload account cgroup: belongs to another account",
+                    ),
+                    (runtime, "/run/user/66560: belongs to another account"),
+                ];
+                for (error, expected) in &values {
+                    assert!(error.is_empty() || error == expected);
+                    if attempts == 0 {
+                        assert!(error.is_empty());
+                    }
+                }
+                if values.iter().all(|(error, _)| !error.is_empty()) {
+                    return;
+                }
+            }
+            panic!("runtime diagnostics never admitted");
+        });
+    }
+
     /// Boot prepares only applications; an allocation prepares an
     /// application's or a sandbox's, nothing outside the ledger's ranges.
     #[test]
     fn non_application_ids_refuse_before_any_filesystem_access() {
         for uid in [0, 991, 1000, 65533, 65534, 65535, 2147483648, u32::MAX] {
-            assert_eq!(prepare(uid).unwrap_err(), "invalid application runtime uid");
+            assert_eq!(
+                prepare(&crate::TEST_ADMISSION, uid).unwrap_err(),
+                "invalid application runtime uid"
+            );
             for fresh in [false, true] {
                 assert_eq!(
-                    ensure(uid, fresh).unwrap_err(),
+                    ensure(&crate::TEST_ADMISSION, uid, fresh).unwrap_err(),
                     "invalid workload account uid"
                 );
             }
         }
         for uid in [98304, 131071] {
-            assert_eq!(prepare(uid).unwrap_err(), "invalid application runtime uid");
+            assert_eq!(
+                prepare(&crate::TEST_ADMISSION, uid).unwrap_err(),
+                "invalid application runtime uid"
+            );
         }
-        assert!(ensure(131072, true).is_err());
+        assert!(ensure(&crate::TEST_ADMISSION, 131072, true).is_err());
     }
 
     /// A sandbox's account is delegated as an application's is, under the
@@ -439,7 +527,14 @@ mod tests {
         let mine = |uid: u32| Some((uid, uid));
         for fresh in [false, true] {
             assert_eq!(
-                ensure_steps(sandbox, fresh, None, None).unwrap(),
+                ensure_steps(
+                    &crate::allocation::Alloc::UNLIMITED,
+                    sandbox,
+                    fresh,
+                    None,
+                    None
+                )
+                .unwrap(),
                 Steps {
                     label: "workload account",
                     delegate: true,
@@ -447,7 +542,7 @@ mod tests {
                 }
             );
             assert_eq!(
-                ensure_steps(app, fresh, None, None).unwrap(),
+                ensure_steps(&crate::allocation::Alloc::UNLIMITED, app, fresh, None, None).unwrap(),
                 Steps {
                     label: "application",
                     delegate: true,
@@ -457,26 +552,69 @@ mod tests {
             for uid in [app, sandbox] {
                 // Root's interrupted creation is completed.
                 assert!(
-                    ensure_steps(uid, fresh, Some((0, 0)), Some((0, 0)))
-                        .unwrap()
-                        .delegate
+                    ensure_steps(
+                        &crate::allocation::Alloc::UNLIMITED,
+                        uid,
+                        fresh,
+                        Some((0, 0)),
+                        Some((0, 0))
+                    )
+                    .unwrap()
+                    .delegate
                 );
                 // Another account's directory refuses.
-                assert!(ensure_steps(uid, fresh, Some((1000, 1000)), None).is_err());
-                assert!(ensure_steps(uid, fresh, None, Some((1000, 1000))).is_err());
+                assert!(ensure_steps(
+                    &crate::allocation::Alloc::UNLIMITED,
+                    uid,
+                    fresh,
+                    Some((1000, 1000)),
+                    None
+                )
+                .is_err());
+                assert!(ensure_steps(
+                    &crate::allocation::Alloc::UNLIMITED,
+                    uid,
+                    fresh,
+                    None,
+                    Some((1000, 1000))
+                )
+                .is_err());
             }
         }
         // A published delegation is kept on a retry, and refused as a new
         // account's leftover, as is a runtime directory it owns.
         assert!(
-            !ensure_steps(sandbox, false, mine(sandbox), mine(sandbox))
-                .unwrap()
-                .delegate
+            !ensure_steps(
+                &crate::allocation::Alloc::UNLIMITED,
+                sandbox,
+                false,
+                mine(sandbox),
+                mine(sandbox)
+            )
+            .unwrap()
+            .delegate
         );
-        assert!(ensure_steps(sandbox, true, mine(sandbox), None).is_err());
-        assert!(ensure_steps(sandbox, true, None, mine(sandbox)).is_err());
+        assert!(ensure_steps(
+            &crate::allocation::Alloc::UNLIMITED,
+            sandbox,
+            true,
+            mine(sandbox),
+            None
+        )
+        .is_err());
+        assert!(ensure_steps(
+            &crate::allocation::Alloc::UNLIMITED,
+            sandbox,
+            true,
+            None,
+            mine(sandbox)
+        )
+        .is_err());
         for uid in [0, 1000, 65535, 131072, u32::MAX] {
-            assert!(ensure_steps(uid, false, None, None).is_err(), "{uid}");
+            assert!(
+                ensure_steps(&crate::allocation::Alloc::UNLIMITED, uid, false, None, None).is_err(),
+                "{uid}"
+            );
         }
     }
 
