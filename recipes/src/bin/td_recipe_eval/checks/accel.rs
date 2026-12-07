@@ -185,12 +185,17 @@ fn kvm_status() -> KvmStatus {
 }
 
 /// Direct td-vmm invocations require a native x86 KVM guest.
-pub(crate) fn require_native_kvm() -> Result<(), String> {
-    match kvm_status().refusal() {
+pub(crate) fn require_native_kvm(admission: &td_engine::allocation::Alloc) -> Result<(), String> {
+    native_kvm(admission, kvm_status())
+}
+
+fn native_kvm(admission: &td_engine::allocation::Alloc, status: KvmStatus) -> Result<(), String> {
+    match status.refusal() {
         None => Ok(()),
-        Some(why) => {
-            Err(td_engine::allocation::format(format_args!("{HOST_GAP}{why}")).unwrap_or_default())
-        }
+        Some(why) => Err(crate::check_runner::command_diagnostic(
+            admission,
+            &[HOST_GAP, why],
+        )),
     }
 }
 
@@ -289,6 +294,20 @@ mod tests {
 
     use std::cell::Cell;
     use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn native_kvm_preserves_host_gap_with_one_reservation() {
+        use td_engine::allocation::{with_reservation_limit, Alloc};
+        with_reservation_limit(0, || {
+            assert_eq!(native_kvm(&Alloc::new(0), KvmStatus::Usable), Ok(()));
+            for status in [KvmStatus::WrongArch, KvmStatus::NodeUnavailable] {
+                assert_eq!(native_kvm(&Alloc::new(0), status), Err(String::new()));
+                let expected = format!("{HOST_GAP}{}", status.refusal().unwrap());
+                assert_eq!(native_kvm(&Alloc::new(1), status), Err(expected.clone()));
+                assert_eq!(native_kvm(&Alloc::UNLIMITED, status), Err(expected));
+            }
+        });
+    }
 
     #[test]
     fn probed_kvm_keeps_tcg_behind_it() {

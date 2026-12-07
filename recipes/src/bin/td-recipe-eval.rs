@@ -266,6 +266,7 @@ fn check_index(arg: Option<&String>) -> Option<usize> {
 }
 
 fn main() {
+    let admission = allocation::Alloc::UNLIMITED;
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("list") => {
@@ -405,7 +406,7 @@ fn main() {
             }
         }
         Some("publish") => {
-            if let Err(error) = publish::cli(args.get(2..).unwrap_or(&[])) {
+            if let Err(error) = publish::cli(&admission, args.get(2..).unwrap_or(&[])) {
                 die(&error);
             }
         }
@@ -448,17 +449,17 @@ fn main() {
             }
         }
         Some(command @ ("native-remote-desktop" | "qemu-boot-system" | "native-boot-system" | "qemu-install-system" | "native-install-system" | "qemu-boot-live" | "qemu-boot-audio-hotplug" | "native-boot-audio-hotplug" | "qemu-boot-audio" | "native-boot-audio" | "native-boot-live" | "qemu-boot" | "qemu-boot-erofs" | "qemu-boot-kexec" | "native-admin-update" | "native-deploy-rollback" | "qemu-deploy-rollback" | "native-boot-kernel" | "native-boot-erofs" | "native-boot-kexec" | "native-boot-server" | "native-install" | "native-boot-media" | "native-boot-uefi")) => {
-            if let Err(e) = check_runner::native_boot_cli(command, args.get(2..).unwrap_or(&[])) {
+            if let Err(e) = check_runner::native_boot_cli(&admission, command, args.get(2..).unwrap_or(&[])) {
                 die_runner(&e);
             }
         }
         Some("qemu-remote-desktop") => {
-            if let Err(error) = check_runner::qemu_remote_desktop_cli(args.get(2..).unwrap_or(&[])) {
+            if let Err(error) = check_runner::qemu_remote_desktop_cli(&admission, args.get(2..).unwrap_or(&[])) {
                 die_runner(&error);
             }
         }
         Some("qemu-admin-update") => {
-            if let Err(e) = check_runner::qemu_admin_update_cli(args.get(2..).unwrap_or(&[])) {
+            if let Err(e) = check_runner::qemu_admin_update_cli(&admission, args.get(2..).unwrap_or(&[])) {
                 die_runner(&e);
             }
         }

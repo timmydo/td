@@ -8,6 +8,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 
+use td_engine::allocation;
 use td_recipe::{
     catalog, source_pins,
     types::{CheckRunner, Recipe, SourcePin, Step},
@@ -74,6 +75,25 @@ pub(crate) const PROVENANCE_REJECTED: &str = "provenance rejected: ";
 /// `die_runner` UNWRAPPED — a caller that adds context in front of it turns the
 /// skip back into a plain exit 2.
 pub(crate) const HOST_GAP: &str = "host gap: ";
+
+pub(crate) fn command_diagnostic(admission: &allocation::Alloc, parts: &[&str]) -> String {
+    let Some(length) = parts
+        .iter()
+        .try_fold(0usize, |len, part| len.checked_add(part.len()))
+    else {
+        return String::new();
+    };
+    let mut text = String::new();
+    if allocation::reserve_string_in(admission, &mut text, length).is_err() {
+        return String::new();
+    }
+    for part in parts {
+        if allocation::push_str_in(admission, &mut text, part).is_err() {
+            return String::new();
+        }
+    }
+    text
+}
 
 /// A graph input with no admissible provenance (issue #469): not a recipe
 /// output, not a pinned seed source. Names the recipe and the input so the
@@ -736,17 +756,28 @@ fn oracle_reach(targets: &[&str]) -> Result<BTreeSet<String>, String> {
         .collect())
 }
 
-pub fn qemu_remote_desktop_cli(args: &[String]) -> Result<(), String> {
+pub fn qemu_remote_desktop_cli(
+    admission: &allocation::Alloc,
+    args: &[String],
+) -> Result<(), String> {
     let viewer = match args {
         [] => None,
         [path] if Path::new(path).is_absolute() => Some(Path::new(path)),
-        _ => return Err("usage: qemu-remote-desktop [/absolute/path/to/td-desktop]".into()),
+        _ => {
+            return Err(command_diagnostic(
+                admission,
+                &["usage: qemu-remote-desktop [/absolute/path/to/td-desktop]"],
+            ))
+        }
     };
-    native_desktop_cli(Path::new("td-vmm"), viewer)
+    native_desktop_cli(admission, Path::new("td-vmm"), viewer)
 }
 
-fn native_desktop_cli(vmm: &Path, viewer: Option<&Path>) -> Result<(), String> {
-    let admission = td_engine::allocation::Alloc::UNLIMITED;
+fn native_desktop_cli(
+    admission: &allocation::Alloc,
+    vmm: &Path,
+    viewer: Option<&Path>,
+) -> Result<(), String> {
     let targets = &[
         "system-x86-64",
         "td-btrfs",
@@ -760,11 +791,10 @@ fn native_desktop_cli(vmm: &Path, viewer: Option<&Path>) -> Result<(), String> {
         "openssh-x86-64",
         "glibc-x86-64",
     ];
-    crate::checks::accel::require_native_kvm()?;
+    crate::checks::accel::require_native_kvm(admission)?;
     ensure_targets_provenance(targets)?;
     let root = env::current_dir().map_err(|e| {
-        td_engine::allocation::format_in(&admission, format_args!("current dir: {e}"))
-            .unwrap_or_default()
+        allocation::format_in(admission, format_args!("current dir: {e}")).unwrap_or_default()
     })?;
     let name = scratch_name("qemu-boot", &["native-remote-desktop"]);
     let runner = RecipeCheckRunner::new(root, &name)?
@@ -772,21 +802,26 @@ fn native_desktop_cli(vmm: &Path, viewer: Option<&Path>) -> Result<(), String> {
         .with_allowed_builds(oracle_reach(targets)?);
     crate::warm::preflight(&runner, targets)?;
     let _lock = lock_ladder_for_run(&runner)?;
-    crate::checks::qemu_boot::update::desktop::run(&admission, &runner, vmm, viewer)
+    crate::checks::qemu_boot::update::desktop::run(admission, &runner, vmm, viewer)
 }
 
-pub fn qemu_admin_update_cli(args: &[String]) -> Result<(), String> {
+pub fn qemu_admin_update_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         let root = env::current_dir().map_err(|e| {
-            td_engine::allocation::format(format_args!("current dir: {e}")).unwrap_or_default()
+            allocation::format_in(admission, format_args!("current dir: {e}")).unwrap_or_default()
         })?;
-        return crate::checks::qemu_boot::update::admin::from_checkout(&checkout_builder(&root)?);
+        return crate::checks::qemu_boot::update::admin::from_checkout(
+            admission,
+            &checkout_builder(&root)?,
+        );
     }
     let public = crate::checks::qemu_boot::update::admin::public::Public::parse(args)?;
     oracle_host(false)?;
     let targets = ADMIN_TARGETS;
     ensure_targets_provenance(targets)?;
-    let root = env::current_dir().map_err(|error| error.to_string())?;
+    let root = env::current_dir().map_err(|error| {
+        allocation::format_in(admission, format_args!("{error}")).unwrap_or_default()
+    })?;
     let name = scratch_name("qemu-admin-update", &["system-x86-64"]);
     let runner = RecipeCheckRunner::new(root, &name)?
         .with_streamed_progress()
@@ -880,12 +915,19 @@ fn qemu_kernel_cli(
 }
 
 /// Boot a native integration fixture with the specified td-vmm.
-pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
+pub fn native_boot_cli(
+    admission: &allocation::Alloc,
+    command: &str,
+    args: &[String],
+) -> Result<(), String> {
     if command == "native-remote-desktop" {
         let [vmm] = args else {
-            return Err("usage: native-remote-desktop TD-VMM".into());
+            return Err(command_diagnostic(
+                admission,
+                &["usage: native-remote-desktop TD-VMM"],
+            ));
         };
-        return native_desktop_cli(Path::new(vmm), None);
+        return native_desktop_cli(admission, Path::new(vmm), None);
     }
     let legacy = match command {
         "qemu-boot-system" => Some(("native-boot-system", "system-x86-64")),
@@ -901,19 +943,19 @@ pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
     };
     let (command, vmm) = if let Some((native, stem)) = legacy {
         if args.len() > 1 || args.first().is_some_and(|arg| arg != stem) {
-            return Err(
-                td_engine::allocation::format(format_args!("usage: {command} [{stem}]"))
-                    .unwrap_or_default(),
-            );
+            return Err(command_diagnostic(
+                admission,
+                &["usage: ", command, " [", stem, "]"],
+            ));
         }
         (native, "td-vmm")
     } else if let [vmm] = args {
         (command, vmm.as_str())
     } else {
-        return Err(
-            td_engine::allocation::format(format_args!("usage: {command} TD-VMM"))
-                .unwrap_or_default(),
-        );
+        return Err(command_diagnostic(
+            admission,
+            &["usage: ", command, " TD-VMM"],
+        ));
     };
     let (targets, run): (&[&str], fn(&RecipeCheckRunner, &Path) -> Result<(), String>) =
         match command {
@@ -986,12 +1028,17 @@ pub fn native_boot_cli(command: &str, args: &[String]) -> Result<(), String> {
                 &["td-install-qemu-test", "ovmf-test-firmware"],
                 crate::checks::qemu_boot::install::run_native,
             ),
-            _ => return Err("unknown native integration fixture".into()),
+            _ => {
+                return Err(command_diagnostic(
+                    admission,
+                    &["unknown native integration fixture"],
+                ))
+            }
         };
-    crate::checks::accel::require_native_kvm()?;
+    crate::checks::accel::require_native_kvm(admission)?;
     ensure_targets_provenance(targets)?;
     let root = env::current_dir().map_err(|e| {
-        td_engine::allocation::format(format_args!("current dir: {e}")).unwrap_or_default()
+        allocation::format_in(admission, format_args!("current dir: {e}")).unwrap_or_default()
     })?;
     let name = scratch_name("qemu-boot", &[command]);
     let runner = RecipeCheckRunner::new(root, &name)?
@@ -6981,6 +7028,49 @@ fn tail_bytes(bytes: &[u8], lines: usize) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn native_usage_survives_an_empty_ambient_allowance() {
+        allocation::with_reservation_limit(0, || {
+            for (command, args, expected) in [
+                (
+                    "native-boot-system",
+                    &[][..],
+                    "usage: native-boot-system TD-VMM",
+                ),
+                (
+                    "qemu-install-system",
+                    &["invalid".into()][..],
+                    "usage: qemu-install-system [system-x86-64]",
+                ),
+                (
+                    "native-remote-desktop",
+                    &[][..],
+                    "usage: native-remote-desktop TD-VMM",
+                ),
+                (
+                    "unknown",
+                    &["td-vmm".into()][..],
+                    "unknown native integration fixture",
+                ),
+                (
+                    "qemu-remote-desktop",
+                    &["relative".into()][..],
+                    "usage: qemu-remote-desktop [/absolute/path/to/td-desktop]",
+                ),
+            ] {
+                let run = |admission: &allocation::Alloc| {
+                    if command == "qemu-remote-desktop" {
+                        qemu_remote_desktop_cli(admission, args).unwrap_err()
+                    } else {
+                        native_boot_cli(admission, command, args).unwrap_err()
+                    }
+                };
+                assert!(run(&allocation::Alloc::new(0)).is_empty());
+                assert_eq!(run(&allocation::Alloc::new(1)), expected);
+                assert_eq!(run(&allocation::Alloc::UNLIMITED), expected);
+            }
+        });
+    }
     /// `--out` is how an operator sends a multi-hundred-MiB bundle somewhere
     /// other than the default, so a swallowed or duplicated one writes a large
     /// artifact to the wrong place after a long build.

@@ -437,7 +437,7 @@ fn build_image(builder: &Path, iso: &Path, deployment: &Path) -> Result<(), Stri
     )
 }
 
-pub(crate) fn cli(args: &[String]) -> Result<(), String> {
+pub(crate) fn cli(admission: &td_engine::allocation::Alloc, args: &[String]) -> Result<(), String> {
     if args == ["--help"] || args == ["-h"] {
         println!("{HELP}");
         return Ok(());
@@ -612,7 +612,7 @@ pub(crate) fn cli(args: &[String]) -> Result<(), String> {
     }
     if options.test {
         run(&builder, &["check".into()])?;
-        crate::checks::qemu_boot::update::admin::from_checkout(&builder)?;
+        crate::checks::qemu_boot::update::admin::from_checkout(admission, &builder)?;
         atomic(
             &dir.join("tests-passed"),
             "td-builder check\nnative-admin-update\n",

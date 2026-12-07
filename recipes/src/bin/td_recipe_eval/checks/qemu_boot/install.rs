@@ -3604,7 +3604,12 @@ mod tests {
             vec!["system-x86-64".into(), "/dev/sda".into()],
         ] {
             assert_eq!(
-                crate::check_runner::native_boot_cli("qemu-install-system", &args).unwrap_err(),
+                crate::check_runner::native_boot_cli(
+                    &td_engine::allocation::Alloc::UNLIMITED,
+                    "qemu-install-system",
+                    &args
+                )
+                .unwrap_err(),
                 "usage: qemu-install-system [system-x86-64]"
             );
         }

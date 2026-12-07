@@ -256,9 +256,13 @@ fn shutdown(mut guest: Guest) -> Result<()> {
     }
 }
 
-pub(crate) fn from_checkout(builder: &Path) -> Result<()> {
+pub(crate) fn from_checkout(
+    admission: &td_engine::allocation::Alloc,
+    builder: &Path,
+) -> Result<()> {
     let failed = |e: std::io::Error| {
-        td_engine::allocation::format(format_args!("native-admin-update: {e}")).unwrap_or_default()
+        td_engine::allocation::format_in(admission, format_args!("native-admin-update: {e}"))
+            .unwrap_or_default()
     };
     let eval = std::env::current_exe().map_err(failed)?;
     let status = std::process::Command::new(builder)
@@ -266,29 +270,36 @@ pub(crate) fn from_checkout(builder: &Path) -> Result<()> {
         .arg(eval)
         .status()
         .map_err(failed)?;
-    match status.code() {
-        Some(0) => Ok(()),
-        Some(td_engine::exit::EXIT_UNPROVISIONED) => {
-            Err(td_engine::allocation::format(format_args!(
-                "{}native-admin-update prerequisite unavailable",
-                crate::check_runner::HOST_GAP
-            ))
-            .unwrap_or_default())
-        }
-        Some(td_engine::exit::EXIT_PROVENANCE_REJECTED) => {
-            Err(td_engine::allocation::format(format_args!(
-                "{}native-admin-update input rejected",
-                crate::check_runner::PROVENANCE_REJECTED
-            ))
-            .unwrap_or_default())
-        }
-        _ => Err(
-            td_engine::allocation::format(format_args!("native-admin-update: {status}"))
-                .unwrap_or_default(),
-        ),
-    }
+
+    checkout_status(admission, status)
 }
 
+fn checkout_status(
+    admission: &td_engine::allocation::Alloc,
+    status: std::process::ExitStatus,
+) -> Result<()> {
+    use crate::check_runner::{command_diagnostic, HOST_GAP, PROVENANCE_REJECTED};
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(td_engine::exit::EXIT_UNPROVISIONED) => Err(command_diagnostic(
+            admission,
+            &[HOST_GAP, "native-admin-update prerequisite unavailable"],
+        )),
+        Some(td_engine::exit::EXIT_PROVENANCE_REJECTED) => Err(command_diagnostic(
+            admission,
+            &[PROVENANCE_REJECTED, "native-admin-update input rejected"],
+        )),
+        _ => {
+            let mut buffer = [0; 128];
+            let value = td_engine::allocation::format_into(&mut buffer, format_args!("{status}"))
+                .map_err(|_| String::new())?;
+            Err(command_diagnostic(
+                admission,
+                &["native-admin-update: ", value],
+            ))
+        }
+    }
+}
 pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -> Result<()> {
     let (kernel, template, deployment) = boot::build_system(runner)?;
     let (mkfs, btrfs) = boot::build_btrfs_tools(runner)?;
@@ -393,4 +404,56 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use td_engine::allocation::{with_reservation_limit, Alloc};
+
+    #[test]
+    fn native_builder_status_keeps_the_exit_class_under_pressure() {
+        use td_engine::exit::{EXIT_PROVENANCE_REJECTED, EXIT_UNPROVISIONED};
+        with_reservation_limit(0, || {
+            let status = |code| std::process::ExitStatus::from_raw(code << 8);
+            assert_eq!(checkout_status(&Alloc::new(0), status(0)), Ok(()));
+            for (code, expected) in [
+                (
+                    EXIT_UNPROVISIONED,
+                    "host gap: native-admin-update prerequisite unavailable",
+                ),
+                (
+                    EXIT_PROVENANCE_REJECTED,
+                    "provenance rejected: native-admin-update input rejected",
+                ),
+                (1, "native-admin-update: exit status: 1"),
+            ] {
+                assert_eq!(
+                    checkout_status(&Alloc::new(0), status(code)),
+                    Err(String::new())
+                );
+                assert_eq!(
+                    checkout_status(&Alloc::new(1), status(code)).unwrap_err(),
+                    expected
+                );
+                assert_eq!(
+                    checkout_status(&Alloc::UNLIMITED, status(code)).unwrap_err(),
+                    expected
+                );
+            }
+            let failed = |admission: &Alloc| from_checkout(admission, Path::new("")).unwrap_err();
+            assert!(failed(&Alloc::new(0)).is_empty());
+            let expected = failed(&Alloc::UNLIMITED);
+            assert!(expected.starts_with("native-admin-update: "));
+            for count in 1..=16 {
+                let diagnostic = failed(&Alloc::new(count));
+                if !diagnostic.is_empty() {
+                    assert_eq!(diagnostic, expected);
+                    return;
+                }
+            }
+            panic!("builder spawn error missing");
+        });
+    }
 }
