@@ -284,6 +284,8 @@ fn contains(rect: (usize, usize, usize, usize), x: usize, y: usize) -> bool {
     x >= left && x < left.saturating_add(width) && y >= top && y < top.saturating_add(height)
 }
 
+const SANDBOX_WORDS: usize = crate::workload_accounts::WORKLOAD_KIND_ROWS.div_ceil(64);
+
 #[derive(Clone)]
 pub struct Launcher {
     visible: bool,
@@ -292,6 +294,8 @@ pub struct Launcher {
     scroll: usize,
     query: filter::Query,
     matches: Vec<Item>,
+    /// One bit per row in the bounded private sandbox listing.
+    sandbox_matches: [u64; SANDBOX_WORDS],
     /// The launcher table's applications, by display name.
     applications: Vec<Application>,
     sandbox_listing: Option<crate::authority::SandboxListing>,
@@ -433,6 +437,7 @@ impl Launcher {
             scroll: 0,
             query: filter::Query::default(),
             matches,
+            sandbox_matches: [0; SANDBOX_WORDS],
             applications: Vec::new(),
             sandbox_listing: None,
             listing_seen: false,
@@ -500,14 +505,14 @@ impl Launcher {
         for application in &mut self.applications {
             application.installed = installed(&application.name);
         }
-        let selected = self.matches.get(self.selected).copied();
+        let selected = self.matches_from(self.selected).next();
         let scroll = self.scroll;
         self.refresh_matches();
         // A set that arrives while the card is up keeps the selection and,
         // as far as the shorter list allows, the window.
-        if let Some(at) = selected.and_then(|item| self.matches.iter().position(|m| *m == item)) {
+        if let Some(at) = selected.and_then(|item| self.matches_from(0).position(|m| m == item)) {
             self.selected = at;
-            self.scroll = scroll.min(self.matches.len().saturating_sub(CARD_ROWS));
+            self.scroll = scroll.min(self.match_count().saturating_sub(CARD_ROWS));
             self.scroll_to_selection();
         }
     }
@@ -519,6 +524,50 @@ impl Launcher {
 
     pub(crate) fn sandbox_listing(&self) -> Option<crate::authority::SandboxListing> {
         self.sandbox_listing.as_ref().map(std::sync::Arc::clone)
+    }
+
+    fn match_count(&self) -> usize {
+        if self.sandbox_listing.is_none() {
+            return self.matches.len();
+        }
+        self.sandbox_matches
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum()
+    }
+
+    fn matches_from(&self, first: usize) -> impl Iterator<Item = Item> + '_ {
+        let (items, words) = if self.sandbox_listing.is_some() {
+            (&[][..], self.sandbox_matches.as_slice())
+        } else {
+            (self.matches.as_slice(), &[][..])
+        };
+        let mut skip = first;
+        let sandbox = words
+            .iter()
+            .copied()
+            .enumerate()
+            .flat_map(move |(block, mut bits)| {
+                let count = bits.count_ones() as usize;
+                if skip >= count {
+                    skip -= count;
+                    bits = 0;
+                } else {
+                    for _ in 0..skip {
+                        bits &= bits - 1;
+                    }
+                    skip = 0;
+                }
+                std::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    Some(Item::Sandbox(block * 64 + bit))
+                })
+            });
+        items.iter().skip(first).copied().chain(sandbox)
     }
 
     pub(crate) fn refresh_sandboxes(&mut self) -> bool {
@@ -543,13 +592,13 @@ impl Launcher {
                 self.query.clear();
                 self.refresh_matches();
             }
-            LauncherAction::Next if self.visible && !self.matches.is_empty() => {
-                self.selected = self.selected.saturating_add(1) % self.matches.len();
+            LauncherAction::Next if self.visible && self.match_count() > 0 => {
+                self.selected = self.selected.saturating_add(1) % self.match_count();
                 self.scroll_to_selection();
             }
-            LauncherAction::Previous if self.visible && !self.matches.is_empty() => {
+            LauncherAction::Previous if self.visible && self.match_count() > 0 => {
                 self.selected = if self.selected == 0 {
-                    self.matches.len().saturating_sub(1)
+                    self.match_count().saturating_sub(1)
                 } else {
                     self.selected.saturating_sub(1)
                 };
@@ -558,16 +607,16 @@ impl Launcher {
             LauncherAction::Close => self.visible = false,
             LauncherAction::Choose(row) if self.visible => {
                 let at = self.scroll.saturating_add(row);
-                if row < CARD_ROWS && at < self.matches.len() {
+                if row < CARD_ROWS && at < self.match_count() {
                     self.selected = at;
                     return self.apply(LauncherAction::Activate);
                 }
             }
             LauncherAction::Activate if self.visible => {
                 let request = self
-                    .matches
-                    .get(self.selected)
-                    .and_then(|item| self.entry(*item))
+                    .matches_from(self.selected)
+                    .next()
+                    .and_then(|item| self.entry(item))
                     .map(|entry| entry.request);
                 let request = request?;
                 if request == Some(LaunchRequest::Sandbox) {
@@ -628,6 +677,7 @@ impl Launcher {
     /// td-software. An application updates only from td-software.
     fn refresh_matches(&mut self) {
         self.matches.clear();
+        self.sandbox_matches.fill(0);
         let query = self.query.as_str();
         if let Some(listing) = &self.sandbox_listing {
             self.selected = 0;
@@ -635,12 +685,11 @@ impl Launcher {
             let answer = listing.get();
             self.listing_seen = answer.is_some();
             if let Some(Some(names)) = answer {
-                for (index, (_, name)) in names.iter().enumerate() {
-                    if filter::matches(name, query)
-                        && crate::allocation::push(&mut self.matches, Item::Sandbox(index)).is_err()
-                    {
-                        self.matches.clear();
-                        break;
+                for (bits, rows) in self.sandbox_matches.iter_mut().zip(names.chunks(64)) {
+                    for (bit, (_, name)) in rows.iter().enumerate() {
+                        if filter::matches(name, query) {
+                            *bits |= 1u64 << bit;
+                        }
                     }
                 }
             }
@@ -730,7 +779,7 @@ impl Launcher {
             return Some(LauncherAction::Close);
         }
         let first = self.first_shown(card);
-        let shown = self.matches.len().saturating_sub(first).min(CARD_ROWS);
+        let shown = self.match_count().saturating_sub(first).min(CARD_ROWS);
         (0..shown)
             .position(|row| row_shown(card, row) && contains(row_area(card, row), x, y))
             .map(|row| {
@@ -784,7 +833,7 @@ impl Launcher {
             ([0xff, 0xff, 0xff, 0], CARD),
             card,
         );
-        if self.matches.is_empty() {
+        if self.match_count() == 0 {
             text.draw(
                 frame,
                 width,
@@ -802,8 +851,8 @@ impl Launcher {
             );
         }
         let first = self.first_shown(card);
-        for (row, item) in self.matches.iter().skip(first).take(CARD_ROWS).enumerate() {
-            let Some(entry) = self.entry(*item) else {
+        for (row, item) in self.matches_from(first).take(CARD_ROWS).enumerate() {
+            let Some(entry) = self.entry(item) else {
                 continue;
             };
             if !row_shown(card, row) {
@@ -847,9 +896,8 @@ impl Launcher {
 
     #[cfg(test)]
     fn matched_labels(&self) -> Vec<&str> {
-        self.matches
-            .iter()
-            .filter_map(|item| self.entry(*item).map(|entry| entry.label))
+        self.matches_from(0)
+            .filter_map(|item| self.entry(item).map(|entry| entry.label))
             .collect()
     }
 }
@@ -2113,6 +2161,67 @@ mod authority_entry_tests {
         ] {
             assert!(request.authority_program().is_none());
         }
+    }
+
+    #[test]
+    fn a_full_sandbox_listing_filters_and_keeps_its_last_account_selectable() {
+        let mut launcher = Launcher::new();
+        launcher.apply(LauncherAction::Open);
+        let names = (0..crate::workload_accounts::WORKLOAD_KIND_ROWS)
+            .map(|index| (u16::try_from(index).unwrap(), format!("sandbox-{index:04}")))
+            .collect();
+        let listing = crate::authority::SandboxListing::default();
+        listing.set(Some(names)).unwrap();
+        launcher.sandbox_listing = Some(listing);
+        crate::allocation::with_reservation_limit(0, || {
+            assert!(launcher.refresh_sandboxes());
+            let labels = launcher.matched_labels();
+            for index in [0, 63, 64, 1023] {
+                assert_eq!(labels[index], format!("sandbox-{index:04}"));
+            }
+            launcher.apply(LauncherAction::Insert('9'));
+            let expected: Vec<_> = (0..crate::workload_accounts::WORKLOAD_KIND_ROWS)
+                .filter(|i| i.to_string().contains('9'))
+                .collect();
+            assert_eq!(
+                launcher.matched_labels(),
+                expected
+                    .iter()
+                    .map(|i| format!("sandbox-{i:04}"))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(launcher.matches_from(6).next(), Some(Item::Sandbox(69)));
+            launcher.apply(LauncherAction::Insert('9'));
+            // A sparse query crosses entire empty bitmap words.
+            let sparse: Vec<_> = (0..crate::workload_accounts::WORKLOAD_KIND_ROWS)
+                .filter(|i| i.to_string().contains("99"))
+                .collect();
+            for (rank, index) in sparse.iter().enumerate() {
+                assert_eq!(
+                    launcher.matches_from(rank).next(),
+                    Some(Item::Sandbox(*index))
+                );
+            }
+            launcher.apply(LauncherAction::Previous);
+            let (width, height) = (600, 600);
+            let row = launcher.selected() - launcher.first_shown(card(width, height));
+            let (x, y) = row_centre(width, height, row);
+            let mut painted = vec![0; width * height * 4];
+            launcher.paint(&mut painted, width, height, width * 4, &Text::default());
+            assert!(painted.iter().any(|byte| *byte != 0));
+            let choose = launcher.press_at(x, y, width, height).unwrap();
+            let mut copy = launcher.clone();
+            assert_eq!(copy.apply(choose), Some(LaunchRequest::SandboxProfile(999)));
+            launcher.set_installed(|_| None);
+            assert_eq!(launcher.selected(), sparse.len() - 1);
+            launcher.apply(LauncherAction::Backspace);
+            launcher.apply(LauncherAction::Backspace);
+            launcher.apply(LauncherAction::Previous);
+            assert_eq!(
+                launcher.apply(LauncherAction::Activate),
+                Some(LaunchRequest::SandboxProfile(1023))
+            );
+        });
     }
 
     #[test]
