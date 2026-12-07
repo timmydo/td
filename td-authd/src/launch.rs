@@ -1240,9 +1240,10 @@ impl Launches {
                 if std::fs::symlink_metadata(LIVE_MEDIUM).is_ok() {
                     return Ok(Cow::Borrowed(&[0xff, 3]));
                 }
-                Ok(Cow::Owned(crate::grant_requests::answer(
+                Ok(Cow::Borrowed(crate::grant_requests::answer(
                     config.owner,
                     &request,
+                    frame,
                 )))
             }
             Request::Secret(_) => Err("secret request reached terminal dispatcher".into()),

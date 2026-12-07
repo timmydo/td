@@ -1144,9 +1144,9 @@ td-authd/src/disk_install.rs	unchecked-growth-or-clone	6
 td-authd/src/elevation.rs	allocating-conversion	2
 td-authd/src/elevation.rs	allocation-macro	6
 td-authd/src/elevation.rs	unchecked-growth-or-clone	2
-td-authd/src/grant_requests.rs	allocating-conversion	10
-td-authd/src/grant_requests.rs	allocation-macro	6
-td-authd/src/grant_requests.rs	unchecked-growth-or-clone	6
+td-authd/src/grant_requests.rs	allocating-conversion	8
+td-authd/src/grant_requests.rs	allocation-macro	2
+td-authd/src/grant_requests.rs	unchecked-growth-or-clone	1
 td-authd/src/grant_views.rs	allocating-conversion	36
 td-authd/src/grant_views.rs	allocation-macro	30
 td-authd/src/grant_views.rs	unchecked-growth-or-clone	10

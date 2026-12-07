@@ -1448,10 +1448,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
         assert!(grants.find(check).unwrap() < grants.find("Command::new(").unwrap());
     }
     assert_eq!(grants.matches(".spawn()").count(), 1);
-    assert_eq!(
-        grants.matches("perform_with(owner, request, run)").count(),
-        2
-    );
+    assert_eq!(grants.matches("perform_with(owner, request,").count(), 2);
     assert_eq!(grants.matches("perform_with(").count(), 3);
     assert_eq!(grants.matches(".env_clear()").count(), 1);
     assert_eq!(grants.matches(".stdin(Stdio::null())").count(), 1);
@@ -1462,7 +1459,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     let launch = include_str!("../src/launch.rs");
     // A live boot refuses `2c` as it refuses `0d` and `24`.
     assert!(launch.contains(
-        "Request::Grants(request) => {\n                if std::fs::symlink_metadata(LIVE_MEDIUM).is_ok() {\n                    return Ok(Cow::Borrowed(&[0xff, 3]));\n                }\n                Ok(Cow::Owned(crate::grant_requests::answer(\n                    config.owner,\n                    &request,\n                )))"
+        "Request::Grants(request) => {\n                if std::fs::symlink_metadata(LIVE_MEDIUM).is_ok() {\n                    return Ok(Cow::Borrowed(&[0xff, 3]));\n                }\n                Ok(Cow::Borrowed(crate::grant_requests::answer(\n                    config.owner,\n                    &request,\n                    frame,\n                )))"
     ));
     for forbidden in [
         "thread::spawn",
@@ -1903,9 +1900,9 @@ fn the_production_source_and_raw_boundary_are_closed() {
 }
 
 const RAW_FINGERPRINT: u64 = 0xb64878d738ec4031;
-const GRANT_REQUESTS_FINGERPRINT: u64 = 0x5f7221258ec5d3d1;
+const GRANT_REQUESTS_FINGERPRINT: u64 = 0x0a84daa75dd3b10d;
 const GRANT_VIEWS_FINGERPRINT: u64 = 0x48b5bc7296ae3585;
-const WORKSPACE_FINGERPRINT: u64 = 0x4c2b4f5de0643904;
+const WORKSPACE_FINGERPRINT: u64 = 0xe80db75dcd34e306;
 const APPLICATION_FINGERPRINT: u64 = 0x5974d63997917e06;
 
 fn fingerprint(source: &str) -> u64 {
@@ -1920,9 +1917,9 @@ const SHARED_HOSTNAME_FINGERPRINT: u64 = 0x49026f28c1db76ec;
 
 const CACHE_FINGERPRINT: u64 = 0x1277edf9e370582f;
 const SOFTWARE_FINGERPRINT: u64 = 0xb3deca42b5387c8f;
-const LAUNCH_FINGERPRINT: u64 = 0xefc43adae816974f;
+const LAUNCH_FINGERPRINT: u64 = 0x9b888999bbbf3d89;
 const MAIN_FINGERPRINT: u64 = 0xfb2e781617f01e30;
-const STDERR_TAIL_FINGERPRINT: u64 = 0x3b8b113de258e6ee;
+const STDERR_TAIL_FINGERPRINT: u64 = 0xd960c2ecd7449657;
 const SESSION_FINGERPRINT: u64 = 0x0065a818b7d44dd0;
 
 const INTAKE_RAW_FINGERPRINT: u64 = 0x320c8b6ddbfe29af;

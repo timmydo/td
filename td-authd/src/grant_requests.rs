@@ -30,8 +30,6 @@ const READ_STEP: Duration = Duration::from_millis(10);
 const OUTPUT_BYTES: usize = 64 * 1024;
 /// A grant path's bound, the table's.
 pub(crate) const PATH_BYTES: usize = 1024;
-/// A frame's payload bound (td-authd/DESIGN.md, "Private channel").
-const FRAME_BYTES: usize = crate::channel::MAX_MESSAGE;
 /// The longest refusal reason an answer carries.
 const REASON_BYTES: usize = crate::software::REASON_BYTES;
 /// What `grant-table` prints, td-firstboot's markers.
@@ -67,8 +65,12 @@ pub(crate) enum Verb {
 
 impl Verb {
     /// A copy of this verb in fallibly grown storage.
-    pub(crate) fn copy(&self) -> Result<Self, String> {
-        let path = |path: &[u8]| crate::allocation::copy(path).map_err(crate::refused);
+    pub(crate) fn copy(
+        &self,
+        admission: &dyn crate::allocation::Reservations,
+    ) -> Result<Self, String> {
+        let path =
+            |path: &[u8]| crate::allocation::copy_vec(admission, path).map_err(crate::refused);
         Ok(match self {
             Self::List { start } => Self::List { start: *start },
             Self::Grant(access, granted) => Self::Grant(*access, path(granted)?),
@@ -180,24 +182,34 @@ fn writer(owner: u32, request: &Request) -> Result<Command, String> {
 }
 
 /// `8b` and the reason, printable ASCII, cut to its bound.
-fn refusal(reason: &str) -> Vec<u8> {
-    let mut answer = vec![0x8b];
-    answer.extend_from_slice(refusal_text(reason).as_bytes());
-    answer
+fn refusal<'a>(frame: &'a mut crate::launch::ReplyFrame, reason: &str) -> &'a [u8] {
+    let mut buf = [0; REASON_BYTES];
+    crate::launch::encode_reply(frame, |out| {
+        out.write_all(&[0x8b])?;
+        out.write_all(refusal_text(reason, &mut buf).as_bytes())
+    })
 }
 
 /// A refusal's reason as the human is shown it: printable ASCII, cut to
 /// its bound, never empty.
-pub(crate) fn refusal_text(reason: &str) -> String {
-    let reason: String = crate::flathub_app::reason_text(reason)
-        .chars()
-        .take(REASON_BYTES)
-        .collect();
+pub(crate) fn refusal_text<'a>(reason: &str, buf: &'a mut [u8; REASON_BYTES]) -> &'a str {
+    const DEFAULT: &str = "the grant table's writer refused";
+    const _: () = assert!(REASON_BYTES <= crate::flathub_app::MAX_REASON_BYTES);
     if reason.is_empty() {
-        "the grant table's writer refused".to_string()
-    } else {
-        reason
+        return DEFAULT;
     }
+    let mut written = 0;
+    for (slot, ch) in buf.iter_mut().zip(reason.chars()) {
+        *slot = if (' '..='~').contains(&ch) {
+            ch as u8
+        } else {
+            b'?'
+        };
+        written += 1;
+    }
+    buf.get(..written)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .unwrap_or(DEFAULT)
 }
 
 /// What the writer left: its output, its last diagnostic bytes and its
@@ -216,7 +228,7 @@ pub(crate) enum Written {
     /// listing as the writer printed it, which a page's digest covers.
     Listed {
         network: Option<Network>,
-        directories: Vec<(Access, String)>,
+        total: u8,
         rows: String,
     },
     /// A change's outcome as `8a` carries it: `00` added, `01` changed,
@@ -235,13 +247,17 @@ pub(crate) enum Failed {
     /// Root could not run the writer, it outran its bound, a signal ended
     /// it, it refused root's own arguments or it said what root cannot
     /// read: root's failure, which root logs and the human is not shown.
-    Root(String),
+    Root(std::borrow::Cow<'static, str>),
 }
 
 /// Runs the writer for `request`, as every authority child runs, and reads
 /// exactly what it said.
-pub(crate) fn perform(owner: u32, request: &Request) -> Result<Written, Failed> {
-    perform_with(owner, request, run)
+pub(crate) fn perform(
+    admission: &dyn crate::allocation::Reservations,
+    owner: u32,
+    request: &Request,
+) -> Result<Written, Failed> {
+    perform_with(owner, request, |command| run(admission, command))
 }
 
 fn perform_with(
@@ -250,9 +266,15 @@ fn perform_with(
     run: impl FnOnce(Command) -> Result<Ran, String>,
 ) -> Result<Written, Failed> {
     let command = writer(owner, request).map_err(Failed::Refused)?;
-    let ran = run(command).map_err(Failed::Root)?;
+    let ran = run(command).map_err(|why| {
+        Failed::Root(if why.is_empty() {
+            "out of memory".into()
+        } else {
+            why.into()
+        })
+    })?;
     match ran.code {
-        Some(0) => interpret(request, &ran.output).map_err(Failed::Root),
+        Some(0) => interpret(request, ran.output).map_err(|why| Failed::Root(why.into())),
         Some(USAGE_EXIT) => Err(Failed::Root(
             "td-firstboot grant-table refused root's arguments".into(),
         )),
@@ -260,11 +282,11 @@ fn perform_with(
             "td-firstboot grant-table ended by a signal".into(),
         )),
         Some(_) => {
-            let line = stderr_tail::last_reason(&ran.said).unwrap_or_default();
-            Err(Failed::Refused(crate::message(format_args!(
-                "{}",
-                line.strip_prefix("td-firstboot: ").unwrap_or(&line)
-            ))))
+            let mut line = stderr_tail::last_reason(&ran.said).unwrap_or_default();
+            if line.starts_with("td-firstboot: ") {
+                line.drain(.."td-firstboot: ".len());
+            }
+            Err(Failed::Refused(line))
         }
     }
 }
@@ -272,31 +294,36 @@ fn perform_with(
 /// Root's answer to `2c`: a listing's page (`89`), what a change did
 /// (`8a`), the writer's refusal (`8b`), or `ff 02` when root could not run
 /// it or read what it said.
-pub(crate) fn answer(owner: u32, request: &Request) -> Vec<u8> {
-    answer_with(owner, request, run)
-}
-
-fn answer_with(
+pub(crate) fn answer<'a>(
     owner: u32,
     request: &Request,
+    frame: &'a mut crate::launch::ReplyFrame,
+) -> &'a [u8] {
+    let admission = crate::allocation::Alloc::UNLIMITED;
+    answer_with(owner, request, frame, |command| run(&admission, command))
+}
+
+fn answer_with<'a>(
+    owner: u32,
+    request: &Request,
+    frame: &'a mut crate::launch::ReplyFrame,
     run: impl FnOnce(Command) -> Result<Ran, String>,
-) -> Vec<u8> {
-    let answered = perform_with(owner, request, run)
-        .and_then(|written| page(request, &written).map_err(Failed::Root));
-    match answered {
-        Ok(answer) => answer,
-        Err(Failed::Refused(reason)) => refusal(&reason),
+) -> &'a [u8] {
+    match perform_with(owner, request, run) {
+        Ok(written) => page(request, &written, frame),
+        Err(Failed::Refused(reason)) => refusal(frame, &reason),
         Err(Failed::Root(why)) => {
             let _ = writeln!(std::io::stderr().lock(), "td-authd: grant request: {why}");
-            vec![0xff, 2]
+            &[0xff, 2]
         }
     }
 }
 
 /// What a successful writer's exact `output` says for `request`.
-fn interpret(request: &Request, output: &[u8]) -> Result<Written, String> {
-    let malformed = || crate::message(format_args!("td-firstboot grant-table answered malformed"));
-    let text = std::str::from_utf8(output).map_err(|_| malformed())?;
+fn interpret(request: &Request, output: Vec<u8>) -> Result<Written, &'static str> {
+    let malformed = || "td-firstboot grant-table answered malformed";
+    let mut output = String::from_utf8(output).map_err(|_| malformed())?;
+    let text = output.as_str();
     match &request.verb {
         Verb::List { .. } => {}
         Verb::Clear => {
@@ -354,65 +381,74 @@ fn interpret(request: &Request, output: &[u8]) -> Result<Written, String> {
                 && *total <= workload_grants::MAX_DIRECTORIES
         })
         .ok_or_else(malformed)?;
-    let mut directories = crate::allocation::with_capacity(total).map_err(crate::refused)?;
+    let mut seen = 0;
     for row in rows.split_terminator('\n') {
         let (access, path) = row.split_once('\t').ok_or_else(malformed)?;
-        let access = Access::parse(access).ok_or_else(malformed)?;
-        // Every row the table holds, one a later validator refuses too.
+        Access::parse(access).ok_or_else(malformed)?;
         workload_grants::table_path(path.as_bytes()).map_err(|_| malformed())?;
-        crate::allocation::push(&mut directories, (access, crate::owned(path)?))
-            .map_err(crate::refused)?;
+        seen += 1;
+        if seen > total {
+            return Err(malformed());
+        }
     }
-    if directories.len() != total || !(rows.is_empty() || rows.ends_with('\n')) {
+    if seen != total || !(rows.is_empty() || rows.ends_with('\n')) {
         return Err(malformed());
     }
+    let header = text.len() - rows.len();
+    output.drain(..header);
     Ok(Written::Listed {
         network,
-        directories,
-        rows: crate::owned(rows)?,
+        total: u8::try_from(total).map_err(|_| malformed())?,
+        rows: output,
     })
 }
 
 /// `2c`'s answer for what the writer said: `8a` and a change's outcome,
 /// or a listing's page from the request's start row, as many rows as fit
 /// a frame.
-fn page(request: &Request, written: &Written) -> Result<Vec<u8>, String> {
-    let malformed = || crate::message(format_args!("td-firstboot grant-table answered malformed"));
-    let (start, network, directories, rows) = match (&request.verb, written) {
-        (_, Written::Changed(outcome)) => return Ok(vec![0x8a, *outcome]),
+fn page<'a>(
+    request: &Request,
+    written: &Written,
+    frame: &'a mut crate::launch::ReplyFrame,
+) -> &'a [u8] {
+    let (start, network, total, rows) = match (&request.verb, written) {
+        (_, Written::Changed(outcome)) => {
+            return crate::launch::encode_reply(frame, |out| out.write_all(&[0x8a, *outcome]))
+        }
         (
             Verb::List { start },
             Written::Listed {
                 network,
-                directories,
+                total,
                 rows,
             },
-        ) => (*start, network, directories, rows),
-        _ => return Err(malformed()),
+        ) => (*start, network, *total, rows),
+        _ => return &[0xff, 2],
     };
     let network = match network {
         Some(Network::Off) => 0,
         Some(Network::Host) => 1,
         None => NETWORK_DECLARED,
     };
-    let total = u8::try_from(directories.len()).map_err(|_| malformed())?;
-    let mut answer = vec![0x89, total, network];
-    // The whole listing's digest, so pages read from two tables of one
-    // count do not pass for one listing.
-    answer.extend_from_slice(&listing_digest(rows.as_bytes()).to_be_bytes());
-    for (access, path) in directories.iter().skip(start) {
-        let length = u16::try_from(path.len()).map_err(|_| malformed())?;
-        if answer.len() + 3 + path.len() > FRAME_BYTES {
-            break;
+    crate::launch::encode_reply(frame, |out| {
+        out.write_all(&[0x89, total, network])?;
+        out.write_all(&listing_digest(rows.as_bytes()).to_be_bytes())?;
+        for row in rows.split_terminator('\n').skip(start) {
+            let (access, path) = row.split_once('\t').ok_or(io::ErrorKind::InvalidData)?;
+            let access = match Access::parse(access).ok_or(io::ErrorKind::InvalidData)? {
+                Access::ReadOnly => 0,
+                Access::ReadWrite => 1,
+            };
+            let length = u16::try_from(path.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+            if 3 + path.len() > out.len() {
+                break;
+            }
+            out.write_all(&[access])?;
+            out.write_all(&length.to_be_bytes())?;
+            out.write_all(path.as_bytes())?;
         }
-        answer.push(match access {
-            Access::ReadOnly => 0,
-            Access::ReadWrite => 1,
-        });
-        answer.extend_from_slice(&length.to_be_bytes());
-        answer.extend_from_slice(path.as_bytes());
-    }
-    Ok(answer)
+        Ok(())
+    })
 }
 
 /// FNV-1a over an account's whole listing: a generation for its pages, not
@@ -451,10 +487,10 @@ fn drain(
                 if tail {
                     stderr_tail::push(into, read);
                 } else {
-                    into.extend_from_slice(read);
-                    if into.len() > limit {
+                    if read.len() > limit.saturating_sub(into.len()) {
                         return Err("td-firstboot grant-table answered beyond its bound".into());
                     }
+                    into.extend_from_slice(read);
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -467,7 +503,10 @@ fn drain(
 /// Runs the writer as every authority child runs: null stdin, `/`, no
 /// environment, its stdout and stderr private sockets root drains without
 /// blocking, all within `WRITER_TIME`.
-fn run(mut command: Command) -> Result<Ran, String> {
+fn run(
+    admission: &dyn crate::allocation::Reservations,
+    mut command: Command,
+) -> Result<Ran, String> {
     let deadline = Instant::now()
         .checked_add(WRITER_TIME)
         .ok_or("grant writer deadline overflow")?;
@@ -477,6 +516,10 @@ fn run(mut command: Command) -> Result<Ran, String> {
         .set_nonblocking(true)
         .and_then(|()| said_wire.set_nonblocking(true))
         .map_err(|e| e.to_string())?;
+    let mut output =
+        crate::allocation::with_capacity_in(admission, OUTPUT_BYTES).map_err(crate::refused)?;
+    let mut said = crate::allocation::with_capacity_in(admission, stderr_tail::TAIL_BYTES)
+        .map_err(crate::refused)?;
     let spawned = command
         .env_clear()
         .current_dir("/")
@@ -488,7 +531,6 @@ fn run(mut command: Command) -> Result<Ran, String> {
     // comes only once the writer is their last holder.
     drop(command);
     let mut writer = Writer(spawned.map_err(|e| format!("start td-firstboot grant-table: {e}"))?);
-    let (mut output, mut said) = (Vec::new(), Vec::new());
     let (mut output_done, mut said_done) = (false, false);
     loop {
         if !output_done {
@@ -517,6 +559,8 @@ fn run(mut command: Command) -> Result<Ran, String> {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    const FRAME_BYTES: usize = crate::channel::MAX_MESSAGE;
+    static ADMISSION: crate::allocation::Alloc = crate::allocation::Alloc::UNLIMITED;
 
     fn request(bytes: &[u8]) -> Result<Request, String> {
         Request::decode(bytes)
@@ -724,7 +768,9 @@ mod tests {
                 let reason = answer.unwrap_err();
                 assert!(!reason.is_empty(), "{path:?}");
                 // A writer that ran would answer `ff 02`, never the refusal.
-                let answer = answer_with(1000, &request, |_| Err("the writer ran".into()));
+                let mut frame = [0; FRAME_BYTES];
+                let answer =
+                    answer_with(1000, &request, &mut frame, |_| Err("the writer ran".into()));
                 assert_eq!(answer[0], 0x8b, "{path:?}");
                 assert!(answer[1..].iter().all(|b| (b' '..=b'~').contains(b)));
                 assert!(answer.len() <= 1 + REASON_BYTES);
@@ -772,7 +818,10 @@ mod tests {
             }
         }
         // A clear has no page: `2c` never asked for one.
-        assert!(page(&clear, &Written::Cleared(1)).is_err());
+        assert_eq!(
+            page(&clear, &Written::Cleared(1), &mut [0; FRAME_BYTES]),
+            &[0xff, 2]
+        );
     }
 
     /// The intake's listing and changes read exactly what `2c` reads.
@@ -791,7 +840,7 @@ mod tests {
             )),
             Ok(Written::Listed {
                 network: Some(Network::Host),
-                directories: vec![(Access::ReadWrite, "src".into())],
+                total: 1,
                 rows: "rw\tsrc\n".into(),
             })
         );
@@ -819,7 +868,13 @@ mod tests {
     }
 
     fn answered(bytes: &[u8], ran: Result<Ran, String>) -> Vec<u8> {
-        answer_with(1000, &Request::decode(bytes).unwrap(), |_| ran)
+        answer_with(
+            1000,
+            &Request::decode(bytes).unwrap(),
+            &mut [0; FRAME_BYTES],
+            |_| ran,
+        )
+        .to_vec()
     }
 
     #[test]
@@ -913,6 +968,24 @@ mod tests {
     }
 
     #[test]
+    fn the_listing_uses_the_writer_buffer_and_the_callers_reply_frame() {
+        let request = Request::decode(&operands(0, "firefox", &[0])).unwrap();
+        let output = b"TD-GRANTS\t1\nro\tsrc\n".to_vec();
+        let address = output.as_ptr();
+        let mut frame = [0; FRAME_BYTES];
+        let frame_address = frame.as_ptr();
+        crate::allocation::with_reservation_limit(0, || {
+            let written = interpret(&request, output).unwrap();
+            assert!(
+                matches!(&written, Written::Listed { rows, total: 1, .. } if rows.as_ptr() == address && rows == "ro\tsrc\n")
+            );
+            let bytes = page(&request, &written, &mut frame);
+            assert_eq!(bytes.as_ptr(), frame_address);
+            assert_eq!(&bytes[11..], b"\x00\x00\x03src");
+        });
+    }
+
+    #[test]
     fn a_listing_is_counted_exact_and_paged_to_the_frame() {
         let list = |start: u8| operands(0, "firefox", &[start]);
         let head = |total: u8, rows: &str| page_head(total, NETWORK_DECLARED, rows);
@@ -923,7 +996,10 @@ mod tests {
         let two = "ro\tMy Pictures\nrw\tDownloads\n";
         let output = format!("TD-GRANTS\t2\n{two}");
         assert_eq!(
-            answered(&list(0), ran(true, &output, "")),
+            crate::allocation::with_reservation_limit(0, || answered(
+                &list(0),
+                ran(true, &output, "")
+            )),
             [
                 &head(2, two)[..],
                 b"\x00\x00\x0bMy Pictures\x01\x00\x09Downloads"
@@ -1039,7 +1115,7 @@ mod tests {
             "--ignored",
         ]);
         let started = Instant::now();
-        let error = run(command).err().unwrap();
+        let error = run(&ADMISSION, command).err().unwrap();
         assert!(error.contains("in time"), "{error}");
         assert!(started.elapsed() < WRITER_TIME + Duration::from_secs(2));
     }
@@ -1069,16 +1145,40 @@ mod tests {
     /// bound is refused, and each is reaped.
     #[test]
     fn a_writer_is_read_whole_within_its_bounds() {
-        let ran = run(fixture("writer_answer_fixture")).unwrap();
+        let ran = crate::allocation::with_reservation_limit(0, || {
+            for attempts in 0..2 {
+                assert!(run(
+                    &crate::allocation::Alloc::new(attempts),
+                    fixture("writer_answer_fixture")
+                )
+                .err()
+                .unwrap()
+                .is_empty());
+            }
+            run(
+                &crate::allocation::Alloc::new(2),
+                fixture("writer_answer_fixture"),
+            )
+        })
+        .unwrap();
         assert_eq!(ran.code, Some(0));
         assert!(ran.output.ends_with(b"TD-GRANT-ADDED\n"));
-        let ran = run(fixture("writer_refusal_fixture")).unwrap();
+        let ran = crate::allocation::with_reservation_limit(0, || {
+            run(
+                &crate::allocation::Alloc::new(2),
+                fixture("writer_refusal_fixture"),
+            )
+        })
+        .unwrap();
+        assert_eq!(ran.said.capacity(), stderr_tail::TAIL_BYTES);
         assert_eq!(ran.code, Some(1));
         assert_eq!(
             stderr_tail::last_reason(&ran.said).as_deref(),
             Some("td-firstboot: ~/Pictures does not exist")
         );
-        let error = run(fixture("writer_flood_fixture")).err().unwrap();
+        let error = run(&ADMISSION, fixture("writer_flood_fixture"))
+            .err()
+            .unwrap();
         assert!(error.contains("beyond its bound"), "{error}");
     }
 
@@ -1095,8 +1195,9 @@ mod tests {
     #[ignore = "exec-only writer"]
     fn writer_refusal_fixture() {
         use std::io::Write;
+        std::io::stderr().write_all(&[b'x'; 8192]).unwrap();
         std::io::stderr()
-            .write_all(b"td-firstboot: ~/Pictures does not exist\n")
+            .write_all(b"\ntd-firstboot: ~/Pictures does not exist\n")
             .unwrap();
         std::process::exit(1);
     }

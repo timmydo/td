@@ -120,9 +120,12 @@ pub(crate) fn status(command: &mut Command) -> io::Result<(ExitStatus, Tail)> {
 
 /// Appends `bytes`, keeping only the last `TAIL_BYTES`.
 pub(crate) fn push(tail: &mut Vec<u8>, bytes: &[u8]) {
-    tail.extend_from_slice(bytes);
-    let excess = tail.len().saturating_sub(TAIL_BYTES);
-    tail.drain(..excess);
+    let keep = bytes
+        .get(bytes.len().saturating_sub(TAIL_BYTES)..)
+        .unwrap_or_default();
+    let room = TAIL_BYTES - keep.len();
+    tail.drain(..tail.len().saturating_sub(room));
+    tail.extend_from_slice(keep);
 }
 
 /// The last nonempty line, every character but printable ASCII as `?`,

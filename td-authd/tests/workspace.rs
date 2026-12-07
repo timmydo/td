@@ -1191,12 +1191,39 @@ fn every_other_verb_is_answered_once() {
         written: RefCell::new(Some(written)),
         ..Fake::default()
     };
+    let checked = allocation::Alloc::new(0);
+    let grant = Request::parse(&UNLIMITED, b"grant default rw src\n").unwrap();
+    for limit in 0..2 {
+        let writer = Fake::default();
+        assert!(answer(&allocation::Alloc::new(limit), &grant, &writer).is_err());
+        assert!(writer.asked.borrow().is_empty());
+    }
+    let mut roomy = String::with_capacity(100);
+    roomy.push_str("ro\tMy Pictures\nrw\tsrc/td\n");
+    let pointer = roomy.as_ptr();
+    allocation::with_reservation_limit(0, || {
+        let granted = |rows| Written::Listed {
+            network: Some(Network::Host),
+            total: 2,
+            rows,
+        };
+        let output = grant_text(&checked, Some(98304), granted(roomy)).unwrap();
+        assert_eq!(output.as_ptr(), pointer);
+        assert_eq!(
+            output.as_ref(),
+            "ok 98304 host 2\nro\tMy Pictures\nrw\tsrc/td\n"
+        );
+        assert!(
+            grant_text(&checked, Some(98304), granted("ro\ta\nrw\tb\n".into()))
+                .unwrap_err()
+                .is_empty()
+        );
+        let busy = failure(&checked, Failed::Refused(workload_grants::BUSY.into()));
+        assert_eq!(busy, workload_grants::BUSY);
+    });
     let fake = listed(Ok(Written::Listed {
         network: Some(Network::Host),
-        directories: vec![
-            (Access::ReadOnly, "My Pictures".into()),
-            (Access::ReadWrite, "src/td".into()),
-        ],
+        total: 2,
         rows: "ro\tMy Pictures\nrw\tsrc/td\n".into(),
     }));
     assert_eq!(
@@ -1375,6 +1402,7 @@ fn a_deletion_ends_the_processes_then_clears_the_rows_before_the_home() {
         delete(
             kind,
             "agent-1",
+            &UNLIMITED,
             || {
                 step("account".into());
                 Ok(Some(98304))
@@ -1410,10 +1438,23 @@ fn a_deletion_ends_the_processes_then_clears_the_rows_before_the_home() {
             ]
         );
     }
+    let exhausted = delete(
+        Kind::Workspace,
+        "agent-1",
+        &allocation::Alloc::new(0),
+        || Ok(Some(98304)),
+        |_| panic!("stopped before admitting the clear request"),
+        |_| panic!("cleared on refusal"),
+        || panic!("prepared on refusal"),
+        |_| panic!("emptied on refusal"),
+        |_| panic!("marked on refusal"),
+    );
+    assert!(exhausted.unwrap_err().is_empty());
     // Processes that would not end stop the deletion before anything else.
     let refused = delete(
         Kind::Workspace,
         "agent-1",
+        &UNLIMITED,
         || Ok(Some(98304)),
         |_| Err("the account's processes did not end".into()),
         |_| panic!("cleared before the processes ended"),
@@ -1428,6 +1469,7 @@ fn a_deletion_ends_the_processes_then_clears_the_rows_before_the_home() {
     let refused = delete(
         Kind::Sandbox,
         "oracle",
+        &UNLIMITED,
         || Ok(Some(98304)),
         |_| Ok(()),
         |_| Err(Failed::Refused(workload_grants::BUSY.into())),
@@ -1444,6 +1486,7 @@ fn a_deletion_ends_the_processes_then_clears_the_rows_before_the_home() {
     let failed = delete(
         Kind::Sandbox,
         "oracle",
+        &UNLIMITED,
         || Ok(Some(98304)),
         |_| Ok(()),
         |_| Err(Failed::Root("ended by a signal".into())),
@@ -1457,6 +1500,7 @@ fn a_deletion_ends_the_processes_then_clears_the_rows_before_the_home() {
     assert!(delete(
         Kind::Sandbox,
         "oracle",
+        &UNLIMITED,
         || Ok(Some(98304)),
         |_| Ok(()),
         |_| Ok(Written::Changed(3)),
@@ -1469,6 +1513,7 @@ fn a_deletion_ends_the_processes_then_clears_the_rows_before_the_home() {
     delete(
         Kind::Sandbox,
         "gone",
+        &UNLIMITED,
         || Ok(None),
         |_| panic!("stopped a name without an account"),
         |_| Ok(Written::Cleared(0)),
@@ -1481,6 +1526,7 @@ fn a_deletion_ends_the_processes_then_clears_the_rows_before_the_home() {
     assert!(delete(
         Kind::Sandbox,
         "oracle",
+        &UNLIMITED,
         || Ok(Some(98304)),
         |_| Ok(()),
         |_| Ok(Written::Cleared(0)),
@@ -1493,6 +1539,7 @@ fn a_deletion_ends_the_processes_then_clears_the_rows_before_the_home() {
     let failed = delete(
         Kind::Sandbox,
         "oracle",
+        &UNLIMITED,
         || Ok(Some(98304)),
         |_| Ok(()),
         |_| Ok(Written::Cleared(0)),

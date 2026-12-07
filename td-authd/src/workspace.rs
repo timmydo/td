@@ -2224,6 +2224,7 @@ impl Serve for Root<'_> {
         delete(
             kind,
             name,
+            self.admission,
             || Ok(accounts::load()?.uid_of(kind, name)),
             |uid| {
                 self.instances.forget(uid);
@@ -2241,7 +2242,7 @@ impl Serve for Root<'_> {
     }
 
     fn grants(&self, request: &grant_requests::Request) -> Result<Written, Failed> {
-        grant_requests::perform(primary_account::UID, request)
+        grant_requests::perform(self.admission, primary_account::UID, request)
     }
 }
 
@@ -2330,6 +2331,7 @@ fn create(
 fn delete(
     kind: Kind,
     name: &str,
+    admission: &dyn allocation::Reservations,
     account: impl FnOnce() -> Result<Option<u32>, String>,
     stop: impl FnOnce(u32) -> Result<(), String>,
     clear: impl FnOnce(&grant_requests::Request) -> Result<Written, Failed>,
@@ -2338,27 +2340,35 @@ fn delete(
     mark: impl FnOnce(u32) -> Result<(), String>,
 ) -> Result<(), String> {
     let account = account()?;
-    if let Some(uid) = account {
-        stop(uid)?;
-    }
     let request = grant_requests::Request {
         verb: grant_requests::Verb::Clear,
         kind,
-        name: owned(name)?,
+        name: allocation::string_in(admission, name).map_err(refused)?,
     };
+    if let Some(uid) = account {
+        stop(uid)?;
+    }
     match clear(&request) {
         Ok(Written::Cleared(count)) => log(format_args!(
             "{} {name}: deleting; {count} grant rows revoked",
             kind.as_str()
         )),
-        Ok(_) => return Err("the grant table's writer answered a clear amiss".into()),
-        Err(failed) => return Err(failure(failed)),
+        Ok(_) => {
+            return Err(request_message(
+                admission,
+                "the grant table's writer answered a clear amiss",
+            ))
+        }
+        Err(failed) => return Err(failure(admission, failed)),
     }
     let Some(uid) = account else {
         return Ok(());
     };
     if prepare()? != uid {
-        return Err("the account is not the ledger's".into());
+        return Err(request_message(
+            admission,
+            "the account is not the ledger's",
+        ));
     }
     empty(uid)?;
     mark(uid)
@@ -2391,18 +2401,22 @@ fn empty_as(uid: u32) -> Result<(), String> {
 
 /// A writer failure as the requester reads it: its refusal, or root's
 /// failure, logged, named only by the log.
-fn failure(failed: Failed) -> String {
+fn failure(admission: &dyn allocation::Reservations, failed: Failed) -> String {
     match failed {
-        Failed::Refused(reason) if reason == workload_grants::BUSY => {
-            grant_requests::refusal_text(&reason)
-        }
-        Failed::Refused(reason) => message(format_args!(
-            "{FINAL}{}",
-            grant_requests::refusal_text(&reason)
-        )),
+        Failed::Refused(reason) if reason == workload_grants::BUSY => reason,
+        Failed::Refused(reason) => request_message(
+            admission,
+            format_args!(
+                "{FINAL}{}",
+                grant_requests::refusal_text(&reason, &mut [0; crate::software::REASON_BYTES])
+            ),
+        ),
         Failed::Root(why) => {
             log(format_args!("grant table writer: {why}"));
-            message(format_args!("the grant table's writer failed; see {LOG}"))
+            request_message(
+                admission,
+                format_args!("the grant table's writer failed; see {LOG}"),
+            )
         }
     }
 }
@@ -2605,10 +2619,20 @@ impl Drop for Claim<'_> {
 /// The answer to a verb other than a launch: `ok` and what it found or
 /// did, or a refusal. A fixed answer is static, so no allocation can
 /// refuse it after the change it reports.
-fn answer(request: &Request, serve: &impl Serve) -> Result<Cow<'static, str>, String> {
+fn answer(
+    admission: &dyn allocation::Reservations,
+    request: &Request,
+    serve: &impl Serve,
+) -> Result<Cow<'static, str>, String> {
+    let text = |args: fmt::Arguments<'_>| {
+        allocation::format_in(admission, args).map_err(|_| String::new())
+    };
     let (kind, name) = (request.kind, &request.name);
     match &request.verb {
-        Verb::Launch(_) | Verb::Instance(_) => Err("a launch is answered by its start".into()),
+        Verb::Launch(_) | Verb::Instance(_) => Err(request_message(
+            admission,
+            "a launch is answered by its start",
+        )),
         Verb::Create => serve
             .create(kind, name)
             .and_then(|uid| text(format_args!("ok {uid}\n")))
@@ -2628,14 +2652,14 @@ fn answer(request: &Request, serve: &impl Serve) -> Result<Cow<'static, str>, St
             };
             account.and_then(|account| {
                 let request = grant_requests::Request {
-                    verb: verb.copy()?,
+                    verb: verb.copy(admission)?,
                     kind: Kind::Sandbox,
-                    name: owned(name)?,
+                    name: allocation::string_in(admission, name).map_err(refused)?,
                 };
                 serve
                     .grants(&request)
-                    .map_err(failure)
-                    .and_then(|written| grant_text(account, &written))
+                    .map_err(|failed| failure(admission, failed))
+                    .and_then(|written| grant_text(admission, account, written))
             })
         }
     }
@@ -2681,36 +2705,44 @@ impl<S: Serve> Drop for Launched<'_, S> {
 /// What the writer said, as the intake answers it: a listing as `ok UID
 /// NETWORK COUNT` and one `ACCESS<TAB>PATH` line per row, a change as `ok`
 /// and what it did, static.
-fn grant_text(account: Option<u32>, written: &Written) -> Result<Cow<'static, str>, String> {
+fn grant_text(
+    admission: &dyn allocation::Reservations,
+    account: Option<u32>,
+    written: Written,
+) -> Result<Cow<'static, str>, String> {
     match (account, written) {
         (
             Some(uid),
             Written::Listed {
                 network: Some(network),
-                directories,
-                ..
+                total,
+                mut rows,
             },
         ) => {
-            let mut listing = text(format_args!(
-                "ok {uid} {} {}\n",
-                network.as_str(),
-                directories.len()
-            ))?;
-            for (access, path) in directories {
-                for part in [access.as_str(), "\t", path, "\n"] {
-                    allocation::push_str(&mut listing, part).map_err(refused)?;
-                }
-            }
-            Ok(Cow::Owned(listing))
+            let mut header = [0; 40];
+            let header = allocation::format_into(
+                &mut header,
+                format_args!("ok {uid} {} {total}\n", network.as_str()),
+            )
+            .map_err(|_| String::new())?;
+            allocation::reserve_string_in(admission, &mut rows, header.len()).map_err(refused)?;
+            rows.insert_str(0, header);
+            Ok(Cow::Owned(rows))
         }
         (None, Written::Changed(outcome)) => match outcome {
             0 => Ok(Cow::Borrowed("ok added\n")),
             1 => Ok(Cow::Borrowed("ok changed\n")),
             2 => Ok(Cow::Borrowed("ok unchanged\n")),
             3 => Ok(Cow::Borrowed("ok revoked\n")),
-            _ => Err("the grant table's writer answered amiss".into()),
+            _ => Err(request_message(
+                admission,
+                "the grant table's writer answered amiss",
+            )),
         },
-        _ => Err("the grant table's writer answered amiss".into()),
+        _ => Err(request_message(
+            admission,
+            "the grant table's writer answered amiss",
+        )),
     }
 }
 
@@ -2770,7 +2802,7 @@ fn handle(
             .map_err(Cow::Owned)
             .and_then(|()| serve.instance(name, instance, id)),
         _ => {
-            match answer(&request, serve) {
+            match answer(admission, &request, serve) {
                 Ok(text) => {
                     let _ = stream.write_all(text.as_bytes());
                 }
