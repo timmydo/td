@@ -454,6 +454,13 @@ impl EntryModel {
         self.extend_to(column, true)
     }
 
+    /// Puts the caret at `column`, past the end at the end, keeping or
+    /// setting the anchor when `extend`: for a consumer that lays the
+    /// text out itself, as td-web's page fields do in the page's font.
+    pub fn put(&mut self, column: usize, extend: bool) -> Outcome {
+        self.extend_to(column.min(self.len()), extend)
+    }
+
     fn extend_to(&mut self, column: usize, extend: bool) -> Outcome {
         let before = self.shown();
         self.anchor = extend.then(|| self.anchor.unwrap_or(self.caret));
@@ -520,6 +527,21 @@ mod tests {
 
     fn chord(entry: &mut EntryModel, chord: &str) -> Result<Outcome, Refusal> {
         entry.act(Action::from_chord(chord).unwrap())
+    }
+
+    /// `put` sets the caret by column, at most the end, and extends from
+    /// the anchor kept or the caret it left.
+    #[test]
+    fn put_sets_the_caret_by_column_and_extends_from_the_anchor() {
+        let mut entry = typed(16, "héllo");
+        assert_eq!(entry.put(2, false), Outcome::Moved);
+        assert_eq!((entry.caret(), entry.anchor()), (2, None));
+        entry.put(4, true);
+        assert_eq!(entry.selection(), Some((2, 4)));
+        entry.put(1, true);
+        assert_eq!(entry.selection(), Some((1, 2)), "the anchor kept");
+        entry.put(99, false);
+        assert_eq!((entry.caret(), entry.anchor()), (5, None), "the end");
     }
 
     #[test]

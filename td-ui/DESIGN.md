@@ -671,7 +671,9 @@ of its own files may name each module.
   `Arc<str>`; `selected_text` borrows the same UTF-8 range without allocating.
   `set_masked` makes all three refuse with `Masked` and the word
   motions and deletes go to the ends. `place` maps a pointer point
-  through `TextEntry::hit`; `drag` extends to any point, one column
+  through `TextEntry::hit`, and `put` sets the caret by column for a
+  consumer laying the text out itself (td-web's page fields, in the
+  page's font); `drag` extends to any point, one column
   past a field edge, so a `reveal` after each drag event scrolls;
   `reveal` scrolls, an edit keeps the first shown column inside the
   text, and `field` gives the painter its `Field`. The bytes an edit

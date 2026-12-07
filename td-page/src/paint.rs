@@ -1470,17 +1470,104 @@ fn paint_control(
             masked,
             ..
         } => {
-            // A value's line breaks are not its text (HTML's value
-            // sanitization), and `paint_run` passes control characters by
-            // after taking its bound, so neither are they bullets.
-            if value.is_empty() {
+            // As the person typed it, else as its markup gives it; edited
+            // only while focused.
+            let state = marks.controls;
+            let value = state.and_then(|s| s.typed(r.node)).unwrap_or(value);
+            let editing = state.and_then(|s| s.editing(r.node)).filter(|_| focused);
+            let masked = masked && !editing.is_some_and(|e| e.shown);
+            let room = ((r.width - 2.0 * inset.0).max(0.0) * f64::from(UNIT)) as u32;
+            // Each walk of its text to a column is a scalar's work each.
+            let scroll = match editing {
+                Some(e) if p.work(e.caret) => {
+                    controls::field_scroll(measure, style, value, masked, e.caret, room)
+                }
+                Some(_) => return,
+                None => 0,
+            };
+            let at = |p: &mut Painter, measure: &mut Measure, column: usize| {
+                p.work(column).then(|| {
+                    let advance = controls::field_advance(measure, style, value, masked, column);
+                    left + (f64::from(advance) - f64::from(scroll)) / f64::from(UNIT)
+                })
+            };
+            let selection = editing
+                .and_then(|e| Some((e.anchor?, e.caret)))
+                .filter(|(anchor, caret)| anchor != caret)
+                .map(|(a, c)| (a.min(c), a.max(c)));
+            // The selection's ground under its text.
+            if let Some((from, to)) = selection {
+                let (Some(x0), Some(x1)) = (at(p, measure, from), at(p, measure, to)) else {
+                    return;
+                };
+                let band = frame.rect(
+                    x0,
+                    r.y + inset.1,
+                    x1 - x0,
+                    (r.height - 2.0 * inset.1).max(0.0),
+                );
+                if let (Some(band), Some(inside)) = (band, inside) {
+                    p.fill(band, SELECTED, inside);
+                }
+            }
+            // Its scalars as its editor holds them (`field_scalars`: line
+            // breaks and other control characters are no text, so neither
+            // are they bullets); each walk of them, the raw value's scan
+            // bounded, a scalar's work each.
+            let scan = value.len().min(controls::MAX_FIELD_SCAN);
+            if !p.work(scan) {
+                return;
+            }
+            let end = controls::field_scalars(value).count();
+            if end == 0 {
                 let shade = p.colour(PLACEHOLDER);
                 text(p, measure, &mut placeholder.chars(), left, baseline, shade);
-            } else if masked {
-                let mut bullets = value.chars().map(|c| if c.is_control() { c } else { '•' });
-                text(p, measure, &mut bullets, left, baseline, ink);
-            } else {
-                text(p, measure, &mut value.chars(), left, baseline, ink);
+            } else if let Some(inside) = inside {
+                // From the first scalar the scroll leaves in sight, in
+                // runs of paint's bound until past the field's right
+                // edge; the selected ones as the page's selection is.
+                let right = r.x + r.width - inset.0;
+                let first = match editing {
+                    Some(_) if p.work(scan) => {
+                        controls::field_first(measure, style, value, masked, scroll).0
+                    }
+                    Some(_) => return,
+                    None => 0,
+                };
+                let (from, to) = selection.unwrap_or((end, end));
+                let selected = (PAPER, SELECTED);
+                for (start, stop, (ink, ground)) in [
+                    (first, from, (ink, ground)),
+                    (from.max(first), to, selected),
+                    (to.max(first), end, (ink, ground)),
+                ] {
+                    let mut column = start;
+                    while column < stop {
+                        let Some(x) = at(p, measure, column).filter(|&x| x < right) else {
+                            break;
+                        };
+                        let n = crate::page::MAX_ALT_SCALARS.min(stop - column);
+                        let mut shown = controls::field_scalars(value)
+                            .skip(column)
+                            .take(n)
+                            .map(|c| if masked { '•' } else { c });
+                        paint_run(
+                            p, measure, frame, font, &mut shown, x, baseline, ink, ground, inside,
+                        );
+                        column += n;
+                    }
+                }
+            }
+            // The caret, a CSS px wide down the field's content.
+            if let Some(e) = editing {
+                let Some(x) = at(p, measure, e.caret) else {
+                    return;
+                };
+                let one = 1.0;
+                let bar = frame.rect(x, r.y + inset.1, one, (r.height - 2.0 * inset.1).max(0.0));
+                if let (Some(bar), Some(inside)) = (bar, inside) {
+                    p.fill(bar, ink, inside);
+                }
             }
         }
         Control::Check { checked, .. } => {
@@ -2555,6 +2642,197 @@ mod tests {
         }
     }
 
+    /// A caller's field: its text and its editing.
+    #[derive(Debug)]
+    struct Typing {
+        node: NodeId,
+        text: &'static str,
+        editing: Option<crate::controls::Editing>,
+    }
+    impl crate::controls::State for Typing {
+        fn typed(&self, node: NodeId) -> Option<&str> {
+            (node == self.node).then_some(self.text)
+        }
+        fn editing(&self, node: NodeId) -> Option<crate::controls::Editing> {
+            self.editing.filter(|_| node == self.node)
+        }
+    }
+
+    /// A field edited: the typed text drawn, not the markup's; the caret
+    /// a CSS px of ink, at the caret's column; the selection's band under
+    /// its columns; a text past the field's width scrolled so its end and
+    /// caret show; a password bullets until shown; unfocused, no caret.
+    #[test]
+    fn a_field_being_edited_draws_its_text_caret_and_selection() {
+        use crate::controls::Editing;
+        let laid = laid(
+            "<body style=margin:0><input value=markup style=width:120px> \
+             <input type=password value=x style=width:120px>",
+        );
+        let document = laid.tree().document();
+        let inputs: Vec<NodeId> = document
+            .nodes()
+            .filter(|(_, n)| n.element().is_some_and(|e| e.name == "input"))
+            .map(|(id, _)| id)
+            .collect();
+        let (field, password) = (inputs[0], inputs[1]);
+        let paint_with = |marks: Marks<'_>| {
+            let memory = Budget::new(64 << 20).unwrap();
+            let mut scratch = Scratch::new(&memory);
+            let mut out = Vec::new();
+            paint(
+                &laid,
+                &mut measure(WANT),
+                &frame(),
+                frame().pane,
+                &marks,
+                &mut scratch,
+                &mut |d| out.push(d),
+            );
+            out
+        };
+        let r = &laid.lines()[0].replaced[0];
+        let in_field = |rect: &Rect| rect.x >= r.x as i64 && rect.x < (r.x + r.width) as i64;
+        let thin = |out: &[Draw], colour| {
+            fills(out)
+                .iter()
+                .filter(|&&(rect, c)| c == colour && rect.width == 1 && in_field(&rect))
+                .map(|&(rect, _)| rect.x)
+                .collect::<Vec<_>>()
+        };
+        let state = Typing {
+            node: field,
+            text: "ab",
+            editing: Some(Editing {
+                caret: 1,
+                anchor: None,
+                shown: false,
+            }),
+        };
+        let marks = Marks {
+            controls: Some(&state),
+            focus: Some(field),
+            ..Marks::default()
+        };
+        let out = paint_with(marks);
+        let text = glyphs(&out);
+        assert!(text.contains("ab") && !text.contains("markup"), "{text}");
+        let a = glyph_draws(&out)
+            .into_iter()
+            .find(|&(c, ..)| c == 'a')
+            .map(|(_, x, ..)| x)
+            .unwrap();
+        let b = glyph_draws(&out)
+            .into_iter()
+            .find(|&(c, ..)| c == 'b')
+            .map(|(_, x, ..)| x)
+            .unwrap();
+        let caret = thin(&out, CONTROL_INK);
+        assert_eq!(caret.len(), 1, "one caret: {caret:?}");
+        assert!(
+            caret[0] > a && caret[0] <= b,
+            "between a and b: {caret:?} {a} {b}"
+        );
+        // Unfocused: the text, no caret.
+        let out = paint_with(Marks {
+            controls: Some(&state),
+            ..Marks::default()
+        });
+        assert!(glyphs(&out).contains("ab"));
+        assert!(thin(&out, CONTROL_INK).is_empty());
+        // A selection's band under its columns.
+        let state = Typing {
+            node: field,
+            text: "abcd",
+            editing: Some(Editing {
+                caret: 3,
+                anchor: Some(1),
+                shown: false,
+            }),
+        };
+        let out = paint_with(Marks {
+            controls: Some(&state),
+            focus: Some(field),
+            ..Marks::default()
+        });
+        let band: Vec<Rect> = fills(&out)
+            .iter()
+            .filter(|&&(rect, c)| {
+                c == SELECTED && in_field(&rect) && rect.height > 2 && rect.width > 2
+            })
+            .map(|&(rect, _)| rect)
+            .collect();
+        assert_eq!(band.len(), 1, "{band:?}");
+        let x_of = |scalar| {
+            glyph_draws(&out)
+                .into_iter()
+                .find(|&(c, ..)| c == scalar)
+                .map(|(_, x, ..)| x)
+                .unwrap()
+        };
+        assert!(band[0].x <= x_of('b') && band[0].x + i64::from(band[0].width) <= x_of('d') + 1);
+        assert!(band[0].x > x_of('a'));
+        // Its glyphs as the page's selection's: paper on the band.
+        let ink_of = |scalar| {
+            glyph_draws(&out)
+                .into_iter()
+                .find(|&(c, ..)| c == scalar)
+                .map(|(.., ink)| ink)
+        };
+        assert_eq!(
+            [ink_of('a'), ink_of('b'), ink_of('c'), ink_of('d')],
+            [
+                Some(CONTROL_INK),
+                Some(PAPER),
+                Some(PAPER),
+                Some(CONTROL_INK)
+            ]
+        );
+        // A long text scrolled: its end and caret in the field.
+        let long = "0123456789".repeat(8);
+        let long: &'static str = Box::leak(long.into_boxed_str());
+        let state = Typing {
+            node: field,
+            text: long,
+            editing: Some(Editing {
+                caret: long.len(),
+                anchor: None,
+                shown: false,
+            }),
+        };
+        let out = paint_with(Marks {
+            controls: Some(&state),
+            focus: Some(field),
+            ..Marks::default()
+        });
+        let caret = thin(&out, CONTROL_INK);
+        assert_eq!(caret.len(), 1, "the caret shown: {caret:?}");
+        let text = glyphs(&out);
+        assert!(
+            text.ends_with("789") || text.contains("6789"),
+            "its end: {text}"
+        );
+        assert!(!text.starts_with("0123"), "its start scrolled away: {text}");
+        // A password: bullets, its characters once shown.
+        for (shown, want) in [(false, "••"), (true, "pw")] {
+            let state = Typing {
+                node: password,
+                text: "pw",
+                editing: Some(Editing {
+                    caret: 2,
+                    anchor: None,
+                    shown,
+                }),
+            };
+            let out = paint_with(Marks {
+                controls: Some(&state),
+                focus: Some(password),
+                ..Marks::default()
+            });
+            assert!(glyphs(&out).contains(want), "{shown}: {}", glyphs(&out));
+        }
+    }
+
     /// A caller's state: every box cleared, a select showing `chosen`.
     #[derive(Debug)]
     struct Held {
@@ -2742,14 +3020,47 @@ mod tests {
             .find(|&(c, ..)| c == 'N')
             .map(|(.., ink)| ink);
         assert_eq!(ink, Some(PLACEHOLDER));
-        // A value's control characters count against its bound before
-        // they are passed by: what follows 300 of them is not drawn.
-        let value = format!("{}abc", "&#1;".repeat(300));
-        let (out, _) = draws(
-            &format!("<body style=margin:0><input value='{value}'>"),
-            Marks::default(),
+        // A value's control characters are no text (`field_scalars`):
+        // what follows 300 is drawn; what follows `MAX_FIELD_SCAN` of
+        // them, past the scan, is not; nor what follows `MAX_FIELD` bytes
+        // of text.
+        let drawn = |before: &str| {
+            let value = format!("{before}abc");
+            let (out, _) = draws(
+                &format!("<body style=margin:0><input value='{value}'>"),
+                Marks::default(),
+            );
+            glyphs(&out).contains("abc")
+        };
+        assert!(drawn(&"&#1;".repeat(300)));
+        assert!(!drawn(&"&#1;".repeat(crate::controls::MAX_FIELD_SCAN)));
+        assert!(!drawn(&"x".repeat(crate::controls::MAX_FIELD)));
+        // A wide field in a wide pane draws its every scalar, past paint's
+        // bound of a run.
+        let laid = laid(&format!(
+            "<body style=margin:0><input value='{}' style=width:8000px>",
+            "i".repeat(400)
+        ));
+        let wide = Frame {
+            pane: Rect {
+                width: 8000,
+                ..frame().pane
+            },
+            ..frame()
+        };
+        let memory = Budget::new(64 << 20).unwrap();
+        let mut scratch = Scratch::new(&memory);
+        let mut out = Vec::new();
+        paint(
+            &laid,
+            &mut measure(WANT),
+            &wide,
+            wide.pane,
+            &Marks::default(),
+            &mut scratch,
+            &mut |d| out.push(d),
         );
-        assert!(!glyphs(&out).contains("abc"), "{:?}", glyphs(&out));
+        assert_eq!(glyphs(&out).matches('i').count(), 400);
     }
 
     /// A text area scrolled so its first lines are above the pane draws

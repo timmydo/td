@@ -25,7 +25,7 @@ use td_ui::clipboard::{OwnedText, TextError};
 use td_ui::control_socket::Socket;
 use td_ui::control_worker::Worker as Control;
 use td_ui::driven::{self, Payload};
-use td_ui::entry_model::{Action, EntryModel};
+use td_ui::entry_model::{Action, EntryModel, Outcome};
 use td_ui::keys::Section;
 use td_ui::picture::Fitted;
 use td_ui::prose::{Faces, Metrics};
@@ -43,6 +43,7 @@ use crate::forms::Forms;
 use crate::pictures::{self, Pictures};
 use crate::save;
 use crate::subresource::{self, Slots};
+use td_page::controls::State as _;
 use td_page::fonts::Measure;
 use td_page::page::{Laid, Want};
 use td_page::paint::{self, Marks, Scratch};
@@ -95,6 +96,17 @@ struct Entry {
     url: Url,
     fragment: Option<String>,
     top: Option<Anchor>,
+}
+
+/// What an entry made of a key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Edited {
+    /// Not its key.
+    Ignored,
+    /// Its key, its text as it was.
+    Taken,
+    /// Its text changed.
+    Changed,
 }
 
 /// What the person does to a focused form control.
@@ -267,6 +279,70 @@ impl Clock {
     }
 }
 
+/// The focused text field's editor (DESIGN.md §10, "Form controls"):
+/// made when a field takes the focus, let go with its caret when the
+/// focus leaves, its text written into the page's forms at each change.
+struct Field {
+    node: NodeId,
+    entry: EntryModel,
+    password: bool,
+    /// A password's characters shown (`Ctrl+Shift+H`), until the focus
+    /// leaves it.
+    shown: bool,
+    readonly: bool,
+    /// Its `maxlength`, in UTF-16 code units, where HTML applies it.
+    most: Option<usize>,
+}
+
+/// Types `value`'s field scalars into `entry` at its caret, over its
+/// selection, while they fit `room` UTF-16 code units (`maxlength`'s
+/// measure): how many went in, and whether all did, the room or the
+/// entry's byte limit stopping the rest.
+fn type_into(entry: &mut EntryModel, value: &str, room: usize) -> (usize, bool) {
+    let mut typed = 0;
+    let mut left = room;
+    for c in td_page::controls::field_scalars(value) {
+        let Some(rest) = left.checked_sub(c.len_utf16()) else {
+            return (typed, false);
+        };
+        if entry.act(Action::Insert(c)).is_err() {
+            return (typed, false);
+        }
+        left = rest;
+        typed += 1;
+    }
+    (typed, true)
+}
+
+/// A text's length in UTF-16 code units, `maxlength`'s measure (HTML
+/// §4.10.18.4.4).
+fn units(text: &str) -> usize {
+    text.chars().map(char::len_utf16).sum()
+}
+
+/// The UTF-16 code units of an entry's text outside its selection: what
+/// typing over the selection keeps.
+fn kept_units(entry: &EntryModel) -> usize {
+    let text = entry.text();
+    let total = units(text);
+    let Some((from, to)) = entry.selection() else {
+        return total;
+    };
+    let selected: usize = text
+        .chars()
+        .skip(from)
+        .take(to.saturating_sub(from))
+        .map(char::len_utf16)
+        .sum();
+    total.saturating_sub(selected)
+}
+
+/// `entry` holding `value` as its editor takes it, its caret at its end.
+fn refill(entry: &mut EntryModel, value: &str) {
+    entry.clear();
+    let _ = type_into(entry, value, usize::MAX);
+}
+
 struct Current {
     doc: Document,
     fragment: Option<String>,
@@ -302,6 +378,8 @@ struct Current {
     refitting: bool,
     /// What the person changed of the page's form controls.
     forms: Forms,
+    /// The focused text field's editor.
+    field: Option<Field>,
 }
 
 impl Current {
@@ -314,6 +392,7 @@ impl Current {
                 ..View::default()
             },
             forms: Forms::default(),
+            field: None,
             measure: None,
             relayout: None,
             again: false,
@@ -1886,6 +1965,7 @@ impl App {
                 if !same {
                     self.let_go_pictures();
                     self.current.forms.clear();
+                    self.current.field = None;
                 }
                 if let (Some(pictures), Some(laid)) = (
                     self.current.pictures.as_mut(),
@@ -1912,6 +1992,7 @@ impl App {
                 }
                 self.let_go_pictures();
                 self.current.forms.clear();
+                self.current.field = None;
             }
         }
         if self.current.again || running.let_go && self.current.laid().is_none() {
@@ -2199,6 +2280,252 @@ impl App {
         true
     }
 
+    /// Keeps the editor on the focused text field: made as a field takes
+    /// the focus, its text the person's or its markup's, its caret at its
+    /// end; let go, a password masked again, when the focus leaves it.
+    fn track_field(&mut self) {
+        use td_page::controls::{self, Control};
+        // Only while the page has the window's keys: the address or find
+        // row taking them leaves the field, a password masked again.
+        let focused = self.focused_control().filter(|_| self.focus == Focus::Page);
+        if focused.is_some() && self.current.field.as_ref().map(|f| f.node) == focused {
+            return;
+        }
+        if self.current.field.take().is_some() {
+            self.current.forms.edit(None);
+            self.redraw = true;
+        }
+        let Some(node) = focused else {
+            return;
+        };
+        let Some(page) = self.current.doc.page() else {
+            return;
+        };
+        let document = page.tree.document();
+        let Some(Control::Field { value, masked, .. }) = controls::control(document, node) else {
+            return;
+        };
+        let Some(element) = document.node(node).and_then(|n| n.element()) else {
+            return;
+        };
+        // Whether its `type`, in any case, is one of `kinds`.
+        let kind = |kinds: &[&str]| {
+            element
+                .attribute("type")
+                .is_some_and(|t| kinds.iter().any(|k| t.eq_ignore_ascii_case(k)))
+        };
+        let Ok(mut entry) = EntryModel::new(controls::MAX_FIELD) else {
+            self.message = Some(Cow::Borrowed("the field is not edited: no memory"));
+            return;
+        };
+        refill(&mut entry, self.current.forms.typed(node).unwrap_or(value));
+        entry.set_masked(masked);
+        self.current.field = Some(Field {
+            node,
+            entry,
+            password: masked,
+            shown: false,
+            // As HTML applies them (§4.10.5): `readonly` but to a range
+            // or a colour, `maxlength` to the text-like types alone.
+            readonly: element.attribute("readonly").is_some() && !kind(&["range", "color"]),
+            most: element
+                .attribute("maxlength")
+                .filter(|_| {
+                    !kind(&[
+                        "number",
+                        "date",
+                        "month",
+                        "week",
+                        "time",
+                        "datetime-local",
+                        "range",
+                        "color",
+                    ])
+                })
+                .and_then(controls::non_negative),
+        });
+        self.sync_field(false);
+    }
+
+    /// Writes the editor's text, when an edit `changed` it, and its caret
+    /// and selection into the page's forms; a text refused for room puts
+    /// the editor back to what the forms hold.
+    fn sync_field(&mut self, changed: bool) {
+        use td_page::controls::{self, Control, Editing};
+        let current = &mut self.current;
+        let (Some(field), Some(page)) = (current.field.as_mut(), current.doc.page()) else {
+            return;
+        };
+        let node = field.node;
+        if changed
+            && current
+                .forms
+                .write(&page.budget, node, field.entry.text())
+                .is_err()
+        {
+            // What the forms hold: the person's text, else the markup's.
+            let markup = match controls::control(page.tree.document(), node) {
+                Some(Control::Field { value, .. }) => value,
+                _ => "",
+            };
+            refill(
+                &mut field.entry,
+                current.forms.typed(node).unwrap_or(markup),
+            );
+            self.message = Some(Cow::Borrowed("the field is not changed: no room"));
+        }
+        current.forms.edit(Some((
+            node,
+            Editing {
+                caret: field.entry.caret(),
+                anchor: field.entry.anchor(),
+                shown: field.shown,
+            },
+        )));
+        self.redraw = true;
+    }
+
+    /// A key for the focused text field: whether it took it. It takes
+    /// what edits or moves in it, the clipboard's chords, `Ctrl+Shift+H`
+    /// on a password, `Return`, and the page's own moves (`Shift+Up`,
+    /// `Shift+Down`, `Ctrl+Home`, `Ctrl+End`) as the field's; `Tab`,
+    /// `Escape`, `Up` and `Down` and the window's keys pass to the page.
+    fn field_key(&mut self, chord: &str, clipboard: &mut dyn Clipboard) -> bool {
+        let Some(field) = self.current.field.as_mut() else {
+            return false;
+        };
+        match chord {
+            // Shown is paint's alone: the editor stays masked, so its
+            // text never copies or cuts.
+            "C-S-h" if field.password => {
+                field.shown = !field.shown;
+                self.sync_field(false);
+                return true;
+            }
+            // Submission is §11's next increment.
+            "Return" => return true,
+            "C-c" | "C-x" if field.password => {
+                if field.entry.selection().is_some() {
+                    self.message = Some(Cow::Borrowed("not copied: a password does not copy"));
+                }
+                return true;
+            }
+            "C-c" => {
+                if let Ok(Some(text)) = field.entry.selected_text() {
+                    let text = OwnedText::copy(self.renderer.budget(), text);
+                    self.offer_copy(text, clipboard);
+                }
+                return true;
+            }
+            _ => {}
+        }
+        // The page's moves, as a single line's.
+        let chord = match chord {
+            "C-Home" => "Home",
+            "C-End" => "End",
+            "S-Up" | "C-S-Home" => "S-Home",
+            "S-Down" | "C-S-End" => "S-End",
+            other => other,
+        };
+        let action = match chord {
+            "space" => Some(Action::Insert(' ')),
+            _ => Action::from_chord(chord),
+        };
+        let editing = matches!(chord, "C-x" | "C-v")
+            || action.is_some_and(|a| !matches!(a, Action::Move { .. } | Action::SelectAll));
+        if action.is_none() && !editing {
+            return false;
+        }
+        // A read-only field moves and selects; a scalar that would take a
+        // field past its `maxlength` is refused, a selection counted as
+        // what it replaces.
+        let full = |field: &Field, c: char| {
+            field
+                .most
+                .is_some_and(|most| kept_units(&field.entry) + c.len_utf16() > most)
+        };
+        let refused = editing && field.readonly
+            || matches!(action, Some(Action::Insert(c)) if full(field, c));
+        let mut changed = false;
+        if !refused {
+            changed = Self::edit(
+                &mut field.entry,
+                chord,
+                clipboard,
+                self.renderer.budget(),
+                &mut self.message,
+            ) == Edited::Changed;
+        }
+        self.sync_field(changed);
+        true
+    }
+
+    /// A pasted text's first line into the focused text field, a
+    /// read-only one taking none and a `maxlength` cutting it.
+    fn field_paste(&mut self, line: &str) {
+        let Some(field) = self.current.field.as_mut() else {
+            return;
+        };
+        if field.readonly {
+            return;
+        }
+        let room = field.most.map_or(usize::MAX, |most| {
+            most.saturating_sub(kept_units(&field.entry))
+        });
+        // A paste replaces the selection, whatever it brings; then
+        // scalar by scalar, as typing would.
+        let cleared = field.entry.selection().is_some()
+            && field.entry.act(Action::Delete) == Ok(Outcome::Changed);
+        let (typed, whole) = type_into(&mut field.entry, line, room);
+        // Whole only if the field's rule (its bytes and its scan) cut
+        // none of the line's text either.
+        let kept = td_page::controls::field_keeps;
+        let cut = td_page::controls::field_scalars(line).count()
+            < line.chars().filter(|&c| kept(c)).count();
+        if !whole || cut {
+            self.message = Some(Cow::Borrowed("not pasted whole: the field is full"));
+        }
+        self.sync_field(cleared || typed > 0);
+    }
+
+    /// Puts the focused text field's caret where a click at window point
+    /// `(x, y)` meets its text, scrolled as paint scrolled it for the
+    /// caret at `painted`.
+    fn place_in_field(&mut self, x: i64, y: i64, painted: usize) {
+        let pane = self.pane();
+        let Some((laid, measure)) =
+            measure_of(&self.current.doc, &mut self.current.measure, &self.renderer)
+        else {
+            return;
+        };
+        let Ok(laid) = laid.try_clone() else {
+            return;
+        };
+        let Some(point) = self.current.view.control_at(&laid, measure, &pane, x, y) else {
+            return;
+        };
+        let (Some(field), Some(style)) = (
+            self.current.field.as_mut(),
+            laid.styled().style(point.style),
+        ) else {
+            return;
+        };
+        if point.node != field.node {
+            return;
+        }
+        let masked = field.password && !field.shown;
+        let column = td_page::controls::field_hit(
+            measure,
+            style,
+            field.entry.text(),
+            masked,
+            painted,
+            (point.width, point.x),
+        );
+        field.entry.put(column, false);
+        self.sync_field(false);
+    }
+
     fn page_key(&mut self, chord: &str) {
         if self.current.find_refused && matches!(chord, "n" | "N" | "S-n") {
             self.refind();
@@ -2425,19 +2752,20 @@ impl App {
         clipboard: &mut dyn Clipboard,
         memory: &td_alloc::Budget,
         notice: &mut Option<Cow<'static, str>>,
-    ) -> bool {
+    ) -> Edited {
         let action = match chord {
             "space" => Some(Action::Insert(' ')),
             "C-v" => {
                 let _ = clipboard.paste();
-                return true;
+                return Edited::Taken;
             }
             "C-x" => {
+                let mut cut = false;
                 if let Ok(Some(text)) = entry.selected_text() {
                     *notice = Some(Cow::Borrowed(match OwnedText::copy(memory, text) {
                         Ok(text) => match clipboard.copy_owned(text) {
                             Ok(()) => {
-                                let _ = entry.act(Action::Delete);
+                                cut = entry.act(Action::Delete) == Ok(Outcome::Changed);
                                 "copied"
                             }
                             Err(_) => "not copied: the clipboard refused the selection",
@@ -2446,16 +2774,14 @@ impl App {
                         Err(TextError::Resource(_)) => "not copied: memory limit",
                     }));
                 }
-                return true;
+                return if cut { Edited::Changed } else { Edited::Taken };
             }
             _ => Action::from_chord(chord),
         };
-        match action {
-            Some(action) => {
-                let _ = entry.act(action);
-                true
-            }
-            None => false,
+        match action.map(|action| entry.act(action)) {
+            Some(Ok(Outcome::Changed)) => Edited::Changed,
+            Some(_) => Edited::Taken,
+            None => Edited::Ignored,
         }
     }
 
@@ -2473,6 +2799,10 @@ impl App {
     }
 
     fn key(&mut self, chord: &str, clipboard: &mut dyn Clipboard) {
+        // A focused text field takes its keys before the window's.
+        if self.focus == Focus::Page && self.field_key(chord, clipboard) {
+            return;
+        }
         match chord {
             "C-l" | "F6" => {
                 self.focus = Focus::Address;
@@ -2546,7 +2876,8 @@ impl App {
                             clipboard,
                             self.renderer.budget(),
                             &mut self.message,
-                        ) {
+                        ) != Edited::Ignored
+                        {
                             self.refind();
                         }
                     }
@@ -2569,6 +2900,7 @@ impl App {
             Focus::Address => {
                 let _ = self.address.paste(line);
             }
+            Focus::Page if self.current.field.is_some() => self.field_paste(line),
             Focus::Page => {
                 self.focus = Focus::Address;
                 let _ = self.address.act(Action::SelectAll);
@@ -2732,12 +3064,36 @@ impl App {
                     Some(node) => {
                         self.current.view.focus = Some(link);
                         self.act_on_control(node, ControlAct::Click);
+                        // A text field clicked takes its caret where
+                        // clicked, read through the scroll it was painted
+                        // with: its caret's if it was being edited, else
+                        // none.
+                        let painted = self
+                            .current
+                            .field
+                            .as_ref()
+                            .filter(|field| field.node == node)
+                            .map_or(0, |field| field.entry.caret());
+                        self.track_field();
+                        self.place_in_field(x, y, painted);
                     }
-                    None => self.follow_link(link),
+                    // A link clicked takes the focus as it is followed,
+                    // so a field focused before leaves it.
+                    None => {
+                        self.current.view.focus = Some(link);
+                        self.follow_link(link);
+                    }
                 }
             }
-            (None, Some(image)) => self.follow_src(image),
+            // A click on nothing focusable takes the focus off what had
+            // it, as browsers blur: a field leaves, a shown password is
+            // masked again.
+            (None, Some(image)) => {
+                self.current.view.focus = None;
+                self.follow_src(image);
+            }
             (None, None) => {
+                self.current.view.focus = None;
                 self.click = Some(Click {
                     released: self.clock.now(),
                     at: (x, y),
@@ -2980,6 +3336,10 @@ const PAGE_KEYS: &[(&str, &str)] = &[
         "Up, Down (select)",
         "the focused select's option before or after",
     ),
+    (
+        "Ctrl+Shift+H (password)",
+        "show or mask the focused password's characters",
+    ),
     ("Space, PageDown, PageUp", "page down or up"),
     ("Left, Right", "across a page wider than the pane"),
     ("Home, End", "top or bottom"),
@@ -3027,6 +3387,9 @@ impl Handler for App {
     }
 
     fn input(&mut self, input: Input<'_>, clipboard: &mut dyn Clipboard) -> Flow {
+        // The editor as the focus stands before this input, whatever moved
+        // it since the last.
+        self.track_field();
         match input {
             Input::Key { chord, .. } => {
                 self.message = None;
@@ -3069,6 +3432,9 @@ impl Handler for App {
             Input::Close => self.quit = true,
             _ => return self.flow(),
         }
+        // The one place an input may have moved the focus onto a text
+        // field or off it: its editor follows.
+        self.track_field();
         self.redraw = true;
         self.flow()
     }
@@ -3090,6 +3456,10 @@ impl Handler for App {
         self.drag_scroll(now);
         self.serve_control();
         self.take_links();
+        // A poll may have moved the focus or given the page the keys
+        // (a relayout, a link from outside, the control seam): the
+        // editor follows.
+        self.track_field();
         self.flow()
     }
 
@@ -6185,6 +6555,270 @@ mod tests {
         let tree = app.current.doc.page().unwrap().tree.try_clone().unwrap();
         let document = tree.document();
         assert_eq!(app.current.forms.checked(document, c), None);
+    }
+
+    /// The glyphs a frame of the window draws, in order.
+    fn framed_text(app: &mut App) -> String {
+        framed(app)
+            .iter()
+            .filter_map(|d| match d.primitive {
+                Primitive::Glyph { scalar, .. } => Some(scalar),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A focused text field is edited in place: typed, moved in,
+    /// selected and replaced, the page's keys (`/`, Space) its text; its
+    /// text and caret are painted; a password shows bullets until
+    /// `Ctrl+Shift+H` and does not copy; a read-only field moves but
+    /// takes no text; `maxlength` stops it; a paste's first line goes
+    /// in; a click puts the caret; `Return` goes nowhere; `Escape` leaves
+    /// it; a new page forgets it.
+    #[test]
+    fn a_focused_text_field_is_edited_in_place() {
+        use td_page::controls::State;
+        let page = "<title>T</title><p><input id=q value=ab> \
+                    <input id=p type=password value=pw> <input id=r readonly value=ro> \
+                    <input id=m maxlength=3> <a href=/x>x</a> \
+                    <input id=w value=0123456789abcdefghijklmnop style=width:40px>";
+        let table = Arc::new(site().page("https://example.org/t", "text/html", page));
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/t");
+        let [q, p, r, m] = ["q", "p", "r", "m"].map(|id| by_id(&app, id));
+        let value = |app: &App, node| app.current.forms.typed(node).map(str::to_string);
+        // Focused by Tab, its caret at its end.
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(q));
+        let editing = |app: &App, node| app.current.forms.editing(node);
+        assert_eq!(editing(&app, q).map(|e| e.caret), Some(2));
+        for chord in ["c", "Left", "Left", "X", "/", "space"] {
+            key(&mut app, chord);
+        }
+        assert_eq!(value(&app, q).as_deref(), Some("aX/ bc"));
+        assert_eq!(app.focus, Focus::Page, "`/` typed, find not opened");
+        key(&mut app, "Backspace");
+        assert_eq!(value(&app, q).as_deref(), Some("aX/bc"));
+        // Selected and replaced; the window paints it with its caret.
+        key(&mut app, "C-a");
+        assert_eq!(
+            editing(&app, q).map(|e| (e.anchor, e.caret)),
+            Some((Some(0), 5))
+        );
+        for chord in ["h", "i"] {
+            key(&mut app, chord);
+        }
+        assert_eq!(value(&app, q).as_deref(), Some("hi"));
+        let text = framed_text(&mut app);
+        assert!(text.contains("hi") && !text.contains("ab"), "{text}");
+        // `Return` goes nowhere.
+        let asked = table.urls().len();
+        key(&mut app, "Return");
+        settle(&mut app);
+        assert_eq!(table.urls().len(), asked);
+        // A password: bullets, shown by Ctrl+Shift+H, never copied.
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(p));
+        let text = framed_text(&mut app);
+        assert!(text.contains("••") && !text.contains("pw"), "{text}");
+        key(&mut app, "C-S-h");
+        assert_eq!(editing(&app, p).map(|e| e.shown), Some(true));
+        let text = framed_text(&mut app);
+        assert!(text.contains("pw"), "{text}");
+        // Shown, still never copied nor cut.
+        key(&mut app, "C-a");
+        let mut board = Board::default();
+        for chord in ["C-c", "C-x"] {
+            app.input(
+                Input::Key {
+                    chord,
+                    repeat: false,
+                },
+                &mut board,
+            );
+            assert!(board.copies.is_empty(), "{chord}");
+            assert_eq!(app.status_text(), "not copied: a password does not copy");
+        }
+        assert_eq!(app.current.forms.typed(p), None, "not cut");
+        // Shown, it is masked again once the focus leaves and returns,
+        // by Tab or by the address row taking the keys.
+        key(&mut app, "S-Tab");
+        key(&mut app, "Tab");
+        assert_eq!(editing(&app, p).map(|e| e.shown), Some(false));
+        key(&mut app, "C-S-h");
+        key(&mut app, "C-l");
+        assert_eq!(
+            editing(&app, p),
+            None,
+            "no field edited from the address row"
+        );
+        key(&mut app, "Escape");
+        assert_eq!(app.focused(), Some(p));
+        assert_eq!(editing(&app, p).map(|e| e.shown), Some(false));
+        // Read-only: moves, takes nothing.
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(r));
+        for chord in ["Left", "x", "Backspace", "C-v"] {
+            key(&mut app, chord);
+        }
+        assert_eq!(value(&app, r), None);
+        assert_eq!(editing(&app, r).map(|e| e.caret), Some(1));
+        app.input(Input::Paste("pasted"), &mut board);
+        assert_eq!(value(&app, r), None);
+        // `maxlength=3`: four typed, three kept; a paste cut to the room.
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(m));
+        for chord in ["a", "b", "c", "d"] {
+            key(&mut app, chord);
+        }
+        assert_eq!(value(&app, m).as_deref(), Some("abc"));
+        key(&mut app, "Backspace");
+        app.input(Input::Paste("xyz\nnext"), &mut board);
+        assert_eq!(value(&app, m).as_deref(), Some("abx"));
+        // A click at the field's start puts the caret there.
+        let at = on_control(&app, q);
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        assert_eq!(app.focused(), Some(q));
+        assert_eq!(editing(&app, q).map(|e| e.caret), Some(0));
+        key(&mut app, "!");
+        assert_eq!(value(&app, q).as_deref(), Some("!hi"));
+        // A field overflowing and not being edited is painted from its
+        // start: a click there puts the caret at its start, not as though
+        // it were scrolled to its end.
+        let w = by_id(&app, "w");
+        let at = on_control(&app, w);
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        assert_eq!(app.focused(), Some(w));
+        assert_eq!(editing(&app, w).map(|e| e.caret), Some(0));
+        // Escape leaves it, no caret held.
+        key(&mut app, "Escape");
+        assert_eq!(app.focused(), None);
+        assert_eq!(editing(&app, w), None);
+        assert_eq!(value(&app, q).as_deref(), Some("!hi"), "its text kept");
+        // A new page forgets it.
+        typed(&mut app, "example.org/t");
+        assert_eq!(value(&app, q), None);
+    }
+
+    /// A text field's rules as HTML's: `maxlength` read by its integer
+    /// rules ("3px" is 3), counted in UTF-16 code units, a selection
+    /// counted as replaced, and not a number's; the page's own moves a
+    /// single line's; an empty paste still replaces the selection; a
+    /// click on nothing focusable leaves the field, a shown password
+    /// masked again; and the page given the keys without an input (a
+    /// link from outside, the control seam) has the field's editor
+    /// ready for the next key.
+    #[test]
+    fn a_text_fields_rules_follow_html() {
+        use td_page::controls::State;
+        let page = "<title>R</title><p><input id=m maxlength=3px> \
+                    <input id=u maxlength=4> <input id=n type=number maxlength=1> \
+                    <input id=p type=password value=pw> <input id=q value=abcd>\
+                    <p>blank text here<p><input id=z> <input id=g type=range readonly>";
+        let table = Arc::new(site().page("https://example.org/r", "text/html", page));
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/r");
+        let [m, u, n, p, q] = ["m", "u", "n", "p", "q"].map(|id| by_id(&app, id));
+        let value = |app: &App, node| app.current.forms.typed(node).map(str::to_string);
+        let editing = |app: &App, node| app.current.forms.editing(node);
+        // "3px": three; a selection's scalar replaced, not refused.
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(m));
+        for chord in ["a", "b", "c", "d", "S-Left", "x"] {
+            key(&mut app, chord);
+        }
+        assert_eq!(value(&app, m).as_deref(), Some("abx"));
+        // UTF-16 code units: two of the astral faces fill four.
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(u));
+        for _ in 0..3 {
+            key(&mut app, "😀");
+        }
+        assert_eq!(value(&app, u).as_deref(), Some("😀😀"));
+        // One unit left: a letter fits, an astral face does not.
+        for chord in ["Backspace", "a", "😀"] {
+            key(&mut app, chord);
+        }
+        assert_eq!(value(&app, u).as_deref(), Some("😀a"));
+        // A number's `maxlength` is not its.
+        key(&mut app, "Tab");
+        for chord in ["1", "2", "3"] {
+            key(&mut app, chord);
+        }
+        assert_eq!(value(&app, n).as_deref(), Some("123"));
+        // The page's moves, a single line's; an empty paste over the
+        // selection empties it.
+        key(&mut app, "Tab");
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(q));
+        let y = app.current.view.y;
+        key(&mut app, "C-Home");
+        assert_eq!(editing(&app, q).map(|e| e.caret), Some(0));
+        key(&mut app, "S-Down");
+        assert_eq!(
+            editing(&app, q).map(|e| (e.anchor, e.caret)),
+            Some((Some(0), 4))
+        );
+        assert_eq!(app.focused(), Some(q), "the page's selection not made");
+        key(&mut app, "C-End");
+        key(&mut app, "S-Up");
+        assert_eq!(
+            editing(&app, q).map(|e| (e.anchor, e.caret)),
+            Some((Some(4), 0))
+        );
+        assert_eq!(app.current.view.y, y);
+        let mut board = Board::default();
+        app.input(Input::Paste("\nnext line"), &mut board);
+        assert_eq!(value(&app, q).as_deref(), Some(""));
+        // A shown password left by a click on the page's text: no field
+        // edited, masked again when it is focused again.
+        key(&mut app, "S-Tab");
+        assert_eq!(app.focused(), Some(p));
+        key(&mut app, "C-S-h");
+        let line = laid(&app)
+            .lines()
+            .iter()
+            .position(|line| line.replaced.is_empty())
+            .unwrap();
+        let at = point(&app, line, 2);
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        assert_eq!(app.focused(), None);
+        assert_eq!(editing(&app, p), None);
+        key(&mut app, "Tab");
+        key(&mut app, "Tab");
+        key(&mut app, "Tab");
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(p));
+        assert_eq!(editing(&app, p).map(|e| e.shown), Some(false));
+        // The address row takes the keys, then the page has them back
+        // with no input (as a link from outside gives them): the next
+        // key is the field's, `/` its text, find not opened.
+        key(&mut app, "C-l");
+        app.focus = Focus::Page;
+        key(&mut app, "/");
+        assert_eq!(app.focus, Focus::Page);
+        assert_eq!(value(&app, p).as_deref(), Some("pw/"));
+        // A paste past the field's 4 KiB says it was cut; a read-only
+        // range is no read-only field.
+        let z = by_id(&app, "z");
+        let at = on_control(&app, z);
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        assert_eq!(app.focused(), Some(z));
+        app.input(Input::Paste(&"a".repeat(5000)), &mut board);
+        assert_eq!(app.status_text(), "not pasted whole: the field is full");
+        assert_eq!(
+            value(&app, z).map(|v| v.len()),
+            Some(td_page::controls::MAX_FIELD)
+        );
+        key(&mut app, "Tab");
+        let g = by_id(&app, "g");
+        assert_eq!(app.focused(), Some(g));
+        key(&mut app, "5");
+        assert_eq!(value(&app, g).as_deref(), Some("5"));
     }
 
     /// Each glyph a paint of the page draws: its pen, its scalar and

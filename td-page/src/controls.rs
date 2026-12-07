@@ -18,7 +18,8 @@ const MAX_CHARACTERS: u32 = 1000;
 /// many nodes a page puts there.
 const MAX_SELECT_NODES: usize = 1024;
 const MAX_OPTION_NODES: usize = 64;
-/// The most scalars of a label or a value measured or painted.
+/// The most scalars of a label measured or painted; a text field's
+/// value has `MAX_FIELD`.
 pub const MAX_LABEL: usize = 256;
 /// The most scalars of an option's text read for its label, white space
 /// that collapses to nothing among them.
@@ -59,7 +60,8 @@ pub enum Control<'a> {
 }
 
 /// What a page's controls hold that their markup does not, as the person
-/// changed them: a box checked or cleared, an option chosen. A caller's;
+/// changed them: a box checked or cleared, an option chosen, a field's
+/// text typed and, focused, edited. A caller's;
 /// none by default.
 pub trait State: core::fmt::Debug {
     /// Whether check box or radio button `node` is checked, if changed.
@@ -70,6 +72,161 @@ pub trait State: core::fmt::Debug {
     fn chosen(&self, _document: &Document, _node: NodeId) -> Option<NodeId> {
         None
     }
+    /// The text field `node` holds as the person typed it, if changed.
+    fn typed(&self, _node: NodeId) -> Option<&str> {
+        None
+    }
+    /// Text field `node`'s caret and selection, while it is edited.
+    fn editing(&self, _node: NodeId) -> Option<Editing> {
+        None
+    }
+}
+
+/// A text field being edited: its caret and the selection's other end,
+/// in scalar columns of its text, and whether a password's characters
+/// are shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Editing {
+    pub caret: usize,
+    pub anchor: Option<usize>,
+    pub shown: bool,
+}
+
+/// The most bytes a text field's value holds as edited; the scalars a
+/// field's measures walk.
+pub const MAX_FIELD: usize = 4096;
+
+/// The caret's width, in 1/64 CSS px: one CSS px.
+pub const CARET: u32 = UNIT;
+
+/// The most scalars of a field's value looked at for its text: what a
+/// value of control characters costs a walk.
+pub const MAX_FIELD_SCAN: usize = 4 * MAX_FIELD;
+
+/// A value's scalars as a text field holds them, the one rule paint, a
+/// click and td-web's editor share: what one line and HTML's value
+/// sanitization drop (control characters, line breaks among them, and
+/// line and paragraph separators) passed by, at most `MAX_FIELD` bytes
+/// kept of the first `MAX_FIELD_SCAN` scalars.
+pub fn field_scalars(value: &str) -> impl Iterator<Item = char> + '_ {
+    let mut bytes = 0usize;
+    value
+        .chars()
+        .take(MAX_FIELD_SCAN)
+        .filter(|&c| field_keeps(c))
+        .take_while(move |c| {
+            bytes += c.len_utf8();
+            bytes <= MAX_FIELD
+        })
+}
+
+/// Whether a text field keeps scalar `c`: not a control character nor a
+/// line or paragraph separator.
+pub fn field_keeps(c: char) -> bool {
+    !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// A field's scalars as shown, each with its advance in 1/64 CSS px, a
+/// masked one's as bullets.
+fn shown_advances<'a>(
+    measure: &'a mut dyn FontMetrics,
+    style: &'a ComputedStyle,
+    text: &'a str,
+    masked: bool,
+) -> impl Iterator<Item = (char, u32)> + 'a {
+    field_scalars(text).map(move |c| {
+        let shown = if masked { '•' } else { c };
+        (shown, measure.advance(style, shown))
+    })
+}
+
+/// The width of a field's first `columns` scalars as shown, in 1/64 CSS
+/// px.
+pub fn field_advance(
+    measure: &mut dyn FontMetrics,
+    style: &ComputedStyle,
+    text: &str,
+    masked: bool,
+    columns: usize,
+) -> u32 {
+    shown_advances(measure, style, text, masked)
+        .take(columns)
+        .fold(0u32, |sum, (_, advance)| sum.saturating_add(advance))
+}
+
+/// How far a field's text is scrolled left, in 1/64 CSS px, its caret at
+/// `caret` and `room` across for its text: none while the caret fits,
+/// else so far that it stands at the right edge.
+pub fn field_scroll(
+    measure: &mut dyn FontMetrics,
+    style: &ComputedStyle,
+    text: &str,
+    masked: bool,
+    caret: usize,
+    room: u32,
+) -> u32 {
+    let at = field_advance(measure, style, text, masked, caret);
+    at.saturating_add(CARET).saturating_sub(room)
+}
+
+/// The column nearest `x` along a field's text, in 1/64 CSS px from its
+/// first scalar's left edge: where a click puts the caret.
+pub fn field_column(
+    measure: &mut dyn FontMetrics,
+    style: &ComputedStyle,
+    text: &str,
+    masked: bool,
+    x: u32,
+) -> usize {
+    let mut left = 0u32;
+    let mut column = 0;
+    for (_, advance) in shown_advances(measure, style, text, masked) {
+        if x < left.saturating_add(advance / 2) {
+            return column;
+        }
+        left = left.saturating_add(advance);
+        column += 1;
+    }
+    column
+}
+
+/// The column a click puts a field's caret at: `x` CSS px from the left
+/// of its box `width` CSS px wide, its text scrolled as paint scrolls it
+/// for the caret at `caret`.
+pub fn field_hit(
+    measure: &mut dyn FontMetrics,
+    style: &ComputedStyle,
+    text: &str,
+    masked: bool,
+    caret: usize,
+    (width, x): (f64, f64),
+) -> usize {
+    let inset = f64::from(BORDER + FIELD_PADDING.0);
+    let room = ((width - 2.0 * inset).max(0.0) * f64::from(UNIT)) as u32;
+    let scroll = field_scroll(measure, style, text, masked, caret, room);
+    let along = ((x - inset).max(0.0) * f64::from(UNIT)) as u32;
+    field_column(measure, style, text, masked, along.saturating_add(scroll))
+}
+
+/// The first column of a field's text whose right edge lies past
+/// `scroll`, with its left edge, in 1/64 CSS px: where drawing a scrolled
+/// field starts.
+pub fn field_first(
+    measure: &mut dyn FontMetrics,
+    style: &ComputedStyle,
+    text: &str,
+    masked: bool,
+    scroll: u32,
+) -> (usize, u32) {
+    let mut left = 0u32;
+    for (column, (_, advance)) in shown_advances(measure, style, text, masked).enumerate() {
+        let right = left.saturating_add(advance);
+        if right > scroll {
+            return (column, left);
+        }
+        left = right;
+    }
+    (field_scalars(text).count(), left)
 }
 
 /// No control changed: each as its markup gives it.
@@ -266,23 +423,29 @@ pub fn control(document: &Document, node: NodeId) -> Option<Control<'_>> {
 /// (HTML's rules for parsing non-negative integers: leading white space
 /// and a `+` skipped, digits up to anything else, zero refused here).
 fn count(value: Option<&str>, default: u32) -> u32 {
-    let Some(value) = value else {
-        return default;
-    };
+    match value.and_then(non_negative) {
+        None | Some(0) => default,
+        Some(n) => u32::try_from(n).unwrap_or(u32::MAX).min(MAX_CHARACTERS),
+    }
+}
+
+/// An attribute read by HTML's rules for parsing non-negative integers
+/// (§2.3.4.1): ASCII white space and a `+` skipped, then digits up to
+/// anything else; none without a digit, and past `usize` the most.
+pub fn non_negative(value: &str) -> Option<usize> {
     let rest = value.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
-    let digits = rest.strip_prefix('+').unwrap_or(rest);
+    // A `-` is the integer rules' sign: only a negative value fails, so
+    // `-0` is zero.
+    let (negative, digits) = match rest.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, rest.strip_prefix('+').unwrap_or(rest)),
+    };
     let end = digits
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(digits.len());
-    match digits.get(..end).filter(|d| !d.is_empty()) {
-        None => default,
-        // Past `u32`, as past the bound, the bound.
-        Some(d) => match d.parse::<u32>() {
-            Ok(0) => default,
-            Ok(n) => n.min(MAX_CHARACTERS),
-            Err(_) => MAX_CHARACTERS,
-        },
-    }
+    let d = digits.get(..end).filter(|d| !d.is_empty())?;
+    let n = d.parse::<usize>().unwrap_or(usize::MAX);
+    (!negative || n == 0).then_some(n)
 }
 
 /// Whether `id` is an HTML element named `name`.
@@ -873,6 +1036,86 @@ mod tests {
         fn is_link(&self) -> bool {
             false
         }
+    }
+
+    /// With every scalar 8 px: the advance to a column, the scroll that
+    /// keeps the caret's px in a field's room, the column nearest a point
+    /// (the nearer edge of the scalar under it), the first column a
+    /// scroll leaves in sight, and a click's column through a box's inset
+    /// and its scroll; a control character none of them counts.
+    #[test]
+    fn a_fields_measures_agree_on_columns_scroll_and_clicks() {
+        let style = td_css::StyleSet::new(&[])
+            .unwrap()
+            .compute(&P, None, 16.0, "")
+            .unwrap();
+        let m = &mut Fixed;
+        let s = &style;
+        assert_eq!(field_advance(m, s, "abcd", false, 3), units(24));
+        assert_eq!(
+            field_advance(m, s, "a\nb", false, 3),
+            units(16),
+            "a break none"
+        );
+        // Room for 40 px: the caret at column 4 (32 px + 1) fits, at 5 not.
+        assert_eq!(field_scroll(m, s, "abcdefgh", false, 4, units(40)), 0);
+        assert_eq!(
+            field_scroll(m, s, "abcdefgh", false, 5, units(40)),
+            units(1)
+        );
+        assert_eq!(
+            field_scroll(m, s, "abcdefgh", false, 8, units(40)),
+            units(25)
+        );
+        assert_eq!(field_column(m, s, "abcd", false, units(3)), 0);
+        assert_eq!(field_column(m, s, "abcd", false, units(4)), 1);
+        assert_eq!(field_column(m, s, "abcd", false, units(20)), 3);
+        assert_eq!(field_column(m, s, "abcd", false, units(99)), 4);
+        assert_eq!(
+            field_first(m, s, "abcdefgh", false, units(25)),
+            (3, units(24))
+        );
+        assert_eq!(field_first(m, s, "abcdefgh", false, 0), (0, 0));
+        assert_eq!(field_first(m, s, "ab", false, units(99)), (2, units(16)));
+        // A box 60 px wide, its inset 3 px: room 54 px, the caret at 8 so
+        // scrolled 11 px; a click 3 + 20 px in is 31 px along, column 4.
+        let inset = f64::from(BORDER + FIELD_PADDING.0);
+        assert_eq!(inset, 3.0);
+        assert_eq!(
+            field_hit(m, s, "abcdefgh", false, 8, (60.0, inset + 20.0)),
+            4
+        );
+        assert_eq!(field_hit(m, s, "abcdefgh", false, 0, (60.0, 0.0)), 0);
+    }
+
+    /// HTML's rules for non-negative integers, and a field's scalars: no
+    /// control character, line or paragraph separator, at most
+    /// `MAX_FIELD` bytes, and the raw scan bounded.
+    #[test]
+    fn integers_and_a_fields_scalars_are_read_as_html_reads_them() {
+        for (text, want) in [
+            ("3", Some(3)),
+            ("3px", Some(3)),
+            (" \t+4.5", Some(4)),
+            ("-0", Some(0)),
+            ("-1", None),
+            ("x", None),
+            ("", None),
+            ("\u{a0}3", None),
+            ("99999999999999999999999", Some(usize::MAX)),
+        ] {
+            assert_eq!(non_negative(text), want, "{text:?}");
+        }
+        let kept: String = field_scalars("a\nb\tc\u{2028}d\u{2029}e\u{7}f").collect();
+        assert_eq!(kept, "abcdef");
+        let wide = "é".repeat(MAX_FIELD);
+        assert_eq!(
+            field_scalars(&wide).count(),
+            MAX_FIELD / 2,
+            "bytes, not scalars"
+        );
+        let noise = format!("{}abc", "\u{1}".repeat(MAX_FIELD_SCAN));
+        assert_eq!(field_scalars(&noise).count(), 0, "the scan bounded");
     }
 
     #[test]

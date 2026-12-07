@@ -53,7 +53,13 @@ A page made, laid out and painted, and the places over it:
   `Marks::focus`. A fieldset's disabling is marked per node in the
   tree's one walk (`Tree::fieldset_disabled`), so layout and paint ask
   `controls::disabled` of every control in constant time. A link's
-  `href` (`Tree::href`) is a link's own: a control's is none.
+  `href` (`Tree::href`) is a link's own: a control's is none. A text
+  field's state is its typed text and, focused, its `Editing` (caret,
+  selection, a password shown); paint draws the text in the page's
+  font scrolled so the caret stays in the field, the selection's band
+  and the caret, and `controls::field_scroll`, `field_first` and
+  `field_hit` give paint and a click one scroll and one column
+  (`View::control_at` finds the box clicked).
 
 td-web/DESIGN.md is the contract for what these do: §10's "Pipeline
 and threads" (the steps; the threads are the caller's), "Memory" (a

@@ -1,6 +1,7 @@
 //! What the person changed of a page's form controls (DESIGN.md §10,
 //! "Form controls"): a box checked or cleared, a radio button picked, an
-//! option chosen, held for the page shown and dropped with it, in the
+//! option chosen, a text field typed and its caret, held for the page
+//! shown and dropped with it, in the
 //! page's own budget. td-page paints each control as this holds it
 //! (`controls::State`), else as its markup gives it.
 //!
@@ -14,7 +15,7 @@
 
 use td_alloc::{Budget, BudgetError, BudgetVec};
 use td_html::document::{Document, NodeId};
-use td_page::controls::{self, State};
+use td_page::controls::{self, Editing, State};
 
 /// The most changes a page holds; one past it is refused.
 const MAX_CHANGED: usize = 4096;
@@ -36,6 +37,48 @@ struct Picked {
     owner: Option<NodeId>,
 }
 
+/// A text field's typed bytes, in one buffer of `MAX_FIELD` made once,
+/// so typing never reallocates and leaves a copy behind: a rewrite
+/// zeroes what the old text held past the new, and a drop the whole,
+/// best effort as td-ui's editor does (its text may be a password's).
+struct Typed {
+    bytes: BudgetVec<u8>,
+    len: usize,
+}
+
+impl Typed {
+    fn new(budget: &Budget) -> Result<Self, BudgetError> {
+        Ok(Self {
+            bytes: BudgetVec::filled(budget, controls::MAX_FIELD, 0)?,
+            len: 0,
+        })
+    }
+
+    /// `text`, at most `MAX_FIELD` bytes, in place of what was held.
+    fn set(&mut self, text: &str) {
+        let new = text.len().min(self.bytes.len());
+        if let Some(to) = self.bytes.get_mut(..new) {
+            to.copy_from_slice(text.as_bytes().get(..new).unwrap_or_default());
+        }
+        if let Some(gone) = self.bytes.get_mut(new..self.len.max(new)) {
+            gone.fill(0);
+        }
+        core::hint::black_box(self.bytes.as_slice());
+        self.len = new;
+    }
+
+    fn text(&self) -> Option<&str> {
+        core::str::from_utf8(self.bytes.get(..self.len)?).ok()
+    }
+}
+
+impl Drop for Typed {
+    fn drop(&mut self) {
+        self.bytes.fill(0);
+        core::hint::black_box(self.bytes.as_slice());
+    }
+}
+
 /// The page's changed controls, none until the first change.
 #[derive(Default)]
 pub struct Forms {
@@ -43,6 +86,10 @@ pub struct Forms {
     changed: Option<BudgetVec<(NodeId, Changed)>>,
     /// One pick a group.
     picked: Option<BudgetVec<Picked>>,
+    /// Text fields' values as typed, by node.
+    typed: Option<BudgetVec<(NodeId, Typed)>>,
+    /// The field being edited, its caret and selection.
+    editing: Option<(NodeId, Editing)>,
 }
 
 impl core::fmt::Debug for Forms {
@@ -55,6 +102,7 @@ impl Forms {
     fn count(&self) -> usize {
         self.changed.as_ref().map_or(0, |list| list.len())
             + self.picked.as_ref().map_or(0, |list| list.len())
+            + self.typed.as_ref().map_or(0, |list| list.len())
     }
 
     /// Records `changed` for `node`, in its place by node; refused with
@@ -140,10 +188,53 @@ impl Forms {
         list.try_push(picked)
     }
 
+    /// Text field `node` holding `text`, at most `MAX_FIELD` bytes, its
+    /// old value replaced whole in the field's own buffer; refused with
+    /// nothing changed past it, the budget or `MAX_CHANGED`.
+    pub fn write(&mut self, budget: &Budget, node: NodeId, text: &str) -> Result<(), BudgetError> {
+        if text.len() > controls::MAX_FIELD {
+            return Err(BudgetError::Limit);
+        }
+        let full = self.count() >= MAX_CHANGED;
+        if self.typed.is_none() {
+            self.typed = Some(BudgetVec::new(budget)?);
+        }
+        let Some(list) = self.typed.as_mut() else {
+            return Err(BudgetError::Limit);
+        };
+        match list.binary_search_by_key(&node, |(at, _)| *at) {
+            Ok(at) => match list.get_mut(at) {
+                Some((_, held)) => {
+                    held.set(text);
+                    Ok(())
+                }
+                None => Err(BudgetError::Limit),
+            },
+            Err(_) if full => Err(BudgetError::Limit),
+            Err(at) => {
+                let mut held = Typed::new(budget)?;
+                held.set(text);
+                list.try_push((node, held))?;
+                if let Some(tail) = list.get_mut(at..) {
+                    tail.rotate_right(1);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The field being edited, its caret and selection; none while none
+    /// is.
+    pub fn edit(&mut self, editing: Option<(NodeId, Editing)>) {
+        self.editing = editing;
+    }
+
     /// Forgets every change: the tree they were of is let go.
     pub fn clear(&mut self) {
         self.changed = None;
         self.picked = None;
+        self.typed = None;
+        self.editing = None;
     }
 
     fn find(&self, node: NodeId) -> Option<Changed> {
@@ -168,6 +259,18 @@ impl State for Forms {
             .iter()
             .any(|p| p.owner == owner && controls::radio_name(document, p.node) == Some(name))
             .then_some(false)
+    }
+
+    fn typed(&self, node: NodeId) -> Option<&str> {
+        let list = self.typed.as_ref()?;
+        let at = list.binary_search_by_key(&node, |(at, _)| *at).ok()?;
+        list.get(at).and_then(|(_, text)| text.text())
+    }
+
+    fn editing(&self, node: NodeId) -> Option<Editing> {
+        self.editing
+            .filter(|&(at, _)| at == node)
+            .map(|(_, editing)| editing)
     }
 
     fn chosen(&self, _: &Document, node: NodeId) -> Option<NodeId> {
@@ -305,6 +408,66 @@ mod tests {
         assert_eq!((checked("c"), checked("d")), (None, None), "another form");
         assert_eq!((checked("e"), checked("f")), (Some(false), Some(true)));
         assert_eq!(format!("{forms:?}"), "Forms(2 changed)", "two groups");
+    }
+
+    /// A field's typed text is held, replaced whole in its one buffer,
+    /// its old tail zeroed; fields typed out of order each found; a
+    /// refusal past the budget changes nothing; the editing is one
+    /// field's.
+    #[test]
+    fn a_fields_text_is_written_whole_and_its_editing_held() {
+        let budget = Budget::new(1 << 16).unwrap();
+        let document = td_html::document::parse("<input id=a><input id=b>").unwrap();
+        let (a, b) = (by_id(&document, "a"), by_id(&document, "b"));
+        let mut forms = Forms::default();
+        assert_eq!(forms.typed(a), None);
+        forms.write(&budget, b, "second").unwrap();
+        forms.write(&budget, a, "hello").unwrap();
+        forms.write(&budget, a, "hi").unwrap();
+        assert_eq!(
+            (forms.typed(a), forms.typed(b)),
+            (Some("hi"), Some("second"))
+        );
+        forms
+            .write(&budget, a, "a longer text than before")
+            .unwrap();
+        assert_eq!(forms.typed(a), Some("a longer text than before"));
+        // Past `MAX_FIELD`, refused and kept; a new field past the
+        // budget, refused and none.
+        let big = "x".repeat(controls::MAX_FIELD + 1);
+        assert!(forms.write(&budget, a, &big).is_err());
+        assert_eq!(forms.typed(a), Some("a longer text than before"), "kept");
+        let tight = Budget::new(Budget::metadata_bytes()).unwrap();
+        let c = document.root();
+        assert!(forms.write(&tight, c, "x").is_err());
+        assert_eq!(forms.typed(c), None);
+        // Rewritten shorter, what the old text held past the new is
+        // zeroed in place; the buffer is the one made at first.
+        let held = |forms: &Forms| {
+            let list = forms.typed.as_ref().unwrap();
+            let at = list.binary_search_by_key(&a, |(at, _)| *at).unwrap();
+            let typed = &list[at].1;
+            (typed.bytes.as_ptr(), typed.bytes.to_vec())
+        };
+        let (before, _) = held(&forms);
+        forms.write(&budget, a, "ok").unwrap();
+        let (after, bytes) = held(&forms);
+        assert_eq!(before, after, "the same buffer");
+        assert_eq!(&bytes[..2], b"ok");
+        assert!(
+            bytes[2..].iter().all(|&b| b == 0),
+            "the old text's tail zeroed"
+        );
+        let editing = Editing {
+            caret: 2,
+            anchor: Some(0),
+            shown: false,
+        };
+        forms.edit(Some((a, editing)));
+        assert_eq!((forms.editing(a), forms.editing(b)), (Some(editing), None));
+        forms.edit(None);
+        assert_eq!(forms.editing(a), None);
+        assert_eq!(format!("{forms:?}"), "Forms(2 changed)");
     }
 
     /// Changes made out of node order are each found.

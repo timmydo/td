@@ -51,6 +51,17 @@ impl Selection {
     }
 }
 
+/// A point on a form control (`View::control_at`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ControlPoint {
+    pub node: NodeId,
+    pub style: td_layout::StyleId,
+    /// Its box's width, in CSS px.
+    pub width: f64,
+    /// The point's distance from its box's left edge, in CSS px.
+    pub x: f64,
+}
+
 /// What the reader sees, kept through a relayout: the place the first
 /// line reaching below the pane's top begins, and the CSS px from that
 /// line's top to the pane's.
@@ -303,16 +314,65 @@ impl View {
         let (_, item) = self.spot(laid, measure, pane, x, y)?;
         let item = item?;
         let line = laid.lines().get(text::line_of(laid, item.start))?;
-        let node = match item.piece {
-            Piece::Text(i) => line.fragments.get(i).map(|f| f.node),
-            Piece::Replaced(i) => line.replaced.get(i).map(|r| r.node),
+        let (_, py) = self.point(pane, x, y);
+        let (node, drawn) = match item.piece {
+            Piece::Text(i) => line.fragments.get(i).map(|f| (f.node, false)),
+            Piece::Replaced(i) => line
+                .replaced
+                .get(i)
+                .map(|r| (r.node, drawn_at(laid, r, py))),
         }?;
-        // A control is its own ring entry, before any link it is in.
-        if self.controls && crate::controls::is_control(laid.tree().document(), node) {
+        // A control drawn under the point is its own ring entry, before
+        // any link it is in; one not (hidden, or the point beside its box
+        // in a taller line) is the link's, as the rest of the line is.
+        if self.controls && drawn && crate::controls::is_control(laid.tree().document(), node) {
             return self.index_of(laid, node);
         }
         let link = laid.tree().link(node)?;
         self.index_of(laid, link)
+    }
+
+    /// The form control drawn under a point of the window: its node, its
+    /// style, its box's width and the point's distance from its box's
+    /// left edge, in CSS px; what a click in a text field places its
+    /// caret by.
+    pub fn control_at(
+        &self,
+        laid: &Laid,
+        measure: &mut Measure,
+        pane: &Pane,
+        x: i64,
+        y: i64,
+    ) -> Option<ControlPoint> {
+        if !self.controls || !pane.rect.contains(x, y) {
+            return None;
+        }
+        let (px, py) = self.point(pane, x, y);
+        if let Some(node) = laid.control_box_at(px, py) {
+            let g = laid.geometry(laid.geometry_of(node)?)?;
+            return Some(ControlPoint {
+                node,
+                style: g.style,
+                width: g.border.width,
+                x: px - g.border.x,
+            });
+        }
+        let (_, item) = self.spot(laid, measure, pane, x, y)?;
+        let item = item?;
+        let line = laid.lines().get(text::line_of(laid, item.start))?;
+        let Piece::Replaced(i) = item.piece else {
+            return None;
+        };
+        let r = line.replaced.get(i)?;
+        let drawn = drawn_at(laid, r, py);
+        (drawn && crate::controls::is_control(laid.tree().document(), r.node)).then_some(
+            ControlPoint {
+                node: r.node,
+                style: r.style,
+                width: r.width,
+                x: px - r.x,
+            },
+        )
     }
 
     /// Steps the focused link forward or back in tree order, showing it;
@@ -410,6 +470,12 @@ impl View {
     pub fn index_of(&self, laid: &Laid, node: NodeId) -> Option<usize> {
         index_in(laid, self.ring(laid), node)
     }
+}
+
+/// Whether replaced box `r` is drawn at layout row `py`: within its own
+/// box, not only its line's, and shown.
+fn drawn_at(laid: &Laid, r: &td_layout::inline::ReplacedFragment, py: f64) -> bool {
+    !r.atomic && py >= r.y && py < r.y + r.height && !crate::page::invisible(laid.styled(), r.style)
 }
 
 /// A link's or a control's first place: its first piece on the line it
@@ -757,6 +823,87 @@ mod tests {
         }
         assert_eq!(seen, ["/a", "/b", "/a"]);
         assert_eq!(links.link_at(&laid, &mut m, &pane, x, y), None);
+    }
+
+    /// `control_at` finds the control drawn under a point and the point's
+    /// place along its box: an inline one within its own box, not its
+    /// tall line's above it; not a hidden one; a block-level one by its
+    /// border box.
+    #[test]
+    fn control_at_finds_the_control_drawn_under_a_point() {
+        let laid = laid(
+            "<body style=margin:0><p style=margin:0;line-height:80px>\
+             <span style=font-size:64px>Big</span><input id=q> \
+             <a href=/l><input id=h style=visibility:hidden></a></p>\
+             <input id=b style=display:block;margin-left:10px>",
+        );
+        let pane = pane();
+        let mut m = measure(WANT);
+        let view = View {
+            controls: true,
+            ..View::default()
+        };
+        let window = |x: f64, y: f64| (pane.rect.x + pane.inset + x as i64, pane.rect.y + y as i64);
+        let id = |node: NodeId| {
+            let document = laid.tree().document();
+            document
+                .node(node)
+                .and_then(|n| n.element())
+                .and_then(|e| e.attribute("id"))
+                .unwrap()
+                .to_string()
+        };
+        let line = &laid.lines()[0];
+        let q = &line.replaced[0];
+        let (x, y) = window(q.x + 5.0, q.y + 2.0);
+        let hit = view.control_at(&laid, &mut m, &pane, x, y).unwrap();
+        assert_eq!(id(hit.node), "q");
+        assert!(
+            (hit.x - 5.0).abs() < 1.0 && (hit.width - q.width).abs() < 0.01,
+            "{hit:?}"
+        );
+        assert!(
+            q.y > line.y + 10.0,
+            "the line is taller than the field: {} {} {} {}",
+            q.y,
+            q.height,
+            line.y,
+            line.height
+        );
+        let (x, y) = window(q.x + 5.0, line.y + 2.0);
+        assert_eq!(
+            view.control_at(&laid, &mut m, &pane, x, y),
+            None,
+            "above its box"
+        );
+        assert_eq!(
+            view.link_at(&laid, &mut m, &pane, x, y),
+            None,
+            "nor a click there"
+        );
+        let h = &line.replaced[1];
+        let (x, y) = window(h.x + 2.0, h.y + 2.0);
+        assert_eq!(view.control_at(&laid, &mut m, &pane, x, y), None, "hidden");
+        // A hidden control in a link: the link takes the point.
+        let at = view.link_at(&laid, &mut m, &pane, x, y).unwrap();
+        assert!(
+            laid.tree().href(view.ring(&laid)[at].0).is_some(),
+            "the link"
+        );
+        let b = laid
+            .control_box(
+                laid.tree()
+                    .document()
+                    .nodes()
+                    .find(|(_, n)| n.element().and_then(|e| e.attribute("id")) == Some("b"))
+                    .map(|(id, _)| id)
+                    .unwrap(),
+            )
+            .unwrap();
+        let (x, y) = window(b.x + 7.0, b.y + 2.0);
+        let hit = view.control_at(&laid, &mut m, &pane, x, y).unwrap();
+        assert_eq!(id(hit.node), "b");
+        assert!((hit.x - 7.0).abs() < 1.0, "{hit:?}");
     }
 
     /// A block-level control is pointed at where it is drawn: not where

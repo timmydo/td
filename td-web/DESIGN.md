@@ -775,6 +775,8 @@ its URL, then ` - td-web`.
 | `Tab`, `Shift+Tab` | focus the next or previous link or form control, clearing the selection |
 | `Enter` (page) | follow the focused link; on a focused control, nothing yet (§11, "Forms") |
 | `Space` (control) | toggle a focused check box, check a focused radio button (its group cleared) |
+| typing (text field) | edit the focused text field in place: letters, `Space` and `/` its text, the arrows, `Home`, `End`, `Backspace`, `Delete`, `Ctrl+A`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V` on it (§10, "Form controls") |
+| `Ctrl+Shift+H` (password) | show or mask the focused password's characters; masked again when the focus leaves |
 | `Up`, `Down` (control) | a focused select's option before or after, disabled ones passed by, not past its ends |
 | `Alt+Left`, `Alt+Right` | back, forward |
 | `Ctrl+R`, `F5` | reload |
@@ -2969,8 +2971,9 @@ the first not disabled, itself or by its group, else none. An option's
 label is its `label` attribute as written when not empty, else its
 text children, comments passed by and at most 64 looked at, their
 ASCII white space stripped and collapsed to single spaces (HTML
-§4.10.10). A label or value is measured and drawn to at most 256
-scalars, control characters passed by.
+§4.10.10). A label is measured and drawn to at most 256 scalars,
+control characters passed by; a text field's value as its editor holds
+it (below).
 
 A control is painted in td's palette, as the rest of td-page's own
 sheet (`page.css`) is, so a theme maps it on a page that sets no
@@ -3034,15 +3037,60 @@ it, so a change is one write: refused for memory or past 4,096
 changes, it says so in the status row and changes nothing. The status
 row shows the hovered link's address, else the focused link's; a
 control has none. `Enter` on a control does nothing, and nothing is
-typed or submitted yet (§11, "Forms"); a control's `form` attribute
-naming its form is not read yet, nor is a `button` element in the
-ring.
+submitted yet (§11, "Forms"); a control's `form` attribute naming its
+form is not read yet, nor is a `button` element in the ring.
+
+A focused text field is edited in place, as browsers do: td-ui's
+`EntryModel`, the address row's editor, holds its text, caret and
+selection. The editor follows the focus: before and after each input
+and at each poll's end the window gives the focused field one, while
+the page has
+the window's keys, and lets it go, its caret with it, once the focus
+leaves the field by `Tab`, `Escape`, a click or a selection elsewhere,
+the address or find row taking the keys, or a relayout hiding the
+field. It takes its keys before the window's, so `/`, `Space` and the
+letters are its text; `Ctrl+A`, the arrows with `Ctrl` and `Shift`,
+`Home`, `End`, `Backspace`, `Delete`, `Ctrl+C`, `Ctrl+X` and `Ctrl+V`
+act on it; the page's own moves are a single line's (`Ctrl+Home` and
+`Ctrl+End` its ends, `Shift+Up` and `Shift+Down` selecting to them);
+`Tab`, `Escape`, `Up`, `Down` and the window's keys pass to the page,
+and `Enter` waits for submission. Its text is the person's once typed,
+else its markup's `value` with what one line and HTML's value
+sanitization drop (control characters, line and paragraph
+separators), at most 4 KiB. A read-only field moves and selects but
+takes no text (`readonly` is no range's or colour's); `maxlength`, read by
+HTML's rules for non-negative
+integers, counted in UTF-16 code units and only on the text-like types
+(HTML §4.10.5, §4.10.18.4.4), stops typing (a selection counted as
+replaced) and cuts a paste; a paste replaces the selection, whatever it
+brings.
+
+Each change, and only a change, is written into `forms.rs` in the
+page's budget, so typing never lays the page out again; each field's
+text lies in one buffer of 4 KiB made at its first change, which a
+rewrite zeroes past the new text and a drop wholly, best effort as
+td-ui's editor is, so typing leaves no copy behind. td-page draws the
+field's text in the page's own font, scrolled so the caret stands at
+its right edge once past it, in runs of paint's glyph bound until
+past the field's right edge, the selected ones as the page's
+selection's on its band, and the caret a CSS px of the control's ink;
+each walk of the text is paint's work. A click puts the caret at the
+column nearest it through the scroll the field was painted with
+(`controls::field_hit`): its caret's while it was being edited, else
+none. A change refused for room puts the editor back to what the
+forms hold and says so.
+
+A password shows bullets, and its editor stays masked whatever is
+shown, so it never copies or cuts and says so; `Ctrl+Shift+H` shows
+its characters, on the page alone, until the focus leaves it, when it
+is masked again. A paste's first line goes in at the caret, over the
+selection; `Ctrl+V` asks the clipboard, whose answer comes as a paste.
 
 ### Out, and the security posture
 
 Not shown, each a later amendment: script (§1); forms beyond
-focusing, checking and choosing (§10, "Form controls": nothing is
-typed or submitted); positioning other than
+focusing, checking, choosing and typing (§10, "Form controls": nothing is
+submitted); positioning other than
 static and relative (td-css computes no other, so `absolute`, `fixed`
 and `sticky` stay in flow); flex layout's reversed lines and columns
 (`wrap-reverse` laid as `wrap`, `column-reverse` as `column`), a
@@ -3391,9 +3439,10 @@ order; each is its own design amendment when it starts:
   as their markup gives them (§10, "Form controls"), and a one-line
   control's text on its line's baseline (td-layout), and controls in
   the focus ring, a box checked, a radio chosen, an option chosen
-  (§10, "Form controls"), all built; a field edited inline (td-ui's
+  (§10, "Form controls"), a field edited inline (td-ui's
   `EntryModel`, painted in the page's font), a key showing a
-  password's value; submission, `application/x-www-form-urlencoded` in UTF-8 (a
+  password's value, all built; submission,
+  `application/x-www-form-urlencoded` in UTF-8 (a
   serializer in td-url), a GET's query joined to its action, a POST
   through the fetch service, which follows none of its redirects (a
   303, 301 or 302 followed as a GET, a 307 or 308 sent again), a
