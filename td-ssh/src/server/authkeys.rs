@@ -30,8 +30,8 @@ pub struct Grant {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Line {
-    key: Option<crate::signature::Material>,
+struct Line<'a> {
+    key_text: &'a str,
     grant: Grant,
     from: Option<String>,
 }
@@ -82,7 +82,7 @@ fn options_end(line: &str) -> Option<usize> {
     None
 }
 
-fn parse_line(raw: &str) -> Option<Line> {
+fn parse_line(raw: &str) -> Option<Line<'_>> {
     let line = raw.trim();
     if line.is_empty() || line.starts_with('#') {
         return None;
@@ -130,7 +130,7 @@ fn parse_line(raw: &str) -> Option<Line> {
         }
         rest.trim_start()
     };
-    parsed.key = Some(PublicKey::parse_line(key_text).ok()?.key);
+    parsed.key_text = key_text;
     Some(parsed)
 }
 
@@ -188,19 +188,32 @@ fn from_allows(pattern: &str, peer: &str) -> bool {
 /// `from=` refuses this peer does not end the search, and a later unrestricted
 /// line for the same key grants as written, as in OpenSSH. A line that is not
 /// UTF-8 is one bad line, not a bad file.
-pub fn find(text: impl AsRef<[u8]>, key: &crate::signature::Material, peer: &str) -> Option<Grant> {
-    text.as_ref()
-        .split(|byte| *byte == b'\n')
+pub fn find(
+    admission: &td_alloc::Alloc,
+    text: impl AsRef<[u8]>,
+    key: &crate::signature::Material,
+    peer: &str,
+) -> crate::error::Result<Option<Grant>> {
+    for line in text
+        .as_ref()
+        .split(|&byte| byte == b'\n')
         .filter_map(|raw| std::str::from_utf8(raw).ok())
         .filter_map(parse_line)
-        .find(|line| {
-            line.key.as_ref() == Some(key)
-                && line
-                    .from
-                    .as_deref()
-                    .is_none_or(|pattern| from_allows(pattern, peer))
-        })
-        .map(|line| line.grant)
+    {
+        if line
+            .from
+            .as_deref()
+            .is_some_and(|pattern| !from_allows(pattern, peer))
+        {
+            continue;
+        }
+        match PublicKey::line_key(admission, line.key_text) {
+            Ok((public, _)) if public == *key => return Ok(Some(line.grant)),
+            Ok(_) | Err(crate::error::Error::Refused(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
 }
 
 /// A directory step of strict modes. A sticky directory protects a chain with a
@@ -298,6 +311,11 @@ mod tests {
         .unwrap()
     }
 
+    fn find(text: impl AsRef<[u8]>, key: &Material, peer: &str) -> Option<Grant> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        super::find(&admission, text, key, peer).unwrap()
+    }
+
     const KEY: Material = Material::Ed25519([4; 32]);
     const OTHER: Material = Material::Ed25519([5; 32]);
 
@@ -306,6 +324,36 @@ mod tests {
         let text = key_line(&KEY);
         assert_eq!(find(&text, &KEY, "10.0.0.1"), Some(Grant::default()));
         assert_eq!(find(&text, &OTHER, "10.0.0.1"), None);
+    }
+
+    #[test]
+    fn a_lookup_charges_only_admitted_composite_key_storage() {
+        let ed = key_line(&KEY);
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let fixture = crate::keyfile::PrivateKeyFile::parse(
+            &admission,
+            include_str!("../../tests/fixtures/mldsa87-p384"),
+        )
+        .unwrap();
+        let composite = key_line(fixture.public());
+        let skipped = format!(
+            "no-pty ssh-rsa {}\nfrom=\"127.0.0.2\" {composite}\n{ed}",
+            "A".repeat(512)
+        );
+        let zero = td_alloc::Alloc::new(0);
+        td_alloc::with_reservation_limit(0, || {
+            assert_eq!(
+                super::find(&zero, skipped, &KEY, "127.0.0.1").unwrap(),
+                Some(Grant::default())
+            );
+            assert!(
+                matches!(super::find(&zero, &composite, &KEY, "127.0.0.1"), Err(crate::error::Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory)
+            );
+            assert_eq!(
+                super::find(&td_alloc::Alloc::new(1), &composite, &KEY, "127.0.0.1").unwrap(),
+                None
+            );
+        });
     }
 
     #[test]

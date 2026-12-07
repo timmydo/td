@@ -3788,12 +3788,9 @@ td-ssh/src/kex.rs	allocating-constructor	1
 td-ssh/src/kex.rs	allocating-conversion	6
 td-ssh/src/kex.rs	allocation-macro	6
 td-ssh/src/kex.rs	unchecked-growth-or-clone	7
-td-ssh/src/keyfile.rs	allocating-conversion	1
 td-ssh/src/keyfile.rs	allocation-macro	1
-td-ssh/src/keygen.rs	allocating-constructor	1
-td-ssh/src/keygen.rs	allocating-conversion	1
-td-ssh/src/keygen.rs	allocation-macro	20
-td-ssh/src/keygen.rs	unchecked-growth-or-clone	9
+td-ssh/src/keygen.rs	allocation-macro	8
+td-ssh/src/keygen.rs	unchecked-growth-or-clone	1
 td-ssh/src/known_hosts.rs	allocating-conversion	4
 td-ssh/src/known_hosts.rs	allocation-macro	3
 td-ssh/src/known_hosts.rs	unchecked-growth-or-clone	1

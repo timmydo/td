@@ -17,6 +17,11 @@ const PREFIX: &[u8; 32] = b"CompositeAlgorithmSignatures2025";
 const LABEL: &[u8; 33] = b"COMPSIG-MLDSA87-ECDSA-P384-SHA512";
 
 pub const ED448: &str = "ssh-mldsa87-ed448";
+// Two SSH string headers, algorithm name, and the largest public key:
+// the ML-DSA public key and a length-prefixed uncompressed P-384 point.
+pub(crate) const MAX_PUBLIC_BLOB: usize = 8 + HYBRID.len() + mldsa87::PUBLIC_LEN + 4 + 97;
+const _: () = assert!(8 + ED448.len() + mldsa87::PUBLIC_LEN + ed448::KEY_LEN <= MAX_PUBLIC_BLOB);
+
 pub const AVAILABLE: &[&str] = &[HOST_KEY_ALGORITHM, HYBRID, ED448];
 const ED448_LABEL: &[u8; 30] = b"COMPSIG-MLDSA87-Ed448-SHAKE256";
 

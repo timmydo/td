@@ -498,10 +498,11 @@ fn secrets_are_wiped_and_identities_dropped_after_authentication() {
     assert!(keys.contains("PrivateKeyFile::read_file(admission,&mutinput)"));
     let keyfile = squeeze(production(&keyfile));
     let read = body(&keyfile, "read_file");
-    assert!(read.contains(
-        "letmutbytes=Wiped(td_alloc::filled_vec(admission,MAX_PRIVATE_KEY_FILE+1,0,)?);"
-    ));
-    assert!(read.contains("file.read(room)"));
+    assert!(read.contains("read_bounded_bytes(admission,file,MAX_PRIVATE_KEY_FILE)"));
+    let bounded = body(&keyfile, "read_bounded_bytes");
+    assert!(bounded.contains("Wiped(td_alloc::filled_vec(admission,limit.saturating_add(1),0)"));
+    assert!(bounded.contains("file.read(room)"));
+    assert!(bounded.contains("ifused>limit{"));
     assert!(read.contains("Self::parse_owned(admission,std::mem::take(&mutbytes.0))"));
     let parse = body(&keyfile, "parse_owned");
     assert!(parse.contains("letbytes=Wiped(bytes);"));

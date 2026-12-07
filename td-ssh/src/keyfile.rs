@@ -7,7 +7,6 @@ use crate::kex::{ed25519_signature_blob_in, HOST_KEY_ALGORITHM};
 use crate::signature::{self, Material};
 use crate::wire::{Reader, Wiped, Writer};
 use std::io::{Read, Write};
-use td_encoding::from_base64;
 use td_primitives::aes256_ctr::Aes256Ctr;
 use td_primitives::bcrypt_pbkdf::bcrypt_pbkdf;
 use td_primitives::curve25519::ed25519;
@@ -94,22 +93,38 @@ pub struct PublicKey {
 }
 
 impl PublicKey {
-    pub fn parse_line(line: &str) -> Result<Self> {
-        let line = line.trim();
-        let mut parts = line.splitn(3, [' ', '\t']);
+    pub fn parse_line(admission: &impl td_alloc::Reservations, line: &str) -> Result<Self> {
+        let (key, comment) = Self::line_key(admission, line)?;
+        Ok(Self {
+            key,
+            comment: td_alloc::string_in(admission, comment)?,
+        })
+    }
+
+    pub(crate) fn line_key<'a>(
+        admission: &impl td_alloc::Reservations,
+        line: &'a str,
+    ) -> Result<(Material, &'a str)> {
+        let mut parts = line.trim().splitn(3, [' ', '\t']);
         let algorithm = parts.next().unwrap_or_default();
         let encoded = parts
             .next()
             .ok_or_else(|| Error::refused("public key has no key data"))?;
-        let comment = parts.next().unwrap_or("").trim().to_string();
-        let blob =
-            from_base64(encoded).ok_or_else(|| Error::refused("public key is not base64"))?;
-        let key =
-            Material::parse(&blob).map_err(|e| key_error(e, "public key data is malformed"))?;
+        if !crate::signature::AVAILABLE.contains(&algorithm) {
+            return Err(Error::refused("unsupported public key algorithm"));
+        }
+        let mut bytes = [0; crate::signature::MAX_PUBLIC_BLOB];
+        let length = td_encoding::from_base64_into(encoded.as_bytes(), &mut bytes)
+            .ok_or_else(|| Error::refused("public key is not base64"))?;
+        let blob = bytes
+            .get(..length)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+        let key = Material::parse_in(admission, blob)
+            .map_err(|e| key_error(e, "public key data is malformed"))?;
         if key.algorithm() != algorithm {
             return Err(Error::refused("public key algorithm mismatch"));
         }
-        Ok(Self { key, comment })
+        Ok((key, parts.next().unwrap_or_default().trim()))
     }
 
     pub fn blob(&self) -> Result<Vec<u8>> {
@@ -152,8 +167,10 @@ impl PublicKey {
         })
     }
 
-    pub fn fingerprint(&self) -> Result<String> {
-        Ok(fingerprint_of_blob(&self.blob()?))
+    pub fn fingerprint(&self, admission: &impl td_alloc::Reservations) -> Result<String> {
+        let blob = self.key.blob_in(admission)?;
+        td_alloc::format_in(admission, format_args!("{}", fingerprint(&blob)))
+            .map_err(|_| td_alloc::Error.into())
     }
 }
 
@@ -164,6 +181,36 @@ pub struct PrivateKeyFile {
     salt: Vec<u8>,
     rounds: u32,
     secret_section: Wiped,
+}
+
+pub(crate) fn read_bounded_bytes(
+    admission: &impl td_alloc::Reservations,
+    file: &mut std::fs::File,
+    limit: usize,
+) -> std::io::Result<Wiped> {
+    if file.metadata()?.len() > limit as u64 {
+        return Err(std::io::ErrorKind::FileTooLarge.into());
+    }
+    // A pipe has no size and a regular file may grow. Read to EOF
+    // into one fixed allocation so relocating a key cannot leave a copy.
+    let mut bytes = Wiped(
+        td_alloc::filled_vec(admission, limit.saturating_add(1), 0)
+            .map_err(|_| std::io::ErrorKind::OutOfMemory)?,
+    );
+    let mut used = 0;
+    while let Some(room) = bytes.0.get_mut(used..) {
+        match file.read(room) {
+            Ok(0) => break,
+            Ok(n) => used += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+        if used > limit {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+    }
+    bytes.0.truncate(used);
+    Ok(bytes)
 }
 
 impl PrivateKeyFile {
@@ -179,29 +226,13 @@ impl PrivateKeyFile {
         admission: &impl td_alloc::Reservations,
         file: &mut std::fs::File,
     ) -> Result<Self> {
-        if file.metadata()?.len() > MAX_PRIVATE_KEY_FILE as u64 {
-            return Err(Error::refused("private key file is too large"));
-        }
-        // A pipe has no size and a regular file may grow. Read to EOF
-        // into one fixed allocation so relocating a key cannot leave a copy.
-        let mut bytes = Wiped(td_alloc::filled_vec(
-            admission,
-            MAX_PRIVATE_KEY_FILE + 1,
-            0,
-        )?);
-        let mut used = 0;
-        while let Some(room) = bytes.0.get_mut(used..) {
-            match file.read(room) {
-                Ok(0) => break,
-                Ok(n) => used += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error.into()),
+        let mut bytes = read_bounded_bytes(admission, file, MAX_PRIVATE_KEY_FILE).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::FileTooLarge {
+                Error::refused("private key file is too large")
+            } else {
+                e.into()
             }
-            if used > MAX_PRIVATE_KEY_FILE {
-                return Err(Error::refused("private key file is too large"));
-            }
-        }
-        bytes.0.truncate(used);
+        })?;
         Self::parse_owned(admission, std::mem::take(&mut bytes.0))
     }
 
@@ -692,49 +723,59 @@ impl PrivateKey {
         });
         writer.nested(|w| self.write_secret_section(w, check));
         let structure = writer.into_wiped();
-        let encoded = structure
-            .len()
-            .div_ceil(3)
-            .checked_mul(4)
-            .ok_or(td_alloc::Error)?;
-        let capacity = encoded
-            .saturating_add(encoded.div_ceil(70))
-            .saturating_add(BEGIN.len() + END.len() + 2);
-        encoded_text(admission, capacity, |out| {
-            out.write_all(BEGIN.as_bytes())?;
-            out.write_all(b"\n")?;
-            // 105 input bytes encode to two complete 70-column lines.
-            struct Lines([u8; 140]);
-            impl Drop for Lines {
-                fn drop(&mut self) {
-                    td_primitives::ct::zero(&mut self.0);
-                }
-            }
-            let mut block = Lines([0; 140]);
-            for input in structure.chunks(105) {
-                let n = td_encoding::base64_into(input, &mut block.0)
-                    .ok_or(std::io::ErrorKind::WriteZero)?;
-                for line in block
-                    .0
-                    .get(..n)
-                    .ok_or(std::io::ErrorKind::InvalidData)?
-                    .chunks(70)
-                {
-                    out.write_all(line)?;
-                    out.write_all(b"\n")?;
-                }
-            }
-            out.write_all(END.as_bytes())?;
-            out.write_all(b"\n")
-        })
+        armor(admission, BEGIN, END, &structure)
     }
+}
+
+/// OpenSSH wraps base64 at 70 columns for keys and signatures.
+pub(crate) fn armor(
+    admission: &impl td_alloc::Reservations,
+    begin: &str,
+    end: &str,
+    structure: &[u8],
+) -> Result<String> {
+    let encoded = structure
+        .len()
+        .div_ceil(3)
+        .checked_mul(4)
+        .ok_or(td_alloc::Error)?;
+    let capacity = encoded
+        .saturating_add(encoded.div_ceil(70))
+        .saturating_add(begin.len() + end.len() + 2);
+    encoded_text(admission, capacity, |out| {
+        out.write_all(begin.as_bytes())?;
+        out.write_all(b"\n")?;
+        // 105 input bytes encode to two complete 70-column lines.
+        struct Lines([u8; 140]);
+        impl Drop for Lines {
+            fn drop(&mut self) {
+                td_primitives::ct::zero(&mut self.0);
+            }
+        }
+        let mut block = Lines([0; 140]);
+        for input in structure.chunks(105) {
+            let n = td_encoding::base64_into(input, &mut block.0)
+                .ok_or(std::io::ErrorKind::WriteZero)?;
+            for line in block
+                .0
+                .get(..n)
+                .ok_or(std::io::ErrorKind::InvalidData)?
+                .chunks(70)
+            {
+                out.write_all(line)?;
+                out.write_all(b"\n")?;
+            }
+        }
+        out.write_all(end.as_bytes())?;
+        out.write_all(b"\n")
+    })
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
-    use td_encoding::base64;
+    use td_encoding::{base64, from_base64};
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
     /// A real OpenSSH_10.3p1 `ssh-keygen -a 2 -Z aes256-ctr` file, comment `td-ssh fixture`
@@ -805,9 +846,9 @@ mod tests {
         assert!(public
             .verify(message, &parsed.sign_blob(message).unwrap())
             .is_ok());
-        let armored = crate::keygen::sign_message(&parsed, "file", message).unwrap();
+        let armored = crate::keygen::sign_message(&UNLIMITED, &parsed, "file", message).unwrap();
         assert_eq!(
-            crate::keygen::verify_signature(&armored, "file", message).unwrap(),
+            crate::keygen::verify_signature(&UNLIMITED, &armored, "file", message).unwrap(),
             public
         );
     }
@@ -1101,13 +1142,16 @@ mod tests {
             comment: "a comment with spaces".into(),
         };
         let line = public.to_line().unwrap();
-        assert_eq!(PublicKey::parse_line(&line).unwrap(), public);
-        assert!(public.fingerprint().unwrap().starts_with("SHA256:"));
-        assert!(!public.fingerprint().unwrap().ends_with('='));
-        assert!(PublicKey::parse_line("ssh-rsa AAAA x").is_err());
-        assert!(PublicKey::parse_line("ssh-ed25519").is_err());
-        assert!(PublicKey::parse_line("ssh-ed25519 !!!").is_err());
-        assert!(PublicKey::parse_line("ssh-ed25519 Zm9v").is_err());
+        assert_eq!(PublicKey::parse_line(&UNLIMITED, &line).unwrap(), public);
+        assert!(public
+            .fingerprint(&UNLIMITED)
+            .unwrap()
+            .starts_with("SHA256:"));
+        assert!(!public.fingerprint(&UNLIMITED).unwrap().ends_with('='));
+        assert!(PublicKey::parse_line(&UNLIMITED, "ssh-rsa AAAA x").is_err());
+        assert!(PublicKey::parse_line(&UNLIMITED, "ssh-ed25519").is_err());
+        assert!(PublicKey::parse_line(&UNLIMITED, "ssh-ed25519 !!!").is_err());
+        assert!(PublicKey::parse_line(&UNLIMITED, "ssh-ed25519 Zm9v").is_err());
     }
 
     #[test]
@@ -1120,6 +1164,6 @@ mod tests {
         }
         .to_line()
         .unwrap();
-        assert!(PublicKey::parse_line(&line).is_err());
+        assert!(PublicKey::parse_line(&UNLIMITED, &line).is_err());
     }
 }

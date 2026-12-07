@@ -228,10 +228,11 @@ struct Decisions<'a> {
 
 /// What the account and key policy say for one offered key, or why not.
 fn evaluate(
+    admission: &td_alloc::Alloc,
     decisions: &Decisions<'_>,
     user: &str,
     key: &Material,
-) -> Option<(Account, super::authkeys::Grant)> {
+) -> Result<Option<(Account, super::authkeys::Grant)>> {
     let account = match account::resolve(user, decisions.config, decisions.single_user) {
         Ok(account) => account,
         Err(reason) => {
@@ -239,11 +240,12 @@ fn evaluate(
                 "td-sshd: refusing {user:?} from {}: {reason}",
                 decisions.peer.ip()
             ));
-            return None;
+            return Ok(None);
         }
     };
     let effective = decisions.config.effective(user);
     let grant = account::find_key(
+        admission,
         &account,
         &effective,
         key,
@@ -251,7 +253,7 @@ fn evaluate(
         decisions.single_user.is_some(),
         decisions.deadline,
     )?;
-    Some((account, grant))
+    Ok(grant.map(|grant| (account, grant)))
 }
 
 impl Decisions<'_> {
@@ -280,7 +282,7 @@ impl Decisions<'_> {
         let blob = reader.string()?;
         reader.finish()?;
         let key = Material::parse_in(admission, blob)?;
-        let ok = evaluate(self, user, &key).is_some();
+        let ok = evaluate(admission, self, user, &key)?.is_some();
         Ok(self.answer(ok))
     }
 
@@ -307,7 +309,7 @@ impl Decisions<'_> {
             ));
             return Ok(self.answer(false));
         }
-        match evaluate(self, user, &key) {
+        match evaluate(admission, self, user, &key)? {
             Some((account, grant)) => {
                 self.authenticated = Some((
                     account,

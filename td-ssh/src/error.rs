@@ -76,10 +76,10 @@ impl From<io::Error> for Error {
 
 const REPLACEMENT: char = '?';
 
-fn replace_controls(text: &str, keep_layout: bool) -> String {
-    let mut out = String::with_capacity(text.len());
+fn filtered_chars(text: &str, keep_layout: bool) -> impl Iterator<Item = char> + '_ {
     let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
+    std::iter::from_fn(move || loop {
+        let c = chars.next()?;
         // RFC 4252 banners break lines with CR LF; the CR alone is an overstrike.
         if keep_layout && c == '\r' && chars.peek() == Some(&'\n') {
             continue;
@@ -88,13 +88,30 @@ fn replace_controls(text: &str, keep_layout: bool) -> String {
         // Line and paragraph separators end a line for whatever reads the text
         // next, as U+0085 does, which `is_control` covers.
         let breaks_a_line = matches!(c, '\u{2028}' | '\u{2029}');
-        out.push(if (c.is_control() && !layout) || breaks_a_line {
+        return Some(if (c.is_control() && !layout) || breaks_a_line {
             REPLACEMENT
         } else {
             c
         });
+    })
+}
+
+fn replace_controls(text: &str, keep_layout: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in filtered_chars(text, keep_layout) {
+        out.push(c);
     }
     out
+}
+
+pub(crate) fn single_line(text: &str) -> impl fmt::Display + '_ {
+    fmt::from_fn(move |f| {
+        use fmt::Write;
+        for c in filtered_chars(text, false) {
+            f.write_char(c)?;
+        }
+        Ok(())
+    })
 }
 
 /// What may reach a terminal as a whole message or a banner: every control

@@ -1,7 +1,7 @@
 //! `ssh-keygen`'s subset td uses: generation, public-half and fingerprint
 //! reporting, and SSHSIG signatures (DESIGN.md section 6).
 
-use crate::error::{diagnostic, peer_text, primary_output, Error, Result};
+use crate::error::{diagnostic, primary_output, single_line, Error, Result};
 use crate::keyfile::{wipe_text, PrivateKey, PrivateKeyFile, PublicKey};
 use crate::prompt::Prompter;
 use crate::signature::Material;
@@ -12,7 +12,6 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use td_encoding::{base64, from_base64};
 use td_primitives::sha::{Digest, Sha512};
 
 const SIG_MAGIC: &[u8] = b"SSHSIG";
@@ -103,13 +102,21 @@ fn parse(args: &[OsString]) -> Result<Arguments> {
     Ok(parsed)
 }
 
-fn read_bounded(path: &Path) -> Result<String> {
-    let metadata = fs::metadata(path)
-        .map_err(|error| Error::refused(format!("{}: {error}", path.display())))?;
-    if metadata.len() > MAX_FILE {
-        return Err(Error::refused(format!("{}: too large", path.display())));
-    }
-    fs::read_to_string(path).map_err(|error| Error::refused(format!("{}: {error}", path.display())))
+fn read_bounded(admission: &td_alloc::Alloc, path: &Path) -> Result<String> {
+    let located = |e: io::Error| match e.kind() {
+        io::ErrorKind::OutOfMemory => Error::Io(e),
+        io::ErrorKind::FileTooLarge => {
+            Error::refused_in(admission, format_args!("{}: too large", path.display()))
+        }
+        _ => Error::refused_in(admission, format_args!("{}: {e}", path.display())),
+    };
+    let mut file = File::open(path).map_err(located)?;
+    let mut bytes = crate::keyfile::read_bounded_bytes(admission, &mut file, MAX_FILE as usize)
+        .map_err(located)?;
+    String::from_utf8(std::mem::take(&mut bytes.0)).map_err(|e| {
+        drop(crate::wire::Wiped(e.into_bytes()));
+        located(io::ErrorKind::InvalidData.into())
+    })
 }
 
 fn required_file(arguments: &Arguments) -> Result<&Path> {
@@ -324,12 +331,6 @@ fn path_suffix_in(
     Ok(PathBuf::from(OsString::from_vec(bytes)))
 }
 
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(suffix);
-    PathBuf::from(name)
-}
-
 fn load_private(
     admission: &td_alloc::Alloc,
     path: &Path,
@@ -372,42 +373,51 @@ fn print_public(admission: &td_alloc::Alloc, arguments: &Arguments) -> Result<i3
 fn fingerprint(admission: &td_alloc::Alloc, arguments: &Arguments) -> Result<i32> {
     if let Some(hash) = arguments.hash_name.as_deref() {
         if hash != "sha256" {
-            return Err(Error::refused(format!(
-                "td-ssh-keygen only prints sha256 fingerprints, not {hash}"
-            )));
+            return Err(Error::refused_in(
+                admission,
+                format_args!("td-ssh-keygen only prints sha256 fingerprints, not {hash}"),
+            ));
         }
     }
     let path = required_file(arguments)?;
-    let text = read_bounded(path)?;
+    let text = read_bounded(admission, path)?;
     let key = public_half(admission, &text, path);
     wipe_text(text);
     let key = key?;
-    primary_output(&fingerprint_line(&key)?)?;
+    primary_output(&fingerprint_line(admission, &key)?)?;
     Ok(0)
 }
 
 /// A key file's comment came from whoever made the file, so it goes through the
 /// filter on its way to a terminal.
-fn fingerprint_line(key: &PublicKey) -> Result<String> {
+fn fingerprint_line(admission: &td_alloc::Alloc, key: &PublicKey) -> Result<String> {
     let comment = if key.comment.is_empty() {
-        "no comment".to_string()
+        "no comment"
     } else {
-        peer_text(key.comment.as_bytes())
+        &key.comment
     };
     let (bits, name) = match key.key {
         Material::Ed25519(_) => (256, "ED25519"),
         Material::Composite(_) => (640, "MLDSA87-P384"),
         Material::CompositeEd448(_) => (704, "MLDSA87-ED448"),
     };
-    Ok(format!(
-        "{bits} {} {comment} ({name})\n",
-        key.fingerprint()?
-    ))
+    let blob = key.key.blob_in(admission)?;
+    Ok(td_alloc::format_in(
+        admission,
+        format_args!(
+            "{bits} {} {} ({name})\n",
+            crate::keyfile::fingerprint(&blob),
+            single_line(comment)
+        ),
+    )
+    .map_err(|_| td_alloc::Error)?)
 }
 
 fn public_half(admission: &td_alloc::Alloc, text: &str, path: &Path) -> Result<PublicKey> {
-    if let Ok(key) = PublicKey::parse_line(text.lines().next().unwrap_or_default()) {
-        return Ok(key);
+    match PublicKey::parse_line(admission, text.lines().next().unwrap_or_default()) {
+        Ok(key) => return Ok(key),
+        Err(Error::Refused(_)) => {}
+        Err(error) => return Err(error),
     }
     let file = PrivateKeyFile::parse(admission, text).map_err(|error| match error {
         Error::Io(e) if e.kind() == io::ErrorKind::OutOfMemory => Error::Io(e),
@@ -423,61 +433,105 @@ fn public_half(admission: &td_alloc::Alloc, text: &str, path: &Path) -> Result<P
 }
 
 /// The bytes an SSHSIG signature covers (PROTOCOL.sshsig).
-fn signed_blob(namespace: &str, message_hash: &[u8; 64]) -> Vec<u8> {
-    let mut writer = Writer::new();
+fn signed_blob(
+    admission: &td_alloc::Alloc,
+    namespace: &str,
+    message_hash: &[u8; 64],
+) -> Result<Vec<u8>> {
+    let capacity = namespace
+        .len()
+        .saturating_add(SIG_MAGIC.len() + 4 * 4 + SIG_HASH.len() + 64);
+    let mut writer = Writer::reserved_in(admission, capacity)?;
     writer.raw(SIG_MAGIC);
     writer.str(namespace).str("").str(SIG_HASH);
     writer.string(message_hash);
-    writer.into_vec()
+    Ok(writer.into_vec())
 }
 
-pub fn sign_message(key: &PrivateKey, namespace: &str, message: &[u8]) -> Result<String> {
-    let hash = Sha512::digest(message);
-    let signature_blob = key.sign_blob(&signed_blob(namespace, &hash))?;
-    let mut blob = Writer::new();
+pub fn sign_message(
+    admission: &td_alloc::Alloc,
+    key: &PrivateKey,
+    namespace: &str,
+    message: &[u8],
+) -> Result<String> {
+    sign_digest(admission, key, namespace, &Sha512::digest(message))
+}
+
+fn sign_digest(
+    admission: &td_alloc::Alloc,
+    key: &PrivateKey,
+    namespace: &str,
+    hash: &[u8; 64],
+) -> Result<String> {
+    let signed = signed_blob(admission, namespace, hash)?;
+    let signature = key.sign_blob_in(admission, &signed)?;
+    let public = key.public().key.blob_in(admission)?;
+    let capacity = (SIG_MAGIC.len() + 6 * 4 + SIG_HASH.len())
+        .saturating_add(public.len())
+        .saturating_add(namespace.len())
+        .saturating_add(signature.len());
+    let mut blob = Writer::reserved_in(admission, capacity)?;
     blob.raw(SIG_MAGIC);
     blob.u32(SIG_VERSION);
-    blob.string(&key.public().blob()?);
+    blob.string(&public);
     blob.str(namespace).str("").str(SIG_HASH);
-    blob.string(&signature_blob);
-    Ok(armor(blob.as_slice()))
+    blob.string(&signature);
+    crate::keyfile::armor(admission, SIG_BEGIN, SIG_END, blob.as_slice())
 }
 
-fn armor(blob: &[u8]) -> String {
-    let encoded = base64(blob);
-    let mut out = String::with_capacity(encoded.len() + 64);
-    out.push_str(SIG_BEGIN);
-    out.push('\n');
-    for line in encoded.as_bytes().chunks(70) {
-        out.push_str(&String::from_utf8_lossy(line));
-        out.push('\n');
+fn message_digest(mut input: impl Read) -> io::Result<[u8; 64]> {
+    let mut hash = Sha512::new();
+    let mut buffer = [0; 8192];
+    loop {
+        match input.read(&mut buffer) {
+            Ok(0) => return Ok(hash.finalize()),
+            Ok(n) => hash.update(buffer.get(..n).ok_or(io::ErrorKind::InvalidData)?),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
     }
-    out.push_str(SIG_END);
-    out.push('\n');
-    out
 }
 
 /// Verifies armored SSHSIG text and returns the signer's key.
-pub fn verify_signature(armored: &str, namespace: &str, message: &[u8]) -> Result<Material> {
+pub fn verify_signature(
+    admission: &td_alloc::Alloc,
+    armored: &str,
+    namespace: &str,
+    message: &[u8],
+) -> Result<Material> {
+    verify_digest(admission, armored, namespace, &Sha512::digest(message))
+}
+
+fn verify_digest(
+    admission: &td_alloc::Alloc,
+    armored: &str,
+    namespace: &str,
+    hash: &[u8; 64],
+) -> Result<Material> {
     let invalid = || Error::refused("Signature verification failed: invalid format");
     let mut lines = armored.lines().map(str::trim);
     if lines.next() != Some(SIG_BEGIN) {
         return Err(invalid());
     }
-    let mut encoded = String::new();
+    let mut encoded = td_alloc::with_capacity_in(admission, armored.len())?;
     let mut closed = false;
     for line in lines {
         if line == SIG_END {
             closed = true;
             break;
         }
-        encoded.push_str(line);
+        td_alloc::extend_from_slice_in(admission, &mut encoded, line.as_bytes())?;
     }
     if !closed {
         return Err(invalid());
     }
-    let blob = from_base64(&encoded).ok_or_else(invalid)?;
-    let rest = blob.strip_prefix(SIG_MAGIC).ok_or_else(invalid)?;
+    let mut blob = td_alloc::filled_vec(admission, encoded.len() / 4 * 3, 0)?;
+    let n = td_encoding::from_base64_into(&encoded, &mut blob).ok_or_else(invalid)?;
+    drop(encoded);
+    let rest = blob
+        .get(..n)
+        .and_then(|data| data.strip_prefix(SIG_MAGIC))
+        .ok_or_else(invalid)?;
     let mut reader = Reader::new(rest);
     if reader.u32().map_err(|_| invalid())? != SIG_VERSION {
         return Err(invalid());
@@ -489,28 +543,33 @@ pub fn verify_signature(armored: &str, namespace: &str, message: &[u8]) -> Resul
     let signature_blob = reader.string().map_err(|_| invalid())?;
     reader.finish().map_err(|_| invalid())?;
     if stated_namespace != namespace {
-        return Err(Error::refused(format!(
+        return Err(Error::refused_in(admission, format_args!(
             "Signature verification failed: namespace mismatch: signature made with \"{stated_namespace}\", not \"{namespace}\""
         )));
     }
     if !reserved.is_empty() || hash_name != SIG_HASH {
-        return Err(Error::refused(format!(
-            "Signature verification failed: unsupported hash {hash_name}"
-        )));
+        return Err(Error::refused_in(
+            admission,
+            format_args!("Signature verification failed: unsupported hash {hash_name}"),
+        ));
     }
-    let public = Material::parse(public_blob)
-        .map_err(|_| Error::refused("Signature verification failed: invalid public key"))?;
+    let public = Material::parse_in(admission, public_blob).map_err(|error| match error {
+        Error::Protocol(_) => Error::refused("Signature verification failed: invalid public key"),
+        other => other,
+    })?;
     public
-        .verify(
-            &signed_blob(namespace, &Sha512::digest(message)),
-            signature_blob,
-        )
+        .verify(&signed_blob(admission, namespace, hash)?, signature_blob)
         .map_err(|_| Error::refused("Signature verification failed: bad signature"))?;
     Ok(public)
 }
 
 /// `principal[,principal] ALGORITHM KEY [comment]` lines: no options.
-pub fn signer_allowed(allowed: &str, identity: &str, key: &Material) -> bool {
+pub fn signer_allowed(
+    admission: &td_alloc::Alloc,
+    allowed: &str,
+    identity: &str,
+    key: &Material,
+) -> Result<bool> {
     for line in allowed.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -521,14 +580,14 @@ pub fn signer_allowed(allowed: &str, identity: &str, key: &Material) -> bool {
         };
         let names_identity = principals.split(',').any(|name| name == identity);
         if names_identity {
-            if let Ok(public) = PublicKey::parse_line(public_line) {
-                if public.key == *key {
-                    return true;
-                }
+            match PublicKey::line_key(admission, public_line) {
+                Ok((public, _)) if public == *key => return Ok(true),
+                Ok(_) | Err(Error::Refused(_)) => {}
+                Err(error) => return Err(error),
             }
         }
     }
-    false
+    Ok(false)
 }
 
 // Bounded ASCII paths for procfs descriptors and private staging names.
@@ -540,7 +599,11 @@ fn small_path<'a>(bytes: &'a mut [u8], args: std::fmt::Arguments<'_>) -> io::Res
     Ok(Path::new(OsStr::from_bytes(bytes)))
 }
 
-fn publish_signature(out: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> Result<()> {
+fn publish_signature(
+    admission: &td_alloc::Alloc,
+    out: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<()> {
     use std::hash::BuildHasher;
     use std::os::fd::AsRawFd;
     // Keep both parents pinned across staging, cleanup, and publication.
@@ -592,7 +655,9 @@ fn publish_signature(out: &Path, write: impl FnOnce(&mut File) -> io::Result<()>
     })();
     // Only an empty directory can be removed. Never traverse a replaced name.
     let cleanup = fs::remove_dir(stage);
-    result.map_err(|error| Error::refused(format!("{}: {error}", out.display())))?;
+    result.map_err(|error| {
+        Error::refused_in(admission, format_args!("{}: {error}", out.display()))
+    })?;
     directory.sync_all()?;
     cleanup?;
     Ok(())
@@ -606,22 +671,28 @@ fn sign_command(admission: &td_alloc::Alloc, arguments: &Arguments) -> Result<i3
     let key = load_private(admission, required_file(arguments)?, None, false)?;
     match arguments.positional.as_slice() {
         [] => {
-            let mut message = Vec::new();
-            io::stdin()
-                .lock()
-                .read_to_end(&mut message)
-                .map_err(Error::from)?;
-            primary_output(&sign_message(&key, namespace, &message)?)?;
+            let hash = message_digest(io::stdin().lock())?;
+            primary_output(&sign_digest(admission, &key, namespace, &hash)?)?;
         }
         files => {
             for name in files {
-                let message = fs::read(name)
-                    .map_err(|error| Error::refused(format!("{}: {error}", name.display())))?;
-                let armored = sign_message(&key, namespace, &message)?;
-                let out = with_suffix(name, ".sig");
-                publish_signature(&out, |file| file.write_all(armored.as_bytes()))?;
-                if !arguments.quiet {
-                    diagnostic(&format!("Write signature to {}", out.display()));
+                let hash = File::open(name).and_then(message_digest).map_err(|error| {
+                    Error::refused_in(admission, format_args!("{}: {error}", name.display()))
+                })?;
+                let armored = sign_digest(admission, &key, namespace, &hash)?;
+                let out = path_suffix_in(admission, name, b".sig")?;
+                let notice = (!arguments.quiet)
+                    .then(|| {
+                        td_alloc::format_in(
+                            admission,
+                            format_args!("Write signature to {}", out.display()),
+                        )
+                    })
+                    .transpose()
+                    .map_err(|_| td_alloc::Error)?;
+                publish_signature(admission, &out, |file| file.write_all(armored.as_bytes()))?;
+                if let Some(text) = notice {
+                    diagnostic(&text);
                 }
             }
         }
@@ -629,7 +700,11 @@ fn sign_command(admission: &td_alloc::Alloc, arguments: &Arguments) -> Result<i3
     Ok(0)
 }
 
-fn verify_command(arguments: &Arguments) -> Result<i32> {
+fn verify_command(
+    admission: &td_alloc::Alloc,
+    arguments: &Arguments,
+    message: impl Read,
+) -> Result<i32> {
     let namespace = arguments
         .namespace
         .as_deref()
@@ -642,21 +717,25 @@ fn verify_command(arguments: &Arguments) -> Result<i32> {
         .signature
         .as_deref()
         .ok_or_else(|| Error::refused(USAGE))?;
-    let allowed = read_bounded(required_file(arguments)?)?;
-    let armored = read_bounded(signature_path)?;
-    let mut message = Vec::new();
-    io::stdin()
-        .lock()
-        .read_to_end(&mut message)
-        .map_err(Error::from)?;
-    let key = verify_signature(&armored, namespace, &message)?;
-    if !signer_allowed(&allowed, identity, &key) {
-        return Err(Error::refused(format!(
-            "Could not verify signature: {identity} is not an allowed signer for this key"
-        )));
+    let allowed = read_bounded(admission, required_file(arguments)?)?;
+    let armored = read_bounded(admission, signature_path)?;
+    let hash = message_digest(message)?;
+    let key = verify_digest(admission, &armored, namespace, &hash)?;
+    if !signer_allowed(admission, &allowed, identity, &key)? {
+        return Err(Error::refused_in(
+            admission,
+            format_args!(
+                "Could not verify signature: {identity} is not an allowed signer for this key"
+            ),
+        ));
     }
     if !arguments.quiet {
-        primary_output(&format!("Good \"{namespace}\" signature for {identity}\n"))?;
+        let text = td_alloc::format_in(
+            admission,
+            format_args!("Good \"{namespace}\" signature for {identity}\n"),
+        )
+        .map_err(|_| td_alloc::Error)?;
+        primary_output(&text)?;
     }
     Ok(0)
 }
@@ -674,7 +753,7 @@ pub fn run(args: &[OsString]) -> Result<i32> {
     if let Some(action) = arguments.sign_action.as_deref() {
         return match action {
             "sign" => sign_command(&admission, &arguments),
-            "verify" => verify_command(&arguments),
+            "verify" => verify_command(&admission, &arguments, io::stdin().lock()),
             other => Err(Error::refused(format!(
                 "-Y {other} is not supported by td-ssh-keygen"
             ))),
@@ -696,12 +775,19 @@ pub fn run(args: &[OsString]) -> Result<i32> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    fn signer_allowed(allowed: &str, identity: &str, key: &Material) -> bool {
+        td_alloc::with_reservation_limit(0, || {
+            super::signer_allowed(&UNLIMITED, allowed, identity, key)
+        })
+        .unwrap()
+    }
+    use td_encoding::base64;
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use crate::kex::{ed25519_public_blob, HOST_KEY_ALGORITHM};
     use std::os::unix::ffi::OsStringExt;
 
     fn public_path_of(path: &Path) -> PathBuf {
-        with_suffix(path, ".pub")
+        path_suffix_in(&UNLIMITED, path, b".pub").unwrap()
     }
 
     fn os_args(args: &[&str]) -> Vec<OsString> {
@@ -713,7 +799,7 @@ mod tests {
         let dir = td_fs::TempDir::new("signature-stage").unwrap();
         let out = dir.path().join("note.sig");
         for concurrent in [false, true] {
-            assert!(publish_signature(&out, |stage| {
+            assert!(publish_signature(&UNLIMITED, &out, |stage| {
                 stage.write_all(b"partial")?;
                 if concurrent {
                     fs::write(&out, b"other signer")?;
@@ -723,10 +809,12 @@ mod tests {
             .is_err());
             if concurrent {
                 assert_eq!(fs::read(&out).unwrap(), b"other signer");
-                assert!(publish_signature(&out, |stage| stage.write_all(b"retry")).is_err());
+                assert!(
+                    publish_signature(&UNLIMITED, &out, |stage| stage.write_all(b"retry")).is_err()
+                );
             } else {
                 assert!(!out.exists());
-                publish_signature(&out, |stage| stage.write_all(b"retry")).unwrap();
+                publish_signature(&UNLIMITED, &out, |stage| stage.write_all(b"retry")).unwrap();
                 assert_eq!(fs::read(&out).unwrap(), b"retry");
                 fs::remove_file(&out).unwrap();
             }
@@ -742,7 +830,7 @@ mod tests {
         let key = file.decrypt(&UNLIMITED, None).unwrap();
         let upstream = include_str!("../tests/fixtures/mldsa87-p384.sig");
         assert_eq!(
-            verify_signature(upstream, "unittest", MESSAGE).unwrap(),
+            verify_signature(&UNLIMITED, upstream, "unittest", MESSAGE).unwrap(),
             key.public().key
         );
         // Both components must authenticate the same bytes, independently.
@@ -755,27 +843,129 @@ mod tests {
             *altered.get_mut(index).unwrap() ^= 1;
             assert!(key.public().key.verify(MESSAGE, &altered).is_err());
         }
-        let signed = sign_message(&key, "unittest", MESSAGE).unwrap();
+        let signed = sign_message(&UNLIMITED, &key, "unittest", MESSAGE).unwrap();
         assert_eq!(
-            verify_signature(&signed, "unittest", MESSAGE).unwrap(),
+            verify_signature(&UNLIMITED, &signed, "unittest", MESSAGE).unwrap(),
             key.public().key
         );
-        assert!(verify_signature(&signed, "unittest", b"other").is_err());
+        assert!(verify_signature(&UNLIMITED, &signed, "unittest", b"other").is_err());
+    }
+
+    #[test]
+    fn streaming_signature_files_charge_the_whole_command_before_publication() {
+        let dir = td_fs::TempDir::new("ssh-signed-files").unwrap();
+        let key = dir.join("key");
+        let message = dir.join("message");
+        let out = dir.join("message.sig");
+        let allowed = dir.join("allowed");
+        let source = include_str!("../tests/fixtures/mldsa87-p384");
+        fs::write(&key, source).unwrap();
+        let public = PrivateKeyFile::parse(&UNLIMITED, source)
+            .unwrap()
+            .decrypt(&UNLIMITED, None)
+            .unwrap()
+            .public;
+        fs::write(&allowed, format!("alice {}", public.to_line().unwrap())).unwrap();
+        let content = [0x5au8; 8193];
+        fs::write(&message, content).unwrap();
+        let args = Arguments {
+            file: Some(key),
+            namespace: Some("git".into()),
+            positional: vec![message],
+            quiet: true,
+            ..Default::default()
+        };
+        let mut signed = false;
+        for limit in 0..64 {
+            let result = td_alloc::with_reservation_limit(0, || {
+                sign_command(&td_alloc::Alloc::new(limit), &args)
+            });
+            if result.is_ok() {
+                signed = true;
+                break;
+            }
+            assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory));
+            assert!(!out.exists());
+        }
+        assert!(signed);
+        let args = Arguments {
+            file: Some(allowed),
+            signature: Some(out),
+            identity: Some("alice".into()),
+            ..args
+        };
+        let mut verified = false;
+        for limit in 0..32 {
+            let result = td_alloc::with_reservation_limit(0, || {
+                verify_command(&td_alloc::Alloc::new(limit), &args, content.as_slice())
+            });
+            if result.is_ok() {
+                assert!(limit > 0);
+                verified = true;
+                break;
+            }
+            assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory));
+        }
+        assert!(verified);
     }
 
     #[test]
     fn signatures_verify_and_bind_namespace_message_and_key() {
         let key = PrivateKey::from_seed(&[11; 32], "").unwrap();
-        let armored = sign_message(&key, "git", b"hello").unwrap();
+        let armored =
+            td_alloc::with_reservation_limit(0, || sign_message(&UNLIMITED, &key, "git", b"hello"))
+                .unwrap();
         assert_eq!(
-            verify_signature(&armored, "git", b"hello").unwrap(),
+            verify_signature(&UNLIMITED, &armored, "git", b"hello").unwrap(),
             key.public().key
         );
-        assert!(verify_signature(&armored, "file", b"hello").is_err());
-        assert!(verify_signature(&armored, "git", b"other").is_err());
-        assert!(verify_signature("nonsense", "git", b"hello").is_err());
+        assert!(
+            matches!(verify_signature(&td_alloc::Alloc::new(2), &armored, "file", b"hello"), Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory)
+        );
+        assert!(
+            matches!(verify_signature(&UNLIMITED, &armored, "file", b"hello"), Err(Error::Refused(reason)) if reason.contains("namespace mismatch"))
+        );
+        assert!(verify_signature(&UNLIMITED, &armored, "git", b"other").is_err());
+        assert!(verify_signature(&UNLIMITED, "nonsense", "git", b"hello").is_err());
+        let mut signed = false;
+        let mut verified = false;
+        for limit in 0..=8 {
+            td_alloc::with_reservation_limit(0, || {
+                match sign_message(&td_alloc::Alloc::new(limit), &key, "git", b"hello") {
+                    Ok(text) => {
+                        assert_eq!(text, armored);
+                        signed = true;
+                    }
+                    Err(error) => assert!(
+                        !signed
+                            && matches!(error, Error::Io(ref e) if e.kind() == io::ErrorKind::OutOfMemory),
+                        "{error}"
+                    ),
+                }
+                match verify_signature(&td_alloc::Alloc::new(limit), &armored, "git", b"hello") {
+                    Ok(public) => {
+                        assert_eq!(public, key.public().key);
+                        verified = true;
+                    }
+                    Err(error) => assert!(
+                        !verified
+                            && matches!(error, Error::Io(ref e) if e.kind() == io::ErrorKind::OutOfMemory),
+                        "{error}"
+                    ),
+                }
+            });
+            if limit == 0 {
+                assert!(!signed && !verified);
+            }
+        }
+        assert!(signed && verified);
+        let content = vec![0x5a; 16_385];
+        assert_eq!(
+            message_digest(content.as_slice()).unwrap(),
+            Sha512::digest(&content)
+        );
         let tampered = armored.replacen('A', "B", 1);
-        assert!(verify_signature(&tampered, "git", b"hello").is_err());
+        assert!(verify_signature(&UNLIMITED, &tampered, "git", b"hello").is_err());
     }
 
     #[test]
@@ -815,8 +1005,9 @@ mod tests {
         armored_blob.string(&blob);
         armored_blob.str("git").str("").str(SIG_HASH);
         armored_blob.string(signature_blob.as_slice());
-        let armored = armor(armored_blob.as_slice());
-        let error = verify_signature(&armored, "git", b"anything")
+        let armored =
+            crate::keyfile::armor(&UNLIMITED, SIG_BEGIN, SIG_END, armored_blob.as_slice()).unwrap();
+        let error = verify_signature(&UNLIMITED, &armored, "git", b"anything")
             .err()
             .unwrap()
             .to_string();
@@ -920,9 +1111,17 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert!(PrivateKeyFile::parse(&UNLIMITED, &text).is_ok());
         let public = fs::read_to_string(public_path_of(&path)).unwrap();
-        assert_eq!(PublicKey::parse_line(&public).unwrap().comment, "c");
-        let hostile = PublicKey::parse_line(&format!("{} a\x1b[2Jb", public.trim())).unwrap();
-        let line = fingerprint_line(&hostile).unwrap();
+        assert_eq!(
+            PublicKey::parse_line(&UNLIMITED, &public).unwrap().comment,
+            "c"
+        );
+        let hostile =
+            PublicKey::parse_line(&UNLIMITED, &format!("{} a\x1b[2Jb", public.trim())).unwrap();
+        assert!(
+            matches!(fingerprint_line(&td_alloc::Alloc::new(0), &hostile), Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory)
+        );
+        let line =
+            td_alloc::with_reservation_limit(0, || fingerprint_line(&UNLIMITED, &hostile)).unwrap();
         assert!(!line.contains('\x1b'), "{line:?}");
         assert!(line.contains("a?[2Jb"), "{line:?}");
         use std::os::unix::fs::MetadataExt;
@@ -954,8 +1153,11 @@ mod tests {
                 match result {
                     Ok(0) => {
                         assert!(attempts > 0);
-                        let decoded =
-                            PublicKey::parse_line(&fs::read_to_string(&public).unwrap()).unwrap();
+                        let decoded = PublicKey::parse_line(
+                            &UNLIMITED,
+                            &fs::read_to_string(&public).unwrap(),
+                        )
+                        .unwrap();
                         let secret =
                             PrivateKeyFile::parse_owned(&UNLIMITED, fs::read(&path).unwrap())
                                 .unwrap();

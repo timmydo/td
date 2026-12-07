@@ -120,13 +120,14 @@ pub fn resolve(
 /// file that fails its checks counts as empty and says why in the log. `deadline`
 /// is the connection's own, which no file may outlast.
 pub fn find_key(
+    admission: &td_alloc::Alloc,
     account: &Account,
     effective: &Effective,
     key: &crate::signature::Material,
     peer: &str,
     single_user: bool,
     deadline: Instant,
-) -> Option<Grant> {
+) -> crate::error::Result<Option<Grant>> {
     for file in &effective.authorized_keys {
         let bytes = if file.starts_with('/') {
             // Root-owned all the way up: the monitor is the one reading it.
@@ -137,8 +138,8 @@ pub fn find_key(
         };
         match bytes {
             Ok(bytes) => {
-                if let Some(grant) = authkeys::find(&bytes, key, peer) {
-                    return Some(grant);
+                if let Some(grant) = authkeys::find(admission, &bytes, key, peer)? {
+                    return Ok(Some(grant));
                 }
             }
             Err(KeyFileError::Missing) => {}
@@ -148,7 +149,7 @@ pub fn find_key(
             )),
         }
     }
-    None
+    Ok(None)
 }
 
 /// The reader's `--read-as` value: `UID:GID:GROUP,GROUP`.
