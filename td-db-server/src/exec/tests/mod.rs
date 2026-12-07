@@ -108,6 +108,11 @@ impl Drop for Slot {
 
 /// A fresh store.
 fn with_store<R>(f: impl FnOnce(&SDb<'_>, &mut Eng<'_>) -> R) -> R {
+    with_store_clock(|db, e, _| f(db, e))
+}
+
+/// [`with_store`], with the clock it reads.
+fn with_store_clock<R>(f: impl FnOnce(&SDb<'_>, &mut Eng<'_>, &SimClock) -> R) -> R {
     let _slot = Slot::take();
     let s = SimStorage::new(0, 36 << 20, 1).unwrap();
     let clock = SimClock::new(NOW);
@@ -125,7 +130,7 @@ fn with_store<R>(f: impl FnOnce(&SDb<'_>, &mut Eng<'_>) -> R) -> R {
         now_ms: 1_000,
     };
     let mut e = Engine::create(&db, &opts).unwrap();
-    f(&db, &mut e)
+    f(&db, &mut e, &clock)
 }
 
 fn req<'a>(e: &Eng<'_>, program: &'a dyn Program) -> TxnRequest<'a> {
@@ -1682,6 +1687,67 @@ fn a_group_applied_again_decides_the_same() {
         assert_eq!(res, want);
         check_state(e, &w.m, w.cat);
         drop(tk);
+    });
+}
+
+const CLOCKED: &str = "store clocked version 1;
+role r;
+table c { p u32, k u32, v u32, primary key (p, k), }
+table doc { a u32, id u32, w text(200), primary key (a, id),
+            trigram index tri (a; w), }
+command fill(p u32, ks [u32; 1024]) for r {
+    for x, n in $ks { insert c (p, k, v) values ($p, x, n); } }
+command put_doc(a u32, id u32, w text(200)) for r {
+    insert doc (a, id, w) values ($a, $id, $w); }
+query all(p u32) for r { select k, v from c where p = $p limit 1000 }
+query find(a u32, term text(200)) for r {
+    select id, w from doc where a = $a and w contains $term limit 100 scan 400 }
+";
+
+/// A query's page reads the clock once, to judge its snapshot's age,
+/// however many rows it steps through and gets it makes (DESIGN.md
+/// §10): on some clock sources each reading is a system call, more than
+/// a cached row costs.
+#[test]
+fn a_page_reads_the_clock_once() {
+    let s = schema(CLOCKED);
+    let p = plans(&s);
+    with_store_clock(|_, e, clock| {
+        let cat = bootstrap(e, &s);
+        let mut ex = Executor::new(&s, &p, &cat, &key(), &budget()).unwrap();
+        let st = |n: &str| s.statement(n).unwrap();
+        let ks = MArg::A((0..1000u64).map(O::Uint).collect());
+        let (o, _) = command(e, &mut ex, "r", &[(st("fill"), &[u(1), ks], &[])]);
+        assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+        for id in 0..40u64 {
+            let w = if id % 2 == 0 { "a needle here" } else { "hay" };
+            let a = [u(1), u(id), t(w)];
+            let (o, _) = command(e, &mut ex, "r", &[(st("put_doc"), &a, &[])]);
+            assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+        }
+        for (name, a, want) in [
+            ("all", vec![u(1)], 1000),
+            ("find", vec![u(1), t("needle")], 20),
+        ] {
+            let snap = e.snapshot().unwrap();
+            let bytes = wire_args(&s, st(name), &a);
+            let call = Call {
+                statement: st(name),
+                args: decoded(&s, st(name), &bytes),
+                uploads: &[],
+            };
+            let before = clock.readings();
+            let mut rows = 0;
+            let d = ex
+                .query(&snap, "r", &call, None, &mut |_| {
+                    rows += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(!d.partial);
+            assert_eq!(rows, want, "{name}");
+            assert_eq!(clock.readings() - before, 1, "{name}");
+        }
     });
 }
 

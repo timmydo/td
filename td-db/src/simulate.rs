@@ -33,7 +33,7 @@ use crate::blob::{self, BlobChange, BLOBS, MAX_FRAME, MAX_READ};
 use crate::btree::{Budget as Pace, Direction, Start, Step};
 use crate::cache::Cache;
 use crate::checksum::sha256_parts;
-use crate::db::{Db, DbConfig, Snapshot, DEFAULT_SNAPSHOT_MAX_MS};
+use crate::db::{Db, DbConfig, Snapshot, SnapshotCursor, DEFAULT_SNAPSHOT_MAX_MS};
 use crate::engine::{
     Abort, Engine, Outcome, Request, TreeInfo, TxnRequest, DIRECTORY, MIN_ENGINE_FRAMES,
 };
@@ -1439,6 +1439,7 @@ struct Pin<'d> {
 type SimDb<'a> = Db<&'a SimStorage, &'a SimClock>;
 type SimEngine<'a> = Engine<'a, &'a SimStorage, &'a SimClock>;
 type SimSnap<'a> = Snapshot<'a, &'a SimStorage, &'a SimClock>;
+type SimCursor<'s, 'a> = SnapshotCursor<'s, 'a, &'a SimStorage, &'a SimClock>;
 
 struct Sim<'b> {
     config: Config,
@@ -2582,6 +2583,14 @@ impl<'b> Sim<'b> {
         let trees = (shape.trees as usize).clamp(1, VIEW_TREES) as u64;
         let tree = FIRST_TREE + self.rng.below(trees + 1) as u32;
         let model = self.model.tree(tree);
+        // Every other commit's queries read through a reader `within`
+        // and the tree's handle (DESIGN.md §10), the rest by id.
+        let within = if self.seq % 2 == 1 {
+            let w = snap.within().map_err(QueryEnd::Engine)?;
+            Some((w, w.tree(tree).map_err(QueryEnd::Engine)?))
+        } else {
+            None
+        };
         let mut key = [0u8; KEY_BUF];
         for _ in 0..4 {
             let k: &[u8] = match model.filter(|t| !t.is_empty() && self.rng.below(2) == 0) {
@@ -2595,7 +2604,12 @@ impl<'b> Sim<'b> {
                 }
             };
             let want = model.and_then(|t| t.get(k));
-            match (snap.get(tree, k, |v| want == Some(v)), model) {
+            let got = match &within {
+                None => snap.get(tree, k, |v| want == Some(v)),
+                Some((w, Some(t))) => w.get(t, k, |v| want == Some(v)),
+                Some((_, None)) => Err(Error::Invalid("unknown tree")),
+            };
+            match (got, model) {
                 (Err(Error::Invalid("unknown tree")), None) => {}
                 (Err(err), _) => return Err(QueryEnd::Engine(err)),
                 (Ok(_), None) => return Err(QueryEnd::Wrong("a dropped tree answered a get")),
@@ -2605,16 +2619,20 @@ impl<'b> Sim<'b> {
             }
         }
         if let Some(t) = model {
-            Self::range(&mut self.rng, &snap, tree, t, &shape)?;
+            let open = |dir: Direction, start: Start<'_>| match &within {
+                None => snap.cursor(tree, dir, start),
+                Some((w, Some(h))) => w.cursor(h, dir, start),
+                Some((_, None)) => Err(Error::Invalid("unknown tree")),
+            };
+            Self::range(&mut self.rng, &open, t, &shape)?;
         }
         self.blob_query(&snap)
     }
 
     /// A range from a random bound, either way, compared row by row.
-    fn range(
+    fn range<'s, 'a>(
         rng: &mut Rng,
-        snap: &SimSnap<'_>,
-        tree: u32,
+        open: &dyn Fn(Direction, Start<'_>) -> Result<SimCursor<'s, 'a>, Error>,
         t: &Tree,
         shape: &Shape,
     ) -> Result<(), QueryEnd> {
@@ -2655,7 +2673,7 @@ impl<'b> Sim<'b> {
         };
         // `first` is the next row forward, or one past the next reverse.
         let limit = 1 + rng.below(200) as usize;
-        let mut c = snap.cursor(tree, dir, start).map_err(QueryEnd::Engine)?;
+        let mut c = open(dir, start).map_err(QueryEnd::Engine)?;
         let mut at = first;
         let mut seen = 0usize;
         let mut wrong = false;

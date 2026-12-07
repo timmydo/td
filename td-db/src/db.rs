@@ -156,7 +156,12 @@ pub struct Db<S: Storage, C: Clock> {
     /// The log's places (DESIGN.md §17), and its signal that they moved.
     log: Mutex<LogState>,
     log_moved: Condvar,
+    /// This `Db` among the process's, which a [`Tree`] carries.
+    id: u64,
 }
+
+/// The next [`Db`]'s id: a slot and word alone repeat across stores.
+static NEXT_DB: AtomicU64 = AtomicU64::new(0);
 
 impl<S: Storage, C: Clock> Db<S, C> {
     /// Everything readers share, allocated now.
@@ -200,6 +205,7 @@ impl<S: Storage, C: Clock> Db<S, C> {
             attached: AtomicBool::new(false),
             log: Mutex::new(LogState::default()),
             log_moved: Condvar::new(),
+            id: NEXT_DB.fetch_add(1, Ordering::Relaxed),
         })
     }
 
@@ -642,12 +648,15 @@ impl<'d, S: Storage, C: Clock> Snapshot<'d, S, C> {
 
     /// Not revoked and within the age limit.
     pub fn valid(&self) -> bool {
-        let held = self
-            .db
+        self.held() && self.age_ns() <= self.max_ns
+    }
+
+    /// Not revoked: the slot still holds this snapshot's word.
+    fn held(&self) -> bool {
+        self.db
             .slots
             .get(self.slot)
-            .is_some_and(|s| s.word.load(Ordering::SeqCst) == self.word);
-        held && self.age_ns() <= self.max_ns
+            .is_some_and(|s| s.word.load(Ordering::SeqCst) == self.word)
     }
 
     /// Run a read: refused before it starts when the snapshot is not
@@ -657,27 +666,73 @@ impl<'d, S: Storage, C: Clock> Snapshot<'d, S, C> {
         &self,
         op: impl FnOnce(&Cache<S>) -> Result<R, Error>,
     ) -> Result<R, Error> {
+        self.read_with(true, op)
+    }
+
+    /// [`read`](Self::read), its age judged before and after it only
+    /// with `age`; without, only its word and the store's failure.
+    fn read_with<R>(
+        &self,
+        age: bool,
+        op: impl FnOnce(&Cache<S>) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        self.admit(age)?;
+        self.settle_with(age, op(&self.db.cache))
+    }
+
+    /// Whether a read may start: the store not failed, and the snapshot
+    /// held, and within its age with `age`.
+    fn admit(&self, age: bool) -> Result<(), Error> {
+        if self.db.failed() {
+            return Err(Error::Failed);
+        }
+        let ok = if age { self.valid() } else { self.held() };
+        if ok {
+            Ok(())
+        } else {
+            Err(Error::SnapshotExpired)
+        }
+    }
+
+    /// Reads checking this snapshot whole, word and age, once, now, and
+    /// at each read after only its word and the store's failure, so
+    /// that they read no clock (DESIGN.md §10): for a caller that bounds
+    /// its own run, a query's page (section 13).
+    pub fn within(&self) -> Result<Reader<'_, 'd, S, C>, Error> {
         if self.db.failed() {
             return Err(Error::Failed);
         }
         if !self.valid() {
             return Err(Error::SnapshotExpired);
         }
-        let r = op(&self.db.cache);
-        self.settle(r)
+        Ok(Reader {
+            snap: self,
+            age: false,
+        })
+    }
+
+    /// Reads each checking this snapshot whole, as its own methods do.
+    pub fn reader(&self) -> Reader<'_, 'd, S, C> {
+        Reader {
+            snap: self,
+            age: true,
+        }
     }
 
     /// How a read's result is answered once it ran: a fatal error fails
     /// the store, and any error of a snapshot no longer valid is
-    /// `SnapshotExpired`.
-    pub(crate) fn settle<R>(&self, r: Result<R, Error>) -> Result<R, Error> {
+    /// `SnapshotExpired`, judged as the read was admitted. Without
+    /// `age`, by its word alone, so an error of a read past the age but
+    /// still pinned is its own, and no clock is read.
+    pub(crate) fn settle_with<R>(&self, age: bool, r: Result<R, Error>) -> Result<R, Error> {
         match r {
             Ok(v) => Ok(v),
             Err(e) => {
                 if fatal(&e) {
                     self.db.fail();
                 }
-                if self.valid() {
+                let ok = if age { self.valid() } else { self.held() };
+                if ok {
                     Err(e)
                 } else {
                     Err(Error::SnapshotExpired)
@@ -778,6 +833,101 @@ impl<'d, S: Storage, C: Clock> Snapshot<'d, S, C> {
         Ok(SnapshotCursor {
             snap: self,
             cursor: Cursor::new(root, dir, start)?,
+            age: true,
+        })
+    }
+}
+
+/// A tree of one snapshot, its root read once from the directory: a
+/// get or cursor through it descends the tree alone (DESIGN.md §10).
+#[derive(Clone, Copy, Debug)]
+pub struct Tree {
+    root: Root,
+    db: u64,
+    slot: usize,
+    word: u64,
+}
+
+impl Tree {
+    /// Its height: the pages a get in it reads.
+    pub fn height(&self) -> u8 {
+        self.root.height
+    }
+}
+
+/// Reads through a snapshot by [`Tree`]: from [`Snapshot::reader`],
+/// each checking it whole; from [`Snapshot::within`], each its word.
+pub struct Reader<'s, 'd, S: Storage, C: Clock> {
+    snap: &'s Snapshot<'d, S, C>,
+    age: bool,
+}
+
+impl<S: Storage, C: Clock> Clone for Reader<'_, '_, S, C> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S: Storage, C: Clock> Copy for Reader<'_, '_, S, C> {}
+
+impl<'s, 'd, S: Storage, C: Clock> Reader<'s, 'd, S, C> {
+    pub fn snapshot(&self) -> &'s Snapshot<'d, S, C> {
+        self.snap
+    }
+
+    /// `tree`, its root as this snapshot holds it; `None` if it has no
+    /// such tree.
+    pub fn tree(&self, tree: u32) -> Result<Option<Tree>, Error> {
+        let snap = self.snap;
+        let info = snap.read_with(self.age, |cache| snap.info(cache, tree))?;
+        Ok(info.map(|i| Tree {
+            root: i.root,
+            db: snap.db.id,
+            slot: snap.slot,
+            word: snap.word,
+        }))
+    }
+
+    /// The root of `t`, refused unless this snapshot read it.
+    fn root(&self, t: &Tree) -> Result<Root, Error> {
+        let snap = self.snap;
+        if t.db == snap.db.id && t.slot == snap.slot && t.word == snap.word {
+            Ok(t.root)
+        } else {
+            Err(Error::Invalid("a tree of another snapshot"))
+        }
+    }
+
+    /// Run `f` on the value of `key` in `t`; `f` runs with no lock
+    /// held.
+    pub fn get<R>(
+        &self,
+        t: &Tree,
+        key: &[u8],
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>, Error> {
+        // The tree judged after the snapshot and outside the settling:
+        // a foreign tree is `Invalid`, never `SnapshotExpired`.
+        self.snap.admit(self.age)?;
+        let root = self.root(t)?;
+        let snap = self.snap;
+        snap.settle_with(self.age, btree::get(&snap.db.cache, root, key, f))
+    }
+
+    /// A cursor over `t`, checking as this reader does.
+    pub fn cursor(
+        &self,
+        t: &Tree,
+        dir: Direction,
+        start: Start<'_>,
+    ) -> Result<SnapshotCursor<'s, 'd, S, C>, Error> {
+        // Opened as a read would be, though it reads nothing yet.
+        self.snap.admit(self.age)?;
+        let root = self.root(t)?;
+        Ok(SnapshotCursor {
+            snap: self.snap,
+            cursor: Cursor::new(root, dir, start)?,
+            age: self.age,
         })
     }
 }
@@ -797,6 +947,8 @@ impl<S: Storage, C: Clock> Drop for Snapshot<'_, S, C> {
 pub struct SnapshotCursor<'s, 'd, S: Storage, C: Clock> {
     snap: &'s Snapshot<'d, S, C>,
     cursor: Cursor,
+    /// Each step judges the snapshot's age, as [`Reader`]'s `age`.
+    age: bool,
 }
 
 impl<S: Storage, C: Clock> SnapshotCursor<'_, '_, S, C> {
@@ -808,7 +960,8 @@ impl<S: Storage, C: Clock> SnapshotCursor<'_, '_, S, C> {
         f: impl FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<Step, Error> {
         let cursor = &mut self.cursor;
-        self.snap.read(|cache| cursor.next(cache, budget, f))
+        self.snap
+            .read_with(self.age, |cache| cursor.next(cache, budget, f))
     }
 }
 
@@ -910,6 +1063,143 @@ mod tests {
         assert!(fresh.valid());
     }
 
+    /// A tree is its own store's: another `Db`'s snapshot with the
+    /// same slot and word, as every store's first snapshot has,
+    /// refuses it.
+    #[test]
+    fn a_tree_is_refused_by_another_store() {
+        let (sa, sb) = (
+            SimStorage::new(0, 1 << 20, 1).unwrap(),
+            SimStorage::new(0, 1 << 20, 1).unwrap(),
+        );
+        let clock = SimClock::new(0);
+        let (a, b) = (db(&sa, &clock, 1), db(&sb, &clock, 1));
+        let _ha = a.attach().unwrap();
+        let _hb = b.attach().unwrap();
+        for d in [&a, &b] {
+            d.publish(Published::default()).unwrap();
+            d.serve().unwrap();
+        }
+        let (pa, pb) = (a.snapshot().unwrap(), b.snapshot().unwrap());
+        assert_eq!((pa.slot, pa.word), (pb.slot, pb.word));
+        let t = pa.within().unwrap().tree(DIRECTORY).unwrap().unwrap();
+        let theirs = Err(Error::Invalid("a tree of another snapshot"));
+        for r in [pb.within().unwrap(), pb.reader()] {
+            assert_eq!(r.get(&t, b"k", |_| ()), theirs);
+            assert_eq!(
+                r.cursor(&t, Direction::Forward, Start::Edge).err(),
+                theirs.err()
+            );
+        }
+    }
+
+    /// A cursor through a reader is refused when opened as its reads
+    /// would be: on a failed store, a revoked snapshot, and, judging the
+    /// age, an expired one; one from `within` takes no clock reading.
+    #[test]
+    fn a_reader_cursor_is_refused_when_opened() {
+        let s = SimStorage::new(0, 1 << 20, 1).unwrap();
+        let clock = SimClock::new(0);
+        let d = db(&s, &clock, 2);
+        let _held = d.attach().unwrap();
+        d.publish(Published::default()).unwrap();
+        d.serve().unwrap();
+        let open =
+            |r: &Reader<'_, '_, _, _>, t: &Tree| r.cursor(t, Direction::Forward, Start::Edge).err();
+        let snap = d.snapshot().unwrap();
+        let w = snap.within().unwrap();
+        let t = w.tree(DIRECTORY).unwrap().unwrap();
+        let before = clock.readings();
+        assert_eq!(open(&w, &t), None);
+        assert_eq!(clock.readings(), before);
+        // Expired: a judging reader refuses, a judged one opens.
+        clock.advance_ms(DEFAULT_SNAPSHOT_MAX_MS + 1);
+        assert_eq!(open(&snap.reader(), &t), Some(Error::SnapshotExpired));
+        assert_eq!(open(&w, &t), None);
+        // Revoked: both refuse.
+        revoke_all(&d);
+        assert_eq!(open(&w, &t), Some(Error::SnapshotExpired));
+        drop(snap);
+        // A failed store refuses before anything else.
+        let fresh = d.snapshot().unwrap();
+        let w = fresh.within().unwrap();
+        let t = w.tree(DIRECTORY).unwrap().unwrap();
+        d.fail();
+        assert_eq!(open(&w, &t), Some(Error::Failed));
+        assert_eq!(open(&fresh.reader(), &t), Some(Error::Failed));
+    }
+
+    /// A reader from `within` judges the age once, when it is made,
+    /// then each read by the slot's word alone: no clock reading, and a
+    /// revocation still refuses its next read. A reader from `reader`
+    /// judges it at every read; a tree is its own snapshot's.
+    #[test]
+    fn within_judges_the_age_once() {
+        let s = SimStorage::new(0, 1 << 20, 1).unwrap();
+        let clock = SimClock::new(0);
+        let d = db(&s, &clock, 2);
+        let _held = d.attach().unwrap();
+        d.publish(Published::default()).unwrap();
+        d.serve().unwrap();
+        let snap = d.snapshot().unwrap();
+        let before = clock.readings();
+        let w = snap.within().unwrap();
+        let t = w.tree(DIRECTORY).unwrap().unwrap();
+        for _ in 0..100 {
+            assert_eq!(w.get(&t, b"k", |_| ()).unwrap(), None);
+        }
+        let mut c = w.cursor(&t, Direction::Forward, Start::Edge).unwrap();
+        let mut budget = Budget { rows: 1, pages: 1 };
+        assert_eq!(c.next(&mut budget, |_, _| true).unwrap(), Step::Done);
+        assert_eq!(clock.readings() - before, 1);
+        let r = snap.reader();
+        let before = clock.readings();
+        for _ in 0..10 {
+            assert_eq!(r.get(&t, b"k", |_| ()).unwrap(), None);
+        }
+        assert_eq!(clock.readings() - before, 10);
+        // Past the age: the judged reader reads on, a new one is refused
+        // and so is every read that judges.
+        clock.advance_ms(DEFAULT_SNAPSHOT_MAX_MS + 1);
+        assert_eq!(w.get(&t, b"k", |_| ()).unwrap(), None);
+        assert_eq!(snap.within().err(), Some(Error::SnapshotExpired));
+        assert_eq!(r.get(&t, b"k", |_| ()).err(), Some(Error::SnapshotExpired));
+        // Past the age but still held, its pages still pinned: an error
+        // of the judged reader's read is its own, settled by the word
+        // alone, and a foreign tree stays `Invalid`; a reader that
+        // judges the age answers `SnapshotExpired`.
+        let bad = Error::Invalid("its own error");
+        assert_eq!(snap.settle_with::<()>(false, Err(bad)).err(), Some(bad));
+        assert_eq!(
+            snap.settle_with::<()>(true, Err(bad)).err(),
+            Some(Error::SnapshotExpired)
+        );
+        let foreign = Tree {
+            word: t.word.wrapping_add(1),
+            ..t
+        };
+        let invalid = Some(Error::Invalid("a tree of another snapshot"));
+        assert_eq!(w.get(&foreign, b"k", |_| ()).err(), invalid);
+        assert_eq!(
+            w.cursor(&foreign, Direction::Forward, Start::Edge).err(),
+            invalid
+        );
+        // Revoked, as the checkpoint's scan does: refused at its next read.
+        revoke_all(&d);
+        assert_eq!(w.get(&t, b"k", |_| ()).err(), Some(Error::SnapshotExpired));
+        assert_eq!(
+            c.next(&mut budget, |_, _| true).err(),
+            Some(Error::SnapshotExpired)
+        );
+        drop(snap);
+        let other = d.snapshot().unwrap();
+        let o = other.within().unwrap();
+        assert_eq!(
+            o.get(&t, b"k", |_| ()).err(),
+            Some(Error::Invalid("a tree of another snapshot"))
+        );
+    }
+
     #[test]
     fn config_is_bounded() {
         let s = SimStorage::new(0, 1 << 20, 1).unwrap();
@@ -964,16 +1254,22 @@ mod tests {
         assert_eq!(d.oldest_pin().unwrap(), Pins::NONE);
         assert_eq!(d.snapshots(), 2, "revoked slots stay held");
         let e = Error::corrupt("block checksum", 9);
-        assert_eq!(b.settle::<()>(Err(e)), Err(Error::SnapshotExpired));
+        assert_eq!(
+            b.settle_with::<()>(true, Err(e)),
+            Err(Error::SnapshotExpired)
+        );
         drop(b);
         drop(c);
         let fresh = d.snapshot().unwrap();
         assert!(fresh.valid());
         // A read error through a valid snapshot is reported as itself.
-        assert_eq!(fresh.settle::<()>(Err(e)), Err(e));
+        assert_eq!(fresh.settle_with::<()>(true, Err(e)), Err(e));
         revoke_all(&d);
         assert!(!fresh.valid());
-        assert_eq!(fresh.settle::<()>(Err(e)), Err(Error::SnapshotExpired));
+        assert_eq!(
+            fresh.settle_with::<()>(true, Err(e)),
+            Err(Error::SnapshotExpired)
+        );
         // A new engine revokes its predecessor's snapshots.
         drop(held);
         let again = d.snapshot();

@@ -974,10 +974,26 @@ may reuse their blocks, and admits new ones only after recovery's
 checkpoint. Revoking the oldest slots under release-queue pressure is
 not built.
 
+The age takes a clock reading, a system call on some clock sources
+(1.35 µs on `hpet`, section 20), more than a cached row costs. So a
+caller that bounds its own run may judge the snapshot whole once and
+then read with the word alone (`Snapshot::within`): a query's page does
+(section 13), so its reads take no reading. Such a page may read past
+the age limit by its own running time, which its plan's bounds and its
+deadline hold (sections 13, 16); revocation still ends it at its next
+read, and its reads are as safe as a revoked reader's. Every other
+reader, a hold's stream among them (section 17), judges the age at
+each read.
+
 A snapshot reads trees by id: `get`, `tree_info`, and resumable
 cursors that stay valid across groups and checkpoints for as long as
-the snapshot is. A reader's miss may write a dirty victim; a failure of
-that write fails the store, as any write does (section 7). This is
+the snapshot is. A `Reader` (`Snapshot::reader`, or `within`) reads a
+tree by a handle holding its root, read once from the directory and
+refused by any other snapshot, of its store or another's (each store
+open in the process numbered apart), so a get descends that tree
+alone; its cursor is refused when opened as its reads would be. A
+reader's miss may write a dirty victim; a failure of that write fails
+the store, as any write does (section 7). This is
 MVCC by root versioning: no per-row versions, no vacuum, no visibility
 checks.
 
@@ -2081,9 +2097,11 @@ with a trigram index, six slots of 1,024 numbers for the posting
 blocks a search or merge holds; it
 takes the server's continuation key, one for every connection. A
 query runs on a `Snapshot`, handing each result row to the caller's
-sink; a command is a `txn::Program` the writer runs over `Tx`, its
-clock `Tx::now_ms` and `caller()` the role it was called as, reading
-nothing else, so a re-applied group decides the same. A query first
+sink; its page judges the snapshot's age once, as it begins, and reads
+by the slot's word after (`Snapshot::within`, section 10); a command
+is a `txn::Program` the writer runs over `Tx`, its clock `Tx::now_ms`
+and `caller()` the role it was called as, reading nothing else, so a
+re-applied group decides the same. A query first
 reads its snapshot's catalog head and a command's program the
 writer's: another version or digest than the executor's is
 `SchemaChanged`, nothing run; a command whose hook is not the pending
@@ -2647,9 +2665,14 @@ told, is the next generation's. A connection bound by `Hello` to the old
 digest is answered `SchemaChanged` for every `Query`, `Txn` and
 `Resolve` after; one reconnects with the new digest. A swap waits for
 each connection thread to finish the request it is serving: at most the
-statement deadline, one frame of a page written while its executor is
-held (1 s), and two write timeouts (its last rows and `Done`, or its
-refusal), 26 s with the defaults, then a tick, every frame's write
+statement deadline with the rows to its next judgment, one frame of a
+page written while its executor is held (1 s), and a write timeout (its
+last rows and `Done` together, `Stats`'s frame and `Status` together,
+or a refusal), 16 s with the defaults; a backup, export or verify
+streaming from its hold ends at its next frame, so it takes two write
+timeouts, 20 s, besides the reads between frames: the frame in flight
+when the swap is marked, then its refusal, or its last frame, then
+`Status`. Then a tick, every frame's write
 bounded by the clock and not by the socket's per-wait timeout, which a
 peer reading a little at a time would stretch; a `Wait` ends at the
 swap. A committed cancel of a begun migration ends the generation too:
@@ -3098,10 +3121,12 @@ connection's `Hello`: the executor finds the catalog's head another
 version's where it runs, on the snapshot or in the writer (section
 15), and runs nothing. Statement deadline: default 5 s, ceiling 30 s;
 transaction deadline at most 10 s including queueing. Both count from
-the request's last byte read: a query's is judged at each row it
-yields, past it the page ends `Deadline` (one yielding none ends at
-its plan's bounds); a transaction's is the engine's, so one still
-queued past it aborts `Deadline` unrun.
+the request's last byte read: a query's is judged at every 64th row it
+yields and before each frame it sends while it runs, past it the page
+ends `Deadline` (one yielding fewer rows ends at its plan's bounds, as
+one yielding none does); a clock reading is a system call on some
+clock sources, more than a row costs. A transaction's is the engine's,
+so one still queued past it aborts `Deadline` unrun.
 
 ### Wake hints, clock, observation
 
@@ -4372,7 +4397,10 @@ answer.
   not fail. A snapshot past the age limit fails its reads, stops
   holding back reclaim, and once its blocks are reused, reads it began
   before the revocation, answered as a snapshot answers them, return
-  only correct rows or `SnapshotExpired`. A reader's eviction write that
+  only correct rows or `SnapshotExpired`. A reader `within` takes one
+  clock reading however many it reads, reads on past the age, and ends
+  at the revocation; a query's page of 1,000 rows, or of a search's
+  gets, takes one. A reader's eviction write that
   fails fails the store, and nothing is written after; so does the
   writer's own point read's. Only the
   published-state mutex, reader slots and the frame cache are shared,
@@ -5082,11 +5110,15 @@ the load per row; the table gives it per transaction, 64 times that.
 The `commit` rows are a second run of that group and `mta`, 2026-12-06,
 on base `ef17e9370` with a transaction without a deadline reading no
 clock per call (section 12), on the same host and clock source; it
-printed 5 met, 0 missed. The `mta` rows and the upload set's are a
-third run, of those groups alone, 2026-12-06, on base `cbd7ade0e` with
+printed 5 met, 0 missed. The upload set's row is a third run, of the
+`trigram` and `mta` groups, 2026-12-06, on base `cbd7ade0e` with
 uploads carrying their trigram sets (section 14) and the bench's
 received bodies 75 KiB of words under a trigram index, on the same host
 and clock source, the file system 70% full; it printed 4 met, 0 missed.
+The `mta` rows are a fourth run, of that group alone, 2026-12-07, on
+base `87e880623` with a query's page reading no clock per row (sections
+10, 16) and its last rows and `Done` written together, on the same host
+and clock source, the file system 92% full; it printed 4 met, 0 missed.
 
 | Case | n | median | p99 | note |
 |---|---|---|---|---|
@@ -5108,20 +5140,42 @@ and clock source, the file system 70% full; it printed 4 met, 0 missed.
 | recovery, scattered rows, 8 MiB | 1 | 1.19 s | | 6.7 MiB/s; 16.7 s for 128 MiB, under 17 s: met |
 | recovery, clustered rows, 32 MiB | 1 | 1.14 s | | 28.1 MiB/s; 4.36 s for 128 MiB, under 10 s: met |
 | recovery, large values, 32 MiB | 1 | 453 ms | | 71.2 MiB/s; 1.59 s for 128 MiB, under 10 s: met |
-| mta: load, a transaction of 64 indexed rows | 516 | 1.13 s | 1.43 s | mean 1.02 s; 33,000 rows in 526 s, 15.9 ms a row (63/s); 15,340 `Busy` retries |
+| mta: load, a transaction of 64 indexed rows | 516 | 1.12 s | 1.42 s | mean 1.01 s; 33,000 rows in 524 s, 15.9 ms a row (63/s); 15,340 `Busy` retries |
 | mta: trigram merge step | | 38.5 ms mean | | 431 steps in the settle after the load |
-| mta: receive a 75 KiB message | 300 | 47.0 ms | 78.9 ms | its Txn 36.1 ms, behind merge steps; the body's set indexed |
-| mta: cached point query | 20000 | 37.8 µs | 52.5 µs | p99.9 79.3 µs |
-| mta: 128-row keyset page | 2000 | 491 µs | 547 µs | |
-| mta: body read, 8 × 64 KiB | 500 | 851 µs | 1.02 ms | 588 MiB/s |
-| mta: 256-row flag update | 300 | 12.1 ms | 18.9 ms | |
-| mta: route claim / heartbeat | 1000 | 9.41 / 9.13 ms | 13.0 / 13.1 ms | |
-| mta: search, 330 / 3,300 / 0 hits | 200 | 2.62 / 24.7 / 0.43 ms | 2.88 / 25.4 / 0.48 ms | 1 / 5 / 1 pages; under 20 / 25 / 20 ms: met |
-| mta: body search of 300 bodies, 30 / 0 hits | 200 | 4.29 / 4.63 ms | 4.53 / 5.14 ms | 31 / 1 candidates, the overflow body the one more |
-| mta: 256 readers' point queries | 1928045 | 1.04 ms | 2.97 ms | 192,778/s; 789,157 answered `Busy` |
-| mta: the steady writer beside them | 568 | 11.4 ms | 40.7 ms | |
-| mta: backup / export | 3 | 154 / 370 ms | | 846 / 96 MiB/s |
-| mta: memory after the readers | | 360 MiB resident | | 251 MiB charged of a 442 MiB ceiling |
+| mta: receive a 75 KiB message | 300 | 46.5 ms | 65.5 ms | its Txn 35.8 ms, behind merge steps; the body's set indexed |
+| mta: cached point query | 20000 | 25.8 µs | 35.9 µs | p99.9 57.2 µs |
+| mta: 128-row keyset page | 2000 | 106 µs | 159 µs | p99.9 196 µs |
+| mta: body read, 8 × 64 KiB | 500 | 815 µs | 1.02 ms | 614 MiB/s |
+| mta: 256-row flag update | 300 | 11.9 ms | 17.0 ms | |
+| mta: route claim / heartbeat | 1000 | 9.30 / 9.02 ms | 13.0 / 15.0 ms | |
+| mta: search, 330 / 3,300 / 0 hits | 200 | 0.70 / 7.14 / 0.097 ms | 0.98 / 9.13 / 0.12 ms | 1 / 5 / 1 pages; under 20 / 25 / 20 ms: met |
+| mta: body search of 300 bodies, 30 / 0 hits | 200 | 1.45 / 1.94 ms | 1.93 / 2.50 ms | 31 / 1 candidates, the overflow body the one more |
+| mta: 256 readers' point queries | 2293144 | 814 µs | 2.52 ms | 229,290/s; 984,498 answered `Busy` |
+| mta: the steady writer beside them | 548 | 13.1 ms | 39.6 ms | |
+| mta: backup / export | 3 | 153 / 369 ms | | 849 / 96 MiB/s |
+| mta: memory after the readers | | 357 MiB resident | | 251 MiB charged of a 442 MiB ceiling |
+
+### Against PostgreSQL
+
+A one-off comparison on the same host, 2026-12-06, measured at
+`8f717e067`: PostgreSQL 17.10 configured as td-mta uses it (prepared
+statements, a `pg_trgm` GIN index, `shared_buffers` 256MB, a Unix
+socket) against the `mta` shapes as they then were, medians of three
+runs each.
+
+| Shape | td-db | PostgreSQL |
+|---|---|---|
+| 128-row keyset page | 490 µs | 78 µs |
+| substring search, 330 hits, one page | 2.62 ms | 0.30 ms |
+| substring search, 3,300 hits | 24.5 ms, five pages | 3.10 ms, one round trip |
+| substring search, absent term | 426 µs | 87 µs |
+| cached point query | 38 µs | 36 µs |
+
+td-db then spent about 3.8 µs a returned row and PostgreSQL about
+0.6 µs, while a single row was at parity: the difference was per row,
+not per request. The fourth run's figures above are the same shapes
+after the per-row clock readings went (below); PostgreSQL was not run
+again.
 
 ### What the measurements say
 
@@ -5129,11 +5183,36 @@ and clock source, the file system 70% full; it printed 4 met, 0 missed.
   150 µs; a group of 64 adds 2.4 ms, 0.4 ms of it sealing. This host's
   `fdatasync` costs 8.8 ms, so the sync, not the engine, bounds
   latency, and grouping is what buys throughput.
-- Point query: met, 37.8 µs median over the socket, 53 µs at p99.
-- Search: confirmed under 20 ms for a one-page answer (2.6 ms for 330
-  hits, 0.4 ms for none); amended to under 25 ms for 3,300 hits over
-  five pages (24.7 ms, p99 25.4 ms), which is the rows' cost, not the
+- Point query: met, 25.8 µs median over the socket, 36 µs at p99.
+- Search: under 20 ms for a one-page answer (0.70 ms for 330 hits,
+  0.10 ms for none) and under 25 ms for 3,300 hits over five pages
+  (7.1 ms, p99 9.1 ms), which is the rows' cost, not the
   intersection's.
+- Rows: a query's page read the clock twice a row, once to judge its
+  deadline and once in each read of its snapshot to judge the age, 262
+  readings in a 128-row page, 354 µs of its 491; a search hit took
+  three or four, its number's get, its row's get and its deadline,
+  1,223 in a page of 330 hits. That was 2.7 µs of the 3.8 µs a row
+  cost, the rest the executor (0.6 µs a row: cursor step, key and row
+  decode, items, the frame's copy), the frame's write and the client's
+  read. A page now judges the age once (section 10) and the deadline at
+  every 64th row (section 16), nine readings a page with the socket's;
+  a get reads its tree's root from the page's handle, not the
+  directory, a quarter of a search's cache lookups; and the last rows
+  and `Done` go in one write, so a point query takes seven readings,
+  not 16, and one `write` and one `setsockopt` fewer. The page is
+  106 µs and the searches 0.70, 7.1 and 0.10 ms, against PostgreSQL's
+  78 µs and 0.30, 3.10 and 0.087 ms. Of a hit's cost, the bench's own
+  verification of each row, a naive substring scan, is 0.5 µs, which a
+  server-side recheck would not show.
+- The 3,300-hit search takes five pages because each get charges its
+  tree's height against the page's 4,096 storage reads (section 13),
+  cached or not: a hit's two gets charge five or six. Counted
+  by cache misses alone it would take one page: measured once, 5.0 ms
+  instead of 7.0, most of the 2 ms the caller's verification no longer
+  waiting between pages, about 40 µs a continuation the server's. That
+  bound keeps a page's storage reads, and so its time on a cold cache,
+  bounded; a change to it is a change to section 13.
 - Recovery: amended. Replay is CPU-bound (reading the log, cached by
   the kernel, is 3 to 8% of it) and costs per rebuilt leaf: clustered
   rows and large values replay a full ring in 4.4 s and 1.6 s, under
@@ -5143,8 +5222,8 @@ and clock source, the file system 70% full; it printed 4 met, 0 missed.
 - Trigram merges bound indexed writes. An insert finding 1,024 rows
   pending is answered `Busy` (section 14's cap), and rows leave pending
   only as a slice of 64 finishes, so the load runs at the merges' rate:
-  33,000 rows of 48 random words (about 310 bytes) in 526 s, 63 a
-  second, a transaction of 64 taking 1.13 s at the median, nearly all
+  33,000 rows of 48 random words (about 310 bytes) in 524 s, 63 a
+  second, a transaction of 64 taking 1.12 s at the median, nearly all
   of it `Busy` retries, about one a merge step. A slice of such rows
   holds some 4,750 distinct trigrams, about 30 steps; once lists' last
   blocks fill, the 65,536 visits hold a step to about 140 lists at a
@@ -5169,9 +5248,9 @@ and clock source, the file system 70% full; it printed 4 met, 0 missed.
   writer then held 70 ms a group. Larger slices would carry more than
   the 3.4 numbers a list's rewrite now adds, each rewrite logging its
   whole last block.
-- 256 readers saturate the 16 executors: 193,000 queries a second, a
-  median of 1.04 ms, and 29% answered `Busy`; the steady writer's
-  median held at 11.4 ms, its p99 41 ms.
+- 256 readers saturate the 16 executors: 229,000 queries a second, a
+  median of 0.81 ms, and 30% answered `Busy`; the steady writer's
+  median 13.1 ms, its p99 40 ms.
 - Intersection: `intersect` merges below a length ratio of 16, but
   galloping is already twice as fast at 1:14; merge wins at 1:4.
 - H128 without SHA-NI: 28.1 µs a block (p99 29.4 µs), 6.6× the
@@ -5185,11 +5264,11 @@ and clock source, the file system 70% full; it printed 4 met, 0 missed.
   extracts it at 246 MiB/s, 0.3 ms of a 75 KiB body, 12 to 20 times
   the writer's rate for a text, which sorts every window; most of a
   body's windows repeat one just gathered and are skipped before the
-  sort. Indexed, a receive is 47.0 ms and its transaction 36.1 ms, the
+  sort. Indexed, a receive is 46.5 ms and its transaction 35.8 ms, the
   body's seven pending parts among its writes, against 45.4 and 35.5 ms
   when every body was `overflow`. A search of the bodies then finds 30
   of 300 with 31 candidates, the one more the random body that is
-  `overflow`, in 4.3 ms, some 240 bodies still pending and tested part
+  `overflow`, in 1.45 ms, some 240 bodies still pending and tested part
   by part; before, every body was a candidate.
 
 ### Unsafe surfaces

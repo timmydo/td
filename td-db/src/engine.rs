@@ -4021,7 +4021,7 @@ pub(crate) fn count_rows<S: Storage>(cache: &Cache<S>, root: Root) -> Result<u32
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::db::{DbConfig, DEFAULT_SNAPSHOT_MAX_MS};
+    use crate::db::{DbConfig, Reader, DEFAULT_SNAPSHOT_MAX_MS};
     use crate::layout::{read_block, LOG_FIRST};
     use crate::log::TxnRecord;
 
@@ -6441,6 +6441,147 @@ mod tests {
         check_structure(&e);
     }
 
+    /// Tree 16 read through `w`, a reader `within`, by a cursor in
+    /// small steps and a get of each row it gave, as a model.
+    fn try_within_at(w: &Reader<'_, '_, &SimStorage, &SimClock>) -> Result<Model, Error> {
+        let t = w.tree(16)?.ok_or(Error::Invalid("no tree 16"))?;
+        let mut m = new_model();
+        m.apply(&Op::TreeNew { tree: 16, kind: 0 })?;
+        let mut rows = Rows::new();
+        let mut c = w.cursor(&t, Direction::Forward, Start::Edge)?;
+        loop {
+            let mut pace = btree::Budget { rows: 3, pages: 2 };
+            let step = c.next(&mut pace, |k, v| {
+                rows.insert(k.to_vec(), v.to_vec());
+                true
+            })?;
+            if step == Step::Done {
+                break;
+            }
+        }
+        for (k, v) in &rows {
+            let got = w.get(&t, k, |g| g == v.as_slice())?;
+            if got != Some(true) {
+                return Err(Error::Invalid("a get unlike the cursor's row"));
+            }
+            m.apply(&Op::Put {
+                tree: 16,
+                key: k,
+                value: v,
+            })?;
+        }
+        Ok(m)
+    }
+
+    /// [`revocation_under_real_threads_never_reads_wrong_data`] with
+    /// readers `within` (DESIGN.md §10), each holding its snapshot for
+    /// many reads: past the age limit they read on, by the word alone,
+    /// until the checkpoint revokes the slot and reuses its blocks;
+    /// every read gives the model's rows at its sequence or
+    /// `SnapshotExpired`, and once a snapshot answered that, every later
+    /// read through it does.
+    #[test]
+    fn within_readers_past_the_age_never_read_wrong_data() {
+        const READERS: usize = 4;
+        const ROUNDS: u8 = 48;
+        let s = sim(46);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let mut model = new_model();
+        let mut ops = vec![O::New(16, 0)];
+        ops.extend(puts(16, 0..40, 3000, 0));
+        commit_one(&mut e, &mut model, ops);
+        let states: States =
+            std::sync::Mutex::new(BTreeMap::from([(e.commit_seq(), copy(&model))]));
+        let done = AtomicBool::new(false);
+        let (correct, expired, past) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+        let max_ns = DEFAULT_SNAPSHOT_MAX_MS * 1_000_000;
+        let reader = || {
+            while !done.load(SeqCst) {
+                let snap = match db.snapshot() {
+                    Ok(snap) => snap,
+                    Err(Error::Busy(_)) => continue,
+                    Err(err) => panic!("{err}"),
+                };
+                let Some(want) = state_at(&states, snap.commit_seq(), &done) else {
+                    break;
+                };
+                // Judged once, here; read through it past the age.
+                let w = match snap.within() {
+                    Ok(w) => w,
+                    Err(Error::SnapshotExpired) => continue,
+                    Err(err) => panic!("{err}"),
+                };
+                let mut gone = false;
+                for _ in 0..64 {
+                    let old = snap.age_ns() > max_ns;
+                    match try_within_at(&w) {
+                        Ok(m) => {
+                            assert!(!gone, "a read after SnapshotExpired");
+                            assert_eq!(m, want, "at {}", snap.commit_seq());
+                            correct.fetch_add(1, SeqCst);
+                            if old {
+                                past.fetch_add(1, SeqCst);
+                            }
+                        }
+                        Err(Error::SnapshotExpired) => {
+                            gone = true;
+                            expired.fetch_add(1, SeqCst);
+                        }
+                        Err(Error::Busy("cache")) => break,
+                        Err(err) => panic!("{err}"),
+                    }
+                    if done.load(SeqCst) {
+                        break;
+                    }
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..READERS).map(|_| scope.spawn(reader)).collect();
+            let finish = DoneOnDrop(&done);
+            for round in 1..=ROUNDS {
+                for k in (0..40).step_by(10) {
+                    commit_one(&mut e, &mut model, puts(16, k..k + 10, 3000, round));
+                    states.lock().unwrap().insert(e.commit_seq(), copy(&model));
+                }
+                if round % 3 == 0 {
+                    while db.snapshots() == 0 && !readers.iter().all(|h| h.is_finished()) {
+                        std::thread::yield_now();
+                    }
+                    clock.advance_ms(DEFAULT_SNAPSHOT_MAX_MS + 1);
+                    // Let a reader read past the age before the
+                    // checkpoint revokes it, for a while at most.
+                    let before = past.load(SeqCst);
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                    while past.load(SeqCst) == before
+                        && std::time::Instant::now() < until
+                        && !readers.iter().all(|h| h.is_finished())
+                    {
+                        std::thread::yield_now();
+                    }
+                }
+                e.checkpoint().unwrap();
+            }
+            drop(finish);
+            readers.into_iter().for_each(|h| h.join().unwrap());
+        });
+        let (correct, expired, past) = (
+            correct.into_inner(),
+            expired.into_inner(),
+            past.into_inner(),
+        );
+        assert!(
+            correct > 0 && expired > 0 && past > 0,
+            "{correct} correct, {expired} expired, {past} past the age"
+        );
+        assert!(!db.failed() && !e.failed());
+        assert_eq!(db.snapshots(), 0);
+        assert_eq!(dump(&e), model);
+        check_structure(&e);
+    }
+
     #[test]
     fn reader_slots_run_out_and_come_back() {
         let s = sim(42);
@@ -6575,7 +6716,8 @@ mod tests {
         // once they ran.
         let cache = e.cache();
         let dir = old.published().directory;
-        let dumped = old.settle(
+        let dumped = old.settle_with(
+            true,
             btree::get(cache, dir, &dir_key(16), TreeInfo::decode).and_then(|info| {
                 scan_root(cache, info.ok_or(Error::Invalid("unknown tree"))??.root)
             }),
@@ -6583,7 +6725,7 @@ mod tests {
         assert_eq!(dumped, Err(Error::SnapshotExpired));
         let mut expired = 0;
         for (k, v) in want.tree(16).unwrap().rows() {
-            match old.settle(btree::get(cache, root, k, <[u8]>::to_vec)) {
+            match old.settle_with(true, btree::get(cache, root, k, <[u8]>::to_vec)) {
                 Ok(got) => assert_eq!(got.as_deref(), Some(v)),
                 Err(err) => {
                     assert_eq!(err, Error::SnapshotExpired);

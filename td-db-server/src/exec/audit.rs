@@ -257,12 +257,7 @@ impl Executor<'_> {
             BudgetVec::filled(budget, s.indexes().len(), 0u64).map_err(|_| super::ALLOC)?;
         let mut c = head(self.c.version(), self.c.digest());
         let cx = context();
-        let mut a = SnapAccess {
-            snap,
-            visits: 0,
-            pages: u64::MAX,
-            heights: [(0, 0); super::access::HEIGHTS],
-        };
+        let mut a = SnapAccess::new(snap.reader(), u64::MAX);
         for &t in order.iter() {
             let tbl = *s.tables().get(t as usize).ok_or(super::BAD)?;
             let tm = self.meta.table(t).map_err(fail)?;

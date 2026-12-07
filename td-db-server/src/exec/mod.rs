@@ -59,7 +59,7 @@ use std::cell::RefCell;
 use std::hash::BuildHasher;
 use td_alloc::{Budget, BudgetVec};
 use td_db::blob::BlobAdd;
-use td_db::db::Snapshot;
+use td_db::db::{Reader, Snapshot};
 use td_db::engine::{Abort, CATALOG};
 use td_db::error::Error;
 use td_db::io::{Clock, Storage};
@@ -574,7 +574,10 @@ impl<'s> Executor<'s> {
         let Body::Query(sel) = plan.body else {
             return Err(ExecError::Invalid("a command runs in a transaction"));
         };
-        self.current(snap)?;
+        // The page judges its snapshot's age once, here; each read after
+        // checks its word (DESIGN.md §10).
+        let r = snap.within().map_err(ExecError::Store)?;
+        self.current_by(&r)?;
         self.check_args(call)?;
         // A continuation is this executor's for this call, or refused.
         let given = continuation.unwrap_or_default();
@@ -596,12 +599,7 @@ impl<'s> Executor<'s> {
         let pages = self.st.reads.unwrap_or(QUERY_READS);
         #[cfg(not(test))]
         let pages = QUERY_READS;
-        let mut a = SnapAccess {
-            snap,
-            visits: 0,
-            pages,
-            heights: [(0, 0); access::HEIGHTS],
-        };
+        let mut a = SnapAccess::new(r, pages);
         self.begin(&plan);
         self.resume(&cx, sel)?;
         let r = self.query_rows(&mut a, &cx, sel, sink);
@@ -656,11 +654,16 @@ impl<'s> Executor<'s> {
         &self,
         snap: &Snapshot<'_, S, C>,
     ) -> Result<(), ExecError> {
-        if snap.tree_info(CATALOG).map_err(ExecError::Store)?.is_none() {
+        self.current_by(&snap.reader())
+    }
+
+    /// [`current`](Self::current) through `r`.
+    fn current_by<S: Storage, C: Clock>(&self, r: &Reader<'_, '_, S, C>) -> Result<(), ExecError> {
+        let Some(t) = r.tree(CATALOG).map_err(ExecError::Store)? else {
             return Err(ExecError::SchemaChanged);
-        }
-        match snap
-            .get(CATALOG, HEAD_KEY, |v| self.head(v, None))
+        };
+        match r
+            .get(&t, HEAD_KEY, |v| self.head(v, None))
             .map_err(ExecError::Store)?
         {
             Some(HeadIs::Current) => Ok(()),

@@ -752,6 +752,9 @@ impl Storage for SimStorage {
 pub struct SimClock {
     wall_ms: AtomicI64,
     monotonic_ns: AtomicU64,
+    /// Monotonic readings taken: a production clock's may each be a
+    /// system call (DESIGN.md §12).
+    readings: AtomicU64,
 }
 
 impl SimClock {
@@ -759,7 +762,13 @@ impl SimClock {
         Self {
             wall_ms: AtomicI64::new(wall_ms),
             monotonic_ns: AtomicU64::new(0),
+            readings: AtomicU64::new(0),
         }
+    }
+
+    /// Monotonic readings taken so far.
+    pub fn readings(&self) -> u64 {
+        self.readings.load(Ordering::Relaxed)
     }
 
     /// Advance both clocks.
@@ -782,6 +791,7 @@ impl Clock for SimClock {
     }
 
     fn monotonic_ns(&self) -> u64 {
+        self.readings.fetch_add(1, Ordering::Relaxed);
         self.monotonic_ns.load(Ordering::Relaxed)
     }
 }

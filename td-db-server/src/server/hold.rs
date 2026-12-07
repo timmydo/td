@@ -30,7 +30,7 @@ fn write(st: &mut St<'_>, n: usize) -> bool {
     let (Some(s), Some(b)) = (st.stream.as_mut(), st.out.as_slice().get(..n)) else {
         return false;
     };
-    let ok = super::conn::write_by(s, b, Instant::now() + limit);
+    let ok = super::conn::write_by(s, &mut [std::io::IoSlice::new(b)], limit);
     if ok {
         st.last = Instant::now();
     }

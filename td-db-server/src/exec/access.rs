@@ -6,7 +6,7 @@
 use super::Fail;
 use td_db::blob::BlobChange;
 use td_db::btree::{Budget, Direction, Start, Step};
-use td_db::db::{Snapshot, SnapshotCursor};
+use td_db::db::{Reader, SnapshotCursor, Tree};
 use td_db::error::Error;
 use td_db::io::{Clock, Storage};
 use td_db::key::KEY_MAX;
@@ -52,33 +52,49 @@ fn copy(dst: &mut [u8], src: &[u8]) -> Result<usize, Fail> {
     Ok(src.len())
 }
 
-/// A query's reads.
+/// A query's reads: a query's page through [`Snapshot::within`], an
+/// export's or audit's through [`Snapshot::reader`].
+///
+/// [`Snapshot::within`]: td_db::db::Snapshot::within
+/// [`Snapshot::reader`]: td_db::db::Snapshot::reader
 pub(crate) struct SnapAccess<'s, 'd, S: Storage, C: Clock> {
-    pub snap: &'s Snapshot<'d, S, C>,
+    r: Reader<'s, 'd, S, C>,
     pub visits: u64,
     /// Storage reads left: the pages a cursor steps through, and a
     /// get's tree height. Spent, the query is cut (`Fail::Reads`).
     pub pages: u64,
-    /// Trees' heights read so far, a get's charge.
-    pub heights: [(u32, u64); HEIGHTS],
+    /// Trees read so far, each root read once from the directory.
+    trees: [Option<(u32, Tree)>; TREES],
 }
 
-/// Trees whose heights a query remembers; a query's lookups touch a
-/// few, and one past these is looked up again.
-pub(crate) const HEIGHTS: usize = 16;
+/// Trees whose roots a query remembers; a query's lookups touch a few,
+/// and one past these is looked up again.
+const TREES: usize = 16;
 
-impl<S: Storage, C: Clock> SnapAccess<'_, '_, S, C> {
-    /// The pages a get in `tree` reads, the directory's aside.
-    fn height(&mut self, tree: u32) -> Result<u64, Fail> {
-        if let Some(&(_, h)) = self.heights.iter().find(|(t, h)| *t == tree && *h > 0) {
-            return Ok(h);
+impl<'s, 'd, S: Storage, C: Clock> SnapAccess<'s, 'd, S, C> {
+    pub(crate) fn new(r: Reader<'s, 'd, S, C>, pages: u64) -> Self {
+        Self {
+            r,
+            visits: 0,
+            pages,
+            trees: [None; TREES],
         }
-        let info = self.snap.tree_info(tree).map_err(store)?;
-        let h = info.map_or(1, |i| u64::from(i.root.height).max(1));
-        if let Some(slot) = self.heights.iter_mut().find(|(_, h)| *h == 0) {
-            *slot = (tree, h);
+    }
+
+    /// Tree `id` of the snapshot; the directory's read is not charged.
+    fn tree(&mut self, id: u32) -> Result<Tree, Fail> {
+        if let Some((_, t)) = self.trees.iter().flatten().find(|(i, _)| *i == id) {
+            return Ok(*t);
         }
-        Ok(h)
+        let t = self
+            .r
+            .tree(id)
+            .map_err(store)?
+            .ok_or(store(Error::Invalid("unknown tree")))?;
+        if let Some(slot) = self.trees.iter_mut().find(|s| s.is_none()) {
+            *slot = Some((id, t));
+        }
+        Ok(t)
     }
 }
 
@@ -114,10 +130,11 @@ impl<'s, 'd, S: Storage, C: Clock> Access for SnapAccess<'s, 'd, S, C> {
     type Cur = SnapCur<'s, 'd, S, C>;
 
     fn get(&mut self, tree: u32, key: &[u8], out: &mut [u8]) -> Result<Option<usize>, Fail> {
-        let h = self.height(tree)?;
+        let t = self.tree(tree)?;
+        let h = u64::from(t.height()).max(1);
         self.pages = self.pages.checked_sub(h).ok_or(Fail::Reads)?;
         self.visits += 1;
-        match self.snap.get(tree, key, |v| copy(out, v)).map_err(store)? {
+        match self.r.get(&t, key, |v| copy(out, v)).map_err(store)? {
             Some(r) => Ok(Some(r?)),
             None => Ok(None),
         }
@@ -134,7 +151,8 @@ impl<'s, 'd, S: Storage, C: Clock> Access for SnapAccess<'s, 'd, S, C> {
             Direction::Forward => (lo, hi),
             Direction::Reverse => (hi, lo),
         };
-        let cursor = self.snap.cursor(tree, dir, start).map_err(store)?;
+        let t = self.tree(tree)?;
+        let cursor = self.r.cursor(&t, dir, start).map_err(store)?;
         let mut c = SnapCur {
             cursor,
             dir,
@@ -200,7 +218,7 @@ impl<'s, 'd, S: Storage, C: Clock> Access for SnapAccess<'s, 'd, S, C> {
     fn close(&mut self, _c: Self::Cur) {}
 
     fn now_ms(&self) -> i64 {
-        self.snap.now_ms()
+        self.r.snapshot().now_ms()
     }
 
     fn visits(&self) -> u64 {

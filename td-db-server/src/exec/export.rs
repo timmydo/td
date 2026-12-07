@@ -377,12 +377,7 @@ impl Executor<'_> {
             query: false,
             resume: &[],
         };
-        let mut a = SnapAccess {
-            snap,
-            visits: 0,
-            pages: u64::MAX,
-            heights: [(0, 0); super::access::HEIGHTS],
-        };
+        let mut a = SnapAccess::new(snap.reader(), u64::MAX);
         let fail = |f: Fail| match f {
             Fail::Stop(td_db::txn::Stop::Error(e)) => ExecError::Store(e),
             Fail::Invalid(m) => ExecError::Invalid(m),

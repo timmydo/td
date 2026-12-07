@@ -14,7 +14,7 @@ use super::{
 use crate::config::ROLES_MAX;
 use crate::exec::{Call, ExecError, Executor};
 use std::fmt::Write as _;
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, TryLockError};
@@ -32,6 +32,39 @@ const EXPIRY_GRACE_NS: u64 = 1_000_000_000;
 /// executor: a peer slower than this loses the connection, not another
 /// role its executor.
 const HELD_WRITE: Duration = Duration::from_secs(1);
+/// A query judges its deadline at every this many rows it yields, and
+/// before each frame it sends while it runs (DESIGN.md §16): a clock
+/// reading is a system call on some clock sources, more than a cached
+/// row costs, and a page of fewer rows is held by its plan's bounds,
+/// as one yielding none is.
+const DEADLINE_ROWS: u32 = 64;
+
+/// A query page's deadline, judged as [`DEADLINE_ROWS`] says.
+struct Late {
+    deadline_ns: u64,
+    rows: u32,
+}
+
+impl Late {
+    fn new(deadline_ns: u64) -> Self {
+        Self {
+            deadline_ns,
+            rows: 0,
+        }
+    }
+
+    /// Whether the deadline has passed as a row is yielded, reading
+    /// `now` only when the row is one judged.
+    fn row(&mut self, now: impl FnOnce() -> u64) -> bool {
+        self.rows = self.rows.wrapping_add(1);
+        self.rows.is_multiple_of(DEADLINE_ROWS) && now() > self.deadline_ns
+    }
+
+    /// Whether it has passed as a frame is about to be sent.
+    fn frame(&self, now: impl FnOnce() -> u64) -> bool {
+        now() > self.deadline_ns
+    }
+}
 
 /// What becomes of the connection after a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,25 +254,28 @@ fn read_frame(c: &mut Conn<'_>) -> Option<bool> {
     }
 }
 
+/// Write `out`'s first `out_len` bytes within the write limit.
 fn write_out(st: &mut St<'_>) -> Next {
     let n = st.out_len;
-    write_from(st, false, n)
+    write_page(st, n, 0)
 }
 
-/// Write `out`'s first `n` bytes, or `scratch`'s from `DONE_AT`, within
-/// the write limit.
-fn write_from(st: &mut St<'_>, done: bool, n: usize) -> Next {
-    let bytes = if done {
-        st.scratch
+/// Write `out`'s first `rows` bytes and `scratch`'s `done` from
+/// `DONE_AT` (a page's last rows and its `Done`, either possibly
+/// empty) together within the write limit.
+fn write_page(st: &mut St<'_>, rows: usize, done: usize) -> Next {
+    let r = st.out.as_slice().get(..rows);
+    let d = match done {
+        0 => Some(&[][..]),
+        n => st
+            .scratch
             .as_slice()
-            .get(DONE_AT..DONE_AT.saturating_add(n))
-    } else {
-        st.out.as_slice().get(..n)
+            .get(DONE_AT..DONE_AT.saturating_add(n)),
     };
-    let (Some(s), Some(b)) = (st.stream.as_mut(), bytes) else {
+    let (Some(s), Some(r), Some(d)) = (st.stream.as_mut(), r, d) else {
         return Next::Close;
     };
-    if write_by(s, b, Instant::now() + st.write_limit) {
+    if write_by(s, &mut [IoSlice::new(r), IoSlice::new(d)], st.write_limit) {
         // Idle time runs from the answer: a long request is not idle.
         st.last = Instant::now();
         Next::Keep
@@ -254,7 +290,11 @@ fn write_from(st: &mut St<'_>, done: bool, n: usize) -> Next {
 fn sync_held(hub: &Hub<'_>, st: &mut St<'_>) {
     // A ticket past its deadline links nothing: its share returns. A
     // second's grace keeps this behind the store's own expiry.
-    let now = hub.now_ns();
+    let now = if st.tickets.iter().any(Option::is_some) {
+        hub.now_ns()
+    } else {
+        0
+    };
     for (t, until) in st.tickets.iter_mut().zip(st.ticket_until.iter()) {
         if t.is_some() && now > until.saturating_add(EXPIRY_GRACE_NS) {
             *t = None;
@@ -312,20 +352,41 @@ fn lease<'p, 's>(hub: &'p Hub<'_>, gen: &'p Gen<'s>, role: usize) -> Option<Leas
     })
 }
 
-/// Write all of `b` by `deadline`: the socket's timeout is what is left
-/// before each write, so a peer reading a little at a time cannot
-/// stretch it (`SO_SNDTIMEO` bounds one wait, not the frame).
-pub(super) fn write_by(s: &mut UnixStream, mut b: &[u8], deadline: Instant) -> bool {
-    while !b.is_empty() {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() || s.set_write_timeout(Some(left)).is_err() {
+/// A writer whose next waits a timeout bounds: a socket's
+/// `SO_SNDTIMEO`.
+pub(super) trait Timed: Write {
+    fn set_wait(&mut self, wait: Duration) -> io::Result<()>;
+}
+
+impl Timed for UnixStream {
+    fn set_wait(&mut self, wait: Duration) -> io::Result<()> {
+        self.set_write_timeout(Some(wait))
+    }
+}
+
+/// Write all of `bufs`, in order, within `limit` from now: the socket's
+/// timeout is what is left before each write, so a peer reading a
+/// little at a time cannot stretch it (`SO_SNDTIMEO` bounds one wait,
+/// not the frame). Frames given together go in one system call when
+/// the socket takes them whole.
+pub(super) fn write_by(s: &mut impl Timed, mut bufs: &mut [IoSlice<'_>], limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    let mut left = limit;
+    IoSlice::advance_slices(&mut bufs, 0);
+    while !bufs.is_empty() {
+        if left.is_zero() || s.set_wait(left).is_err() {
             return false;
         }
-        match s.write(b) {
+        match s.write_vectored(bufs) {
             Ok(0) => return false,
-            Ok(n) => b = b.get(n..).unwrap_or_default(),
+            Ok(n) => IoSlice::advance_slices(&mut bufs, n),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => return false,
+        }
+        // Whatever is left (empty slices dropped) has the time left.
+        IoSlice::advance_slices(&mut bufs, 0);
+        if !bufs.is_empty() {
+            left = deadline.saturating_duration_since(Instant::now());
         }
     }
     true
@@ -510,7 +571,7 @@ impl Own {
         let mut b = [0u8; 32];
         let n = encode(&mut b, &Answer::Stream(&[]));
         let sent = match (self.stream.as_mut(), b.get(..n)) {
-            (Some(s), Some(frame)) => write_by(s, frame, Instant::now() + self.limit),
+            (Some(s), Some(frame)) => write_by(s, &mut [IoSlice::new(frame)], self.limit),
             _ => false,
         };
         if sent {
@@ -943,9 +1004,10 @@ fn query<'d>(
     };
     let shape = Shape::query(gen.s, call.statement).ok();
     let name = hub.cfg.roles().get(st.role).map_or("", |r| r.name());
-    let deadline = st
-        .received_ns
-        .saturating_add(u64::from(hub.cfg.statement_deadline_ms) * 1_000_000);
+    let mut late_at = Late::new(
+        st.received_ns
+            .saturating_add(u64::from(hub.cfg.statement_deadline_ms) * 1_000_000),
+    );
     let held_write = st.write_limit.min(HELD_WRITE);
     let mut used = 0usize;
     let mut late = false;
@@ -960,16 +1022,19 @@ fn query<'d>(
             ..
         } = &mut *st;
         let mut sink = |row: &[u8]| -> Result<(), ExecError> {
-            if hub.now_ns() > deadline {
+            if late_at.row(|| hub.now_ns()) {
                 late = true;
                 return Err(ExecError::Budget("deadline"));
             }
             if used + row.len() > BODY_MAX && used > 0 {
+                if late_at.frame(|| hub.now_ns()) {
+                    late = true;
+                    return Err(ExecError::Budget("deadline"));
+                }
                 let rows = scratch.as_slice().get(..used).unwrap_or_default();
                 let n = encode(out, &Answer::Rows(rows));
-                let by = Instant::now() + held_write;
                 let sent = match (stream.as_mut(), out.as_slice().get(..n)) {
-                    (Some(s), Some(b)) => write_by(s, b, by),
+                    (Some(s), Some(b)) => write_by(s, &mut [IoSlice::new(b)], held_write),
                     _ => false,
                 };
                 if !sent {
@@ -1027,15 +1092,8 @@ fn query<'d>(
         return send(st, &Answer::Deadline);
     }
     match r {
-        Ok(_) => {
-            if rows_len > 0 && write_from(st, false, rows_len) == Next::Close {
-                return Next::Close;
-            }
-            if done_len == 0 {
-                return Next::Close;
-            }
-            write_from(st, true, done_len)
-        }
+        Ok(_) if done_len == 0 => Next::Close,
+        Ok(_) => write_page(st, rows_len, done_len),
         Err(e) => send(st, &answer::query_error(&e)),
     }
 }
@@ -1177,7 +1235,7 @@ fn archive_stats(hub: &Hub<'_>, t: &mut Text<'_>) {
     }
 }
 
-/// `Stats`: `name value` lines in `Stream` frames, then `Status`.
+/// `Stats`: `name value` lines in a `Stream` frame, then `Status`.
 fn stats(hub: &Hub<'_>, gen: &Gen<'_>, st: &mut St<'_>) -> Next {
     let e = &hub.engine;
     let migration = match e.migration.load(Ordering::Relaxed) {
@@ -1249,11 +1307,12 @@ fn stats(hub: &Hub<'_>, gen: &Gen<'_>, st: &mut St<'_>) -> Next {
     let n = t.len;
     let St { out, scratch, .. } = &mut *st;
     let text = scratch.as_slice().get(..n).unwrap_or_default();
-    st.out_len = encode(out, &Answer::Stream(text));
-    if write_out(st) == Next::Close {
-        return Next::Close;
-    }
-    send(st, &Answer::Status(&[adm::OK]))
+    let rows = encode(out, &Answer::Stream(text));
+    // Its `Status` goes with it, in one write (DESIGN.md §16).
+    let done = scratch
+        .get_mut(DONE_AT..)
+        .map_or(0, |b| encode(b, &Answer::Status(&[adm::OK])));
+    write_page(st, rows, done)
 }
 
 #[cfg(test)]
@@ -1261,6 +1320,111 @@ fn stats(hub: &Hub<'_>, gen: &Gen<'_>, st: &mut St<'_>) -> Next {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    /// A writer that takes at most `take` bytes a call, after any
+    /// interruptions queued, and records the waits it was given.
+    struct Trickle {
+        got: Vec<u8>,
+        take: usize,
+        interrupt: u32,
+        waits: Vec<Duration>,
+    }
+
+    impl Write for Trickle {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.write_vectored(&[IoSlice::new(b)])
+        }
+
+        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+            if self.interrupt > 0 {
+                self.interrupt -= 1;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let mut n = 0;
+            for b in bufs {
+                let k = b.len().min(self.take - n);
+                self.got.extend_from_slice(&b[..k]);
+                n += k;
+            }
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Timed for Trickle {
+        fn set_wait(&mut self, wait: Duration) -> io::Result<()> {
+            self.waits.push(wait);
+            Ok(())
+        }
+    }
+
+    /// A partial vectored write that ends inside the first frame, one
+    /// that spans both, and an interrupted one: every byte goes out once
+    /// and in order, each write's wait no longer than the last's; a peer
+    /// that takes nothing fails it.
+    #[test]
+    fn write_by_resumes_a_partial_vectored_write() {
+        let (a, b) = (b"rows-frame".as_slice(), b"done".as_slice());
+        let mut w = Trickle {
+            got: Vec::new(),
+            take: 4,
+            interrupt: 1,
+            waits: Vec::new(),
+        };
+        let limit = Duration::from_secs(10);
+        let mut bufs = [IoSlice::new(&[]), IoSlice::new(a), IoSlice::new(b)];
+        assert!(write_by(&mut w, &mut bufs, limit));
+        assert_eq!(w.got, b"rows-framedone");
+        // 4, 4 (to "rows-fra"), 4 spanning ("me" + "do"), 2: and the
+        // interrupted one first.
+        assert_eq!(w.waits.len(), 5);
+        assert!(w.waits.windows(2).all(|p| p[1] <= p[0]));
+        assert!(w.waits.iter().all(|&d| d <= limit && !d.is_zero()));
+        let mut dead = Trickle {
+            got: Vec::new(),
+            take: 0,
+            interrupt: 0,
+            waits: Vec::new(),
+        };
+        assert!(!write_by(&mut dead, &mut [IoSlice::new(a)], limit));
+        // Nothing to write: no wait set, nothing written.
+        assert!(write_by(&mut dead, &mut [IoSlice::new(&[])], limit));
+        assert!(dead.waits.len() == 1 && dead.got.is_empty());
+    }
+
+    /// A page judges its deadline at every 64th row and at each frame:
+    /// a 128-row page reads the clock twice, not 128 times, a point
+    /// query not at all, and a page past its deadline ends within 64
+    /// rows.
+    #[test]
+    fn a_page_judges_its_deadline_every_64_rows() {
+        let readings = std::cell::Cell::new(0u32);
+        let clock = std::cell::Cell::new(0u64);
+        let now = || {
+            readings.set(readings.get() + 1);
+            clock.get()
+        };
+        let mut late = Late::new(100);
+        assert!(!late.row(now));
+        assert_eq!(readings.get(), 0);
+        for _ in 1..128 {
+            assert!(!late.row(now));
+        }
+        assert_eq!(readings.get(), 2);
+        assert!(!late.frame(now));
+        assert_eq!(readings.get(), 3);
+        // Past it after the 130th row: the 192nd, the next judged, ends.
+        for _ in 128..130 {
+            assert!(!late.row(now));
+        }
+        clock.set(101);
+        let ended = (131..=256).find(|_| late.row(now));
+        assert_eq!(ended, Some(192));
+        assert!(late.frame(now));
+    }
 
     fn keepalive_frame() -> Vec<u8> {
         let mut b = [0u8; 32];
