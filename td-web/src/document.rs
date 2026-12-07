@@ -38,19 +38,32 @@ const SNIFF_HEADER: usize = 1445;
 
 /// `text` with its controls and line separators percent-encoded, as the
 /// status row and the address show a URL's text.
-pub fn visible(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut bytes = [0u8; 4];
-    for c in text.chars() {
-        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
-            for byte in c.encode_utf8(&mut bytes).bytes() {
-                out.push_str(&format!("%{byte:02X}"));
-            }
-        } else {
-            out.push(c);
-        }
+pub fn visible(text: &str) -> impl std::fmt::Display + '_ {
+    std::fmt::from_fn(move |f| visible_parts(text).try_for_each(|part| f.write_str(part)))
+}
+
+/// Borrowed pieces so the clipboard can measure the escaped text before copying it.
+pub fn visible_parts(text: &str) -> impl Iterator<Item = &str> + Clone {
+    fn escaped(c: char) -> bool {
+        c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
     }
-    out
+    fn digit(nibble: u8) -> &'static str {
+        let n = usize::from(nibble);
+        "0123456789ABCDEF".get(n..=n).unwrap_or_default()
+    }
+    text.split_inclusive(escaped).flat_map(|part| {
+        let (plain, control) = part
+            .char_indices()
+            .next_back()
+            .filter(|(_, c)| escaped(*c))
+            .and_then(|(at, _)| part.split_at_checked(at))
+            .unwrap_or((part, ""));
+        std::iter::once(plain).chain(
+            control
+                .bytes()
+                .flat_map(|byte| ["%", digit(byte >> 4), digit(byte & 15)]),
+        )
+    })
 }
 
 /// What a document is shown as.
@@ -326,11 +339,11 @@ impl Document {
                 }
             },
             Kind::Other => {
-                let named = if media.is_empty() {
-                    "of no stated type".to_string()
+                let named = visible(if media.is_empty() {
+                    "of no stated type"
                 } else {
-                    visible(media.get(..media.floor_char_boundary(4096)).unwrap_or(""))
-                };
+                    media.get(..media.floor_char_boundary(4096)).unwrap_or("")
+                });
                 // Only what the server answered with success is offered
                 // for saving, and kept for it.
                 let held = ((200..300).contains(&status) && !body.is_empty()).then_some(body);
@@ -1819,10 +1832,10 @@ pub(crate) mod tests {
     #[test]
     fn a_link_shows_its_controls_encoded() {
         assert_eq!(
-            visible("https://example.org/b#x\x01y\u{2028}z\u{85}"),
+            visible("https://example.org/b#x\x01y\u{2028}z\u{85}").to_string(),
             "https://example.org/b#x%01y%E2%80%A8z%C2%85"
         );
-        assert_eq!(visible("plain é"), "plain é");
+        assert_eq!(visible("plain é").to_string(), "plain é");
     }
 
     #[test]

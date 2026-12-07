@@ -5,6 +5,7 @@
 //! test operates the window it would see.
 
 use std::cell::RefCell;
+use std::fmt::{self, Write as _};
 
 use td_alloc::{Budget, BudgetVec};
 use td_ui::control::{self, Error, ErrorCode};
@@ -377,81 +378,98 @@ impl Controller for Remote<'_> {
 /// `state`'s body: `KEY=VALUE` fields, a tab between, a value's tabs,
 /// line ends and other controls each a space.
 fn facts(app: &App) -> Result<String, td_alloc::Error> {
-    let mut out = String::new();
+    let budget = app.renderer.budget();
+    let mut fields = StateFields {
+        text: String::new(),
+        budget,
+    };
     let doc = &app.current.doc;
-    let url = doc.url.as_ref().map(|url| url.text());
-    fact(&mut out, "url", url.as_deref().unwrap_or("none"))?;
-    fact(&mut out, "title", &app.title)?;
+    match &doc.url {
+        Some(url) => fields.field(
+            "url",
+            format_args!("{}{}", url.origin(), url.path_and_query()),
+        )?,
+        None => fields.field("url", "none")?,
+    }
+    fields.field("title", &app.title)?;
     let focus = match app.focus {
         Focus::Address => "address",
         Focus::Page => "page",
         Focus::Find => "find",
     };
-    fact(&mut out, "focus", focus)?;
-    fact(&mut out, "address", app.address.text())?;
+    fields.field("focus", focus)?;
+    fields.field("address", app.address.text())?;
     let loading = match &app.loading {
         Some(loading) if loading.styling => "styles",
         Some(_) => "page",
         None if app.current.pictures.as_ref().is_some_and(|p| p.busy()) => "pictures",
         None => "none",
     };
-    fact(&mut out, "loading", loading)?;
+    fields.field("loading", loading)?;
     let body = match &doc.body {
         Body::Blank => "blank",
         Body::Page(_) => "page",
         Body::Picture(_) => "picture",
         Body::Resources => "refused",
     };
-    fact(&mut out, "body", body)?;
-    fact(&mut out, "status", &count(doc.status)?)?;
-    fact(&mut out, "back", &count(app.back.len())?)?;
-    fact(&mut out, "forward", &count(app.forward.len())?)?;
+    fields.field("body", body)?;
+    fields.field("status", doc.status)?;
+    fields.field("back", app.back.len())?;
+    fields.field("forward", app.forward.len())?;
     let view = &app.current.view;
-    let link = view.focus.and_then(|link| app.link_shown(link));
-    fact(&mut out, "link", link.as_deref().unwrap_or("none"))?;
-    let hover = app.hover.and_then(|link| app.link_shown(link));
-    fact(&mut out, "hover", hover.as_deref().unwrap_or("none"))?;
+    match view.focus.and_then(|link| app.link_shown(link)) {
+        Some(address) => fields.field("link", address)?,
+        None => fields.field("link", "none")?,
+    }
+    match app.hover.and_then(|link| app.link_shown(link)) {
+        Some(address) => fields.field("hover", address)?,
+        None => fields.field("hover", "none")?,
+    }
     let selection = view.selection.and_then(|s| s.range()).is_some();
-    fact(
-        &mut out,
-        "selection",
-        if selection { "some" } else { "none" },
+    fields.field("selection", if selection { "some" } else { "none" })?;
+    fields.field("query", app.query.text())?;
+    fields.field("matches", view.hits().len())?;
+    fields.field("styles", if app.current.styles { "page" } else { "none" })?;
+    fields.field("face", if app.serif { "serif" } else { "sans" })?;
+    fields.field("saving", if app.saving.is_some() { "1" } else { "0" })?;
+    fields.field(
+        "line",
+        app.try_status_text(budget).map_err(|_| td_alloc::Error)?,
     )?;
-    fact(&mut out, "query", app.query.text())?;
-    fact(&mut out, "matches", &count(view.hits().len())?)?;
-    fact(
-        &mut out,
-        "styles",
-        if app.current.styles { "page" } else { "none" },
-    )?;
-    fact(&mut out, "face", if app.serif { "serif" } else { "sans" })?;
-    fact(
-        &mut out,
-        "saving",
-        if app.saving.is_some() { "1" } else { "0" },
-    )?;
-    fact(&mut out, "line", &app.status_text())?;
-    Ok(out)
+    Ok(fields.text)
 }
 
-/// `n` in decimal.
-fn count(n: impl TryInto<u64>) -> Result<String, td_alloc::Error> {
-    let n: u64 = n.try_into().unwrap_or(u64::MAX);
-    td_alloc::format(format_args!("{n}")).map_err(|_| td_alloc::Error)
+struct StateFields<'a> {
+    text: String,
+    budget: &'a Budget,
 }
 
-fn fact(out: &mut String, key: &str, value: &str) -> Result<(), td_alloc::Error> {
-    if !out.is_empty() {
-        td_alloc::push_str(out, "\t")?;
+impl StateFields<'_> {
+    fn field(&mut self, key: &str, value: impl fmt::Display) -> Result<(), td_alloc::Error> {
+        let separator = if self.text.is_empty() { "" } else { "\t" };
+        td_alloc::write_fmt_in(
+            self.budget,
+            &mut self.text,
+            format_args!("{separator}{key}="),
+        )
+        .map_err(|_| td_alloc::Error)?;
+        write!(self, "{value}").map_err(|_| td_alloc::Error)
     }
-    td_alloc::push_str(out, key)?;
-    td_alloc::push_str(out, "=")?;
-    let mut buffer = [0u8; 4];
-    for c in value.chars() {
-        let c = if c.is_control() { ' ' } else { c };
-        td_alloc::push_str(out, c.encode_utf8(&mut buffer))?;
+}
+
+// Only values pass through this writer. Separators belong to the field grammar.
+impl fmt::Write for StateFields<'_> {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        let mut parts = value.split(char::is_control);
+        if let Some(first) = parts.next() {
+            td_alloc::push_str_in(self.budget, &mut self.text, first).map_err(|_| fmt::Error)?;
+        }
+        for part in parts {
+            td_alloc::push_str_in(self.budget, &mut self.text, " ").map_err(|_| fmt::Error)?;
+            td_alloc::push_str_in(self.budget, &mut self.text, part).map_err(|_| fmt::Error)?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// One paint of the window, its draws kept in order in storage charged
@@ -718,6 +736,117 @@ mod tests {
             ),
             "{facts:?}"
         );
+    }
+
+    #[test]
+    fn state_serializes_the_complete_status_with_ambient_reservations_refused() {
+        let mut app = app(site());
+        open(&mut app, "example.org");
+        app.current.doc.status = 503;
+        app.current.doc.note = Some("café\u{85}東京\t雪\n".into());
+        app.current.cut = true;
+        app.message = None;
+        let request = "1\t41\tstate";
+        let expected = ask(&mut app, request);
+        assert!(body(&expected)
+            .ends_with("line=status 503 · café 東京 雪  · the page was painted in part"));
+        let reply = td_alloc::with_reservation_limit(0, || ask(&mut app, request));
+        assert_eq!(reply, expected);
+    }
+
+    #[test]
+    fn state_shows_focused_addresses_and_their_fragments_with_ambient_growth_refused() {
+        let mut app = app(Table::default().page(
+            "https://example.org/p",
+            "text/html",
+            "<a href='/a#x\u{2028}y'>fetch</a><a href='mailto:x\u{85}y'>mail</a>",
+        ));
+        app.open("https://example.org/p");
+        assert!(has(
+            &td_alloc::with_reservation_limit(0, || state(&mut app)),
+            "line=loading https://example.org/p"
+        ));
+        settle(&mut app);
+        for expected in ["https://example.org/a#x%E2%80%A8y", "mailto:x%C2%85y"] {
+            ask(&mut app, "1\t7\taction\tnext-link");
+            let fields = td_alloc::with_reservation_limit(0, || state(&mut app));
+            assert!(has(&fields, &format!("link={expected}")), "{fields:?}");
+            assert!(has(&fields, &format!("line={expected}")), "{fields:?}");
+        }
+    }
+
+    #[test]
+    fn a_state_request_refuses_the_painted_loading_and_link_fallbacks() {
+        let mut app = crate::app::tests::app_with_scoped_page_root(site());
+        app.open("https://example.org/");
+        let request = "1\t3\tstate";
+        for (fallback, full) in [
+            ("loading", "loading https://example.org/"),
+            ("", "https://example.org/a"),
+        ] {
+            let expected = ask(&mut app, request);
+            assert!(body(&expected).ends_with(&format!("line={full}")));
+            assert_eq!(
+                td_alloc::with_reservation_limit(0, || app.status_text()),
+                fallback
+            );
+            let mut complete = false;
+            for attempts in 0..64 {
+                let reply = td_alloc::with_reservation_limit(attempts, || ask(&mut app, request));
+                if reply == expected {
+                    assert!(attempts > 0);
+                    complete = true;
+                    break;
+                }
+                assert_eq!(reply, "1\t3\terror\tlimit\t6c696d6974");
+            }
+            assert!(complete);
+            if app.loading.is_some() {
+                settle(&mut app);
+                ask(&mut app, "1\t4\taction\tnext-link");
+            }
+        }
+    }
+
+    #[test]
+    fn a_finite_page_root_returns_all_state_fields_or_a_limit_reply() {
+        let note = "café\t東京 ".repeat(32);
+        let prepare = |app: &mut App| {
+            app.current.doc.status = 503;
+            app.current.doc.note = Some(note.clone());
+            app.current.cut = true;
+        };
+        let request = "1\t72\tstate";
+        let mut reference = app(site());
+        prepare(&mut reference);
+        let expected = ask(&mut reference, request);
+        assert!(body(&expected).contains("line=status 503 · café 東京 "));
+        let mut startup_refused = false;
+        let mut refused = false;
+        for attempts in 0..64 {
+            let root = crate::memory::root(attempts).unwrap();
+            let Ok(renderer) = crate::document::Renderer::with_budget(&root, None) else {
+                startup_refused = true;
+                continue;
+            };
+            let surface = Surface::new(160, 120, Scale::new(1).unwrap()).unwrap();
+            let Ok(mut app) = App::with_renderer(std::sync::Arc::new(site()), surface, renderer)
+            else {
+                continue;
+            };
+            prepare(&mut app);
+            let reply = td_alloc::with_reservation_limit(0, || ask(&mut app, request));
+            if reply == expected {
+                assert!(startup_refused && refused);
+                return;
+            }
+            assert_eq!(
+                reply, "1\t72\terror\tlimit\t6c696d6974",
+                "attempts {attempts}"
+            );
+            refused = true;
+        }
+        panic!("the state request never succeeded");
     }
 
     #[test]

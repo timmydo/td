@@ -949,7 +949,11 @@ prints the action table.
   `matches`, find's; `styles`, `page` or `none`; `face`, `sans` or
   `serif`; `saving`, `1` while a save runs, else `0`; and `line`, the
   status row's text, which find's row replaces while find has the
-  focus and no message is shown (its text is then `query`).
+  focus and no message is shown (its text is then `query`). Field and
+  status-line formatting use the window's page root for reservation
+  attempts. If that formatting is refused, `state` returns `limit` for
+  the whole request. The painted status row can still show the parts
+  that fit.
 - **What it shows.** `text`, `frame` and `frame-page` read one paint of
   the window, the one its raster takes, recorded in order into storage
   charged to §3's root, at most `MAX_RECORDED` draws (the page's

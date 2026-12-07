@@ -695,6 +695,33 @@ fn arrive(
     }
 }
 
+enum ShownAddress<'a> {
+    Fetched(Url, Option<String>),
+    Written(&'a str),
+}
+
+impl ShownAddress<'_> {
+    fn pieces(&self) -> impl Iterator<Item = &str> + Clone {
+        let (prefix, escaped) = match self {
+            Self::Fetched(url, fragment) => {
+                let hash = if fragment.is_some() { "#" } else { "" };
+                (
+                    [url.origin(), url.path_and_query(), hash],
+                    fragment.as_deref().unwrap_or(""),
+                )
+            }
+            Self::Written(text) => (["", "", ""], *text),
+        };
+        prefix.into_iter().chain(document::visible_parts(escaped))
+    }
+}
+
+impl fmt::Display for ShownAddress<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.pieces().try_for_each(|part| f.write_str(part))
+    }
+}
+
 fn said(text: fmt::Arguments<'_>) -> Option<String> {
     td_alloc::format(text).ok()
 }
@@ -2138,19 +2165,16 @@ impl App {
     }
 
     /// A link as the status row shows it.
-    fn link_shown(&self, link: usize) -> Option<String> {
+    fn link_shown(&self, link: usize) -> Option<ShownAddress<'_>> {
         match self.link_target(link)? {
-            Ok(Reference::Fetch { url, fragment }) => Some(match fragment {
-                Some(fragment) => format!("{}#{}", url.text(), document::visible(&fragment)),
-                None => url.text(),
-            }),
+            Ok(Reference::Fetch { url, fragment }) => Some(ShownAddress::Fetched(url, fragment)),
             // Another scheme, or an href that does not resolve: as
             // written.
             Ok(Reference::Other { .. }) | Err(_) => {
                 let laid = self.current.laid()?;
                 let &(node, _) = self.current.view.ring(laid).get(link)?;
                 let href = laid.tree().href(node)?;
-                Some(document::visible(href.trim()))
+                Some(ShownAddress::Written(href.trim()))
             }
         }
     }
@@ -2210,11 +2234,11 @@ impl App {
     /// Where an image in no link opens: its chosen candidate or its
     /// `src`, joined against the page's base, or as written when it does
     /// not resolve.
-    fn src_shown(&self, image: NodeId) -> Option<String> {
+    fn src_shown(&self, image: NodeId) -> Option<ShownAddress<'_>> {
         let src = self.image_address(image)?;
         match td_url::resolve(&self.base()?, src.trim()) {
-            Ok(Reference::Fetch { url, .. }) => Some(url.text()),
-            _ => Some(document::visible(src.trim())),
+            Ok(Reference::Fetch { url, .. }) => Some(ShownAddress::Fetched(url, None)),
+            _ => Some(ShownAddress::Written(src.trim())),
         }
     }
 
@@ -2721,16 +2745,23 @@ impl App {
             self.offer_copy(text, clipboard);
             return;
         }
-        let text = self
+        let text = if let Some(link) = self
             .current
             .view
             .focus
             .and_then(|link| self.link_shown(link))
-            .or_else(|| self.current.doc.url.as_ref().map(|url| url.text()));
-        if let Some(text) = text {
-            let text = OwnedText::copy(self.renderer.budget(), &text);
-            self.offer_copy(text, clipboard);
-        }
+        {
+            OwnedText::from_pieces(memory, link.pieces(), MAX_COPY)
+        } else if let Some(url) = &self.current.doc.url {
+            OwnedText::from_pieces(
+                memory,
+                [url.origin(), url.path_and_query()].into_iter(),
+                MAX_COPY,
+            )
+        } else {
+            return;
+        };
+        self.offer_copy(text, clipboard);
     }
 
     fn offer_copy(&mut self, text: Result<OwnedText, TextError>, clipboard: &mut dyn Clipboard) {
@@ -3159,73 +3190,91 @@ impl App {
     }
 
     fn status_text(&self) -> Cow<'_, str> {
+        self.try_status_text(self.renderer.budget())
+            .unwrap_or_else(|partial| partial)
+    }
+
+    /// The window can show a partial status after refusal. A control reply
+    /// needs the complete line or a limit error.
+    fn try_status_text(&self, budget: &td_alloc::Budget) -> Result<Cow<'_, str>, Cow<'_, str>> {
         if let Some(message) = &self.message {
-            return Cow::Borrowed(message);
+            return Ok(Cow::Borrowed(message));
         }
         if let Some(loading) = &self.loading {
             let styles = if loading.styling { "styles of " } else { "" };
-            return said(format_args!("loading {styles}{}", loading.url.text()))
-                .map_or(Cow::Borrowed("loading"), Cow::Owned);
+            return td_alloc::format_in(
+                budget,
+                format_args!(
+                    "loading {styles}{}{}",
+                    loading.url.origin(),
+                    loading.url.path_and_query()
+                ),
+            )
+            .map(Cow::Owned)
+            .map_err(|_| Cow::Borrowed("loading"));
         }
         if self.saving.is_some() {
-            return Cow::Borrowed("saving in Downloads");
+            return Ok(Cow::Borrowed("saving in Downloads"));
         }
         let shown = |link: Option<usize>| link.and_then(|link| self.link_shown(link));
         // The hovered link's, else the focused one's: a control has none.
-        if let Some(shown) = shown(self.hover).or_else(|| shown(self.current.view.focus)) {
-            return shown.into();
-        }
-        if let Some(shown) = self.hover_image.and_then(|image| self.src_shown(image)) {
-            return shown.into();
+        if let Some(shown) = shown(self.hover)
+            .or_else(|| shown(self.current.view.focus))
+            .or_else(|| self.hover_image.and_then(|image| self.src_shown(image)))
+        {
+            return td_alloc::format_in(budget, format_args!("{shown}"))
+                .map(Cow::Owned)
+                .map_err(|_| Cow::Borrowed(""));
         }
         let doc = &self.current.doc;
         let mut out = String::new();
+        let mut complete = true;
+        let mut add_part = |part: fmt::Arguments<'_>| {
+            let gap = if out.is_empty() { "" } else { " · " };
+            if td_alloc::write_fmt_in(budget, &mut out, format_args!("{gap}{part}")).is_err() {
+                complete = false;
+            }
+        };
         if doc.status != 0 && !(200..300).contains(&doc.status) {
-            add_part(&mut out, format_args!("status {}", doc.status));
+            add_part(format_args!("status {}", doc.status));
         }
         if self.current.relayout.is_some() {
-            add_part(&mut out, format_args!("laying out"));
+            add_part(format_args!("laying out"));
         }
         if let Some(laid) = self.current.laid() {
             // Said only of a page not shown whole.
             let (bottom, lines) = self.current.view.bottom(laid, &self.pane());
             if bottom < lines || self.current.view.y > 0 {
-                add_part(&mut out, format_args!("{bottom} of {lines} lines"));
+                add_part(format_args!("{bottom} of {lines} lines"));
             }
         }
         if let Some(note) = &doc.note {
-            add_part(&mut out, format_args!("{note}"));
+            add_part(format_args!("{note}"));
         }
         if let Some(page) = doc.page() {
             let notes = page.notes;
             if notes.omitted > 0 {
                 let were = if notes.omitted == 1 { "was" } else { "were" };
-                add_part(
-                    &mut out,
-                    format_args!(
-                        "{} of the page's style sheets {were} not applied",
-                        notes.omitted
-                    ),
-                );
+                add_part(format_args!(
+                    "{} of the page's style sheets {were} not applied",
+                    notes.omitted
+                ));
             }
             if notes.late > 0 {
                 let sheets = if notes.late == 1 { "sheet" } else { "sheets" };
-                add_part(
-                    &mut out,
-                    format_args!(
-                        "{} style {sheets} did not come in time; Ctrl+R asks again",
-                        notes.late
-                    ),
-                );
+                add_part(format_args!(
+                    "{} style {sheets} did not come in time; Ctrl+R asks again",
+                    notes.late
+                ));
             }
             let laid = self.current.laid();
             let drawn = |node| drawn_in(laid, node);
             if let Some(count) = self.current.pictures.as_ref().map(|p| p.count(drawn)) {
                 if count.out {
-                    add_part(
-                        &mut out,
-                        format_args!("loading pictures, {} of {} shown", count.shown, count.of),
-                    );
+                    add_part(format_args!(
+                        "loading pictures, {} of {} shown",
+                        count.shown, count.of
+                    ));
                 } else if count.not > 0 {
                     let are = if count.not == 1 { "is" } else { "are" };
                     let again = if count.stopped {
@@ -3234,39 +3283,29 @@ impl App {
                         ""
                     };
                     if count.of == 1 {
-                        add_part(
-                            &mut out,
-                            format_args!("the page's picture is not shown{again}"),
-                        );
+                        add_part(format_args!("the page's picture is not shown{again}"));
                     } else {
-                        add_part(
-                            &mut out,
-                            format_args!(
-                                "{} of the page's {} pictures {are} not shown{again}",
-                                count.not, count.of
-                            ),
-                        );
+                        add_part(format_args!(
+                            "{} of the page's {} pictures {are} not shown{again}",
+                            count.not, count.of
+                        ));
                     }
                 }
             }
             if let Some(limit) = notes.styles {
-                add_part(
-                    &mut out,
-                    format_args!("the page's styles were refused ({limit})"),
-                );
+                add_part(format_args!("the page's styles were refused ({limit})"));
             }
             if let Some(limit) = notes.text {
-                add_part(
-                    &mut out,
-                    format_args!("the page was too large to lay out ({limit}); shown as text"),
-                );
+                add_part(format_args!(
+                    "the page was too large to lay out ({limit}); shown as text"
+                ));
             }
             if let Some(shown) = notes.shown {
                 let part = if shown.part { ", the last in part" } else { "" };
-                add_part(
-                    &mut out,
-                    format_args!("{} of its {} lines are shown{part}", shown.lines, shown.of),
-                );
+                add_part(format_args!(
+                    "{} of its {} lines are shown{part}",
+                    shown.lines, shown.of
+                ));
             }
             // Of the layout shown, which a refused relayout keeps.
             let styles = page
@@ -3274,47 +3313,33 @@ impl App {
                 .as_ref()
                 .map_or(self.current.styles, |laid| laid.want.styles);
             if !styles {
-                add_part(&mut out, format_args!("without the page's styles (F9)"));
+                add_part(format_args!("without the page's styles (F9)"));
             }
             if let Some(laid) = &page.laid {
                 let cut = laid.layout.cuts.lines;
                 if cut > 0 {
-                    add_part(
-                        &mut out,
-                        format_args!(
-                            "{cut} unwrapped lines are cut at {} characters",
-                            td_layout::MAX_LINE_SCALARS
-                        ),
-                    );
+                    add_part(format_args!(
+                        "{cut} unwrapped lines are cut at {} characters",
+                        td_layout::MAX_LINE_SCALARS
+                    ));
                 }
             }
         }
         if self.current.kept {
-            add_part(
-                &mut out,
-                format_args!("the page could not be laid out again"),
-            );
+            add_part(format_args!("the page could not be laid out again"));
         }
         if self.current.cut {
-            add_part(&mut out, format_args!("the page was painted in part"));
+            add_part(format_args!("the page was painted in part"));
         }
         if doc.url.is_none() && matches!(doc.body, Body::Blank) {
-            add_part(
-                &mut out,
-                format_args!("Ctrl+L for an address, F1 for the keys"),
-            );
+            add_part(format_args!("Ctrl+L for an address, F1 for the keys"));
         }
-        out.into()
+        if complete {
+            Ok(out.into())
+        } else {
+            Err(out.into())
+        }
     }
-}
-
-/// `part` after the status row's others; one memory refuses is left out.
-fn add_part(out: &mut String, part: fmt::Arguments<'_>) {
-    let Some(part) = said(part) else {
-        return;
-    };
-    let gap = if out.is_empty() { "" } else { " · " };
-    let _ = td_alloc::push_str(out, gap).and_then(|()| td_alloc::push_str(out, &part));
 }
 
 fn push_bounded(list: &mut Vec<Entry>, entry: Entry) {
@@ -3861,7 +3886,7 @@ mod tests {
         app_over(Arc::new(table))
     }
 
-    fn app_with_scoped_page_root(table: Table) -> App {
+    pub(super) fn app_with_scoped_page_root(table: Table) -> App {
         let root = memory::scoped_test_root().unwrap();
         let renderer = Renderer::with_budget(&root, None).unwrap();
         let mut app = App::with_renderer(Arc::new(table), surface(800), renderer).unwrap();
@@ -5807,6 +5832,28 @@ mod tests {
         assert_eq!(app.current.view.x, 0);
     }
 
+    #[test]
+    fn a_refused_status_note_leaves_whole_parts_on_the_window() {
+        let mut app = app_with_scoped_page_root(site());
+        app.current.doc.status = 503;
+        app.current.doc.note = Some("long note ".repeat(80));
+        let full = app.status_text();
+        let parts: Vec<_> = full.split(" · ").collect();
+        let mut saw_partial = false;
+        for attempts in 0..32 {
+            let shown = td_alloc::with_reservation_limit(attempts, || app.status_text());
+            if shown == full {
+                assert!(saw_partial);
+                return;
+            }
+            if !shown.is_empty() {
+                assert!(shown.split(" · ").all(|part| parts.contains(&part)));
+                saw_partial = true;
+            }
+        }
+        panic!("the full status never fit");
+    }
+
     /// The status row says where the reader is by the layout's lines: the
     /// last one shown whole, of all of them; and nothing on a page shown
     /// whole.
@@ -6884,6 +6931,40 @@ mod tests {
             ["alpha beta gamma delta", "epsilon zeta", "second para"]
         );
         app
+    }
+
+    #[test]
+    fn copying_addresses_reserves_only_the_clipboard_backing() {
+        let long = format!("mailto:{}", "x".repeat(160));
+        let mut app = app_with_scoped_page_root(Table::default().page(
+            "https://example.org/p",
+            "text/html",
+            &format!("<a href='/a#x\u{2028}y'>short</a><a href='{long}'>long</a>"),
+        ));
+        typed(&mut app, "example.org/p");
+        let mut board = Board::default();
+        td_alloc::with_reservation_limit(0, || app.copy(&mut board));
+        key(&mut app, "Tab");
+        td_alloc::with_reservation_limit(0, || app.copy(&mut board));
+        assert_eq!(
+            board.copies,
+            ["https://example.org/p", "https://example.org/a#x%E2%80%A8y"]
+        );
+        key(&mut app, "Tab");
+        for attempts in 0..2 {
+            td_alloc::with_reservation_limit(attempts, || app.copy(&mut board));
+            assert_eq!(app.message.as_deref(), Some("not copied: memory limit"));
+            assert_eq!(board.copies.len(), 2);
+        }
+        td_alloc::with_reservation_limit(2, || app.copy(&mut board));
+        assert_eq!(board.copies.last(), Some(&long));
+        let oversized = "\x7f".repeat(MAX_COPY / 3 + 1);
+        let address = ShownAddress::Written(&oversized);
+        let refused = crate::memory::root(0).unwrap();
+        assert!(matches!(
+            OwnedText::from_pieces(&refused, address.pieces(), MAX_COPY),
+            Err(TextError::TooLong)
+        ));
     }
 
     #[test]
@@ -9097,7 +9178,10 @@ mod tests {
             assert_eq!(fits(&app), vec![(nodes[0], size.0, size.1)], "at {scale}");
             // Opened, or shown in the status row, at its candidate.
             let img = laid(&app).tree().pictures()[0];
-            assert_eq!(app.src_shown(img).as_deref(), Some(want));
+            assert_eq!(
+                app.src_shown(img).map(|src| src.to_string()).as_deref(),
+                Some(want)
+            );
             assert_eq!(notes(&mut app), "");
             slots_free(&app);
         }
@@ -9132,7 +9216,7 @@ mod tests {
         assert_eq!(asks(&table, ".png").len(), 1);
         let img = laid(&app).tree().pictures()[0];
         assert_eq!(
-            app.src_shown(img).as_deref(),
+            app.src_shown(img).map(|src| src.to_string()).as_deref(),
             Some("https://example.org/a.png")
         );
         slots_free(&app);
@@ -9171,14 +9255,14 @@ mod tests {
         assert_ne!(pixel(&app, &pixels, (left + 6, top)), [0, 255, 0, 255]);
         let img = laid(&app).tree().pictures()[0];
         assert_eq!(
-            app.src_shown(img).as_deref(),
+            app.src_shown(img).map(|src| src.to_string()).as_deref(),
             Some("https://example.org/b.png")
         );
         slots_free(&app);
         // With no pictures kept, its `src`.
         app.current.pictures = None;
         assert_eq!(
-            app.src_shown(img).as_deref(),
+            app.src_shown(img).map(|src| src.to_string()).as_deref(),
             Some("https://example.org/a.png")
         );
     }
@@ -9285,7 +9369,7 @@ mod tests {
         assert_eq!(fits(&app), vec![(nodes[0], 8, 6)]);
         let img = laid(&app).tree().pictures()[0];
         assert_eq!(
-            app.src_shown(img).as_deref(),
+            app.src_shown(img).map(|src| src.to_string()).as_deref(),
             Some("https://example.org/w.webp")
         );
         slots_free(&app);
@@ -9328,7 +9412,7 @@ mod tests {
     /// The address the first picture shows.
     fn first_shown(app: &App) -> Option<String> {
         let img = laid(app).tree().pictures()[0];
-        app.src_shown(img)
+        app.src_shown(img).map(|src| src.to_string())
     }
 
     /// The width the layout shown lays the first picture at, in CSS px,
@@ -11009,7 +11093,7 @@ mod tests {
         assert_eq!(urls, ["https://example.org/one.png"]);
         let img = laid(&app).tree().pictures()[0];
         assert_eq!(
-            app.src_shown(img).as_deref(),
+            app.src_shown(img).map(|src| src.to_string()).as_deref(),
             Some("https://example.org/one.png")
         );
         assert_eq!(notes(&mut app), "");
