@@ -129,7 +129,10 @@ fn sandbox_root(text: &str) -> bool {
 
 /// Read the bounded bootstrap for `sandbox-tool-host`. Its launch command
 /// stays small even when the sandbox grants have long paths.
-pub fn sandbox_config(input: &mut impl Read) -> std::io::Result<Config> {
+fn sandbox_config(
+    admission: &impl td_alloc::Reservations,
+    input: &mut impl Read,
+) -> std::io::Result<Config> {
     let refused = |_| std::io::Error::from(std::io::ErrorKind::OutOfMemory);
     let mut roots = Vec::new();
     loop {
@@ -142,13 +145,13 @@ pub fn sandbox_config(input: &mut impl Read) -> std::io::Result<Config> {
         if roots.len() >= SANDBOX_ROOTS || length > SANDBOX_PATH_BYTES {
             return Err(std::io::ErrorKind::InvalidData.into());
         }
-        let mut bytes = td_alloc::filled(length, 0).map_err(refused)?;
+        let mut bytes = td_alloc::filled_vec(admission, length, 0).map_err(refused)?;
         input.read_exact(&mut bytes)?;
         let text = String::from_utf8(bytes).map_err(|_| std::io::ErrorKind::InvalidData)?;
         if !sandbox_root(&text) {
             return Err(std::io::ErrorKind::InvalidData.into());
         }
-        td_alloc::push(&mut roots, PathBuf::from(text)).map_err(refused)?;
+        td_alloc::push_in(admission, &mut roots, PathBuf::from(text)).map_err(refused)?;
     }
     if roots.is_empty() {
         return Err(std::io::ErrorKind::InvalidData.into());
@@ -156,10 +159,21 @@ pub fn sandbox_config(input: &mut impl Read) -> std::io::Result<Config> {
     Ok(Config {
         roots,
         txt: Some(PathBuf::from(
-            td_alloc::string("/bin/td-txt").map_err(refused)?,
+            td_alloc::string_in(admission, "/bin/td-txt").map_err(refused)?,
         )),
         ..Config::default()
     })
+}
+
+/// Begin serving only after the sandbox root list is complete.
+pub fn serve_sandbox(
+    admission: &impl td_alloc::Reservations,
+    mut input: impl Read,
+    output: impl Write + Send + 'static,
+) -> Result<(), String> {
+    let config = sandbox_config(admission, &mut input)
+        .map_err(|error| crate::workspace_slot::io_error(admission, error))?;
+    serve(input, output, config)
 }
 
 /// The calls running, by id, each with its cancel flag.
@@ -885,37 +899,46 @@ mod tests {
         write_sandbox_roots(&mut bytes, roots.iter().map(PathBuf::as_path)).unwrap();
         assert!(bytes.len() > 8192);
         bytes.extend_from_slice(b"next tool frame");
-        let mut input = bytes.as_slice();
-        let config = sandbox_config(&mut input).unwrap();
-        assert_eq!(config.roots, roots);
-        assert_eq!(config.first("path").unwrap(), roots[0]);
-        assert_eq!(config.txt.as_deref(), Some(Path::new("/bin/td-txt")));
-        assert_eq!(input, b"next tool frame");
-        let mut succeeded = false;
-        for limit in 0..80 {
-            let result =
-                td_alloc::with_reservation_limit(limit, || sandbox_config(&mut bytes.as_slice()));
-            match result {
-                Ok(_) => {
-                    assert!(limit > 0);
-                    succeeded = true;
-                    break;
+        td_alloc::with_reservation_limit(0, || {
+            let mut succeeded = false;
+            for limit in 0..80 {
+                let mut input = bytes.as_slice();
+                match sandbox_config(&td_alloc::Alloc::new(limit), &mut input) {
+                    Ok(config) => {
+                        assert!(limit > 0);
+                        assert_eq!(config.roots, roots);
+                        assert_eq!(config.first("path").unwrap(), roots[0]);
+                        assert_eq!(config.txt.as_deref(), Some(Path::new("/bin/td-txt")));
+                        assert_eq!(input, b"next tool frame");
+                        succeeded = true;
+                        break;
+                    }
+                    Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory),
                 }
-                Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory),
             }
-        }
-        assert!(succeeded);
-        assert!(sandbox_config(&mut bytes.as_slice()).is_ok());
+            assert!(succeeded);
+            let mut input = bytes.as_slice();
+            assert_eq!(
+                serve_sandbox(&td_alloc::Alloc::new(0), &mut input, std::io::sink()),
+                Err(String::new())
+            );
+            assert_eq!(input, &bytes[4..]);
+            let unlimited = td_alloc::Alloc::UNLIMITED;
+            assert!(sandbox_config(&unlimited, &mut bytes.as_slice()).is_ok());
+        });
     }
 
     #[test]
     fn sandbox_bootstrap_refuses_bad_paths_counts_and_truncation() {
+        let admission = td_alloc::Alloc::UNLIMITED;
         for payload in ["relative", "/with\0nul"] {
             let mut bytes = (payload.len() as u32).to_be_bytes().to_vec();
             bytes.extend_from_slice(payload.as_bytes());
             bytes.extend_from_slice(&0u32.to_be_bytes());
             assert_eq!(
-                sandbox_config(&mut bytes.as_slice()).unwrap_err().kind(),
+                sandbox_config(&admission, &mut bytes.as_slice())
+                    .unwrap_err()
+                    .kind(),
                 std::io::ErrorKind::InvalidData
             );
         }
@@ -924,7 +947,9 @@ mod tests {
         bytes.truncate(bytes.len() - 4);
         bytes.extend_from_slice(&1u32.to_be_bytes());
         assert_eq!(
-            sandbox_config(&mut bytes.as_slice()).unwrap_err().kind(),
+            sandbox_config(&admission, &mut bytes.as_slice())
+                .unwrap_err()
+                .kind(),
             std::io::ErrorKind::InvalidData
         );
         for bytes in [
@@ -932,7 +957,7 @@ mod tests {
             4097u32.to_be_bytes().to_vec(),
             vec![0, 0, 0, 5, b'/'],
         ] {
-            assert!(sandbox_config(&mut bytes.as_slice()).is_err());
+            assert!(sandbox_config(&admission, &mut bytes.as_slice()).is_err());
         }
     }
 

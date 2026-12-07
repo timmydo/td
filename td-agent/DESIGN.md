@@ -4736,7 +4736,8 @@ has its own jail and channel; closing the channel ends that instance.
 After launch, the tool connection carries a bounded root bootstrap: at
 most 33 absolute UTF-8 paths (home and 32 grants), each at most 4096 bytes,
 each preceded by its big-endian u32 length, with a zero length terminator.
-Tool protocol frames follow on that same stream. These paths guide file
+The host reads this list under the caller's reservation allowance before
+serving tool protocol frames on the same stream. These paths guide file
 tools within the jail; they grant no mount. Keeping them out of the
 hex-encoded root request allows all valid profiles to launch. The status
 row says `network sandbox profile`; the model prompt reports the network

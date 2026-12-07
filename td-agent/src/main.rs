@@ -238,10 +238,8 @@ fn main() -> ExitCode {
             td_agent::workspace_oracle::inside(rest)
         }
         Some((first, [])) if first == "sandbox-tool-host" => {
-            let mut input = std::io::stdin();
-            td_agent::toolhost::sandbox_config(&mut input)
-                .map_err(|e| td_alloc::format(format_args!("{e}")).unwrap_or_default())
-                .and_then(|config| td_agent::toolhost::serve(input, std::io::stdout(), config))
+            let admission = td_alloc::Alloc::UNLIMITED;
+            td_agent::toolhost::serve_sandbox(&admission, std::io::stdin(), std::io::stdout())
         }
         Some((first, rest)) if first == "tool-host" => td_agent::toolhost::Config::parse(rest)
             .and_then(|config| {
