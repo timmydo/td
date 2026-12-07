@@ -31,6 +31,7 @@ mod source_reads;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::rc::Rc;
+use td_engine::allocation;
 
 // ---------------------------------------------------------------------------
 // shell `case` glob matcher: `*` matches any run INCLUDING `/` (case-glob, not
@@ -1870,17 +1871,48 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
 /// arguments.
 const SHELL_SYNTAX: &str = "for f in start build-qcow build-iso build-server-image test-iso publish host-preflight.sh install-fonts install-apps tests/*.sh ci/*.sh; do sh -n \"$f\" || exit 1; done";
 
-/// The repository-wide format check, as the preflights spell it: this binary's
-/// `gate-crates fmt --all` (`check_format`).
-fn format_check_cmd() -> Result<String, String> {
-    gate_crates_cmd("fmt --all")
+/// Format the repository, then run the native network gate when selected.
+fn gate_command(admission: &allocation::Alloc, net_test: bool) -> Result<String, String> {
+    let binary = std::env::current_exe().map_err(|e| {
+        allocation::format_in(admission, format_args!("gate executable: {e}")).unwrap_or_default()
+    })?;
+    render_gate_command(admission, &binary, net_test)
 }
 
-fn gate_crates_cmd(args: &str) -> Result<String, String> {
-    let binary = std::env::current_exe().map_err(|e| format!("gate executable: {e}"))?;
-    let quoted = shell_quote(&binary).ok_or("gate executable path cannot be shell-quoted")?;
-    td_engine::allocation::format(format_args!("{quoted} gate-crates {args}"))
-        .map_err(|_| String::new())
+fn render_gate_command(
+    admission: &allocation::Alloc,
+    binary: &Path,
+    net_test: bool,
+) -> Result<String, String> {
+    let path = binary
+        .to_str()
+        .filter(|p| !p.contains('\''))
+        .ok_or_else(|| {
+            allocation::string_in(admission, "gate executable path cannot be shell-quoted")
+                .unwrap_or_default()
+        })?;
+    let mut cmd = String::new();
+    const FORMAT: &str = "' gate-crates fmt --all";
+    const NET: &str = "' gate-crates net-test";
+    let first = 1 + path.len() + FORMAT.len();
+    let second = if net_test {
+        " && '".len() + path.len() + NET.len()
+    } else {
+        0
+    };
+    allocation::reserve_string_in(
+        admission,
+        &mut cmd,
+        first.checked_add(second).ok_or_else(String::new)?,
+    )
+    .map_err(|_| String::new())?;
+    allocation::write_fmt_in(admission, &mut cmd, format_args!("'{path}{FORMAT}"))
+        .map_err(|_| String::new())?;
+    if net_test {
+        allocation::write_fmt_in(admission, &mut cmd, format_args!(" && '{path}{NET}"))
+            .map_err(|_| String::new())?;
+    }
+    Ok(cmd)
 }
 
 /// Whether a cargo-test command is the format check.
@@ -1888,18 +1920,11 @@ fn is_format_check(command: &str) -> bool {
     command.ends_with(" gate-crates fmt --all")
 }
 
-/// td-net's tests. td-net is outside the roster, so the format check rides its
-/// preflight too, ahead of them.
-fn net_test_cmd() -> Result<String, String> {
-    td_engine::allocation::format(format_args!(
-        "{} && {}",
-        format_check_cmd()?,
-        gate_crates_cmd("net-test")?
-    ))
-    .map_err(|_| String::new())
-}
-
-pub(crate) fn net_test_cargo(root: &Path, native_td: bool) -> Result<Command, String> {
+pub(crate) fn net_test_cargo(
+    admission: &allocation::Alloc,
+    root: &Path,
+    native_td: bool,
+) -> Result<Command, String> {
     let mut cargo = Command::new("cargo");
     cargo.current_dir(root).args([
         "test",
@@ -1913,14 +1938,14 @@ pub(crate) fn net_test_cargo(root: &Path, native_td: bool) -> Result<Command, St
     ]);
     if native_td {
         crate::check_loop::warm_td_crate_closure(root);
-        crate::host_bin::configure_net_vendor(root, &mut cargo)?;
+        crate::host_bin::configure_net_vendor(admission, root, &mut cargo)?;
     }
     Ok(cargo)
 }
 
-fn run_net_test(root: &Path) -> Result<ExitCode, String> {
+fn run_net_test(admission: &allocation::Alloc, root: &Path) -> Result<ExitCode, String> {
     let native_td = crate::stage0::HostFacts::read().native_td;
-    let mut cargo = net_test_cargo(root, native_td)?;
+    let mut cargo = net_test_cargo(admission, root, native_td)?;
     // Feed fixtures require disk. td mounts /tmp on tmpfs, including the
     // check host's default request TMPDIR. Keep a caller-selected TMPDIR.
     let temp = std::env::var_os("TMPDIR").filter(|value| !value.is_empty());
@@ -1937,11 +1962,17 @@ fn run_net_test(root: &Path) -> Result<ExitCode, String> {
         .status()
         .map(crate::test_root::exit_code)
         .map_err(|e| {
-            td_engine::allocation::format(format_args!("start cargo test: {e}")).unwrap_or_default()
+            allocation::format_in(admission, format_args!("start cargo test: {e}"))
+                .unwrap_or_default()
         })
 }
 
-fn preflight_cmd(root: &Path, name: &str, changed: &[String]) -> Option<String> {
+fn preflight_cmd(
+    admission: &allocation::Alloc,
+    root: &Path,
+    name: &str,
+    changed: &[String],
+) -> Option<String> {
     match name {
         "shell-syntax" => Some(format!("  {}", SHELL_SYNTAX)),
         "start-bootstrap" => Some("  sh tests/start.sh".to_string()),
@@ -1949,7 +1980,7 @@ fn preflight_cmd(root: &Path, name: &str, changed: &[String]) -> Option<String> 
         "heal-revert" => Some("  sh tests/heal-revert.sh".to_string()),
         // Rendered from the SAME list that runs, so a scoped run cannot print a
         // command it will not issue — the dry run is what a reader trusts.
-        "cargo-test" => match cargo_test_cmds(root, changed) {
+        "cargo-test" => match cargo_test_cmds(admission, root, changed) {
             Ok(cmds) => Some(render_cargo_test(&cmds)),
             // A dry run must not print a command set it could not compute. The
             // render is what a reader trusts, so an unreadable roster says so
@@ -2025,6 +2056,7 @@ struct Header<'a> {
 /// Produce the full dry-run stdout (the text the shell prints before executing),
 /// including the trailing "Dry run only" note when `run` is false.
 fn format_output(
+    admission: &allocation::Alloc,
     root: &Path,
     header: &Header,
     changed: &[String],
@@ -2052,7 +2084,7 @@ fn format_output(
     } else {
         o.push_str("Selected checks:\n");
         for pre in &sel.preflights {
-            if let Some(cmd) = preflight_cmd(root, pre, changed) {
+            if let Some(cmd) = preflight_cmd(admission, root, pre, changed) {
                 o.push_str(&cmd);
                 o.push('\n');
             }
@@ -2258,7 +2290,7 @@ still required.
 
 /// The dry-run render for `--path PATH` (explicit mode, run=0) — the exact text
 /// the shell `$0 --path PATH` prints, used by the self-test and the differential.
-fn path_output(root: &Path, path: &str) -> String {
+fn path_output(admission: &allocation::Alloc, root: &Path, path: &str) -> String {
     let mut changed: Vec<String> = vec![path.to_string()];
     changed.retain(|s| !s.is_empty());
     changed.sort();
@@ -2269,7 +2301,7 @@ fn path_output(root: &Path, path: &str) -> String {
         base: "origin/main",
         merge_base: "",
     };
-    format_output(root, &header, &changed, &sel, false)
+    format_output(admission, root, &header, &changed, &sel, false)
 }
 
 /// The command that runs `targets`, printed VERBATIM as `--run` executes it
@@ -2294,18 +2326,18 @@ fn last_check_targets(output: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub fn run_self_test(root: &Path) -> Vec<String> {
+fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     // Every assertion selects over this one unchanging tree.
-    with_reader_graphs(|| run_self_test_over(root))
+    with_reader_graphs(|| run_self_test_over(admission, root))
 }
 
-fn run_self_test_over(root: &Path) -> Vec<String> {
+fn run_self_test_over(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     let mut failures: Vec<String> = Vec::new();
     let mut fail = |m: String| failures.push(m);
 
     // The printed command IS the executed one, so one predicate covers both.
     let has_target = |path: &str, target: &str| -> bool {
-        last_check_targets(&path_output(root, path))
+        last_check_targets(&path_output(admission, root, path))
             .iter()
             .any(|t| t == target)
     };
@@ -2361,7 +2393,7 @@ fn run_self_test_over(root: &Path) -> Vec<String> {
     }
     macro_rules! assert_contains {
         ($path:expr, $needle:expr) => {{
-            let out = path_output(root, $path);
+            let out = path_output(admission, root, $path);
             if !out.contains($needle) {
                 fail(format!("{}: missing '{}'", $path, $needle));
             }
@@ -2369,7 +2401,7 @@ fn run_self_test_over(root: &Path) -> Vec<String> {
     }
     macro_rules! assert_not_contains {
         ($path:expr, $needle:expr) => {{
-            let out = path_output(root, $path);
+            let out = path_output(admission, root, $path);
             if out.contains($needle) {
                 fail(format!("{}: must not mention '{}'", $path, $needle));
             }
@@ -2377,7 +2409,7 @@ fn run_self_test_over(root: &Path) -> Vec<String> {
     }
     macro_rules! assert_branch_policy {
         ($path:expr, $policy:expr) => {{
-            let out = path_output(root, $path);
+            let out = path_output(admission, root, $path);
             let needle = format!("Branch-mode policy for these paths: {}", $policy);
             if !out.contains(&needle) {
                 fail(format!("{}: missing '{}'", $path, needle));
@@ -3420,7 +3452,7 @@ pub(crate) fn gate_crates_cli(args: &[String]) -> ExitCode {
     };
     let root = resolve_root();
     match args {
-        [op] if op == "net-test" => match run_net_test(&root) {
+        [op] if op == "net-test" => match run_net_test(&allocation::Alloc::UNLIMITED, &root) {
             Ok(code) => code,
             Err(e) => fail(&e),
         },
@@ -3760,8 +3792,9 @@ fn cargo_group_key(cmd: &str) -> Option<String> {
 /// and again if it reds, so no earlier pass answers for that content; a
 /// pass is recorded only on unchanged content, and TD_CHECK_FULL runs every
 /// one.
-fn run_cargo_groups(root: &Path, cmds: &[String]) -> i32 {
+fn run_cargo_groups(admission: &allocation::Alloc, root: &Path, cmds: &[String]) -> i32 {
     run_cargo_groups_on(
+        admission,
         root,
         cmds,
         std::env::var_os("TD_CHECK_FULL").is_none(),
@@ -3874,7 +3907,14 @@ fn hosted_lanes(groups: usize, cpus: usize, base: u64) -> (usize, usize, usize) 
 /// environment; it plans as a run outside the check host does.
 #[cfg(test)]
 fn run_cargo_groups_with(root: &Path, cmds: &[String], reuse: bool, shared: Option<&Path>) -> i32 {
-    run_cargo_groups_on(root, cmds, reuse, shared, None)
+    run_cargo_groups_on(
+        &allocation::Alloc::UNLIMITED,
+        root,
+        cmds,
+        reuse,
+        shared,
+        None,
+    )
 }
 
 /// `run_cargo_groups_with`, and the hosted request's base grant in bytes,
@@ -3882,6 +3922,7 @@ fn run_cargo_groups_with(root: &Path, cmds: &[String], reuse: bool, shared: Opti
 /// memory tokens (`hosted_lanes`), each returned as its lane runs out of
 /// groups, so a run's tail holds only what it still uses.
 fn run_cargo_groups_on(
+    admission: &allocation::Alloc,
     root: &Path,
     cmds: &[String],
     reuse: bool,
@@ -3931,7 +3972,7 @@ fn run_cargo_groups_on(
                 },
                 |from| {
                     let changed = deltas.borrow_mut().remove(from)?;
-                    cleared_preflights(root, &changed, &canon)
+                    cleared_preflights(admission, root, &changed, &canon)
                 },
             )
         }),
@@ -4306,12 +4347,13 @@ fn tree_delta(root: &Path, from: &str, to: &str) -> Option<Vec<String>> {
 /// it does not know is never cleared. None when the selection fails, which
 /// clears nothing.
 fn cleared_preflights(
+    admission: &allocation::Alloc,
     root: &Path,
     changed: &[String],
     canon: &impl Fn(&str) -> String,
 ) -> Option<std::collections::HashSet<String>> {
-    let known = cargo_test_cmds_all(root).ok()?;
-    let owed: std::collections::HashSet<String> = cargo_test_cmds(root, changed)
+    let known = cargo_test_cmds_all(admission, root).ok()?;
+    let owed: std::collections::HashSet<String> = cargo_test_cmds(admission, root, changed)
         .ok()?
         .iter()
         .map(|c| canon(c))
@@ -6215,8 +6257,12 @@ const WORKSPACE_EXEMPT: &[(&str, &[&str])] = &[(
 /// the rule does not recognise — shared recipe machinery, a crate-leg builder
 /// source, `engine/`, an unmapped path, a `..`, an empty diff — takes the whole
 /// list, so every unknown fails safe.
-fn cargo_test_cmds(root: &Path, changed: &[String]) -> Result<Vec<String>, String> {
-    let all = cargo_test_cmds_all(root)?;
+fn cargo_test_cmds(
+    admission: &allocation::Alloc,
+    root: &Path,
+    changed: &[String],
+) -> Result<Vec<String>, String> {
+    let all = cargo_test_cmds_all(admission, root)?;
     let roster = discover_gate_crates(root)?;
     // A documentation-only path must not broaden a mixed code diff either.
     let active = mapped_paths(root, &roster, changed);
@@ -6599,10 +6645,10 @@ fn cmd_manifest_crate(cmd: &str) -> Option<&str> {
 /// be two hand-written copies of one crate set that drift apart — which is what
 /// `every_crate_the_preflight_tests_has_its_lock_guarded` and its reverse were
 /// written to catch after `td-install` landed guarded but uncompiled.
-fn cargo_test_cmds_all(root: &Path) -> Result<Vec<String>, String> {
+fn cargo_test_cmds_all(admission: &allocation::Alloc, root: &Path) -> Result<Vec<String>, String> {
     let crates = discover_gate_crates(root)?;
     let mut out = vec![
-        format_check_cmd()?,
+        gate_command(admission, false)?,
         "cargo test --frozen --workspace".to_string(),
     ];
     for k in &crates {
@@ -6950,7 +6996,12 @@ pub(crate) fn gate_crate_names(root: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
-fn run_preflight(root: &Path, name: &str, changed: &[String]) -> i32 {
+fn run_preflight(
+    admission: &allocation::Alloc,
+    root: &Path,
+    name: &str,
+    changed: &[String],
+) -> i32 {
     if matches!(name, "cargo-test" | "net-test") {
         if let Err(e) = crate::allocation_guard::check(root) {
             eprintln!("affected-checks: {e}");
@@ -7003,7 +7054,7 @@ fn run_preflight(root: &Path, name: &str, changed: &[String]) -> i32 {
             // `#[ignore]`d so the git-less sandbox gate stays honest, and run
             // HERE through the `test-args` it declares — this preflight is
             // their only tier.
-            let cmds = match cargo_test_cmds(root, changed) {
+            let cmds = match cargo_test_cmds(admission, root, changed) {
                 Ok(cmds) => cmds,
                 Err(e) => {
                     eprintln!("affected-checks: {e}");
@@ -7019,9 +7070,9 @@ fn run_preflight(root: &Path, name: &str, changed: &[String]) -> i32 {
                     return 1;
                 }
             }
-            run_cargo_groups(root, &cmds)
+            run_cargo_groups(admission, root, &cmds)
         }
-        "net-test" => match net_test_cmd() {
+        "net-test" => match gate_command(admission, true) {
             Ok(cmd) => run_shell(root, &cmd),
             Err(e) => {
                 eprintln!("affected-checks: {e}");
@@ -7031,7 +7082,7 @@ fn run_preflight(root: &Path, name: &str, changed: &[String]) -> i32 {
         // The dispatcher's own self-test — run IN-PROCESS (the shell oracle is gone,
         // and this binary IS the dispatcher), so no `td-builder` re-resolution.
         "affected-self-test" => {
-            let failures = run_self_test(root);
+            let failures = run_self_test(admission, root);
             for f in &failures {
                 eprintln!("FAIL: {f}");
             }
@@ -7083,6 +7134,7 @@ pub(crate) enum RunOutcome {
 /// With deferral enabled, leave nonempty execution to the shared check host.
 /// Empty selections and query failures finish locally with their real status.
 pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> RunOutcome {
+    let admission = &allocation::Alloc::UNLIMITED;
     let mut base = "origin/main".to_string();
     let mut run = false;
     let mut committed_only = false;
@@ -7125,7 +7177,7 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
     }
 
     if self_test {
-        let failures = run_self_test(root);
+        let failures = run_self_test(admission, root);
         for f in &failures {
             eprintln!("FAIL: {f}");
         }
@@ -7229,7 +7281,10 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
         base: &base,
         merge_base: &merge_base,
     };
-    print!("{}", format_output(root, &header, &changed, &sel, run));
+    print!(
+        "{}",
+        format_output(admission, root, &header, &changed, &sel, run)
+    );
 
     if !run {
         return RunOutcome::Complete(0);
@@ -7241,7 +7296,7 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
 
     // --- execute ---
     for pre in &sel.preflights {
-        let code = run_preflight(root, pre, &changed);
+        let code = run_preflight(admission, root, pre, &changed);
         if code != 0 {
             return RunOutcome::Complete(code as u8);
         }
@@ -7294,6 +7349,21 @@ mod tests {
     }
 
     use super::*;
+    fn preflight_cmd(root: &Path, name: &str, changed: &[String]) -> Option<String> {
+        super::preflight_cmd(&allocation::Alloc::UNLIMITED, root, name, changed)
+    }
+
+    fn cargo_test_cmds_all(root: &Path) -> Result<Vec<String>, String> {
+        super::cargo_test_cmds_all(&allocation::Alloc::UNLIMITED, root)
+    }
+
+    fn cargo_test_cmds(root: &Path, changed: &[String]) -> Result<Vec<String>, String> {
+        super::cargo_test_cmds(&allocation::Alloc::UNLIMITED, root, changed)
+    }
+
+    fn path_output(root: &Path, path: &str) -> String {
+        super::path_output(&allocation::Alloc::UNLIMITED, root, path)
+    }
 
     #[test]
     fn ready_defers_every_nonempty_selection_before_execution() {
@@ -7497,7 +7567,7 @@ mod tests {
     fn self_test_passes_against_repo() {
         let root = repo_root();
         require_gate_defs(&root);
-        let failures = run_self_test(&root);
+        let failures = run_self_test(&allocation::Alloc::UNLIMITED, &root);
         assert!(failures.is_empty(), "self-test failures: {failures:#?}");
     }
 
@@ -10334,8 +10404,36 @@ mod tests {
         }
     }
 
-    /// One format check, first, in the host preflight and td-net's; none in
-    /// gate 325, whose toolchain need not have rustfmt.
+    #[test]
+    fn gate_commands_reserve_once_and_quote_the_whole_executable() {
+        allocation::with_reservation_limit(0, || {
+            let path = Path::new("/tools/td builder");
+            let cases = [(false, "'/tools/td builder' gate-crates fmt --all"), (true, "'/tools/td builder' gate-crates fmt --all && '/tools/td builder' gate-crates net-test")];
+            for (net, expected) in cases {
+                assert!(render_gate_command(&allocation::Alloc::new(0), path, net)
+                    .unwrap_err()
+                    .is_empty());
+                assert_eq!(
+                    render_gate_command(&allocation::Alloc::new(1), path, net).unwrap(),
+                    expected
+                );
+            }
+            use std::os::unix::ffi::OsStrExt;
+            for path in [
+                Path::new("/invalid/it's"),
+                Path::new(std::ffi::OsStr::from_bytes(b"/\xff")),
+            ] {
+                assert!(render_gate_command(&allocation::Alloc::new(0), path, true)
+                    .unwrap_err()
+                    .is_empty());
+                assert!(render_gate_command(&allocation::Alloc::new(1), path, true)
+                    .unwrap_err()
+                    .contains("shell-quoted"));
+            }
+        });
+    }
+
+    /// Both preflights start with format. Gate 325's toolchain may lack rustfmt.
     #[test]
     fn the_format_check_runs_first_and_host_side_only() {
         let root = repo_root();
@@ -10343,10 +10441,12 @@ mod tests {
             eprintln!("SKIP: no roster crates (builder-only sandbox)");
             return;
         };
-        let fmt = format_check_cmd().unwrap();
+        let fmt = gate_command(&allocation::Alloc::UNLIMITED, false).unwrap();
         assert_eq!(cmds.first(), Some(&fmt));
         assert_eq!(cmds.iter().filter(|c| **c == fmt).count(), 1);
-        assert!(net_test_cmd().unwrap().starts_with(&format!("{fmt} && ")));
+        assert!(gate_command(&allocation::Alloc::UNLIMITED, true)
+            .unwrap()
+            .starts_with(&format!("{fmt} && ")));
         assert!(!gate_cargo_cmds(&root)
             .unwrap()
             .iter()
@@ -12361,7 +12461,13 @@ mod tests {
             Some(vec![probe.to_string()])
         );
         let canon = canonical_preflight();
-        let cleared = cleared_preflights(&root, &[probe.to_string()], &canon).unwrap();
+        let cleared = cleared_preflights(
+            &allocation::Alloc::UNLIMITED,
+            &root,
+            &[probe.to_string()],
+            &canon,
+        )
+        .unwrap();
         let known: std::collections::HashSet<String> = cargo_test_cmds_all(&root)
             .unwrap()
             .iter()
@@ -12386,8 +12492,9 @@ mod tests {
 
         // A path the rule does not recognise owes everything.
         let stray = with("td-preflight-probe.txt", b"stray\n");
-        let stray = tree_delta(&root, &base, &stray)
-            .and_then(|changed| cleared_preflights(&root, &changed, &canon));
+        let stray = tree_delta(&root, &base, &stray).and_then(|changed| {
+            cleared_preflights(&allocation::Alloc::UNLIMITED, &root, &changed, &canon)
+        });
         assert!(stray.is_none_or(|cleared| cleared.is_empty()));
         assert_eq!(tree_delta(&root, "--output=x", &base), None);
     }

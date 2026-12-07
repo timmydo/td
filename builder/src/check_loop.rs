@@ -442,7 +442,13 @@ fn host_net_applet(root: &Path, applet: &str, deadline: Option<Instant>) -> Opti
     if let Some(deployed) = crate::host_bin::deployed_net_applet(root, applet) {
         return Some(deployed);
     }
-    let td_net = host_cargo_bin(root, "net", "td-net", deadline)?;
+    let td_net = host_cargo_bin(
+        &td_engine::allocation::Alloc::UNLIMITED,
+        root,
+        "net",
+        "td-net",
+        deadline,
+    )?;
     let link = td_net.with_file_name(applet);
     if link == td_net {
         return Some(link);

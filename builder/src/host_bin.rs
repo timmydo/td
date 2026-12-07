@@ -172,18 +172,38 @@ pub(crate) fn prepare_native_vendor(root: &Path) -> Result<PathBuf, String> {
 }
 
 /// Point Cargo only at the sources reconstructed from td-net's locked archives.
-pub(crate) fn configure_net_vendor(root: &Path, cargo: &mut Command) -> Result<(), String> {
+pub(crate) fn configure_net_vendor(
+    admission: &td_engine::allocation::Alloc,
+    root: &Path,
+    cargo: &mut Command,
+) -> Result<(), String> {
     let sources = prepare_native_vendor(root)?.canonicalize().map_err(|e| {
-        td_engine::allocation::format(format_args!("resolve native vendor: {e}"))
+        td_engine::allocation::format_in(admission, format_args!("resolve native vendor: {e}"))
             .unwrap_or_default()
     })?;
-    let path = sources.to_str().ok_or("native vendor path is not UTF-8")?;
-    let directory =
-        td_engine::json::Json::Str(td_engine::allocation::string(path).map_err(|_| String::new())?)
-            .to_json_string();
-    let config =
-        td_engine::allocation::format(format_args!("source.td-vendor.directory={directory}"))
-            .map_err(|_| String::new())?;
+    configure_sources(admission, &sources, cargo)
+}
+
+fn configure_sources(
+    admission: &td_engine::allocation::Alloc,
+    sources: &Path,
+    cargo: &mut Command,
+) -> Result<(), String> {
+    let path = sources.to_str().ok_or_else(|| {
+        td_engine::allocation::string_in(admission, "native vendor path is not UTF-8")
+            .unwrap_or_default()
+    })?;
+    let quoted = td_engine::json::Quoted(path);
+    const PREFIX: &str = "source.td-vendor.directory=";
+    let length = quoted
+        .encoded_len()
+        .and_then(|n| n.checked_add(PREFIX.len()))
+        .ok_or_else(String::new)?;
+    let mut config = String::new();
+    td_engine::allocation::reserve_string_in(admission, &mut config, length)
+        .map_err(|_| String::new())?;
+    td_engine::allocation::write_fmt_in(admission, &mut config, format_args!("{PREFIX}{quoted}"))
+        .map_err(|_| String::new())?;
     cargo.args([
         "--config",
         "source.crates-io.replace-with=\"td-vendor\"",
@@ -256,6 +276,7 @@ fn prepare_vendor(root: &Path, prepared: NativeVendor) -> Result<PathBuf, String
 /// precedence over plain CC/AR. Failure is reported before the caller's existing
 /// fallback; a dynamically linked helper is never returned.
 pub(crate) fn host_cargo_bin(
+    admission: &td_engine::allocation::Alloc,
     root: &Path,
     dir: &str,
     bin: &str,
@@ -353,7 +374,7 @@ pub(crate) fn host_cargo_bin(
         .stdin(Stdio::null());
     if penv.native_td {
         command.args(["--offline", "--frozen"]);
-        if let Err(e) = configure_net_vendor(root, &mut command) {
+        if let Err(e) = configure_net_vendor(admission, root, &mut command) {
             eprintln!("td-builder check: static {bin}: {e}");
             return None;
         }
@@ -400,7 +421,15 @@ pub(crate) fn host_cargo_bin(
 pub(crate) fn host_td_net(root: &Path) -> Option<PathBuf> {
     deployed_net_applet(root, "td-feed")
         .and_then(|applet| applet.canonicalize().ok())
-        .or_else(|| host_cargo_bin(root, "net", "td-net", None))
+        .or_else(|| {
+            host_cargo_bin(
+                &td_engine::allocation::Alloc::UNLIMITED,
+                root,
+                "net",
+                "td-net",
+                None,
+            )
+        })
 }
 
 /// The deployed td-net applet `name` on a td host: `host_cargo_bin` asks for
@@ -600,13 +629,15 @@ mod native_vendor_tests {
         )
         .unwrap();
 
-        let output = crate::affected::net_test_cargo(&root, true)
-            .unwrap()
-            .env("CARGO_HOME", root.join("cargo-home"))
-            .env("CARGO_TARGET_DIR", root.join("target"))
-            .env("TD_TEST_TRUSTED_ROOT", "overridden")
-            .output()
-            .unwrap();
+        let output = td_engine::allocation::with_reservation_limit(0, || {
+            crate::affected::net_test_cargo(&td_engine::allocation::Alloc::UNLIMITED, &root, true)
+        })
+        .unwrap()
+        .env("CARGO_HOME", root.join("cargo-home"))
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env("TD_TEST_TRUSTED_ROOT", "overridden")
+        .output()
+        .unwrap();
         assert!(
             output.status.success(),
             "{}",
@@ -619,10 +650,52 @@ mod native_vendor_tests {
             b"corrupt",
         )
         .unwrap();
-        assert!(crate::affected::net_test_cargo(&root, true)
-            .unwrap_err()
-            .contains("committed-lock"));
-        assert!(crate::affected::net_test_cargo(&root, false).is_ok());
+        assert!(crate::affected::net_test_cargo(
+            &td_engine::allocation::Alloc::UNLIMITED,
+            &root,
+            true
+        )
+        .unwrap_err()
+        .contains("committed-lock"));
+        assert!(crate::affected::net_test_cargo(
+            &td_engine::allocation::Alloc::UNLIMITED,
+            &root,
+            false
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn refused_vendor_quoting_leaves_the_command_untouched() {
+        use td_engine::allocation::{self, Alloc};
+        allocation::with_reservation_limit(0, || {
+            let path = Path::new("/cache/a' \"quoted\"\\dir\t\u{e}/é");
+            use std::os::unix::ffi::OsStrExt;
+            let mut cmd = Command::new("cargo");
+            cmd.arg("test");
+            assert!(configure_sources(&Alloc::new(0), path, &mut cmd)
+                .unwrap_err()
+                .is_empty());
+            let invalid = Path::new(std::ffi::OsStr::from_bytes(b"/\xff"));
+            for (limit, expected) in [(0, ""), (1, "native vendor path is not UTF-8")] {
+                assert_eq!(
+                    configure_sources(&Alloc::new(limit), invalid, &mut cmd).unwrap_err(),
+                    expected
+                );
+                assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["test"]);
+            }
+            configure_sources(&Alloc::new(1), path, &mut cmd).unwrap();
+            assert_eq!(
+                cmd.get_args().collect::<Vec<_>>(),
+                [
+                    "test",
+                    "--config",
+                    "source.crates-io.replace-with=\"td-vendor\"",
+                    "--config",
+                    r#"source.td-vendor.directory="/cache/a' \"quoted\"\\dir\t\u000e/é""#,
+                ]
+            );
+        });
     }
 
     #[test]

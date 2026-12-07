@@ -4,7 +4,7 @@ builder/build.rs	allocation-macro	8
 builder/build.rs	unchecked-growth-or-clone	7
 builder/src/affected.rs	allocating-constructor	1
 builder/src/affected.rs	allocating-conversion	133
-builder/src/affected.rs	allocation-macro	156
+builder/src/affected.rs	allocation-macro	155
 builder/src/affected.rs	heap-owner	2
 builder/src/affected.rs	unchecked-growth-or-clone	126
 builder/src/affected/source_reads.rs	allocating-conversion	13
@@ -262,8 +262,8 @@ engine/src/iso9660.rs	allocating-conversion	2
 engine/src/iso9660.rs	allocation-macro	12
 engine/src/iso9660.rs	unchecked-growth-or-clone	11
 engine/src/json.rs	allocating-conversion	4
-engine/src/json.rs	allocation-macro	6
-engine/src/json.rs	unchecked-growth-or-clone	34
+engine/src/json.rs	allocation-macro	5
+engine/src/json.rs	unchecked-growth-or-clone	23
 engine/src/launcher.rs	allocating-conversion	18
 engine/src/launcher.rs	allocation-macro	28
 engine/src/launcher.rs	unchecked-growth-or-clone	9

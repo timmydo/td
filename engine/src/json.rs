@@ -101,22 +101,55 @@ impl Json {
     }
 }
 
-fn write_json_string(s: &str, out: &mut String) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
+/// A borrowed string in canonical JSON quoting.
+pub struct Quoted<'a>(pub &'a str);
+
+impl Quoted<'_> {
+    pub fn encoded_len(&self) -> Option<usize> {
+        self.0.bytes().try_fold(2usize, |len, byte| {
+            len.checked_add(match byte {
+                b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
+                0..32 => 6,
+                _ => 1,
+            })
+        })
     }
-    out.push('"');
+}
+
+impl std::fmt::Display for Quoted<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("\"")?;
+        let mut remaining = self.0;
+        while let Some(i) = remaining.find(|c: char| c == '"' || c == '\\' || c < ' ') {
+            let (plain, tail) = remaining.split_at_checked(i).ok_or(std::fmt::Error)?;
+            if !plain.is_empty() {
+                out.write_str(plain)?;
+            }
+            let mut chars = tail.chars();
+            let c = chars.next().ok_or(std::fmt::Error)?;
+            match c {
+                '"' => out.write_str("\\\"")?,
+                '\\' => out.write_str("\\\\")?,
+                '\n' => out.write_str("\\n")?,
+                '\r' => out.write_str("\\r")?,
+                '\t' => out.write_str("\\t")?,
+                '\u{08}' => out.write_str("\\b")?,
+                '\u{0c}' => out.write_str("\\f")?,
+                other => write!(out, "\\u{:04x}", other as u32)?,
+            }
+            remaining = chars.as_str();
+        }
+        if !remaining.is_empty() {
+            out.write_str(remaining)?;
+        }
+        out.write_str("\"")
+    }
+}
+
+fn write_json_string(text: &str, out: &mut String) {
+    use std::fmt::Write;
+    // String's formatter accepts every fragment.
+    let _ = write!(out, "{}", Quoted(text));
 }
 
 /// True iff `lex` is a well-formed JSON number (RFC 8259):
@@ -406,6 +439,24 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_quotes_cover_escape_classes_and_utf8_boundaries() {
+        use std::io::Write;
+        for (input, expected) in [
+            ("", "\"\""),
+            ("\"\\\n\r\t\u{8}\u{c}", r#""\"\\\n\r\t\b\f""#),
+            ("\0é\u{e} \u{1f}", r#""\u0000é\u000e \u001f""#),
+        ] {
+            let quoted = Quoted(input);
+            let mut storage = [0; 64];
+            assert_eq!(quoted.encoded_len(), Some(expected.len()));
+            let mut out = std::io::Cursor::new(storage.as_mut_slice());
+            write!(out, "{quoted}").unwrap();
+            let used = out.position() as usize;
+            assert_eq!(storage.get(..used), Some(expected.as_bytes()));
+        }
+    }
 
     // --- canonical writer (recipe surface) ---
     #[test]
