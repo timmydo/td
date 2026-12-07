@@ -51,8 +51,8 @@ struct Options {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Parsed<'a> {
-    Run(Options, Vec<&'a str>),
+enum Parsed {
+    Run(Options),
     Help,
     Version,
 }
@@ -65,27 +65,55 @@ enum Failure {
 }
 
 pub fn run(args: &[String]) -> Result<u8, String> {
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-    let (options, operands) = match parse(args)? {
-        Parsed::Run(options, operands) => (options, operands),
-        Parsed::Help => return Ok(u8::from(writeln!(out, "{USAGE}").is_err())),
-        Parsed::Version => return Ok(u8::from(writeln!(out, "{VERSION}").is_err())),
-    };
-    let stderr = io::stderr();
-    Ok(sum(options, &operands, &mut out, &mut stderr.lock()))
+    let admission = crate::allocation::Alloc::UNLIMITED;
+    Ok(run_in(
+        &admission,
+        args,
+        &mut io::stdout().lock(),
+        &mut io::stderr().lock(),
+    ))
+}
+
+fn run_in(
+    admission: &impl crate::allocation::Reservations,
+    args: &[String],
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    match parse(args) {
+        Ok(Parsed::Run(options)) => sum(admission, options, operands(args), out, err),
+        Ok(Parsed::Help) => u8::from(writeln!(out, "{USAGE}").is_err()),
+        Ok(Parsed::Version) => u8::from(writeln!(out, "{VERSION}").is_err()),
+        Err(message) => {
+            report(err, &[], format_args!("{message}"));
+            1
+        }
+    }
 }
 
 /// Every operand's line or check, and the status.
-fn sum(options: Options, operands: &[&str], out: &mut impl Write, err: &mut impl Write) -> u8 {
-    let stdin = ["-"];
-    let operands = if operands.is_empty() {
-        &stdin[..]
+fn sum<'a>(
+    admission: &impl crate::allocation::Reservations,
+    options: Options,
+    operands: impl Iterator<Item = &'a str>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let mut operands = operands.peekable();
+    let stdin = operands.peek().is_none().then_some("-");
+    let mut line = if options.check {
+        match crate::allocation::filled_vec(admission, MAX_LINE, 0) {
+            Ok(line) => line,
+            Err(_) => {
+                report(err, &[], format_args!("out of memory"));
+                return 1;
+            }
+        }
     } else {
-        operands
+        Vec::new()
     };
     let mut status = 0u8;
-    for operand in operands {
+    for operand in stdin.into_iter().chain(operands) {
         if operand.contains(char::REPLACEMENT_CHARACTER) {
             report(
                 err,
@@ -96,7 +124,7 @@ fn sum(options: Options, operands: &[&str], out: &mut impl Write, err: &mut impl
             continue;
         }
         let result = if options.check {
-            check(operand, options, out, err)
+            check(&mut line, operand, options, out, err)
         } else {
             digest_line(operand, options.binary, out)
         };
@@ -131,20 +159,31 @@ fn output_failed(options: Options, status: u8, error: &io::Error, err: &mut impl
 
 /// The options and operands. Options may follow operands; `--` ends them,
 /// and `-` is an operand.
-fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
-    let oom = |_| message("out of memory");
+fn operands(args: &[String]) -> impl Iterator<Item = &str> {
+    let mut ended = false;
+    args.iter().map(String::as_str).filter(move |&arg| {
+        if ended || !option(arg) {
+            return true;
+        }
+        ended = arg == "--";
+        false
+    })
+}
+
+fn option(arg: &str) -> bool {
+    arg.starts_with('-') && arg != "-"
+}
+
+fn parse(args: &[String]) -> Result<Parsed, &'static str> {
     let mut options = Options::default();
     let mut mode = false;
-    let mut operands = crate::allocation::with_capacity(args.len()).map_err(oom)?;
-    let mut ended = false;
-    for arg in args {
-        let arg = arg.as_str();
-        if ended || arg == "-" || !arg.starts_with('-') {
-            crate::allocation::push(&mut operands, arg).map_err(oom)?;
-            continue;
-        }
+    for arg in args
+        .iter()
+        .map(String::as_str)
+        .take_while(|&arg| arg != "--")
+        .filter(|&arg| option(arg))
+    {
         match arg {
-            "--" => ended = true,
             "--check" => options.check = true,
             "--binary" | "--text" => {
                 options.binary = arg == "--binary";
@@ -157,7 +196,7 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
             "--ignore-missing" => options.ignore_missing = true,
             "--help" => return Ok(Parsed::Help),
             "--version" => return Ok(Parsed::Version),
-            long if long.starts_with("--") => return Err(message(USAGE)),
+            long if long.starts_with("--") => return Err(USAGE),
             short => {
                 for flag in short.bytes().skip(1) {
                     match flag {
@@ -167,23 +206,21 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
                             mode = true;
                         }
                         b'w' => options.warn = true,
-                        _ => return Err(message(USAGE)),
+                        _ => return Err(USAGE),
                     }
                 }
             }
         }
     }
     if mode && options.check {
-        return Err(message(
-            "the --binary and --text options are meaningless when verifying checksums",
-        ));
+        return Err("the --binary and --text options are meaningless when verifying checksums");
     }
     let check_only =
         options.quiet || options.status || options.warn || options.strict || options.ignore_missing;
     if check_only && !options.check {
-        return Err(message(USAGE));
+        return Err(USAGE);
     }
-    Ok(Parsed::Run(options, operands))
+    Ok(Parsed::Run(options))
 }
 
 /// Hash `name`, `-` being standard input, and write its line.
@@ -261,12 +298,12 @@ fn write_escaped(name: &[u8], out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
-fn trim_blanks(line: &[u8]) -> &[u8] {
+fn trim_blanks(line: &mut [u8]) -> &mut [u8] {
     let blanks = line
         .iter()
         .take_while(|byte| matches!(byte, b' ' | b'\t'))
         .count();
-    line.get(blanks..).unwrap_or_default()
+    line.get_mut(blanks..).unwrap_or_default()
 }
 
 /// Exactly 64 hex digits, either case, as the digest they spell.
@@ -290,22 +327,21 @@ fn nibble(digit: u8) -> Option<u8> {
     }
 }
 
-/// What a check line asks, its leading blanks taken: the digest it states
-/// and the name, unescaped into `name`. None for a line that is not one.
-fn parse_line(line: &[u8], name: &mut Vec<u8>) -> Option<[u8; 32]> {
-    name.clear();
-    let (escaped, line) = match line.strip_prefix(b"\\") {
-        Some(rest) => (true, rest),
-        None => (false, line),
+/// Decode the name in the reusable check-line buffer. Each escape shrinks.
+fn parse_line(line: &mut [u8]) -> Option<([u8; 32], &[u8])> {
+    let (escaped, line) = match line {
+        [b'\\', rest @ ..] => (true, rest),
+        rest => (false, rest),
     };
-    let (digest, raw) = if let Some(tagged) = line.strip_prefix(TAG) {
+    let (digest, raw) = if line.starts_with(TAG) {
+        let tagged = line.get_mut(TAG.len()..)?;
         let at = tagged
             .windows(TAG_DIGEST.len())
             .rposition(|window| window == TAG_DIGEST)?;
-        let digits = tagged.get(at + TAG_DIGEST.len()..)?;
-        (digest_of(digits)?, tagged.get(..at)?)
+        let (raw, suffix) = tagged.split_at_mut_checked(at)?;
+        (digest_of(suffix.strip_prefix(TAG_DIGEST)?)?, raw)
     } else {
-        let (digits, rest) = line.split_at_checked(64)?;
+        let (digits, rest) = line.split_at_mut_checked(64)?;
         let raw = match rest {
             [b' ' | b'\t', b' ' | b'*', raw @ ..] | [b' ' | b'\t', raw @ ..] => raw,
             _ => return None,
@@ -315,36 +351,46 @@ fn parse_line(line: &[u8], name: &mut Vec<u8>) -> Option<[u8; 32]> {
     if raw.is_empty() {
         return None;
     }
-    let mut bytes = raw.iter();
-    while let Some(&byte) = bytes.next() {
-        let byte = match (escaped, byte) {
-            (true, b'\\') => match bytes.next()? {
+    if !escaped {
+        return Some((digest, raw));
+    }
+    let mut read = 0;
+    let mut written = 0;
+    while let Some(&byte) = raw.get(read) {
+        read += 1;
+        let decoded = if byte == b'\\' {
+            let next = *raw.get(read)?;
+            read += 1;
+            match next {
                 b'\\' => b'\\',
                 b'n' => b'\n',
                 b'r' => b'\r',
                 _ => return None,
-            },
-            (_, byte) => byte,
+            }
+        } else {
+            byte
         };
-        crate::allocation::push(name, byte).ok()?;
+        *raw.get_mut(written)? = decoded;
+        written += 1;
     }
-    Some(digest)
+    Some((digest, raw.get(..written)?))
 }
 
 /// Check each line of `list`, `-` being standard input: `NAME: OK` or
 /// `NAME: FAILED`, as `options` allow, and 1 for any mismatch, unreadable
 /// file, or a list with no line to check.
 fn check(
+    line: &mut [u8],
     list: &str,
     options: Options,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<u8, Failure> {
     if list == "-" {
-        check_reader(list, true, io::stdin().lock(), options, out, err)
+        check_reader(line, list, true, io::stdin().lock(), options, out, err)
     } else {
         let file = File::open(list).map_err(Failure::Operand)?;
-        check_reader(list, false, file, options, out, err)
+        check_reader(line, list, false, file, options, out, err)
     }
 }
 
@@ -362,11 +408,11 @@ struct Checker<'a> {
     /// The list is standard input, so a `-` in it names nothing to hash.
     from_stdin: bool,
     options: Options,
-    name: Vec<u8>,
     tally: Tally,
 }
 
 fn check_reader(
+    line: &mut [u8],
     list: &str,
     from_stdin: bool,
     mut reader: impl Read,
@@ -374,13 +420,11 @@ fn check_reader(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<u8, Failure> {
-    let oom = |_| Failure::Operand(io::Error::from(io::ErrorKind::OutOfMemory));
-    let mut line: Vec<u8> = crate::allocation::with_capacity(MAX_LINE).map_err(oom)?;
+    let mut used = 0;
     let mut checker = Checker {
         list,
         from_stdin,
         options,
-        name: crate::allocation::with_capacity(MAX_LINE).map_err(oom)?,
         tally: Tally::default(),
     };
     let mut chunk = [0u8; CHUNK];
@@ -396,23 +440,30 @@ fn check_reader(
         let mut pieces = data.split(|byte| *byte == b'\n').peekable();
         while let Some(piece) = pieces.next() {
             let complete = pieces.peek().is_some() || read == 0;
-            let room = MAX_LINE.saturating_sub(line.len());
-            if piece.len() > room {
-                overlong = true;
+            let dest = line.get_mut(used..).unwrap_or_default();
+            let count = piece.len().min(dest.len());
+            overlong |= count < piece.len();
+            if let (Some(dst), Some(src)) = (dest.get_mut(..count), piece.get(..count)) {
+                dst.copy_from_slice(src);
+                used += count;
             }
-            let kept = piece.get(..room.min(piece.len())).unwrap_or_default();
-            crate::allocation::extend_from_slice(&mut line, kept).map_err(oom)?;
             if !complete {
                 continue;
             }
-            if !(read == 0 && line.is_empty()) {
+            if read != 0 || used != 0 {
                 number += 1;
-                let text = line.strip_suffix(b"\r").unwrap_or(&line);
+                let text = line.get_mut(..used).unwrap_or_default();
+                let len = if text.last() == Some(&b'\r') {
+                    used - 1
+                } else {
+                    used
+                };
+                let text = text.get_mut(..len).unwrap_or_default();
                 checker
                     .line(text, number, overlong, out, err)
                     .map_err(Failure::Output)?;
             }
-            line.clear();
+            used = 0;
             overlong = false;
         }
         if read == 0 {
@@ -425,7 +476,7 @@ fn check_reader(
 impl Checker<'_> {
     fn line(
         &mut self,
-        line: &[u8],
+        line: &mut [u8],
         number: u64,
         overlong: bool,
         out: &mut impl Write,
@@ -449,17 +500,17 @@ impl Checker<'_> {
             }
             return Ok(());
         }
-        let Some(expected) = parse_line(line, &mut self.name) else {
+        let Some((expected, name)) = parse_line(line) else {
             self.improper(number, err);
             return Ok(());
         };
-        if self.from_stdin && self.name == b"-" {
+        if self.from_stdin && name == b"-" {
             self.improper(number, err);
             return Ok(());
         }
         self.tally.proper += 1;
         let quiet = self.options.quiet || self.options.status;
-        let verdict: &[u8] = match hash_path(&self.name) {
+        let verdict: &[u8] = match hash_path(name) {
             Ok(actual) if actual == expected => {
                 self.tally.verified += 1;
                 if quiet {
@@ -478,7 +529,7 @@ impl Checker<'_> {
             Err(e) => {
                 self.tally.unreadable += 1;
                 if !self.options.status {
-                    report(err, &[self.name.as_slice()], format_args!(": {e}"));
+                    report(err, &[name], format_args!(": {e}"));
                 }
                 b": FAILED open or read\n"
             }
@@ -487,11 +538,11 @@ impl Checker<'_> {
             return Ok(());
         }
         // coreutils escapes a status line's name only for a newline in it.
-        if self.name.contains(&b'\n') {
+        if name.contains(&b'\n') {
             out.write_all(b"\\")?;
-            write_escaped(&self.name, out)?;
+            write_escaped(name, out)?;
         } else {
-            out.write_all(&self.name)?;
+            out.write_all(name)?;
         }
         out.write_all(verdict)
     }
@@ -564,16 +615,12 @@ fn report(err: &mut impl Write, prefix: &[&[u8]], detail: fmt::Arguments<'_>) {
     let _ = err.write_all(b"\n");
 }
 
-/// An error message for `main`, or an empty one when even that cannot be
-/// allocated.
-fn message(text: &str) -> String {
-    crate::allocation::string(text).unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
     use super::*;
+
+    static ADMISSION: crate::allocation::Alloc = crate::allocation::Alloc::UNLIMITED;
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_string()).collect()
@@ -592,8 +639,16 @@ mod tests {
     /// Checks `list` as a file named `l`: the status, stdout and stderr.
     fn checked(list: &str, options: Options) -> (u8, String, String) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let status =
-            check_reader("l", false, list.as_bytes(), options, &mut out, &mut err).unwrap();
+        let status = check_reader(
+            &mut [0; MAX_LINE],
+            "l",
+            false,
+            list.as_bytes(),
+            options,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
         (
             status,
             String::from_utf8(out).unwrap(),
@@ -604,17 +659,17 @@ mod tests {
     #[test]
     fn options_may_follow_operands_until_double_dash() {
         let a = args(&["-c", "list", "--quiet", "-w"]);
-        let Parsed::Run(options, operands) = parse(&a).unwrap() else {
+        let Parsed::Run(options) = parse(&a).unwrap() else {
             panic!("not a run");
         };
         assert!(options.check && options.quiet && options.warn && !options.binary);
-        assert_eq!(operands, ["list"]);
+        assert_eq!(operands(&a).collect::<Vec<_>>(), ["list"]);
         let a = args(&["a", "-b", "--", "-c", "-"]);
-        let Parsed::Run(options, operands) = parse(&a).unwrap() else {
+        let Parsed::Run(options) = parse(&a).unwrap() else {
             panic!("not a run");
         };
         assert!(options.binary && !options.check);
-        assert_eq!(operands, ["a", "-c", "-"]);
+        assert_eq!(operands(&a).collect::<Vec<_>>(), ["a", "-c", "-"]);
         assert_eq!(parse(&args(&["x", "--help"])), Ok(Parsed::Help));
         assert_eq!(parse(&args(&["--version"])), Ok(Parsed::Version));
         for bad in [
@@ -675,11 +730,29 @@ mod tests {
             Err(Failure::Output(_))
         ));
         let mut err = Vec::new();
-        assert_eq!(sum(Options::default(), &[name], &mut Gone, &mut err), 0);
+        assert_eq!(
+            sum(
+                &ADMISSION,
+                Options::default(),
+                [name].into_iter(),
+                &mut Gone,
+                &mut err
+            ),
+            0
+        );
         let list = dir.join("list");
         std::fs::write(&list, format!("{ABC}  {name}\n")).unwrap();
         let list = list.to_str().unwrap();
-        assert_eq!(sum(check_options(), &[list], &mut Gone, &mut err), 1);
+        assert_eq!(
+            sum(
+                &ADMISSION,
+                check_options(),
+                [list].into_iter(),
+                &mut Gone,
+                &mut err
+            ),
+            1
+        );
         assert!(err.is_empty());
     }
 
@@ -695,7 +768,6 @@ mod tests {
 
     #[test]
     fn check_lines_parse_and_unescape() {
-        let mut name = Vec::new();
         for (line, want) in [
             (format!("{ABC}  a b"), &b"a b"[..]),
             (format!("{}  *x", ABC.to_uppercase()), b"*x"),
@@ -706,7 +778,8 @@ mod tests {
             (format!("SHA256 (a) = b) = {ABC}"), b"a) = b"),
             (format!("\\SHA256 (a\\nb) = {ABC}"), b"a\nb"),
         ] {
-            assert!(parse_line(line.as_bytes(), &mut name).is_some(), "{line:?}");
+            let mut bytes = line.as_bytes().to_vec();
+            let (_, name) = parse_line(&mut bytes).unwrap();
             assert_eq!(name, want, "{line:?}");
         }
         for bad in [
@@ -717,12 +790,76 @@ mod tests {
             format!("{}g  a", &ABC[..63]),
             format!("{}  a", &ABC[..62]),
             format!("\\{ABC}  a\\q"),
+            format!("\\{ABC}  a\\"),
             format!("SHA256 () = {ABC}"),
             format!("SHA256 (a) = {}", &ABC[..63]),
             format!("MD5 (a) = {ABC}"),
             String::from("garbage"),
         ] {
-            assert!(parse_line(bad.as_bytes(), &mut name).is_none(), "{bad:?}");
+            assert!(
+                parse_line(&mut bad.as_bytes().to_vec()).is_none(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn all_check_files_share_one_buffer_and_operands_are_borrowed() {
+        let dir = td_fs::TempDir::new("sha256sum-admission").unwrap();
+        let file = dir.path().join("a\\b\nc");
+        let list = dir.path().join("sums");
+        std::fs::write(&file, b"abc").unwrap();
+        let name = file
+            .to_str()
+            .unwrap()
+            .replace('\\', "\\\\")
+            .replace('\n', "\\n");
+        let lines = format!("\\{ABC}  {name}\n\\SHA256 ({name}) = {ABC}\n").repeat(5);
+        std::fs::write(&list, lines).unwrap();
+        let argv = args(&["-c", list.to_str().unwrap(), list.to_str().unwrap()]);
+        for attempts in 0..=1 {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let status = crate::allocation::with_reservation_limit(0, || {
+                run_in(
+                    &crate::allocation::Alloc::new(attempts),
+                    &argv,
+                    &mut out,
+                    &mut err,
+                )
+            });
+            if attempts == 0 {
+                assert_eq!(status, 1);
+                assert_eq!(err, b"sha256sum: out of memory\n");
+                assert!(out.is_empty());
+            } else {
+                assert_eq!(status, 0);
+                assert!(err.is_empty());
+                assert_eq!(out, format!("\\{name}: OK\n").repeat(20).as_bytes());
+            }
+        }
+        let quiet = args(&["-c", "--quiet", list.to_str().unwrap()]);
+        assert_eq!(
+            crate::allocation::with_reservation_limit(0, || run(&quiet)),
+            Ok(0)
+        );
+        for (option, code, message) in [
+            ("--help", 0, USAGE),
+            ("--version", 0, VERSION),
+            ("--bad", 1, USAGE),
+        ] {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(
+                run_in(
+                    &crate::allocation::Alloc::new(0),
+                    &args(&[name.as_str(), option]),
+                    &mut out,
+                    &mut err
+                ),
+                code
+            );
+            assert!(std::str::from_utf8(if code == 0 { &out } else { &err })
+                .unwrap()
+                .contains(message));
         }
     }
 
@@ -862,6 +999,7 @@ mod tests {
         let list = format!("{ABC}  -\n");
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let status = check_reader(
+            &mut [0; MAX_LINE],
             "-",
             true,
             list.as_bytes(),
