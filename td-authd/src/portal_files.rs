@@ -351,9 +351,11 @@ fn require_handoff_view(source: &File, parent: &File, options: &str) -> Result<(
 /// under its application home, as the portal's writable view: filesystem
 /// Firefox UID/GID maps to portal 991, so what the portal writes is
 /// Firefox's on disk and no other identity can read it.
-pub(crate) fn prepare_handoff() -> Result<(), String> {
+pub(crate) fn prepare_handoff(
+    admission: &dyn crate::allocation::Reservations,
+) -> Result<(), String> {
     launch::require_launch_startup()?;
-    let uid = application::admitted_uid("firefox")?;
+    let uid = application::admitted_uid(admission, "firefox")?;
     let root = directory(Path::new("/"), 0, true)?;
     let var = child(&root, "var", 0, true)?;
     let lib = child(&var, "lib", 0, true)?;

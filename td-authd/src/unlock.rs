@@ -552,7 +552,7 @@ impl Unlock {
             };
             let (said, said_end) = match crate::stderr_tail::Tail::pair() {
                 Ok(pair) => pair,
-                Err(reason) => return self.cleanup_failed(reason),
+                Err(reason) => return self.cleanup_failed(reason.into()),
             };
             // The temporary Command drops root's copy of the tail's child end.
             match cleanup(self.request.owner())

@@ -9376,10 +9376,10 @@ mod tests {
             .next()
             .unwrap();
         let admitted = launch
-            .find("let uid = admit(&LAUNCH, request.owner, &request.name)?;")
+            .find("let uid = admit(admission, &LAUNCH, request.owner, request.name)?;")
             .unwrap();
         let published = launch
-            .find("crate::grant_views::publish(Kind::Application, &request.name, uid)?;")
+            .find("crate::grant_views::publish(admission, Kind::Application, request.name, uid)?;")
             .unwrap();
         let exec = launch.find(".exec();").unwrap();
         assert!(admitted < published && published < exec);

@@ -25,20 +25,22 @@ const WAIT_STEP: Duration = Duration::from_millis(10);
 
 pub(crate) struct Tail {
     socket: UnixStream,
-    bytes: Vec<u8>,
+    bytes: [u8; TAIL_BYTES],
+    used: usize,
     eof: bool,
 }
 
 impl Tail {
     /// A tail and the child's end of it, to give the child as stderr.
-    pub(crate) fn pair() -> Result<(Self, OwnedFd), String> {
+    pub(crate) fn pair() -> Result<(Self, OwnedFd), &'static str> {
         let (root, child) = UnixStream::pair().map_err(|_| "create diagnostic channel")?;
         root.set_nonblocking(true)
             .and_then(|()| root.shutdown(Shutdown::Write))
             .map_err(|_| "create diagnostic channel")?;
         let tail = Self {
             socket: root,
-            bytes: Vec::with_capacity(TAIL_BYTES),
+            bytes: [0; TAIL_BYTES],
+            used: 0,
             eof: false,
         };
         Ok((tail, OwnedFd::from(child)))
@@ -53,7 +55,15 @@ impl Tail {
                 Ok(0) => self.eof = true,
                 Ok(count) => {
                     read += count;
-                    push(&mut self.bytes, buffer.get(..count).unwrap_or_default());
+                    let input = buffer
+                        .get(count.saturating_sub(TAIL_BYTES)..count)
+                        .unwrap_or_default();
+                    let kept = self.used.min(TAIL_BYTES - input.len());
+                    self.bytes.copy_within(self.used - kept..self.used, 0);
+                    self.used = kept + input.len();
+                    if let Some(space) = self.bytes.get_mut(kept..self.used) {
+                        space.copy_from_slice(input);
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -79,7 +89,7 @@ impl Tail {
     }
 
     pub(crate) fn last_line(&self) -> Option<String> {
-        last_line(&self.bytes)
+        last_line(self.bytes.get(..self.used).unwrap_or_default())
     }
 
     /// What a failure message adds for the child: its last line quoted as
@@ -89,6 +99,54 @@ impl Tail {
         self.last_line()
             .map(|line| format!(", saying \"{line}\""))
             .unwrap_or_default()
+    }
+
+    /// Append optional stderr without losing an already-admitted primary error.
+    pub(crate) fn append_said(
+        &mut self,
+        admission: &dyn crate::allocation::Reservations,
+        out: &mut String,
+    ) {
+        self.finish();
+        let mut storage = [0; TAIL_BYTES];
+        let mut cursor = io::Cursor::new(&mut storage[..]);
+        for chunk in self
+            .bytes
+            .get(..self.used)
+            .unwrap_or_default()
+            .utf8_chunks()
+        {
+            use std::io::Write;
+            if cursor.write_all(chunk.valid().as_bytes()).is_err()
+                || (!chunk.invalid().is_empty() && cursor.write_all(b"?").is_err())
+            {
+                return;
+            }
+        }
+        let used = cursor.position() as usize;
+        let Some(line) = storage
+            .get(..used)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(last_text)
+        else {
+            return;
+        };
+        if crate::allocation::reserve_string_in(admission, out, line.len() + ", saying \"\"".len())
+            .is_ok()
+        {
+            use std::fmt::Write;
+            let rendered = std::fmt::from_fn(|f| {
+                for c in line.chars() {
+                    f.write_char(shown(c, true))?;
+                }
+                Ok(())
+            });
+            let _ = crate::allocation::write_fmt_in(
+                admission,
+                out,
+                format_args!(", saying \"{rendered}\""),
+            );
+        }
     }
 
     /// Waits for `child` to exit, draining meanwhile so a child that writes
@@ -143,22 +201,31 @@ pub(crate) fn last_reason(tail: &[u8]) -> Option<String> {
 
 fn line(tail: &[u8], quoted: bool) -> Option<String> {
     let text = String::from_utf8_lossy(tail);
-    let line = text.trim_end().rsplit('\n').next()?.trim();
-    if line.is_empty() {
-        return None;
-    }
-    if line.starts_with(PANIC_NOTE) {
-        return Some("it panicked; the message is not kept".to_string());
-    }
     Some(
-        line.chars()
-            .map(|c| match c {
-                '"' if quoted => '?',
-                ' '..='~' => c,
-                _ => '?',
-            })
+        last_text(&text)?
+            .chars()
+            .map(|c| shown(c, quoted))
             .collect(),
     )
+}
+
+fn last_text(text: &str) -> Option<&str> {
+    let line = text.trim_end().rsplit('\n').next()?.trim();
+    if line.is_empty() {
+        None
+    } else if line.starts_with(PANIC_NOTE) {
+        Some("it panicked; the message is not kept")
+    } else {
+        Some(line)
+    }
+}
+
+fn shown(c: char, quoted: bool) -> char {
+    match c {
+        '"' if quoted => '?',
+        ' '..='~' => c,
+        _ => '?',
+    }
 }
 
 #[cfg(test)]
@@ -189,6 +256,19 @@ mod tests {
     }
 
     /// A panic's message may quote what the program held; it is not kept.
+    #[test]
+    fn refused_stderr_keeps_the_original_validator_error() {
+        let (mut tail, child) = Tail::pair().unwrap();
+        let mut child = UnixStream::from(child);
+        child.write_all(b"worker\nfinal \"\xff\"  \n").unwrap();
+        drop(child);
+        let mut primary = String::from("refused");
+        tail.append_said(&crate::allocation::Alloc::new(0), &mut primary);
+        assert_eq!(primary, "refused");
+        tail.append_said(&crate::allocation::Alloc::new(1), &mut primary);
+        assert_eq!(primary, "refused, saying \"final ???\"");
+    }
+
     #[test]
     fn a_panic_says_only_that_it_panicked() {
         let panic = b"thread 'main' panicked at src/app.rs:9:5:\n\

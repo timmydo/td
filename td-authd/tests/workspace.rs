@@ -1961,7 +1961,9 @@ fn the_intake_allocates_only_at_create_and_writes_grants_only_through_the_writer
         .unwrap();
     assert!(create.contains("Kind::Workspace => &application::ALLOCATE_WORKSPACE,"));
     assert!(create.contains("_ => &application::ALLOCATE_SANDBOX,"));
-    assert!(create.contains("application::admit(allocate, primary_account::UID, name)"));
+    assert!(
+        create.contains("application::admit(self.admission, allocate, primary_account::UID, name)")
+    );
     // A creation reads the sandbox's state and destroys nothing: it
     // neither deletes, clears nor empties, so it cannot go over a held
     // sandbox; the free `create` refuses one before allocating.

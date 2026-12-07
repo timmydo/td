@@ -226,11 +226,29 @@ fn an_executable_view_skips_a_source_on_a_noexec_mount() {
             "rw,nosuid,nodev,noexec,relatime",
         ),
     ];
-    executable_source(&mounts, 25).unwrap();
-    assert!(executable_source(&mounts, 26)
+    let zero = crate::allocation::Alloc::new(0);
+    executable_source(&zero, &mounts, 25).unwrap();
+    assert!(executable_source(&zero, &mounts, 27)
         .unwrap_err()
-        .contains("noexec"));
-    assert!(executable_source(&mounts, 27).is_err());
+        .is_empty());
+    assert!(
+        !crate::allocation::with_reservation_limit(0, || executable_source(
+            &crate::allocation::Alloc::UNLIMITED,
+            &mounts,
+            26
+        ))
+        .unwrap_err()
+        .is_empty()
+    );
+    assert!(executable_source(&zero, &mounts, 26)
+        .unwrap_err()
+        .is_empty());
+    assert!(
+        executable_source(&crate::allocation::Alloc::UNLIMITED, &mounts, 26)
+            .unwrap_err()
+            .contains("noexec")
+    );
+    assert!(executable_source(&crate::allocation::Alloc::UNLIMITED, &mounts, 27).is_err());
 
     let executable = |access, path: &str| Grant {
         executable: true,
@@ -269,7 +287,8 @@ fn views_are_published_only_for_the_kinds_own_uids() {
         (Kind::Application, 98304),
         (Kind::Application, 1000),
     ] {
-        let error = publish(kind, "default", uid).unwrap_err();
+        let error =
+            publish(&crate::allocation::Alloc::UNLIMITED, kind, "default", uid).unwrap_err();
         assert!(
             error.contains("of the launch's kind"),
             "{kind:?} {uid}: {error}"
@@ -757,7 +776,13 @@ fn a_workspaces_plan_publishes_td_agents_own_trees_only_for_it() {
         assert!(host.calls.iter().any(|call| call.starts_with("warn")));
     }
     // The table's publication takes no workspace: its views are its plan's.
-    let refused = publish(Kind::Workspace, "agent-1", 98304).unwrap_err();
+    let refused = publish(
+        &crate::allocation::Alloc::UNLIMITED,
+        Kind::Workspace,
+        "agent-1",
+        98304,
+    )
+    .unwrap_err();
     assert!(refused.contains("plan"), "{refused}");
 }
 

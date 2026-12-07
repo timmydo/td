@@ -215,16 +215,25 @@ fn view_options(options: &str, access: Access, executable: bool) -> bool {
 /// let it execute. Its view clears nothing, so a source on a noexec mount
 /// would give a view td-jail refuses as an executable grant, failing the
 /// launch; the row gets no view instead, as any refused source does.
-fn executable_source(mounts: &[MountRow], id: u64) -> Result<(), String> {
-    let mount = mounts
-        .iter()
-        .find(|row| row.id == id)
-        .ok_or("the granted directory's mount is not in the mount table")?;
+fn executable_source(
+    admission: &dyn crate::allocation::Reservations,
+    mounts: &[MountRow],
+    id: u64,
+) -> Result<(), String> {
+    let mount = mounts.iter().find(|row| row.id == id).ok_or_else(|| {
+        crate::message_in(
+            admission,
+            format_args!("the granted directory's mount is not in the mount table"),
+        )
+    })?;
     if mount.options.split(',').any(|option| option == "noexec") {
-        return Err(crate::message(format_args!(
-            "its mount at {} is noexec, and a sandbox's view of it must be executable",
-            mount.mountpoint.display()
-        )));
+        return Err(crate::message_in(
+            admission,
+            format_args!(
+                "its mount at {} is noexec, and a sandbox's view of it must be executable",
+                mount.mountpoint.display()
+            ),
+        ));
     }
     Ok(())
 }
@@ -425,6 +434,7 @@ fn reconcile<H: Host>(
 
 /// The system `reconcile` runs against for one account.
 struct Live<'a> {
+    admission: &'a dyn crate::allocation::Reservations,
     uid: u32,
     views: &'a File,
     home: &'a File,
@@ -444,7 +454,11 @@ impl Host for Live<'_> {
             return Ok(None);
         };
         if grant.executable {
-            executable_source(&mount_rows(&mount_table()?)?, mount_id(&source.file)?)?;
+            executable_source(
+                self.admission,
+                &mount_rows(&mount_table()?)?,
+                mount_id(&source.file)?,
+            )?;
         }
         Ok(Some((source.file, (source.device, source.inode))))
     }
@@ -500,14 +514,22 @@ impl Host for Live<'_> {
 /// line with its grant, which never fails the launch. Returns the table
 /// the views were published from, whose network row a workspace launch
 /// applies.
-pub(crate) fn publish(kind: Kind, name: &str, uid: u32) -> Result<Table, String> {
-    require_kind_uid(kind, uid)?;
+pub(crate) fn publish(
+    admission: &dyn crate::allocation::Reservations,
+    kind: Kind,
+    name: &str,
+    uid: u32,
+) -> Result<Table, String> {
+    require_kind_uid(admission, kind, uid)?;
     if kind == Kind::Workspace {
-        return Err("a workspace's views come from its launch's plan, not the grant table".into());
+        return Err(crate::message_in(
+            admission,
+            format_args!("a workspace's views come from its launch's plan, not the grant table"),
+        ));
     }
     let table = read_table()?;
     let policy = grants::ViewPolicy::for_account(kind, name);
-    with_account(kind, uid, |live, td, mountinfo, home| {
+    with_account(admission, kind, uid, |live, td, mountinfo, home| {
         let grants = grants_for(table.directories(kind, name), policy, mountinfo, home)?;
         // A row this deployment's validator refuses is held, never
         // published.
@@ -536,21 +558,34 @@ pub(crate) fn publish(kind: Kind, name: &str, uid: u32) -> Result<Table, String>
 /// view another running launch named stays mounted until no launch names
 /// it. Returns the manifest published.
 pub(crate) fn publish_plan(
+    admission: &dyn crate::allocation::Reservations,
     uid: u32,
     held: impl FnOnce() -> Result<Vec<Directory>, String>,
 ) -> Result<Manifest, String> {
     let policy = grants::ViewPolicy::for_kind(Kind::Workspace);
-    with_account(Kind::Workspace, uid, |live, _, mountinfo, home| {
-        let grants = grants_for(held()?, policy, mountinfo, home)?;
-        reconcile(live, policy, uid, &grants)
-    })
+    with_account(
+        admission,
+        Kind::Workspace,
+        uid,
+        |live, _, mountinfo, home| {
+            let grants = grants_for(held()?, policy, mountinfo, home)?;
+            reconcile(live, policy, uid, &grants)
+        },
+    )
 }
 
 /// Views are published only for a uid of the account's kind, checked
 /// before anything is read.
-fn require_kind_uid(kind: Kind, uid: u32) -> Result<(), String> {
+fn require_kind_uid(
+    admission: &dyn crate::allocation::Reservations,
+    kind: Kind,
+    uid: u32,
+) -> Result<(), String> {
     if !kind.uids().contains(&uid) {
-        return Err("grant views belong to a ledger account of the launch's kind".into());
+        return Err(crate::message_in(
+            admission,
+            format_args!("grant views belong to a ledger account of the launch's kind"),
+        ));
     }
     Ok(())
 }
@@ -559,11 +594,12 @@ fn require_kind_uid(kind: Kind, uid: u32) -> Result<(), String> {
 /// its view directory and the human's home: `/var/lib/td` (to hand on),
 /// the mount table as it was read and the home's path.
 fn with_account<T>(
+    admission: &dyn crate::allocation::Reservations,
     kind: Kind,
     uid: u32,
     publish: impl FnOnce(&mut Live<'_>, &File, &str, &Path) -> Result<T, String>,
 ) -> Result<T, String> {
-    require_kind_uid(kind, uid)?;
+    require_kind_uid(admission, kind, uid)?;
     let account = primary_account::load().map_err(|error| error.to_string())?;
     let root = portal_files::directory(Path::new("/"), 0, true)?;
     let var = portal_files::child(&root, "var", 0, true)?;
@@ -577,6 +613,7 @@ fn with_account<T>(
     let _lock = lock(&locks, &uid.to_string(), (0, 0), LOCK_DEADLINE)?;
     let views = account_directory(&tree, uid)?;
     let mut live = Live {
+        admission,
         uid,
         views: &views,
         home: &home,

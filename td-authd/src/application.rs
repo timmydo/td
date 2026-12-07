@@ -1,7 +1,7 @@
 //! Fixed application execution after root-owned deployment admission.
 
 use crate::launch;
-use crate::{allocation, message};
+use crate::{allocation, message_in};
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::OwnedFd;
@@ -25,7 +25,7 @@ pub(crate) struct Check {
     words: &'static [&'static str],
     reply: &'static str,
     deadline: Duration,
-    uid: fn(&str) -> Result<u32, String>,
+    uid: fn(&dyn allocation::Reservations, &str) -> Result<u32, String>,
 }
 
 /// The read-only launch admission: an active application's ledger account.
@@ -63,7 +63,7 @@ pub(crate) const ALLOCATE_SANDBOX: Check = Check {
     words: &["sandbox"],
     reply: "TD-WORKLOAD-ALLOCATED\t",
     deadline: Duration::from_secs(30),
-    uid: workload_uid,
+    uid: workload_uid_in,
 };
 
 /// A sandbox's account prepared for a launch (td-authd/DESIGN.md,
@@ -78,7 +78,7 @@ pub(crate) const PREPARE_SANDBOX: Check = Check {
     words: &["sandbox"],
     reply: "TD-WORKLOAD-PREPARED\t",
     deadline: Duration::from_secs(30),
-    uid: workload_uid,
+    uid: workload_uid_in,
 };
 
 /// A td-agent workspace slot's account, allocated when td-agent creates
@@ -91,7 +91,7 @@ pub(crate) const ALLOCATE_WORKSPACE: Check = Check {
     words: &["workspace"],
     reply: "TD-WORKLOAD-ALLOCATED\t",
     deadline: Duration::from_secs(30),
-    uid: workload_uid,
+    uid: workload_uid_in,
 };
 
 /// A workspace slot's account prepared for its first instance of a boot
@@ -102,41 +102,51 @@ pub(crate) const PREPARE_WORKSPACE: Check = Check {
     words: &["workspace"],
     reply: "TD-WORKLOAD-PREPARED\t",
     deadline: Duration::from_secs(30),
-    uid: workload_uid,
+    uid: workload_uid_in,
 };
 
-struct Request {
+struct Request<'a> {
     owner: u32,
-    name: String,
-    arguments: Vec<String>,
+    name: &'a str,
+    arguments: &'a [String],
 }
 
 fn decimal(
+    admission: &dyn allocation::Reservations,
     text: &str,
     range: std::ops::RangeInclusive<u32>,
     what: &str,
-    diagnostic: impl Fn(std::fmt::Arguments<'_>) -> String,
 ) -> Result<u32, String> {
     let value = text
         .parse::<u32>()
-        .map_err(|_| diagnostic(format_args!("invalid {what} identity")))?;
+        .map_err(|_| message_in(admission, format_args!("invalid {what} identity")))?;
     if !range.contains(&value) {
-        return Err(diagnostic(format_args!(
-            "{what} identity is outside the supported range"
-        )));
+        return Err(message_in(
+            admission,
+            format_args!("{what} identity is outside the supported range"),
+        ));
     }
     if !crate::workload_accounts::canonical_decimal(text) {
-        return Err(diagnostic(format_args!("noncanonical {what} identity")));
+        return Err(message_in(
+            admission,
+            format_args!("noncanonical {what} identity"),
+        ));
     }
     Ok(value)
 }
 
-impl Request {
-    fn parse(arguments: &[String]) -> Result<Self, String> {
+impl<'a> Request<'a> {
+    fn parse(
+        admission: &dyn allocation::Reservations,
+        arguments: &'a [String],
+    ) -> Result<Self, String> {
         let [owner, name, mode, separator, rest @ ..] = arguments else {
-            return Err("application launch requires OWNER APP direct -- ARG...".into());
+            return Err(message_in(
+                admission,
+                format_args!("application launch requires OWNER APP direct -- ARG..."),
+            ));
         };
-        let owner = decimal(owner, 1000..=1000, "application", message)?;
+        let owner = decimal(admission, owner, 1000..=1000, "application")?;
         if mode != "direct"
             || separator != "--"
             || !crate::consent::application_name(name)
@@ -149,12 +159,15 @@ impl Request {
                 })
                 .is_none_or(|n| n > 32768)
         {
-            return Err("invalid application launch arguments".into());
+            return Err(message_in(
+                admission,
+                format_args!("invalid application launch arguments"),
+            ));
         }
         Ok(Self {
             owner,
-            name: name.clone(),
-            arguments: rest.to_vec(),
+            name,
+            arguments: rest,
         })
     }
 
@@ -167,11 +180,11 @@ impl Request {
                 "application-exec",
                 &uid.to_string(),
                 &self.owner.to_string(),
-                &self.name,
+                self.name,
                 "direct",
                 "--",
             ])
-            .args(&self.arguments);
+            .args(self.arguments);
         command
     }
 
@@ -182,8 +195,8 @@ impl Request {
         let user = format!("tda{uid}");
         let mut command = Command::new("/bin/td-jail");
         command
-            .arg0(&self.name)
-            .args(&self.arguments)
+            .arg0(self.name)
+            .args(self.arguments)
             .env_clear()
             .current_dir("/")
             .env("HOME", home)
@@ -205,45 +218,61 @@ impl Drop for CheckedChild {
 }
 
 /// An application's own account, never the human's.
-fn service_uid(text: &str) -> Result<u32, String> {
-    decimal(text, APPLICATION_UIDS, "application", message)
+fn service_uid(admission: &dyn allocation::Reservations, text: &str) -> Result<u32, String> {
+    decimal(admission, text, APPLICATION_UIDS, "application")
 }
 
 /// A sandbox's or workspace's account, never the human's or an
 /// application's.
-fn workload_uid(text: &str) -> Result<u32, String> {
-    decimal(text, WORKLOAD_UIDS, "workload", message)
-}
-
 pub(crate) fn workload_uid_in(
     admission: &dyn allocation::Reservations,
     text: &str,
 ) -> Result<u32, String> {
-    decimal(text, WORKLOAD_UIDS, "workload", |args| {
-        allocation::format_in(admission, args).unwrap_or_default()
-    })
+    decimal(admission, text, WORKLOAD_UIDS, "workload")
 }
 
-fn reply_uid(check: &Check, text: &str) -> Result<u32, String> {
+fn reply_uid(
+    admission: &dyn allocation::Reservations,
+    check: &Check,
+    text: &str,
+) -> Result<u32, String> {
     let number = text
         .strip_prefix(check.reply)
         .and_then(|s| s.strip_suffix('\n'))
-        .ok_or_else(|| message(format_args!("invalid {} admission response", check.what)))?;
-    (check.uid)(number)
+        .ok_or_else(|| {
+            message_in(
+                admission,
+                format_args!("invalid {} admission response", check.what),
+            )
+        })?;
+    (check.uid)(admission, number)
 }
 
-pub(crate) fn admit(check: &Check, owner: u32, name: &str) -> Result<u32, String> {
-    let deadline = Instant::now()
-        .checked_add(check.deadline)
-        .ok_or_else(|| message(format_args!("{} check deadline overflow", check.what)))?;
-    let (parent, child) = UnixStream::pair().map_err(|e| e.to_string())?;
-    let (mut said, said_end) = crate::stderr_tail::Tail::pair()?;
+pub(crate) fn admit(
+    admission: &dyn allocation::Reservations,
+    check: &Check,
+    owner: u32,
+    name: &str,
+) -> Result<u32, String> {
+    let deadline = Instant::now().checked_add(check.deadline).ok_or_else(|| {
+        message_in(
+            admission,
+            format_args!("{} check deadline overflow", check.what),
+        )
+    })?;
+    let (parent, child) =
+        UnixStream::pair().map_err(|e| message_in(admission, format_args!("{e}")))?;
+    let (mut said, said_end) = crate::stderr_tail::Tail::pair()
+        .map_err(|why| allocation::string_in(admission, why).unwrap_or_default())?;
+    let mut digits = [0; 10];
+    let owner =
+        allocation::format_into(&mut digits, format_args!("{owner}")).map_err(|_| String::new())?;
     // The temporary Command drops its retained child endpoints here. Keeping
     // that Command alive would prevent the reply's required EOF.
     let mut checking = CheckedChild(
         Command::new("/bin/td-firstboot")
             .arg(check.verb)
-            .arg(owner.to_string())
+            .arg(owner)
             .args(check.words)
             .arg(name)
             .env_clear()
@@ -252,95 +281,153 @@ pub(crate) fn admit(check: &Check, owner: u32, name: &str) -> Result<u32, String
             .stdout(Stdio::from(OwnedFd::from(child)))
             .stderr(Stdio::from(said_end))
             .spawn()
-            .map_err(|e| format!("start td-firstboot {}: {e}", check.verb))?,
+            .map_err(|e| {
+                message_in(
+                    admission,
+                    format_args!("start td-firstboot {}: {e}", check.verb),
+                )
+            })?,
     );
     let checked = (|| {
-        let reply = read_reply(parent, deadline, &mut said, check.what)?;
+        let mut storage = [0; 97];
+        let reply = read_reply(
+            admission,
+            &mut storage,
+            parent,
+            deadline,
+            &mut said,
+            check.what,
+        )?;
         loop {
             said.drain();
             if Instant::now() >= deadline {
-                return Err(format!("td-firstboot {} timed out", check.verb));
+                return Err(message_in(
+                    admission,
+                    format_args!("td-firstboot {} timed out", check.verb),
+                ));
             }
-            match checking.0.try_wait().map_err(|e| e.to_string())? {
+            match checking
+                .0
+                .try_wait()
+                .map_err(|e| message_in(admission, format_args!("{e}")))?
+            {
                 Some(status) if status.success() => {
-                    let text = std::str::from_utf8(&reply).map_err(|_| {
-                        message(format_args!("invalid {} admission encoding", check.what))
+                    let text = std::str::from_utf8(reply).map_err(|_| {
+                        message_in(
+                            admission,
+                            format_args!("invalid {} admission encoding", check.what),
+                        )
                     })?;
-                    return reply_uid(check, text);
+                    return reply_uid(admission, check, text);
                 }
                 Some(status) => {
-                    return Err(format!("td-firstboot {} failed: {status}", check.verb))
+                    return Err(message_in(
+                        admission,
+                        format_args!("td-firstboot {} failed: {status}", check.verb),
+                    ))
                 }
                 None => std::thread::sleep(READ_STEP),
             }
         }
     })();
-    checked.map_err(|why: String| format!("{why}{}", said.said()))
+    checked.map_err(|mut why: String| {
+        if !why.is_empty() {
+            said.append_said(admission, &mut why);
+        }
+        why
+    })
 }
 
 /// Reads the check's reply, draining `said` between reads so a check that
 /// writes its stderr full never stalls the reply.
-fn read_reply(
+fn read_reply<'a>(
+    admission: &dyn allocation::Reservations,
+    storage: &'a mut [u8; 97],
     mut parent: UnixStream,
     deadline: Instant,
     said: &mut crate::stderr_tail::Tail,
     what: &str,
-) -> Result<Vec<u8>, String> {
-    let mut reply = Vec::with_capacity(97);
-    let mut byte = [0u8; 1];
+) -> Result<&'a [u8], String> {
+    let mut used = 0;
     loop {
         said.drain();
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(message(format_args!("{what} admission reply timed out")));
+            return Err(message_in(
+                admission,
+                format_args!("{what} admission reply timed out"),
+            ));
         }
-        if reply.len() > 96 {
-            return Err(message(format_args!(
-                "{what} admission response exceeded 96 bytes"
-            )));
+        if used > 96 {
+            return Err(message_in(
+                admission,
+                format_args!("{what} admission response exceeded 96 bytes"),
+            ));
         }
         parent
             .set_read_timeout(Some(remaining.min(READ_STEP)))
-            .map_err(|e| e.to_string())?;
-        match parent.read(&mut byte) {
-            Ok(0) => return Ok(reply),
-            Ok(_) => reply.extend_from_slice(&byte),
+            .map_err(|e| message_in(admission, format_args!("{e}")))?;
+        match parent.read(storage.get_mut(used..).ok_or_else(String::new)?) {
+            Ok(0) => return storage.get(..used).ok_or_else(String::new),
+            Ok(n) => used += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e)
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) => {}
-            Err(e) => return Err(message(format_args!("{what} admission reply: {e}"))),
+            Err(e) => {
+                return Err(message_in(
+                    admission,
+                    format_args!("{what} admission reply: {e}"),
+                ))
+            }
         }
     }
 }
 
-pub(crate) fn admitted_uid(name: &str) -> Result<u32, String> {
+pub(crate) fn admitted_uid(
+    admission: &dyn allocation::Reservations,
+    name: &str,
+) -> Result<u32, String> {
     if !crate::consent::application_name(name) {
-        return Err("invalid application name".into());
+        return Err(message_in(
+            admission,
+            format_args!("invalid application name"),
+        ));
     }
-    admit(&LAUNCH, 1000, name)
+    admit(admission, &LAUNCH, 1000, name)
 }
 
 /// The account td-firstboot allocates, or finds, for the declared Flathub
 /// application `name` that an install is about to fetch.
-pub(crate) fn allocated_uid(name: &str) -> Result<u32, String> {
+pub(crate) fn allocated_uid(
+    admission: &dyn allocation::Reservations,
+    name: &str,
+) -> Result<u32, String> {
     if !crate::consent::application_name(name) {
-        return Err("invalid application name".into());
+        return Err(message_in(
+            admission,
+            format_args!("invalid application name"),
+        ));
     }
-    admit(&ALLOCATE, 1000, name)
+    admit(admission, &ALLOCATE, 1000, name)
 }
 
-pub(crate) fn start(arguments: &[String]) -> Result<(), String> {
-    let request = Request::parse(arguments)?;
-    launch::require_launch_startup().map_err(|e| format!("application startup: {e}"))?;
-    let uid = admit(&LAUNCH, request.owner, &request.name)?;
+pub(crate) fn start(
+    admission: &dyn allocation::Reservations,
+    arguments: &[String],
+) -> Result<(), String> {
+    let request = Request::parse(admission, arguments)?;
+    launch::require_launch_startup()
+        .map_err(|e| message_in(admission, format_args!("application startup: {e}")))?;
+    let uid = admit(admission, &LAUNCH, request.owner, request.name)?;
     if request.name == "firefox" && uid == crate::hid_descriptor::FIREFOX_KEY_GROUP {
-        grant_security_keys().map_err(|e| message(format_args!("grant USB security keys: {e}")))?;
+        grant_security_keys()
+            .map_err(|e| message_in(admission, format_args!("grant USB security keys: {e}")))?;
     }
     // Publish only this application's explicit grants before its first process.
-    crate::grant_views::publish(Kind::Application, &request.name, uid)?;
+    crate::grant_views::publish(admission, Kind::Application, request.name, uid)?;
     // No root log or inherited descriptor reaches the credential helper or
     // application.
     let error = request
@@ -351,7 +438,10 @@ pub(crate) fn start(arguments: &[String]) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .exec();
-    Err(format!("exec application credential helper: {error}"))
+    Err(message_in(
+        admission,
+        format_args!("exec application credential helper: {error}"),
+    ))
 }
 
 /// Only an admitted Firefox launch gets the fixed group's device grant.
@@ -501,17 +591,22 @@ fn require_process(
     Ok(())
 }
 
-pub(crate) fn exec(arguments: &[String]) -> Result<(), String> {
-    let (uid, rest) = arguments
-        .split_first()
-        .ok_or("application-exec requires UID and request")?;
-    let uid = service_uid(uid)?;
-    let request = Request::parse(rest)?;
-    let admission = allocation::Alloc::UNLIMITED;
-    check_process(&admission, uid)?;
-    Err(format!(
-        "exec application: {}",
-        request.application(uid)?.exec()
+pub(crate) fn exec(
+    admission: &dyn allocation::Reservations,
+    arguments: &[String],
+) -> Result<(), String> {
+    let (uid, rest) = arguments.split_first().ok_or_else(|| {
+        message_in(
+            admission,
+            format_args!("application-exec requires UID and request"),
+        )
+    })?;
+    let uid = service_uid(admission, uid)?;
+    let request = Request::parse(admission, rest)?;
+    check_process(admission, uid)?;
+    Err(message_in(
+        admission,
+        format_args!("exec application: {}", request.application(uid)?.exec()),
     ))
 }
 
@@ -527,10 +622,19 @@ mod tests {
     #[test]
     fn every_application_uid_check_is_the_ledgers_range() {
         assert_eq!(crate::consent::APPLICATION_UIDS, APPLICATION_UIDS);
-        assert_eq!(service_uid("65536"), Ok(65536));
-        assert_eq!(service_uid("98303"), Ok(98303));
+        assert_eq!(service_uid(&allocation::Alloc::new(0), "65536"), Ok(65536));
+        assert_eq!(
+            service_uid(&allocation::Alloc::new(0), "bad").unwrap_err(),
+            ""
+        );
+        assert_eq!(service_uid(&UNLIMITED, "98303"), Ok(98303));
         for text in ["65535", "98304", "131071", "2147483647"] {
-            assert!(service_uid(text).is_err(), "{text}");
+            assert!(
+                !allocation::with_reservation_limit(0, || service_uid(&UNLIMITED, text))
+                    .unwrap_err()
+                    .is_empty(),
+                "{text}"
+            );
         }
     }
 
@@ -542,6 +646,10 @@ mod tests {
 
     #[test]
     fn validator_reply_requires_eof_and_rejects_overflow_or_trailing_records() {
+        let zero = allocation::Alloc::new(0);
+        assert_eq!(Request::parse(&zero, &[]).err().unwrap(), "");
+        assert_eq!(allocated_uid(&zero, "!").unwrap_err(), "");
+        assert_eq!(reply_uid(&zero, &LAUNCH, "invalid").unwrap_err(), "");
         use std::io::Write;
         for bytes in [
             b"TD-LAUNCH-APPLICATION-CHECK-OK\t65537\n".to_vec(),
@@ -551,18 +659,23 @@ mod tests {
             let (reader, mut writer) = UnixStream::pair().unwrap();
             writer.write_all(&bytes).unwrap();
             drop(writer);
-            let result = read_reply(
-                reader,
-                Instant::now() + Duration::from_secs(1),
-                &mut said(),
-                "application",
-            );
+            let mut storage = [0; 97];
+            let result = allocation::with_reservation_limit(0, || {
+                read_reply(
+                    &zero,
+                    &mut storage,
+                    reader,
+                    Instant::now() + Duration::from_secs(1),
+                    &mut said(),
+                    "application",
+                )
+            });
             if bytes.len() > 96 {
-                assert!(result.unwrap_err().contains("96 bytes"));
+                assert!(result.unwrap_err().is_empty());
             } else {
                 let result = result.unwrap();
                 assert_eq!(
-                    reply_uid(&LAUNCH, std::str::from_utf8(&result).unwrap()).is_ok(),
+                    reply_uid(&UNLIMITED, &LAUNCH, std::str::from_utf8(result).unwrap()).is_ok(),
                     !bytes.ends_with(b"extra")
                 );
             }
@@ -588,6 +701,8 @@ mod tests {
         });
         let begin = Instant::now();
         let error = read_reply(
+            &UNLIMITED,
+            &mut [0; 97],
             reader,
             begin + Duration::from_millis(40),
             &mut said(),
@@ -602,6 +717,8 @@ mod tests {
             .write_all(b"TD-LAUNCH-APPLICATION-CHECK-OK\t65537\n")
             .unwrap();
         assert!(read_reply(
+            &UNLIMITED,
+            &mut [0; 97],
             reader,
             Instant::now() + Duration::from_millis(20),
             &mut said(),
@@ -638,7 +755,8 @@ mod tests {
 
     #[test]
     fn typed_launch_preserves_literal_arguments_and_fixes_program_and_account() {
-        let request = Request::parse(&request()).unwrap();
+        let arguments = request();
+        let request = Request::parse(&UNLIMITED, &arguments).unwrap();
         let helper = request.helper(65537);
         assert_eq!(helper.get_program(), "/bin/td-login");
         assert_eq!(
@@ -691,22 +809,27 @@ mod tests {
         ] {
             let mut wrong = request();
             *wrong.get_mut(index).unwrap() = value.into();
-            assert!(Request::parse(&wrong).is_err());
+            assert!(Request::parse(&UNLIMITED, &wrong).is_err());
         }
         let mut wrong = request();
         wrong.push("x".repeat(32768));
-        assert!(Request::parse(&wrong).is_err());
+        assert!(Request::parse(&UNLIMITED, &wrong).is_err());
         wrong = request();
         wrong.push("embedded\0byte".into());
-        assert!(Request::parse(&wrong).is_err());
+        assert!(Request::parse(&UNLIMITED, &wrong).is_err());
         wrong = request();
         wrong.extend(std::iter::repeat_n("x".into(), 129));
-        assert!(Request::parse(&wrong).is_err());
+        assert!(Request::parse(&UNLIMITED, &wrong).is_err());
     }
 
     #[test]
     fn a_human_uid_is_never_an_application_launch_identity() {
-        assert!(reply_uid(&LAUNCH, "TD-LAUNCH-APPLICATION-CHECK-OK\t1000\n").is_err());
+        assert!(reply_uid(
+            &UNLIMITED,
+            &LAUNCH,
+            "TD-LAUNCH-APPLICATION-CHECK-OK\t1000\n"
+        )
+        .is_err());
         let status = "Uid: 1000 1000 1000 1000\nGid: 1000 1000 1000 1000\nGroups: 1000\nCapInh: 0000000000000000\nCapPrm: 0000000000000000\nCapEff: 0000000000000000\nCapAmb: 0000000000000000\n";
         for cgroup in ["0::/td-user-1000/session\n", "0::/td-app-1000/session\n"] {
             assert!(require_process(&UNLIMITED, 1000, status, cgroup).is_err());
@@ -720,13 +843,18 @@ mod tests {
         }
         let mut args = vec!["1000".to_owned()];
         args.extend(request());
-        assert!(exec(&args).is_err());
+        assert!(exec(&UNLIMITED, &args).is_err());
     }
 
     #[test]
     fn replies_are_one_exact_bounded_canonical_application_identity() {
         assert_eq!(
-            reply_uid(&LAUNCH, "TD-LAUNCH-APPLICATION-CHECK-OK\t65537\n").unwrap(),
+            reply_uid(
+                &UNLIMITED,
+                &LAUNCH,
+                "TD-LAUNCH-APPLICATION-CHECK-OK\t65537\n"
+            )
+            .unwrap(),
             65537
         );
         for text in [
@@ -736,7 +864,7 @@ mod tests {
             "TD-LAUNCH-APPLICATION-CHECK-OK\t65537\nextra",
             "TD-APPLICATION-ALLOCATED\t65537\n",
         ] {
-            assert!(reply_uid(&LAUNCH, text).is_err(), "{text:?}");
+            assert!(reply_uid(&UNLIMITED, &LAUNCH, text).is_err(), "{text:?}");
         }
     }
 
@@ -746,7 +874,7 @@ mod tests {
     fn an_allocation_reply_names_one_application_account() {
         assert_eq!(ALLOCATE.verb, "allocate-application");
         assert_eq!(
-            reply_uid(&ALLOCATE, "TD-APPLICATION-ALLOCATED\t66560\n").unwrap(),
+            reply_uid(&UNLIMITED, &ALLOCATE, "TD-APPLICATION-ALLOCATED\t66560\n").unwrap(),
             66560
         );
         for text in [
@@ -756,7 +884,7 @@ mod tests {
             "TD-APPLICATION-ALLOCATED\t66560\nextra",
             "TD-LAUNCH-APPLICATION-CHECK-OK\t66560\n",
         ] {
-            assert!(reply_uid(&ALLOCATE, text).is_err(), "{text:?}");
+            assert!(reply_uid(&UNLIMITED, &ALLOCATE, text).is_err(), "{text:?}");
         }
     }
 
@@ -768,7 +896,12 @@ mod tests {
         assert_eq!(PREPARE_SANDBOX.verb, "prepare-workload");
         assert_eq!(PREPARE_SANDBOX.words, ["sandbox"]);
         assert_eq!(
-            reply_uid(&PREPARE_SANDBOX, "TD-WORKLOAD-PREPARED\t98304\n").unwrap(),
+            reply_uid(
+                &UNLIMITED,
+                &PREPARE_SANDBOX,
+                "TD-WORKLOAD-PREPARED\t98304\n"
+            )
+            .unwrap(),
             98304
         );
         for text in [
@@ -779,7 +912,7 @@ mod tests {
             "TD-WORKLOAD-ALLOCATED\t98304\n",
             "TD-APPLICATION-ALLOCATED\t98304\n",
         ] {
-            let refused = reply_uid(&PREPARE_SANDBOX, text).unwrap_err();
+            let refused = reply_uid(&UNLIMITED, &PREPARE_SANDBOX, text).unwrap_err();
             assert!(!refused.contains("application"), "{text:?}: {refused}");
         }
     }
@@ -792,7 +925,12 @@ mod tests {
         assert_eq!(ALLOCATE_SANDBOX.verb, "allocate-workload");
         assert_eq!(ALLOCATE_SANDBOX.words, ["sandbox"]);
         assert_eq!(
-            reply_uid(&ALLOCATE_SANDBOX, "TD-WORKLOAD-ALLOCATED\t98304\n").unwrap(),
+            reply_uid(
+                &UNLIMITED,
+                &ALLOCATE_SANDBOX,
+                "TD-WORKLOAD-ALLOCATED\t98304\n"
+            )
+            .unwrap(),
             98304
         );
         for text in [
@@ -802,7 +940,10 @@ mod tests {
             "TD-WORKLOAD-PREPARED\t98304\n",
             "TD-APPLICATION-ALLOCATED\t98304\n",
         ] {
-            assert!(reply_uid(&ALLOCATE_SANDBOX, text).is_err(), "{text:?}");
+            assert!(
+                reply_uid(&UNLIMITED, &ALLOCATE_SANDBOX, text).is_err(),
+                "{text:?}"
+            );
         }
         for check in [&LAUNCH, &ALLOCATE, &PREPARE_SANDBOX] {
             assert_ne!(check.verb, "allocate-workload");

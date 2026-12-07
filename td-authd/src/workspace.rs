@@ -2238,8 +2238,9 @@ impl Root<'_> {
     /// leaves the views until the account's next launch or shutdown.
     fn release_views(&self, uid: u32, id: u64) {
         self.instances.drop_plan(uid, id);
-        if let Err(why) = grant_views::publish_plan(uid, || self.instances.union(self.cleanup, uid))
-        {
+        if let Err(why) = grant_views::publish_plan(self.cleanup, uid, || {
+            self.instances.union(self.cleanup, uid)
+        }) {
             log(format_args!(
                 "release the views of tdw{uid}: {}",
                 reason(&why)
@@ -2251,8 +2252,9 @@ impl Root<'_> {
     /// instances', each of its plan's directories required among them, and
     /// its spec written.
     fn launch_instance(&self, uid: u32, instance: &Instance, id: u64) -> Result<Prepared, String> {
-        let manifest =
-            grant_views::publish_plan(uid, || self.instances.union(self.admission, uid))?;
+        let manifest = grant_views::publish_plan(self.admission, uid, || {
+            self.instances.union(self.admission, uid)
+        })?;
         for entry in &instance.plan {
             if !manifest
                 .views()
@@ -2322,15 +2324,19 @@ impl Serve for Root<'_> {
             Path::new(flathub_app::RUNTIME_STORE),
             launch.runtime,
         )?;
-        let prepared =
-            application::admit(&application::PREPARE_SANDBOX, primary_account::UID, name)?;
+        let prepared = application::admit(
+            self.admission,
+            &application::PREPARE_SANDBOX,
+            primary_account::UID,
+            name,
+        )?;
         if prepared != uid {
             return Err(request_message(
                 self.admission,
                 "the sandbox's account is not the ledger's",
             ));
         }
-        let table = grant_views::publish(Kind::Sandbox, name, uid)?;
+        let table = grant_views::publish(self.admission, Kind::Sandbox, name, uid)?;
         let network = table.network(Kind::Sandbox, name);
         let entry = fs::canonicalize(ENTRY)
             .map_err(|e| request_message(self.admission, format_args!("{ENTRY}: {e}")))?;
@@ -2390,7 +2396,12 @@ impl Serve for Root<'_> {
             instance.runtime,
         )?;
         self.instances.prepare_once(self.admission, uid, || {
-            application::admit(&application::PREPARE_WORKSPACE, primary_account::UID, slot)
+            application::admit(
+                self.admission,
+                &application::PREPARE_WORKSPACE,
+                primary_account::UID,
+                slot,
+            )
         })?;
         self.instances
             .hold(self.admission, uid, id, &instance.plan)?;
@@ -2514,7 +2525,7 @@ impl Serve for Root<'_> {
         };
         create(
             self.state(kind, name)?,
-            || application::admit(allocate, primary_account::UID, name),
+            || application::admit(self.admission, allocate, primary_account::UID, name),
             |uid| unmark(self.admission, home_path(kind, uid, &mut [0; 64])?, uid, 0),
             |uid| self.instances.forget(uid),
         )
@@ -2535,7 +2546,7 @@ impl Serve for Root<'_> {
                 end_processes(self.admission, Path::new(CGROUPS), uid, STOP_DEADLINE)
             },
             |clear| self.grants(clear),
-            || application::admit(prepare, primary_account::UID, name),
+            || application::admit(self.admission, prepare, primary_account::UID, name),
             |uid| empty_as(self.admission, uid),
             |uid| mark_deleted(self.admission, home_path(kind, uid, &mut [0; 64])?, uid, 0),
         )

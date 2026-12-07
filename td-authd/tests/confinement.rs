@@ -215,7 +215,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
                 .next()
                 .unwrap()
         ),
-        0x605ce7ad6a78ead6,
+        0x225e797f45b6d3a9,
         "private unlock supervisor changed"
     );
     let login = include_str!("../src/login.rs")
@@ -1167,7 +1167,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     // sandbox launch's, a slot's first instance's or either's deletion's
     // preparation of its existing row, the kind its one fixed word.
     assert!(application.contains(
-        "            .arg(check.verb)\n            .arg(owner.to_string())\n            .args(check.words)\n            .arg(name)\n"
+        "            .arg(check.verb)\n            .arg(owner)\n            .args(check.words)\n            .arg(name)\n"
     ));
     assert_eq!(application.matches("    verb: \"").count(), 6);
     assert!(application.contains("    verb: \"check-launch-application\",\n    words: &[],\n"));
@@ -1180,7 +1180,10 @@ fn the_production_source_and_raw_boundary_are_closed() {
         }
     }
     assert_eq!(application.matches("allocate-workload").count(), 2);
-    assert_eq!(application.matches("admit(&ALLOCATE, ").count(), 1);
+    assert_eq!(
+        application.matches("admit(admission, &ALLOCATE, ").count(),
+        1
+    );
     assert_eq!(application.matches(".exec()").count(), 2);
     assert_eq!(application.matches(".stdin(Stdio::null())").count(), 2);
     // The admission check's stderr is root's private tail, quoted in its refusal.
@@ -1251,7 +1254,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     let order = [
         "RuntimeRequest::parse(arguments)?",
         "crate::launch::require_operation_startup()",
-        "operate_runtime(&mut System, &request, deadline)",
+        "operate_runtime(&mut System(admission), &request, deadline)",
         // A removal asks the applications before it spawns anything.
         "named_elsewhere(host, flathub_app::FLATHUB_SOURCES, runtime, None, deadline)",
         "host.td_app(",
@@ -1263,8 +1266,8 @@ fn the_production_source_and_raw_boundary_are_closed() {
         "Request::parse(arguments)?",
         "crate::launch::require_operation_startup()",
         // An application the image ships is admitted and has no cache.
-        "crate::application::admitted_uid(&request.name)?",
-        "operate(&mut System, &request, source, deadline)",
+        "crate::application::admitted_uid(admission, &request.name)?",
+        "operate(&mut System(admission), &request, source, deadline)",
     ]
     .map(|call| application.find(call).unwrap());
     assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}");
@@ -1284,7 +1287,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     assert_eq!(cache.matches("host.allocate(").count(), 1);
     assert_eq!(
         cache
-            .matches("crate::application::allocated_uid(name)")
+            .matches("crate::application::allocated_uid(self.0, name)")
             .count(),
         1
     );
@@ -1294,7 +1297,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     assert!(cache.contains("        run_td_app(command, status, deadline, what)\n"));
     assert_eq!(
         cache
-            .matches("crate::application::admitted_uid(&request.name)?")
+            .matches("crate::application::admitted_uid(admission, &request.name)?")
             .count(),
         1
     );
@@ -1322,7 +1325,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     let order = [
         "Request::parse(arguments)?",
         "crate::launch::require_operation_startup()",
-        "crate::application::admitted_uid(&request.name)?",
+        "crate::application::admitted_uid(admission, &request.name)?",
         ".spawn()",
     ]
     .map(|call| cache.find(call).unwrap());
@@ -1614,7 +1617,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     let files = include_str!("../src/portal_files.rs");
     assert_eq!(
         fingerprint(files),
-        0x0a06a1b75210af46,
+        0xdcdecf671d0483fd,
         "root portal grant controller changed"
     );
     assert_eq!(files.matches("Command::new(\"/bin/td-authd\")").count(), 1);
@@ -1637,7 +1640,12 @@ fn the_production_source_and_raw_boundary_are_closed() {
     assert_eq!(files.matches("ViewAccess::ReadOnly)").count(), 1);
     assert_eq!(files.matches("ViewAccess::Writable)").count(), 1);
     assert_eq!(files.matches("namespace_mapping(uid, PORTAL)").count(), 1);
-    assert_eq!(files.matches("admitted_uid(\"firefox\")").count(), 1);
+    assert_eq!(
+        files
+            .matches("admitted_uid(admission, \"firefox\")")
+            .count(),
+        1
+    );
     assert_eq!(files.matches("mount_sys::publish(").count(), 2);
     // The Downloads view exists only while FileChooser's application holds
     // the grant of it.
@@ -1687,10 +1695,10 @@ fn the_production_source_and_raw_boundary_are_closed() {
     // admitted for its account's kind, td-agent's own trees for a
     // workspace's alone.
     assert!(views.contains(
-        "    with_account(Kind::Workspace, uid, |live, _, mountinfo, home| {\n        let grants = grants_for(held()?, policy, mountinfo, home)?;\n"
+        "    with_account(\n        admission,\n        Kind::Workspace,\n        uid,\n        |live, _, mountinfo, home| {\n            let grants = grants_for(held()?, policy, mountinfo, home)?;\n"
     ));
     assert!(views.contains(
-        "    require_kind_uid(kind, uid)?;\n    if kind == Kind::Workspace {\n        return Err("
+        "    require_kind_uid(admission, kind, uid)?;\n    if kind == Kind::Workspace {\n        return Err("
     ));
     assert!(
         views.contains("        grant.policy.validate(grant.access, grant.path.as_bytes())?;\n")
@@ -1740,14 +1748,14 @@ fn the_production_source_and_raw_boundary_are_closed() {
         (".exec()", 1),
         ("stderr_tail::status(&mut command)", 1),
         ("crate::secret_sys::peer_uid(&stream)", 1),
-        ("grant_views::publish(Kind::Sandbox, name, uid)?", 1),
+        ("grant_views::publish(self.admission, Kind::Sandbox, name, uid)?", 1),
         ("grant_views::publish(", 1),
         (
-            "grant_views::publish_plan(uid, || self.instances.union(self.admission, uid))",
+            "grant_views::publish_plan(self.admission, uid, || {\n            self.instances.union(self.admission, uid)\n        })",
             1,
         ),
         (
-            "grant_views::publish_plan(uid, || self.instances.union(self.cleanup, uid))",
+            "grant_views::publish_plan(self.cleanup, uid, || {\n            self.instances.union(self.cleanup, uid)\n        })",
             1,
         ),
         ("application::admit(", 4),
@@ -1922,9 +1930,9 @@ fn the_production_source_and_raw_boundary_are_closed() {
 
 const RAW_FINGERPRINT: u64 = 0xb64878d738ec4031;
 const GRANT_REQUESTS_FINGERPRINT: u64 = 0x0a84daa75dd3b10d;
-const GRANT_VIEWS_FINGERPRINT: u64 = 0x48b5bc7296ae3585;
-const WORKSPACE_FINGERPRINT: u64 = 0x4cf8283605fe9889;
-const APPLICATION_FINGERPRINT: u64 = 0x8b0b30cff8029349;
+const GRANT_VIEWS_FINGERPRINT: u64 = 0x41716653c7aed847;
+const WORKSPACE_FINGERPRINT: u64 = 0x6326288eacd2c767;
+const APPLICATION_FINGERPRINT: u64 = 0x5b45681b92afd52c;
 
 fn fingerprint(source: &str) -> u64 {
     source.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
@@ -1936,11 +1944,11 @@ const LOGIN_STATE_FINGERPRINT: u64 = 0x10b1af1d87d02b94;
 const SHARED_LOGIN_STATE_FINGERPRINT: u64 = 0x36b736e5dda17cc6;
 const SHARED_HOSTNAME_FINGERPRINT: u64 = 0x49026f28c1db76ec;
 
-const CACHE_FINGERPRINT: u64 = 0x1277edf9e370582f;
+const CACHE_FINGERPRINT: u64 = 0x648647d1648c4060;
 const SOFTWARE_FINGERPRINT: u64 = 0xb3deca42b5387c8f;
 const LAUNCH_FINGERPRINT: u64 = 0xe3acf291e69d652d;
-const MAIN_FINGERPRINT: u64 = 0x702590bdc517daf0;
-const STDERR_TAIL_FINGERPRINT: u64 = 0xd960c2ecd7449657;
+const MAIN_FINGERPRINT: u64 = 0x8b4845fefaa84f56;
+const STDERR_TAIL_FINGERPRINT: u64 = 0xbdb65e9deb0791c8;
 const SESSION_FINGERPRINT: u64 = 0xe4313758133907a5;
 
 const INTAKE_RAW_FINGERPRINT: u64 = 0x320c8b6ddbfe29af;

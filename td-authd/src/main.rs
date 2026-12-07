@@ -141,6 +141,7 @@ const USAGE: &str = "usage: td-authd channel-check --peer-uid UID | \
      td-authd time ACTION VALUE | td-authd volume add|remove ...";
 
 fn run(arguments: &[String]) -> Result<(), String> {
+    let admission = allocation::Alloc::UNLIMITED;
     if let [verb, words @ ..] = arguments {
         if verb == "volume" {
             let words: Vec<&str> = words.iter().map(String::as_str).collect();
@@ -174,7 +175,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
         return portal_files::release();
     }
     if arguments == ["prepare-portal-handoff"] {
-        return portal_files::prepare_handoff();
+        return portal_files::prepare_handoff(&admission);
     }
     if arguments == ["release-portal-handoff"] {
         return portal_files::release_handoff();
@@ -190,10 +191,10 @@ fn run(arguments: &[String]) -> Result<(), String> {
     }
     if let Some((verb, rest)) = arguments.split_first() {
         if verb == "application-start" {
-            return application::start(rest);
+            return application::start(&admission, rest);
         }
         if verb == "application-exec" {
-            return application::exec(rest);
+            return application::exec(&admission, rest);
         }
         if verb == "workspace-exec" {
             return workspace::exec(rest);
@@ -203,9 +204,9 @@ fn run(arguments: &[String]) -> Result<(), String> {
         }
         if verb == "application-cache" || verb == "runtime-cache" {
             let output = if verb == "application-cache" {
-                application_cache::run(rest)?
+                application_cache::run(&admission, rest)?
             } else {
-                application_cache::run_runtime(rest)?
+                application_cache::run_runtime(&admission, rest)?
             };
             let mut stdout = std::io::stdout().lock();
             return stdout
@@ -267,6 +268,13 @@ fn entry() -> Result<(), String> {
 }
 
 /// A diagnostic formatted into fallibly grown storage, empty on refusal.
+pub(crate) fn message_in(
+    admission: &dyn allocation::Reservations,
+    args: std::fmt::Arguments<'_>,
+) -> String {
+    allocation::format_in(admission, args).unwrap_or_default()
+}
+
 pub(crate) fn message(args: std::fmt::Arguments<'_>) -> String {
     allocation::format(args).unwrap_or_default()
 }

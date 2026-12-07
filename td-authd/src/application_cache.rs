@@ -328,9 +328,9 @@ trait Host {
     fn registry(&mut self) -> Result<Vec<String>, String>;
 }
 
-struct System;
+struct System<'a>(&'a dyn crate::allocation::Reservations);
 
-impl Host for System {
+impl Host for System<'_> {
     fn td_app(
         &mut self,
         command: Command,
@@ -342,11 +342,11 @@ impl Host for System {
     }
 
     fn admitted_uid(&mut self, name: &str) -> Result<u32, String> {
-        crate::application::admitted_uid(name)
+        crate::application::admitted_uid(self.0, name)
     }
 
     fn allocate(&mut self, name: &str) -> Result<u32, String> {
-        crate::application::allocated_uid(name)
+        crate::application::allocated_uid(self.0, name)
     }
 
     /// An undeclared name is an error, not "no account": the image builds
@@ -373,14 +373,17 @@ impl Host for System {
 }
 
 /// Run one application cache operation; for `status` the record to print.
-pub(crate) fn run(arguments: &[String]) -> Result<Vec<u8>, String> {
+pub(crate) fn run(
+    admission: &dyn crate::allocation::Reservations,
+    arguments: &[String],
+) -> Result<Vec<u8>, String> {
     let request = Request::parse(arguments)?;
     crate::launch::require_operation_startup()
         .map_err(|e| format!("application cache startup: {e}"))?;
     let Some(source) = flathub_app::flathub_source(&request.name) else {
         // An application the image ships has no cache, and its account is
         // the one the deployment carries.
-        crate::application::admitted_uid(&request.name)?;
+        crate::application::admitted_uid(admission, &request.name)?;
         return match request.verb {
             Verb::Status => image_status(&request.name),
             _ => Err(format!(
@@ -393,7 +396,7 @@ pub(crate) fn run(arguments: &[String]) -> Result<Vec<u8>, String> {
     let deadline = Instant::now()
         .checked_add(request.verb.lifetime())
         .ok_or("application cache deadline overflow")?;
-    operate(&mut System, &request, source, deadline)
+    operate(&mut System(admission), &request, source, deadline)
 }
 
 /// A Flathub application's operation. An install first allocates the
@@ -449,14 +452,17 @@ fn operate(
 
 /// Run one runtime cache operation as the runtime account; for `status`
 /// the record to print.
-pub(crate) fn run_runtime(arguments: &[String]) -> Result<Vec<u8>, String> {
+pub(crate) fn run_runtime(
+    admission: &dyn crate::allocation::Reservations,
+    arguments: &[String],
+) -> Result<Vec<u8>, String> {
     let request = RuntimeRequest::parse(arguments)?;
     crate::launch::require_operation_startup()
         .map_err(|e| format!("runtime cache startup: {e}"))?;
     let deadline = Instant::now()
         .checked_add(request.verb.lifetime())
         .ok_or("runtime cache deadline overflow")?;
-    operate_runtime(&mut System, &request, deadline)
+    operate_runtime(&mut System(admission), &request, deadline)
 }
 
 /// A removal refuses while an application naming the runtime is installed
