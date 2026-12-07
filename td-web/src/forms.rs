@@ -37,7 +37,8 @@ struct Picked {
     owner: Option<NodeId>,
 }
 
-/// A text field's typed bytes, in one buffer of `MAX_FIELD` made once,
+/// A text field's or area's typed bytes, in one buffer made once, its
+/// `MAX_FIELD` or `MAX_AREA`,
 /// so typing never reallocates and leaves a copy behind: a rewrite
 /// zeroes what the old text held past the new, and a drop the whole,
 /// best effort as td-ui's editor does (its text may be a password's).
@@ -47,14 +48,14 @@ struct Typed {
 }
 
 impl Typed {
-    fn new(budget: &Budget) -> Result<Self, BudgetError> {
+    fn new(budget: &Budget, most: usize) -> Result<Self, BudgetError> {
         Ok(Self {
-            bytes: BudgetVec::filled(budget, controls::MAX_FIELD, 0)?,
+            bytes: BudgetVec::filled(budget, most, 0)?,
             len: 0,
         })
     }
 
-    /// `text`, at most `MAX_FIELD` bytes, in place of what was held.
+    /// `text`, at most its buffer's bytes, in place of what was held.
     fn set(&mut self, text: &str) {
         let new = text.len().min(self.bytes.len());
         if let Some(to) = self.bytes.get_mut(..new) {
@@ -188,11 +189,19 @@ impl Forms {
         list.try_push(picked)
     }
 
-    /// Text field `node` holding `text`, at most `MAX_FIELD` bytes, its
-    /// old value replaced whole in the field's own buffer; refused with
-    /// nothing changed past it, the budget or `MAX_CHANGED`.
-    pub fn write(&mut self, budget: &Budget, node: NodeId, text: &str) -> Result<(), BudgetError> {
-        if text.len() > controls::MAX_FIELD {
+    /// Text field or area `node` holding `text`, at most `most` bytes
+    /// (`MAX_FIELD` for a field, `MAX_AREA` for an area), its old value
+    /// replaced whole in its own buffer, `most` bytes made at its first
+    /// write; refused with nothing changed past that buffer, the budget
+    /// or `MAX_CHANGED`.
+    pub fn write(
+        &mut self,
+        budget: &Budget,
+        node: NodeId,
+        text: &str,
+        most: usize,
+    ) -> Result<(), BudgetError> {
+        if text.len() > most {
             return Err(BudgetError::Limit);
         }
         let full = self.count() >= MAX_CHANGED;
@@ -204,15 +213,15 @@ impl Forms {
         };
         match list.binary_search_by_key(&node, |(at, _)| *at) {
             Ok(at) => match list.get_mut(at) {
-                Some((_, held)) => {
+                Some((_, held)) if text.len() <= held.bytes.len() => {
                     held.set(text);
                     Ok(())
                 }
-                None => Err(BudgetError::Limit),
+                _ => Err(BudgetError::Limit),
             },
             Err(_) if full => Err(BudgetError::Limit),
             Err(at) => {
-                let mut held = Typed::new(budget)?;
+                let mut held = Typed::new(budget, most)?;
                 held.set(text);
                 list.try_push((node, held))?;
                 if let Some(tail) = list.get_mut(at..) {
@@ -416,30 +425,40 @@ mod tests {
     /// field's.
     #[test]
     fn a_fields_text_is_written_whole_and_its_editing_held() {
-        let budget = Budget::new(1 << 16).unwrap();
-        let document = td_html::document::parse("<input id=a><input id=b>").unwrap();
-        let (a, b) = (by_id(&document, "a"), by_id(&document, "b"));
+        let budget = Budget::new(1 << 18).unwrap();
+        let document =
+            td_html::document::parse("<input id=a><input id=b><textarea id=t></textarea>").unwrap();
+        let [a, b, t] = ["a", "b", "t"].map(|id| by_id(&document, id));
         let mut forms = Forms::default();
         assert_eq!(forms.typed(a), None);
-        forms.write(&budget, b, "second").unwrap();
-        forms.write(&budget, a, "hello").unwrap();
-        forms.write(&budget, a, "hi").unwrap();
+        forms
+            .write(&budget, b, "second", controls::MAX_FIELD)
+            .unwrap();
+        forms
+            .write(&budget, a, "hello", controls::MAX_FIELD)
+            .unwrap();
+        forms.write(&budget, a, "hi", controls::MAX_FIELD).unwrap();
         assert_eq!(
             (forms.typed(a), forms.typed(b)),
             (Some("hi"), Some("second"))
         );
         forms
-            .write(&budget, a, "a longer text than before")
+            .write(&budget, a, "a longer text than before", controls::MAX_FIELD)
             .unwrap();
         assert_eq!(forms.typed(a), Some("a longer text than before"));
         // Past `MAX_FIELD`, refused and kept; a new field past the
         // budget, refused and none.
         let big = "x".repeat(controls::MAX_FIELD + 1);
-        assert!(forms.write(&budget, a, &big).is_err());
+        assert!(forms.write(&budget, a, &big, controls::MAX_FIELD).is_err());
+        assert_eq!(forms.typed(a), Some("a longer text than before"), "kept");
+        // An area's buffer holds it; one made for a field never does.
+        forms.write(&budget, t, &big, controls::MAX_AREA).unwrap();
+        assert_eq!(forms.typed(t), Some(big.as_str()));
+        assert!(forms.write(&budget, a, &big, controls::MAX_AREA).is_err());
         assert_eq!(forms.typed(a), Some("a longer text than before"), "kept");
         let tight = Budget::new(Budget::metadata_bytes()).unwrap();
         let c = document.root();
-        assert!(forms.write(&tight, c, "x").is_err());
+        assert!(forms.write(&tight, c, "x", controls::MAX_FIELD).is_err());
         assert_eq!(forms.typed(c), None);
         // Rewritten shorter, what the old text held past the new is
         // zeroed in place; the buffer is the one made at first.
@@ -450,7 +469,7 @@ mod tests {
             (typed.bytes.as_ptr(), typed.bytes.to_vec())
         };
         let (before, _) = held(&forms);
-        forms.write(&budget, a, "ok").unwrap();
+        forms.write(&budget, a, "ok", controls::MAX_FIELD).unwrap();
         let (after, bytes) = held(&forms);
         assert_eq!(before, after, "the same buffer");
         assert_eq!(&bytes[..2], b"ok");
@@ -467,7 +486,7 @@ mod tests {
         assert_eq!((forms.editing(a), forms.editing(b)), (Some(editing), None));
         forms.edit(None);
         assert_eq!(forms.editing(a), None);
-        assert_eq!(format!("{forms:?}"), "Forms(2 changed)");
+        assert_eq!(format!("{forms:?}"), "Forms(3 changed)");
     }
 
     /// Changes made out of node order are each found.

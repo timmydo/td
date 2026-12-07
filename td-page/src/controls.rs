@@ -103,21 +103,30 @@ pub const CARET: u32 = UNIT;
 /// value of control characters costs a walk.
 pub const MAX_FIELD_SCAN: usize = 4 * MAX_FIELD;
 
+/// The most bytes a text area's text holds as edited; its measures walk
+/// at most four times as many scalars.
+pub const MAX_AREA: usize = 1 << 16;
+
+/// `text`'s scalars a field keeps, at most `most` bytes of the first
+/// `scan` scalars.
+fn kept(text: &str, most: usize, scan: usize) -> impl Iterator<Item = char> + '_ {
+    let mut bytes = 0usize;
+    text.chars()
+        .take(scan)
+        .filter(|&c| field_keeps(c))
+        .take_while(move |c| {
+            bytes += c.len_utf8();
+            bytes <= most
+        })
+}
+
 /// A value's scalars as a text field holds them, the one rule paint, a
 /// click and td-web's editor share: what one line and HTML's value
 /// sanitization drop (control characters, line breaks among them, and
 /// line and paragraph separators) passed by, at most `MAX_FIELD` bytes
 /// kept of the first `MAX_FIELD_SCAN` scalars.
 pub fn field_scalars(value: &str) -> impl Iterator<Item = char> + '_ {
-    let mut bytes = 0usize;
-    value
-        .chars()
-        .take(MAX_FIELD_SCAN)
-        .filter(|&c| field_keeps(c))
-        .take_while(move |c| {
-            bytes += c.len_utf8();
-            bytes <= MAX_FIELD
-        })
+    kept(value, MAX_FIELD, MAX_FIELD_SCAN)
 }
 
 /// Whether a text field keeps scalar `c`: not a control character nor a
@@ -126,68 +135,145 @@ pub fn field_keeps(c: char) -> bool {
     !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}')
 }
 
-/// A field's scalars as shown, each with its advance in 1/64 CSS px, a
-/// masked one's as bullets.
-fn shown_advances<'a>(
-    measure: &'a mut dyn FontMetrics,
-    style: &'a ComputedStyle,
-    text: &'a str,
-    masked: bool,
-) -> impl Iterator<Item = (char, u32)> + 'a {
-    field_scalars(text).map(move |c| {
-        let shown = if masked { '•' } else { c };
-        (shown, measure.advance(style, shown))
-    })
+/// The most scalars of a text area's text its editor's rule looks at.
+pub const MAX_AREA_SCAN: usize = 4 * MAX_AREA;
+
+/// A text area's scalars as its editor holds them, the rule its paint
+/// while edited and a click share (`area_lines`): each line's as a field
+/// keeps them, the line breaks (`\n`) between, at most `MAX_AREA` bytes
+/// of the first `MAX_AREA_SCAN` scalars.
+pub fn area_scalars(text: &str) -> impl Iterator<Item = char> + '_ {
+    let mut bytes = 0usize;
+    text.chars()
+        .take(MAX_AREA_SCAN)
+        .filter(|&c| c == '\n' || field_keeps(c))
+        .take_while(move |c| {
+            bytes += c.len_utf8();
+            bytes <= MAX_AREA
+        })
 }
 
-/// The width of a field's first `columns` scalars as shown, in 1/64 CSS
-/// px.
-pub fn field_advance(
-    measure: &mut dyn FontMetrics,
-    style: &ComputedStyle,
-    text: &str,
-    masked: bool,
-    columns: usize,
-) -> u32 {
-    shown_advances(measure, style, text, masked)
-        .take(columns)
-        .fold(0u32, |sum, (_, advance)| sum.saturating_add(advance))
+/// One line of a text control as it shows: its text, a password's as
+/// bullets, its scalars those `kept` keeps to `most` bytes of its first
+/// `scan`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shown<'a> {
+    pub text: &'a str,
+    pub masked: bool,
+    pub most: usize,
+    pub scan: usize,
 }
 
-/// How far a field's text is scrolled left, in 1/64 CSS px, its caret at
-/// `caret` and `room` across for its text: none while the caret fits,
-/// else so far that it stands at the right edge.
-pub fn field_scroll(
-    measure: &mut dyn FontMetrics,
-    style: &ComputedStyle,
-    text: &str,
-    masked: bool,
-    caret: usize,
-    room: u32,
-) -> u32 {
-    let at = field_advance(measure, style, text, masked, caret);
-    at.saturating_add(CARET).saturating_sub(room)
-}
-
-/// The column nearest `x` along a field's text, in 1/64 CSS px from its
-/// first scalar's left edge: where a click puts the caret.
-pub fn field_column(
-    measure: &mut dyn FontMetrics,
-    style: &ComputedStyle,
-    text: &str,
-    masked: bool,
-    x: u32,
-) -> usize {
-    let mut left = 0u32;
-    let mut column = 0;
-    for (_, advance) in shown_advances(measure, style, text, masked) {
-        if x < left.saturating_add(advance / 2) {
-            return column;
+impl<'a> Shown<'a> {
+    /// A one-line field's value.
+    pub fn field(text: &'a str, masked: bool) -> Self {
+        Self {
+            text,
+            masked,
+            most: MAX_FIELD,
+            scan: MAX_FIELD_SCAN,
         }
-        left = left.saturating_add(advance);
-        column += 1;
     }
-    column
+
+    /// A text area's line, between its line breaks, as its markup shows
+    /// it unedited: each line bounded as the whole text is while edited.
+    pub fn line(text: &'a str) -> Self {
+        Self {
+            text,
+            masked: false,
+            most: MAX_AREA,
+            scan: MAX_AREA_SCAN,
+        }
+    }
+
+    /// Its scalars, as shown: a masked one's as bullets.
+    pub fn scalars(self) -> impl Iterator<Item = char> + 'a {
+        let masked = self.masked;
+        kept(self.text, self.most, self.scan).map(move |c| if masked { '•' } else { c })
+    }
+
+    /// The most scalars of its text a walk looks at.
+    pub fn scan(self) -> usize {
+        self.text.len().min(self.scan)
+    }
+
+    /// The width of its first `columns` scalars as shown, in 1/64 CSS
+    /// px.
+    pub fn advance(
+        self,
+        measure: &mut dyn FontMetrics,
+        style: &ComputedStyle,
+        columns: usize,
+    ) -> u32 {
+        self.scalars()
+            .take(columns)
+            .fold(0u32, |sum, c| sum.saturating_add(measure.advance(style, c)))
+    }
+
+    /// How far it is scrolled left, in 1/64 CSS px, its caret at `caret`
+    /// and `room` across for it: none while the caret fits, else so far
+    /// that it stands at the right edge.
+    pub fn scroll(
+        self,
+        measure: &mut dyn FontMetrics,
+        style: &ComputedStyle,
+        caret: usize,
+        room: u32,
+    ) -> u32 {
+        let at = self.advance(measure, style, caret);
+        at.saturating_add(CARET).saturating_sub(room)
+    }
+
+    /// The column nearest `x` along it, in 1/64 CSS px from its first
+    /// scalar's left edge: where a click puts the caret.
+    pub fn column(self, measure: &mut dyn FontMetrics, style: &ComputedStyle, x: u32) -> usize {
+        let mut left = 0u32;
+        let mut column = 0;
+        for c in self.scalars() {
+            let advance = measure.advance(style, c);
+            if x < left.saturating_add(advance / 2) {
+                return column;
+            }
+            left = left.saturating_add(advance);
+            column += 1;
+        }
+        column
+    }
+
+    /// Its first column whose right edge lies past `scroll`, with its
+    /// left edge, in 1/64 CSS px: where drawing it scrolled starts.
+    pub fn first(
+        self,
+        measure: &mut dyn FontMetrics,
+        style: &ComputedStyle,
+        scroll: u32,
+    ) -> (usize, u32) {
+        let mut left = 0u32;
+        let mut column = 0;
+        for c in self.scalars() {
+            let right = left.saturating_add(measure.advance(style, c));
+            if right > scroll {
+                return (column, left);
+            }
+            left = right;
+            column += 1;
+        }
+        (column, left)
+    }
+}
+
+/// The room across a text control's box `width` CSS px wide leaves its
+/// text, in 1/64 CSS px.
+fn room(width: f64) -> u32 {
+    let inset = f64::from(BORDER + FIELD_PADDING.0);
+    ((width - 2.0 * inset).max(0.0) * f64::from(UNIT)) as u32
+}
+
+/// `x` CSS px from a text control's box's left, from its text's left, in
+/// 1/64 CSS px.
+fn along(x: f64) -> u32 {
+    let inset = f64::from(BORDER + FIELD_PADDING.0);
+    ((x - inset).max(0.0) * f64::from(UNIT)) as u32
 }
 
 /// The column a click puts a field's caret at: `x` CSS px from the left
@@ -201,32 +287,152 @@ pub fn field_hit(
     caret: usize,
     (width, x): (f64, f64),
 ) -> usize {
-    let inset = f64::from(BORDER + FIELD_PADDING.0);
-    let room = ((width - 2.0 * inset).max(0.0) * f64::from(UNIT)) as u32;
-    let scroll = field_scroll(measure, style, text, masked, caret, room);
-    let along = ((x - inset).max(0.0) * f64::from(UNIT)) as u32;
-    field_column(measure, style, text, masked, along.saturating_add(scroll))
+    let shown = Shown::field(text, masked);
+    let scroll = shown.scroll(measure, style, caret, room(width));
+    shown.column(measure, style, along(x).saturating_add(scroll))
 }
 
-/// The first column of a field's text whose right edge lies past
-/// `scroll`, with its left edge, in 1/64 CSS px: where drawing a scrolled
-/// field starts.
-pub fn field_first(
+/// A text area's lines as its editor holds them (`area_scalars`), each
+/// with the column of its text it starts at and its count of scalars:
+/// the text's lines between line breaks, the bytes and scalars looked
+/// at counted across them, so no line is past what the editor holds and
+/// none after the one its bounds cut. A walk of them looks at most at
+/// `MAX_AREA_SCAN` scalars of the text, what its caller charges.
+pub(crate) fn area_lines(text: &str) -> AreaLines<'_> {
+    AreaLines {
+        lines: text.split('\n'),
+        start: 0,
+        bytes: MAX_AREA,
+        scan: MAX_AREA_SCAN,
+        done: false,
+    }
+}
+
+/// `area_lines`' walk.
+pub(crate) struct AreaLines<'a> {
+    lines: core::str::Split<'a, char>,
+    start: usize,
+    /// The bytes and scalars `area_scalars` has left to keep and look at.
+    bytes: usize,
+    scan: usize,
+    done: bool,
+}
+
+impl<'a> Iterator for AreaLines<'a> {
+    type Item = (usize, Shown<'a>, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let text = self.lines.next()?;
+        let shown = Shown {
+            text,
+            masked: false,
+            most: self.bytes,
+            scan: self.scan,
+        };
+        // What `shown.scalars()` keeps and looks at, and whether its
+        // bounds cut it, in one walk.
+        let (mut looked, mut bytes, mut count, mut cut) = (0, 0, 0, false);
+        for c in text.chars() {
+            if looked >= self.scan {
+                cut = true;
+                break;
+            }
+            looked += 1;
+            if field_keeps(c) {
+                if bytes + c.len_utf8() > self.bytes {
+                    cut = true;
+                    break;
+                }
+                bytes += c.len_utf8();
+                count += 1;
+            }
+        }
+        let at = self.start;
+        // The break after it, a byte and a scalar, if the bounds keep it.
+        self.scan -= looked;
+        self.bytes -= bytes;
+        if cut || self.scan == 0 || self.bytes == 0 {
+            self.done = true;
+        } else {
+            self.scan -= 1;
+            self.bytes -= 1;
+            self.start = at + count + 1;
+        }
+        Some((at, shown, count))
+    }
+}
+
+/// How many lines a text area's box `height` CSS px high shows whole,
+/// lines `line` 1/64 CSS px apart, at least one; and how many it draws,
+/// the last perhaps in part.
+pub fn area_rows(height: f64, line: u32) -> (usize, usize) {
+    let inset = f64::from(BORDER + FIELD_PADDING.1);
+    let inner = (height - 2.0 * inset).max(0.0) * f64::from(UNIT);
+    let line = f64::from(line.max(1));
+    let whole = ((inner / line) as usize).max(1);
+    (whole, ((inner / line).ceil() as usize).max(whole))
+}
+
+/// How a text area edited with its caret at `caret` is scrolled, `rows`
+/// whole lines and `room` 1/64 CSS px across in sight: its first line
+/// shown and how far its lines are scrolled left (its caret's line's
+/// scroll, as a field's), so that the caret is in sight. A walk of its
+/// lines (`area_lines`).
+pub fn area_view(
     measure: &mut dyn FontMetrics,
     style: &ComputedStyle,
     text: &str,
-    masked: bool,
-    scroll: u32,
+    caret: usize,
+    rows: usize,
+    room: u32,
 ) -> (usize, u32) {
-    let mut left = 0u32;
-    for (column, (_, advance)) in shown_advances(measure, style, text, masked).enumerate() {
-        let right = left.saturating_add(advance);
-        if right > scroll {
-            return (column, left);
+    let mut last = None;
+    for (index, (start, shown, count)) in area_lines(text).enumerate() {
+        last = Some((index, start, shown));
+        if caret <= start + count {
+            break;
         }
-        left = right;
     }
-    (field_scalars(text).count(), left)
+    let Some((index, start, shown)) = last else {
+        return (0, 0);
+    };
+    let first = index.saturating_sub(rows.saturating_sub(1));
+    let scroll = shown.scroll(measure, style, caret.saturating_sub(start), room);
+    (first, scroll)
+}
+
+/// The column a click puts a text area's caret at: `(x, y)` CSS px from
+/// its box's top left, the box `(width, height)`, its text scrolled as
+/// paint scrolls it for the caret at `caret`; a click below the rows
+/// drawn is on the last of them.
+pub fn area_hit(
+    measure: &mut dyn FontMetrics,
+    style: &ComputedStyle,
+    text: &str,
+    caret: usize,
+    (width, height): (f64, f64),
+    (x, y): (f64, f64),
+) -> usize {
+    let line = measure.line(style).height.max(1);
+    let (rows, drawn) = area_rows(height, line);
+    let (first, scroll) = area_view(measure, style, text, caret, rows, room(width));
+    let inset = f64::from(BORDER + FIELD_PADDING.1);
+    let down = ((y - inset).max(0.0) * f64::from(UNIT) / f64::from(line)) as usize;
+    let wanted = first.saturating_add(down.min(drawn.saturating_sub(1)));
+    let mut at = None;
+    for (index, (start, shown, _)) in area_lines(text).enumerate() {
+        at = Some((start, shown));
+        if index >= wanted {
+            break;
+        }
+    }
+    let Some((start, shown)) = at else {
+        return 0;
+    };
+    start.saturating_add(shown.column(measure, style, along(x).saturating_add(scroll)))
 }
 
 /// No control changed: each as its markup gives it.
@@ -307,7 +513,8 @@ pub struct Entries {
 /// they made one, else a `multiple` one each option its markup selects);
 /// an image button `x` and `y` of 0, prefixed by its name; a file input
 /// its name with no file; a hidden input named `_charset_` `UTF-8`; a
-/// text area its text; any other input its value as its editor holds it
+/// text area the text the person left it, else its markup's; any other
+/// input its value as its editor holds it
 /// (`field_scalars`). Every name and value has its line breaks as CR LF.
 /// A form the tree does not rank sends nothing. The form's controls
 /// owned by a `form` attribute are not read yet.
@@ -403,10 +610,11 @@ pub fn form_entries<E>(
                 }
             }
             "textarea" => {
-                let text = document
+                let markup = document
                     .children(id)
                     .find_map(|(_, child)| child.text())
                     .unwrap_or("");
+                let text = state.typed(id).unwrap_or(markup);
                 out(&mut name.chars(), &mut text.chars())?;
             }
             _ if is("submit") || is("reset") || is("button") => {
@@ -1348,32 +1556,38 @@ mod tests {
             .unwrap();
         let m = &mut Fixed;
         let s = &style;
-        assert_eq!(field_advance(m, s, "abcd", false, 3), units(24));
+        assert_eq!(Shown::field("abcd", false).advance(m, s, 3), units(24));
         assert_eq!(
-            field_advance(m, s, "a\nb", false, 3),
+            Shown::field("a\nb", false).advance(m, s, 3),
             units(16),
             "a break none"
         );
         // Room for 40 px: the caret at column 4 (32 px + 1) fits, at 5 not.
-        assert_eq!(field_scroll(m, s, "abcdefgh", false, 4, units(40)), 0);
         assert_eq!(
-            field_scroll(m, s, "abcdefgh", false, 5, units(40)),
+            Shown::field("abcdefgh", false).scroll(m, s, 4, units(40)),
+            0
+        );
+        assert_eq!(
+            Shown::field("abcdefgh", false).scroll(m, s, 5, units(40)),
             units(1)
         );
         assert_eq!(
-            field_scroll(m, s, "abcdefgh", false, 8, units(40)),
+            Shown::field("abcdefgh", false).scroll(m, s, 8, units(40)),
             units(25)
         );
-        assert_eq!(field_column(m, s, "abcd", false, units(3)), 0);
-        assert_eq!(field_column(m, s, "abcd", false, units(4)), 1);
-        assert_eq!(field_column(m, s, "abcd", false, units(20)), 3);
-        assert_eq!(field_column(m, s, "abcd", false, units(99)), 4);
+        assert_eq!(Shown::field("abcd", false).column(m, s, units(3)), 0);
+        assert_eq!(Shown::field("abcd", false).column(m, s, units(4)), 1);
+        assert_eq!(Shown::field("abcd", false).column(m, s, units(20)), 3);
+        assert_eq!(Shown::field("abcd", false).column(m, s, units(99)), 4);
         assert_eq!(
-            field_first(m, s, "abcdefgh", false, units(25)),
+            Shown::field("abcdefgh", false).first(m, s, units(25)),
             (3, units(24))
         );
-        assert_eq!(field_first(m, s, "abcdefgh", false, 0), (0, 0));
-        assert_eq!(field_first(m, s, "ab", false, units(99)), (2, units(16)));
+        assert_eq!(Shown::field("abcdefgh", false).first(m, s, 0), (0, 0));
+        assert_eq!(
+            Shown::field("ab", false).first(m, s, units(99)),
+            (2, units(16))
+        );
         // A box 60 px wide, its inset 3 px: room 54 px, the caret at 8 so
         // scrolled 11 px; a click 3 + 20 px in is 31 px along, column 4.
         let inset = f64::from(BORDER + FIELD_PADDING.0);
@@ -1383,6 +1597,98 @@ mod tests {
             4
         );
         assert_eq!(field_hit(m, s, "abcdefgh", false, 0, (60.0, 0.0)), 0);
+    }
+
+    /// A text area keeps its line breaks and a field's scalars between
+    /// them; counts each line's columns from its first, a break one; shows
+    /// as many lines as its box's inside holds, one at least; scrolls so
+    /// its caret's line is its last in sight and its lines left by the
+    /// caret's; and a click finds its line by the rows in sight (the last
+    /// for one below them) and its column as a field's.
+    #[test]
+    fn a_text_areas_measures_agree_on_lines_scroll_and_clicks() {
+        let style = td_css::StyleSet::new(&[])
+            .unwrap()
+            .compute(&P, None, 16.0, "")
+            .unwrap();
+        let m = &mut Fixed;
+        let s = &style;
+        let kept: String = area_scalars("a\r\nb\tc\u{2028}").collect();
+        assert_eq!(kept, "a\nbc");
+        let starts = |text| {
+            area_lines(text)
+                .map(|(start, _, count)| (start, count))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(starts("ab\n\ncde"), [(0, 2), (3, 0), (4, 3)]);
+        assert_eq!(starts("a\r\nb\tc"), [(0, 1), (2, 2)]);
+        assert_eq!(starts("a\n"), [(0, 1), (2, 0)], "a trailing empty line");
+        // Its lines are what the editor holds, bounded across them: past
+        // `MAX_AREA` bytes, or `MAX_AREA_SCAN` scalars looked at, none.
+        let long = format!("{}\n{}", "a".repeat(40_000), "b".repeat(40_000));
+        assert_eq!(starts(&long), [(0, 40_000), (40_001, MAX_AREA - 40_001)]);
+        let tabs = format!("{}\nhello", "\t".repeat(MAX_AREA_SCAN));
+        assert_eq!(starts(&tabs), [(0, 0)]);
+        // A break on the last byte, or the last scalar looked at: kept,
+        // the line after it empty.
+        let last_byte = format!("{}\nb", "a".repeat(MAX_AREA - 1));
+        assert_eq!(starts(&last_byte), [(0, MAX_AREA - 1), (MAX_AREA, 0)]);
+        let last_scan = format!("{}\nb", "\t".repeat(MAX_AREA_SCAN - 1));
+        assert_eq!(starts(&last_scan), [(0, 0), (1, 0)]);
+        for text in [
+            "ab\n\ncde",
+            "a\r\nb\tc",
+            "a\n",
+            &long,
+            &tabs,
+            &last_byte,
+            &last_scan,
+            "",
+        ] {
+            let mut joined = String::new();
+            for (n, (_, shown, count)) in area_lines(text).enumerate() {
+                if n > 0 {
+                    joined.push('\n');
+                }
+                joined.extend(shown.scalars());
+                assert_eq!(shown.scalars().count(), count);
+            }
+            assert!(
+                joined.chars().eq(area_scalars(text)),
+                "{:?}",
+                text.get(..20)
+            );
+        }
+        // Inside 36 - 2 * 2 = 32 px: two lines of 16, whole and drawn; 40
+        // px, two whole and a third drawn in part.
+        assert_eq!(area_rows(36.0, units(16)), (2, 2));
+        assert_eq!(area_rows(35.0, units(16)), (1, 2));
+        assert_eq!(area_rows(44.0, units(16)), (2, 3));
+        assert_eq!(area_rows(1.0, units(16)), (1, 1), "one at least");
+        let text = "l0\nl1\nl2\nl3";
+        assert_eq!(area_view(m, s, text, 10, 2, units(54)), (2, 0));
+        assert_eq!(area_view(m, s, text, 1, 2, units(54)), (0, 0));
+        assert_eq!(area_view(m, s, text, 4, 2, units(54)), (0, 0));
+        assert_eq!(area_view(m, s, text, 6, 2, units(54)), (1, 0));
+        // The caret's line scrolled as a field's: 64 + 1 - 40 px.
+        assert_eq!(
+            area_view(m, s, "abcdefgh\nx", 8, 2, units(40)),
+            (0, units(25))
+        );
+        assert_eq!(area_view(m, s, "abcdefgh\nx", 10, 2, units(40)), (0, 0));
+        // A box 60 by 36: two rows, lines 2 and 3 in sight for the caret
+        // at 10; 9 px along is past `l`'s middle.
+        let hit = |caret, at| area_hit(&mut Fixed, s, text, caret, (60.0, 36.0), at);
+        assert_eq!(hit(10, (3.0 + 9.0, 2.0 + 17.0)), 10, "line 3, column 1");
+        assert_eq!(hit(10, (0.0, 0.0)), 6, "line 2's start");
+        assert_eq!(hit(10, (99.0, 99.0)), 11, "below: the last row's");
+        assert_eq!(hit(0, (99.0, 99.0)), 5, "below: line 1, not past it");
+        assert_eq!(hit(0, (3.0 + 9.0, 2.0 + 17.0)), 4, "unscrolled: line 1");
+        // A box 44 high draws a third row in part: a click on it is on
+        // line 2, not the last whole row's.
+        let hit = |at| area_hit(&mut Fixed, s, text, 0, (60.0, 44.0), at);
+        assert_eq!(hit((0.0, 2.0 + 36.0)), 6, "the row drawn in part");
+        assert_eq!(hit((0.0, 99.0)), 6, "below it: that row's");
     }
 
     /// The person's changes to a form: a box cleared, a field typed, an

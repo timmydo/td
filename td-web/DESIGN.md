@@ -792,9 +792,9 @@ its URL, then ` - td-web`.
 | `Enter` (address) | navigate to it: a text with no scheme is taken as `https://` |
 | `Escape` (address) | restore the current URL and return to the page |
 | `Tab`, `Shift+Tab` | focus the next or previous link or form control, clearing the selection |
-| `Enter` (page) | follow the focused link; on a focused submit button, submit its form by it; in a text field, submit its form as HTML's implicit submission does |
+| `Enter` (page) | follow the focused link; on a focused submit button, submit its form by it; in a text field, submit its form as HTML's implicit submission does; in a text area, break its line |
 | `Space` (control) | toggle a focused check box, check a focused radio button (its group cleared), press a focused submit button |
-| typing (text field) | edit the focused text field in place: letters, `Space` and `/` its text, the arrows, `Home`, `End`, `Backspace`, `Delete`, `Ctrl+A`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V` on it (§10, "Form controls") |
+| typing (text field or area) | edit the focused text field or text area in place (an area's `Up` and `Down` by its lines): letters, `Space` and `/` its text, the arrows, `Home`, `End`, `Backspace`, `Delete`, `Ctrl+A`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V` on it (§10, "Form controls") |
 | `Ctrl+Shift+H` (password) | show or mask the focused password's characters; masked again when the focus leaves |
 | `Up`, `Down` (control) | a focused select's option before or after, disabled ones passed by, not past its ends |
 | `Alt+Left`, `Alt+Right` | back, forward |
@@ -3021,7 +3021,8 @@ chooser `Choose file`); a password's value as one bullet a scalar, a
 line break no scalar of it; a check box or radio button filled within
 3 px when `checked`; a select its chosen option's label, kept clear of
 its arrow's 16 px, and the arrow within its frame; a text area its
-text, else its placeholder, a line a row from its top, as many as its
+text (the person's once typed), else its placeholder, a line a row from
+its first in sight (below), as many as its
 box shows. A one-line control's line is centred down its content box.
 Its text is drawn within its padding and charged as glyphs are, a
 button's label measured first charged too. A `button` element is
@@ -3114,6 +3115,34 @@ column nearest it through the scroll the field was painted with
 (`controls::field_hit`): its caret's while it was being edited, else
 none. A change refused for room puts the editor back to what the
 forms hold and says so.
+
+A focused text area is edited as a field is, its editor td-ui's
+`EntryModel::lines`, whose text keeps line breaks and whose `Home`
+and `End` are its caret's line's. `Enter` is a line break, never a
+submission; `Up` and `Down` move a line, keeping the caret's column
+or the shorter line's end, to the text's ends from its first and last
+lines, `Shift` selecting; `Ctrl+Home` and `Ctrl+End` go to its ends.
+A paste keeps every line, a CR LF one break and a lone CR none
+(`area_scalars`:
+a field's scalars on each line, `\n` between, at most `MAX_AREA`,
+64 KiB, of the first 256 Ki scalars; a tab is none, as in a field).
+Its buffer in `forms.rs` is `MAX_AREA` made at its first change; the
+editor is filled and a paste typed in chunks of 256 bytes, so 64 KiB
+costs a walk of the text a chunk. `readonly` and `maxlength` hold
+whatever `type` its markup gives it, which a text area does not have.
+Unedited, it is painted from its markup's first line, as many as its
+box shows, each line bounded as the whole text is while edited and
+those above the clip passed by for a step each. Edited, it is painted
+from the lines its editor holds (`controls::area_lines`, bounded
+across them as `area_scalars` is, each walk of them charged to paint's
+work), from the line that puts the caret's on its last whole row once
+below it, every line scrolled across as the caret's line is as a
+field; each line's text, selection band and caret drawn as a field's
+(`controls::Shown`), and a click finds the row under it, one drawn in
+part included and the last drawn for one below them, and the column
+through that scroll (`controls::area_hit`). It is sent as the person
+left it, else as its markup's text; its lines are not wrapped yet, nor
+scrolled by the wheel.
 
 A password shows bullets, and its editor stays masked whatever is
 shown, so it never copies or cuts and says so; `Ctrl+Shift+H` shows
@@ -3526,8 +3555,8 @@ order; each is its own design amendment when it starts:
   `EntryModel`, painted in the page's font), a key showing a
   password's value, a GET submission and a POST one (its redirects,
   its cross-site cookies, its history entry and the prompt before it
-  is sent again; §4, §6, §10 "Form controls"), all built; then a text
-  area's lines.
+  is sent again; §4, §6, §10 "Form controls"), and a text area edited
+  by its lines, all built; then a text area's lines wrapped.
 - **Encodings.** A key choosing the encoding a page is decoded with
   (the HTML Standard's user override, kept with the page in the
   history); the XML declaration for `application/xhtml+xml`; Big5,

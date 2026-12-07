@@ -665,7 +665,13 @@ of its own files may name each module.
   character), and clipboard chords stay with the consumer. `paste` and
   `set_text` take text whole or refuse it, a control character or a
   line or paragraph separator as `Control` and a result past the limit
-  as `Limit`, so the entry holds one line without a tab; `set_text`
+  as `Limit`, so the entry holds one line without a tab. `lines` makes
+  a text area's entry, whose text also takes `\n` and whose `Home`
+  and `End` are its caret's line's; `Up` and `Down` move a line,
+  keeping the column or a shorter line's end, to the text's ends from
+  its first and last lines (one line's do not move), and `TextStart`
+  and `TextEnd` go to its ends; painting its lines is the consumer's
+  (td-web's text areas), not `TextEntry`'s. `set_text`
   leaves the caret at the end with no selection, also for the same
   text. `copy` and `cut` hand the selection out as the clipboard's
   `Arc<str>`; `selected_text` borrows the same UTF-8 range without allocating.

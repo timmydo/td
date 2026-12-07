@@ -370,12 +370,15 @@ impl Clock {
     }
 }
 
-/// The focused text field's editor (DESIGN.md §10, "Form controls"):
-/// made when a field takes the focus, let go with its caret when the
-/// focus leaves, its text written into the page's forms at each change.
+/// The focused text field's or text area's editor (DESIGN.md §10, "Form
+/// controls"): made when it takes the focus, let go with its caret when
+/// the focus leaves, its text written into the page's forms at each
+/// change.
 struct Field {
     node: NodeId,
     entry: EntryModel,
+    /// A text area's: its lines its own, `Return` a line break.
+    area: bool,
     password: bool,
     /// A password's characters shown (`Ctrl+Shift+H`), until the focus
     /// leaves it.
@@ -385,25 +388,62 @@ struct Field {
     most: Option<usize>,
 }
 
-/// Types `value`'s field scalars into `entry` at its caret, over its
-/// selection, while they fit `room` UTF-16 code units (`maxlength`'s
-/// measure): how many went in, and whether all did, the room or the
-/// entry's byte limit stopping the rest.
-fn type_into(entry: &mut EntryModel, value: &str, room: usize) -> (usize, bool) {
+/// Types `value`'s scalars as a field (or, `area`, a text area) keeps
+/// them into `entry` at its caret, over its selection, while they fit
+/// `room` UTF-16 code units (`maxlength`'s measure): how many went in,
+/// and whether all did, the room or the entry's byte limit stopping the
+/// rest. In chunks of up to `TYPED_CHUNK` bytes, each pasted whole, so
+/// a text area's 64 KiB costs a walk of the entry a chunk, not a scalar;
+/// a chunk past the entry's limit goes in scalar by scalar until it
+/// stops.
+fn type_into(entry: &mut EntryModel, value: &str, room: usize, area: bool) -> (usize, bool) {
+    use td_page::controls::{area_scalars, field_scalars};
+    let (mut lines, mut line) = (area_scalars(value), field_scalars(value));
+    let scalars: &mut dyn Iterator<Item = char> = if area { &mut lines } else { &mut line };
+    let mut scalars = scalars.peekable();
+    let mut chunk = [0u8; TYPED_CHUNK];
     let mut typed = 0;
     let mut left = room;
-    for c in td_page::controls::field_scalars(value) {
-        let Some(rest) = left.checked_sub(c.len_utf16()) else {
+    loop {
+        let (mut len, mut n, mut roomless) = (0, 0, false);
+        while let Some(&c) = scalars.peek() {
+            let Some(rest) = left.checked_sub(c.len_utf16()) else {
+                roomless = true;
+                break;
+            };
+            let Some(to) = chunk.get_mut(len..len + c.len_utf8()) else {
+                break;
+            };
+            c.encode_utf8(to);
+            len += c.len_utf8();
+            left = rest;
+            n += 1;
+            scalars.next();
+        }
+        let Some(text) = chunk.get(..len).and_then(|b| core::str::from_utf8(b).ok()) else {
             return (typed, false);
         };
-        if entry.act(Action::Insert(c)).is_err() {
+        if text.is_empty() {
+            return (typed, !roomless);
+        }
+        if entry.paste(text).is_ok() {
+            typed += n;
+        } else {
+            for c in text.chars() {
+                if entry.act(Action::Insert(c)).is_err() {
+                    return (typed, false);
+                }
+                typed += 1;
+            }
+        }
+        if roomless {
             return (typed, false);
         }
-        left = rest;
-        typed += 1;
     }
-    (typed, true)
 }
+
+/// The most bytes `type_into` pastes into an editor at once.
+const TYPED_CHUNK: usize = 256;
 
 /// A text's length in UTF-16 code units, `maxlength`'s measure (HTML
 /// §4.10.18.4.4).
@@ -428,10 +468,11 @@ fn kept_units(entry: &EntryModel) -> usize {
     total.saturating_sub(selected)
 }
 
-/// `entry` holding `value` as its editor takes it, its caret at its end.
-fn refill(entry: &mut EntryModel, value: &str) {
+/// `entry` holding `value` as its editor takes it (a text area's, `area`),
+/// its caret at its end.
+fn refill(entry: &mut EntryModel, value: &str, area: bool) {
     entry.clear();
-    let _ = type_into(entry, value, usize::MAX);
+    let _ = type_into(entry, value, usize::MAX, area);
 }
 
 struct Current {
@@ -2609,27 +2650,38 @@ impl App {
             return;
         };
         let document = page.tree.document();
-        let Some(Control::Field { value, masked, .. }) = controls::control(document, node) else {
-            return;
+        let (value, masked, area) = match controls::control(document, node) {
+            Some(Control::Field { value, masked, .. }) => (value, masked, false),
+            Some(Control::Area { text, .. }) => (text, false, true),
+            _ => return,
         };
         let Some(element) = document.node(node).and_then(|n| n.element()) else {
             return;
         };
-        // Whether its `type`, in any case, is one of `kinds`.
+        // Whether its `type`, in any case, is one of `kinds`: a text
+        // area has none, whatever its markup says.
         let kind = |kinds: &[&str]| {
-            element
-                .attribute("type")
-                .is_some_and(|t| kinds.iter().any(|k| t.eq_ignore_ascii_case(k)))
+            !area
+                && element
+                    .attribute("type")
+                    .is_some_and(|t| kinds.iter().any(|k| t.eq_ignore_ascii_case(k)))
         };
-        let Ok(mut entry) = EntryModel::new(controls::MAX_FIELD) else {
+        let made = if area {
+            EntryModel::lines(controls::MAX_AREA)
+        } else {
+            EntryModel::new(controls::MAX_FIELD)
+        };
+        let Ok(mut entry) = made else {
             self.message = Some(Cow::Borrowed("the field is not edited: no memory"));
             return;
         };
-        refill(&mut entry, self.current.forms.typed(node).unwrap_or(value));
+        let typed = self.current.forms.typed(node);
+        refill(&mut entry, typed.unwrap_or(value), area);
         entry.set_masked(masked);
         self.current.field = Some(Field {
             node,
             entry,
+            area,
             password: masked,
             shown: false,
             // As HTML applies them (§4.10.5): `readonly` but to a range
@@ -2664,21 +2716,25 @@ impl App {
             return;
         };
         let node = field.node;
+        let most = if field.area {
+            controls::MAX_AREA
+        } else {
+            controls::MAX_FIELD
+        };
         if changed
             && current
                 .forms
-                .write(&page.budget, node, field.entry.text())
+                .write(&page.budget, node, field.entry.text(), most)
                 .is_err()
         {
             // What the forms hold: the person's text, else the markup's.
             let markup = match controls::control(page.tree.document(), node) {
                 Some(Control::Field { value, .. }) => value,
+                Some(Control::Area { text, .. }) => text,
                 _ => "",
             };
-            refill(
-                &mut field.entry,
-                current.forms.typed(node).unwrap_or(markup),
-            );
+            let typed = current.forms.typed(node);
+            refill(&mut field.entry, typed.unwrap_or(markup), field.area);
             self.message = Some(Cow::Borrowed("the field is not changed: no room"));
         }
         current.forms.edit(Some((
@@ -2710,8 +2766,8 @@ impl App {
                 return true;
             }
             // `Enter` submits the field's form, as HTML's implicit
-            // submission does.
-            "Return" => {
+            // submission does; in a text area it is a line break.
+            "Return" if !field.area => {
                 let node = field.node;
                 self.submit_implicitly(node);
                 return true;
@@ -2731,6 +2787,21 @@ impl App {
             }
             _ => {}
         }
+        // A text area's own: a line break, and moves by its lines.
+        let moved = |motion, extend| Some(Action::Move { motion, extend });
+        let lines = match chord {
+            _ if !field.area => None,
+            "Return" => Some(Action::Insert('\n')),
+            "Up" => moved(td_ui::entry_model::Motion::Up, false),
+            "Down" => moved(td_ui::entry_model::Motion::Down, false),
+            "S-Up" => moved(td_ui::entry_model::Motion::Up, true),
+            "S-Down" => moved(td_ui::entry_model::Motion::Down, true),
+            "C-Home" => moved(td_ui::entry_model::Motion::TextStart, false),
+            "C-End" => moved(td_ui::entry_model::Motion::TextEnd, false),
+            "C-S-Home" => moved(td_ui::entry_model::Motion::TextStart, true),
+            "C-S-End" => moved(td_ui::entry_model::Motion::TextEnd, true),
+            _ => None,
+        };
         // The page's moves, as a single line's.
         let chord = match chord {
             "C-Home" => "Home",
@@ -2740,6 +2811,7 @@ impl App {
             other => other,
         };
         let action = match chord {
+            _ if lines.is_some() => lines,
             "space" => Some(Action::Insert(' ')),
             _ => Action::from_chord(chord),
         };
@@ -2759,7 +2831,9 @@ impl App {
         let refused = editing && field.readonly
             || matches!(action, Some(Action::Insert(c)) if full(field, c));
         let mut changed = false;
-        if !refused {
+        if let (false, Some(action)) = (refused, lines) {
+            changed = field.entry.act(action) == Ok(Outcome::Changed);
+        } else if !refused {
             changed = Self::edit(
                 &mut field.entry,
                 chord,
@@ -2772,28 +2846,40 @@ impl App {
         true
     }
 
-    /// A pasted text's first line into the focused text field, a
-    /// read-only one taking none and a `maxlength` cutting it.
-    fn field_paste(&mut self, line: &str) {
+    /// A pasted text into the focused text field, its first line, or
+    /// text area, all its lines; a read-only one taking none and a
+    /// `maxlength` cutting it.
+    fn field_paste(&mut self, text: &str) {
         let Some(field) = self.current.field.as_mut() else {
             return;
         };
         if field.readonly {
             return;
         }
+        let area = field.area;
+        let line = if area {
+            text
+        } else {
+            text.lines().next().unwrap_or_default()
+        };
         let room = field.most.map_or(usize::MAX, |most| {
             most.saturating_sub(kept_units(&field.entry))
         });
         // A paste replaces the selection, whatever it brings; then
-        // scalar by scalar, as typing would.
+        // typed in as far as the room and the entry's limit take it.
         let cleared = field.entry.selection().is_some()
             && field.entry.act(Action::Delete) == Ok(Outcome::Changed);
-        let (typed, whole) = type_into(&mut field.entry, line, room);
+        let (typed, whole) = type_into(&mut field.entry, line, room, area);
         // Whole only if the field's rule (its bytes and its scan) cut
         // none of the line's text either.
-        let kept = td_page::controls::field_keeps;
-        let cut = td_page::controls::field_scalars(line).count()
-            < line.chars().filter(|&c| kept(c)).count();
+        use td_page::controls::{area_scalars, field_keeps, field_scalars};
+        let kept = |c: char| field_keeps(c) || area && c == '\n';
+        let held = if area {
+            area_scalars(line).count()
+        } else {
+            field_scalars(line).count()
+        };
+        let cut = held < line.chars().filter(|&c| kept(c)).count();
         if !whole || cut {
             self.message = Some(Cow::Borrowed("not pasted whole: the field is full"));
         }
@@ -2826,14 +2912,25 @@ impl App {
             return;
         }
         let masked = field.password && !field.shown;
-        let column = td_page::controls::field_hit(
-            measure,
-            style,
-            field.entry.text(),
-            masked,
-            painted,
-            (point.width, point.x),
-        );
+        let column = if field.area {
+            td_page::controls::area_hit(
+                measure,
+                style,
+                field.entry.text(),
+                painted,
+                (point.width, point.height),
+                (point.x, point.y),
+            )
+        } else {
+            td_page::controls::field_hit(
+                measure,
+                style,
+                field.entry.text(),
+                masked,
+                painted,
+                (point.width, point.x),
+            )
+        };
         field.entry.put(column, false);
         self.sync_field(false);
     }
@@ -3343,8 +3440,12 @@ impl App {
     }
 
     /// A pasted text's first line into the focused row; on the page, into
-    /// the address row, which takes the focus.
+    /// the focused text field or area, else the address row, which takes
+    /// the focus.
     fn paste(&mut self, text: &str) {
+        if self.focus == Focus::Page && self.current.field.is_some() {
+            return self.field_paste(text);
+        }
         let line = text.lines().next().unwrap_or_default();
         match self.focus {
             Focus::Find => {
@@ -3354,7 +3455,6 @@ impl App {
             Focus::Address => {
                 let _ = self.address.paste(line);
             }
-            Focus::Page if self.current.field.is_some() => self.field_paste(line),
             Focus::Page => {
                 self.focus = Focus::Address;
                 let _ = self.address.act(Action::SelectAll);
@@ -3780,7 +3880,7 @@ const PAGE_KEYS: &[(&str, &str)] = &[
     ("Tab, Shift+Tab", "next or previous link or form control"),
     (
         "Return",
-        "follow the focused link, press a submit button, or send a text field's form",
+        "follow the focused link, press a submit button, send a text field's form, or break a text area's line",
     ),
     (
         "Space (control)",
@@ -7401,6 +7501,121 @@ mod tests {
         assert_eq!(value(&app, q), None);
     }
 
+    /// A focused text area is edited in place: its caret at its end;
+    /// `Up` and `Down` move by its lines, `Home` and `End` within one,
+    /// `Ctrl+Home` and `Ctrl+End` to its ends; `Return` breaks a line and
+    /// submits nothing; a paste keeps its lines, a CR LF one break; it is
+    /// painted from the line that keeps its caret in sight; a click finds
+    /// the line under it as painted; `maxlength` counts a break; and it
+    /// is sent as the person left it, its breaks CR LF.
+    #[test]
+    fn a_focused_text_area_is_edited_in_place() {
+        let page = "<title>T</title><form action=/s>\
+                    <textarea id=a name=a rows=2>one\ntwo</textarea>\
+                    <textarea id=m name=m maxlength=3></textarea>\
+                    <input type=submit id=go></form><textarea id=b></textarea>\
+                    <textarea id=r type=range readonly>locked</textarea>\
+                    <textarea id=n type=number maxlength=1></textarea>";
+        let sent = "https://example.org/s?a=one%0D%0Ax%0D%0Atwo%0D%0Athree&m=a%0D%0Ab";
+        let table = Arc::new(
+            site()
+                .page("https://example.org/t", "text/html", page)
+                .page(sent, "text/html", "<title>S</title>"),
+        );
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/t");
+        let [a, m] = ["a", "m"].map(|id| by_id(&app, id));
+        let value = |app: &App, node| app.current.forms.typed(node).map(str::to_string);
+        let caret = |app: &App| app.current.forms.editing(a).map(|e| e.caret);
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(a));
+        assert_eq!(caret(&app), Some(7));
+        key(&mut app, "Up");
+        assert_eq!(caret(&app), Some(3), "one's end, its column kept");
+        let asked = table.urls().len();
+        key(&mut app, "Return");
+        key(&mut app, "x");
+        settle(&mut app);
+        assert_eq!(table.urls().len(), asked, "nothing submitted");
+        assert_eq!(value(&app, a).as_deref(), Some("one\nx\ntwo"));
+        for (chord, at) in [
+            ("C-Home", 0),
+            ("Down", 4),
+            ("End", 5),
+            ("Down", 7),
+            ("Home", 6),
+            ("C-End", 9),
+            ("Up", 5),
+        ] {
+            key(&mut app, chord);
+            assert_eq!(caret(&app), Some(at), "{chord}");
+        }
+        // `Shift+Down` selects to the line below.
+        key(&mut app, "S-Down");
+        let selected = app.current.forms.editing(a).map(|e| (e.anchor, e.caret));
+        assert_eq!(selected, Some((Some(5), 7)));
+        key(&mut app, "C-End");
+        let mut board = Board::default();
+        app.input(Input::Paste("\r\nthree"), &mut board);
+        assert_eq!(value(&app, a).as_deref(), Some("one\nx\ntwo\nthree"));
+        // Two rows: the caret's line and the one above in sight.
+        let text = framed_text(&mut app);
+        assert!(
+            text.contains("two") && text.contains("three") && !text.contains("one"),
+            "{text}"
+        );
+        // A click at its top: the first line in sight, `two`.
+        let at = on_control(&app, a);
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        assert_eq!(caret(&app), Some(6));
+        // `maxlength=3`: a break one of them.
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(m));
+        for chord in ["a", "Return", "b", "c"] {
+            key(&mut app, chord);
+        }
+        assert_eq!(value(&app, m).as_deref(), Some("a\nb"));
+        // Past a field's 4 KiB, all of `MAX_AREA` kept.
+        let b = by_id(&app, "b");
+        let at = on_control(&app, b);
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        let long = "x".repeat(td_page::controls::MAX_AREA);
+        app.input(Input::Paste(&long), &mut board);
+        assert_eq!(value(&app, b).as_deref(), Some(long.as_str()));
+        // A byte short of full: a paste the entry's limit refuses whole
+        // keeps what fits, and says it is not whole.
+        key(&mut app, "Backspace");
+        app.input(Input::Paste("yz"), &mut board);
+        let kept = value(&app, b).unwrap();
+        assert!(
+            kept.ends_with("xy") && kept.len() == long.len(),
+            "{}",
+            &kept[kept.len() - 4..]
+        );
+        assert_eq!(app.status_text(), "not pasted whole: the field is full");
+        // A text area has no `type`: `readonly` and `maxlength` hold
+        // whatever its markup says.
+        for (id, typed) in [("r", None), ("n", Some("a"))] {
+            let node = by_id(&app, id);
+            let at = on_control(&app, node);
+            app.mouse(PointerPhase::Press, at, false);
+            app.mouse(PointerPhase::Release, at, false);
+            assert_eq!(app.focused(), Some(node));
+            for chord in ["a", "b"] {
+                key(&mut app, chord);
+            }
+            assert_eq!(value(&app, node).as_deref(), typed, "{id}");
+        }
+        let at = on_control(&app, by_id(&app, "go"));
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        settle(&mut app);
+        assert_eq!(table.urls().last().map(String::as_str), Some(sent));
+        assert_eq!(app.title(), "S - td-web");
+    }
+
     /// A text field's rules as HTML's: `maxlength` read by its integer
     /// rules ("3px" is 3), counted in UTF-16 code units, a selection
     /// counted as replaced, and not a number's; the page's own moves a
@@ -7731,7 +7946,12 @@ mod tests {
         let x = by_id(&app, "x");
         app.current
             .forms
-            .write(app.renderer.budget(), x, "a b")
+            .write(
+                app.renderer.budget(),
+                x,
+                "a b",
+                td_page::controls::MAX_FIELD,
+            )
             .unwrap();
         let at = on_control(&app, by_id(&app, "post"));
         app.mouse(PointerPhase::Press, at, false);

@@ -1463,6 +1463,105 @@ fn paint_control(
             paint_run(p, measure, frame, font, scalars, x, at, ink, ground, inside);
         }
     };
+    // One line of a text control's text from `left`, scrolled `scroll`
+    // 1/64 CSS px, in its band `(top, high)` CSS px down the box: the
+    // selection's ground under its columns `from..to`, its scalars (the
+    // selected ones as the page's selection is), and the caret before
+    // column `caret`; `end` its count of scalars, its caller's walk. False
+    // once paint's work runs out. Each walk of its text to a column is a
+    // scalar's work each.
+    let line_of = |p: &mut Painter,
+                   measure: &mut Measure,
+                   (shown, end): (controls::Shown<'_>, usize),
+                   (top, high, baseline): (f64, f64, i64),
+                   scroll: u32,
+                   selection: Option<(usize, usize)>,
+                   caret: Option<usize>,
+                   ink| {
+        // A column past the first walks the line from its start, the
+        // scalars it drops among them: its scan's work.
+        let at = |p: &mut Painter, measure: &mut Measure, column: usize| {
+            let walk = if column == 0 {
+                0
+            } else {
+                shown.scan().max(column)
+            };
+            p.work(walk).then(|| {
+                let advance = shown.advance(measure, style, column);
+                left + (f64::from(advance) - f64::from(scroll)) / f64::from(UNIT)
+            })
+        };
+        if let Some((from, to)) = selection {
+            let (Some(x0), Some(x1)) = (at(p, measure, from), at(p, measure, to)) else {
+                return false;
+            };
+            if let (Some(band), Some(inside)) = (frame.rect(x0, top, x1 - x0, high), inside) {
+                p.fill(band, SELECTED, inside);
+            }
+        }
+        if let Some(inside) = inside.filter(|_| end > 0) {
+            // From the first scalar the scroll leaves in sight, in runs
+            // of paint's bound until past the box's right edge.
+            let first = if scroll == 0 {
+                0
+            } else if p.work(shown.scan()) {
+                shown.first(measure, style, scroll).0
+            } else {
+                return false;
+            };
+            // Runs stop at the box's right edge or the clip's, if nearer.
+            let right = r.x + r.width - inset.0;
+            let clipped = inside.x + i64::from(inside.width);
+            let (from, to) = selection.unwrap_or((end, end));
+            for (start, stop, (ink, ground)) in [
+                (first, from, (ink, ground)),
+                (from.max(first), to, (PAPER, SELECTED)),
+                (to.max(first), end, (ink, ground)),
+            ] {
+                let mut column = start;
+                while column < stop {
+                    let Some(x) =
+                        at(p, measure, column).filter(|&x| x < right && frame.x(x) < clipped)
+                    else {
+                        break;
+                    };
+                    let n = crate::page::MAX_ALT_SCALARS.min(stop - column);
+                    let mut scalars = shown.scalars().skip(column).take(n);
+                    paint_run(
+                        p,
+                        measure,
+                        frame,
+                        font,
+                        &mut scalars,
+                        x,
+                        baseline,
+                        ink,
+                        ground,
+                        inside,
+                    );
+                    column += n;
+                }
+            }
+        }
+        // The caret, a CSS px wide down the band.
+        if let Some(caret) = caret {
+            let Some(x) = at(p, measure, caret) else {
+                return false;
+            };
+            if let (Some(bar), Some(inside)) = (frame.rect(x, top, 1.0, high), inside) {
+                p.fill(bar, ink, inside);
+            }
+        }
+        true
+    };
+    // The edited selection's columns, when it holds any.
+    let selected = |editing: Option<controls::Editing>| {
+        editing
+            .and_then(|e| Some((e.anchor?, e.caret)))
+            .filter(|(anchor, caret)| anchor != caret)
+            .map(|(a, c)| (a.min(c), a.max(c)))
+    };
+    let state = marks.controls;
     match *control {
         Control::Field {
             value,
@@ -1472,103 +1571,39 @@ fn paint_control(
         } => {
             // As the person typed it, else as its markup gives it; edited
             // only while focused.
-            let state = marks.controls;
             let value = state.and_then(|s| s.typed(r.node)).unwrap_or(value);
             let editing = state.and_then(|s| s.editing(r.node)).filter(|_| focused);
             let masked = masked && !editing.is_some_and(|e| e.shown);
             let room = ((r.width - 2.0 * inset.0).max(0.0) * f64::from(UNIT)) as u32;
-            // Each walk of its text to a column is a scalar's work each.
+            // Its scalars as its editor holds them (`field_scalars`: line
+            // breaks and other control characters are no text, so neither
+            // are they bullets).
+            let shown = controls::Shown::field(value, masked);
             let scroll = match editing {
-                Some(e) if p.work(e.caret) => {
-                    controls::field_scroll(measure, style, value, masked, e.caret, room)
-                }
+                Some(e) if p.work(e.caret) => shown.scroll(measure, style, e.caret, room),
                 Some(_) => return,
                 None => 0,
             };
-            let at = |p: &mut Painter, measure: &mut Measure, column: usize| {
-                p.work(column).then(|| {
-                    let advance = controls::field_advance(measure, style, value, masked, column);
-                    left + (f64::from(advance) - f64::from(scroll)) / f64::from(UNIT)
-                })
-            };
-            let selection = editing
-                .and_then(|e| Some((e.anchor?, e.caret)))
-                .filter(|(anchor, caret)| anchor != caret)
-                .map(|(a, c)| (a.min(c), a.max(c)));
-            // The selection's ground under its text.
-            if let Some((from, to)) = selection {
-                let (Some(x0), Some(x1)) = (at(p, measure, from), at(p, measure, to)) else {
-                    return;
-                };
-                let band = frame.rect(
-                    x0,
-                    r.y + inset.1,
-                    x1 - x0,
-                    (r.height - 2.0 * inset.1).max(0.0),
-                );
-                if let (Some(band), Some(inside)) = (band, inside) {
-                    p.fill(band, SELECTED, inside);
-                }
-            }
-            // Its scalars as its editor holds them (`field_scalars`: line
-            // breaks and other control characters are no text, so neither
-            // are they bullets); each walk of them, the raw value's scan
-            // bounded, a scalar's work each.
-            let scan = value.len().min(controls::MAX_FIELD_SCAN);
-            if !p.work(scan) {
+            if !p.work(shown.scan()) {
                 return;
             }
-            let end = controls::field_scalars(value).count();
+            let end = shown.scalars().count();
             if end == 0 {
                 let shade = p.colour(PLACEHOLDER);
                 text(p, measure, &mut placeholder.chars(), left, baseline, shade);
-            } else if let Some(inside) = inside {
-                // From the first scalar the scroll leaves in sight, in
-                // runs of paint's bound until past the field's right
-                // edge; the selected ones as the page's selection is.
-                let right = r.x + r.width - inset.0;
-                let first = match editing {
-                    Some(_) if p.work(scan) => {
-                        controls::field_first(measure, style, value, masked, scroll).0
-                    }
-                    Some(_) => return,
-                    None => 0,
-                };
-                let (from, to) = selection.unwrap_or((end, end));
-                let selected = (PAPER, SELECTED);
-                for (start, stop, (ink, ground)) in [
-                    (first, from, (ink, ground)),
-                    (from.max(first), to, selected),
-                    (to.max(first), end, (ink, ground)),
-                ] {
-                    let mut column = start;
-                    while column < stop {
-                        let Some(x) = at(p, measure, column).filter(|&x| x < right) else {
-                            break;
-                        };
-                        let n = crate::page::MAX_ALT_SCALARS.min(stop - column);
-                        let mut shown = controls::field_scalars(value)
-                            .skip(column)
-                            .take(n)
-                            .map(|c| if masked { '•' } else { c });
-                        paint_run(
-                            p, measure, frame, font, &mut shown, x, baseline, ink, ground, inside,
-                        );
-                        column += n;
-                    }
-                }
             }
-            // The caret, a CSS px wide down the field's content.
-            if let Some(e) = editing {
-                let Some(x) = at(p, measure, e.caret) else {
-                    return;
-                };
-                let one = 1.0;
-                let bar = frame.rect(x, r.y + inset.1, one, (r.height - 2.0 * inset.1).max(0.0));
-                if let (Some(bar), Some(inside)) = (bar, inside) {
-                    p.fill(bar, ink, inside);
-                }
-            }
+            let band = (r.y + inset.1, (r.height - 2.0 * inset.1).max(0.0), baseline);
+            let caret = editing.map(|e| e.caret);
+            line_of(
+                p,
+                measure,
+                (shown, end),
+                band,
+                scroll,
+                selected(editing),
+                caret,
+                ink,
+            );
         }
         Control::Check { checked, .. } => {
             let inset = 3.0;
@@ -1635,27 +1670,102 @@ fn paint_control(
             let Some(inside) = inside else {
                 return;
             };
-            // Its lines from the top, as many as its box shows: none past
-            // its bottom asked for, and those above the clip passed by,
-            // each a step's work.
-            let (written, ink) = if written.is_empty() {
-                (placeholder, p.colour(PLACEHOLDER))
-            } else {
-                (written, ink)
-            };
-            let first = r.y + inset.1 + crate::page::px(line.baseline);
+            // As the person typed it, else as its markup gives it; edited
+            // only while focused.
+            let written = state.and_then(|s| s.typed(r.node)).unwrap_or(written);
+            let editing = state.and_then(|s| s.editing(r.node)).filter(|_| focused);
+            let at_line = |k: usize| r.y + inset.1 + k as f64 * line_height;
+            let baseline_of = |k: usize| frame.y(at_line(k) + crate::page::px(line.baseline));
             let bottom = inside.y + i64::from(inside.height);
-            for (at, row) in written.split('\n').enumerate() {
-                let top = frame.y(r.y + inset.1 + at as f64 * line_height);
-                if top >= bottom || !p.work(1) {
+            // Row `k` lies wholly below the box's inside, or wholly above.
+            let below = |k: usize| frame.y(at_line(k)) >= bottom;
+            let above = |k: usize| frame.y(at_line(k + 1)) <= inside.y;
+            let Some(e) = editing else {
+                // Unedited, its markup's lines from the top, as many as its
+                // box shows, those above the clip passed by, each a step's
+                // work; its placeholder's if it has no text.
+                let (lines, ink) = if written.is_empty() {
+                    (placeholder, p.colour(PLACEHOLDER))
+                } else {
+                    (written, ink)
+                };
+                for (k, row) in lines.split('\n').enumerate() {
+                    if below(k) || !p.work(1) {
+                        break;
+                    }
+                    if above(k) {
+                        continue;
+                    }
+                    let shown = controls::Shown::line(row);
+                    if !p.work(shown.scan()) {
+                        return;
+                    }
+                    let shown = (shown, shown.scalars().count());
+                    let band = (at_line(k), line_height, baseline_of(k));
+                    if !line_of(p, measure, shown, band, 0, None, None, ink) {
+                        return;
+                    }
+                }
+                return;
+            };
+            // Edited, the lines its editor holds (`area_lines`), each walk
+            // of them charged, from the line that keeps the caret in sight,
+            // scrolled across as the caret's line; its placeholder above
+            // them while it has no text.
+            let walk = written.len().min(controls::MAX_AREA_SCAN);
+            let (rows, _) = controls::area_rows(r.height, line.height);
+            let room = ((r.width - 2.0 * inset.0).max(0.0) * f64::from(UNIT)) as u32;
+            if !p.work(walk) {
+                return;
+            }
+            let (first, scroll) = controls::area_view(measure, style, written, e.caret, rows, room);
+            if written.is_empty() {
+                let shade = p.colour(PLACEHOLDER);
+                for (k, row) in placeholder.split('\n').enumerate() {
+                    if below(k) || !p.work(1) {
+                        break;
+                    }
+                    if above(k) {
+                        continue;
+                    }
+                    let shown = controls::Shown::line(row);
+                    if !p.work(shown.scan()) {
+                        return;
+                    }
+                    let shown = (shown, shown.scalars().count());
+                    let band = (at_line(k), line_height, baseline_of(k));
+                    if !line_of(p, measure, shown, band, 0, None, None, shade) {
+                        return;
+                    }
+                }
+            }
+            if !p.work(walk) {
+                return;
+            }
+            let selection = selected(editing);
+            for (index, (start, shown, count)) in
+                controls::area_lines(written).enumerate().skip(first)
+            {
+                let k = index.saturating_sub(first);
+                if below(k) || !p.work(1) {
                     break;
                 }
-                let below = frame.y(r.y + inset.1 + (at + 1) as f64 * line_height);
-                if below <= inside.y {
+                if above(k) {
                     continue;
                 }
-                let baseline = frame.y(first + at as f64 * line_height);
-                text(p, measure, &mut row.chars(), left, baseline, ink);
+                let end = start + count;
+                // The selection's and the caret's part of this line, in
+                // its own columns.
+                let part = selection
+                    .filter(|&(from, to)| from < end && to > start)
+                    .map(|(from, to)| (from.max(start) - start, to.min(end) - start));
+                let caret = Some(e.caret)
+                    .filter(|&c| (start..=end).contains(&c))
+                    .map(|c| c - start);
+                let band = (at_line(k), line_height, baseline_of(k));
+                if !line_of(p, measure, (shown, count), band, scroll, part, caret, ink) {
+                    return;
+                }
             }
         }
     }
@@ -2338,6 +2448,38 @@ mod tests {
         assert_eq!(p.taken, 0);
     }
 
+    /// A text control's line whose text follows scalars it drops (here
+    /// tabs) charges its scan for each column it walks to past the first,
+    /// and its runs stop at the clip's right edge, short of the box's.
+    #[test]
+    fn a_text_lines_dropped_scalars_and_runs_past_the_clip_are_work() {
+        let text = format!("{}{}", "\t".repeat(5_000), "a".repeat(2_000));
+        let laid = laid(&format!(
+            "<body style=margin:0><textarea style=width:20000px>{text}</textarea>"
+        ));
+        let line = &laid.lines()[0];
+        let mut sink = |_| {};
+        let mut p = painter(&mut sink);
+        paint_replaced(
+            &mut p,
+            &laid,
+            &mut measure(WANT),
+            &frame(),
+            line,
+            frame().pane,
+            PAPER,
+            &Marks::default(),
+        );
+        // Its count, then the first run's start (column 0, no walk) and
+        // the second's, out of the clip: two scans, a few steps more.
+        let scan = text.len();
+        assert!(
+            p.worked >= 2 * scan && p.worked < 3 * scan,
+            "{} for a scan of {scan}",
+            p.worked
+        );
+    }
+
     #[test]
     fn past_max_paint_draws_a_paint_is_cut_and_draws_nothing_more() {
         let mut count = 0usize;
@@ -2656,6 +2798,83 @@ mod tests {
         fn editing(&self, node: NodeId) -> Option<crate::controls::Editing> {
             self.editing.filter(|_| node == self.node)
         }
+    }
+
+    /// A text area edited: the typed lines drawn, not the markup's, from
+    /// the line that keeps the caret in sight; the selection's band on
+    /// each line it crosses in sight, its scalars inked as selected; one
+    /// caret, on its line at its column.
+    #[test]
+    fn a_text_area_being_edited_draws_its_lines_caret_and_selection() {
+        use crate::controls::Editing;
+        let laid =
+            laid("<body style=margin:0><textarea rows=2 style=width:120px>markup</textarea>");
+        let document = laid.tree().document();
+        let area = document
+            .nodes()
+            .find(|(_, n)| n.element().is_some_and(|e| e.name == "textarea"))
+            .map(|(id, _)| id)
+            .unwrap();
+        let state = Typing {
+            node: area,
+            text: "ab\ncd\nef",
+            editing: Some(Editing {
+                caret: 7,
+                anchor: Some(1),
+                shown: false,
+            }),
+        };
+        let marks = Marks {
+            controls: Some(&state),
+            focus: Some(area),
+            ..Marks::default()
+        };
+        let memory = Budget::new(64 << 20).unwrap();
+        let mut scratch = Scratch::new(&memory);
+        let mut out = Vec::new();
+        paint(
+            &laid,
+            &mut measure(WANT),
+            &frame(),
+            frame().pane,
+            &marks,
+            &mut scratch,
+            &mut |d| out.push(d),
+        );
+        let text = glyphs(&out);
+        assert!(
+            text.contains("cdef") && !text.contains('a') && !text.contains("markup"),
+            "{text}"
+        );
+        let at = |wanted: char| {
+            glyph_draws(&out)
+                .into_iter()
+                .find(|&(c, ..)| c == wanted)
+                .unwrap()
+        };
+        let (c, e, f) = (at('c'), at('e'), at('f'));
+        assert!(e.2 > c.2, "ef below cd");
+        for selected in [c, at('d'), e] {
+            assert_eq!(selected.3, PAPER, "{selected:?}");
+        }
+        assert_eq!(f.3, CONTROL_INK);
+        let r = &laid.lines()[0].replaced[0];
+        let inside = |rect: &Rect| rect.x >= r.x as i64 && rect.x < (r.x + r.width) as i64;
+        // Past the focused frame's 2 px edges, also the selection's colour.
+        let bands: Vec<(i64, u32)> = fills(&out)
+            .iter()
+            .filter(|&&(rect, colour)| colour == SELECTED && rect.width > 2 && rect.height > 2)
+            .map(|&(rect, _)| (rect.x, rect.width))
+            .collect();
+        assert_eq!(bands, [(3, 16), (3, 8)], "under cd, then e");
+        let carets: Vec<Rect> = fills(&out)
+            .iter()
+            .filter(|&&(rect, colour)| colour == CONTROL_INK && rect.width == 1 && inside(&rect))
+            .map(|&(rect, _)| rect)
+            .collect();
+        assert_eq!(carets.len(), 1, "{carets:?}");
+        assert!(carets[0].x > e.1 && carets[0].x <= f.1, "{carets:?}");
+        assert!(carets[0].y > c.2, "on ef's line: {carets:?}");
     }
 
     /// A field edited: the typed text drawn, not the markup's; the caret

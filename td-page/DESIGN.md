@@ -54,12 +54,14 @@ A page made, laid out and painted, and the places over it:
   tree's one walk (`Tree::fieldset_disabled`), so layout and paint ask
   `controls::disabled` of every control in constant time. A link's
   `href` (`Tree::href`) is a link's own: a control's is none. A text
-  field's state is its typed text and, focused, its `Editing` (caret,
-  selection, a password shown); paint draws the text in the page's
-  font scrolled so the caret stays in the field, the selection's band
-  and the caret, and `controls::field_scroll`, `field_first` and
-  `field_hit` give paint and a click one scroll and one column
-  (`View::control_at` finds the box clicked). A form's submission is
+  field's or text area's state is its typed text and, focused, its
+  `Editing` (caret, selection, a password shown); paint draws the text
+  in the page's font scrolled so the caret stays in the box, the
+  selection's band and the caret, a text area's line by line from the
+  first in sight. `controls::Shown` measures a line for paint and a
+  click alike, and `controls::field_hit`, `area_view` and `area_hit`
+  give them one scroll and one column (`View::control_at` finds the
+  box clicked and the point in it). A form's submission is
   read here, its sending td-web's: `controls::form_entries` streams
   HTML's entry list, each control as the caller's state holds it, to a
   caller's sink, saying whether a password with a value is among them;

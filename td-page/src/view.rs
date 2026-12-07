@@ -60,6 +60,10 @@ pub struct ControlPoint {
     pub width: f64,
     /// The point's distance from its box's left edge, in CSS px.
     pub x: f64,
+    /// Its box's height, in CSS px.
+    pub height: f64,
+    /// The point's distance from its box's top edge, in CSS px.
+    pub y: f64,
 }
 
 /// What the reader sees, kept through a relayout: the place the first
@@ -355,6 +359,8 @@ impl View {
                 style: g.style,
                 width: g.border.width,
                 x: px - g.border.x,
+                height: g.border.height,
+                y: py - g.border.y,
             });
         }
         let (_, item) = self.spot(laid, measure, pane, x, y)?;
@@ -371,6 +377,8 @@ impl View {
                 style: r.style,
                 width: r.width,
                 x: px - r.x,
+                height: r.height,
+                y: py - r.y,
             },
         )
     }

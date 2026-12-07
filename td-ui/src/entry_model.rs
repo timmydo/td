@@ -29,7 +29,7 @@ impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Limit => "the entry is full",
-            Self::Control => "the entry takes one line of printable text",
+            Self::Control => "a control character or line break the entry does not take",
             Self::Masked => "a masked entry does not copy",
         })
     }
@@ -54,8 +54,20 @@ pub enum Motion {
     WordLeft,
     /// To the end of the alphanumeric run at or after the caret.
     WordRight,
+    /// To the start of the caret's line: of the text, for one line.
     Home,
+    /// To the end of the caret's line: of the text, for one line.
     End,
+    /// To the line above, at the caret's column or its end, the text's
+    /// start from the first line; nowhere for one line.
+    Up,
+    /// To the line below, at the caret's column or its end, the text's
+    /// end from the last line; nowhere for one line.
+    Down,
+    /// To the text's start.
+    TextStart,
+    /// To the text's end.
+    TextEnd,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -136,6 +148,9 @@ pub struct EntryModel {
     anchor: Option<usize>,
     first: usize,
     masked: bool,
+    /// A text area's: its text may hold line breaks, and `Home`, `End`,
+    /// `Up` and `Down` move by its lines.
+    lines: bool,
 }
 
 impl std::fmt::Debug for EntryModel {
@@ -147,6 +162,7 @@ impl std::fmt::Debug for EntryModel {
             .field("anchor", &self.anchor)
             .field("first", &self.first)
             .field("masked", &self.masked)
+            .field("lines", &self.lines)
             .finish()
     }
 }
@@ -167,7 +183,35 @@ impl EntryModel {
             anchor: None,
             first: 0,
             masked: false,
+            lines: false,
         })
+    }
+
+    /// `new`, for a text area: a line break (`\n`) is text, and the line
+    /// motions move by lines. Painting several lines is the consumer's;
+    /// `TextEntry` paints one.
+    pub fn lines(limit: usize) -> Result<Self, Refusal> {
+        let mut entry = Self::new(limit)?;
+        entry.lines = true;
+        Ok(entry)
+    }
+
+    /// The column the line holding `column` starts at.
+    fn line_start(&self, column: usize) -> usize {
+        let before = self.text.get(..self.byte(column)).unwrap_or("");
+        before
+            .rfind('\n')
+            .map_or(0, |at| before.get(..=at).map_or(0, |b| b.chars().count()))
+    }
+
+    /// The column the line holding `column` ends at, before its break.
+    fn line_end(&self, column: usize) -> usize {
+        let from = self.byte(column);
+        let after = self.text.get(from..).unwrap_or("");
+        match after.find('\n') {
+            Some(at) => column + after.get(..at).map_or(0, |a| a.chars().count()),
+            None => self.len(),
+        }
     }
 
     pub fn text(&self) -> &str {
@@ -240,8 +284,28 @@ impl EntryModel {
         match motion {
             Motion::Left => self.caret.saturating_sub(1),
             Motion::Right => (self.caret + 1).min(len),
-            Motion::Home => 0,
-            Motion::End => len,
+            Motion::Home if self.lines => self.line_start(self.caret),
+            Motion::End if self.lines => self.line_end(self.caret),
+            Motion::Home | Motion::TextStart => 0,
+            Motion::End | Motion::TextEnd => len,
+            Motion::Up | Motion::Down if !self.lines => self.caret,
+            Motion::Up => {
+                let start = self.line_start(self.caret);
+                if start == 0 {
+                    return 0;
+                }
+                let above = self.line_start(start - 1);
+                above + (self.caret - start).min(start - 1 - above)
+            }
+            Motion::Down => {
+                let end = self.line_end(self.caret);
+                if end >= len {
+                    return len;
+                }
+                let below = end + 1;
+                let column = self.caret - self.line_start(self.caret);
+                below + column.min(self.line_end(below) - below)
+            }
             Motion::WordLeft if self.masked => 0,
             Motion::WordRight if self.masked => len,
             Motion::WordLeft => {
@@ -276,7 +340,10 @@ impl EntryModel {
     /// leaves the caret after it with no selection and the first shown
     /// column inside the text.
     fn replace(&mut self, start: usize, end: usize, insert: &str) -> Result<Outcome, Refusal> {
-        if insert.chars().any(refused) {
+        if insert
+            .chars()
+            .any(|c| refused(c) && !(self.lines && c == '\n'))
+        {
             return Err(Refusal::Control);
         }
         let (from, to) = (self.byte(start), self.byte(end));
@@ -303,6 +370,11 @@ impl EntryModel {
 
     pub fn act(&mut self, action: Action) -> Result<Outcome, Refusal> {
         match action {
+            // One line's `Up` and `Down` go nowhere, its selection kept.
+            Action::Move {
+                motion: Motion::Up | Motion::Down,
+                ..
+            } if !self.lines => Ok(Outcome::Ignored),
             Action::Move { motion, extend } => {
                 let before = self.shown();
                 let caret = match (self.selection(), extend, motion) {
@@ -527,6 +599,69 @@ mod tests {
 
     fn chord(entry: &mut EntryModel, chord: &str) -> Result<Outcome, Refusal> {
         entry.act(Action::from_chord(chord).unwrap())
+    }
+
+    /// A text area's entry: a line break is text (a tab still not);
+    /// `Home` and `End` are its line's; `Up` and `Down` keep the column,
+    /// a short line's end where it is past it, the text's ends from the
+    /// first and last lines; `TextStart` and `TextEnd` its ends. One line
+    /// takes no break and does not move up or down.
+    #[test]
+    fn a_text_areas_entry_moves_by_its_lines() {
+        let mut area = EntryModel::lines(64).unwrap();
+        area.paste("abcd\nxy\nlonger").unwrap();
+        assert_eq!(area.text(), "abcd\nxy\nlonger");
+        assert_eq!(area.paste("\t"), Err(Refusal::Control));
+        let go = |area: &mut EntryModel, motion| {
+            area.act(Action::Move {
+                motion,
+                extend: false,
+            })
+            .unwrap();
+            area.caret()
+        };
+        assert_eq!(area.caret(), 14);
+        assert_eq!(go(&mut area, Motion::Home), 8, "its line's start");
+        assert_eq!(go(&mut area, Motion::End), 14, "its line's end");
+        area.put(12, false);
+        assert_eq!(go(&mut area, Motion::Up), 7, "xy's end: a short line");
+        assert_eq!(go(&mut area, Motion::Up), 2, "the column kept from there");
+        assert_eq!(go(&mut area, Motion::Up), 0, "the first line: the start");
+        area.put(3, false);
+        assert_eq!(go(&mut area, Motion::Down), 7);
+        assert_eq!(go(&mut area, Motion::Down), 10);
+        assert_eq!(go(&mut area, Motion::Down), 14, "the last line: the end");
+        assert_eq!(go(&mut area, Motion::TextStart), 0);
+        assert_eq!(go(&mut area, Motion::TextEnd), 14);
+        // An empty line between: its column 0; `Shift+Down` selects a
+        // line down.
+        let mut gap = EntryModel::lines(64).unwrap();
+        gap.paste("ab\n\ncd").unwrap();
+        gap.put(1, false);
+        assert_eq!(go(&mut gap, Motion::Down), 3, "the empty line");
+        assert_eq!(go(&mut gap, Motion::Down), 4, "cd's start: column 0 kept");
+        gap.put(1, false);
+        gap.act(Action::Move {
+            motion: Motion::Down,
+            extend: true,
+        })
+        .unwrap();
+        assert_eq!(gap.selection(), Some((1, 3)));
+        // One line: no break taken, no move up or down, its selection
+        // kept.
+        let mut line = EntryModel::new(64).unwrap();
+        assert_eq!(line.paste("a\nb"), Err(Refusal::Control));
+        line.paste("ab").unwrap();
+        assert_eq!(go(&mut line, Motion::Up), 2);
+        line.act(Action::SelectAll).unwrap();
+        let up = Action::Move {
+            motion: Motion::Up,
+            extend: false,
+        };
+        assert_eq!(line.act(up), Ok(Outcome::Ignored));
+        assert_eq!(line.selection(), Some((0, 2)), "kept");
+        assert_eq!(go(&mut line, Motion::Home), 0);
+        assert_eq!(go(&mut line, Motion::TextEnd), 2);
     }
 
     /// `put` sets the caret by column, at most the end, and extends from
