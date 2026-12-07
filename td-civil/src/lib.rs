@@ -65,7 +65,19 @@ impl Civil {
 
 impl fmt::Display for Civil {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&format_ymd_hms(self))
+        if self.year < 0 {
+            f.write_str("-")?;
+        }
+        write!(
+            f,
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            self.year.unsigned_abs(),
+            self.month,
+            self.day,
+            self.hour,
+            self.minute,
+            self.second
+        )
     }
 }
 
@@ -128,7 +140,7 @@ pub fn civil_to_unix_utc(c: &Civil) -> Option<i64> {
 
 /// `%Y-%m-%d %H:%M:%S`.
 pub fn format_ymd_hms(c: &Civil) -> String {
-    format!("{} {}", format_ymd(c), format_hms(c))
+    format!("{c}")
 }
 
 /// `%Y-%m-%d`, a negative year as `-0044`.

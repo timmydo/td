@@ -217,21 +217,8 @@ pub enum Standing {
 }
 
 /// Presentation growth refuses to an empty line, without allocating an error.
-fn display_text(args: std::fmt::Arguments<'_>) -> String {
-    td_alloc::format(args).unwrap_or_default()
-}
-
-fn runtime_removal_details(lines: [String; 2]) -> Vec<String> {
-    let mut details = Vec::new();
-    if td_alloc::reserve(&mut details, lines.len()).is_err() {
-        return details;
-    }
-    for line in lines {
-        if td_alloc::push(&mut details, line).is_err() {
-            return Vec::new();
-        }
-    }
-    details
+fn display_text(admission: &td_alloc::Alloc, args: std::fmt::Arguments<'_>) -> String {
+    td_alloc::format_in(admission, args).unwrap_or_default()
 }
 
 /// Observations from bounded status polls, not a guessed download total.
@@ -364,41 +351,32 @@ impl Entry {
                 .is_some_and(|snapshot| matches!(snapshot.record, Record::Older(_)))
     }
 
-    fn actions(&self) -> Vec<(Action, bool)> {
+    fn actions(&self) -> impl Iterator<Item = (Action, bool)> {
         let busy = self.busy();
         let runtime = self.application.is_runtime();
-        match self.standing() {
-            Standing::Unknown if self.unreadable() => vec![(Action::Remove, !busy)],
-            Standing::Unknown | Standing::BuiltIn => Vec::new(),
+        let choices = match self.standing() {
+            Standing::Unknown if self.unreadable() => [Some((Action::Remove, !busy)), None, None],
+            Standing::Unknown | Standing::BuiltIn => [None; 3],
             Standing::NotInstalled => {
-                let cache = self.cache();
-                // Delete data is for a removed application: one never
-                // checked has kept nothing, and td-app refuses while a
-                // previous version is kept.
-                let removed = cache.is_some_and(|cache| {
+                let removed = self.cache().is_some_and(|cache| {
                     cache.previous.is_none() && (cache.checked.is_some() || cache.refused.is_some())
                 });
-                let mut actions = vec![(Action::Install, !busy)];
-                if removed && !runtime {
-                    actions.push((Action::DeleteData, !busy));
-                }
-                actions
+                [
+                    Some((Action::Install, !busy)),
+                    (removed && !runtime).then_some((Action::DeleteData, !busy)),
+                    None,
+                ]
             }
             Standing::Installed { .. } => {
                 let removing = matches!(self.running(), Some(Some(Operation::Remove)));
-                let choices = [
-                    (Action::Launch, !removing),
-                    (Action::Update, !busy),
-                    (Action::Remove, !busy),
-                ];
-                let choices = if runtime {
-                    choices.get(1..).unwrap_or_default()
-                } else {
-                    &choices
-                };
-                td_alloc::copy(choices).unwrap_or_default()
+                [
+                    (!runtime).then_some((Action::Launch, !removing)),
+                    Some((Action::Update, !busy)),
+                    Some((Action::Remove, !busy)),
+                ]
             }
-        }
+        };
+        choices.into_iter().flatten()
     }
 
     /// The list's right column.
@@ -432,6 +410,7 @@ impl Entry {
 }
 
 pub struct App {
+    admission: td_alloc::Alloc,
     surface: Surface,
     entries: Vec<Entry>,
     selected: usize,
@@ -485,6 +464,15 @@ impl App {
     /// A window over `applications`; `problem` says why there are none
     /// when the tables could not be read.
     pub fn new(applications: Vec<Application>, problem: Option<String>, surface: Surface) -> Self {
+        Self::with_admission(td_alloc::Alloc::UNLIMITED, applications, problem, surface)
+    }
+
+    pub fn with_admission(
+        admission: td_alloc::Alloc,
+        applications: Vec<Application>,
+        problem: Option<String>,
+        surface: Surface,
+    ) -> Self {
         let entries = applications
             .into_iter()
             .map(|application| Entry {
@@ -509,6 +497,7 @@ impl App {
             None => String::new(),
         };
         Self {
+            admission,
             surface,
             entries,
             selected: 0,
@@ -563,10 +552,15 @@ impl App {
     }
     /// The selected application's actions and whether each is enabled.
     pub fn actions(&self) -> Vec<(Action, bool)> {
-        self.entries
-            .get(self.selected)
-            .map(Entry::actions)
-            .unwrap_or_default()
+        let mut choices = Vec::new();
+        if let Some(entry) = self.entries.get(self.selected) {
+            for choice in entry.actions() {
+                if td_alloc::push_in(&self.admission, &mut choices, choice).is_err() {
+                    return Vec::new();
+                }
+            }
+        }
+        choices
     }
     /// Whether the folders panel is open, and for which application.
     pub fn folders_of(&self) -> Option<&str> {
@@ -865,12 +859,15 @@ impl App {
         let Some(entry) = self.entries.get(self.selected) else {
             return;
         };
-        let display = entry.application.display.clone();
         if entry.application.is_runtime() {
-            return self.say(display_text(format_args!(
-                "Runtimes have no folder grants; share folders with the sandbox or application."
-            )));
+            return self.say(display_text(
+                &self.admission,
+                format_args!(
+                    "Runtimes have no folder grants; share folders with the sandbox or application."
+                ),
+            ));
         }
+        let display = &entry.application.display;
         if entry.application.flathub.is_none() {
             return self.say(format!(
                 "{display} ships with the system: this panel is for Flathub applications; \
@@ -879,6 +876,7 @@ impl App {
             ));
         }
         let name = entry.application.name.clone();
+        let display = display.clone();
         self.jobs.push(Job::Grants(name.clone()));
         self.folders = Some(Folders {
             name,
@@ -1119,25 +1117,24 @@ impl App {
         let Some(entry) = self.entries.get(self.selected) else {
             return;
         };
-        if !entry
-            .actions()
-            .iter()
-            .any(|(offered, enabled)| *offered == action && *enabled)
-        {
+        if !entry.actions().any(|choice| choice == (action, true)) {
             return;
         }
-        let name = entry.application.name.clone();
-        let display = entry.application.display.clone();
         match action {
             // One launch at a time: the compositor answers each.
             Action::Launch if self.launching => {}
             Action::Launch => {
+                let name = entry.application.name.clone();
+                let message = display_text(
+                    &self.admission,
+                    format_args!("Asking for {}", entry.application.display),
+                );
                 self.launching = true;
                 self.jobs.push(Job::Launch(name));
-                self.say(format!("Asking for {display}"));
+                self.say(message);
             }
-            Action::Remove => self.ask(Act::Remove(self.selected), &display),
-            Action::DeleteData => self.ask(Act::DeleteData(self.selected), &display),
+            Action::Remove => self.ask(Act::Remove(self.selected)),
+            Action::DeleteData => self.ask(Act::DeleteData(self.selected)),
             Action::Install | Action::Update => self.start(action, self.selected),
         }
     }
@@ -1149,7 +1146,7 @@ impl App {
         let Some(entry) = self.entries.get_mut(index) else {
             return;
         };
-        if !entry.actions().contains(&(action, true)) {
+        if !entry.actions().any(|choice| choice == (action, true)) {
             return self.say("The application changed; ask again");
         }
         entry.last_before = entry.snapshot.as_ref().and_then(|s| s.last.clone());
@@ -1169,37 +1166,69 @@ impl App {
         self.say(format!("Asking root to {asked} {display}"));
     }
 
-    fn ask(&mut self, act: Act, display: &str) {
+    fn ask(&mut self, act: Act) {
+        let (Act::Remove(index) | Act::DeleteData(index)) = act;
+        let Some(entry) = self.entries.get(index) else {
+            return;
+        };
+        let display = &entry.application.display;
+        use std::borrow::Cow;
         let (title, label, details) = match act {
-            Act::Remove(index) if self.entries.get(index).is_some_and(|entry| entry.application.is_runtime()) => (
-                display_text(format_args!("Remove {display}?")),
-                "Remove",
-                runtime_removal_details([
-                    display_text(format_args!("Sandboxes using it cannot start again until it is reinstalled; running sessions keep their files.")),
-                    display_text(format_args!("Removal is refused while an installed application needs this runtime.")),
-                ]),
-            ),
+            Act::Remove(index)
+                if self
+                    .entries
+                    .get(index)
+                    .is_some_and(|entry| entry.application.is_runtime()) =>
+            {
+                (
+                    display_text(&self.admission, format_args!("Remove {display}?")),
+                    "Remove",
+                    [
+                        Cow::Borrowed(
+                            "Sandboxes using it cannot start again until it is reinstalled; running sessions keep their files.",
+                        ),
+                        Cow::Borrowed(
+                            "Removal is refused while an installed application needs this runtime.",
+                        ),
+                    ],
+                )
+            }
             Act::Remove(_) => (
-                format!("Remove {display}?"),
+                display_text(&self.admission, format_args!("Remove {display}?")),
                 "Remove",
-                vec![
-                    format!("{display}'s download is deleted; installing it again fetches it again."),
-                    format!("Its data stays: {display}'s profile and settings are kept, and Delete data removes them afterwards."),
+                [
+                    Cow::Owned(display_text(
+                        &self.admission,
+                        format_args!(
+                            "{display}'s download is deleted; installing it again fetches it again."
+                        ),
+                    )),
+                    Cow::Owned(display_text(
+                        &self.admission,
+                        format_args!(
+                            "Its data stays: {display}'s profile and settings are kept, and Delete data removes them afterwards."
+                        ),
+                    )),
                 ],
             ),
             Act::DeleteData(_) => (
-                format!("Delete {display}'s data?"),
+                display_text(&self.admission, format_args!("Delete {display}'s data?")),
                 "Delete data",
-                vec![
-                    format!("{display}'s profile, settings and everything else it kept are deleted for good."),
-                    "This cannot be undone.".to_string(),
+                [
+                    Cow::Owned(display_text(
+                        &self.admission,
+                        format_args!(
+                            "{display}'s profile, settings and everything else it kept are deleted for good."
+                        ),
+                    )),
+                    Cow::Borrowed("This cannot be undone."),
                 ],
             ),
         };
-        if title.is_empty() || details.is_empty() || details.iter().any(String::is_empty) {
+        if title.is_empty() || details.iter().any(|s| s.is_empty()) {
             return self.say(String::new());
         }
-        let details: Vec<&str> = details.iter().map(String::as_str).collect();
+        let details = details.each_ref().map(|s| s.as_ref());
         let Some(rect) = dialog_rect(self.surface) else {
             return self.say("The window is too small for the question");
         };
@@ -1242,9 +1271,11 @@ impl App {
 
     /// The default action: launch an installed application, else install.
     fn activate(&mut self) {
-        let actions = self.actions();
+        let Some(entry) = self.entries.get(self.selected) else {
+            return;
+        };
         for wanted in [Action::Launch, Action::Install] {
-            if actions.contains(&(wanted, true)) {
+            if entry.actions().any(|choice| choice == (wanted, true)) {
                 return self.act(wanted);
             }
         }
@@ -1493,72 +1524,85 @@ impl App {
         if let Some(folders) = &self.folders {
             return Self::folder_details(folders);
         }
-        let Some(entry) = self.entries.get(self.selected) else {
-            return Vec::new();
-        };
+        self.entries
+            .get(self.selected)
+            .and_then(|entry| self.entry_details(entry).ok())
+            .unwrap_or_default()
+    }
+
+    fn entry_details(&self, entry: &Entry) -> Result<Vec<(String, u32)>, td_alloc::Error> {
+        let admission = &self.admission;
         let display = &entry.application.display;
         let mut lines = Vec::new();
         let mut line = |text: String, ink: u32| {
-            // Missing presentation is preferable to aborting on allocation refusal.
-            let _ = td_alloc::push(&mut lines, (text, ink));
+            if text.is_empty() {
+                return Err(td_alloc::Error);
+            }
+            td_alloc::push_in(admission, &mut lines, (text, ink))
         };
         match entry.application.flathub {
             Some(source) => line(
-                display_text(format_args!("{display}, from Flathub ({source})")),
+                display_text(
+                    admission,
+                    format_args!("{display}, from Flathub ({source})"),
+                ),
                 INK,
-            ),
-            None => line(display.clone(), INK),
+            )?,
+            None => line(td_alloc::string_in(admission, display)?, INK)?,
         }
         if entry.application.is_runtime() {
             line(
-                display_text(format_args!(
-                    "Use with: td-sandbox runtime NAME {}",
-                    entry.application.name
-                )),
+                display_text(
+                    admission,
+                    format_args!(
+                        "Use with: td-sandbox runtime NAME {}",
+                        entry.application.name
+                    ),
+                ),
                 LINE_NUMBER,
-            );
+            )?;
         }
         match entry.standing() {
             Standing::Unknown => match &entry.error {
-                Some(error) => line(display_text(format_args!("Its status cannot be read: {error}")), WARNING),
+                Some(error) => line(display_text(admission, format_args!("Its status cannot be read: {error}")), WARNING)?,
                 None if entry.unreadable() => line(
-                    "Root cannot read its status, which a damaged download can cause: \
-                     Remove deletes the download and keeps its data."
-                        .into(),
+                    td_alloc::string_in(admission, "Root cannot read its status, which a damaged download can cause: \
+                     Remove deletes the download and keeps its data.")?,
                     WARNING,
-                ),
+                )?,
                 None if entry.snapshot.is_some() => {}
-                None => line("Reading its status".into(), LINE_NUMBER),
+                None => line(td_alloc::string_in(admission, "Reading its status")?, LINE_NUMBER)?,
             },
             Standing::BuiltIn => {
                 line(
-                    display_text(format_args!("Built in: {display} ships with the system and updates with it.")),
+                    display_text(admission, format_args!("Built in: {display} ships with the system and updates with it.")),
                     INK,
-                );
-                line("It cannot be removed here.".into(), LINE_NUMBER);
+                )?;
+                line(td_alloc::string_in(admission, "It cannot be removed here.")?, LINE_NUMBER)?;
             }
-            Standing::NotInstalled if entry.running().is_some() => line(display_text(format_args!("Not installed yet.")), INK),
+            Standing::NotInstalled if entry.running().is_some() => line(display_text(admission, format_args!("Not installed yet.")), INK)?,
             Standing::NotInstalled => line(
-                "Not installed. Install downloads it from Flathub; nothing is fetched until you ask."
-                    .into(),
+                td_alloc::string_in(admission, "Not installed. Install downloads it from Flathub; nothing is fetched until you ask.")?,
                 INK,
-            ),
-            Standing::Installed { stale: false } => line("Installed.".into(), INK),
+            )?,
+            Standing::Installed { stale: false } => line(td_alloc::string_in(admission, "Installed.")?, INK)?,
             Standing::Installed { stale: true } => line(
-                "Installed, but a system update changed what it is admitted under: \
-                 launching it checks the files it has again, and Check now fetches it again."
-                    .into(),
+                td_alloc::string_in(admission, "Installed, but a system update changed what it is admitted under: \
+                 launching it checks the files it has again, and Check now fetches it again.")?,
                 WARNING,
-            ),
+            )?,
         }
         // What is changing comes first, so a short window keeps it.
         if let Some(error) = entry.error.as_ref().filter(|_| entry.snapshot.is_some()) {
             line(
-                display_text(format_args!(
-                    "Its status cannot be read now, so what follows may be old: {error}"
-                )),
+                display_text(
+                    admission,
+                    format_args!(
+                        "Its status cannot be read now, so what follows may be old: {error}"
+                    ),
+                ),
                 WARNING,
-            );
+            )?;
         }
         // Progress only as just read: a writer killed mid-download can
         // leave the cache unreadable, and Remove must then stay on.
@@ -1583,67 +1627,78 @@ impl App {
             if let Some(transfer) = &progress_entry.transfer {
                 if progress_entry.application.is_runtime() {
                     line(
-                        display_text(format_args!("Runtime: {}", progress_entry.application.name)),
+                        display_text(
+                            admission,
+                            format_args!("Runtime: {}", progress_entry.application.name),
+                        ),
                         INK,
-                    );
+                    )?;
                 }
-                progressing(&mut line, &transfer.progress);
+                progressing(admission, &mut line, &transfer.progress)?;
                 let elapsed = self.now_ms.saturating_sub(transfer.began) / 1000;
                 if transfer.progress.stage == Stage::Fetch {
-                    let rate = if self.now_ms.saturating_sub(transfer.changed) > 5000 {
-                        display_text(format_args!("waiting for download progress"))
-                    } else {
-                        transfer.rate.map_or_else(
-                            || display_text(format_args!("measuring download speed")),
-                            |rate| display_text(format_args!("{}/s observed", size(rate))),
-                        )
-                    };
+                    let rate = std::fmt::from_fn(|f| {
+                        if self.now_ms.saturating_sub(transfer.changed) > 5000 {
+                            f.write_str("waiting for download progress")
+                        } else if let Some(rate) = transfer.rate {
+                            write!(f, "{}/s observed", size(rate))
+                        } else {
+                            f.write_str("measuring download speed")
+                        }
+                    });
                     line(
-                        display_text(format_args!("{rate}; {elapsed}s in this stage.")),
+                        display_text(admission, format_args!("{rate}; {elapsed}s in this stage.")),
                         INK,
-                    );
+                    )?;
                 } else {
                     line(
-                        display_text(format_args!("{elapsed}s in this stage.")),
+                        display_text(admission, format_args!("{elapsed}s in this stage.")),
                         LINE_NUMBER,
-                    );
+                    )?;
                 }
             }
         } else if installing {
             line(
-                display_text(format_args!(
-                    "Preparing the download or waiting for the next progress report."
-                )),
+                display_text(
+                    admission,
+                    format_args!("Preparing the download or waiting for the next progress report."),
+                ),
                 INK,
-            );
+            )?;
         }
         let cache = entry.cache();
         if let Some(snapshot) = &entry.snapshot {
             match (snapshot.operation, &snapshot.last) {
                 (Some(operation), _) => line(
-                    display_text(format_args!("{} {display}.", operation.doing())),
+                    display_text(admission, format_args!("{} {display}.", operation.doing())),
                     INK,
-                ),
+                )?,
                 (None, Some((operation, None))) => line(
-                    display_text(format_args!("The last {} finished.", operation.noun())),
+                    display_text(
+                        admission,
+                        format_args!("The last {} finished.", operation.noun()),
+                    ),
                     LINE_NUMBER,
-                ),
+                )?,
                 (None, Some((operation, Some(reason)))) => line(
-                    display_text(format_args!(
-                        "The last {} failed: {reason}",
-                        operation.noun()
-                    )),
+                    display_text(
+                        admission,
+                        format_args!("The last {} failed: {reason}", operation.noun()),
+                    ),
                     WARNING,
-                ),
+                )?,
                 (None, None) => {}
             }
             if matches!(snapshot.record, Record::Failed) {
-                line("Root could not read its status this time.".into(), WARNING);
+                line(
+                    td_alloc::string_in(admission, "Root could not read its status this time.")?,
+                    WARNING,
+                )?;
             }
         }
         if let Some(cache) = cache {
             if let Some(current) = &cache.current {
-                generation(&mut line, "Version", current);
+                generation(admission, &mut line, "Version", current)?;
             }
             if let Some(previous) = &cache.previous {
                 let commit = short(
@@ -1655,31 +1710,33 @@ impl App {
                         .commit,
                 );
                 line(
-                    display_text(format_args!(
-                        "The previous version, commit {commit}, is kept beside it."
-                    )),
+                    display_text(
+                        admission,
+                        format_args!("The previous version, commit {commit}, is kept beside it."),
+                    ),
                     LINE_NUMBER,
-                );
+                )?;
             }
             line(
                 match cache.checked {
-                    Some(time) => display_text(format_args!("Last checked: {}", when(time))),
-                    None => "Last checked: never".into(),
+                    Some(time) => {
+                        display_text(admission, format_args!("Last checked: {}", when(time)))
+                    }
+                    None => td_alloc::string_in(admission, "Last checked: never")?,
                 },
                 INK,
-            );
+            )?;
             if let Some(refused) = &cache.refused {
                 line(
-                    display_text(format_args!(
-                        "Last refusal, {}: {}",
-                        when(refused.time),
-                        refused.reason
-                    )),
+                    display_text(
+                        admission,
+                        format_args!("Last refusal, {}: {}", when(refused.time), refused.reason),
+                    ),
                     WARNING,
-                );
+                )?;
             }
         }
-        lines
+        Ok(lines)
     }
 
     /// The status row's line.
@@ -1715,107 +1772,126 @@ fn short(commit: &str) -> &str {
 }
 
 /// A time as the details show it.
-fn when(seconds: u64) -> String {
-    i64::try_from(seconds)
-        .ok()
-        .and_then(td_civil::unix_to_civil_utc_checked)
-        .map_or_else(
-            || display_text(format_args!("an unreadable time")),
-            |civil| display_text(format_args!("{} UTC", td_civil::format_ymd_hms(&civil))),
-        )
+fn when(seconds: u64) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| {
+        match i64::try_from(seconds)
+            .ok()
+            .and_then(td_civil::unix_to_civil_utc_checked)
+        {
+            Some(c) => write!(f, "{c} UTC"),
+            None => f.write_str("an unreadable time"),
+        }
+    })
 }
 
 /// Bytes in decimal units, as a download is sized.
-pub fn size(bytes: u64) -> String {
-    const UNITS: &[&str] = &["kB", "MB", "GB", "TB"];
-    if bytes < 1000 {
-        return display_text(format_args!("{bytes} bytes"));
-    }
-    let mut value = bytes as f64 / 1000.0;
-    let mut unit = 0;
-    while value >= 1000.0 && unit + 1 < UNITS.len() {
-        value /= 1000.0;
-        unit += 1;
-    }
-    display_text(format_args!(
-        "{value:.1} {}",
-        UNITS.get(unit).copied().unwrap_or("TB")
-    ))
+pub fn size(bytes: u64) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| {
+        if bytes < 1000 {
+            return write!(f, "{bytes} bytes");
+        }
+        let mut value = bytes as f64 / 1000.0;
+        for unit in ["kB", "MB", "GB"] {
+            if value < 1000.0 {
+                return write!(f, "{value:.1} {unit}");
+            }
+            value /= 1000.0;
+        }
+        write!(f, "{value:.1} TB")
+    })
 }
 
 /// A count with its thousands apart.
-pub fn count(value: u64) -> String {
-    let digits = display_text(format_args!("{value}"));
-    let mut out = String::new();
-    for (index, digit) in digits.char_indices() {
-        if index > 0
-            && (digits.len() - index).is_multiple_of(3)
-            && td_alloc::push_str(&mut out, ",").is_err()
-        {
-            return String::new();
+pub fn count(value: u64) -> impl std::fmt::Display {
+    fn grouped(f: &mut std::fmt::Formatter<'_>, value: u64) -> std::fmt::Result {
+        if value < 1000 {
+            return write!(f, "{value}");
         }
-        let mut buffer = [0; 4];
-        if td_alloc::push_str(&mut out, digit.encode_utf8(&mut buffer)).is_err() {
-            return String::new();
-        }
+        grouped(f, value / 1000)?;
+        write!(f, ",{:03}", value % 1000)
     }
-    out
+    std::fmt::from_fn(move |f| grouped(f, value))
+}
+
+fn measured(bytes: Option<u64>) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| match bytes {
+        Some(n) => write!(f, "{}", size(n)),
+        None => f.write_str("unmeasured"),
+    })
 }
 
 /// A ref's last two parts, `org.freedesktop.Platform 25.08`.
-fn named(exact_ref: &str) -> String {
-    let mut parts = exact_ref.split('/');
-    match (parts.nth(1), parts.nth(1)) {
-        (Some(id), Some(branch)) => display_text(format_args!("{id} {branch}")),
-        _ => display_text(format_args!("{exact_ref}")),
-    }
+fn named(exact_ref: &str) -> impl std::fmt::Display + '_ {
+    std::fmt::from_fn(move |f| {
+        let mut parts = exact_ref.split('/');
+        match (parts.nth(1), parts.nth(1)) {
+            (Some(id), Some(branch)) => write!(f, "{id} {branch}"),
+            _ => f.write_str(exact_ref),
+        }
+    })
 }
 
-fn generation(line: &mut impl FnMut(String, u32), label: &str, current: &GenerationStatus) {
+fn generation(
+    admission: &td_alloc::Alloc,
+    line: &mut impl FnMut(String, u32) -> Result<(), td_alloc::Error>,
+    label: &str,
+    current: &GenerationStatus,
+) -> Result<(), td_alloc::Error> {
     let runtime = &current.runtime;
     let Some(application) = &current.application else {
         line(
-            display_text(format_args!(
-                "{label}: {} commit {} of {}",
-                named(&runtime.row.exact_ref),
-                short(&runtime.row.commit),
-                when(runtime.row.timestamp)
-            )),
+            display_text(
+                admission,
+                format_args!(
+                    "{label}: {} commit {} of {}",
+                    named(&runtime.row.exact_ref),
+                    short(&runtime.row.commit),
+                    when(runtime.row.timestamp)
+                ),
+            ),
             INK,
-        );
+        )?;
         line(
-            display_text(format_args!(
-                "Size on disk: {}",
-                runtime
-                    .bytes
-                    .map_or_else(|| display_text(format_args!("unmeasured")), size)
-            )),
+            display_text(
+                admission,
+                format_args!("Size on disk: {}", measured(runtime.bytes)),
+            ),
             INK,
-        );
-        return;
+        )?;
+        return Ok(());
     };
     line(
-        display_text(format_args!(
-            "{label}: application commit {} of {}, on {} commit {}",
-            short(&application.row.commit),
-            when(application.row.timestamp),
-            named(&runtime.row.exact_ref),
-            short(&runtime.row.commit),
-        )),
+        display_text(
+            admission,
+            format_args!(
+                "{label}: application commit {} of {}, on {} commit {}",
+                short(&application.row.commit),
+                when(application.row.timestamp),
+                named(&runtime.row.exact_ref),
+                short(&runtime.row.commit),
+            ),
+        ),
         INK,
-    );
-    let measured = |bytes: Option<u64>| bytes.map_or_else(|| "unmeasured".to_string(), size);
+    )?;
     line(
-        display_text(format_args!(
-            "Size on disk: {} for the application, {} for its runtime",
-            measured(application.bytes),
-            measured(runtime.bytes)
-        )),
+        display_text(
+            admission,
+            format_args!(
+                "Size on disk: {} for the application, {} for its runtime",
+                measured(application.bytes),
+                measured(runtime.bytes)
+            ),
+        ),
         INK,
-    );
+    )?;
+    Ok(())
 }
 
-fn progressing(line: &mut impl FnMut(String, u32), progress: &Progress) {
+fn progressing(
+    admission: &td_alloc::Alloc,
+    line: &mut impl FnMut(String, u32) -> Result<(), td_alloc::Error>,
+    progress: &Progress,
+) -> Result<(), td_alloc::Error> {
     let doing = match progress.stage {
         Stage::Busy => "Starting",
         Stage::Resolve => "Asking Flathub what to fetch",
@@ -1833,26 +1909,34 @@ fn progressing(line: &mut impl FnMut(String, u32), progress: &Progress) {
         Some(Part::Runtime) => " the runtime",
         None => "",
     };
-    line(display_text(format_args!("Working: {doing}{part}.")), INK);
+    line(
+        display_text(admission, format_args!("Working: {doing}{part}.")),
+        INK,
+    )?;
     if progress.objects_known > 0 || progress.bytes > 0 {
         line(
-            display_text(format_args!(
-                "{} downloaded; {} of {} objects found so far completed.",
-                size(progress.bytes),
-                count(progress.objects),
-                count(progress.objects_known),
-            )),
+            display_text(
+                admission,
+                format_args!(
+                    "{} downloaded; {} of {} objects found so far completed.",
+                    size(progress.bytes),
+                    count(progress.objects),
+                    count(progress.objects_known),
+                ),
+            ),
             INK,
-        );
+        )?;
     }
     if progress.stage == Stage::Fetch {
         line(
-            display_text(format_args!(
-                "Total download size is unknown; more objects may be discovered."
-            )),
+            display_text(
+                admission,
+                format_args!("Total download size is unknown; more objects may be discovered."),
+            ),
             LINE_NUMBER,
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// `text` cut into lines of at most `columns` characters, at spaces where

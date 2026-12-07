@@ -283,12 +283,15 @@ revalidation, which fetches nothing, for up to two minutes.
 
 ### Runtimes and download progress
 
-Runtime catalog strings and list growth use td-alloc's fallible helpers;
-a refusal leaves the receiving catalog unchanged and the window offers no
-partial runtime list. Progress text and detail-line growth use the same
-helpers, with an empty presentation on refusal. Runtime action and
-confirmation allocation refusal offers no action. The rest of the window
-retains its recorded allocation debt.
+The window takes ownership of the allowance used to assemble its runtime
+catalog. Catalog strings, list growth, progress text, detail lines,
+owned action lists and confirmation text share that allowance. Checking an
+action uses fixed storage. The registry's Unicode lowercase sort keys
+remain part of its recorded allocation debt.
+A refused catalog append preserves the receiving list. A refused detail
+line discards the incomplete presentation. A refused runtime removal
+confirmation leaves the selection in place and queues no operation.
+The rest of the window retains its recorded allocation debt.
 
 The list includes every compiled `FLATHUB_RUNTIMES` declaration as a
 `Runtime: NAME` entry, even when no application names it. A runtime uses

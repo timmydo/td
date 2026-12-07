@@ -18,8 +18,10 @@ const REGISTRY: &str = "mail\t/td/store/x-mail/app.spec\nfirefox\t/td/store/x-fi
 const LAUNCHER: &str =
     "firefox\tFirefox\tweb browser\torg.mozilla.firefox\nmail\tMail\temail\ttd-mail\n";
 
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
 fn applications() -> Vec<Application> {
-    registry::applications(REGISTRY, Some(LAUNCHER)).unwrap()
+    registry::applications(&UNLIMITED, REGISTRY, Some(LAUNCHER)).unwrap()
 }
 
 fn app() -> App {
@@ -99,6 +101,21 @@ fn opened() -> App {
 #[test]
 fn the_registry_lists_flathub_first_by_display_name() {
     let list = applications();
+    let mut built = false;
+    for attempts in 0..32 {
+        let admission = td_alloc::Alloc::new(attempts);
+        let actual = td_alloc::with_reservation_limit(0, || {
+            registry::applications(&admission, REGISTRY, Some(LAUNCHER))
+        });
+        if let Ok(catalog) = actual {
+            assert!(attempts > 0);
+            assert_eq!(catalog, list);
+            built = true;
+            break;
+        }
+        assert_eq!(actual.unwrap_err(), "");
+    }
+    assert!(built);
     let names: Vec<_> = list
         .iter()
         .map(|a| (a.name.as_str(), a.display.as_str()))
@@ -110,10 +127,10 @@ fn the_registry_lists_flathub_first_by_display_name() {
     );
     assert_eq!(list[1].flathub, None);
     // Without the launcher table, the names stand.
-    let bare = registry::applications(REGISTRY, None).unwrap();
+    let bare = registry::applications(&UNLIMITED, REGISTRY, None).unwrap();
     assert_eq!(bare[0].display, "firefox");
     // A display name with a control character is not shown.
-    let odd = registry::applications(REGISTRY, Some("mail\tM\u{7}ail\tx\n")).unwrap();
+    let odd = registry::applications(&UNLIMITED, REGISTRY, Some("mail\tM\u{7}ail\tx\n")).unwrap();
     assert_eq!(odd[1].display, "mail");
     for bad in [
         "Firefox\t/x\n",
@@ -122,10 +139,13 @@ fn the_registry_lists_flathub_first_by_display_name() {
         "firefox\t/x\nfirefox\t/y\n",
         "1app\t/x\n",
     ] {
-        assert!(registry::applications(bad, None).is_err(), "{bad:?}");
+        assert!(
+            registry::applications(&UNLIMITED, bad, None).is_err(),
+            "{bad:?}"
+        );
     }
     let huge = "a\t/x\n".repeat(registry::MAX_TABLE_BYTES);
-    assert!(registry::applications(&huge, None).is_err());
+    assert!(registry::applications(&UNLIMITED, &huge, None).is_err());
     assert!(registry::valid_name("org.example_app-2"));
     assert!(!registry::valid_name(&"a".repeat(65)));
 }
@@ -547,13 +567,13 @@ fn the_keys_are_spelled_as_the_keymap_spells_them() {
 #[test]
 fn sizes_and_counts_read_as_a_person_reads_them() {
     use td_software::app::{count, size};
-    assert_eq!(size(999), "999 bytes");
-    assert_eq!(size(1000), "1.0 kB");
-    assert_eq!(size(52_000_000), "52.0 MB");
-    assert_eq!(size(u64::MAX), "18446744.1 TB");
-    assert_eq!(count(0), "0");
-    assert_eq!(count(1234567), "1,234,567");
-    assert_eq!(count(100), "100");
+    assert_eq!(size(999).to_string(), "999 bytes");
+    assert_eq!(size(1000).to_string(), "1.0 kB");
+    assert_eq!(size(52_000_000).to_string(), "52.0 MB");
+    assert_eq!(size(u64::MAX).to_string(), "18446744.1 TB");
+    assert_eq!(count(0).to_string(), "0");
+    assert_eq!(count(1234567).to_string(), "1,234,567");
+    assert_eq!(count(100).to_string(), "100");
 }
 
 #[test]
@@ -1026,7 +1046,7 @@ fn the_folders_panel_lists_shares_and_stops_sharing() {
 }
 
 fn runtime_record(name: &str, installed: bool, progress: Option<Progress>) -> String {
-    let exact_ref = registry::runtimes()
+    let exact_ref = registry::runtimes(&UNLIMITED)
         .unwrap()
         .into_iter()
         .find(|r| r.name == name)
@@ -1044,7 +1064,7 @@ fn runtime_record(name: &str, installed: bool, progress: Option<Progress>) -> St
 
 #[test]
 fn runtimes_install_update_and_remove_but_never_launch_delete_data_or_grant() {
-    let runtimes = registry::runtimes().unwrap();
+    let runtimes = registry::runtimes(&UNLIMITED).unwrap();
     let mut app = App::new(
         runtimes.clone(),
         None,
@@ -1144,7 +1164,7 @@ fn runtimes_install_update_and_remove_but_never_launch_delete_data_or_grant() {
 #[test]
 fn firefox_shows_its_runtime_download_then_its_own_and_forgets_failed_progress() {
     let mut catalog = applications();
-    catalog.extend(registry::runtimes().unwrap());
+    catalog.extend(registry::runtimes(&UNLIMITED).unwrap());
     let mut app = App::new(
         catalog,
         None,
@@ -1260,39 +1280,124 @@ fn firefox_shows_its_runtime_download_then_its_own_and_forgets_failed_progress()
 }
 
 #[test]
+fn entry_details_return_whole_or_empty_under_the_window_allowance() {
+    let runtime = "freedesktop-sdk-25-08";
+    let progress = Progress {
+        stage: Stage::Fetch,
+        part: Some(snapshot::Part::Runtime),
+        objects: 1234,
+        objects_known: 2345,
+        objects_bound: 10000,
+        bytes: 1234567,
+        bytes_bound: 5000000,
+    };
+    for (name, state) in [
+        (
+            "firefox",
+            answer(
+                "none",
+                "none",
+                "current",
+                &firefox(Some(generation(true)), None),
+            ),
+        ),
+        (
+            runtime,
+            answer(
+                "none",
+                "none",
+                "current",
+                &runtime_record(runtime, false, Some(progress)),
+            ),
+        ),
+    ] {
+        let details = |admission| {
+            let mut catalog = applications();
+            catalog.extend(registry::runtimes(&UNLIMITED).unwrap());
+            let mut app = App::with_admission(
+                admission,
+                catalog,
+                None,
+                Surface::new(1024, 768, Scale::default()).unwrap(),
+            );
+            assert!(app.select_name(name));
+            status(&mut app, name, &state);
+            td_alloc::with_reservation_limit(0, || app.details())
+        };
+        let expected = details(td_alloc::Alloc::UNLIMITED);
+        assert!(expected
+            .iter()
+            .any(|(line, _)| line.starts_with(if name == runtime {
+                "Working:"
+            } else {
+                "Version:"
+            })));
+        let mut completed = false;
+        for attempts in 0..256 {
+            let lines = details(td_alloc::Alloc::new(attempts));
+            if !lines.is_empty() {
+                assert!(attempts > 0);
+                assert_eq!(lines, expected);
+                completed = true;
+                break;
+            }
+        }
+        assert!(completed);
+    }
+}
+
+#[test]
 fn runtime_catalog_growth_is_atomic_when_reservation_is_refused() {
     let mut succeeded = false;
     for allowance in 0..32 {
         let mut catalog = applications();
+        catalog.shrink_to_fit();
+        assert_eq!(catalog.capacity(), catalog.len());
         let before = catalog.clone();
-        let result =
-            td_alloc::with_reservation_limit(allowance, || registry::append_runtimes(&mut catalog));
+        let result = td_alloc::with_reservation_limit(0, || {
+            registry::append_runtimes(&td_alloc::Alloc::new(allowance), &mut catalog)
+        });
         if result.is_ok() {
             assert_eq!(
                 catalog.len(),
-                before.len() + registry::runtimes().unwrap().len()
+                before.len() + registry::runtimes(&UNLIMITED).unwrap().len()
             );
+            assert!(allowance > 0);
             succeeded = true;
             break;
         }
+        assert_eq!(result, Err(td_alloc::Error));
         assert_eq!(catalog, before);
     }
     assert!(succeeded);
-    let mut app = App::new(
-        registry::runtimes().unwrap(),
-        None,
-        Surface::new(1024, 768, Scale::default()).unwrap(),
-    );
-    let name = "freedesktop-sdk-25-08";
-    app.select_name(name);
-    status(
-        &mut app,
-        name,
-        &answer("none", "none", "current", &runtime_record(name, true, None)),
-    );
-    td_alloc::with_reservation_limit(0, || key(&mut app, "x"));
-    assert!(!app.dialog_open());
-    assert!(app.take_jobs().is_empty());
-    key(&mut app, "x");
-    assert!(app.dialog_open());
+    let mut showed = false;
+    for attempts in 0..32 {
+        let mut app = App::with_admission(
+            td_alloc::Alloc::new(attempts),
+            registry::runtimes(&UNLIMITED).unwrap(),
+            None,
+            Surface::new(1024, 768, Scale::default()).unwrap(),
+        );
+        let name = "freedesktop-sdk-25-08";
+        app.select_name(name);
+        status(
+            &mut app,
+            name,
+            &answer("none", "none", "current", &runtime_record(name, true, None)),
+        );
+        td_alloc::with_reservation_limit(0, || key(&mut app, "x"));
+        assert_eq!(app.selected(), Some(name));
+        assert!(app.take_jobs().is_empty());
+        if app.dialog_open() {
+            let (_, _, text) = td_ui::driven::text(&app.frame()).unwrap();
+            assert!(
+                text.contains("Sandboxes using it cannot start again"),
+                "{text}"
+            );
+            assert!(attempts > 0);
+            showed = true;
+            break;
+        }
+    }
+    assert!(showed);
 }

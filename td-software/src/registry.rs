@@ -37,28 +37,34 @@ impl Application {
 
 /// The same compiled catalog td-sandbox offers. These are installable
 /// choices, regardless of whether any application uses them.
-pub fn runtimes() -> Result<Vec<Application>, td_alloc::Error> {
-    let mut runtimes = Vec::new();
+pub fn runtimes(
+    admission: &(impl td_alloc::Reservations + ?Sized),
+) -> Result<Vec<Application>, td_alloc::Error> {
+    let mut runtimes =
+        td_alloc::with_capacity_in(admission, crate::flathub_app::FLATHUB_RUNTIMES.len())?;
     for runtime in crate::flathub_app::FLATHUB_RUNTIMES {
         let entry = Application {
-            name: td_alloc::string(runtime.name)?,
-            display: td_alloc::format(format_args!("Runtime: {}", runtime.name))
+            name: td_alloc::string_in(admission, runtime.name)?,
+            display: td_alloc::format_in(admission, format_args!("Runtime: {}", runtime.name))
                 .map_err(|_| td_alloc::Error)?,
             flathub: Some(runtime.exact_ref),
         };
-        td_alloc::push(&mut runtimes, entry)?;
+        td_alloc::push_in(admission, &mut runtimes, entry)?;
     }
     Ok(runtimes)
 }
 
 /// Add the complete runtime catalog atomically. No partial list is shown
 /// when either its strings or the receiving list cannot be reserved.
-pub fn append_runtimes(applications: &mut Vec<Application>) -> Result<(), td_alloc::Error> {
-    let runtimes = runtimes()?;
-    td_alloc::reserve(applications, runtimes.len())?;
+pub fn append_runtimes(
+    admission: &(impl td_alloc::Reservations + ?Sized),
+    applications: &mut Vec<Application>,
+) -> Result<(), td_alloc::Error> {
+    let runtimes = runtimes(admission)?;
+    td_alloc::reserve_vec(admission, applications, runtimes.len())?;
     // The reservation above admits every element; moving strings allocates nothing.
     for runtime in runtimes {
-        td_alloc::push(applications, runtime)?;
+        td_alloc::push_in(admission, applications, runtime)?;
     }
     Ok(())
 }
@@ -77,7 +83,11 @@ pub fn valid_name(name: &str) -> bool {
 /// The applications `registry` names, with `launcher`'s display names
 /// where it has them: the Flathub declarations first, which are what
 /// td-software installs, then the image's own, each by display name.
-pub fn applications(registry: &str, launcher: Option<&str>) -> Result<Vec<Application>, String> {
+pub fn applications(
+    admission: &(impl td_alloc::Reservations + ?Sized),
+    registry: &str,
+    launcher: Option<&str>,
+) -> Result<Vec<Application>, String> {
     if registry.len() > MAX_TABLE_BYTES {
         return Err("the application registry is too large".into());
     }
@@ -89,22 +99,29 @@ pub fn applications(registry: &str, launcher: Option<&str>) -> Result<Vec<Applic
             .filter(|name| valid_name(name) && line.contains('\t'))
             .ok_or_else(|| "the application registry has a malformed line".to_string())?;
         if crate::flathub_app::flathub_runtime(name).is_some() {
-            return Err(td_alloc::format(format_args!(
-                "application {name} conflicts with a runtime name"
-            ))
+            return Err(td_alloc::format_in(
+                admission,
+                format_args!("application {name} conflicts with a runtime name"),
+            )
             .unwrap_or_default());
         }
         if applications.iter().any(|known| known.name == name) {
-            return Err(format!("the application registry names {name} twice"));
+            return Err(td_alloc::format_in(
+                admission,
+                format_args!("the application registry names {name} twice"),
+            )
+            .unwrap_or_default());
         }
         if applications.len() >= MAX_APPLICATIONS {
             return Err("the application registry names too many applications".into());
         }
-        applications.push(Application {
-            name: name.to_string(),
-            display: name.to_string(),
+        let owned = || td_alloc::string_in(admission, name).map_err(|_| String::new());
+        let application = Application {
+            name: owned()?,
+            display: owned()?,
             flathub: crate::flathub_app::flathub_source(name).map(|source| source.application),
-        });
+        };
+        td_alloc::push_in(admission, &mut applications, application).map_err(|_| String::new())?;
     }
     // Display names are presentation only: a malformed launcher line
     // leaves the name standing rather than hiding the application.
@@ -118,11 +135,12 @@ pub fn applications(registry: &str, launcher: Option<&str>) -> Result<Vec<Applic
             && display.chars().all(|c| !c.is_control());
         if let Some(application) = applications.iter_mut().find(|a| a.name == name) {
             if shown {
-                application.display = display.to_string();
+                application.display =
+                    td_alloc::string_in(admission, display).map_err(|_| String::new())?;
             }
         }
     }
-    applications.sort_by(|a, b| {
+    applications.sort_unstable_by(|a, b| {
         (a.flathub.is_none(), a.display.to_lowercase(), &a.name).cmp(&(
             b.flathub.is_none(),
             b.display.to_lowercase(),

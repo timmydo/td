@@ -105,7 +105,7 @@ fn table(path: &str) -> Result<String, String> {
 }
 
 /// The image's applications, or why there are none to show.
-fn applications() -> (Vec<Application>, Option<String>) {
+fn applications(admission: &td_alloc::Alloc) -> (Vec<Application>, Option<String>) {
     // Display names only: without them the names stand.
     let launcher = match table(registry::LAUNCHER_TABLE) {
         Ok(text) => Some(text),
@@ -115,10 +115,10 @@ fn applications() -> (Vec<Application>, Option<String>) {
         }
     };
     match table(registry::REGISTRY)
-        .and_then(|text| registry::applications(&text, launcher.as_deref()))
+        .and_then(|text| registry::applications(admission, &text, launcher.as_deref()))
     {
         Ok(mut applications) => {
-            if registry::append_runtimes(&mut applications).is_err() {
+            if registry::append_runtimes(admission, &mut applications).is_err() {
                 return (Vec::new(), Some(String::new()));
             }
             (applications, None)
@@ -143,9 +143,11 @@ pub fn run(select: Option<&str>) -> Result<(), String> {
     let socket = std::env::var_os(CONTROL_SOCKET)
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
-    let (applications, problem) = applications();
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let (applications, problem) = applications(&admission);
     let mut session = Session {
-        app: App::new(
+        app: App::with_admission(
+            admission,
             applications,
             problem,
             surface(td_ui::window::DEFAULT_WIDTH, td_ui::window::DEFAULT_HEIGHT)?,
@@ -168,8 +170,9 @@ pub fn run(select: Option<&str>) -> Result<(), String> {
 /// The window's first frame at `width` by `height` as a binary PPM, in
 /// the bitmap face, before any status is read.
 pub fn preview(width: usize, height: usize) -> Result<Vec<u8>, String> {
-    let (applications, problem) = applications();
-    let app = App::new(applications, problem, surface(width, height)?);
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let (applications, problem) = applications(&admission);
+    let app = App::with_admission(admission, applications, problem, surface(width, height)?);
     let frame = td_ui::driven::paint(&app.frame()).map_err(|error| error.to_string())?;
     Ok(frame.ppm())
 }
