@@ -54,6 +54,7 @@ impl Message for pass::TrustedMessage {
 
 struct Backend<'a, L: Link> {
     transport: L,
+    admission: td_alloc::Alloc,
     times: Times,
     answers: &'a Receiver<(Op, Answer)>,
     enrolled: Vec<pass::Key>,
@@ -68,7 +69,7 @@ struct Backend<'a, L: Link> {
 /// Root's prompt for a step (`7d`): its number, the step's purpose, the
 /// key's role, the step, whether it is this computer's TPM, and the
 /// enrolled key's fingerprint when the step names one.
-fn prompt(bytes: &[u8]) -> Result<([u8; 8], Ask), String> {
+fn prompt(admission: Option<&td_alloc::Alloc>, bytes: &[u8]) -> Result<([u8; 8], Ask), String> {
     let mut input = Reader::new(bytes);
     input.byte()?;
     let number = input.array()?;
@@ -93,7 +94,8 @@ fn prompt(bytes: &[u8]) -> Result<([u8; 8], Ask), String> {
         _ => return Err("root prompted for an unknown step".into()),
     };
     let key = if input.boolean()? {
-        Some(fingerprint(input.array()?)?)
+        let bytes = input.array()?;
+        admission.map(|term| fingerprint(term, bytes)).transpose()?
     } else {
         None
     };
@@ -120,41 +122,68 @@ fn kind(kind: KeyKind) -> u8 {
 
 /// The window's answer to root's prompt `number` (`7c`): proceed, the
 /// PIN, or decline, which names no prompt.
-fn answer(number: [u8; 8], answer: Answer) -> Result<Frame, String> {
-    let (kind, pin) = match &answer {
-        Answer::Proceed => (0, None),
-        Answer::Pin(pin) => (1, Some(pin.as_slice())),
-        Answer::Decline => (2, None),
-    };
-    let size = pin.map_or(0, |pin| 4 + pin.len());
-    // Reserved whole, so no reallocation leaves a copy of the PIN behind.
-    let mut frame = Frame(td_alloc::with_capacity(10 + size).map_err(|_| ALLOCATION)?);
-    let head = [[0x7c].as_slice(), &number, &[kind]];
-    for part in head {
-        td_alloc::extend_from_slice(&mut frame.0, part).map_err(|_| ALLOCATION)?;
-    }
-    if let Some(pin) = pin {
-        field(&mut frame, pin)?;
-    }
-    Ok(frame)
-}
-
-const ALLOCATION: &str = "the notebook window could not allocate a message";
-
-/// A key's fingerprint in hex, as standalone mode shows it.
-fn fingerprint(key: [u8; 4]) -> Result<String, String> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut text = td_alloc::with_capacity(8).map_err(|_| ALLOCATION)?;
-    for byte in key {
-        for nibble in [byte >> 4, byte & 15] {
-            let digit = HEX.get(usize::from(nibble)).copied().unwrap_or(b'0');
-            td_alloc::push(&mut text, digit).map_err(|_| ALLOCATION)?;
+fn with_answer<T>(
+    number: [u8; 8],
+    answer: Answer,
+    send: impl FnOnce(&[u8]) -> Result<T, String>,
+) -> Result<T, String> {
+    use std::io::Write;
+    struct Buffer([u8; 14 + crate::protocol::PIN_BYTES]);
+    impl Drop for Buffer {
+        fn drop(&mut self) {
+            self.0.fill(0);
+            std::hint::black_box(&mut self.0);
         }
     }
-    String::from_utf8(text).map_err(|_| ALLOCATION.into())
+
+    let mut frame = Buffer([0; 14 + crate::protocol::PIN_BYTES]);
+    let capacity = frame.0.len();
+    let mut output = frame.0.as_mut_slice();
+    let (kind, pin) = match &answer {
+        Answer::Proceed => (0, None),
+        Answer::Pin(pin) if pin.as_slice().len() <= crate::protocol::PIN_BYTES => {
+            (1, Some(pin.as_slice()))
+        }
+        Answer::Pin(_) => return Err(String::new()),
+        Answer::Decline => (2, None),
+    };
+    let invalid = |_| String::new();
+    for part in [[0x7c].as_slice(), &number, &[kind]] {
+        output.write_all(part).map_err(invalid)?;
+    }
+    if let Some(pin) = pin {
+        let length = u32::try_from(pin.len()).map_err(|_| String::new())?;
+        output.write_all(&length.to_be_bytes()).map_err(invalid)?;
+        output.write_all(pin).map_err(invalid)?;
+    }
+    let used = capacity - output.len();
+    send(frame.0.get(..used).ok_or_else(String::new)?)
+}
+
+/// A key's fingerprint in hex, as standalone mode shows it.
+fn fingerprint(admission: &td_alloc::Alloc, key: [u8; 4]) -> Result<String, String> {
+    let [a, b, c, d] = key;
+    let mut text = String::new();
+    td_alloc::reserve_string_in(admission, &mut text, 8).map_err(|_| String::new())?;
+    td_alloc::write_fmt_in(
+        admission,
+        &mut text,
+        format_args!("{a:02x}{b:02x}{c:02x}{d:02x}"),
+    )
+    .map_err(|_| String::new())?;
+    Ok(text)
 }
 
 impl<L: Link> Backend<'_, L> {
+    fn failure(&self, text: &str) -> Failure {
+        Failure {
+            stale: text.contains("Stale"),
+            uncertain: text.contains("Uncertain"),
+            text: td_alloc::string_in(&self.admission, text).unwrap_or_default(),
+            cancelled: false,
+        }
+    }
+
     /// One request and root's reply. Root's prompts for a hardware step
     /// go to the window as the standalone prompt's, and the window's
     /// answers back; abandoning the operation declines it, and the
@@ -165,12 +194,12 @@ impl<L: Link> Backend<'_, L> {
         op: Op,
         cancel: &pass::Cancel,
         replies: &Sender<Reply>,
-    ) -> Result<L::Message, String> {
+    ) -> Result<L::Message, Failure> {
         match self.exchange_framed(frame, op, cancel, replies) {
             Ok(reply) => reply,
             Err(broken) => {
                 self.broken = true;
-                Err(broken)
+                Err(broken.into())
             }
         }
     }
@@ -184,7 +213,7 @@ impl<L: Link> Backend<'_, L> {
         op: Op,
         cancel: &pass::Cancel,
         replies: &Sender<Reply>,
-    ) -> Result<Result<L::Message, String>, String> {
+    ) -> Result<Result<L::Message, Failure>, String> {
         self.transport.send(&frame.0)?;
         let mut end = Instant::now()
             .checked_add(self.times.answer)
@@ -203,7 +232,7 @@ impl<L: Link> Backend<'_, L> {
                 end = Instant::now()
                     .checked_add(self.times.decline)
                     .ok_or("notebook deadline overflow")?;
-                self.transport.send(&answer([0; 8], Answer::Decline)?.0)?;
+                with_answer([0; 8], Answer::Decline, |bytes| self.transport.send(bytes))?;
             }
             // Only the asked operation's answer counts; a late one is
             // dropped, clearing any PIN it carried.
@@ -213,14 +242,15 @@ impl<L: Link> Backend<'_, L> {
                 }
                 if let Some(number) = asked.take() {
                     declined = matches!(reply, Answer::Decline);
-                    self.transport.send(&answer(number, reply)?.0)?;
+                    with_answer(number, reply, |bytes| self.transport.send(bytes))?;
                 }
             }
             if let Some(message) = self.transport.poll()? {
                 let mut input = Reader::new(message.bytes());
                 match input.byte()? {
                     0x7d => {
-                        let (number, ask) = prompt(message.bytes())?;
+                        let (number, ask) =
+                            prompt((!declined).then_some(&self.admission), message.bytes())?;
                         if !declined {
                             asked = Some(number);
                             replies
@@ -230,11 +260,9 @@ impl<L: Link> Backend<'_, L> {
                     }
                     0 => return Ok(Ok(message)),
                     1 => {
-                        let error = td_alloc::copy(input.text(4096)?.as_bytes())
-                            .map_err(|_| ALLOCATION)
-                            .and_then(|bytes| String::from_utf8(bytes).map_err(|_| ALLOCATION))?;
+                        let text = input.text(4096)?;
                         input.finish()?;
-                        return Ok(Err(error));
+                        return Ok(Err(self.failure(text)));
                     }
                     _ => return Err("invalid trusted notebook reply".into()),
                 }
@@ -248,19 +276,19 @@ impl<L: Link> Backend<'_, L> {
         op: Op,
         cancel: &pass::Cancel,
         replies: &Sender<Reply>,
-    ) -> Result<L::Message, String> {
+    ) -> Result<L::Message, Failure> {
         self.exchange(Frame(bytes), op, cancel, replies)
     }
     fn keys(
         &mut self,
         cancel: &pass::Cancel,
         replies: &Sender<Reply>,
-    ) -> Result<Option<Vec<KeyLabel>>, String> {
+    ) -> Result<Option<Vec<KeyLabel>>, Failure> {
         let response = self.call(vec![1], 0, cancel, replies)?;
         let mut input = success(&response)?;
         let count = input.byte()?;
         if count > 8 {
-            return Err("too many notebook keys".into());
+            return Err(self.failure("too many notebook keys"));
         }
         let mut keys = Vec::new();
         // Each key's role, a computer's with its high nibble set.
@@ -269,12 +297,12 @@ impl<L: Link> Backend<'_, L> {
             let role = match byte & 0x0f {
                 1 => pass::KeyRole::Primary,
                 2 => pass::KeyRole::Backup,
-                _ => return Err("invalid notebook key role".into()),
+                _ => return Err(self.failure("invalid notebook key role")),
             };
             let kind = match byte >> 4 {
                 0 => pass::KeyKind::SecurityKey,
                 1 => pass::KeyKind::Computer,
-                _ => return Err("invalid notebook key kind".into()),
+                _ => return Err(self.failure("invalid notebook key kind")),
             };
             keys.push(pass::Key::from_parts(role, kind, input.field(1024)?)?);
         }
@@ -285,7 +313,7 @@ impl<L: Link> Backend<'_, L> {
             Some(
                 keys.iter()
                     .position(|key| key.credential() == using)
-                    .ok_or("session key is not enrolled")?,
+                    .ok_or_else(|| self.failure("session key is not enrolled"))?,
             )
         };
         input.finish()?;
@@ -296,13 +324,13 @@ impl<L: Link> Backend<'_, L> {
         &mut self,
         cancel: &pass::Cancel,
         replies: &Sender<Reply>,
-    ) -> Result<Vec<Item>, String> {
+    ) -> Result<Vec<Item>, Failure> {
         let response = self.call(vec![4], 0, cancel, replies)?;
         let mut input = success(&response)?;
         self.revision = input.number()?;
         let count = u32::from_be_bytes(input.array()?) as usize;
         if count > crate::protocol::MAX_ENTRIES {
-            return Err("too many notebook entries".into());
+            return Err(self.failure("too many notebook entries"));
         }
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
@@ -326,7 +354,7 @@ impl<L: Link> Backend<'_, L> {
         op: Op,
         cancel: &pass::Cancel,
         replies: &Sender<Reply>,
-    ) -> Result<Reply, String> {
+    ) -> Result<Reply, Failure> {
         self.keys(cancel, replies)?;
         let entries = self.entries(cancel, replies)?;
         Ok(Reply::Unlocked {
@@ -340,13 +368,13 @@ impl<L: Link> Backend<'_, L> {
         command: Command,
         cancel: &pass::Cancel,
         replies: &Sender<Reply>,
-    ) -> Result<Reply, String> {
+    ) -> Result<Reply, Failure> {
         match command {
             Command::Open => Ok(Reply::Opened {
                 keys: self.keys(cancel, replies)?,
             }),
             Command::AcceptSwap => {
-                Err("trusted notebook mode does not accept storage-backed swap".into())
+                Err(self.failure("trusted notebook mode does not accept storage-backed swap"))
             }
             Command::Create {
                 op,
@@ -368,7 +396,7 @@ impl<L: Link> Backend<'_, L> {
                 let credential = self
                     .enrolled
                     .get(key)
-                    .ok_or("key is no longer listed")?
+                    .ok_or_else(|| self.failure("key is no longer listed"))?
                     .credential();
                 let mut request = Frame(vec![3]);
                 field(&mut request, credential)?;
@@ -407,7 +435,7 @@ impl<L: Link> Backend<'_, L> {
                 let password = Text::new(input.text(4096)?.to_owned());
                 let count = input.byte()?;
                 if count > 16 {
-                    return Err("too many notebook bindings".into());
+                    return Err(self.failure("too many notebook bindings"));
                 }
                 for _ in 0..count {
                     let _ = input.text(256)?;
@@ -501,13 +529,16 @@ impl<L: Link> Backend<'_, L> {
                 kind: replacement,
             } => {
                 let mut request = Frame(vec![10, kind(replacement)]);
-                request.push(u8::try_from(revoked.len()).map_err(|_| "too many revoked keys")?)?;
+                request.push(
+                    u8::try_from(revoked.len())
+                        .map_err(|_| self.failure("too many revoked keys"))?,
+                )?;
                 for index in revoked {
                     field(
                         &mut request,
                         self.enrolled
                             .get(index)
-                            .ok_or("key is no longer listed")?
+                            .ok_or_else(|| self.failure("key is no longer listed"))?
                             .credential(),
                     )?;
                 }
@@ -537,18 +568,22 @@ impl<L: Link> Backend<'_, L> {
             Command::ReadCopy { op, path } => {
                 self.copy = None;
                 let bytes = crate::files::read_copy(&path, pass::MAX_COPY)?;
-                let keys = pass::keys_of(&bytes).map_err(|_| "invalid encrypted notebook copy")?;
+                let keys = pass::keys_of(&bytes)
+                    .map_err(|_| self.failure("invalid encrypted notebook copy"))?;
                 let labels = keys.iter().map(super::label).collect();
                 self.copy = Some((bytes, keys));
                 Ok(Reply::Copy { op, keys: labels })
             }
             Command::Import { op, key } => {
-                let (copy, keys) = self.copy.as_ref().ok_or("no encrypted copy was selected")?;
+                let (copy, keys) = self
+                    .copy
+                    .as_ref()
+                    .ok_or_else(|| self.failure("no encrypted copy was selected"))?;
                 let mut request = Frame(vec![8]);
                 field(
                     &mut request,
                     keys.get(key)
-                        .ok_or("copy key is no longer listed")?
+                        .ok_or_else(|| self.failure("copy key is no longer listed"))?
                         .credential(),
                 )?;
                 field(&mut request, copy)?;
@@ -568,7 +603,8 @@ impl<L: Link> Backend<'_, L> {
                 })
             }
             Command::ReadStore { .. } | Command::ImportStore { .. } | Command::DropStore { .. } => {
-                Err("password-store shell import is unavailable in trusted notebook mode".into())
+                Err(self
+                    .failure("password-store shell import is unavailable in trusted notebook mode"))
             }
         }
     }
@@ -603,11 +639,19 @@ pub(super) fn serve(
     answers: &Receiver<(Op, Answer)>,
     replies: &Sender<Reply>,
 ) {
-    serve_on(transport, TIMES, jobs, answers, replies);
+    serve_on(
+        transport,
+        td_alloc::Alloc::UNLIMITED,
+        TIMES,
+        jobs,
+        answers,
+        replies,
+    );
 }
 
 fn serve_on(
     transport: impl Link,
+    admission: td_alloc::Alloc,
     times: Times,
     jobs: &Receiver<Job>,
     answers: &Receiver<(Op, Answer)>,
@@ -615,6 +659,7 @@ fn serve_on(
 ) {
     let mut backend = Backend {
         transport,
+        admission,
         times,
         answers,
         enrolled: Vec::new(),
@@ -639,7 +684,7 @@ fn serve_on(
                     let mut input = success(&response)?;
                     let count = input.byte()?;
                     if count > 16 {
-                        return Err("too many mail requests".into());
+                        return Err(backend.failure("too many mail requests"));
                     }
                     let mut requests = Vec::new();
                     for _ in 0..count {
@@ -650,7 +695,7 @@ fn serve_on(
                         )?);
                     }
                     input.finish()?;
-                    Ok::<_, String>(requests)
+                    Ok::<_, Failure>(requests)
                 })();
                 match result {
                     Ok(requests) => {
@@ -658,8 +703,8 @@ fn serve_on(
                             break;
                         }
                     }
-                    Err(text) => {
-                        let _ = replies.send(Reply::Refused { text });
+                    Err(failure) => {
+                        let _ = replies.send(Reply::Refused { text: failure.text });
                         break;
                     }
                 }
@@ -671,16 +716,11 @@ fn serve_on(
         let cancelled = job.cancel.cancelled();
         let reply = match result {
             Ok(reply) => reply,
-            Err(text) if op == 0 => Reply::Refused { text },
-            Err(text) => Reply::Failed {
-                op,
-                failure: Failure {
-                    stale: text.contains("Stale"),
-                    uncertain: text.contains("Uncertain"),
-                    text,
-                    cancelled,
-                },
-            },
+            Err(failure) if op == 0 => Reply::Refused { text: failure.text },
+            Err(mut failure) => {
+                failure.cancelled = cancelled;
+                Reply::Failed { op, failure }
+            }
         };
         // A declined operation fails like any other; the next is served.
         if replies.send(reply).is_err() || backend.broken {
@@ -692,6 +732,10 @@ fn serve_on(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+    fn answer(number: [u8; 8], value: Answer) -> Result<Frame, String> {
+        with_answer(number, value, |bytes| Ok(Frame(bytes.to_vec())))
+    }
     use super::*;
 
     fn frame(purpose: u8, role: u8, step: u8, key: Option<[u8; 4]>) -> Vec<u8> {
@@ -734,7 +778,11 @@ mod tests {
     /// step zero asks for the key, later steps for its PIN by use.
     #[test]
     fn root_prompts_read_as_the_standalone_prompt() {
-        let (number, ask) = prompt(&frame(3, 1, 0, Some([0xab, 0, 0x12, 0xff]))).unwrap();
+        let (number, ask) = prompt(
+            Some(&UNLIMITED),
+            &frame(3, 1, 0, Some([0xab, 0, 0x12, 0xff])),
+        )
+        .unwrap();
         assert_eq!(number, [0, 0, 0, 0, 0, 0, 0, 9]);
         assert_eq!(
             ask,
@@ -752,7 +800,7 @@ mod tests {
             (2, PinUse::Enroll),
             (3, PinUse::Proof),
         ] {
-            let (_, ask) = prompt(&frame(6, 2, step, None)).unwrap();
+            let (_, ask) = prompt(Some(&UNLIMITED), &frame(6, 2, step, None)).unwrap();
             assert_eq!(
                 (ask.role, ask.key, ask.pin),
                 (Role::Backup, None, Some(pin))
@@ -770,7 +818,7 @@ mod tests {
                 .map(|(at, byte)| if at == 12 { 2 } else { *byte })
                 .collect(),
         ] {
-            assert!(prompt(&bad).is_err());
+            assert!(prompt(Some(&UNLIMITED), &bad).is_err());
         }
     }
 
@@ -779,16 +827,24 @@ mod tests {
     #[test]
     fn a_computer_s_steps_read_as_its_pin() {
         let fingerprint = Some([1, 2, 3, 4]);
-        let (_, unlock) = prompt(&computer_frame(3, 1, 1, true, fingerprint)).unwrap();
+        let (_, unlock) = prompt(
+            Some(&UNLIMITED),
+            &computer_frame(3, 1, 1, true, fingerprint),
+        )
+        .unwrap();
         assert!(unlock.computer);
         assert_eq!(unlock.pin, Some(PinUse::Authorize));
         assert_eq!(unlock.key.as_deref(), Some("01020304"));
-        let (_, seal) = prompt(&computer_frame(6, 2, 2, true, None)).unwrap();
+        let (_, seal) = prompt(Some(&UNLIMITED), &computer_frame(6, 2, 2, true, None)).unwrap();
         assert_eq!((seal.computer, seal.pin), (true, Some(PinUse::Enroll)));
-        let (_, proof) = prompt(&computer_frame(6, 2, 1, true, fingerprint)).unwrap();
+        let (_, proof) = prompt(
+            Some(&UNLIMITED),
+            &computer_frame(6, 2, 1, true, fingerprint),
+        )
+        .unwrap();
         assert_eq!(proof.pin, Some(PinUse::Proof));
         // A security key's repeat assertion stays an authorization.
-        let (_, repeat) = prompt(&frame(6, 2, 1, fingerprint)).unwrap();
+        let (_, repeat) = prompt(Some(&UNLIMITED), &frame(6, 2, 1, fingerprint)).unwrap();
         assert_eq!(repeat.pin, Some(PinUse::Authorize));
     }
 
@@ -830,6 +886,7 @@ mod tests {
         let sent = Sent::default();
         (
             Backend {
+                admission: td_alloc::Alloc::UNLIMITED,
                 transport: Scripted {
                     sent: sent.clone(),
                     script,
@@ -886,19 +943,20 @@ mod tests {
                 }
                 turn += 1;
                 match turn {
-                    1 => Some(vec![0x7d, 0, 0, 0, 0, 0, 0, 0, 2, 3, 1, 1, 0, 0]),
+                    1 => Some(frame(3, 1, 1, Some([1, 2, 3, 4]))),
                     2 => Some(failure("cancelled")),
                     _ => None,
                 }
             },
             &answers,
         );
+        backend.admission = td_alloc::Alloc::new(1);
         let cancel = pass::Cancel::new();
         cancel.cancel();
         let reply = backend
             .exchange_framed(Frame(vec![3]), 4, &cancel, &replies)
             .unwrap();
-        assert_eq!(reply.err().unwrap(), "cancelled");
+        assert_eq!(reply.err().unwrap().text, "cancelled");
         assert!(shown.try_recv().is_err());
         assert!(!backend.broken);
     }
@@ -974,7 +1032,14 @@ mod tests {
             decline: Duration::from_millis(100),
         };
         // The jobs channel stays open: only the broken channel ends it.
-        serve_on(link, times, &queue, &answers, &replies);
+        serve_on(
+            link,
+            td_alloc::Alloc::UNLIMITED,
+            times,
+            &queue,
+            &answers,
+            &replies,
+        );
         assert!(answers.try_recv().is_err());
         assert!(matches!(shown.try_recv(), Ok(Reply::Refused { .. })));
         assert_eq!(sent.borrow().len(), 1);
@@ -982,8 +1047,68 @@ mod tests {
     }
 
     #[test]
+    fn refusal_text_and_fingerprints_share_the_backend_allowance() {
+        for attempts in 0..=2 {
+            let (_answering, answers) = std::sync::mpsc::channel();
+            let (replies, shown) = std::sync::mpsc::channel();
+            let mut turns = 0;
+            let (mut backend, _) = backend(
+                |_| {
+                    turns += 1;
+                    Some(if turns == 1 {
+                        frame(3, 1, 0, Some([0xab, 0, 0x12, 0xff]))
+                    } else if turns == 2 {
+                        failure("Uncertain Stale")
+                    } else {
+                        vec![0]
+                    })
+                },
+                &answers,
+            );
+            backend.admission = td_alloc::Alloc::new(attempts);
+            td_alloc::with_reservation_limit(0, || {
+                let result = backend.exchange(Frame(vec![3]), 4, &pass::Cancel::new(), &replies);
+                assert_eq!(backend.broken, attempts == 0);
+                let failure = result.err().unwrap();
+                assert_eq!(
+                    failure.text,
+                    if attempts == 2 { "Uncertain Stale" } else { "" }
+                );
+                assert_eq!(
+                    (failure.uncertain, failure.stale),
+                    (attempts > 0, attempts > 0)
+                );
+                if attempts == 0 {
+                    assert!(shown.try_recv().is_err());
+                } else {
+                    assert!(
+                        matches!(shown.try_recv(), Ok(Reply::Ask { ask, .. }) if ask.key.as_deref() == Some("ab0012ff"))
+                    );
+                    assert_eq!(
+                        backend
+                            .exchange(Frame(vec![1]), 5, &pass::Cancel::new(), &replies)
+                            .unwrap()
+                            .bytes(),
+                        &[0]
+                    );
+                }
+            });
+        }
+    }
+
+    #[test]
     fn answers_name_their_prompt_and_a_decline_names_none() {
         let number = [1, 2, 3, 4, 5, 6, 7, 8];
+        td_alloc::with_reservation_limit(0, || {
+            let pin = [b'3'; crate::protocol::PIN_BYTES];
+            with_answer(number, Answer::Pin(Bytes::copy(&pin)), |frame| {
+                assert_eq!(frame.get(14..), Some(pin.as_slice()));
+                Ok(())
+            })
+            .unwrap();
+            let too_long = [b'3'; crate::protocol::PIN_BYTES + 1];
+            assert!(with_answer(number, Answer::Pin(Bytes::copy(&too_long)), |_| Ok(())).is_err());
+        });
         assert_eq!(
             answer(number, Answer::Proceed).unwrap().0,
             [0x7c, 1, 2, 3, 4, 5, 6, 7, 8, 0]

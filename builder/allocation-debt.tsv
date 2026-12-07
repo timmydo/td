@@ -3164,7 +3164,7 @@ td-pass/src/app/input.rs	allocating-conversion	15
 td-pass/src/app/input.rs	allocation-macro	2
 td-pass/src/app/input.rs	unchecked-growth-or-clone	16
 td-pass/src/app/mod.rs	allocating-constructor	3
-td-pass/src/app/mod.rs	allocating-conversion	43
+td-pass/src/app/mod.rs	allocating-conversion	42
 td-pass/src/app/mod.rs	allocation-macro	42
 td-pass/src/app/mod.rs	heap-owner	1
 td-pass/src/app/mod.rs	unchecked-growth-or-clone	70

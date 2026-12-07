@@ -20,6 +20,8 @@ pub const MAX_COPY: usize = 4 * 1024 * 1024 + 16 + 65 + 8 * 1196;
 pub const MAX_ENTRIES: usize = 1024;
 pub const MAX_TITLE: usize = 512;
 pub const MAX_BODY: usize = 64 * 1024;
+/// Longest PIN the window can submit to a notebook key.
+pub const PIN_BYTES: usize = 63;
 
 /// One operation the window may abandon: its prompts and its answer carry
 /// the same number, so a late answer is told from the current one.
@@ -239,6 +241,17 @@ pub struct Failure {
     pub stale: bool,
     pub uncertain: bool,
     pub cancelled: bool,
+}
+
+impl From<String> for Failure {
+    fn from(text: String) -> Self {
+        Self {
+            stale: text.contains("Stale"),
+            uncertain: text.contains("Uncertain"),
+            text,
+            cancelled: false,
+        }
+    }
 }
 
 #[derive(Debug)]

@@ -882,7 +882,7 @@ impl App {
             // else would fail the whole operation. This computer's TPM
             // takes the disk's longer device PIN.
             (true, Some(_))
-                if !(pin_profile(&prompt.ask).0..=63).contains(&prompt.pin.text().len())
+                if !(pin_profile(&prompt.ask).0..=PIN_BYTES).contains(&prompt.pin.text().len())
                     || !prompt
                         .pin
                         .text()

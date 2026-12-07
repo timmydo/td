@@ -10,6 +10,31 @@ use crate::protocol::Role;
 use std::path::PathBuf;
 use td_ui::window::Refusal;
 
+#[test]
+fn an_unretained_refusal_still_shows_why_the_notebook_stopped() {
+    let mut app = watched();
+    app.reply(Reply::Refused {
+        text: String::new(),
+    });
+    assert!(matches!(&app.phase, Phase::Refused(text) if !text.is_empty()));
+    assert!(matches!(&app.status, Cow::Borrowed(_)));
+    let op = 47;
+    app.busy = Some(Busy::Keys {
+        op,
+        what: KeyOp::Add,
+    });
+    app.reply(Reply::Failed {
+        op,
+        failure: Failure {
+            text: String::new(),
+            stale: false,
+            uncertain: true,
+            cancelled: false,
+        },
+    });
+    assert!(app.status.contains("lock and unlock again"));
+}
+
 /// A clipboard that records what it is offered and answers pastes.
 #[derive(Default)]
 struct Board {

@@ -28,7 +28,7 @@ use td_ui::window::{Clipboard, Input, PointerPhase};
 use crate::plain::{self, Bytes, Text};
 use crate::protocol::{
     Answer, Ask, Change, Command, EntryId, Failure, HostEvent, Item, KeyKind, KeyLabel, Keys, Op,
-    PinUse, Reply, Role,
+    PinUse, Reply, Role, PIN_BYTES,
 };
 
 /// The largest title, search or find text a field holds; td-secret
@@ -76,8 +76,6 @@ const ONE_KEY_HINT: &str =
     "Keys: this key alone opens the notebook; Insert adds a backup so losing it loses nothing";
 /// Appended when a notebook with one key opens.
 const ONE_KEY_NOTE: &str = ". One key opens it: Ctrl+K, then Insert, adds a backup";
-/// A PIN is at most 63 bytes.
-const PIN_BYTES: usize = 63;
 /// The caret's blink, as the editor pane's.
 const BLINK_MS: u64 = 500;
 
@@ -158,7 +156,7 @@ enum Phase {
     /// Swap on these devices can put memory on storage, and the person
     /// has not accepted it: nothing is open.
     Swap(Vec<String>),
-    Refused(String),
+    Refused(Cow<'static, str>),
     /// `keys` is `None` when no vault exists yet.
     Locked {
         keys: Option<Vec<KeyLabel>>,
@@ -404,7 +402,7 @@ pub struct App {
     /// The host's lock is known not to be watched.
     unwatched: bool,
     next_op: Op,
-    status: String,
+    status: Cow<'static, str>,
     drag: Option<Drag>,
     pointer: Option<(i64, i64)>,
     paste: Option<Target>,
@@ -452,7 +450,7 @@ impl App {
             host_warning: None,
             unwatched: false,
             next_op: 0,
-            status: "Opening the notebook".to_owned(),
+            status: Cow::Borrowed("Opening the notebook"),
             drag: None,
             pointer: None,
             paste: None,
@@ -522,7 +520,7 @@ impl App {
     }
 
     fn say(&mut self, status: impl Into<String>) {
-        self.status = status.into();
+        self.status = Cow::Owned(status.into());
         self.redraw = true;
     }
 
@@ -566,8 +564,13 @@ impl App {
             }
             Reply::Refused { text } => {
                 self.clear();
+                let text = if text.is_empty() {
+                    Cow::Borrowed("The notebook service could not report the failure")
+                } else {
+                    Cow::Owned(text)
+                };
                 self.phase = Phase::Refused(text.clone());
-                self.say(text);
+                self.status = text;
             }
             Reply::Ask { op, ask } => {
                 if self.busy.as_ref().map(Busy::op) != Some(op) {
@@ -1000,6 +1003,18 @@ impl App {
         let keys = matches!(self.busy, Some(Busy::Keys { .. }));
         self.busy = None;
         self.end_prompt();
+        if failure.text.is_empty() {
+            self.status = Cow::Borrowed(if failure.cancelled {
+                "Cancelled"
+            } else if failure.uncertain {
+                "Operation outcome uncertain: lock and unlock again to check the notebook"
+            } else if failure.stale {
+                "The notebook changed; reload the entry"
+            } else {
+                "The notebook service could not report the failure"
+            });
+            return;
+        }
         self.say(if failure.cancelled {
             "Cancelled".to_owned()
         } else if failure.uncertain {
