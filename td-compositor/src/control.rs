@@ -287,13 +287,6 @@ fn network_request<'a>(
         .next()
         .and_then(GrantNetwork::from_word)
         .ok_or("'network' needs off or host")?;
-    if let Some(extra) = words.next() {
-        // Refused, the message is empty, which needs no allocation.
-        return Err(crate::allocation::format(format_args!(
-            "'{verb}' takes no argument '{extra}'"
-        ))
-        .unwrap_or_default());
-    }
     Ok(Request::Network { name, network })
 }
 
@@ -302,11 +295,7 @@ fn network_request<'a>(
 fn grant_change(line: &str) -> Option<Result<Request, String>> {
     let (verb, rest) = line.split_once(' ')?;
     let parse = |verb: &str| -> Result<Request, String> {
-        let fields: Vec<&str> = match verb {
-            "grant" => rest.splitn(4, ' ').collect(),
-            _ => rest.splitn(3, ' ').collect(),
-        };
-        let mut fields = fields.into_iter();
+        let mut fields = rest.splitn(if verb == "grant" { 4 } else { 3 }, ' ');
         let kind = grant_kind(fields.next(), verb)?;
         let name = account_name(kind, fields.next(), verb)?;
         if verb == "grant" {
@@ -511,7 +500,7 @@ impl Request {
 
     /// Parse one request line. Errors are the caller's to read, so they name
     /// what was wrong rather than restating the whole grammar.
-    pub fn parse(line: &str) -> Result<Request, String> {
+    pub fn parse_in(admission: &crate::allocation::Alloc, line: &str) -> Result<Request, String> {
         if let Some(change) = grant_change(line) {
             return change;
         }
@@ -576,7 +565,7 @@ impl Request {
                     name: account_name(kind, words.next(), verb)?,
                 }
             }
-            "network" => return network_request(words, verb),
+            "network" => network_request(&mut words, verb)?,
             // With operands these are `grant_change`'s.
             "grant" | "revoke" => return Err(grant_operands(verb)),
             other => return Err(format!("no such request '{other}'; try 'help'")),
@@ -585,98 +574,27 @@ impl Request {
         // does not take has asked for something, and answering `ok` to a
         // request nobody made is the worst of the three answers available.
         if let Some(extra) = words.next() {
-            return Err(format!("'{verb}' takes no argument '{extra}'"));
+            let mut error = String::new();
+            let len = verb
+                .len()
+                .checked_add(extra.len())
+                .and_then(|n| n.checked_add("'' takes no argument ''".len()))
+                .ok_or_else(String::new)?;
+            crate::allocation::reserve_string_in(admission, &mut error, len)
+                .map_err(|_| String::new())?;
+            crate::allocation::write_fmt_in(
+                admission,
+                &mut error,
+                format_args!("'{verb}' takes no argument '{extra}'"),
+            )
+            .map_err(|_| String::new())?;
+            return Err(error);
         }
         Ok(request)
     }
 
-    /// The wire spelling, which is what the client writes. The inverse of
-    /// `parse` for every variant, and its own test says so.
-    pub fn render(self) -> String {
-        match self {
-            Request::Layout => "layout".to_string(),
-            Request::LockState => "lock-state".to_string(),
-            Request::Workspace(number) => format!("workspace {number}"),
-            Request::Send(number) => format!("send {number}"),
-            Request::Focus(direction) => format!("focus {}", direction_word(direction)),
-            Request::Move(direction) => format!("move {}", direction_word(direction)),
-            Request::Fullscreen => "fullscreen".to_string(),
-            Request::Present(presentation) => {
-                format!("present {}", presentation_word(presentation))
-            }
-            Request::Group => "group".to_string(),
-            Request::Key {
-                session,
-                time,
-                code,
-                pressed,
-            } => {
-                format!(
-                    "key {session:032x} {time} {code} {}",
-                    if pressed { "down" } else { "up" }
-                )
-            }
-            Request::ReleaseKeys { session, time } => format!("release-keys {session:032x} {time}"),
-            Request::Pointer { session, report } => format!(
-                "pointer {session:032x} {} {} {} {} {} {}",
-                report.time, report.x, report.y, report.buttons, report.vertical, report.horizontal,
-            ),
-            Request::ReleaseInput { session, time } => {
-                format!("release-input {session:032x} {time}")
-            }
-            Request::Capture => "capture".into(),
-            Request::Observe => "observe".into(),
-            Request::ObserveClient { session, window } => {
-                format!("observe-client {session:032x} {}", handle_word(window))
-            }
-            Request::ClipboardArm { session, window } => {
-                format!("clipboard-arm {session:032x} {}", handle_word(window))
-            }
-            Request::Clipboard {
-                session,
-                hold,
-                action,
-            } => {
-                format!("{} {session:032x} {hold}", action.verb())
-            }
-            Request::FocusWindow(handle) => format!("focus {}", handle_word(handle)),
-            Request::SendWindow(handle, number) => {
-                format!("send {} {number}", handle_word(handle))
-            }
-            Request::MoveWindow(handle, direction) => {
-                format!("move {} {}", handle_word(handle), direction_word(direction))
-            }
-            Request::Application { verb, name } => format!("{} {}", verb.word(), name.as_str()),
-            Request::Launch(name) => format!("launch {}", name.as_str()),
-            Request::Grants { kind, name } => format!("grants {} {}", kind.word(), name.as_str()),
-            Request::Grant {
-                kind,
-                name,
-                access,
-                path,
-            } => format!(
-                "grant {} {} {} {}",
-                kind.word(),
-                name.as_str(),
-                access.word(),
-                path.as_str()
-            ),
-            Request::Revoke { kind, name, path } => {
-                format!("revoke {} {} {}", kind.word(), name.as_str(), path.as_str())
-            }
-            // Refused, the line is empty, which the compositor's own
-            // `Request::parse` refuses.
-            Request::Network { name, network } => crate::allocation::format(format_args!(
-                "network sandbox {} {}",
-                name.as_str(),
-                network.word()
-            ))
-            .unwrap_or_default(),
-        }
-    }
-
     /// A grant request's form for the authority worker.
-    fn grant_request(&self) -> Option<GrantRequest> {
+    fn grant_parts(&self) -> Option<(GrantVerb, GrantKind, &str, &str)> {
         let (verb, kind, name, path) = match self {
             Request::Grants { kind, name } => (GrantVerb::List, *kind, name, ""),
             Request::Grant {
@@ -691,12 +609,115 @@ impl Request {
             }
             _ => return None,
         };
-        Some(GrantRequest {
+        Some((verb, kind, name.as_str(), path))
+    }
+
+    fn grant_request_in(
+        &self,
+        admission: &crate::allocation::Alloc,
+    ) -> Result<Option<GrantRequest>, crate::allocation::Error> {
+        let Some((verb, kind, name, path)) = self.grant_parts() else {
+            return Ok(None);
+        };
+        Ok(Some(GrantRequest {
             verb,
             kind,
-            name: name.as_str().to_string(),
-            path: path.to_string(),
-        })
+            name: crate::allocation::string_in(admission, name)?,
+            path: crate::allocation::string_in(admission, path)?,
+        }))
+    }
+}
+
+impl std::fmt::Display for Request {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Request::Layout => out.write_str("layout"),
+            Request::LockState => out.write_str("lock-state"),
+            Request::Workspace(number) => write!(out, "workspace {number}"),
+            Request::Send(number) => write!(out, "send {number}"),
+            Request::Focus(direction) => write!(out, "focus {}", direction_word(direction)),
+            Request::Move(direction) => write!(out, "move {}", direction_word(direction)),
+            Request::Fullscreen => out.write_str("fullscreen"),
+            Request::Present(presentation) => {
+                write!(out, "present {}", presentation_word(presentation))
+            }
+            Request::Group => out.write_str("group"),
+            Request::Key {
+                session,
+                time,
+                code,
+                pressed,
+            } => {
+                write!(
+                    out,
+                    "key {session:032x} {time} {code} {}",
+                    if pressed { "down" } else { "up" }
+                )
+            }
+            Request::ReleaseKeys { session, time } => {
+                write!(out, "release-keys {session:032x} {time}")
+            }
+            Request::Pointer { session, report } => write!(
+                out,
+                "pointer {session:032x} {} {} {} {} {} {}",
+                report.time, report.x, report.y, report.buttons, report.vertical, report.horizontal,
+            ),
+            Request::ReleaseInput { session, time } => {
+                write!(out, "release-input {session:032x} {time}")
+            }
+            Request::Capture => out.write_str("capture"),
+            Request::Observe => out.write_str("observe"),
+            Request::ObserveClient { session, window } => {
+                write!(out, "observe-client {session:032x} @{window}")
+            }
+            Request::ClipboardArm { session, window } => {
+                write!(out, "clipboard-arm {session:032x} @{window}")
+            }
+            Request::Clipboard {
+                session,
+                hold,
+                action,
+            } => {
+                write!(out, "{} {session:032x} {hold}", action.verb())
+            }
+            Request::FocusWindow(handle) => write!(out, "focus @{handle}"),
+            Request::SendWindow(handle, number) => {
+                write!(out, "send @{handle} {number}")
+            }
+            Request::MoveWindow(handle, direction) => {
+                write!(out, "move @{handle} {}", direction_word(direction))
+            }
+            Request::Application { verb, name } => write!(out, "{} {}", verb.word(), name.as_str()),
+            Request::Launch(name) => write!(out, "launch {}", name.as_str()),
+            Request::Grants { kind, name } => {
+                write!(out, "grants {} {}", kind.word(), name.as_str())
+            }
+            Request::Grant {
+                kind,
+                name,
+                access,
+                path,
+            } => write!(
+                out,
+                "grant {} {} {} {}",
+                kind.word(),
+                name.as_str(),
+                access.word(),
+                path.as_str()
+            ),
+            Request::Revoke { kind, name, path } => {
+                write!(
+                    out,
+                    "revoke {} {} {}",
+                    kind.word(),
+                    name.as_str(),
+                    path.as_str()
+                )
+            }
+            Request::Network { name, network } => {
+                write!(out, "network sandbox {} {}", name.as_str(), network.word())
+            }
+        }
     }
 }
 
@@ -1329,9 +1350,8 @@ fn found(runtime: &Runtime, handle: u64, key: SurfaceKey, acted: bool) -> Result
 /// says fix the session. A poisoned runtime and a paint that failed are the
 /// compositor's, and answering them as refusals told a script to go and check
 /// its spelling.
-pub fn answer(runtime: &Mutex<Runtime>, line: &str) -> String {
-    answer_with_input(runtime, line, None)
-}
+#[cfg(test)]
+pub(crate) use tests::answer;
 
 fn apply_input(
     runtime: &mut Runtime,
@@ -1367,12 +1387,12 @@ fn apply_input(
     runtime.finish_input_action(action).map(Answer::Report)
 }
 
-fn answer_with_input(
+fn apply_parsed(
     runtime: &Mutex<Runtime>,
-    line: &str,
+    parsed: Result<Request, String>,
     seat: Option<&mut crate::input::AutomationSeat>,
 ) -> String {
-    let request = match Request::parse(line) {
+    let request = match parsed {
         Ok(request) => request,
         Err(error) => return format!("error {error}\n"),
     };
@@ -1512,13 +1532,22 @@ fn accept_with_input(
         // answer, every wait it can do is bounded, and the alternative is a
         // thread per caller whose only purpose would be to let two callers
         // reorder each other's orders.
-        if let Err(error) = converse(stream, runtime, seat.as_mut(), capture, authority) {
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        if let Err(error) = converse(
+            &admission,
+            stream,
+            runtime,
+            seat.as_mut(),
+            capture,
+            authority,
+        ) {
             eprintln!("td-compositor: control: {error}");
         }
     }
 }
 
 fn converse(
+    admission: &crate::allocation::Alloc,
     mut stream: UnixStream,
     runtime: &Mutex<Runtime>,
     seat: Option<&mut crate::input::AutomationSeat>,
@@ -1549,7 +1578,7 @@ fn converse(
             return write_answer(&mut stream, format!("error {error}\n").as_bytes(), deadline);
         }
     };
-    let request = Request::parse(&line);
+    let request = Request::parse_in(admission, &line);
     if capture
         && matches!(
             request,
@@ -1594,15 +1623,23 @@ fn converse(
             | Request::Network { .. }),
         ),
         Some(authority),
-    ) = (request, authority)
+    ) = (&request, authority)
     {
-        let reply = application_answer(runtime, authority, request, deadline);
-        return write_answer(&mut stream, reply.as_bytes(), deadline);
+        let reply = application_answer_in(admission, runtime, authority, *request, deadline);
+        return write_answer(
+            &mut stream,
+            if reply.is_empty() {
+                b"unavailable out of memory\n"
+            } else {
+                reply.as_bytes()
+            },
+            deadline,
+        );
     }
-    let reply = match seat {
-        Some(seat) => answer_with_input(runtime, &line, Some(seat)),
-        None => answer(runtime, &line),
-    };
+    if matches!(&request, Err(why) if why.is_empty()) {
+        return write_answer(&mut stream, b"unavailable out of memory\n", deadline);
+    }
+    let reply = apply_parsed(runtime, request, seat);
     write_answer(&mut stream, reply.as_bytes(), deadline)
 }
 
@@ -1617,7 +1654,8 @@ const AUTHORITY_WAIT: Duration = Duration::from_secs(3);
 const GRANT_AUTHORITY_WAIT: Duration = Duration::from_secs(4);
 const ANSWER_MARGIN: Duration = Duration::from_millis(500);
 
-fn application_answer(
+fn application_answer_in(
+    admission: &crate::allocation::Alloc,
     runtime: &Mutex<Runtime>,
     authority: &crate::authority::Launcher,
     request: Request,
@@ -1646,8 +1684,10 @@ fn application_answer(
             }
         }
         request => {
-            let Some(grant) = request.grant_request() else {
-                return "unavailable not an application request\n".into();
+            let grant = match request.grant_request_in(admission) {
+                Ok(Some(grant)) => grant,
+                Ok(None) => return "unavailable not an application request\n".into(),
+                Err(_) => return String::new(),
             };
             let wait = deadline
                 .saturating_duration_since(Instant::now())
@@ -1871,41 +1911,48 @@ fn write_answer(stream: &mut UnixStream, answer: &[u8], deadline: Instant) -> Re
 /// The exit status is the answer's status line, so a script can branch on it
 /// without reading the text — which is the whole reason the status is a line
 /// of its own rather than a word in front of the report.
-pub fn ask(path: &Path, request: Request) -> Result<String, ControlFailure> {
+pub fn ask_in(
+    admission: &crate::allocation::Alloc,
+    path: &Path,
+    request: Request,
+) -> Result<String, ControlFailure> {
+    let mut storage = [0; GRANT_REQUEST_LIMIT];
+    let line = crate::allocation::format_into(&mut storage, format_args!("{request}\n"))
+        .map_err(|_| ControlFailure::Refused("control request exceeds its wire bound".into()))?;
     if matches!(
         request,
         Request::ClipboardArm { .. } | Request::Clipboard { .. }
     ) {
-        let line = format!("{}\n", request.render());
-        let answer = ask_bounded(path, line.as_bytes(), REQUEST_LIMIT)?;
-        return decode_clipboard_record(&answer, request).map(str::to_string);
+        let answer = ask_bounded(admission, path, line.as_bytes(), REQUEST_LIMIT)?;
+        return take_answer_body(answer, |bytes| decode_clipboard_record(bytes, request));
     }
     if let Request::ObserveClient { session, window } = request {
-        let line = format!("{}\n", request.render());
-        let answer = ask_bounded(path, line.as_bytes(), REQUEST_LIMIT)?;
-        return decode_client_observation(&answer, session, window).map(str::to_string);
+        let answer = ask_bounded(admission, path, line.as_bytes(), REQUEST_LIMIT)?;
+        return take_answer_body(answer, |bytes| {
+            decode_client_observation(bytes, session, window)
+        });
     }
     if request.input_session().is_some() {
-        return ask_input(path, request);
+        return ask_input(admission, path, request, line);
     }
     if request == Request::LockState {
-        let answer = ask_bounded(path, b"lock-state\n", REQUEST_LIMIT)?;
-        return decode_lock_state(&answer).map(str::to_string);
+        let answer = ask_bounded(admission, path, b"lock-state\n", REQUEST_LIMIT)?;
+        return take_answer_body(answer, decode_lock_state);
     }
-    if let Some(grant) = request.grant_request() {
-        let line = format!("{}\n", request.render());
-        let answer = ask_bounded(path, line.as_bytes(), GRANTS_LIMIT)?;
-        return decode_grant_answer(&answer, grant.kind, grant.verb);
+    if let Some((verb, kind, _, _)) = request.grant_parts() {
+        let answer = ask_bounded(admission, path, line.as_bytes(), GRANTS_LIMIT)?;
+        return decode_grant_answer_in(admission, answer, kind, verb);
     }
     if let Request::Application {
         verb: CacheVerb::Status,
         ..
     } = request
     {
-        let line = format!("{}\n", request.render());
-        let answer = ask_bounded(path, line.as_bytes(), APPLICATION_STATUS_LIMIT)?;
-        return decode_application_status(&answer);
+        let answer = ask_bounded(admission, path, line.as_bytes(), APPLICATION_STATUS_LIMIT)?;
+        return take_answer_body(answer, decode_application_status);
     }
+    let answer = crate::allocation::with_capacity_in(admission, b"ok\n".len())
+        .map_err(|_| ControlFailure::OutOfMemory)?;
     let mut stream = UnixStream::connect(path).map_err(|error| {
         ControlFailure::Unreachable(format!(
             "connect control socket {}: {error}",
@@ -1916,15 +1963,26 @@ pub fn ask(path: &Path, request: Request) -> Result<String, ControlFailure> {
         .set_read_timeout(Some(IO_TIMEOUT))
         .and_then(|()| stream.set_write_timeout(Some(IO_TIMEOUT)))
         .map_err(|error| ControlFailure::Unreachable(format!("set control timeout: {error}")))?;
-    let mut line = request.render();
-    line.push('\n');
     stream
         .write_all(line.as_bytes())
         .map_err(|error| ControlFailure::Unreachable(format!("write control request: {error}")))?;
-    let answer = read_answer(&mut stream)?;
-    let answer = String::from_utf8(answer)
+    let answer = read_answer(admission, &mut stream, answer)?;
+    let mut answer = String::from_utf8(answer)
         .map_err(|_| ControlFailure::Unreachable("control answer is not UTF-8".to_string()))?;
-    split_answer(&answer, matches!(request, Request::Layout))
+    let size = split_answer_body(&answer, matches!(request, Request::Layout))?.len();
+    answer.drain(..answer.len() - size);
+    Ok(answer)
+}
+
+fn take_answer_body(
+    answer: Vec<u8>,
+    decode: impl FnOnce(&[u8]) -> Result<&str, ControlFailure>,
+) -> Result<String, ControlFailure> {
+    let size = decode(&answer)?.len();
+    let mut answer = String::from_utf8(answer)
+        .map_err(|_| ControlFailure::Unreachable("control answer is not UTF-8".into()))?;
+    answer.drain(..answer.len() - size);
+    Ok(answer)
 }
 
 /// A status answer's bound: its three lines and td-app's record, with
@@ -1939,15 +1997,16 @@ const GRANTS_LIMIT: usize = 40 * 1024;
 /// sandbox and none for an application, then its `ro|rw<TAB>DIRECTORY`
 /// lines, or the one word saying what a change did; an `error` is the
 /// writer's refusal.
-fn decode_grant_answer(
-    answer: &[u8],
+fn decode_grant_answer_in(
+    admission: &crate::allocation::Alloc,
+    answer: Vec<u8>,
     kind: GrantKind,
     verb: GrantVerb,
 ) -> Result<String, ControlFailure> {
     let bad = || ControlFailure::Unreachable("malformed grant answer".into());
-    let text = std::str::from_utf8(answer).map_err(|_| bad())?;
+    let mut text = String::from_utf8(answer).map_err(|_| bad())?;
     let Some(body) = text.strip_prefix("ok\n") else {
-        return split_answer(text, false).and_then(|_| Err(bad()));
+        return split_answer_body(&text, false).and_then(|_| Err(bad()));
     };
     // A sandbox's listing begins with its network, whose line is shown as
     // it came; an application's has none.
@@ -1972,15 +2031,23 @@ fn decode_grant_answer(
     if !shaped || !(rows.is_empty() || rows.ends_with('\n')) {
         return Err(bad());
     }
-    if verb != GrantVerb::List {
-        return Ok(body.to_string());
+    if verb != GrantVerb::List
+        || rows.split_terminator('\n').all(|line| {
+            line.split_once('\t')
+                .is_some_and(|(_, path)| !path.chars().any(hidden))
+        })
+    {
+        text.drain(.."ok\n".len());
+        return Ok(text);
     }
     // Only a row root's own validator refuses, held inert, can carry
     // one; each line, tab and newline aside, is shown as td-software
     // shows it (td-software/src/grants.rs, `shown`).
-    let mut shown = String::with_capacity(body.len());
-    crate::allocation::push_str(&mut shown, network)
-        .map_err(|_| ControlFailure::Unreachable(String::new()))?;
+    let mut shown = String::new();
+    crate::allocation::reserve_string_in(admission, &mut shown, body.len())
+        .map_err(|_| ControlFailure::OutOfMemory)?;
+    crate::allocation::push_str_in(admission, &mut shown, network)
+        .map_err(|_| ControlFailure::OutOfMemory)?;
     for line in rows.split_terminator('\n') {
         let (access, path) = line.split_once('\t').ok_or_else(bad)?;
         shown.push_str(access);
@@ -2007,25 +2074,29 @@ fn hidden(character: char) -> bool {
 }
 
 /// A status answer's body: the `operation=` line onward, newline-ended.
-fn decode_application_status(answer: &[u8]) -> Result<String, ControlFailure> {
+fn decode_application_status(answer: &[u8]) -> Result<&str, ControlFailure> {
     let bad = || ControlFailure::Unreachable("malformed application status".into());
     let text = std::str::from_utf8(answer).map_err(|_| bad())?;
     let Some(body) = text.strip_prefix("ok\n") else {
-        return split_answer(text, false).and_then(|_| Err(bad()));
+        return split_answer_body(text, false).and_then(|_| Err(bad()));
     };
     if !body.starts_with("operation=") || !body.ends_with('\n') {
         return Err(bad());
     }
-    Ok(body.to_string())
+    Ok(body)
 }
 
-fn ask_input(path: &Path, request: Request) -> Result<String, ControlFailure> {
+fn ask_input(
+    admission: &crate::allocation::Alloc,
+    path: &Path,
+    request: Request,
+    line: &str,
+) -> Result<String, ControlFailure> {
     let session = request
         .input_session()
         .ok_or_else(|| ControlFailure::Refused("not an input request".into()))?;
-    let line = format!("{}\n", request.render());
-    let answer = ask_bounded(path, line.as_bytes(), REQUEST_LIMIT)?;
-    decode_input_receipt(&answer, session).map(str::to_string)
+    let answer = ask_bounded(admission, path, line.as_bytes(), REQUEST_LIMIT)?;
+    take_answer_body(answer, |bytes| decode_input_receipt(bytes, session))
 }
 
 fn decode_input_receipt(answer: &[u8], expected_session: u128) -> Result<&str, ControlFailure> {
@@ -2035,7 +2106,7 @@ fn decode_input_receipt(answer: &[u8], expected_session: u128) -> Result<&str, C
     }
     let text = std::str::from_utf8(answer).map_err(|_| bad())?;
     let Some(body) = text.strip_prefix("ok\n") else {
-        return split_answer(text, false).and_then(|_| Err(bad()));
+        return split_answer_body(text, false).and_then(|_| Err(bad()));
     };
     let line = body.strip_suffix('\n').ok_or_else(bad)?;
     let (session, action) = line
@@ -2055,8 +2126,11 @@ fn decode_input_receipt(answer: &[u8], expected_session: u128) -> Result<&str, C
 }
 
 /// Binary capture has its own bounded decoder, never the text-report reader.
-pub fn ask_capture(path: &Path) -> Result<Vec<u8>, ControlFailure> {
-    let mut answer = ask_bounded(path, b"capture\n", MAX_CAPTURE_BYTES)?;
+pub fn ask_capture(
+    admission: &crate::allocation::Alloc,
+    path: &Path,
+) -> Result<Vec<u8>, ControlFailure> {
+    let mut answer = ask_bounded(admission, path, b"capture\n", MAX_CAPTURE_BYTES)?;
     let ppm_len = decode_capture(&answer)?.len();
     // The subtraction bounds the drain by len, without a second allocation.
     let prefix = answer.len().saturating_sub(ppm_len);
@@ -2064,19 +2138,23 @@ pub fn ask_capture(path: &Path) -> Result<Vec<u8>, ControlFailure> {
     Ok(answer)
 }
 
-pub fn ask_observe(path: &Path) -> Result<String, ControlFailure> {
-    let answer = ask_bounded(path, b"observe\n", REQUEST_LIMIT)?;
-    let text = std::str::from_utf8(&answer)
+pub fn ask_observe(
+    admission: &crate::allocation::Alloc,
+    path: &Path,
+) -> Result<String, ControlFailure> {
+    let answer = ask_bounded(admission, path, b"observe\n", REQUEST_LIMIT)?;
+    let mut text = String::from_utf8(answer)
         .map_err(|_| ControlFailure::Unreachable("observation reply is not UTF-8".into()))?;
     let Some(body) = text.strip_prefix("ok\ntd-output-v1 ") else {
-        return split_answer(text, false).and_then(|_| {
+        return split_answer_body(&text, false).and_then(|_| {
             Err(ControlFailure::Unreachable(
                 "observation reply has no identity".into(),
             ))
         });
     };
     decode_observation(body)?;
-    Ok(format!("td-output-v1 {body}"))
+    text.drain(.."ok\n".len());
+    Ok(text)
 }
 
 fn decode_observation(body: &str) -> Result<(), ControlFailure> {
@@ -2097,7 +2175,7 @@ fn decode_lock_state(answer: &[u8]) -> Result<&str, ControlFailure> {
     match text.strip_prefix("ok\n") {
         Some(body @ ("locked\n" | "unlocked\n")) => Ok(body),
         Some(_) => Err(bad()),
-        None => split_answer(text, false).and_then(|_| Err(bad())),
+        None => split_answer_body(text, false).and_then(|_| Err(bad())),
     }
 }
 
@@ -2108,7 +2186,7 @@ fn decode_clipboard_record(answer: &[u8], request: Request) -> Result<&str, Cont
     }
     let text = std::str::from_utf8(answer).map_err(|_| bad())?;
     let Some(body) = text.strip_prefix("ok\n") else {
-        return split_answer(text, false).and_then(|_| Err(bad()));
+        return split_answer_body(text, false).and_then(|_| Err(bad()));
     };
     let mut fields = body.strip_suffix('\n').ok_or_else(bad)?.split(' ');
     if fields.next() != Some("td-clipboard-v1") {
@@ -2179,7 +2257,7 @@ fn decode_client_observation(
     }
     let text = std::str::from_utf8(answer).map_err(|_| bad())?;
     let Some(body) = text.strip_prefix("ok\n") else {
-        return split_answer(text, false).and_then(|_| Err(bad()));
+        return split_answer_body(text, false).and_then(|_| Err(bad()));
     };
     let mut fields = body.strip_suffix('\n').ok_or_else(bad)?.split(' ');
     if fields.next() != Some("td-client-v1") {
@@ -2229,7 +2307,15 @@ fn decode_client_observation(
     Ok(body)
 }
 
-fn ask_bounded(path: &Path, request: &[u8], limit: usize) -> Result<Vec<u8>, ControlFailure> {
+fn ask_bounded(
+    admission: &crate::allocation::Alloc,
+    path: &Path,
+    request: &[u8],
+    limit: usize,
+) -> Result<Vec<u8>, ControlFailure> {
+    // Reserve the successful mutation receipt before sending the request.
+    let answer = crate::allocation::with_capacity_in(admission, limit.min(REQUEST_LIMIT))
+        .map_err(|_| ControlFailure::OutOfMemory)?;
     let mut stream = UnixStream::connect(path).map_err(|error| {
         ControlFailure::Unreachable(format!(
             "connect control socket {}: {error}",
@@ -2243,20 +2329,16 @@ fn ask_bounded(path: &Path, request: &[u8], limit: usize) -> Result<Vec<u8>, Con
         .set_write_timeout(Some(IO_TIMEOUT))
         .and_then(|()| stream.write_all(request))
         .map_err(|error| ControlFailure::Unreachable(format!("write control request: {error}")))?;
-    read_bounded(&mut stream, deadline, limit)
-}
-
-#[cfg(test)]
-fn read_capture(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>, ControlFailure> {
-    read_bounded(stream, deadline, MAX_CAPTURE_BYTES)
+    read_bounded(admission, &mut stream, deadline, limit, answer)
 }
 
 fn read_bounded(
+    admission: &crate::allocation::Alloc,
     stream: &mut UnixStream,
     deadline: Instant,
     limit: usize,
+    mut answer: Vec<u8>,
 ) -> Result<Vec<u8>, ControlFailure> {
-    let mut answer = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     loop {
         let remaining = deadline
@@ -2285,13 +2367,11 @@ fn read_bounded(
                 "control reply exceeds byte limit".into(),
             ));
         }
-        answer
-            .try_reserve(count)
-            .map_err(|_| ControlFailure::Unreachable("reserve control reply".into()))?;
         let bytes = chunk.get(..count).ok_or_else(|| {
             ControlFailure::Unreachable("invalid control reply read count".into())
         })?;
-        answer.extend_from_slice(bytes);
+        crate::allocation::extend_from_slice_in(admission, &mut answer, bytes)
+            .map_err(|_| ControlFailure::OutOfMemory)?;
     }
     Ok(answer)
 }
@@ -2305,7 +2385,7 @@ fn decode_capture(answer: &[u8]) -> Result<&[u8], ControlFailure> {
         if answer.len() <= REQUEST_LIMIT {
             if let Ok(text) = std::str::from_utf8(answer) {
                 if text.starts_with("error ") || text.starts_with("unavailable ") {
-                    return split_answer(text, false).and_then(|_| Err(bad()));
+                    return split_answer_body(text, false).and_then(|_| Err(bad()));
                 }
             }
         }
@@ -2387,14 +2467,18 @@ fn decode_output_stamp(record: &str) -> Result<crate::headless::OutputStamp, Con
 /// very refusal the compositor wrote to spare the caller a guess. Its own
 /// function because that rule is not reachable through `ask`: `ask` renders
 /// the request itself, so no request it can send provokes the close.
-fn read_answer(stream: &mut UnixStream) -> Result<Vec<u8>, ControlFailure> {
-    let mut answer = Vec::new();
+fn read_answer(
+    admission: &crate::allocation::Alloc,
+    stream: &mut UnixStream,
+    mut answer: Vec<u8>,
+) -> Result<Vec<u8>, ControlFailure> {
     let mut chunk = [0u8; 512];
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(count) => match chunk.get(..count) {
-                Some(read) => answer.extend_from_slice(read),
+                Some(read) => crate::allocation::extend_from_slice_in(admission, &mut answer, read)
+                    .map_err(|_| ControlFailure::OutOfMemory)?,
                 None => break,
             },
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
@@ -2416,6 +2500,7 @@ fn read_answer(stream: &mut UnixStream) -> Result<Vec<u8>, ControlFailure> {
 /// them apart cannot tell a typo from a session that is not running.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ControlFailure {
+    OutOfMemory,
     Unreachable(String),
     Refused(String),
 }
@@ -2424,6 +2509,7 @@ impl ControlFailure {
     pub fn message(&self) -> &str {
         match self {
             ControlFailure::Unreachable(message) | ControlFailure::Refused(message) => message,
+            ControlFailure::OutOfMemory => "out of memory",
         }
     }
 
@@ -2431,7 +2517,7 @@ impl ControlFailure {
     /// compositor said no", 1 is "there was nobody to ask".
     pub fn exit_code(&self) -> i32 {
         match self {
-            ControlFailure::Unreachable(_) => 1,
+            ControlFailure::Unreachable(_) | ControlFailure::OutOfMemory => 1,
             ControlFailure::Refused(_) => 2,
         }
     }
@@ -2467,7 +2553,7 @@ fn declared_windows(body: &str) -> Option<usize> {
 /// answer cut to its status line — was indistinguishable from a `fullscreen`
 /// that worked, so the one case the count exists to catch slipped through the
 /// gap left for orders.
-fn split_answer(answer: &str, reported: bool) -> Result<String, ControlFailure> {
+fn split_answer_body(answer: &str, reported: bool) -> Result<&str, ControlFailure> {
     let Some((status, body)) = answer.split_once('\n') else {
         return Err(ControlFailure::Unreachable(format!(
             "control answer has no status line: '{answer}'"
@@ -2493,7 +2579,7 @@ fn split_answer(answer: &str, reported: bool) -> Result<String, ControlFailure> 
                     "control answer carries a body an order does not".to_string(),
                 ));
             }
-            return Ok(String::new());
+            return Ok("");
         }
         // A report owes all three of its record kinds. The bar's line is
         // derived from the same arrangement the windows are, so a report
@@ -2531,7 +2617,7 @@ fn split_answer(answer: &str, reported: bool) -> Result<String, ControlFailure> 
                 "control answer promised {promised} windows and carried {carried}"
             )));
         }
-        return Ok(body.to_string());
+        return Ok(body);
     }
     if let Some(message) = status.strip_prefix("error ") {
         return Err(ControlFailure::Refused(message.to_string()));
@@ -2573,6 +2659,83 @@ pub fn help() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    pub(crate) fn answer(runtime: &Mutex<Runtime>, line: &str) -> String {
+        answer_with_input(runtime, line, None)
+    }
+
+    fn read_bounded_test(
+        stream: &mut UnixStream,
+        deadline: Instant,
+        limit: usize,
+    ) -> Result<Vec<u8>, ControlFailure> {
+        read_bounded(
+            &crate::allocation::Alloc::UNLIMITED,
+            stream,
+            deadline,
+            limit,
+            Vec::new(),
+        )
+    }
+
+    impl Request {
+        pub fn parse(line: &str) -> Result<Request, String> {
+            static POLICY: crate::allocation::Alloc = crate::allocation::Alloc::UNLIMITED;
+            Self::parse_in(&POLICY, line)
+        }
+        fn render(self) -> String {
+            self.to_string()
+        }
+        fn grant_request(&self) -> Option<GrantRequest> {
+            self.grant_request_in(&crate::allocation::Alloc::UNLIMITED)
+                .unwrap()
+        }
+    }
+    fn answer_with_input(
+        runtime: &Mutex<Runtime>,
+        line: &str,
+        seat: Option<&mut crate::input::AutomationSeat>,
+    ) -> String {
+        apply_parsed(runtime, Request::parse(line), seat)
+    }
+    fn application_answer(
+        runtime: &Mutex<Runtime>,
+        authority: &crate::authority::Launcher,
+        request: Request,
+        deadline: Instant,
+    ) -> String {
+        application_answer_in(
+            &crate::allocation::Alloc::UNLIMITED,
+            runtime,
+            authority,
+            request,
+            deadline,
+        )
+    }
+    fn ask(path: &Path, request: Request) -> Result<String, ControlFailure> {
+        static POLICY: crate::allocation::Alloc = crate::allocation::Alloc::UNLIMITED;
+        ask_in(&POLICY, path, request)
+    }
+    fn decode_grant_answer(
+        answer: &[u8],
+        kind: GrantKind,
+        verb: GrantVerb,
+    ) -> Result<String, ControlFailure> {
+        static POLICY: crate::allocation::Alloc = crate::allocation::Alloc::UNLIMITED;
+        decode_grant_answer_in(&POLICY, answer.to_vec(), kind, verb)
+    }
+    fn read_capture(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>, ControlFailure> {
+        read_bounded(
+            &crate::allocation::Alloc::UNLIMITED,
+            stream,
+            deadline,
+            MAX_CAPTURE_BYTES,
+            Vec::new(),
+        )
+    }
+
+    fn split_answer(answer: &str, reported: bool) -> Result<String, ControlFailure> {
+        split_answer_body(answer, reported).map(str::to_string)
+    }
 
     /// The stock listener's loop without the authority or the headless
     /// grants.
@@ -3195,7 +3358,7 @@ mod tests {
     #[test]
     fn observation_reader_keeps_its_smaller_limit_and_deadline() {
         let (mut reader, _writer) = UnixStream::pair().unwrap();
-        assert!(read_bounded(
+        assert!(read_bounded_test(
             &mut reader,
             Instant::now() + Duration::from_millis(20),
             REQUEST_LIMIT
@@ -3208,7 +3371,7 @@ mod tests {
                 .unwrap();
             writer.write_all(&vec![b'x'; count]).unwrap();
             drop(writer);
-            let answer = read_bounded(
+            let answer = read_bounded_test(
                 &mut reader,
                 Instant::now() + Duration::from_secs(1),
                 REQUEST_LIMIT,
@@ -5118,7 +5281,12 @@ mod tests {
             .expect("timeout");
         mine.write_all(b"error control request exceeds 1024 bytes\n")
             .expect("write");
-        let answer = read_answer(&mut theirs).expect("the answer was thrown away");
+        let answer = read_answer(
+            &crate::allocation::Alloc::UNLIMITED,
+            &mut theirs,
+            Vec::new(),
+        )
+        .expect("the answer was thrown away");
         assert_eq!(
             String::from_utf8(answer).expect("utf8"),
             "error control request exceeds 1024 bytes\n",
@@ -5129,7 +5297,8 @@ mod tests {
         alone
             .set_read_timeout(Some(Duration::from_millis(50)))
             .expect("timeout");
-        read_answer(&mut alone).expect_err("an empty read reported success");
+        read_answer(&crate::allocation::Alloc::UNLIMITED, &mut alone, Vec::new())
+            .expect_err("an empty read reported success");
     }
 
     #[test]
@@ -5677,12 +5846,163 @@ mod tests {
         drop(queued);
     }
 
+    #[test]
+    fn clients_reserve_mutation_receipts_before_connecting() {
+        let dir = crate::temp_dir::TempDir::new_in(Path::new("/tmp"), "td-ctl-budget").unwrap();
+        let socket = dir.join("control");
+        let release = Request::Clipboard {
+            session: u128::MAX,
+            hold: u64::MAX,
+            action: ClipboardAction::Release,
+        };
+        let receipt = format!(
+            "ok\ntd-clipboard-v1 session={:032x} hold={} window=@{} state=released\n",
+            u128::MAX,
+            u64::MAX,
+            u64::MAX
+        );
+        for (request, reply) in [(Request::Fullscreen, "ok\n"), (release, &receipt)] {
+            assert_eq!(
+                ask_in(&crate::allocation::Alloc::new(0), &socket, request),
+                Err(ControlFailure::OutOfMemory)
+            );
+            let listener = UnixListener::bind(&socket).unwrap();
+            std::thread::scope(|scope| {
+                let wire = format!("{request}\n");
+                scope.spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut got = vec![0; wire.len()];
+                    stream.read_exact(&mut got).unwrap();
+                    assert_eq!(got, wire.as_bytes());
+                    stream.write_all(reply.as_bytes()).unwrap();
+                });
+                assert_eq!(
+                    ask_in(&crate::allocation::Alloc::new(1), &socket, request).unwrap(),
+                    reply.strip_prefix("ok\n").unwrap()
+                );
+            });
+            std::fs::remove_file(&socket).unwrap();
+        }
+    }
+
+    #[test]
+    fn grant_wires_and_answers_use_the_request_allowance() {
+        let policy = crate::allocation::Alloc::new(0);
+        assert_eq!(
+            Request::parse_in(&policy, "network sandbox default host extra").unwrap_err(),
+            ""
+        );
+        assert_eq!(
+            decode_grant_answer_in(
+                &policy,
+                b"ok\nnetwork\thost\nro\tPictures\n".to_vec(),
+                GrantKind::Sandbox,
+                GrantVerb::List
+            )
+            .unwrap(),
+            "network\thost\nro\tPictures\n"
+        );
+        let (runtime, _cleanup) = session(SurfaceKey {
+            client: 1,
+            object: 3,
+        });
+        let (launcher, queued) = crate::authority::Queued::launcher();
+        for line in ["layout extra\n", "grant application firefox ro Pictures\n"] {
+            let (server, mut client) = UnixStream::pair().unwrap();
+            client.write_all(line.as_bytes()).unwrap();
+            converse(&policy, server, &runtime, None, false, Some(&launcher)).unwrap();
+            let mut body = String::new();
+            client.read_to_string(&mut body).unwrap();
+            assert_eq!(body, "unavailable out of memory\n");
+        }
+        assert!(queued.grants(Duration::ZERO).is_none());
+        let full = format!(
+            "grant application {} rw {}",
+            "a".repeat(64),
+            "x".repeat(GRANT_PATH_BYTES)
+        );
+        let request = Request::parse(&full).unwrap();
+        let mut storage = [0; GRANT_REQUEST_LIMIT];
+        assert_eq!(
+            crate::allocation::format_into(&mut storage, format_args!("{request}\n")).unwrap(),
+            format!("{full}\n")
+        );
+        let grant = Request::parse("grant application firefox ro My Pictures").unwrap();
+        crate::allocation::with_reservation_limit(0, || {
+            for limit in 0..2 {
+                assert!(grant
+                    .grant_request_in(&crate::allocation::Alloc::new(limit))
+                    .is_err());
+            }
+            let owned = grant
+                .grant_request_in(&crate::allocation::Alloc::new(2))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (owned.name.as_str(), owned.path.as_str()),
+                ("firefox", "My Pictures")
+            );
+            let policy = crate::allocation::Alloc::new(0);
+            assert_eq!(Request::parse_in(&policy, "layout extra").unwrap_err(), "");
+            assert_eq!(
+                Request::parse_in(&crate::allocation::Alloc::new(1), "layout extra").unwrap_err(),
+                "'layout' takes no argument 'extra'"
+            );
+            assert_eq!(
+                decode_grant_answer_in(
+                    &crate::allocation::Alloc::new(1),
+                    b"ok\nro\tPictures\r\n".to_vec(),
+                    GrantKind::Application,
+                    GrantVerb::List
+                )
+                .unwrap(),
+                "ro\tPictures?\n"
+            );
+            let listing = "ok\nro\tMy\u{202e} Pictures\r\n";
+            assert_eq!(
+                decode_grant_answer_in(
+                    &policy,
+                    listing.as_bytes().to_vec(),
+                    GrantKind::Application,
+                    GrantVerb::List
+                ),
+                Err(ControlFailure::OutOfMemory)
+            );
+            assert_eq!(
+                decode_grant_answer_in(
+                    &crate::allocation::Alloc::new(1),
+                    listing.as_bytes().to_vec(),
+                    GrantKind::Application,
+                    GrantVerb::List
+                )
+                .unwrap(),
+                "ro\tMy? Pictures?\n"
+            );
+            assert_eq!(
+                decode_grant_answer_in(
+                    &policy,
+                    b"ok\nrevoked\n".to_vec(),
+                    GrantKind::Sandbox,
+                    GrantVerb::Revoke
+                )
+                .unwrap(),
+                "revoked\n"
+            );
+        });
+    }
+
     /// A grant names the application or sandbox kind, its name, the
     /// access and the directory as the rest of the line; anything short of
     /// that, a workspace or another kind or a directory past the table's
     /// bound is refused here.
     #[test]
     fn grant_requests_parse_whole_and_refuse_other_kinds() {
+        let wire = crate::allocation::with_reservation_limit(0, || {
+            Request::parse("network sandbox default host")
+                .unwrap()
+                .render()
+        });
+        assert_eq!(wire, "network sandbox default host");
         let parsed = Request::parse("grant application firefox ro My Pictures/2026").unwrap();
         let Request::Grant {
             kind,

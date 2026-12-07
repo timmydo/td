@@ -105,7 +105,7 @@ pub(crate) const TERMINAL_APP_ID: &str = "td-term";
 
 /// Composed boot diagnostic: the host supplies the two physical key chords.
 /// This observes the stock launch path; it is not a consent or identity proof.
-pub(crate) fn probe_terminal_authority() -> Result<(), String> {
+pub(crate) fn probe_terminal_authority(admission: &crate::allocation::Alloc) -> Result<(), String> {
     require_human(process_uid()?)?;
     let mut cmdline = String::new();
     std::fs::File::open("/proc/cmdline")
@@ -120,7 +120,7 @@ pub(crate) fn probe_terminal_authority() -> Result<(), String> {
     {
         return Ok(());
     }
-    let baseline = window_ids(&layout()?)?;
+    let baseline = window_ids(&layout(admission)?)?;
     if !authority_sockets(Path::new(HUMAN_RUNTIME))?.is_empty() {
         return Err("terminal authority probe found an earlier launch".into());
     }
@@ -133,7 +133,7 @@ pub(crate) fn probe_terminal_authority() -> Result<(), String> {
         if sockets.len() > 1 {
             return Err("terminal authority probe observed multiple launches".into());
         }
-        let report = layout()?;
+        let report = layout(admission)?;
         let current = window_ids(&report)?;
         if !baseline.is_subset(&current) {
             return Err("terminal authority probe lost a baseline window".into());
@@ -168,7 +168,7 @@ pub(crate) fn probe_terminal_authority() -> Result<(), String> {
         .checked_add(Duration::from_secs(30))
         .ok_or_else(|| "could not bound the terminal authority stage".to_string())?;
     loop {
-        let report = layout()?;
+        let report = layout(admission)?;
         let current = window_ids(&report)?;
         if Instant::now() >= deadline
             && current.contains(&handle)
@@ -244,8 +244,8 @@ fn wait_for_probe(deadline: Instant, stage: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn layout() -> Result<String, String> {
-    control::ask(Path::new(CONTROL), control::Request::Layout)
+fn layout(admission: &crate::allocation::Alloc) -> Result<String, String> {
+    control::ask_in(admission, Path::new(CONTROL), control::Request::Layout)
         .map_err(|error| error.message().to_string())
 }
 

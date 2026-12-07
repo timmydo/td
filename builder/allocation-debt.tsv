@@ -1411,12 +1411,10 @@ td-compositor/src/conn.rs	allocating-constructor	1
 td-compositor/src/conn.rs	allocating-conversion	20
 td-compositor/src/conn.rs	allocation-macro	35
 td-compositor/src/conn.rs	unchecked-growth-or-clone	4
-td-compositor/src/control.rs	allocating-constructor	1
-td-compositor/src/control.rs	allocating-conversion	35
-td-compositor/src/control.rs	allocation-macro	103
-td-compositor/src/control.rs	direct-reservation	1
+td-compositor/src/control.rs	allocating-conversion	24
+td-compositor/src/control.rs	allocation-macro	76
 td-compositor/src/control.rs	heap-owner	2
-td-compositor/src/control.rs	unchecked-growth-or-clone	19
+td-compositor/src/control.rs	unchecked-growth-or-clone	16
 td-compositor/src/drm.rs	allocating-constructor	2
 td-compositor/src/drm.rs	allocating-conversion	2
 td-compositor/src/drm.rs	allocation-macro	30

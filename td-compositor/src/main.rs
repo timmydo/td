@@ -873,7 +873,8 @@ fn run(args: &[String]) -> Result<(), String> {
             if args.len() != 1 {
                 return Err(usage());
             }
-            session::probe_terminal_authority()
+            let admission = allocation::Alloc::UNLIMITED;
+            session::probe_terminal_authority(&admission)
         }
         "run" => run_compositor(parse_run(args.get(1..).ok_or_else(usage)?)?),
         "headless" => headless::run(args.get(1..).ok_or_else(usage)?, std::io::stdin()),
@@ -965,7 +966,8 @@ const CONTROL_SOCKET_ENV: &str = "TD_CONTROL_SOCKET";
 /// shared handler in `main` gives the other personalities' failures.
 fn control_outcome(args: &[OsString]) -> Result<(), control::ControlFailure> {
     let args = utf8_args(args).map_err(control::ControlFailure::Refused)?;
-    run_control(&args)
+    let admission = allocation::Alloc::UNLIMITED;
+    run_control(&admission, &args)
 }
 
 /// `td-ctl`: one request, one answer, exit.
@@ -975,7 +977,10 @@ fn control_outcome(args: &[OsString]) -> Result<(), control::ControlFailure> {
 /// without a session to answer it, which is the difference between `td-ctl`
 /// being usable over ssh into a machine whose compositor has died and it
 /// being a program that reports a socket error for a misspelt verb.
-fn run_control(args: &[String]) -> Result<(), control::ControlFailure> {
+fn run_control(
+    admission: &allocation::Alloc,
+    args: &[String],
+) -> Result<(), control::ControlFailure> {
     let mut request_words = args;
     let mut socket = None;
     if args.first().is_some_and(|flag| flag == "--socket") {
@@ -992,7 +997,13 @@ fn run_control(args: &[String]) -> Result<(), control::ControlFailure> {
     // Refused rather than unreachable: the request is wrong wherever it was
     // read, and a script branching on the status wants "fix the command"
     // separated from "there is no compositor".
-    let request = control::Request::parse(&line).map_err(control::ControlFailure::Refused)?;
+    let request = control::Request::parse_in(admission, &line).map_err(|why| {
+        if why.is_empty() {
+            control::ControlFailure::OutOfMemory
+        } else {
+            control::ControlFailure::Refused(why)
+        }
+    })?;
     let socket = match socket {
         Some(socket) => socket,
         None => env::var_os(CONTROL_SOCKET_ENV)
@@ -1004,12 +1015,12 @@ fn run_control(args: &[String]) -> Result<(), control::ControlFailure> {
             })?,
     };
     if request == control::Request::Capture {
-        return say_bytes(&control::ask_capture(&socket)?);
+        return say_bytes(&control::ask_capture(admission, &socket)?);
     }
     if request == control::Request::Observe {
-        return say(&control::ask_observe(&socket)?);
+        return say(&control::ask_observe(admission, &socket)?);
     }
-    let body = control::ask(&socket, request)?;
+    let body = control::ask_in(admission, &socket, request)?;
     say(&body)
 }
 
@@ -1126,6 +1137,13 @@ mod tests {
     #[test]
     fn a_non_utf8_control_argument_is_a_refusal_not_an_unavailable_session() {
         use std::os::unix::ffi::OsStringExt;
+        let refused = run_control(
+            &allocation::Alloc::new(0),
+            &["layout".into(), "extra".into()],
+        )
+        .unwrap_err();
+        assert_eq!(refused.exit_code(), 1);
+        assert_eq!(refused.message(), "out of memory");
         let raw = OsString::from_vec(vec![b'w', b'i', b'n', 0xff]);
         let error = control_outcome(&[raw]).expect_err("a non-UTF-8 word is no request");
         assert_eq!(error.exit_code(), 2, "{}", error.message());
