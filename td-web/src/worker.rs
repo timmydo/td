@@ -302,7 +302,7 @@ impl<I: Send + 'static, O: Send + 'static, L: Send + 'static> Worker<I, O, L> {
         )
         .map_err(|_| ())?;
         let exit = Exit(mailbox.try_clone().map_err(|_| ())?);
-        let name = td_alloc::string("td-web render").map_err(|_| ())?;
+        let name = td_alloc::string_in(memory, "td-web render").map_err(|_| ())?;
         let thread = std::thread::Builder::new()
             .name(name)
             .spawn(move || loop {
@@ -555,17 +555,15 @@ mod tests {
 
     #[test]
     fn startup_refusals_return_credit_and_handoffs_reuse_admission() {
-        let root = memory();
-        let baseline = root.used();
         for allowance in 0..2 {
-            assert!(td_alloc::with_reservation_limit(allowance, || start(
-                &root,
-                |x: u8, _: &Budget| x
-            ))
-            .is_err());
-            assert_eq!(root.used(), baseline);
+            let root = Budget::with_reservation_limit(1 << 20, allowance).unwrap();
+            assert!(start(&root, |x: u8, _: &Budget| x).is_err());
+            assert_eq!(root.used(), Budget::metadata_bytes());
         }
-        let worker = start(&root, |x: u8, _: &Budget| x).unwrap();
+        let root = Budget::with_reservation_limit(1 << 20, 2).unwrap();
+        let baseline = root.used();
+        let worker =
+            td_alloc::with_reservation_limit(0, || start(&root, |x: u8, _: &Budget| x)).unwrap();
         let idle = root.used();
         let blocker = root.charge(root.limit() - root.used()).unwrap();
         for n in 0..100 {

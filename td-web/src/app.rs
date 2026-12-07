@@ -749,11 +749,19 @@ impl App {
         surface: Surface,
         faces: Option<Faces>,
     ) -> Result<Self, String> {
+        Self::with_renderer(fetcher, surface, Renderer::start(faces)?)
+    }
+
+    fn with_renderer(
+        fetcher: fetch::Shared,
+        surface: Surface,
+        renderer: Renderer,
+    ) -> Result<Self, String> {
         let entry = |limit| EntryModel::new(limit).map_err(|why| format!("{why:?}"));
-        let metrics = Metrics::new(faces.as_ref(), surface.scale);
-        let renderer = Renderer::start(faces)?;
+        let metrics = Metrics::new(renderer.faces(), surface.scale);
         let slots = Slots::new(renderer.budget()).map_err(|_| {
-            td_alloc::string("no memory for the subresource slots").unwrap_or_default()
+            td_alloc::string_in(renderer.budget(), "no memory for the subresource slots")
+                .unwrap_or_default()
         })?;
         let scratch = Scratch::new_empty();
         let cookies = td_alloc::Budget::new(cookies::TERM)
@@ -3403,7 +3411,7 @@ mod tests {
             .get_or_fit(|| {
                 retried = true;
                 picture.fit(&UNLIMITED, 1, 1).and_then(|image| {
-                    let budget = crate::memory::root().ok()?;
+                    let budget = crate::memory::root(usize::MAX).ok()?;
                     let bytes = image.bgra.capacity();
                     td_page::memory::Resident::new(image, budget.charge(bytes).ok()?, bytes).ok()
                 })
@@ -3413,7 +3421,7 @@ mod tests {
         cache = PictureFit::Empty;
         assert!(cache
             .get_or_fit(|| picture.fit(&UNLIMITED, 1, 1).and_then(|image| {
-                let budget = crate::memory::root().ok()?;
+                let budget = crate::memory::root(usize::MAX).ok()?;
                 let bytes = image.bgra.capacity();
                 td_page::memory::Resident::new(image, budget.charge(bytes).ok()?, bytes).ok()
             }))
@@ -3482,6 +3490,14 @@ mod tests {
 
     pub(super) fn app(table: Table) -> App {
         app_over(Arc::new(table))
+    }
+
+    fn app_with_scoped_page_root(table: Table) -> App {
+        let root = memory::scoped_test_root().unwrap();
+        let renderer = Renderer::with_budget(&root, None).unwrap();
+        let mut app = App::with_renderer(Arc::new(table), surface(800), renderer).unwrap();
+        app.style_wait = std::time::Duration::from_secs(60);
+        app
     }
 
     /// Waits for the fetch out to answer and takes it: a deadline rather
@@ -4512,7 +4528,7 @@ mod tests {
             pixels[first..end].to_vec()
         }
         for chord in ["C-c", "C-x"] {
-            let mut app = app(site());
+            let mut app = app_with_scoped_page_root(site());
             key(&mut app, "C-f");
             let query = "abcdefghij".repeat(10);
             app.query.set_text(&query).unwrap();
@@ -6236,7 +6252,7 @@ mod tests {
 
     #[test]
     fn copying_refuses_every_reservation_without_replacing_the_clipboard_or_selection() {
-        let mut app = app(site().page(
+        let mut app = app_with_scoped_page_root(site().page(
             "https://example.org/copy",
             "text/plain",
             &"second para\n".repeat(100),
@@ -6291,7 +6307,8 @@ mod tests {
 
     #[test]
     fn cut_keeps_the_entry_when_allocation_or_the_clipboard_refuses() {
-        let memory = crate::memory::root().unwrap();
+        let memory = crate::memory::root(usize::MAX).unwrap();
+        let refused = crate::memory::root(0).unwrap();
         let mut entry = EntryModel::new(512).unwrap();
         let text = "é hello".repeat(30);
         let mut notice = None;
@@ -6299,7 +6316,7 @@ mod tests {
         entry.act(Action::SelectAll).unwrap();
         let mut board = Board::default();
         td_alloc::with_reservation_limit(0, || {
-            App::edit(&mut entry, "C-x", &mut board, &memory, &mut notice)
+            App::edit(&mut entry, "C-x", &mut board, &refused, &mut notice)
         });
         assert_eq!(entry.text(), text);
         assert_eq!(notice.as_deref(), Some("not copied: memory limit"));
@@ -6709,7 +6726,7 @@ mod tests {
 
     #[test]
     fn a_refused_query_keeps_old_results_and_enter_retries_the_new_query() {
-        let mut app = app(site().page(
+        let mut app = app_with_scoped_page_root(site().page(
             "https://example.org/search",
             "text/html",
             "<p>alpha beta beta a-long-target</p>",
@@ -6749,7 +6766,7 @@ mod tests {
     fn reflow_keeps_a_refused_query_pending_until_find_and_reveal_succeed() {
         for change in ["resize", "font", "refused-resize"] {
             for retry in ["Return", "n"] {
-                let mut app = app(site().page(
+                let mut app = app_with_scoped_page_root(site().page(
                     "https://example.org/search",
                     "text/html",
                     "<p>alpha beta beta</p>",
@@ -6802,7 +6819,11 @@ mod tests {
     fn every_refused_resize_preserves_search_results_until_reflow_commits() {
         let text = format!("<pre>needle {} needle</pre>", "x".repeat(50)).repeat(10);
         let prepared = || {
-            let mut app = app(site().page("https://example.org/search", "text/html", &text));
+            let mut app = app_with_scoped_page_root(site().page(
+                "https://example.org/search",
+                "text/html",
+                &text,
+            ));
             typed(&mut app, "example.org/search");
             app.focus = Focus::Find;
             app.query.set_text("needle").unwrap();
@@ -6834,7 +6855,8 @@ mod tests {
     #[test]
     fn keyboard_extension_takes_no_reservation() {
         let text = "alpha beta gamma delta ".repeat(2000);
-        let mut app = app(site().page("https://example.org/p", "text/plain", &text));
+        let mut app =
+            app_with_scoped_page_root(site().page("https://example.org/p", "text/plain", &text));
         typed(&mut app, "example.org/p");
         let (start, end) = text::page_bounds(laid(&app));
         td_alloc::with_reservation_limit(0, || key(&mut app, "S-Right"));
@@ -6860,7 +6882,8 @@ mod tests {
     #[test]
     fn refused_resize_keeps_the_page_view_and_copy_then_retries() {
         let text = "alpha beta gamma delta ".repeat(2000);
-        let mut app = app(site().page("https://example.org/p", "text/plain", &text));
+        let mut app =
+            app_with_scoped_page_root(site().page("https://example.org/p", "text/plain", &text));
         typed(&mut app, "example.org/p");
         for _ in 0..20 {
             key(&mut app, "Down");

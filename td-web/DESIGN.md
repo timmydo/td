@@ -153,7 +153,9 @@ shows a mount there.
 **Memory.** The bounds hold td-web's own memory. A page, its tree,
 styled document and layout with the decoded markup it keeps, is held to
 §10's page budgets under one td-alloc root of `PAGES` (320 MiB), and
-what td-alloc does not hold is a fixed term beside it: the window,
+the root shares its allocation-attempt allowance with its children on every
+thread. Normal browsing admits unlimited attempts within the byte limit.
+What td-alloc does not hold is a fixed term beside it: the window,
 td-ui's atlas pages, the bodies of the fetches out and `WORKING` (§10,
 "Memory" and "The jail"). Every heavy step runs on one render thread,
 for every fetch thread, one job at a time; a navigation stopped or

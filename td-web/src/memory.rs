@@ -6,8 +6,17 @@ use td_alloc::{Budget, BudgetError};
 pub(crate) use td_page::memory::{PAGES, PICTURES};
 pub(crate) const PICTURE_WORK: usize = 200 << 20;
 
-pub(crate) fn root() -> Result<Budget, BudgetError> {
-    Budget::new(PAGES + 16 * Budget::metadata_bytes())
+const PAGE_ROOT_BYTES: usize = PAGES + 16 * Budget::metadata_bytes();
+
+pub(crate) fn root(attempts: usize) -> Result<Budget, BudgetError> {
+    Budget::with_reservation_limit(PAGE_ROOT_BYTES, attempts)
+}
+
+// Window-operation tests can deny reservations on the calling thread only
+// while allowing the render thread to complete and the window to retry.
+#[cfg(test)]
+pub(crate) fn scoped_test_root() -> Result<Budget, BudgetError> {
+    Budget::new(PAGE_ROOT_BYTES)
 }
 
 #[cfg(test)]
@@ -38,7 +47,7 @@ mod tests {
         // overhead, fits the root.
         assert!(PICTURE_WORK >= td_ui::picture::MAX_PICTURE_PIXELS * 12);
         assert!(PICTURE_WORK <= PAGES);
-        let root = root().unwrap();
+        let root = td_alloc::with_reservation_limit(0, || root(usize::MAX)).unwrap();
         assert_eq!(root.limit(), PAGES + 16 * Budget::metadata_bytes());
         let bodies = crate::app::MAX_WORKERS * crate::fetch::MAX_DOCUMENT as usize;
         // Every fetch that sends cookies holds a header from their term.

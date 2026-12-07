@@ -264,7 +264,7 @@ impl Document {
                 let Ok(decoded) = charset::decode(&memory, body, declared, rules, most) else {
                     return Some(Ok(Self::resources(Some(url), status)));
                 };
-                let note = noted(decoded.encoding, decoded.read, size);
+                let note = noted(&memory, decoded.encoding, decoded.read, size);
                 let encoding = decoded.encoding;
                 let mut measure = measure_for(faces, want, &memory);
                 let made = if kind == Kind::Text {
@@ -890,28 +890,31 @@ impl Renderer {
     /// A renderer and its thread measuring with `faces`, or why the
     /// thread could not start.
     pub fn start(faces: Option<Faces>) -> Result<Self, String> {
-        let memory = memory::root()
-            .map_err(|_| td_alloc::string("no memory for page budgets").unwrap_or_default())?;
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let memory = memory::root(usize::MAX).map_err(|_| {
+            td_alloc::string_in(&admission, "no memory for page budgets").unwrap_or_default()
+        })?;
         Self::with_budget(&memory, faces)
     }
     pub fn with_budget(memory: &Budget, faces: Option<Faces>) -> Result<Self, String> {
-        let copied = memory
-            .try_clone()
-            .map_err(|_| td_alloc::string("no page budget handle").unwrap_or_default())?;
-        let thread = render_thread(memory).map_err(|_| {
-            td_alloc::string("the render thread could not start").unwrap_or_default()
+        let copied = memory.try_clone().map_err(|_| {
+            td_alloc::string_in(memory, "no page budget handle").unwrap_or_default()
         })?;
-        let faces = BudgetShared::new(memory, faces)
-            .map_err(|_| td_alloc::string("no memory for the faces' handle").unwrap_or_default())?;
+        let thread = render_thread(memory).map_err(|_| {
+            td_alloc::string_in(memory, "the render thread could not start").unwrap_or_default()
+        })?;
+        let faces = BudgetShared::new(memory, faces).map_err(|_| {
+            td_alloc::string_in(memory, "no memory for the faces' handle").unwrap_or_default()
+        })?;
         let state = RenderState {
             thread: Mutex::new(thread),
             memory: copied,
             faces,
             pending: Mutex::new(std::array::from_fn(|_| None)),
         };
-        BudgetShared::new(memory, state)
-            .map(Self)
-            .map_err(|_| td_alloc::string("no memory for renderer ownership").unwrap_or_default())
+        BudgetShared::new(memory, state).map(Self).map_err(|_| {
+            td_alloc::string_in(memory, "no memory for renderer ownership").unwrap_or_default()
+        })
     }
     pub fn try_clone(&self) -> Result<Self, BudgetError> {
         Ok(Self(self.0.try_clone()?))
@@ -1241,15 +1244,16 @@ compile_error!("td-web's render thread catches a rendering's panic: its build mu
 /// encoding it was decoded from when that is not UTF-8, and how much of
 /// it is shown when not all of it. Only a note, so none when there is no
 /// memory for it.
-fn noted(encoding: Encoding, read: usize, size: usize) -> Option<String> {
+fn noted(memory: &Budget, encoding: Encoding, read: usize, size: usize) -> Option<String> {
     let named = (encoding != Encoding::Utf8).then(|| encoding.name());
     if read >= size {
-        return named.and_then(|name| td_alloc::string(name).ok());
+        return named.and_then(|name| td_alloc::string_in(memory, name).ok());
     }
     let (name, between) = named.map_or(("", ""), |name| (name, " · "));
-    td_alloc::format(format_args!(
-        "{name}{between}only the first {read} of the page's {size} bytes are shown"
-    ))
+    td_alloc::format_in(
+        memory,
+        format_args!("{name}{between}only the first {read} of the page's {size} bytes are shown"),
+    )
     .ok()
 }
 
@@ -1398,7 +1402,7 @@ pub(crate) mod tests {
     /// `body` answered with `status` as `content_type`, made into a
     /// document on this thread under a root of its own.
     fn reply(status: u16, content_type: Option<&str>, body: &[u8]) -> Document {
-        let root = memory::root().unwrap();
+        let root = memory::root(usize::MAX).unwrap();
         Document::from_reply_in(
             base(),
             status,
@@ -1473,6 +1477,7 @@ pub(crate) mod tests {
         let ample = Budget::with_reservation_limit(memory::PAGES, usize::MAX).unwrap();
         let doc = load(&ample);
         assert_eq!(text_of(&doc), "café");
+        assert_eq!(doc.note.as_deref(), Some("windows-1252"));
         drop(doc);
         assert_eq!(ample.used(), Budget::metadata_bytes());
     }
@@ -1998,7 +2003,7 @@ pub(crate) mod tests {
         assert!(doc.page().is_none());
         assert!(doc.fit_picture(4, 4).is_none());
         // A root with no room left gives the notice, not a page.
-        let root = memory::root().unwrap();
+        let root = memory::root(usize::MAX).unwrap();
         let _blocker = root.charge(root.limit() - root.used()).unwrap();
         let doc = Document::own(None, 0, "an error", WANT, None, &root);
         assert!(resources(&doc));
@@ -2006,7 +2011,7 @@ pub(crate) mod tests {
 
     #[test]
     fn page_root_refusal_preserves_the_displayed_page_and_held_save_charge() {
-        let root = memory::root().unwrap();
+        let root = memory::root(usize::MAX).unwrap();
         let baseline = root.used();
         let made = |content_type: &str, body: &[u8]| {
             Document::from_reply_in(
@@ -2063,14 +2068,14 @@ pub(crate) mod tests {
             assert!(memory::PICTURE_WORK >= 3 * DOCUMENT);
             assert!(2 * 4 * MAX_PICTURE_PIXELS <= memory::PAGES);
         }
-        let root = memory::root().unwrap();
+        let root = memory::root(usize::MAX).unwrap();
         assert_eq!(root.limit(), memory::PAGES + 16 * Budget::metadata_bytes());
         assert!(memory::PICTURE_WORK <= root.limit());
     }
 
     #[test]
     fn a_stopped_navigation_renders_and_decodes_nothing() {
-        let root = memory::root().unwrap();
+        let root = memory::root(usize::MAX).unwrap();
         let baseline = root.used();
         let stopped = AtomicBool::new(true);
         for (kind, body) in [
@@ -2176,8 +2181,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn page_root_attempts_cover_worker_start_and_rendering() {
+        let going = Arc::new(AtomicBool::new(false));
+        let mut refused_start = false;
+        let mut refused_render = false;
+        for attempts in 0..32 {
+            let url = base();
+            let body = picture::tests::GIF.to_vec();
+            let root = td_alloc::with_reservation_limit(0, || memory::root(attempts)).unwrap();
+            let made = td_alloc::with_reservation_limit(0, || {
+                let renderer = Renderer::with_budget(&root, None).ok()?;
+                Some(
+                    renderer
+                        .document(url, 200, Some("image/gif"), body, WANT, &going)
+                        .unwrap(),
+                )
+            });
+            let success = match made {
+                None => {
+                    refused_start = true;
+                    false
+                }
+                Some(doc) if resources(&doc) => {
+                    refused_render = true;
+                    false
+                }
+                Some(doc) => {
+                    assert!(picture(&doc).is_some());
+                    true
+                }
+            };
+            assert_eq!(root.used(), Budget::metadata_bytes());
+            if success {
+                assert!(refused_start && refused_render);
+                let url = base();
+                let body = picture::tests::GIF.to_vec();
+                let recovered = td_alloc::with_reservation_limit(0, || {
+                    Renderer::start(None)
+                        .unwrap()
+                        .document(url, 200, Some("image/gif"), body, WANT, &going)
+                        .unwrap()
+                });
+                assert!(picture(&recovered).is_some());
+                return;
+            }
+        }
+        panic!("no finite page allowance rendered the fixture");
+    }
+
+    #[test]
     fn renderer_handoff_refusal_keeps_the_old_page_and_returns_credit() {
-        let root = memory::root().unwrap();
+        let root = memory::scoped_test_root().unwrap();
         let renderer = Renderer::with_budget(&root, None).unwrap();
         let going = Arc::new(AtomicBool::new(false));
         let old = renderer
@@ -2230,7 +2284,7 @@ pub(crate) mod tests {
 
     #[test]
     fn handoff_headers_keep_every_byte_across_inline_boundary() {
-        let root = memory::root().unwrap();
+        let root = memory::root(usize::MAX).unwrap();
         let baseline = root.used();
         for len in [0, 127, 128, 129, 8192] {
             let text = "x".repeat(len);
@@ -2268,7 +2322,7 @@ pub(crate) mod tests {
 
     #[test]
     fn cancelled_render_jobs_return_their_page_admission() {
-        let root = memory::root().unwrap();
+        let root = memory::root(usize::MAX).unwrap();
         let renderer = Renderer::with_budget(&root, None).unwrap();
         let baseline = root.used();
         let stopped = Arc::new(AtomicBool::new(true));
@@ -2324,7 +2378,7 @@ pub(crate) mod tests {
     /// the guard the lane holds, not left unanswered.
     #[test]
     fn a_relayout_whose_job_panics_is_answered_refused() {
-        let root = memory::root().unwrap();
+        let root = memory::root(usize::MAX).unwrap();
         let renderer = Renderer::with_budget(&root, None).unwrap();
         let going = Arc::new(AtomicBool::new(false));
         let doc = renderer
@@ -2451,7 +2505,7 @@ pub(crate) mod tests {
     /// their charges returned to the page root.
     #[test]
     fn a_document_let_go_returns_its_page_charge() {
-        let root = memory::root().unwrap();
+        let root = memory::root(usize::MAX).unwrap();
         let renderer = Renderer::with_budget(&root, None).unwrap();
         renderer.idle();
         let baseline = root.used();
