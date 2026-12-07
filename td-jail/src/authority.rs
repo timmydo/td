@@ -710,6 +710,7 @@ where
         &runtime_root,
     )?;
     let filesystems = resolve_filesystem_grants(
+        admission,
         &spec.permissions,
         &state,
         &package_files,
@@ -1514,6 +1515,7 @@ struct CandidateFilesystemPermission {
 }
 
 fn resolve_filesystem_grants(
+    admission: &impl crate::allocation::Reservations,
     permissions: &PermissionPolicy,
     state: &StatePlan,
     package_files: &Path,
@@ -1524,6 +1526,7 @@ fn resolve_filesystem_grants(
 ) -> io::Result<Vec<FilesystemGrant>> {
     resolve_filesystem_grants_with_boundary(permissions, state, |mountinfo| {
         GrantBoundary::new(
+            admission,
             mountinfo,
             state,
             package_files,
@@ -2016,6 +2019,7 @@ struct AdmittedView {
 /// reservation, and only one the manifest names. Another home, or an
 /// account with no manifest, has none.
 fn granted_views(
+    admission: &impl crate::allocation::Reservations,
     policy: crate::workload_grants::ViewPolicy,
     mountinfo: &str,
     home: &Path,
@@ -2030,6 +2034,7 @@ fn granted_views(
         .and_then(|name| name.parse::<u32>().ok())
         .ok_or_else(|| invalid("invalid private application home"))?;
     manifest_views(
+        admission,
         mountinfo,
         uid,
         ViewPlacement::Application(policy),
@@ -2047,6 +2052,7 @@ fn granted_views(
 /// views it binds, and one they do not name, another running instance's,
 /// is never examined. An account with no manifest has none.
 pub(crate) fn workspace_views(
+    admission: &impl crate::allocation::Reservations,
     mountinfo: &str,
     uid: u32,
     kind: crate::workload_accounts::Kind,
@@ -2058,6 +2064,7 @@ pub(crate) fn workspace_views(
         return Err(invalid("workspace views belong to a sandbox or workspace"));
     }
     let views = manifest_views(
+        admission,
         mountinfo,
         uid,
         ViewPlacement::Workspace(kind),
@@ -2065,10 +2072,10 @@ pub(crate) fn workspace_views(
         reserved,
         wanted,
     )?;
-    let mut grants = crate::allocation::with_capacity(views.len())
+    let mut grants = crate::allocation::with_capacity_in(admission, views.len())
         .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
     for view in views {
-        crate::allocation::push(&mut grants, view.grant)
+        crate::allocation::push_in(admission, &mut grants, view.grant)
             .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
     }
     Ok(grants)
@@ -2113,6 +2120,7 @@ impl ViewPlacement {
 /// canonical and admitted by its kind's `require_target`; a view whose
 /// target `wanted` refuses is passed over unexamined.
 fn manifest_views(
+    admission: &impl crate::allocation::Reservations,
     mountinfo: &str,
     uid: u32,
     placement: ViewPlacement,
@@ -2126,7 +2134,7 @@ fn manifest_views(
     let account = crate::primary_account::load()?;
     let directory = Path::new(crate::workload_grants::VIEW_ROOT).join(uid.to_string());
     let mut views = Vec::new();
-    for (entry, target) in wanted_views(&manifest, placement, &account, wanted)? {
+    for (entry, target) in wanted_views(admission, &manifest, placement, &account, wanted)? {
         let view = directory.join(entry.index.to_string());
         // A target the jail keeps for itself is the table's and td-jail's
         // disagreement, not the launch's: the view is left out and said so.
@@ -2144,17 +2152,22 @@ fn manifest_views(
                 view.display()
             )));
         }
-        views.push(AdmittedView {
-            grant: FilesystemGrant {
-                source: view,
-                target,
-                read_only: entry.access == crate::workload_grants::Access::ReadOnly,
-                source_kind: FilesystemSourceKind::Directory,
-                source_device: metadata.dev(),
-                source_inode: metadata.ino(),
+        crate::allocation::push_in(
+            admission,
+            &mut views,
+            AdmittedView {
+                grant: FilesystemGrant {
+                    source: view,
+                    target,
+                    read_only: entry.access == crate::workload_grants::Access::ReadOnly,
+                    source_kind: FilesystemSourceKind::Directory,
+                    source_device: metadata.dev(),
+                    source_inode: metadata.ino(),
+                },
+                identities,
             },
-            identities,
-        });
+        )
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
     }
     Ok(views)
 }
@@ -2162,6 +2175,7 @@ fn manifest_views(
 /// The entries of `manifest` whose targets, where `placement` binds them,
 /// `wanted` takes, each with that target: the only ones a launch examines.
 fn wanted_views<'a>(
+    admission: &impl crate::allocation::Reservations,
     manifest: &'a crate::workload_grants::Manifest,
     placement: ViewPlacement,
     account: &crate::primary_account::PrimaryAccount,
@@ -2171,7 +2185,7 @@ fn wanted_views<'a>(
     for entry in manifest.views() {
         let target = placement.target(account, &entry.path);
         if wanted(&target) {
-            crate::allocation::push(&mut chosen, (entry, target))
+            crate::allocation::push_in(admission, &mut chosen, (entry, target))
                 .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         }
     }
@@ -2429,6 +2443,7 @@ fn require_projection_mounts(
 
 impl GrantBoundary {
     fn new(
+        admission: &impl crate::allocation::Reservations,
         mountinfo: &str,
         state: &StatePlan,
         package_files: &Path,
@@ -2489,6 +2504,7 @@ impl GrantBoundary {
             mount_identities_outside_allowed_home(mountinfo, &home_roots, &state.real_home)?;
         Ok(Self {
             views: granted_views(
+                admission,
                 state.view_policy,
                 mountinfo,
                 &state.real_home,
@@ -4749,16 +4765,36 @@ mod tests {
         .unwrap();
         let placement = ViewPlacement::Workspace(Kind::Workspace);
         let named = |target: &Path| target == Path::new("/var/home/alice/src");
-        let chosen = wanted_views(&listed, placement, &account, &named).unwrap();
+        let chosen = crate::allocation::with_reservation_limit(0, || {
+            let allow = |n| crate::allocation::Alloc::new(n);
+            assert_eq!(
+                wanted_views(&allow(0), &listed, placement, &account, &named)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::OutOfMemory
+            );
+            assert!(
+                wanted_views(&allow(0), &listed, placement, &account, &|_| false)
+                    .unwrap()
+                    .is_empty()
+            );
+            wanted_views(&allow(1), &listed, placement, &account, &named).unwrap()
+        });
         let chosen: Vec<(usize, &Path)> = chosen
             .iter()
             .map(|(entry, target)| (entry.index, target.as_path()))
             .collect();
         assert_eq!(chosen, [(0, Path::new("/var/home/alice/src"))]);
         assert_eq!(
-            wanted_views(&listed, placement, &account, &|_| true)
-                .unwrap()
-                .len(),
+            wanted_views(
+                &crate::allocation::Alloc::new(3),
+                &listed,
+                placement,
+                &account,
+                &|_| true
+            )
+            .unwrap()
+            .len(),
             3
         );
         // Only the filter stands between the manifest and admission.
@@ -4768,7 +4804,7 @@ mod tests {
             .unwrap();
         assert!(
             views
-                .find("wanted_views(&manifest, placement, &account, wanted)?")
+                .find("wanted_views(admission, &manifest, placement, &account, wanted)?")
                 .unwrap()
                 < views.find("admit_view(").unwrap()
         );

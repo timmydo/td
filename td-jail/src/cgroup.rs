@@ -16,15 +16,18 @@ use crate::workload_accounts::{
     delegation, APPLICATION_DELEGATION_PREFIX, WORKLOAD_DELEGATION_PREFIX,
 };
 
-struct Delegation {
+struct Delegation<'a> {
     uid: u32,
-    component: String,
+    component: &'a str,
 }
 
-impl Delegation {
-    fn for_uid(uid: u32) -> io::Result<Self> {
+// Either ledger prefix and the ten decimal digits of a u32 fit.
+const COMPONENT_BYTES: usize = 32;
+
+impl<'a> Delegation<'a> {
+    fn for_uid(uid: u32, scratch: &'a mut [u8; COMPONENT_BYTES]) -> io::Result<Self> {
         let component = if uid == 1000 {
-            DELEGATE_COMPONENT.to_string()
+            DELEGATE_COMPONENT
         } else {
             let name = delegation(uid).ok_or_else(|| {
                 io::Error::new(
@@ -32,13 +35,14 @@ impl Delegation {
                     "identity has no configured cgroup delegation",
                 )
             })?;
-            crate::text(format_args!("{name}"))?
+            crate::allocation::format_into(scratch, format_args!("{name}"))
+                .map_err(|_| io::ErrorKind::InvalidData)?
         };
         Ok(Self { uid, component })
     }
 
     fn root(&self) -> PathBuf {
-        Path::new(CGROUP_ROOT).with_file_name(&self.component)
+        Path::new(CGROUP_ROOT).with_file_name(self.component)
     }
 
     fn membership(&self, instance: &str) -> io::Result<String> {
@@ -46,7 +50,7 @@ impl Delegation {
         Ok(format!("/{}/{instance}", self.component))
     }
 
-    fn parse_membership(membership: &str) -> io::Result<(Self, &str)> {
+    fn parse_membership(membership: &'a str) -> io::Result<(Self, &'a str)> {
         let invalid = || {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -67,8 +71,7 @@ impl Delegation {
                 .parse::<u32>()
                 .map_err(|_| invalid())?
         };
-        let delegation = Self::for_uid(uid)?;
-        if delegation.component != component {
+        if Delegation::for_uid(uid, &mut [0; COMPONENT_BYTES])?.component != component {
             return Err(invalid());
         }
         if instance.contains('/') {
@@ -78,7 +81,7 @@ impl Delegation {
             ));
         }
         validate_instance_name(instance)?;
-        Ok((delegation, instance))
+        Ok((Self { uid, component }, instance))
     }
 
     fn require_uid(&self, uid: u32) -> io::Result<()> {
@@ -165,7 +168,7 @@ impl Instance {
         gid: u32,
     ) -> io::Result<Self> {
         validate_instance_name(instance)?;
-        let root = Delegation::for_uid(uid)?.root();
+        let root = Delegation::for_uid(uid, &mut [0; COMPONENT_BYTES])?.root();
         require_delegation(&root, uid, gid)?;
         let directory = root.join(instance);
         fs::create_dir(&directory).map_err(|error| {
@@ -286,7 +289,7 @@ pub(crate) fn validate_expected_membership(expected: &str) -> io::Result<()> {
 }
 
 pub(crate) fn membership_for_instance(instance: &str, uid: u32) -> io::Result<String> {
-    Delegation::for_uid(uid)?.membership(instance)
+    Delegation::for_uid(uid, &mut [0; COMPONENT_BYTES])?.membership(instance)
 }
 
 pub(crate) fn validate_instance_for_application(
@@ -333,7 +336,7 @@ pub(crate) fn wait_until_removed(expected: &str, timeout: Duration) -> io::Resul
     }
 }
 
-fn owned_membership(expected: &str, uid: u32) -> io::Result<(Delegation, &str)> {
+fn owned_membership(expected: &str, uid: u32) -> io::Result<(Delegation<'_>, &str)> {
     let (delegation, instance) = Delegation::parse_membership(expected)?;
     delegation.require_uid(uid)?;
     Ok((delegation, instance))
@@ -399,7 +402,7 @@ fn active_instance(
     gid: u32,
 ) -> io::Result<(String, PathBuf, Report)> {
     authority::validate_application_name(application)?;
-    let root = Delegation::for_uid(uid)?.root();
+    let root = Delegation::for_uid(uid, &mut [0; COMPONENT_BYTES])?.root();
     require_delegation(&root, uid, gid)?;
     let entries = fs::read_dir(&root)?;
     let mut active: Option<(String, PathBuf, Report)> = None;
@@ -1335,9 +1338,13 @@ mod tests {
     fn external_identities_select_disjoint_delegations() {
         let instance = "mail-0123456789abcdef";
         for uid in [1000, 65536, 65537, 98303, 98304, 131071] {
-            let delegation = Delegation::for_uid(uid).unwrap();
+            let mut scratch = [0; COMPONENT_BYTES];
+            let delegation = Delegation::for_uid(uid, &mut scratch).unwrap();
             let membership = membership_for_instance(instance, uid).unwrap();
-            let (parsed, leaf) = Delegation::parse_membership(&membership).unwrap();
+            let (parsed, leaf) = crate::allocation::with_reservation_limit(0, || {
+                Delegation::parse_membership(&membership)
+            })
+            .unwrap();
             assert_eq!(parsed.uid, uid);
             assert_eq!(leaf, instance);
             assert_eq!(parsed.root(), delegation.root());
@@ -1353,12 +1360,18 @@ mod tests {
             "/td-app-65536/mail-0123456789abcdef"
         );
         assert_eq!(
-            Delegation::for_uid(1000).unwrap().root(),
+            Delegation::for_uid(1000, &mut [0; COMPONENT_BYTES])
+                .unwrap()
+                .root(),
             Path::new(CGROUP_ROOT)
         );
         assert_ne!(
-            Delegation::for_uid(65536).unwrap().root(),
-            Delegation::for_uid(65537).unwrap().root()
+            Delegation::for_uid(65536, &mut [0; COMPONENT_BYTES])
+                .unwrap()
+                .root(),
+            Delegation::for_uid(65537, &mut [0; COMPONENT_BYTES])
+                .unwrap()
+                .root()
         );
         // A sandbox's or workspace's account is the shared delegation's
         // `td-workload-UID`, never an application's spelling.
@@ -1367,13 +1380,15 @@ mod tests {
             "/td-workload-98304/mail-0123456789abcdef"
         );
         assert_eq!(
-            Delegation::for_uid(98304).unwrap().component,
+            Delegation::for_uid(98304, &mut [0; COMPONENT_BYTES])
+                .unwrap()
+                .component,
             crate::workload_accounts::delegation(98304)
                 .unwrap()
                 .to_string()
         );
         for uid in [0, 991, 1001, 65534, 65535, 131072, 2147483647, u32::MAX] {
-            assert!(Delegation::for_uid(uid).is_err());
+            assert!(Delegation::for_uid(uid, &mut [0; COMPONENT_BYTES]).is_err());
         }
         for component in [
             "td-app-1000",

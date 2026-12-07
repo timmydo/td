@@ -96,9 +96,6 @@ const RESERVED_LAUNCHER_NAMES: &[&str] = &["td-jail", "td-jail-reaper-probe"];
 
 /// Text formatted into fallibly grown storage (td-alloc/DESIGN.md); a
 /// refusal is `OutOfMemory`, an error that allocates nothing.
-pub(crate) fn text(args: std::fmt::Arguments<'_>) -> std::io::Result<String> {
-    text_in(&allocation::ScopedReservations, args)
-}
 pub(crate) fn text_in(
     admission: &impl crate::allocation::Reservations,
     args: std::fmt::Arguments<'_>,
@@ -106,10 +103,7 @@ pub(crate) fn text_in(
     allocation::format_in(admission, args).map_err(|_| std::io::ErrorKind::OutOfMemory.into())
 }
 
-/// A `kind` error carrying the formatted text, or `text`'s refusal.
-pub(crate) fn error(kind: std::io::ErrorKind, args: std::fmt::Arguments<'_>) -> std::io::Error {
-    error_in(&allocation::ScopedReservations, kind, args)
-}
+/// A `kind` error carrying the formatted text, or `text_in`'s refusal.
 pub(crate) fn error_in(
     admission: &impl crate::allocation::Reservations,
     kind: std::io::ErrorKind,
@@ -505,11 +499,16 @@ mod confinement {
             .map(|(body, _)| body)
             .unwrap();
         let account = resolve
-            .find("let caller = require_account(\n        (uid, gid),\n        Path::new(UID_MAP),\n        Path::new(authority::CONFIG_PATH),\n        crate::workload_accounts::load,\n    )?;")
+            .find("let caller = require_account(\n        admission,\n        (uid, gid),\n        Path::new(UID_MAP),\n        Path::new(authority::CONFIG_PATH),\n        crate::workload_accounts::load,\n    )?;")
             .unwrap();
-        assert!(account < resolve.find("read_spec(spec_path, uid, caller)?").unwrap());
+        assert!(
+            account
+                < resolve
+                    .find("read_spec(admission, spec_path, uid, caller)?")
+                    .unwrap()
+        );
         assert!(WORKSPACE.contains(
-            "    let initial = initial_user_namespace(uid_map)?;\n    if WORKLOAD_UIDS.contains(&uid) && initial && configuration_installed(config)? {\n"
+            "    let initial = initial_user_namespace(uid_map)?;\n    if WORKLOAD_UIDS.contains(&uid) && initial && configuration_installed(admission, config)? {\n"
         ));
         let admission = WORKSPACE
             .split_once("fn require_account(\n")
@@ -531,11 +530,12 @@ mod confinement {
         // A ledger caller's spec is root's, its home its own, its grants
         // its manifest's views, and its channel the intake's connection.
         assert!(WORKSPACE.contains(
-            "        Caller::Account(_) if account_spec_path(path, uid) => read_spec_of(path, 0, true),\n"
+            "        Caller::Account(_) if account_spec_path(path, uid) => read_spec_of(admission, path, 0, true),\n"
         ));
-        assert!(WORKSPACE.contains("        Caller::Host => read_spec_of(path, uid, false),\n"));
-        assert!(resolve.contains("        require_account_spec(&spec, kind, uid)?;\n"));
-        assert!(resolve.contains("        let views = authority::workspace_views(\n            &mountinfo,\n            uid,\n            kind,\n"));
+        assert!(WORKSPACE
+            .contains("        Caller::Host => read_spec_of(admission, path, uid, false),\n"));
+        assert!(resolve.contains("        require_account_spec(admission, &spec, kind, uid)?;\n"));
+        assert!(resolve.contains("        let views = authority::workspace_views(\n            admission,\n            &mountinfo,\n            uid,\n            kind,\n"));
         // A workspace examines and binds the views its lines name; a
         // sandbox, all.
         assert!(resolve.contains(

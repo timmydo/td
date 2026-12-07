@@ -812,19 +812,20 @@ where
         ));
     }
     let caller = require_account(
+        admission,
         (uid, gid),
         Path::new(UID_MAP),
         Path::new(authority::CONFIG_PATH),
         crate::workload_accounts::load,
     )?;
     let spec_path = Path::new(spec_path);
-    let text = read_spec(spec_path, uid, caller)?;
+    let text = read_spec(admission, spec_path, uid, caller)?;
     let mut spec = parse_spec(admission, &text)?;
     if caller == Caller::Host {
         require_host_spec(&spec)?;
     }
     if let Caller::Account(kind) = caller {
-        require_account_spec(&spec, kind, uid)?;
+        require_account_spec(admission, &spec, kind, uid)?;
         spec.account_private = true;
         if kind == Kind::Sandbox {
             for name in kind.scratch_names() {
@@ -846,6 +847,7 @@ where
         // name: another running instance's may be released or published
         // under it. A sandbox binds every view its manifest lists.
         let views = authority::workspace_views(
+            admission,
             &mountinfo,
             uid,
             kind,
@@ -1039,15 +1041,17 @@ fn require_td_for_runtime(config: &Path) -> io::Result<()> {
 /// privileged than its caller, and the kind only narrows what the
 /// caller's tools reach.
 fn require_account(
+    admission: &impl crate::allocation::Reservations,
     (uid, gid): (u32, u32),
     uid_map: &Path,
     config: &Path,
     ledger: impl FnOnce() -> Result<crate::workload_accounts::Ledger, String>,
 ) -> io::Result<Caller> {
     let initial = initial_user_namespace(uid_map)?;
-    if WORKLOAD_UIDS.contains(&uid) && initial && configuration_installed(config)? {
+    if WORKLOAD_UIDS.contains(&uid) && initial && configuration_installed(admission, config)? {
         let ledger = ledger().map_err(|error| {
-            crate::error(
+            crate::error_in(
+                admission,
                 io::ErrorKind::PermissionDenied,
                 format_args!("the workspace kind reads the account ledger: {error}"),
             )
@@ -1073,11 +1077,15 @@ fn require_account(
 }
 
 /// Whether td's product configuration is installed at `config`.
-fn configuration_installed(config: &Path) -> io::Result<bool> {
+fn configuration_installed(
+    admission: &impl crate::allocation::Reservations,
+    config: &Path,
+) -> io::Result<bool> {
     match fs::symlink_metadata(config) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(crate::error(
+        Err(error) => Err(crate::error_in(
+            admission,
             error.kind(),
             format_args!("inspect product application configuration: {error}"),
         )),
@@ -1091,11 +1099,16 @@ fn configuration_installed(config: &Path) -> io::Result<bool> {
 /// tree, in their order (`account_scratch`), and directories of the human's
 /// by role, each of which must be a view its manifest lists
 /// (`select_views`).
-fn require_account_spec(spec: &Spec, kind: Kind, uid: u32) -> io::Result<()> {
+fn require_account_spec(
+    admission: &impl crate::allocation::Reservations,
+    spec: &Spec,
+    kind: Kind,
+    uid: u32,
+) -> io::Result<()> {
     if spec.kvm && (kind != Kind::Sandbox || !spec.development) {
-        return Err(crate::error(
+        return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format_args!("KVM requires a sandbox launch spec"),
+            "KVM requires a sandbox launch spec",
         ));
     }
     if (spec.personal_home_path || spec.mounts.mounts().next().is_some())
@@ -1126,12 +1139,19 @@ fn require_account_spec(spec: &Spec, kind: Kind, uid: u32) -> io::Result<()> {
             }
         }
     }
-    if spec.home != kind.home(uid) {
-        return Err(crate::error(
+    let mut buffer = [0; 64];
+    let expected = kind
+        .format_home(uid, |args| {
+            crate::allocation::format_into(&mut buffer, args)
+        })
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+    if spec.home != Path::new(expected) {
+        return Err(crate::error_in(
+            admission,
             io::ErrorKind::InvalidInput,
             format_args!(
                 "a ledger account's workspace home is {}, not {}",
-                kind.home(uid).display(),
+                expected,
                 spec.home.display()
             ),
         ));
@@ -1241,9 +1261,9 @@ fn select_views(
 /// root's workspace intake (td-sandbox/DESIGN.md), never as the human.
 fn require_host_spec(spec: &Spec) -> io::Result<()> {
     if spec.kvm {
-        return Err(crate::error(
+        return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format_args!("KVM requires a sandbox launch spec"),
+            "KVM requires a sandbox launch spec",
         ));
     }
     if spec.personal_home_path || spec.mounts.mounts().next().is_some() {
@@ -1281,11 +1301,16 @@ fn initial_user_namespace(uid_map: &Path) -> io::Result<bool> {
 /// bounded. The human's own is the caller's; a ledger caller's is root's,
 /// of one link in a directory of root's no one else can write, so neither
 /// the account nor a link it made can stand in for it.
-fn read_spec(path: &Path, uid: u32, caller: Caller) -> io::Result<String> {
+fn read_spec(
+    admission: &impl crate::allocation::Reservations,
+    path: &Path,
+    uid: u32,
+    caller: Caller,
+) -> io::Result<String> {
     match caller {
-        Caller::Host => read_spec_of(path, uid, false),
-        Caller::Account(_) if account_spec_path(path, uid) => read_spec_of(path, 0, true),
-        Caller::Account(_) => Err(crate::error(
+        Caller::Host => read_spec_of(admission, path, uid, false),
+        Caller::Account(_) if account_spec_path(path, uid) => read_spec_of(admission, path, 0, true),
+        Caller::Account(_) => Err(crate::error_in(admission,
             io::ErrorKind::PermissionDenied,
             format_args!(
                 "a ledger account's workspace spec lies in root's {WORKSPACE_SPECS}/{uid}, not at {}",
@@ -1313,7 +1338,12 @@ fn account_spec_path(path: &Path, uid: u32) -> bool {
 
 /// `read_spec` for a spec `owner` owns, and with `sealed` of one link in a
 /// directory `owner` owns that no one else can write.
-fn read_spec_of(path: &Path, owner: u32, sealed: bool) -> io::Result<String> {
+fn read_spec_of(
+    admission: &impl crate::allocation::Reservations,
+    path: &Path,
+    owner: u32,
+    sealed: bool,
+) -> io::Result<String> {
     if !path.is_absolute() {
         return Err(invalid("workspace spec path is not absolute"));
     }
@@ -1328,11 +1358,15 @@ fn read_spec_of(path: &Path, owner: u32, sealed: bool) -> io::Result<String> {
         || metadata.permissions().mode() & 0o022 != 0
         || fs::canonicalize(path)? != path
     {
-        return Err(invalid(format!(
-            "workspace spec {} is not a direct regular file only its owner, {}, can write",
-            path.display(),
-            if sealed { "root" } else { "the caller" }
-        )));
+        return Err(crate::error_in(
+            admission,
+            io::ErrorKind::InvalidInput,
+            format_args!(
+                "workspace spec {} is not a direct regular file only its owner, {}, can write",
+                path.display(),
+                if sealed { "root" } else { "the caller" }
+            ),
+        ));
     }
     if sealed {
         let directory = path
@@ -1345,7 +1379,8 @@ fn read_spec_of(path: &Path, owner: u32, sealed: bool) -> io::Result<String> {
             || directory.uid() != owner
             || directory.permissions().mode() & 0o022 != 0
         {
-            return Err(crate::error(
+            return Err(crate::error_in(
+                admission,
                 io::ErrorKind::InvalidInput,
                 format_args!(
                     "workspace spec {} is not root's one link in a directory of root's",
@@ -1360,12 +1395,30 @@ fn read_spec_of(path: &Path, owner: u32, sealed: bool) -> io::Result<String> {
         } else {
             0
         };
-    let mut text = String::new();
-    (&mut file).take(max_bytes + 1).read_to_string(&mut text)?;
-    if text.len() as u64 > max_bytes {
+    if metadata.len() > max_bytes {
         return Err(invalid("workspace spec is too large"));
     }
-    Ok(text)
+    let mut bytes = crate::allocation::with_capacity_in(admission, metadata.len() as usize)
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    let mut chunk = [0; 8192];
+    loop {
+        let n = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if (bytes.len() + n) as u64 > max_bytes {
+            return Err(invalid("workspace spec is too large"));
+        }
+        crate::allocation::extend_from_slice_in(
+            admission,
+            &mut bytes,
+            chunk.get(..n).ok_or(io::ErrorKind::InvalidData)?,
+        )
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    }
+    String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
 fn admit(
@@ -2363,8 +2416,8 @@ mod tests {
         let base = "format=1\nprofile=development-offline\nentry=/bin/sh\nhome=/var/lib/td/workloads/98304\n";
         let spec = parse_spec(&format!("{base}device=kvm\n")).unwrap();
         assert!(spec.kvm);
-        assert!(require_account_spec(&spec, Kind::Sandbox, 98304).is_ok());
-        assert!(require_account_spec(&spec, Kind::Workspace, 98304).is_err());
+        assert!(require_account_spec(&MOUNT_ADMISSION, &spec, Kind::Sandbox, 98304).is_ok());
+        assert!(require_account_spec(&MOUNT_ADMISSION, &spec, Kind::Workspace, 98304).is_err());
         assert!(require_host_spec(&spec).is_err());
         assert!(!parse_spec(base).unwrap().kvm);
         for bad in ["device=/dev/kvm\n", "device=kvm\ndevice=kvm\n"] {
@@ -2453,7 +2506,7 @@ mod tests {
             Err("no ledger".to_string())
         }
         let account = |uid: u32, map: &Path, ledger: Reader| {
-            require_account((uid, uid), map, &config, ledger)
+            require_account(&MOUNT_ADMISSION, (uid, uid), map, &config, ledger)
         };
         assert_eq!(account(1001, &initial, ledger).unwrap(), Caller::Host);
         assert_eq!(
@@ -2492,8 +2545,12 @@ mod tests {
             let refused = account(uid, &initial, ledger).unwrap_err();
             assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{uid}");
         }
-        assert!(require_account((98304, 98305), &initial, &config, ledger).is_err());
-        assert!(require_account((98304, 1000), &initial, &config, ledger).is_err());
+        assert!(
+            require_account(&MOUNT_ADMISSION, (98304, 98305), &initial, &config, ledger).is_err()
+        );
+        assert!(
+            require_account(&MOUNT_ADMISSION, (98304, 1000), &initial, &config, ledger).is_err()
+        );
         assert!(account(98304, &jailed, ledger).is_err());
         assert!(account(98304, &initial, unread).is_err());
         let refused = account(TD_ACCOUNT_UID, &jailed, ledger).unwrap_err();
@@ -2516,9 +2573,39 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
         let me = fs::metadata(&path).unwrap().uid();
         // The caller's own spec serves the human and never a ledger account.
-        assert!(read_spec(&path, me, Caller::Host).is_ok());
+        crate::allocation::with_reservation_limit(0, || {
+            assert_eq!(
+                read_spec(&crate::allocation::Alloc::new(0), &path, me, Caller::Host)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::OutOfMemory
+            );
+            assert_eq!(
+                read_spec(&crate::allocation::Alloc::new(1), &path, me, Caller::Host).unwrap(),
+                "format=1\nentry=/bin/true\nhome=/h\n"
+            );
+            let mut described = false;
+            for limit in 0..16 {
+                let error = read_spec(
+                    &crate::allocation::Alloc::new(limit),
+                    &path,
+                    me,
+                    Caller::Account(Kind::Sandbox),
+                )
+                .unwrap_err();
+                if error.kind() == io::ErrorKind::PermissionDenied {
+                    assert_ne!(limit, 0);
+                    assert!(error.to_string().contains("root"));
+                    described = true;
+                    break;
+                }
+                assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+            }
+            assert!(described);
+        });
         for kind in [Kind::Sandbox, Kind::Workspace] {
-            let refused = read_spec(&path, me, Caller::Account(kind)).unwrap_err();
+            let refused =
+                read_spec(&MOUNT_ADMISSION, &path, me, Caller::Account(kind)).unwrap_err();
             assert!(refused.to_string().contains("root"), "{refused}");
         }
         // A ledger caller's spec is one root wrote for it, by name.
@@ -2538,16 +2625,44 @@ mod tests {
         }
         // Sealed, as root's must be: one link, in a directory of its owner's
         // that no one else may write (this test's uid stands for root).
-        assert!(read_spec_of(&path, me, true).is_ok());
+        assert!(read_spec_of(&MOUNT_ADMISSION, &path, me, true).is_ok());
+        crate::allocation::with_reservation_limit(0, || {
+            let large = "ab".repeat(8193);
+            fs::write(&path, &large).unwrap();
+            assert_eq!(
+                read_spec_of(&crate::allocation::Alloc::new(1), &path, me, true).unwrap(),
+                large
+            );
+            fs::write(&path, [0xff]).unwrap();
+            assert_eq!(
+                read_spec_of(&crate::allocation::Alloc::new(1), &path, me, true)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(MAX_SPEC_BYTES + 1)
+                .unwrap();
+            assert_eq!(
+                read_spec_of(&crate::allocation::Alloc::new(0), &path, me, false)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+            fs::write(&path, "format=1\n").unwrap();
+        });
         let linked = directory.join("2");
         fs::hard_link(&path, &linked).unwrap();
-        assert!(read_spec_of(&path, me, true).is_err());
-        assert!(read_spec_of(&path, me, false).is_ok());
+        assert!(read_spec_of(&MOUNT_ADMISSION, &path, me, true).is_err());
+        assert!(read_spec_of(&MOUNT_ADMISSION, &path, me, false).is_ok());
         fs::remove_file(&linked).unwrap();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o730)).unwrap();
-        assert!(read_spec_of(&path, me, true).is_err());
+        assert!(read_spec_of(&MOUNT_ADMISSION, &path, me, true).is_err());
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o710)).unwrap();
-        assert!(read_spec_of(&path, me.wrapping_add(1), true).is_err());
+        assert!(read_spec_of(&MOUNT_ADMISSION, &path, me.wrapping_add(1), true).is_err());
         temp.cleanup().unwrap();
     }
 
@@ -2701,13 +2816,15 @@ mod tests {
             ))
             .unwrap()
         };
-        assert!(require_account_spec(&spec(""), Kind::Sandbox, 98304).is_ok());
-        assert!(require_account_spec(&spec(""), Kind::Workspace, 98304).is_ok());
-        assert!(require_account_spec(&spec(""), Kind::Sandbox, 98305).is_err());
+        assert!(require_account_spec(&MOUNT_ADMISSION, &spec(""), Kind::Sandbox, 98304).is_ok());
+        assert!(require_account_spec(&MOUNT_ADMISSION, &spec(""), Kind::Workspace, 98304).is_ok());
+        assert!(require_account_spec(&MOUNT_ADMISSION, &spec(""), Kind::Sandbox, 98305).is_err());
         let personal = spec("home-location=personal\n");
-        assert!(require_account_spec(&personal, Kind::Sandbox, 98304).is_ok());
-        assert!(require_account_spec(&personal, Kind::Workspace, 98304).is_err());
-        assert!(require_account_spec(&personal, Kind::Application, 98304).is_err());
+        assert!(require_account_spec(&MOUNT_ADMISSION, &personal, Kind::Sandbox, 98304).is_ok());
+        assert!(require_account_spec(&MOUNT_ADMISSION, &personal, Kind::Workspace, 98304).is_err());
+        assert!(
+            require_account_spec(&MOUNT_ADMISSION, &personal, Kind::Application, 98304).is_err()
+        );
         assert!(require_host_spec(&personal).is_err());
         for extra in [
             "worktree=/var/home/alice/src\n",
@@ -2717,14 +2834,37 @@ mod tests {
             "write=/var/home/alice/src\n",
         ] {
             assert!(
-                require_account_spec(&spec(extra), Kind::Sandbox, 98304).is_err(),
+                require_account_spec(&MOUNT_ADMISSION, &spec(extra), Kind::Sandbox, 98304).is_err(),
                 "{extra}"
             );
         }
         let other = parse_spec("format=1\nentry=/td/store/x/bin/td-sandbox\nhome=/var/home/alice/.local/share/td-sandbox/x/home\n",
         )
         .unwrap();
-        assert!(require_account_spec(&other, Kind::Sandbox, 98304).is_err());
+        crate::allocation::with_reservation_limit(0, || {
+            assert_eq!(
+                require_account_spec(
+                    &crate::allocation::Alloc::new(0),
+                    &other,
+                    Kind::Sandbox,
+                    98304
+                )
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::OutOfMemory
+            );
+            assert_eq!(
+                require_account_spec(
+                    &crate::allocation::Alloc::new(8),
+                    &other,
+                    Kind::Sandbox,
+                    98304
+                )
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        });
         // A workspace's spec may name directories by role, which only its
         // views can answer (`select_views`), and its own scratch tree,
         // whole and in order; a sandbox's names neither.
@@ -2742,15 +2882,25 @@ mod tests {
         };
         let roles = "worktree=/var/home/alice/src\nrepository=/var/home/alice/r.git\nread=/var/home/alice/doc\nwrite=/var/home/alice/out\n";
         let ours = scratch(98305) + roles;
-        assert!(require_account_spec(&workspace(&ours), Kind::Workspace, 98305).is_ok());
-        assert!(require_account_spec(&workspace(roles), Kind::Workspace, 98305).is_ok());
+        assert!(
+            require_account_spec(&MOUNT_ADMISSION, &workspace(&ours), Kind::Workspace, 98305)
+                .is_ok()
+        );
+        assert!(
+            require_account_spec(&MOUNT_ADMISSION, &workspace(roles), Kind::Workspace, 98305)
+                .is_ok()
+        );
         let sandbox = format!(
             "format=1\nprofile=development\nentry=/td/store/x/bin/td-sandbox\nhome={home}\n{}",
             scratch(98304)
         );
-        assert!(
-            require_account_spec(&parse_spec(&sandbox).unwrap(), Kind::Sandbox, 98304).is_err()
-        );
+        assert!(require_account_spec(
+            &MOUNT_ADMISSION,
+            &parse_spec(&sandbox).unwrap(),
+            Kind::Sandbox,
+            98304
+        )
+        .is_err());
         let another = scratch(98306);
         let reordered: String = scratch(98305)
             .lines()
@@ -2764,7 +2914,7 @@ mod tests {
             "scratch=/var/lib/td/workloads/98305/tmp\nscratch=/var/lib/td/workloads/98305/var-tmp\nscratch=/var/lib/td/workloads/98305/shm\nscratch=/var/lib/td/workloads/98305/run\n",
         ] {
             assert!(
-                require_account_spec(&workspace(wrong), Kind::Workspace, 98305).is_err(),
+                require_account_spec(&MOUNT_ADMISSION, &workspace(wrong), Kind::Workspace, 98305).is_err(),
                 "{wrong}"
             );
         }

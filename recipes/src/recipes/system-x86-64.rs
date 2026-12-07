@@ -9221,7 +9221,7 @@ mod tests {
             .next()
             .unwrap();
         assert!(
-            jail.contains("views: granted_views(\n                state.view_policy,\n                mountinfo,\n                &state.real_home,\n                &reserved_mounts,\n            )?,")
+            jail.contains("views: granted_views(\n                admission,\n                state.view_policy,\n                mountinfo,\n                &state.real_home,\n                &reserved_mounts,\n            )?,")
         );
         assert!(!jail.contains("Some(\"firefox\") => \"Downloads\""));
     }

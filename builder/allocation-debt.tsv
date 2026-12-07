@@ -2015,12 +2015,12 @@ td-install/src/timezones.rs	unchecked-growth-or-clone	5
 td-jail/src/authority.rs	allocating-constructor	1
 td-jail/src/authority.rs	allocating-conversion	72
 td-jail/src/authority.rs	allocation-macro	129
-td-jail/src/authority.rs	unchecked-growth-or-clone	42
+td-jail/src/authority.rs	unchecked-growth-or-clone	41
 td-jail/src/bus.rs	allocating-conversion	8
 td-jail/src/bus.rs	allocation-macro	20
 td-jail/src/bus.rs	heap-owner	1
 td-jail/src/bus.rs	unchecked-growth-or-clone	11
-td-jail/src/cgroup.rs	allocating-conversion	42
+td-jail/src/cgroup.rs	allocating-conversion	41
 td-jail/src/cgroup.rs	allocation-macro	68
 td-jail/src/cgroup.rs	unchecked-growth-or-clone	2
 td-jail/src/firefox.rs	allocating-constructor	2
@@ -2042,7 +2042,7 @@ td-jail/src/transition.rs	allocation-macro	368
 td-jail/src/transition.rs	heap-owner	3
 td-jail/src/transition.rs	unchecked-growth-or-clone	69
 td-jail/src/workspace.rs	allocating-conversion	17
-td-jail/src/workspace.rs	allocation-macro	26
+td-jail/src/workspace.rs	allocation-macro	25
 td-jail/src/workspace.rs	unchecked-growth-or-clone	18
 td-jpeg/src/lib.rs	allocating-constructor	4
 td-jpeg/src/lib.rs	allocation-macro	1
