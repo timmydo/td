@@ -1362,7 +1362,11 @@ pub(crate) fn serve(mut channel: Channel, config: Config) -> Result<(), String> 
     }
     check_session(&config)?;
     let mut launches = Launches::new(generation()?);
-    let mut secrets = crate::session::Session::new(config.owner, &config.user)?;
+    let mut secrets = crate::session::Session::new(
+        crate::allocation::Alloc::UNLIMITED,
+        config.owner,
+        &config.user,
+    )?;
     channel.send(&[0x80]).map_err(|e| e.to_string())?;
     let mut frame = [0; crate::channel::MAX_MESSAGE];
     let result = (|| -> Result<(), String> {

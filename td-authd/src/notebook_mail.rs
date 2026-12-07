@@ -155,6 +155,9 @@ impl Intake {
         }
         selected
     }
+    pub fn disconnect(&mut self, id: u64) {
+        self.pending.retain(|pending| pending.id != id);
+    }
     pub fn reply(&mut self, id: u64, reply: Bytes) {
         let mut approved = None;
         for pending in &mut self.pending {
@@ -190,14 +193,15 @@ impl Drop for Intake {
     }
 }
 
-pub(crate) fn refused(reason: &str) -> Result<Bytes, String> {
-    let mut response = Bytes(vec![1]);
+pub(crate) fn refused(admission: &crate::allocation::Alloc, reason: &str) -> Result<Bytes, String> {
+    let length = reason.len().checked_add(4).ok_or("invalid refusal size")?;
+    let mut response = crate::notebook::frame(admission, &[1], length)?;
     field(&mut response, reason.as_bytes())?;
     Ok(response)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::notebook_wire::{put_binding, Wire};
@@ -208,6 +212,37 @@ mod tests {
         let uid = crate::secret_sys::peer_uid(&server).unwrap();
         (Pending::new(7, server, uid).unwrap(), client)
     }
+    pub(crate) fn peers(listener: UnixListener) -> (Intake, Wire, Wire) {
+        listener.set_nonblocking(true).unwrap();
+        let (first, a) = pair();
+        let (mut second, b) = pair();
+        second.id = 8;
+        (
+            Intake {
+                listener,
+                identity: (0, 0),
+                pending: vec![first, second],
+                next: 8,
+                requests: Vec::new(),
+            },
+            Wire::new(a).unwrap(),
+            Wire::new(b).unwrap(),
+        )
+    }
+
+    #[test]
+    fn refusal_storage_is_admitted_once() {
+        crate::allocation::with_reservation_limit(0, || {
+            assert!(refused(&crate::allocation::Alloc::new(0), "locked")
+                .err()
+                .unwrap()
+                .is_empty());
+            let reply = refused(&crate::allocation::Alloc::new(1), "locked").unwrap();
+            assert_eq!(reply.0, b"\x01\0\0\0\x06locked");
+            assert_eq!(reply.0.capacity(), reply.0.len());
+        });
+    }
+
     #[test]
     fn rejects_other_principal_before_accepting_any_request() {
         let (server, _client) = UnixStream::pair().unwrap();

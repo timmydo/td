@@ -26,10 +26,21 @@ const EXIT_FLOOR: Duration = Duration::from_millis(20);
 const EXIT_STEP: Duration = Duration::from_millis(10);
 
 /// A short frame in a clearing owner, its allocation fallible.
-fn frame(bytes: &[u8]) -> Result<Bytes, String> {
-    crate::allocation::copy(bytes)
-        .map(Bytes)
-        .map_err(|_| "notebook frame allocation failed".into())
+pub(super) fn frame(
+    admission: &crate::allocation::Alloc,
+    prefix: &[u8],
+    additional: usize,
+) -> Result<Bytes, String> {
+    let size = prefix
+        .len()
+        .checked_add(additional)
+        .filter(|n| *n <= crate::notebook_wire::LIMIT)
+        .ok_or("notebook output exceeds its bound")?;
+    let mut bytes =
+        Bytes(crate::allocation::with_capacity_in(admission, size).map_err(crate::refused)?);
+    crate::allocation::extend_from_slice_in(admission, &mut bytes.0, prefix)
+        .map_err(crate::refused)?;
+    Ok(bytes)
 }
 
 struct Process {
@@ -92,7 +103,7 @@ impl Process {
 
 /// One line in root's log, which its unit keeps (td-authd/DESIGN.md,
 /// "Notebook token descriptions").
-pub(crate) fn log(line: &str) {
+pub(crate) fn log(line: impl std::fmt::Display) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr().lock(), "td-authd: {line}");
 }
@@ -266,7 +277,12 @@ impl Bridge {
     pub fn take_dismissed(&mut self) -> Option<MailBinding> {
         self.dismissed.take()
     }
-    pub fn mail(&mut self, id: u64, binding: &MailBinding) -> Result<bool, String> {
+    pub fn mail(
+        &mut self,
+        admission: &crate::allocation::Alloc,
+        id: u64,
+        binding: &MailBinding,
+    ) -> Result<bool, String> {
         if !self.was_unlocked
             || self.waiting.is_some()
             || self.pending.is_some()
@@ -275,7 +291,7 @@ impl Bridge {
         {
             return Ok(false);
         }
-        let mut request = frame(&[12])?;
+        let mut request = frame(admission, &[12], binding.encoded_size())?;
         put_binding(&mut request, binding)?;
         self.service.wire.queue(request)?;
         self.waiting = Some(Waiting::Mail(id));
@@ -308,39 +324,47 @@ impl Bridge {
     /// Gives the token slot to the secure attention screen: the running
     /// step is stopped and reaped, and the operation fails, saying so.
     /// One waiting for the slot keeps waiting.
-    pub fn yield_slot(&mut self) -> Result<(), String> {
-        self.decline(SUPERSEDED)
+    pub fn yield_slot(&mut self, admission: &crate::allocation::Alloc) -> Result<(), String> {
+        self.decline(admission, SUPERSEDED)
     }
 
     /// Ends the operation's releases with `code`. A step running is
     /// reaped now and its token request refused; a later request is
     /// refused when it comes. One not yet begun is dropped, and the
     /// window told.
-    fn decline(&mut self, code: u8) -> Result<(), String> {
+    fn decline(&mut self, admission: &crate::allocation::Alloc, code: u8) -> Result<(), String> {
         let Some(ceremony) = &mut self.ceremony else {
-            if code != SUPERSEDED && self.pending.take_if(|p| action(&p.0).is_some()).is_some() {
-                self.pending_deadline = None;
-                let mut reply = frame(&[1])?;
-                crate::notebook_wire::field(
-                    &mut reply,
-                    if code == EXPIRED {
-                        WAITED_OUT
-                    } else {
-                        b"cancelled"
-                    },
-                )?;
+            if code != SUPERSEDED
+                && self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| action(&p.0).is_some())
+            {
+                let reason: &[u8] = if code == EXPIRED {
+                    WAITED_OUT
+                } else {
+                    b"cancelled"
+                };
+                let mut reply = frame(admission, &[1], 4 + reason.len())?;
+                crate::notebook_wire::field(&mut reply, reason)?;
                 self.gui.wire.queue(reply)?;
+                self.pending = None;
+                self.pending_deadline = None;
             }
             return Ok(());
         };
         if ceremony.declined.is_some() {
             return Ok(());
         }
+        if ceremony.token.is_some() {
+            self.service
+                .wire
+                .queue(frame(admission, &[DECLINED, code], 0)?)?;
+        }
         ceremony.declined = Some(code);
         ceremony.asked = None;
         if let Some(token) = ceremony.token.take() {
             token.reap_for_teardown()?;
-            self.service.wire.queue(frame(&[DECLINED, code])?)?;
         }
         Ok(())
     }
@@ -349,7 +373,11 @@ impl Bridge {
     /// proceed, a PIN or decline). An answer to a prompt no longer shown
     /// is dropped; a decline ends the operation when it names no prompt
     /// or the one shown.
-    fn answer(&mut self, frame: &Bytes) -> Result<(), String> {
+    fn answer(
+        &mut self,
+        admission: &crate::allocation::Alloc,
+        frame: &Bytes,
+    ) -> Result<(), String> {
         let mut input = Reader::new(&frame.0);
         input.byte()?;
         let number = input.number()?;
@@ -369,7 +397,7 @@ impl Bridge {
                 if number != 0 && shown != Some(number) {
                     return Ok(());
                 }
-                return self.decline(CANCELLED);
+                return self.decline(admission, CANCELLED);
             }
             _ => return Err("invalid notebook answer".into()),
         };
@@ -377,11 +405,10 @@ impl Bridge {
         let Some(ceremony) = &mut self.ceremony else {
             return Ok(());
         };
-        let Some((asked_number, asked, request)) = ceremony.asked.take() else {
+        let Some((asked_number, asked, request)) = ceremony.asked.as_ref() else {
             return Ok(());
         };
-        if asked_number != number {
-            ceremony.asked = Some((asked_number, asked, request));
+        if *asked_number != number {
             return Ok(());
         }
         let token = ceremony
@@ -391,16 +418,17 @@ impl Bridge {
         // A refusal here cancels the step, whose poll then reports it.
         match (asked, pin) {
             (Asked::Approval, None) => {
-                let _ = token.presented(&request);
+                let _ = token.presented(request);
             }
             (Asked::Pin, Some(pin)) => match Pin::entry(pin) {
                 Ok(pin) if pin.is_pin() => {
-                    let _ = token.pin(&request, pin);
+                    let _ = token.pin(request, pin);
                 }
-                _ => return self.decline(PIN_INPUT),
+                _ => return self.decline(admission, PIN_INPUT),
             },
             _ => return Err("notebook answer for another step".into()),
         }
+        ceremony.asked = None;
         Ok(())
     }
 
@@ -436,7 +464,11 @@ impl Bridge {
     /// The vault service's reply within an operation: a token request,
     /// which starts the step's worker or is refused, or the final reply,
     /// which goes to the window and ends it.
-    fn service_reply(&mut self, reply: Bytes) -> Result<(), String> {
+    fn service_reply(
+        &mut self,
+        admission: &crate::allocation::Alloc,
+        reply: Bytes,
+    ) -> Result<(), String> {
         let ceremony = self.ceremony.as_mut().ok_or("missing notebook operation")?;
         match reply.0.first() {
             Some(0 | 1) => {
@@ -455,7 +487,9 @@ impl Bridge {
                     return Err("notebook service asked for two token steps".into());
                 }
                 if let Some(code) = ceremony.declined {
-                    self.service.wire.queue(frame(&[DECLINED, code])?)?;
+                    self.service
+                        .wire
+                        .queue(frame(admission, &[DECLINED, code], 0)?)?;
                     return Ok(());
                 }
                 let mut input = Reader::new(&reply.0);
@@ -498,12 +532,12 @@ impl Bridge {
 
     /// Advances the running step: each new presentation is prompted in
     /// the window, and a step's end relays its result or its refusal.
-    fn advance(&mut self) -> Result<(), String> {
+    fn advance(&mut self, admission: &crate::allocation::Alloc) -> Result<(), String> {
         let Some(ceremony) = &mut self.ceremony else {
             return Ok(());
         };
         if ceremony.declined.is_none() && Instant::now() >= ceremony.deadline {
-            return self.decline(EXPIRED);
+            return self.decline(admission, EXPIRED);
         }
         let Some(token) = &mut ceremony.token else {
             return Ok(());
@@ -531,9 +565,13 @@ impl Bridge {
                 } else {
                     Asked::Approval
                 };
-                self.prompts = self.prompts.wrapping_add(1);
-                let mut prompt = frame(&[0x7d])?;
-                prompt.extend(&self.prompts.to_be_bytes())?;
+                let number = self.prompts.wrapping_add(1);
+                let mut prompt = frame(
+                    admission,
+                    &[0x7d],
+                    13 + 4 * usize::from(ceremony.key.is_some()),
+                )?;
+                prompt.extend(&number.to_be_bytes())?;
                 prompt.extend(&[
                     step.purpose,
                     step.role,
@@ -548,6 +586,7 @@ impl Bridge {
                     None => prompt.push(0)?,
                 }
                 self.gui.wire.queue(prompt)?;
+                self.prompts = number;
                 // The window's PIN prompt presents the step.
                 if asked == Asked::Pin {
                     let _ = token.presented(&request);
@@ -567,9 +606,11 @@ impl Bridge {
                     .refusal()
                     .or(token.expired().then_some(EXPIRED))
                     .unwrap_or(FAILED);
+                self.service
+                    .wire
+                    .queue(frame(admission, &[DECLINED, code], 0)?)?;
                 ceremony.token = None;
                 ceremony.asked = None;
-                self.service.wire.queue(frame(&[DECLINED, code])?)?;
             }
             Event::Waiting | Event::Pin(_) => {}
             Event::Commit(_) => return Err("notebook step asked for a commit".into()),
@@ -618,13 +659,17 @@ impl Bridge {
     /// One turn: replies and requests move, a hardware operation starts
     /// when `slot_free` says the token slot is root's to give, and its
     /// step advances. True when an operation began and took the slot.
-    pub fn poll(&mut self, slot_free: bool) -> Result<bool, String> {
+    pub fn poll(
+        &mut self,
+        admission: &crate::allocation::Alloc,
+        slot_free: bool,
+    ) -> Result<bool, String> {
         // Drained every poll so neither process fills its channel.
         self.gui.stderr.drain();
         self.service.stderr.drain();
         if self.ceremony.is_some() {
             if let Some(reply) = self.service.wire.poll()? {
-                self.service_reply(reply)?;
+                self.service_reply(admission, reply)?;
             }
         } else if let Some(reply) = self.service.wire.poll()? {
             match self
@@ -665,9 +710,9 @@ impl Bridge {
         }
         if let Some(request) = self.gui.wire.poll()? {
             if request.0.first() == Some(&0x7c) {
-                self.answer(&request)?;
+                self.answer(admission, &request)?;
             } else {
-                self.window_request(request)?;
+                self.window_request(admission, request)?;
             }
         }
         let waits = self.ceremony.is_none()
@@ -677,12 +722,12 @@ impl Bridge {
                 .is_some_and(|p| action(&p.0).is_some());
         let mut began = false;
         if waits && self.pending_deadline.is_some_and(|d| Instant::now() >= d) {
-            self.decline(EXPIRED)?;
+            self.decline(admission, EXPIRED)?;
         } else if waits && self.waiting.is_none() && slot_free {
             self.begin()?;
             began = true;
         }
-        self.advance()?;
+        self.advance(admission)?;
         if self.waiting.is_none() && self.ceremony.is_none() {
             if self
                 .pending
@@ -692,7 +737,7 @@ impl Bridge {
                 let pending = self.pending.take().ok_or("missing notebook request")?;
                 self.send_gui(pending)?;
             } else if self.heartbeat.elapsed() >= Duration::from_secs(10) {
-                self.service.wire.queue(frame(&[13])?)?;
+                self.service.wire.queue(frame(admission, &[13], 0)?)?;
                 self.waiting = Some(Waiting::Heartbeat);
             }
         }
@@ -701,7 +746,11 @@ impl Bridge {
 
     /// A browsing, binding or lifecycle request from the window, which
     /// may not overlap another.
-    fn window_request(&mut self, request: Bytes) -> Result<(), String> {
+    fn window_request(
+        &mut self,
+        admission: &crate::allocation::Alloc,
+        request: Bytes,
+    ) -> Result<(), String> {
         {
             if self.pending.is_some()
                 || self.ceremony.is_some()
@@ -714,7 +763,8 @@ impl Bridge {
                 if request.0 != [15] {
                     return Err("invalid notebook request list".into());
                 }
-                let mut reply = frame(&[0, self.requests.len() as u8])?;
+                let size = self.requests.iter().map(MailBinding::encoded_size).sum();
+                let mut reply = frame(admission, &[0, self.requests.len() as u8], size)?;
                 for binding in &self.requests {
                     put_binding(&mut reply, binding)?;
                 }
@@ -754,6 +804,7 @@ impl Bridge {
 pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+    static UNLIMITED: crate::allocation::Alloc = crate::allocation::Alloc::UNLIMITED;
 
     #[test]
     #[ignore = "child process held until the root notebook owner revokes it"]
@@ -829,6 +880,12 @@ pub(crate) mod tests {
             pids,
         )
     }
+    pub(crate) fn due_heartbeat() -> Bridge {
+        let (mut bridge, _) = bridge();
+        bridge.heartbeat = Instant::now() - Duration::from_secs(11);
+        bridge
+    }
+
     #[test]
     fn mail_replies_return_only_to_the_admitted_request_and_gui_cannot_read_them() {
         use crate::notebook_wire::{field, Wire};
@@ -846,9 +903,20 @@ pub(crate) mod tests {
             "me".into(),
         )
         .unwrap();
-        assert!(bridge.mail(42, &binding).unwrap());
-        assert!(!bridge.mail(43, &binding).unwrap());
-        bridge.poll(true).unwrap();
+        assert!(bridge
+            .mail(&crate::allocation::Alloc::new(0), 42, &binding)
+            .unwrap_err()
+            .is_empty());
+        assert!(bridge.waiting.is_none());
+        assert!(!bridge.service.wire.sending());
+        assert!(crate::allocation::with_reservation_limit(0, || bridge.mail(
+            &crate::allocation::Alloc::new(1),
+            42,
+            &binding
+        ))
+        .unwrap());
+        assert!(!bridge.mail(&UNLIMITED, 43, &binding).unwrap());
+        bridge.poll(&UNLIMITED, true).unwrap();
         let request = service.receive(Duration::from_secs(1)).unwrap();
         let mut input = Reader::new(&request.0);
         assert_eq!(input.byte().unwrap(), 12);
@@ -857,14 +925,14 @@ pub(crate) mod tests {
         let mut reply = Bytes(vec![0]);
         field(&mut reply, b"secret-token").unwrap();
         service.send(&reply.0).unwrap();
-        bridge.poll(true).unwrap();
+        bridge.poll(&UNLIMITED, true).unwrap();
         let (id, response) = bridge.take_mail_reply().unwrap();
         assert_eq!(id, 42);
         assert_eq!(response.0, reply.0);
         assert!(gui.poll().unwrap().is_none());
         gui.queue(Bytes(vec![12])).unwrap();
         gui.poll().unwrap();
-        assert!(bridge.poll(true).is_err());
+        assert!(bridge.poll(&UNLIMITED, true).is_err());
     }
 
     #[test]
@@ -877,7 +945,7 @@ pub(crate) mod tests {
             "me".into(),
         )
         .unwrap();
-        assert!(!bridge.mail(1, &binding).unwrap());
+        assert!(!bridge.mail(&UNLIMITED, 1, &binding).unwrap());
         assert!(bridge.waiting.is_none());
         assert!(!bridge.service.wire.sending());
     }
@@ -898,18 +966,18 @@ pub(crate) mod tests {
             "me".into(),
         )
         .unwrap();
-        assert!(bridge.mail(42, &binding).unwrap());
-        bridge.poll(true).unwrap();
+        assert!(bridge.mail(&UNLIMITED, 42, &binding).unwrap());
+        bridge.poll(&UNLIMITED, true).unwrap();
         service.receive(Duration::from_secs(1)).unwrap();
         gui.send(&[11]).unwrap();
-        bridge.poll(true).unwrap();
+        bridge.poll(&UNLIMITED, true).unwrap();
         assert!(!bridge.was_unlocked);
         let mut reply = Bytes(vec![0]);
         field(&mut reply, b"secret-token").unwrap();
         service.send(&reply.0).unwrap();
-        bridge.poll(true).unwrap();
+        bridge.poll(&UNLIMITED, true).unwrap();
         assert!(bridge.take_mail_reply().is_none());
-        bridge.poll(true).unwrap();
+        bridge.poll(&UNLIMITED, true).unwrap();
         assert_eq!(service.receive(Duration::from_secs(1)).unwrap().0, [11]);
     }
     /// A window that exits unsuccessfully on its own is a failure, its
@@ -920,7 +988,7 @@ pub(crate) mod tests {
         let (mut bridge, _) = refusing_bridge();
         let deadline = Instant::now() + Duration::from_secs(10);
         let why = loop {
-            if let Err(why) = bridge.poll(true) {
+            if let Err(why) = bridge.poll(&UNLIMITED, true) {
                 break why;
             }
             assert!(Instant::now() < deadline, "the window's end went unseen");
@@ -946,7 +1014,7 @@ pub(crate) mod tests {
         let (mut bridge, _) = bridge_with(process("notebook::tests::closing_process"));
         let deadline = Instant::now() + Duration::from_secs(10);
         let why = loop {
-            if let Err(why) = bridge.poll(true) {
+            if let Err(why) = bridge.poll(&UNLIMITED, true) {
                 break why;
             }
             assert!(Instant::now() < deadline, "the window's end went unseen");
@@ -954,6 +1022,46 @@ pub(crate) mod tests {
         };
         let ending = bridge.ending(&why);
         assert!(ending.line.is_none());
+    }
+
+    #[test]
+    fn list_and_heartbeat_each_admit_one_complete_frame() {
+        let (mut bridge, _) = bridge();
+        let mut peers = wired(&mut bridge);
+        bridge.requests(&[MailBinding::new(
+            "work".into(),
+            "https://host.invalid/jmap".into(),
+            "me".into(),
+        )
+        .unwrap()]);
+        let expected = bridge.requests[0].encoded_size();
+        let mut sample = frame(&crate::allocation::Alloc::new(1), &[0, 1], expected).unwrap();
+        let backing = sample.0.as_ptr();
+        put_binding(&mut sample, &bridge.requests[0]).unwrap();
+        assert_eq!(sample.0.as_ptr(), backing);
+        assert_eq!(sample.0.len(), expected + 2);
+        crate::allocation::with_reservation_limit(0, || {
+            assert!(bridge
+                .window_request(&crate::allocation::Alloc::new(0), Bytes(vec![15]))
+                .unwrap_err()
+                .is_empty());
+            assert!(!bridge.gui.wire.sending());
+            bridge
+                .window_request(&crate::allocation::Alloc::new(1), Bytes(vec![15]))
+                .unwrap();
+            let list = next(&mut bridge, false, &mut peers.gui);
+            assert_eq!(list.len(), expected + 2);
+            bridge.heartbeat = Instant::now() - Duration::from_secs(11);
+            assert!(bridge
+                .poll(&crate::allocation::Alloc::new(0), false)
+                .unwrap_err()
+                .is_empty());
+            assert!(bridge.waiting.is_none() && !bridge.service.wire.sending());
+            bridge
+                .poll(&crate::allocation::Alloc::new(1), false)
+                .unwrap();
+            assert_eq!(next(&mut bridge, false, &mut peers.service), [13]);
+        });
     }
 
     #[test]
@@ -965,7 +1073,7 @@ pub(crate) mod tests {
         let mut gui = Wire::new(peer).unwrap();
         bridge.heartbeat = Instant::now() - Duration::from_secs(11);
         gui.send(&[15]).unwrap();
-        bridge.poll(true).unwrap();
+        bridge.poll(&UNLIMITED, true).unwrap();
         assert!(matches!(bridge.waiting, Some(Waiting::Heartbeat)));
     }
 
@@ -995,7 +1103,7 @@ pub(crate) mod tests {
     fn next(bridge: &mut Bridge, slot_free: bool, peer: &mut PendingWire) -> Vec<u8> {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            bridge.poll(slot_free).unwrap();
+            bridge.poll(&UNLIMITED, slot_free).unwrap();
             if let Some(frame) = peer.poll().unwrap() {
                 return frame.0.clone();
             }
@@ -1054,17 +1162,28 @@ pub(crate) mod tests {
         send(&mut peers.gui, &unlock_request());
         // Another operation holds the slot: the unlock waits.
         for _ in 0..20 {
-            bridge.poll(false).unwrap();
+            bridge.poll(&UNLIMITED, false).unwrap();
             assert!(peers.service.poll().unwrap().is_none());
         }
         assert!(!bridge.busy());
-        assert!(bridge.poll(true).unwrap());
+        assert!(bridge.poll(&UNLIMITED, true).unwrap());
         assert!(bridge.busy());
         assert_eq!(
             next(&mut bridge, true, &mut peers.service),
             unlock_request()
         );
         send(&mut peers.service, &assertion());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let why = loop {
+            if let Err(why) = bridge.poll(&crate::allocation::Alloc::new(0), true) {
+                break why;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert!(why.is_empty());
+        assert_eq!(bridge.prompts, 0);
+        assert!(bridge.ceremony.as_ref().is_some_and(|c| c.asked.is_none()));
         let prompt = next(&mut bridge, true, &mut peers.gui);
         let mut hash = crate::sha256::Sha256::new();
         hash.update(CREDENTIAL);
@@ -1079,7 +1198,7 @@ pub(crate) mod tests {
         // An answer to the earlier prompt is dropped.
         send(&mut peers.gui, &answer(&prompt[1..9], 1, Some(b"999999")));
         for _ in 0..20 {
-            bridge.poll(true).unwrap();
+            bridge.poll(&UNLIMITED, true).unwrap();
             assert!(peers.service.poll().unwrap().is_none());
         }
         send(&mut peers.gui, &answer(&pin[1..9], 1, Some(b"123456")));
@@ -1177,7 +1296,16 @@ pub(crate) mod tests {
                 Some(pin) => {
                     send(&mut peers.gui, &answer(&prompt[1..9], 0, None));
                     let asked = next(&mut bridge, true, &mut peers.gui);
-                    send(&mut peers.gui, &answer(&asked[1..9], 1, Some(pin)));
+                    let bad = answer(&asked[1..9], 1, Some(pin));
+                    assert!(bridge
+                        .answer(&crate::allocation::Alloc::new(0), &Bytes(bad.clone()))
+                        .unwrap_err()
+                        .is_empty());
+                    assert!(bridge
+                        .ceremony
+                        .as_ref()
+                        .is_some_and(|c| c.asked.is_some() && c.declined.is_none()));
+                    send(&mut peers.gui, &bad);
                 }
             }
             assert_eq!(
@@ -1204,7 +1332,19 @@ pub(crate) mod tests {
         next(&mut bridge, true, &mut peers.service);
         send(&mut peers.service, &assertion());
         next(&mut bridge, true, &mut peers.gui);
-        bridge.yield_slot().unwrap();
+        assert!(bridge
+            .yield_slot(&crate::allocation::Alloc::new(0))
+            .unwrap_err()
+            .is_empty());
+        assert!(bridge.busy() && !bridge.service.wire.sending());
+        assert!(bridge
+            .ceremony
+            .as_ref()
+            .is_some_and(|c| c.token.is_some() && c.asked.is_some()));
+        crate::allocation::with_reservation_limit(0, || {
+            bridge.yield_slot(&crate::allocation::Alloc::new(1))
+        })
+        .unwrap();
         assert!(!bridge.busy());
         assert!(bridge.ceremony.as_ref().is_some_and(|c| c.token.is_none()));
         assert_eq!(
@@ -1247,6 +1387,17 @@ pub(crate) mod tests {
         send(&mut peers.gui, &unlock_request());
         next(&mut bridge, true, &mut peers.service);
         send(&mut peers.service, &assertion());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Err(why) = bridge.poll(&crate::allocation::Alloc::new(0), true) {
+                assert!(why.is_empty(), "{why}");
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(bridge.ceremony.as_ref().is_some_and(|c| c.token.is_some()));
+        assert!(!bridge.service.wire.sending());
         assert_eq!(
             next(&mut bridge, true, &mut peers.service),
             [DECLINED, FAILED]
@@ -1270,14 +1421,14 @@ pub(crate) mod tests {
         stale[7] ^= 0x40;
         send(&mut peers.gui, &answer(&stale, 2, None));
         for _ in 0..20 {
-            bridge.poll(true).unwrap();
+            bridge.poll(&UNLIMITED, true).unwrap();
             let got = peers.service.poll().unwrap();
             assert!(got.is_none(), "{:?}", got.map(|b| b.0.clone()));
         }
         assert!(bridge.busy());
         send(&mut peers.gui, &answer(&prompt[1..9], 1, Some(b"123456")));
         let deadline = Instant::now() + Duration::from_secs(10);
-        while bridge.poll(true).is_ok() {
+        while bridge.poll(&UNLIMITED, true).is_ok() {
             assert!(Instant::now() < deadline, "the wrong answer went unseen");
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -1290,15 +1441,22 @@ pub(crate) mod tests {
         let (mut bridge, _) = bridge();
         let mut peers = wired(&mut bridge);
         send(&mut peers.gui, &unlock_request());
-        bridge.poll(false).unwrap();
+        bridge.poll(&UNLIMITED, false).unwrap();
         assert!(bridge.pending.is_some());
-        bridge.pending_deadline = Some(Instant::now());
+        let expired_at = Instant::now();
+        bridge.pending_deadline = Some(expired_at);
+        assert!(bridge
+            .poll(&crate::allocation::Alloc::new(0), false)
+            .unwrap_err()
+            .is_empty());
+        assert!(bridge.pending.is_some() && !bridge.gui.wire.sending());
+        assert_eq!(bridge.pending_deadline, Some(expired_at));
         let mut expired = Bytes(vec![1]);
         crate::notebook_wire::field(&mut expired, WAITED_OUT).unwrap();
         assert_eq!(next(&mut bridge, false, &mut peers.gui), expired.0);
         assert!(bridge.pending.is_none());
         for _ in 0..20 {
-            bridge.poll(true).unwrap();
+            bridge.poll(&UNLIMITED, true).unwrap();
             assert!(peers.service.poll().unwrap().is_none());
         }
     }
@@ -1310,14 +1468,14 @@ pub(crate) mod tests {
         let (mut bridge, _) = bridge();
         let mut peers = wired(&mut bridge);
         send(&mut peers.gui, &unlock_request());
-        bridge.poll(false).unwrap();
+        bridge.poll(&UNLIMITED, false).unwrap();
         send(&mut peers.gui, &answer(&[0; 8], 2, None));
         let mut cancelled = Bytes(vec![1]);
         crate::notebook_wire::field(&mut cancelled, b"cancelled").unwrap();
         assert_eq!(next(&mut bridge, false, &mut peers.gui), cancelled.0);
         assert!(bridge.pending.is_none());
         for _ in 0..20 {
-            bridge.poll(true).unwrap();
+            bridge.poll(&UNLIMITED, true).unwrap();
             assert!(peers.service.poll().unwrap().is_none());
         }
     }

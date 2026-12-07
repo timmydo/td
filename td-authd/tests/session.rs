@@ -46,7 +46,7 @@ fn unexpected_begin(_: u32, _: Start) -> Result<Unlock, String> {
 /// seconds, which `production_deadlines` pins, and the cases that prove
 /// the deadline force the started cleanup's deadline to now.
 fn quiet() -> Session {
-    let mut session = Session::new(1000, "tester").unwrap();
+    let mut session = Session::new(crate::allocation::Alloc::UNLIMITED, 1000, "tester").unwrap();
     session.revocation = None;
     session.cleanup_time = WAIT;
     session
@@ -62,7 +62,7 @@ fn production_quiet() -> Session {
 
 #[test]
 fn production_deadlines() {
-    let session = Session::new(1000, "tester").unwrap();
+    let session = Session::new(crate::allocation::Alloc::UNLIMITED, 1000, "tester").unwrap();
     assert_eq!(session.cleanup_time, Duration::from_secs(2));
 }
 
@@ -179,7 +179,7 @@ fn wire_parser_refuses_ambiguity_and_arbitrary_arguments() {
 
 #[test]
 fn cleanup_must_finish_before_any_operation_and_prepare_is_single_use() {
-    assert!(Session::new(1001, "tester").is_err());
+    assert!(Session::new(crate::allocation::Alloc::UNLIMITED, 1001, "tester").is_err());
     let mut session = quiet();
     assert_eq!(session.answer(Request::Poll).unwrap(), [0x91, 0]);
     assert!(session
@@ -2727,6 +2727,48 @@ fn a_notebook_open_keeps_an_open_window() {
     for pid in pids {
         assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
     }
+}
+
+#[test]
+fn the_session_allows_only_its_own_notebook_frames() {
+    for (limit, open) in [(0, false), (1, true)] {
+        let mut session = quiet();
+        session.admission = crate::allocation::Alloc::new(limit);
+        session.notebook = Some(crate::notebook::tests::due_heartbeat());
+        crate::allocation::with_reservation_limit(0, || session.tick()).unwrap();
+        assert_eq!(session.notebook.is_some(), open);
+    }
+}
+
+#[test]
+fn refusing_a_mail_peer_keeps_the_session_and_its_other_peer() {
+    use crate::notebook_wire::{put_binding, Bytes, MailBinding};
+    let temp = crate::test_temp::TempDir::new("notebook-mail-refusal").unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(temp.path().join("socket")).unwrap();
+    let (intake, mut first, mut second) = crate::notebook_mail::tests::peers(listener);
+    let binding = MailBinding::new(
+        "work".into(),
+        "https://mail.invalid/jmap".into(),
+        "me".into(),
+    )
+    .unwrap();
+    let mut frame = Bytes(vec![1]);
+    put_binding(&mut frame, &binding).unwrap();
+    let mut session = quiet();
+    session.notebook_mail = Some(intake);
+    session.admission = crate::allocation::Alloc::new(0);
+    first.send(&frame.0).unwrap();
+    crate::allocation::with_reservation_limit(0, || session.tick()).unwrap();
+    assert!(first.receive(WAIT).is_err());
+    second.send(&frame.0).unwrap();
+    session.admission = crate::allocation::Alloc::new(1);
+    crate::allocation::with_reservation_limit(0, || {
+        session.tick().unwrap();
+        session.tick().unwrap();
+    });
+    let reply = second.receive(WAIT).unwrap();
+    assert_eq!(reply.0.first(), Some(&1));
+    assert!(reply.0.ends_with(b"then retry mail"));
 }
 
 /// A window that exits unsuccessfully ends its bridge, and nothing of it

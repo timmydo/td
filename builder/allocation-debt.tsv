@@ -1177,7 +1177,6 @@ td-authd/src/main.rs	allocation-macro	3
 td-authd/src/notebook.rs	allocating-conversion	5
 td-authd/src/notebook.rs	allocation-macro	6
 td-authd/src/notebook.rs	unchecked-growth-or-clone	5
-td-authd/src/notebook_mail.rs	allocation-macro	1
 td-authd/src/notebook_mail.rs	unchecked-growth-or-clone	5
 td-authd/src/notebook_token.rs	allocating-conversion	1
 td-authd/src/notebook_token.rs	allocation-macro	2
@@ -1206,7 +1205,7 @@ td-authd/src/secret_request.rs	allocation-macro	1
 td-authd/src/secret_request.rs	unchecked-growth-or-clone	7
 td-authd/src/secret_sys.rs	unchecked-growth-or-clone	2
 td-authd/src/session.rs	allocating-conversion	1
-td-authd/src/session.rs	allocation-macro	56
+td-authd/src/session.rs	allocation-macro	55
 td-authd/src/session.rs	heap-owner	9
 td-authd/src/session.rs	unchecked-growth-or-clone	19
 td-authd/src/set_hostname.rs	allocating-constructor	1

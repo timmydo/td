@@ -350,7 +350,7 @@ impl Cleanup {
         self.child = None;
         let result = if !status.success() || self.expired || Instant::now() >= self.deadline {
             let said = self.said.said();
-            crate::notebook::log(&format!("session cleanup: {status}{said}"));
+            crate::notebook::log(format_args!("session cleanup: {status}{said}"));
             Err("session cleanup failed; end authority generation".into())
         } else {
             Ok(true)
@@ -370,6 +370,7 @@ impl Drop for Cleanup {
 }
 
 pub(crate) struct Session {
+    admission: crate::allocation::Alloc,
     owner: u32,
     notebook: Option<crate::notebook::Bridge>,
     notebook_mail: Option<crate::notebook_mail::Intake>,
@@ -407,11 +408,16 @@ pub(crate) struct Session {
 impl Session {
     /// Construct only after the root launch admission has succeeded, with
     /// the primary account's name.
-    pub fn new(owner: u32, username: &str) -> Result<Self, String> {
+    pub fn new(
+        admission: crate::allocation::Alloc,
+        owner: u32,
+        username: &str,
+    ) -> Result<Self, String> {
         if owner != 1000 {
             return Err("unsupported secret session owner".into());
         }
         Ok(Self {
+            admission,
             owner,
             notebook: None,
             notebook_mail: None,
@@ -528,9 +534,7 @@ impl Session {
                         // Root's own reason, logged; the launcher says the
                         // notebook could not open.
                         Err(why) => {
-                            crate::notebook::log(&crate::message(format_args!(
-                                "notebook not opened: {why}"
-                            )));
+                            crate::notebook::log(format_args!("notebook not opened: {why}"));
                             return Ok(vec![0xa8, 1]);
                         }
                     }
@@ -1136,7 +1140,9 @@ impl Session {
         let Some(mut bridge) = self.notebook.take() else {
             return;
         };
-        if let Some(line) = &bridge.ending(why).line {
+        if why.is_empty() {
+            crate::notebook::log("notebook ended: allocation refused");
+        } else if let Some(line) = &bridge.ending(why).line {
             crate::notebook::log(line);
         }
         drop(bridge);
@@ -1152,7 +1158,7 @@ impl Session {
         let yielded = self
             .notebook
             .as_mut()
-            .map(crate::notebook::Bridge::yield_slot);
+            .map(|bridge| bridge.yield_slot(&self.admission));
         if let Some(Err(why)) = yielded {
             self.end_notebook(&why);
         }
@@ -1171,7 +1177,10 @@ impl Session {
                 .revocation
                 .as_ref()
                 .is_some_and(crate::revocation::Revocation::restarting);
-        let polled = self.notebook.as_mut().map(|bridge| bridge.poll(slot_free));
+        let polled = self
+            .notebook
+            .as_mut()
+            .map(|bridge| bridge.poll(&self.admission, slot_free));
         if let Some(Err(why)) = polled {
             self.end_notebook(&why);
         }
@@ -1189,15 +1198,20 @@ impl Session {
                 bridge.requests(intake.requests());
             }
             if let Some((id, binding)) = intake.poll() {
-                let mail_accepted = self.prepared
-                    && self.cleanup.is_none()
-                    && self.suspending.is_none()
-                    && self
-                        .notebook
-                        .as_mut()
-                        .is_some_and(|bridge| bridge.mail(id, &binding).unwrap_or(false));
-                if !mail_accepted {
-                    intake.reply(id, crate::notebook_mail::refused("Open td-pass from the launcher, unlock it, and approve this mail account; then retry mail")?);
+                let available =
+                    self.prepared && self.cleanup.is_none() && self.suspending.is_none();
+                let sent = match &mut self.notebook {
+                    Some(bridge) if available => bridge.mail(&self.admission, id, &binding),
+                    _ => Ok(false),
+                };
+                match sent {
+                    Ok(true) => {}
+                    Ok(false) => match crate::notebook_mail::refused(&self.admission, "Open td-pass from the launcher, unlock it, and approve this mail account; then retry mail") {
+                        Ok(reply) => intake.reply(id, reply),
+                        Err(_) => intake.disconnect(id),
+                    },
+                    Err(why) if why.is_empty() => intake.disconnect(id),
+                    Err(why) => self.end_notebook(&why),
                 }
             }
         }
