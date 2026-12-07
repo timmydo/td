@@ -290,7 +290,8 @@ impl Workspace {
         sparse: &[String],
         key_path: &Path,
     ) -> Result<Self, String> {
-        let programs = jail::Programs::from_env()?;
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let programs = jail::Programs::from_env_in(&admission)?;
         let git = repo::host_git()?;
         let source = fs::canonicalize(source).map_err(|e| format!("{}: {e}", source.display()))?;
         let commit = said(
@@ -318,18 +319,20 @@ impl Workspace {
         let common = fs::canonicalize(common.trim()).map_err(|e| e.to_string())?;
         let key = fs::canonicalize(key_path).map_err(|e| format!("the key: {e}"))?;
         let borrowed = borrowed(&common.join("objects"), &key)?;
-        let (root, held, account) =
-            if crate::workspace_slot::product().map_err(crate::workspace_slot::error)? {
-                let (root, held, account) = crate::workspace_slot::review(
-                    [source.as_path(), common.as_path(), key.as_path()]
-                        .into_iter()
-                        .chain(borrowed.iter().map(PathBuf::as_path)),
-                )?;
-                (root, held, Some(account))
-            } else {
-                let (root, held) = owned_root(key_path)?;
-                (root, held, None)
-            };
+        let (root, held, account) = if crate::workspace_slot::product()
+            .map_err(|e| crate::workspace_slot::io_error(&admission, e))?
+        {
+            let (root, held, account) = crate::workspace_slot::review(
+                &admission,
+                [source.as_path(), common.as_path(), key.as_path()]
+                    .into_iter()
+                    .chain(borrowed.iter().map(PathBuf::as_path)),
+            )?;
+            (root, held, Some(account))
+        } else {
+            let (root, held) = owned_root(key_path)?;
+            (root, held, None)
+        };
         let mut result = Self {
             checkout: root.join("source"),
             scratch: root.join("scratch"),
@@ -816,7 +819,10 @@ impl Workspace {
             return Ok(());
         }
         let _serial = if let Some(account) = &self.account {
-            account.delete().map_err(crate::workspace_slot::error)?;
+            let admission = td_alloc::Alloc::UNLIMITED;
+            account
+                .delete(&admission)
+                .map_err(|e| crate::workspace_slot::io_error(&admission, e))?;
             None
         } else {
             let parent = self.root.parent().ok_or("review directory has no parent")?;

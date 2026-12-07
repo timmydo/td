@@ -966,6 +966,7 @@ impl Up {
 /// on a thread that reads them, and only replies to calls in flight are
 /// passed on.
 pub struct Client {
+    admission: td_alloc::Alloc,
     writer: Arc<crate::egress::Pipe>,
     replies: Receiver<Result<Up, String>>,
     next: u64,
@@ -995,6 +996,34 @@ const FAILURE_WAIT: Duration = Duration::from_secs(2);
 const DROP_WAIT: Duration = Duration::from_secs(5);
 /// How often a dropped unjailed host is looked at while it ends.
 const UNJAILED_POLL: Duration = Duration::from_millis(10);
+
+fn append_detail(
+    admission: &td_alloc::Alloc,
+    reason: &mut String,
+    prefix: &str,
+    detail: &str,
+) -> bool {
+    // Keep the original diagnostic intact if there is no room for its suffix.
+    if td_alloc::reserve_string_in(admission, reason, prefix.len().saturating_add(detail.len()))
+        .is_ok()
+    {
+        let _ = td_alloc::push_str_in(admission, reason, prefix);
+        let _ = td_alloc::push_str_in(admission, reason, detail);
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) fn with_root_log(admission: &td_alloc::Alloc, mut reason: String) -> String {
+    append_detail(
+        admission,
+        &mut reason,
+        "; root's launch log: ",
+        crate::intake::LOG,
+    );
+    reason
+}
 
 impl Client {
     /// Speaks to a tool host over `reader` and `writer`, with no links:
@@ -1055,6 +1084,7 @@ impl Client {
             links.close_all();
         });
         Self {
+            admission: td_alloc::Alloc::UNLIMITED,
             writer,
             replies,
             next: 1,
@@ -1092,7 +1122,12 @@ impl Client {
         self
     }
 
-    pub(crate) fn owning_root(mut self, channel: std::os::unix::net::UnixStream) -> Self {
+    pub(crate) fn owning_root(
+        mut self,
+        admission: td_alloc::Alloc,
+        channel: std::os::unix::net::UnixStream,
+    ) -> Self {
+        self.admission = admission;
         self.channel = Some(channel);
         self
     }
@@ -1108,11 +1143,7 @@ impl Client {
     /// finish both.
     fn failed(&mut self, what: String) -> String {
         if self.channel.is_some() && self.child.is_none() {
-            return td_alloc::format(format_args!(
-                "{what}; root's launch log: {}",
-                crate::intake::LOG
-            ))
-            .unwrap_or_default();
+            return with_root_log(&self.admission, what);
         }
         let Some(tail) = &self.diagnostic else {
             return what;
@@ -1125,8 +1156,9 @@ impl Client {
         self.waited = true;
         let mut why = what;
         if let Some(said) = tail.text(wait) {
-            why.push_str(": ");
-            why.push_str(&said);
+            if !append_detail(&self.admission, &mut why, ": ", &said) {
+                return why;
+            }
         }
         let ended = self
             .child
@@ -1138,7 +1170,11 @@ impl Client {
             } else {
                 "the tool host"
             };
-            why.push_str(&format!(" ({who} {status})"));
+            let mut bytes = [0; 128];
+            if let Ok(detail) = td_alloc::format_into(&mut bytes, format_args!(" ({who} {status})"))
+            {
+                append_detail(&self.admission, &mut why, "", detail);
+            }
         }
         why
     }
@@ -1341,6 +1377,22 @@ impl Drop for Client {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn launch_log_preserves_the_reason_when_growth_is_denied() {
+        td_alloc::with_reservation_limit(0, || {
+            let reason = "connection closed";
+            let full = format!("{reason}; root's launch log: {}", crate::intake::LOG);
+            assert_eq!(
+                with_root_log(&td_alloc::Alloc::new(0), reason.into()),
+                reason
+            );
+            assert_eq!(with_root_log(&td_alloc::Alloc::new(1), reason.into()), full);
+            let mut spare = String::with_capacity(full.len());
+            spare.push_str(reason);
+            assert_eq!(with_root_log(&td_alloc::Alloc::new(0), spare), full);
+        });
+    }
 
     /// Every link frame crosses whole, each in its direction, a link's
     /// bytes as a binary frame; the wrong direction's, bytes past

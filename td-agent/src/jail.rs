@@ -136,7 +136,14 @@ pub fn system_path(path: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
 impl Programs {
     /// From the launch's variables, with this program as the entry.
     pub fn from_env() -> Result<Self, String> {
-        if crate::workspace_slot::product().map_err(crate::workspace_slot::error)? {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        Self::from_env_in(&admission)
+    }
+
+    pub(crate) fn from_env_in(admission: &td_alloc::Alloc) -> Result<Self, String> {
+        if crate::workspace_slot::product()
+            .map_err(|e| crate::workspace_slot::io_error(admission, e))?
+        {
             return Self::new(
                 "/bin/td-jail".into(),
                 "/bin/td-agent".into(),
@@ -432,36 +439,38 @@ pub fn launch_linked(
         // length of grants. The unprivileged tool host receives its path
         // guidance over stdin; root alone decides which grants are mounted.
         let admission = td_alloc::Alloc::UNLIMITED;
-        let arguments = ["/bin/td-agent", "sandbox-tool-host"].map(|word| {
-            td_alloc::string_in(&admission, word).map_err(crate::workspace_slot::error)
-        });
-        let [program, personality] = arguments;
+        let word = |s| td_alloc::string_in(&admission, s).map_err(|_| String::new());
+        let arguments = [word("/bin/td-agent")?, word("sandbox-tool-host")?];
         let (reader, mut writer, shutdown) = sandbox
-            .launch(&admission, &[program?, personality?])
-            .map_err(crate::workspace_slot::error)?;
+            .launch(&admission, &arguments)
+            .map_err(|e| crate::workspace_slot::io_error(&admission, e))?;
         if let Err(error) = crate::toolhost::write_sandbox_roots(
             &mut writer,
             std::iter::once(sandbox.home.as_path())
                 .chain(sandbox.shares.iter().map(|(path, _)| path.as_path())),
         ) {
             let _ = shutdown.shutdown(std::net::Shutdown::Both);
-            return Err(crate::workspace_slot::error(error));
+            return Err(crate::workspace_slot::io_error(&admission, error));
         }
-        return Ok(Client::over(reader, writer).owning_root(shutdown));
+        return Ok(Client::over(reader, writer).owning_root(admission, shutdown));
     }
     if let Some(account) = &policy.account {
         let admission = td_alloc::Alloc::UNLIMITED;
         let arguments = host_arguments(&admission, policy, linked.is_some())
-            .map_err(crate::workspace_slot::error)?;
+            .map_err(|e| crate::workspace_slot::io_error(&admission, e))?;
         let stream = account
             .launch(&admission, policy, &arguments)
-            .map_err(crate::workspace_slot::error)?;
-        let reader = stream.try_clone().map_err(crate::workspace_slot::error)?;
-        let shutdown = stream.try_clone().map_err(crate::workspace_slot::error)?;
+            .map_err(|e| crate::workspace_slot::io_error(&admission, e))?;
+        let reader = stream
+            .try_clone()
+            .map_err(|e| crate::workspace_slot::io_error(&admission, e))?;
+        let shutdown = stream
+            .try_clone()
+            .map_err(|e| crate::workspace_slot::io_error(&admission, e))?;
         stream
             .set_write_timeout(Some(crate::egress::PIPE_STEP))
-            .map_err(crate::workspace_slot::error)?;
-        return Ok(Client::linked(reader, stream, linked).owning_root(shutdown));
+            .map_err(|e| crate::workspace_slot::io_error(&admission, e))?;
+        return Ok(Client::linked(reader, stream, linked).owning_root(admission, shutdown));
     }
     let policy = Policy {
         home: private_dir(&policy.home)?,
@@ -651,9 +660,15 @@ pub fn maintain(
     time: Duration,
 ) -> Result<String, String> {
     if let Some(account) = &policy.account {
-        return root_maintenance(account, policy, task, time, &mut |ours, deadline| {
-            raw_answer(ours, deadline, time)
-        });
+        let admission = td_alloc::Alloc::UNLIMITED;
+        return root_maintenance(
+            &admission,
+            account,
+            policy,
+            task,
+            time,
+            &mut |ours, deadline| raw_answer(ours, deadline, time),
+        );
     }
     let policy = Policy {
         home: private_dir(&policy.home)?,
@@ -681,15 +696,21 @@ pub fn export(
     pack: &Path,
 ) -> Result<String, String> {
     if let Some(account) = &policy.account {
+        let admission = td_alloc::Alloc::UNLIMITED;
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(pack)
-            .map_err(crate::workspace_slot::error)?;
-        let answer = root_maintenance(account, policy, task, time, &mut |ours, deadline| {
-            framed_answer(ours, deadline, time, &mut file, pack)
-        });
+            .map_err(|e| crate::workspace_slot::io_error(&admission, e))?;
+        let answer = root_maintenance(
+            &admission,
+            account,
+            policy,
+            task,
+            time,
+            &mut |ours, deadline| framed_answer(ours, deadline, time, &mut file, pack),
+        );
         if answer.is_err() {
             let _ = fs::remove_file(pack);
         }
@@ -922,44 +943,41 @@ fn framed_answer(
 type Reader<'a> = dyn FnMut(&mut UnixStream, Instant) -> Result<Vec<u8>, String> + 'a;
 
 fn root_maintenance(
+    admission: &td_alloc::Alloc,
     account: &crate::workspace_slot::Account,
     policy: &Policy,
     task: &Task,
     time: Duration,
     read: &mut Reader,
 ) -> Result<String, String> {
-    let admission = td_alloc::Alloc::UNLIMITED;
-    let mut args = Vec::new();
+    let deadline = Instant::now().checked_add(time).ok_or_else(|| {
+        crate::workspace_slot::error_in(admission, "invalid maintenance deadline")
+    })?;
+    let task_args = task.args();
+    let mut args = td_alloc::with_capacity_in(admission, task_args.len().saturating_add(1))
+        .map_err(|_| String::new())?;
     td_alloc::push_in(
-        &admission,
+        admission,
         &mut args,
-        td_alloc::string_in(&admission, repo::MAINTAIN).map_err(crate::workspace_slot::error)?,
+        td_alloc::string_in(admission, repo::MAINTAIN).map_err(|_| String::new())?,
     )
-    .map_err(crate::workspace_slot::error)?;
-    for arg in task.args() {
+    .map_err(|_| String::new())?;
+    for arg in task_args {
         td_alloc::push_in(
-            &admission,
+            admission,
             &mut args,
-            arg.into_string()
-                .map_err(|_| crate::workspace_slot::error("maintenance argument is not UTF-8"))?,
+            arg.into_string().map_err(|_| {
+                crate::workspace_slot::error_in(admission, "maintenance argument is not UTF-8")
+            })?,
         )
-        .map_err(crate::workspace_slot::error)?;
+        .map_err(|_| String::new())?;
     }
     let mut stream = account
-        .launch(&admission, policy, &args)
-        .map_err(crate::workspace_slot::error)?;
-    let deadline = Instant::now()
-        .checked_add(time)
-        .ok_or_else(|| crate::workspace_slot::error("invalid maintenance deadline"))?;
+        .launch(admission, policy, &args)
+        .map_err(|e| crate::workspace_slot::io_error(admission, e))?;
     let answered = read(&mut stream, deadline).and_then(|bytes| repo::read_answer(&bytes));
     let _ = stream.shutdown(std::net::Shutdown::Both);
-    answered.map_err(|why| {
-        td_alloc::format(format_args!(
-            "{why}; root's launch log: {}",
-            crate::intake::LOG
-        ))
-        .unwrap_or_default()
-    })
+    answered.map_err(|why| crate::host::with_root_log(admission, why))
 }
 
 /// Runs `task` in a maintenance instance from `spec`, its answer what
@@ -1124,6 +1142,44 @@ mod tests {
             }
             Err(io::Error::other("host arguments did not fit"))
         })
+    }
+
+    #[test]
+    fn root_maintenance_validates_deadline_and_arguments_before_launch() {
+        let policy = Policy::default();
+        let account = crate::workspace_slot::Account::test_review(Path::new("/unused"));
+        let task = Task::Survey {
+            git: "/bin/git".into(),
+            repository: "/repo".into(),
+            id: "id".into(),
+            checkout: "/work".into(),
+            bases: Vec::new(),
+        };
+        td_alloc::with_reservation_limit(0, || {
+            let mut read = |_: &mut UnixStream, _: Instant| -> Result<Vec<u8>, String> {
+                Err("unexpected connection".into())
+            };
+            let denied = root_maintenance(
+                &td_alloc::Alloc::new(0),
+                &account,
+                &policy,
+                &task,
+                Duration::from_secs(1),
+                &mut read,
+            )
+            .unwrap_err();
+            assert!(denied.is_empty());
+            let invalid = root_maintenance(
+                &td_alloc::Alloc::new(4),
+                &account,
+                &policy,
+                &task,
+                Duration::MAX,
+                &mut read,
+            )
+            .unwrap_err();
+            assert_eq!(invalid, "invalid maintenance deadline");
+        });
     }
 
     #[test]

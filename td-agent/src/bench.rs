@@ -61,13 +61,15 @@ pub fn fresh(call: &Call) -> bool {
     )
 }
 
-pub(crate) fn load_sandbox(name: &str) -> Result<td_sandbox::client::Sandbox, String> {
-    let admission = td_alloc::Alloc::UNLIMITED;
+pub(crate) fn load_sandbox(
+    admission: &td_alloc::Alloc,
+    name: &str,
+) -> Result<td_sandbox::client::Sandbox, String> {
     let home = std::env::var_os("HOME").ok_or_else(|| {
-        td_alloc::string_in(&admission, "no human home for sandbox profiles").unwrap_or_default()
+        td_alloc::string_in(admission, "no human home for sandbox profiles").unwrap_or_default()
     })?;
-    td_sandbox::client::Sandbox::load(&admission, Path::new(&home), name)
-        .map_err(|e| td_alloc::format_in(&admission, format_args!("{e}")).unwrap_or_default())
+    td_sandbox::client::Sandbox::load(admission, Path::new(&home), name)
+        .map_err(|e| crate::workspace_slot::io_error(admission, e))
 }
 
 impl Bench {
@@ -89,11 +91,12 @@ impl Bench {
         prepared: &[PathBuf],
         runtime: Option<&str>,
     ) -> Result<&Policy, String> {
+        let admission = td_alloc::Alloc::UNLIMITED;
         let sandbox = self.sandbox.as_deref().map(|name| {
             if self.unconfined || !matches!(workspace, Workspace::Template(_)) || runtime.is_some() {
-                return Err(crate::workspace_slot::error("a named sandbox needs a confined template without repositories or a runtime override"));
+                return Err(crate::workspace_slot::error_in(&admission, "a named sandbox needs a confined template without repositories or a runtime override"));
             }
-            load_sandbox(name)
+            load_sandbox(&admission, name)
         }).transpose()?;
         if self.unconfined {
             // Only a jail binds one (DESIGN.md §8, Runtime); `take` refuses
@@ -105,7 +108,7 @@ impl Bench {
                 self.unjailed = Some(Unjailed::from_env());
             }
         } else if self.programs.is_none() {
-            self.programs = Some(Programs::from_env());
+            self.programs = Some(Programs::from_env_in(&admission));
         }
         let current = self
             .policy
@@ -123,10 +126,10 @@ impl Bench {
         if !current {
             let (mut policy, specs) = match sandbox {
                 Some(sandbox) => (sandbox_policy(sandbox), PathBuf::new()),
-                None => workspace::policy(workspace, state, id, shared, prepared)?,
+                None => workspace::policy_in(&admission, workspace, state, id, shared, prepared)?,
             };
             if !self.unconfined && policy.sandbox.is_none() {
-                policy.account = crate::workspace_slot::ensure(state, id)?;
+                policy.account = crate::workspace_slot::ensure_in(&admission, state, id)?;
             }
             if policy.sandbox.is_none() {
                 policy.runtime = runtime.map(str::to_string);

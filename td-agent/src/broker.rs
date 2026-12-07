@@ -1021,9 +1021,12 @@ impl Session {
         template: Template,
         replacing: Option<&str>,
     ) -> Result<String, String> {
-        template.check_sandbox()?;
+        let admission = td_alloc::Alloc::UNLIMITED;
+        template
+            .check_sandbox()
+            .map_err(|e| crate::workspace_slot::error_in(&admission, e))?;
         if let Some(name) = &template.sandbox {
-            crate::bench::load_sandbox(name)?;
+            crate::bench::load_sandbox(&admission, name)?;
         }
         let saved = self.saved.as_ref().map_err(Clone::clone)?;
         let next = with_template(&self.configured, saved, template.clone(), replacing)?;
@@ -3001,9 +3004,12 @@ fn places(config: &Config, state: &StateDir) -> (Result<Places, String>, Option<
 const SETUP_CLIENT_BYTES: usize = crate::frame::MAX_FRAME / 2;
 
 /// The conversations the store holds, as the list shows them, closed.
-fn rows(state: &StateDir) -> (Vec<Row>, Vec<String>) {
+fn rows(state: &StateDir) -> Result<(Vec<Row>, Vec<String>), String> {
     let (metas, mut problems) = state.list();
-    problems.extend(state.sweep_deleted());
+    let admission = td_alloc::Alloc::UNLIMITED;
+    state
+        .sweep_deleted(&admission, &mut problems)
+        .map_err(|_| String::new())?;
     let rows = metas
         .into_iter()
         .map(|meta| {
@@ -3020,7 +3026,7 @@ fn rows(state: &StateDir) -> (Vec<Row>, Vec<String>) {
             }
         })
         .collect();
-    (rows, problems)
+    Ok((rows, problems))
 }
 
 /// A conversation's sub-agents as its log was read to have them.
@@ -3072,7 +3078,7 @@ pub fn run(
     }
     view.set_keyed(key.is_ok());
     view.set_key_path(key_path.as_ref().map(|p| p.display().to_string()));
-    let (rows, problems) = rows(&state);
+    let (rows, problems) = rows(&state)?;
     for problem in &problems {
         logged!("td-agent: the store: {problem}");
     }

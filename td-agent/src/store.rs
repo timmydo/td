@@ -95,8 +95,15 @@ pub struct Id(String);
 
 impl Id {
     pub fn parse(text: &str) -> Option<Self> {
-        (text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-            .then(|| Self(text.to_string()))
+        Self::valid(text).then(|| Self(text.to_string()))
+    }
+    fn valid(text: &str) -> bool {
+        text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+    fn parse_in(admission: &td_alloc::Alloc, text: &str) -> Result<Option<Self>, td_alloc::Error> {
+        Self::valid(text)
+            .then(|| td_alloc::string_in(admission, text).map(Self))
+            .transpose()
     }
     /// A fresh id from the kernel's random source.
     pub fn random() -> Result<Self, String> {
@@ -182,6 +189,30 @@ pub struct StateDir {
     root: PathBuf,
 }
 
+// Store paths can contain native, non-UTF-8 bytes. The fragments form one basename.
+fn store_child(
+    admission: &td_alloc::Alloc,
+    parent: &Path,
+    parts: &[&[u8]],
+) -> Result<PathBuf, td_alloc::Error> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let parent = parent.as_os_str().as_bytes();
+    let slash = !parent.is_empty() && !parent.ends_with(b"/");
+    let size = parts.iter().try_fold(
+        parent.len().saturating_add(usize::from(slash)),
+        |n, part| n.checked_add(part.len()).ok_or(td_alloc::Error),
+    )?;
+    let mut bytes = td_alloc::with_capacity_in(admission, size)?;
+    td_alloc::extend_from_slice_in(admission, &mut bytes, parent)?;
+    if slash {
+        td_alloc::push_in(admission, &mut bytes, b'/')?;
+    }
+    for part in parts {
+        td_alloc::extend_from_slice_in(admission, &mut bytes, part)?;
+    }
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+}
+
 impl StateDir {
     /// `$XDG_STATE_HOME/td-agent`, else `$HOME/.local/state/td-agent`;
     /// either base must be absolute.
@@ -265,6 +296,7 @@ impl StateDir {
     /// removal that failed, which the `Some` says, the window's
     /// `sweep_deleted` finishes at its next start.
     pub fn delete(&self, id: &Id) -> Result<Option<String>, String> {
+        let admission = td_alloc::Alloc::UNLIMITED;
         let dir = self.conversation(id);
         // One whose directory was never made, or is gone, is deleted.
         match std::fs::symlink_metadata(&dir) {
@@ -275,7 +307,7 @@ impl StateDir {
         let lock = lock_conversation(&dir, Duration::from_secs(2))?;
         let gone = self.conversations().join(format!("{DELETING}{id}"));
         std::fs::rename(&dir, &gone).map_err(|e| format!("{}: {e}", dir.display()))?;
-        if let Err(why) = crate::workspace_slot::delete(self, id) {
+        if let Err(why) = crate::workspace_slot::delete_in(&admission, self, id) {
             // The tombstone and reservation remain together until root
             // has ended and emptied the account. Startup retries it.
             return Ok(Some(why));
@@ -294,7 +326,7 @@ impl StateDir {
         // tree takes time; what is left the next start sweeps. A
         // directory workspace is the human's and lies elsewhere.
         let jail = crate::workspace::jail_dir(self, id);
-        let moved = match self.doom(&jail, id) {
+        let moved = match Self::doom(&admission, &jail, id) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("{}: {e}", jail.display())),
             Ok(doomed) => {
@@ -319,14 +351,26 @@ impl StateDir {
     /// Renames conversation `id`'s jail directory `jail` out of the way,
     /// to be removed: `.deleting-<id>`, or, where an earlier removal left
     /// that name, `.deleting-<id>.<random>`.
-    fn doom(&self, jail: &Path, id: &Id) -> std::io::Result<PathBuf> {
-        let jails = self.root().join(crate::workspace::JAIL);
-        let plain = jails.join(format!("{DELETING}{id}"));
+    fn doom(admission: &td_alloc::Alloc, jail: &Path, id: &Id) -> std::io::Result<PathBuf> {
+        let jails = jail.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let parts = [DELETING.as_bytes(), id.as_str().as_bytes()];
+        let plain =
+            store_child(admission, jails, &parts).map_err(|_| std::io::ErrorKind::OutOfMemory)?;
         // EEXIST and ENOTEMPTY: the name is taken.
         match std::fs::rename(jail, &plain) {
             Err(e) if matches!(e.raw_os_error(), Some(17 | 39)) => {
-                let suffix = random_hex(4).map_err(std::io::Error::other)?;
-                let to = jails.join(format!("{DELETING}{id}.{suffix}"));
+                let suffix = random_hex_in(admission, &mut [0; 4])?;
+                let to = store_child(
+                    admission,
+                    jails,
+                    &[
+                        DELETING.as_bytes(),
+                        id.as_str().as_bytes(),
+                        b".",
+                        suffix.as_bytes(),
+                    ],
+                )
+                .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
                 std::fs::rename(jail, &to).map(|()| to)
             }
             moved => moved.map(|()| plain),
@@ -336,28 +380,46 @@ impl StateDir {
     /// Finishes the deletions a crash or a failed removal left, by the
     /// window alone, at its start (DESIGN.md §6); one whose lock is held
     /// is under way and left. What could not be removed is named.
-    pub fn sweep_deleted(&self) -> Vec<String> {
-        let mut problems = Vec::new();
-        let Ok(entries) = std::fs::read_dir(self.conversations()) else {
-            return problems;
+    pub fn sweep_deleted(
+        &self,
+        admission: &td_alloc::Alloc,
+        problems: &mut Vec<String>,
+    ) -> Result<(), td_alloc::Error> {
+        let mut report = |why: String| {
+            if why.is_empty() {
+                return Err(td_alloc::Error);
+            }
+            td_alloc::push_in(admission, problems, why)
+        };
+        let conversations = store_child(admission, self.root(), &[b"conversations"])?;
+        let Ok(entries) = std::fs::read_dir(&conversations) else {
+            return Ok(());
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(gone) = name.to_str().filter(|n| n.starts_with(DELETING)) else {
                 continue;
             };
-            let path = entry.path();
+            let path = store_child(admission, &conversations, &[gone.as_bytes()])?;
             if let Ok(lock) = lock_conversation(&path, Duration::ZERO) {
-                if let Some(id) = gone.strip_prefix(DELETING).and_then(Id::parse) {
-                    if let Err(why) = crate::workspace_slot::delete(self, &id) {
-                        let _ = td_alloc::push(&mut problems, why);
+                if let Some(id) = gone
+                    .strip_prefix(DELETING)
+                    .map(|name| Id::parse_in(admission, name))
+                    .transpose()?
+                    .flatten()
+                {
+                    if let Err(why) = crate::workspace_slot::delete_in(admission, self, &id) {
+                        report(why)?;
                         continue;
                     }
                 }
                 match std::fs::remove_dir_all(&path) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => problems.push(format!("{gone}: {e}")),
+                    Err(e) => report(
+                        td_alloc::format_in(admission, format_args!("{gone}: {e}"))
+                            .map_err(|_| td_alloc::Error)?,
+                    )?,
                 }
                 drop(lock);
             }
@@ -367,7 +429,7 @@ impl StateDir {
         // first renamed out of the way, and all removed on a thread of
         // their own, since a large tree takes time. None is being made
         // while the window, which alone sweeps, starts.
-        let jails = self.root().join(crate::workspace::JAIL);
+        let jails = store_child(admission, self.root(), &[crate::workspace::JAIL.as_bytes()])?;
         let mut doomed = Vec::new();
         for entry in std::fs::read_dir(&jails).into_iter().flatten().flatten() {
             let name = entry.file_name();
@@ -375,30 +437,49 @@ impl StateDir {
                 continue;
             };
             if let Some(own) = name.strip_prefix(DELETING) {
-                if own.split('.').next().and_then(Id::parse).is_some() {
-                    doomed.push(entry.path());
+                if own.split('.').next().is_some_and(Id::valid) {
+                    td_alloc::push_in(
+                        admission,
+                        &mut doomed,
+                        store_child(admission, &jails, &[name.as_bytes()])?,
+                    )?;
                 }
                 continue;
             }
-            let Some(id) = Id::parse(name) else {
+            let Some(id) = Id::parse_in(admission, name)? else {
                 continue;
             };
-            match std::fs::symlink_metadata(self.conversation(&id)) {
+            match std::fs::symlink_metadata(store_child(
+                admission,
+                &conversations,
+                &[name.as_bytes()],
+            )?) {
                 // Only a conversation surely gone: any other failure to
                 // look leaves its work alone, and says so.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    match self.doom(&entry.path(), &id) {
-                        Ok(to) => doomed.push(to),
-                        Err(e) => problems.push(format!("{}: {e}", entry.path().display())),
+                    td_alloc::reserve_vec(admission, &mut doomed, 1)?;
+                    let path = store_child(admission, &jails, &[name.as_bytes()])?;
+                    match Self::doom(admission, &path, &id) {
+                        Ok(to) => td_alloc::push_in(admission, &mut doomed, to)?,
+                        Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                            return Err(td_alloc::Error)
+                        }
+                        Err(e) => report(
+                            td_alloc::format_in(admission, format_args!("{}: {e}", path.display()))
+                                .map_err(|_| td_alloc::Error)?,
+                        )?,
                     }
                 }
-                Err(e) => problems.push(format!("{id}: {e}")),
+                Err(e) => report(
+                    td_alloc::format_in(admission, format_args!("{id}: {e}"))
+                        .map_err(|_| td_alloc::Error)?,
+                )?,
                 Ok(_) => {}
             }
         }
         if !doomed.is_empty() {
             let spawned = std::thread::Builder::new()
-                .name("td-agent-jail-sweep".into())
+                .name(td_alloc::string_in(admission, "td-agent-jail-sweep")?)
                 .spawn(move || {
                     for path in doomed {
                         if let Err(e) = crate::workspace::remove_tree(&path) {
@@ -407,10 +488,16 @@ impl StateDir {
                     }
                 });
             if let Err(e) = spawned {
-                problems.push(format!("the jail directories' removal: {e}"));
+                report(
+                    td_alloc::format_in(
+                        admission,
+                        format_args!("the jail directories' removal: {e}"),
+                    )
+                    .map_err(|_| td_alloc::Error)?,
+                )?;
             }
         }
-        problems
+        Ok(())
     }
 
     /// Every conversation the store holds, by its `meta`, with what could
@@ -3355,6 +3442,7 @@ pub fn parse_log(bytes: &[u8]) -> Result<(Vec<Event>, usize), String> {
 #[cfg(test)]
 pub mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
 
     /// A private directory removed when dropped.
@@ -3440,7 +3528,11 @@ pub mod tests {
         assert!(metas.is_empty() && problems.is_empty(), "{problems:?}");
         assert!(cut.exists(), "a listing removes nothing");
         let held = lock_conversation(&cut, Duration::ZERO).unwrap();
-        assert!(state.sweep_deleted().is_empty());
+        {
+            let mut problems = Vec::new();
+            state.sweep_deleted(&UNLIMITED, &mut problems).unwrap();
+            assert!(problems.is_empty());
+        }
         assert!(cut.exists());
         // One a crash cut short is finished, by a later sweep should a
         // child another test forked while it was held not yet have
@@ -3448,7 +3540,11 @@ pub mod tests {
         drop(held);
         let deadline = Instant::now() + LOCK_WAIT;
         while cut.exists() && Instant::now() < deadline {
-            assert!(state.sweep_deleted().is_empty());
+            {
+                let mut problems = Vec::new();
+                state.sweep_deleted(&UNLIMITED, &mut problems).unwrap();
+                assert!(problems.is_empty());
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!cut.exists());
@@ -3564,13 +3660,102 @@ pub mod tests {
         std::fs::create_dir_all(jail.join("home")).unwrap();
         let held = crate::workspace::jail_dir(&state, &kept);
         std::fs::create_dir_all(&held).unwrap();
-        assert!(state.sweep_deleted().is_empty());
+        assert!(state
+            .sweep_deleted(&td_alloc::Alloc::new(0), &mut Vec::new())
+            .is_err());
+        assert!(jail.exists() && doomed.exists() && held.exists());
+        {
+            let mut problems = Vec::new();
+            state.sweep_deleted(&UNLIMITED, &mut problems).unwrap();
+            assert!(problems.is_empty());
+        }
         let deadline = Instant::now() + Duration::from_secs(10);
         while (jail.exists() || doomed.exists()) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!jail.exists() && !doomed.exists());
         assert!(held.exists());
+    }
+
+    #[test]
+    fn a_sweep_can_retry_each_refused_orphan_rename_and_report_collision() {
+        td_alloc::with_reservation_limit(0, || {
+            for collision in [false, true] {
+                let mut complete = false;
+                for attempts in 0..40 {
+                    let tmp = td_fs::TempDir::new("td-sweep-admission").unwrap();
+                    let state = StateDir::at(tmp.path().to_path_buf());
+                    state.ensure().unwrap();
+                    let id = Id::parse("0123456789abcdef0123456789abcdef").unwrap();
+                    let jail = crate::workspace::jail_dir(&state, &id);
+                    std::fs::create_dir_all(jail.join("child")).unwrap();
+                    let tombstone = jail.with_file_name(format!("{DELETING}{id}"));
+                    if collision {
+                        std::fs::write(&tombstone, b"occupied").unwrap();
+                    }
+                    let mut problems = Vec::new();
+                    let sweep = state.sweep_deleted(&td_alloc::Alloc::new(attempts), &mut problems);
+                    if sweep.is_err() {
+                        assert!(problems.is_empty() || collision);
+                        assert!(jail.join("child").is_dir() || tombstone.join("child").is_dir());
+                        problems.clear();
+                        state.sweep_deleted(&UNLIMITED, &mut problems).unwrap();
+                    } else {
+                        complete = true;
+                        assert_ne!(attempts, 0);
+                    }
+                    assert_eq!(jail.is_dir(), collision);
+                    assert_eq!(problems.len(), usize::from(collision));
+                    if collision {
+                        assert!(problems.first().unwrap().contains(id.as_str()));
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while tombstone.exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    assert!(!tombstone.exists());
+                    if complete {
+                        break;
+                    }
+                }
+                assert!(complete);
+            }
+        });
+    }
+
+    #[test]
+    fn a_collision_suffix_uses_the_supplied_allowance_before_rename() {
+        let tmp = td_fs::TempDir::new("td-doom-suffix").unwrap();
+        let id = Id::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let jail = tmp.path().join(id.as_str());
+        let plain = tmp.path().join(format!("{DELETING}{id}"));
+        std::fs::create_dir(&jail).unwrap();
+        std::fs::create_dir(&plain).unwrap();
+        std::fs::write(plain.join("occupied"), b"keep").unwrap();
+        td_alloc::with_reservation_limit(0, || {
+            for limit in 0..16 {
+                match StateDir::doom(&td_alloc::Alloc::new(limit), &jail, &id) {
+                    Err(e) => {
+                        assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory);
+                        assert!(jail.is_dir());
+                    }
+                    Ok(moved) => {
+                        assert_ne!(limit, 0);
+                        assert!(moved.is_dir());
+                        assert!(!jail.exists());
+                        assert!(moved
+                            .file_name()
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .starts_with(&format!("{DELETING}{id}.")));
+                        assert_eq!(std::fs::read(plain.join("occupied")).unwrap(), b"keep");
+                        return;
+                    }
+                }
+            }
+            panic!("admitted collision was never renamed");
+        });
     }
 
     #[test]

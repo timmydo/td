@@ -1262,9 +1262,11 @@ pub fn conversation_maintenance(
     id: &Id,
     entries: &[&Entry],
 ) -> Result<Policy, String> {
-    let mut policy = maintenance(&jail_dir(state, id), entries)
-        .ok_or_else(|| crate::workspace_slot::error("no worktree for maintenance"))?;
-    policy.account = crate::workspace_slot::ensure(state, id)?;
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let mut policy = maintenance(&jail_dir(state, id), entries).ok_or_else(|| {
+        crate::workspace_slot::error_in(&admission, "no worktree for maintenance")
+    })?;
+    policy.account = crate::workspace_slot::ensure_in(&admission, state, id)?;
     Ok(policy)
 }
 
@@ -1435,6 +1437,18 @@ pub fn policy(
     shared: &[Shared],
     prepared: &[PathBuf],
 ) -> Result<(Policy, PathBuf), String> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    policy_in(&admission, workspace, state, id, shared, prepared)
+}
+
+pub(crate) fn policy_in(
+    admission: &td_alloc::Alloc,
+    workspace: &Workspace,
+    state: &StateDir,
+    id: &Id,
+    shared: &[Shared],
+    prepared: &[PathBuf],
+) -> Result<(Policy, PathBuf), String> {
     let dir = jail_dir(state, id);
     let made = |name: &str| -> Result<PathBuf, String> {
         let path = dir.join(name);
@@ -1479,7 +1493,8 @@ pub fn policy(
         }
         _ => None,
     };
-    let product = crate::workspace_slot::product().map_err(crate::workspace_slot::error)?;
+    let product = crate::workspace_slot::product()
+        .map_err(|e| crate::workspace_slot::io_error(admission, e))?;
     let scratch = if product {
         Vec::new()
     } else {

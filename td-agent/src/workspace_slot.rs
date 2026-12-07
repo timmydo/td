@@ -17,10 +17,6 @@ const POOL: &str = ".local/state/td-agent/workspace-slots";
 const O_NOFOLLOW: i32 = 0x20000;
 const O_NONBLOCK: i32 = 0x800;
 
-pub(crate) fn error(e: impl fmt::Display) -> String {
-    error_in(&td_alloc::ScopedReservations, e)
-}
-
 pub(crate) fn error_in(admission: &impl td_alloc::Reservations, e: impl fmt::Display) -> String {
     td_alloc::format_in(admission, format_args!("{e}")).unwrap_or_default()
 }
@@ -86,9 +82,8 @@ impl Account {
         })
     }
 
-    pub(crate) fn delete(&self) -> io::Result<()> {
-        let admission = td_alloc::Alloc::UNLIMITED;
-        Root::default().delete(&admission, Slot::parse(&self.name)?, &mut Vec::new())
+    pub(crate) fn delete(&self, admission: &impl td_alloc::Reservations) -> io::Result<()> {
+        Root::default().delete(admission, Slot::parse(&self.name)?, &mut Vec::new())
     }
 
     pub(crate) fn describe(
@@ -258,13 +253,13 @@ fn lock_file(path: &Path) -> io::Result<File> {
 /// names make interrupted runs discoverable without trusting a receipt.
 /// Root ends and empties the account before any old staging is removed.
 pub(crate) fn review<'a>(
+    admission: &impl td_alloc::Reservations,
     protected: impl IntoIterator<Item = &'a Path>,
 ) -> Result<(PathBuf, File, Account), String> {
-    let admission = td_alloc::Alloc::UNLIMITED;
-    let failed = |e| error_in(&admission, e);
+    let failed = |e| io_error(admission, e);
     let home = home().map_err(failed)?;
     let (root, held, name) =
-        review_in(&admission, &home, &Root::default(), protected).map_err(failed)?;
+        review_in(admission, &home, &Root::default(), protected).map_err(failed)?;
     Ok((root, held, Account { name, home }))
 }
 
@@ -445,11 +440,6 @@ fn acquire(
     ))
 }
 
-pub fn ensure(state: &StateDir, id: &Id) -> Result<Option<Account>, String> {
-    let admission = td_alloc::Alloc::UNLIMITED;
-    ensure_in(&admission, state, id)
-}
-
 pub(crate) fn ensure_in(
     admission: &impl td_alloc::Reservations,
     state: &StateDir,
@@ -530,11 +520,6 @@ fn release(
         }
     }
     Ok(())
-}
-
-pub fn delete(state: &StateDir, id: &Id) -> Result<(), String> {
-    let admission = td_alloc::Alloc::UNLIMITED;
-    delete_in(&admission, state, id)
 }
 
 pub(crate) fn delete_in(

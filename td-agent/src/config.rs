@@ -583,6 +583,7 @@ impl Client {
 
     /// `to_json`'s value back, each field checked as the file's is.
     pub fn from_json(value: &Json) -> Result<Self, String> {
+        let admission = td_alloc::Alloc::UNLIMITED;
         let text = |name: &str| {
             value
                 .get(name)
@@ -803,9 +804,12 @@ impl Client {
                         };
                         let sandbox = match item.get("sandbox") {
                             None | Some(Json::Null) => None,
-                            Some(value) => {
-                                Some(sandbox_name(value.as_str().ok_or("sandbox is a name")?)?)
-                            }
+                            Some(value) => Some(sandbox_name(
+                                &admission,
+                                value.as_str().ok_or_else(|| {
+                                    crate::workspace_slot::error_in(&admission, "sandbox is a name")
+                                })?,
+                            )?),
                         };
                         Ok(TemplateShared {
                             system,
@@ -1503,7 +1507,7 @@ fn sparse_path(path: &str) -> Option<String> {
 }
 
 /// `[[template]]`.
-fn templates(value: &Toml) -> Result<Vec<Template>, String> {
+fn templates(admission: &td_alloc::Alloc, value: &Toml) -> Result<Vec<Template>, String> {
     let wrong = "`template` is a list of `[[template]]` tables";
     let items = value.as_arr().ok_or(wrong)?;
     if items.len() > MAX_TEMPLATES {
@@ -1582,8 +1586,8 @@ fn templates(value: &Toml) -> Result<Vec<Template>, String> {
         };
         let sandbox = item
             .optional_str("sandbox")
-            .map_err(crate::workspace_slot::error)?
-            .map(sandbox_name)
+            .map_err(|e| crate::workspace_slot::error_in(admission, e))?
+            .map(|name| sandbox_name(admission, name))
             .transpose()?;
         let template = Template {
             system,
@@ -1595,7 +1599,9 @@ fn templates(value: &Toml) -> Result<Vec<Template>, String> {
             runtime,
             sandbox,
         };
-        template.check_sandbox()?;
+        template
+            .check_sandbox()
+            .map_err(|why| crate::workspace_slot::error_in(admission, why))?;
         templates.push(template);
     }
     Ok(templates)
@@ -1806,6 +1812,7 @@ const CHECK_PATH: usize = 256;
 /// as `shared_field` takes them, and one naming repositories planned as
 /// a workspace would be (`workspace::plan`), shared directories aside.
 pub fn templates_from_json(value: &Json) -> Result<Vec<Template>, String> {
+    let admission = td_alloc::Alloc::UNLIMITED;
     let items = value.as_arr().ok_or(NOT_TEMPLATES)?;
     if items.len() > MAX_TEMPLATES {
         return Err(format!("more than {MAX_TEMPLATES} templates"));
@@ -1814,7 +1821,7 @@ pub fn templates_from_json(value: &Json) -> Result<Vec<Template>, String> {
     let id = crate::store::Id::parse(&"0".repeat(32)).ok_or("no placeholder id")?;
     let place = std::path::PathBuf::from(format!("/{}", "x".repeat(CHECK_PATH)));
     for item in items {
-        let template = template_from_json(item)?;
+        let template = template_from_json_in(&admission, item)?;
         let name = &template.name;
         if templates.iter().any(|t| t.name.eq_ignore_ascii_case(name)) {
             return Err(format!("two templates are named {name:?}"));
@@ -1839,6 +1846,11 @@ const NOT_TEMPLATES: &str = "not a list of templates, each a name and its reposi
 /// asks of it beside the others, and of its plan, is `templates_from_json`'s,
 /// so that the session can say what is wrong with one the dialog made.
 pub(crate) fn template_from_json(item: &Json) -> Result<Template, String> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    template_from_json_in(&admission, item)
+}
+
+fn template_from_json_in(admission: &td_alloc::Alloc, item: &Json) -> Result<Template, String> {
     let wrong = NOT_TEMPLATES;
     let wrong_shared =
         "a template's shared directories are a list, each a path and whether it may be written";
@@ -1940,7 +1952,14 @@ pub(crate) fn template_from_json(item: &Json) -> Result<Template, String> {
         .map_err(|e| format!("template {name:?}: {e}"))?;
     let sandbox = item
         .get("sandbox")
-        .map(|value| sandbox_name(value.as_str().ok_or("sandbox is a name")?))
+        .map(|value| {
+            sandbox_name(
+                admission,
+                value.as_str().ok_or_else(|| {
+                    crate::workspace_slot::error_in(admission, "sandbox is a name")
+                })?,
+            )
+        })
         .transpose()?;
     // A template made in the window names no MCP server and no runtime;
     // its file's keys leave no room for either.
@@ -1954,26 +1973,29 @@ pub(crate) fn template_from_json(item: &Json) -> Result<Template, String> {
         runtime: None,
         sandbox,
     };
-    template.check_sandbox()?;
+    template
+        .check_sandbox()
+        .map_err(|why| crate::workspace_slot::error_in(admission, why))?;
     Ok(template)
 }
 
-fn sandbox_name(name: &str) -> Result<String, String> {
-    if td_sandbox::client::valid_name(name) {
-        td_alloc::string(name).map_err(crate::workspace_slot::error)
-    } else {
-        Err(crate::workspace_slot::error(
-            "sandbox must be an existing td-sandbox profile name",
-        ))
-    }
+fn valid_sandbox(name: &str) -> Result<(), &'static str> {
+    td_sandbox::client::valid_name(name)
+        .then_some(())
+        .ok_or("sandbox must be an existing td-sandbox profile name")
+}
+
+fn sandbox_name(admission: &td_alloc::Alloc, name: &str) -> Result<String, String> {
+    valid_sandbox(name).map_err(|why| crate::workspace_slot::error_in(admission, why))?;
+    td_alloc::string_in(admission, name).map_err(|_| String::new())
 }
 
 impl Template {
-    pub fn check_sandbox(&self) -> Result<(), String> {
+    pub fn check_sandbox(&self) -> Result<(), &'static str> {
         if let Some(name) = &self.sandbox {
-            sandbox_name(name)?;
+            valid_sandbox(name)?;
             if !self.repos.is_empty() || self.shared.is_some() || self.runtime.is_some() {
-                return Err(crate::workspace_slot::error("a sandbox template uses its sandbox’s home, shared folders and runtime; clear Remote, Shared folders and runtime overrides"));
+                return Err("a sandbox template uses its sandbox’s home, shared folders and runtime; clear Remote, Shared folders and runtime overrides");
             }
         }
         Ok(())
@@ -2101,6 +2123,7 @@ fn runtimes_off_td(templates: &[Template], td_config: &Path) -> Vec<String> {
 
 /// The configuration a file's text gives.
 pub fn parse(text: &str) -> Result<Config, String> {
+    let admission = td_alloc::Alloc::UNLIMITED;
     let table = td_toml::parse(text).map_err(|e| e.to_string())?;
     let mut config = Config::default();
     for key in table.table_keys() {
@@ -2166,7 +2189,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
         config.shared = shared_list("shared", value)?;
     }
     if let Some(value) = table.get("template") {
-        config.templates = templates(value)?;
+        config.templates = templates(&admission, value)?;
         config.notes.extend(undeclared_runtimes(&config.templates));
     }
     // `open` is the human's alone, on a card or in a template (§10):
@@ -3265,7 +3288,10 @@ mod tests {
 
     #[test]
     fn sandbox_templates_persist_and_do_not_inherit_agent_grants() {
-        let configured = parse("[[template]]\nname = \"tools\"\nsandbox = \"default\"\n").unwrap();
+        let configured = td_alloc::with_reservation_limit(0, || {
+            parse("[[template]]\nname = \"tools\"\nsandbox = \"default\"\n")
+        })
+        .unwrap();
         let template = configured.templates.first().unwrap();
         assert_eq!(template.sandbox.as_deref(), Some("default"));
         let stored = templates_json(std::slice::from_ref(template));
@@ -3273,6 +3299,23 @@ mod tests {
             templates_from_json(&stored).unwrap(),
             std::slice::from_ref(template)
         );
+        for limit in 0..=1 {
+            td_alloc::with_reservation_limit(0, || {
+                let item = stored.as_arr().unwrap().first().unwrap();
+                let selected = template_from_json_in(&td_alloc::Alloc::new(limit), item);
+                if limit == 0 {
+                    assert_eq!(selected.unwrap_err(), "");
+                } else {
+                    assert_eq!(selected.unwrap(), *template);
+                }
+                assert!(template.check_sandbox().is_ok());
+                let mut invalid = item.clone();
+                invalid.insert("sandbox", true);
+                let bad =
+                    template_from_json_in(&td_alloc::Alloc::new(limit), &invalid).unwrap_err();
+                assert_eq!(bad, if limit == 0 { "" } else { "sandbox is a name" });
+            });
+        }
         let mut client = Client::default();
         client.shared.push(Shared {
             path: "/human/extra".into(),
