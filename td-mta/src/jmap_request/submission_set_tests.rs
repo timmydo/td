@@ -247,10 +247,16 @@ fn run_limited(
         ResponseCoordinator::new(spool, &disk, &mut slots, &mut cells, service.clock.clone())
             .unwrap();
     let retention = owner.retain_response(deadline(100)).unwrap();
-    let request = dispatch::tests::request_with_capabilities(
+    // The child and its two parser buffers precede method dispatch.
+    let attempts = allowance.map_or(usize::MAX, |n| 3 + n);
+    let pool =
+        crate::https_api_storage::RequestMemory::with_reservation_limit(&resources, attempts)
+            .unwrap();
+    let request = dispatch::tests::request_in_pool(
         &input.to_string(),
         Limits::default(),
         &[CORE, MAIL, SUBMISSION],
+        &pool,
     );
     let memory = request.document.input_budget().try_clone().unwrap();
     let backing = memory.used();
@@ -265,23 +271,10 @@ fn run_limited(
         state: state(),
     };
     let plan = preflight.finish().unwrap();
-    let dispatch = || {
-        if input["methodCalls"].as_array().unwrap().len() == 2 {
-            dispatch::run_with_postgres_send(
-                plan,
-                retention,
-                deadline(90),
-                access,
-                service,
-                service,
-            )
-        } else {
-            dispatch::run_with_postgres_submissions(plan, retention, deadline(90), access)
-        }
-    };
-    let result = match allowance {
-        Some(n) => td_alloc::with_reservation_limit(n, dispatch),
-        None => dispatch(),
+    let result = if input["methodCalls"].as_array().unwrap().len() == 2 {
+        dispatch::run_with_postgres_send(plan, retention, deadline(90), access, service, service)
+    } else {
+        dispatch::run_with_postgres_submissions(plan, retention, deadline(90), access)
     };
     let mut completed = match result {
         Ok(completed) => completed,

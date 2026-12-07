@@ -1504,9 +1504,16 @@ pub(super) mod tests {
         limits: Limits,
         capabilities: &[&str],
     ) -> OwnedRequest {
-        let resources = limits.plan().unwrap();
-        let memory = crate::https_api_storage::RequestMemory::new(&resources).unwrap();
-        let (mut bytes, tokens) = memory.allocate(&resources).unwrap();
+        let pool = crate::https_api_storage::RequestMemory::new(&limits.plan().unwrap()).unwrap();
+        request_in_pool(input, limits, capabilities, &pool)
+    }
+    pub(super) fn request_in_pool(
+        input: &str,
+        limits: Limits,
+        capabilities: &[&str],
+        pool: &crate::https_api_storage::RequestMemory,
+    ) -> OwnedRequest {
+        let (mut bytes, tokens) = pool.allocate(&limits.plan().unwrap()).unwrap();
         bytes[..input.len()].copy_from_slice(input.as_bytes());
         let mut parser = arena::OwnedCursor::with_input_length(
             bytes,

@@ -14,6 +14,14 @@ pub struct RequestMemory {
 }
 impl RequestMemory {
     pub fn new(resources: &ResourcePlan) -> Result<Self, Error> {
+        Self::with_reservation_limit(resources, usize::MAX)
+    }
+
+    /// One attempt allowance shared by the pool's request children and workers.
+    pub fn with_reservation_limit(
+        resources: &ResourcePlan,
+        attempts: usize,
+    ) -> Result<Self, Error> {
         let limits = resources.limits();
         let request_limit = limits
             .json_tokens
@@ -27,7 +35,8 @@ impl RequestMemory {
             .and_then(|n| n.checked_add(Budget::metadata_bytes()))
             .ok_or(Error::Capacity)?;
         Ok(Self {
-            budget: Budget::new(maximum).map_err(|_| Error::Capacity)?,
+            budget: Budget::with_reservation_limit(maximum, attempts)
+                .map_err(|_| Error::Capacity)?,
             bytes: limits.json_bytes,
             tokens: limits.json_tokens,
             methods: limits.jmap_method_bytes,
@@ -71,17 +80,39 @@ mod tests {
     #[test]
     fn allocator_refusal_returns_every_partial_charge() {
         let resources = Limits::default().plan().unwrap();
-        let memory = RequestMemory::new(&resources).unwrap();
-        for allowance in 0..3 {
-            assert!(
-                td_alloc::with_reservation_limit(allowance, || memory.allocate(&resources))
-                    .is_err()
-            );
-            assert_eq!(memory.used(), Budget::metadata_bytes());
+        for attempts in 0..3 {
+            let pool = RequestMemory::with_reservation_limit(&resources, attempts).unwrap();
+            assert!(matches!(pool.allocate(&resources), Err(Error::Capacity)));
+            assert_eq!(pool.used(), Budget::metadata_bytes());
         }
-        let buffers = td_alloc::with_reservation_limit(3, || memory.allocate(&resources)).unwrap();
-        drop(buffers);
-        assert_eq!(memory.used(), Budget::metadata_bytes());
+        let pool = RequestMemory::with_reservation_limit(&resources, 3).unwrap();
+        drop(pool.allocate(&resources).unwrap());
+        assert_eq!(pool.used(), Budget::metadata_bytes());
+        assert!(matches!(pool.allocate(&resources), Err(Error::Capacity)));
+    }
+
+    #[test]
+    fn request_buffers_use_the_pools_reservations_on_the_worker() {
+        let resources = Limits::default().plan().unwrap();
+        let pool = td_alloc::with_reservation_limit(0, || RequestMemory::new(&resources)).unwrap();
+        drop(td_alloc::with_reservation_limit(0, || pool.allocate(&resources)).unwrap());
+        let pool = RequestMemory::with_reservation_limit(&resources, 4).unwrap();
+        let (bytes, tokens) = pool.allocate(&resources).unwrap();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    td_alloc::with_reservation_limit(0, || {
+                        let method = Buffer::filled(bytes.budget(), 32, 0u8).unwrap();
+                        assert!(Buffer::filled(tokens.budget(), 1, 0u8).is_err());
+                        drop(method);
+                    })
+                })
+                .join()
+                .unwrap();
+        });
+        drop((bytes, tokens));
+        assert_eq!(pool.used(), Budget::metadata_bytes());
+        assert!(matches!(pool.allocate(&resources), Err(Error::Capacity)));
     }
 
     #[test]

@@ -1254,7 +1254,9 @@ JMAP request byte/token storage and dispatch-owned method storage use
 one td-alloc child budget under the HTTPS body-worker pool's shared budget.
 The child limit includes json_bytes, json_tokens times Token's actual size,
 jmap_method_bytes and budget metadata; the aggregate covers that allowance
-for each body worker plus root metadata. Parser backing is admitted before
+for each body worker plus root metadata. The pool owns its reservation-attempt
+allowance and shares it with every request child across worker threads. The
+server allows unlimited attempts within the byte limits. Parser backing is admitted before
 100 Continue. Method storage is admitted on demand under the same child;
 it cannot acquire a fresh allowance after parsing or between methods.
 
