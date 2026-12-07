@@ -219,7 +219,8 @@ struct App {
     search: String,
     search_mode: bool,
     search_first: usize,
-    status: String,
+    admission: td_alloc::Alloc,
+    status: std::borrow::Cow<'static, str>,
     last_updated: Option<String>,
     /// The surface the window last laid the reader out for.
     surface: Surface,
@@ -311,10 +312,11 @@ impl App {
             search: String::new(),
             search_mode: false,
             search_first: 0,
+            admission: td_alloc::Alloc::UNLIMITED,
             status: if offline {
-                "Offline mode: browsing cache".to_string()
+                "Offline mode: browsing cache".into()
             } else {
-                "Ready".to_string()
+                "Ready".into()
             },
             last_updated,
             surface: pane.geometry().surface(),
@@ -351,7 +353,7 @@ impl App {
                 let reports = match reports {
                     Ok(reports) => reports,
                     Err(error) => {
-                        self.status = format!("Refresh could not be saved: {error}");
+                        self.status = format!("Refresh could not be saved: {error}").into();
                         self.pending_redraw = true;
                         return;
                     }
@@ -377,7 +379,8 @@ impl App {
                                 .unwrap_or_else(|| "Fetch error".to_string())
                         } else {
                             format!("Fetch errors: {} feeds", errors)
-                        };
+                        }
+                        .into();
                         self.pending_redraw = true;
                     }
                     // Auto-sync successes are kept in cache and shown after an
@@ -436,7 +439,7 @@ impl App {
                 if self.selected_feed_scope.is_some() {
                     self.reload_articles(cache);
                 }
-                self.status = refresh_status(&reports, successes, errors, new_total);
+                self.status = refresh_status(&reports, successes, errors, new_total).into();
                 self.pending_redraw = true;
             }
             BackendResponse::ArticleMutation { hash, id, result } => {
@@ -452,7 +455,7 @@ impl App {
                     }
                 }
                 if let Err(error) = result {
-                    self.status = error;
+                    self.status = error.into();
                 }
                 self.pending_redraw = true;
             }
@@ -462,7 +465,8 @@ impl App {
                 self.status = match result {
                     Ok(()) => "Marked feed as read".to_string(),
                     Err(error) => error,
-                };
+                }
+                .into();
                 self.pending_redraw = true;
             }
         }
@@ -694,11 +698,11 @@ impl App {
                             .unwrap_or("feed");
 
                         let _ = cmd_tx.send(BackendCommand::FetchFeed { url });
-                        self.status = format!("Refreshing {}...", feed_name);
+                        self.status = format!("Refreshing {}...", feed_name).into();
                     }
                     FeedScope::All | FeedScope::Unread => {
                         let _ = cmd_tx.send(BackendCommand::FetchAllFeeds);
-                        self.status = "Refreshing feeds...".to_string();
+                        self.status = "Refreshing feeds...".into();
                     }
                 }
                 self.pending_redraw = true;
@@ -707,27 +711,15 @@ impl App {
                 self.reload_feeds_from_cache(cache);
 
                 let _ = cmd_tx.send(BackendCommand::FetchAllFeeds);
-                self.status = "Refreshing feeds...".to_string();
+                self.status = "Refreshing feeds...".into();
                 self.pending_redraw = true;
             }
             Key::Char('u') if self.selected_feed != self.log_row_index() => {
-                let scope = self.scope_for_selected_feed();
-                let mut hashes = Vec::new();
-                for feed in &self.feeds {
-                    if matches!(&scope, FeedScope::Feed(url) if url != &feed.url) {
-                        continue;
-                    }
-                    for hash in &feed.hashes {
-                        if td_alloc::string(hash)
-                            .and_then(|hash| td_alloc::push(&mut hashes, hash))
-                            .is_err()
-                        {
-                            self.status = "Selection too large".into();
-                            self.pending_redraw = true;
-                            return;
-                        }
-                    }
-                }
+                let Ok(hashes) = self.selected_hashes(&self.admission) else {
+                    self.status = "Selection too large".into();
+                    self.pending_redraw = true;
+                    return;
+                };
                 self.status = if cmd_tx.send(BackendCommand::MarkFeedRead { hashes }).is_ok() {
                     "Marking read...".into()
                 } else {
@@ -737,6 +729,22 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn selected_hashes(
+        &self,
+        admission: &(impl td_alloc::Reservations + ?Sized),
+    ) -> Result<crate::backend::ArticleSelection, td_alloc::Error> {
+        let selected = self
+            .selected_feed
+            .checked_sub(2)
+            .and_then(|i| self.feeds.get(i));
+        crate::backend::ArticleSelection::copy(admission, || {
+            self.feeds
+                .iter()
+                .filter(|feed| selected.is_none_or(|row| row.url == feed.url))
+                .flat_map(|feed| feed.hashes.iter().map(String::as_str))
+        })
     }
 
     /// Moves the feed selection by `by` rows, clamped; the extremes go to
@@ -801,11 +809,11 @@ impl App {
                     match scope {
                         FeedScope::Feed(url) => {
                             let _ = cmd_tx.send(BackendCommand::FetchFeed { url: url.clone() });
-                            self.status = "Refreshing feed...".to_string();
+                            self.status = "Refreshing feed...".into();
                         }
                         FeedScope::All | FeedScope::Unread => {
                             let _ = cmd_tx.send(BackendCommand::FetchAllFeeds);
-                            self.status = "Refreshing feeds...".to_string();
+                            self.status = "Refreshing feeds...".into();
                         }
                     }
                     self.pending_redraw = true;
@@ -816,7 +824,7 @@ impl App {
                 self.reload_articles(cache);
 
                 let _ = cmd_tx.send(BackendCommand::FetchAllFeeds);
-                self.status = "Refreshing feeds...".to_string();
+                self.status = "Refreshing feeds...".into();
                 self.pending_redraw = true;
             }
             Key::Char('u') => {
@@ -917,7 +925,7 @@ impl App {
             Key::Char('o') => self.open_current_article(),
             Key::Char('b') => {
                 if self.article_urls.is_empty() {
-                    self.status = "No URLs in article".to_string();
+                    self.status = "No URLs in article".into();
                 } else if self.article_urls.len() == 1 {
                     self.open_url(0);
                 } else {
@@ -948,7 +956,8 @@ impl App {
             self.status = match td_ui::open::url(&url, self.browser.as_deref()) {
                 Ok(_) => format!("Opened [{}]", index + 1),
                 Err(e) => format!("Failed to open browser: {}", e),
-            };
+            }
+            .into();
             self.url_picking = false;
             self.pending_redraw = true;
         }
@@ -1169,7 +1178,8 @@ impl App {
         self.status = match td_ui::open::link(&link, self.browser.as_deref()) {
             Ok(program) => format!("Opened {link} with {program}"),
             Err(e) => format!("Failed to open browser: {e}"),
-        };
+        }
+        .into();
         // The followed press is no click: the next press starts anew.
         self.pane_drag = false;
         self.pane_event(Event::CancelPointer);
@@ -1504,16 +1514,17 @@ impl App {
     }
 
     /// The status row's text for the view, or the note while one is up.
-    fn status_line(&self) -> String {
+    fn status_line(&self) -> std::borrow::Cow<'_, str> {
         if let Some(note) = &self.note {
-            return note.clone();
+            return std::borrow::Cow::Borrowed(note);
         }
         match self.view {
             View::Article if self.url_picking => format!(
                 "Link [{}] of {} (Return open, 1..9 jump, q cancel)",
                 self.url_cursor + 1,
                 self.article_urls.len()
-            ),
+            )
+            .into(),
             // The read state is here, recomputed each frame, rather than
             // in the document, so a toggle reloads nothing; it leads, so
             // the link, which may be long, is what the row's end elides.
@@ -1527,31 +1538,33 @@ impl App {
                             normalize_datetime_to_local(published)
                                 .unwrap_or_else(|| "No date".to_string()),
                             article.link
-                        ),
-                        None => format!("{} | {}", state, article.link),
+                        )
+                        .into(),
+                        None => format!("{} | {}", state, article.link).into(),
                     }
                 }
-                None => self.status.clone(),
+                None => std::borrow::Cow::Borrowed(&self.status),
             },
             View::Log => format!(
                 "{} lines | {}",
                 self.log_shown_total
                     .map_or_else(|| "?".to_string(), |total| total.to_string()),
                 self.log_name()
-            ),
+            )
+            .into(),
             // M3: the scope the list is in, which the old header named.
             View::ArticleList => {
                 let shown = self.filtered_article_indices().len();
                 let scope = self.scope_label();
                 if shown == 0 {
-                    format!("{scope}: no matching articles")
+                    format!("{scope}: no matching articles").into()
                 } else if self.search.is_empty() {
-                    format!("{scope}: {shown} articles · {}", self.status)
+                    format!("{scope}: {shown} articles · {}", self.status).into()
                 } else {
-                    format!("{scope}: {shown} matching · {}", self.status)
+                    format!("{scope}: {shown} matching · {}", self.status).into()
                 }
             }
-            View::FeedList => self.status.clone(),
+            View::FeedList => std::borrow::Cow::Borrowed(&self.status),
         }
     }
 
@@ -1758,7 +1771,8 @@ impl App {
             self.status = match td_ui::open::url(&link, self.browser.as_deref()) {
                 Ok(_) => "Opened in browser".to_string(),
                 Err(e) => format!("Failed to open browser: {}", e),
-            };
+            }
+            .into();
             self.pending_redraw = true;
         }
     }
@@ -1766,7 +1780,7 @@ impl App {
     fn open_html_digest(&mut self) {
         let visible = self.filtered_article_indices();
         if visible.is_empty() {
-            self.status = "No articles to export".to_string();
+            self.status = "No articles to export".into();
             self.pending_redraw = true;
             return;
         }
@@ -1860,10 +1874,11 @@ impl App {
                 self.status = match opened {
                     Ok(_) => format!("Opened digest ({} articles)", visible.len()),
                     Err(e) => format!("Failed to open browser: {}", e),
-                };
+                }
+                .into();
             }
             Err(e) => {
-                self.status = format!("Failed to write digest: {}", e);
+                self.status = format!("Failed to write digest: {}", e).into();
             }
         }
         self.pending_redraw = true;
@@ -2925,6 +2940,73 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn marking_read_snapshots_the_selected_hashes_before_the_worker_runs() {
+        let dir = tempdir().unwrap();
+        let cache = Cache::open_at(dir.path().join("news.tdkv")).unwrap();
+        seed_cache(&cache, false);
+        let mut app = App::new(&test_config(), &cache, true).unwrap();
+        let (send, receive) = mpsc::channel();
+        td_alloc::with_reservation_limit(0, || app.handle_key(Key::Char('u'), "u", &cache, &send));
+        let BackendCommand::MarkFeedRead { hashes } = receive.try_recv().unwrap() else {
+            panic!("expected a mark-read command")
+        };
+        assert!(hashes.iter().eq([ARTICLE_HASH]));
+        let mut other = app.feeds[0].clone();
+        other.url = "https://example.org/other".into();
+        other.hashes = vec!["other".into()];
+        app.feeds.push(other);
+        let mut duplicate = app.feeds[0].clone();
+        duplicate.hashes = vec!["duplicate".into()];
+        app.feeds.push(duplicate);
+        for selected in [0, 1, 2, 3, 4] {
+            app.selected_feed = selected;
+            let expected: &[&str] = match selected {
+                2 | 4 => &[ARTICLE_HASH, "duplicate"],
+                3 => &["other"],
+                _ => &[ARTICLE_HASH, "other", "duplicate"],
+            };
+            for attempts in 0..=2 {
+                app.admission = td_alloc::Alloc::new(attempts);
+                app.status = "".into();
+                app.pending_redraw = false;
+                td_alloc::with_reservation_limit(0, || {
+                    app.handle_key(Key::Char('u'), "u", &cache, &send)
+                });
+                assert!(app.pending_redraw);
+                if attempts < 2 {
+                    assert_eq!(app.status, "Selection too large");
+                    assert!(receive.try_recv().is_err());
+                } else {
+                    let BackendCommand::MarkFeedRead { hashes } = receive.try_recv().unwrap()
+                    else {
+                        panic!("expected a mark-read command")
+                    };
+                    assert_eq!(app.status, "Marking read...");
+                    assert!(hashes.iter().eq(expected.iter().copied()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bulk_selection_preserves_arbitrary_hashes_across_a_refresh() {
+        let dir = tempdir().unwrap();
+        let cache = Cache::open_at(dir.path().join("news.tdkv")).unwrap();
+        let mut app = App::new(&test_config(), &cache, true).unwrap();
+        let expected = ["", "é\0𝄞", "repeat", "repeat", ""];
+        app.feeds[0].hashes = expected.iter().map(|s| s.to_string()).collect();
+        let selected = app.selected_hashes(&td_alloc::Alloc::new(2)).unwrap();
+        app.feeds[0].hashes.clear();
+        assert!(app
+            .selected_hashes(&td_alloc::Alloc::new(0))
+            .unwrap()
+            .iter()
+            .next()
+            .is_none());
+        assert!(selected.iter().eq(expected));
+    }
+
+    #[test]
     fn pending_read_survives_refresh_reload_before_backend_ack() {
         let dir = tempdir().expect("tempdir");
         let cache = Cache::open_at(dir.path().join("test.tdkv")).expect("cache");
@@ -3054,8 +3136,8 @@ pub(super) mod tests {
         let (tx, rx) = crate::backend::spawn(&config, cache.clone());
         let wait = Duration::from_secs(5);
         let mut automatic = accepted.recv_timeout(wait).unwrap();
-        app.handle_feed_keys(Key::Char('g'), &cache, &tx);
-        app.handle_feed_keys(Key::Char('u'), &cache, &tx);
+        app.handle_key(Key::Char('g'), "g", &cache, &tx);
+        app.handle_key(Key::Char('u'), "u", &cache, &tx);
         let reply = |peer: &mut std::os::unix::net::UnixStream, title: &str| {
             let xml = format!("<rss><channel><title>Feed</title><item><title>{title}</title><link>https://example.com/{title}</link></item></channel></rss>");
             write!(peer, "td-fetch 1\nstatus 200\nbody {}\n\n{xml}", xml.len()).unwrap();
@@ -3243,7 +3325,7 @@ pub(super) mod tests {
         let placed = selection(&app);
         assert!(placed.caret > text.find("https://").unwrap(), "{placed:?}");
         // With Control it opens the link, and the caret stays.
-        app.status.clear();
+        app.status = "".into();
         pointer(&mut app, first.0, first.1, true);
         assert!(
             app.status
@@ -3258,7 +3340,7 @@ pub(super) mod tests {
         pointer(&mut app, middle.0, middle.1, false);
         assert_eq!(selection(&app), placed, "a first click, not a word");
         // With Control off a link it is a plain press.
-        app.status.clear();
+        app.status = "".into();
         pointer(&mut app, off.0, off.1, true);
         assert_ne!(selection(&app), placed);
         assert!(app.status.is_empty(), "{}", app.status);
@@ -3299,7 +3381,7 @@ pub(super) mod tests {
             .find(|&(x, y)| matches!(app.pane.link_at(tab, revision, x, y), Ok(Some(_))))
             .expect("the log's link is shown");
         let before = selection(&app);
-        app.status.clear();
+        app.status = "".into();
         pointer(&mut app, at.0, at.1, true);
         assert!(app.status.is_empty(), "{}", app.status);
         assert_ne!(selection(&app), before, "a plain press");

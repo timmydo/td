@@ -155,6 +155,10 @@ article's title, description and content in turn
 (`filtered_article_indices`), so it costs some three times the largest
 article beside the articles held.
 
+A bulk mark-read command snapshots the displayed selection before the
+worker writes to the cache. It stores the hashes in one string with an
+end offset per entry, preserving their order across feed refreshes.
+
 ## Cache
 
 - Database: `~/.cache/td-news/cache.tdkv`

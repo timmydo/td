@@ -7,11 +7,46 @@ use crate::config::Config;
 use crate::feed::{datetime_sort_key, now_local_datetime_string};
 use crate::log;
 
+/// The hashes selected when the reader pressed mark-read, in display order.
+pub struct ArticleSelection {
+    text: String,
+    ends: Vec<usize>,
+}
+
+impl ArticleSelection {
+    pub fn copy<'a, I: Iterator<Item = &'a str>>(
+        admission: &(impl td_alloc::Reservations + ?Sized),
+        hashes: impl Fn() -> I,
+    ) -> Result<Self, td_alloc::Error> {
+        let (count, bytes) = hashes()
+            .try_fold((0usize, 0usize), |(n, len), hash| {
+                Some((n.checked_add(1)?, len.checked_add(hash.len())?))
+            })
+            .ok_or(td_alloc::Error)?;
+        let mut ends = td_alloc::with_capacity_in(admission, count)?;
+        let mut text = String::new();
+        td_alloc::reserve_string_in(admission, &mut text, bytes)?;
+        for hash in hashes() {
+            td_alloc::push_str_in(admission, &mut text, hash)?;
+            td_alloc::push_in(admission, &mut ends, text.len())?;
+        }
+        Ok(Self { text, ends })
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.ends.iter().scan(0, |start, &end| {
+            let hash = self.text.get(*start..end)?;
+            *start = end;
+            Some(hash)
+        })
+    }
+}
+
 pub enum BackendCommand {
     FetchAllFeeds,
     FetchFeed { url: String },
     MarkRead { hash: String, read: bool, id: u64 },
-    MarkFeedRead { hashes: Vec<String> },
+    MarkFeedRead { hashes: ArticleSelection },
     Shutdown,
 }
 
@@ -107,7 +142,7 @@ fn backend_loop(
                     let _ = resp_tx.send(BackendResponse::ArticleMutation { hash, id, result });
                 }
                 BackendCommand::MarkFeedRead { hashes } => {
-                    let result = cache.mark_read(hashes, true).map(|_| ());
+                    let result = cache.mark_read(hashes.iter(), true).map(|_| ());
                     let _ = resp_tx.send(BackendResponse::FeedMarkedRead { result });
                 }
                 BackendCommand::Shutdown => break,
