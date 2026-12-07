@@ -1743,15 +1743,22 @@ fn the_production_source_and_raw_boundary_are_closed() {
         ("grant_views::publish(Kind::Sandbox, name, uid)?", 1),
         ("grant_views::publish(", 1),
         (
-            "grant_views::publish_plan(uid, || self.instances.union(uid))",
-            2,
+            "grant_views::publish_plan(uid, || self.instances.union(self.admission, uid))",
+            1,
+        ),
+        (
+            "grant_views::publish_plan(uid, || self.instances.union(self.cleanup, uid))",
+            1,
         ),
         ("application::admit(", 4),
         ("&application::PREPARE_SANDBOX", 2),
         ("&application::ALLOCATE_SANDBOX", 1),
         ("&application::PREPARE_WORKSPACE", 2),
         ("&application::ALLOCATE_WORKSPACE", 1),
-        (".open(pinned(&directory, \"cgroup.kill\"))", 1),
+        (
+            ".open(fd_entry(\n            &directory,\n            Some(\"cgroup.kill\".as_ref()),",
+            1,
+        ),
         ("std::thread::sleep(STOP_POLL)", 2),
         ("crate::sys::channel_open(monitor)", 1),
         ("grant_requests::perform(", 1),
@@ -1771,7 +1778,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     // process; a failed instance's account is prepared again; a launch's
     // hold and spec are given back by a guard, a panic included.
     assert!(workspace.contains(
-        "    let launch = Exec::parse(&admission, arguments)?;\n    require_form(&accounts::load()?, &launch)?;\n    application::check_process(&admission, launch.uid)?;\n"
+        "    let launch = Exec::parse(&admission, arguments)?;\n    require_form(&admission, &accounts::load()?, &launch)?;\n    application::check_process(&admission, launch.uid)?;\n"
     ));
     assert!(workspace.contains(
         "            self.release_views(prepared.uid, id);\n            if failed {\n                self.instances.forget(prepared.uid);\n            }\n"
@@ -1786,7 +1793,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     // launch, checks what the human can mend before its answer, and never
     // leaves its accept loop over a failed accept.
     assert!(workspace.contains(
-        "                let admission = allocation::Alloc::UNLIMITED;\n                let root = Root {\n                    admission: &admission,\n                    instances: &active.instances,\n                };\n                handle(&admission, stream, id, &active, &root);\n"
+        "                let admission = allocation::Alloc::UNLIMITED;\n                let cleanup = allocation::Alloc::UNLIMITED;\n                let root = Root {\n                    admission: &admission,\n                    cleanup: &cleanup,\n                    instances: &active.instances,\n                };\n                handle(&admission, stream, id, &active, &root);\n"
     ));
     assert_eq!(workspace.matches(" handle(").count(), 2);
     let prepare = workspace
@@ -1797,11 +1804,11 @@ fn the_production_source_and_raw_boundary_are_closed() {
         .unwrap();
     let at = |needle: &str| prepare.find(needle).unwrap();
     assert!(
-        at("account_uid(&accounts::load()?, Kind::Sandbox, name)?;")
-            < at("require_runtime(Path::new(flathub_app::RUNTIME_STORE), launch.runtime)?;")
+        at("account_uid(self.admission, &accounts::load()?, Kind::Sandbox, name)?;")
+            < at("require_runtime(\n            self.admission,\n            Path::new(flathub_app::RUNTIME_STORE),\n            launch.runtime,\n        )?;")
             && at("require_runtime(") < at("application::admit(")
             && at("application::admit(") < at("grant_views::publish(")
-            && at("grant_views::publish(") < at("specs().write(uid, id, &text)?")
+            && at("grant_views::publish(") < at("specs().write(self.admission, uid, id, &text)?")
     );
     // A slot's instance: its own row, its runtime, its account prepared
     // once a boot, its plan held, then its views and spec; a refusal
@@ -1812,8 +1819,8 @@ fn the_production_source_and_raw_boundary_are_closed() {
         .unwrap();
     let at = |needle: &str| instance.find(needle).unwrap();
     assert!(
-        at("account_uid(&accounts::load()?, Kind::Workspace, slot)?;")
-            < at("require_runtime(Path::new(flathub_app::RUNTIME_STORE), instance.runtime)?;")
+        at("account_uid(self.admission, &accounts::load()?, Kind::Workspace, slot)?;")
+            < at("require_runtime(\n            self.admission,\n            Path::new(flathub_app::RUNTIME_STORE),\n            instance.runtime,\n        )?;")
             && at("require_runtime(") < at("self.instances.prepare_once(self.admission, uid, ||")
             && at("prepare_once(")
                 < at(
@@ -1916,7 +1923,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
 const RAW_FINGERPRINT: u64 = 0xb64878d738ec4031;
 const GRANT_REQUESTS_FINGERPRINT: u64 = 0x0a84daa75dd3b10d;
 const GRANT_VIEWS_FINGERPRINT: u64 = 0x48b5bc7296ae3585;
-const WORKSPACE_FINGERPRINT: u64 = 0xb54f233ddc8bf6c6;
+const WORKSPACE_FINGERPRINT: u64 = 0x4cf8283605fe9889;
 const APPLICATION_FINGERPRINT: u64 = 0x8b0b30cff8029349;
 
 fn fingerprint(source: &str) -> u64 {
@@ -1932,7 +1939,7 @@ const SHARED_HOSTNAME_FINGERPRINT: u64 = 0x49026f28c1db76ec;
 const CACHE_FINGERPRINT: u64 = 0x1277edf9e370582f;
 const SOFTWARE_FINGERPRINT: u64 = 0xb3deca42b5387c8f;
 const LAUNCH_FINGERPRINT: u64 = 0xe3acf291e69d652d;
-const MAIN_FINGERPRINT: u64 = 0xfb2e781617f01e30;
+const MAIN_FINGERPRINT: u64 = 0x702590bdc517daf0;
 const STDERR_TAIL_FINGERPRINT: u64 = 0xd960c2ecd7449657;
 const SESSION_FINGERPRINT: u64 = 0xe4313758133907a5;
 

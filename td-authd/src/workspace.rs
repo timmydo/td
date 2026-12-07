@@ -13,7 +13,6 @@ use crate::application;
 use crate::flathub_app;
 use crate::grant_requests::{self, Failed, Written};
 use crate::grant_views;
-use crate::portal_files::pinned;
 use crate::primary_account;
 use crate::stderr_tail;
 use crate::workload_accounts::{
@@ -21,7 +20,7 @@ use crate::workload_accounts::{
     WORKSPACE_SPECS,
 };
 use crate::workload_grants::{self, Access, Directory, Network, Role};
-use crate::{allocation, message, owned, refused, text};
+use crate::{allocation, refused};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -945,10 +944,17 @@ fn spec_line<'a>(
         })
 }
 
-/// `base` joined with the relative `name`, as `Path::join` joins them, in
-/// fallibly grown storage.
-fn joined(base: &Path, name: &OsStr) -> Result<PathBuf, String> {
-    joined_in(&allocation::ScopedReservations, base, name)
+fn home_path(kind: Kind, uid: u32, storage: &mut [u8; 64]) -> Result<&Path, String> {
+    kind.format_home(uid, |args| allocation::format_into(storage, args))
+        .map(Path::new)
+        .map_err(|_| String::new())
+}
+
+fn request_text(
+    admission: &dyn allocation::Reservations,
+    args: fmt::Arguments<'_>,
+) -> Result<String, String> {
+    allocation::format_in(admission, args).map_err(|_| String::new())
 }
 
 fn joined_in(
@@ -958,9 +964,12 @@ fn joined_in(
 ) -> Result<PathBuf, String> {
     let (base, name) = (base.as_os_str().as_bytes(), name.as_bytes());
     let slash = !base.is_empty() && !base.ends_with(b"/");
-    let mut bytes =
-        allocation::with_capacity_in(admission, base.len() + usize::from(slash) + name.len())
-            .map_err(refused)?;
+    let length = base
+        .len()
+        .checked_add(usize::from(slash))
+        .and_then(|n| n.checked_add(name.len()))
+        .ok_or_else(String::new)?;
+    let mut bytes = allocation::with_capacity_in(admission, length).map_err(refused)?;
     allocation::extend_from_slice_in(admission, &mut bytes, base).map_err(refused)?;
     if slash {
         allocation::push_in(admission, &mut bytes, b'/').map_err(refused)?;
@@ -969,45 +978,63 @@ fn joined_in(
     Ok(PathBuf::from(OsString::from_vec(bytes)))
 }
 
-/// `/proc/self/fd/FD` for an open `file`.
-fn fd_path(file: &impl AsRawFd) -> Result<PathBuf, String> {
-    text(format_args!("/proc/self/fd/{}", file.as_raw_fd())).map(PathBuf::from)
-}
-
 /// Launch `id`'s spec for `uid` below root's spec tree: in the account's
 /// directory there, root's, of the account's group, exactly mode 0710, so
 /// td-jail reaches its spec without listing.
-fn spec_path(uid: u32, id: u64) -> Result<PathBuf, String> {
-    specs().spec(uid, id)
+fn spec_path(
+    admission: &dyn allocation::Reservations,
+    uid: u32,
+    id: u64,
+) -> Result<PathBuf, String> {
+    specs().spec(admission, uid, id)
 }
 
 impl SpecTree<'_> {
-    fn spec(&self, uid: u32, id: u64) -> Result<PathBuf, String> {
-        let account = joined(self.root, text(format_args!("{uid}"))?.as_ref())?;
-        joined(&account, text(format_args!("{id}"))?.as_ref())
+    fn spec(
+        &self,
+        admission: &dyn allocation::Reservations,
+        uid: u32,
+        id: u64,
+    ) -> Result<PathBuf, String> {
+        let mut digits = [0; 32];
+        let suffix = allocation::format_into(&mut digits, format_args!("{uid}/{id}"))
+            .map_err(|_| String::new())?;
+        joined_in(admission, self.root, suffix.as_ref())
     }
 
     /// Writes `text` as launch `id`'s spec for `uid`: a new single-link
     /// file, the tree owner's and the account's group's, mode 0640,
     /// removed again when any step after its creation fails.
-    fn write(&self, uid: u32, id: u64, text: &str) -> Result<PathBuf, String> {
-        let path = self.spec(uid, id)?;
-        let root = owned_directory(self.root, self.owner)?;
+    fn write(
+        &self,
+        admission: &dyn allocation::Reservations,
+        uid: u32,
+        id: u64,
+        text: &str,
+    ) -> Result<PathBuf, String> {
+        let path = self.spec(admission, uid, id)?;
+        let root = owned_directory(admission, self.root, self.owner)?;
         let directory = grant_views::account_directory_of(&root, uid, self.owner.0)?;
-        let name = crate::text(format_args!("{id}"))?;
+        let mut digits = [0; 20];
+        let name = allocation::format_into(&mut digits, format_args!("{id}"))
+            .map_err(|_| String::new())?;
+        let mut storage = [0; 64];
+        let pinned = fd_entry(&directory, Some(name.as_ref()), &mut storage)?;
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .custom_flags(O_NOFOLLOW)
-            .open(pinned(&directory, &name))
-            .map_err(|e| message(format_args!("create the workspace spec: {e}")))?;
+            .open(pinned)
+            .map_err(|e| {
+                request_message(admission, format_args!("create the workspace spec: {e}"))
+            })?;
         let written = std::os::unix::fs::fchown(&file, Some(self.owner.0), Some(uid))
             .and_then(|()| file.set_permissions(fs::Permissions::from_mode(0o640)))
             .and_then(|()| file.write_all(text.as_bytes()))
-            .map_err(|e| message(format_args!("write the workspace spec: {e}")));
+            .map_err(|e| request_message(admission, format_args!("write the workspace spec: {e}")));
         if let Err(why) = written {
-            let _ = fs::remove_file(pinned(&directory, &name));
+            let _ = fs::remove_file(pinned);
             return Err(why);
         }
         Ok(path)
@@ -1017,41 +1044,58 @@ impl SpecTree<'_> {
     /// since every jail ends with the service that started it. It and
     /// every directory on its way from `base` are the owner's, with no
     /// other writer; the tree is exactly mode 0755.
-    fn prepare(&self) -> Result<(), String> {
-        let parent = self.root.parent().ok_or("the spec tree has no parent")?;
-        ensure_parents(self.base, parent, self.owner)?;
+    fn prepare(&self, admission: &dyn allocation::Reservations) -> Result<(), String> {
+        let parent = self
+            .root
+            .parent()
+            .ok_or_else(|| request_message(admission, "the spec tree has no parent"))?;
+        ensure_parents(admission, self.base, parent, self.owner)?;
         match fs::remove_dir_all(self.root) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(message(format_args!("clear the workspace spec tree: {e}"))),
+            Err(e) => {
+                return Err(request_message(
+                    admission,
+                    format_args!("clear the workspace spec tree: {e}"),
+                ))
+            }
         }
         fs::DirBuilder::new()
             .mode(0o755)
             .create(self.root)
-            .map_err(|e| message(format_args!("create the workspace spec tree: {e}")))?;
-        let tree = owned_directory(self.root, self.owner)?;
+            .map_err(|e| {
+                request_message(
+                    admission,
+                    format_args!("create the workspace spec tree: {e}"),
+                )
+            })?;
+        let tree = owned_directory(admission, self.root, self.owner)?;
         tree.set_permissions(fs::Permissions::from_mode(0o755))
-            .map_err(|e| message(format_args!("{e}")))
+            .map_err(|e| request_io(admission, e))
     }
 }
 
 /// The directory at `path`, reached without following a link at its last
 /// name, `owner`'s, with no other writer.
-fn owned_directory(path: &Path, owner: (u32, u32)) -> Result<fs::File, String> {
+fn owned_directory(
+    admission: &dyn allocation::Reservations,
+    path: &Path,
+    owner: (u32, u32),
+) -> Result<fs::File, String> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_DIRECTORY)
         .open(path)
-        .map_err(|e| message(format_args!("open {}: {e}", path.display())))?;
-    let metadata = file.metadata().map_err(|e| message(format_args!("{e}")))?;
+        .map_err(|e| request_message(admission, format_args!("open {}: {e}", path.display())))?;
+    let metadata = file.metadata().map_err(|e| request_io(admission, e))?;
     if !metadata.is_dir()
         || (metadata.uid(), metadata.gid()) != owner
         || metadata.mode() & 0o022 != 0
     {
-        return Err(message(format_args!(
-            "workspace spec tree {} is not root's alone",
-            path.display()
-        )));
+        return Err(request_message(
+            admission,
+            format_args!("workspace spec tree {} is not root's alone", path.display()),
+        ));
     }
     Ok(file)
 }
@@ -1059,9 +1103,17 @@ fn owned_directory(path: &Path, owner: (u32, u32)) -> Result<fs::File, String> {
 /// Every directory from `base` down to `through`, made when absent as the
 /// other intakes make theirs, `owner`'s with no other writer: `/run`,
 /// `/run/td-authd` and the primary human's directory below it.
-fn ensure_parents(base: &Path, through: &Path, owner: (u32, u32)) -> Result<(), String> {
+fn ensure_parents(
+    admission: &dyn allocation::Reservations,
+    base: &Path,
+    through: &Path,
+    owner: (u32, u32),
+) -> Result<(), String> {
     if !through.starts_with(base) {
-        return Err("the workspace intake lies outside its base".into());
+        return Err(request_message(
+            admission,
+            "the workspace intake lies outside its base",
+        ));
     }
     // From `base` down: the ancestors below `through`'s depth counted
     // first, each one taken again by its depth, so nothing is collected.
@@ -1076,17 +1128,20 @@ fn ensure_parents(base: &Path, through: &Path, owner: (u32, u32)) -> Result<(), 
         match fs::DirBuilder::new().mode(0o755).create(path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(message(format_args!("{e}"))),
+            Err(e) => return Err(request_io(admission, e)),
         }
-        let metadata = fs::symlink_metadata(path).map_err(|e| message(format_args!("{e}")))?;
+        let metadata = fs::symlink_metadata(path).map_err(|e| request_io(admission, e))?;
         if !metadata.is_dir()
             || (metadata.uid(), metadata.gid()) != owner
             || metadata.mode() & 0o7022 != 0
         {
-            return Err(message(format_args!(
-                "workspace intake directory {} is not protected",
-                path.display()
-            )));
+            return Err(request_message(
+                admission,
+                format_args!(
+                    "workspace intake directory {} is not protected",
+                    path.display()
+                ),
+            ));
         }
     }
     Ok(())
@@ -1097,20 +1152,31 @@ fn ensure_parents(base: &Path, through: &Path, owner: (u32, u32)) -> Result<(), 
 /// remains the authority; this only refuses, before the answer, what the
 /// human can mend, since a failure after it reaches only root's log.
 /// `native-glibc` is td's own glibc and installs nothing.
-fn require_runtime(store: &Path, runtime: Option<&str>) -> Result<(), String> {
+fn require_runtime(
+    admission: &dyn allocation::Reservations,
+    store: &Path,
+    runtime: Option<&str>,
+) -> Result<(), String> {
     let Some(runtime) = runtime.filter(|runtime| *runtime != flathub_app::NATIVE_GLIBC) else {
         return Ok(());
     };
-    let current = joined(
-        &joined(store, runtime.as_ref())?,
-        flathub_app::CURRENT.as_ref(),
-    )?;
+    let mut storage = [0; 128];
+    let suffix = allocation::format_into(
+        &mut storage,
+        format_args!("{runtime}/{}", flathub_app::CURRENT),
+    )
+    .map_err(|_| String::new())?;
+    let current = joined_in(admission, store, suffix.as_ref())?;
     match fs::symlink_metadata(current) {
         Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(message(format_args!(
-            "the runtime {runtime} is not installed; install it in td-software"
-        ))),
-        Err(e) => Err(message(format_args!("inspect the runtime {runtime}: {e}"))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(request_message(
+            admission,
+            format_args!("the runtime {runtime} is not installed; install it in td-software"),
+        )),
+        Err(e) => Err(request_message(
+            admission,
+            format_args!("inspect the runtime {runtime}: {e}"),
+        )),
     }
 }
 
@@ -1183,14 +1249,18 @@ impl Exec {
     ) -> Result<Self, String> {
         const USAGE: &str = "workspace-exec requires UID LAUNCHER SPEC [MODE TERM] -- WORD...";
         let [uid, launcher, spec, rest @ ..] = arguments else {
-            return Err(USAGE.into());
+            return Err(request_message(admission, USAGE));
         };
         let (relay, separator, command) = match rest {
             [separator, command @ ..] if separator == "--" => (None, separator, command),
             [mode, term, separator, command @ ..] => {
-                let mode = Mode::parse(mode).ok_or("invalid workspace relay mode")?;
+                let mode = Mode::parse(mode)
+                    .ok_or_else(|| request_message(admission, "invalid workspace relay mode"))?;
                 if !valid_term(term) {
-                    return Err("invalid workspace terminal type".into());
+                    return Err(request_message(
+                        admission,
+                        "invalid workspace terminal type",
+                    ));
                 }
                 (
                     Some((
@@ -1201,14 +1271,14 @@ impl Exec {
                     command,
                 )
             }
-            _ => return Err(USAGE.into()),
+            _ => return Err(request_message(admission, USAGE)),
         };
         let uid = application::workload_uid_in(admission, uid)?;
         let launcher = launcher
             .parse::<u32>()
             .ok()
             .filter(|pid| *pid > 0 && canonical_decimal(launcher))
-            .ok_or("invalid workspace launcher")?;
+            .ok_or_else(|| request_message(admission, "invalid workspace launcher"))?;
         let id = spec
             .strip_prefix(WORKSPACE_SPECS)
             .and_then(|rest| rest.strip_prefix('/'))
@@ -1217,18 +1287,23 @@ impl Exec {
                 canonical_decimal(account) && account.parse::<u32>().is_ok_and(|n| n == uid)
             })
             .and_then(|(_, id)| id.parse::<u64>().ok().filter(|_| canonical_decimal(id)))
-            .ok_or("the workspace spec is not root's for this account")?;
+            .ok_or_else(|| {
+                request_message(
+                    admission,
+                    "the workspace spec is not root's for this account",
+                )
+            })?;
         if separator != "--"
             || command.first().is_none_or(String::is_empty)
             || command.len() > MAX_ARGUMENTS
             || command.iter().any(|word| word.contains('\0'))
         {
-            return Err("invalid workspace command".into());
+            return Err(request_message(admission, "invalid workspace command"));
         }
         Ok(Self {
             uid,
             launcher,
-            spec: spec_path(uid, id)?,
+            spec: spec_path(admission, uid, id)?,
             relay,
             command: copied(admission, command)?,
         })
@@ -1253,28 +1328,35 @@ impl Exec {
 pub(crate) fn exec(arguments: &[String]) -> Result<(), String> {
     let admission = allocation::Alloc::UNLIMITED;
     let launch = Exec::parse(&admission, arguments)?;
-    require_form(&accounts::load()?, &launch)?;
+    require_form(&admission, &accounts::load()?, &launch)?;
     application::check_process(&admission, launch.uid)?;
-    Err(message(format_args!(
-        "exec td-jail: {}",
-        launch.jail().exec()
-    )))
+    Err(request_message(
+        &admission,
+        format_args!("exec td-jail: {}", launch.jail().exec()),
+    ))
 }
 
 /// A relay is a sandbox's, and only a workspace slot's instance has none:
 /// `launch`'s uid must be a ledger row of the kind its form names.
-fn require_form(ledger: &accounts::Ledger, launch: &Exec) -> Result<(), String> {
+fn require_form(
+    admission: &dyn allocation::Reservations,
+    ledger: &accounts::Ledger,
+    launch: &Exec,
+) -> Result<(), String> {
     let kind = match launch.relay {
         Some(_) => Kind::Sandbox,
         None => Kind::Workspace,
     };
     match ledger.name(kind, launch.uid) {
         Some(_) => Ok(()),
-        None => Err(message(format_args!(
-            "workspace-exec's form is a {}'s, and {} is none",
-            kind.as_str(),
-            launch.uid
-        ))),
+        None => Err(request_message(
+            admission,
+            format_args!(
+                "workspace-exec's form is a {}'s, and {} is none",
+                kind.as_str(),
+                launch.uid
+            ),
+        )),
     }
 }
 
@@ -1522,27 +1604,31 @@ fn empty_pass(
 /// The account `uid`'s home, opened by root without following a link and
 /// required to be the account's: root reads only its top-level listing
 /// and one fixed name in it, and walks nothing.
-fn owned_home(home: &Path, uid: u32) -> Result<fs::File, String> {
+fn owned_home(
+    admission: &dyn allocation::Reservations,
+    home: &Path,
+    uid: u32,
+) -> Result<fs::File, String> {
     let directory = OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_DIRECTORY)
         .open(home)
-        .map_err(|e| message(format_args!("open {}: {e}", home.display())))?;
+        .map_err(|e| request_message(admission, format_args!("open {}: {e}", home.display())))?;
     let owner = directory
         .metadata()
-        .map_err(|e| message(format_args!("{e}")))?
+        .map_err(|e| request_io(admission, e))?
         .uid();
     if owner != uid {
-        return Err(message(format_args!(
-            "{} is not the account's",
-            home.display()
-        )));
+        return Err(request_message(
+            admission,
+            format_args!("{} is not the account's", home.display()),
+        ));
     }
     Ok(directory)
 }
 
-fn mark_path(directory: &fs::File) -> Result<PathBuf, String> {
-    joined(&fd_path(directory)?, DELETED_MARK.as_ref())
+fn mark_path<'a>(directory: &fs::File, storage: &'a mut [u8]) -> Result<&'a Path, String> {
+    fd_entry(directory, Some(DELETED_MARK.as_ref()), storage)
 }
 
 /// Whether `path` is root's deletion mark: a regular file `marker`, root
@@ -1552,20 +1638,31 @@ fn is_mark(path: &Path, marker: u32) -> bool {
 }
 
 /// Whether the account `uid`'s home bears the deletion mark `marker` made.
-fn marked(home: &Path, uid: u32, marker: u32) -> Result<bool, String> {
-    Ok(is_mark(&mark_path(&owned_home(home, uid)?)?, marker))
+fn marked(
+    admission: &dyn allocation::Reservations,
+    home: &Path,
+    uid: u32,
+    marker: u32,
+) -> Result<bool, String> {
+    let directory = owned_home(admission, home, uid)?;
+    Ok(is_mark(mark_path(&directory, &mut [0; 64])?, marker))
 }
 
 /// Whether the account `uid`'s home holds anything but the deletion mark,
 /// from its top-level listing alone.
-fn holds_files(home: &Path, uid: u32, marker: u32) -> Result<bool, String> {
-    let directory = owned_home(home, uid)?;
-    let listing = fd_path(&directory)?;
-    for entry in
-        fs::read_dir(&listing).map_err(|e| message(format_args!("list {}: {e}", home.display())))?
+fn holds_files(
+    admission: &dyn allocation::Reservations,
+    home: &Path,
+    uid: u32,
+    marker: u32,
+) -> Result<bool, String> {
+    let directory = owned_home(admission, home, uid)?;
+    let mut storage = [0; 64];
+    for entry in fs::read_dir(fd_entry(&directory, None, &mut storage)?)
+        .map_err(|e| request_message(admission, format_args!("list {}: {e}", home.display())))?
     {
-        let name = entry.map_err(|e| message(format_args!("{e}")))?.file_name();
-        if name != DELETED_MARK || !is_mark(&joined(&listing, &name)?, marker) {
+        let name = entry.map_err(|e| request_io(admission, e))?.file_name();
+        if name != DELETED_MARK || !is_mark(mark_path(&directory, &mut storage)?, marker) {
             return Ok(true);
         }
     }
@@ -1574,83 +1671,117 @@ fn holds_files(home: &Path, uid: u32, marker: u32) -> Result<bool, String> {
 
 /// Marks the emptied home of the deleted account `uid`: a new file, never
 /// one followed through a link.
-fn mark_deleted(home: &Path, uid: u32, marker: u32) -> Result<(), String> {
-    let directory = owned_home(home, uid)?;
-    let path = mark_path(&directory)?;
+fn mark_deleted(
+    admission: &dyn allocation::Reservations,
+    home: &Path,
+    uid: u32,
+    marker: u32,
+) -> Result<(), String> {
+    let directory = owned_home(admission, home, uid)?;
+    let mut storage = [0; 64];
+    let path = mark_path(&directory, &mut storage)?;
     match OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o400)
         .custom_flags(O_NOFOLLOW)
-        .open(&path)
+        .open(path)
     {
-        Ok(file) => file.sync_all().map_err(|e| message(format_args!("{e}")))?,
+        Ok(file) => file.sync_all().map_err(|e| request_io(admission, e))?,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => {
-            return Err(message(format_args!(
-                "mark {} deleted: {e}",
-                home.display()
-            )))
+            return Err(request_message(
+                admission,
+                format_args!("mark {} deleted: {e}", home.display()),
+            ))
         }
     }
-    if !is_mark(&path, marker) {
-        return Err(message(format_args!(
-            "{} holds something in place of root's mark",
-            home.display()
-        )));
+    if !is_mark(path, marker) {
+        return Err(request_message(
+            admission,
+            format_args!("{} holds something in place of root's mark", home.display()),
+        ));
     }
     Ok(())
 }
 
 /// Takes root's mark from the home of the account `uid` created again.
-fn unmark(home: &Path, uid: u32, marker: u32) -> Result<(), String> {
-    let directory = owned_home(home, uid)?;
-    let path = mark_path(&directory)?;
-    if is_mark(&path, marker) {
-        fs::remove_file(&path)
-            .map_err(|e| message(format_args!("unmark {}: {e}", home.display())))?;
+fn unmark(
+    admission: &dyn allocation::Reservations,
+    home: &Path,
+    uid: u32,
+    marker: u32,
+) -> Result<(), String> {
+    let directory = owned_home(admission, home, uid)?;
+    let mut storage = [0; 64];
+    let path = mark_path(&directory, &mut storage)?;
+    if is_mark(path, marker) {
+        fs::remove_file(path).map_err(|e| {
+            request_message(admission, format_args!("unmark {}: {e}", home.display()))
+        })?;
     }
     Ok(())
 }
 
 /// Inspect only the top-level listings. Before firstboot opens the parent
 /// to the account, it can still be creating or handing over the children.
-fn scratch_holds(state: &Path, uid: u32, root: u32) -> Result<bool, String> {
-    let trees = joined(state, accounts::SCRATCH.as_ref())?;
-    let tree = joined(&trees, text(format_args!("{uid}"))?.as_ref())?;
-    let owner = match fs::symlink_metadata(&tree) {
-        Ok(metadata) => metadata,
+fn scratch_holds(
+    admission: &dyn allocation::Reservations,
+    state: &Path,
+    uid: u32,
+    root: u32,
+) -> Result<bool, String> {
+    let mut storage = [0; 64];
+    let suffix = allocation::format_into(&mut storage, format_args!("{}/{uid}", accounts::SCRATCH))
+        .map_err(|_| String::new())?;
+    let tree = joined_in(admission, state, suffix.as_ref())?;
+    let parent = match OpenOptions::new()
+        .read(true)
+        .custom_flags(O_PATH | O_NOFOLLOW)
+        .open(&tree)
+    {
+        Ok(parent) => parent,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(message(format_args!("inspect {}: {e}", tree.display()))),
+        Err(e) => {
+            return Err(request_message(
+                admission,
+                format_args!("inspect {}: {e}", tree.display()),
+            ))
+        }
     };
+    let owner = parent.metadata().map_err(|e| request_io(admission, e))?;
     if !owner.is_dir() || owner.uid() != root || owner.mode() & 0o7777 & !0o710 != 0 {
-        return Err("invalid scratch parent".into());
+        return Err(request_message(admission, "invalid scratch parent"));
     }
     let unpublished = owner.mode() & 0o010 == 0;
     for name in accounts::SCRATCH_NAMES {
-        let path = joined(&tree, name.as_ref())?;
+        let path = fd_entry(&parent, Some(name.as_ref()), &mut storage)?;
         let directory = match OpenOptions::new()
             .read(true)
             .custom_flags(O_NOFOLLOW | O_DIRECTORY)
-            .open(&path)
+            .open(path)
         {
             Ok(directory) => directory,
             Err(e) if unpublished && e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(message(format_args!("open {}: {e}", path.display()))),
+            Err(e) => {
+                return Err(request_message(
+                    admission,
+                    format_args!("open {}: {e}", path.display()),
+                ))
+            }
         };
-        let metadata = directory
-            .metadata()
-            .map_err(|e| message(format_args!("{e}")))?;
+        let metadata = directory.metadata().map_err(|e| request_io(admission, e))?;
         if metadata.uid() != uid
             && !(unpublished && metadata.uid() == root && metadata.mode() & 0o7777 & !0o700 == 0)
         {
-            return Err(message(format_args!(
-                "invalid scratch directory {}",
-                path.display()
-            )));
+            return Err(request_message(
+                admission,
+                format_args!("invalid scratch directory {}", path.display()),
+            ));
         }
-        let mut listing = fs::read_dir(fd_path(&directory)?)
-            .map_err(|e| message(format_args!("list {}: {e}", path.display())))?;
+        let mut listing = fs::read_dir(fd_entry(&directory, None, &mut [0; 32])?).map_err(|e| {
+            request_message(admission, format_args!("list {}: {e}", path.display()))
+        })?;
         if listing.next().is_some() {
             return Ok(true);
         }
@@ -1661,9 +1792,20 @@ fn scratch_holds(state: &Path, uid: u32, root: u32) -> Result<bool, String> {
 /// The account `uid`'s delegation below the unified hierarchy at
 /// `cgroups`, opened without following a link; none when it is absent,
 /// as before a boot's first launch or preparation.
-fn delegation_of(cgroups: &Path, uid: u32) -> Result<Option<fs::File>, String> {
-    let name = accounts::delegation(uid).ok_or("the account has no delegation")?;
-    let path = joined(cgroups, text(format_args!("{name}"))?.as_ref())?;
+fn delegation_of(
+    admission: &dyn allocation::Reservations,
+    cgroups: &Path,
+    uid: u32,
+) -> Result<Option<fs::File>, String> {
+    let name = accounts::delegation(uid)
+        .ok_or_else(|| request_message(admission, "the account has no delegation"))?;
+    let path = joined_in(
+        admission,
+        cgroups,
+        allocation::format_into(&mut [0; 32], format_args!("{name}"))
+            .map_err(|_| String::new())?
+            .as_ref(),
+    )?;
     match OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_DIRECTORY)
@@ -1671,33 +1813,50 @@ fn delegation_of(cgroups: &Path, uid: u32) -> Result<Option<fs::File>, String> {
     {
         Ok(directory) => Ok(Some(directory)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(message(format_args!("open {}: {e}", path.display()))),
+        Err(e) => Err(request_message(
+            admission,
+            format_args!("open {}: {e}", path.display()),
+        )),
     }
 }
 
 /// Whether the delegation `directory` holds a process, below it included,
 /// by its `cgroup.events`.
-fn populated(directory: &fs::File) -> Result<bool, String> {
+fn populated(
+    admission: &dyn allocation::Reservations,
+    directory: &fs::File,
+) -> Result<bool, String> {
     let mut events = [0u8; MAX_EVENTS as usize];
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW)
-        .open(pinned(directory, "cgroup.events"))
-        .map_err(|e| message(format_args!("open the delegation's events: {e}")))?;
+        .open(fd_entry(
+            directory,
+            Some("cgroup.events".as_ref()),
+            &mut [0; 64],
+        )?)
+        .map_err(|e| {
+            request_message(admission, format_args!("open the delegation's events: {e}"))
+        })?;
     let mut filled = 0;
     while let Some(free) = events.get_mut(filled..).filter(|free| !free.is_empty()) {
         match file.read(free) {
             Ok(0) => break,
             Ok(count) => filled += count,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(message(format_args!("read the delegation's events: {e}"))),
+            Err(e) => {
+                return Err(request_message(
+                    admission,
+                    format_args!("read the delegation's events: {e}"),
+                ))
+            }
         }
     }
     let read = events.get(..filled).unwrap_or_default();
     read.split(|byte| *byte == b'\n')
         .find_map(|line| line.strip_prefix(b"populated "))
         .map(|value| value == b"1")
-        .ok_or_else(|| "the delegation's events name no population".into())
+        .ok_or_else(|| request_message(admission, "the delegation's events name no population"))
 }
 
 /// Ends every process of the account `uid`'s delegation below `cgroups`,
@@ -1705,25 +1864,37 @@ fn populated(directory: &fs::File) -> Result<bool, String> {
 /// none: through the delegation's `cgroup.kill`, root's, which the account
 /// cannot escape, since it can move no process out of its delegation. An
 /// absent or empty delegation has nothing to end.
-fn end_processes(cgroups: &Path, uid: u32, deadline: Duration) -> Result<(), String> {
-    let Some(directory) = delegation_of(cgroups, uid)? else {
+fn end_processes(
+    admission: &dyn allocation::Reservations,
+    cgroups: &Path,
+    uid: u32,
+    deadline: Duration,
+) -> Result<(), String> {
+    let Some(directory) = delegation_of(admission, cgroups, uid)? else {
         return Ok(());
     };
-    if !populated(&directory)? {
+    if !populated(admission, &directory)? {
         return Ok(());
     }
     OpenOptions::new()
         .write(true)
         .custom_flags(O_NOFOLLOW)
-        .open(pinned(&directory, "cgroup.kill"))
+        .open(fd_entry(
+            &directory,
+            Some("cgroup.kill".as_ref()),
+            &mut [0; 64],
+        )?)
         .and_then(|mut kill| kill.write_all(b"1"))
-        .map_err(|e| message(format_args!("kill the account's processes: {e}")))?;
+        .map_err(|e| {
+            request_message(admission, format_args!("kill the account's processes: {e}"))
+        })?;
     let until = Instant::now() + deadline;
-    while populated(&directory)? {
+    while populated(admission, &directory)? {
         if Instant::now() >= until {
-            return Err(message(format_args!(
-                "the account's processes did not end within {deadline:?}; try again"
-            )));
+            return Err(request_message(
+                admission,
+                format_args!("the account's processes did not end within {deadline:?}; try again"),
+            ));
         }
         std::thread::sleep(STOP_POLL);
     }
@@ -1744,10 +1915,18 @@ struct State {
 /// The uid of the `kind` account `name`'s ledger row: of that kind alone,
 /// never an application's or another kind's of the same name, and never
 /// one this adds.
-fn account_uid(ledger: &accounts::Ledger, kind: Kind, name: &str) -> Result<u32, String> {
-    ledger
-        .uid_of(kind, name)
-        .ok_or_else(|| message(format_args!("{} {name} has no account", kind.as_str())))
+fn account_uid(
+    admission: &dyn allocation::Reservations,
+    ledger: &accounts::Ledger,
+    kind: Kind,
+    name: &str,
+) -> Result<u32, String> {
+    ledger.uid_of(kind, name).ok_or_else(|| {
+        request_message(
+            admission,
+            format_args!("{} {name} has no account", kind.as_str()),
+        )
+    })
 }
 
 /// A launch prepared for its account.
@@ -1775,22 +1954,36 @@ impl Drop for Prepared {
 struct KvmNode(PathBuf);
 
 impl KvmNode {
-    fn create(spec: &Path, uid: u32) -> Result<Self, String> {
-        let host = fs::symlink_metadata(accounts::KVM_DEVICE)
-            .map_err(|e| message(format_args!("sandbox KVM requires /dev/kvm: {e}")))?;
+    fn create(
+        admission: &dyn allocation::Reservations,
+        spec: &Path,
+        uid: u32,
+    ) -> Result<Self, String> {
+        let host = fs::symlink_metadata(accounts::KVM_DEVICE).map_err(|e| {
+            request_message(
+                admission,
+                format_args!("sandbox KVM requires /dev/kvm: {e}"),
+            )
+        })?;
         if !host.file_type().is_char_device()
             || host.rdev() != accounts::KVM_RDEV
             || (host.uid(), host.gid(), host.mode() & 0o7777) != (0, primary_account::UID, 0o660)
         {
-            return Err(message(format_args!(
-                "sandbox KVM requires the desktop KVM device and permissions"
-            )));
+            return Err(request_message(
+                admission,
+                format_args!("sandbox KVM requires the desktop KVM device and permissions"),
+            ));
         }
-        let path = PathBuf::from(text(format_args!(
-            "{}{}",
-            spec.display(),
-            accounts::KVM_SPEC_SUFFIX
-        ))?);
+        let source = spec.as_os_str().as_bytes();
+        let suffix = accounts::KVM_SPEC_SUFFIX.as_bytes();
+        let count = source
+            .len()
+            .checked_add(suffix.len())
+            .ok_or_else(String::new)?;
+        let mut bytes = allocation::with_capacity_in(admission, count).map_err(refused)?;
+        allocation::extend_from_slice_in(admission, &mut bytes, source).map_err(refused)?;
+        allocation::extend_from_slice_in(admission, &mut bytes, suffix).map_err(refused)?;
+        let path = PathBuf::from(OsString::from_vec(bytes));
         // The adjacent spec established the enclosing root-owned directory.
         // mknod refuses an existing name, so only a successful create is ours.
         let status = Command::new("/bin/mknod")
@@ -1801,15 +1994,19 @@ impl KvmNode {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .status()
-            .map_err(|e| message(format_args!("create the sandbox KVM node: {e}")))?;
+            .map_err(|e| {
+                request_message(admission, format_args!("create the sandbox KVM node: {e}"))
+            })?;
         if !status.success() {
-            return Err(message(format_args!(
-                "create the sandbox KVM node: {status}"
-            )));
+            return Err(request_message(
+                admission,
+                format_args!("create the sandbox KVM node: {status}"),
+            ));
         }
         let node = Self(path);
-        std::os::unix::fs::lchown(&node.0, Some(uid), Some(uid))
-            .map_err(|e| message(format_args!("assign the sandbox KVM node: {e}")))?;
+        std::os::unix::fs::lchown(&node.0, Some(uid), Some(uid)).map_err(|e| {
+            request_message(admission, format_args!("assign the sandbox KVM node: {e}"))
+        })?;
         Ok(node)
     }
 }
@@ -1845,7 +2042,7 @@ trait Serve {
     fn deleted(&self, kind: Kind, name: &str) -> Result<bool, String>;
     /// The sandbox's or slot's state, none without a ledger row.
     fn state(&self, kind: Kind, name: &str) -> Result<Option<State>, String>;
-    fn create(&self, kind: Kind, name: &str) -> Result<u32, String>;
+    fn create(&self, kind: Kind, name: &str) -> Result<u32, Cow<'static, str>>;
     fn delete(&self, kind: Kind, name: &str) -> Result<(), String>;
     /// The sandbox's account, which a listing names.
     fn account(&self, name: &str) -> Result<u32, String>;
@@ -2002,7 +2199,11 @@ impl Instances {
 
     /// The directories the account `uid`'s running instances hold, each
     /// once at its role's access: what its views are published from.
-    fn union(&self, uid: u32) -> Result<Vec<Directory>, String> {
+    fn union(
+        &self,
+        admission: &dyn allocation::Reservations,
+        uid: u32,
+    ) -> Result<Vec<Directory>, String> {
         let plans = self.plans();
         let mut union: Vec<Directory> = Vec::new();
         for entry in plans
@@ -2014,9 +2215,9 @@ impl Instances {
             if !union.iter().any(|directory| directory.path == entry.path) {
                 let copy = Directory {
                     access: entry.role.access(),
-                    path: owned(&entry.path)?,
+                    path: allocation::string_in(admission, &entry.path).map_err(refused)?,
                 };
-                allocation::push(&mut union, copy).map_err(refused)?;
+                allocation::push_in(admission, &mut union, copy).map_err(refused)?;
             }
         }
         Ok(union)
@@ -2026,6 +2227,7 @@ impl Instances {
 /// Root's own work, with what the service keeps of workspace accounts.
 struct Root<'a> {
     admission: &'a dyn allocation::Reservations,
+    cleanup: &'a dyn allocation::Reservations,
     instances: &'a Instances,
 }
 
@@ -2036,8 +2238,12 @@ impl Root<'_> {
     /// leaves the views until the account's next launch or shutdown.
     fn release_views(&self, uid: u32, id: u64) {
         self.instances.drop_plan(uid, id);
-        if let Err(why) = grant_views::publish_plan(uid, || self.instances.union(uid)) {
-            log(format_args!("release the views of tdw{uid}: {why}"));
+        if let Err(why) = grant_views::publish_plan(uid, || self.instances.union(self.cleanup, uid))
+        {
+            log(format_args!(
+                "release the views of tdw{uid}: {}",
+                reason(&why)
+            ));
         }
     }
 
@@ -2045,32 +2251,41 @@ impl Root<'_> {
     /// instances', each of its plan's directories required among them, and
     /// its spec written.
     fn launch_instance(&self, uid: u32, instance: &Instance, id: u64) -> Result<Prepared, String> {
-        let manifest = grant_views::publish_plan(uid, || self.instances.union(uid))?;
+        let manifest =
+            grant_views::publish_plan(uid, || self.instances.union(self.admission, uid))?;
         for entry in &instance.plan {
             if !manifest
                 .views()
                 .iter()
                 .any(|view| view.path == entry.path && view.access == entry.role.access())
             {
-                return Err(message(format_args!(
-                    "the plan's {} {} has no view: it is absent or not the human's own",
-                    entry.role.as_str(),
-                    entry.path
-                )));
+                return Err(request_message(
+                    self.admission,
+                    format_args!(
+                        "the plan's {} {} has no view: it is absent or not the human's own",
+                        entry.role.as_str(),
+                        entry.path
+                    ),
+                ));
             }
         }
         let human = primary_account::load()
-            .map_err(|e| message(format_args!("{e}")))?
+            .map_err(|e| request_io(self.admission, e))?
             .persistent_home();
-        let canonical =
-            |path: &str| fs::canonicalize(path).map_err(|e| message(format_args!("{path}: {e}")));
-        let scratch = joined(
-            &joined(Path::new(accounts::DIRECTORY), accounts::SCRATCH.as_ref())?,
-            text(format_args!("{uid}"))?.as_ref(),
-        )?;
+        let canonical = |path: &str| {
+            fs::canonicalize(path)
+                .map_err(|e| request_message(self.admission, format_args!("{path}: {e}")))
+        };
+        let mut scratch_storage = [0; 64];
+        let scratch = allocation::format_into(
+            &mut scratch_storage,
+            format_args!("{}/{}/{uid}", accounts::DIRECTORY, accounts::SCRATCH),
+        )
+        .map_err(|_| String::new())?;
+        let mut home_storage = [0; 64];
         let places = Places {
-            home: &Kind::Workspace.home(uid),
-            scratch: &scratch,
+            home: home_path(Kind::Workspace, uid, &mut home_storage)?,
+            scratch: Path::new(scratch),
             human: &human,
         };
         let text = instance_spec(
@@ -2081,7 +2296,7 @@ impl Root<'_> {
             &places,
         )?;
         let command = copied(self.admission, &instance.arguments)?;
-        let spec = specs().write(uid, id, &text)?;
+        let spec = specs().write(self.admission, uid, id, &text)?;
         Ok(Prepared {
             uid,
             spec,
@@ -2101,26 +2316,33 @@ impl Serve for Root<'_> {
     /// grant row names. All of it before the answer, so the requester
     /// hears what refused it.
     fn prepare(&self, name: &str, launch: &Launch, id: u64) -> Result<Prepared, String> {
-        let uid = account_uid(&accounts::load()?, Kind::Sandbox, name)?;
-        require_runtime(Path::new(flathub_app::RUNTIME_STORE), launch.runtime)?;
+        let uid = account_uid(self.admission, &accounts::load()?, Kind::Sandbox, name)?;
+        require_runtime(
+            self.admission,
+            Path::new(flathub_app::RUNTIME_STORE),
+            launch.runtime,
+        )?;
         let prepared =
             application::admit(&application::PREPARE_SANDBOX, primary_account::UID, name)?;
         if prepared != uid {
-            return Err("the sandbox's account is not the ledger's".into());
+            return Err(request_message(
+                self.admission,
+                "the sandbox's account is not the ledger's",
+            ));
         }
         let table = grant_views::publish(Kind::Sandbox, name, uid)?;
         let network = table.network(Kind::Sandbox, name);
-        let entry = fs::canonicalize(ENTRY).map_err(|e| message(format_args!("{ENTRY}: {e}")))?;
+        let entry = fs::canonicalize(ENTRY)
+            .map_err(|e| request_message(self.admission, format_args!("{ENTRY}: {e}")))?;
         let command = launch.words(self.admission)?;
-        let home = Kind::Sandbox
-            .format_home(uid, |args| allocation::format_in(self.admission, args))
-            .map_err(|_| String::new())?;
+        let mut home_storage = [0; 64];
+        let home = home_path(Kind::Sandbox, uid, &mut home_storage)?;
         let mut text = spec_text(
             self.admission,
             network,
             launch.runtime,
             &entry,
-            Path::new(&home),
+            home,
             launch.personal_home_path,
         )?;
         if launch.kvm {
@@ -2134,7 +2356,7 @@ impl Serve for Root<'_> {
             launch.mode,
             allocation::string_in(self.admission, &launch.term).map_err(refused)?,
         ));
-        let spec = specs().write(uid, id, &text)?;
+        let spec = specs().write(self.admission, uid, id, &text)?;
         let mut prepared = Prepared {
             uid,
             spec,
@@ -2144,7 +2366,7 @@ impl Serve for Root<'_> {
             _kvm: None,
         };
         if launch.kvm {
-            prepared._kvm = Some(KvmNode::create(&prepared.spec, uid)?);
+            prepared._kvm = Some(KvmNode::create(self.admission, &prepared.spec, uid)?);
         }
         Ok(prepared)
     }
@@ -2161,8 +2383,12 @@ impl Serve for Root<'_> {
         instance: &Instance,
         id: u64,
     ) -> Result<Prepared, Cow<'static, str>> {
-        let uid = account_uid(&accounts::load()?, Kind::Workspace, slot)?;
-        require_runtime(Path::new(flathub_app::RUNTIME_STORE), instance.runtime)?;
+        let uid = account_uid(self.admission, &accounts::load()?, Kind::Workspace, slot)?;
+        require_runtime(
+            self.admission,
+            Path::new(flathub_app::RUNTIME_STORE),
+            instance.runtime,
+        )?;
         self.instances.prepare_once(self.admission, uid, || {
             application::admit(&application::PREPARE_WORKSPACE, primary_account::UID, slot)
         })?;
@@ -2187,15 +2413,15 @@ impl Serve for Root<'_> {
             Some(
                 stream
                     .try_clone()
-                    .map_err(|e| message(format_args!("{e}")))?,
+                    .map_err(|e| request_io(self.admission, e))?,
             )
         } else {
             None
         };
         let input = stream
             .try_clone()
-            .map_err(|e| message(format_args!("{e}")))?;
-        let (mut said, said_end) = UnixStream::pair().map_err(|e| message(format_args!("{e}")))?;
+            .map_err(|e| request_io(self.admission, e))?;
+        let (mut said, said_end) = UnixStream::pair().map_err(|e| request_io(self.admission, e))?;
         let relay = prepared
             .relay
             .as_ref()
@@ -2215,10 +2441,14 @@ impl Serve for Root<'_> {
             .stderr(Stdio::from(OwnedFd::from(said_end)));
         let child = command.spawn();
         drop(command);
-        let mut child =
-            child.map_err(|e| message(format_args!("start the workspace helper: {e}")))?;
+        let mut child = child.map_err(|e| {
+            request_message(
+                self.admission,
+                format_args!("start the workspace helper: {e}"),
+            )
+        })?;
         if let Some(monitor) = monitor {
-            return supervise_instance(&mut child, &monitor, &mut said);
+            return supervise_instance(self.admission, &mut child, &monitor, &mut said);
         }
         let mut tail = Vec::new();
         let mut buffer = [0u8; 4096];
@@ -2230,7 +2460,7 @@ impl Serve for Root<'_> {
                 Err(_) => break,
             }
         }
-        let status = child.wait().map_err(|e| message(format_args!("{e}")))?;
+        let status = child.wait().map_err(|e| request_io(self.admission, e))?;
         Ok((status, stderr_tail::last_line(&tail).unwrap_or_default()))
     }
 
@@ -2248,7 +2478,7 @@ impl Serve for Root<'_> {
 
     fn deleted(&self, kind: Kind, name: &str) -> Result<bool, String> {
         match accounts::load()?.uid_of(kind, name) {
-            Some(uid) => marked(&kind.home(uid), uid, 0),
+            Some(uid) => marked(self.admission, home_path(kind, uid, &mut [0; 64])?, uid, 0),
             None => Ok(false),
         }
     }
@@ -2260,23 +2490,24 @@ impl Serve for Root<'_> {
         let Some(uid) = accounts::load()?.uid_of(kind, name) else {
             return Ok(None);
         };
-        let home = kind.home(uid);
+        let mut storage = [0; 64];
+        let home = home_path(kind, uid, &mut storage)?;
         let held = grant_views::read_table()?.holds_any(kind, name)
-            || holds_files(&home, uid, 0)?
-            || scratch_holds(Path::new(accounts::DIRECTORY), uid, 0)?
+            || holds_files(self.admission, home, uid, 0)?
+            || scratch_holds(self.admission, Path::new(accounts::DIRECTORY), uid, 0)?
             || (kind == Kind::Workspace
-                && delegation_of(Path::new(CGROUPS), uid)?
-                    .map(|directory| populated(&directory))
+                && delegation_of(self.admission, Path::new(CGROUPS), uid)?
+                    .map(|directory| populated(self.admission, &directory))
                     .transpose()?
                     .unwrap_or(false));
         Ok(Some(State {
             uid,
-            deleted: marked(&home, uid, 0)?,
+            deleted: marked(self.admission, home, uid, 0)?,
             held,
         }))
     }
 
-    fn create(&self, kind: Kind, name: &str) -> Result<u32, String> {
+    fn create(&self, kind: Kind, name: &str) -> Result<u32, Cow<'static, str>> {
         let allocate = match kind {
             Kind::Workspace => &application::ALLOCATE_WORKSPACE,
             _ => &application::ALLOCATE_SANDBOX,
@@ -2284,7 +2515,7 @@ impl Serve for Root<'_> {
         create(
             self.state(kind, name)?,
             || application::admit(allocate, primary_account::UID, name),
-            |uid| unmark(&kind.home(uid), uid, 0),
+            |uid| unmark(self.admission, home_path(kind, uid, &mut [0; 64])?, uid, 0),
             |uid| self.instances.forget(uid),
         )
     }
@@ -2301,17 +2532,17 @@ impl Serve for Root<'_> {
             || Ok(accounts::load()?.uid_of(kind, name)),
             |uid| {
                 self.instances.forget(uid);
-                end_processes(Path::new(CGROUPS), uid, STOP_DEADLINE)
+                end_processes(self.admission, Path::new(CGROUPS), uid, STOP_DEADLINE)
             },
             |clear| self.grants(clear),
             || application::admit(prepare, primary_account::UID, name),
-            empty_as,
-            |uid| mark_deleted(&kind.home(uid), uid, 0),
+            |uid| empty_as(self.admission, uid),
+            |uid| mark_deleted(self.admission, home_path(kind, uid, &mut [0; 64])?, uid, 0),
         )
     }
 
     fn account(&self, name: &str) -> Result<u32, String> {
-        account_uid(&accounts::load()?, Kind::Sandbox, name)
+        account_uid(self.admission, &accounts::load()?, Kind::Sandbox, name)
     }
 
     fn grants(&self, request: &grant_requests::Request) -> Result<Written, Failed> {
@@ -2322,6 +2553,7 @@ impl Serve for Root<'_> {
 /// A retained socket observes the client's write-half closing even with
 /// unread bytes queued. No root reader consumes the tool-host protocol.
 fn supervise_instance(
+    admission: &dyn allocation::Reservations,
     child: &mut std::process::Child,
     monitor: &UnixStream,
     stderr: &mut UnixStream,
@@ -2336,7 +2568,7 @@ fn supervise_instance(
     let ending = Ending(child);
     stderr
         .set_nonblocking(true)
-        .map_err(|e| message(format_args!("{e}")))?;
+        .map_err(|e| request_io(admission, e))?;
     let mut tail = Vec::new();
     let mut buffer = [0u8; 4096];
     loop {
@@ -2349,16 +2581,12 @@ fn supervise_instance(
                 Err(_) => break,
             }
         }
-        if let Some(status) = ending
-            .0
-            .try_wait()
-            .map_err(|e| message(format_args!("{e}")))?
-        {
+        if let Some(status) = ending.0.try_wait().map_err(|e| request_io(admission, e))? {
             return Ok((status, stderr_tail::last_line(&tail).unwrap_or_default()));
         }
-        if !crate::sys::channel_open(monitor).map_err(|e| message(format_args!("{e}")))? {
-            ending.0.kill().map_err(|e| message(format_args!("{e}")))?;
-            let status = ending.0.wait().map_err(|e| message(format_args!("{e}")))?;
+        if !crate::sys::channel_open(monitor).map_err(|e| request_io(admission, e))? {
+            ending.0.kill().map_err(|e| request_io(admission, e))?;
+            let status = ending.0.wait().map_err(|e| request_io(admission, e))?;
             return Ok((status, stderr_tail::last_line(&tail).unwrap_or_default()));
         }
         std::thread::sleep(STOP_POLL);
@@ -2377,13 +2605,13 @@ fn create(
     allocate: impl FnOnce() -> Result<u32, String>,
     unmark: impl FnOnce(u32) -> Result<(), String>,
     forget: impl FnOnce(u32),
-) -> Result<u32, String> {
+) -> Result<u32, Cow<'static, str>> {
     if state.is_some_and(|state| state.held) {
-        return Err(EXISTS.into());
+        return Err(Cow::Borrowed(EXISTS));
     }
     let uid = allocate()?;
     if state.is_some_and(|state| state.uid != uid) {
-        return Err("the account is not the ledger's".into());
+        return Err(Cow::Borrowed("the account is not the ledger's"));
     }
     forget(uid);
     unmark(uid)?;
@@ -2451,7 +2679,7 @@ fn delete(
 /// directories when it has one, and waits for it: its emptying ends when
 /// the trees it owns do. Its deletion ended every process of its
 /// delegation first, a workspace's background jobs among them.
-fn empty_as(uid: u32) -> Result<(), String> {
+fn empty_as(admission: &dyn allocation::Reservations, uid: u32) -> Result<(), String> {
     let mut command = emptier(uid);
     command
         .env_clear()
@@ -2459,15 +2687,19 @@ fn empty_as(uid: u32) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null());
     let (status, mut said) = stderr_tail::status(&mut command).map_err(|e| {
-        message(format_args!(
-            "start the account's emptying of its home: {e}"
-        ))
+        request_message(
+            admission,
+            format_args!("start the account's emptying of its home: {e}"),
+        )
     })?;
     if !status.success() {
-        return Err(message(format_args!(
-            "the account could not empty its home: {status}{}",
-            said.said()
-        )));
+        return Err(request_message(
+            admission,
+            format_args!(
+                "the account could not empty its home: {status}{}",
+                said.said()
+            ),
+        ));
     }
     Ok(())
 }
@@ -2696,34 +2928,46 @@ fn answer(
     admission: &dyn allocation::Reservations,
     request: &Request,
     serve: &impl Serve,
-) -> Result<Cow<'static, str>, String> {
-    let text = |args: fmt::Arguments<'_>| {
-        allocation::format_in(admission, args).map_err(|_| String::new())
-    };
+) -> Result<Cow<'static, str>, Cow<'static, str>> {
     let (kind, name) = (request.kind, &request.name);
     match &request.verb {
-        Verb::Launch(_) | Verb::Instance(_) => Err(request_message(
-            admission,
-            "a launch is answered by its start",
-        )),
-        Verb::Create => serve
-            .create(kind, name)
-            .and_then(|uid| text(format_args!("ok {uid}\n")))
-            .map(Cow::Owned),
-        Verb::Delete => serve.delete(kind, name).map(|()| Cow::Borrowed("ok\n")),
-        Verb::Status => serve.state(kind, name).and_then(|state| match state {
-            None => Ok(Cow::Borrowed("ok absent\n")),
-            Some(State {
-                uid, held: true, ..
-            }) => text(format_args!("ok held {uid}\n")).map(Cow::Owned),
-            Some(State { uid, .. }) => text(format_args!("ok free {uid}\n")).map(Cow::Owned),
-        }),
+        Verb::Launch(_) | Verb::Instance(_) => {
+            Err(Cow::Borrowed("a launch is answered by its start"))
+        }
+        Verb::Create => {
+            let mut reply = String::new();
+            allocation::reserve_string_in(admission, &mut reply, "ok 4294967295\n".len())
+                .map_err(refused)?;
+            let uid = serve.create(kind, name)?;
+            allocation::write_fmt_in(admission, &mut reply, format_args!("ok {uid}\n"))
+                .map_err(|_| String::new())?;
+            Ok(Cow::Owned(reply))
+        }
+        Verb::Delete => serve
+            .delete(kind, name)
+            .map(|()| Cow::Borrowed("ok\n"))
+            .map_err(Cow::Owned),
+        Verb::Status => serve
+            .state(kind, name)
+            .and_then(|state| match state {
+                None => Ok(Cow::Borrowed("ok absent\n")),
+                Some(State {
+                    uid, held: true, ..
+                }) => request_text(admission, format_args!("ok held {uid}\n")).map(Cow::Owned),
+                Some(State { uid, .. }) => {
+                    request_text(admission, format_args!("ok free {uid}\n")).map(Cow::Owned)
+                }
+            })
+            .map_err(Cow::Owned),
         Verb::Grants(verb) => {
             let account = match verb {
-                grant_requests::Verb::List { .. } => serve.account(name).map(Some),
-                _ => refuse_deleted(kind, name, serve).map(|()| None),
+                grant_requests::Verb::List { .. } => Some(serve.account(name)?),
+                _ => {
+                    refuse_deleted(kind, name, serve)?;
+                    None
+                }
             };
-            account.and_then(|account| {
+            {
                 let request = grant_requests::Request {
                     verb: verb.copy(admission)?,
                     kind: Kind::Sandbox,
@@ -2733,16 +2977,17 @@ fn answer(
                     .grants(&request)
                     .map_err(|failed| failure(admission, failed))
                     .and_then(|written| grant_text(admission, account, written))
-            })
+                    .map_err(Cow::Owned)
+            }
         }
     }
 }
 
 /// A deleted sandbox or slot takes no launch and no grant change until it
 /// is created again.
-fn refuse_deleted(kind: Kind, name: &str, serve: &impl Serve) -> Result<(), String> {
+fn refuse_deleted(kind: Kind, name: &str, serve: &impl Serve) -> Result<(), Cow<'static, str>> {
     if serve.deleted(kind, name)? {
-        return Err(DELETED.into());
+        return Err(Cow::Borrowed(DELETED));
     }
     Ok(())
 }
@@ -2869,11 +3114,10 @@ fn handle(
     };
     let prepared = match &request.verb {
         Verb::Launch(launch) => refuse_deleted(kind, name, serve)
-            .and_then(|()| serve.prepare(name, launch, id))
-            .map_err(Cow::Owned),
-        Verb::Instance(instance) => refuse_deleted(kind, name, serve)
-            .map_err(Cow::Owned)
-            .and_then(|()| serve.instance(name, instance, id)),
+            .and_then(|()| serve.prepare(name, launch, id).map_err(Cow::Owned)),
+        Verb::Instance(instance) => {
+            refuse_deleted(kind, name, serve).and_then(|()| serve.instance(name, instance, id))
+        }
         _ => {
             match answer(admission, &request, serve) {
                 Ok(text) => {
@@ -2960,18 +3204,18 @@ struct Intake {
 }
 
 impl Intake {
-    fn bind() -> Result<Self, String> {
+    fn bind(admission: &dyn allocation::Reservations) -> Result<Self, String> {
         let parent = Path::new(WORKSPACE_INTAKE)
             .parent()
-            .ok_or("the workspace intake has no parent")?;
-        ensure_parents(Path::new(RUN), parent, (0, 0))?;
+            .ok_or_else(|| request_message(admission, "the workspace intake has no parent"))?;
+        ensure_parents(admission, Path::new(RUN), parent, (0, 0))?;
         let (listener, identity) =
             crate::deployment::bind_intake(WORKSPACE_INTAKE, primary_account::UID)?;
         let intake = Self { listener, identity };
         intake
             .listener
             .set_nonblocking(false)
-            .map_err(|e| message(format_args!("{e}")))?;
+            .map_err(|e| request_io(admission, e))?;
         Ok(intake)
     }
 }
@@ -2988,8 +3232,9 @@ impl Drop for Intake {
 /// `MAX_REQUESTS`, sees the connection close or a refusal.
 pub(crate) fn serve() -> Result<(), String> {
     crate::launch::require_operation_startup()?;
-    specs().prepare()?;
-    let intake = Intake::bind()?;
+    let startup = allocation::Alloc::UNLIMITED;
+    specs().prepare(&startup)?;
+    let intake = Intake::bind(&startup)?;
     let slots = Arc::new(AtomicUsize::new(0));
     let active = Arc::new(Active::default());
     let launches = AtomicU64::new(0);
@@ -3025,9 +3270,12 @@ pub(crate) fn serve() -> Result<(), String> {
             .name("workspace".into())
             .spawn(move || {
                 let _slot = slot;
+                // Teardown can outlive the request that spent its final reservation.
                 let admission = allocation::Alloc::UNLIMITED;
+                let cleanup = allocation::Alloc::UNLIMITED;
                 let root = Root {
                     admission: &admission,
+                    cleanup: &cleanup,
                     instances: &active.instances,
                 };
                 handle(&admission, stream, id, &active, &root);

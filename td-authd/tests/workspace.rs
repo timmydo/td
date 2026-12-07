@@ -111,7 +111,7 @@ fn closing_the_client_reaps_an_entry_that_never_reads() {
     client.write_all(&[42; 8192]).unwrap();
     drop(client);
     let at = Instant::now();
-    let (status, _) = supervise_instance(&mut child, &server, &mut said).unwrap();
+    let (status, _) = supervise_instance(&UNLIMITED, &mut child, &server, &mut said).unwrap();
     assert!(!status.success());
     assert!(at.elapsed() < Duration::from_secs(3));
     assert!(child.try_wait().unwrap().is_some());
@@ -602,9 +602,12 @@ fn a_launch_needs_the_sandboxs_own_ledger_row() {
         "workspace\tagent\t98305\n",
     ))
     .unwrap();
-    assert_eq!(account_uid(&ledger, Kind::Sandbox, "default"), Ok(98304));
+    assert_eq!(
+        account_uid(&UNLIMITED, &ledger, Kind::Sandbox, "default"),
+        Ok(98304)
+    );
     for name in ["firefox", "agent", "tools"] {
-        let error = account_uid(&ledger, Kind::Sandbox, name).unwrap_err();
+        let error = account_uid(&UNLIMITED, &ledger, Kind::Sandbox, name).unwrap_err();
         assert!(error.contains("has no account"), "{error}");
     }
 }
@@ -674,7 +677,7 @@ fn the_spec_maps_the_network_row_and_names_only_the_account() {
     )
     .is_err());
     assert_eq!(
-        spec_path(98304, 7).unwrap(),
+        spec_path(&UNLIMITED, 98304, 7).unwrap(),
         Path::new("/run/td-authd/workspaces/98304/7")
     );
 }
@@ -684,7 +687,7 @@ fn the_spec_maps_the_network_row_and_names_only_the_account() {
 /// and td-sandbox's relay: every word fixed or checked, the command last.
 #[test]
 fn the_launch_runs_the_jail_as_the_sandboxs_account() {
-    let spec = spec_path(98304, 3).unwrap();
+    let spec = spec_path(&UNLIMITED, 98304, 3).unwrap();
     for (mode, term, command) in [
         (
             Mode::Pty,
@@ -882,15 +885,29 @@ fn a_failed_accept_pauses_and_never_ends_the_service() {
 fn a_named_runtime_must_be_installed_before_the_answer() {
     let temp = crate::test_temp::TempDir::new("td-workspace-runtime").unwrap();
     let store = temp.path();
-    require_runtime(store, None).unwrap();
+    require_runtime(&UNLIMITED, store, None).unwrap();
     // td's own glibc installs nothing.
-    require_runtime(store, Some("native-glibc")).unwrap();
-    let refused = require_runtime(store, Some("freedesktop-sdk-25-08")).unwrap_err();
+    require_runtime(&UNLIMITED, store, Some("native-glibc")).unwrap();
+    let refused = require_runtime(&UNLIMITED, store, Some("freedesktop-sdk-25-08")).unwrap_err();
     assert!(refused.contains("is not installed"), "{refused}");
     fs::create_dir(store.join("freedesktop-sdk-25-08")).unwrap();
     std::os::unix::fs::symlink("generations/1", store.join("freedesktop-sdk-25-08/current"))
         .unwrap();
-    require_runtime(store, Some("freedesktop-sdk-25-08")).unwrap();
+    allocation::with_reservation_limit(0, || {
+        assert!(require_runtime(
+            &allocation::Alloc::new(0),
+            store,
+            Some("freedesktop-sdk-25-08")
+        )
+        .unwrap_err()
+        .is_empty());
+        require_runtime(
+            &allocation::Alloc::new(1),
+            store,
+            Some("freedesktop-sdk-25-08"),
+        )
+        .unwrap();
+    });
     temp.cleanup().unwrap();
 }
 
@@ -912,13 +929,21 @@ fn the_spec_tree_is_the_owners_and_each_spec_is_new() {
         root: &root,
         owner: (owner, group),
     };
-    tree.prepare().unwrap();
+    tree.prepare(&UNLIMITED).unwrap();
     for path in [base.join("td-authd"), root.clone()] {
         let metadata = fs::metadata(&path).unwrap();
         assert_eq!(metadata.uid(), owner);
         assert_eq!(metadata.mode() & 0o7777, 0o755, "{}", path.display());
     }
-    let spec = tree.write(group, 3, "format=1\n").unwrap();
+    let spec = allocation::with_reservation_limit(0, || {
+        assert!(tree
+            .write(&allocation::Alloc::new(0), group, 3, "format=1\n")
+            .unwrap_err()
+            .is_empty());
+        assert!(!root.join(group.to_string()).exists());
+        tree.write(&allocation::Alloc::new(1), group, 3, "format=1\n")
+            .unwrap()
+    });
     assert_eq!(spec, root.join(group.to_string()).join("3"));
     let directory = fs::metadata(root.join(group.to_string())).unwrap();
     assert_eq!((directory.uid(), directory.gid()), (owner, group));
@@ -928,29 +953,36 @@ fn the_spec_tree_is_the_owners_and_each_spec_is_new() {
     assert_eq!(written.mode() & 0o7777, 0o640);
     assert_eq!(written.nlink(), 1);
     assert_eq!(fs::read_to_string(&spec).unwrap(), "format=1\n");
-    assert!(tree.write(group, 3, "format=2\n").is_err());
+    assert!(tree.write(&UNLIMITED, group, 3, "format=2\n").is_err());
     assert_eq!(fs::read_to_string(&spec).unwrap(), "format=1\n");
     // A link in its place is never followed.
     let elsewhere = base.join("elsewhere");
     std::os::unix::fs::symlink(&elsewhere, root.join(group.to_string()).join("4")).unwrap();
-    assert!(tree.write(group, 4, "format=1\n").is_err());
+    assert!(tree.write(&UNLIMITED, group, 4, "format=1\n").is_err());
     assert!(!elsewhere.exists());
     // A restart empties the tree.
-    tree.prepare().unwrap();
+    tree.prepare(&UNLIMITED).unwrap();
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     // Another writer on the way refuses, as do another owner and a tree
     // outside its base.
     fs::set_permissions(base.join("td-authd"), fs::Permissions::from_mode(0o775)).unwrap();
-    assert!(tree.prepare().is_err());
+    assert!(tree.prepare(&UNLIMITED).is_err());
     fs::set_permissions(base.join("td-authd"), fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(ensure_parents(&base.join("x"), &base.join("td-authd"), (owner, group)).is_err());
     assert!(ensure_parents(
+        &UNLIMITED,
+        &base.join("x"),
+        &base.join("td-authd"),
+        (owner, group)
+    )
+    .is_err());
+    assert!(ensure_parents(
+        &UNLIMITED,
         &base,
         &base.join("td-authd"),
         (owner.wrapping_add(1), group)
     )
     .is_err());
-    assert!(owned_directory(&root, (owner, group.wrapping_add(1))).is_err());
+    assert!(owned_directory(&UNLIMITED, &root, (owner, group.wrapping_add(1))).is_err());
     // The service's own tree is root's, below /run.
     let live = specs();
     assert_eq!(
@@ -1084,9 +1116,9 @@ impl Serve for Fake {
         Ok(self.state)
     }
 
-    fn create(&self, kind: Kind, name: &str) -> Result<u32, String> {
+    fn create(&self, kind: Kind, name: &str) -> Result<u32, Cow<'static, str>> {
         self.asked(format!("create {}", named(kind, name)));
-        failing(&self.create, 98304)
+        failing(&self.create, 98304).map_err(Cow::Owned)
     }
 
     fn delete(&self, kind: Kind, name: &str) -> Result<(), String> {
@@ -1174,6 +1206,18 @@ fn a_launch_answers_once_and_removes_its_spec() {
 #[test]
 fn every_other_verb_is_answered_once() {
     let active = Active::default();
+    let req = Request::parse(&UNLIMITED, b"create default\n").unwrap();
+    let probe = Fake::default();
+    allocation::with_reservation_limit(0, || {
+        assert!(answer(&allocation::Alloc::new(0), &req, &probe)
+            .unwrap_err()
+            .is_empty());
+        assert!(probe.asked.borrow().is_empty());
+        assert_eq!(
+            answer(&allocation::Alloc::new(1), &req, &probe).unwrap(),
+            "ok 98304\n"
+        );
+    });
     let fake = Fake::default();
     assert_eq!(exchange(b"create default\n", &active, &fake), b"ok 98304\n");
     assert_eq!(exchange(b"delete default\n", &active, &fake), b"ok\n");
@@ -1570,7 +1614,7 @@ fn a_creation_never_goes_over_a_held_sandbox() {
             |_| panic!("forgot a held sandbox"),
         )
         .unwrap_err();
-        assert_eq!(refused, EXISTS);
+        assert!(matches!(refused, Cow::Borrowed(EXISTS)));
     }
     let steps = RefCell::new(Vec::new());
     for state in [
@@ -1637,45 +1681,48 @@ fn a_creation_never_goes_over_a_held_sandbox() {
 /// takes it.
 #[test]
 fn root_reads_a_home_by_its_listing_and_its_mark() {
-    let temp = crate::test_temp::TempDir::new("td-workspace-mark").unwrap();
-    let base = fs::canonicalize(temp.path()).unwrap();
-    let me = fs::metadata(&base).unwrap().uid();
-    let home = base.join("home");
-    fs::create_dir(&home).unwrap();
-    // The test's own uid stands for root as the mark's owner.
-    let other = me.wrapping_add(1);
-    assert!(!marked(&home, me, me).unwrap());
-    assert!(!holds_files(&home, me, me).unwrap());
-    mark_deleted(&home, me, me).unwrap();
-    mark_deleted(&home, me, me).unwrap();
-    assert!(marked(&home, me, me).unwrap());
-    assert!(!holds_files(&home, me, me).unwrap());
-    // A mark that is not root's is a file the sandbox holds.
-    assert!(!marked(&home, me, other).unwrap());
-    assert!(holds_files(&home, me, other).unwrap());
-    unmark(&home, me, me).unwrap();
-    assert!(!home.join(DELETED_MARK).exists());
-    unmark(&home, me, me).unwrap();
-    // A link in the mark's place is never followed, nor taken for it.
-    let elsewhere = base.join("elsewhere");
-    std::os::unix::fs::symlink(&elsewhere, home.join(DELETED_MARK)).unwrap();
-    assert!(mark_deleted(&home, me, me).is_err());
-    assert!(!elsewhere.exists());
-    assert!(!marked(&home, me, me).unwrap());
-    assert!(holds_files(&home, me, me).unwrap());
-    unmark(&home, me, me).unwrap();
-    assert!(fs::symlink_metadata(home.join(DELETED_MARK)).is_ok());
-    fs::remove_file(home.join(DELETED_MARK)).unwrap();
-    fs::write(home.join("file"), "x").unwrap();
-    assert!(holds_files(&home, me, me).unwrap());
-    // Another account's home, or a link in the home's place, is refused.
-    assert!(holds_files(&home, other, me).is_err());
-    assert!(mark_deleted(&home, other, me).is_err());
-    let linked = base.join("linked");
-    std::os::unix::fs::symlink(&home, &linked).unwrap();
-    assert!(holds_files(&linked, me, me).is_err());
-    assert!(marked(&linked, me, me).is_err());
-    temp.cleanup().unwrap();
+    let policy = allocation::Alloc::new(0);
+    allocation::with_reservation_limit(0, || {
+        let temp = crate::test_temp::TempDir::new("td-workspace-mark").unwrap();
+        let base = fs::canonicalize(temp.path()).unwrap();
+        let me = fs::metadata(&base).unwrap().uid();
+        let home = base.join("home");
+        fs::create_dir(&home).unwrap();
+        // The test's own uid stands for root as the mark's owner.
+        let other = me.wrapping_add(1);
+        assert!(!marked(&policy, &home, me, me).unwrap());
+        assert!(!holds_files(&policy, &home, me, me).unwrap());
+        mark_deleted(&policy, &home, me, me).unwrap();
+        mark_deleted(&policy, &home, me, me).unwrap();
+        assert!(marked(&policy, &home, me, me).unwrap());
+        assert!(!holds_files(&policy, &home, me, me).unwrap());
+        // A mark that is not root's is a file the sandbox holds.
+        assert!(!marked(&policy, &home, me, other).unwrap());
+        assert!(holds_files(&policy, &home, me, other).unwrap());
+        unmark(&policy, &home, me, me).unwrap();
+        assert!(!home.join(DELETED_MARK).exists());
+        unmark(&policy, &home, me, me).unwrap();
+        // A link in the mark's place is never followed, nor taken for it.
+        let elsewhere = base.join("elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, home.join(DELETED_MARK)).unwrap();
+        assert!(mark_deleted(&policy, &home, me, me).is_err());
+        assert!(!elsewhere.exists());
+        assert!(!marked(&policy, &home, me, me).unwrap());
+        assert!(holds_files(&policy, &home, me, me).unwrap());
+        unmark(&policy, &home, me, me).unwrap();
+        assert!(fs::symlink_metadata(home.join(DELETED_MARK)).is_ok());
+        fs::remove_file(home.join(DELETED_MARK)).unwrap();
+        fs::write(home.join("file"), "x").unwrap();
+        assert!(holds_files(&policy, &home, me, me).unwrap());
+        // Another account's home, or a link in the home's place, is refused.
+        assert!(holds_files(&policy, &home, other, me).is_err());
+        assert!(mark_deleted(&policy, &home, other, me).is_err());
+        let linked = base.join("linked");
+        std::os::unix::fs::symlink(&home, &linked).unwrap();
+        assert!(holds_files(&policy, &linked, me, me).is_err());
+        assert!(marked(&policy, &linked, me, me).is_err());
+        temp.cleanup().unwrap();
+    });
 }
 
 /// `status` answers whether the ledger holds the sandbox and whether it
@@ -1906,7 +1953,7 @@ fn the_intake_allocates_only_at_create_and_writes_grants_only_through_the_writer
     assert_eq!(source.matches("ALLOCATE_SANDBOX").count(), 1);
     assert_eq!(source.matches("ALLOCATE_WORKSPACE").count(), 1);
     let create = source
-        .split("fn create(&self, kind: Kind, name: &str) -> Result<u32, String> {")
+        .split("fn create(&self, kind: Kind, name: &str) -> Result<u32, Cow<'static, str>> {")
         .nth(1)
         .unwrap()
         .split("\n    }\n")
@@ -1929,7 +1976,10 @@ fn the_intake_allocates_only_at_create_and_writes_grants_only_through_the_writer
         .split("\n}\n")
         .next()
         .unwrap();
-    assert!(free.find("return Err(EXISTS.into());").unwrap() < free.find("allocate()?").unwrap());
+    assert!(
+        free.find("return Err(Cow::Borrowed(EXISTS));").unwrap()
+            < free.find("allocate()?").unwrap()
+    );
     assert_eq!(source.matches("PREPARE_SANDBOX").count(), 2);
     assert_eq!(source.matches("PREPARE_WORKSPACE").count(), 2);
     for absent in [
@@ -2229,7 +2279,7 @@ fn an_instance_spec_names_the_account_its_scratch_and_its_plan_by_role() {
 /// entry's arguments follow `--` and td-jail starts the entry with them.
 #[test]
 fn an_instance_runs_the_jail_as_its_account_with_no_relay() {
-    let spec = spec_path(98305, 5).unwrap();
+    let spec = spec_path(&UNLIMITED, 98305, 5).unwrap();
     let command = vec!["tool-host".to_string(), "--root".into(), "/r".into()];
     let helper = helper(98305, 4242, &spec, None, &command);
     let mut expected: Vec<String> = [
@@ -2268,8 +2318,7 @@ fn instance_plans_hold_views_while_any_running_instance_names_them() {
         path: path.into(),
     };
     let union = |instances: &Instances| -> Vec<(Access, String)> {
-        instances
-            .union(98305)
+        allocation::with_reservation_limit(0, || instances.union(&UNLIMITED, 98305))
             .unwrap()
             .into_iter()
             .map(|directory| (directory.access, directory.path))
@@ -2287,6 +2336,21 @@ fn instance_plans_hold_views_while_any_running_instance_names_them() {
     instances
         .hold(&UNLIMITED, 98305, 2, &[entry(Role::Worktree, "src")])
         .unwrap();
+    allocation::with_reservation_limit(0, || {
+        for limit in 0..3 {
+            assert!(instances
+                .union(&allocation::Alloc::new(limit), 98305)
+                .unwrap_err()
+                .is_empty());
+        }
+        assert_eq!(
+            instances
+                .union(&allocation::Alloc::new(3), 98305)
+                .unwrap()
+                .len(),
+            2
+        );
+    });
     // Another account's are its own.
     instances
         .hold(&UNLIMITED, 98306, 1, &[entry(Role::Write, "doc")])
@@ -2367,7 +2431,7 @@ fn an_account_is_prepared_once_until_created_or_deleted_again() {
         .unwrap();
     assert!(source.contains("            |uid| self.instances.forget(uid),\n"));
     assert!(source.contains(
-        "            |uid| {\n                self.instances.forget(uid);\n                end_processes(Path::new(CGROUPS), uid, STOP_DEADLINE)\n            },\n"
+        "            |uid| {\n                self.instances.forget(uid);\n                end_processes(self.admission, Path::new(CGROUPS), uid, STOP_DEADLINE)\n            },\n"
     ));
     assert_eq!(source.matches("self.instances.forget(").count(), 3);
     assert_eq!(source.matches("self.instances.prepare_once(").count(), 1);
@@ -2376,7 +2440,8 @@ fn an_account_is_prepared_once_until_created_or_deleted_again() {
     // ended well does not. Its release republishes, which here fails and
     // is logged.
     let root = Root {
-        admission: &UNLIMITED,
+        admission: &allocation::Alloc::new(0),
+        cleanup: &UNLIMITED,
         instances: &instances,
     };
     let instance = |held| Prepared {
@@ -2424,11 +2489,11 @@ fn workspace_exec_takes_the_form_of_its_accounts_kind() {
         words.extend(["--".into(), "tool-host".into()]);
         Exec::parse(&UNLIMITED, &words).unwrap()
     };
-    require_form(&ledger, &exec(98304, true)).unwrap();
-    require_form(&ledger, &exec(98305, false)).unwrap();
-    assert!(require_form(&ledger, &exec(98304, false)).is_err());
-    assert!(require_form(&ledger, &exec(98305, true)).is_err());
-    assert!(require_form(&ledger, &exec(98306, false)).is_err());
+    require_form(&UNLIMITED, &ledger, &exec(98304, true)).unwrap();
+    require_form(&UNLIMITED, &ledger, &exec(98305, false)).unwrap();
+    assert!(require_form(&UNLIMITED, &ledger, &exec(98304, false)).is_err());
+    assert!(require_form(&UNLIMITED, &ledger, &exec(98305, true)).is_err());
+    assert!(require_form(&UNLIMITED, &ledger, &exec(98306, false)).is_err());
 }
 
 /// A deletion ends the account's processes through its delegation's
@@ -2438,19 +2503,20 @@ fn workspace_exec_takes_the_form_of_its_accounts_kind() {
 fn a_deletion_ends_the_delegations_processes_within_its_deadline() {
     let temp = crate::test_temp::TempDir::new("td-workspace-cgroups").unwrap();
     let cgroups = temp.path();
-    end_processes(cgroups, 98305, Duration::ZERO).unwrap();
+    end_processes(&UNLIMITED, cgroups, 98305, Duration::ZERO).unwrap();
     let delegation = cgroups.join("td-workload-98305");
     fs::create_dir(&delegation).unwrap();
     let events = delegation.join("cgroup.events");
     let kill = delegation.join("cgroup.kill");
     fs::write(&events, "populated 0\nfrozen 0\n").unwrap();
     fs::write(&kill, "").unwrap();
-    end_processes(cgroups, 98305, Duration::ZERO).unwrap();
+    end_processes(&UNLIMITED, cgroups, 98305, Duration::ZERO).unwrap();
     assert_eq!(fs::read_to_string(&kill).unwrap(), "");
     // Processes that never end refuse the deletion at its deadline.
     fs::write(&events, "populated 1\nfrozen 0\n").unwrap();
     let begun = Instant::now();
-    let refused = end_processes(cgroups, 98305, Duration::from_millis(100)).unwrap_err();
+    let refused =
+        end_processes(&UNLIMITED, cgroups, 98305, Duration::from_millis(100)).unwrap_err();
     assert!(refused.contains("did not end"), "{refused}");
     assert!(begun.elapsed() >= Duration::from_millis(100));
     assert_eq!(fs::read_to_string(&kill).unwrap(), "1");
@@ -2465,17 +2531,17 @@ fn a_deletion_ends_the_delegations_processes_within_its_deadline() {
             fs::write(&events, "populated 0\nfrozen 0\n").unwrap();
         })
     };
-    end_processes(cgroups, 98305, Duration::from_secs(5)).unwrap();
+    end_processes(&UNLIMITED, cgroups, 98305, Duration::from_secs(5)).unwrap();
     ended.join().unwrap();
     // Events without a population are no answer.
     fs::write(&events, "frozen 0\n").unwrap();
-    assert!(end_processes(cgroups, 98305, Duration::ZERO).is_err());
+    assert!(end_processes(&UNLIMITED, cgroups, 98305, Duration::ZERO).is_err());
     // A link in the delegation's place is not followed.
     fs::remove_dir_all(&delegation).unwrap();
     std::os::unix::fs::symlink(temp.path(), &delegation).unwrap();
-    assert!(end_processes(cgroups, 98305, Duration::ZERO).is_err());
+    assert!(end_processes(&UNLIMITED, cgroups, 98305, Duration::ZERO).is_err());
     // Only a workload account has a delegation.
-    assert!(end_processes(cgroups, 1000, Duration::ZERO).is_err());
+    assert!(end_processes(&UNLIMITED, cgroups, 1000, Duration::ZERO).is_err());
     temp.cleanup().unwrap();
 }
 
@@ -2488,19 +2554,19 @@ fn a_scratch_tree_holds_files_by_its_listings() {
     let state = temp.path();
     let uid = fs::metadata(state).unwrap().uid();
     let other = uid.wrapping_add(1);
-    assert!(!scratch_holds(state, uid, uid).unwrap());
+    assert!(!scratch_holds(&UNLIMITED, state, uid, uid).unwrap());
     let tree = state.join(accounts::SCRATCH).join(uid.to_string());
     for name in accounts::SCRATCH_NAMES {
         fs::create_dir_all(tree.join(name)).unwrap();
     }
     fs::set_permissions(&tree, fs::Permissions::from_mode(0o710)).unwrap();
-    assert!(!scratch_holds(state, uid, uid).unwrap());
+    assert!(!scratch_holds(&UNLIMITED, state, uid, uid).unwrap());
     fs::write(tree.join("shm/left"), b"").unwrap();
-    assert!(scratch_holds(state, uid, uid).unwrap());
+    assert!(scratch_holds(&UNLIMITED, state, uid, uid).unwrap());
 
     // Root was interrupted before it handed the first child to the account.
     // A create retry reads the partial tree before invoking firstboot.
-    assert!(!scratch_holds(state, other, uid).unwrap());
+    assert!(!scratch_holds(&UNLIMITED, state, other, uid).unwrap());
     let theirs = state.join(accounts::SCRATCH).join(other.to_string());
     fs::create_dir_all(theirs.join("tmp")).unwrap();
     for path in [theirs.clone(), theirs.join("tmp")] {
@@ -2509,7 +2575,7 @@ fn a_scratch_tree_holds_files_by_its_listings() {
     let retry = || {
         let state = State {
             uid: other,
-            held: scratch_holds(state, other, uid)?,
+            held: scratch_holds(&UNLIMITED, state, other, uid)?,
             deleted: false,
         };
         create(Some(state), || Ok(other), |_| Ok(()), |_| ())

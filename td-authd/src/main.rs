@@ -266,21 +266,9 @@ fn entry() -> Result<(), String> {
     run(&arguments)
 }
 
-/// Text formatted into fallibly grown storage (td-alloc/DESIGN.md). A
-/// refusal is an error with the empty message, the one String that needs
-/// no allocation.
-pub(crate) fn text(args: std::fmt::Arguments<'_>) -> Result<String, String> {
-    allocation::format(args).map_err(|_| String::new())
-}
-
-/// A diagnostic formatted as `text` formats; refused, it is empty.
+/// A diagnostic formatted into fallibly grown storage, empty on refusal.
 pub(crate) fn message(args: std::fmt::Arguments<'_>) -> String {
     allocation::format(args).unwrap_or_default()
-}
-
-/// A copy of `value` in fallibly grown storage, refused as `text` is.
-pub(crate) fn owned(value: &str) -> Result<String, String> {
-    allocation::string(value).map_err(|_| String::new())
 }
 
 /// A td-alloc refusal as td-authd's error: the empty message.
