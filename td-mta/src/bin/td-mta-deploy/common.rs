@@ -40,13 +40,25 @@ pub fn fmt(args: std::fmt::Arguments<'_>) -> R<String> {
 pub fn child(parent: &Path, name: &str) -> R<PathBuf> {
     child_in(&td_alloc::ScopedReservations, parent, name)
 }
-fn child_in(admission: &impl td_alloc::Reservations, parent: &Path, name: &str) -> R<PathBuf> {
+pub(crate) fn child_in(
+    admission: &impl td_alloc::Reservations,
+    parent: &Path,
+    name: &str,
+) -> R<PathBuf> {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     if Path::new(name).is_absolute() {
         return Ok(PathBuf::from(td_alloc::string_in(admission, name)?));
     }
-    let mut bytes = td_alloc::copy_vec(admission, parent.as_os_str().as_bytes())?;
-    if !bytes.is_empty() && !bytes.ends_with(b"/") {
+    let parent = parent.as_os_str().as_bytes();
+    let separator = !parent.is_empty() && !parent.ends_with(b"/");
+    let capacity = parent
+        .len()
+        .checked_add(usize::from(separator))
+        .and_then(|len| len.checked_add(name.len()))
+        .ok_or(td_alloc::Error)?;
+    let mut bytes = td_alloc::with_capacity_in(admission, capacity)?;
+    td_alloc::extend_from_slice_in(admission, &mut bytes, parent)?;
+    if separator {
         td_alloc::push_in(admission, &mut bytes, b'/')?;
     }
     td_alloc::extend_from_slice_in(admission, &mut bytes, name.as_bytes())?;
@@ -171,14 +183,12 @@ pub fn store_basename<'a>(name: &'a str, stem: &str) -> R<&'a str> {
         .and_then(|rest| rest.strip_prefix(stem))
         .and_then(|rest| rest.strip_prefix('-'))
         .ok_or("unexpected store basename")?;
-    require(
-        !version.is_empty()
-            && version
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b)),
-        "unexpected store basename",
-    )?;
-    Ok(version)
+    (!version.is_empty()
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b)))
+    .then_some(version)
+    .ok_or_else(|| "unexpected store basename".into())
 }
 
 /// N of a PostgreSQL `17.N` release.

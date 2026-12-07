@@ -204,7 +204,7 @@ pub(super) fn run(job: Json, mode: &str) -> R<()> {
         "the controller must run as root on the host host.json's host_name names",
     )?;
     let work = std::env::current_dir()?;
-    host.select_tools(binaries::selected()?);
+    host.select_tools(binaries::selected(&host.admission)?);
     let job = match mode {
         "rollback" => recover::rollback_job(job, Path::new(OP), &work, Path::new(RELEASES))?,
         "restore-shared-services" => recover::restore_job(job, Path::new(OP), &work)?,

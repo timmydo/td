@@ -3,6 +3,8 @@ use super::loader::{header, interp_segment, interpreter, listed, store_root};
 use super::store::{check_tree, nar_hash_line, place, stale_partial, Placed, Store};
 use super::*;
 
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
 const PG: &str = "31f6m76fp7k1scqd064a892wz5d4aqcq-postgresql-x86-64-17.12";
 const GLIBC: &str = "dgkqaph4a8q8hk5b5qg4prcp0q5q17x0-glibc-x86-64-2.41";
 const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -31,7 +33,7 @@ fn the_job_names_postgresql_then_glibc_and_an_older_live_minor() {
         .unwrap());
     assert_eq!(closure.basenames(), [PG, GLIBC]);
     assert_eq!(
-        closure.postgres().unwrap(),
+        closure.postgres(&UNLIMITED).unwrap(),
         Path::new(&format!("/td/store/{PG}/bin/postgres"))
     );
     Closure::from_job(&job(&entries(PG, GLIBC), "17.12")).unwrap();
@@ -329,11 +331,11 @@ fn store_paths_hold_files_not_the_paths_themselves() {
         assert!(!in_store(&refused, &[PG, GLIBC]), "{refused}");
     }
     assert_eq!(
-        store_root(&libc, "glibc-x86-64").unwrap(),
+        store_root(&UNLIMITED, &libc, "glibc-x86-64").unwrap(),
         Path::new(&format!("/td/store/{GLIBC}"))
     );
-    assert!(store_root(&libc, "postgresql-x86-64").is_err());
-    assert!(store_root("/opt/x/lib/libc.so.6", "glibc-x86-64").is_err());
+    assert!(store_root(&UNLIMITED, &libc, "postgresql-x86-64").is_err());
+    assert!(store_root(&UNLIMITED, "/opt/x/lib/libc.so.6", "glibc-x86-64").is_err());
 }
 
 #[test]
@@ -346,21 +348,23 @@ fn the_loader_listing_must_find_everything() {
          \t{g}/ld-linux-x86-64.so.2 (0x00007fc986e1f000)\n"
     );
     assert_eq!(
-        listed(&report).unwrap(),
+        listed(&UNLIMITED, &report).unwrap(),
         [
             format!("/td/store/{PG}/lib/libpq.so.5"),
             format!("{g}/libc.so.6"),
             format!("{g}/ld-linux-x86-64.so.2"),
         ]
     );
-    assert!(listed("\tstatically linked\n").unwrap().is_empty());
+    assert!(listed(&UNLIMITED, "\tstatically linked\n")
+        .unwrap()
+        .is_empty());
     for refused in [
         format!("{report}\tlibfoo.so.1 => not found\n"),
         report.replace("linux-vdso.so.1", "libvdso.so.1"),
         format!("{report}\tgarbage\n"),
         format!("{report}\tlibm.so.6 => libm.so.6 (0x1)\n"),
     ] {
-        assert!(listed(&refused).is_err(), "{refused}");
+        assert!(listed(&UNLIMITED, &refused).is_err(), "{refused}");
     }
 }
 
@@ -412,16 +416,30 @@ fn the_interpreter_comes_from_pt_interp() {
     let dir = td_fs::TempDir::new("td-mta-interp").unwrap();
     let program = dir.path().join("program");
     std::fs::write(&program, &image).unwrap();
+    td_alloc::with_reservation_limit(0, || {
+        for attempts in 0..2 {
+            assert!(interpreter(&td_alloc::Alloc::new(attempts), &program)
+                .unwrap_err()
+                .is::<td_alloc::Error>());
+        }
+        let admission = td_alloc::Alloc::new(3);
+        let path = interpreter(&admission, &program).unwrap().unwrap();
+        let report = format!("linux-vdso.so.1 (0x1)\n{path} (0x2)\n");
+        assert_eq!(listed(&admission, &report).unwrap(), [&path]);
+        assert!(listed(&admission, &report)
+            .unwrap_err()
+            .is::<td_alloc::Error>());
+    });
     assert_eq!(
-        interpreter(&program).unwrap().as_deref(),
+        interpreter(&UNLIMITED, &program).unwrap().as_deref(),
         Some("/td/store/x/lib/ld-linux-x86-64.so.2")
     );
     std::fs::write(&program, elf_image(3, &[1], b"")).unwrap();
-    assert_eq!(interpreter(&program).unwrap(), None);
+    assert_eq!(interpreter(&UNLIMITED, &program).unwrap(), None);
     std::fs::write(&program, elf_image(3, &[3], b"no terminator")).unwrap();
-    assert!(interpreter(&program).is_err());
+    assert!(interpreter(&UNLIMITED, &program).is_err());
     std::fs::write(&program, b"#!/bin/sh\n").unwrap();
-    assert!(interpreter(&program).is_err());
+    assert!(interpreter(&UNLIMITED, &program).is_err());
 }
 
 #[test]
@@ -804,4 +822,67 @@ fn a_return_to_debian_names_both_releases_and_the_td_server() {
     ] {
         assert!(to_debian_job(&refused).is_err(), "{refused}");
     }
+}
+
+#[test]
+fn closure_paths_and_diagnostics_follow_the_host_allowance() {
+    let closure = Closure::from_job(&job(&entries(PG, GLIBC), "17.6")).unwrap();
+    let host = Host::new(td_alloc::Alloc::new(4));
+    let dir = td_fs::TempDir::new("td-mta-invalid-interpreter").unwrap();
+    let path = dir.path().join("program");
+    std::fs::write(&path, b"text").unwrap();
+    td_alloc::with_reservation_limit(0, || {
+        let zero = td_alloc::Alloc::new(0);
+        assert!(matches!(Source::of(&host), Ok(Source::Debian)));
+        assert!(matches!(
+            Source::named(&zero, DEBIAN_SOURCE),
+            Ok(Source::Debian)
+        ));
+        assert_eq!(
+            Source::named(&zero, "bad").err().unwrap().to_string(),
+            "unexpected store basename"
+        );
+        let bin = closure.bin(&UNLIMITED).unwrap();
+        let postgres = closure.postgres(&UNLIMITED).unwrap();
+        assert_eq!(postgres.parent(), Some(bin.as_path()));
+        assert!(closure.bin(&zero).is_err());
+        assert!(closure.postgres(&zero).is_err());
+        assert!(store_root(&zero, "/td/store/bad/bin", "postgresql-x86-64")
+            .unwrap_err()
+            .to_string()
+            .contains("unexpected store basename"));
+        assert_eq!(
+            store_root(
+                &td_alloc::Alloc::new(1),
+                postgres.to_str().unwrap(),
+                "postgresql-x86-64"
+            )
+            .unwrap(),
+            bin.parent().unwrap()
+        );
+        host.select_tools(Some(bin.join("nested/bin")));
+        assert_eq!(
+            selected_store(&host).unwrap_err().to_string(),
+            "the selected server is not a store path's"
+        );
+        for error in [
+            listed(&zero, "lib.so => not found").unwrap_err(),
+            interpreter(&zero, &path).unwrap_err(),
+        ] {
+            assert_eq!(
+                error.downcast_ref::<td_alloc::FormatError>(),
+                Some(&td_alloc::FormatError::Allocation)
+            );
+        }
+        assert_eq!(
+            listed(&UNLIMITED, "lib.so => not found")
+                .unwrap_err()
+                .to_string(),
+            "td glibc's loader cannot find lib.so"
+        );
+        assert!(interpreter(&UNLIMITED, &path)
+            .unwrap_err()
+            .to_string()
+            .contains("is not an x86-64 ELF file"));
+    });
 }

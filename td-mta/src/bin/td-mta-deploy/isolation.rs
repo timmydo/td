@@ -211,7 +211,7 @@ fn as_user(host: &Host, user: &str, program: impl AsRef<std::ffi::OsStr>) -> Com
 
 fn run_helper(host: &Host, user: &str, args: &[&str], input: &[u8]) -> R<Output> {
     let executable = std::env::current_exe()?;
-    files::trusted_binary(&executable)?;
+    files::trusted_binary(&host.admission, &executable)?;
     host.exec(
         as_user(host, user, executable)
             .arg("__isolation")
@@ -395,7 +395,7 @@ fn prepare(base: &Path, role: &Role, account: Account, uri: &[u8]) -> R<()> {
 
 pub(crate) fn provision(host: &Host, passwords: &Passwords) -> R<()> {
     for binary in [BIN, "/opt/td-mta/bin/td-mta-operator"] {
-        files::trusted_binary(Path::new(binary))?;
+        files::trusted_binary(&host.admission, Path::new(binary))?;
     }
     let base = Path::new(BASE);
     files::safe_parents(base)?;

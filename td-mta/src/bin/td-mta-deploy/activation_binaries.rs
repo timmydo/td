@@ -170,39 +170,48 @@ impl Source {
             return Ok(Self::Debian);
         }
         let postgres = host.tool("postgres")?;
-        let bin = PathBuf::from(owned(parent(&postgres)?.to_str().ok_or("store path")?)?);
-        let mut names = selected_store(host)?.into_iter().map(|path| {
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .ok_or("store path")
-                .and_then(|n| owned(n).map_err(|_| "store path"))
-        });
-        let (Some(server), Some(glibc)) = (names.next(), names.next()) else {
-            return Err("the selected td-built tools name no closure".into());
+        let admission = &host.admission;
+        let bin = PathBuf::from(td_alloc::string_in(
+            admission,
+            parent(&postgres)?.to_str().ok_or("store path")?,
+        )?);
+        let [server, glibc] = selected_store(host)?;
+        let basename = |path: &Path| -> R<String> {
+            Ok(td_alloc::string_in(
+                admission,
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or("store path")?,
+            )?)
         };
         Ok(Self::Td {
             bin,
-            basenames: [server?, glibc?],
+            basenames: [basename(&server)?, basename(&glibc)?],
         })
     }
 
     /// The source a switch job recorded (`postgres_source`).
-    pub(super) fn named(name: &str) -> R<Self> {
+    pub(super) fn named(admission: &td_alloc::Alloc, name: &str) -> R<Self> {
         if name == DEBIAN_SOURCE {
             return Ok(Self::Debian);
         }
         store_basename(name, "postgresql-x86-64")?;
-        let bin = child(Path::new(STORE), &fmt(format_args!("{name}/bin"))?)?;
-        let interpreter = loader::interpreter(&child(&bin, "postgres")?)?
-            .ok_or("the td-built server names no loader")?;
-        let glibc = loader::store_root(&interpreter, "glibc-x86-64")?;
-        let glibc = glibc
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or("store path")?;
+        let bin = PathBuf::from(td_alloc::format_in(
+            admission,
+            format_args!("{STORE}/{name}/bin"),
+        )?);
+        let interpreter = loader::interpreter(
+            admission,
+            &crate::common::child_in(admission, &bin, "postgres")?,
+        )?
+        .ok_or("the td-built server names no loader")?;
+        let glibc = loader::store_name(&interpreter, "glibc-x86-64")?;
         Ok(Self::Td {
             bin,
-            basenames: [owned(name)?, owned(glibc)?],
+            basenames: [
+                td_alloc::string_in(admission, name)?,
+                td_alloc::string_in(admission, glibc)?,
+            ],
         })
     }
 
@@ -318,15 +327,18 @@ impl Closure {
         [&self.postgres.basename, &self.glibc.basename]
     }
 
-    fn bin(&self) -> R<PathBuf> {
-        child(
-            Path::new(STORE),
-            &fmt(format_args!("{}/bin", self.postgres.basename))?,
-        )
+    fn bin(&self, admission: &td_alloc::Alloc) -> R<PathBuf> {
+        Ok(PathBuf::from(td_alloc::format_in(
+            admission,
+            format_args!("{STORE}/{}/bin", self.postgres.basename),
+        )?))
     }
 
-    fn postgres(&self) -> R<PathBuf> {
-        child(&self.bin()?, "postgres")
+    fn postgres(&self, admission: &td_alloc::Alloc) -> R<PathBuf> {
+        Ok(PathBuf::from(td_alloc::format_in(
+            admission,
+            format_args!("{STORE}/{}/bin/postgres", self.postgres.basename),
+        )?))
     }
 }
 
@@ -440,10 +452,9 @@ pub(crate) fn dropin_program(text: &str) -> R<&str> {
     let program = words
         .next()
         .ok_or("unexpected PostgreSQL binaries drop-in")?;
-    require(
-        tail == UNSET && words.all(plain),
-        "unexpected PostgreSQL binaries drop-in",
-    )?;
+    if tail != UNSET || !words.all(plain) {
+        return Err("unexpected PostgreSQL binaries drop-in".into());
+    }
     let basename = program
         .strip_prefix("/td/store/")
         .and_then(|rest| rest.strip_suffix("/bin/postgres"))
@@ -453,7 +464,7 @@ pub(crate) fn dropin_program(text: &str) -> R<&str> {
 }
 
 /// The td-built tools' directory if the drop-in selects them.
-pub(super) fn selected() -> R<Option<PathBuf>> {
+pub(super) fn selected(admission: &td_alloc::Alloc) -> R<Option<PathBuf>> {
     let path = Path::new(BINARIES_DROPIN);
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -461,15 +472,14 @@ pub(super) fn selected() -> R<Option<PathBuf>> {
         Ok(_) => (),
     }
     files::safe_parents(path)?;
-    let (bytes, meta) = read_file(path, FILE_LIMIT)?;
-    require(
-        meta.uid() == 0 && meta.gid() == 0 && meta.mode() & 0o7777 == 0o644,
-        "PostgreSQL binaries drop-in ownership or mode",
-    )?;
+    let (bytes, meta) = read_file(admission, path, FILE_LIMIT)?;
+    if meta.uid() != 0 || meta.gid() != 0 || meta.mode() & 0o7777 != 0o644 {
+        return Err("PostgreSQL binaries drop-in ownership or mode".into());
+    }
     let program = Path::new(dropin_program(std::str::from_utf8(&bytes)?)?);
-    files::trusted_binary(program)?;
+    files::trusted_binary(admission, program)?;
     let bin = parent(program)?.to_str().ok_or("store path")?;
-    Ok(Some(PathBuf::from(owned(bin)?)))
+    Ok(Some(PathBuf::from(td_alloc::string_in(admission, bin)?)))
 }
 
 fn columns<const N: usize>(row: &str) -> R<[&str; N]> {
@@ -674,21 +684,22 @@ pub(super) fn foreign_code<'a>(maps: &'a str, basenames: &[&str]) -> Option<&'a 
 
 /// The store paths of the selected td-built tools, the PostgreSQL output
 /// and the td glibc its server loads, for the bootstrap archive.
-pub(crate) fn selected_store(host: &Host) -> R<Vec<PathBuf>> {
+pub(crate) fn selected_store(host: &Host) -> R<[PathBuf; 2]> {
+    let admission = &host.admission;
     let postgres = host.tool("postgres")?;
     let output = parent(parent(&postgres)?)?;
-    let server = loader::store_root(output.to_str().ok_or("store path")?, "postgresql-x86-64")?;
-    require(
-        server == output,
-        "the selected server is not a store path's",
+    let server = loader::store_root(
+        admission,
+        output.to_str().ok_or("store path")?,
+        "postgresql-x86-64",
     )?;
+    if server != output {
+        return Err("the selected server is not a store path's".into());
+    }
     let interpreter =
-        loader::interpreter(&postgres)?.ok_or("the td-built server names no loader")?;
-    let glibc = loader::store_root(&interpreter, "glibc-x86-64")?;
-    let mut paths = td_alloc::with_capacity(2)?;
-    td_alloc::push(&mut paths, server)?;
-    td_alloc::push(&mut paths, glibc)?;
-    Ok(paths)
+        loader::interpreter(admission, &postgres)?.ok_or("the td-built server names no loader")?;
+    let glibc = loader::store_root(admission, &interpreter, "glibc-x86-64")?;
+    Ok([server, glibc])
 }
 
 /// What `unit_state` reads of td-mta-postgres.service.
@@ -809,7 +820,9 @@ impl Deployment {
         self.check_source()?;
         self.socket_preflight()?;
         self.host_settings()?;
-        if !self.host.debian_tools() && self.host.tool("postgres")? == closure.postgres()? {
+        if !self.host.debian_tools()
+            && self.host.tool("postgres")? == closure.postgres(&self.host.admission)?
+        {
             loader::check_loading(&self.host, &closure)?;
             self.td_process(self.pid(PG)?, &closure)?;
             // A switch before the backup followed the server converges here.
@@ -935,16 +948,21 @@ impl Deployment {
         self.event("installing the td-built PostgreSQL closure")?;
         let placed = store::install(&self.host, &self.work, closure)?;
         set(&mut self.record, "postgres_store", placed)?;
-        let bin = closure.bin()?;
+        let bin = closure.bin(&self.host.admission)?;
         for program in PROGRAMS {
-            files::trusted_binary(&child(&bin, program)?)?;
+            files::trusted_binary(
+                &self.host.admission,
+                &crate::common::child_in(&self.host.admission, &bin, program)?,
+            )?;
         }
         loader::check_loading(&self.host, closure)?;
         // From here the controller's own PostgreSQL clients are td's.
         self.host.select_tools(Some(bin));
-        let banner = self
-            .host
-            .out(self.host.cmd(closure.postgres()?).arg("--version"))?;
+        let banner = self.host.out(
+            self.host
+                .cmd(closure.postgres(&self.host.admission)?)
+                .arg("--version"),
+        )?;
         require(
             banner_minor(&banner)? == closure.minor,
             "the td-built server reports another release",
@@ -1071,7 +1089,10 @@ impl Deployment {
         let launcher = owned(launcher)?;
         // What the scheduled backup and the controller run from the tree.
         for program in PROGRAMS {
-            files::trusted_binary(&child(Path::new(DEBIAN_TOOLS), program)?)?;
+            files::trusted_binary(
+                &self.host.admission,
+                &crate::common::child_in(&self.host.admission, Path::new(DEBIAN_TOOLS), program)?,
+            )?;
         }
         let banner = self.host.out(
             self.host
@@ -1241,11 +1262,15 @@ impl Deployment {
     /// superuser repeats the data gates on every database and scans every
     /// stored value for lz4.
     fn rehearse_binaries(&mut self, closure: &Closure) -> R<()> {
-        let (conf, _) = read_file(&child(Path::new(MAIL), "postgresql.conf")?, CONF_LIMIT)?;
-        let (hba, _) = read_file(&self.hba_file()?, CONF_LIMIT)?;
+        let (conf, _) = read_file(
+            &self.host.admission,
+            &crate::common::child_in(&self.host.admission, Path::new(MAIL), "postgresql.conf")?,
+            CONF_LIMIT,
+        )?;
+        let (hba, _) = read_file(&self.host.admission, &self.hba_file()?, CONF_LIMIT)?;
         let mut trial_hba = owned(TRIAL_ADMIN)?;
         td_alloc::push_str(&mut trial_hba, std::str::from_utf8(&hba)?)?;
-        let postgres = closure.postgres()?;
+        let postgres = closure.postgres(&self.host.admission)?;
         self.rehearsal(|d, copy| {
             require(
                 d.control_field(&child(&copy.work, "base")?, "Database system identifier")?
@@ -1359,7 +1384,7 @@ impl Deployment {
     fn td_process(&self, pid: u32, closure: &Closure) -> R<()> {
         require(
             fs::canonicalize(fmt(format_args!("/proc/{pid}/exe"))?)?
-                == fs::canonicalize(closure.postgres()?)?,
+                == fs::canonicalize(closure.postgres(&self.host.admission)?)?,
             "PostgreSQL does not run the td-built server",
         )?;
         self.td_code(pid, &closure.basenames())
@@ -1397,7 +1422,7 @@ impl Deployment {
         let property = crate::readiness::exec_start(&self.host, PG_BUS)?;
         let source = source.postgres()?;
         let args = server_arguments(&property, source.to_str().ok_or("server path")?)?;
-        let program = closure.postgres()?;
+        let program = closure.postgres(&self.host.admission)?;
         Ok(Setting {
             path: PathBuf::from(BINARIES_DROPIN),
             text: dropin_text(program.to_str().ok_or("store path")?, &args)?,
@@ -1420,7 +1445,7 @@ impl Deployment {
             "the scheduled backup job td-mta-maint-backup.service is not installed",
         )?;
         self.no_environment_file()?;
-        let bin = closure.bin()?;
+        let bin = closure.bin(&self.host.admission)?;
         let setting = Setting {
             path: PathBuf::from(BACKUP_DROPIN),
             text: backup_dropin_text(bin.to_str().ok_or("store path")?)?,
@@ -1485,7 +1510,7 @@ impl Deployment {
     fn check_backup(&self, closure: &Closure) -> R<()> {
         let show = |property| self.show_backup(property);
         self.no_environment_file()?;
-        let bin = closure.bin()?;
+        let bin = closure.bin(&self.host.admission)?;
         backup_environment(
             &show("Environment")?,
             &show("UnsetEnvironment")?,
@@ -1496,7 +1521,7 @@ impl Deployment {
     // systemd's reloaded unit runs exactly what the drop-in says.
     fn check_unit(&self, closure: &Closure, text: &str) -> R<()> {
         let property = crate::readiness::exec_start(&self.host, PG_BUS)?;
-        let program = closure.postgres()?;
+        let program = closure.postgres(&self.host.admission)?;
         let program = program.to_str().ok_or("store path")?;
         require(
             dropin_text(program, &server_arguments(&property, program)?)? == text,
@@ -1542,7 +1567,7 @@ impl Deployment {
     /// before writer admission, from its receipt: the source server back,
     /// path by path from what each drop-in holds, as its rollback does.
     pub(super) fn recover_switch(&mut self, receipt: &Json) -> R<()> {
-        let source = Source::named(field(receipt, "postgres_source")?)?;
+        let source = Source::named(&self.host.admission, field(receipt, "postgres_source")?)?;
         // The unit's arguments, whichever server systemd has loaded.
         let property = crate::readiness::exec_start(&self.host, PG_BUS)?;
         let mut args = None;
@@ -1552,7 +1577,7 @@ impl Deployment {
         let closure = match field(receipt, "mode")? {
             "postgres-binaries" => {
                 let closure = Closure::from_job(receipt)?;
-                td_alloc::push(&mut programs, closure.postgres()?)?;
+                td_alloc::push(&mut programs, closure.postgres(&self.host.admission)?)?;
                 Some(closure)
             }
             "postgres-to-debian" => None,
@@ -1579,8 +1604,8 @@ impl Deployment {
         let mut switch = Switch::from(source, previous);
         switch.window = receipt.get("postgres_window").and_then(Json::as_u64);
         if let Some(closure) = closure {
-            let program = closure.postgres()?;
-            let bin = closure.bin()?;
+            let program = closure.postgres(&self.host.admission)?;
+            let bin = closure.bin(&self.host.admission)?;
             switch.dropin = Some(Setting {
                 path: PathBuf::from(BINARIES_DROPIN),
                 text: dropin_text(program.to_str().ok_or("store path")?, &args)?,

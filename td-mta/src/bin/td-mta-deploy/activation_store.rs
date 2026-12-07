@@ -284,7 +284,7 @@ impl Store for HostStore<'_> {
 // The retained operator must have both verbs. td-builder exits 2 for a verb
 // it lacks and 1 when nar-restore refuses an empty archive.
 fn check_operator(host: &Host, work: &Path) -> R<()> {
-    files::trusted_binary(Path::new(OPERATOR))?;
+    files::trusted_binary(&host.admission, Path::new(OPERATOR))?;
     let out = host.exec(
         operator(host).arg("nar-hash").arg(child(work, "job.json")?),
         &[],

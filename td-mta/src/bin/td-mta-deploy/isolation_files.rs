@@ -135,37 +135,39 @@ pub(crate) fn safe_parents(path: &Path) -> R<()> {
     if let Some(parent) = path.parent() {
         safe_parents(parent)?;
         let m = fs::symlink_metadata(parent)?;
-        require(
-            m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0,
-            "untrusted service isolation directory",
-        )?;
-    } else {
-        require(path == Path::new("/"), "relative service isolation path")?;
+        if !m.is_dir() || m.uid() != 0 || m.mode() & 0o022 != 0 {
+            return Err("untrusted service isolation directory".into());
+        }
+    } else if path != Path::new("/") {
+        return Err("relative service isolation path".into());
     }
     Ok(())
 }
 
-pub(crate) fn trusted_binary(path: &Path) -> R<()> {
-    let mut current = PathBuf::from(path);
+pub(crate) fn trusted_binary(admission: &td_alloc::Alloc, path: &Path) -> R<()> {
+    let mut current = std::borrow::Cow::Borrowed(path);
     for _ in 0..40 {
         safe_parents(&current)?;
         let m = fs::symlink_metadata(&current)?;
-        require(m.uid() == 0, "untrusted executable owner")?;
+        if m.uid() != 0 {
+            return Err("untrusted executable owner".into());
+        }
         if m.is_symlink() {
             let link = fs::read_link(&current)?;
-            current = if link.is_absolute() {
+            current = std::borrow::Cow::Owned(if link.is_absolute() {
                 link
             } else {
-                child(
+                crate::common::child_in(
+                    admission,
                     current.parent().ok_or("missing binary parent")?,
                     link.to_str().ok_or("executable link encoding")?,
                 )?
-            };
+            });
         } else {
-            return require(
-                m.is_file() && m.mode() & 0o022 == 0 && m.mode() & 0o111 != 0,
-                "untrusted production executable",
-            );
+            if !m.is_file() || m.mode() & 0o022 != 0 || m.mode() & 0o111 == 0 {
+                return Err("untrusted production executable".into());
+            }
+            return Ok(());
         }
     }
     Err("production executable symlink depth".into())

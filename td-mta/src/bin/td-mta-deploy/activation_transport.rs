@@ -45,15 +45,20 @@ pub(super) fn check_socket(directory: &Path, uid: u32, gid: u32, mode: u32) -> R
     )
 }
 
-pub(super) fn read_file(path: &Path, limit: u64) -> R<(Vec<u8>, fs::Metadata)> {
+pub(super) fn read_file(
+    admission: &td_alloc::Alloc,
+    path: &Path,
+    limit: u64,
+) -> R<(Vec<u8>, fs::Metadata)> {
     let (mut file, meta) = td_fs::open_real_file(path, "production file")?;
-    require(
-        meta.len() <= limit && meta.nlink() == 1,
-        "unexpected production file size or links",
-    )?;
-    let mut bytes = td_alloc::filled(usize::try_from(meta.len())?, 0)?;
+    if meta.len() > limit || meta.nlink() != 1 {
+        return Err("unexpected production file size or links".into());
+    }
+    let mut bytes = td_alloc::filled_vec(admission, usize::try_from(meta.len())?, 0)?;
     file.read_exact(&mut bytes)?;
-    require(file.read(&mut [0])? == 0, "production file changed")?;
+    if file.read(&mut [0])? != 0 {
+        return Err("production file changed".into());
+    }
     Ok((bytes, meta))
 }
 
