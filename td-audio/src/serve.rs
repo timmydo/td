@@ -210,8 +210,7 @@ impl Policy {
     fn browser(&self) -> Option<u32> {
         self.applications
             .as_ref()
-            .and_then(|applications| applications.for_name(BROWSER))
-            .map(|rule| rule.uid)
+            .and_then(|applications| applications.account(BROWSER))
     }
 
     /// Every uid admitted now: the fixed pair, the browser's account and
@@ -231,8 +230,13 @@ impl Policy {
     /// The browser account is a player even if a ledger row ever named a
     /// controller uid for it: sharing an account must not promote an
     /// application, so the ambiguous case fails toward less authority.
+    #[cfg(test)]
     pub fn role(&self, peer: &sys::Peer) -> Option<Role> {
-        if self.browser() == Some(peer.uid) {
+        self.role_with_browser(peer, self.browser())
+    }
+
+    fn role_with_browser(&self, peer: &sys::Peer, browser: Option<u32>) -> Option<Role> {
+        if browser == Some(peer.uid) {
             return Some(Role::Player);
         }
         if self.allowed_uids.contains(&peer.uid) {
@@ -243,15 +247,24 @@ impl Policy {
 
     /// Why a peer was refused, in words a log line can carry. §K.5 asks for a
     /// decision "in code that can say why it refused".
-    pub fn refusal(&self, peer: &sys::Peer) -> String {
-        let permitted = self.permitted();
-        format!(
-            "uid {} (pid {}) is not one of the {} permitted uids {:?}",
-            peer.uid,
-            peer.pid,
-            permitted.len(),
-            permitted
-        )
+    fn refusal<'a>(&'a self, peer: &'a sys::Peer, browser: Option<u32>) -> impl fmt::Display + 'a {
+        let fixed = &self.allowed_uids;
+        let extra = [
+            browser.filter(|uid| !fixed.contains(uid)),
+            self.output_uid
+                .filter(|uid| Some(*uid) != browser && !fixed.contains(uid)),
+        ];
+        fmt::from_fn(move |f| {
+            let uids = fixed.iter().copied().chain(extra.into_iter().flatten());
+            write!(
+                f,
+                "uid {} (pid {}) is not one of the {} permitted uids ",
+                peer.uid,
+                peer.pid,
+                fixed.len() + extra.iter().flatten().count()
+            )?;
+            f.debug_list().entries(uids).finish()
+        })
     }
 }
 
@@ -445,6 +458,7 @@ struct Rescanning {
 
 /// The daemon.
 pub struct Server<S: AudioSink> {
+    admission: crate::allocation::Alloc,
     listener: UnixListener,
     path: PathBuf,
     clients: Vec<Client>,
@@ -484,7 +498,12 @@ impl<S: AudioSink> Server<S> {
     /// `bind(2)` fails with `EADDRINUSE` rather than replacing it — but only a
     /// socket is removed, never a regular file or directory that happens to
     /// have the name.
-    pub fn bind(path: &Path, sink: S, policy: Policy) -> io::Result<Self> {
+    pub fn bind(
+        admission: crate::allocation::Alloc,
+        path: &Path,
+        sink: S,
+        policy: Policy,
+    ) -> io::Result<Self> {
         remove_stale_socket(path)?;
         let listener = UnixListener::bind(path)?;
         listener.set_nonblocking(true)?;
@@ -499,6 +518,7 @@ impl<S: AudioSink> Server<S> {
         // proof.
         let target_floor_frames = sink.buffer_frames().saturating_add(sink.period_frames());
         Ok(Self {
+            admission,
             listener,
             path: path.to_path_buf(),
             clients: Vec::new(),
@@ -519,6 +539,10 @@ impl<S: AudioSink> Server<S> {
             disconnected: 0,
             diagnostics: Vec::new(),
         })
+    }
+
+    pub fn admission(&self) -> &crate::allocation::Alloc {
+        &self.admission
     }
 
     /// Offer every output in `outputs`, the active one being the device
@@ -662,15 +686,14 @@ impl<S: AudioSink> Server<S> {
         if gone {
             self.finish_device_gone();
         }
-        let admission = crate::allocation::Alloc::UNLIMITED;
-        self.keep_state(&admission);
+        self.keep_state();
         Ok(gone)
     }
 
     /// Hand the writer the state once the last change is `SAVE_AFTER` old,
     /// or the first unwritten one `SAVE_AT_MOST`; while it is still writing
     /// the last, offer the same snapshot again next pass.
-    fn keep_state(&mut self, admission: &impl crate::allocation::Reservations) {
+    fn keep_state(&mut self) {
         let generation = self.mixer.outputs().generation();
         let Some(keeping) = self.state.as_mut() else {
             return;
@@ -690,7 +713,7 @@ impl<S: AudioSink> Server<S> {
         }
         let text = match keeping.pending.take() {
             Some((of, text)) if of == generation => text,
-            _ => match self.mixer.outputs().state_text(admission) {
+            _ => match self.mixer.outputs().state_text(&self.admission) {
                 Ok(text) => text,
                 Err(_) => {
                     // Tried again after another pause.
@@ -789,12 +812,17 @@ impl<S: AudioSink> Server<S> {
     /// its role and a slot, or refuse it. The role is fixed here for the
     /// connection's life.
     fn admit(&mut self, stream: UnixStream, peer: sys::Peer, replaced_idle: &mut bool) {
-        let Some(role) = self.policy.role(&peer) else {
+        let browser = self.policy.browser();
+        let Some(role) = self.policy.role_with_browser(&peer, browser) else {
             // §K.5 asks for the decision to be "in code that can say why it
             // refused", so it says so.
             diagnostic(
+                &self.admission,
                 &mut self.diagnostics,
-                format_args!("refused a connection: {}", self.policy.refusal(&peer)),
+                format_args!(
+                    "refused a connection: {}",
+                    self.policy.refusal(&peer, browser)
+                ),
             );
             self.refused = self.refused.saturating_add(1);
             return;
@@ -807,6 +835,7 @@ impl<S: AudioSink> Server<S> {
             >= MAX_CLIENTS_PER_PID
         {
             diagnostic(
+                &self.admission,
                 &mut self.diagnostics,
                 format_args!(
                     "refused uid {} pid {}: already serving its \
@@ -828,6 +857,7 @@ impl<S: AudioSink> Server<S> {
                 *replaced_idle = true;
             } else {
                 diagnostic(
+                    &self.admission,
                     &mut self.diagnostics,
                     format_args!(
                         "refused uid {} (pid {}): already serving {MAX_CLIENTS} active clients",
@@ -936,18 +966,7 @@ impl<S: AudioSink> Server<S> {
                     let from = self.mixer.outputs().active_position();
                     // By index, as an output a rescan dropped since the
                     // request was read is gone, not another one.
-                    let outcome = match self.mixer.outputs().position_of(index) {
-                        Some(position) => self.switch_to(position).map(|()| position),
-                        None => Err(error::NOENTITY),
-                    };
-                    if let Ok(position) = outcome {
-                        if self.mixer.outputs_mut().chosen(position).is_err() {
-                            diagnostic(
-                                &mut self.diagnostics,
-                                format_args!("no memory to remember the output chosen"),
-                            );
-                        }
-                    }
+                    let outcome = self.choose_output(index);
                     if let Some(client) = self.clients.get_mut(requester) {
                         client.session.finish_default_sink(tag, outcome.map(|_| ()));
                     }
@@ -1203,6 +1222,7 @@ impl<S: AudioSink> Server<S> {
                         // cannot return a precise successful count.
                         frames_left = frames_left.saturating_sub(per_client);
                         report_disconnect(
+                            &self.admission,
                             &mut self.diagnostics,
                             &client.peer,
                             &reason,
@@ -1234,6 +1254,7 @@ impl<S: AudioSink> Server<S> {
                         // wrong offset. §K.3's schemas exist to detect exactly
                         // this, and detecting it means hanging up.
                         report_disconnect(
+                            &self.admission,
                             &mut self.diagnostics,
                             &client.peer,
                             &reason,
@@ -1246,6 +1267,7 @@ impl<S: AudioSink> Server<S> {
                     if !drop_indexes.contains(&index) && before.is_none() {
                         if let Some(version) = client.session.version() {
                             diagnostic(
+                                &self.admission,
                                 &mut self.diagnostics,
                                 format_args!(
                                     "uid {} (pid {}) authenticated at protocol {version}",
@@ -1274,6 +1296,25 @@ impl<S: AudioSink> Server<S> {
             .filter_map(|(index, client)| client.session.output_overflowed().then_some(index))
             .collect();
         self.drop_clients(&indexes);
+    }
+
+    fn choose_output(&mut self, index: u32) -> Result<usize, u32> {
+        let position = self
+            .mixer
+            .outputs()
+            .position_of(index)
+            .ok_or(error::NOENTITY)?;
+        let choice = self
+            .mixer
+            .outputs()
+            .prepare_choice(&self.admission, position)
+            .map_err(|_| error::INTERNAL)?;
+        self.switch_to(position)?;
+        self.mixer
+            .outputs_mut()
+            .remember_choice(&self.admission, choice)
+            .map_err(|_| error::INTERNAL)?;
+        Ok(position)
     }
 
     /// Make the output at `position` the one that plays, or answer the
@@ -1309,8 +1350,12 @@ impl<S: AudioSink> Server<S> {
             Ok(sink) => sink,
             Err(failure) => {
                 diagnostic(
+                    &self.admission,
                     &mut self.diagnostics,
-                    format_args!("{} would not open: {failure}", playback.node().display()),
+                    format_args!(
+                        "/dev/snd/pcmC{}D{}p would not open: {failure}",
+                        playback.card, playback.device
+                    ),
                 );
                 return Err(if failure.kind() == io::ErrorKind::PermissionDenied {
                     error::ACCESS
@@ -1324,10 +1369,12 @@ impl<S: AudioSink> Server<S> {
             || new.period_frames() != self.sink.period_frames()
         {
             diagnostic(
+                &self.admission,
                 &mut self.diagnostics,
                 format_args!(
-                    "{} would not take the {}-frame ring of {}-frame periods",
-                    playback.node().display(),
+                    "/dev/snd/pcmC{}D{}p would not take the {}-frame ring of {}-frame periods",
+                    playback.card,
+                    playback.device,
                     self.sink.buffer_frames(),
                     self.sink.period_frames()
                 ),
@@ -1392,8 +1439,7 @@ impl<S: AudioSink> Server<S> {
         };
         rescan.last = Instant::now();
         let retry = rescan.retry.take();
-        let admission = crate::allocation::Alloc::UNLIMITED;
-        let found = match crate::device::rescan(&admission, &rescan.pcm, rescan.wanted) {
+        let found = match crate::device::rescan(&self.admission, &rescan.pcm, rescan.wanted) {
             Ok(found) => {
                 if std::mem::take(&mut rescan.failing) {
                     let _ = writeln!(io::stderr(), "td-audio: the outputs read again");
@@ -1411,7 +1457,7 @@ impl<S: AudioSink> Server<S> {
                 return false;
             }
         };
-        let Ok(change) = self.mixer.outputs_mut().rescan(found) else {
+        let Ok(change) = self.mixer.outputs_mut().rescan(&self.admission, found) else {
             let _ = writeln!(io::stderr(), "td-audio: no memory to follow the outputs");
             if let Some(rescan) = self.rescan.as_mut() {
                 rescan.retry = retry;
@@ -1459,7 +1505,7 @@ impl<S: AudioSink> Server<S> {
             if !self.switch_away(lost, "the playing output went away") {
                 return true;
             }
-            if let Some(entry) = self.mixer.outputs_mut().remove(lost) {
+            if let Some(entry) = self.mixer.outputs_mut().remove(&self.admission, lost) {
                 self.announce_output(&entry, "went away", subscription::EVENT_REMOVE);
             }
         }
@@ -1663,6 +1709,7 @@ impl<S: AudioSink> Server<S> {
             client.collect();
             if client.session.version().is_none() && client.since.elapsed() > AUTH_DEADLINE {
                 diagnostic(
+                    &self.admission,
                     &mut self.diagnostics,
                     format_args!(
                         "hung up on uid {} pid {}: connected and never authenticated",
@@ -1677,6 +1724,7 @@ impl<S: AudioSink> Server<S> {
                 .is_some_and(|since| since.elapsed() > FRAME_DEADLINE)
             {
                 diagnostic(
+                    &self.admission,
                     &mut self.diagnostics,
                     format_args!(
                         "hung up on uid {} pid {}: an incomplete protocol frame exceeded \
@@ -1689,6 +1737,7 @@ impl<S: AudioSink> Server<S> {
             }
             if client.owed() > MAX_PENDING {
                 diagnostic(
+                    &self.admission,
                     &mut self.diagnostics,
                     format_args!(
                         "hung up on uid {} pid {}: {} bytes owed and not reading",
@@ -1782,10 +1831,7 @@ impl<S: AudioSink> Server<S> {
             let text = match keeping.pending.take() {
                 Some((of, text)) if unsaved && of == generation => Some(text),
                 _ => unsaved
-                    .then(|| {
-                        let admission = crate::allocation::Alloc::UNLIMITED;
-                        self.mixer.outputs().state_text(&admission).ok()
-                    })
+                    .then(|| self.mixer.outputs().state_text(&self.admission).ok())
                     .flatten(),
             };
             keeping.saver.finish(text);
@@ -1838,11 +1884,19 @@ fn remove_stale_socket(path: &Path) -> io::Result<()> {
 
 /// One line about a client that was hung up on. §K.5 wants the refusal to be
 /// able to say why.
-fn diagnostic(diagnostics: &mut Vec<String>, message: fmt::Arguments<'_>) {
+fn diagnostic(
+    admission: &impl crate::allocation::Reservations,
+    diagnostics: &mut Vec<String>,
+    message: fmt::Arguments<'_>,
+) {
     if diagnostics.len() >= MAX_DAEMON_DIAGNOSTICS {
         return;
     }
-    diagnostics.push(message.to_string());
+    if crate::allocation::reserve_vec(admission, diagnostics, 1).is_ok() {
+        if let Ok(line) = crate::allocation::format_in(admission, message) {
+            let _ = crate::allocation::push_in(admission, diagnostics, line);
+        }
+    }
 }
 
 /// A device result, with an error that means the device went away read as
@@ -1855,12 +1909,14 @@ fn gone_or(outcome: io::Result<bool>) -> io::Result<bool> {
 }
 
 fn report_disconnect(
+    admission: &impl crate::allocation::Reservations,
     diagnostics: &mut Vec<String>,
     peer: &sys::Peer,
     reason: &Disconnect,
     streams: usize,
 ) {
     diagnostic(
+        admission,
         diagnostics,
         format_args!(
             "hung up on uid {} pid {} with {streams} stream(s): {reason}",
@@ -1907,7 +1963,13 @@ pub(crate) mod tests {
         let mut sink = MemorySink::new(Spec::fixed(), 8_192, 1_024);
         sink.start().unwrap();
         let uid = own_uid();
-        let server = Server::bind(&path, sink, Policy::for_uid(uid)).unwrap();
+        let server = Server::bind(
+            crate::allocation::Alloc::UNLIMITED,
+            &path,
+            sink,
+            Policy::for_uid(uid),
+        )
+        .unwrap();
         (server, path)
     }
 
@@ -1995,8 +2057,13 @@ pub(crate) mod tests {
         let path = socket_path("idle-writable");
         let _ = std::fs::remove_file(&path);
         let uid = own_uid();
-        let mut server =
-            Server::bind(&path, WritableIdleSink::new(), Policy::for_uid(uid)).unwrap();
+        let mut server = Server::bind(
+            crate::allocation::Alloc::UNLIMITED,
+            &path,
+            WritableIdleSink::new(),
+            Policy::for_uid(uid),
+        )
+        .unwrap();
         let began = Instant::now();
         assert_eq!(server.run(Some(2)).unwrap(), Stopped::Finished);
         assert!(
@@ -2181,7 +2248,13 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&path);
         let sink = MemorySink::fixed();
         let uid = own_uid();
-        let mut server = Server::bind(&path, sink, Policy::for_uid(uid)).unwrap();
+        let mut server = Server::bind(
+            crate::allocation::Alloc::UNLIMITED,
+            &path,
+            sink,
+            Policy::for_uid(uid),
+        )
+        .unwrap();
         let probe = UnixStream::connect(&path).unwrap();
         server.pass().unwrap();
         drop(probe);
@@ -2306,17 +2379,34 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&path);
         let mut sink = MemorySink::fixed();
         sink.start().unwrap();
-        let first = Server::bind(&path, sink, Policy::for_uid(own_uid())).unwrap();
+        let first = Server::bind(
+            crate::allocation::Alloc::UNLIMITED,
+            &path,
+            sink,
+            Policy::for_uid(own_uid()),
+        )
+        .unwrap();
         drop(first);
         // The socket is still on disk; binding again must succeed.
         let mut sink = MemorySink::fixed();
         sink.start().unwrap();
-        let mut second = Server::bind(&path, sink, Policy::for_uid(own_uid())).unwrap();
+        let mut second = Server::bind(
+            crate::allocation::Alloc::UNLIMITED,
+            &path,
+            sink,
+            Policy::for_uid(own_uid()),
+        )
+        .unwrap();
         second.shutdown();
 
         std::fs::write(&path, b"not a socket").unwrap();
         let sink = MemorySink::fixed();
-        let error = match Server::bind(&path, sink, Policy::for_uid(own_uid())) {
+        let error = match Server::bind(
+            crate::allocation::Alloc::UNLIMITED,
+            &path,
+            sink,
+            Policy::for_uid(own_uid()),
+        ) {
             Ok(_) => panic!("a regular file was replaced by a socket"),
             Err(error) => error,
         };
@@ -2493,8 +2583,13 @@ pub(crate) mod tests {
         let root = td_fs::TempDir::new("audio-batch-drain").unwrap();
         let mut sink = MemorySink::new(crate::sink::Spec::fixed(), 16, 4);
         sink.batch = true;
-        let mut server =
-            Server::bind(&root.path().join("audio"), sink, Policy::for_uid(own_uid())).unwrap();
+        let mut server = Server::bind(
+            crate::allocation::Alloc::UNLIMITED,
+            &root.path().join("audio"),
+            sink,
+            Policy::for_uid(own_uid()),
+        )
+        .unwrap();
         let id = server.mixer.open(32).unwrap();
         server.mixer.write(id, &[17; 12]).unwrap();
         server.mixer.begin_drain(id, 0).unwrap();
@@ -2518,7 +2613,13 @@ pub(crate) mod tests {
         let path = socket_path("prime");
         let _ = std::fs::remove_file(&path);
         let sink = MemorySink::new(crate::sink::Spec::fixed(), 12, 4);
-        let mut server = Server::bind(&path, sink, Policy::for_uid(own_uid())).unwrap();
+        let mut server = Server::bind(
+            crate::allocation::Alloc::UNLIMITED,
+            &path,
+            sink,
+            Policy::for_uid(own_uid()),
+        )
+        .unwrap();
         let id = server.mixer.open(32).unwrap();
         server.mixer.write(id, &[0u8; 16 * 4]).unwrap();
 
@@ -3954,7 +4055,13 @@ pub(crate) mod tests {
         let path = socket_path("idle-streams");
         let _ = std::fs::remove_file(&path);
         let uid = own_uid();
-        let mut server = Server::bind(&path, MemorySink::fixed(), Policy::for_uid(uid)).unwrap();
+        let mut server = Server::bind(
+            crate::allocation::Alloc::UNLIMITED,
+            &path,
+            MemorySink::fixed(),
+            Policy::for_uid(uid),
+        )
+        .unwrap();
         let mut client = UnixStream::connect(&path).unwrap();
         client.write_all(&auth_packet()).unwrap();
         server.pass().unwrap();
@@ -4323,7 +4430,7 @@ pub(crate) mod tests {
         assert!(!admits(&policy, &peer(65534)), "nobody");
         assert_eq!(policy.allowed_uids.len(), 2);
         // And a refusal says why, with the uid in it.
-        let refusal = policy.refusal(&peer(1001));
+        let refusal = policy.refusal(&peer(1001), policy.browser()).to_string();
         assert!(refusal.contains("1001"), "{refusal}");
         assert!(refusal.contains("not one of"), "{refusal}");
         // A daemon that happens to run AS the seat user does not list it twice.
@@ -4515,6 +4622,7 @@ pub(crate) mod tests {
         let path = socket_path("diagnostic-budget");
         let _ = std::fs::remove_file(&path);
         let mut server = Server::bind(
+            crate::allocation::Alloc::UNLIMITED,
             &path,
             MemorySink::fixed(),
             Policy {
@@ -4533,6 +4641,25 @@ pub(crate) mod tests {
         assert_eq!(server.refused, attempts as u32);
         assert_eq!(server.diagnostics.len(), MAX_DAEMON_DIAGNOSTICS);
         server.shutdown();
+    }
+
+    #[test]
+    fn diagnostic_formatting_spends_only_the_daemons_allowance() {
+        let mut lines = Vec::new();
+        crate::allocation::with_reservation_limit(0, || {
+            diagnostic(
+                &crate::allocation::Alloc::new(1),
+                &mut lines,
+                format_args!("first"),
+            );
+            assert!(lines.is_empty());
+            diagnostic(
+                &crate::allocation::Alloc::new(1),
+                &mut lines,
+                format_args!("second"),
+            );
+            assert_eq!(lines, ["second"]);
+        });
     }
 
     /// Losing the device tells every client its streams are gone rather than
@@ -4616,7 +4743,7 @@ pub(crate) mod tests {
                 name: (*name).to_owned(),
             })
             .collect();
-        OutputSet::discovered(found, 0).unwrap()
+        OutputSet::discovered(&crate::UNLIMITED, found, 0).unwrap()
     }
 
     /// A daemon offering `outputs`, `(card, sink name, description)`, the
@@ -5338,6 +5465,36 @@ pub(crate) mod tests {
         server.shutdown();
     }
 
+    #[test]
+    fn a_refused_controller_choice_keeps_the_current_output() {
+        let (mut server, path) = server_with_outputs(
+            "choice-memory",
+            &[(0, "pch-0", "Analog"), (1, "device-0", "USB")],
+        );
+        let mut controller = UnixStream::connect(&path).unwrap();
+        controller.write_all(&auth_packet()).unwrap();
+        passes(&mut server, 2);
+        drain_socket(&mut controller);
+        crate::allocation::with_reservation_limit(0, || {
+            server.admission = crate::allocation::Alloc::new(0);
+            controller
+                .write_all(&set_default(4, Some("device-0")))
+                .unwrap();
+            passes(&mut server, 2);
+            assert_eq!(server.mixer.outputs().active_position(), 0);
+            let reply = drain_socket(&mut controller);
+            assert_eq!(error_code(&reply, 4), Some(error::INTERNAL));
+            server.admission = crate::allocation::Alloc::new(1);
+            controller
+                .write_all(&set_default(5, Some("device-0")))
+                .unwrap();
+            passes(&mut server, 2);
+            assert!(reply_packet(&drain_socket(&mut controller), 5).is_some());
+            assert_eq!(server.mixer.outputs().active_position(), 1);
+        });
+        server.shutdown();
+    }
+
     /// The packets pactl 17.0 sends for `set-default-sink pch-3` and
     /// `set-default-sink 2`, captured off the wire: a controller's switch by
     /// name, and by the number, which libpulse sends as a name.
@@ -5460,9 +5617,60 @@ pub(crate) mod tests {
         let found = crate::device::outputs(&crate::UNLIMITED, &pcm, None).unwrap();
         let (server, path) = server(name);
         let server = server
-            .with_outputs(OutputSet::discovered(found, 0).unwrap(), memory_output)
+            .with_outputs(
+                OutputSet::discovered(&crate::UNLIMITED, found, 0).unwrap(),
+                memory_output,
+            )
             .rescanning(pcm, None);
         (server, path, proc)
+    }
+
+    #[test]
+    fn hotplug_discovery_and_registration_share_the_daemon_allowance() {
+        let (mut server, _, proc) = hotplug_server("hotplug-admit", &[(0, "Intel")]);
+        write_proc(proc.path(), &[(0, "Intel"), (1, "USB")]);
+        let mut registered = false;
+        for attempts in 0..96 {
+            server.admission = crate::allocation::Alloc::new(attempts);
+            assert!(!crate::allocation::with_reservation_limit(0, || server.rescan_outputs()));
+            let outputs = server.mixer.outputs();
+            assert_eq!(outputs.active().name, "intel-0");
+            if outputs.entries().len() == 2 {
+                assert!(attempts > 0);
+                assert_eq!(
+                    (
+                        outputs.entries()[1].index,
+                        outputs.entries()[1].description()
+                    ),
+                    (1, "USB Audio")
+                );
+                registered = true;
+                break;
+            }
+            assert_eq!(outputs.entries().len(), 1);
+        }
+        assert!(registered);
+        server.shutdown();
+    }
+
+    #[test]
+    fn a_returning_active_card_retries_without_stopping_on_refusal() {
+        let (mut server, _, proc) = hotplug_server("hotplug-heir-memory", &[(0, "Intel")]);
+        write_proc(proc.path(), &[(1, "Intel")]);
+        server.rescan.as_mut().unwrap().retry = Some(0);
+        for attempts in 0..96 {
+            server.admission = crate::allocation::Alloc::new(attempts);
+            assert!(!crate::allocation::with_reservation_limit(0, || server.rescan_outputs()));
+            let active = server.mixer.outputs().active();
+            if active.index == 1 {
+                assert_eq!(active.playback.as_ref().unwrap().card, 1);
+                server.shutdown();
+                return;
+            }
+            assert_eq!(active.index, 0);
+            assert_eq!(server.rescan.as_ref().unwrap().retry, Some(0));
+        }
+        panic!("returning card was never admitted");
     }
 
     fn names(server: &Server<MemorySink>) -> Vec<(u32, String)> {
@@ -5617,7 +5825,11 @@ pub(crate) mod tests {
         for (card, id, retried) in [(7, "Slow", true), (8, "Small", false)] {
             write_proc(proc.path(), &[(0, "Intel"), (card, id)]);
             assert!(!server.rescan_outputs());
-            server.mixer.outputs_mut().chosen(1).unwrap();
+            server
+                .mixer
+                .outputs_mut()
+                .chosen(&server.admission, 1)
+                .unwrap();
             write_proc(proc.path(), &[(0, "Intel")]);
             assert!(!server.rescan_outputs());
             write_proc(proc.path(), &[(0, "Intel"), (card, id)]);
@@ -5699,6 +5911,25 @@ pub(crate) mod tests {
         server.shutdown();
     }
 
+    #[test]
+    fn shutdown_refusal_preserves_the_last_saved_state() {
+        let dir = td_fs::TempDir::new("audio-shutdown-memory").unwrap();
+        let path = dir.path().join("state");
+        let (server, _) = server_with_outputs("shutdown-memory", &[(0, "pch-0", "Analog")]);
+        let previous = server
+            .mixer
+            .outputs()
+            .state_text(&crate::UNLIMITED)
+            .unwrap();
+        std::fs::write(&path, &previous).unwrap();
+        let saver = crate::state::Saver::spawn(&crate::UNLIMITED, path.clone()).unwrap();
+        let mut server = server.keeping_state(saver);
+        server.mixer.outputs_mut().set_volume(0, 7);
+        server.admission = crate::allocation::Alloc::new(0);
+        crate::allocation::with_reservation_limit(0, || server.shutdown());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), previous);
+    }
+
     /// A change is written once it is two seconds old, not before, and
     /// whatever is unwritten as the daemon stops is written then.
     #[test]
@@ -5727,7 +5958,9 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert!(!path.exists(), "not before the pause");
         age(&mut server, Duration::ZERO, crate::state::SAVE_AFTER);
-        server.keep_state(&crate::allocation::Alloc::new(0));
+        server.admission = crate::allocation::Alloc::new(0);
+        server.keep_state();
+        server.admission = crate::allocation::Alloc::UNLIMITED;
         assert!(unsaved(&server).is_some());
         assert!(!path.exists());
         // Another change restarts the pause, but not the clock on the first.

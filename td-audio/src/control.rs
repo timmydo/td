@@ -59,12 +59,22 @@ pub fn main(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
-    run(personality, arguments, out, err, DEADLINE, &mut || {})
+    let admission = crate::allocation::Alloc::UNLIMITED;
+    run(
+        &admission,
+        personality,
+        arguments,
+        out,
+        err,
+        DEADLINE,
+        &mut || {},
+    )
 }
 
 /// `main`, with the deadline, and a hook `watch` calls once its
 /// subscription is in place.
 fn run(
+    admission: &impl crate::allocation::Reservations,
     personality: &str,
     arguments: &[OsString],
     out: &mut dyn Write,
@@ -95,7 +105,7 @@ fn run(
         _ => deadline,
     };
     let outcome = connect(socket, deadline)
-        .and_then(|mut client| execute(&mut client, &command, out, subscribed));
+        .and_then(|mut client| execute(admission, &mut client, &command, out, subscribed));
     match outcome {
         Ok(()) => SUCCESS,
         Err(failure) => {
@@ -388,6 +398,7 @@ fn each_stream<'a>(
 }
 
 fn execute<'a>(
+    admission: &impl crate::allocation::Reservations,
     client: &mut Client<UnixSocket>,
     command: &Command<'a>,
     out: &mut dyn Write,
@@ -524,6 +535,12 @@ fn execute<'a>(
         Command::Play(milliseconds) => {
             let spec = Spec::fixed();
             let frames = spec.usec_to_frames(milliseconds.saturating_mul(1000));
+            // Reserved once: `fill` then never grows it.
+            let mut pcm = crate::allocation::with_capacity_in(
+                admission,
+                PLAY_CHUNK_FRAMES.saturating_mul(spec.frame_bytes),
+            )
+            .map_err(|_| Failure::Memory)?;
             let playback = client.create_playback(
                 tag::SampleSpec {
                     format: proto::format::SAMPLE_S16LE,
@@ -534,11 +551,6 @@ fn execute<'a>(
                 &[tag::text_property("media.name", "tone")],
             )?;
             let mut generator = Generator::new(spec, Tone::fixture());
-            // Reserved once: `fill` then never grows it.
-            let mut pcm = crate::allocation::with_capacity(
-                PLAY_CHUNK_FRAMES.saturating_mul(spec.frame_bytes),
-            )
-            .map_err(|_| Failure::Memory)?;
             while generator.frames_produced() < frames {
                 let left = frames.saturating_sub(generator.frames_produced());
                 let chunk = usize::try_from(left)
@@ -669,7 +681,13 @@ mod tests {
         let path = dir.path().join("native");
         let mut sink = MemorySink::new(Spec::fixed(), 8_192, 1_024);
         sink.start().unwrap();
-        let mut server = Server::bind(&path, sink, browser_policy(own_uid())).unwrap();
+        let mut server = Server::bind(
+            crate::allocation::Alloc::UNLIMITED,
+            &path,
+            sink,
+            browser_policy(own_uid()),
+        )
+        .unwrap();
         setup(&mut server, &path);
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
@@ -748,6 +766,7 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let arguments = arguments(socket, words);
         let code = run(
+            &crate::UNLIMITED,
             personality,
             &arguments,
             &mut out,
@@ -885,6 +904,42 @@ mod tests {
             .copied()
             .filter(|sample| *sample != 0)
             .collect()
+    }
+
+    #[test]
+    fn play_admits_one_chunk_before_creating_the_stream() {
+        let daemon = playing_daemon("cli-alloc", 1024, |_, _| {});
+        let args = arguments(&daemon.path, &["40"]);
+        crate::allocation::with_reservation_limit(0, || {
+            for attempts in 0..2 {
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let code = run(
+                    &crate::allocation::Alloc::new(attempts),
+                    "play",
+                    &args,
+                    &mut out,
+                    &mut err,
+                    DEADLINE,
+                    &mut || {},
+                );
+                if attempts == 0 {
+                    assert_eq!(code, FAILED);
+                    assert!(out.is_empty());
+                    assert_eq!(err, b"td-audio: out of memory\n");
+                } else {
+                    assert_eq!(code, SUCCESS);
+                    assert!(err.is_empty());
+                    let out = std::str::from_utf8(&out).unwrap();
+                    assert!(out.starts_with("stream 0\n"), "{out}");
+                    assert!(out.contains("frames 1920"));
+                }
+            }
+        });
+        let expected = (0..1920)
+            .map(|frame| Generator::sample_at(Spec::fixed(), Tone::fixture(), frame))
+            .filter(|v| *v != 0)
+            .collect::<Vec<_>>();
+        assert_eq!(heard(&server_samples(daemon.stop())), expected);
     }
 
     /// `play` plays the tone through the daemon as a stream: every frame
@@ -1260,6 +1315,7 @@ mod tests {
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let deadline = Duration::from_millis(200);
             let code = run(
+                &crate::UNLIMITED,
                 "watch",
                 &arguments,
                 &mut out,

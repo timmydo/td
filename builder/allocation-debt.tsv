@@ -1101,9 +1101,9 @@ td-audio/src/mixer.rs	allocation-macro	4
 td-audio/src/mixer.rs	unchecked-growth-or-clone	8
 td-audio/src/pcm.rs	allocating-conversion	1
 td-audio/src/pcm.rs	allocation-macro	2
-td-audio/src/serve.rs	allocating-conversion	7
-td-audio/src/serve.rs	allocation-macro	3
-td-audio/src/serve.rs	unchecked-growth-or-clone	21
+td-audio/src/serve.rs	allocating-conversion	6
+td-audio/src/serve.rs	allocation-macro	2
+td-audio/src/serve.rs	unchecked-growth-or-clone	20
 td-audio/src/session.rs	allocating-constructor	1
 td-audio/src/session.rs	allocating-conversion	4
 td-audio/src/session.rs	direct-reservation	1

@@ -230,10 +230,10 @@ fn serve_daemon(arguments: &[OsString]) -> io::Result<()> {
         .map(|output| output.playback.node())
         .unwrap_or_default();
     // Everything that can fail is done before the socket exists.
-    let mut set = output::OutputSet::discovered(outputs, active)?;
-    set.restore(saved);
+    let mut set = output::OutputSet::discovered(&admission, outputs, active)?;
+    set.restore(&admission, saved);
     let policy = options.admit(serve::Policy::for_deployment(current_uid()?)?);
-    let mut server = serve::Server::bind(&options.socket, sink, policy)?
+    let mut server = serve::Server::bind(admission, &options.socket, sink, policy)?
         .with_outputs(set, open_alsa)
         .rescanning(std::mem::take(&mut options.proc_pcm), wanted);
     if !state::directory(&options.state).is_dir() {
@@ -243,7 +243,7 @@ fn serve_daemon(arguments: &[OsString]) -> io::Result<()> {
             options.state.display()
         );
     }
-    match state::Saver::spawn(&admission, std::mem::take(&mut options.state)) {
+    match state::Saver::spawn(server.admission(), std::mem::take(&mut options.state)) {
         Ok(saver) => server = server.keeping_state(saver),
         Err(error) => {
             let _ = writeln!(io::stderr(), "td-audio: nothing set is kept: {error}");

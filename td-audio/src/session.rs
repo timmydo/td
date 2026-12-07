@@ -2232,7 +2232,7 @@ impl<'a> Shown<'a> {
         Self {
             index: entry.index,
             name: &entry.name,
-            description: &entry.description,
+            description: entry.description(),
             state: if active {
                 sink_state(mixer)
             } else {
