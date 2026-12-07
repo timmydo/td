@@ -169,6 +169,8 @@ impl<'a> Document<'a> {
         let contents = run.doc.get(page.dict, b"Contents", effort)?;
         let content = run.contents(contents, effort)?;
         let result = run.play(content.as_slice(), resources, 0, effort);
+        // The page's annotations, over its content.
+        let result = result.and_then(|()| run.annotations(page.dict, resources, effort));
         // Whatever stopped the page, the device's clips are popped.
         let unwound = run.unwind();
         result?;
@@ -2011,6 +2013,153 @@ impl<'i, 'a> Interpreter<'i, 'a> {
                 return Ok(());
             }
         }
+        self.form(value, dict, resources, depth, effort)
+    }
+
+    /// Draws a page's annotations (DESIGN.md §6.5): each one shown on
+    /// screen by its normal appearance, mapped onto its rectangle, in a
+    /// fresh graphics state with the content's clips popped.
+    fn annotations(
+        &mut self,
+        page: Dict,
+        resources: Option<Dict>,
+        effort: &mut Effort,
+    ) -> Result<(), Error> {
+        let annots = self.doc.get(page, b"Annots", effort)?;
+        let Object::Array(annots) = self.doc.object(annots) else {
+            return Ok(());
+        };
+        self.pop_clips()?;
+        // The content's dash arrays are no annotation's.
+        self.pool.clear();
+        effort.charge_len(annots.len())?;
+        for annot in annots.iter() {
+            let Some(annot) = self.doc.dict(annot, effort)? else {
+                continue;
+            };
+            self.annotation(annot, resources, effort)?;
+        }
+        Ok(())
+    }
+
+    fn annotation(
+        &mut self,
+        annot: Dict,
+        resources: Option<Dict>,
+        effort: &mut Effort,
+    ) -> Result<(), Error> {
+        // Flags (ISO 32000-2 Table 167): Hidden and NoView are not shown;
+        // Invisible hides only a type this reader does not know. A
+        // Popup is shown by the viewer, not drawn; a Link without an
+        // appearance is only an area.
+        let flags = self.doc.get_int(annot, b"F", effort)?.unwrap_or(0);
+        let subtype = self.doc.get(annot, b"Subtype", effort)?;
+        let (known, drawn_without) = match self.doc.object(subtype) {
+            Object::Name(b"Popup") => return Ok(()),
+            Object::Name(b"Link") => (true, true),
+            Object::Name(name) => (KNOWN_ANNOTATIONS.contains(&name), false),
+            _ => (false, false),
+        };
+        if flags & (2 | 32) != 0 || (flags & 1 != 0 && !known) {
+            return Ok(());
+        }
+        let Some(rect) = self.rect(annot, b"Rect", effort)? else {
+            return Ok(());
+        };
+        // The normal appearance: a stream, or by `/AS` in a dictionary of
+        // them.
+        let ap = self.doc.get(annot, b"AP", effort)?;
+        let mut appearance = Value::NULL;
+        if let Some(ap) = self.doc.dict(ap, effort)? {
+            let normal = self.doc.get(ap, b"N", effort)?;
+            appearance = match self.doc.object(normal) {
+                Object::Stream(_) => normal,
+                Object::Dict(states) => {
+                    let state = self.doc.get(annot, b"AS", effort)?;
+                    let mut buffer = [0u8; 128];
+                    let name = match self.doc.object(state) {
+                        Object::Name(name) => buffer.get_mut(..name.len()).map(|b| {
+                            b.copy_from_slice(name);
+                            &*b
+                        }),
+                        _ => None,
+                    };
+                    match name {
+                        Some(name) => self.doc.get(states, name, effort)?,
+                        None => Value::NULL,
+                    }
+                }
+                _ => Value::NULL,
+            };
+        }
+        let Object::Stream(stream) = self.doc.object(appearance) else {
+            if !drawn_without {
+                self.missing.add(Missing::ANNOTATION);
+            }
+            return Ok(());
+        };
+        let dict = stream.dict();
+        // The appearance's box through its matrix, onto the rectangle
+        // (§12.5.5); a box of no area maps nowhere.
+        let matrix = self.matrix(dict, effort)?;
+        let Some([x0, y0, x1, y1]) = self.rect(dict, b"BBox", effort)? else {
+            self.missing.add(Missing::ANNOTATION);
+            return Ok(());
+        };
+        let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| matrix.apply(x, y));
+        if !corners.iter().all(|(x, y)| x.is_finite() && y.is_finite()) {
+            return Ok(());
+        }
+        let (mut bx0, mut by0, mut bx1, mut by1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for (x, y) in corners {
+            bx0 = bx0.min(x);
+            by0 = by0.min(y);
+            bx1 = bx1.max(x);
+            by1 = by1.max(y);
+        }
+        let [rx0, ry0, rx1, ry1] = rect;
+        let (bw, bh) = (bx1 - bx0, by1 - by0);
+        let (rw, rh) = (rx1 - rx0, ry1 - ry0);
+        // Either box of no area, or past binary64, maps nowhere.
+        let area = |w: f64, h: f64| w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0;
+        if !area(bw, bh) || !area(rw, rh) {
+            return Ok(());
+        }
+        let (sx, sy) = (rw / bw, rh / bh);
+        let a = Matrix {
+            a: sx,
+            b: 0.0,
+            c: 0.0,
+            d: sy,
+            e: rx0 - bx0 * sx,
+            f: ry0 - by0 * sy,
+        };
+        // The form applies its own matrix within the mapping; neither may
+        // overflow.
+        if !a.is_finite() || !matrix.then(&a).is_finite() {
+            return Ok(());
+        }
+        // A fresh state for each annotation, its text matrices too.
+        self.state = State::initial();
+        self.state.pool = self.pool.len();
+        self.state.ctm = a;
+        self.text_matrix = Matrix::IDENTITY;
+        self.line_matrix = Matrix::IDENTITY;
+        let result = self.form(appearance, dict, resources, 0, effort);
+        self.state.ctm = Matrix::IDENTITY;
+        result
+    }
+
+    /// Plays a form XObject (or an annotation's appearance) at `depth`, in
+    /// a saved state of its own under the current transform.
+    fn form(
+        &mut self,
+        value: Value,
+        dict: Dict,
+        resources: Option<Dict>,
+        depth: usize,
+        effort: &mut Effort,
+    ) -> Result<(), Error> {
         if depth >= MAX_FORM_DEPTH {
             self.missing.add(Missing::RESOURCE);
             return Ok(());
@@ -2154,3 +2303,36 @@ fn translate(x: f64, y: f64) -> Matrix {
         ..Matrix::IDENTITY
     }
 }
+
+/// The annotation types ISO 32000-2 Table 171 defines, whose Invisible
+/// flag does not hide them.
+const KNOWN_ANNOTATIONS: &[&[u8]] = &[
+    b"Text",
+    b"Link",
+    b"FreeText",
+    b"Line",
+    b"Square",
+    b"Circle",
+    b"Polygon",
+    b"PolyLine",
+    b"Highlight",
+    b"Underline",
+    b"Squiggly",
+    b"StrikeOut",
+    b"Caret",
+    b"Stamp",
+    b"Ink",
+    b"Popup",
+    b"FileAttachment",
+    b"Sound",
+    b"Movie",
+    b"Screen",
+    b"Widget",
+    b"PrinterMark",
+    b"TrapNet",
+    b"Watermark",
+    b"3D",
+    b"Redact",
+    b"Projection",
+    b"RichMedia",
+];

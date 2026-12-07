@@ -1389,3 +1389,323 @@ pub(super) fn every_refusal_leaves_clips_balanced(data: &[u8]) {
         );
     }
 }
+
+/// A page of `content` whose `/Annots` are `annots`, with further objects
+/// from 5 on (`stream:dict|data` for a stream).
+fn annotated(content: &[u8], annots: &str, extra: &[(u32, &str)]) -> Vec<u8> {
+    let mut pdf = Pdf::new();
+    pdf.obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+        .obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        .obj(
+            3,
+            &format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> \
+                 /Contents 4 0 R /Annots [{annots}] >>"
+            ),
+        )
+        .stream(4, "", content);
+    for (num, body) in extra {
+        if let Some(rest) = body.strip_prefix("stream:") {
+            let (dict, data) = rest.split_once('|').unwrap();
+            pdf.stream(*num, dict, data.as_bytes());
+        } else {
+            pdf.obj(*num, body);
+        }
+    }
+    pdf.table("<< /Size 40 /Root 1 0 R >>", 0);
+    pdf.out
+}
+
+fn fills(calls: &[Call]) -> Vec<(Matrix, Rgba)> {
+    calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Fill(_, _, m, colour) => Some((*m, *colour)),
+            _ => None,
+        })
+        .collect()
+}
+
+const BLACK_FILL: Rgba = Rgba {
+    r: 0.0,
+    g: 0.0,
+    b: 0.0,
+    a: 1.0,
+};
+
+#[test]
+fn an_annotation_draws_its_appearance_onto_its_rectangle() {
+    let square = "stream:/Type /XObject /Subtype /Form /BBox [0 0 10 10]|0 0 10 10 re f";
+    let data = annotated(
+        b"1 0 0 rg 0 0 1 1 re W n",
+        "<< /Subtype /Square /Rect [40 40 20 20] /AP << /N 5 0 R >> >>",
+        &[(5, square)],
+    );
+    let (calls, missing) = record(&data);
+    assert_eq!(missing, Missing::NONE);
+    // Scaled by two onto the rectangle (its corners put in order), in a
+    // fresh state: black, the content's clip popped before it.
+    let scaled = Matrix {
+        a: 2.0,
+        b: 0.0,
+        c: 0.0,
+        d: 2.0,
+        e: 20.0,
+        f: 20.0,
+    };
+    assert_eq!(fills(&calls), [(scaled, BLACK_FILL)]);
+    let pop = calls.iter().position(|c| matches!(c, Call::Pop)).unwrap();
+    let fill = calls
+        .iter()
+        .position(|c| matches!(c, Call::Fill(..)))
+        .unwrap();
+    assert!(pop < fill);
+    assert!(balanced(&calls));
+    // An appearance's own matrix: its box turned, then mapped.
+    let turned = "stream:/Type /XObject /Subtype /Form /BBox [0 0 10 20] /Matrix [0 1 -1 0 0 0]|0 0 1 1 re f";
+    let data = annotated(
+        b"",
+        "<< /Subtype /Stamp /Rect [0 0 20 10] /AP << /N 5 0 R >> >>",
+        &[(5, turned)],
+    );
+    let (calls, _) = record(&data);
+    let m = Matrix {
+        a: 0.0,
+        b: 1.0,
+        c: -1.0,
+        d: 0.0,
+        e: 20.0,
+        f: 0.0,
+    };
+    assert_eq!(fills(&calls), [(m, BLACK_FILL)]);
+}
+
+#[test]
+fn appearance_states_and_flags_choose_what_is_drawn() {
+    let on = "stream:/Type /XObject /Subtype /Form /BBox [0 0 1 1]|0 0 1 1 re f";
+    let off = "stream:/Type /XObject /Subtype /Form /BBox [0 0 1 1]|0 1 0 rg 0 0 1 1 re f";
+    let extra = [(5, on), (6, off)];
+    let count = |annot: &str| {
+        let data = annotated(b"", annot, &extra);
+        let (calls, missing) = record(&data);
+        (fills(&calls).len(), missing)
+    };
+    // /AS picks among states.
+    let data = annotated(
+        b"",
+        "<< /Subtype /Widget /Rect [0 0 1 1] /AS /Off /AP << /N << /On 5 0 R /Off 6 0 R >> >> >>",
+        &extra,
+    );
+    let (calls, _) = record(&data);
+    let green = Rgba {
+        r: 0.0,
+        g: 1.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    assert_eq!(fills(&calls)[0].1, green);
+    // Hidden and NoView are not drawn; Invisible hides only an unknown
+    // type; a Popup is the viewer's.
+    for (annot, drawn) in [
+        (
+            "<< /Subtype /Square /F 2 /Rect [0 0 1 1] /AP << /N 5 0 R >> >>",
+            0,
+        ),
+        (
+            "<< /Subtype /Square /F 32 /Rect [0 0 1 1] /AP << /N 5 0 R >> >>",
+            0,
+        ),
+        (
+            "<< /Subtype /Unknown /F 1 /Rect [0 0 1 1] /AP << /N 5 0 R >> >>",
+            0,
+        ),
+        (
+            "<< /Subtype /Square /F 1 /Rect [0 0 1 1] /AP << /N 5 0 R >> >>",
+            1,
+        ),
+        (
+            "<< /Subtype /Popup /Rect [0 0 1 1] /AP << /N 5 0 R >> >>",
+            0,
+        ),
+        (
+            "<< /Subtype /Square /F 4 /Rect [0 0 1 1] /AP << /N 5 0 R >> >>",
+            1,
+        ),
+    ] {
+        assert_eq!(count(annot), (drawn, Missing::NONE), "{annot}");
+    }
+    // An annotation shown with nothing to draw is reported; a Link is an
+    // area; a box of no area maps nowhere.
+    assert_eq!(
+        count("<< /Subtype /Highlight /Rect [0 0 1 1] >>"),
+        (0, Missing::ANNOTATION)
+    );
+    assert_eq!(
+        count("<< /Subtype /Link /Rect [0 0 1 1] >>"),
+        (0, Missing::NONE)
+    );
+    assert_eq!(
+        count("<< /Subtype /Widget /Rect [0 0 1 1] /AS /Gone /AP << /N << /On 5 0 R >> >> >>"),
+        (0, Missing::ANNOTATION)
+    );
+    let flat = [(
+        5,
+        "stream:/Type /XObject /Subtype /Form /BBox [0 0 0 10]|0 0 1 1 re f",
+    )];
+    let data = annotated(
+        b"",
+        "<< /Subtype /Square /Rect [0 0 1 1] /AP << /N 5 0 R >> >>",
+        &flat,
+    );
+    let (calls, missing) = record(&data);
+    assert_eq!((fills(&calls).len(), missing), (0, Missing::NONE));
+}
+
+#[test]
+fn annotations_hold_refusals_budget_and_work() {
+    let square =
+        "stream:/Type /XObject /Subtype /Form /BBox [0 0 10 10]|q 0 0 5 5 re W n 0 0 10 10 re f Q";
+    let data = annotated(
+        b"0 0 1 1 re W n 0 0 1 1 re f",
+        "<< /Subtype /Square /Rect [0 0 20 20] /AP << /N 5 0 R >> >> 6 0 R",
+        &[
+            (5, square),
+            (
+                6,
+                "<< /Subtype /Widget /Rect [0 0 9 9] /AS /On /AP << /N << /On 5 0 R >> >> >>",
+            ),
+        ],
+    );
+    every_refusal_leaves_clips_balanced(&data);
+    let mut doc = open(&data).unwrap();
+    let page = doc.page(0).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut drawn = false;
+    for bytes in 1..1 << 16 {
+        let Ok(budget) = Budget::new(bytes) else {
+            continue;
+        };
+        let mut recorder = Recorder::default();
+        match doc.draw_page(&page, &mut recorder, &budget, 1 << 20, &mut effort(&cancel)) {
+            Ok(_) => {
+                assert_eq!(fills(&recorder.calls).len(), 3);
+                drawn = true;
+                break;
+            }
+            Err(e) => assert_eq!(e, Error::Resources, "at {bytes}"),
+        }
+        assert!(balanced(&recorder.calls), "at {bytes}");
+    }
+    assert!(drawn);
+    let mut done = false;
+    for work in 0..100_000u64 {
+        let mut recorder = Recorder::default();
+        match doc.draw_page(
+            &page,
+            &mut recorder,
+            &scratch(),
+            1 << 20,
+            &mut Effort::new(work, &cancel),
+        ) {
+            Ok(_) => {
+                done = true;
+                break;
+            }
+            Err(e) => assert_eq!(e, Error::Work, "at {work}"),
+        }
+        assert!(balanced(&recorder.calls), "at {work}");
+    }
+    assert!(done);
+}
+
+#[test]
+fn annotations_map_only_where_both_boxes_have_finite_area() {
+    let count = |annot: &str, appearance: &str| {
+        let stream = format!("stream:/Type /XObject /Subtype /Form {appearance}|0 0 1 1 re f");
+        let data = annotated(b"", annot, &[(5, &stream)]);
+        let (calls, missing) = record(&data);
+        (fills(&calls).len(), missing)
+    };
+    let square = |rect: &str| format!("<< /Subtype /Square /Rect [{rect}] /AP << /N 5 0 R >> >>");
+    let huge = format!("{}.0", "9".repeat(400));
+    let big = format!("1{}.0", "0".repeat(300));
+    let small = format!("0.{}1", "0".repeat(150));
+    for (annot, appearance) in [
+        // A box spanning past binary64.
+        (square("0 0 1 1"), format!("/BBox [-{huge} 0 {huge} 10]")),
+        // A rectangle of no area.
+        (square("10 20 10 40"), "/BBox [0 0 1 1]".to_string()),
+        // A mapping that overflows once the form's own matrix is applied.
+        (
+            square(&format!("0 0 {big} 1")),
+            format!("/BBox [0 0 {small} 1] /Matrix [{big} 0 0 1 0 0]"),
+        ),
+    ] {
+        assert_eq!(
+            count(&annot, &appearance),
+            (0, Missing::NONE),
+            "{annot} {appearance}"
+        );
+    }
+    // An appearance with no box is a gap.
+    assert_eq!(count(&square("0 0 1 1"), ""), (0, Missing::ANNOTATION));
+}
+
+#[test]
+fn annotation_types_states_and_resources() {
+    let count = |annot: &str, extra: &[(u32, &str)]| {
+        let data = annotated(b"", annot, extra);
+        let (calls, missing) = record(&data);
+        (fills(&calls), missing)
+    };
+    let plain = [(
+        5,
+        "stream:/Type /XObject /Subtype /Form /BBox [0 0 1 1]|0 0 1 1 re f",
+    )];
+    // A Link with an appearance, and a type not defined, are drawn.
+    for subtype in ["Link", "Unknown"] {
+        let annot = format!("<< /Subtype /{subtype} /Rect [0 0 1 1] /AP << /N 5 0 R >> >>");
+        assert_eq!(count(&annot, &plain).0.len(), 1, "{subtype}");
+    }
+    // A state dictionary with no /AS names none.
+    let annot = "<< /Subtype /Widget /Rect [0 0 1 1] /AP << /N << /On 5 0 R >> >> >>";
+    assert_eq!(count(annot, &plain), (vec![], Missing::ANNOTATION));
+    // An appearance's own resources, else the page's (none here).
+    let own = [(
+        5,
+        "stream:/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << /ExtGState << /G << /ca 0.5 >> >> >>|/G gs 0 0 1 1 re f",
+    )];
+    let annot = "<< /Subtype /Square /Rect [0 0 1 1] /AP << /N 5 0 R >> >>";
+    let (drawn, missing) = count(annot, &own);
+    assert_eq!((drawn[0].1.a, missing), (0.5, Missing::NONE));
+    // An appearance leaves nothing to the next: each starts black.
+    let red = [(
+        5,
+        "stream:/Type /XObject /Subtype /Form /BBox [0 0 1 1]|1 0 0 rg 0 0 1 1 re W n 0 0 1 1 re f",
+    )];
+    let two = "<< /Subtype /Square /Rect [0 0 1 1] /AP << /N 5 0 R >> >> \
+               << /Subtype /Square /Rect [0 0 1 1] /AP << /N 6 0 R >> >>";
+    let mut extra = red.to_vec();
+    extra.push((
+        6,
+        "stream:/Type /XObject /Subtype /Form /BBox [0 0 1 1]|0 0 1 1 re f",
+    ));
+    let data = annotated(b"", two, &extra);
+    let (calls, missing) = record(&data);
+    assert_eq!(missing, Missing::NONE);
+    assert_eq!(fills(&calls)[1].1, BLACK_FILL);
+    // The first's box clip and its own are both popped before the second
+    // fills.
+    let mut depth = 0i32;
+    let mut at_fills = Vec::new();
+    for call in &calls {
+        match call {
+            Call::Push(..) => depth += 1,
+            Call::Pop => depth -= 1,
+            Call::Fill(..) => at_fills.push(depth),
+            _ => {}
+        }
+    }
+    assert_eq!(at_fills, [2, 1]);
+    assert!(balanced(&calls));
+}

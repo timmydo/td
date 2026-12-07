@@ -762,6 +762,29 @@ reader, taking only ranges of one-byte codes (written as one byte, or
 two below 256); a range reaching past them, an array's included, is of
 wider codes and passed over.
 
+### 6.5 Annotations
+
+After a page's content, `draw_page` draws its `/Annots` (ISO 32000-2
+§12.5), each charged as work: the content's top-level clips popped and
+its dash arrays dropped first, and each annotation in a fresh graphics
+state with fresh text matrices, so neither the content nor another
+annotation shapes it. An annotation is drawn by its normal appearance
+(`/AP /N`: a stream, or in a dictionary of them the one `/AS` names, a
+name past 128 bytes naming none) unless its `/F` flags are Hidden (2)
+or NoView (6), or Invisible (1) on a type ISO 32000-2 Table 171 does
+not define; Print is about paper and does not govern the screen. A
+Popup is the viewer's to show and is not drawn. The appearance is
+played as a form is, at the page's depth: its `/BBox` through its
+`/Matrix` bounds a box, which the transform maps onto `/Rect` (its
+corners put in order; §12.5.5), the form's own matrix and box clip
+applied within that; with its `/Resources`, else the page's. Where
+either box has no area or is past binary64, or the mapping, or the
+mapping after the form's matrix, would not be finite, nothing is
+drawn. An annotation that should show but has no appearance this
+reader draws (none, a state `/AS` does not name, a stream with no box)
+is `Missing::ANNOTATION`; a Link without one is an area, not a gap.
+Annotations' optional content (`/OC`) is not read: each is drawn.
+
 ## 7. Decisions the user made
 
 What is built on this crate follows choices the user made when it was
@@ -827,13 +850,10 @@ paints at most `MAX_TILES` cells, each charged as work, so a step tiny
 beside its area is refused at its cost, not after it. Function-based,
 free-form, lattice and mesh shadings (types 1, 4 to 7) are `Missing`.
 
-**Annotations.** A page's annotations draw their normal appearance
-stream (`/AP /N`, by `/AS` where it is a dictionary) unless their `/F`
-flags are Hidden or NoView, or Invisible for a type this crate does not
-know (ISO 32000-2 §12.5.3); the Print flag is about paper and does not
-govern the screen. A link annotation is reported to the caller with its
+**Links.** A link annotation is reported to the caller with its
 rectangle and its target: a page of this document, by `/Dest` or a
-go-to action, or a URI action's bytes (§1).
+go-to action, or a URI action's bytes (§1). Appearances are drawn
+(§6.5).
 
 ### 8.2 Text and fonts
 
@@ -1071,8 +1091,8 @@ Each a reviewed commit that passes on its own:
    substitution; the device trait and golden-image tests of a reference
    painter. Built so far: the core (§6.1), colour and functions (§6.2),
    images (§6.3), simple, composite and Type 3 fonts and clipping text
-   (§6.4). Then, each its own commit: transparency, shadings, patterns
-   and annotations.
+   (§6.4), annotations' appearances (§6.5). Then, each its own commit:
+   transparency, shadings and patterns.
 3. td-pdf-view, run on a host as `td-pdf-view FILE`.
 4. CFF fonts.
 5. The host route (§8.5): the companion install, `TD_PDF_VIEWER`, the
@@ -1137,7 +1157,8 @@ the part they concern:
 
 Built: §1 to §6, with `Document::open`, resolution, `Document::stream`,
 the page list, §6.1's `Document::draw_page`, §6.2's colour, §6.3's
-images and §6.4's text. The tests write their documents byte by
+images, §6.4's text and §6.5's annotations. The tests write their
+documents byte by
 byte (`src/tests/`): tables,
 cross-reference and object streams, a hybrid file, incremental
 updates, each repair, wrong and indirect lengths, filter chains,
@@ -1209,7 +1230,16 @@ call in turn, and a cancel set by the device mid-page, each leaving
 every clip popped; every prefix and two thousand mutations of a stream
 using every operator, each ending with every clip popped; and every
 byte of budget and unit of work short of a page refused by name, its
-clips popped too.
+clips popped too; annotations drawn onto their rectangles through their
+appearance's matrix in a fresh state after the content's clips are
+popped, `/AS` choosing a state, each flag and a Popup, a missing
+appearance reported and a Link's not, a box of no area, and a device
+refusing each call, budget and work over an annotated page, every
+clip balanced; boxes past binary64 or of no area and an overflowing
+mapping drawing nothing, a missing box reported, a Link's and an
+undefined type's appearance drawn, no `/AS` naming no state, an
+appearance's own resources, and one annotation's colour and clip
+not reaching the next.
 `src/tests/text.rs` holds each glyph to its source, text, place and
 paint: a face's glyphs at its advances and the face each name and flag
 chooses; `/Widths`, character, word and horizontal spacing, rise and

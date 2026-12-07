@@ -135,6 +135,9 @@ impl Missing {
     /// A `q` past `MAX_GSTATE`, a font past `MAX_FONTS`, or operands past
     /// `MAX_OPERANDS` or nested past `MAX_NESTING`.
     pub const BOUND: Missing = Missing(1 << 7);
+    /// An annotation shown on screen with no appearance this reader
+    /// draws (§6.5).
+    pub const ANNOTATION: Missing = Missing(1 << 8);
 
     pub fn contains(self, other: Missing) -> bool {
         self.0 & other.0 == other.0
