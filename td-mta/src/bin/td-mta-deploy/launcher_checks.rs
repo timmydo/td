@@ -1,38 +1,43 @@
 //! Qualify the exact mail release before pushing it to the production mirror.
-use super::{child, clear_git_location, fmt, require, Local, R};
+use super::{clear_git_location, Local, R};
+use crate::common::{child_in, file_matches, require_in};
 use std::{fs, io::ErrorKind, path::Path, process::Command};
+use td_alloc::Alloc;
 
 pub(super) fn verified(
+    admission: &Alloc,
     cache: &Path,
     scratch: &Path,
     revision: &str,
     controller: &str,
     run: impl FnOnce() -> R<()>,
 ) -> R<String> {
-    let passes = child(cache, "mail-release-passes")?;
-    let record = child(&passes, revision)?;
-    let verdict = fmt(format_args!(
-        "mail-postgres pass {revision} controller {controller}"
-    ))?;
-    match td_fs::read_bounded(&record, 256) {
-        Ok(bytes) if bytes == verdict.as_bytes() => {
-            println!("Reusing passing mail and PostgreSQL checks for {revision}.");
-            return Ok(verdict);
+    let passes = child_in(admission, cache, "mail-release-passes")?;
+    let record = child_in(admission, &passes, revision)?;
+    let verdict = td_alloc::format_in(
+        admission,
+        format_args!("mail-postgres pass {revision} controller {controller}"),
+    )?;
+    match fs::File::open(&record) {
+        Ok(file) => {
+            if file_matches(file, verdict.as_bytes(), 256)? {
+                println!("Reusing passing mail and PostgreSQL checks for {revision}.");
+                return Ok(verdict);
+            }
         }
-        Ok(_) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    let pending = child_in(admission, scratch, "mail-pass")?;
     println!("Running mail and PostgreSQL checks for {revision}.");
     run()?;
     fs::create_dir_all(&passes)?;
-    let pending = child(scratch, "mail-pass")?;
     fs::write(&pending, &verdict)?;
     fs::rename(pending, record)?;
     Ok(verdict)
 }
 
-fn check(cmd: &mut Command, checkout: &Path, label: &'static str) -> R<()> {
+fn check(admission: &Alloc, cmd: &mut Command, checkout: &Path, label: &'static str) -> R<()> {
     for var in [
         "CARGO_BUILD_TARGET_DIR",
         "CARGO_TARGET_DIR",
@@ -48,7 +53,8 @@ fn check(cmd: &mut Command, checkout: &Path, label: &'static str) -> R<()> {
         cmd.env_remove(var);
     }
     println!("Mail release check: {label}");
-    require(
+    require_in(
+        admission,
         clear_git_location(cmd)
             .current_dir(checkout)
             .status()?
@@ -66,7 +72,7 @@ impl Local<'_> {
         revision: &str,
         run: impl FnOnce(&Path) -> R<()>,
     ) -> R<()> {
-        let checkout = child(scratch, "mail-source")?;
+        let checkout = child_in(&self.host.admission, scratch, "mail-source")?;
         self.host.run(
             self.git()
                 .args([
@@ -90,12 +96,18 @@ impl Local<'_> {
             std::time::Duration::from_secs(300),
             true,
         );
-        cleanup?;
-        result
+        result.and(cleanup.map(|_| ()))
     }
 
     pub(super) fn mail_checks(&self, checkout: &Path) -> R<()> {
+        let builder = child_in(&self.host.admission, checkout, "target/release/td-builder")?;
+        let eval = child_in(
+            &self.host.admission,
+            checkout,
+            "target/release/td-recipe-eval",
+        )?;
         check(
+            &self.host.admission,
             self.cargo(checkout)?.args([
                 "build",
                 "--frozen",
@@ -113,6 +125,7 @@ impl Local<'_> {
             "building the candidate's mail test tools",
         )?;
         check(
+            &self.host.admission,
             self.cargo(checkout)?.args([
                 "test",
                 "--frozen",
@@ -122,10 +135,10 @@ impl Local<'_> {
             checkout,
             "td-postgres client tests",
         )?;
-        let builder = child(checkout, "target/release/td-builder")?;
         // The real-server suite also prepares the locked mail sources for the unit tests.
         for action in ["postgres-integration", "test"] {
             check(
+                &self.host.admission,
                 // Independent cases can contend for the process-wide configuration
                 // owner ticket. Each case still exercises its own concurrency.
                 Command::new(&builder).env("RUST_TEST_THREADS", "1").args([
@@ -139,13 +152,14 @@ impl Local<'_> {
                 action,
             )?;
         }
-        let eval = child(checkout, "target/release/td-recipe-eval")?;
         check(
+            &self.host.admission,
             Command::new(&eval).args(["warm", "postgresql-x86-64-test"]),
             checkout,
             "preparing the PostgreSQL package check",
         )?;
         check(
+            &self.host.admission,
             Command::new(eval)
                 .args(["check-run", "postgresql-x86-64-test", "1"])
                 .env("TD_CHECK_FULL", "1"),

@@ -18,12 +18,18 @@ fn accepts_only_exact_release_and_origin_fields() {
         words(&td_alloc::Alloc::new(usize::MAX), &["hello world", "a'b"]).unwrap(),
         "'hello world' 'a'\\''b'"
     );
-    assert!(parse(&["--skip".into()]).is_err());
-    assert!(parse(&["--s".into()]).is_err());
-    assert!(parse(&["--skip-tests".into()]).unwrap().skip);
-    assert!(parse(&["--window-seconds".into(), "0".into()]).is_err());
+    let unknown = ["--skip".into()];
+    td_alloc::with_reservation_limit(0, || {
+        let error = parse(&td_alloc::Alloc::new(0), &unknown).err().unwrap();
+        assert!(crate::common::allocation_error(&*error));
+        let error = parse(&UNLIMITED, &unknown).err().unwrap();
+        assert!(error.to_string().contains("unknown option --skip"));
+    });
+    assert!(parse(&UNLIMITED, &["--s".into()]).is_err());
+    assert!(parse(&UNLIMITED, &["--skip-tests".into()]).unwrap().skip);
+    assert!(parse(&UNLIMITED, &["--window-seconds".into(), "0".into()]).is_err());
 
-    let defaults = parse(&[]).unwrap();
+    let defaults = parse(&UNLIMITED, &[]).unwrap();
     assert_eq!((defaults.account, defaults.config), (None, None));
     let args = [
         "--jmap-account".into(),
@@ -31,10 +37,10 @@ fn accepts_only_exact_release_and_origin_fields() {
         "--config".into(),
         "/home/alice/target.json".into(),
     ];
-    let chosen = parse(&args).unwrap();
+    let chosen = parse(&UNLIMITED, &args).unwrap();
     assert_eq!(chosen.account, Some("alice"));
     assert_eq!(chosen.config, Some("/home/alice/target.json"));
-    assert!(parse(&["--config".into()]).is_err());
+    assert!(parse(&UNLIMITED, &["--config".into()]).is_err());
 }
 fn git(root: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -57,6 +63,15 @@ fn git(root: &Path, args: &[&str]) -> String {
     );
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
+fn fixture_local<'a>(host: &'a Host, root: &Path) -> Local<'a> {
+    Local {
+        host,
+        root: root.into(),
+        destination: "alice@192.0.2.10".into(),
+        key: PathBuf::new(),
+        ssh_options: Vec::new(),
+    }
+}
 fn commit(root: &Path, subject: &str) -> String {
     git(root, &["commit", "--allow-empty", "-qm", subject]);
     git(root, &["rev-parse", "HEAD"])
@@ -71,18 +86,26 @@ fn forward_and_maintenance_select_their_release_and_both_require_live_ancestry()
     let tip = commit(root, "tip");
     git(root, &["checkout", "-qb", "side", &before]);
     let side = commit(root, "side");
-    let local = Local {
-        host: &Host::default(),
-        root: root.into(),
-        destination: "alice@192.0.2.10".into(),
-        key: PathBuf::new(),
-        ssh_options: Vec::new(),
-    };
-    assert_eq!(local.select(&tip, &live, true).unwrap(), tip);
-    assert_eq!(local.select(&tip, &live, false).unwrap(), live);
-    for forward in [false, true] {
-        assert!(local.select(&side, &live, forward).is_err());
-    }
+    let build = |limit| Host::new(td_alloc::Alloc::new(limit));
+    let host = build(0);
+    let local = fixture_local(&host, root);
+    td_alloc::with_reservation_limit(0, || {
+        assert_eq!(local.select(&tip, &live, true).unwrap(), tip);
+        assert_eq!(local.select(&tip, &live, false).unwrap(), live);
+        for forward in [false, true] {
+            assert!(crate::common::allocation_error(
+                &*local.select(&side, &live, forward).unwrap_err()
+            ));
+            let host = build(1);
+            assert_eq!(
+                fixture_local(&host, root)
+                    .select(&side, &live, forward)
+                    .unwrap_err()
+                    .to_string(),
+                "live release is not an ancestor of advertised main"
+            );
+        }
+    });
     let command = local.git();
     for name in [
         "GIT_DIR",
@@ -104,16 +127,45 @@ fn forward_and_maintenance_select_their_release_and_both_require_live_ancestry()
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(hook, fs::Permissions::from_mode(0o755)).unwrap();
     git(root, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
-    let error = local
-        .with_mail_source(scratch.path(), &tip, |candidate| {
+    td_alloc::with_reservation_limit(0, || {
+        let error = local
+            .with_mail_source(scratch.path(), &tip, |_| Err("unexpected checkout".into()))
+            .unwrap_err();
+        assert!(crate::common::allocation_error(&*error));
+    });
+    assert_eq!(worktrees(), initial);
+    let host = build(1);
+    let local = fixture_local(&host, root);
+    let error = td_alloc::with_reservation_limit(0, || {
+        local.with_mail_source(scratch.path(), &tip, |candidate| {
             assert_eq!(git(candidate, &["rev-parse", "HEAD"]), tip);
             assert!(candidate.join(".git").is_file());
             assert!(!candidate.join("hook-modified-source").exists());
             fs::write(candidate.join("build-output"), "owned fixture").unwrap();
             Err("qualifying mail failed".into())
         })
-        .unwrap_err();
+    })
+    .unwrap_err();
     assert_eq!(error.to_string(), "qualifying mail failed");
+    assert_eq!(worktrees(), initial);
+    // Even if the qualification removed the checkout, keep its original failure.
+    let host = build(1);
+    let error = fixture_local(&host, root)
+        .with_mail_source(scratch.path(), &tip, |candidate| {
+            git(
+                root,
+                &[
+                    "worktree",
+                    "remove",
+                    "--force",
+                    "--",
+                    candidate.to_str().unwrap(),
+                ],
+            );
+            Err("original qualification failure".into())
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "original qualification failure");
     assert_eq!(worktrees(), initial);
     assert_eq!(git(root, &["rev-parse", "HEAD"]), side);
 }
@@ -124,20 +176,46 @@ fn mail_verdict_requires_all_checks_and_binds_release_and_controller() {
     let cache = tmp.path();
     let scratch = TempDir::new_in(cache, "scratch").unwrap();
     let run = |revision: &str, controller: &str, ok: bool| {
-        checks::verified(cache, scratch.path(), revision, controller, || {
-            require(ok, "mail test failed")
-        })
+        checks::verified(
+            &UNLIMITED,
+            cache,
+            scratch.path(),
+            revision,
+            controller,
+            || require(ok, "mail test failed"),
+        )
     };
     fs::create_dir(cache.join("verdicts")).unwrap();
     fs::write(cache.join("verdicts/a"), "pass 0 1 2\n").unwrap();
     assert!(run("a", "x", false).is_err());
-    let pass = run("a", "x", true).unwrap();
+    let calls = std::cell::Cell::new(0);
+    let verified = |admission: &td_alloc::Alloc| {
+        checks::verified(admission, cache, scratch.path(), "a", "x", || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+    };
+    let pass = crate::tests::admitted(|admission| {
+        verified(admission).inspect_err(|_| {
+            assert_eq!(calls.get(), 0);
+            assert!(!cache.join("mail-release-passes").exists());
+        })
+    });
+    assert_eq!(calls.get(), 1);
+    assert_eq!(crate::tests::admitted(verified), pass);
+    assert_eq!(calls.get(), 1);
     assert_eq!(pass, "mail-postgres pass a controller x");
     assert_eq!(run("a", "x", false).unwrap(), pass);
     assert!(run("b", "x", false).is_err());
     assert!(run("a", "y", false).is_err());
     fs::write(cache.join("mail-release-passes/a"), "partial").unwrap();
     assert!(run("a", "x", false).is_err());
+    let record = cache.join("mail-release-passes/a");
+    fs::write(&record, [b'x'; 256]).unwrap();
+    assert_eq!(run("a", "x", true).unwrap(), pass);
+    fs::write(&record, [b'x'; 257]).unwrap();
+    assert!(run("a", "x", true).is_err());
+    assert_eq!(fs::read(&record).unwrap(), [b'x'; 257]);
 }
 
 #[test]
@@ -154,41 +232,49 @@ fn fetches_only_advertised_main_and_requires_an_already_submitted_controller() {
     );
     let client = root.join("client");
     let tip = commit(&origin, "tip");
-    let local = Local {
-        host: &Host::default(),
-        root: client.clone(),
-        destination: "alice@192.0.2.10".into(),
-        key: PathBuf::new(),
-        ssh_options: Vec::new(),
+    let origin_revisions = || {
+        td_alloc::with_reservation_limit(0, || {
+            for limit in 0..32 {
+                let host = Host::new(td_alloc::Alloc::new(limit));
+                let result = fixture_local(&host, &client).origin_revisions();
+                if !result
+                    .as_ref()
+                    .is_err_and(|e| crate::common::allocation_error(&**e))
+                {
+                    return result;
+                }
+            }
+            Err("origin revisions did not finish".into())
+        })
     };
-    assert_eq!(local.origin_revisions().unwrap(), (tip.clone(), live));
+    assert_eq!(origin_revisions().unwrap(), (tip.clone(), live));
     // A fetch by object ID leaves the local origin/main tracking ref unchanged.
     // The exact fetched object still qualifies through main ancestry.
     git(&client, &["checkout", "--detach", "-q", &tip]);
-    assert_eq!(
-        local.origin_revisions().unwrap(),
-        (tip.clone(), tip.clone())
-    );
+    assert_eq!(origin_revisions().unwrap(), (tip.clone(), tip.clone()));
     git(&client, &["checkout", "-qb", "controller"]);
     let submitted = commit(&client, "controller");
-    assert!(local.origin_revisions().is_err());
+    assert_eq!(
+        origin_revisions().unwrap_err().to_string(),
+        "controller revision has not been submitted"
+    );
     git(&client, &["push", "-q", "-u", "origin", "controller"]);
-    assert_eq!(local.origin_revisions().unwrap(), (tip, submitted));
+    assert_eq!(origin_revisions().unwrap(), (tip, submitted));
 }
 
 #[test]
 fn retiring_rollback_material_needs_irreversible_and_runs_alone() {
     let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let retire = args(&["--retire-rollback", "--irreversible"]);
-    let opts = parse(&retire).unwrap();
+    let opts = parse(&UNLIMITED, &retire).unwrap();
     assert!(opts.retire && opts.irreversible && !opts.binaries);
     assert!(!opts.all);
     let early = args(&["--retire-rollback", "--irreversible", "--all"]);
-    let opts = parse(&early).unwrap();
+    let opts = parse(&UNLIMITED, &early).unwrap();
     assert!(opts.retire && opts.irreversible && opts.all);
     let rev = "0123456789abcdef0123456789abcdef01234567";
     let deploy = args(&["--irreversible", "--schema-target", "7", "--revision", rev]);
-    let opts = parse(&deploy).unwrap();
+    let opts = parse(&UNLIMITED, &deploy).unwrap();
     assert!(opts.irreversible && opts.schema_target == Some(7) && opts.revision == Some(rev));
     let upper = rev.to_ascii_uppercase();
     for refused in [
@@ -253,7 +339,7 @@ fn retiring_rollback_material_needs_irreversible_and_runs_alone() {
         args(&["--postgres-binaries", "--all"]),
         args(&["--recover", "--all"]),
     ] {
-        assert!(parse(&refused).is_err(), "{refused:?}");
+        assert!(parse(&UNLIMITED, &refused).is_err(), "{refused:?}");
     }
 }
 
@@ -261,7 +347,7 @@ fn retiring_rollback_material_needs_irreversible_and_runs_alone() {
 fn recovery_runs_alone() {
     let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let alone = args(&["--recover"]);
-    let opts = parse(&alone).unwrap();
+    let opts = parse(&UNLIMITED, &alone).unwrap();
     assert!(opts.recover && !opts.retire && !opts.irreversible);
     for other in [
         "--skip-tests",
@@ -269,16 +355,19 @@ fn recovery_runs_alone() {
         "--retire-rollback",
         "--irreversible",
     ] {
-        assert!(parse(&args(&["--recover", other])).is_err(), "{other}");
+        assert!(
+            parse(&UNLIMITED, &args(&["--recover", other])).is_err(),
+            "{other}"
+        );
     }
-    assert!(parse(&args(&["--recover", "--window-seconds", "60"])).is_err());
+    assert!(parse(&UNLIMITED, &args(&["--recover", "--window-seconds", "60"])).is_err());
 }
 
 #[test]
 fn a_rollback_is_its_own_binary_only_activation() {
     let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let alone = args(&["--rollback", "--window-seconds", "120"]);
-    let opts = parse(&alone).unwrap();
+    let opts = parse(&UNLIMITED, &alone).unwrap();
     assert!(opts.rollback && opts.budget == 120 && !opts.irreversible);
     for other in [
         "--skip-tests",
@@ -287,7 +376,10 @@ fn a_rollback_is_its_own_binary_only_activation() {
         "--recover",
         "--irreversible",
     ] {
-        assert!(parse(&args(&["--rollback", other])).is_err(), "{other}");
+        assert!(
+            parse(&UNLIMITED, &args(&["--rollback", other])).is_err(),
+            "{other}"
+        );
     }
 }
 
@@ -295,10 +387,10 @@ fn a_rollback_is_its_own_binary_only_activation() {
 fn the_binary_switch_takes_no_attestation() {
     let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let only = args(&["--postgres-binaries"]);
-    let opts = parse(&only).unwrap();
+    let opts = parse(&UNLIMITED, &only).unwrap();
     assert!(opts.binaries && !opts.to_debian);
     let back = args(&["--postgres-binaries", "--to-debian"]);
-    let back = parse(&back).unwrap();
+    let back = parse(&UNLIMITED, &back).unwrap();
     assert!(back.binaries && back.to_debian);
     for refused in [
         args(&["--to-debian"]),
@@ -306,7 +398,7 @@ fn the_binary_switch_takes_no_attestation() {
         args(&["--postgres-binaries", "--postgres-minor-reviewed", "17.6"]),
         args(&["--postgres-binaries", "--skip-tests"]),
     ] {
-        assert!(parse(&refused).is_err(), "{refused:?}");
+        assert!(parse(&UNLIMITED, &refused).is_err(), "{refused:?}");
     }
 }
 
@@ -1240,7 +1332,7 @@ fn the_live_drop_in_reads_back_as_the_controller_wrote_it() {
 fn run_of(args: &[&str]) -> (&'static [String], R<Options<'static>>) {
     let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     let leaked: &'static [String] = Vec::leak(owned);
-    (leaked, parse(leaked))
+    (leaked, parse(&UNLIMITED, leaked))
 }
 
 fn options(args: &[&str]) -> R<Options<'static>> {

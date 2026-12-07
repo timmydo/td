@@ -108,7 +108,7 @@ struct Options<'a> {
     /// The revision an irreversible deployment authorises.
     revision: Option<&'a str>,
 }
-fn parse(args: &[String]) -> R<Options<'_>> {
+fn parse<'a>(admission: &td_alloc::Alloc, args: &'a [String]) -> R<Options<'a>> {
     let mut out = Options {
         skip: false,
         budget: 60,
@@ -137,7 +137,8 @@ fn parse(args: &[String]) -> R<Options<'_>> {
             "--window-seconds" => {
                 out.budget = it.next().ok_or("missing window")?.parse()?;
                 out.window = true;
-                require(
+                crate::common::require_in(
+                    admission,
                     (1..=3600).contains(&out.budget),
                     "window must be 1..3600 seconds",
                 )?;
@@ -157,7 +158,8 @@ fn parse(args: &[String]) -> R<Options<'_>> {
             "--plan" => out.plan = true,
             "--expect-digest" => {
                 let digest = it.next().ok_or("missing expected digest")?;
-                require(
+                crate::common::require_in(
+                    admission,
                     digest.len() == 64
                         && digest
                             .bytes()
@@ -168,7 +170,8 @@ fn parse(args: &[String]) -> R<Options<'_>> {
             }
             "--schema-target" => {
                 let target = it.next().ok_or("missing schema target")?;
-                require(
+                crate::common::require_in(
+                    admission,
                     !target.is_empty() && target.bytes().all(|b| b.is_ascii_digit()),
                     "invalid schema target",
                 )?;
@@ -176,7 +179,8 @@ fn parse(args: &[String]) -> R<Options<'_>> {
             }
             "--revision" => {
                 let revision = it.next().ok_or("missing revision")?;
-                require(
+                crate::common::require_in(
+                    admission,
                     revision.len() == 40
                         && revision
                             .bytes()
@@ -186,32 +190,42 @@ fn parse(args: &[String]) -> R<Options<'_>> {
                 out.revision = Some(revision);
             }
             other => {
-                return Err(fmt(format_args!(
-                    "unknown option {other}: td-mta/deploy --help lists them"
-                ))?
+                return Err(td_alloc::format_in(
+                    admission,
+                    format_args!("unknown option {other}: td-mta/deploy --help lists them"),
+                )?
                 .into())
             }
         }
     }
-    require(
+    crate::common::require_in(
+        admission,
         !(out.binaries && out.skip),
         "a PostgreSQL operation keeps the live release and selects no revision",
     )?;
-    require(
+    crate::common::require_in(
+        admission,
         out.binaries || !out.to_debian,
         "--to-debian belongs to --postgres-binaries",
     )?;
-    require(out.retire || !out.all, "--all belongs to --retire-rollback")?;
-    require(
+    crate::common::require_in(
+        admission,
+        out.retire || !out.all,
+        "--all belongs to --retire-rollback",
+    )?;
+    crate::common::require_in(
+        admission,
         !(out.retire && (out.binaries || out.skip || out.window)),
         "retiring rollback material is its own job and has no writer window",
     )?;
-    require(
+    crate::common::require_in(
+        admission,
         !(out.recover
             && (out.binaries || out.skip || out.window || out.retire || out.irreversible)),
         "recovery is its own job: it takes no other operation",
     )?;
-    require(
+    crate::common::require_in(
+        admission,
         !(out.rollback
             && (out.binaries || out.skip || out.retire || out.recover || out.irreversible)),
         "a rollback is its own binary-only activation",
@@ -223,23 +237,28 @@ fn parse(args: &[String]) -> R<Options<'_>> {
         || out.rollback
         || out.irreversible
         || out.converge;
-    require(
+    crate::common::require_in(
+        admission,
         !(out.restore && (others || out.refresh)),
         "restoring the shared service identities is its own job",
     )?;
-    require(
+    crate::common::require_in(
+        admission,
         !(out.refresh && (others || out.window || out.account.is_some())),
         "refreshing notifications is its own job and touches no service",
     )?;
-    require(
+    crate::common::require_in(
+        admission,
         out.irreversible || !out.retire,
         "retiring rollback material cannot be undone: pass --irreversible",
     )?;
-    require(
+    crate::common::require_in(
+        admission,
         !(out.irreversible && out.binaries),
         "--irreversible applies to a deployment or --retire-rollback",
     )?;
-    require(
+    crate::common::require_in(
+        admission,
         !(out.converge
             && (out.skip
                 || out.binaries
@@ -250,20 +269,24 @@ fn parse(args: &[String]) -> R<Options<'_>> {
                 || out.window)),
         "configuration convergence keeps the live release, is its own job and has no writer window",
     )?;
-    require(
+    crate::common::require_in(
+        admission,
         out.converge || out.expect.is_none(),
         "--expect-digest applies to --converge-config",
     )?;
-    require(
+    crate::common::require_in(
+        admission,
         out.converge || !out.plan,
         "--plan applies to --converge-config",
     )?;
-    require(
+    crate::common::require_in(
+        admission,
         !(out.plan && out.expect.is_some()),
         "--expect-digest binds an apply to a plan",
     )?;
     let deploying = out.irreversible && !out.retire;
-    require(
+    crate::common::require_in(
+        admission,
         deploying == out.revision.is_some() && deploying == out.schema_target.is_some(),
         UNNAMED,
     )?;
@@ -276,26 +299,22 @@ fn remote_text(output: &str) -> R<String> {
     td_alloc::push_str(&mut text, "\n")?;
     Ok(text)
 }
-fn revision(value: &str) -> R<&str> {
-    require(
-        value.len() == 40
-            && value
-                .bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
-        "invalid Git revision",
-    )?;
-    Ok(value)
+fn revision(value: &str) -> Result<&str, &'static str> {
+    (value.len() == 40
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
+    .then_some(value)
+    .ok_or("invalid Git revision")
 }
-fn advertised(text: &str) -> R<&str> {
+fn advertised(text: &str) -> Result<&str, &'static str> {
     let mut fields = text.split_whitespace();
     let v = revision(fields.next().ok_or("missing main")?)?;
-    require(
-        fields.next() == Some("refs/heads/main") && fields.next().is_none(),
-        "unexpected main advertisement",
-    )?;
-    Ok(v)
+    (fields.next() == Some("refs/heads/main") && fields.next().is_none())
+        .then_some(v)
+        .ok_or("unexpected main advertisement")
 }
-fn live_path(path: &str) -> R<&str> {
+fn live_path(path: &str) -> Result<&str, &'static str> {
     revision(
         path.strip_prefix(RELEASES)
             .and_then(|v| v.strip_suffix("/td-mta"))
@@ -408,7 +427,7 @@ impl Local<'_> {
             "origin",
             "refs/heads/main",
         ]))?;
-        let tip = owned(advertised(&ad)?)?;
+        let tip = td_alloc::string_in(&self.host.admission, advertised(&ad)?)?;
         self.host.run(self.git().args([
             "fetch",
             "--no-write-fetch-head",
@@ -437,18 +456,20 @@ impl Local<'_> {
             "--format=%(refname)",
             "refs/remotes/origin/",
         ]))?;
-        require(
+        crate::common::require_in(
+            &self.host.admission,
             !submitted.is_empty() || self.is_ancestor(&controller, &tip)?,
             "controller revision has not been submitted",
         )?;
         Ok((tip, controller))
     }
-    fn select(&self, tip: &str, live: &str, forward: bool) -> R<String> {
-        require(
+    fn select<'r>(&self, tip: &'r str, live: &'r str, forward: bool) -> R<&'r str> {
+        crate::common::require_in(
+            &self.host.admission,
             self.is_ancestor(live, tip)?,
             "live release is not an ancestor of advertised main",
         )?;
-        owned(if forward { tip } else { live })
+        Ok(if forward { tip } else { live })
     }
     fn save(&self, path: &str, value: &Json) -> R<()> {
         self.save_bytes(path, fmt(format_args!("{value}"))?.as_bytes())
@@ -605,7 +626,11 @@ impl Local<'_> {
             let path = Path::new(&runtime);
             if path.is_absolute() && path.is_file() {
                 let mut directory = fs::canonicalize(path)?;
-                require(directory.pop(), "compiler runtime directory")?;
+                crate::common::require_in(
+                    &self.host.admission,
+                    directory.pop(),
+                    "compiler runtime directory",
+                )?;
                 let previous = std::env::var_os("LD_LIBRARY_PATH");
                 let inherited = previous.iter().flat_map(std::env::split_paths);
                 build.env(
@@ -943,10 +968,11 @@ pub(super) fn run(host: &Host, args: &[String]) -> R<()> {
         again: again(admission, args, &[])?,
         ..converge::Session::default()
     };
-    let result = parse(args).and_then(|opts| match deploy(host, &opts, args, &mut session)? {
-        Some(job) => Ok(Some((ended(admission, &opts, args, &job)?, job))),
-        None => Ok(None),
-    });
+    let result =
+        parse(admission, args).and_then(|opts| match deploy(host, &opts, args, &mut session)? {
+            Some(job) => Ok(Some((ended(admission, &opts, args, &job)?, job))),
+            None => Ok(None),
+        });
     let (end, job) = match result {
         // A convergence reports its own outcome.
         Ok(None) => return Ok(()),
@@ -1040,7 +1066,8 @@ fn deploy(
     // The host's own description names its build mirror and identity.
     let site = local.sudo(&["cat", "--", HOST_CONFIG]).map_err(|error| crate::common::command_error(error, "cannot read /var/lib/td-mta-operator/host.json over SSH and sudo: provision it with td-mta/deploy --provision-host (td-mta/PRODUCTION.md, \"Deploy target configuration\")"))?;
     let site = HostConfig::parse(&host.admission, site.as_bytes())?;
-    require(
+    crate::common::require_in(
+        &host.admission,
         site.host_name == target.host_name,
         "the host's host.json names another host than target.json's host_name",
     )?;
@@ -1050,12 +1077,15 @@ fn deploy(
     let selected = local.select(&tip, live, activation(opts))?;
     // An authorisation covers the revision it was given for, never one
     // main moved to since.
-    require(opts.revision.is_none_or(|r| r == selected), MOVED)?;
-    let tree = local.host.out(
-        local
-            .git()
-            .args(["rev-parse", &fmt(format_args!("{selected}^{{tree}}"))?]),
+    crate::common::require_in(
+        &host.admission,
+        opts.revision.is_none_or(|r| r == selected),
+        MOVED,
     )?;
+    let tree = local.host.out(local.git().args([
+        "rev-parse",
+        &td_alloc::format_in(&host.admission, format_args!("{selected}^{{tree}}"))?,
+    ]))?;
     revision(&tree)?;
     if opts.rollback {
         println!(
@@ -1094,16 +1124,17 @@ fn deploy(
             local.free_space(crate::space::Job::Switch, crate::space::Sizes::default())?;
         }
     }
-    let cache = child(&local.root, ".td-build-cache")?;
+    let cache = crate::common::child_in(&host.admission, &local.root, ".td-build-cache")?;
     fs::create_dir_all(&cache)?;
     let scratch = td_fs::TempDir::new_in(&cache, "mta-deploy")?;
     let verdict = if selected != live && !opts.skip {
         Some(checks::verified(
+            &host.admission,
             &cache,
             scratch.path(),
-            &selected,
+            selected,
             &controller,
-            || local.with_mail_source(scratch.path(), &selected, |path| local.mail_checks(path)),
+            || local.with_mail_source(scratch.path(), selected, |path| local.mail_checks(path)),
         )?)
     } else {
         None
@@ -1211,7 +1242,7 @@ fn deploy(
     let mut spec = Json::Obj(Vec::new());
     for (k, v) in [
         ("previous", live),
-        ("revision", selected.as_str()),
+        ("revision", selected),
         ("tree", &tree),
         ("controller", &controller),
         ("main", tip.as_str()),
@@ -1306,7 +1337,7 @@ fn deploy(
     let mut probe = Json::Obj(Vec::new());
     for (k, v) in [
         ("check", "authenticated public JMAP Mailbox/get"),
-        ("revision", selected.as_str()),
+        ("revision", selected),
         ("job", "pending"),
         ("after_result", "pending"),
     ] {

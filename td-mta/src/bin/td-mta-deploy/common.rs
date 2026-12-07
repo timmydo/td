@@ -129,6 +129,27 @@ pub fn set_in(
     }
     Ok(())
 }
+pub(crate) fn file_matches(mut file: File, wanted: &[u8], limit: usize) -> io::Result<bool> {
+    let mut buf = [0; 1024];
+    let mut read = 0usize;
+    let mut same = true;
+    loop {
+        let remaining = limit.saturating_sub(read);
+        let count = remaining.saturating_add(1).min(buf.len());
+        let chunk = buf.get_mut(..count).ok_or(io::ErrorKind::InvalidData)?;
+        let n = match file.read(chunk) {
+            Ok(0) => return Ok(same && wanted.len() == read),
+            Ok(n) if n <= remaining => n,
+            Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let end = read + n;
+        same &= wanted.get(read..end) == chunk.get(..n);
+        read = end;
+    }
+}
+
 pub fn random_hex(n: usize) -> R<String> {
     let mut bytes = td_alloc::filled(n, 0u8)?;
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
@@ -515,6 +536,24 @@ pub(crate) fn stop_group(process: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_matching_checks_late_chunks_and_the_exact_limit() -> R<()> {
+        let tmp = td_fs::TempDir::new("mta-verdict")?;
+        let path = tmp.path().join("record");
+        let bytes = [b'x'; 2037];
+        fs::write(&path, bytes)?;
+        let matches = |wanted: &[u8], limit| file_matches(File::open(&path)?, wanted, limit);
+        assert!(matches(&bytes, bytes.len())?);
+        assert!(!matches(&bytes[..1700], bytes.len())?);
+        let mut different = bytes;
+        different[1900] = b'y';
+        assert!(!matches(&different, bytes.len())?);
+        assert!(
+            matches(&bytes, bytes.len() - 1).is_err_and(|e| e.kind() == io::ErrorKind::InvalidData)
+        );
+        Ok(())
+    }
 
     #[test]
     fn failed_command_names_only_the_program() {

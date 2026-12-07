@@ -174,7 +174,7 @@ fn a_plan_names_the_bound_applying_command_and_other_results_end_the_sequence() 
     assert_eq!(next.get("needs").and_then(Json::as_arr), Some(&[][..]));
     // Applying it parses as one bound job.
     let args: Vec<String> = argv[1..].iter().map(|s| s.to_string()).collect();
-    let parsed = parse(&args).unwrap();
+    let parsed = parse(&UNLIMITED, &args).unwrap();
     assert!(parsed.converge && !parsed.plan && parsed.expect == Some(DIGEST));
     for settled in ["converged", "unchanged", "restored", "failed", "uncertain"] {
         let receipt = format!(r#"{{"converge_result":"{settled}","config_digest":"{DIGEST}"}}"#);
@@ -386,10 +386,10 @@ fn the_policy_comes_from_the_live_revision_or_the_command_refuses() {
 #[test]
 fn convergence_is_its_own_job_and_plan_needs_it() {
     let one = ["--converge-config".to_owned()];
-    let parsed = parse(&one).unwrap();
+    let parsed = parse(&UNLIMITED, &one).unwrap();
     assert!(parsed.converge && !parsed.plan);
     let two = ["--converge-config".to_owned(), "--plan".to_owned()];
-    let planned = parse(&two).unwrap();
+    let planned = parse(&UNLIMITED, &two).unwrap();
     assert!(planned.converge && planned.plan);
     let digest = "c".repeat(64);
     for refused in [
@@ -419,7 +419,7 @@ fn convergence_is_its_own_job_and_plan_needs_it() {
         &["--converge-config", "--to-debian"][..],
     ] {
         let args: Vec<String> = refused.iter().map(|s| s.to_string()).collect();
-        assert!(parse(&args).is_err(), "{refused:?}");
+        assert!(parse(&UNLIMITED, &args).is_err(), "{refused:?}");
     }
     for own_job in [
         &["--converge-config", "--postgres-binaries"][..],
@@ -429,7 +429,7 @@ fn convergence_is_its_own_job_and_plan_needs_it() {
         &["--converge-config", "--rollback"][..],
     ] {
         let args: Vec<String> = own_job.iter().map(|s| s.to_string()).collect();
-        let error = parse(&args).err().unwrap().to_string();
+        let error = parse(&UNLIMITED, &args).err().unwrap().to_string();
         assert!(error.starts_with("configuration convergence"), "{error}");
     }
 }
@@ -480,7 +480,10 @@ fn a_convergence_next_never_takes_a_decision() {
             .iter()
             .map(|a| (*a).to_owned())
             .collect();
-        assert!(super::super::parse(&args).is_err(), "{decision}");
+        assert!(
+            super::super::parse(&UNLIMITED, &args).is_err(),
+            "{decision}"
+        );
     }
     let planned = format!(
         r#"{{"converge_result":"planned","config_digest":"{DIGEST}","config_selected":"01","config_changes":[]}}"#

@@ -5,10 +5,7 @@
 //! launcher then uses, with ssh's own key learning off.
 use super::*;
 use crate::common::require_in;
-use std::{
-    io::{self, ErrorKind, Read},
-    os::unix::fs::MetadataExt,
-};
+use std::{io::ErrorKind, os::unix::fs::MetadataExt};
 
 /// The refusal whose remedy is the operator's decision.
 pub(super) const KEY_DIFFERS: &str =
@@ -179,28 +176,6 @@ pub(super) fn decision(matches: Option<bool>, replace: bool) -> R<&'static str> 
     }
 }
 
-fn same_line(path: &Path, wanted: &[u8]) -> io::Result<bool> {
-    let (mut file, metadata) = td_fs::open_real_file(path, "known_hosts")?;
-    if wanted.len() > 64 * 1024 || metadata.len() != wanted.len() as u64 {
-        return Ok(false);
-    }
-    let mut buffer = [0; 1024];
-    for chunk in wanted.chunks(buffer.len()) {
-        let bytes = buffer
-            .get_mut(..chunk.len())
-            .ok_or(ErrorKind::InvalidData)?;
-        file.read_exact(bytes)?;
-        if bytes != chunk {
-            return Ok(false);
-        }
-    }
-    match file.read_exact(&mut [0]) {
-        Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(true),
-        Err(error) => Err(error),
-        Ok(()) => Ok(false),
-    }
-}
-
 /// The enrolled line and what writing it does, decided before anything is
 /// written.
 pub(super) struct Enrollment {
@@ -302,7 +277,13 @@ impl Enrollment {
             "the target's known_hosts path is not a regular file: remove it",
         )?;
         // An unreadable or damaged file is one that says something else.
-        let matches = private.map(|_| same_line(&file, wanted.as_bytes()).unwrap_or(false));
+        let matches = private.map(|_| {
+            td_fs::open_real_file(&file, "known_hosts")
+                .and_then(|(file, _)| {
+                    crate::common::file_matches(file, wanted.as_bytes(), 64 * 1024)
+                })
+                .unwrap_or(false)
+        });
         let mut result = decision(matches, replace)?;
         // The right key in a file others can read is rewritten privately.
         if result == "host-key-unchanged" && private == Some(false) {
