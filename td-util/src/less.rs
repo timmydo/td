@@ -47,7 +47,7 @@ use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 
-use crate::allocation;
+use crate::allocation::{self, Alloc};
 use crate::term;
 
 /// Rows and columns to assume when the terminal will not say and the environment
@@ -109,8 +109,9 @@ const SPACES: &[u8] = b"        ";
 const HEX: &[u8] = b"0123456789ABCDEF";
 
 pub fn run(args: &[String]) -> Result<u8, String> {
+    let admission = Alloc::UNLIMITED;
     let env = std::env::var("LESS").ok();
-    let parsed = match parse(args, env.as_deref()) {
+    let parsed = match parse(&admission, args, env.as_deref()) {
         Ok(parsed) => parsed,
         Err(Refused::Option(bad)) => {
             let _ = writeln!(
@@ -161,7 +162,13 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         measure: &mut measure,
         typed_ahead: parsed.start.unwrap_or("").as_bytes(),
     };
-    match page_files(&parsed.files, &mut open, terminal, parsed.options) {
+    match page_files(
+        &admission,
+        &parsed.files,
+        &mut open,
+        terminal,
+        parsed.options,
+    ) {
         Ok(status) => Ok(status),
         Err(e) => {
             let _ = writeln!(io::stderr().lock(), "less: {e}");
@@ -240,7 +247,11 @@ struct Parsed<'a> {
 /// honour is refused rather than ignored: silently paging without what was asked
 /// for would be worse. `--` ends the options, so a file really named `-N` (or
 /// `+G`) is still reachable.
-fn parse<'a>(args: &'a [String], env: Option<&str>) -> Result<Parsed<'a>, Refused<'a>> {
+fn parse<'a>(
+    admission: &Alloc,
+    args: &'a [String],
+    env: Option<&str>,
+) -> Result<Parsed<'a>, Refused<'a>> {
     let mut options = Options::default();
     if let Some(value) = env {
         options.absorb(value);
@@ -265,10 +276,10 @@ fn parse<'a>(args: &'a [String], env: Option<&str>) -> Result<Parsed<'a>, Refuse
                 continue;
             }
         }
-        allocation::push(&mut files, a.as_str()).map_err(|_| Refused::Memory)?;
+        allocation::push_in(admission, &mut files, a.as_str()).map_err(|_| Refused::Memory)?;
     }
     if files.is_empty() {
-        allocation::push(&mut files, "-").map_err(|_| Refused::Memory)?;
+        allocation::push_in(admission, &mut files, "-").map_err(|_| Refused::Memory)?;
     }
     Ok(Parsed {
         options,
@@ -326,8 +337,8 @@ fn out_of_memory(_: allocation::Error) -> io::Error {
     io::Error::from(io::ErrorKind::OutOfMemory)
 }
 
-fn put(frame: &mut Vec<u8>, bytes: &[u8]) -> io::Result<()> {
-    allocation::extend_from_slice(frame, bytes).map_err(out_of_memory)
+fn put(admission: &Alloc, frame: &mut Vec<u8>, bytes: &[u8]) -> io::Result<()> {
+    allocation::extend_from_slice_in(admission, frame, bytes).map_err(out_of_memory)
 }
 
 fn report(name: &str, err: &io::Error) {
@@ -498,7 +509,7 @@ impl<R: Read> Store<R> {
 
     /// Bytes at `at`, as many as fit and are there; `Ok(0)` past the end. A pipe
     /// is read further only as far as a request needs.
-    fn read_at(&mut self, at: u64, buf: &mut [u8]) -> io::Result<usize> {
+    fn read_at(&mut self, admission: &Alloc, at: u64, buf: &mut [u8]) -> io::Result<usize> {
         match &mut self.source {
             Source::Seek(file) => loop {
                 match file.read_at(buf, at) {
@@ -525,19 +536,19 @@ impl<R: Read> Store<R> {
                 if s.done {
                     return Ok(0);
                 }
-                s.pull()?;
+                s.pull(admission)?;
             },
         }
     }
 
     /// Fill as much of `buf` as there is.
-    fn read_full(&mut self, at: u64, buf: &mut [u8]) -> io::Result<usize> {
+    fn read_full(&mut self, admission: &Alloc, at: u64, buf: &mut [u8]) -> io::Result<usize> {
         let mut got = 0usize;
         while let Some(rest) = buf.get_mut(got..) {
             if rest.is_empty() {
                 break;
             }
-            let n = self.read_at(at.saturating_add(got as u64), rest)?;
+            let n = self.read_at(admission, at.saturating_add(got as u64), rest)?;
             if n == 0 {
                 break;
             }
@@ -554,19 +565,19 @@ impl<R: Read> Store<R> {
     /// than it holds (sysfs says 4096 for a short file). The walk then starts
     /// from `from`, an offset known to have held data, when that is inside the
     /// size, and from the start otherwise.
-    fn end(&mut self, from: u64) -> io::Result<u64> {
+    fn end(&mut self, admission: &Alloc, from: u64) -> io::Result<u64> {
         self.long = None;
         let size = match &mut self.source {
             Source::Seek(file) => file.metadata()?.len(),
             Source::Spool(s) => {
                 while !s.done {
-                    s.pull()?;
+                    s.pull(admission)?;
                 }
                 return Ok(s.base.saturating_add(s.held.len() as u64));
             }
         };
         let mut probe = [0u8; 1];
-        let mut at = if size > 0 && self.read_at(size - 1, &mut probe)? == 1 {
+        let mut at = if size > 0 && self.read_at(admission, size - 1, &mut probe)? == 1 {
             size
         } else if from < size {
             from
@@ -575,7 +586,7 @@ impl<R: Read> Store<R> {
         };
         let mut block = [0u8; SPOOL_READ];
         loop {
-            let n = self.read_at(at, &mut block)?;
+            let n = self.read_at(admission, at, &mut block)?;
             if n == 0 {
                 return Ok(at);
             }
@@ -589,10 +600,18 @@ impl<R: Read> Spool<R> {
     /// dropped: far enough behind every position being read (each is within
     /// `MAX_LINE` of the newest byte, see `MIN_SPOOL`) that none of them goes with
     /// it.
-    fn pull(&mut self) -> io::Result<()> {
+    fn pull(&mut self, admission: &Alloc) -> io::Result<()> {
         let mut chunk = [0u8; SPOOL_READ];
+        // Reserve before reading so refusal never consumes bytes from a pipe.
+        if self.held.len() == self.held.capacity() {
+            allocation::reserve_vec(admission, &mut self.held, SPOOL_READ)
+                .map_err(out_of_memory)?;
+        }
+        let room = self.held.capacity() - self.held.len();
+        let limit = room.min(chunk.len());
+        let dest = chunk.get_mut(..limit).unwrap_or_default();
         let n = loop {
-            match self.input.read(&mut chunk) {
+            match self.input.read(dest) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 other => break other?,
             }
@@ -601,8 +620,12 @@ impl<R: Read> Spool<R> {
             self.done = true;
             return Ok(());
         }
-        allocation::extend_from_slice(&mut self.held, chunk.get(..n).unwrap_or_default())
-            .map_err(out_of_memory)?;
+        allocation::extend_from_slice_in(
+            admission,
+            &mut self.held,
+            chunk.get(..n).unwrap_or_default(),
+        )
+        .map_err(out_of_memory)?;
         if self.held.len() > self.cap {
             let cut = self.held.len() - self.cap / 2;
             self.held.drain(..cut);
@@ -617,7 +640,12 @@ impl<R: Read> Spool<R> {
 ///
 /// A newline straight after a full piece belongs to that piece: otherwise a line
 /// of exactly `MAX_LINE` bytes would end in an empty row of its own.
-fn line_at<R: Read>(store: &mut Store<R>, at: u64, buf: &mut Vec<u8>) -> io::Result<u64> {
+fn line_at<R: Read>(
+    admission: &Alloc,
+    store: &mut Store<R>,
+    at: u64,
+    buf: &mut Vec<u8>,
+) -> io::Result<u64> {
     buf.clear();
     let mut pos = at;
     let mut block = [0u8; SCAN_BLOCK];
@@ -625,13 +653,13 @@ fn line_at<R: Read>(store: &mut Store<R>, at: u64, buf: &mut Vec<u8>) -> io::Res
         let want = SCAN_BLOCK.min(MAX_LINE.saturating_sub(buf.len()));
         let Some(dst) = block.get_mut(..want).filter(|d| !d.is_empty()) else {
             let mut next = [0u8; 1];
-            if store.read_at(pos, &mut next)? == 1 && next == *b"\n" {
-                allocation::push(buf, b'\n').map_err(out_of_memory)?;
+            if store.read_at(admission, pos, &mut next)? == 1 && next == *b"\n" {
+                allocation::push_in(admission, buf, b'\n').map_err(out_of_memory)?;
                 pos = pos.saturating_add(1);
             }
             return Ok(pos);
         };
-        let n = store.read_at(pos, dst)?;
+        let n = store.read_at(admission, pos, dst)?;
         if n == 0 {
             return Ok(pos);
         }
@@ -640,7 +668,7 @@ fn line_at<R: Read>(store: &mut Store<R>, at: u64, buf: &mut Vec<u8>) -> io::Res
             Some(i) => (i + 1, true),
             None => (n, false),
         };
-        put(buf, got.get(..take).unwrap_or_default())?;
+        put(admission, buf, got.get(..take).unwrap_or_default())?;
         pos = pos.saturating_add(take as u64);
         if complete {
             return Ok(pos);
@@ -654,7 +682,11 @@ fn line_at<R: Read>(store: &mut Store<R>, at: u64, buf: &mut Vec<u8>) -> io::Res
 /// before it; a line longer than `MAX_LINE` is then cut into pieces from that
 /// start, exactly as `line_at` cuts it reading forward, a newline going with the
 /// piece before it.
-fn prev_start<R: Read>(store: &mut Store<R>, off: u64) -> io::Result<Option<u64>> {
+fn prev_start<R: Read>(
+    admission: &Alloc,
+    store: &mut Store<R>,
+    off: u64,
+) -> io::Result<Option<u64>> {
     let first = store.first();
     if off <= first {
         return Ok(None);
@@ -669,7 +701,8 @@ fn prev_start<R: Read>(store: &mut Store<R>, off: u64) -> io::Result<Option<u64>
             while end > first {
                 let from = end.saturating_sub(SCAN_BLOCK as u64).max(first);
                 let len = usize::try_from(end - from).unwrap_or(SCAN_BLOCK);
-                let n = store.read_full(from, block.get_mut(..len).unwrap_or_default())?;
+                let n =
+                    store.read_full(admission, from, block.get_mut(..len).unwrap_or_default())?;
                 if let Some(i) = block
                     .get(..n)
                     .unwrap_or_default()
@@ -686,7 +719,7 @@ fn prev_start<R: Read>(store: &mut Store<R>, off: u64) -> io::Result<Option<u64>
         }
     };
     let mut byte = [0u8; 1];
-    let ends_line = store.read_at(last, &mut byte)? == 1 && byte == *b"\n";
+    let ends_line = store.read_at(admission, last, &mut byte)? == 1 && byte == *b"\n";
     let tail = if ends_line && last > start {
         last - 1
     } else {
@@ -796,15 +829,19 @@ fn width(p: Piece, col: usize, cols: usize) -> usize {
 
 /// Append a piece as it is shown. A tab is sent as a tab: where columns matter,
 /// `render_row` expands it.
-fn put_shown(frame: &mut Vec<u8>, p: Piece, bytes: &[u8]) -> io::Result<()> {
+fn put_shown(admission: &Alloc, frame: &mut Vec<u8>, p: Piece, bytes: &[u8]) -> io::Result<()> {
     let b = bytes.first().copied().unwrap_or(b'?');
     match p {
-        Piece::Caret => put(frame, &[b'^', b ^ 0x40]),
+        Piece::Caret => put(admission, frame, &[b'^', b ^ 0x40]),
         Piece::Hex => {
             let digit = |n: u8| HEX.get(usize::from(n)).copied().unwrap_or(b'?');
-            put(frame, &[b'<', digit(b >> 4), digit(b & 0x0f), b'>'])
+            put(
+                admission,
+                frame,
+                &[b'<', digit(b >> 4), digit(b & 0x0f), b'>'],
+            )
         }
-        Piece::Text(_) | Piece::Tab | Piece::Sgr => put(frame, bytes),
+        Piece::Text(_) | Piece::Tab | Piece::Sgr => put(admission, frame, bytes),
     }
 }
 
@@ -814,15 +851,15 @@ fn put_shown(frame: &mut Vec<u8>, p: Piece, bytes: &[u8]) -> io::Result<()> {
 /// A character the terminal draws two columns wide is counted as one, so such a
 /// row can reach past the edge; the page is drawn with autowrap off, so it is cut
 /// there rather than pushing every row below it down.
-fn breaks(text: &[u8], cols: usize, out: &mut Vec<usize>) -> io::Result<()> {
+fn breaks(admission: &Alloc, text: &[u8], cols: usize, out: &mut Vec<usize>) -> io::Result<()> {
     out.clear();
-    allocation::push(out, 0).map_err(out_of_memory)?;
+    allocation::push_in(admission, out, 0).map_err(out_of_memory)?;
     let (mut i, mut col) = (0usize, 0usize);
     while i < text.len() {
         let (p, n) = piece(text, i);
         let w = width(p, col, cols);
         if col > 0 && col + w > cols {
-            allocation::push(out, i).map_err(out_of_memory)?;
+            allocation::push_in(admission, out, i).map_err(out_of_memory)?;
             col = 0;
             continue;
         }
@@ -834,7 +871,12 @@ fn breaks(text: &[u8], cols: usize, out: &mut Vec<usize>) -> io::Result<()> {
 
 /// `text` with its colour sequences taken out, which is what a search matches,
 /// and where each byte left came from.
-fn plain_text(text: &[u8], plain: &mut Vec<u8>, map: &mut Vec<usize>) -> io::Result<()> {
+fn plain_text(
+    admission: &Alloc,
+    text: &[u8],
+    plain: &mut Vec<u8>,
+    map: &mut Vec<usize>,
+) -> io::Result<()> {
     plain.clear();
     map.clear();
     let mut i = 0usize;
@@ -842,9 +884,9 @@ fn plain_text(text: &[u8], plain: &mut Vec<u8>, map: &mut Vec<usize>) -> io::Res
         let (p, n) = piece(text, i);
         if p != Piece::Sgr {
             for k in i..i + n {
-                allocation::push(plain, text.get(k).copied().unwrap_or(b' '))
+                allocation::push_in(admission, plain, text.get(k).copied().unwrap_or(b' '))
                     .map_err(out_of_memory)?;
-                allocation::push(map, k).map_err(out_of_memory)?;
+                allocation::push_in(admission, map, k).map_err(out_of_memory)?;
             }
         }
         i += n;
@@ -855,6 +897,7 @@ fn plain_text(text: &[u8], plain: &mut Vec<u8>, map: &mut Vec<usize>) -> io::Res
 /// Every place `pattern` occurs in `text`, without overlaps. The pattern is
 /// literal text.
 fn find_all(
+    admission: &Alloc,
     text: &[u8],
     pattern: &[u8],
     fold: bool,
@@ -867,7 +910,7 @@ fn find_all(
     let mut i = 0usize;
     while i + pattern.len() <= text.len() {
         if same(text.get(i..i + pattern.len()), pattern, fold) {
-            allocation::push(out, (i, i + pattern.len())).map_err(out_of_memory)?;
+            allocation::push_in(admission, out, (i, i + pattern.len())).map_err(out_of_memory)?;
             i += pattern.len();
         } else {
             i += 1;
@@ -880,6 +923,7 @@ fn find_all(
 /// the plain text, then mapped back, so a match that spans a colour change covers
 /// it.
 fn find_matches(
+    admission: &Alloc,
     text: &[u8],
     find: &Find,
     plain: &mut Vec<u8>,
@@ -890,8 +934,8 @@ fn find_matches(
     if find.pattern.is_empty() {
         return Ok(());
     }
-    plain_text(text, plain, map)?;
-    find_all(plain, &find.pattern, find.fold, out)?;
+    plain_text(admission, text, plain, map)?;
+    find_all(admission, plain, &find.pattern, find.fold, out)?;
     for m in out.iter_mut() {
         let start = map.get(m.0).copied().unwrap_or(0);
         let end = map.get(m.1.saturating_sub(1)).map_or(start, |e| e + 1);
@@ -943,7 +987,8 @@ impl<R: Read> View<R> {
 
 /// Buffers reused by every page, so moving about allocates nothing once they
 /// have grown to fit.
-struct Work {
+struct Work<'a> {
+    admission: &'a Alloc,
     line: Vec<u8>,
     breaks: Vec<usize>,
     ring: [Pos; MAX_PAGE],
@@ -953,9 +998,10 @@ struct Work {
     frame: Vec<u8>,
 }
 
-impl Default for Work {
-    fn default() -> Self {
+impl<'a> Work<'a> {
+    fn new(admission: &'a Alloc) -> Self {
         Self {
+            admission,
             line: Vec::new(),
             breaks: Vec::new(),
             ring: [Pos { line: 0, row: 0 }; MAX_PAGE],
@@ -970,22 +1016,22 @@ impl Default for Work {
 /// Read the line at `at` and lay it out. `None` at the end.
 fn layout<R: Read>(
     store: &mut Store<R>,
-    work: &mut Work,
+    work: &mut Work<'_>,
     at: u64,
     cols: usize,
 ) -> io::Result<Option<u64>> {
-    let next = line_at(store, at, &mut work.line)?;
+    let next = line_at(work.admission, store, at, &mut work.line)?;
     if next == at {
         return Ok(None);
     }
-    breaks(shown(&work.line), cols, &mut work.breaks)?;
+    breaks(work.admission, shown(&work.line), cols, &mut work.breaks)?;
     Ok(Some(next))
 }
 
 /// Keep the top on a row that exists: the input may have been dropped from under
 /// it (a spooled pipe), the file truncated under it, or the window resized under
 /// a wrapped line.
-fn settle<R: Read>(view: &mut View<R>, work: &mut Work, screen: Screen) -> io::Result<()> {
+fn settle<R: Read>(view: &mut View<R>, work: &mut Work<'_>, screen: Screen) -> io::Result<()> {
     let first = view.store.first();
     if view.top.line < first {
         view.top = Pos {
@@ -1006,7 +1052,12 @@ fn settle<R: Read>(view: &mut View<R>, work: &mut Work, screen: Screen) -> io::R
 ///
 /// One walk, keeping the last page of positions in a ring: if the input ends
 /// before `n` rows and a page, the answer is a page back from its last row.
-fn forward<R: Read>(view: &mut View<R>, work: &mut Work, n: u64, screen: Screen) -> io::Result<()> {
+fn forward<R: Read>(
+    view: &mut View<R>,
+    work: &mut Work<'_>,
+    n: u64,
+    screen: Screen,
+) -> io::Result<()> {
     let page = screen.page();
     let cols = screen.width();
     let need = n.saturating_add(page as u64);
@@ -1044,7 +1095,7 @@ fn forward<R: Read>(view: &mut View<R>, work: &mut Work, n: u64, screen: Screen)
 /// Move `n` rows up, stopping at the first.
 fn backward<R: Read>(
     view: &mut View<R>,
-    work: &mut Work,
+    work: &mut Work<'_>,
     n: u64,
     screen: Screen,
 ) -> io::Result<()> {
@@ -1056,7 +1107,7 @@ fn backward<R: Read>(
             left -= step;
             continue;
         }
-        let Some(prev) = prev_start(&mut view.store, view.top.line)? else {
+        let Some(prev) = prev_start(work.admission, &mut view.store, view.top.line)? else {
             break;
         };
         if layout(&mut view.store, work, prev, screen.width())?.is_none() {
@@ -1073,7 +1124,7 @@ fn backward<R: Read>(
 
 /// If the page from the top runs out before the screen does, move up until it is
 /// full or the first line is at the top.
-fn fill<R: Read>(view: &mut View<R>, work: &mut Work, screen: Screen) -> io::Result<()> {
+fn fill<R: Read>(view: &mut View<R>, work: &mut Work<'_>, screen: Screen) -> io::Result<()> {
     let page = screen.page();
     let mut rows = 0usize;
     let Pos { mut line, row } = view.top;
@@ -1093,10 +1144,10 @@ fn fill<R: Read>(view: &mut View<R>, work: &mut Work, screen: Screen) -> io::Res
 }
 
 /// The last page.
-fn to_end<R: Read>(view: &mut View<R>, work: &mut Work, screen: Screen) -> io::Result<()> {
-    let end = view.store.end(view.top.line)?;
+fn to_end<R: Read>(view: &mut View<R>, work: &mut Work<'_>, screen: Screen) -> io::Result<()> {
+    let end = view.store.end(work.admission, view.top.line)?;
     let first = view.store.first();
-    let Some(last) = prev_start(&mut view.store, end)? else {
+    let Some(last) = prev_start(work.admission, &mut view.store, end)? else {
         view.top = Pos {
             line: first,
             row: 0,
@@ -1115,10 +1166,15 @@ fn to_end<R: Read>(view: &mut View<R>, work: &mut Work, screen: Screen) -> io::R
 }
 
 /// Line `n`, counting from one, at the top; the last page if there are fewer.
-fn to_line<R: Read>(view: &mut View<R>, work: &mut Work, n: u64, screen: Screen) -> io::Result<()> {
+fn to_line<R: Read>(
+    view: &mut View<R>,
+    work: &mut Work<'_>,
+    n: u64,
+    screen: Screen,
+) -> io::Result<()> {
     let mut line = view.store.first();
     for _ in 1..n {
-        let next = line_at(&mut view.store, line, &mut work.line)?;
+        let next = line_at(work.admission, &mut view.store, line, &mut work.line)?;
         if next == line {
             return to_end(view, work, screen);
         }
@@ -1154,7 +1210,7 @@ struct Start {
 /// `false`, and nothing moved, if there is no such line.
 fn search<R: Read>(
     view: &mut View<R>,
-    work: &mut Work,
+    work: &mut Work<'_>,
     find: &mut Find,
     start: Start,
     count: u64,
@@ -1166,12 +1222,12 @@ fn search<R: Read>(
         loop {
             if !include {
                 at = if start.backwards {
-                    match prev_start(&mut view.store, at)? {
+                    match prev_start(work.admission, &mut view.store, at)? {
                         Some(prev) => prev,
                         None => return Ok(false),
                     }
                 } else {
-                    let next = line_at(&mut view.store, at, &mut work.line)?;
+                    let next = line_at(work.admission, &mut view.store, at, &mut work.line)?;
                     if next == at {
                         return Ok(false);
                     }
@@ -1179,13 +1235,17 @@ fn search<R: Read>(
                 };
             }
             include = false;
-            if line_at(&mut view.store, at, &mut work.line)? == at {
+            if line_at(work.admission, &mut view.store, at, &mut work.line)? == at {
                 return Ok(false);
             }
             let Work {
-                line, plain, map, ..
+                admission,
+                line,
+                plain,
+                map,
+                ..
             } = &mut *work;
-            plain_text(shown(line), plain, map)?;
+            plain_text(admission, shown(line), plain, map)?;
             if contains(plain, &find.pattern, find.fold) {
                 break;
             }
@@ -1200,7 +1260,7 @@ fn search<R: Read>(
 /// Search, saying on the prompt row why nothing moved.
 fn run_search<R: Read>(
     view: &mut View<R>,
-    work: &mut Work,
+    work: &mut Work<'_>,
     find: &mut Find,
     start: Start,
     count: Option<u64>,
@@ -1222,6 +1282,7 @@ fn run_search<R: Read>(
 /// so a row that starts mid-line is drawn in the colour it is in. Every row ends
 /// with a reset, so no colour bleeds into the cleared rest of the row or the next.
 fn render_row(
+    admission: &Alloc,
     frame: &mut Vec<u8>,
     text: &[u8],
     from: usize,
@@ -1242,7 +1303,7 @@ fn render_row(
     while i < from {
         let (p, n) = piece(text, i);
         if p == Piece::Sgr {
-            put(frame, text.get(i..i + n).unwrap_or_default())?;
+            put(admission, frame, text.get(i..i + n).unwrap_or_default())?;
         }
         i += n;
     }
@@ -1262,45 +1323,42 @@ fn render_row(
             .get(next_match)
             .is_some_and(|&(start, _)| start <= i);
         if want != lit {
-            put(frame, if want { b"\x1b[7m" } else { b"\x1b[27m" })?;
+            put(
+                admission,
+                frame,
+                if want { b"\x1b[7m" } else { b"\x1b[27m" },
+            )?;
             lit = want;
         }
         let w = width(p, col, cols);
         if p == Piece::Tab {
-            put(frame, SPACES.get(..w).unwrap_or(SPACES))?;
+            put(admission, frame, SPACES.get(..w).unwrap_or(SPACES))?;
         } else {
-            put_shown(frame, p, text.get(i..i + n).unwrap_or_default())?;
+            put_shown(admission, frame, p, text.get(i..i + n).unwrap_or_default())?;
         }
         // The file's own reset must not end a match half way.
         if p == Piece::Sgr && lit {
-            put(frame, b"\x1b[7m")?;
+            put(admission, frame, b"\x1b[7m")?;
         }
         col += w;
         i += n;
     }
-    put(frame, b"\x1b[m\x1b[K\r\n")
+    put(admission, frame, b"\x1b[m\x1b[K\r\n")
 }
 
 /// Write what the frame holds so far, before a read that may wait on a pipe, so
-/// the rows that have arrived are seen. A failed write is kept for the caller.
+/// the rows that have arrived are seen.
 ///
 /// Autowrap goes back on before the wait and off again after it: Ctrl-C is how
 /// a reader leaves a pipe that has paused, and a pager killed there must not
 /// leave the terminal not wrapping, which `stty sane` does not cure. Every flush
 /// is at the start of a row, where the switch moves nothing.
-fn flush_partial<W: Write>(frame: &mut Vec<u8>, out: &mut W, failed: &mut Option<io::Error>) {
-    if failed.is_none() {
-        let sent = put(frame, b"\x1b[?7h")
-            .and_then(|()| out.write_all(frame))
-            .and_then(|()| out.flush());
-        if let Err(e) = sent {
-            *failed = Some(e);
-        }
-    }
+fn flush_partial<W: Write>(admission: &Alloc, frame: &mut Vec<u8>, out: &mut W) -> io::Result<()> {
+    put(admission, frame, b"\x1b[?7h")?;
+    out.write_all(frame)?;
+    out.flush()?;
     frame.clear();
-    if let Err(e) = put(frame, b"\x1b[?7l") {
-        failed.get_or_insert(e);
-    }
+    put(admission, frame, b"\x1b[?7l")
 }
 
 /// What a page showed.
@@ -1314,12 +1372,11 @@ struct Drawn {
 /// Append the page from the top to `work.frame`.
 fn render<R: Read, W: Write>(
     view: &mut View<R>,
-    work: &mut Work,
+    work: &mut Work<'_>,
     screen: Screen,
     find: &Find,
     out: &mut W,
-    failed: &mut Option<io::Error>,
-) -> io::Result<Drawn> {
+) -> Result<Drawn, Fault> {
     let page = screen.page();
     let cols = screen.width();
     let mut drawn = 0usize;
@@ -1328,12 +1385,13 @@ fn render<R: Read, W: Write>(
     let mut more = false;
     while drawn < page {
         if !view.store.ready(line) {
-            flush_partial(&mut work.frame, out, failed);
+            flush_partial(work.admission, &mut work.frame, out).map_err(Fault::Session)?;
         }
         let Some(next) = layout(&mut view.store, work, line, cols)? else {
             break;
         };
         let Work {
+            admission,
             line: bytes,
             breaks,
             matches,
@@ -1343,13 +1401,13 @@ fn render<R: Read, W: Write>(
             ..
         } = &mut *work;
         let text = shown(bytes);
-        find_matches(text, find, plain, map, matches)?;
+        find_matches(admission, text, find, plain, map, matches)?;
         bottom = line;
         let mut r = row;
         while r < breaks.len() && drawn < page {
             let from = breaks.get(r).copied().unwrap_or(text.len());
             let to = breaks.get(r + 1).copied().unwrap_or(text.len());
-            render_row(frame, text, from, to, cols, matches)?;
+            render_row(admission, frame, text, from, to, cols, matches)?;
             r += 1;
             drawn += 1;
         }
@@ -1363,13 +1421,13 @@ fn render<R: Read, W: Write>(
             // Whether anything follows decides `(END)`. Asking a pipe may wait on
             // it, so the page goes out first and only the prompt waits.
             if !view.store.ready(line) {
-                flush_partial(&mut work.frame, out, failed);
+                flush_partial(work.admission, &mut work.frame, out).map_err(Fault::Session)?;
             }
-            more = line_at(&mut view.store, line, &mut work.line)? != line;
+            more = line_at(work.admission, &mut view.store, line, &mut work.line)? != line;
         }
     }
     while drawn < page {
-        put(&mut work.frame, b"~\x1b[K\r\n")?;
+        put(work.admission, &mut work.frame, b"~\x1b[K\r\n")?;
         drawn += 1;
     }
     Ok(Drawn {
@@ -1410,25 +1468,30 @@ impl Message {
 
 /// The prompt row. A name or a message can hold anything, so whatever is not a
 /// printable character is shown as `?` rather than sent.
-fn prompt(frame: &mut Vec<u8>, parts: &[&[u8]], standout: bool) -> io::Result<()> {
+fn prompt(
+    admission: &Alloc,
+    frame: &mut Vec<u8>,
+    parts: &[&[u8]],
+    standout: bool,
+) -> io::Result<()> {
     if standout {
-        put(frame, b"\x1b[7m")?;
+        put(admission, frame, b"\x1b[7m")?;
     }
     for part in parts {
         let mut i = 0usize;
         while i < part.len() {
             let (p, n) = piece(part, i);
             match p {
-                Piece::Text(_) => put(frame, part.get(i..i + n).unwrap_or_default())?,
-                _ => put(frame, b"?")?,
+                Piece::Text(_) => put(admission, frame, part.get(i..i + n).unwrap_or_default())?,
+                _ => put(admission, frame, b"?")?,
             }
             i += n;
         }
     }
     if standout {
-        put(frame, b"\x1b[27m")?;
+        put(admission, frame, b"\x1b[27m")?;
     }
-    put(frame, b"\x1b[K")
+    put(admission, frame, b"\x1b[K")
 }
 
 /// One key, decoded.
@@ -1447,7 +1510,8 @@ enum Key {
 
 /// Command input. In raw mode a key is a byte; otherwise commands come a line at
 /// a time, ended by Enter. `line` also holds a `+COMMAND`, read before either.
-struct Keys<C> {
+struct Keys<'a, C> {
+    admission: &'a Alloc,
     source: C,
     raw: bool,
     line: Vec<u8>,
@@ -1457,7 +1521,7 @@ struct Keys<C> {
     after_escape: bool,
 }
 
-impl<C: BufRead> Keys<C> {
+impl<C: BufRead> Keys<'_, C> {
     /// One byte of command; `None` once the source has closed, which quits — a
     /// command source that has closed can never say "continue".
     fn byte(&mut self) -> io::Result<Option<u8>> {
@@ -1504,6 +1568,7 @@ impl<C: BufRead> Keys<C> {
                 None => (available.len(), false),
             };
             put(
+                self.admission,
                 &mut self.line,
                 available.get(..take.min(room)).unwrap_or_default(),
             )?;
@@ -1574,7 +1639,7 @@ impl<C: BufRead> Keys<C> {
                         (b'~', 5) => Key::PageUp,
                         (b'~', 6) => Key::PageDown,
                         _ => Key::Ignored,
-                    }))
+                    }));
                 }
                 _ => return Ok(Some(Key::Ignored)),
             }
@@ -1592,12 +1657,13 @@ enum Entry {
 /// Read a search pattern after `/` or `?` into `pattern`, echoing it on the prompt
 /// row in raw mode. An empty entry keeps the previous pattern, as `less` does.
 fn enter_pattern<C: BufRead, W: Write>(
-    keys: &mut Keys<C>,
+    keys: &mut Keys<'_, C>,
     out: &mut W,
     lead: u8,
     pattern: &mut Vec<u8>,
 ) -> io::Result<Entry> {
-    let mut typed: Vec<u8> = allocation::with_capacity(MAX_PATTERN).map_err(out_of_memory)?;
+    let mut typed: Vec<u8> =
+        allocation::with_capacity_in(keys.admission, MAX_PATTERN).map_err(out_of_memory)?;
     if keys.raw && !keys.buffered() {
         out.write_all(&[b'\r', lead])?;
         out.write_all(b"\x1b[K")?;
@@ -1631,7 +1697,7 @@ fn enter_pattern<C: BufRead, W: Write>(
                 }
                 _ if b < 0x20 => {}
                 _ if typed.len() < MAX_PATTERN => {
-                    allocation::push(&mut typed, b).map_err(out_of_memory)?;
+                    allocation::push_in(keys.admission, &mut typed, b).map_err(out_of_memory)?;
                     out.write_all(&[b])?;
                 }
                 _ => {}
@@ -1639,15 +1705,16 @@ fn enter_pattern<C: BufRead, W: Write>(
             out.flush()?;
         }
     } else {
+        let admission = keys.admission;
         let rest = keys.rest_of_line();
         put(
+            admission,
             &mut typed,
             rest.get(..rest.len().min(MAX_PATTERN)).unwrap_or_default(),
         )?;
     }
     if !typed.is_empty() {
-        pattern.clear();
-        put(pattern, &typed)?;
+        *pattern = typed;
     }
     Ok(Entry::Typed)
 }
@@ -1739,8 +1806,17 @@ impl<'a, R: Read> Files<'a, R> {
 enum Fault {
     /// The operand could not be read: it is passed over.
     Input(io::Error),
-    /// The terminal could not be written or read: the session ends.
-    Output(io::Error),
+    /// A terminal error or a refused allocation ends the whole session.
+    Session(io::Error),
+}
+
+impl From<io::Error> for Fault {
+    fn from(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::OutOfMemory => Self::Session(error),
+            _ => Self::Input(error),
+        }
+    }
 }
 
 /// One run of the pager over its operands.
@@ -1748,10 +1824,10 @@ struct Session<'a, R, W, C> {
     files: Files<'a, R>,
     current: usize,
     out: &'a mut W,
-    keys: Keys<C>,
+    keys: Keys<'a, C>,
     measure: &'a mut dyn FnMut() -> Screen,
     options: Options,
-    work: Work,
+    work: Work<'a>,
     find: Find,
     message: Message,
     /// The next page clears the screen first. In line mode every page does, since
@@ -1767,6 +1843,7 @@ struct Session<'a, R, W, C> {
 /// Page `names` until the reader quits. Returns 1 if any operand could not be
 /// opened or read, which does not stop the others being paged.
 fn page_files<R: Read, W: Write, C: BufRead>(
+    admission: &Alloc,
     names: &[&str],
     open: &mut dyn FnMut(&str) -> io::Result<Store<R>>,
     terminal: Terminal<'_, W, C>,
@@ -1779,9 +1856,9 @@ fn page_files<R: Read, W: Write, C: BufRead>(
         measure,
         typed_ahead,
     } = terminal;
-    let mut slots = allocation::with_capacity(names.len()).map_err(out_of_memory)?;
+    let mut slots = allocation::with_capacity_in(admission, names.len()).map_err(out_of_memory)?;
     for _ in names {
-        allocation::push(&mut slots, Slot::Unopened).map_err(out_of_memory)?;
+        allocation::push_in(admission, &mut slots, Slot::Unopened).map_err(out_of_memory)?;
     }
     let mut files = Files {
         names,
@@ -1793,13 +1870,13 @@ fn page_files<R: Read, W: Write, C: BufRead>(
     let Ok(current) = files.step(0, true, true, &mut message, true) else {
         return Ok(files.status);
     };
-    let mut work = Work::default();
+    let mut work = Work::new(admission);
     if options.quit_if_one_screen && names.len() == 1 {
         if let Some(Slot::Open(view)) = files.slots.get_mut(current) {
             let shown = match fits(view, &mut work, measure()) {
                 Ok(true) => copy_clean(&mut view.store, &mut work, out),
                 Ok(false) => Ok(false),
-                Err(e) => Err(Fault::Input(e)),
+                Err(e) => Err(Fault::from(e)),
             };
             match shown {
                 Ok(true) => return Ok(files.status),
@@ -1808,17 +1885,18 @@ fn page_files<R: Read, W: Write, C: BufRead>(
                     report(files.name(current), &e);
                     return Ok(1);
                 }
-                Err(Fault::Output(e)) => return Err(e),
+                Err(Fault::Session(e)) => return Err(e),
             }
         }
     }
     let mut line = Vec::new();
-    put(&mut line, typed_ahead)?;
+    put(admission, &mut line, typed_ahead)?;
     let mut session = Session {
         files,
         current,
         out,
         keys: Keys {
+            admission,
             source: commands,
             raw,
             line,
@@ -1853,7 +1931,7 @@ impl<R: Read, W: Write, C: BufRead> Session<'_, R, W, C> {
                         }
                         break Ok(());
                     }
-                    Err(Fault::Output(e)) => break Err(e),
+                    Err(Fault::Session(e)) => break Err(e),
                 }
             }
             redraw = true;
@@ -1884,7 +1962,7 @@ impl<R: Read, W: Write, C: BufRead> Session<'_, R, W, C> {
                         break Ok(());
                     }
                 }
-                Err(Fault::Output(e)) => break Err(e),
+                Err(Fault::Session(e)) => break Err(e),
             }
         };
         // Leave the last page where it is and clear only the prompt under it, so
@@ -1957,18 +2035,17 @@ impl<R: Read, W: Write, C: BufRead> Session<'_, R, W, C> {
         } else {
             b"\x1b[?7l\x1b[H"
         };
-        put(&mut work.frame, head).map_err(Fault::Output)?;
-        let mut failed = None;
+        put(work.admission, &mut work.frame, head).map_err(Fault::Session)?;
         if !view.store.ready(view.top.line) {
-            flush_partial(&mut work.frame, *out, &mut failed);
+            flush_partial(work.admission, &mut work.frame, *out).map_err(Fault::Session)?;
         }
-        settle(view, work, screen).map_err(Fault::Input)?;
-        let drawn = render(view, work, screen, find, *out, &mut failed).map_err(Fault::Input)?;
+        settle(view, work, screen)?;
+        let drawn = render(view, work, screen, find, *out)?;
         *bottom = drawn.bottom;
         let first = view.store.first();
         let frame = &mut work.frame;
         let written = if !message.text().is_empty() {
-            prompt(frame, &[message.text()], true)
+            prompt(work.admission, frame, &[message.text()], true)
         } else if first > 0
             && view.top
                 == (Pos {
@@ -1976,26 +2053,33 @@ impl<R: Read, W: Write, C: BufRead> Session<'_, R, W, C> {
                     row: 0,
                 })
         {
-            prompt(frame, &[b"(input before this was not kept)"], true)
+            prompt(
+                work.admission,
+                frame,
+                &[b"(input before this was not kept)"],
+                true,
+            )
         } else if drawn.at_end {
             match next {
-                Some(next) => prompt(frame, &[b"(END) - Next: ", next.as_bytes()], true),
-                None => prompt(frame, &[b"(END)"], true),
+                Some(next) => prompt(
+                    work.admission,
+                    frame,
+                    &[b"(END) - Next: ", next.as_bytes()],
+                    true,
+                ),
+                None => prompt(work.admission, frame, &[b"(END)"], true),
             }
         } else if view.top == (Pos { line: 0, row: 0 }) && name != "-" {
-            prompt(frame, &[name.as_bytes()], true)
+            prompt(work.admission, frame, &[name.as_bytes()], true)
         } else {
-            prompt(frame, &[b":"], false)
+            prompt(work.admission, frame, &[b":"], false)
         };
         written
-            .and_then(|()| put(frame, b"\x1b[?7h"))
-            .map_err(Fault::Output)?;
-        if let Some(e) = failed {
-            return Err(Fault::Output(e));
-        }
+            .and_then(|()| put(work.admission, frame, b"\x1b[?7h"))
+            .map_err(Fault::Session)?;
         out.write_all(frame)
             .and_then(|()| out.flush())
-            .map_err(Fault::Output)?;
+            .map_err(Fault::Session)?;
         *clear = !*raw;
         if !keep_message {
             message.clear();
@@ -2023,8 +2107,8 @@ impl<R: Read, W: Write, C: BufRead> Session<'_, R, W, C> {
         let Some(Slot::Open(view)) = files.slots.get_mut(*current) else {
             return Ok(false);
         };
-        let input = Fault::Input;
-        let output = Fault::Output;
+        let input = Fault::from;
+        let output = Fault::Session;
         match key {
             Key::Byte(b'q' | b'Q') => return Ok(false),
             Key::Byte(b'Z') => {
@@ -2123,7 +2207,7 @@ impl<R: Read, W: Write, C: BufRead> Session<'_, R, W, C> {
 }
 
 /// Whether the whole input fits on one page.
-fn fits<R: Read>(view: &mut View<R>, work: &mut Work, screen: Screen) -> io::Result<bool> {
+fn fits<R: Read>(view: &mut View<R>, work: &mut Work<'_>, screen: Screen) -> io::Result<bool> {
     let page = screen.page();
     let mut rows = 0usize;
     let mut line = view.top.line;
@@ -2142,14 +2226,14 @@ fn fits<R: Read>(view: &mut View<R>, work: &mut Work, screen: Screen) -> io::Res
 /// in caret or hex form. Returns `true` (the input is shown).
 fn copy_clean<R: Read, W: Write>(
     store: &mut Store<R>,
-    work: &mut Work,
+    work: &mut Work<'_>,
     out: &mut W,
 ) -> Result<bool, Fault> {
     let mut at = store.first();
     loop {
-        let next = line_at(store, at, &mut work.line).map_err(Fault::Input)?;
+        let next = line_at(work.admission, store, at, &mut work.line)?;
         if next == at {
-            out.flush().map_err(Fault::Output)?;
+            out.flush().map_err(Fault::Session)?;
             return Ok(true);
         }
         work.frame.clear();
@@ -2157,16 +2241,22 @@ fn copy_clean<R: Read, W: Write>(
         let mut i = 0usize;
         while i < text.len() {
             let (p, n) = piece(text, i);
-            put_shown(&mut work.frame, p, text.get(i..i + n).unwrap_or_default())
-                .map_err(Fault::Output)?;
+            put_shown(
+                work.admission,
+                &mut work.frame,
+                p,
+                text.get(i..i + n).unwrap_or_default(),
+            )
+            .map_err(Fault::Session)?;
             i += n;
         }
         put(
+            work.admission,
             &mut work.frame,
             work.line.get(text.len()..).unwrap_or_default(),
         )
-        .map_err(Fault::Output)?;
-        if !write(out, &work.frame).map_err(Fault::Output)? {
+        .map_err(Fault::Session)?;
+        if !write(out, &work.frame).map_err(Fault::Session)? {
             return Ok(true);
         }
         at = next;
@@ -2182,6 +2272,7 @@ mod tests {
         clippy::panic
     )]
     use super::*;
+    static UNLIMITED: Alloc = Alloc::UNLIMITED;
     use std::cell::RefCell;
     use std::io::Cursor;
     use std::rc::Rc;
@@ -2250,7 +2341,7 @@ mod tests {
             measure: &mut measure,
             typed_ahead: ahead,
         };
-        let status = page_files(names, &mut open, terminal, options).unwrap();
+        let status = page_files(&UNLIMITED, names, &mut open, terminal, options).unwrap();
         (out, status)
     }
 
@@ -2599,7 +2690,7 @@ mod tests {
         );
         // The file's own reset inside a match does not end the highlight.
         let mut frame = Vec::new();
-        render_row(&mut frame, b"ab\x1b[mcd", 0, 7, 80, &[(0, 7)]).unwrap();
+        render_row(&UNLIMITED, &mut frame, b"ab\x1b[mcd", 0, 7, 80, &[(0, 7)]).unwrap();
         assert_eq!(frame, b"\x1b[7mab\x1b[m\x1b[7mcd\x1b[m\x1b[K\r\n");
     }
 
@@ -2721,13 +2812,13 @@ mod tests {
         let frame = last_frame(&out);
         assert!(!frame.contains(&0x9b), "a C1 byte reached the terminal");
         let mut at = Vec::new();
-        breaks(b"\xff\xff", 8, &mut at).unwrap();
+        breaks(&UNLIMITED, b"\xff\xff", 8, &mut at).unwrap();
         assert_eq!(
             at,
             [0],
             "each stray byte takes the four columns it is shown in"
         );
-        breaks(b"\xff\xff\xff", 8, &mut at).unwrap();
+        breaks(&UNLIMITED, b"\xff\xff\xff", 8, &mut at).unwrap();
         assert_eq!(at, [0, 2]);
     }
 
@@ -2758,7 +2849,7 @@ mod tests {
     fn a_line_wraps_by_the_columns_it_really_takes() {
         let mut at = Vec::new();
         let mut cut = |text: &[u8], cols: usize| {
-            breaks(text, cols, &mut at).unwrap();
+            breaks(&UNLIMITED, text, cols, &mut at).unwrap();
             at.clone()
         };
         assert_eq!(cut(b"", 80), [0], "an empty line still takes a row");
@@ -2832,31 +2923,39 @@ mod tests {
     fn options_are_refused_unless_honoured() {
         let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
         let a = args(&[]);
-        let parsed = parse(&a, None).unwrap();
+        let parsed = parse(&UNLIMITED, &a, None).unwrap();
         assert_eq!(
             (parsed.options, parsed.files, parsed.start),
             (Options::default(), vec!["-"], None)
         );
         let a = args(&["-FRX", "-i", "+G", "f"]);
-        let parsed = parse(&a, None).unwrap();
+        let parsed = parse(&UNLIMITED, &a, None).unwrap();
         let options = parsed.options;
         assert!(options.quit_if_one_screen && options.smart_case && !options.ignore_case);
         assert_eq!(parsed.files, ["f"]);
         assert_eq!(parsed.start, Some("G"));
         for bad in ["-N", "--squeeze", "-S", "-r", "-FN"] {
             let a = args(&[bad]);
-            assert_eq!(parse(&a, None), Err(Refused::Option(bad)), "{bad}");
+            assert_eq!(
+                parse(&UNLIMITED, &a, None),
+                Err(Refused::Option(bad)),
+                "{bad}"
+            );
         }
         let a = args(&["--", "-N", "+G"]);
         assert_eq!(
-            parse(&a, None).unwrap().files,
+            parse(&UNLIMITED, &a, None).unwrap().files,
             ["-N", "+G"],
             "`--` ends the options"
         );
         let a = args(&["--"]);
-        assert_eq!(parse(&a, None).unwrap().files, ["-"]);
+        assert_eq!(parse(&UNLIMITED, &a, None).unwrap().files, ["-"]);
         let a = args(&["-"]);
-        assert_eq!(parse(&a, None).unwrap().files, ["-"], "`-` is stdin");
+        assert_eq!(
+            parse(&UNLIMITED, &a, None).unwrap().files,
+            ["-"],
+            "`-` is stdin"
+        );
     }
 
     #[test]
@@ -2886,7 +2985,10 @@ mod tests {
         assert_eq!(read("  "), Options::default());
         let a: Vec<String> = Vec::new();
         assert!(
-            parse(&a, Some("-N -F")).unwrap().options.quit_if_one_screen,
+            parse(&UNLIMITED, &a, Some("-N -F"))
+                .unwrap()
+                .options
+                .quit_if_one_screen,
             "never refused"
         );
     }
@@ -3088,7 +3190,7 @@ mod tests {
             measure: &mut measure,
             typed_ahead: b"",
         };
-        page_files(&["-"], &mut open, terminal, Options::default()).unwrap();
+        page_files(&UNLIMITED, &["-"], &mut open, terminal, Options::default()).unwrap();
         let seen = seen.borrow().clone().expect("the pager never waited");
         assert!(
             contains_bytes(&seen, b"line1"),
@@ -3109,7 +3211,7 @@ mod tests {
 
     fn top_line<R: Read>(view: &mut View<R>) -> Vec<u8> {
         let mut line = Vec::new();
-        line_at(&mut view.store, view.top.line, &mut line).unwrap();
+        line_at(&UNLIMITED, &mut view.store, view.top.line, &mut line).unwrap();
         line
     }
 
@@ -3117,7 +3219,7 @@ mod tests {
     fn the_largest_page_wraps_the_position_ring_and_a_smaller_page_reuses_it() {
         let input = numbered(3000);
         let mut view = View::new(Store::spool(fake(&input, false), 1));
-        let mut work = Work::default();
+        let mut work = Work::new(&UNLIMITED);
         let screen = Screen {
             rows: MAX_ROWS,
             cols: 80,
@@ -3133,12 +3235,85 @@ mod tests {
         // Load the spool and warm the line buffers with a small viewport.
         forward(&mut view, &mut work, 4000, SMALL).unwrap();
         view.top = Pos { line: 0, row: 0 };
-        allocation::with_reservation_limit(0, || forward(&mut view, &mut work, 4000, screen))
-            .unwrap();
+        let spent = Alloc::new(0);
+        work.admission = &spent;
+        forward(&mut view, &mut work, 4000, screen).unwrap();
         assert_eq!(top_line(&mut view), b"line2002\n");
-        allocation::with_reservation_limit(0, || forward(&mut view, &mut work, 4000, SMALL))
-            .unwrap();
+        forward(&mut view, &mut work, 4000, SMALL).unwrap();
         assert_eq!(top_line(&mut view), b"line2996\n");
+    }
+
+    #[test]
+    fn a_session_pages_and_searches_with_one_caller_allowance() {
+        for (raw, fit) in [(true, false), (false, false), (false, true)] {
+            let args = if fit {
+                vec![String::from("-F"), String::from("file")]
+            } else {
+                vec![String::from("file"), String::from("next")]
+            };
+            let mut completed = None;
+            for attempts in 0..128 {
+                let admission = Alloc::new(attempts);
+                let mut out = Vec::new();
+                let mut opened = 0;
+                let result = allocation::with_reservation_limit(0, || {
+                    let parsed = parse(&admission, &args, None)
+                        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                    page_files(
+                        &admission,
+                        &parsed.files,
+                        &mut |_| {
+                            opened += 1;
+                            Ok(spool(b"one\ntwo\nthree\n"))
+                        },
+                        Terminal {
+                            out: &mut out,
+                            commands: Cursor::new(b"/two\nq\n"),
+                            raw,
+                            measure: &mut || SMALL,
+                            typed_ahead: b"g",
+                        },
+                        parsed.options,
+                    )
+                });
+                assert!(opened <= 1, "refusal opened the next operand");
+                match result {
+                    Ok(0) => {
+                        if fit {
+                            assert_eq!(out, b"one\ntwo\nthree\n");
+                        } else {
+                            assert!(out.windows(8).any(|w| w == b"\x1b[7mtwo\x1b"));
+                        }
+                        completed = Some(attempts);
+                        break;
+                    }
+                    Err(err) => assert_eq!(err.kind(), io::ErrorKind::OutOfMemory),
+                    other => panic!("unexpected pager outcome {other:?}"),
+                }
+            }
+            assert!(completed.is_some_and(|n| n > 1));
+        }
+    }
+
+    #[test]
+    fn refusing_spool_growth_leaves_the_next_pipe_bytes_for_retry() {
+        allocation::with_reservation_limit(0, || {
+            let mut text = vec![b'x'; SPOOL_READ + 4];
+            text[..4].copy_from_slice(b"head");
+            text[SPOOL_READ..].copy_from_slice(b"tail");
+            let mut store = spool(&text);
+            let mut read = [0; 4];
+            let spent = Alloc::new(0);
+            let err = store.read_at(&spent, 0, &mut read).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+            assert_eq!(store.read_at(&Alloc::new(1), 0, &mut read).unwrap(), 4);
+            assert_eq!(&read, b"head");
+            let next = SPOOL_READ as u64;
+            let err = store.read_at(&spent, next, &mut read).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+            assert_eq!(store.read_at(&Alloc::new(1), next, &mut read).unwrap(), 4);
+            assert_eq!(&read, b"tail");
+        });
     }
 
     #[test]
@@ -3149,7 +3324,7 @@ mod tests {
         let store = Store::open(path.to_str().unwrap()).unwrap();
         assert!(matches!(store.source, Source::Seek(_)));
         let mut view = View::new(store);
-        let mut work = Work::default();
+        let mut work = Work::new(&UNLIMITED);
         to_end(&mut view, &mut work, SMALL).unwrap();
         assert_eq!(top_line(&mut view), b"line4996\n");
         backward(&mut view, &mut work, 4995, SMALL).unwrap();
@@ -3180,7 +3355,7 @@ mod tests {
         let path = dir.path().join("f");
         std::fs::write(&path, numbered(10)).unwrap();
         let mut view = View::new(Store::open(path.to_str().unwrap()).unwrap());
-        let mut work = Work::default();
+        let mut work = Work::new(&UNLIMITED);
         to_end(&mut view, &mut work, SMALL).unwrap();
         assert_eq!(top_line(&mut view), b"line6\n");
         std::fs::write(&path, numbered(20_000)).unwrap();
@@ -3212,7 +3387,7 @@ mod tests {
         let mut starts = vec![0u64];
         loop {
             let at = *starts.last().unwrap();
-            let next = line_at(&mut store, at, &mut buf).unwrap();
+            let next = line_at(&UNLIMITED, &mut store, at, &mut buf).unwrap();
             assert!(buf.len() <= MAX_LINE + 1, "the cap must bound the buffer");
             if next == at {
                 break;
@@ -3222,14 +3397,20 @@ mod tests {
         let m = MAX_LINE as u64;
         assert_eq!(starts, [0, m, 2 * m, 2 * m + 11, 2 * m + 15]);
         for pair in starts.windows(2) {
-            assert_eq!(prev_start(&mut store, pair[1]).unwrap(), Some(pair[0]));
+            assert_eq!(
+                prev_start(&UNLIMITED, &mut store, pair[1]).unwrap(),
+                Some(pair[0])
+            );
         }
         // ...and walking back the whole way, which reuses what the first scan
         // learned about the long line.
         for pair in starts.windows(2).rev() {
-            assert_eq!(prev_start(&mut store, pair[1]).unwrap(), Some(pair[0]));
+            assert_eq!(
+                prev_start(&UNLIMITED, &mut store, pair[1]).unwrap(),
+                Some(pair[0])
+            );
         }
-        assert_eq!(prev_start(&mut store, 0).unwrap(), None);
+        assert_eq!(prev_start(&UNLIMITED, &mut store, 0).unwrap(), None);
     }
 
     /// A line of exactly `MAX_LINE` bytes keeps its newline, rather than ending in
@@ -3241,17 +3422,29 @@ mod tests {
         let mut exact = vec![b'y'; MAX_LINE];
         exact.extend_from_slice(b"\nz\n");
         let mut store = spool(&exact);
-        assert_eq!(line_at(&mut store, 0, &mut buf).unwrap(), m + 1);
-        assert_eq!(line_at(&mut store, m + 1, &mut buf).unwrap(), m + 3);
-        assert_eq!(prev_start(&mut store, m + 3).unwrap(), Some(m + 1));
-        assert_eq!(prev_start(&mut store, m + 1).unwrap(), Some(0));
+        assert_eq!(line_at(&UNLIMITED, &mut store, 0, &mut buf).unwrap(), m + 1);
+        assert_eq!(
+            line_at(&UNLIMITED, &mut store, m + 1, &mut buf).unwrap(),
+            m + 3
+        );
+        assert_eq!(
+            prev_start(&UNLIMITED, &mut store, m + 3).unwrap(),
+            Some(m + 1)
+        );
+        assert_eq!(prev_start(&UNLIMITED, &mut store, m + 1).unwrap(), Some(0));
         let mut double = vec![b'y'; MAX_LINE * 2];
         double.push(b'\n');
         let mut store = spool(&double);
-        assert_eq!(line_at(&mut store, 0, &mut buf).unwrap(), m);
-        assert_eq!(line_at(&mut store, m, &mut buf).unwrap(), 2 * m + 1);
-        assert_eq!(prev_start(&mut store, 2 * m + 1).unwrap(), Some(m));
-        assert_eq!(prev_start(&mut store, m).unwrap(), Some(0));
+        assert_eq!(line_at(&UNLIMITED, &mut store, 0, &mut buf).unwrap(), m);
+        assert_eq!(
+            line_at(&UNLIMITED, &mut store, m, &mut buf).unwrap(),
+            2 * m + 1
+        );
+        assert_eq!(
+            prev_start(&UNLIMITED, &mut store, 2 * m + 1).unwrap(),
+            Some(m)
+        );
+        assert_eq!(prev_start(&UNLIMITED, &mut store, m).unwrap(), Some(0));
     }
 
     /// Walking back across many read blocks finds each line start.
@@ -3265,7 +3458,7 @@ mod tests {
         let mut store = spool(&text);
         let mut at = text.len() as u64;
         let mut seen = 0;
-        while let Some(prev) = prev_start(&mut store, at).unwrap() {
+        while let Some(prev) = prev_start(&UNLIMITED, &mut store, at).unwrap() {
             assert_eq!(prev % (SCAN_BLOCK as u64 + 8), 0);
             at = prev;
             seen += 1;
@@ -3279,7 +3472,7 @@ mod tests {
     fn a_pipe_is_kept_only_up_to_its_cap() {
         // The cap is raised to its floor, which 200,000 lines are well past.
         let mut view = View::new(Store::spool(fake(&numbered(200_000), false), 1));
-        let mut work = Work::default();
+        let mut work = Work::new(&UNLIMITED);
         to_end(&mut view, &mut work, SMALL).unwrap();
         assert_eq!(top_line(&mut view), b"line199996\n");
         let Source::Spool(s) = &view.store.source else {
@@ -3311,7 +3504,7 @@ mod tests {
             measure: &mut measure,
             typed_ahead: b"",
         };
-        page_files(&["-"], &mut open, terminal, Options::default()).unwrap();
+        page_files(&UNLIMITED, &["-"], &mut open, terminal, Options::default()).unwrap();
         assert_eq!(last_screen(&out)[5], "(input before this was not kept)");
     }
 
