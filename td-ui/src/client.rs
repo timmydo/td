@@ -273,6 +273,7 @@ pub struct Client<T: Tag> {
     temporary: PathBuf,
     prefer_buffer_scale: bool,
     buffer_scale: u32,
+    pool_diagnostics: td_alloc::Alloc,
     retry_live_pools: bool,
     frame_retry: PoolRetry,
     cursor_retry: PoolRetry,
@@ -330,9 +331,15 @@ impl PoolRetry {
         try_backing_file(directory, size)
     }
 
-    fn failed(&mut self, error: PoolError, directory: &std::path::Path, retry: bool) -> Result<()> {
+    fn failed(
+        &mut self,
+        admission: &td_alloc::Alloc,
+        error: PoolError,
+        directory: &std::path::Path,
+        retry: bool,
+    ) -> Result<()> {
         if !retry || !error.full() {
-            return Err(error.describe(directory));
+            return Err(error.into_message(admission, directory));
         }
         match error {
             PoolError::Unlink(path, file, error) => {
@@ -420,6 +427,14 @@ const SERVER_IDS: u32 = 0xff00_0000;
 impl<T: Tag> Client<T> {
     /// Pool files are created in `temporary`, unlinked before use.
     pub fn new(stream: UnixStream, temporary: PathBuf) -> Result<Self> {
+        Self::with_pool_diagnostics(stream, temporary, td_alloc::Alloc::UNLIMITED)
+    }
+    /// Admit messages from frame and cursor pool failures, including frame scrubs.
+    pub fn with_pool_diagnostics(
+        stream: UnixStream,
+        temporary: PathBuf,
+        pool_diagnostics: td_alloc::Alloc,
+    ) -> Result<Self> {
         let mut objects = [Kind::Free; OBJECTS];
         objects
             .get_mut(..DYNAMIC)
@@ -440,6 +455,7 @@ impl<T: Tag> Client<T> {
             pending_activated: None,
             activated: false,
             presented: None,
+            pool_diagnostics,
             retry_live_pools: false,
             frame_retry: PoolRetry::default(),
             cursor_retry: PoolRetry::default(),
@@ -1400,7 +1416,7 @@ impl<T: Tag> Client<T> {
     pub fn close(&mut self) {
         self.closed = true;
         for buffer in &mut self.buffers {
-            if buffer.scrub && zero(&buffer.file, buffer.bytes, &self.temporary).is_ok() {
+            if buffer.scrub && zero(&buffer.file, buffer.bytes).is_ok() {
                 buffer.scrub = false;
                 buffer.holds = None;
             }
@@ -1463,6 +1479,7 @@ impl<T: Tag> Client<T> {
             Ok(file) => file,
             Err(error) => {
                 return self.cursor_retry.failed(
+                    &self.pool_diagnostics,
                     error,
                     &self.temporary,
                     self.retry_live_pools && self.presented.is_some(),
@@ -1596,6 +1613,7 @@ impl<T: Tag> Client<T> {
                 Ok(file) => Some(file),
                 Err(error) => {
                     self.frame_retry.failed(
+                        &self.pool_diagnostics,
                         error,
                         &self.temporary,
                         self.retry_live_pools && self.presented.is_some(),
@@ -1670,6 +1688,7 @@ impl<T: Tag> Client<T> {
                 buffer.holds = None;
             }
             self.frame_retry.failed(
+                &self.pool_diagnostics,
                 error,
                 &self.temporary,
                 self.retry_live_pools && self.presented.is_some(),
@@ -1739,7 +1758,8 @@ impl<T: Tag> Client<T> {
             if buffer.busy {
                 buffer.scrub = true;
             } else {
-                zero(&buffer.file, buffer.bytes, &self.temporary)?;
+                zero(&buffer.file, buffer.bytes)
+                    .map_err(|e| e.into_message(&self.pool_diagnostics, &self.temporary))?;
                 buffer.holds = None;
             }
         }
@@ -1964,7 +1984,8 @@ impl<T: Tag> Client<T> {
                 }
                 buffer.busy = false;
                 if buffer.scrub {
-                    zero(&buffer.file, buffer.bytes, &self.temporary)?;
+                    zero(&buffer.file, buffer.bytes)
+                        .map_err(|e| e.into_message(&self.pool_diagnostics, &self.temporary))?;
                     buffer.scrub = false;
                     buffer.holds = None;
                 }
@@ -2281,14 +2302,13 @@ fn write_pixels(
 }
 
 /// Writes `size` zero bytes over a buffer's backing file.
-fn zero(file: &File, size: usize, directory: &std::path::Path) -> Result<()> {
+fn zero(file: &File, size: usize) -> std::result::Result<(), PoolError> {
     static ZEROS: [u8; 64 * 1024] = [0; 64 * 1024];
     let mut at = 0;
     while at < size {
         let n = (size - at).min(ZEROS.len());
-        let chunk = ZEROS.get(..n).ok_or("zero chunk")?;
-        write_pixels(file, chunk, at as u64, "zero Wayland frame")
-            .map_err(|e| e.describe(directory))?;
+        let chunk = ZEROS.get(..n).ok_or(PoolError::Other("zero chunk"))?;
+        write_pixels(file, chunk, at as u64, "zero Wayland frame")?;
         at += n;
     }
     Ok(())
@@ -2305,17 +2325,144 @@ mod tests {
             .write(true)
             .open("/dev/full")
             .unwrap();
-        let error = write_pixels(&file, &[0; 32], 0, "write Wayland frame")
-            .unwrap_err()
-            .describe(std::path::Path::new("/frames"));
-        assert!(error.contains("write Wayland frame (32 bytes) in /frames"));
-        assert!(error.contains("os error 28"));
+        let error = write_pixels(&file, &[0; 32], 0, "write Wayland frame").unwrap_err();
+        let mut storage = [0; 256];
+        let mut sink = std::io::Cursor::new(storage.as_mut_slice());
+        td_alloc::with_reservation_limit(0, || {
+            write!(sink, "{}", error.describe(std::path::Path::new("/frames"))).unwrap()
+        });
+        let len = sink.position() as usize;
+        let text = std::str::from_utf8(&storage[..len]).unwrap();
+        assert!(text.contains("write Wayland frame (32 bytes) in /frames"));
+        assert!(text.contains("os error 28"));
+    }
+
+    #[test]
+    fn pool_error_text_spends_only_the_callers_allowance() {
+        let directory = std::path::Path::new("/dev/null");
+        let expected =
+            td_alloc::with_reservation_limit(0, || backing_file(directory, 16)).unwrap_err();
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let mut ordinary = Client::<Never>::new(stream, directory.to_owned()).unwrap();
+        ordinary.xrgb = true;
+        ordinary.configured = true;
+        assert_eq!(
+            td_alloc::with_reservation_limit(0, || ordinary.present(2, 2, &mut |_| Ok(())))
+                .unwrap_err(),
+            expected
+        );
+        assert!(expected.contains("create Wayland pool (16 bytes) in /dev/null"));
+        let mut completed = false;
+        for attempts in 0..32 {
+            let (stream, _peer) = UnixStream::pair().unwrap();
+            let mut client: Client<Never> = Client::with_pool_diagnostics(
+                stream,
+                directory.to_owned(),
+                td_alloc::Alloc::new(attempts),
+            )
+            .unwrap();
+            client.xrgb = true;
+            client.configured = true;
+            let message =
+                td_alloc::with_reservation_limit(0, || client.present(2, 2, &mut |_| Ok(())))
+                    .unwrap_err();
+            let direct = td_alloc::with_reservation_limit(0, || {
+                crate::wayland::backing_file_in(&td_alloc::Alloc::new(attempts), directory, 16)
+            })
+            .unwrap_err();
+            assert_eq!(direct, message);
+            assert!(client.buffers.is_empty());
+            assert!(client.presented.is_none());
+            if !message.is_empty() {
+                assert_eq!(message, expected);
+                assert!(attempts > 0);
+                assert_eq!(client.present(2, 2, &mut |_| Ok(())).unwrap_err(), "");
+                completed = true;
+                break;
+            }
+        }
+        assert!(completed);
+    }
+
+    #[test]
+    fn pool_diagnostics_cover_cursor_and_both_scrub_paths() {
+        let directory = std::path::Path::new("/dev/null");
+        for attempts in [0, 32] {
+            let (stream, _peer) = UnixStream::pair().unwrap();
+            let mut client = Client::<Never>::with_pool_diagnostics(
+                stream,
+                std::env::temp_dir(),
+                td_alloc::Alloc::new(attempts),
+            )
+            .unwrap();
+            client.xrgb = true;
+            client.configured = true;
+            assert!(client.present(2, 2, &mut |_| Ok(())).unwrap());
+            client.temporary = directory.to_owned();
+            client.pointer = Some(client.allocate_kind(Kind::Pointer).unwrap());
+            client.enter = Some(1);
+            client.argb = true;
+            td_alloc::with_reservation_limit(0, || {
+                let cursor = client.show_cursor().unwrap_err();
+                assert_eq!(cursor.contains("create Wayland pool"), attempts > 0);
+                let buffer = &mut client.buffers[0];
+                buffer.file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap();
+                let release = Message {
+                    object: buffer.id,
+                    opcode: 0,
+                    payload: Vec::new(),
+                };
+                client.scrub_frames().unwrap();
+                let released = client.handle(&release, 0).err().unwrap();
+                let immediate = client.scrub_frames().unwrap_err();
+                assert_eq!(immediate, released);
+                assert_eq!(
+                    immediate.contains("zero Wayland frame (16 bytes)"),
+                    attempts > 0
+                );
+                client.pool_diagnostics = td_alloc::Alloc::new(1);
+                client.close();
+                assert!(client.buffers[0].scrub);
+                assert!(td_alloc::Reservations::admit_allocation(&client.pool_diagnostics).is_ok());
+            });
+        }
+    }
+
+    #[test]
+    fn unlink_and_static_pool_errors_respect_the_allowance() {
+        let path = std::path::Path::new("/dev/null");
+        for attempts in [0, 32] {
+            let admission = td_alloc::Alloc::new(attempts);
+            td_alloc::with_reservation_limit(0, || {
+                let unlink = PoolError::Unlink(
+                    path.to_owned(),
+                    File::open(path).unwrap(),
+                    std::io::Error::from_raw_os_error(28),
+                )
+                .into_message(&admission, path);
+                assert_eq!(unlink.contains("unlink pool /dev/null"), attempts > 0);
+                let other = PoolError::Other("counter exhausted").into_message(&admission, path);
+                assert_eq!(
+                    other,
+                    if attempts == 0 {
+                        ""
+                    } else {
+                        "counter exhausted"
+                    }
+                );
+            });
+        }
     }
 
     #[test]
     fn a_full_live_frame_retries_the_latest_model_with_full_damage() {
         let (stream, _peer) = UnixStream::pair().unwrap();
-        let mut client: Client<Never> = Client::new(stream, std::env::temp_dir()).unwrap();
+        let mut client: Client<Never> =
+            Client::with_pool_diagnostics(stream, std::env::temp_dir(), td_alloc::Alloc::new(0))
+                .unwrap();
         client.retry_live_pool_writes();
         client.xrgb = true;
         client.configured = true;
@@ -2333,12 +2480,15 @@ mod tests {
             .open("/dev/full")
             .unwrap();
         let file = std::mem::replace(&mut client.buffers[0].file, full);
-        assert!(!client
-            .present(2, 2, &mut |p| {
+        client.pool_diagnostics = td_alloc::Alloc::new(1);
+        assert!(!td_alloc::with_reservation_limit(0, || {
+            client.present(2, 2, &mut |p| {
                 p.fill(2);
                 Ok(())
             })
-            .unwrap());
+        })
+        .unwrap());
+        assert!(td_alloc::Reservations::admit_allocation(&client.pool_diagnostics).is_ok());
         assert_eq!(client.presented(), original);
         assert!(client.callback.is_none());
         assert!(!client.can_present());

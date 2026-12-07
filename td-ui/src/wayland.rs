@@ -360,7 +360,7 @@ impl Connection {
 pub(crate) enum PoolError {
     Io(&'static str, usize, io::Error),
     Unlink(PathBuf, File, io::Error),
-    Other(String),
+    Other(&'static str),
 }
 
 impl PoolError {
@@ -369,16 +369,25 @@ impl PoolError {
             io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded))
     }
 
-    pub(crate) fn describe(self, directory: &Path) -> String {
-        match self {
-            Self::Io(operation, size, error) => td_alloc::format(format_args!(
+    pub(crate) fn describe<'a>(&'a self, directory: &'a Path) -> impl std::fmt::Display + 'a {
+        std::fmt::from_fn(move |f| match self {
+            Self::Io(operation, size, error) => write!(
+                f,
                 "{operation} ({size} bytes) in {}: {error}",
                 directory.display()
-            ))
-            .unwrap_or_default(),
-            Self::Unlink(path, _, error) => format!("unlink pool {}: {error}", path.display()),
-            Self::Other(message) => message,
-        }
+            ),
+            Self::Unlink(path, _, error) => write!(f, "unlink pool {}: {error}", path.display()),
+            Self::Other(message) => f.write_str(message),
+        })
+    }
+
+    pub(crate) fn into_message(
+        self,
+        admission: &(impl td_alloc::Reservations + ?Sized),
+        directory: &Path,
+    ) -> String {
+        td_alloc::format_in(admission, format_args!("{}", self.describe(directory)))
+            .unwrap_or_default()
     }
 }
 
@@ -386,7 +395,17 @@ impl PoolError {
 /// `create_new` under a checked process-local serial, unlinked before it
 /// is sized, reachable afterwards only through the returned owner.
 pub fn backing_file(directory: &Path, size: usize) -> Result<File> {
-    try_backing_file(directory, size).map_err(|e| e.describe(directory))
+    let admission = td_alloc::Alloc::UNLIMITED;
+    backing_file_in(&admission, directory, size)
+}
+
+/// The caller admits the owned error text if creating the file fails.
+pub fn backing_file_in(
+    admission: &(impl td_alloc::Reservations + ?Sized),
+    directory: &Path,
+    size: usize,
+) -> Result<File> {
+    try_backing_file(directory, size).map_err(|e| e.into_message(admission, directory))
 }
 
 pub(crate) fn try_backing_file(
@@ -396,7 +415,7 @@ pub(crate) fn try_backing_file(
     for _ in 0..64 {
         let serial = NEXT_FILE
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| PoolError::Other("pool name counter exhausted".into()))?;
+            .map_err(|_| PoolError::Other("pool name counter exhausted"))?;
         let path = directory.join(format!(".td-ui-shm-{}-{serial}", std::process::id()));
         match OpenOptions::new()
             .read(true)
@@ -414,9 +433,7 @@ pub(crate) fn try_backing_file(
             }
         }
     }
-    Err(PoolError::Other(
-        "Wayland pool filename collision budget".into(),
-    ))
+    Err(PoolError::Other("Wayland pool filename collision budget"))
 }
 
 pub(crate) fn unlink_and_size(

@@ -739,7 +739,7 @@ of its own files may name each module.
   accessors, and `waker`), `Waker` (`wake`; `Clone`, `Send`, `Sync`), the
   budgets `READ_BYTES`,
   `PENDING_BYTES`, `DESCRIPTORS`, `WRITE_DEADLINE`, `CONNECT_DEADLINE` and
-  `IDLE_WAIT`, `backing_file`, `CURSOR_WIDTH`, `CURSOR_HEIGHT` and
+  `IDLE_WAIT`, `backing_file`, `backing_file_in`, `CURSOR_WIDTH`, `CURSOR_HEIGHT` and
   `cursor_pixels`, and `peer`, the test support: `drain` reads the far
   end of a socket pair a consumer's tests own (giving a blocking end the
   idle wait as its read timeout when it has none), and `push_descriptor`
@@ -775,13 +775,16 @@ of its own files may name each module.
   `frame_callback`, and `scrub_frames`). With `retry_live_pool_writes`, after
   the first submitted frame a full pool filesystem or exhausted quota defers
   the frame or pointer image. The event loop keeps servicing input and other
-  work, reports the storage error once per pending operation, and retries at
+  work, writes the storage error directly once per pending operation, and retries at
   one-second intervals. If unlinking the empty pool file runs out of space,
   the retry reuses that file after checking its identity. A released buffer
   of the wrong size is retired before allocating its replacement. A partial
   frame stays private and forces a full
   repaint on retry. Initial presentation and frame scrubbing still propagate
-  errors. Widget handlers opt in through `Handler::retry_live_pool_writes`.
+  errors. A client created with `with_pool_diagnostics` supplies one
+  allowance for retaining frame, cursor and frame-scrub error messages. The
+  standalone `backing_file_in` accepts a borrowed allowance. Widget
+  handlers opt in through `Handler::retry_live_pool_writes`.
   The review, mail and agent windows keep polling through a deferred frame.
   Keys, clicks, wheel input and pending paste cannot act on unseen controls.
   Input resumes at the compositor’s callback for the recovered frame.
