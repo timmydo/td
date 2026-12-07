@@ -462,7 +462,7 @@ fn refused_differences_name_themselves_and_change_nothing() {
             "changing a primary key is not online",
         ),
         (
-            "table t { id u32, v u64, b blob?, primary key (id), trigram index tb (v; b), }",
+            "table t { id u32, v u64, b blob?, primary key (id), trigram index tb (id; b), }",
             Refusal::Build,
             "a trigram index built on an existing table indexes text, \
              not a blob, whose trigrams come with its upload",

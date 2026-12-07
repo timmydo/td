@@ -46,6 +46,7 @@ table messages {
     body blob,
     primary key (account, id),
     foreign key (account) references accounts,
+    trigram index by_body (account; body),
 }
 
 table members {
@@ -165,6 +166,11 @@ query page(account bytes(16), mailbox u32, after u32) for mta {
     select uid, id, flags from members
     where account = $account and mailbox = $mailbox and uid > $after
     order by key limit 128
+}
+
+query find_body(account bytes(16), term text(64)) for mta {
+    select id from messages where account = $account and body contains $term
+    limit 4096 scan 40000
 }
 
 query find(account bytes(16), term text(64)) for mta {
@@ -596,6 +602,7 @@ pub(crate) fn run(b: &mut Bench<'_>) -> Result<(), Fail> {
     routes(b, &mut conn)?;
     settle(b, &server)?;
     search(b, &mut conn, &planted)?;
+    body_search(b, &mut conn, received)?;
     drop(conn);
     crowd(
         b,
@@ -806,8 +813,33 @@ fn memory(b: &mut Bench<'_>, server: &Server, when: &str) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Receive a 75 KiB message: its upload, then one transaction of a
-/// dozen rows and a receipt. The count received.
+/// Whether received message `n`'s body holds [`RARE`]: one in ten, the
+/// first among them.
+fn rare_body(n: u64) -> bool {
+    n.is_multiple_of(10)
+}
+
+/// A received message's body: 75 KiB of words, as a mail's text is, so
+/// that its trigram set is its own and not `overflow`; [`RARE`] in one
+/// in ten.
+fn mail_body(words: &Words, rng: &mut Rng, n: u64, body: &mut [u8]) {
+    body.fill(b' ');
+    words.text(rng, body.len(), None, body);
+    if rare_body(n) {
+        let at = rng.below((body.len() - RARE.len() - 2) as u64) as usize;
+        if let Some(d) = body.get_mut(at..at + RARE.len() + 2) {
+            let (s, rest) = d.split_at_mut(1);
+            s.fill(b' ');
+            let (w, e) = rest.split_at_mut(RARE.len());
+            w.copy_from_slice(RARE);
+            e.fill(b' ');
+        }
+    }
+}
+
+/// Receive a 75 KiB message: its upload, its body's trigram set
+/// extracted as it arrives, then one transaction of a dozen rows, the
+/// body's trigram document and a receipt. The count received.
 fn receive(
     b: &mut Bench<'_>,
     conn: &mut Conn<'_>,
@@ -822,7 +854,7 @@ fn receive(
     let mut whole = Samples::new(b.budget, samples)?;
     let mut txn = Samples::new(b.budget, samples)?;
     for n in 0..samples as u64 {
-        rng.fill(&mut body);
+        mail_body(words, rng, n, &mut body);
         let len = words.text(rng, 40, None, &mut text);
         let t = Instant::now();
         let ticket = conn.upload(&body)?;
@@ -856,7 +888,10 @@ fn receive(
     b.report.row(
         format_args!("mta/receive a 75 KiB message"),
         &w,
-        format_args!("upload, then 13 rows, a blob link and a receipt in one Txn"),
+        format_args!(
+            "upload with its trigram set, then 13 rows, the body's trigram \
+             document, a blob link and a receipt in one Txn"
+        ),
     )?;
     b.report.row(
         format_args!("mta/receive, its Txn"),
@@ -1180,6 +1215,110 @@ fn search(b: &mut Bench<'_>, conn: &mut Conn<'_>, planted: &Planted) -> Result<(
             format_args!("mta/search {} rows, {what}", planted.rows),
             &sm,
             format_args!("{want} found of {candidates} candidates, {pages} pages; {met}"),
+        )?;
+    }
+    Ok(())
+}
+
+/// Substring search over the received messages' bodies, by the trigram
+/// sets their uploads carried: every candidate page, timed; then each
+/// candidate's body read and verified by the caller, as td-mta does,
+/// untimed. The large body of [`body`], random bytes, is `overflow`, a
+/// candidate of every search.
+fn body_search(b: &mut Bench<'_>, conn: &mut Conn<'_>, received: u64) -> Result<(), Fail> {
+    let samples = b.pick(200, 1);
+    let (st, meta, q) = (
+        conn.statement("find_body")?,
+        conn.statement("meta")?,
+        conn.statement("body")?,
+    );
+    let rare = (0..received).filter(|&n| rare_body(n)).count() as u32;
+    let mut whole = BudgetVec::filled(b.budget, CHUNK * CHUNKS, 0u8)?;
+    let mut ids = td_alloc::BudgetVec::with_capacity(b.budget, 4096)?;
+    for (term, want, what) in [(RARE, rare, "rare, a body in 10"), (ABSENT, 0, "absent")] {
+        let t = std::str::from_utf8(term).unwrap_or("");
+        let args = [value_arg(Value::Bytes(&ACCOUNT)), value_arg(Value::Text(t))];
+        let mut s = Samples::new(b.budget, samples)?;
+        let mut pages = 0u64;
+        let mut full = false;
+        for _ in 0..samples {
+            let mut cont = Continuation::new();
+            ids.clear();
+            pages = 0;
+            let start = Instant::now();
+            loop {
+                let done = conn
+                    .c
+                    .query(st, &args, &mut cont, &mut |r| {
+                        if let Some(Value::Bytes(v)) = r.get(0) {
+                            if let Ok(id) = <[u8; 16]>::try_from(v) {
+                                full |= ids.push_within_capacity(id).is_err();
+                            }
+                        }
+                    })
+                    .map_err(|e| Fail::Client("a body search", e))?;
+                pages += 1;
+                if !done.partial {
+                    break;
+                }
+            }
+            s.time(start.elapsed(), 1)?;
+        }
+        if full {
+            return Err(Fail::Memory("a body search's candidates"));
+        }
+        // The caller's verification: each candidate's body read whole.
+        let mut found = 0u32;
+        for id in ids.iter() {
+            let args = [
+                value_arg(Value::Bytes(&ACCOUNT)),
+                value_arg(Value::Bytes(id)),
+            ];
+            let mut size = None;
+            conn.c
+                .query(meta, &args, &mut Continuation::new(), &mut |r| {
+                    if let Some(Value::Uint(n)) = r.get(1) {
+                        size = Some(n as usize);
+                    }
+                })
+                .map_err(|e| Fail::Client("a candidate's size", e))?;
+            let size = size.ok_or(Fail::Wrong("a candidate's size"))?;
+            conn.c.begin(10_000).map_err(|e| Fail::Client("Begin", e))?;
+            let mut handle = None;
+            conn.c
+                .query(q, &args, &mut Continuation::new(), &mut |r| {
+                    if let Some(Value::Blob(h)) = r.get(0) {
+                        handle = Some(*h);
+                    }
+                })
+                .map_err(|e| Fail::Client("a candidate's body", e))?;
+            let h = handle.ok_or(Fail::Wrong("a candidate's handle"))?;
+            let text = whole
+                .get_mut(..size)
+                .ok_or(Fail::Wrong("a candidate past the largest body"))?;
+            for (c, out) in text.chunks_mut(CHUNK).enumerate() {
+                let got = conn
+                    .c
+                    .blob_read(&h, (c * CHUNK) as u64, out)
+                    .map_err(|e| Fail::Client("a candidate's read", e))?;
+                if got != out.len() {
+                    return Err(Fail::Wrong("a candidate's read"));
+                }
+            }
+            conn.c.end().map_err(|e| Fail::Client("End", e))?;
+            found += u32::from(contains(text, term));
+        }
+        if found != want {
+            return Err(Fail::Wrong("a body search found other bodies than planted"));
+        }
+        let sm = s.summary();
+        b.report.row(
+            format_args!("mta/body search {received} bodies, {what}"),
+            &sm,
+            format_args!(
+                "{want} found of {} candidates, {pages} pages; the caller's reads untimed",
+                ids.len()
+            ),
         )?;
     }
     Ok(())

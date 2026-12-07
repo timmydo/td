@@ -5,6 +5,7 @@
 
 mod archive;
 mod server;
+mod uploads;
 
 /// Held by the tests that set the archive's failure hooks, and those the
 /// hooks would fail: they are the process's. Every test that serves

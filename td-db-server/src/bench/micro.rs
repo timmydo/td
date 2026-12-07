@@ -3,6 +3,7 @@
 
 use super::{per_second, Bench, Fail, Rng, Samples, Words};
 use crate::exec::{self, gallop_short, intersect, merge, sort_u32, POSTING_BLOCK};
+use crate::server::Sets;
 use std::cmp::Ordering;
 use std::hint::black_box;
 use std::time::Instant;
@@ -325,6 +326,43 @@ fn extract(text: &[u8], set: &mut [u8]) -> Option<usize> {
     Some(sort_u32(set.get_mut(..4 * n)?, n))
 }
 
+/// An upload's trigram set as its connection extracts it (DESIGN.md
+/// §14): a mail body of words and a large one, in 64 KiB frames.
+fn upload_sets(b: &mut Bench<'_>, words: &Words, rng: &mut Rng) -> Result<(), Fail> {
+    const FRAME: usize = 64 << 10;
+    let sets = Sets::new(b.budget, 1).ok_or(Fail::Memory("a trigram set"))?;
+    for size in [75usize << 10, b.pick(16 << 20, 1 << 20)] {
+        let mut body = BudgetVec::filled(b.budget, size, b' ')?;
+        words.text(rng, size, None, &mut body);
+        let samples = b.pick(if size > FRAME * 2 { 10 } else { 100 }, 2);
+        let mut s = Samples::new(b.budget, samples)?;
+        let mut distinct = 0;
+        for _ in 0..samples {
+            let mut set = sets.take().ok_or(Fail::Msg("a trigram set"))?;
+            let t = Instant::now();
+            for frame in body.chunks(FRAME) {
+                set.write(black_box(frame));
+            }
+            set.end();
+            s.time(t.elapsed(), 1)?;
+            distinct = set
+                .sorted()
+                .ok_or(Fail::Wrong("a body's set overflowed"))?
+                .len();
+        }
+        let sm = s.summary();
+        b.report.row(
+            format_args!("trigram/upload set of {} KiB", size >> 10),
+            &sm,
+            format_args!(
+                "{:.1} MiB/s in 64 KiB frames, {distinct} distinct",
+                per_second(size as f64 / f64::from(1u32 << 20), sm.median),
+            ),
+        )?;
+    }
+    Ok(())
+}
+
 /// Intersections measured: the short list drawn this many times fewer
 /// than the long one. Each case is named by the ratio of the lengths
 /// its draws left, which collisions move off these.
@@ -366,6 +404,7 @@ pub(crate) fn trigram(b: &mut Bench<'_>) -> Result<(), Fail> {
             ),
         )?;
     }
+    upload_sets(b, &words, &mut rng)?;
     // Sorted lists over one range, the short one sparser by the ratio.
     let long = b.pick(100_000usize, 4_000);
     let range = 4 * long as u64;

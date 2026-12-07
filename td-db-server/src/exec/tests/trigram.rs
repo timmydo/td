@@ -322,6 +322,8 @@ query find_bd(a u32, term text(64)) for r {
     select id from bd where a = $a and body contains $term limit 4096 scan 20000 }
 query page_bd(a u32, term text(64)) for r {
     select id from bd where a = $a and body contains $term limit 4096 scan 40 }
+query find_bd5(a u32, term bytes(5)) for r {
+    select id from bd where a = $a and body contains $term limit 4096 scan 20000 }
 ";
 
 /// The text index's and the blob index's declaration indexes.
@@ -683,6 +685,35 @@ fn searches_over_every_mix_of_rows() {
             }
             if round == 0 {
                 merge_all(e, ex, w, DOC, 9);
+                merge_all(e, ex, w, BD, 9);
+            }
+        }
+    });
+}
+
+/// A blob searched by a `bytes(N)` term, a fixed width the planner and
+/// the executor bound as any other term's: the body holding its bytes
+/// is found, pending and merged, and one holding only a part of them,
+/// or a term no body holds, is not.
+#[test]
+fn a_fixed_bytes_term_finds_its_blob() {
+    tri_world(|db, e, ex, w| {
+        let term: &[u8] = b"\xfe\x01zq\x80";
+        let bodies: [&[u8]; 3] = [
+            b"head \xfe\x01zq\x80 tail",
+            b"head \xfe\x01z and q\x80 tail",
+            b"no such bytes here",
+        ];
+        for (i, body) in bodies.iter().enumerate() {
+            put_blob(db, e, ex, w, (1, i as u64), body, false);
+        }
+        let bytes = |b: &[u8]| MArg::V(O::Bytes(b.to_vec()));
+        for round in 0..2 {
+            assert_eq!(search(e, ex, w, "find_bd5", &[u(1), bytes(term)]), 1);
+            assert_eq!(search(e, ex, w, "find_bd5", &[u(2), bytes(term)]), 0);
+            let absent = b"\x81\x82\x83\x84\x85";
+            assert_eq!(search(e, ex, w, "find_bd5", &[u(1), bytes(absent)]), 0);
+            if round == 0 {
                 merge_all(e, ex, w, BD, 9);
             }
         }

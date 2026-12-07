@@ -31,8 +31,8 @@ fn bad() -> Fail {
 
 /// Trigrams a pending part holds (DESIGN.md §14).
 const PART_TRIGRAMS: usize = 960;
-/// A row with more distinct trigrams is `overflow`.
-const TRIGRAMS_MAX: usize = 65_536;
+/// A row with more distinct trigrams is `overflow` (DESIGN.md §14).
+pub(crate) const TRIGRAMS_MAX: usize = 65_536;
 const ROW: usize = ROW_REGISTER as usize;
 
 impl Executor<'_> {

@@ -311,7 +311,7 @@ fn each_refused_difference_names_itself() {
             "a trigram index built over a blob column",
             &v2(
                 &T1.replace("w u32 default 7,", "w u32 default 7, b blob?,")
-                    .replace("(v; s), }", "(v; s), trigram index bw (v; b), }"),
+                    .replace("(v; s), }", "(v; s), trigram index bw (id; b), }"),
                 STATEMENTS,
             ),
             Build,

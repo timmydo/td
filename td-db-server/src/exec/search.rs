@@ -30,9 +30,7 @@ use super::{Buf, Ctx, Executor, Fail, SLOT};
 use std::cmp::Ordering;
 use td_db::btree::{Direction, Start};
 use td_db::key::{self, KEY_COLUMNS, KEY_MAX};
-use td_db::types::Type;
-use td_db_client::schema::Ty;
-use td_db_plan::{KeyValue, TRIGRAM_RANK_MAX};
+use td_db_plan::{trigram_term_max, KeyValue, TRIGRAM_RANK_MAX};
 
 /// A pending part's key: a scope of at most 128 bytes, the number and
 /// the part.
@@ -202,7 +200,7 @@ impl Executor<'_> {
                 return Ok(());
             }
         };
-        let bound = match self
+        let bound = self
             .s
             .exprs()
             .get(
@@ -211,14 +209,8 @@ impl Executor<'_> {
                     .get(term as usize)
                     .map_or(u32::MAX, |p| p.expr) as usize,
             )
-            .map(|e| e.ty)
-        {
-            Some(Ty::Scalar {
-                ty: Type::Text(n) | Type::VarBytes(n),
-                ..
-            }) => usize::from(n),
-            _ => 0,
-        };
+            .map_or(0, |e| trigram_term_max(e.ty));
+        let bound = usize::try_from(bound).map_err(|_| bad())?;
         let buf = self.carve(bound.checked_mul(4).ok_or_else(bad)?)?;
         let nterm = self.term_trigrams(cx, term_bytes, buf)?;
         let slen = {
@@ -285,8 +277,13 @@ impl Executor<'_> {
     }
 
     /// The term's trigrams, sorted and distinct, into `buf`; the count.
+    /// A term past the bound `buf` was carved for is refused: the arena
+    /// past `buf` is another buffer's.
     fn term_trigrams(&mut self, cx: &Ctx<'_>, term: Loc, buf: Buf) -> Result<usize, Fail> {
         let n = (term.len as usize).saturating_sub(2);
+        if n.checked_mul(4).is_none_or(|b| b > buf.cap) {
+            return Err(Fail::Invalid("a contains term past its type's bound"));
+        }
         for i in 0..n {
             let t = {
                 let m = self.mem(cx);

@@ -397,6 +397,38 @@ fn a_cursor_counts_the_deletes_its_statement_made_ahead_of_it() {
     );
 }
 
+/// A blob's `contains` term of `bytes(N)` is bounded as one of
+/// `bytes(..N)` or `text(N)`: its trigrams' working memory and the
+/// counts it ranks, not those of an empty term.
+#[test]
+fn a_fixed_bytes_term_is_bounded_as_any_other() {
+    let q = |name: &str, ty: &str| {
+        format!(
+            "query {name}(x bytes(16), y {ty}) for r {{ select id from bt \
+             where a = $x and e contains $y limit 5 scan 9 }}\n"
+        )
+    };
+    let src = with(&format!(
+        "table bt {{ a bytes(16), id u32, e blob, primary key (a, id), \
+         trigram index bte (a; e), }}\n{}{}{}{}",
+        q("qt", "text(500)"),
+        q("qv", "bytes(..500)"),
+        q("qf", "bytes(500)"),
+        q("q3", "bytes(3)"),
+    ));
+    let s = schema(&src);
+    let p = plans(&s);
+    let b = |name| plan_of(&s, &p, name).bounds;
+    let (qt, qv, qf, q3) = (b("qt"), b("qv"), b("qf"), b("q3"));
+    assert_eq!((qf.visits, qf.work_bytes), (qt.visits, qt.work_bytes));
+    assert_eq!((qf.visits, qf.work_bytes), (qv.visits, qv.work_bytes));
+    assert!(qf.work_bytes >= 4 * 500, "{}", qf.work_bytes);
+    // A 500-byte term ranks 64 counts and the overflow list's; a
+    // 3-byte one its trigram's and the overflow list's.
+    assert_eq!(qf.visits - q3.visits, 64 - 1);
+    assert_eq!(qf.work_bytes - q3.work_bytes, 4 * (500 - 3));
+}
+
 /// A store to build refusing cases on.
 const BASE: &str = "store s version 1; role r; abort a = 1;
 table t { a bytes(16), b u32, c u64, d text(64)?, e blob,

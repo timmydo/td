@@ -83,6 +83,8 @@ pub use vacuum::{Vacuum, VACUUM_MIN, VACUUM_SLICE};
 // intersections themselves (DESIGN.md §20).
 pub(crate) use lookup::{sort_u32, trigram};
 pub(crate) use postings::{gallop_short, intersect, merge, BLOCK as POSTING_BLOCK};
+// A connection extracts an upload's trigram set to this bound.
+pub(crate) use write::TRIGRAMS_MAX;
 
 /// The `Busy` reason of an insert into a trigram index whose pending
 /// rows are at their cap (DESIGN.md §14): retry once a merge ran.

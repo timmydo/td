@@ -790,15 +790,17 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                     });
                 }
             }
-            // Each member's tickets as its calls' uploads; the filler,
-            // any ticket's, is never read past a member's count.
+            // Each member's tickets as its calls' uploads, each with the
+            // trigram set its connection sorted, borrowed from the slot
+            // this group holds (DESIGN.md §14); the filler, any ticket's,
+            // is never read past a member's count.
             let filler = parts
                 .iter()
                 .flatten()
                 .flat_map(|p| p.tickets.iter().flatten())
                 .next()
                 .map(|t| Upload {
-                    add: t.add(),
+                    add: t.ticket.add(),
                     trigrams: None,
                 });
             let mut ups = filler.map(|f| [[f; MAX_UPLOADS]; GROUP]);
@@ -811,8 +813,8 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                 for t in p.tickets.iter().flatten() {
                     if let Some(d) = dst.get_mut(n) {
                         *d = Upload {
-                            add: t.add(),
-                            trigrams: None,
+                            add: t.ticket.add(),
+                            trigrams: t.trigrams(),
                         };
                         n += 1;
                     }
@@ -1271,15 +1273,15 @@ struct Part<'x, 'd> {
     canon: &'x [u8],
     ids: &'x [u32],
     deadline_ns: u64,
-    tickets: &'x [Option<super::STicket<'d>>; MAX_UPLOADS],
+    tickets: &'x [Option<super::Held<'d>>; MAX_UPLOADS],
 }
 
 /// The connection's tickets a call's `blob` arguments name, as bits.
-fn ticket_bits(args: Args<'_>, tickets: &[Option<super::STicket<'_>>]) -> u16 {
+fn ticket_bits(args: Args<'_>, tickets: &[Option<super::Held<'_>>]) -> u16 {
     let mut bits = 0u16;
     let mut mark = |id: &[u8; 32]| {
         for (b, t) in tickets.iter().enumerate() {
-            if t.as_ref().is_some_and(|t| t.id() == id) && b < 16 {
+            if t.as_ref().is_some_and(|t| t.ticket.id() == id) && b < 16 {
                 bits |= 1 << b;
             }
         }

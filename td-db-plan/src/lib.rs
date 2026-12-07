@@ -107,6 +107,19 @@ pub const TRIGRAM_RANK_EXTRA: u64 = 1;
 /// spread over them, so a long term's counts stay within a query's
 /// storage reads.
 pub const TRIGRAM_RANK_MAX: u64 = 64;
+/// The most bytes a `contains` term of type `ty` holds: text, bytes of
+/// at most N, or for a blob exactly N (DESIGN.md §14). The planner
+/// bounds a search's reads and memory by it and the executor carves the
+/// term's trigrams by it, so all three read it here.
+pub fn trigram_term_max(ty: schema::Ty) -> u64 {
+    match ty {
+        schema::Ty::Scalar {
+            ty: Type::Text(n) | Type::VarBytes(n) | Type::Bytes(n),
+            ..
+        } => u64::from(n),
+        _ => 0,
+    }
+}
 /// A trigram, packed: three bytes in a `u32`.
 pub const TRIGRAM_BYTES: u64 = 4;
 /// A search's scope, at most 128 bytes encoded, and a document number.

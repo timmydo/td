@@ -445,6 +445,20 @@ impl<'s, 'a> Checker<'s, 'a> {
                         "the indexed column is in the scope",
                     ));
                 }
+                // A blob's set comes with its upload, so a row may be
+                // indexed anew only when its blob is assigned: a scope no
+                // `set` can change (DESIGN.md §14).
+                if column.ty == Type::Blob {
+                    for p in index.parts.ids() {
+                        let part = self.part(p)?;
+                        if !self.in_run(t.primary, part.column)? {
+                            return Err(key_err(
+                                part.name.at,
+                                "a blob's trigram scope is primary key columns",
+                            ));
+                        }
+                    }
+                }
                 if width > TRIGRAM_SCOPE {
                     return Err(key_err(index.at, "a trigram scope over 128 bytes"));
                 }

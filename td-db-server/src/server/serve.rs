@@ -2,6 +2,7 @@
 
 use super::archiver::{Archiver, ARCHIVER_BYTES};
 use super::log::Log;
+use super::tset::{Sets, SET_BYTES};
 use super::wake::Wake;
 use super::writer::EXEC_BYTES;
 use super::{
@@ -27,7 +28,7 @@ use td_db::engine::Engine;
 use td_db::io::{FileStorage, SystemClock};
 use td_db::superblock::{FLAG_ARCHIVE, FLAG_BARRIER};
 use td_db::types::Type;
-use td_db_client::schema::{Body, Schema, Ty, SOURCE_MAX};
+use td_db_client::schema::{Body, IndexKind, Schema, Ty, SOURCE_MAX};
 use td_db_client::wire::Answer;
 use td_db_plan::Plans;
 
@@ -135,10 +136,20 @@ impl std::fmt::Display for Fail {
 
 const MEMORY: Fail = Fail::Msg("the server's memory");
 
+/// The uploads' trigram sets (DESIGN.md §10, §14): one for each upload
+/// or unlinked ticket the connections may hold at once, every role's
+/// `uploads` and no more than every connection's.
+pub(crate) fn upload_sets(cfg: &Config) -> usize {
+    let roles: usize = cfg.roles().iter().map(|r| r.uploads as usize).sum();
+    let conns = (cfg.connections as usize).saturating_mul(cfg.uploads_per_connection as usize);
+    roles.min(conns)
+}
+
 /// The bytes the server's budget admits (DESIGN.md §10): every slot's
 /// buffers, the admin's sources and the writer's, two schemas, the
 /// pool's executors, the writer's and a builder's, a backup's or
-/// verify's, and the archiver's (DESIGN.md §17).
+/// verify's, the archiver's (DESIGN.md §17), and the uploads' trigram
+/// sets.
 pub(crate) fn budget_limit(cfg: &Config) -> usize {
     let archiver = if cfg.archive.is_some() {
         ARCHIVER_BYTES
@@ -152,6 +163,7 @@ pub(crate) fn budget_limit(cfg: &Config) -> usize {
         .saturating_add((cfg.executors as usize + 2).saturating_mul(EXEC_BYTES))
         .saturating_add(AUDIT_BYTES)
         .saturating_add(archiver)
+        .saturating_add(upload_sets(cfg).saturating_mul(SET_BYTES))
 }
 
 /// What a backup, an export or a verify may take: an executor, its blob
@@ -400,15 +412,19 @@ pub(crate) fn serve_with_budget(opts: &Options<'_>, budget: Budget) -> Result<Ex
     };
     let db = Db::new(cache, SystemClock::new(), &dbc).map_err(|e| Fail::Store("open", e))?;
     let (engine, report) = Engine::open_retrying(&db).map_err(|e| Fail::Store("recovery", e))?;
-    serve_recovered(opts, engine, report, budget)
+    // Before the slots, whose uploads and tickets hold its buffers.
+    let sets = Sets::new(&budget, upload_sets(&cfg))
+        .ok_or_else(|| Fail::Io("memory", io::Error::other("the uploads' sets")))?;
+    serve_recovered(opts, engine, report, budget, &sets)
 }
 
 /// Start the service and its generations after the storage engine has opened.
-fn serve_recovered(
+fn serve_recovered<'d>(
     opts: &Options<'_>,
-    mut engine: SEngine<'_>,
+    mut engine: SEngine<'d>,
     report: td_db::engine::RecoveryReport,
     budget: Budget,
+    sets: &'d Sets,
 ) -> Result<Exit, Fail> {
     let cfg = opts.config;
     let mut key = [0u8; 32];
@@ -464,6 +480,7 @@ fn serve_recovered(
             dir: archive_dir,
             ..super::ArchiveObs::default()
         },
+        sets,
     };
     hub.log.line(format_args!(
         "recovered to commit {}: {} entries replayed{}",
@@ -668,6 +685,12 @@ fn generation<'d>(
         *slot = s.role(r.name());
         *b = slot.is_some_and(|x| takes_blob(&s, x));
     }
+    let blob_trigrams = s.indexes().iter().any(|ix| {
+        ix.kind == IndexKind::Trigram
+            && s.columns()
+                .get(ix.indexed.column as usize)
+                .is_some_and(|c| c.ty == Type::Blob)
+    });
     // The pool's executors and the writer's, each within its own share.
     let eb = budget
         .child((hub.cfg.executors as usize + 1).saturating_mul(EXEC_BYTES))
@@ -715,6 +738,7 @@ fn generation<'d>(
         cat: catalog.as_ref(),
         roles,
         blobs,
+        blob_trigrams,
         pool: pool.as_slice(),
         audit: &audit,
     };

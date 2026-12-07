@@ -1370,6 +1370,13 @@ impl<'a> Model<'a> {
             if depends & changed == 0 {
                 continue;
             }
+            // A blob's set comes only with its upload: the checker keeps
+            // a blob's scope to primary key columns, so a row is indexed
+            // anew only when its blob is assigned (DESIGN.md §14).
+            let blob = 1u64 << self.off(t, ix.indexed.column);
+            if self.s.columns()[ix.indexed.column as usize].ty == Type::Blob {
+                assert_ne!(blob & changed, 0, "a blob indexed anew without its upload");
+            }
             self.st.docs[i as usize].remove(&pk);
             let v = new[self.off(t, ix.indexed.column)].clone();
             if v != O::Null {

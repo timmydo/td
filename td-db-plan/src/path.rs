@@ -842,13 +842,7 @@ impl Planner<'_, '_> {
             // reads its row, another, before a residual judges it, so
             // with residuals every candidate the scan finds costs it.
             let term_max = match term {
-                Some((_, e)) => match self.expr(e)?.ty {
-                    Ty::Scalar {
-                        ty: Type::Text(n) | Type::VarBytes(n),
-                        ..
-                    } => u64::from(n),
-                    _ => 0,
-                },
+                Some((_, e)) => trigram_term_max(self.expr(e)?.ty),
                 None => 0,
             };
             let rank = term_max.saturating_sub(2).min(TRIGRAM_RANK_MAX) + TRIGRAM_RANK_EXTRA;
@@ -1012,13 +1006,7 @@ impl Planner<'_, '_> {
             // The term's trigrams, sorted, a pending part's key and
             // value, and the scope with a number, held while it
             // searches.
-            let bound = match self.expr(term)?.ty {
-                Ty::Scalar {
-                    ty: Type::Text(n) | Type::VarBytes(n),
-                    ..
-                } => u64::from(n),
-                _ => 0,
-            };
+            let bound = trigram_term_max(self.expr(term)?.ty);
             self.hold(
                 bound
                     .saturating_mul(TRIGRAM_BYTES)

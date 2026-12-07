@@ -19,6 +19,7 @@ mod conn;
 mod hold;
 mod log;
 mod serve;
+mod tset;
 mod wake;
 mod writer;
 
@@ -31,7 +32,11 @@ pub(crate) use conn::{PAUSED_FLAGS, PAUSE_FLAGS};
 pub(crate) use serve::budget_limit;
 pub use serve::{serve, Exit, Fail, Options, Where};
 #[cfg(test)]
-pub(crate) use serve::{serve_with_budget, AUDIT_BYTES};
+pub(crate) use serve::{serve_with_budget, upload_sets, AUDIT_BYTES};
+#[cfg(test)]
+pub(crate) use tset::SET_BYTES;
+// td-db-bench measures an upload's trigram extraction (DESIGN.md §20).
+pub(crate) use tset::Sets;
 pub(crate) use writer::EXEC_BYTES;
 #[cfg(test)]
 pub(crate) use writer::{FAIL_BUILDER, FAIL_GENERATION};
@@ -53,6 +58,7 @@ use td_db::engine::Engine;
 use td_db::io::{FileStorage, SystemClock};
 use td_db_client::schema::{Schema, SOURCE_MAX};
 use td_db_client::wire::{Answer, BUF, CALLS_MAX, CONTINUATION_MAX, HEAD};
+use tset::Set;
 use wake::Wake;
 
 pub(crate) type SDb<'d> = Db<&'d FileStorage, SystemClock>;
@@ -430,6 +436,8 @@ pub(crate) struct Hub<'d> {
     /// The generation's writer has returned: nothing queued is answered.
     pub writer_done: AtomicBool,
     pub archive: ArchiveObs,
+    /// The uploads' trigram sets' buffers (DESIGN.md §14).
+    pub sets: &'d Sets,
 }
 
 impl Hub<'_> {
@@ -554,12 +562,12 @@ pub(crate) struct St<'d> {
     pub snap: Option<SSnap<'d>>,
     /// `Begin`'s age limit, in ns.
     pub snap_limit: u64,
-    pub upload: Option<SUpload<'d>>,
+    pub upload: Option<Uploading<'d>>,
     /// The upload's copy into the log archive, under an archive.
     pub tee: Option<crate::archive::Tee>,
     /// A refused upload: what `BlobEnd` answers.
     pub refused: Option<Refused>,
-    pub tickets: [Option<STicket<'d>>; MAX_UPLOADS],
+    pub tickets: [Option<Held<'d>>; MAX_UPLOADS],
     pub tickets_next: usize,
     /// Blob ids the snapshot's query rows gave, for `BlobRead`.
     pub handles: BudgetVec<[u8; 32]>,
@@ -587,6 +595,29 @@ pub(crate) struct St<'d> {
     /// A backup's or verify's hold on its checkpoint, the writer's
     /// answer to stream from (DESIGN.md §17).
     pub hold: Option<Hold<'d>>,
+}
+
+/// An upload under way: the store's, and the trigram set its bytes
+/// make while the active schema has a trigram index on a blob column
+/// (DESIGN.md §14).
+pub(crate) struct Uploading<'d> {
+    pub up: SUpload<'d>,
+    pub set: Option<Set<'d>>,
+}
+
+/// A finished upload's ticket and its trigram set, held until a commit
+/// links it or it is dropped.
+pub(crate) struct Held<'d> {
+    pub ticket: STicket<'d>,
+    pub set: Option<Set<'d>>,
+}
+
+impl Held<'_> {
+    /// The blob's trigram set, sorted and distinct; `None` indexes its
+    /// row as `overflow`.
+    pub(crate) fn trigrams(&self) -> Option<&[u32]> {
+        self.set.as_ref()?.sorted()
+    }
 }
 
 /// A checkpoint held for a backup, an export or a verify.
@@ -680,6 +711,9 @@ pub(crate) struct Gen<'s> {
     /// Whether each config role holds a statement taking a blob, so may
     /// upload.
     pub blobs: [bool; ROLES_MAX],
+    /// Whether a trigram index of the schema is on a blob column: an
+    /// upload begun then extracts its trigram set (DESIGN.md §14).
+    pub blob_trigrams: bool,
     /// The executors the connections' queries share.
     pub pool: &'s [Mutex<Executor<'s>>],
     /// What a backup or an online verify runs with, one at a time.

@@ -33,7 +33,7 @@ fn v2() -> String {
         .replace("primary key (id), }", "primary key (id), index by_v (v), }")
 }
 
-struct Sock(UnixStream);
+pub(super) struct Sock(pub(super) UnixStream);
 
 impl Transport for Sock {
     fn write_all(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
@@ -50,7 +50,7 @@ impl Transport for Sock {
     }
 }
 
-fn admin(run: &Path) -> UnixStream {
+pub(super) fn admin(run: &Path) -> UnixStream {
     let s = UnixStream::connect(run.join("admin/socket")).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     s
@@ -58,7 +58,7 @@ fn admin(run: &Path) -> UnixStream {
 
 /// An admin request's status: its fields, or the refusal's message;
 /// again while a generation swaps (`Busy`).
-fn call(a: &mut UnixStream, kind: Admin, body: &[u8]) -> Result<Vec<u8>, String> {
+pub(super) fn call(a: &mut UnixStream, kind: Admin, body: &[u8]) -> Result<Vec<u8>, String> {
     let mut buf = vec![0u8; BUF];
     let until = Instant::now() + Duration::from_secs(10);
     loop {
@@ -76,13 +76,13 @@ fn call(a: &mut UnixStream, kind: Admin, body: &[u8]) -> Result<Vec<u8>, String>
     }
 }
 
-fn prepare(a: &mut UnixStream, source: &str) -> Result<Vec<u8>, String> {
+pub(super) fn prepare(a: &mut UnixStream, source: &str) -> Result<Vec<u8>, String> {
     let mut body = vec![1u8];
     body.extend_from_slice(source.as_bytes());
     call(a, Admin::Prepare, &body)
 }
 
-fn activate(a: &mut UnixStream, op: u8) -> Result<Vec<u8>, String> {
+pub(super) fn activate(a: &mut UnixStream, op: u8) -> Result<Vec<u8>, String> {
     let mut body = vec![op];
     let mut id = [0u8; 16];
     td_primitives::random::fill(&mut id).unwrap();
@@ -90,7 +90,7 @@ fn activate(a: &mut UnixStream, op: u8) -> Result<Vec<u8>, String> {
     call(a, Admin::Activate, &body)
 }
 
-fn stats(a: &mut UnixStream) -> String {
+pub(super) fn stats(a: &mut UnixStream) -> String {
     let mut buf = vec![0u8; BUF];
     let mut text = vec![];
     adm::call(a, Admin::Stats, &[], &mut buf, &mut |b| {
@@ -158,7 +158,7 @@ fn put(run: &Path, id: u32) -> bool {
 /// qualifies there; the gate runs these tests in its private trusted
 /// root (the manifest's `trusted-test-root`), whose `/` and `/tmp` are
 /// the test user's.
-fn short_root() -> Option<PathBuf> {
+pub(super) fn short_root() -> Option<PathBuf> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let uid = std::fs::metadata("/proc/self").ok()?.uid();
     let trusted = |p: &Path| {
@@ -217,7 +217,7 @@ fn served_with(store: &Path, run: &Path, extra: &str, f: impl FnOnce()) {
 /// is dropped only after the server has ended. A failed assertion, in
 /// `f` or while the server starts, still stops the server, or the scope
 /// would wait on it forever.
-fn serving<T>(opts: &Options<'_>, f: impl FnOnce() -> T) -> (Exit, T) {
+pub(super) fn serving<T>(opts: &Options<'_>, f: impl FnOnce() -> T) -> (Exit, T) {
     serving_using(opts, || serve(opts), f)
 }
 
@@ -314,13 +314,15 @@ fn the_recovered_store_admits_its_generations_on_the_service_root() {
         used
     };
     let cache_attempts = 2 + 2 * td_db::cache::SHARDS;
+    // The uploads' trigram sets and their free list.
+    let sets_attempts = 1 + crate::server::upload_sets(&opts.config);
     let hub_attempts = 6 + 4 * opts.config.slots() + crate::config::ADMIN_SLOTS as usize;
     for (attempts, stage) in [
         (0, "the cache"),
         (cache_attempts, "open"),
         (cache_attempts + 2 + td_db::blob::MAX_UPLOADS, "recovery"),
         (engine_attempts, "memory"),
-        (engine_attempts + hub_attempts, "generation"),
+        (engine_attempts + sets_attempts + hub_attempts, "generation"),
     ] {
         let result = std::thread::scope(|scope| {
             let server = scope.spawn(|| {
@@ -873,7 +875,7 @@ fn an_enable_again_over_its_own_header_syncs_its_directory() {
 }
 
 /// The named stat's value in `text`.
-fn stat_of(text: &str, name: &str) -> u64 {
+pub(super) fn stat_of(text: &str, name: &str) -> u64 {
     let v = text
         .lines()
         .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse().ok());
@@ -996,18 +998,40 @@ fn a_stalled_archive_holds_the_ring_and_writes_wait_for_it() {
 /// whole with the defaults, rounded up to the KiB or MiB it states.
 #[test]
 fn the_budget_is_the_documented_one() {
-    use crate::server::{budget_limit, ARCHIVER_BYTES, AUDIT_BYTES, EXEC_BYTES, SLOT_BYTES};
+    use crate::server::{
+        budget_limit, upload_sets, ARCHIVER_BYTES, AUDIT_BYTES, EXEC_BYTES, SET_BYTES, SLOT_BYTES,
+    };
     let kib = |b: usize| b.div_ceil(1 << 10);
     assert_eq!(kib(SLOT_BYTES), 821);
     assert_eq!(kib(AUDIT_BYTES), 19_915);
     // Section 16's "an executor and 11,723 KiB more".
     assert_eq!(kib(AUDIT_BYTES - EXEC_BYTES), 11_723);
     assert_eq!(kib(ARCHIVER_BYTES), 8_196);
+    assert_eq!(kib(SET_BYTES), 352);
     for (text, slots, mib) in [("", 130, 335), ("archive /a\n", 130, 343)] {
         let cfg = Config::parse(text).unwrap();
         assert_eq!((cfg.connections, cfg.executors), (128, 16));
         assert_eq!(cfg.slots(), slots, "{text:?}");
+        assert_eq!(upload_sets(&cfg), 0, "{text:?}");
         assert_eq!(budget_limit(&cfg).div_ceil(1 << 20), mib, "{text:?}");
+    }
+    // A trigram set for each upload the roles may hold, four a role by
+    // default, and no more than the connections may: 1.4 MiB a role.
+    let base = budget_limit(&Config::parse("").unwrap());
+    for (text, sets) in [
+        ("role a group 1\n", 4),
+        ("role a group 1\nrole b group 1 uploads 16\n", 20),
+        ("role a group 1 uploads 0\n", 0),
+        (
+            "connections 3\nuploads-per-connection 2\nrole a group 1 uploads 16\n",
+            6,
+        ),
+    ] {
+        let cfg = Config::parse(text).unwrap();
+        assert_eq!(upload_sets(&cfg), sets, "{text:?}");
+        if cfg.connections == 128 {
+            assert_eq!(budget_limit(&cfg) - base, sets * SET_BYTES, "{text:?}");
+        }
     }
 }
 

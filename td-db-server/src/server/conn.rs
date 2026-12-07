@@ -8,8 +8,8 @@
 use super::admin::{self as adm, Body};
 use super::answer;
 use super::{
-    encode, exec_admit, lock, Conn, Gen, Hub, Refused, Slot, St, DONE_AT, HANDLES, SNAPSHOT_IDLE,
-    TICK,
+    encode, exec_admit, lock, Conn, Gen, Held, Hub, Refused, Slot, St, Uploading, DONE_AT, HANDLES,
+    SNAPSHOT_IDLE, TICK,
 };
 use crate::config::ROLES_MAX;
 use crate::exec::{Call, ExecError, Executor};
@@ -737,8 +737,14 @@ fn request<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, frame: &[u8], st: &mut St
                 None => None,
             };
             match hub.db.begin_upload(length, sha256, u64::from(timeout)) {
-                Ok(u) => {
-                    st.upload = Some(u);
+                Ok(up) => {
+                    // Its trigram set, extracted as its bytes arrive,
+                    // while a trigram index is on a blob column. A set's
+                    // buffer is one of an upload or a ticket the role
+                    // counted, so the pool has one (DESIGN.md §10, §14).
+                    let sets = hub.sets;
+                    let set = if gen.blob_trigrams { sets.take() } else { None };
+                    st.upload = Some(Uploading { up, set });
                     st.tee = tee;
                     st.upload_until = hub
                         .now_ns()
@@ -758,7 +764,7 @@ fn request<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, frame: &[u8], st: &mut St
         }
         Request::BlobData(d) => {
             if let Some(u) = st.upload.as_mut() {
-                if let Err(e) = u.write(d) {
+                if let Err(e) = u.up.write(d) {
                     st.upload = None;
                     st.tee = None;
                     st.refused = Some(match e {
@@ -770,6 +776,9 @@ fn request<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, frame: &[u8], st: &mut St
                     st.upload = None;
                     st.tee = None;
                     st.refused = Some(Refused::Archive);
+                } else if let Some(s) = u.set.as_mut() {
+                    // The bytes the store took, as its hash did.
+                    s.write(d);
                 }
                 Next::Keep
             } else if st.refused.is_some() {
@@ -787,13 +796,16 @@ fn request<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, frame: &[u8], st: &mut St
                     Refused::Archive => send(st, &Answer::Busy("the archive")),
                 };
             }
-            let Some(u) = st.upload.take() else {
+            let Some(Uploading { up, mut set }) = st.upload.take() else {
                 return Next::Close;
             };
             let tee = st.tee.take();
-            match u.end() {
+            match up.end() {
                 Ok(t) => {
                     let id = *t.id();
+                    if let Some(s) = set.as_mut() {
+                        s.end();
+                    }
                     // The archive has the bytes before the ticket is
                     // answered; else the ticket goes, its extents with
                     // it (DESIGN.md §17).
@@ -802,11 +814,21 @@ fn request<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, frame: &[u8], st: &mut St
                         hub.log.line(format_args!("archive: an upload's copy: {e}"));
                         return send(st, &Answer::Busy("the archive"));
                     }
+                    // A ticket for the same blob is superseded: the
+                    // writer links the first it finds, so the new one
+                    // takes its slot, and the old one's extents and set
+                    // go back now.
+                    let same = st
+                        .tickets
+                        .iter()
+                        .position(|h| h.as_ref().is_some_and(|h| *h.ticket.id() == id));
                     let free = st.tickets.iter().position(Option::is_none);
-                    let at = free.unwrap_or(st.tickets_next % st.tickets.len().max(1));
+                    let at = same
+                        .or(free)
+                        .unwrap_or(st.tickets_next % st.tickets.len().max(1));
                     st.tickets_next = at.wrapping_add(1);
                     if let Some(slot) = st.tickets.get_mut(at) {
-                        *slot = Some(t);
+                        *slot = Some(Held { ticket: t, set });
                     }
                     if let Some(u) = st.ticket_until.get_mut(at) {
                         *u = st.upload_until;

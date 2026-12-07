@@ -1058,6 +1058,7 @@ growth.
 | Schema trees | 2 × 20.5 MiB, and 4.5 MiB while one parses |
 | Plans and catalog | 2 × 4 MiB |
 | Release queue, blob reservations | 2 MiB |
+| Upload trigram sets | 352 KiB per upload or ticket the roles may hold |
 | Answered results, maintenance | 1 MiB + 32 KiB |
 
 With defaults (8,192 frames, 128 slots) that is about 280 MiB. The
@@ -1089,14 +1090,17 @@ ceiling is
 + (executors + 2) × 8 MiB        the pool, the writer's and a builder's
 + 19,915 KiB                     a backup's, export's or verify's
 + 8,196 KiB                      the archiver's entry, with `archive`
++ sets × 352 KiB                 the uploads' trigram sets
 ```
 
-With the defaults (128 connections, 16 executors) that is 335 MiB, and
-343 MiB with an archive, rounded up;
+With the defaults (128 connections, 16 executors, no role) that is
+335 MiB, and 343 MiB with an archive, rounded up; each role adds its
+`uploads`' sets, 1.4 MiB at its default four;
 `the_budget_is_the_documented_one` holds these figures to the code's
 (`server::budget_limit`). The service root also admits reservations for
-slot tables, the writer queue, both socket handoffs and each generation's
-executor and slot tables. It allows unlimited attempts at startup. These
+slot tables, the writer queue, both socket handoffs, the uploads' trigram
+sets (taken after recovery) and each generation's executor and slot
+tables. It allows unlimited attempts at startup. These
 plain vectors spend attempts only when they acquire backing storage.
 The service creates that root before opening its page cache. The frames,
 shard tables, reader slots, upload buffers and B+tree writer scratch use
@@ -1108,7 +1112,18 @@ these structures before extending empty storage. Reopening admits them
 before repairing a superblock twin or installing the free set. Group processing only
 writes within the capacities reserved at startup.
 An upload's copy into the archive takes no
-memory: it writes the frame it was sent. Measured
+memory: it writes the frame it was sent. An upload's trigram set
+(section 14) is a buffer of the server's: `sets` is every role's
+`uploads` summed, at most `connections` × `uploads-per-connection`,
+one for each upload or unlinked ticket the connections may hold at
+once, since a role's connections hold at most its `uploads` together
+and each connection its `uploads-per-connection` (section 16); so a
+`BlobBegin` the shares admit always finds one. A buffer is the set,
+65,536 trigrams of 4 bytes; the piece of 8,192 gathered before it is
+sorted into the set; and the 16,384 trigrams last gathered, by a hash
+of each, one found there again not gathered twice. It goes back to
+the pool when its upload or ticket is dropped, refused or linked, and
+at once when its set passes 65,536. Measured
 with the defaults and a small schema the budget holds 148 MB, 115 MB
 with one executor (2.2 MB each); the process is a few MB resident at
 start, a buffer's pages touched as it is used. A connection thread's
@@ -1141,7 +1156,10 @@ Write path, entirely on the connection thread, through the shared `Db`
    group. Uploads begin only while an engine serves; one detaching
    forgets them all, after any write in flight ends.
 2. `BlobData` frames of at most 64 KiB are written in order at their
-   extents (`Storage::write_at`); the thread hashes as it goes. Each
+   extents (`Storage::write_at`); the thread hashes as it goes and,
+   while the active schema has a trigram index on a blob column,
+   extracts the blob's trigram set from the bytes written (section
+   14), which its ticket carries to the writer. Each
    write first marks its slot writing under the uploads' mutex, if the
    slot is still its own, at its generation, and within its deadline,
    and clears the mark after: nothing frees the extents of a write in
@@ -2190,7 +2208,12 @@ indexed column is `text` or `blob` and not in the scope; the scope is
 one to eight columns that encode in at most 128 bytes, which the
 compiler checks; the index counts among the table's 16. So every
 pending, postings and counts key stays under 160 bytes and each
-pending part or posting block fits inline. Results are candidates:
+pending part or posting block fits inline. A blob's scope is primary
+key columns, which no `set` changes: its set comes only with its
+upload, so its row can be indexed anew only when the blob is assigned,
+and the compiler refuses any other scope. For mail the scope is the
+account, and a message's mailboxes are rows of their own, so moving
+one rewrites no body. Results are candidates:
 every row containing the term is returned, some rows may not contain
 it, and the caller verifies.
 
@@ -2209,15 +2232,31 @@ numbers, inline for the same reason; **counts**, by (scope, list),
 the numbers the list's blocks hold, under the empty key a merge's
 progress and under the key `00` a vacuum pass's cursor.
 
-- Insert: the connection thread extracts the trigram set (from the parameter
-  or the uploaded blob) before queueing; the writer stores its pending
-  parts. A row with more than 65,536 distinct trigrams is stored as
-  `overflow`, one empty part 255, and is always a candidate; an empty set is
-  one empty part 0. The threshold is a count, and every set below it encodes
-  in bounded parts. A row written is at most 72 tree operations, the
-  counter, the number mapped both ways and 69 pending parts, and a get, the
-  counter's; a row deleted 72 and 72 visits, which planning counts (section
-  13).
+- Insert: a blob's trigram set is extracted by the connection thread that
+  uploads it, before any transaction names it, and travels with the ticket;
+  a text's by the writer's executor from the parameter as it puts the row
+  (section 13). The writer stores the set as pending parts. A trigram is
+  three bytes, a text's of its UTF-8 and a blob's of its bytes alike, with
+  no folding or normalisation: `contains` is byte-exact either way. A row
+  with more than 65,536 distinct trigrams is stored as `overflow`, one empty
+  part 255, and is always a candidate; an empty set, a value of fewer than
+  3 bytes, is one empty part 0. The threshold is a count, and every set
+  below it encodes in bounded parts. A row written is at most 72 tree
+  operations, the counter, the number mapped both ways and 69 pending
+  parts, and a get, the counter's; a row deleted 72 and 72 visits, which
+  planning counts (section 13).
+- An upload's set: while the active schema has a trigram index on a blob
+  column, `BlobBegin` takes a buffer of the server's (section 10) and each
+  `BlobData` frame's windows are gathered, the frame's own and the two
+  that start in the bytes before it, so a trigram across a frame's edge is
+  the blob's as any other; 8,192 at a time they are sorted, made distinct
+  and merged into the set from the back, in place. A set past 65,536 gives
+  its buffer back at once, and its row is `overflow`. `BlobEnd`, the
+  length and SHA-256 checked, sorts the rest; the writer reads the set where
+  the connection keeps it, under the slot the group holds, and stores it as
+  it is, part by part, checking it ascending and below 2^24. An upload
+  begun while no trigram index is on a blob column carries none: a row a
+  later schema's index takes it into is `overflow`.
 - Cap: an insert that finds 1,024 rows pending aborts `Busy("trigram index
   pending full")`, retryable, nothing applied. A delete of a pending row
   frees a place; merges drain the rest.
@@ -2670,8 +2709,9 @@ connection holds at most `uploads-per-connection` uploads and unlinked
 tickets, and a role's connections together at most its `uploads`, past
 either `Busy`; an upload's deadline is the client's, at most
 `upload-timeout-ms`. A share returns when a commit links the ticket, its
-deadline passes, a new `BlobBegin` drops the upload, or the connection
-closes. The shares guarantee a role its uploads only while the roles'
+deadline passes, a new `BlobBegin` drops the upload, a ticket for the
+same blob on the connection supersedes it (a transaction links the
+connection's newest), or the connection closes. The shares guarantee a role its uploads only while the roles'
 `uploads` sum to at most 16, which the defaults give four roles.
 
 The configuration is a text file of `key value` lines, `#` starting a
@@ -2708,8 +2748,11 @@ frame buffers (request, answer, rows) and 1,024 blob handles, the
 admin slots' 1 MiB sources, and per generation two schemas (the active
 one and a prepared migration's), the executor pool, the writer's
 executor and a builder's, and the one backup or verify that runs at
-a time (an executor and 11,723 KiB more, section 17), and the archiver's
-entry buffer. Nothing is allocated per request: a page's
+a time (an executor and 11,723 KiB more, section 17), the archiver's
+entry buffer, and a trigram set's buffer for each upload or ticket the
+roles' shares admit at once, which uploads and tickets keep across
+generations as they do their extents (section 14). Nothing is allocated
+per request: a page's
 rows go out a frame at a time from the slot's buffer, and a `Txn`'s
 canonical bytes are built in it.
 
@@ -3755,8 +3798,9 @@ its primary key probe and needs no order.
    upload is, its SHA-256 checked at its end; a batch holds at most 16
    uploads and 64 blob references. A blob rows of two batches name is
    uploaded for each, the store keeping one and giving back the other's
-   extents. An imported blob's trigram document is `overflow`, as the
-   server's own uploads are as built. A batch past a transaction's
+   extents. An imported blob's trigram document is `overflow`: an
+   import uploads through the engine, not a server's connection, and
+   extracts no trigram set (section 14). A batch past a transaction's
    bounds, or past the whole log ring, runs again halved; `Busy` for
    trigram pending rows merges them first, and trigram indexes are
    merged before each batch while they need it and at the end; `Busy`
@@ -4481,7 +4525,28 @@ answer.
   commits: the begin is cancelled and writes go on; an abandoned and a
   refused `Prepare` leave nothing behind; and a restart that cannot
   resume its pending migration reports it failed and lets the admin
-  cancel it from the store's record. Two UIDs need a second account, so
+  cancel it from the store's record. Uploads into a trigram index on a
+  blob column (`src/tests/uploads.rs`), the store read back after the
+  stop: a body is found by its own words alone and its pending parts
+  are its bytes' set, none `overflow`; a short word cut at every
+  offset, and a byte a frame, is found each time; an empty body is one
+  empty part 0, found only by a term under 3 bytes, a body of 65,536
+  distinct trigrams 69 parts of its set, and one of 65,537 `overflow`;
+  a 64 MiB body of words, the default largest, carries its set; with
+  one set for the role, an upload abandoned by a close, one refused at
+  its end and a ticket expired unlinked each give it back, the next
+  upload still indexed; and 336 rows merged in slices, one updated and
+  one deleted, are found exactly before and after the merges that
+  follow; a ticket uploaded under a schema with no blob trigram index
+  and linked, on the same connection, after one adds an index is
+  `overflow`, every search's candidate, while one uploaded after is its
+  words', and the same body uploaded again after replaces its earlier
+  ticket, its row indexed. The schema compiler refuses a blob's trigram scope of any
+  column outside the primary key. The extraction alone (`server::tset`) is the reference's set
+  at every cut of a word, for random bytes in random frames, 16 MiB of
+  words, and de Bruijn bytes whose 65,536 windows fill the set in
+  pieces near and at its bound, one more overflowing and giving its
+  buffer back before the set is dropped. Two UIDs need a second account, so
   role separation by group is checked as the sockets' owners, groups and
   modes. The btrfs flag is checked against the kernel on the test's own
   filesystem: set on a new file, required at open, refused on a file
@@ -4920,14 +4985,16 @@ tails for:
 - H128 of a block by td-primitives' runtime-chosen path (SHA-NI where
   the CPU has it), against a software CRC32C reference; sealing cost
   per group;
-- trigram extraction (MiB/s); intersection of sorted `u32` lists by
-  merge, galloping and block, across length ratios;
+- trigram extraction (MiB/s), a text's by the writer and an upload's by
+  its connection; intersection of sorted `u32` lists by merge,
+  galloping and block, across length ratios;
 - commit latency and throughput against group size; device sync
   latency; writer stall from cache misses;
-- td-mta shapes: receive one 75 KiB message (blob, a dozen rows,
-  receipt); a 128-row keyset page; a body read of eight 64 KiB chunks;
-  a 256-row flag update; route claim and heartbeat; substring search
-  over 33,000 rows; 256 readers against a steady writer;
+- td-mta shapes: receive one 75 KiB message (blob and its trigram
+  set, a dozen rows, receipt); a 128-row keyset page; a body read of
+  eight 64 KiB chunks; a 256-row flag update; route claim and
+  heartbeat; substring search over 33,000 rows, and over the received
+  bodies; 256 readers against a steady writer;
 - recovery time against log volume; checkpoint, backup and export
   throughput; resident memory against the section 10 formula.
 
@@ -4951,13 +5018,14 @@ PostgreSQL's GIN path measures 154 to 168 ms for the search.
 `td-db-bench` is the binary `td-db-server/src/bin/td-db-bench.rs`; its
 body is the library's `bench` module, so it reaches the crate's own
 trigram extraction and posting intersections (re-exported `pub(crate)`
-from `exec`) and its store-file helpers, and td-db's engine through its
+from `exec`), an upload's set as a connection extracts it (`server`'s
+`Sets`), and its store-file helpers, and td-db's engine through its
 public API. The `mta` group starts a real `td-db-server serve` process
 on a store in the run's directory and drives it over its Unix sockets
 with td-db-client. Its schema is a small td-mta-like one in the module
-(accounts, messages with a body blob, mailbox members keyed by
-`(account, mailbox, uid)`, addresses, a `text(1024)` column under a
-trigram index, changes and routes), not td-mta's own.
+(accounts, messages with a body blob under a trigram index, mailbox
+members keyed by `(account, mailbox, uid)`, addresses, a `text(1024)`
+column under a trigram index, changes and routes), not td-mta's own.
 
 ```text
 cargo build --release --manifest-path td-db-server/Cargo.toml
@@ -4978,7 +5046,7 @@ under `--dir`, removed on return and on unwinding; the directory must
 be short enough for the server's longest socket path, its admin
 socket's (107 bytes). A full run
 takes about 15 minutes and 600 MiB of disk; the server's data segment
-peaked at 628 MiB with 260 connections, inside run-capped's 1 GiB. The
+peaked at 630 MiB with 260 connections, inside run-capped's 1 GiB. The
 gate runs `all --quick` once (`td-db-server/tests/bench.rs`, about 7 s
 in a debug build), checking that every case reports, never a timing;
 the reader crowd stops only once every reader and the writer has
@@ -4994,9 +5062,13 @@ rows of 48 random words (about 310 bytes in the `text(1024)` column)
 settle: until the writer's step counter stays still for four times the
 longest gap between its steps, at least a second, or 600 s, which is
 reported as not settled. Each later shape runs on a quiet writer.
-Intersections are named by the ratio of the list lengths drawn: the
-short list is drawn 4, 16, 64 and 256 times fewer, and collisions
-leave 1:4, 1:14, 1:57 and 1:227.
+A received body is 75 KiB of the same words, a rare one in one body
+in ten, so that its trigram set is its own, some 6,000 trigrams; the
+body read's 512 KiB of random bytes is `overflow`. The body search
+times its candidate pages, then reads each candidate's body and
+verifies it, untimed. Intersections are named by the ratio of the list
+lengths drawn: the short list is drawn 4, 16, 64 and 256 times fewer,
+and collisions leave 1:4, 1:14, 1:57 and 1:227.
 
 ### Results
 
@@ -5007,10 +5079,14 @@ store files no-copy-on-write, clock source `hpet` (a clock read
 recovery targets against 20 ms and 10 s alone and printed 6 met, 2
 missed; against the targets above all eight checks are met. It printed
 the load per row; the table gives it per transaction, 64 times that.
-The `commit` and `mta` rows are a second run of those two groups,
-2026-12-06, on base `ef17e9370` with a transaction without a deadline
-reading no clock per call (section 12), on the same host and clock
-source; it printed 5 met, 0 missed.
+The `commit` rows are a second run of that group and `mta`, 2026-12-06,
+on base `ef17e9370` with a transaction without a deadline reading no
+clock per call (section 12), on the same host and clock source; it
+printed 5 met, 0 missed. The `mta` rows and the upload set's are a
+third run, of those groups alone, 2026-12-06, on base `cbd7ade0e` with
+uploads carrying their trigram sets (section 14) and the bench's
+received bodies 75 KiB of words under a trigram index, on the same host
+and clock source, the file system 70% full; it printed 4 met, 0 missed.
 
 | Case | n | median | p99 | note |
 |---|---|---|---|---|
@@ -5020,6 +5096,7 @@ source; it printed 5 met, 0 missed.
 | H128 of a block, SHA-NI | 5000 | 4.23 µs | 4.64 µs | 1,849 MiB/s |
 | CRC32C of a block, slicing by 8 | 5000 | 3.49 µs | 3.90 µs | 0.83× H128 |
 | trigram extraction, rows filled to 1,024 / 65,535 B | 100 | 19.9 / 12.3 MiB/s | | 883 / 6,015 distinct a row |
+| trigram: an upload's set, 75 KiB / 16 MiB of words | 100 / 10 | 298 µs / 53.1 ms | 322 µs / 53.6 ms | 246 / 301 MiB/s in 64 KiB frames; 6,084 / 6,698 distinct |
 | intersect 88k:88k merge / gallop | 100 | 281 / 624 µs | 293 / 646 µs | `intersect` merges |
 | intersect 6k:88k merge / gallop | 100 | 166 / 80.7 µs | 176 / 90.2 µs | `intersect` merges (ratio 14) |
 | intersect 390:88k merge / gallop | 100 | 157 / 10.5 µs | 166 / 15.4 µs | `intersect` gallops |
@@ -5031,19 +5108,20 @@ source; it printed 5 met, 0 missed.
 | recovery, scattered rows, 8 MiB | 1 | 1.19 s | | 6.7 MiB/s; 16.7 s for 128 MiB, under 17 s: met |
 | recovery, clustered rows, 32 MiB | 1 | 1.14 s | | 28.1 MiB/s; 4.36 s for 128 MiB, under 10 s: met |
 | recovery, large values, 32 MiB | 1 | 453 ms | | 71.2 MiB/s; 1.59 s for 128 MiB, under 10 s: met |
-| mta: load, a transaction of 64 indexed rows | 516 | 1.10 s | 1.40 s | mean 994 ms; 33,000 rows in 513 s, 15.5 ms a row (64/s); 15,340 `Busy` retries |
-| mta: trigram merge step | | 37.1 ms mean | | 431 steps in the settle after the load |
-| mta: receive a 75 KiB message | 300 | 45.4 ms | 72.0 ms | its Txn 35.5 ms, behind merge steps |
-| mta: cached point query | 20000 | 37.9 µs | 51.9 µs | p99.9 87.7 µs |
-| mta: 128-row keyset page | 2000 | 493 µs | 580 µs | |
-| mta: body read, 8 × 64 KiB | 500 | 803 µs | 1.01 ms | 622 MiB/s |
-| mta: 256-row flag update | 300 | 12.1 ms | 16.7 ms | |
-| mta: route claim / heartbeat | 1000 | 9.47 / 9.19 ms | 18.2 / 14.6 ms | |
-| mta: search, 330 / 3,300 / 0 hits | 200 | 2.66 / 24.7 / 0.43 ms | 3.21 / 25.7 / 0.48 ms | 1 / 5 / 1 pages; under 20 / 25 / 20 ms: met |
-| mta: 256 readers' point queries | 1976074 | 1.05 ms | 3.02 ms | 197,589/s; 644,333 answered `Busy` |
-| mta: the steady writer beside them | 561 | 11.0 ms | 34.8 ms | |
-| mta: backup / export | 3 | 140 / 368 ms | | 826 / 96 MiB/s |
-| mta: memory after the readers | | 358 MiB resident | | 250 MiB charged of a 440 MiB ceiling |
+| mta: load, a transaction of 64 indexed rows | 516 | 1.13 s | 1.43 s | mean 1.02 s; 33,000 rows in 526 s, 15.9 ms a row (63/s); 15,340 `Busy` retries |
+| mta: trigram merge step | | 38.5 ms mean | | 431 steps in the settle after the load |
+| mta: receive a 75 KiB message | 300 | 47.0 ms | 78.9 ms | its Txn 36.1 ms, behind merge steps; the body's set indexed |
+| mta: cached point query | 20000 | 37.8 µs | 52.5 µs | p99.9 79.3 µs |
+| mta: 128-row keyset page | 2000 | 491 µs | 547 µs | |
+| mta: body read, 8 × 64 KiB | 500 | 851 µs | 1.02 ms | 588 MiB/s |
+| mta: 256-row flag update | 300 | 12.1 ms | 18.9 ms | |
+| mta: route claim / heartbeat | 1000 | 9.41 / 9.13 ms | 13.0 / 13.1 ms | |
+| mta: search, 330 / 3,300 / 0 hits | 200 | 2.62 / 24.7 / 0.43 ms | 2.88 / 25.4 / 0.48 ms | 1 / 5 / 1 pages; under 20 / 25 / 20 ms: met |
+| mta: body search of 300 bodies, 30 / 0 hits | 200 | 4.29 / 4.63 ms | 4.53 / 5.14 ms | 31 / 1 candidates, the overflow body the one more |
+| mta: 256 readers' point queries | 1928045 | 1.04 ms | 2.97 ms | 192,778/s; 789,157 answered `Busy` |
+| mta: the steady writer beside them | 568 | 11.4 ms | 40.7 ms | |
+| mta: backup / export | 3 | 154 / 370 ms | | 846 / 96 MiB/s |
+| mta: memory after the readers | | 360 MiB resident | | 251 MiB charged of a 442 MiB ceiling |
 
 ### What the measurements say
 
@@ -5051,10 +5129,10 @@ source; it printed 5 met, 0 missed.
   150 µs; a group of 64 adds 2.4 ms, 0.4 ms of it sealing. This host's
   `fdatasync` costs 8.8 ms, so the sync, not the engine, bounds
   latency, and grouping is what buys throughput.
-- Point query: met, 37.9 µs median over the socket, 52 µs at p99.
+- Point query: met, 37.8 µs median over the socket, 53 µs at p99.
 - Search: confirmed under 20 ms for a one-page answer (2.6 ms for 330
   hits, 0.4 ms for none); amended to under 25 ms for 3,300 hits over
-  five pages (24.7 ms, p99 25.7 ms), which is the rows' cost, not the
+  five pages (24.7 ms, p99 25.4 ms), which is the rows' cost, not the
   intersection's.
 - Recovery: amended. Replay is CPU-bound (reading the log, cached by
   the kernel, is 3 to 8% of it) and costs per rebuilt leaf: clustered
@@ -5065,8 +5143,8 @@ source; it printed 5 met, 0 missed.
 - Trigram merges bound indexed writes. An insert finding 1,024 rows
   pending is answered `Busy` (section 14's cap), and rows leave pending
   only as a slice of 64 finishes, so the load runs at the merges' rate:
-  33,000 rows of 48 random words (about 310 bytes) in 513 s, 64 a
-  second, a transaction of 64 taking 1.10 s at the median, nearly all
+  33,000 rows of 48 random words (about 310 bytes) in 526 s, 63 a
+  second, a transaction of 64 taking 1.13 s at the median, nearly all
   of it `Busy` retries, about one a merge step. A slice of such rows
   holds some 4,750 distinct trigrams, about 30 steps; once lists' last
   blocks fill, the 65,536 visits hold a step to about 140 lists at a
@@ -5074,7 +5152,7 @@ source; it printed 5 met, 0 missed.
   through the executor and engine without the socket, a step of the
   load averaged 31.7 ms: 9.4 ms of device sync, 17.4 ms of those gets,
   5 ms the rest, and 3 clock reads. A receive's transaction waits
-  behind a step: 35.5 ms instead of about 9 ms.
+  behind a step: 36 ms instead of about 9 ms.
 - Clock: on `hpet` a read is a 1.35 µs system call. A merge step that
   read it at each call would read it some 63,000 times, 87 ms on top of
   its 31.7 ms, and load 17 rows a second, as a step of 135 ms once did;
@@ -5091,9 +5169,9 @@ source; it printed 5 met, 0 missed.
   writer then held 70 ms a group. Larger slices would carry more than
   the 3.4 numbers a list's rewrite now adds, each rewrite logging its
   whole last block.
-- 256 readers saturate the 16 executors: 198,000 queries a second, a
-  median of 1.05 ms, and 25% answered `Busy`; the steady writer's
-  median held at 11.0 ms, its p99 35 ms.
+- 256 readers saturate the 16 executors: 193,000 queries a second, a
+  median of 1.04 ms, and 29% answered `Busy`; the steady writer's
+  median held at 11.4 ms, its p99 41 ms.
 - Intersection: `intersect` merges below a length ratio of 16, but
   galloping is already twice as fast at 1:14; merge wins at 1:4.
 - H128 without SHA-NI: 28.1 µs a block (p99 29.4 µs), 6.6× the
@@ -5103,10 +5181,16 @@ source; it printed 5 met, 0 missed.
   td-primitives exposes no scalar entry and the harness keeps no copy.
 - Key comparison by parts costs 3× a slice comparison at 16 bytes and
   46× at 1,120; trigram extraction runs at 12 to 20 MiB/s.
-- Blob uploads carry no trigram set (`Upload::trigrams` is `None` in
-  the writer), so a trigram index over a blob column takes every upload
-  as an overflow row, always a candidate; section 14 says the
-  connection thread extracts it.
+- A body's trigram set costs its receive little. Its connection
+  extracts it at 246 MiB/s, 0.3 ms of a 75 KiB body, 12 to 20 times
+  the writer's rate for a text, which sorts every window; most of a
+  body's windows repeat one just gathered and are skipped before the
+  sort. Indexed, a receive is 47.0 ms and its transaction 36.1 ms, the
+  body's seven pending parts among its writes, against 45.4 and 35.5 ms
+  when every body was `overflow`. A search of the bodies then finds 30
+  of 300 with 31 candidates, the one more the random body that is
+  `overflow`, in 4.3 ms, some 240 bodies still pending and tested part
+  by part; before, every body was a candidate.
 
 ### Unsafe surfaces
 
