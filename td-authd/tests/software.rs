@@ -490,20 +490,48 @@ fn a_status_reads_stdout_and_an_operation_stderr() {
 #[test]
 fn the_registry_is_read_exactly_as_the_builder_writes_it() {
     assert_eq!(
-        registry_names("firefox\t/td/store/a-firefox\nmail\t/td/store/b-mail\n").unwrap(),
+        registry_names(
+            &allocation::Alloc::UNLIMITED,
+            "firefox\t/td/store/a-firefox\nmail\t/td/store/b-mail\n"
+        )
+        .unwrap(),
         ["firefox", "mail"]
     );
-    assert!(registry_names("").unwrap().is_empty());
+    assert!(registry_names(&allocation::Alloc::new(0), "")
+        .unwrap()
+        .is_empty());
+    let text = "mail\t/a\nfirefox\t/b\n";
+    allocation::with_reservation_limit(0, || {
+        for n in 0..3 {
+            assert_eq!(
+                registry_names(&allocation::Alloc::new(n), text).unwrap_err(),
+                ""
+            );
+        }
+        assert_eq!(
+            registry_names(&allocation::Alloc::new(3), text).unwrap(),
+            ["mail", "firefox"]
+        );
+    });
     // The builder's wider identity grammar: kept out, as no request can
     // name it, while its line still counts.
     assert_eq!(
-        registry_names("7zip\t/p\nFoo\t/q\nmail\t/r\n").unwrap(),
+        registry_names(
+            &allocation::Alloc::UNLIMITED,
+            "7zip\t/p\nFoo\t/q\nmail\t/r\n"
+        )
+        .unwrap(),
         ["mail"]
     );
     let many: String = (0..REGISTRY_NAMES)
         .map(|n| format!("app{n}\t/p\n"))
         .collect();
-    assert_eq!(registry_names(&many).unwrap().len(), REGISTRY_NAMES);
+    assert_eq!(
+        registry_names(&allocation::Alloc::UNLIMITED, &many)
+            .unwrap()
+            .len(),
+        REGISTRY_NAMES
+    );
     for bad in [
         "firefox\t/td/store/a",
         "firefox\n",
@@ -516,8 +544,62 @@ fn the_registry_is_read_exactly_as_the_builder_writes_it() {
         "firefox\t/p\nfirefox\t/q\n",
         &format!("{many}one\t/p\n"),
     ] {
-        assert!(registry_names(bad).is_err(), "{bad:?}");
+        assert!(
+            registry_names(&allocation::Alloc::UNLIMITED, bad).is_err(),
+            "{bad:?}"
+        );
     }
+}
+
+#[test]
+fn registry_reads_enforce_the_file_and_session_limits() {
+    let policy = allocation::Alloc::UNLIMITED;
+    let row = b"mail\t/a\n";
+    struct Interrupted<'a>(&'a [u8], bool);
+    impl Read for Interrupted<'_> {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.1) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.0.read(bytes)
+        }
+    }
+    assert_eq!(
+        read_registry(&policy, Interrupted(row, true)).unwrap(),
+        ["mail"]
+    );
+    assert!(read_registry(&policy, &[0xff][..])
+        .unwrap_err()
+        .contains(REGISTRY));
+    let mut full = format!("mail\t{}\n", "a".repeat(REGISTRY_BYTES - 6));
+    assert_eq!(read_registry(&policy, full.as_bytes()).unwrap(), ["mail"]);
+    full.push('\n');
+    assert_eq!(
+        read_registry(&policy, full.as_bytes()).unwrap_err(),
+        "the application registry is malformed"
+    );
+    assert_eq!(
+        registry_names(&policy, "mail\t/a\nmail\t/b\nfreedesktop-sdk-25-08\t/c\n").unwrap_err(),
+        "the application registry is malformed"
+    );
+    allocation::with_reservation_limit(0, || {
+        for attempts in 0..=3 {
+            let mut requests = Requests::with(
+                allocation::Alloc::new(attempts),
+                fixture,
+                |admission| read_registry(admission, b"mail\t/a\n".as_slice()),
+                |_| false,
+            );
+            if attempts < 3 {
+                assert_eq!(requests.installed(1000), [0xff, 2]);
+                assert!(requests.registry.is_none());
+                assert!(requests.entries.is_empty());
+            } else {
+                assert_eq!(requests.installed(1000), [0x88, 0]);
+                assert_eq!(requests.registry().unwrap(), ["mail"]);
+            }
+        }
+    });
 }
 
 /// An installed record: `current` holds a generation.
@@ -566,7 +648,7 @@ fn a_read_finds_whether_the_application_is_installed() {
     assert!(!found.installed);
 }
 
-fn registry() -> Result<Vec<String>, String> {
+fn registry(_: &dyn allocation::Reservations) -> Result<Vec<String>, String> {
     Ok(vec!["firefox".into(), "mail".into(), "quick".into()])
 }
 
@@ -577,7 +659,7 @@ fn declared(name: &str) -> bool {
 
 #[test]
 fn the_installed_set_names_each_flathub_declaration_with_its_state() {
-    let mut requests = Requests::with(fixture, registry, declared);
+    let mut requests = Requests::with(allocation::Alloc::UNLIMITED, fixture, registry, declared);
     // Nothing read: both pending, and their reads start.
     assert_eq!(
         requests.installed(1000),
@@ -642,20 +724,25 @@ fn the_installed_set_names_each_flathub_declaration_with_its_state() {
 
 #[test]
 fn the_installed_set_reads_the_registry_once_and_fails_without_it() {
-    let mut requests = Requests::with(fixture, || Err("no registry".into()), declared);
+    let mut requests = Requests::with(
+        allocation::Alloc::UNLIMITED,
+        fixture,
+        |_| Err("no registry".into()),
+        declared,
+    );
     assert_eq!(requests.installed(1000), [0xff, 2]);
     assert!(requests.entries.is_empty());
-    let mut requests = Requests::with(fixture, registry, declared);
+    let mut requests = Requests::with(allocation::Alloc::UNLIMITED, fixture, registry, declared);
     requests.installed(1000);
     // Replaced by one that would fail, the names already read stand.
-    requests.load = || Err("unread".into());
+    requests.load = |_| Err("unread".into());
     assert_eq!(requests.installed(1000).get(..2), Some(&[0x88, 2][..]));
     stop(&mut requests);
 }
 
 #[test]
 fn a_declaration_root_has_no_room_to_follow_is_pending() {
-    let mut requests = Requests::with(fixture, registry, declared);
+    let mut requests = Requests::with(allocation::Alloc::UNLIMITED, fixture, registry, declared);
     for n in 0..NAMES {
         let name = format!("busy{n}");
         fresh(&mut requests, &name);
@@ -685,7 +772,7 @@ fn the_flathub_declarations_fit_the_set_and_a_frame() {
 
 #[test]
 fn a_failed_read_before_an_operation_ended_is_pending() {
-    let mut requests = Requests::with(fixture, registry, declared);
+    let mut requests = Requests::with(allocation::Alloc::UNLIMITED, fixture, registry, declared);
     requests.installed(1000);
     settle(&mut requests, "firefox");
     settle(&mut requests, "quick");
@@ -709,8 +796,9 @@ fn a_failed_read_before_an_operation_ended_is_pending() {
 #[test]
 fn more_declarations_than_root_follows_answers_no_set() {
     let mut requests = Requests::with(
+        allocation::Alloc::UNLIMITED,
         fixture,
-        || Ok((0..=NAMES).map(|n| format!("app{n}")).collect()),
+        |_| Ok((0..=NAMES).map(|n| format!("app{n}")).collect()),
         |_| true,
     );
     assert_eq!(requests.installed(1000), [0xff, 2]);
@@ -755,7 +843,15 @@ fn runtime_requests_use_the_fixed_runtime_operation_and_typed_status() {
         [0xff, 3]
     );
     assert!(requests.entries.is_empty());
-    assert!(registry_names(&format!("{name}\t/td/store/app\n")).is_err());
+    let text = format!("{name}\t/td/store/app\n");
+    assert_eq!(
+        crate::allocation::with_reservation_limit(0, || registry_names(
+            &allocation::Alloc::UNLIMITED,
+            &text
+        ))
+        .unwrap_err(),
+        "an application name conflicts with a runtime"
+    );
     assert!(flathub_app::FLATHUB_SOURCES.len() + flathub_app::FLATHUB_RUNTIMES.len() <= NAMES / 2);
 }
 

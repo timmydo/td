@@ -368,7 +368,7 @@ impl Host for System<'_> {
     }
 
     fn registry(&mut self) -> Result<Vec<String>, String> {
-        crate::software::load_registry()
+        crate::software::load_registry(self.0)
     }
 }
 

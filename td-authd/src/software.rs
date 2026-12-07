@@ -4,6 +4,7 @@
 //! its own, never waiting on it, and answers at once. A status answers
 //! with what the last read found while the next read runs.
 
+use crate::allocation;
 use crate::application_cache::Verb;
 use crate::flathub_app::{self, Status};
 use crate::launch::{encode_reply, ReplyFrame};
@@ -484,43 +485,92 @@ fn checked(name: &str, bytes: &[u8]) -> Option<(Vec<u8>, Found)> {
 /// grammar every request names an application in, and the builder's
 /// identity grammar is wider (APPLICATIONS.md §A), so a name outside it
 /// is one no request can name.
-pub(crate) fn registry_names(text: &str) -> Result<Vec<String>, String> {
-    let invalid = || "the application registry is malformed".to_string();
+fn registry_names(
+    admission: &dyn allocation::Reservations,
+    text: &str,
+) -> Result<Vec<String>, String> {
+    let invalid = || {
+        allocation::string_in(admission, "the application registry is malformed")
+            .unwrap_or_default()
+    };
     if text.len() > REGISTRY_BYTES || !(text.is_empty() || text.ends_with('\n')) {
         return Err(invalid());
     }
     let mut names: Vec<String> = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = [""; REGISTRY_NAMES];
+    let mut count = 0;
     for line in text.split_terminator('\n') {
         let (name, path) = line.split_once('\t').ok_or_else(invalid)?;
-        if name.is_empty()
-            || path.is_empty()
-            || line.contains(['\r', '\0'])
-            || path.contains('\t')
-            || seen.len() >= REGISTRY_NAMES
-            || !seen.insert(name)
+        if name.is_empty() || path.is_empty() || line.contains(['\r', '\0']) || path.contains('\t')
         {
             return Err(invalid());
         }
+        let entries = seen.get_mut(..=count).ok_or_else(invalid)?;
+        let Err(position) = entries
+            .get(..count)
+            .ok_or_else(invalid)?
+            .binary_search(&name)
+        else {
+            return Err(invalid());
+        };
+        entries.copy_within(position..count, position + 1);
+        *entries.get_mut(position).ok_or_else(invalid)? = name;
+        count += 1;
         if flathub_app::flathub_runtime(name).is_some() {
-            return Err(crate::message(format_args!(
-                "an application name conflicts with a runtime"
-            )));
+            return Err(allocation::string_in(
+                admission,
+                "an application name conflicts with a runtime",
+            )
+            .unwrap_or_default());
         }
         if crate::consent::application_name(name) {
-            names.push(name.to_string());
+            let owned = allocation::string_in(admission, name).map_err(crate::refused)?;
+            allocation::push_in(admission, &mut names, owned).map_err(crate::refused)?;
         }
     }
     Ok(names)
 }
 
 /// Reads the image's registry, bounded.
-pub(crate) fn load_registry() -> Result<Vec<String>, String> {
-    let mut text = String::new();
-    std::fs::File::open(REGISTRY)
-        .and_then(|file| file.take(REGISTRY_READ).read_to_string(&mut text))
-        .map_err(|e| format!("read {REGISTRY}: {e}"))?;
-    registry_names(&text)
+pub(crate) fn load_registry(
+    admission: &dyn allocation::Reservations,
+) -> Result<Vec<String>, String> {
+    let why = |e| crate::message_in(admission, format_args!("read {REGISTRY}: {e}"));
+    let file = std::fs::File::open(REGISTRY)
+        .map_err(why)?
+        .take(REGISTRY_READ);
+    read_registry(admission, file)
+}
+
+fn read_registry(
+    admission: &dyn allocation::Reservations,
+    mut file: impl Read,
+) -> Result<Vec<String>, String> {
+    let why = |e| crate::message_in(admission, format_args!("read {REGISTRY}: {e}"));
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let n = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(why(e)),
+        };
+        if bytes.len() + n > REGISTRY_BYTES {
+            return Err(
+                allocation::string_in(admission, "the application registry is malformed")
+                    .unwrap_or_default(),
+            );
+        }
+        allocation::extend_from_slice_in(
+            admission,
+            &mut bytes,
+            chunk.get(..n).ok_or_else(String::new)?,
+        )
+        .map_err(crate::refused)?;
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| why(io::ErrorKind::InvalidData.into()))?;
+    registry_names(admission, text)
 }
 
 /// Whether a registry name is a Flathub declaration td-app keeps a cache
@@ -546,7 +596,7 @@ fn reason(tail: &[u8]) -> String {
 }
 
 type Starter = fn(u32, &str, Verb) -> Result<Run, String>;
-type Registry = fn() -> Result<Vec<String>, String>;
+type Registry = fn(&dyn allocation::Reservations) -> Result<Vec<String>, String>;
 
 fn start(owner: u32, name: &str, verb: Verb) -> Result<Run, String> {
     Run::start(operation(owner, name, verb), verb)
@@ -554,6 +604,7 @@ fn start(owner: u32, name: &str, verb: Verb) -> Result<Run, String> {
 
 /// Every name's requests in this generation.
 pub(crate) struct Requests {
+    admission: allocation::Alloc,
     entries: BTreeMap<String, Entry>,
     start: Starter,
     /// The registry's names, read once a generation: the image is
@@ -564,24 +615,19 @@ pub(crate) struct Requests {
 }
 
 impl Requests {
-    pub(crate) fn new() -> Self {
-        Self::with(start, load_registry, flathub)
+    pub(crate) fn new(admission: allocation::Alloc) -> Self {
+        Self::with(admission, start, load_registry, flathub)
     }
 
-    #[cfg(test)]
-    fn with_starter(start: Starter) -> Self {
-        Self::with(start, || Ok(Vec::new()), flathub)
-    }
-
-    /// With a stand-in registry, for the launch dispatcher's tests.
-    #[cfg(test)]
-    pub(crate) fn with_registry(load: Registry) -> Self {
-        Self::with(start, load, flathub)
-    }
-
-    fn with(start: Starter, load: Registry, flathub: fn(&str) -> bool) -> Self {
+    fn with(
+        admission: allocation::Alloc,
+        start: Starter,
+        load: Registry,
+        flathub: fn(&str) -> bool,
+    ) -> Self {
         Self {
             entries: BTreeMap::new(),
+            admission,
             start,
             registry: None,
             load,
@@ -593,7 +639,7 @@ impl Requests {
     /// again by the next request.
     pub(crate) fn registry(&mut self) -> Result<&[String], String> {
         if self.registry.is_none() {
-            self.registry = Some((self.load)()?);
+            self.registry = Some((self.load)(&self.admission)?);
         }
         Ok(self.registry.as_deref().unwrap_or_default())
     }
@@ -724,6 +770,23 @@ impl Requests {
                 &[0xff, 2]
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl Requests {
+    fn with_starter(start: Starter) -> Self {
+        Self::with(
+            allocation::Alloc::UNLIMITED,
+            start,
+            |_| Ok(Vec::new()),
+            flathub,
+        )
+    }
+
+    /// With a stand-in registry, for the launch dispatcher's tests.
+    pub(crate) fn with_registry(load: Registry) -> Self {
+        Self::with(allocation::Alloc::UNLIMITED, start, load, flathub)
     }
 }
 

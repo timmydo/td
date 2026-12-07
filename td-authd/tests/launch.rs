@@ -386,7 +386,10 @@ fn real_exec_replaces_stdio_discards_environment_and_has_no_extra_descriptors() 
 
 #[test]
 fn a_polled_completion_retires_its_handle_and_unknown_handles_fail() {
-    let mut launches = Launches::new("000102030405060708090a0b0c0d0e0f".into());
+    let mut launches = Launches::new(
+        crate::allocation::Alloc::UNLIMITED,
+        "000102030405060708090a0b0c0d0e0f".into(),
+    );
     launches
         .children
         .insert(1, spawn(&mut probe_command()).unwrap());
@@ -415,7 +418,10 @@ fn a_polled_completion_retires_its_handle_and_unknown_handles_fail() {
 
 #[test]
 fn capacity_counts_unacknowledged_completions_and_cannot_spawn_over_the_limit() {
-    let mut launches = Launches::new("000102030405060708090a0b0c0d0e0f".into());
+    let mut launches = Launches::new(
+        crate::allocation::Alloc::UNLIMITED,
+        "000102030405060708090a0b0c0d0e0f".into(),
+    );
     for handle in 1..=LIMIT as u64 {
         let mut child = spawn(&mut probe_command()).unwrap();
         wait_for_probe(&mut child);
@@ -432,7 +438,10 @@ fn capacity_counts_unacknowledged_completions_and_cannot_spawn_over_the_limit() 
 
 #[test]
 fn handle_exhaustion_fails_before_a_child_can_start() {
-    let mut launches = Launches::new("000102030405060708090a0b0c0d0e0f".into());
+    let mut launches = Launches::new(
+        crate::allocation::Alloc::UNLIMITED,
+        "000102030405060708090a0b0c0d0e0f".into(),
+    );
     launches.next = u64::MAX;
     assert!(launches
         .answer(&config(), Request::Start(Program::Home))
@@ -1373,7 +1382,7 @@ fn a_start_or_read_names_an_application_the_registry_holds() {
     let mut unread = Launches::with(
         generation,
         running,
-        crate::software::Requests::with_registry(|| Err("no registry".into())),
+        crate::software::Requests::with_registry(|_| Err("no registry".into())),
     );
     for request in [
         Request::Supervised(Supervised::Start("firefox".into())),
@@ -1389,7 +1398,7 @@ fn starts_in_flight_are_one_per_unit_and_bounded_in_all() {
     let mut launches = Launches::with(
         "000102030405060708090a0b0c0d0e0f".into(),
         running,
-        crate::software::Requests::with_registry(|| {
+        crate::software::Requests::with_registry(|_| {
             Ok((0..=SUPERVISED_LIMIT).map(|n| format!("app{n}")).collect())
         }),
     );
@@ -1553,7 +1562,10 @@ fn sandbox_request_is_a_fixed_unprivileged_terminal_command() {
 fn force_quit_rejects_a_stale_inode_or_an_invalid_record() {
     let pid = std::process::id();
     let inode = File::open("/proc/self").unwrap().metadata().unwrap().ino();
-    let mut launches = Launches::new("000102030405060708090a0b0c0d0e0f".into());
+    let mut launches = Launches::new(
+        crate::allocation::Alloc::UNLIMITED,
+        "000102030405060708090a0b0c0d0e0f".into(),
+    );
     let record = |inode: u64| [&[0x33][..], &pid.to_be_bytes(), &inode.to_be_bytes()].concat();
     assert_eq!(
         launches

@@ -1059,11 +1059,11 @@ impl Launches {
         });
     }
 
-    fn new(generation: String) -> Self {
+    fn new(admission: crate::allocation::Alloc, generation: String) -> Self {
         Self::with(
             generation,
             Config::unit_status,
-            crate::software::Requests::new(),
+            crate::software::Requests::new(admission),
         )
     }
 
@@ -1073,7 +1073,7 @@ impl Launches {
         Self::with(
             generation,
             status,
-            crate::software::Requests::with_registry(|| Ok(vec!["firefox".into(), "mail".into()])),
+            crate::software::Requests::with_registry(|_| Ok(vec!["firefox".into(), "mail".into()])),
         )
     }
 
@@ -1365,7 +1365,7 @@ pub(crate) fn serve(mut channel: Channel, config: Config) -> Result<(), String> 
         return Err("unsupported terminal authority protocol".into());
     }
     check_session(&config)?;
-    let mut launches = Launches::new(generation()?);
+    let mut launches = Launches::new(crate::allocation::Alloc::UNLIMITED, generation()?);
     let mut secrets = crate::session::Session::new(
         crate::allocation::Alloc::UNLIMITED,
         config.owner,

@@ -1380,7 +1380,10 @@ fn the_production_source_and_raw_boundary_are_closed() {
     assert!(software.contains("pub(crate) const REGISTRY: &str = \"/etc/td-applications.tsv\";"));
     assert_eq!(software.matches("File::open(").count(), 1);
     assert_eq!(software.matches("std::fs::File::open(REGISTRY)").count(), 1);
-    assert!(software.contains("file.take(REGISTRY_READ).read_to_string(&mut text)"));
+    assert!(software.contains(
+        "std::fs::File::open(REGISTRY)\n        .map_err(why)?\n        .take(REGISTRY_READ);"
+    ));
+    assert!(software.contains("if bytes.len() + n > REGISTRY_BYTES {"));
     assert!(software.contains("const REGISTRY_READ: u64 = REGISTRY_BYTES as u64 + 1;"));
     assert!(software.contains("const REGISTRY_BYTES: usize = 1024 * 1024;"));
     for forbidden in ["fs::read", "fs::write", "OpenOptions", "remove_"] {
@@ -1944,10 +1947,10 @@ const LOGIN_STATE_FINGERPRINT: u64 = 0x10b1af1d87d02b94;
 const SHARED_LOGIN_STATE_FINGERPRINT: u64 = 0x36b736e5dda17cc6;
 const SHARED_HOSTNAME_FINGERPRINT: u64 = 0x49026f28c1db76ec;
 
-const CACHE_FINGERPRINT: u64 = 0x648647d1648c4060;
-const SOFTWARE_FINGERPRINT: u64 = 0xb3deca42b5387c8f;
-const LAUNCH_FINGERPRINT: u64 = 0xe3acf291e69d652d;
-const MAIN_FINGERPRINT: u64 = 0x8b4845fefaa84f56;
+const CACHE_FINGERPRINT: u64 = 0x7a89543a2b70237c;
+const SOFTWARE_FINGERPRINT: u64 = 0xd81228b4c7ba895e;
+const LAUNCH_FINGERPRINT: u64 = 0x91d1f690af7b2435;
+const MAIN_FINGERPRINT: u64 = 0x732f80995752d76d;
 const STDERR_TAIL_FINGERPRINT: u64 = 0xbdb65e9deb0791c8;
 const SESSION_FINGERPRINT: u64 = 0xe4313758133907a5;
 

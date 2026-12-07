@@ -275,10 +275,6 @@ pub(crate) fn message_in(
     allocation::format_in(admission, args).unwrap_or_default()
 }
 
-pub(crate) fn message(args: std::fmt::Arguments<'_>) -> String {
-    allocation::format(args).unwrap_or_default()
-}
-
 /// A td-alloc refusal as td-authd's error: the empty message.
 pub(crate) fn refused(_: allocation::Error) -> String {
     String::new()
