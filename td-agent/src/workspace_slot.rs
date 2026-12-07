@@ -21,7 +21,7 @@ pub(crate) fn error(e: impl fmt::Display) -> String {
     error_in(&td_alloc::ScopedReservations, e)
 }
 
-fn error_in(admission: &impl td_alloc::Reservations, e: impl fmt::Display) -> String {
+pub(crate) fn error_in(admission: &impl td_alloc::Reservations, e: impl fmt::Display) -> String {
     td_alloc::format_in(admission, format_args!("{e}")).unwrap_or_default()
 }
 
@@ -41,11 +41,7 @@ fn path_text(path: &Path) -> io::Result<&str> {
         .ok_or_else(|| io::Error::other("workspace state path is not UTF-8"))
 }
 
-pub(crate) fn joined(base: &Path, name: &str) -> io::Result<PathBuf> {
-    joined_in(&td_alloc::ScopedReservations, base, name)
-}
-
-fn joined_in(
+pub(crate) fn joined_in(
     admission: &impl td_alloc::Reservations,
     base: &Path,
     name: impl fmt::Display,
@@ -451,16 +447,24 @@ fn acquire(
 
 pub fn ensure(state: &StateDir, id: &Id) -> Result<Option<Account>, String> {
     let admission = td_alloc::Alloc::UNLIMITED;
-    let failed = |e| error_in(&admission, e);
+    ensure_in(&admission, state, id)
+}
+
+pub(crate) fn ensure_in(
+    admission: &impl td_alloc::Reservations,
+    state: &StateDir,
+    id: &Id,
+) -> Result<Option<Account>, String> {
+    let failed = |e| io_error(admission, e);
     if !product().map_err(failed)? {
         return Ok(None);
     }
     let home = home().map_err(failed)?;
-    let pool = joined_in(&admission, &home, POOL).map_err(failed)?;
-    let owner = owner(&admission, state, id).map_err(failed)?;
+    let pool = joined_in(admission, &home, POOL).map_err(failed)?;
+    let owner = owner(admission, state, id).map_err(failed)?;
     let service = Root::default();
-    let name = acquire(&admission, &pool, &owner, &service).map_err(failed)?;
-    initialize(&admission, &pool, &owner, &name, &service).map_err(failed)?;
+    let name = acquire(admission, &pool, &owner, &service).map_err(failed)?;
+    initialize(admission, &pool, &owner, &name, &service).map_err(failed)?;
     Ok(Some(Account { name, home }))
 }
 
@@ -530,14 +534,22 @@ fn release(
 
 pub fn delete(state: &StateDir, id: &Id) -> Result<(), String> {
     let admission = td_alloc::Alloc::UNLIMITED;
-    let failed = |e| error_in(&admission, e);
+    delete_in(&admission, state, id)
+}
+
+pub(crate) fn delete_in(
+    admission: &impl td_alloc::Reservations,
+    state: &StateDir,
+    id: &Id,
+) -> Result<(), String> {
+    let failed = |e| io_error(admission, e);
     if !product().map_err(failed)? {
         return Ok(());
     }
     release(
-        &admission,
-        &joined_in(&admission, &home().map_err(failed)?, POOL).map_err(failed)?,
-        &owner(&admission, state, id).map_err(failed)?,
+        admission,
+        &joined_in(admission, &home().map_err(failed)?, POOL).map_err(failed)?,
+        &owner(admission, state, id).map_err(failed)?,
         &Root::default(),
     )
     .map_err(failed)

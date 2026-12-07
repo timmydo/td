@@ -233,9 +233,13 @@ fn main() -> ExitCode {
         Some((first, rest)) if first == "review-log" => td_agent::review_metrics::run(rest),
         Some((first, rest)) if first == "review" => td_agent::review::run(rest),
         Some((first, rest)) if first == "calibrate" => td_agent::calibrate::run(rest),
-        Some((first, [])) if first == "workspace-oracle" => td_agent::workspace_oracle::run(),
+        Some((first, [])) if first == "workspace-oracle" => {
+            let admission = td_alloc::Alloc::UNLIMITED;
+            td_agent::workspace_oracle::run(&admission)
+        }
         Some((first, rest)) if first == "workspace-probe" => {
-            td_agent::workspace_oracle::inside(rest)
+            let admission = td_alloc::Alloc::UNLIMITED;
+            td_agent::workspace_oracle::inside(&admission, rest)
         }
         Some((first, [])) if first == "sandbox-tool-host" => {
             let admission = td_alloc::Alloc::UNLIMITED;
