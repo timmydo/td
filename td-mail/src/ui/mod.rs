@@ -412,6 +412,7 @@ enum TreeDrag {
 }
 
 struct Session {
+    admission: td_alloc::Alloc,
     read_only: Vec<bool>,
     setup: Setup,
     stack: ViewStack,
@@ -447,7 +448,7 @@ struct Session {
     paste_target: Option<TabId>,
     /// What the clipboard last refused, or the window last noticed, in
     /// the status row until the next key or press.
-    note: Option<String>,
+    note: Option<std::borrow::Cow<'static, str>>,
     /// The dropdown a bar label opened, over the frame and taking every
     /// key and press until it activates one of the view's keys or is
     /// dismissed.
@@ -480,7 +481,13 @@ struct Session {
 impl Session {
     /// A session over the accounts `live` holds open, one per account,
     /// showing the mailbox list of the one at `current`.
-    fn new(setup: Setup, live: Vec<Live>, current: usize, mouse: bool) -> Result<Self, String> {
+    fn new(
+        admission: td_alloc::Alloc,
+        setup: Setup,
+        live: Vec<Live>,
+        current: usize,
+        mouse: bool,
+    ) -> Result<Self, String> {
         let surface = Surface::new(800, 600, Default::default()).map_err(|e| e.to_string())?;
         let (Some(account), Some(open)) = (setup.accounts.get(current), live.get(current)) else {
             return Err(format!(
@@ -495,6 +502,7 @@ impl Session {
         );
         let sidebar = Sidebar::new(&setup.account_names, current);
         let mut session = Session {
+            admission,
             read_only: vec![false; live.len()],
             sync_interval: setup.sync_interval_secs.map(Duration::from_secs),
             setup,
@@ -760,7 +768,7 @@ impl Session {
     fn attach_chosen(&mut self, tab: Option<TabId>, chosen: Option<&Path>) {
         self.redraw();
         if tab != self.top_tab() {
-            self.note("attach dropped: the draft it was chosen for is not the one shown".into());
+            self.note("attach dropped: the draft it was chosen for is not the one shown");
             return;
         }
         let Session { stack, pane, .. } = self;
@@ -783,7 +791,7 @@ impl Session {
             .is_some_and(|chooser| chooser.tab != self.top_tab())
         {
             self.chooser = None;
-            self.note("attach closed: the draft it was opened for is not the one shown".into());
+            self.note("attach closed: the draft it was opened for is not the one shown");
         }
     }
 
@@ -1227,8 +1235,8 @@ impl Session {
         }
     }
 
-    fn note(&mut self, text: String) {
-        self.note = Some(text);
+    fn note(&mut self, text: impl Into<std::borrow::Cow<'static, str>>) {
+        self.note = Some(text.into());
         self.redraw();
     }
 
@@ -1244,15 +1252,16 @@ impl Session {
             } else {
                 " </>:width"
             };
-            scene.status = format!("Accounts | n/p RET:open u:mark read{width} Tab:back");
+            scene.status = format!("Accounts | n/p RET:open u:mark read{width} Tab:back").into();
         }
         if let Some(note) = slot.view.page().and_then(Held::note) {
-            if let Ok(status) = td_alloc::format(format_args!("{note} | {}", scene.status)) {
-                scene.status = status;
-            }
+            scene.status =
+                td_alloc::format_in(&self.admission, format_args!("{note} | {}", scene.status))
+                    .map(std::borrow::Cow::Owned)
+                    .unwrap_or(note);
         }
         if let Some(note) = &self.note {
-            scene.status = note.clone();
+            scene.status = std::borrow::Cow::Borrowed(note.as_ref());
         } else if self.sync_interval.is_some()
             && !self.setup.offline
             && matches!(scene.body, Body::Edit { focused: true, .. })
@@ -1267,11 +1276,11 @@ impl Session {
                         .find(|folder| folder.role.as_deref() == Some("inbox"))
                 });
             if let Some(inbox) = inbox {
-                if let Ok(status) = td_alloc::format(format_args!(
-                    "Inbox: {} unread | {}",
-                    inbox.unread_emails, scene.status
-                )) {
-                    scene.status = status;
+                if let Ok(status) = td_alloc::format_in(
+                    &self.admission,
+                    format_args!("Inbox: {} unread | {}", inbox.unread_emails, scene.status),
+                ) {
+                    scene.status = status.into();
                 }
             }
         }
@@ -1283,9 +1292,10 @@ impl Session {
             .and_then(Held::get)
             .and_then(Paged::link_note);
         if let Some(link) = link {
-            if let Ok(status) = td_alloc::format(format_args!("{link} | {}", scene.status)) {
-                scene.status = status;
-            }
+            scene.status =
+                td_alloc::format_in(&self.admission, format_args!("{link} | {}", scene.status))
+                    .map(std::borrow::Cow::Owned)
+                    .unwrap_or(link);
         }
         scene
     }
@@ -1372,7 +1382,7 @@ impl Session {
             };
             self.replace_stack(Some(index), Box::new(view));
         }
-        let opened = id.and_then(|id| self.stack.root_mut()?.open_folder(id));
+        let opened = id.and_then(|id| self.stack.root_mut()?.open_folder(&self.admission, id));
         if let Some(action) = opened {
             self.act(action);
         }
@@ -1384,7 +1394,7 @@ impl Session {
     /// stack keeps it, so nothing being written is closed unasked.
     fn open_entry(&mut self, entry: Entry) {
         if self.stack.has_draft() {
-            self.note("Not opened: close the draft first".to_string());
+            self.note("Not opened: close the draft first");
             return;
         }
         self.sidebar.select(entry.clone());
@@ -1482,7 +1492,7 @@ impl Session {
     /// tree over the whole body has no width to change, and says so.
     fn resize_tree(&mut self, cells: usize) {
         if !matches!(self.side(), Side::Column(_)) {
-            self.note("Widen the window to resize the tree".to_string());
+            self.note("Widen the window to resize the tree");
             return;
         }
         let cell = td_ui::CELL_WIDTH * self.surface.scale.value();
@@ -1495,7 +1505,7 @@ impl Session {
     /// answer.
     fn mark_tree_read(&mut self) {
         let Entry::Folder { account, id } = self.sidebar.selected() else {
-            self.note("Select a folder to mark read".to_string());
+            self.note("Select a folder to mark read");
             return;
         };
         let Some(folder) = self
@@ -1569,7 +1579,7 @@ impl Session {
     /// one was asked for: a session started offline asks for none.
     fn reconnect(&mut self, index: usize) -> bool {
         if self.setup.offline {
-            self.note("Not reconnected: td-mail was started --offline".to_string());
+            self.note("Not reconnected: td-mail was started --offline");
             return false;
         }
         let (Some(account), Some(live)) = (self.setup.accounts.get(index), self.live.get(index))
@@ -1614,7 +1624,7 @@ impl Session {
             }
             Err(e) => {
                 crate::log_error!("[Setup] {} not set up: {}", account, e);
-                self.note = Some(format!("Not set up: {e}"));
+                self.note = Some(format!("Not set up: {e}").into());
                 self.redraw();
             }
         }
@@ -1700,7 +1710,7 @@ impl Session {
     /// over the views gives them.
     fn view_key(&mut self, key: Key) {
         let page = self.page();
-        match self.stack.handle_key(key, page) {
+        match self.stack.handle_key(&self.admission, key, page) {
             Some(action) => self.act(action),
             None => self.quit("a key with no view open"),
         }
@@ -2289,7 +2299,7 @@ impl Session {
     /// a link first as a plain press does. Where a link would open and no
     /// other browser is set, says so: never the default browser in its
     /// place. None where nothing would open.
-    fn open_in_other(&mut self, at: Option<(i64, i64)>) -> Option<String> {
+    fn open_in_other(&mut self, at: Option<(i64, i64)>) -> Option<std::borrow::Cow<'static, str>> {
         let other = self
             .setup
             .other_browser
@@ -2304,13 +2314,17 @@ impl Session {
             return at.and_then(|(x, y)| page.press(x, y, None));
         }
         let Some(other) = other else {
-            return td_alloc::format(format_args!("{NO_OTHER_BROWSER}")).ok();
+            return Some(NO_OTHER_BROWSER.into());
         };
         let said = match at {
             Some((x, y)) => page.press(x, y, Some(other)),
             None => page.open_shown(Some(other)),
         }?;
-        td_alloc::format(format_args!("other browser: {said}")).ok()
+        Some(
+            td_alloc::format_in(&self.admission, format_args!("other browser: {said}"))
+                .map(std::borrow::Cow::Owned)
+                .unwrap_or(said),
+        )
     }
 
     /// The top view's pages, while its body is one.
@@ -2429,9 +2443,7 @@ impl Handler for Session {
                 Input::Paste(text) => {
                     let target = self.paste_target.take();
                     if target.is_none() || target != self.pane.tab() || !self.editing(false) {
-                        self.note(
-                            "paste dropped: the draft it was asked for is not being edited".into(),
-                        );
+                        self.note("paste dropped: the draft it was asked for is not being edited");
                     } else {
                         match self.pane.insert(text) {
                             Ok(true) => self.redraw(),
@@ -2794,8 +2806,14 @@ pub fn run(
         }
     }
     let live: Vec<Live> = opened.into_iter().flatten().collect();
-    let mut session =
-        Session::new(setup, live, current_account_idx, mouse).map_err(io::Error::other)?;
+    let mut session = Session::new(
+        td_alloc::Alloc::UNLIMITED,
+        setup,
+        live,
+        current_account_idx,
+        mouse,
+    )
+    .map_err(io::Error::other)?;
     let setting = std::env::var_os(td_ui::pinned_face::SETTING);
     let typeface = td_ui::pinned_face::load_or_note("td-mail", setting.as_deref());
     // The faces a message's pages are drawn in, their monospace face
@@ -2935,7 +2953,14 @@ mod frame_tests {
         let setup = setup();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (resp_tx, resp_rx) = mpsc::channel();
-        let mut session = Session::new(setup, vec![Live::new(cmd_tx, resp_rx)], 0, mouse).unwrap();
+        let mut session = Session::new(
+            td_alloc::Alloc::UNLIMITED,
+            setup,
+            vec![Live::new(cmd_tx, resp_rx)],
+            0,
+            mouse,
+        )
+        .unwrap();
         resp_tx
             .send(BackendResponse::Mailboxes(Ok(vec![
                 mailbox("1", "INBOX", "inbox", 12, 3),
@@ -2997,7 +3022,7 @@ mod frame_tests {
         let (work_tx, work_cmds) = mpsc::channel();
         let (work_answer, work_rx) = mpsc::channel();
         let live = vec![Live::new(test_tx, test_rx), Live::new(work_tx, work_rx)];
-        let mut session = Session::new(setup, live, 0, false).unwrap();
+        let mut session = Session::new(td_alloc::Alloc::UNLIMITED, setup, live, 0, false).unwrap();
         key(&mut session, "Tab");
         assert!(session.shown().contains("Accounts | "));
         key(&mut session, "j");
@@ -3098,7 +3123,7 @@ mod frame_tests {
         let (work_tx, work_cmds) = mpsc::channel();
         let (work_answer, work_rx) = mpsc::channel();
         let live = vec![Live::new(test_tx, test_rx), Live::new(work_tx, work_rx)];
-        let mut session = Session::new(setup, live, 0, true).unwrap();
+        let mut session = Session::new(td_alloc::Alloc::UNLIMITED, setup, live, 0, true).unwrap();
         test_answer
             .send(BackendResponse::Mailboxes(Ok(vec![mailbox(
                 "t1", "INBOX", "inbox", 3, 1,
@@ -3189,7 +3214,7 @@ mod frame_tests {
         let (work_tx, work_cmds) = mpsc::channel();
         let (work_answer, work_rx) = mpsc::channel();
         let live = vec![Live::new(test_tx, test_rx), Live::new(work_tx, work_rx)];
-        let mut session = Session::new(setup, live, 0, true).unwrap();
+        let mut session = Session::new(td_alloc::Alloc::UNLIMITED, setup, live, 0, true).unwrap();
         test_answer
             .send(BackendResponse::Mailboxes(Ok(vec![mailbox(
                 "t1", "INBOX", "inbox", 3, 1,
@@ -4663,8 +4688,23 @@ mod frame_tests {
             assert!(shown.contains("no other browser"), "{shown}");
             assert!(!shown.contains("opened"), "{shown}");
         }
+        td_alloc::with_reservation_limit(0, || {
+            session.admission = td_alloc::Alloc::new(0);
+            assert_eq!(
+                session.open_in_other(None).as_deref(),
+                Some(NO_OTHER_BROWSER)
+            );
+            session.setup.other_browser = Some("true".into());
+            assert_eq!(
+                session.open_in_other(None).as_deref(),
+                Some("opened https://e.example/there with true")
+            );
+            let slot = session.stack.top().unwrap();
+            assert_eq!(session.scene(slot).status, "https://e.example/there");
+        });
+        session.admission = td_alloc::Alloc::UNLIMITED;
         session.setup.other_browser = None;
-        session.note("cleared".to_string());
+        session.note("cleared");
         shifted(&mut session);
         let shown = session.shown();
         assert!(shown.contains("no other browser"), "{shown}");
@@ -5293,7 +5333,8 @@ mod frame_tests {
         let sent_dir = draft_dir.parent().unwrap().join("sent");
         let path_of =
             |session: &Session| draft_dir.join(session.title.trim_start_matches("Draft "));
-        let status = |session: &Session| session.stack.current().unwrap().scene().status;
+        let status =
+            |session: &Session| session.stack.current().unwrap().scene().status.into_owned();
         // The command channel also carries the mailbox list's refreshes:
         // the send is the `SendDraft` among what has been sent, if any.
         let sent_draft = |cmd_rx: &Receiver<BackendCommand>| -> Option<PathBuf> {
@@ -5503,7 +5544,8 @@ mod frame_tests {
         let (mut session, cmd_rx, resp_tx) = session(true);
         let draft_dir = session.setup.draft_dir.clone().unwrap();
         let state = draft_dir.parent().unwrap().to_path_buf();
-        let status = |session: &Session| session.stack.current().unwrap().scene().status;
+        let status =
+            |session: &Session| session.stack.current().unwrap().scene().status.into_owned();
         key(&mut session, "c");
         let path = draft_dir.join(session.title.trim_start_matches("Draft "));
         let template = std::fs::read_to_string(&path).unwrap();
@@ -5910,7 +5952,14 @@ mod frame_tests {
         setup.accounts = vec![work.clone()];
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         let (_resp_tx, resp_rx) = mpsc::channel();
-        let mut session = Session::new(setup, vec![Live::new(cmd_tx, resp_rx)], 0, false).unwrap();
+        let mut session = Session::new(
+            td_alloc::Alloc::UNLIMITED,
+            setup,
+            vec![Live::new(cmd_tx, resp_rx)],
+            0,
+            false,
+        )
+        .unwrap();
         key(&mut session, "c");
         assert!(
             text(&session).starts_with("From: Work <me@work.test>\nTo: \n"),
@@ -6537,7 +6586,14 @@ mod frame_tests {
         let setup = setup();
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         let (resp_tx, resp_rx) = mpsc::channel();
-        let mut empty = Session::new(setup, vec![Live::new(cmd_tx, resp_rx)], 0, true).unwrap();
+        let mut empty = Session::new(
+            td_alloc::Alloc::UNLIMITED,
+            setup,
+            vec![Live::new(cmd_tx, resp_rx)],
+            0,
+            true,
+        )
+        .unwrap();
         resp_tx
             .send(BackendResponse::Mailboxes(Ok(Vec::new())))
             .unwrap();
@@ -6569,7 +6625,8 @@ mod frame_tests {
         let (mut session, _cmd_rx, _resp_tx) = session(true);
         let draft_dir = session.setup.draft_dir.clone().unwrap();
         let sent_dir = draft_dir.parent().unwrap().join("sent");
-        let status = |session: &Session| session.stack.current().unwrap().scene().status;
+        let status =
+            |session: &Session| session.stack.current().unwrap().scene().status.into_owned();
         key(&mut session, "D");
         assert_eq!(session.title, "Drafts");
         assert!(

@@ -150,7 +150,7 @@ pub struct EmailView {
     pending_reply_all: Option<bool>,
     pending_forward: bool,
     pending_compose: Option<compose::ComposeDraft>,
-    status_message: Option<String>,
+    status_message: Option<std::borrow::Cow<'static, str>>,
     next_write_op_id: u64,
     pending_write_ops: HashMap<u64, PendingWriteOp>,
     attachment_picking: bool,
@@ -280,14 +280,14 @@ impl EmailView {
         }
 
         let Some(next_idx) = candidate else {
-            self.status_message = Some("No unread email".to_string());
+            self.status_message = Some("No unread email".into());
             return true;
         };
 
         // The candidate came from the loop above, so the entry is there; taking
         // its id through `get` keeps the index honest and costs one `Option`.
         let Some(next_id) = self.nav_entries.get(next_idx).map(|entry| entry.id.clone()) else {
-            self.status_message = Some("No unread email".to_string());
+            self.status_message = Some("No unread email".into());
             return true;
         };
         self.nav_cursor = next_idx;
@@ -680,7 +680,7 @@ impl EmailView {
                     .as_deref()
                     .unwrap_or("application/octet-stream")
                     .to_string();
-                self.status_message = Some(format!("Downloading {}...", name));
+                self.status_message = Some(format!("Downloading {}...", name).into());
                 let _ = self.cmd_tx.send(BackendCommand::DownloadAttachment {
                     blob_id: blob_id.clone(),
                     name,
@@ -688,10 +688,10 @@ impl EmailView {
                     reopen: true,
                 });
             } else {
-                self.status_message = Some("Attachment has no blob ID".to_string());
+                self.status_message = Some("Attachment has no blob ID".into());
             }
         } else {
-            self.status_message = Some("Invalid attachment number".to_string());
+            self.status_message = Some("Invalid attachment number".into());
         }
     }
 
@@ -708,17 +708,20 @@ impl EmailView {
     /// `$BROWSER`, else `xdg-open`, run without a shell.
     fn open_url(&mut self, index: usize) {
         let Some(url) = self.urls.get(index) else {
-            self.status_message = Some("Invalid URL number".to_string());
+            self.status_message = Some("Invalid URL number".into());
             return;
         };
         crate::log_info!("[Browser] opening {}", url);
-        self.status_message = Some(match td_ui::open::link(url, self.browser.as_deref()) {
-            Ok(_) => format!("Opening [{}]...", index + 1),
-            Err(e) => {
-                crate::log_error!("[Browser] {}", e);
-                format!("Failed to open browser: {}", e)
-            }
-        });
+        self.status_message = Some(
+            (match td_ui::open::link(url, self.browser.as_deref()) {
+                Ok(_) => format!("Opening [{}]...", index + 1),
+                Err(e) => {
+                    crate::log_error!("[Browser] {}", e);
+                    format!("Failed to open browser: {}", e)
+                }
+            })
+            .into(),
+        );
     }
 
     /// Rebuilds the text and the links from what is loaded, and bumps the
@@ -760,10 +763,13 @@ impl EmailView {
 
     fn move_to_folder(&mut self, folder: &str, action_label: &str) -> ViewAction {
         let Some(target_id) = rules::resolve_mailbox_id(folder, &self.mailboxes) else {
-            self.status_message = Some(format!(
-                "{} failed: could not resolve folder '{}'",
-                action_label, folder
-            ));
+            self.status_message = Some(
+                format!(
+                    "{} failed: could not resolve folder '{}'",
+                    action_label, folder
+                )
+                .into(),
+            );
             return ViewAction::Continue;
         };
 
@@ -777,7 +783,7 @@ impl EmailView {
         match send_result {
             Ok(()) => ViewAction::Pop,
             Err(e) => {
-                self.status_message = Some(format!("{} failed: {}", action_label, e));
+                self.status_message = Some(format!("{} failed: {}", action_label, e).into());
                 ViewAction::Continue
             }
         }
@@ -794,7 +800,7 @@ impl EmailView {
         match send_result {
             Ok(()) => ViewAction::Pop,
             Err(e) => {
-                self.status_message = Some(format!("Move failed: {}", e));
+                self.status_message = Some(format!("Move failed: {}", e).into());
                 ViewAction::Continue
             }
         }
@@ -827,17 +833,19 @@ impl EmailView {
         } else if self.email_in_role("junk") {
             return self.move_to_folder("inbox", "Mark not-spam");
         }
-        self.status_message = Some(format!(
-            "Trained as {}",
-            if is_spam { "spam" } else { "not-spam (ham)" }
-        ));
+        self.status_message = Some(
+            format!(
+                "Trained as {}",
+                if is_spam { "spam" } else { "not-spam (ham)" }
+            )
+            .into(),
+        );
         ViewAction::Continue
     }
 
     fn expire_now(&mut self) -> ViewAction {
         if !self.can_expire_now {
-            self.status_message =
-                Some("Expire is only available in the deleted folder".to_string());
+            self.status_message = Some("Expire is only available in the deleted folder".into());
             return ViewAction::Continue;
         }
 
@@ -850,7 +858,7 @@ impl EmailView {
         match send_result {
             Ok(()) => ViewAction::Pop,
             Err(e) => {
-                self.status_message = Some(format!("Expire failed: {}", e));
+                self.status_message = Some(format!("Expire failed: {}", e).into());
                 ViewAction::Continue
             }
         }
@@ -1040,11 +1048,11 @@ impl View for EmailView {
             keys,
             entry: None,
             body: self.body(),
-            status: self.status(),
+            status: self.status().into(),
         }
     }
 
-    fn handle_key(&mut self, key: Key, page: usize) -> ViewAction {
+    fn handle_key_in(&mut self, _admission: &td_alloc::Alloc, key: Key, page: usize) -> ViewAction {
         if self.attachment_picking {
             let last = self.attachment_count().saturating_sub(1);
             self.attachment_cursor = self.attachment_cursor.min(last);
@@ -1112,7 +1120,7 @@ impl View for EmailView {
                     self.open_url(self.url_cursor);
                 }
                 _ => {
-                    self.status_message = Some("Cancelled".to_string());
+                    self.status_message = Some("Cancelled".into());
                 }
             }
             return ViewAction::Continue;
@@ -1169,8 +1177,7 @@ impl View for EmailView {
                     .get_mut()
                     .is_some_and(|page| page.step_link(c == 'l'));
                 if !stepped {
-                    self.status_message =
-                        td_alloc::format(format_args!("No link on this page")).ok();
+                    self.status_message = Some("No link on this page".into());
                 }
                 ViewAction::Continue
             }
@@ -1217,7 +1224,7 @@ impl View for EmailView {
                 let _ = self.cmd_tx.send(BackendCommand::GetEmailRaw {
                     id: self.email_id.clone(),
                 });
-                self.status_message = Some("Preparing forward (attachment)...".to_string());
+                self.status_message = Some("Preparing forward (attachment)...".into());
                 ViewAction::Continue
             }
             Key::Char('f') => {
@@ -1243,7 +1250,7 @@ impl View for EmailView {
                     }) {
                         self.pending_write_ops.remove(&op_id);
                         self.set_flagged(old_flagged);
-                        self.status_message = Some(format!("Flag update failed: {}", e));
+                        self.status_message = Some(format!("Flag update failed: {}", e).into());
                     }
                 }
                 ViewAction::Continue
@@ -1272,7 +1279,8 @@ impl View for EmailView {
                     if let Err(e) = send_result {
                         self.pending_write_ops.remove(&op_id);
                         self.set_seen(old_seen);
-                        self.status_message = Some(format!("Read state update failed: {}", e));
+                        self.status_message =
+                            Some(format!("Read state update failed: {}", e).into());
                     }
                 }
                 ViewAction::Continue
@@ -1293,7 +1301,7 @@ impl View for EmailView {
                     origin: "email_view".to_string(),
                     id: self.email_id.clone(),
                 });
-                self.status_message = Some("Scoring message...".to_string());
+                self.status_message = Some("Scoring message...".into());
                 ViewAction::Continue
             }
             Key::Char('m') => {
@@ -1306,7 +1314,7 @@ impl View for EmailView {
             Key::Char('A') => {
                 let count = self.attachment_count();
                 if count == 0 {
-                    self.status_message = Some("No attachments".to_string());
+                    self.status_message = Some("No attachments".into());
                 } else {
                     self.attachment_picking = true;
                     self.attachment_cursor = 0;
@@ -1325,7 +1333,7 @@ impl View for EmailView {
                         self.rerender_text();
                     } else {
                         self.raw_headers_loading = true;
-                        self.status_message = Some("Loading raw headers...".to_string());
+                        self.status_message = Some("Loading raw headers...".into());
                         let _ = self.cmd_tx.send(BackendCommand::GetEmailRawHeaders {
                             id: self.email_id.clone(),
                         });
@@ -1358,7 +1366,7 @@ impl View for EmailView {
                         "Showing plain text body"
                     }
                 };
-                self.status_message = Some(shown.to_string());
+                self.status_message = Some(shown.into());
                 self.rerender_text();
                 // A message's HTML first shown here asks for its pictures.
                 self.ask_pictures();
@@ -1368,30 +1376,34 @@ impl View for EmailView {
                 if self.shows_attached() {
                     self.show_pictures = !self.show_pictures;
                     self.page.clear();
-                    self.status_message = td_alloc::string(if self.show_pictures {
-                        "Showing the attachments' pictures"
-                    } else {
-                        "Hiding the attachments' pictures"
-                    })
-                    .ok();
+                    self.status_message = Some(
+                        (if self.show_pictures {
+                            "Showing the attachments' pictures"
+                        } else {
+                            "Hiding the attachments' pictures"
+                        })
+                        .into(),
+                    );
                 } else {
-                    self.status_message =
-                        td_alloc::string("No pictures among the attachments").ok();
+                    self.status_message = Some("No pictures among the attachments".into());
                 }
                 ViewAction::Continue
             }
             Key::Char('b') => {
                 if self.urls.is_empty() {
-                    self.status_message = Some("No URLs in this message".to_string());
+                    self.status_message = Some("No URLs in this message".into());
                 } else if self.urls.len() == 1 {
                     self.open_url(0);
                 } else {
                     self.url_picking = true;
                     self.url_cursor = 0;
-                    self.status_message = Some(format!(
-                        "Open URL [1-{}] or n/p to navigate, RET to open:",
-                        self.urls.len()
-                    ));
+                    self.status_message = Some(
+                        format!(
+                            "Open URL [1-{}] or n/p to navigate, RET to open:",
+                            self.urls.len()
+                        )
+                        .into(),
+                    );
                 }
                 ViewAction::Continue
             }
@@ -1633,7 +1645,8 @@ impl View for EmailView {
                             EmailMutationAction::Move => "Move",
                             EmailMutationAction::Destroy => "Expire",
                         };
-                        self.status_message = Some(format!("{} failed: {}", action_label, e));
+                        self.status_message =
+                            Some(format!("{} failed: {}", action_label, e).into());
                     }
                     true
                 } else {
@@ -1643,7 +1656,7 @@ impl View for EmailView {
             BackendResponse::AttachmentDownloaded { name, result } => {
                 match result {
                     Ok(path) => {
-                        self.status_message = Some(format!("Saved: {}", path.display()));
+                        self.status_message = Some(format!("Saved: {}", path.display()).into());
                         // Try to open with xdg-open / open
                         let opener = std::env::var("OPENER").unwrap_or_else(|_| {
                             if cfg!(target_os = "macos") {
@@ -1662,12 +1675,12 @@ impl View for EmailView {
                             Ok(child) => crate::ui::reap_in_background(child),
                             Err(e) => {
                                 self.status_message =
-                                    Some(format!("Saved {} (could not open: {})", name, e));
+                                    Some(format!("Saved {} (could not open: {})", name, e).into());
                             }
                         }
                     }
                     Err(e) => {
-                        self.status_message = Some(format!("Download failed: {}", e));
+                        self.status_message = Some(format!("Download failed: {}", e).into());
                     }
                 }
                 true
@@ -1678,7 +1691,8 @@ impl View for EmailView {
                         self.raw_headers_cache.insert(id.clone(), headers.clone());
                     }
                     Err(e) => {
-                        self.status_message = Some(format!("Failed to load raw headers: {}", e));
+                        self.status_message =
+                            Some(format!("Failed to load raw headers: {}", e).into());
                     }
                 }
                 if self.raw_headers_cache.contains_key(&self.email_id) {
@@ -1691,12 +1705,15 @@ impl View for EmailView {
                 true
             }
             BackendResponse::MessageClassified { id, result } if *id == self.email_id => {
-                self.status_message = Some(match result {
-                    Ok((score, verdict)) => {
-                        format!("Spam score: {:.3} -> {}", score, verdict)
-                    }
-                    Err(e) => format!("Classify failed: {}", e),
-                });
+                self.status_message = Some(
+                    (match result {
+                        Ok((score, verdict)) => {
+                            format!("Spam score: {:.3} -> {}", score, verdict)
+                        }
+                        Err(e) => format!("Classify failed: {}", e),
+                    })
+                    .into(),
+                );
                 true
             }
             _ => false,
@@ -2699,8 +2716,16 @@ mod tests {
         assert_eq!(view.status_message, None);
         let mut bare = parts_view(None, Some("<p>no link here"));
         assert!(held(&mut bare));
-        bare.handle_key(Key::Char('L'), 10);
-        assert_eq!(bare.status_message.as_deref(), Some("No link on this page"));
+        td_alloc::with_reservation_limit(0, || {
+            let admission = td_alloc::Alloc::new(0);
+            bare.handle_key_in(&admission, Key::Char('L'), 10);
+            assert_eq!(bare.status_message.as_deref(), Some("No link on this page"));
+            bare.handle_key_in(&admission, Key::Char('i'), 10);
+            assert_eq!(
+                bare.status_message.as_deref(),
+                Some("No pictures among the attachments")
+            );
+        });
     }
 
     /// A message with a plain part is shown as it, and `h` shows its

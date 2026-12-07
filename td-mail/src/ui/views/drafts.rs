@@ -339,11 +339,11 @@ impl View for DraftsView {
             keys: KEYS,
             entry: None,
             body,
-            status,
+            status: status.into(),
         }
     }
 
-    fn handle_key(&mut self, key: Key, page: usize) -> ViewAction {
+    fn handle_key_in(&mut self, _admission: &td_alloc::Alloc, key: Key, page: usize) -> ViewAction {
         self.status = None;
         match key {
             Key::Char('q') | Key::Escape => ViewAction::Pop,
@@ -456,11 +456,16 @@ impl View for SentView {
                 key: self.key.clone(),
                 text: Box::new(|columns| wrap_text(&self.text, columns)),
             },
-            status: "Sent, as retired | q:back j/k:scroll".to_string(),
+            status: "Sent, as retired | q:back j/k:scroll".into(),
         }
     }
 
-    fn handle_key(&mut self, key: Key, _page: usize) -> ViewAction {
+    fn handle_key_in(
+        &mut self,
+        _admission: &td_alloc::Alloc,
+        key: Key,
+        _page: usize,
+    ) -> ViewAction {
         if let Some(scroll) = text_scroll(key) {
             return ViewAction::Scroll(scroll);
         }

@@ -116,7 +116,7 @@ pub struct Scene<'a> {
     pub keys: &'static [Key],
     pub entry: Option<Entry<'a>>,
     pub body: Body<'a>,
-    pub status: String,
+    pub status: std::borrow::Cow<'a, str>,
 }
 
 /// How a view moves the pane its text is shown in.
@@ -185,7 +185,12 @@ pub trait View {
     fn scene(&self) -> Scene<'_>;
     /// A key, a press on a row or the wheel's travel; `page` is the rows
     /// the body shows, which the page keys move by.
-    fn handle_key(&mut self, key: Key, page: usize) -> ViewAction;
+    fn handle_key_in(&mut self, admission: &td_alloc::Alloc, key: Key, page: usize) -> ViewAction;
+    #[cfg(test)]
+    fn handle_key(&mut self, key: Key, page: usize) -> ViewAction {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        self.handle_key_in(&admission, key, page)
+    }
     /// The view's keys, which the key list shows first.
     fn keys(&self) -> Option<&'static crate::keybindings::Table> {
         None
@@ -293,7 +298,7 @@ pub trait View {
     }
     /// Opens the folder `id` as the view's own open would, for the
     /// account tree; none from a view that lists no folders.
-    fn open_folder(&mut self, _id: &str) -> Option<ViewAction> {
+    fn open_folder(&mut self, _admission: &td_alloc::Alloc, _id: &str) -> Option<ViewAction> {
         None
     }
     /// Whether the view is waiting on the backend for what it holds, so
@@ -339,10 +344,15 @@ impl ViewStack {
         }
     }
 
-    pub fn handle_key(&mut self, key: Key, page: usize) -> Option<ViewAction> {
+    pub fn handle_key(
+        &mut self,
+        admission: &td_alloc::Alloc,
+        key: Key,
+        page: usize,
+    ) -> Option<ViewAction> {
         self.slots
             .last_mut()
-            .map(|slot| slot.view.handle_key(key, page))
+            .map(|slot| slot.view.handle_key_in(admission, key, page))
     }
 
     /// Route the account at `account`'s response to every view bound to

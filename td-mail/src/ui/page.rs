@@ -301,32 +301,41 @@ const HOST_SHOWN: usize = 32;
 /// `target`, an absolute URL in printable ASCII, as the status row shows
 /// it: its host, port included, cut to its end past `HOST_SHOWN`, so a
 /// long host cannot push its own end off the row.
-fn shown_target(target: &str) -> Option<String> {
+fn shown_target(admission: &Budget, target: String) -> Option<String> {
     let after = target.find("://")? + 3;
     let rest = target.get(after..)?;
     let end = rest.find(['/', '?']).unwrap_or(rest.len());
     let host = rest.get(..end)?;
     if host.len() <= HOST_SHOWN {
-        return td_alloc::format(format_args!("{target}")).ok();
+        return Some(target);
     }
     let tail = host.len() - (HOST_SHOWN - 1);
-    td_alloc::format(format_args!(
-        "{}\u{2026}{}{}",
-        target.get(..after)?,
-        host.get(tail..)?,
-        rest.get(end..)?,
-    ))
+    td_alloc::format_in(
+        admission,
+        format_args!(
+            "{}…{}{}",
+            target.get(..after)?,
+            host.get(tail..)?,
+            rest.get(end..)?
+        ),
+    )
     .ok()
 }
 
 /// What a link resolved to: an `http` or `https` URL and its fragment, or
 /// why it is not opened.
-fn fetched(reference: td_url::Reference) -> Result<(td_url::Url, Option<String>), String> {
+fn fetched(
+    admission: &Budget,
+    reference: td_url::Reference,
+) -> Result<(td_url::Url, Option<String>), std::borrow::Cow<'static, str>> {
     match reference {
         td_url::Reference::Fetch { url, fragment } => Ok((url, fragment)),
-        td_url::Reference::Other { scheme } => {
-            Err(td_alloc::format(format_args!("a {scheme} link")).unwrap_or_default())
-        }
+        td_url::Reference::Other { scheme } => Err(td_alloc::format_in(
+            admission,
+            format_args!("a {scheme} link"),
+        )
+        .map(std::borrow::Cow::Owned)
+        .unwrap_or(std::borrow::Cow::Borrowed("no memory for the link"))),
     }
 }
 
@@ -639,23 +648,29 @@ impl Paged {
     /// What the status row says of how the page was made, when it was not
     /// made whole: its styles left out, laid out as its text, refused, or
     /// its HTML cut at the input limit.
-    pub fn note(&self) -> Option<String> {
+    pub fn note(&self) -> Option<std::borrow::Cow<'static, str>> {
+        let cut = crate::compose::HTML_LIMITS.input >> 10;
+        let notice = |args: std::fmt::Arguments<'_>, fallback: &'static str| {
+            td_alloc::format_in(&self.budget, args)
+                .map(std::borrow::Cow::Owned)
+                .unwrap_or(std::borrow::Cow::Borrowed(fallback))
+        };
         if self.text {
-            let cut = crate::compose::HTML_LIMITS.input >> 10;
             // td-page's cut of the text, when it cut it, is the earlier.
-            return match (self.refused, self.page.notes.shown.is_some(), self.cut) {
-                (Some(limit), _, _) => td_alloc::format(format_args!(
-                    "Message past td-mail's limits ({limit}); i: text"
-                ))
-                .ok(),
-                (None, true, _) => {
-                    td_alloc::string("Message cut where td-page lays text; i: text").ok()
-                }
-                (None, false, true) => {
-                    td_alloc::format(format_args!("Message past {cut} KiB not shown; i: text")).ok()
-                }
-                (None, false, false) => None,
-            };
+            return Some(
+                match (self.refused, self.page.notes.shown.is_some(), self.cut) {
+                    (Some(limit), _, _) => notice(
+                        format_args!("Message past td-mail's limits ({limit}); i: text"),
+                        "Message past td-mail's limits; i: text",
+                    ),
+                    (None, true, _) => "Message cut where td-page lays text; i: text".into(),
+                    (None, false, true) => notice(
+                        format_args!("Message past {cut} KiB not shown; i: text"),
+                        "Message cut; i: text",
+                    ),
+                    (None, false, false) => return None,
+                },
+            );
         }
         let notes = self.page.notes;
         let rung = if let Some(limit) = self.refused {
@@ -665,20 +680,18 @@ impl Paged {
         } else {
             notes.styles.map(|limit| ("HTML without its styles", limit))
         };
-        let cut = crate::compose::HTML_LIMITS.input >> 10;
-        match (rung, self.cut) {
-            (None, false) => None,
-            (None, true) => {
-                td_alloc::format(format_args!("HTML past {cut} KiB not shown; h: text")).ok()
-            }
-            (Some((what, limit)), false) => {
-                td_alloc::format(format_args!("{what} ({limit}); h: text")).ok()
-            }
-            (Some((what, limit)), true) => td_alloc::format(format_args!(
-                "{what} ({limit}), past {cut} KiB not shown; h: text"
-            ))
-            .ok(),
-        }
+        Some(match (rung, self.cut) {
+            (None, false) => return None,
+            (None, true) => notice(
+                format_args!("HTML past {cut} KiB not shown; h: text"),
+                "HTML cut; h: text",
+            ),
+            (Some((what, limit)), false) => notice(format_args!("{what} ({limit}); h: text"), what),
+            (Some((what, limit)), true) => notice(
+                format_args!("{what} ({limit}), past {cut} KiB not shown; h: text"),
+                what,
+            ),
+        })
     }
 
     /// The lines the body shows, which the page keys move by.
@@ -906,27 +919,43 @@ impl Paged {
 
     /// Opens link `at` in `browser` (`td_ui::open::url`): what the status
     /// row says of it.
-    pub fn open(&self, at: usize, browser: Option<&str>) -> Option<String> {
-        let said = match self.target(at) {
+    pub fn open(&self, at: usize, browser: Option<&str>) -> Option<std::borrow::Cow<'static, str>> {
+        use std::borrow::Cow;
+        Some(match self.target(at) {
             Ok(target) => match td_ui::open::url(&target, browser) {
-                Ok(program) => td_alloc::format(format_args!("opened {target} with {program}")),
-                Err(why) => td_alloc::format(format_args!("link not opened: {why}")),
+                Ok(program) => td_alloc::format_in(
+                    &self.budget,
+                    format_args!("opened {target} with {program}"),
+                )
+                .map(Cow::Owned)
+                .unwrap_or(Cow::Borrowed("link opened")),
+                Err(why) => {
+                    td_alloc::format_in(&self.budget, format_args!("link not opened: {why}"))
+                        .map(Cow::Owned)
+                        .unwrap_or(Cow::Borrowed("link not opened"))
+                }
             },
-            Err(why) => td_alloc::format(format_args!("link not opened: {why}")),
-        };
-        said.ok()
+            Err(why) => td_alloc::format_in(&self.budget, format_args!("link not opened: {why}"))
+                .map(Cow::Owned)
+                .unwrap_or(why),
+        })
     }
 
     /// Opens the link the status row names, as `open`: Return's. None
     /// when it names none.
-    pub fn open_shown(&self, browser: Option<&str>) -> Option<String> {
+    pub fn open_shown(&self, browser: Option<&str>) -> Option<std::borrow::Cow<'static, str>> {
         self.open(self.shown_link()?, browser)
     }
 
     /// A press at a window point: the link under it opened, as `open`,
     /// when it is the one the status row names; another link is named
     /// first and opened by the next press. None off every link.
-    pub fn press(&mut self, x: i64, y: i64, browser: Option<&str>) -> Option<String> {
+    pub fn press(
+        &mut self,
+        x: i64,
+        y: i64,
+        browser: Option<&str>,
+    ) -> Option<std::borrow::Cow<'static, str>> {
         let at = self.link_at(x, y)?;
         if self.shown_link() == Some(at) {
             return self.open(at, browser);
@@ -935,17 +964,22 @@ impl Paged {
         self.stepped = false;
         self.named = true;
         self.hover = Some(at);
-        td_alloc::format(format_args!("press again to open it")).ok()
+        Some("press again to open it".into())
     }
 
     /// What the status row says of the link under the pointer, else the
     /// focused one: where it goes, a long host cut in its middle, or why
     /// it does not.
-    pub fn link_note(&self) -> Option<String> {
-        match self.target(self.shown_link()?) {
-            Ok(target) => shown_target(&target),
-            Err(why) => td_alloc::format(format_args!("not opened: {why}")).ok(),
-        }
+    pub fn link_note(&self) -> Option<std::borrow::Cow<'static, str>> {
+        use std::borrow::Cow;
+        Some(match self.target(self.shown_link()?) {
+            Ok(target) => shown_target(&self.budget, target)
+                .map(Cow::Owned)
+                .unwrap_or(Cow::Borrowed("no memory for the link")),
+            Err(why) => td_alloc::format_in(&self.budget, format_args!("not opened: {why}"))
+                .map(Cow::Owned)
+                .unwrap_or(why),
+        })
     }
 
     /// The link the pointer is over, else the focused one.
@@ -959,7 +993,7 @@ impl Paged {
     /// ASCII, its fragment kept when that is printable ASCII without a
     /// backslash too. A link relative to no base, `//host` included, of
     /// another scheme or one td-url refuses says why it is not opened.
-    pub fn target(&self, at: usize) -> Result<String, String> {
+    pub fn target(&self, at: usize) -> Result<String, std::borrow::Cow<'static, str>> {
         let laid = self.page.laid.as_deref().ok_or("no page is laid out")?;
         let &(node, _) = laid.links().get(at).ok_or("no such link")?;
         let tree = laid.tree();
@@ -968,12 +1002,12 @@ impl Paged {
             .base()
             .and_then(|base| td_url::Url::parse(base.trim()).ok());
         let (url, fragment) = match base {
-            Some(base) => fetched(td_url::resolve(&base, href)?)?,
+            Some(base) => fetched(&self.budget, td_url::resolve(&base, href)?)?,
             None => {
                 let https = td_url::Url::parse(NO_BASE_HTTPS)?;
                 let http = td_url::Url::parse(NO_BASE_HTTP)?;
-                let (url, fragment) = fetched(td_url::resolve(&https, href)?)?;
-                let (other, _) = fetched(td_url::resolve(&http, href)?)?;
+                let (url, fragment) = fetched(&self.budget, td_url::resolve(&https, href)?)?;
+                let (other, _) = fetched(&self.budget, td_url::resolve(&http, href)?)?;
                 if url.https != other.https {
                     return Err("a link relative to the message, which names no base".into());
                 }
@@ -981,11 +1015,20 @@ impl Paged {
             }
         };
         let fragment = fragment.filter(|f| f.bytes().all(|b| b.is_ascii_graphic() && b != b'\\'));
-        match fragment {
-            Some(fragment) => td_alloc::format(format_args!("{}#{fragment}", url.text()))
-                .map_err(|_| "no memory for the link".into()),
-            None => Ok(url.text()),
+        let (hash, fragment) = fragment.as_deref().map_or(("", ""), |value| ("#", value));
+        let parts = [url.origin(), url.path_and_query(), hash, fragment];
+        let size = parts
+            .iter()
+            .try_fold(0usize, |n, part| n.checked_add(part.len()))
+            .ok_or("no memory for the link")?;
+        let mut target = String::new();
+        td_alloc::reserve_string_in(&self.budget, &mut target, size)
+            .map_err(|_| "no memory for the link")?;
+        for part in parts {
+            td_alloc::push_str_in(&self.budget, &mut target, part)
+                .map_err(|_| "no memory for the link")?;
         }
+        Ok(target)
     }
 
     /// The body painted: paper, the head, the rule, the page, and below
@@ -1664,18 +1707,19 @@ impl Held {
     }
 
     /// What the status row says of the pages.
-    pub fn note(&self) -> Option<String> {
+    pub fn note(&self) -> Option<std::borrow::Cow<'static, str>> {
+        use std::borrow::Cow;
         match &self.paged {
             Some(paged) => paged.note(),
             None if self.asked.is_some() && self.text => {
-                td_alloc::string("Laying out the message").ok()
+                Some(Cow::Borrowed("Laying out the message"))
             }
-            None if self.asked.is_some() => td_alloc::string("Laying out the HTML").ok(),
+            None if self.asked.is_some() => Some(Cow::Borrowed("Laying out the HTML")),
             None if self.refused.is_some() && self.text => {
-                td_alloc::string("Message could not be laid out; i: text").ok()
+                Some(Cow::Borrowed("Message could not be laid out; i: text"))
             }
             None if self.refused.is_some() => {
-                td_alloc::format(format_args!("HTML could not be laid out; h: text")).ok()
+                Some(Cow::Borrowed("HTML could not be laid out; h: text"))
             }
             None => None,
         }
@@ -3215,6 +3259,48 @@ mod tests {
         );
         assert!(target("<a href='https://\u{e9}.example/'>x</a>").is_err());
         assert!(target("<a>no target</a>").is_err());
+    }
+
+    #[test]
+    fn naming_a_page_link_uses_its_page_allowance() {
+        let root = Budget::with_reservation_limit(BUDGET, 4096).unwrap();
+        let mut held = Held::default();
+        td_alloc::with_reservation_limit(0, || {
+            held.show_within(
+                "m",
+                "Subject: preview",
+                Content::Html("<a href='https://example.test/a#part'>one</a><p><a href='mailto:m@example.test'>mail</a>"),
+                BODY,
+                Scale::default(),
+                None,
+                || root.try_clone().ok(),
+                None,
+                false,
+            );
+            held.settle();
+            let page = held.get_mut().unwrap();
+            assert!(page.budget.ptr_eq(&root));
+            assert!(page.step_link(true));
+            assert_eq!(
+                page.link_note().as_deref(),
+                Some("https://example.test/a#part")
+            );
+            while td_alloc::Reservations::admit_allocation(&root).is_ok() {}
+            assert_eq!(page.target(0).unwrap_err(), "no memory for the link");
+            assert_eq!(page.link_note().as_deref(), Some("no memory for the link"));
+            let at = point_on(page, 1).unwrap();
+            assert_eq!(
+                page.press(at.0, at.1, None).as_deref(),
+                Some("press again to open it")
+            );
+            assert_eq!(page.target(1).unwrap_err(), "no memory for the link");
+            assert_eq!(
+                page.press(at.0, at.1, None).as_deref(),
+                Some("no memory for the link")
+            );
+            page.cut = true;
+            assert!(page.note().unwrap().contains("HTML cut"));
+        });
     }
 
     /// l and L step the focus through the page's links in order and round,

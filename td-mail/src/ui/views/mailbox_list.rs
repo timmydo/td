@@ -663,7 +663,7 @@ impl MailboxListView {
 impl View for MailboxListView {
     /// The cursor put on the folder and opened as Return opens it; none
     /// when the list does not hold it.
-    fn open_folder(&mut self, id: &str) -> Option<ViewAction> {
+    fn open_folder(&mut self, admission: &td_alloc::Alloc, id: &str) -> Option<ViewAction> {
         self.cursor = self.mailboxes.iter().position(|m| m.id == id)?;
         // A name being typed or a delete being asked is left, unconfirmed,
         // so the Return opens the folder and confirms nothing.
@@ -671,7 +671,7 @@ impl View for MailboxListView {
         self.create_input.clear();
         self.delete_confirm_mode = false;
         self.setup_step = None;
-        Some(self.handle_key(Key::Enter, 0))
+        Some(self.handle_key_in(admission, Key::Enter, 0))
     }
 
     fn keys(&self) -> Option<&'static crate::keybindings::Table> {
@@ -730,11 +730,11 @@ impl View for MailboxListView {
                 }),
             },
             body,
-            status: self.status_line(),
+            status: self.status_line().into(),
         }
     }
 
-    fn handle_key(&mut self, key: Key, page: usize) -> ViewAction {
+    fn handle_key_in(&mut self, _admission: &td_alloc::Alloc, key: Key, page: usize) -> ViewAction {
         if let Some(step) = self.setup_step {
             return self.setup_key(step, key);
         }

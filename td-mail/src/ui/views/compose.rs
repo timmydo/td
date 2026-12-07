@@ -348,14 +348,19 @@ impl View for ComposeView {
                 text: Box::new(|| self.text.clone()),
                 focused: !self.asking,
             },
-            status: self.status.clone(),
+            status: self.status.as_str().into(),
         }
     }
 
     /// While the draft is edited every chord is the pane's, so a key
     /// here is the answer to the question, or nothing; while the
     /// backend has the draft, nothing.
-    fn handle_key(&mut self, key: Key, _page: usize) -> ViewAction {
+    fn handle_key_in(
+        &mut self,
+        _admission: &td_alloc::Alloc,
+        key: Key,
+        _page: usize,
+    ) -> ViewAction {
         if !self.asking {
             return ViewAction::Continue;
         }

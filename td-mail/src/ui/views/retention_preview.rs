@@ -45,11 +45,16 @@ impl View for RetentionPreviewView {
                 key: self.lines.first().cloned().unwrap_or_default(),
                 text: Box::new(|columns| wrap_text(&self.lines.join("\n"), columns)),
             },
-            status: "Preview | q/Esc/Enter:close j/k:scroll".to_string(),
+            status: "Preview | q/Esc/Enter:close j/k:scroll".into(),
         }
     }
 
-    fn handle_key(&mut self, key: Key, _page: usize) -> ViewAction {
+    fn handle_key_in(
+        &mut self,
+        _admission: &td_alloc::Alloc,
+        key: Key,
+        _page: usize,
+    ) -> ViewAction {
         if let Some(scroll) = text_scroll(key) {
             return ViewAction::Scroll(scroll);
         }

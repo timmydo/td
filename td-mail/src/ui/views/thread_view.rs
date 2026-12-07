@@ -409,11 +409,11 @@ impl View for ThreadView {
             keys: KEYS,
             entry: None,
             body,
-            status: self.status_line(),
+            status: self.status_line().into(),
         }
     }
 
-    fn handle_key(&mut self, key: Key, page: usize) -> ViewAction {
+    fn handle_key_in(&mut self, _admission: &td_alloc::Alloc, key: Key, page: usize) -> ViewAction {
         match key {
             Key::Char('q') => ViewAction::Pop,
             Key::Char('n') | Key::Char('j') | Key::Down => {

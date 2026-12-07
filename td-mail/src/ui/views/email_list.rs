@@ -746,11 +746,11 @@ impl View for EmailListView {
                 text: &self.search_input,
             }),
             body: self.body(),
-            status: self.status(),
+            status: self.status().into(),
         }
     }
 
-    fn handle_key(&mut self, key: Key, page: usize) -> ViewAction {
+    fn handle_key_in(&mut self, admission: &td_alloc::Alloc, key: Key, page: usize) -> ViewAction {
         // Search mode: capture text input
         if self.search_mode {
             match key {
@@ -1059,7 +1059,7 @@ impl View for EmailListView {
                     self.move_source = self
                         .emails
                         .get(self.cursor)
-                        .and_then(|email| td_alloc::string(&email.id).ok());
+                        .and_then(|email| td_alloc::string_in(admission, &email.id).ok());
                     self.move_cursor = 0;
                 }
                 ViewAction::Continue
@@ -1846,8 +1846,12 @@ mod tests {
         let (mut view, cmd_rx) = make_view();
         view.cursor = 0;
 
-        // Enter move mode
-        view.handle_key(Key::Char('m'), 24);
+        // Refusal leaves the picker closed; only the caller's next allowance opens it.
+        td_alloc::with_reservation_limit(0, || {
+            view.handle_key_in(&td_alloc::Alloc::new(0), Key::Char('m'), 24);
+            assert!(view.move_source.is_none());
+            view.handle_key_in(&td_alloc::Alloc::new(1), Key::Char('m'), 24);
+        });
         assert!(view.move_source.is_some());
 
         // Select the second mailbox (Archive) and confirm

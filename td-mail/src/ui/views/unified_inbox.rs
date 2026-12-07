@@ -656,7 +656,7 @@ impl View for UnifiedInboxView {
             keys: KEYS,
             entry: None,
             body,
-            status,
+            status: status.into(),
         }
     }
 
@@ -664,7 +664,7 @@ impl View for UnifiedInboxView {
         Some(&crate::keybindings::UNIFIED_INBOX)
     }
 
-    fn handle_key(&mut self, key: Key, page: usize) -> ViewAction {
+    fn handle_key_in(&mut self, _admission: &td_alloc::Alloc, key: Key, page: usize) -> ViewAction {
         self.status_message = None;
         let last = self.rows.len().saturating_sub(1);
         match key {
