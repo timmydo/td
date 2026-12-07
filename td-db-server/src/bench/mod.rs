@@ -47,7 +47,7 @@ groups: node checksum trigram commit recovery mta all
   --dir     where the stores go, in a fresh directory removed at the
             end (default .); a full run needs about 600 MiB free there
   --server  the td-db-server binary (default the one beside this)
-A full run takes about 40 minutes, most of it the `mta` load of
+A full run takes about 15 minutes, most of it the `mta` load of
 33,000 trigram-indexed rows. Its server serves 260 connections in
 about 630 MiB of data segment, inside run-capped's 1 GiB.
 ";

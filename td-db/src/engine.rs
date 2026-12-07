@@ -478,8 +478,6 @@ fn reclaims(ov: &Overlay, blobs: &[BlobChange]) -> bool {
 
 /// What one run of a transaction's program has spent and holds.
 struct RunState {
-    /// The first pass: the deadline and the storage reads bind.
-    first: bool,
     now_ms: u64,
     /// The sequence the transaction commits at if it commits.
     commit_seq: u64,
@@ -504,7 +502,6 @@ struct RunState {
 impl RunState {
     fn new() -> Self {
         Self {
-            first: false,
             now_ms: 0,
             commit_seq: 0,
             deadline_ns: u64::MAX,
@@ -1319,8 +1316,9 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 if t.expires_ms < now {
                     return Ok(Admit::Answer(Outcome::Aborted(Abort::Expired)));
                 }
-                // Dropped unapplied: its program never runs.
-                if self.db.clock().monotonic_ns() >= t.deadline_ns {
+                // Dropped unapplied: its program never runs. No deadline
+                // reads no clock, as in `enter`.
+                if t.deadline_ns != u64::MAX && self.db.clock().monotonic_ns() >= t.deadline_ns {
                     return Ok(Admit::Answer(Outcome::Aborted(Abort::Deadline { call: 0 })));
                 }
                 // No room for even its fixed record: refused unrun.
@@ -1546,7 +1544,6 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             c.id = 0;
         }
         self.run = RunState {
-            first,
             now_ms: now,
             commit_seq: seq,
             deadline_ns: if first { t.deadline_ns } else { u64::MAX },
@@ -3385,7 +3382,11 @@ impl<S: Storage + Copy, C: Clock> Engine<'_, S, C> {
         if let Some(s) = self.run.stop {
             return Err(s);
         }
-        if self.run.first && self.db.clock().monotonic_ns() >= self.run.deadline_ns {
+        // No deadline (the writer's own programs, a re-run): no clock
+        // read, which costs a system call on some clock sources.
+        if self.run.deadline_ns != u64::MAX
+            && self.db.clock().monotonic_ns() >= self.run.deadline_ns
+        {
             return Err(self.halt(Stop::Abort(Abort::Deadline {
                 call: self.run.call,
             })));
@@ -11071,6 +11072,139 @@ mod tests {
         assert_eq!(e.commit_seq(), before);
         assert_eq!(rows(&e, 16).get(&b"slow"[..]), None);
         check_structure(&e);
+    }
+
+    /// A clock that counts its monotonic reads.
+    struct Counted<'c> {
+        clock: &'c SimClock,
+        reads: AtomicU64,
+    }
+
+    impl Clock for Counted<'_> {
+        fn wall_ms(&self) -> i64 {
+            self.clock.wall_ms()
+        }
+
+        fn monotonic_ns(&self) -> u64 {
+            self.reads.fetch_add(1, SeqCst);
+            self.clock.monotonic_ns()
+        }
+    }
+
+    /// A transaction with a deadline reads the clock at each call; one
+    /// without, as the writer's own merge and vacuum steps run, reads
+    /// it at none.
+    #[test]
+    fn only_a_deadline_reads_the_clock_per_call() {
+        let s = sim(89);
+        let sc = SimClock::new(1);
+        let clock = Counted {
+            clock: &sc,
+            reads: AtomicU64::new(0),
+        };
+        let db = Db::new(
+            Cache::small(&s, FRAMES).unwrap(),
+            &clock,
+            &DbConfig::default(),
+        )
+        .unwrap();
+        let mut e = Engine::create(&db, &options(16 << 20)).unwrap();
+        let new = Ops {
+            ops: &[Op::TreeNew { tree: 16, kind: 0 }],
+            ..Ops::EMPTY
+        };
+        let one = |e: &mut Engine<'_, &SimStorage, &Counted<'_>>, deadline_ns: u64| {
+            let gets = Prog(|tx: &mut Tx<'_>| {
+                for _ in 0..1_000 {
+                    tx.get(16, b"a", |_| ())?;
+                }
+                tx.put(Write::Row, 16, b"a", b"1")
+            });
+            let t = TxnRequest {
+                deadline_ns,
+                program: &gets,
+                ..plain(e)
+            };
+            let before = clock.reads.load(SeqCst);
+            let o = e.run_group(&[Request::Txn(t)]).unwrap().results()[0];
+            (o, clock.reads.load(SeqCst) - before)
+        };
+        let t = TxnRequest {
+            program: &new,
+            ..plain(&e)
+        };
+        e.run_group(&[Request::Txn(t)]).unwrap();
+        let (o, reads) = one(&mut e, u64::MAX);
+        assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+        assert!(reads < 8, "{reads} clock reads without a deadline");
+        let (o, reads) = one(&mut e, sc.monotonic_ns() + 1_000_000_000);
+        assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+        assert!(reads > 1_000, "{reads} clock reads under a deadline");
+    }
+
+    /// A discarded group's member runs again without its deadline: it
+    /// commits though the clock passed its deadline meanwhile, and its
+    /// second pass reads no clock per call.
+    #[test]
+    fn a_rerun_member_drops_its_deadline() {
+        let s = sim(90);
+        let sc = SimClock::new(1);
+        let clock = Counted {
+            clock: &sc,
+            reads: AtomicU64::new(0),
+        };
+        let db = Db::new(
+            Cache::small(&s, MIN_ENGINE_FRAMES).unwrap(),
+            &clock,
+            &DbConfig::default(),
+        )
+        .unwrap();
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let new = Ops {
+            ops: &[Op::TreeNew { tree: 16, kind: 0 }],
+            ..Ops::EMPTY
+        };
+        let t = TxnRequest {
+            program: &new,
+            ..plain(&e)
+        };
+        e.run_group(&[Request::Txn(t)]).unwrap();
+        let gets = Prog(|tx: &mut Tx<'_>| {
+            for _ in 0..1_000 {
+                tx.get(16, b"a", |_| ())?;
+            }
+            tx.put(Write::Row, 16, b"a", b"1")
+        });
+        // Passes the first member's deadline, then outgrows the cache:
+        // the group is discarded and its members run again.
+        let keys: Vec<[u8; 4]> = (0..600u32).map(u32::to_be_bytes).collect();
+        let value = [2u8; 900];
+        let huge = Prog(|tx: &mut Tx<'_>| {
+            sc.advance_ms(1_000);
+            for k in &keys {
+                tx.put(Write::Row, 16, k, &value)?;
+            }
+            Ok(())
+        });
+        let a = TxnRequest {
+            deadline_ns: sc.monotonic_ns() + 1_000_000,
+            program: &gets,
+            ..plain(&e)
+        };
+        let b = TxnRequest {
+            program: &huge,
+            ..plain(&e)
+        };
+        let discards = e.discards;
+        let before = clock.reads.load(SeqCst);
+        let o = e.run_group(&[Request::Txn(a), Request::Txn(b)]).unwrap();
+        let reads = clock.reads.load(SeqCst) - before;
+        assert_eq!(e.discards - discards, 1);
+        let r = o.results();
+        assert!(matches!(r[0], Outcome::Committed(_)), "{:?}", r[0]);
+        assert!(matches!(r[1], Outcome::Rejected(_)), "{:?}", r[1]);
+        // The first pass's 1,001 calls; none again on the second.
+        assert!((1_000..1_100).contains(&reads), "{reads} clock reads");
     }
 
     /// The 257th cache miss of a transaction aborts it `Budget` unread;

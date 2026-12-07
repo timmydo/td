@@ -1372,7 +1372,11 @@ writer stalls every commit, so the 257th aborts before it reads; the
 pages loaded stay cached and a retry proceeds. A transaction whose
 deadline, on the monotonic clock, passed in the queue is dropped unrun
 (`Deadline`, call 0); one passing while it runs aborts `Deadline` at its
-next call.
+next call. Each call of a transaction with a deadline reads the clock
+for it; one without (`u64::MAX`: the writer's merge, vacuum and build
+steps, the admin's requests, a discarded group's members run again)
+reads it at none, since on some clock sources a read is a system call
+and a merge step makes some 65,000 calls.
 
 ### Outcomes
 
@@ -4959,7 +4963,7 @@ of a result fails, 2 for a usage error. Stores live in a `td_fs::TempDir`
 under `--dir`, removed on return and on unwinding; the directory must
 be short enough for the server's longest socket path, its admin
 socket's (107 bytes). A full run
-takes about 40 minutes and 600 MiB of disk; the server's data segment
+takes about 15 minutes and 600 MiB of disk; the server's data segment
 peaked at 628 MiB with 260 connections, inside run-capped's 1 GiB. The
 gate runs `all --quick` once (`td-db-server/tests/bench.rs`, about 7 s
 in a debug build), checking that every case reports, never a timing;
@@ -4989,6 +4993,10 @@ store files no-copy-on-write, clock source `hpet` (a clock read
 recovery targets against 20 ms and 10 s alone and printed 6 met, 2
 missed; against the targets above all eight checks are met. It printed
 the load per row; the table gives it per transaction, 64 times that.
+The `commit` and `mta` rows are a second run of those two groups,
+2026-12-06, on base `ef17e9370` with a transaction without a deadline
+reading no clock per call (section 12), on the same host and clock
+source; it printed 5 met, 0 missed.
 
 | Case | n | median | p99 | note |
 |---|---|---|---|---|
@@ -5001,38 +5009,38 @@ the load per row; the table gives it per transaction, 64 times that.
 | intersect 88k:88k merge / gallop | 100 | 281 / 624 µs | 293 / 646 µs | `intersect` merges |
 | intersect 6k:88k merge / gallop | 100 | 166 / 80.7 µs | 176 / 90.2 µs | `intersect` merges (ratio 14) |
 | intersect 390:88k merge / gallop | 100 | 157 / 10.5 µs | 166 / 15.4 µs | `intersect` gallops |
-| commit, group of 1 | 1000 | 9.05 ms | 9.39 ms | sync 8.89 ms, 152 µs beside it |
-| commit, group of 64 | 300 | 11.5 ms | 14.9 ms | 5,582 txn/s; 2.60 ms beside the sync, 79 pages sealed |
-| device sync, 4 KiB `sync_data` | 1000 | 8.79 ms | 9.08 ms | p99.9 12.7 ms |
-| checkpoint, 2,760 pages | 30 | 50.0 ms | 88.3 ms | 431 MiB/s |
-| 16 puts, cached / scattered | 500 | 9.25 / 9.65 ms | 9.60 / 10.2 ms | 15.8 misses, 5.4 µs pread + 5.1 µs H128 each |
+| commit, group of 1 | 1000 | 8.96 ms | 11.3 ms | sync 8.81 ms, 150 µs beside it |
+| commit, group of 64 | 300 | 11.2 ms | 12.6 ms | 5,730 txn/s; 2.40 ms beside the sync, 79 pages sealed |
+| device sync, 4 KiB `sync_data` | 1000 | 8.98 ms | 9.27 ms | p99.9 17.7 ms |
+| checkpoint, 2,760 pages | 30 | 50.6 ms | 94.3 ms | 426 MiB/s |
+| 16 puts, cached / scattered | 500 | 9.38 / 9.78 ms | 12.2 / 11.6 ms | 15.8 misses, 5.4 µs pread + 5.3 µs H128 each |
 | recovery, scattered rows, 8 MiB | 1 | 1.19 s | | 6.7 MiB/s; 16.7 s for 128 MiB, under 17 s: met |
 | recovery, clustered rows, 32 MiB | 1 | 1.14 s | | 28.1 MiB/s; 4.36 s for 128 MiB, under 10 s: met |
 | recovery, large values, 32 MiB | 1 | 453 ms | | 71.2 MiB/s; 1.59 s for 128 MiB, under 10 s: met |
-| mta: load, a transaction of 64 indexed rows | 516 | 4.37 s | 4.97 s | mean 3.78 s; 33,000 rows in 1,950 s, 59.1 ms a row (17/s); 15,340 `Busy` retries |
-| mta: trigram merge step | | 135 ms mean | | 431 steps in the settle after the load |
-| mta: receive a 75 KiB message | 300 | 143 ms | 160 ms | its Txn 134 ms, behind merge steps |
-| mta: cached point query | 20000 | 37.8 µs | 52.0 µs | p99.9 81.2 µs |
-| mta: 128-row keyset page | 2000 | 491 µs | 541 µs | |
-| mta: body read, 8 × 64 KiB | 500 | 819 µs | 1.01 ms | 611 MiB/s |
-| mta: 256-row flag update | 300 | 12.5 ms | 13.0 ms | |
-| mta: route claim / heartbeat | 1000 | 9.33 / 9.05 ms | 19.1 / 18.8 ms | |
-| mta: search, 330 / 3,300 / 0 hits | 200 | 2.61 / 24.7 / 0.43 ms | 3.05 / 25.3 / 0.45 ms | 1 / 5 / 1 pages; under 20 / 25 / 20 ms: met |
-| mta: 256 readers' point queries | 1989838 | 1.02 ms | 2.93 ms | 198,962/s; 746,768 answered `Busy` |
-| mta: the steady writer beside them | 585 | 11.1 ms | 37.1 ms | |
-| mta: backup / export | 3 | 140 / 369 ms | | 822 / 96 MiB/s |
-| mta: memory after the readers | | 359 MiB resident | | 250 MiB charged of a 440 MiB ceiling |
+| mta: load, a transaction of 64 indexed rows | 516 | 1.10 s | 1.40 s | mean 994 ms; 33,000 rows in 513 s, 15.5 ms a row (64/s); 15,340 `Busy` retries |
+| mta: trigram merge step | | 37.1 ms mean | | 431 steps in the settle after the load |
+| mta: receive a 75 KiB message | 300 | 45.4 ms | 72.0 ms | its Txn 35.5 ms, behind merge steps |
+| mta: cached point query | 20000 | 37.9 µs | 51.9 µs | p99.9 87.7 µs |
+| mta: 128-row keyset page | 2000 | 493 µs | 580 µs | |
+| mta: body read, 8 × 64 KiB | 500 | 803 µs | 1.01 ms | 622 MiB/s |
+| mta: 256-row flag update | 300 | 12.1 ms | 16.7 ms | |
+| mta: route claim / heartbeat | 1000 | 9.47 / 9.19 ms | 18.2 / 14.6 ms | |
+| mta: search, 330 / 3,300 / 0 hits | 200 | 2.66 / 24.7 / 0.43 ms | 3.21 / 25.7 / 0.48 ms | 1 / 5 / 1 pages; under 20 / 25 / 20 ms: met |
+| mta: 256 readers' point queries | 1976074 | 1.05 ms | 3.02 ms | 197,589/s; 644,333 answered `Busy` |
+| mta: the steady writer beside them | 561 | 11.0 ms | 34.8 ms | |
+| mta: backup / export | 3 | 140 / 368 ms | | 826 / 96 MiB/s |
+| mta: memory after the readers | | 358 MiB resident | | 250 MiB charged of a 440 MiB ceiling |
 
 ### What the measurements say
 
 - Commit: met. A one-transaction commit is the device sync plus
-  152 µs; a group of 64 adds 2.6 ms, 0.4 ms of it sealing. This host's
+  150 µs; a group of 64 adds 2.4 ms, 0.4 ms of it sealing. This host's
   `fdatasync` costs 8.8 ms, so the sync, not the engine, bounds
   latency, and grouping is what buys throughput.
-- Point query: met, 37.8 µs median over the socket, 52 µs at p99.
+- Point query: met, 37.9 µs median over the socket, 52 µs at p99.
 - Search: confirmed under 20 ms for a one-page answer (2.6 ms for 330
   hits, 0.4 ms for none); amended to under 25 ms for 3,300 hits over
-  five pages (24.7 ms, p99 25.3 ms), which is the rows' cost, not the
+  five pages (24.7 ms, p99 25.7 ms), which is the rows' cost, not the
   intersection's.
 - Recovery: amended. Replay is CPU-bound (reading the log, cached by
   the kernel, is 3 to 8% of it) and costs per rebuilt leaf: clustered
@@ -5040,19 +5048,38 @@ the load per row; the table gives it per transaction, 64 times that.
   10 s; small rows scattered over a 40,000-row tree in 16.7 s, under
   17 s. A full ring is the worst case only: the scattered load found a
   checkpoint due after 0.8 MiB of log.
-- Trigram merges dominate indexed writes. A step rewrites up to 256
-  lists' last blocks, a get per number they hold, and took 135 ms here,
-  so rows of 48 random words (about 310 bytes) load at 17 a second: a
-  transaction of 64 takes 4.37 s at the median (3.78 s mean), nearly
-  all of it waiting on merges through `Busy` retries. While merges run
-  every client group waits behind one: a receive's transaction took
-  134 ms instead of about 9 ms. On this host's `hpet` clock source a
-  clock read is a 1.35 µs system call, and the engine reads the clock
-  on each call of a group's first transaction (`Engine::enter`), so
-  much of a step's time is clock reads; a TSC host would show less.
-- 256 readers saturate the 16 executors: 199,000 queries a second, a
-  median of 1.0 ms, and 27% answered `Busy`; the steady writer's
-  median held at 11.1 ms, its p99 37 ms.
+- Trigram merges bound indexed writes. An insert finding 1,024 rows
+  pending is answered `Busy` (section 14's cap), and rows leave pending
+  only as a slice of 64 finishes, so the load runs at the merges' rate:
+  33,000 rows of 48 random words (about 310 bytes) in 513 s, 64 a
+  second, a transaction of 64 taking 1.10 s at the median, nearly all
+  of it `Busy` retries, about one a merge step. A slice of such rows
+  holds some 4,750 distinct trigrams, about 30 steps; once lists' last
+  blocks fill, the 65,536 visits hold a step to about 140 lists at a
+  get per number each last block holds, some 60,000 gets. Measured
+  through the executor and engine without the socket, a step of the
+  load averaged 31.7 ms: 9.4 ms of device sync, 17.4 ms of those gets,
+  5 ms the rest, and 3 clock reads. A receive's transaction waits
+  behind a step: 35.5 ms instead of about 9 ms.
+- Clock: on `hpet` a read is a 1.35 µs system call. A merge step that
+  read it at each call would read it some 63,000 times, 87 ms on top of
+  its 31.7 ms, and load 17 rows a second, as a step of 135 ms once did;
+  a transaction without a deadline reads none (section 12). A client
+  transaction still reads it at each call: 644 reads, 0.9 ms, in a
+  64-row load transaction of 13.5 ms, fewer in a receive; with commits
+  bound by the sync that does not justify a later `Deadline` than its
+  next call.
+- What would load faster is a change to sections 14 and 16, not a
+  constant. Over the same probe's 12,288 rows, from 8,192 on: 67
+  rows a second as built; 156 with a merge that drops no deleted row's
+  number (leaving them to vacuum), whose steps then reach 256 lists;
+  93 with eight steps a group, one sync among them; 277 with both, the
+  writer then held 70 ms a group. Larger slices would carry more than
+  the 3.4 numbers a list's rewrite now adds, each rewrite logging its
+  whole last block.
+- 256 readers saturate the 16 executors: 198,000 queries a second, a
+  median of 1.05 ms, and 25% answered `Busy`; the steady writer's
+  median held at 11.0 ms, its p99 35 ms.
 - Intersection: `intersect` merges below a length ratio of 16, but
   galloping is already twice as fast at 1:14; merge wins at 1:4.
 - H128 without SHA-NI: 28.1 µs a block (p99 29.4 µs), 6.6× the
