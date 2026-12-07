@@ -101,6 +101,7 @@ pub enum Role {
 /// What a key exchange needs from its role: entropy, then either the host key
 /// signature or the decision about the host key the peer presented.
 pub trait KexEnvironment {
+    fn admission(&self) -> &td_alloc::Alloc;
     fn random(&mut self, out: &mut [u8]) -> Result<()>;
     /// Server: the public host key blob.
     fn host_key_blob(&mut self) -> Result<Vec<u8>>;
@@ -509,7 +510,7 @@ impl Kex {
         let server_public = reader.string()?;
         let signature = reader.string()?;
         reader.finish()?;
-        let public_key = crate::signature::Material::parse(host_key)?;
+        let public_key = crate::signature::BorrowedMaterial::parse(host_key)?;
         if Some(public_key.algorithm()) != self.host_algorithm {
             return Err(Error::protocol(
                 "host key differs from negotiated algorithm",
@@ -520,7 +521,7 @@ impl Kex {
             Ephemeral::Curve { public, .. } => public,
             Ephemeral::Hybrid { public, .. } => public,
         };
-        let secret = client_agree(algorithm, &ephemeral, server_public)?;
+        let secret = client_agree(env.admission(), algorithm, &ephemeral, server_public)?;
         let hash = self
             .transcript(host_key, client_public, server_public, &secret)
             .hash(algorithm);
@@ -653,8 +654,12 @@ fn curve_secret(raw: &Secret32) -> SharedSecret {
     }
 }
 
-fn hybrid_secret<D: Digest>(kem: &Secret32, curve: &Secret32) -> Result<SharedSecret> {
-    let mut encoded = zeroed_buffer(4 + D::OUTPUT_LEN)?;
+fn hybrid_secret<D: Digest>(
+    admission: &td_alloc::Alloc,
+    kem: &Secret32,
+    curve: &Secret32,
+) -> Result<SharedSecret> {
+    let mut encoded = zeroed_buffer(admission, 4 + D::OUTPUT_LEN)?;
     let (length, bytes) = encoded.split_at_mut(4);
     length.copy_from_slice(&(D::OUTPUT_LEN as u32).to_be_bytes());
     let mut hasher = D::new();
@@ -673,9 +678,9 @@ fn make_ephemeral(algorithm: &str, env: &mut impl KexEnvironment) -> Result<Ephe
     if is_sntrup(algorithm) {
         let mut seed = Secret32([0; 32]);
         env.random(&mut seed.0)?;
-        let mut public = zeroed_buffer(sntrup761::PUBLIC_LEN + 32)?;
+        let mut public = zeroed_buffer(env.admission(), sntrup761::PUBLIC_LEN + 32)?;
         let (kem, curve) = public.split_at_mut(sntrup761::PUBLIC_LEN);
-        let mut private = zeroed_buffer(sntrup761::SECRET_LEN)?;
+        let mut private = zeroed_buffer(env.admission(), sntrup761::SECRET_LEN)?;
         sntrup761::keygen(&seed.0, fixed_mut(kem)?, fixed_mut(&mut private)?);
         curve.copy_from_slice(&curve_public);
         return Ok(Ephemeral::Hybrid {
@@ -719,11 +724,14 @@ fn server_agree(
         let shared = curve_shared(&secret.0, curve)?;
         let mut seed = Secret32([0; 32]);
         env.random(&mut seed.0)?;
-        let mut reply = zeroed_buffer(sntrup761::CIPHER_LEN + 32)?;
+        let mut reply = zeroed_buffer(env.admission(), sntrup761::CIPHER_LEN + 32)?;
         let (ciphertext, curve) = reply.split_at_mut(sntrup761::CIPHER_LEN);
         let kem_secret = Secret32(sntrup761::encaps(kem, &seed.0, fixed_mut(ciphertext)?));
         curve.copy_from_slice(&curve_public);
-        return Ok((reply, hybrid_secret::<Sha512>(&kem_secret, &shared)?));
+        return Ok((
+            reply,
+            hybrid_secret::<Sha512>(env.admission(), &kem_secret, &shared)?,
+        ));
     }
     if algorithm == KEX_MLKEM {
         if client_public.len() != HYBRID_CLIENT_LEN {
@@ -738,7 +746,10 @@ fn server_agree(
         let shared = curve_shared(&secret.0, curve)?;
         let mut reply = ciphertext;
         reply.extend_from_slice(&curve_public);
-        Ok((reply, hybrid_secret::<Sha256>(&kem_secret, &shared)?))
+        Ok((
+            reply,
+            hybrid_secret::<Sha256>(env.admission(), &kem_secret, &shared)?,
+        ))
     } else {
         let shared = curve_shared(&secret.0, client_public)?;
         Ok((curve_public.to_vec(), curve_secret(&shared)))
@@ -746,6 +757,7 @@ fn server_agree(
 }
 
 fn client_agree(
+    admission: &td_alloc::Alloc,
     algorithm: &str,
     ephemeral: &Ephemeral,
     server_public: &[u8],
@@ -767,7 +779,7 @@ fn client_agree(
                 .map_err(|_| Error::protocol("bad private key length"))?;
             let shared = curve_shared(secret, curve)?;
             let kem = Secret32(sntrup761::decaps(pk, sk, ct));
-            hybrid_secret::<Sha512>(&kem, &shared)
+            hybrid_secret::<Sha512>(admission, &kem, &shared)
         }
         Ephemeral::Hybrid {
             decapsulation,
@@ -781,7 +793,7 @@ fn client_agree(
             let kem_secret = mlkem768::decaps(decapsulation, ciphertext)
                 .ok_or_else(|| Error::protocol("bad ML-KEM ciphertext"))?;
             let kem_secret = Secret32(kem_secret);
-            hybrid_secret::<Sha256>(&kem_secret, &curve_shared(secret, curve)?)
+            hybrid_secret::<Sha256>(admission, &kem_secret, &curve_shared(secret, curve)?)
         }
         _ => Err(Error::protocol("key exchange state mismatch")),
     }
@@ -906,10 +918,7 @@ pub fn ed25519_public_blob(key: &[u8; 32]) -> Vec<u8> {
     writer.into_vec()
 }
 
-pub fn ed25519_signature_blob(signature: &[u8; 64]) -> Result<Vec<u8>> {
-    ed25519_signature_blob_in(&td_alloc::ScopedReservations, signature)
-}
-pub(crate) fn ed25519_signature_blob_in(
+pub fn ed25519_signature_blob_in(
     admission: &impl td_alloc::Reservations,
     signature: &[u8; 64],
 ) -> Result<Vec<u8>> {
@@ -922,6 +931,7 @@ pub(crate) fn ed25519_signature_blob_in(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::unreachable)]
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
 
     #[test]
@@ -944,6 +954,7 @@ mod tests {
     }
 
     struct TestEnv {
+        admission: td_alloc::Alloc,
         counter: u8,
         signing: ed25519::SigningKey,
         host_key_refused: bool,
@@ -953,6 +964,7 @@ mod tests {
     impl TestEnv {
         fn new() -> Self {
             Self {
+                admission: td_alloc::Alloc::UNLIMITED,
                 counter: 1,
                 signing: ed25519::SigningKey::from_seed(&[42; 32]).unwrap(),
                 host_key_refused: false,
@@ -962,6 +974,9 @@ mod tests {
     }
 
     impl KexEnvironment for TestEnv {
+        fn admission(&self) -> &td_alloc::Alloc {
+            &self.admission
+        }
         fn random(&mut self, out: &mut [u8]) -> Result<()> {
             for byte in out.iter_mut() {
                 *byte = self.counter;
@@ -977,7 +992,7 @@ mod tests {
             hash: &crate::kex::ExchangeHash,
             _transcript: &crate::kex::Transcript<'_>,
         ) -> Result<Vec<u8>> {
-            ed25519_signature_blob(&self.signing.sign(hash).unwrap())
+            ed25519_signature_blob_in(&self.admission, &self.signing.sign(hash).unwrap())
         }
         fn check_host_key(&mut self, _blob: &[u8]) -> Result<()> {
             if self.host_key_refused {
@@ -1104,10 +1119,10 @@ mod tests {
 
     #[test]
     fn a_host_key_is_confirmed_only_after_its_signature_verifies() {
-        let exchange = |tamper: bool| {
+        let exchange = |tamper: bool, limit| {
             let mut client_env = TestEnv::new();
             let mut server_env = TestEnv::new();
-            let mut client = Kex::new(Role::Client, V_C, V_S, vec![KEX_CURVE]);
+            let mut client = Kex::new(Role::Client, V_C, V_S, vec![KEX_MLKEM]);
             let mut server = Kex::new(Role::Server, V_C, V_S, DEFAULT_KEX.to_vec());
             let client_init = client.start(&mut client_env).unwrap();
             let server_init = server.start(&mut server_env).unwrap();
@@ -1119,11 +1134,18 @@ mod tests {
                 let last = message.len() - 1;
                 message[last] ^= 1;
             }
-            let _ = client.on_message(&message, &mut client_env);
+            client_env.admission = td_alloc::Alloc::new(limit);
+            let result = client.on_message(&message, &mut client_env);
+            if limit == 0 {
+                assert!(
+                    matches!(result, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory)
+                );
+            }
             client_env.verified
         };
-        assert_eq!(exchange(false), 1);
-        assert_eq!(exchange(true), 0);
+        assert_eq!(exchange(false, 0), 0);
+        assert_eq!(exchange(false, 1), 1);
+        assert_eq!(exchange(true, 1), 0);
     }
 
     /// The identity's encoding, and the signature that verifies under it on any
@@ -1139,11 +1161,60 @@ mod tests {
         signature
     };
 
+    #[test]
+    fn sntrup_ephemeral_charges_both_buffers_to_the_exchange() {
+        let mut env = TestEnv::new();
+        td_alloc::with_reservation_limit(0, || {
+            for limit in 0..2 {
+                env.admission = td_alloc::Alloc::new(limit);
+                assert!(
+                    matches!(make_ephemeral(KEX_SNTRUP, &mut env), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory)
+                );
+            }
+            env.admission = td_alloc::Alloc::new(2);
+            assert!(matches!(
+                make_ephemeral(KEX_SNTRUP, &mut env).unwrap(),
+                Ephemeral::Hybrid { .. }
+            ));
+        });
+    }
+
+    #[test]
+    fn hybrid_agreement_uses_the_exchange_allowance_on_both_sides() {
+        td_alloc::with_reservation_limit(0, || {
+            for (algorithm, needed) in [(KEX_SNTRUP, 2), (KEX_MLKEM, 1)] {
+                let mut env = TestEnv::new();
+                let ephemeral = make_ephemeral(algorithm, &mut env).unwrap();
+                let public: &[u8] = match &ephemeral {
+                    Ephemeral::Hybrid { public, .. } => public,
+                    Ephemeral::Curve { public, .. } => public,
+                };
+                for limit in 0..needed {
+                    env.admission = td_alloc::Alloc::new(limit);
+                    assert!(
+                        matches!(server_agree(algorithm, public, &mut env), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory)
+                    );
+                }
+                env.admission = td_alloc::Alloc::new(needed);
+                let (reply, shared) = server_agree(algorithm, public, &mut env).unwrap();
+                assert!(
+                    matches!(client_agree(&td_alloc::Alloc::new(0), algorithm, &ephemeral, &reply), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory)
+                );
+                let recovered =
+                    client_agree(&td_alloc::Alloc::new(1), algorithm, &ephemeral, &reply).unwrap();
+                assert_eq!(recovered.encoded, shared.encoded);
+            }
+        });
+    }
+
     /// A server that holds the identity as its host key and signs with the
     /// universal signature, which is all such a key needs.
     struct SmallOrderHost(TestEnv);
 
     impl KexEnvironment for SmallOrderHost {
+        fn admission(&self) -> &td_alloc::Alloc {
+            self.0.admission()
+        }
         fn random(&mut self, out: &mut [u8]) -> Result<()> {
             self.0.random(out)
         }
@@ -1155,7 +1226,7 @@ mod tests {
             _hash: &crate::kex::ExchangeHash,
             _transcript: &crate::kex::Transcript<'_>,
         ) -> Result<Vec<u8>> {
-            ed25519_signature_blob(&UNIVERSAL_SIGNATURE)
+            ed25519_signature_blob_in(&UNLIMITED, &UNIVERSAL_SIGNATURE)
         }
         fn check_host_key(&mut self, _blob: &[u8]) -> Result<()> {
             Ok(())

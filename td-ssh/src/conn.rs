@@ -932,6 +932,7 @@ impl LocalWindow {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
     use crate::kex::Role;
     use std::io::Cursor;
@@ -947,6 +948,9 @@ mod tests {
     struct NoEnv;
 
     impl KexEnvironment for NoEnv {
+        fn admission(&self) -> &td_alloc::Alloc {
+            &UNLIMITED
+        }
         fn random(&mut self, out: &mut [u8]) -> Result<()> {
             out.fill(1);
             Ok(())
@@ -1243,6 +1247,9 @@ mod tests {
     fn the_core_shuts_the_transport_at_kexinit_and_opens_it_after_newkeys() {
         struct Env(crate::kex::RandomSource<std::fs::File>);
         impl KexEnvironment for Env {
+            fn admission(&self) -> &td_alloc::Alloc {
+                &UNLIMITED
+            }
             fn random(&mut self, out: &mut [u8]) -> Result<()> {
                 self.0.fill(out)
             }
@@ -1260,7 +1267,7 @@ mod tests {
             ) -> Result<Vec<u8>> {
                 let key =
                     td_primitives::curve25519::ed25519::SigningKey::from_seed(&[42; 32]).unwrap();
-                crate::kex::ed25519_signature_blob(&key.sign(hash).unwrap())
+                crate::kex::ed25519_signature_blob_in(&UNLIMITED, &key.sign(hash).unwrap())
             }
             fn check_host_key(&mut self, _blob: &[u8]) -> Result<()> {
                 Ok(())

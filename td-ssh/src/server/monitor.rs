@@ -460,7 +460,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
-    use crate::client::signed_auth_data;
+    use crate::client::signed_auth_data_in;
     use crate::kex;
     use crate::keyfile::PublicKey;
     use crate::wire::Writer;
@@ -516,13 +516,13 @@ mod tests {
 
     fn fixture() -> Fixture {
         let dir = TempDir::new("td-ssh-monitor").unwrap();
-        let client = PrivateKey::from_seed(&[7; 32], "").unwrap();
+        let client = PrivateKey::from_seed_in(&UNLIMITED, &[7; 32], "").unwrap();
         let keys = dir.path().join("keys");
         let line = PublicKey {
             key: client.public().key.clone(),
             comment: "c".into(),
         }
-        .to_line()
+        .to_line(&UNLIMITED)
         .unwrap();
         std::fs::write(&keys, line).unwrap();
         std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -541,7 +541,7 @@ mod tests {
                 home: "/".into(),
                 shell: "/bin/sh".into(),
             },
-            host_key: PrivateKey::from_seed(&[8; 32], "").unwrap(),
+            host_key: PrivateKey::from_seed_in(&UNLIMITED, &[8; 32], "").unwrap(),
             client,
         }
     }
@@ -575,10 +575,14 @@ mod tests {
     }
 
     fn signed(fixture: &Fixture, session_id: &[u8]) -> Writer {
-        let blob = fixture.client.public().blob().unwrap();
+        let blob = fixture.client.public().blob_in(&UNLIMITED).unwrap();
         let signature = fixture
             .client
-            .sign_blob(&signed_auth_data(session_id, USER, kex::HOST_KEY_ALGORITHM, &blob).unwrap())
+            .sign_blob_in(
+                &UNLIMITED,
+                &signed_auth_data_in(&UNLIMITED, session_id, USER, kex::HOST_KEY_ALGORITHM, &blob)
+                    .unwrap(),
+            )
             .unwrap();
         let mut request = Writer::message(ipc::WORKER_AUTHENTICATE);
         request.str(USER).string(&blob).string(&signature);

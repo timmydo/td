@@ -834,7 +834,7 @@ mod tests {
             key.public().key
         );
         // Both components must authenticate the same bytes, independently.
-        let signed_blob = key.sign_blob(MESSAGE).unwrap();
+        let signed_blob = key.sign_blob_in(&UNLIMITED, MESSAGE).unwrap();
         let mut wire = Reader::new(&signed_blob);
         assert_eq!(wire.str().unwrap(), crate::signature::HYBRID);
         let offset = signed_blob.len() - wire.string().unwrap().len();
@@ -865,7 +865,11 @@ mod tests {
             .decrypt(&UNLIMITED, None)
             .unwrap()
             .public;
-        fs::write(&allowed, format!("alice {}", public.to_line().unwrap())).unwrap();
+        fs::write(
+            &allowed,
+            format!("alice {}", public.to_line(&UNLIMITED).unwrap()),
+        )
+        .unwrap();
         let content = [0x5au8; 8193];
         fs::write(&message, content).unwrap();
         let args = Arguments {
@@ -911,7 +915,7 @@ mod tests {
 
     #[test]
     fn signatures_verify_and_bind_namespace_message_and_key() {
-        let key = PrivateKey::from_seed(&[11; 32], "").unwrap();
+        let key = PrivateKey::from_seed_in(&UNLIMITED, &[11; 32], "").unwrap();
         let armored =
             td_alloc::with_reservation_limit(0, || sign_message(&UNLIMITED, &key, "git", b"hello"))
                 .unwrap();
@@ -970,15 +974,25 @@ mod tests {
 
     #[test]
     fn allowed_signers_require_the_identity_and_the_key_together() {
-        let key = PrivateKey::from_seed(&[12; 32], "").unwrap().public;
-        let other = PrivateKey::from_seed(&[13; 32], "").unwrap().public;
-        let allowed = format!("# comment\n\nalice,bob {}", key.to_line().unwrap());
+        let key = PrivateKey::from_seed_in(&UNLIMITED, &[12; 32], "")
+            .unwrap()
+            .public;
+        let other = PrivateKey::from_seed_in(&UNLIMITED, &[13; 32], "")
+            .unwrap()
+            .public;
+        let allowed = format!(
+            "# comment\n\nalice,bob {}",
+            key.to_line(&UNLIMITED).unwrap()
+        );
         assert!(signer_allowed(&allowed, "alice", &key.key));
         assert!(signer_allowed(&allowed, "bob", &key.key));
         assert!(!signer_allowed(&allowed, "carol", &key.key));
         assert!(!signer_allowed(&allowed, "alice", &other.key));
         // An option is not a form this reads: the line admits no one.
-        let with_option = format!("alice namespaces=\"git\" {}", key.to_line().unwrap());
+        let with_option = format!(
+            "alice namespaces=\"git\" {}",
+            key.to_line(&UNLIMITED).unwrap()
+        );
         assert!(!signer_allowed(&with_option, "alice", &key.key));
     }
 

@@ -52,6 +52,9 @@ fn start_watchdog() {
 struct Env(ed25519::SigningKey);
 
 impl KexEnvironment for Env {
+    fn admission(&self) -> &td_alloc::Alloc {
+        &UNLIMITED
+    }
     fn random(&mut self, out: &mut [u8]) -> td_ssh::error::Result<()> {
         File::open("/dev/urandom")?.read_exact(out)?;
         Ok(())
@@ -66,7 +69,7 @@ impl KexEnvironment for Env {
         hash: &td_ssh::kex::ExchangeHash,
         _transcript: &td_ssh::kex::Transcript<'_>,
     ) -> td_ssh::error::Result<Vec<u8>> {
-        kex::ed25519_signature_blob(&self.0.sign(hash).unwrap())
+        kex::ed25519_signature_blob_in(&UNLIMITED, &self.0.sign(hash).unwrap())
     }
 
     fn check_host_key(&mut self, _blob: &[u8]) -> td_ssh::error::Result<()> {
@@ -1232,3 +1235,5 @@ fn a_command_too_long_for_a_packet_is_refused_in_plain_words() {
     let text = String::from_utf8_lossy(&output.stderr);
     assert!(text.contains("remote command is too long"), "{text}");
 }
+
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;

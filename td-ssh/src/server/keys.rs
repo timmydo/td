@@ -53,6 +53,7 @@ pub fn load_host_key(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
@@ -75,8 +76,8 @@ mod tests {
         let dir = td_fs::TempDir::new("td-ssh-hostkey").unwrap();
         let path = dir.path().join("key");
         let uid = fs::metadata("/proc/self").unwrap().uid();
-        let key = PrivateKey::from_seed(&[1; 32], "").unwrap();
-        fs::write(&path, key.to_file(1).unwrap()).unwrap();
+        let key = PrivateKey::from_seed_in(&UNLIMITED, &[1; 32], "").unwrap();
+        fs::write(&path, key.to_file_in(&UNLIMITED, 1).unwrap()).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         for limit in 0..4 {
             assert!(

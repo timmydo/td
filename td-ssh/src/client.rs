@@ -314,13 +314,17 @@ impl Logger {
 }
 
 /// Answers `KexEnvironment` for the client, pinning the first host key.
-struct ClientEnv {
+struct ClientEnv<'a> {
+    admission: &'a td_alloc::Alloc,
     random: RandomSource<File>,
     check: HostCheck,
     pinned: Option<Vec<u8>>,
 }
 
-impl KexEnvironment for ClientEnv {
+impl KexEnvironment for ClientEnv<'_> {
+    fn admission(&self) -> &td_alloc::Alloc {
+        self.admission
+    }
     fn random(&mut self, out: &mut [u8]) -> Result<()> {
         self.random.fill(out)
     }
@@ -343,7 +347,9 @@ impl KexEnvironment for ClientEnv {
             Some(_) => Err(Error::protocol("host key changed during a rekey")),
             None => {
                 self.check.check(blob)?;
-                self.pinned = Some(blob.to_vec());
+                self.pinned = Some(td_alloc::copy_vec(self.admission, blob).inspect_err(|_| {
+                    self.check.accepted = None;
+                })?);
                 Ok(())
             }
         }
@@ -466,7 +472,7 @@ impl HostCheck {
     }
 
     fn check(&mut self, blob: &[u8]) -> Result<()> {
-        let algorithm = crate::signature::Material::parse(blob)?.algorithm();
+        let algorithm = crate::signature::BorrowedMaterial::parse(blob)?.algorithm();
         let name = crate::signature::name(algorithm);
         let key_b64 = base64(blob);
         let fingerprint = fingerprint_of_blob(blob);
@@ -1041,21 +1047,7 @@ fn auth_request(user: &str, method: &str) -> Writer {
 }
 
 /// RFC 4252 section 7's signed data, which server and client must build alike.
-pub fn signed_auth_data(
-    session_id: &[u8],
-    user: &str,
-    algorithm: &str,
-    blob: &[u8],
-) -> Result<Vec<u8>> {
-    signed_auth_data_in(
-        &td_alloc::ScopedReservations,
-        session_id,
-        user,
-        algorithm,
-        blob,
-    )
-}
-pub(crate) fn signed_auth_data_in(
+pub fn signed_auth_data_in(
     admission: &impl td_alloc::Reservations,
     session_id: &[u8],
     user: &str,
@@ -1926,22 +1918,22 @@ fn identity_paths(
 }
 
 /// A connection through authentication, ready for the session stage.
-struct Established {
+struct Established<'a> {
     reader: PacketReader<SetupStream>,
     writer: PacketWriter<TcpStream>,
     kex: Kex,
-    env: ClientEnv,
+    env: ClientEnv<'a>,
 }
 
-fn establish(
+fn establish<'a>(
     stream: TcpStream,
-    admission: &td_alloc::Alloc,
-    mut env: ClientEnv,
+    mut env: ClientEnv<'a>,
     algorithms: Vec<&'static str>,
     login: &Login<'_>,
     host_algorithms: &[&'static str],
     limits: SetupLimits,
-) -> Result<Established> {
+) -> Result<Established<'a>> {
+    let admission = env.admission;
     let write_half = stream.try_clone()?;
     let mut stream = SetupStream {
         stream,
@@ -2110,6 +2102,7 @@ pub fn run(admission: &td_alloc::Alloc, mut invocation: Invocation) -> Result<i3
         check.preferred_host_algorithms(&mut preferred, configured)?
     };
     let env = ClientEnv {
+        admission,
         random: RandomSource(File::open("/dev/random")?),
         check,
         pinned: None,
@@ -2129,22 +2122,18 @@ pub fn run(admission: &td_alloc::Alloc, mut invocation: Invocation) -> Result<i3
         clock,
         auth_read: auth_read_limit(&options),
     };
-    let established = establish(
-        stream,
-        admission,
-        env,
-        algorithms,
-        &login,
-        host_algorithms,
-        limits,
-    )
-    .map_err(|error| match error {
-        Error::Refused(text) if text.starts_with("Permission denied") => {
-            Error::Refused(format!("{user}@{host}: {text}"))
-        }
-        error if is_timeout(&error) => Error::Refused(timeout_message(&invocation.destination)),
-        other => other,
-    })?;
+    let established =
+        establish(stream, env, algorithms, &login, host_algorithms, limits).map_err(|error| {
+            match error {
+                Error::Refused(text) if text.starts_with("Permission denied") => {
+                    Error::Refused(format!("{user}@{host}: {text}"))
+                }
+                error if is_timeout(&error) => {
+                    Error::Refused(timeout_message(&invocation.destination))
+                }
+                other => other,
+            }
+        })?;
     logger.debug("Authenticated.");
     // The private keys have done all they will this connection.
     drop(identities);
@@ -2217,7 +2206,7 @@ fn valid_env_name(name: &str) -> bool {
 }
 
 fn session_loop(
-    established: Established,
+    established: Established<'_>,
     control: TcpStream,
     invocation: &Invocation,
     options: &Options,
@@ -2651,7 +2640,7 @@ mod tests {
         clippy::indexing_slicing
     )]
     use super::*;
-    use crate::kex::{self, ed25519_signature_blob, HOST_KEY_ALGORITHM};
+    use crate::kex::{self, ed25519_signature_blob_in, HOST_KEY_ALGORITHM};
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc;
@@ -3014,7 +3003,8 @@ mod tests {
 
     #[test]
     fn signed_data_is_rfc4252_shaped() {
-        let data = signed_auth_data(&[1; 32], "u", HOST_KEY_ALGORITHM, b"KEY").unwrap();
+        let data =
+            signed_auth_data_in(&UNLIMITED, &[1; 32], "u", HOST_KEY_ALGORITHM, b"KEY").unwrap();
         let mut reader = Reader::new(&data);
         assert_eq!(reader.string().unwrap(), [1u8; 32]);
         assert_eq!(reader.u8().unwrap(), msg::USERAUTH_REQUEST);
@@ -3072,12 +3062,24 @@ mod tests {
 
     #[test]
     fn a_rekey_must_present_the_same_host_key() {
-        let mut env = client_env();
-        let blob = kex::ed25519_public_blob(&[1; 32]);
-        env.check_host_key(&blob).unwrap();
-        env.check_host_key(&blob).unwrap();
-        let other = kex::ed25519_public_blob(&[2; 32]);
-        assert!(env.check_host_key(&other).is_err());
+        let key = PrivateKeyFile::parse(&UNLIMITED, include_str!("../tests/fixtures/mldsa87-p384"))
+            .unwrap();
+        let blob = key.public().blob_in(&UNLIMITED).unwrap();
+        td_alloc::with_reservation_limit(0, || {
+            let mut env = client_env();
+            let zero = td_alloc::Alloc::new(0);
+            let one = td_alloc::Alloc::new(1);
+            env.admission = &zero;
+            assert!(
+                matches!(env.check_host_key(&blob), Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory)
+            );
+            assert!(env.pinned.is_none() && env.check.accepted.is_none());
+            env.admission = &one;
+            env.check_host_key(&blob).unwrap();
+            env.check_host_key(&blob).unwrap();
+            let other = kex::ed25519_public_blob(&[2; 32]);
+            assert!(env.check_host_key(&other).is_err());
+        });
     }
 
     #[test]
@@ -3107,10 +3109,14 @@ mod tests {
         let line = known_hosts::new_line(
             "h",
             key.public().algorithm(),
-            &base64(&key.public().blob().unwrap()),
+            &base64(&key.public().blob_in(&UNLIMITED).unwrap()),
             Some(&[7; 20]),
         );
         fs::write(&path, &line).unwrap();
+        assert!(td_alloc::with_reservation_limit(
+            0,
+            || known_hosts::has_pin(line.as_bytes(), "h", crate::signature::HYBRID)
+        ));
         assert_eq!(
             check
                 .preferred_host_algorithms(
@@ -3465,9 +3471,9 @@ mod tests {
     fn a_key_file_loads_only_when_private() {
         let dir = td_fs::TempDir::new("td-ssh-identity").unwrap();
         let path = dir.path().join("k");
-        let text = PrivateKey::from_seed(&[3; 32], "")
+        let text = PrivateKey::from_seed_in(&UNLIMITED, &[3; 32], "")
             .unwrap()
-            .to_file(1)
+            .to_file_in(&UNLIMITED, 1)
             .unwrap();
         fs::write(&path, text).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
@@ -3591,15 +3597,16 @@ mod tests {
         }
     }
 
-    fn client_env() -> ClientEnv {
+    fn client_env() -> ClientEnv<'static> {
         ClientEnv {
+            admission: &UNLIMITED,
             random: RandomSource(File::open("/dev/urandom").unwrap()),
             check: check_for(Strict::No, Vec::new()),
             pinned: None,
         }
     }
 
-    fn test_conn() -> (Conn<Shared, ClientEnv>, Shared) {
+    fn test_conn() -> (Conn<Shared, ClientEnv<'static>>, Shared) {
         let shared = Shared::default();
         // The reader side is never reached: these tests run no key exchange.
         let (rx_keys, receiver) = mpsc::sync_channel(1);
@@ -4108,6 +4115,9 @@ mod tests {
     }
 
     impl KexEnvironment for ServerEnv {
+        fn admission(&self) -> &td_alloc::Alloc {
+            &UNLIMITED
+        }
         fn random(&mut self, out: &mut [u8]) -> Result<()> {
             File::open("/dev/urandom")?.read_exact(out)?;
             Ok(())
@@ -4120,7 +4130,7 @@ mod tests {
             hash: &crate::kex::ExchangeHash,
             _transcript: &crate::kex::Transcript<'_>,
         ) -> Result<Vec<u8>> {
-            ed25519_signature_blob(&self.signing.sign(hash).unwrap())
+            ed25519_signature_blob_in(&UNLIMITED, &self.signing.sign(hash).unwrap())
         }
         fn check_host_key(&mut self, _blob: &[u8]) -> Result<()> {
             Ok(())
@@ -4336,7 +4346,6 @@ mod tests {
             };
             establish(
                 stream,
-                &UNLIMITED,
                 client_env(),
                 DEFAULT_KEX.to_vec(),
                 &login,
@@ -4453,7 +4462,6 @@ mod tests {
         };
         establish(
             stream,
-            &UNLIMITED,
             client_env(),
             DEFAULT_KEX.to_vec(),
             &login,
@@ -4766,9 +4774,9 @@ mod tests {
     }
 
     fn test_identity() -> Vec<Identity> {
-        let text = PrivateKey::from_seed(&[5; 32], "")
+        let text = PrivateKey::from_seed_in(&UNLIMITED, &[5; 32], "")
             .unwrap()
-            .to_file(1)
+            .to_file_in(&UNLIMITED, 1)
             .unwrap();
         vec![Identity {
             path: PathBuf::from("/test/key"),
@@ -4818,7 +4826,6 @@ mod tests {
         };
         let established = establish(
             stream,
-            &UNLIMITED,
             client_env(),
             DEFAULT_KEX.to_vec(),
             &login,
@@ -4889,7 +4896,6 @@ mod tests {
             };
             let result = establish(
                 stream,
-                &UNLIMITED,
                 client_env(),
                 DEFAULT_KEX.to_vec(),
                 &login,
@@ -4948,7 +4954,6 @@ mod tests {
                 };
                 establish(
                     stream,
-                    &UNLIMITED,
                     client_env(),
                     DEFAULT_KEX.to_vec(),
                     &login,

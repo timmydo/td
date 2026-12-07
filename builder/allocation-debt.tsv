@@ -3766,7 +3766,7 @@ td-ssh/src/bin/td-ssh.rs	allocating-conversion	2
 td-ssh/src/bin/td-sshd.rs	allocating-conversion	3
 td-ssh/src/bin/td-sshd.rs	allocation-macro	8
 td-ssh/src/client.rs	allocating-constructor	1
-td-ssh/src/client.rs	allocating-conversion	26
+td-ssh/src/client.rs	allocating-conversion	25
 td-ssh/src/client.rs	allocation-macro	48
 td-ssh/src/client.rs	heap-owner	6
 td-ssh/src/client.rs	unchecked-growth-or-clone	31

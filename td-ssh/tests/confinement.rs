@@ -389,9 +389,8 @@ fn secrets_are_wiped_and_identities_dropped_after_authentication() {
         let allowed = match name {
             "packet.rs" => 4,
             "kex.rs" => {
-                assert!(text.contains("fned25519_signature_blob(signature:&[u8;64])"));
                 assert!(text.contains("fned25519_signature_blob_in(admission:&impltd_alloc::Reservations,signature:&[u8;64],)"));
-                4
+                3
             }
             _ => 0,
         };
@@ -407,7 +406,9 @@ fn secrets_are_wiped_and_identities_dropped_after_authentication() {
     }
     // Its encodings are written into room for their longest forms.
     assert!(body(&kex, "curve_secret").contains("Writer::with_capacity(4+1+32)"));
-    assert!(body(&kex, "hybrid_secret<D:Digest>").contains("zeroed_buffer(4+D::OUTPUT_LEN)?"));
+    assert!(
+        body(&kex, "hybrid_secret<D:Digest>").contains("zeroed_buffer(admission,4+D::OUTPUT_LEN)?")
+    );
     // The derivation's digests are wiped, and the key is filled in its box.
     let derive = body(&kex, "derive");
     for step in [

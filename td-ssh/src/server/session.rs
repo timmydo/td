@@ -53,6 +53,9 @@ struct SessionEnv {
 }
 
 impl KexEnvironment for SessionEnv {
+    fn admission(&self) -> &td_alloc::Alloc {
+        &self.admission
+    }
     fn random(&mut self, out: &mut [u8]) -> Result<()> {
         self.random.fill(out)
     }

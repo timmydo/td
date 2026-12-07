@@ -127,13 +127,12 @@ impl PublicKey {
         Ok((key, parts.next().unwrap_or_default().trim()))
     }
 
-    pub fn blob(&self) -> Result<Vec<u8>> {
-        self.key.blob()
+    pub fn blob_in(&self, admission: &impl td_alloc::Reservations) -> Result<Vec<u8>> {
+        self.key.blob_in(admission)
     }
 
-    pub fn to_line(&self) -> Result<String> {
-        let admission = td_alloc::ScopedReservations;
-        self.line_for_blob(&admission, &self.key.blob_in(&admission)?)
+    pub fn to_line(&self, admission: &impl td_alloc::Reservations) -> Result<String> {
+        self.line_for_blob(admission, &self.key.blob_in(admission)?)
     }
 
     pub(crate) fn line_for_blob(
@@ -502,12 +501,7 @@ pub struct PrivateKey {
 }
 
 impl PrivateKey {
-    pub fn from_seed(seed: &[u8; 32], comment: &str) -> Result<Self> {
-        let admission = td_alloc::ScopedReservations;
-        Self::from_seed_in(&admission, seed, comment)
-    }
-
-    pub(crate) fn from_seed_in(
+    pub fn from_seed_in(
         admission: &impl td_alloc::Reservations,
         seed: &[u8; 32],
         comment: &str,
@@ -632,10 +626,7 @@ impl PrivateKey {
     pub fn public(&self) -> &PublicKey {
         &self.public
     }
-    pub fn sign_blob(&self, message: &[u8]) -> Result<Vec<u8>> {
-        self.sign_blob_in(&td_alloc::ScopedReservations, message)
-    }
-    pub(crate) fn sign_blob_in(
+    pub fn sign_blob_in(
         &self,
         admission: &impl td_alloc::Reservations,
         message: &[u8],
@@ -696,12 +687,7 @@ impl PrivateKey {
 
     /// Writes `openssh-key-v1` in the clear, as every form of this text is the key.
     /// `check` comes from the caller's entropy.
-    pub fn to_file(&self, check: u32) -> Result<String> {
-        let admission = td_alloc::ScopedReservations;
-        self.to_file_in(&admission, check)
-    }
-
-    pub(crate) fn to_file_in(
+    pub fn to_file_in(
         &self,
         admission: &impl td_alloc::Reservations,
         check: u32,
@@ -788,7 +774,7 @@ mod tests {
             PrivateKey::composite_in(&UNLIMITED, &[5; 32], Scalar([0x81; 48]), "").unwrap(),
             PrivateKey::composite_ed448_in(&UNLIMITED, &[5; 32], EdSeed([6; 57]), "").unwrap(),
         ] {
-            let blob = key.public().blob().unwrap();
+            let blob = key.public().blob_in(&UNLIMITED).unwrap();
             td_alloc::with_reservation_limit(0, || {
                 let zero = td_alloc::Alloc::new(0);
                 assert!(
@@ -823,7 +809,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(key.public.key.raw(), public);
-        let public = Material::parse(&key.public.blob().unwrap()).unwrap();
+        let public =
+            Material::parse_in(&UNLIMITED, &key.public.blob_in(&UNLIMITED).unwrap()).unwrap();
         let message = b"The quick brown fox jumps over the lazy dog.";
         let verify = |raw: &[u8]| {
             let mut w = Writer::new();
@@ -837,14 +824,14 @@ mod tests {
             assert!(verify(&changed).is_err());
         }
         assert!(verify(&signature[..signature.len() - 1]).is_err());
-        let text = key.to_file(9).unwrap();
+        let text = key.to_file_in(&UNLIMITED, 9).unwrap();
         let parsed = PrivateKeyFile::parse(&UNLIMITED, &text)
             .unwrap()
             .decrypt(&UNLIMITED, None)
             .unwrap();
         assert_eq!(key.public(), parsed.public());
         assert!(public
-            .verify(message, &parsed.sign_blob(message).unwrap())
+            .verify(message, &parsed.sign_blob_in(&UNLIMITED, message).unwrap())
             .is_ok());
         let armored = crate::keygen::sign_message(&UNLIMITED, &parsed, "file", message).unwrap();
         assert_eq!(
@@ -861,7 +848,7 @@ mod tests {
         let accepts = |raw: &[u8]| {
             let mut blob = Writer::new();
             blob.str(signature::ED448).string(raw);
-            Material::parse(blob.as_slice()).is_ok()
+            Material::parse_in(&UNLIMITED, blob.as_slice()).is_ok()
         };
         assert!(!accepts(&raw[..raw.len() - 1]));
         let mut malformed = raw.to_vec();
@@ -909,7 +896,7 @@ mod tests {
             "a rather longer comment than most people would write",
         ] {
             for key in [
-                PrivateKey::from_seed(&[5; 32], comment).unwrap(),
+                PrivateKey::from_seed_in(&UNLIMITED, &[5; 32], comment).unwrap(),
                 PrivateKey::composite_in(&UNLIMITED, &[5; 32], Scalar([0x81; 48]), comment)
                     .unwrap(),
                 PrivateKey::composite_ed448_in(&UNLIMITED, &[5; 32], EdSeed([6; 57]), comment)
@@ -950,9 +937,9 @@ mod tests {
     fn a_parsed_key_file_wipes_its_secret_section() {
         let mut parsed = PrivateKeyFile::parse(
             &UNLIMITED,
-            &PrivateKey::from_seed(&[4; 32], "")
+            &PrivateKey::from_seed_in(&UNLIMITED, &[4; 32], "")
                 .unwrap()
-                .to_file(1)
+                .to_file_in(&UNLIMITED, 1)
                 .unwrap(),
         )
         .unwrap();
@@ -963,7 +950,7 @@ mod tests {
 
     #[test]
     fn unencrypted_files_round_trip() {
-        let key = PrivateKey::from_seed(&[5; 32], "alice@host").unwrap();
+        let key = PrivateKey::from_seed_in(&UNLIMITED, &[5; 32], "alice@host").unwrap();
         let file = td_alloc::with_reservation_limit(0, || {
             key.to_file_in(&td_alloc::Alloc::new(2), 0x1234_5678)
         })
@@ -1002,8 +989,9 @@ mod tests {
 
     #[test]
     fn imported_comments_replace_invalid_utf8_in_one_reservation() {
-        let key = PrivateKey::from_seed(&[5; 32], "example").unwrap();
-        let mut parsed = PrivateKeyFile::parse(&UNLIMITED, &key.to_file(1).unwrap()).unwrap();
+        let key = PrivateKey::from_seed_in(&UNLIMITED, &[5; 32], "example").unwrap();
+        let mut parsed =
+            PrivateKeyFile::parse(&UNLIMITED, &key.to_file_in(&UNLIMITED, 1).unwrap()).unwrap();
         let offset = parsed
             .secret_section
             .windows(7)
@@ -1039,7 +1027,7 @@ mod tests {
             PrivateKey::composite_in(&UNLIMITED, &[5; 32], Scalar([0x81; 48]), "host").unwrap(),
             PrivateKey::composite_ed448_in(&UNLIMITED, &[5; 32], EdSeed([6; 57]), "host").unwrap(),
         ] {
-            let text = key.to_file(1).unwrap();
+            let text = key.to_file_in(&UNLIMITED, 1).unwrap();
             let mut accepted = false;
             for limit in 0..=12 {
                 let admission = td_alloc::Alloc::new(limit);
@@ -1077,7 +1065,7 @@ mod tests {
 
     #[test]
     fn a_mismatched_public_half_is_refused() {
-        let key = PrivateKey::from_seed(&[7; 32], "").unwrap();
+        let key = PrivateKey::from_seed_in(&UNLIMITED, &[7; 32], "").unwrap();
         let mut section = Writer::new();
         section.u32(1).u32(1).str(HOST_KEY_ALGORITHM);
         section.string(&[0u8; 32]);
@@ -1096,9 +1084,9 @@ mod tests {
         assert!(PrivateKeyFile::parse(&UNLIMITED, "hello\n").is_err());
         assert!(PrivateKeyFile::parse(&UNLIMITED, &format!("{BEGIN}\nZm9v\n")).is_err());
         assert!(PrivateKeyFile::parse(&UNLIMITED, &format!("{BEGIN}\nZm9v\n{END}\n")).is_err());
-        let good = PrivateKey::from_seed(&[8; 32], "c")
+        let good = PrivateKey::from_seed_in(&UNLIMITED, &[8; 32], "c")
             .unwrap()
-            .to_file(1)
+            .to_file_in(&UNLIMITED, 1)
             .unwrap();
         let body: String = good
             .lines()
@@ -1141,7 +1129,7 @@ mod tests {
             key: Material::Ed25519([3; 32]),
             comment: "a comment with spaces".into(),
         };
-        let line = public.to_line().unwrap();
+        let line = public.to_line(&UNLIMITED).unwrap();
         assert_eq!(PublicKey::parse_line(&UNLIMITED, &line).unwrap(), public);
         assert!(public
             .fingerprint(&UNLIMITED)
@@ -1162,7 +1150,7 @@ mod tests {
             key: Material::Ed25519(identity),
             comment: String::new(),
         }
-        .to_line()
+        .to_line(&UNLIMITED)
         .unwrap();
         assert!(PublicKey::parse_line(&UNLIMITED, &line).is_err());
     }

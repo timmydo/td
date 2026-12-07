@@ -3,11 +3,11 @@
 
 use crate::kex::ed25519_blob_key;
 use crate::pattern::{match_list, ListMatch};
-use td_encoding::{base64, from_base64};
+use td_encoding::{base64, from_base64_into};
 use td_primitives::curve25519::ed25519;
 use td_primitives::hmac;
 
-use crate::signature::{Material, AVAILABLE};
+use crate::signature::{BorrowedMaterial, AVAILABLE, MAX_PUBLIC_BLOB};
 const HASH_MAGIC: &str = "|1|";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -89,9 +89,7 @@ pub(crate) fn has_pin(text: &[u8], name: &str, algorithm: &str) -> bool {
             !entry.revoked
                 && entry.algorithm == algorithm
                 && entry.names_host(name)
-                && from_base64(entry.key).is_some_and(|blob| {
-                    Material::parse(&blob).is_ok_and(|key| key.algorithm() == algorithm)
-                })
+                && entry.valid_key()
         })
 }
 
@@ -115,9 +113,7 @@ pub fn corrupt_pin(
         {
             continue;
         }
-        let holds_a_key = from_base64(entry.key).is_some_and(|blob| {
-            Material::parse(&blob).is_ok_and(|key| key.algorithm() == entry.algorithm)
-        });
+        let holds_a_key = entry.valid_key();
         if holds_a_key {
             return None;
         }
@@ -200,6 +196,14 @@ impl<'a> Entry<'a> {
         })
     }
 
+    fn valid_key(&self) -> bool {
+        let mut storage = [0; MAX_PUBLIC_BLOB];
+        from_base64_into(self.key.as_bytes(), &mut storage)
+            .and_then(|len| storage.get(..len))
+            .and_then(|blob| BorrowedMaterial::parse(blob).ok())
+            .is_some_and(|key| key.algorithm() == self.algorithm)
+    }
+
     fn names_host(&self, name: &str) -> bool {
         names_host(self.hosts, name)
     }
@@ -209,8 +213,10 @@ impl<'a> Entry<'a> {
 /// pin on a key of small order pins nothing (DESIGN.md section 3). What does not
 /// decode stays an ordinary pin that no presented key can equal.
 fn holds_small_order_key(key_b64: &str) -> bool {
-    from_base64(key_b64)
-        .and_then(|blob| ed25519_blob_key(&blob).ok())
+    let mut storage = [0; 8 + crate::kex::HOST_KEY_ALGORITHM.len() + 32];
+    from_base64_into(key_b64.as_bytes(), &mut storage)
+        .and_then(|n| storage.get(..n))
+        .and_then(|blob| ed25519_blob_key(blob).ok())
         .is_some_and(|key| ed25519::is_small_order(&key))
 }
 
@@ -229,10 +235,11 @@ fn hashed_matches(field: &str, name: &str) -> bool {
     let Some((salt, digest)) = rest.split_once('|') else {
         return false;
     };
-    let (Some(salt), Some(digest)) = (from_base64(salt), from_base64(digest)) else {
-        return false;
-    };
-    salt.len() == 20 && td_primitives::ct::eq(&hmac::hmac_sha1(&salt, name.as_bytes()), &digest)
+    let mut key = [0; 20];
+    let mut expected = [0; 20];
+    from_base64_into(salt.as_bytes(), &mut key) == Some(key.len())
+        && from_base64_into(digest.as_bytes(), &mut expected) == Some(expected.len())
+        && td_primitives::ct::eq(&hmac::hmac_sha1(&key, name.as_bytes()), &expected)
 }
 
 /// The line to append for a newly accepted key.
@@ -311,6 +318,11 @@ mod tests {
         // A key that really differs is the serious reading, whatever is beside it.
         let changed = format!("h ssh-ed25519 AAAAbroken\nh ssh-ed25519 {other}\n");
         assert_eq!(corrupt_pin(&changed, "h", "ssh-ed25519", &real), None);
+        let oversized = format!("h ssh-mldsa87-p384 {}\n", base64(&[0; MAX_PUBLIC_BLOB + 1]));
+        assert_eq!(
+            corrupt_pin(&oversized, "h", "ssh-mldsa87-p384", &real),
+            Some(1)
+        );
         let mislabeled = format!("h ssh-mldsa87-p384 {real}\n");
         assert_eq!(corrupt_pin(mislabeled, "h", "ssh-ed25519", &real), Some(1));
         let changed = format!("h ssh-ed25519 {other}\n");
@@ -373,7 +385,18 @@ mod tests {
 
     #[test]
     fn malformed_hashes_do_not_match_or_panic() {
-        for hosts in ["|1|", "|1|x", "|1|!!|!!", "|1|Zm9v|Zm9v", "|2|a|b"] {
+        let long = base64(&[1; 21]);
+        let salt = format!("|1|{long}|{}", base64(&[1; 20]));
+        let digest = format!("|1|{}|{long}", base64(&[1; 20]));
+        for hosts in [
+            salt.as_str(),
+            digest.as_str(),
+            "|1|",
+            "|1|x",
+            "|1|!!|!!",
+            "|1|Zm9v|Zm9v",
+            "|2|a|b",
+        ] {
             let text = format!("{hosts} ssh-ed25519 {KEY}\n");
             assert_eq!(
                 lookup(&text, "h", "ssh-ed25519", KEY),

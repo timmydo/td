@@ -18,7 +18,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::Once;
 use std::time::{Duration, Instant};
 use td_fs::TempDir;
-use td_ssh::client::signed_auth_data;
+use td_ssh::client::signed_auth_data_in;
 use td_ssh::conn;
 use td_ssh::kex::{self, Kex, KexEnvironment, RandomSource, Role, DEFAULT_KEX};
 use td_ssh::keyfile::{PrivateKey, PrivateKeyFile, PublicKey};
@@ -916,6 +916,9 @@ fn removed_client_features_exit_255() {
 struct ClientEnv(RandomSource<fs::File>);
 
 impl KexEnvironment for ClientEnv {
+    fn admission(&self) -> &td_alloc::Alloc {
+        &UNLIMITED
+    }
     fn random(&mut self, out: &mut [u8]) -> td_ssh::error::Result<()> {
         self.0.fill(out)
     }
@@ -1005,7 +1008,7 @@ impl RawClient {
     }
 
     fn offer(&mut self, key: &PrivateKey) -> Vec<u8> {
-        let blob = key.public().blob().unwrap();
+        let blob = key.public().blob_in(&UNLIMITED).unwrap();
         let mut request = Writer::message(msg::USERAUTH_REQUEST);
         request
             .str(USER)
@@ -1020,11 +1023,18 @@ impl RawClient {
 
     fn login(&mut self, key: &PrivateKey) {
         self.start_auth();
-        let blob = key.public().blob().unwrap();
+        let blob = key.public().blob_in(&UNLIMITED).unwrap();
         let signature = key
-            .sign_blob(
-                &signed_auth_data(&self.session_id, USER, key.public().key.algorithm(), &blob)
-                    .unwrap(),
+            .sign_blob_in(
+                &UNLIMITED,
+                &signed_auth_data_in(
+                    &UNLIMITED,
+                    &self.session_id,
+                    USER,
+                    key.public().key.algorithm(),
+                    &blob,
+                )
+                .unwrap(),
             )
             .unwrap();
         let mut request = Writer::message(msg::USERAUTH_REQUEST);
@@ -1632,7 +1642,7 @@ fn a_small_order_key_in_authorized_keys_admits_no_one() {
     };
     fs::write(
         server.home.join(".ssh/authorized_keys"),
-        public.to_line().unwrap(),
+        public.to_line(&UNLIMITED).unwrap(),
     )
     .unwrap();
     let mut universal = [0u8; 64];
@@ -1646,8 +1656,8 @@ fn a_small_order_key_in_authorized_keys_admits_no_one() {
         .str("publickey")
         .bool(true)
         .str("ssh-ed25519")
-        .string(&public.blob().unwrap())
-        .string(&kex::ed25519_signature_blob(&universal).unwrap());
+        .string(&public.blob_in(&UNLIMITED).unwrap())
+        .string(&kex::ed25519_signature_blob_in(&UNLIMITED, &universal).unwrap());
     client.send(&request);
     assert_eq!(client.receive()[0], msg::USERAUTH_FAILURE);
 }

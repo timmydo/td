@@ -298,6 +298,7 @@ pub fn read_checked(path: &Path, owner: u32) -> Result<Vec<u8>, KeyFileError> {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
 
@@ -307,7 +308,7 @@ mod tests {
             key: key.clone(),
             comment: "c".into(),
         }
-        .to_line()
+        .to_line(&UNLIMITED)
         .unwrap()
     }
 

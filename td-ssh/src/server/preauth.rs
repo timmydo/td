@@ -27,6 +27,9 @@ struct WorkerEnv<'a> {
 }
 
 impl KexEnvironment for WorkerEnv<'_> {
+    fn admission(&self) -> &td_alloc::Alloc {
+        self.admission
+    }
     fn random(&mut self, out: &mut [u8]) -> Result<()> {
         self.random.fill(out)
     }
@@ -211,15 +214,11 @@ fn userauth(
                 let has_signature = message.bool()?;
                 let algorithm = message.str()?;
                 let key = message.string()?;
-                match crate::signature::Material::parse_in(admission, key) {
-                    Ok(material) if material.algorithm() == algorithm => {}
-                    Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::OutOfMemory => {
-                        return Err(Error::Io(error));
-                    }
-                    _ => {
-                        failure(writer)?;
-                        continue;
-                    }
+                if !crate::signature::BorrowedMaterial::parse(key)
+                    .is_ok_and(|material| material.algorithm() == algorithm)
+                {
+                    failure(writer)?;
+                    continue;
                 }
                 if has_signature {
                     let signature = message.string()?;

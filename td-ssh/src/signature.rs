@@ -80,11 +80,14 @@ fn representative(message: &[u8]) -> [u8; 130] {
     out
 }
 
+pub type Material = KeyMaterial<Vec<u8>>;
+pub(crate) type BorrowedMaterial<'a> = KeyMaterial<&'a [u8]>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Material {
+pub enum KeyMaterial<T> {
     Ed25519([u8; 32]),
-    Composite(Vec<u8>),
-    CompositeEd448(Vec<u8>),
+    Composite(T),
+    CompositeEd448(T),
 }
 
 fn components(raw: &[u8]) -> Result<(&[u8; mldsa87::PUBLIC_LEN], &[u8; 97])> {
@@ -122,10 +125,21 @@ fn ed448_representative(message: &[u8]) -> [u8; 127] {
 }
 
 impl Material {
-    pub fn parse(blob: &[u8]) -> Result<Self> {
-        Self::parse_in(&td_alloc::ScopedReservations, blob)
+    pub fn parse_in(admission: &impl td_alloc::Reservations, blob: &[u8]) -> Result<Self> {
+        let copy = |bytes: &[u8]| {
+            td_alloc::copy_vec(admission, bytes)
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))
+        };
+        Ok(match BorrowedMaterial::parse(blob)? {
+            BorrowedMaterial::Ed25519(key) => Self::Ed25519(key),
+            BorrowedMaterial::Composite(raw) => Self::Composite(copy(raw)?),
+            BorrowedMaterial::CompositeEd448(raw) => Self::CompositeEd448(copy(raw)?),
+        })
     }
-    pub(crate) fn parse_in(admission: &impl td_alloc::Reservations, blob: &[u8]) -> Result<Self> {
+}
+
+impl<'a> BorrowedMaterial<'a> {
+    pub(crate) fn parse(blob: &'a [u8]) -> Result<Self> {
         let mut r = Reader::new(blob);
         match r.str()? {
             HOST_KEY_ALGORITHM => Ok(Self::Ed25519(parse_ed25519_public(blob)?)),
@@ -136,24 +150,21 @@ impl Material {
                 if point.first() != Some(&4) || p384::uncompressed(point).is_err() {
                     return Err(malformed());
                 }
-                Ok(Self::Composite(
-                    td_alloc::copy_vec(admission, raw)
-                        .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?,
-                ))
+                Ok(Self::Composite(raw))
             }
             ED448 => {
                 let raw = r.string()?;
                 r.finish()?;
                 let (_, ed) = ed448_components(raw)?;
                 ed448::validate_public(ed).map_err(|_| malformed())?;
-                Ok(Self::CompositeEd448(
-                    td_alloc::copy_vec(admission, raw)
-                        .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?,
-                ))
+                Ok(Self::CompositeEd448(raw))
             }
             _ => Err(Error::protocol("unsupported public key algorithm")),
         }
     }
+}
+
+impl<T: AsRef<[u8]>> KeyMaterial<T> {
     pub fn algorithm(&self) -> &'static str {
         match self {
             Self::Ed25519(_) => HOST_KEY_ALGORITHM,
@@ -164,13 +175,10 @@ impl Material {
     pub fn raw(&self) -> &[u8] {
         match self {
             Self::Ed25519(k) => k,
-            Self::Composite(k) | Self::CompositeEd448(k) => k,
+            Self::Composite(k) | Self::CompositeEd448(k) => k.as_ref(),
         }
     }
-    pub fn blob(&self) -> Result<Vec<u8>> {
-        self.blob_in(&td_alloc::ScopedReservations)
-    }
-    pub(crate) fn blob_in(&self, admission: &impl td_alloc::Reservations) -> Result<Vec<u8>> {
+    pub fn blob_in(&self, admission: &impl td_alloc::Reservations) -> Result<Vec<u8>> {
         let mut w = Writer::reserved_in(admission, 8 + self.algorithm().len() + self.raw().len())?;
         w.str(self.algorithm()).string(self.raw());
         Ok(w.into_vec())
@@ -184,7 +192,7 @@ impl Material {
                 }
             }
             Self::CompositeEd448(raw) => {
-                let (ml, ed) = ed448_components(raw)?;
+                let (ml, ed) = ed448_components(raw.as_ref())?;
                 let mut outer = Reader::new(signature);
                 if outer.str()? != ED448 {
                     return Err(malformed());
@@ -206,7 +214,7 @@ impl Material {
                 .map_err(|_| malformed())
             }
             Self::Composite(raw) => {
-                let (ml, point) = components(raw)?;
+                let (ml, point) = components(raw.as_ref())?;
                 let mut outer = Reader::new(signature);
                 if outer.str()? != HYBRID {
                     return Err(malformed());
