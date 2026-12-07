@@ -17,8 +17,9 @@ use std::{
 use td_engine::cpio::{Entry, Kind};
 
 /// Bytes that are not their own neighbours, so a dropped or repeated block shows.
-fn payload() -> Result<Vec<u8>, String> {
-    let mut bytes = td_engine::allocation::filled(2 * 1024 * 1024, 0).map_err(|_| String::new())?;
+fn payload(admission: &td_engine::allocation::Alloc) -> Result<Vec<u8>, String> {
+    let mut bytes = td_engine::allocation::filled_vec(admission, 2 * 1024 * 1024, 0)
+        .map_err(|_| String::new())?;
     let mut state = 0xcbf2_9ce4_8422_2325u64;
     for byte in &mut bytes {
         state = state.wrapping_mul(0x0000_0100_0000_01b3) ^ (state >> 29);
@@ -286,10 +287,13 @@ impl Peer {
         account: &str,
         baked: Option<&Path>,
     ) -> Result<Self, String> {
+        let archive = {
+            let payload = payload(runner.admission)?;
+            td_engine::cpio::build(&[file("root/session-payload", 0o400, &payload)])?
+        };
         let mut peer = Self::prepare(runner, root, account, None)?;
-        let payload = payload()?;
-        let archive = td_engine::cpio::build(&[file("root/session-payload", 0o400, &payload)])?;
         peer.append_archive(&archive)?;
+        drop(archive);
         peer.session_marker = Some("TD-PEER-REKEY-COPY-OK");
         if let Some(baked) = baked {
             let read =
@@ -416,8 +420,31 @@ impl Peer {
 mod tests {
     #[test]
     fn the_transfer_crosses_the_rekey_limit_and_shows_a_moved_block() {
-        let bytes = super::payload().unwrap();
+        use td_engine::allocation::{with_reservation_limit, Alloc};
+        let admission = Alloc::new(1);
+        let bytes = with_reservation_limit(0, || {
+            assert_eq!(super::payload(&Alloc::new(0)), Err(String::new()));
+            let bytes = super::payload(&admission).unwrap();
+            assert_eq!(super::payload(&admission), Err(String::new()));
+            bytes
+        });
         assert_eq!(bytes.len(), 2 * 1024 * 1024);
         assert_ne!(bytes.get(..4096), bytes.get(4096..8192));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn published_peer_refuses_before_building_or_creating_its_fixture() {
+        use crate::checks::qemu_boot::release_delivery::fixture_temp::TempDir;
+        use td_engine::allocation::{with_reservation_limit, Alloc};
+        let root = TempDir::new("peer-storage-refusal").unwrap();
+        let denied = Alloc::new(0);
+        let mut runner = crate::check_runner::shared_test_runner(root.path());
+        runner.admission = &denied;
+        let result = with_reservation_limit(0, || {
+            super::Peer::published(&runner, root.path(), "td", None)
+        });
+        assert_eq!(result.err(), Some(String::new()));
+        assert_eq!(root.path().read_dir().unwrap().count(), 0);
     }
 }

@@ -414,11 +414,18 @@ fn retire(net: &Path, config: &Config, dir: &Path) -> Result<(), String> {
 }
 
 /// Internal child entry point: only the image build holds a compiler grant.
-pub(crate) fn build_cli(args: &[String]) -> Result<(), String> {
+pub(crate) fn build_cli(
+    admission: &td_engine::allocation::Alloc,
+    args: &[String],
+) -> Result<(), String> {
     let [iso, deployment] = args else {
         return Err("usage: publish-build ISO DEPLOYMENT-DIRECTORY".into());
     };
-    crate::check_runner::build_iso_cli(&["--out".into(), iso.clone()], Some(Path::new(deployment)))
+    crate::check_runner::build_iso_cli(
+        admission,
+        &["--out".into(), iso.clone()],
+        Some(Path::new(deployment)),
+    )
 }
 
 fn build_image(builder: &Path, iso: &Path, deployment: &Path) -> Result<(), String> {
@@ -595,7 +602,7 @@ pub(crate) fn cli(admission: &td_engine::allocation::Alloc, args: &[String]) -> 
                 dir.display()
             ));
         }
-        crate::check_runner::warm_cli(&[PROFILE.into()])?;
+        crate::check_runner::warm_cli(admission, &[PROFILE.into()])?;
         build_image(&builder, &iso, &deployment)?;
         boot_info_source::finish(&repo, &source)?;
         atomic(&built, &fingerprint(&dir, &iso)?)?;

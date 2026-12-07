@@ -1508,7 +1508,7 @@ fn kernel_append(extra: &str) -> String {
 }
 
 struct SystemMachine<'a> {
-    runner: &'a RecipeCheckRunner,
+    runner: &'a RecipeCheckRunner<'a>,
     vmm: &'a Path,
     mkfs: &'a Path,
 }

@@ -108,7 +108,7 @@ fn provenance_rejection(stem: &str, input: &str) -> String {
     )
 }
 
-pub fn cli(args: &[String]) -> Result<(), String> {
+pub fn cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
     let entered = std::time::Instant::now();
     let stem = args.first().ok_or_else(usage)?.as_str();
     let index = parse_index(args.get(1))?;
@@ -140,7 +140,8 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             format!(" and of its runner's declared builds {}", extra.join(" "))
         }
     );
-    let runner = RecipeCheckRunner::new(root, &scratch_name)?.with_allowed_builds(allowed);
+    let runner =
+        RecipeCheckRunner::new(admission, root, &scratch_name)?.with_allowed_builds(allowed);
     let started = std::time::Instant::now();
     // The verdict memo is consulted BEFORE the ladder lock: a memoized pass
     // needs nothing the lock guards, and not queueing behind another
@@ -390,12 +391,12 @@ fn reap_then_check_memoized(
 /// `verify-store`: run the persistent build cache's integrity fsck (`td-builder store-verify`)
 /// against THIS ladder's build cache — the on-disk check the warm reuse path skips. Opt-in and
 /// separate from `run`, so a build/boot never pays for it; run it explicitly to detect rot.
-pub fn verify_store_cli(args: &[String]) -> Result<(), String> {
+pub fn verify_store_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
     if !args.is_empty() {
         return Err("usage: verify-store".to_string());
     }
     let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
-    let runner = RecipeCheckRunner::new(root, &scratch_name("verify-store", &[]))?;
+    let runner = RecipeCheckRunner::new(admission, root, &scratch_name("verify-store", &[]))?;
     // Hold the ladder lock across the fsck so it sees a stable cache: a concurrent build
     // commit or a `clear-store` would otherwise race the re-hash (spurious "corruption") or
     // swap the whole cache out from under it. Same lock file `run`/`clear-store` take.
@@ -425,12 +426,12 @@ pub fn clear_store_cli(args: &[String]) -> Result<(), String> {
 /// `TD_BUILD_ROOT_LOCK <ladder lock>`. td-crypto's host-only portable kit
 /// takes its C toolchain from there, holds that lock shared for as long as it
 /// binds the tree, and authenticates the tree itself (td-crypto/PORTABLE.md).
-pub fn build_root_seed_cli(args: &[String]) -> Result<(), String> {
+pub fn build_root_seed_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
     if !args.is_empty() {
         return Err("usage: build-root-seed".to_string());
     }
     let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
-    let runner = RecipeCheckRunner::new(root, &scratch_name("build-root-seed", &[]))?;
+    let runner = RecipeCheckRunner::new(admission, root, &scratch_name("build-root-seed", &[]))?;
     // As a build takes it: the ladder lock, then `setup`, which makes the seed
     // store and seed db directories a cold ladder lacks.
     let _lock = lock_ladder_for_run(&runner)?;
@@ -462,10 +463,10 @@ pub fn build_root_seed_cli(args: &[String]) -> Result<(), String> {
 /// removed (the verdict it read was valid, and the next run re-earns it). Nothing
 /// here can make a build wrong: the cache is content-addressed and a reclaimed rung
 /// cold-climbs on its next use, and `--dry-run` prints what would go before it does.
-pub fn gc_store_cli(args: &[String]) -> Result<(), String> {
+pub fn gc_store_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
     let opts = parse_gc_store_args(args)?;
     let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
-    let runner = RecipeCheckRunner::new(root, &scratch_name("gc-store", &[]))?;
+    let runner = RecipeCheckRunner::new(admission, root, &scratch_name("gc-store", &[]))?;
     let lock = lock_ladder(&runner.lock_path(), LadderLock::Exclusive)?;
     runner.gc_store(&opts, &lock, false)
 }
@@ -675,35 +676,38 @@ fn reject_unsafe_clear_target(lw: &Path) -> Result<(), String> {
 }
 
 /// Run the explicitly selected credential authority cases in fresh root VMs.
-pub fn qemu_secret_cli(args: &[String]) -> Result<(), String> {
+pub fn qemu_secret_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
     let (tpm, only) = crate::checks::qemu_boot::secret::selection(args)?;
     let targets = crate::checks::qemu_boot::secret::TARGETS;
     crate::checks::accel::headless_from_env()?;
     ensure_targets_provenance(targets)?;
     let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
     let name = scratch_name("qemu-secret", targets);
-    let runner = RecipeCheckRunner::new(root, &name)?.with_streamed_progress();
+    let runner = RecipeCheckRunner::new(admission, root, &name)?.with_streamed_progress();
     warm_operator_inputs(&runner, targets);
     let _lock = lock_ladder_for_run(&runner)?;
     crate::checks::qemu_boot::secret::run(&runner, tpm.as_deref(), only.as_deref())
 }
 
 /// Exercise credentials through the full test-only deployment and stock services.
-pub fn qemu_secret_system_cli(args: &[String]) -> Result<(), String> {
+pub fn qemu_secret_system_cli(
+    admission: &allocation::Alloc,
+    args: &[String],
+) -> Result<(), String> {
     let (tpm, powercuts) = crate::checks::qemu_boot::secret::system_options(args)?;
     let targets = crate::checks::qemu_boot::secret::SYSTEM_TARGETS;
     crate::checks::accel::headless_from_env()?;
     ensure_targets_provenance(targets)?;
     let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
     let name = scratch_name("qemu-secret-system", targets);
-    let runner = RecipeCheckRunner::new(root, &name)?.with_streamed_progress();
+    let runner = RecipeCheckRunner::new(admission, root, &name)?.with_streamed_progress();
     warm_operator_inputs(&runner, targets);
     let _lock = lock_ladder_for_run(&runner)?;
     crate::checks::qemu_boot::secret::run_system(&runner, &tpm, powercuts)
 }
 
 /// The TPM-free login tier on the full test-only deployment, on KVM.
-pub fn qemu_login_system_cli(args: &[String]) -> Result<(), String> {
+pub fn qemu_login_system_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
     if !args.is_empty() {
         return Err("usage: td-recipe-eval qemu-login-system".into());
     }
@@ -712,16 +716,17 @@ pub fn qemu_login_system_cli(args: &[String]) -> Result<(), String> {
     ensure_targets_provenance(targets)?;
     let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
     let name = scratch_name("qemu-login-system", targets);
-    let runner = RecipeCheckRunner::new(root, &name)?.with_streamed_progress();
+    let runner = RecipeCheckRunner::new(admission, root, &name)?.with_streamed_progress();
     warm_operator_inputs(&runner, targets);
     let _lock = lock_ladder_for_run(&runner)?;
     crate::checks::qemu_boot::secret::login_system::run(&runner)
 }
 
 /// Install a signed tiny fixture inside QEMU, then boot without its media.
-pub fn qemu_install_cli(args: &[String]) -> Result<(), String> {
+pub fn qemu_install_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
     crate::checks::accel::headless_from_env()?;
     qemu_kernel_cli(
+        admission,
         args,
         "qemu-install",
         &["td-install-qemu-test"],
@@ -797,7 +802,7 @@ fn native_desktop_cli(
         allocation::format_in(admission, format_args!("current dir: {e}")).unwrap_or_default()
     })?;
     let name = scratch_name("qemu-boot", &["native-remote-desktop"]);
-    let runner = RecipeCheckRunner::new(root, &name)?
+    let runner = RecipeCheckRunner::new(admission, root, &name)?
         .with_streamed_progress()
         .with_allowed_builds(oracle_reach(targets)?);
     crate::warm::preflight(&runner, targets)?;
@@ -823,7 +828,7 @@ pub fn qemu_admin_update_cli(admission: &allocation::Alloc, args: &[String]) -> 
         allocation::format_in(admission, format_args!("{error}")).unwrap_or_default()
     })?;
     let name = scratch_name("qemu-admin-update", &["system-x86-64"]);
-    let runner = RecipeCheckRunner::new(root, &name)?
+    let runner = RecipeCheckRunner::new(admission, root, &name)?
         .with_streamed_progress()
         .with_allowed_builds(oracle_reach(targets)?);
     warm_operator_inputs(&runner, targets);
@@ -836,7 +841,10 @@ pub fn qemu_admin_update_cli(admission: &allocation::Alloc, args: &[String]) -> 
 /// Install the production system device-bound from an ISO under the pinned
 /// swtpm (td-install/ENCRYPTION.md increment 5). Outside the integration
 /// tier, like `qemu-secret-system`; without `--tpm` it is a host gap.
-pub fn qemu_install_encrypted_cli(args: &[String]) -> Result<(), String> {
+pub fn qemu_install_encrypted_cli(
+    admission: &allocation::Alloc,
+    args: &[String],
+) -> Result<(), String> {
     let tpm = crate::checks::qemu_boot::encrypted::options(args)?.ok_or_else(|| {
         format!(
             "{HOST_GAP}qemu-install-encrypted needs the pinned swtpm: \
@@ -848,7 +856,7 @@ pub fn qemu_install_encrypted_cli(args: &[String]) -> Result<(), String> {
     ensure_targets_provenance(targets)?;
     let root = env::current_dir().map_err(|error| format!("current dir: {error}"))?;
     let name = scratch_name("qemu-install-encrypted", &["system-x86-64"]);
-    let runner = RecipeCheckRunner::new(root, &name)?
+    let runner = RecipeCheckRunner::new(admission, root, &name)?
         .with_streamed_progress()
         .with_allowed_builds(oracle_reach(targets)?);
     if let Err(error) = crate::warm::preflight(&runner, targets) {
@@ -862,7 +870,10 @@ pub fn qemu_install_encrypted_cli(args: &[String]) -> Result<(), String> {
 /// through the same firmware and TPM and drive td-install/ENCRYPTION.md
 /// increment 6's acceptance legs. Outside the integration tier, like
 /// `qemu-install-encrypted`; without `--tpm` it is a host gap.
-pub fn qemu_boot_encrypted_cli(args: &[String]) -> Result<(), String> {
+pub fn qemu_boot_encrypted_cli(
+    admission: &allocation::Alloc,
+    args: &[String],
+) -> Result<(), String> {
     let tpm = crate::checks::qemu_boot::encrypted_boot::options(args)?.ok_or_else(|| {
         format!(
             "{HOST_GAP}qemu-boot-encrypted needs the pinned swtpm: \
@@ -874,7 +885,7 @@ pub fn qemu_boot_encrypted_cli(args: &[String]) -> Result<(), String> {
     ensure_targets_provenance(targets)?;
     let root = env::current_dir().map_err(|error| format!("current dir: {error}"))?;
     let name = scratch_name("qemu-boot-encrypted", &["system-x86-64"]);
-    let runner = RecipeCheckRunner::new(root, &name)?
+    let runner = RecipeCheckRunner::new(admission, root, &name)?
         .with_streamed_progress()
         .with_allowed_builds(oracle_reach(targets)?);
     if let Err(error) = crate::warm::preflight(&runner, targets) {
@@ -885,6 +896,7 @@ pub fn qemu_boot_encrypted_cli(args: &[String]) -> Result<(), String> {
 }
 
 fn qemu_kernel_cli(
+    admission: &allocation::Alloc,
     args: &[String],
     command: &str,
     additional_targets: &[&str],
@@ -908,7 +920,7 @@ fn qemu_kernel_cli(
 
     let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
     let scratch_name = scratch_name("qemu-boot", &[stem]);
-    let runner = RecipeCheckRunner::new(root, &scratch_name)?.with_streamed_progress();
+    let runner = RecipeCheckRunner::new(admission, root, &scratch_name)?.with_streamed_progress();
     warm_operator_inputs(&runner, &targets);
     let _lock = lock_ladder_for_run(&runner)?;
     run(&runner)
@@ -1041,7 +1053,7 @@ pub fn native_boot_cli(
         allocation::format_in(admission, format_args!("current dir: {e}")).unwrap_or_default()
     })?;
     let name = scratch_name("qemu-boot", &[command]);
-    let runner = RecipeCheckRunner::new(root, &name)?
+    let runner = RecipeCheckRunner::new(admission, root, &name)?
         .with_streamed_progress()
         .with_allowed_builds(oracle_reach(targets)?);
     if matches!(
@@ -1058,7 +1070,7 @@ pub fn native_boot_cli(
 
 /// One offline graphical session, with the full system boot evidence contract.
 /// Host-side only: the gate sandbox does not supply a QEMU executable.
-pub fn qemu_boot_session_cli(args: &[String]) -> Result<(), String> {
+pub fn qemu_boot_session_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
     const STEM: &str = "system-x86-64";
     if args.len() > 1 || args.first().is_some_and(|stem| stem != STEM) {
         return Err(format!("usage: qemu-boot-session [{STEM}]"));
@@ -1068,7 +1080,7 @@ pub fn qemu_boot_session_cli(args: &[String]) -> Result<(), String> {
     ensure_targets_provenance(&targets)?;
     let root = env::current_dir().map_err(|error| format!("current dir: {error}"))?;
     let name = scratch_name("qemu-boot", &[STEM]);
-    let runner = RecipeCheckRunner::new(root, &name)?.with_streamed_progress();
+    let runner = RecipeCheckRunner::new(admission, root, &name)?.with_streamed_progress();
     warm_operator_inputs(&runner, &targets);
     let _lock = lock_ladder_for_run(&runner)?;
     crate::checks::qemu_boot::run_session(&runner)
@@ -1079,7 +1091,7 @@ pub fn qemu_boot_session_cli(args: &[String]) -> Result<(), String> {
 /// oracle, adds a user-mode NIC, and asserts td-netd's DHCP, DNS, and TCP markers,
 /// clean shutdown, and an offline Btrfs check. This additionally needs the
 /// operator host's outbound DNS/TCP for SLIRP.
-pub fn qemu_boot_net_cli(args: &[String]) -> Result<(), String> {
+pub fn qemu_boot_net_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
     const STEM: &str = "system-x86-64";
     let stem = args.first().map(String::as_str).unwrap_or(STEM);
     if stem != STEM {
@@ -1100,7 +1112,7 @@ pub fn qemu_boot_net_cli(args: &[String]) -> Result<(), String> {
     // Reuse the `qemu-boot-` scratch prefix so the stale-scratch reaper still cleans
     // a killed net boot's per-boot directories (it can hold a multi-GiB kernel build).
     let scratch_name = scratch_name("qemu-boot", &[stem]);
-    let runner = RecipeCheckRunner::new(root, &scratch_name)?.with_streamed_progress();
+    let runner = RecipeCheckRunner::new(admission, root, &scratch_name)?.with_streamed_progress();
     warm_operator_inputs(&runner, &targets);
     let _lock = lock_ladder_for_run(&runner)?;
     crate::checks::qemu_boot::run_net(&runner)
@@ -1111,7 +1123,7 @@ pub fn qemu_boot_net_cli(args: &[String]) -> Result<(), String> {
 /// boots it under host qemu with an interactive serial console. Like the other operator boot commands,
 /// this is a host-side command run OUTSIDE the gate sandbox (which has no host
 /// qemu and no terminal), never a gated check. See checks/run.rs.
-pub fn run_cli(args: &[String]) -> Result<(), String> {
+pub fn run_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
     const STEM: &str = "system-x86-64";
     let stem = args.first().map(String::as_str).unwrap_or(STEM);
     if stem != STEM {
@@ -1144,7 +1156,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
 
     let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
     let scratch_name = scratch_name("run", &[stem]);
-    let runner = RecipeCheckRunner::new(root, &scratch_name)?.with_streamed_progress();
+    let runner = RecipeCheckRunner::new(admission, root, &scratch_name)?.with_streamed_progress();
     warm_operator_inputs(&runner, &targets);
     let lock = lock_ladder_for_run(&runner)?;
     // The interactive boot runs unbounded (until the operator quits qemu), so hand the
@@ -1165,7 +1177,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
 /// terminal because it hands the guest one, and this boots nothing. It is the
 /// entry a release is cut from, which is exactly the case where an operator
 /// wants to background it or drive it from a script.
-pub fn bundle_cli(args: &[String]) -> Result<(), String> {
+pub fn bundle_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
     const STEM: &str = "system-x86-64";
     let options = parse_bundle_args(args)?;
 
@@ -1177,7 +1189,7 @@ pub fn bundle_cli(args: &[String]) -> Result<(), String> {
     let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
     let source = crate::checks::release_source::ReleaseSource::inspect(&root)?;
     let scratch_name = scratch_name("bundle", &[STEM]);
-    let runner = RecipeCheckRunner::new(root, &scratch_name)?.with_streamed_progress();
+    let runner = RecipeCheckRunner::new(admission, root, &scratch_name)?.with_streamed_progress();
     // Settle the destination before the warm, for the same reason the warm
     // itself moved ahead of the build: `--out` naming an existing file, a
     // directory holding somebody else's files, or a path that cannot be
@@ -1214,13 +1226,17 @@ pub fn bundle_cli(args: &[String]) -> Result<(), String> {
 
 /// `build-iso`: the signed system deployment on a bootable installation ISO
 /// (td-install/MEDIA.md "Live boot").
-pub fn build_iso_cli(args: &[String], retain: Option<&Path>) -> Result<(), String> {
+pub fn build_iso_cli(
+    admission: &allocation::Alloc,
+    args: &[String],
+    retain: Option<&Path>,
+) -> Result<(), String> {
     const STEM: &str = "system-x86-64";
     let options = crate::checks::qemu_boot::build_iso::parse_args(args)?;
     ensure_targets_provenance(&[STEM])?;
     let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
     let scratch_name = scratch_name("build-iso", &[STEM]);
-    let runner = RecipeCheckRunner::new(root, &scratch_name)?.with_streamed_progress();
+    let runner = RecipeCheckRunner::new(admission, root, &scratch_name)?.with_streamed_progress();
     // Settled before the build, as `bundle` does: a refused destination is
     // knowable now, and learning it after the climb is the expensive way.
     // The ladder guard before `check_out` creates the parent directory, and
@@ -1250,7 +1266,7 @@ pub fn build_iso_cli(args: &[String], retain: Option<&Path>) -> Result<(), Strin
 
 /// `server-image`: the server deployment on a UEFI disk image that admits
 /// one account over SSH (td-svc/DESIGN.md §10, "Profiles").
-pub fn server_image_cli(args: &[String]) -> Result<(), String> {
+pub fn server_image_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
     use crate::checks::qemu_boot::server_image;
     let options = server_image::parse_args(args)?;
     // The account is settled first: a refused name or key costs nothing yet.
@@ -1259,7 +1275,7 @@ pub fn server_image_cli(args: &[String]) -> Result<(), String> {
     ensure_targets_provenance(&targets)?;
     let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
     let scratch_name = scratch_name("server-image", &[server_image::STEM]);
-    let runner = RecipeCheckRunner::new(root, &scratch_name)?.with_streamed_progress();
+    let runner = RecipeCheckRunner::new(admission, root, &scratch_name)?.with_streamed_progress();
     // Before `check_out` creates the parent directory, and again after, when
     // a `..` beneath a new directory resolves, as `build_iso_cli` does.
     crate::checks::bundle::check_outside_ladder(&options.out, runner.ladder_work_dir())?;
@@ -1376,7 +1392,7 @@ fn parse_bundle_args(args: &[String]) -> Result<crate::checks::bundle::BundleOpt
 /// (`td-feed export flathub`, APPLICATIONS.md §W.9), which the QEMU oracles'
 /// guests fetch their applications from. It is the integration tier's warm:
 /// `./update`'s does not ask, so a system update needs no Flathub.
-pub fn warm_cli(args: &[String]) -> Result<(), String> {
+pub fn warm_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
     const STEM: &str = "system-x86-64";
     const USAGE: &str = "usage: warm [TARGET] [--flathub]";
     let flathub = args.last().is_some_and(|arg| arg == "--flathub");
@@ -1399,7 +1415,7 @@ pub fn warm_cli(args: &[String]) -> Result<(), String> {
 
     let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
     let scratch_name = scratch_name("warm", &targets);
-    let runner = RecipeCheckRunner::new(root, &scratch_name)?;
+    let runner = RecipeCheckRunner::new(admission, root, &scratch_name)?;
     // Unlike the piggy-backed callers, a residual cold input IS this command's
     // failure — warming is the whole job, and a script gating an offline build
     // on it needs the exit code to say so.
@@ -1410,7 +1426,7 @@ pub fn warm_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn build_cli(args: &[String]) -> Result<(), String> {
+pub fn build_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
     let target = args.first().ok_or_else(build_usage)?.as_str();
     if catalog::lookup(target).is_none() {
         return Err(format!("unknown recipe stem '{target}' (try `list`)"));
@@ -1456,7 +1472,7 @@ pub fn build_cli(args: &[String]) -> Result<(), String> {
     let scratch_name = scratch_name("build", &[target]);
     let runner = {
         let _t = timed_phase("harness new/stage0-place");
-        RecipeCheckRunner::new(root, &scratch_name)?.with_streamed_progress()
+        RecipeCheckRunner::new(admission, root, &scratch_name)?.with_streamed_progress()
     };
     let _lock = {
         let _t = timed_phase("harness setup");
@@ -1467,7 +1483,10 @@ pub fn build_cli(args: &[String]) -> Result<(), String> {
 
 /// Build one application and prove its registered store closure agrees with
 /// the runtime edge compiled into its immutable spec.
-pub fn application_closure_cli(args: &[String]) -> Result<(), String> {
+pub fn application_closure_cli(
+    admission: &allocation::Alloc,
+    args: &[String],
+) -> Result<(), String> {
     let target = args
         .first()
         .ok_or_else(|| "usage: application-closure TARGET".to_string())?
@@ -1484,7 +1503,7 @@ pub fn application_closure_cli(args: &[String]) -> Result<(), String> {
 
     let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
     let scratch_name = scratch_name("application-closure", &[target]);
-    let runner = RecipeCheckRunner::new(root, &scratch_name)?.with_streamed_progress();
+    let runner = RecipeCheckRunner::new(admission, root, &scratch_name)?.with_streamed_progress();
     let _lock = lock_ladder_for_run(&runner)?;
     runner.prepare_recipe_target(target)?;
     let build_out = runner.build_plan(target)?;
@@ -1540,9 +1559,9 @@ fn catalog_seed_universe() -> Result<Vec<SeedInput>, String> {
 /// full seed/seed-digests.txt content — header comment plus sorted `key
 /// basename` rows — on stdout. Requires the warm source cache, like any
 /// ladder run.
-pub fn seed_digests_cli() -> Result<(), String> {
+pub fn seed_digests_cli(admission: &allocation::Alloc) -> Result<(), String> {
     let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
-    let mut runner = RecipeCheckRunner::new(root, "seed-digests")?;
+    let mut runner = RecipeCheckRunner::new(admission, root, "seed-digests")?;
     // Everything this run registers is written aside — see `generator_db_path`.
     runner.db = generator_db_path(&runner.lw, &runner.scratch_id());
     let _lock = lock_ladder(&runner.lock_path(), LadderLock::Exclusive)?;
@@ -2938,7 +2957,8 @@ impl BuildClock {
     }
 }
 
-pub(crate) struct RecipeCheckRunner {
+pub(crate) struct RecipeCheckRunner<'a> {
+    pub(crate) admission: &'a allocation::Alloc,
     root: PathBuf,
     tb: PathBuf,
     /// The staged builder's engine fingerprint, asked of it once per run:
@@ -3074,8 +3094,12 @@ impl SeedInput {
     }
 }
 
-impl RecipeCheckRunner {
-    fn new(root: PathBuf, scratch_name: &str) -> Result<Self, String> {
+impl<'a> RecipeCheckRunner<'a> {
+    fn new(
+        admission: &'a allocation::Alloc,
+        root: PathBuf,
+        scratch_name: &str,
+    ) -> Result<Self, String> {
         let stage0_base = env::var_os("TD_STAGE0_BASE")
             .map(PathBuf::from)
             .unwrap_or_else(|| root.join(".td-build-cache/stage0"));
@@ -3112,6 +3136,7 @@ impl RecipeCheckRunner {
         // per-invocation scratch, not a shared/persistent dir.
         let recipes = scratch.join("recipes");
         Ok(Self {
+            admission,
             root,
             tb,
             engine_fp: std::sync::OnceLock::new(),
@@ -7025,8 +7050,12 @@ fn tail_bytes(bytes: &[u8], lines: usize) -> String {
 }
 
 #[cfg(test)]
+pub(crate) use tests::shared_test_runner;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    static TEST_ADMISSION: allocation::Alloc = allocation::Alloc::UNLIMITED;
 
     #[test]
     fn native_usage_survives_an_empty_ambient_allowance() {
@@ -8263,16 +8292,19 @@ mod tests {
 
     #[test]
     fn application_store_command_requires_exactly_one_application_target() {
-        let error = application_closure_cli(&[]).unwrap_err();
+        let error = application_closure_cli(&TEST_ADMISSION, &[]).unwrap_err();
         assert!(
             error.contains("usage: application-closure TARGET"),
             "{error}"
         );
-        let error = application_closure_cli(&["empty-runtime".to_string()]).unwrap_err();
-        assert!(error.contains("is not an application"), "{error}");
         let error =
-            application_closure_cli(&["ripgrep-seed".to_string(), "empty-runtime".to_string()])
-                .unwrap_err();
+            application_closure_cli(&TEST_ADMISSION, &["empty-runtime".to_string()]).unwrap_err();
+        assert!(error.contains("is not an application"), "{error}");
+        let error = application_closure_cli(
+            &TEST_ADMISSION,
+            &["ripgrep-seed".to_string(), "empty-runtime".to_string()],
+        )
+        .unwrap_err();
         assert!(
             error.contains("usage: application-closure TARGET"),
             "{error}"
@@ -8595,8 +8627,11 @@ chmod 755 '{}'
     // closure must refuse at argv validation — not red after the whole build.
     #[test]
     fn build_cli_refuses_output_outside_target_closure() {
-        let err = build_cli(&["zlib-x86-64".to_string(), "td-util".to_string()])
-            .expect_err("td-util is not in zlib-x86-64's closure");
+        let err = build_cli(
+            &TEST_ADMISSION,
+            &["zlib-x86-64".to_string(), "td-util".to_string()],
+        )
+        .expect_err("td-util is not in zlib-x86-64's closure");
         assert!(
             err.contains("not in the recipe closure of 'zlib-x86-64'"),
             "got: {err}"
@@ -9613,9 +9648,10 @@ chmod 755 '{}'
 
     /// A minimal runner pointed at a throwaway ladder tree, for the fs-level
     /// setup() tests. Only the path fields matter; the rest are inert.
-    fn shared_test_runner(lw: &Path) -> RecipeCheckRunner {
+    pub(crate) fn shared_test_runner(lw: &Path) -> RecipeCheckRunner<'static> {
         let scratch = lw.join("scratch").join("test");
         RecipeCheckRunner {
+            admission: &TEST_ADMISSION,
             root: PathBuf::new(),
             tb: PathBuf::new(),
             engine_fp: std::sync::OnceLock::new(),
@@ -10486,6 +10522,7 @@ chmod 755 '{}'
         fs::write(&old, "STEP rust-toolchain /td/store/stale-rust\n").unwrap();
         fs::write(&current, "STEP rust-toolchain /td/store/current-rust\n").unwrap();
         let runner = RecipeCheckRunner {
+            admission: &TEST_ADMISSION,
             root: PathBuf::new(),
             tb: PathBuf::new(),
             engine_fp: std::sync::OnceLock::new(),

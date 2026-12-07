@@ -349,19 +349,19 @@ fn main() {
         }
         Some("check-run") => {
             let rest = args.get(2..).unwrap_or(&[]);
-            if let Err(e) = check_runner::cli(rest) {
+            if let Err(e) = check_runner::cli(&admission, rest) {
                 die_runner(&e);
             }
         }
         Some("build-run") => {
             let rest = args.get(2..).unwrap_or(&[]);
-            if let Err(e) = check_runner::build_cli(rest) {
+            if let Err(e) = check_runner::build_cli(&admission, rest) {
                 die_runner(&e);
             }
         }
         Some("gc-store") => {
             let rest = args.get(2..).unwrap_or(&[]);
-            if let Err(e) = check_runner::gc_store_cli(rest) {
+            if let Err(e) = check_runner::gc_store_cli(&admission, rest) {
                 die_runner(&e);
             }
         }
@@ -379,19 +379,19 @@ fn main() {
         }
         Some("qemu-secret-system") => {
             let rest = args.get(2..).unwrap_or(&[]);
-            if let Err(e) = check_runner::qemu_secret_system_cli(rest) {
+            if let Err(e) = check_runner::qemu_secret_system_cli(&admission, rest) {
                 die_runner(&e);
             }
         }
         Some("qemu-login-system") => {
             let rest = args.get(2..).unwrap_or(&[]);
-            if let Err(e) = check_runner::qemu_login_system_cli(rest) {
+            if let Err(e) = check_runner::qemu_login_system_cli(&admission, rest) {
                 die_runner(&e);
             }
         }
         Some("qemu-secret") => {
             let rest = args.get(2..).unwrap_or(&[]);
-            if let Err(e) = check_runner::qemu_secret_cli(rest) {
+            if let Err(e) = check_runner::qemu_secret_cli(&admission, rest) {
                 die_runner(&e);
             }
         }
@@ -401,7 +401,7 @@ fn main() {
             }
         }
         Some("publish-build") => {
-            if let Err(error) = publish::build_cli(args.get(2..).unwrap_or(&[])) {
+            if let Err(error) = publish::build_cli(&admission, args.get(2..).unwrap_or(&[])) {
                 die(&error);
             }
         }
@@ -411,12 +411,14 @@ fn main() {
             }
         }
         Some("build-iso") => {
-            if let Err(error) = check_runner::build_iso_cli(args.get(2..).unwrap_or(&[]), None) {
+            let rest = args.get(2..).unwrap_or(&[]);
+            if let Err(error) = check_runner::build_iso_cli(&admission, rest, None) {
                 die_runner(&error);
             }
         }
         Some("server-image") => {
-            if let Err(error) = check_runner::server_image_cli(args.get(2..).unwrap_or(&[])) {
+            let rest = args.get(2..).unwrap_or(&[]);
+            if let Err(error) = check_runner::server_image_cli(&admission, rest) {
                 die_runner(&error);
             }
         }
@@ -427,18 +429,19 @@ fn main() {
         }
         Some("qemu-install-encrypted") => {
             let rest = args.get(2..).unwrap_or(&[]);
-            if let Err(error) = check_runner::qemu_install_encrypted_cli(rest) {
+            if let Err(error) = check_runner::qemu_install_encrypted_cli(&admission, rest) {
                 die_runner(&error);
             }
         }
         Some("qemu-boot-encrypted") => {
             let rest = args.get(2..).unwrap_or(&[]);
-            if let Err(error) = check_runner::qemu_boot_encrypted_cli(rest) {
+            if let Err(error) = check_runner::qemu_boot_encrypted_cli(&admission, rest) {
                 die_runner(&error);
             }
         }
         Some("qemu-install") => {
-            if let Err(error) = check_runner::qemu_install_cli(args.get(2..).unwrap_or(&[])) {
+            let rest = args.get(2..).unwrap_or(&[]);
+            if let Err(error) = check_runner::qemu_install_cli(&admission, rest) {
                 die_runner(&error);
             }
         }
@@ -465,37 +468,37 @@ fn main() {
         }
         Some("qemu-boot-session") => {
             let rest = args.get(2..).unwrap_or(&[]);
-            if let Err(e) = check_runner::qemu_boot_session_cli(rest) {
+            if let Err(e) = check_runner::qemu_boot_session_cli(&admission, rest) {
                 die_runner(&e);
             }
         }
         Some("qemu-boot-net") => {
             let rest = args.get(2..).unwrap_or(&[]);
-            if let Err(e) = check_runner::qemu_boot_net_cli(rest) {
+            if let Err(e) = check_runner::qemu_boot_net_cli(&admission, rest) {
                 die_runner(&e);
             }
         }
         Some("run") => {
             let rest = args.get(2..).unwrap_or(&[]);
-            if let Err(e) = check_runner::run_cli(rest) {
+            if let Err(e) = check_runner::run_cli(&admission, rest) {
                 die_runner(&e);
             }
         }
         Some("bundle") => {
             let rest = args.get(2..).unwrap_or(&[]);
-            if let Err(e) = check_runner::bundle_cli(rest) {
+            if let Err(e) = check_runner::bundle_cli(&admission, rest) {
                 die_runner(&e);
             }
         }
         Some("warm") => {
             let rest = args.get(2..).unwrap_or(&[]);
-            if let Err(e) = check_runner::warm_cli(rest) {
+            if let Err(e) = check_runner::warm_cli(&admission, rest) {
                 die_runner(&e);
             }
         }
         Some("verify-store") => {
             let rest = args.get(2..).unwrap_or(&[]);
-            if let Err(e) = check_runner::verify_store_cli(rest) {
+            if let Err(e) = check_runner::verify_store_cli(&admission, rest) {
                 die_runner(&e);
             }
         }
@@ -507,7 +510,7 @@ fn main() {
         }
         Some("application-closure") => {
             let rest = args.get(2..).unwrap_or(&[]);
-            if let Err(e) = check_runner::application_closure_cli(rest) {
+            if let Err(e) = check_runner::application_closure_cli(&admission, rest) {
                 die_runner(&e);
             }
         }
@@ -537,7 +540,7 @@ fn main() {
         }
         Some("build-root-seed") => {
             let rest = args.get(2..).unwrap_or(&[]);
-            if let Err(e) = check_runner::build_root_seed_cli(rest) {
+            if let Err(e) = check_runner::build_root_seed_cli(&admission, rest) {
                 die_runner(&e);
             }
         }
@@ -565,7 +568,7 @@ fn main() {
             if args.get(2).is_some() {
                 die("usage: seed-digests");
             }
-            if let Err(e) = check_runner::seed_digests_cli() {
+            if let Err(e) = check_runner::seed_digests_cli(&admission) {
                 die_runner(&e);
             }
         }
@@ -765,7 +768,9 @@ mod tests {
 
     #[test]
     fn build_run_rejects_unknown_targets_before_setup() {
-        let err = check_runner::build_cli(&["not-a-recipe".to_string()]).unwrap_err();
+        let err =
+            check_runner::build_cli(&allocation::Alloc::UNLIMITED, &["not-a-recipe".to_string()])
+                .unwrap_err();
         assert!(err.contains("unknown recipe stem 'not-a-recipe'"));
     }
 
