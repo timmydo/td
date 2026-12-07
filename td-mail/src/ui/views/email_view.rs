@@ -1,4 +1,4 @@
-use crate::backend::{BackendCommand, BackendResponse, EmailMutationAction};
+use crate::backend::{BackendCommand, BackendResponse, EmailMutationAction, PictureUnavailable};
 use crate::compose;
 use crate::jmap::types::{Email, Mailbox};
 use crate::rules;
@@ -1415,7 +1415,7 @@ impl View for EmailView {
         &mut self,
         email_id: &str,
         blob_id: &str,
-        answer: &mut Option<Result<Vec<u8>, String>>,
+        answer: &mut Option<Result<Vec<u8>, PictureUnavailable>>,
     ) -> bool {
         let scale = self.scale.value() as f64;
         let Some(pictures) = self
@@ -2088,11 +2088,11 @@ mod tests {
         view.handle_key(Key::Char('h'), 10);
         assert!(held(&mut view));
         assert!(asked_pictures(&cmd_rx).is_empty());
-        view.on_picture("e1", "blob-2", &mut Some(Err("offline".to_string())));
+        view.on_picture("e1", "blob-2", &mut Some(Err(PictureUnavailable)));
         assert_eq!(asked_pictures(&cmd_rx), asked("blob-4"));
-        view.on_picture("e1", "blob-4", &mut Some(Err("offline".to_string())));
+        view.on_picture("e1", "blob-4", &mut Some(Err(PictureUnavailable)));
         assert_eq!(asked_pictures(&cmd_rx), asked("blob-3"));
-        view.on_picture("e1", "blob-3", &mut Some(Err("offline".to_string())));
+        view.on_picture("e1", "blob-3", &mut Some(Err(PictureUnavailable)));
         assert!(asked_pictures(&cmd_rx).is_empty());
     }
 
@@ -2189,9 +2189,9 @@ mod tests {
         assert!(!paged.has_band());
         assert!(!view.status().contains("i:pictures"), "{}", view.status());
         assert_eq!(asked_pictures(&cmd_rx), asked("blob-2"));
-        view.on_picture("e1", "blob-2", &mut Some(Err("offline".to_string())));
+        view.on_picture("e1", "blob-2", &mut Some(Err(PictureUnavailable)));
         assert_eq!(asked_pictures(&cmd_rx), asked("blob-4"));
-        view.on_picture("e1", "blob-4", &mut Some(Err("offline".to_string())));
+        view.on_picture("e1", "blob-4", &mut Some(Err(PictureUnavailable)));
         assert!(asked_pictures(&cmd_rx).is_empty());
         assert!(!view.page().and_then(Held::get).unwrap().has_band());
     }
@@ -2243,7 +2243,7 @@ mod tests {
         // Read with blob-2 awaited: its drawing waits to be painted.
         view.poll_work();
         view.page.get_mut().unwrap().refused = Some("memory");
-        view.on_picture("e1", "blob-2", &mut Some(Err("offline".to_string())));
+        view.on_picture("e1", "blob-2", &mut Some(Err(PictureUnavailable)));
         assert_eq!(asked_pictures(&cmd_rx), asked("blob-4"));
     }
 
@@ -2554,7 +2554,7 @@ mod tests {
         let (mut moved_on, moved_on_rx, _) = cid_view(false);
         shown(&mut moved_on);
         assert_eq!(asked_pictures(&moved_on_rx), asked("blob-2"));
-        assert!(!moved_on.on_picture("e1", "blob-2", &mut Some(Err("offline".to_string()))));
+        assert!(!moved_on.on_picture("e1", "blob-2", &mut Some(Err(PictureUnavailable))));
         assert_eq!(asked_pictures(&moved_on_rx), asked("blob-4"));
         let (mut other, other_rx, _) = cid_view(false);
         shown(&mut other);
@@ -2568,7 +2568,7 @@ mod tests {
         stack.push_for(Some(1), Box::new(awaiting));
         stack.push_for(Some(1), Box::new(top));
         for answered in [true, false] {
-            stack.picture_fetched(1, "e1", "blob-2", Err("offline".to_string()));
+            stack.picture_fetched(1, "e1", "blob-2", Err(PictureUnavailable));
             let next = if answered {
                 asked("blob-4")
             } else {

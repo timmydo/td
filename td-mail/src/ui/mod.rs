@@ -4508,7 +4508,7 @@ mod frame_tests {
             .send(BackendResponse::PictureFetched {
                 email_id: "e1".to_string(),
                 blob_id: "blob-a".to_string(),
-                result: Err("offline".to_string()),
+                result: Err(crate::backend::PictureUnavailable),
             })
             .unwrap();
         session.poll(0);

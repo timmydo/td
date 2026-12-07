@@ -398,7 +398,7 @@ impl JmapClient {
     /// service a test stands in for.
     pub(crate) fn downloading_for_tests(template: &str) -> Self {
         let mut client = Self::unreachable_for_tests();
-        client.download_url = td_alloc::string(template).ok();
+        client.download_url = Some(template.into());
         client
     }
     /// A client for a server that is not there, for the paths that need
@@ -427,6 +427,7 @@ impl JmapClient {
 #[derive(Debug)]
 pub enum JmapError {
     Memory,
+    PictureOrigin,
     Http(String),
     Parse(String),
     Api(String),
@@ -442,6 +443,7 @@ pub enum JmapError {
 impl std::fmt::Display for JmapError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            JmapError::PictureOrigin => f.write_str("picture is outside the account origin"),
             JmapError::Memory => f.write_str("mail account allocation refused"),
             JmapError::Http(e) => write!(f, "HTTP error: {}", e),
             JmapError::Parse(e) => write!(f, "Parse error: {}", e),
@@ -2256,15 +2258,10 @@ impl JmapClient {
         let mut carries = true;
         for _ in 0..5 {
             if let Some(within) = within {
-                let origin = Self::origin(&current_url);
-                if origin.as_deref() != Some(within) {
-                    return Err(JmapError::Http(
-                        td_alloc::format(format_args!(
-                            "a picture from {} is not on the account's origin {within}",
-                            origin.unwrap_or_default(),
-                        ))
-                        .unwrap_or_default(),
-                    ));
+                if !Self::origin_slice(&current_url)
+                    .is_some_and(|origin| origin.eq_ignore_ascii_case(within))
+                {
+                    return Err(JmapError::PictureOrigin);
                 }
             }
             let fetched = get_with_auth(

@@ -26,7 +26,7 @@ pub mod unified_inbox;
 const REFRESH_MAX: u32 = 1000;
 
 use super::input::Key;
-use crate::backend::BackendResponse;
+use crate::backend::{BackendResponse, PictureUnavailable};
 use std::sync::OnceLock;
 use std::time::SystemTime;
 use td_civil::Zone;
@@ -234,7 +234,7 @@ pub trait View {
         &mut self,
         _email_id: &str,
         _blob_id: &str,
-        _answer: &mut Option<Result<Vec<u8>, String>>,
+        _answer: &mut Option<Result<Vec<u8>, PictureUnavailable>>,
     ) -> bool {
         false
     }
@@ -369,7 +369,7 @@ impl ViewStack {
         account: usize,
         email_id: &str,
         blob_id: &str,
-        result: Result<Vec<u8>, String>,
+        result: Result<Vec<u8>, PictureUnavailable>,
     ) -> bool {
         let top = self.slots.len().saturating_sub(1);
         let mut answer = Some(result);

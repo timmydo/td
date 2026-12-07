@@ -188,6 +188,10 @@ pub enum BackendCommand {
     Shutdown,
 }
 
+/// A missing, refused or oversized picture is laid out without its bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PictureUnavailable;
+
 /// Responses sent from the backend thread to the UI thread.
 pub enum BackendResponse {
     MailboxStateChanged,
@@ -259,7 +263,7 @@ pub enum BackendResponse {
     PictureFetched {
         email_id: String,
         blob_id: String,
-        result: Result<Vec<u8>, String>,
+        result: Result<Vec<u8>, PictureUnavailable>,
     },
     DraftSent {
         path: PathBuf,
@@ -1139,34 +1143,30 @@ fn fetch_picture(
     blob_id: &str,
     content_type: &str,
     limit: u64,
-) -> Result<Vec<u8>, String> {
-    client
+) -> Result<Vec<u8>, PictureUnavailable> {
+    let bytes = client
         .download_picture(blob_id, content_type, limit)
-        .map_err(|e| td_alloc::format(format_args!("{e}")).unwrap_or_default())
-        .and_then(|bytes| {
-            if bytes.len() as u64 > limit {
-                Err(td_alloc::format(format_args!("picture past {limit} bytes"))
-                    .unwrap_or_default())
-            } else {
-                Ok(bytes)
-            }
-        })
+        .map_err(|_| PictureUnavailable)?;
+    if bytes.len() as u64 > limit {
+        return Err(PictureUnavailable);
+    }
+    Ok(bytes)
 }
 
 /// Handle a command in offline mode. Returns true to continue, false to
 /// break (shutdown). `reason` is why the connection failed, when one was
 /// tried; none for a session that asked to be offline.
 fn handle_offline_command(
-    cmd: &BackendCommand,
+    mut cmd: BackendCommand,
     resp_tx: &mpsc::Sender<BackendResponse>,
     cache: &Option<Cache>,
     cached_mailboxes: &mut Vec<Mailbox>,
     command_seq: u64,
     reason: Option<&str>,
 ) -> bool {
-    match cmd {
+    match &mut cmd {
         BackendCommand::FetchMailboxes { .. } | BackendCommand::RefreshMailboxes(_) => {
-            if let BackendCommand::FetchMailboxes { origin } = cmd {
+            if let BackendCommand::FetchMailboxes { origin } = &cmd {
                 log_info!(
                     "[Backend/offline] cmd#{} FetchMailboxes origin='{}'",
                     command_seq,
@@ -1187,7 +1187,7 @@ fn handle_offline_command(
             } else {
                 Err(offline_error("cache unavailable", reason))
             };
-            let _ = resp_tx.send(if let BackendCommand::RefreshMailboxes(kind) = cmd {
+            let _ = resp_tx.send(if let BackendCommand::RefreshMailboxes(kind) = &cmd {
                 BackendResponse::RefreshedMailboxes(*kind, result)
             } else {
                 BackendResponse::Mailboxes(result)
@@ -1483,9 +1483,9 @@ fn handle_offline_command(
             email_id, blob_id, ..
         } => {
             let _ = resp_tx.send(BackendResponse::PictureFetched {
-                email_id: td_alloc::string(email_id).unwrap_or_default(),
-                blob_id: td_alloc::string(blob_id).unwrap_or_default(),
-                result: Err(offline_error("not available", reason)),
+                email_id: std::mem::take(email_id),
+                blob_id: std::mem::take(blob_id),
+                result: Err(PictureUnavailable),
             });
         }
         BackendCommand::SendDraft { path } => {
@@ -2176,7 +2176,7 @@ fn backend_loop(
                 for cmd in held.drain(..) {
                     command_seq = command_seq.wrapping_add(1);
                     handle_offline_command(
-                        &cmd,
+                        cmd,
                         resp_tx,
                         &cache,
                         &mut cached_mailboxes,
@@ -2203,7 +2203,7 @@ fn backend_loop(
 
         if client.is_none() {
             if handle_offline_command(
-                &cmd,
+                cmd,
                 resp_tx,
                 &cache,
                 &mut cached_mailboxes,
@@ -4769,7 +4769,7 @@ mod tests {
         assert_eq!(cache.filter_unprocessed(&["a".into()]), vec!["a"]);
         let (tx, rx) = mpsc::channel();
         handle_offline_command(
-            &BackendCommand::GetEmail { id: "a".into() },
+            BackendCommand::GetEmail { id: "a".into() },
             &tx,
             &Some(cache),
             &mut Vec::new(),
@@ -4847,7 +4847,12 @@ mod tests {
             "{head}"
         );
         let server = serve(&listener, vec![0; 65]);
-        assert!(fetch_picture(&client, "blob-2", "image/png", 64).is_err());
+        td_alloc::with_reservation_limit(0, || {
+            assert_eq!(
+                fetch_picture(&client, "blob-2", "image/png", 64),
+                Err(PictureUnavailable)
+            );
+        });
         assert!(server.join().unwrap().contains("limit 64\n"));
     }
 
@@ -4933,16 +4938,26 @@ mod tests {
             "//other.invalid/p",
         ] {
             let server = serve(&listener, vec![moved(elsewhere), png.clone()]);
-            let fetched = fetch_picture(&client, "b1", "image/png", 64);
+            let fetched = td_alloc::with_reservation_limit(0, || {
+                fetch_picture(&client, "b1", "image/png", 64)
+            });
             let heads = server.join().unwrap();
-            assert!(fetched.is_err(), "{elsewhere}");
+            assert_eq!(fetched, Err(PictureUnavailable), "{elsewhere}");
             assert_eq!(heads.len(), 1, "{elsewhere}");
         }
         let off = JmapClient::downloading_for_tests(
             "https://cdn.invalid/download/{accountId}/{blobId}/{name}?type={type}",
         );
         let server = serve(&listener, vec![png.clone()]);
-        assert!(fetch_picture(&off, "b1", "image/png", 64).is_err());
+        td_alloc::with_reservation_limit(0, || {
+            let error = off.download_picture("b1", "image/png", 64).unwrap_err();
+            assert!(matches!(error, JmapError::PictureOrigin));
+            assert_eq!(error.to_string(), "picture is outside the account origin");
+            assert_eq!(
+                fetch_picture(&off, "b1", "image/png", 64),
+                Err(PictureUnavailable)
+            );
+        });
         assert!(server.join().unwrap().is_empty());
     }
 
@@ -4951,19 +4966,21 @@ mod tests {
     #[test]
     fn an_offline_picture_is_answered_not_available() {
         let (tx, rx) = mpsc::channel();
-        handle_offline_command(
-            &BackendCommand::FetchPicture {
-                email_id: "e1".into(),
-                blob_id: "b2".into(),
-                content_type: "image/png".into(),
-                limit: 1 << 20,
-            },
-            &tx,
-            &None,
-            &mut Vec::new(),
-            1,
-            Some("offline"),
-        );
+        td_alloc::with_reservation_limit(0, || {
+            handle_offline_command(
+                BackendCommand::FetchPicture {
+                    email_id: "e1".into(),
+                    blob_id: "b2".into(),
+                    content_type: "image/png".into(),
+                    limit: 1 << 20,
+                },
+                &tx,
+                &None,
+                &mut Vec::new(),
+                1,
+                Some("offline"),
+            );
+        });
         match rx.recv().unwrap() {
             BackendResponse::PictureFetched {
                 email_id,
@@ -4971,7 +4988,7 @@ mod tests {
                 result,
             } => {
                 assert_eq!((email_id.as_str(), blob_id.as_str()), ("e1", "b2"));
-                assert!(result.unwrap_err().contains("not available"));
+                assert_eq!(result, Err(PictureUnavailable));
             }
             _ => panic!("offline picture response"),
         }
@@ -5181,7 +5198,7 @@ mod tests {
             source: source.clone(),
         };
         assert!(handle_offline_command(
-            &command,
+            command,
             &resp_tx,
             &None,
             &mut Vec::new(),
