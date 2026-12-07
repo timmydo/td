@@ -111,7 +111,11 @@ fn nar_hash(path: &str) -> Result<String, std::io::Error> {
 /// Serialize PATH as a NAR into a new file OUT, hashing the bytes as they are
 /// written; the result is the hex digest `nar-hash PATH` prints after
 /// `sha256:`. OUT is synced before returning, and removed on failure.
-fn nar_dump(path: &Path, out: &Path) -> Result<String, std::io::Error> {
+fn nar_dump(
+    admission: &td_engine::allocation::Alloc,
+    path: &Path,
+    out: &Path,
+) -> Result<String, std::io::Error> {
     struct Tee<W> {
         file: W,
         hasher: sha256::Sha256,
@@ -144,15 +148,26 @@ fn nar_dump(path: &Path, out: &Path) -> Result<String, std::io::Error> {
         // OUT was created above, so it is this call's to remove.
         Err(e) => Err(match std::fs::remove_file(out) {
             Ok(()) => e,
-            Err(c) => std::io::Error::new(
-                e.kind(),
-                td_engine::allocation::format(format_args!(
-                    "{e}; and {} could not be removed: {c}",
-                    out.display()
-                ))
-                .unwrap_or_default(),
-            ),
+            Err(c) => nar_cleanup_error(admission, e, out, c),
         }),
+    }
+}
+
+fn nar_cleanup_error(
+    admission: &td_engine::allocation::Alloc,
+    original: std::io::Error,
+    out: &std::path::Path,
+    cleanup: std::io::Error,
+) -> std::io::Error {
+    match td_engine::allocation::format_in(
+        admission,
+        format_args!(
+            "{original}; and {} could not be removed: {cleanup}",
+            out.display()
+        ),
+    ) {
+        Ok(message) => std::io::Error::new(original.kind(), message),
+        Err(_) => original,
     }
 }
 
@@ -9010,6 +9025,7 @@ fn main() -> ExitCode {
         eprintln!("td-builder: refused: {why}");
         return ExitCode::FAILURE;
     }
+    let admission = td_engine::allocation::Alloc::UNLIMITED;
     let applet = Path::new(args.first().map_or("", String::as_str))
         .file_name()
         .and_then(|n| n.to_str());
@@ -9102,7 +9118,7 @@ fn main() -> ExitCode {
         // main-integration run|status — the qemu oracles on main after
         // landings, which no branch's ready runs. See
         // builder/src/main_integration.rs.
-        Some("native-boot") => native_tests::native_boot(args.get(2..).unwrap_or(&[])),
+        Some("native-boot") => native_tests::native_boot(&admission, args.get(2..).unwrap_or(&[])),
         Some("main-integration") => main_integration::main(args.get(2..).unwrap_or(&[])),
         // Internal process-lifetime boundary. It is intentionally absent from
         // user-facing help; check-host and gate-run construct it themselves.
@@ -9124,7 +9140,7 @@ fn main() -> ExitCode {
         // double-build that used to share this verb is `check-drv` now — no
         // argument sniffing.)
         Some("check") => check_loop::cli(args.get(2..).unwrap_or(&[])),
-        Some("gate-crates") => affected::gate_crates_cli(args.get(2..).unwrap_or(&[])),
+        Some("gate-crates") => affected::gate_crates_cli(&admission, args.get(2..).unwrap_or(&[])),
         Some("lock") => lock_cli(args.get(2..).unwrap_or(&[])),
         Some("files") => match args.get(2..).filter(|rest| !rest.is_empty()) {
             Some(rest) => match regular_files_under(rest) {
@@ -9302,7 +9318,7 @@ fn main() -> ExitCode {
         // nar-hash PATH: a NAR moved to another host is verified before
         // nar-restore unpacks it, and the restored tree hashes the same.
         Some("nar-dump") if args.len() == 4 => match args.as_slice() {
-            [_, _, path, out] => match nar_dump(Path::new(path), Path::new(out)) {
+            [_, _, path, out] => match nar_dump(&admission, Path::new(path), Path::new(out)) {
                 Ok(h) => {
                     println!("sha256:{h}");
                     ExitCode::SUCCESS
@@ -10253,7 +10269,6 @@ fn main() -> ExitCode {
         // gzip-decompress: expand a gzip member stream with td's std-only reader.
         Some("gzip-decompress") if args.len() == 4 => {
             let (input, out_file) = (&args[2], &args[3]);
-            let admission = td_engine::allocation::Alloc::UNLIMITED;
             match gzip_file::decompress_file(&admission, Path::new(input))
                 .and_then(|bytes| std::fs::write(out_file, bytes).map_err(|e| e.to_string()))
             {
@@ -12177,6 +12192,28 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn nar_cleanup_preserves_the_original_until_the_diagnostic_fits() {
+        use std::io::{Error, ErrorKind};
+        td_engine::allocation::with_reservation_limit(0, || {
+            for limit in 0..32 {
+                let err = nar_cleanup_error(
+                    &td_engine::allocation::Alloc::new(limit),
+                    Error::from_raw_os_error(2),
+                    std::path::Path::new("output"),
+                    Error::from(ErrorKind::PermissionDenied),
+                );
+                assert_eq!(err.kind(), ErrorKind::NotFound);
+                if err.raw_os_error() == Some(2) {
+                    continue;
+                }
+                assert!(limit > 0 && err.to_string().contains("output could not be removed"));
+                return;
+            }
+            panic!("cleanup diagnostic never fit");
+        });
+    }
+
+    #[test]
     fn nar_dump_writes_the_bytes_nar_hash_names_and_restores_them() {
         let dir = crate::test_temp::TempDir::new("td-nar-dump").unwrap();
         let tree = dir.path().join("tree");
@@ -12184,18 +12221,26 @@ mod tests {
         std::fs::write(tree.join("bin/tool"), b"payload").unwrap();
         std::os::unix::fs::symlink("bin/tool", tree.join("link")).unwrap();
         let nar = dir.path().join("tree.nar");
-        let hash = format!("sha256:{}", super::nar_dump(&tree, &nar).unwrap());
+        let hash = format!(
+            "sha256:{}",
+            super::nar_dump(&td_engine::allocation::Alloc::new(0), &tree, &nar).unwrap()
+        );
         assert_eq!(hash, super::nar_hash_path(&tree).unwrap());
         assert_eq!(
             hash,
             format!("sha256:{}", crate::sha256::sha256_file(&nar).unwrap())
         );
         // OUT must be new: a dump never overwrites.
-        assert!(super::nar_dump(&tree, &nar).is_err());
+        assert!(super::nar_dump(&td_engine::allocation::Alloc::new(0), &tree, &nar).is_err());
         assert!(nar.is_file());
         // A failed dump leaves no partial archive.
         let partial = dir.path().join("missing.nar");
-        assert!(super::nar_dump(&dir.path().join("missing"), &partial).is_err());
+        assert!(super::nar_dump(
+            &td_engine::allocation::Alloc::new(0),
+            &dir.path().join("missing"),
+            &partial
+        )
+        .is_err());
         assert!(!partial.exists());
         let restored = dir.path().join("restored");
         let mut reader = std::io::BufReader::new(std::fs::File::open(&nar).unwrap());

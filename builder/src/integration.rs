@@ -159,13 +159,14 @@ impl Outcome {
 pub(crate) fn run(root: &Path, eval: &str) -> i32 {
     println!(">> {GOAL}: {} step(s) on the host", STEPS.len());
     let mut results: Vec<(&str, Outcome, Duration)> = Vec::new();
+    let admission = td_engine::allocation::Alloc::UNLIMITED;
     for step in STEPS {
         println!(
             "================ {GOAL} {}: {} ================",
             step.name, step.proves
         );
         let started = Instant::now();
-        let outcome = run_step(root, eval, step);
+        let outcome = run_step(&admission, root, eval, step);
         let took = started.elapsed();
         println!(
             "================ {GOAL} {}: {} ({:.1}s) ================",
@@ -193,7 +194,12 @@ pub(crate) fn run(root: &Path, eval: &str) -> i32 {
     code
 }
 
-fn run_step(root: &Path, eval: &str, step: &Step) -> Outcome {
+fn run_step(
+    admission: &td_engine::allocation::Alloc,
+    root: &Path,
+    eval: &str,
+    step: &Step,
+) -> Outcome {
     let mut cmd = if step.name == POSTGRES {
         match std::env::current_exe() {
             Ok(builder) => Command::new(builder),
@@ -203,9 +209,11 @@ fn run_step(root: &Path, eval: &str, step: &Step) -> Outcome {
             }
         }
     } else if NATIVE_BOOTS.contains(&step.name) {
-        return Outcome::of(Some(crate::native_tests::run_boot(root, eval, step.name)));
+        return Outcome::of(Some(crate::native_tests::run_boot(
+            admission, root, eval, step.name,
+        )));
     } else if step.name == VM_LIFECYCLE {
-        return match crate::native_tests::kvm_tool(root, step.name) {
+        return match crate::native_tests::kvm_tool(admission, root, step.name) {
             Ok((_scratch, binary)) => run_vm_cases(root, Some(&binary)),
             Err(code) => Outcome::of(Some(code)),
         };

@@ -3,6 +3,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use td_engine::allocation::{self, Alloc};
 
 type Result<T> = std::result::Result<T, String>;
 const LINE_LIMIT: u64 = 64 * 1024;
@@ -36,7 +37,7 @@ pub(crate) const NATIVE_BOOTS: &[&str] = &[
 ];
 
 /// The publisher uses the same checkout-built monitor as the integration tier.
-pub(crate) fn native_boot(args: &[String]) -> std::process::ExitCode {
+pub(crate) fn native_boot(admission: &Alloc, args: &[String]) -> std::process::ExitCode {
     let [step, evaluator] = args else {
         eprintln!("usage: td-builder native-boot NATIVE-STEP EVALUATOR");
         return std::process::ExitCode::FAILURE;
@@ -45,14 +46,18 @@ pub(crate) fn native_boot(args: &[String]) -> std::process::ExitCode {
         eprintln!("td-builder native-boot: unknown native integration step {step}");
         return std::process::ExitCode::FAILURE;
     }
-    let code = run_boot(Path::new("."), evaluator, step);
+    let code = run_boot(admission, Path::new("."), evaluator, step);
     if code == td_engine::exit::EXIT_UNPROVISIONED {
         eprintln!("{}", td_engine::exit::UNPROVISIONED_SENTINEL);
     }
     std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
 
-pub(crate) fn kvm_tool(root: &Path, step: &str) -> std::result::Result<(Scratch, PathBuf), i32> {
+pub(crate) fn kvm_tool(
+    admission: &Alloc,
+    root: &Path,
+    step: &str,
+) -> std::result::Result<(Scratch, PathBuf), i32> {
     if let Err(error) = crate::sandbox::test_kvm_device() {
         println!(">> native-boot {step}: open /dev/kvm: {error}");
         return Err(match error.kind() {
@@ -62,14 +67,19 @@ pub(crate) fn kvm_tool(root: &Path, step: &str) -> std::result::Result<(Scratch,
             _ => 1,
         });
     }
-    build_tool(root, "td-vmm/Cargo.toml", "td-vmm").map_err(|error| {
-        eprintln!("native-boot: {error}");
+    build_tool(admission, root, "td-vmm/Cargo.toml", "td-vmm").map_err(|error| {
+        let reason = if error.is_empty() {
+            "buffer allocation refused"
+        } else {
+            &error
+        };
+        eprintln!("native-boot: {reason}");
         1
     })
 }
 
-pub(crate) fn run_boot(root: &Path, eval: &str, step: &str) -> i32 {
-    let (_scratch, binary) = match kvm_tool(root, step) {
+pub(crate) fn run_boot(admission: &Alloc, root: &Path, eval: &str, step: &str) -> i32 {
+    let (_scratch, binary) = match kvm_tool(admission, root, step) {
         Ok(tool) => tool,
         Err(code) => return code,
     };
@@ -96,13 +106,27 @@ pub(crate) fn command_code(root: &Path, name: &str, mut cmd: Command) -> i32 {
 pub(crate) struct Scratch(PathBuf);
 
 impl Scratch {
-    fn create(root: &Path) -> Result<Self> {
+    fn create(admission: &Alloc, root: &Path, name: &str) -> Result<(Self, PathBuf)> {
         let parent = root.join("target");
-        std::fs::create_dir_all(&parent).map_err(|e| format!("native tool parent: {e}"))?;
+        let mut bytes = Vec::new();
         for attempt in 0..100 {
             let path = parent.join(format!("native-test-tool-{}-{attempt}", std::process::id()));
+            // Reserve room for the second digit before touching the filesystem.
+            tool_path(
+                admission,
+                &mut bytes,
+                &path,
+                name,
+                usize::from(attempt < 10),
+            )?;
+            if attempt == 0 {
+                std::fs::create_dir_all(&parent).map_err(|e| format!("native tool parent: {e}"))?;
+            }
             match std::fs::create_dir(&path) {
-                Ok(()) => return Ok(Self(path)),
+                Ok(()) => {
+                    use std::os::unix::ffi::OsStringExt;
+                    return Ok((Self(path), std::ffi::OsString::from_vec(bytes).into()));
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(format!("native tool scratch: {e}")),
             }
@@ -298,8 +322,13 @@ fn unit_target(root: &Path, manifest: &str) -> &'static str {
 
 /// Build in a fresh directory so a cross-target layout cannot leave a stale
 /// host executable looking like the result of this invocation.
-pub(crate) fn build_tool(root: &Path, manifest: &str, name: &str) -> Result<(Scratch, PathBuf)> {
-    let scratch = Scratch::create(root)?;
+fn build_tool(
+    admission: &Alloc,
+    root: &Path,
+    manifest: &str,
+    name: &str,
+) -> Result<(Scratch, PathBuf)> {
+    let (scratch, binary) = Scratch::create(admission, root, name)?;
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root)
         .args([
@@ -320,16 +349,42 @@ pub(crate) fn build_tool(root: &Path, manifest: &str, name: &str) -> Result<(Scr
     if !status.success() {
         return Err(format!("native {name} build failed: {status}"));
     }
-    let relative =
-        td_engine::allocation::format(format_args!("debug/{name}")).map_err(|_| String::new())?;
-    let binary = scratch.0.join(relative);
     if !binary.is_file() {
         return Err("native build did not produce its host binary".into());
     }
     Ok((scratch, binary))
 }
 
+fn tool_path(
+    admission: &Alloc,
+    bytes: &mut Vec<u8>,
+    scratch: &Path,
+    name: &str,
+    spare: usize,
+) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let root = scratch.as_os_str().as_bytes();
+    let prefix = if root.ends_with(b"/") {
+        "debug/"
+    } else {
+        "/debug/"
+    };
+    let size = root
+        .len()
+        .checked_add(prefix.len())
+        .and_then(|n| n.checked_add(name.len()))
+        .and_then(|n| n.checked_add(spare))
+        .ok_or_else(String::new)?;
+    bytes.clear();
+    allocation::reserve_vec_exact(admission, bytes, size).map_err(|_| String::new())?;
+    for part in [root, prefix.as_bytes(), name.as_bytes()] {
+        allocation::extend_from_slice_in(admission, bytes, part).map_err(|_| String::new())?;
+    }
+    Ok(())
+}
+
 pub(crate) fn run(
+    admission: &Alloc,
     root: &Path,
     manifest: &str,
     trusted: Option<&str>,
@@ -338,7 +393,12 @@ pub(crate) fn run(
     let root = root
         .canonicalize()
         .map_err(|e| format!("native test root: {e}"))?;
-    let (scratch, binary) = build_tool(&root, "td-compositor/Cargo.toml", "td-compositor")?;
+    let (scratch, binary) = build_tool(
+        admission,
+        &root,
+        "td-compositor/Cargo.toml",
+        "td-compositor",
+    )?;
     run_cases(test_command(&root, manifest, &binary, trusted, None)?)?;
     if let Some(feature) = fixture_feature {
         // Never replace or reuse the ordinary editor's build directory.
@@ -384,6 +444,40 @@ pub(crate) fn run(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn checkout_tool_builds_with_ambient_reservations_denied() {
+        let dir = crate::test_temp::TempDir::new("native-tool-path").unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='path-probe'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"path-probe\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+        assert!(build_tool(&Alloc::new(0), root, "Cargo.toml", "path-probe")
+            .err()
+            .is_some_and(|e| e.is_empty()));
+        assert!(!root.join("target").exists());
+        for attempt in 0..10 {
+            let occupied = root
+                .join("target")
+                .join(format!("native-test-tool-{}-{attempt}", std::process::id()));
+            std::fs::create_dir_all(&occupied).unwrap();
+        }
+        let (scratch, binary) = td_engine::allocation::with_reservation_limit(0, || {
+            build_tool(&Alloc::new(1), root, "Cargo.toml", "path-probe")
+        })
+        .unwrap();
+        assert_eq!(binary, scratch.0.join("debug/path-probe"));
+        assert!(binary.is_file());
+    }
 
     #[test]
     fn native_command_pins_the_tool_and_only_runs_ignored_native_cases() {

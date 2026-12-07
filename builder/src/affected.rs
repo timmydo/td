@@ -3445,14 +3445,18 @@ pub(crate) use crate::repo::resolve_root;
 /// the same rule the host preflight already follows. Here rather than in
 /// `main.rs` so the dispatch names this module in its arm alone (see
 /// `engine_set`).
-pub(crate) fn gate_crates_cli(args: &[String]) -> ExitCode {
+pub(crate) fn gate_crates_cli(
+    admission: &td_engine::allocation::Alloc,
+    args: &[String],
+) -> ExitCode {
     let fail = |msg: &str| {
+        let msg = crate::install_mta::error_text(msg);
         eprintln!("td-builder: gate-crates: {msg}");
         ExitCode::FAILURE
     };
     let root = resolve_root();
     match args {
-        [op] if op == "net-test" => match run_net_test(&allocation::Alloc::UNLIMITED, &root) {
+        [op] if op == "net-test" => match run_net_test(admission, &root) {
             Ok(code) => code,
             Err(e) => fail(&e),
         },
@@ -3532,7 +3536,7 @@ pub(crate) fn gate_crates_cli(args: &[String]) -> ExitCode {
             }
             match crate::crypto_build::run(&root, action, manifest) {
                 Ok(()) => ExitCode::SUCCESS,
-                Err(e) => fail(crate::install_mta::error_text(&e)),
+                Err(e) => fail(&e),
             }
         }
         [op, flag, archive] if op == "crypto-musl-notice" && flag == "--archive" => {
@@ -3659,6 +3663,7 @@ pub(crate) fn gate_crates_cli(args: &[String]) -> ExitCode {
                 return fail("native tests require the td-compositor roster crate");
             }
             match crate::native_tests::run(
+                admission,
                 &root,
                 manifest,
                 krate.trusted_test_root,

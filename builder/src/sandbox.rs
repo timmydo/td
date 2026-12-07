@@ -2012,9 +2012,14 @@ pub(crate) fn test_kvm_device() -> io::Result<fs::File> {
     if !meta.file_type().is_char_device() || meta.rdev() != 0xae8 {
         return Err(io::Error::other("expected KVM character device 10:232"));
     }
-    let path = td_engine::allocation::format(format_args!("/proc/self/fd/{}", pin.as_raw_fd()))
-        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    let mut storage = [0; 32];
+    let path = proc_fd_name(&mut storage, pin.as_raw_fd())?;
     fs::OpenOptions::new().read(true).write(true).open(path)
+}
+
+fn proc_fd_name(storage: &mut [u8; 32], fd: std::os::fd::RawFd) -> io::Result<&str> {
+    td_engine::allocation::format_into(storage, format_args!("/proc/self/fd/{fd}"))
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
 }
 
 /// The loop-sandbox DEV-SHELL (vs. the build jail above): pivot into a fresh
@@ -2518,6 +2523,16 @@ mod tests {
         }
         fs::write(root.join("filesystems"), "x".repeat(65537)).unwrap();
         assert!(isolate_ipc(&root).is_err());
+    }
+
+    #[test]
+    fn proc_fd_name_fits_the_largest_descriptor() {
+        td_engine::allocation::with_reservation_limit(0, || {
+            assert_eq!(
+                proc_fd_name(&mut [0; 32], i32::MAX).unwrap(),
+                "/proc/self/fd/2147483647"
+            );
+        });
     }
 
     #[test]
