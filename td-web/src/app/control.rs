@@ -360,6 +360,13 @@ impl Controller for Remote<'_> {
     }
 
     fn compose<R>(&self, view: impl FnOnce(&dyn Composition) -> R) -> Result<R, Refusal> {
+        self.compose_with_reservations(|_, scene| view(scene))
+    }
+
+    fn compose_with_reservations<R>(
+        &self,
+        view: impl FnOnce(&dyn td_alloc::Reservations, &dyn Composition) -> R,
+    ) -> Result<R, Refusal> {
         let draws = {
             let mut app = self.app.try_borrow_mut().map_err(|_| Refusal::Limit)?;
             let mut recording = Recording::new(app.renderer.budget())?;
@@ -368,10 +375,13 @@ impl Controller for Remote<'_> {
             recording.finish()?
         };
         let app = self.app.try_borrow().map_err(|_| Refusal::Limit)?;
-        Ok(view(&Recorded {
-            app: &app,
-            draws: &draws,
-        }))
+        Ok(view(
+            app.renderer.budget(),
+            &Recorded {
+                app: &app,
+                draws: &draws,
+            },
+        ))
     }
 }
 
@@ -617,6 +627,44 @@ mod tests {
 
     fn has(facts: &[String], fact: &str) -> bool {
         facts.iter().any(|f| f == fact)
+    }
+
+    #[test]
+    fn text_request_uses_the_windows_reservation_allowance() {
+        let mut app = app(site());
+        open(&mut app, "https://example.org/a");
+        let request = "1\t2\ttext";
+        let expected = ask(&mut app, request);
+        assert!(body(&expected).contains(&control::hex(b"page a")));
+        let reply = td_alloc::with_reservation_limit(0, || ask(&mut app, request));
+        assert_eq!(reply, expected);
+    }
+
+    #[test]
+    fn a_recorded_frame_can_refuse_text_readback_on_the_wire() {
+        let request = "1\t2\ttext";
+        let mut reference = app(site());
+        let surface = reference.surface;
+        let expected = ask(&mut reference, request);
+        let mut refused_after_recording = false;
+        for attempts in 0..128 {
+            let build = || {
+                let root = crate::memory::root(attempts).ok()?;
+                let renderer = crate::document::Renderer::with_budget(&root, None).ok()?;
+                App::with_renderer(std::sync::Arc::new(site()), surface, renderer).ok()
+            };
+            let Some(mut probe) = build() else { continue };
+            let recorded = Remote::new(&mut probe).compose(|_| ()).is_ok();
+            let mut window = build().unwrap();
+            let reply = ask(&mut window, request);
+            if reply == expected {
+                assert!(refused_after_recording);
+                return;
+            }
+            assert_eq!(reply, "1\t2\terror\tlimit\t6c696d6974");
+            refused_after_recording |= recorded;
+        }
+        panic!("the text request never succeeded");
     }
 
     #[test]

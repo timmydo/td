@@ -541,6 +541,78 @@ fn every_generic_verb_routes_through_the_controller_and_refuses_in_the_envelope(
 }
 
 #[test]
+fn text_readback_refuses_each_buffer_and_preserves_unicode_and_blank_rows() {
+    struct Lines(Surface);
+    impl Composition for Lines {
+        fn surface(&self) -> Surface {
+            self.0
+        }
+
+        fn emit(&self, clip: Rect, sink: &mut dyn FnMut(Draw)) {
+            let style = GlyphStyle::regular(INK, PAPER);
+            for (x, y, scalar, style) in [
+                (
+                    0,
+                    16,
+                    '雪',
+                    style.with_family(td_ui::raster::TextFamily::Sans),
+                ),
+                (
+                    16,
+                    16,
+                    '猫',
+                    style.with_family(td_ui::raster::TextFamily::Sans),
+                ),
+                (0, 48, 'é', style),
+                (8, 48, '\u{2003}', style),
+                (24, 48, 'x', style),
+                (32, 48, '\u{2003}', style),
+            ] {
+                sink(Draw {
+                    clip,
+                    primitive: Primitive::Glyph {
+                        x,
+                        y,
+                        scalar,
+                        style,
+                    },
+                });
+            }
+        }
+    }
+    let scene = Lines(Surface::new(80, 80, Scale::new(1).unwrap()).unwrap());
+    let expected = (5, 10, "\n雪猫\n\né\u{2003} x".to_string());
+    struct RefuseProse(std::cell::Cell<usize>);
+    impl td_alloc::Reservations for RefuseProse {
+        fn admit_allocation(&self) -> Result<(), td_alloc::Error> {
+            let n = self.0.get();
+            self.0.set(n + 1);
+            (n < 2).then_some(()).ok_or(td_alloc::Error)
+        }
+    }
+    let refused = RefuseProse(std::cell::Cell::new(0));
+    assert_eq!(
+        driven::text_in(&refused, &scene),
+        Err(td_ui::raster::Error::Limit)
+    );
+    assert_eq!(
+        refused.0.get(),
+        3,
+        "stop collecting after the first refusal"
+    );
+    // Two grids, one proportional-glyph buffer and one UTF-8 result.
+    for attempts in 0..4 {
+        assert_eq!(
+            driven::text_in(&td_alloc::Alloc::new(attempts), &scene),
+            Err(td_ui::raster::Error::Limit)
+        );
+    }
+    let read =
+        td_alloc::with_reservation_limit(0, || driven::text_in(&td_alloc::Alloc::new(4), &scene));
+    assert_eq!(read, Ok(expected));
+}
+
+#[test]
 fn text_reads_the_glyph_grid_and_frames_are_digested_and_paged() {
     let mut c = Counter::new();
     assert_eq!(

@@ -129,6 +129,13 @@ pub trait Controller {
     /// whose scene borrows its model builds the scene here, per request,
     /// and may fail with its own error.
     fn compose<R>(&self, view: impl FnOnce(&dyn Composition) -> R) -> Result<R, Self::Error>;
+    /// Supplies the reservation allowance for reading a composition as text.
+    fn compose_with_reservations<R>(
+        &self,
+        view: impl FnOnce(&dyn td_alloc::Reservations, &dyn Composition) -> R,
+    ) -> Result<R, Self::Error> {
+        self.compose(|scene| view(&td_alloc::Alloc::UNLIMITED, scene))
+    }
     /// A verb outside the generic set; unknown verbs are `protocol`.
     fn request(&mut self, name: &str, arguments: &[&str]) -> Result<String, Self::Error> {
         let _ = (name, arguments);
@@ -354,7 +361,9 @@ fn dispatch<C: Controller>(
             .into(),
         ("tick", [now]) => controller.input(Input::Tick(decimal(now)?))?.word().into(),
         ("text", []) => {
-            let (rows, columns, text) = controller.compose(text)?.map_err(wire)?;
+            let (rows, columns, text) = controller
+                .compose_with_reservations(text_in)?
+                .map_err(wire)?;
             format!("{rows}\t{columns}\t{}", hex(text.as_bytes()))
         }
         ("frame", []) => {
@@ -450,6 +459,15 @@ fn wire(error: raster::Error) -> control::Error {
 /// lose its end. Returns the grid's rows and columns and the text, of at
 /// most that many lines.
 pub fn text(composition: &dyn Composition) -> Result<(usize, usize, String), raster::Error> {
+    text_in(&td_alloc::Alloc::UNLIMITED, composition)
+}
+
+/// Reads the text with the caller's reservation allowance for temporary
+/// storage and the returned UTF-8 string.
+pub fn text_in(
+    admission: &dyn td_alloc::Reservations,
+    composition: &dyn Composition,
+) -> Result<(usize, usize, String), raster::Error> {
     let surface = composition.surface();
     surface.check()?;
     let scale = surface.scale.value();
@@ -463,14 +481,18 @@ pub fn text(composition: &dyn Composition) -> Result<(usize, usize, String), ras
         return Err(raster::Error::Limit);
     };
     let refused = |_| raster::Error::Limit;
-    let mut grid = td_alloc::filled(rows.saturating_mul(wide), ' ').map_err(refused)?;
+    let cells = rows.saturating_mul(wide);
+    let mut grid = td_alloc::filled_vec(admission, cells, ' ').map_err(refused)?;
     // Each cell's place in the stream of the last cell glyph or fill there,
     // and whether that was a glyph: text, not only paint.
-    let mut last = td_alloc::filled(rows.saturating_mul(wide), (0usize, false)).map_err(refused)?;
+    let mut last = td_alloc::filled_vec(admission, cells, (0usize, false)).map_err(refused)?;
     let mut prose: Vec<Placed> = Vec::new();
     let mut place = 0usize;
     let mut failed = false;
     composition.emit(surface.bounds(), &mut |draw| {
+        if failed {
+            return;
+        }
         place = place.saturating_add(1);
         let (x, y, scalar, style) = match draw.primitive {
             Primitive::Glyph {
@@ -526,7 +548,7 @@ pub fn text(composition: &dyn Composition) -> Result<(usize, usize, String), ras
                 scalar,
                 line: 0,
             };
-            if row < rows && td_alloc::push(&mut prose, glyph).is_err() {
+            if row < rows && td_alloc::push_in(admission, &mut prose, glyph).is_err() {
                 failed = true;
             }
             return;
@@ -551,15 +573,32 @@ pub fn text(composition: &dyn Composition) -> Result<(usize, usize, String), ras
         cell_height,
     };
     read_prose(&mut prose, &mut grid, &last, cells);
-    let mut lines: Vec<String> = grid
-        .chunks(wide.max(1))
-        .take(rows)
-        .map(|row| row.iter().collect::<String>().trim_end().to_string())
-        .collect();
-    while lines.last().is_some_and(String::is_empty) {
-        lines.pop();
+    let lines = || {
+        grid.chunks(wide.max(1)).enumerate().filter_map(|(i, row)| {
+            let end = row.iter().rposition(|c| !c.is_whitespace())?;
+            Some((i, row.get(..=end)?))
+        })
+    };
+    // Each retained row needs its scalar bytes. The last row index is the
+    // number of separating newlines, including any blank rows before it.
+    let (bytes, breaks) = lines().fold((0, 0), |(bytes, _), (i, row)| {
+        (bytes + row.iter().map(|c| c.len_utf8()).sum::<usize>(), i)
+    });
+    let mut text = String::new();
+    td_alloc::reserve_string_in(admission, &mut text, bytes + breaks).map_err(refused)?;
+    let mut previous = 0;
+    for (index, row) in lines() {
+        let breaks = index - previous;
+        for _ in 0..breaks {
+            td_alloc::push_str_in(admission, &mut text, "\n").map_err(refused)?;
+        }
+        for scalar in row {
+            td_alloc::push_str_in(admission, &mut text, scalar.encode_utf8(&mut [0; 4]))
+                .map_err(refused)?;
+        }
+        previous = index;
     }
-    Ok((rows, columns, lines.join("\n")))
+    Ok((rows, columns, text))
 }
 
 /// A proportional glyph as the stream drew it: where its baseline about
