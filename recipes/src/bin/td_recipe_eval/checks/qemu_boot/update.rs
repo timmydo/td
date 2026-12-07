@@ -104,12 +104,15 @@ fn options(args: &[String]) -> Result<Options> {
 }
 
 fn private_file(path: &Path) -> Result<File> {
+    create_private(path).map_err(|e| format!("create {}: {e}", path.display()))
+}
+
+fn create_private(path: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)
-        .map_err(|e| format!("create {}: {e}", path.display()))
 }
 
 enum Input {

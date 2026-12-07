@@ -746,6 +746,7 @@ pub fn qemu_remote_desktop_cli(args: &[String]) -> Result<(), String> {
 }
 
 fn native_desktop_cli(vmm: &Path, viewer: Option<&Path>) -> Result<(), String> {
+    let admission = td_engine::allocation::Alloc::UNLIMITED;
     let targets = &[
         "system-x86-64",
         "td-btrfs",
@@ -762,7 +763,8 @@ fn native_desktop_cli(vmm: &Path, viewer: Option<&Path>) -> Result<(), String> {
     crate::checks::accel::require_native_kvm()?;
     ensure_targets_provenance(targets)?;
     let root = env::current_dir().map_err(|e| {
-        td_engine::allocation::format(format_args!("current dir: {e}")).unwrap_or_default()
+        td_engine::allocation::format_in(&admission, format_args!("current dir: {e}"))
+            .unwrap_or_default()
     })?;
     let name = scratch_name("qemu-boot", &["native-remote-desktop"]);
     let runner = RecipeCheckRunner::new(root, &name)?
@@ -770,7 +772,7 @@ fn native_desktop_cli(vmm: &Path, viewer: Option<&Path>) -> Result<(), String> {
         .with_allowed_builds(oracle_reach(targets)?);
     crate::warm::preflight(&runner, targets)?;
     let _lock = lock_ladder_for_run(&runner)?;
-    crate::checks::qemu_boot::update::desktop::run(&runner, vmm, viewer)
+    crate::checks::qemu_boot::update::desktop::run(&admission, &runner, vmm, viewer)
 }
 
 pub fn qemu_admin_update_cli(args: &[String]) -> Result<(), String> {
