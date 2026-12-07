@@ -435,8 +435,14 @@ pub enum Names {
 }
 
 /// The `src` td-mail's own markup names the `at`th attachment shown by.
-pub fn attachment_src(at: usize) -> Option<String> {
-    td_alloc::format(format_args!("{ATTACHMENT_SCHEME}{at}")).ok()
+pub const ATTACHMENT_SRC_BYTES: usize = ATTACHMENT_SCHEME.len() + usize::MAX.ilog10() as usize + 1;
+
+pub fn attachment_src(at: usize, buffer: &mut [u8; ATTACHMENT_SRC_BYTES]) -> Option<&str> {
+    use std::io::Write;
+    let mut rest = buffer.as_mut_slice();
+    write!(rest, "{ATTACHMENT_SCHEME}{at}").ok()?;
+    let used = ATTACHMENT_SRC_BYTES - rest.len();
+    std::str::from_utf8(buffer.get(..used)?).ok()
 }
 
 /// The place td-mail's own `src` names, `attachment_src`'s inverse.
@@ -515,7 +521,7 @@ impl Pictures {
     /// or when td-alloc refuses.
     pub fn of(email: &Email, tree: Option<&Tree>, term: Budget, fitted: Budget) -> Option<Self> {
         let mut pictures = Self {
-            email: td_alloc::string(&email.id).ok()?,
+            email: td_alloc::string_in(&term, &email.id).ok()?,
             html_shown: false,
             asked: Vec::new(),
             waiting: None,
@@ -572,7 +578,7 @@ impl Pictures {
                 continue;
             };
             if !urls.contains(&src) {
-                td_alloc::push(&mut urls, src).ok()?;
+                td_alloc::push_in(&self.term, &mut urls, src).ok()?;
             }
         }
         // A part among the attachments is fetched as an attachment is.
@@ -589,7 +595,7 @@ impl Pictures {
                 if cids >= MAX_PICTURES {
                     break;
                 }
-                let Some(mut wanted) = wanted(part, &urls, most) else {
+                let Some(mut wanted) = wanted(&self.term, part, &urls, most).ok()? else {
                     continue;
                 };
                 if self
@@ -611,9 +617,9 @@ impl Pictures {
                     .map(|(_, inline)| inline.try_clone());
                 wanted.tried = tried;
                 let at = self.asked.len();
-                td_alloc::push(&mut self.asked, wanted).ok()?;
+                td_alloc::push_in(&self.term, &mut self.asked, wanted).ok()?;
                 if let Some(inline) = had {
-                    td_alloc::push(&mut self.shown, (at, inline.ok()?)).ok()?;
+                    td_alloc::push_in(&self.term, &mut self.shown, (at, inline.ok()?)).ok()?;
                 }
                 cids += 1;
             }
@@ -643,7 +649,7 @@ impl Pictures {
         let mut own = 0;
         let parts = email.attachments.iter().flatten().take(MAX_PARTS);
         for (index, part) in parts.enumerate() {
-            let Some(mut wanted) = attachment(part, at, index) else {
+            let Some(mut wanted) = attachment(&self.term, part, at, index).ok()? else {
                 continue;
             };
             let blob = wanted.blob_id.as_str();
@@ -680,7 +686,7 @@ impl Pictures {
                         attached.in_html = in_html;
                     }
                     wanted.tried = tried;
-                    td_alloc::push(&mut self.asked, wanted).ok()?;
+                    td_alloc::push_in(&self.term, &mut self.asked, wanted).ok()?;
                 }
             }
             at += 1;
@@ -766,9 +772,21 @@ impl Pictures {
         self.email == email
     }
 
-    /// The message these are.
-    pub fn email(&self) -> &str {
-        &self.email
+    /// Build the request before marking its blob as awaiting a reply.
+    pub fn next_fetch(&mut self) -> Option<crate::backend::BackendCommand> {
+        self.next_ask()?;
+        let at = self.waiting.take()?;
+        let part = self.asked.get(at)?;
+        let email_id = td_alloc::string_in(&self.term, &self.email).ok()?;
+        let blob_id = td_alloc::string_in(&self.term, &part.blob_id).ok()?;
+        let content_type = td_alloc::string_in(&self.term, &part.content_type).ok()?;
+        self.waiting = Some(at);
+        Some(crate::backend::BackendCommand::FetchPicture {
+            email_id,
+            blob_id,
+            content_type,
+            limit: self.limit(),
+        })
     }
 
     /// The message's HTML page shown, or not: its `cid:` parts are then
@@ -789,11 +807,14 @@ impl Pictures {
     /// The attachments shown below the message, by their places and
     /// names: those the HTML page, when shown, does not show. None when
     /// td-alloc refuses the copy.
-    pub fn attachments(&self) -> Option<Vec<(usize, String)>> {
+    pub fn attachments(
+        &self,
+        admission: &impl td_alloc::Reservations,
+    ) -> Option<Vec<(usize, String)>> {
         let mut names = Vec::new();
         for (at, name) in self.below() {
-            let name = td_alloc::string(name).ok()?;
-            td_alloc::push(&mut names, (at, name)).ok()?;
+            let name = td_alloc::string_in(admission, name).ok()?;
+            td_alloc::push_in(admission, &mut names, (at, name)).ok()?;
         }
         Some(names)
     }
@@ -950,7 +971,7 @@ impl Pictures {
         let part = self.asked.get(at)?;
         let job = Decode {
             body,
-            content_type: td_alloc::string(&part.content_type).ok()?,
+            content_type: td_alloc::string_in(&self.term, &part.content_type).ok()?,
             attached: self.attached_blob(part),
             term: self.term.try_clone().ok()?,
             scale,
@@ -1065,7 +1086,7 @@ impl Pictures {
             let Ok(shared) = inline.try_clone() else {
                 break;
             };
-            if td_alloc::push(&mut self.shown, (index, shared)).is_err() {
+            if td_alloc::push_in(&self.term, &mut self.shown, (index, shared)).is_err() {
                 break;
             }
             kept = true;
@@ -1088,10 +1109,12 @@ impl Pictures {
             let part = self.asked.get(*at)?;
             let inline = inline.try_clone().ok()?;
             match part.attached.as_ref() {
-                Some(Attached { at, .. }) => td_alloc::push(&mut attached, (*at, inline)).ok()?,
+                Some(Attached { at, .. }) => {
+                    td_alloc::push_in(&self.term, &mut attached, (*at, inline)).ok()?
+                }
                 None => {
-                    let cid = td_alloc::string(&part.cid).ok()?;
-                    td_alloc::push(&mut named, (cid, inline)).ok()?;
+                    let cid = td_alloc::string_in(&self.term, &part.cid).ok()?;
+                    td_alloc::push_in(&self.term, &mut named, (cid, inline)).ok()?;
                 }
             }
         }
@@ -1187,14 +1210,23 @@ fn blob_of(asked: &[Wanted], at: usize) -> &str {
 /// type td-picture reads and a size within `raster` (`MAX_BODY`, an
 /// attachment's `MAX_ATTACHMENT_BODY`), an SVG's within `MAX_BODY` and
 /// what td-svg reads (`td_picture::MAX_SVG_BODY`).
-fn wanted(part: &BodyPart, urls: &[&str], raster: u64) -> Option<Wanted> {
-    let blob_id = part.blob_id.as_deref()?;
-    let cid = part.cid.as_deref()?;
+fn wanted(
+    term: &Budget,
+    part: &BodyPart,
+    urls: &[&str],
+    raster: u64,
+) -> Result<Option<Wanted>, td_alloc::Error> {
+    let (Some(blob_id), Some(cid), Some(content_type)) = (
+        part.blob_id.as_deref(),
+        part.cid.as_deref(),
+        part.r#type.as_deref(),
+    ) else {
+        return Ok(None);
+    };
     let cid = cid
         .strip_prefix('<')
         .and_then(|cid| cid.strip_suffix('>'))
         .unwrap_or(cid);
-    let content_type = part.r#type.as_deref()?;
     let decoded = DECODED
         .iter()
         .any(|kind| kind.eq_ignore_ascii_case(content_type));
@@ -1208,25 +1240,32 @@ fn wanted(part: &BodyPart, urls: &[&str], raster: u64) -> Option<Wanted> {
         || part.size.is_some_and(|size| size > most)
         || !urls.iter().any(|url| names(url, cid))
     {
-        return None;
+        return Ok(None);
     }
-    Some(Wanted {
-        blob_id: td_alloc::string(blob_id).ok()?,
-        cid: td_alloc::string(cid).ok()?,
-        content_type: td_alloc::string(content_type).ok()?,
+    Ok(Some(Wanted {
+        blob_id: td_alloc::string_in(term, blob_id)?,
+        cid: td_alloc::string_in(term, cid)?,
+        content_type: td_alloc::string_in(term, content_type)?,
         size: part.size,
         attached: None,
         tried: false,
-    })
+    }))
 }
 
 /// The attachment `part`, the `index`th of its message's, as the `at`th
 /// picture shown below its message: one with a blob, a type td-picture
 /// reads and a size within `MAX_ATTACHMENT_BODY`, an SVG's within what
 /// td-svg reads.
-fn attachment(part: &BodyPart, at: usize, index: usize) -> Option<Wanted> {
-    let blob_id = part.blob_id.as_deref()?;
-    let content_type = part.r#type.as_deref()?;
+fn attachment(
+    term: &Budget,
+    part: &BodyPart,
+    at: usize,
+    index: usize,
+) -> Result<Option<Wanted>, td_alloc::Error> {
+    let (Some(blob_id), Some(content_type)) = (part.blob_id.as_deref(), part.r#type.as_deref())
+    else {
+        return Ok(None);
+    };
     let decoded = DECODED
         .iter()
         .any(|kind| kind.eq_ignore_ascii_case(content_type));
@@ -1236,22 +1275,22 @@ fn attachment(part: &BodyPart, at: usize, index: usize) -> Option<Wanted> {
         MAX_ATTACHMENT_BODY
     };
     if !decoded || part.size.is_some_and(|size| size > most) {
-        return None;
+        return Ok(None);
     }
     let name = part.name.as_deref().unwrap_or("unnamed");
-    Some(Wanted {
-        blob_id: td_alloc::string(blob_id).ok()?,
+    Ok(Some(Wanted {
+        blob_id: td_alloc::string_in(term, blob_id)?,
         cid: String::new(),
-        content_type: td_alloc::string(content_type).ok()?,
+        content_type: td_alloc::string_in(term, content_type)?,
         size: part.size,
         attached: Some(Attached {
             at,
-            name: td_alloc::string(name).ok()?,
+            name: td_alloc::string_in(term, name)?,
             in_html: false,
             part: index,
         }),
         tried: false,
-    })
+    }))
 }
 
 /// Whether `url`, a `cid:` URL, names `cid`: its scheme in any case, then
@@ -1348,7 +1387,7 @@ pub(crate) mod tests {
     /// Message `e1`'s pictures asked for: each `(blob, cid)`, declared
     /// `kind`.
     fn asking_as(parts: &[(&str, &str)], kind: &str) -> Pictures {
-        let term = Budget::new(TERM + 4 * Budget::metadata_bytes()).unwrap();
+        let (term, fitted) = terms();
         Pictures {
             email: "e1".to_string(),
             html_shown: true,
@@ -1368,7 +1407,7 @@ pub(crate) mod tests {
             decoding: None,
             drawn: BudgetVec::new(&term).unwrap(),
             term,
-            fitted: Budget::new(FITTED + 4 * Budget::metadata_bytes()).unwrap(),
+            fitted,
             paint_left: MESSAGE_PAINT_WORK,
             read_left: MESSAGE_SVG_READ,
             reading_left: MESSAGE_SVG_WORK,
@@ -1395,8 +1434,10 @@ pub(crate) mod tests {
     /// A message's picture terms, as the view gives them.
     pub(crate) fn terms() -> (Budget, Budget) {
         (
-            Budget::new(TERM + 4 * Budget::metadata_bytes()).unwrap(),
-            Budget::new(FITTED + 4 * Budget::metadata_bytes()).unwrap(),
+            Budget::with_reservation_limit(TERM + 4 * Budget::metadata_bytes(), usize::MAX)
+                .unwrap(),
+            Budget::with_reservation_limit(FITTED + 4 * Budget::metadata_bytes(), usize::MAX)
+                .unwrap(),
         )
     }
 
@@ -1536,6 +1577,58 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) fn decoded_attachment(attempts: usize) -> Pictures {
+        let message = email(vec![part("b1", "image/png", None, None)]);
+        let term = Budget::with_reservation_limit(TERM, attempts).unwrap();
+        let mut pictures = Pictures::of(&message, None, term, terms().1).unwrap();
+        assert!(pictures.next_fetch().is_some());
+        assert_eq!(answer(&mut pictures, "b1", Some(&png(4, 4))), Some(true));
+        pictures
+    }
+
+    #[test]
+    fn a_picture_term_follows_the_attachment_to_the_worker_and_back() {
+        let message = email(vec![part("b1", "image/png", None, None)]);
+        let bytes = png(32, 16);
+        let term = Budget::with_reservation_limit(TERM, usize::MAX).unwrap();
+        let fitted = Budget::with_reservation_limit(FITTED, usize::MAX).unwrap();
+        td_alloc::with_reservation_limit(0, || {
+            let mut pictures = Pictures::of(&message, None, term, fitted).unwrap();
+            assert!(
+                matches!(pictures.next_fetch(), Some(crate::backend::BackendCommand::FetchPicture {
+                email_id, blob_id, content_type, limit: MAX_ATTACHMENT_BODY,
+            }) if email_id == "e1" && blob_id == "b1" && content_type == "image/png")
+            );
+            assert_eq!(answer(&mut pictures, "b1", Some(&bytes)), Some(true));
+            assert_eq!(pictures.come().unwrap().count(), 1);
+        });
+    }
+
+    #[test]
+    fn an_unadmitted_attachment_or_fetch_never_leaves_the_view_waiting() {
+        let message = email(vec![
+            part("a", "image/png", None, None),
+            part("b", "image/png", None, None),
+        ]);
+        let mut refused_fetch = false;
+        for attempts in 0..32 {
+            let term = Budget::with_reservation_limit(TERM, attempts).unwrap();
+            let fitted = Budget::with_reservation_limit(FITTED, usize::MAX).unwrap();
+            let Some(mut pictures) = Pictures::of(&message, None, term, fitted) else {
+                continue;
+            };
+            assert_eq!(pictures.below().count(), 2);
+            if pictures.next_fetch().is_some() {
+                assert!(pictures.awaits("a"));
+                assert!(refused_fetch);
+                return;
+            }
+            refused_fetch = true;
+            assert!(pictures.idle());
+        }
+        panic!("no allowance admitted the complete fetch");
+    }
+
     /// Message `e1` with two PNG attachments, `logo.png` (blob `b-logo`),
     /// which its HTML may name as `cid:logo@x`, and `photo.png`
     /// (`b-photo`), and its pictures, its page not yet read.
@@ -1573,7 +1666,7 @@ pub(crate) mod tests {
         assert_eq!(pictures.count(), 2);
         assert!(pictures.come().unwrap().named("cid:logo@x").is_some());
         pictures.show_html(true);
-        let below = pictures.attachments().unwrap();
+        let below = pictures.attachments(&td_alloc::Alloc::UNLIMITED).unwrap();
         assert_eq!(below, [(1, "photo.png".to_string())]);
         assert_eq!(pictures.next_ask().unwrap().blob_id, "b-photo");
         assert_eq!(answer(&mut pictures, "b-photo", None), Some(false));
@@ -1609,7 +1702,8 @@ pub(crate) mod tests {
             part("b-anon", "image/gif", None, None),
         ]);
         let html = Some("<img src=cid:a@x>");
-        let below = |pictures: &Pictures| pictures.attachments().unwrap();
+        let below =
+            |pictures: &Pictures| pictures.attachments(&td_alloc::Alloc::UNLIMITED).unwrap();
         let place = |at: usize, name: &str| (at, name.to_string());
         let mut text = of_page(&message, html).unwrap();
         assert_eq!(
@@ -1736,18 +1830,16 @@ pub(crate) mod tests {
         let come = attached_come(&[("a.png", &png), ("b.png", &png)])
             .come()
             .unwrap();
-        let src = attachment_src(1).unwrap();
-        assert!(come.attached(&src).is_some());
-        assert!(come.of(Names::Attached, &src).is_some());
-        assert!(come.of(Names::Cid, &src).is_none());
-        assert!(come.attached(&attachment_src(2).unwrap()).is_none());
+        let src = "td-attachment:1";
+        assert!(come.attached(src).is_some());
+        assert!(come.of(Names::Attached, src).is_some());
+        assert!(come.of(Names::Cid, src).is_none());
+        assert!(come.attached("td-attachment:2").is_none());
         assert!(come.attached("cid:b.png").is_none());
         let cid = super::tests::come("a@x", &png).come().unwrap();
         assert!(cid.of(Names::Cid, "cid:a@x").is_some());
         assert!(cid.of(Names::Attached, "cid:a@x").is_none());
-        assert!(cid
-            .of(Names::Attached, &attachment_src(0).unwrap())
-            .is_none());
+        assert!(cid.of(Names::Attached, "td-attachment:0").is_none());
     }
 
     /// A `cid:` URL names a Content-ID by its scheme in any case and its
@@ -2147,21 +2239,24 @@ pub(crate) mod tests {
         drop(come);
         assert_eq!(held.used(), before);
         let mut asked = None;
-        for limit in 0..64 {
-            let (term, fitted) = terms();
-            let made = td_alloc::with_reservation_limit(limit, || {
-                let mut pictures =
-                    Pictures::of(&email(Vec::new()), Some(&page.tree), term, fitted)?;
-                let drew = pictures.draw(&page.tree, laid);
-                Some((pictures, drew))
-            });
+        for limit in 0..1024 {
+            let term = Budget::with_reservation_limit(TERM, limit).unwrap();
+            let fitted = Budget::with_reservation_limit(FITTED, usize::MAX).unwrap();
+            let made = Pictures::of(&email(Vec::new()), Some(&page.tree), term, fitted).map(
+                |mut pictures| {
+                    let drew = pictures.draw(&page.tree, laid);
+                    (pictures, drew)
+                },
+            );
             match made {
                 Some((mut pictures, true)) => {
                     pictures.wait_decoded();
-                    assert_eq!(pictures.poll(), Some(true), "{limit}");
-                    assert_eq!(pictures.count(), 2);
-                    asked = Some(limit);
-                    break;
+                    assert_eq!(pictures.poll(), Some(pictures.count() != 0), "{limit}");
+                    assert!(pictures.idle());
+                    if pictures.count() == 2 {
+                        asked = Some(limit);
+                        break;
+                    }
                 }
                 Some((pictures, false)) => {
                     assert_eq!(pictures.paint_left, MESSAGE_PAINT_WORK, "{limit}");

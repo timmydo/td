@@ -88,7 +88,7 @@ fn worker() -> Option<&'static Worker> {
         .get_or_init(|| {
             Some(Worker {
                 jobs: Mutex::new(None),
-                slots: Budget::new(SLOTS).ok()?,
+                slots: Budget::with_reservation_limit(SLOTS, usize::MAX).ok()?,
             })
         })
         .as_ref()
@@ -102,7 +102,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// the slot or no thread can be started: the window shows what it has, as
 /// when a page is refused.
 pub fn ask<J, T>(payload: J, job: fn(Answering<J, T>) -> Job) -> Option<Pending<J, T>> {
-    let worker = worker()?;
+    ask_on(worker()?, payload, job)
+}
+
+fn ask_on<J, T>(
+    worker: &Worker,
+    payload: J,
+    job: fn(Answering<J, T>) -> Job,
+) -> Option<Pending<J, T>> {
     let shared = Shared {
         cancel: AtomicBool::new(false),
         state: Mutex::new(State::Queued(payload)),
@@ -123,7 +130,7 @@ pub fn ask<J, T>(payload: J, job: fn(Answering<J, T>) -> Job) -> Option<Pending<
         None => queued,
     };
     let (send, receive) = mpsc::channel();
-    let name = td_alloc::string("td-mail page").ok()?;
+    let name = td_alloc::string_in(&worker.slots, "td-mail page").ok()?;
     std::thread::Builder::new()
         .name(name)
         .spawn(move || serve(receive))
@@ -303,6 +310,29 @@ pub(crate) mod tests {
         match pending.take() {
             Taken::Done(answer) => Some(answer.0),
             Taken::Waiting | Taken::Lost => None,
+        }
+    }
+
+    #[test]
+    fn a_cold_worker_admits_the_slot_and_thread_name() {
+        for attempts in 0..=2 {
+            let worker = Worker {
+                jobs: Mutex::new(None),
+                slots: Budget::with_reservation_limit(SLOTS, attempts).unwrap(),
+            };
+            let probe = Probe {
+                act: |_| Answer(103),
+                gate: None,
+            };
+            let pending = td_alloc::with_reservation_limit(0, || ask_on(&worker, probe, Job::Test));
+            assert_eq!(pending.is_some(), attempts == 2);
+            if let Some(pending) = pending {
+                pending.wait_ready();
+                assert_eq!(answer(&pending), Some(103));
+            } else {
+                assert_eq!(worker.slots.used(), Budget::metadata_bytes());
+                assert!(lock(&worker.jobs).is_none());
+            }
         }
     }
 

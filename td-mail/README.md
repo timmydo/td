@@ -984,7 +984,12 @@ when `mail.rs` or the limits change.
 
 A message's pages are made, laid out again and its pictures decoded on
 a thread of their own, td-mail's page thread (`ui::worker`), one job at
-a time, so the window goes on painting while they are: the frame that
+a time. The window creates the page budget when it queues a fresh page.
+The job's plain strings and attachment-name list spend reservation
+attempts on that root. Layout, band markup and the font measurement
+cache also charge their storage to its 32 MiB byte ceiling. Each queue
+slot charges the worker's own 1 MiB pool. Starting the worker spends
+a pool attempt to copy its thread name. The frame that
 asks waits up to 40 ms, so an ordinary message shows at once, and past
 that shows the status row's `Laying out the HTML` until the page comes,
 the poll quickening to 20 ms meanwhile. A job let go first, as before a
@@ -1013,7 +1018,10 @@ out in 21 ms. The ladder's steps take
 up to 2 s on this host for hostile shapes (a table, empty paragraphs),
 and the jail's CPU share of half a core may double that, on the page
 thread, the window meanwhile showing the status row's note. A message's
-pictures are held beside its page: 24 MiB for those decoded, each
+pictures are held beside its page. The view supplies the decoded and
+fitted budgets for each message. The decoded budget also admits the
+selection and fetch metadata, the worker's decode and the snapshot
+returned to the page. The byte terms are 24 MiB for those decoded, each
 decoding's peak charged there before it begins, 16 MiB for the copies
 fitted to their boxes, and a body of at most 8 MiB (an attachment's;
 a `cid:` part's is 2 MiB), the one fetch asked at a

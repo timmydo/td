@@ -131,12 +131,12 @@ enum Source {
 
 impl Source {
     /// `content`'s copy for the page thread: none when td-alloc refuses.
-    fn of(content: Content) -> Option<Self> {
+    fn of(budget: &Budget, content: Content) -> Option<Self> {
         Some(match content {
             Content::Html(html) => {
                 let markup = crate::compose::HTML_LIMITS.read(html);
                 Source::Html {
-                    markup: td_alloc::string(markup).ok()?,
+                    markup: td_alloc::string_in(budget, markup).ok()?,
                     cut: markup.len() < html.len(),
                 }
             }
@@ -145,7 +145,7 @@ impl Source {
                 // long as td-html renders it, is not copied whole.
                 let shown = crate::compose::HTML_LIMITS.read(text);
                 Source::Text {
-                    text: td_alloc::string(shown).ok()?,
+                    text: td_alloc::string_in(budget, shown).ok()?,
                     cut: shown.len() < text.len(),
                 }
             }
@@ -165,6 +165,7 @@ const BAND_STYLE: &str = "<!doctype html><style>p{margin:1em 0 0.25em}\
 fn band_markup(names: &[(usize, String)], budget: &Budget) -> Option<BudgetString> {
     let mut out = td_alloc::BudgetString::with_capacity(budget, BAND_STYLE.len()).ok()?;
     out.try_push_str(BAND_STYLE).ok()?;
+    let mut src = [0; pictures::ATTACHMENT_SRC_BYTES];
     for (at, name) in names {
         out.try_push_str("<p>").ok()?;
         for c in name.chars() {
@@ -177,7 +178,8 @@ fn band_markup(names: &[(usize, String)], budget: &Budget) -> Option<BudgetStrin
             }
         }
         out.try_push_str("</p><img alt=\"\" src=\"").ok()?;
-        out.try_push_str(&pictures::attachment_src(*at)?).ok()?;
+        out.try_push_str(pictures::attachment_src(*at, &mut src)?)
+            .ok()?;
         out.try_push_str("\">").ok()?;
     }
     Some(out)
@@ -191,7 +193,7 @@ pub struct MakeJob {
     rect: Rect,
     scale: Scale,
     faces: Option<Faces>,
-    limit: usize,
+    budget: Budget,
     /// The attachments shown below the message, by name in their places.
     band: Vec<(usize, String)>,
     pictures: Option<Come>,
@@ -206,7 +208,7 @@ impl MakeJob {
             self.rect,
             self.scale,
             self.faces.as_ref(),
-            self.limit,
+            self.budget,
             &self.band,
             self.pictures.as_ref(),
             cancel,
@@ -221,6 +223,7 @@ impl MakeJob {
 pub struct LayJob {
     page: Option<Again>,
     band: Option<Again>,
+    budget: Budget,
     pictures: Come,
     faces: Option<Faces>,
     scale: Scale,
@@ -254,7 +257,7 @@ fn lay_again(
 
 impl LayJob {
     pub fn run(self, cancel: &AtomicBool) -> Result<Relaid, Refusal> {
-        let metrics = Metrics::new(self.faces.as_ref(), self.scale);
+        let metrics = Metrics::new_in(self.faces.as_ref(), self.scale, &self.budget);
         let mut measure = Measure::new(metrics, TextFamily::Sans);
         let page = self
             .page
@@ -441,14 +444,15 @@ impl Paged {
     ) -> Option<Self> {
         let come = pictures.and_then(Pictures::come);
         let cancel = AtomicBool::new(false);
+        let budget = Budget::with_reservation_limit(limit, usize::MAX).ok()?;
         Self::build(
             key,
             head,
-            &Source::of(content)?,
+            &Source::of(&budget, content)?,
             rect,
             scale,
             faces,
-            limit,
+            budget,
             band,
             come.as_ref(),
             &cancel,
@@ -484,7 +488,7 @@ impl Paged {
     /// The message whose view names it `key`: `head` as td-mail's text,
     /// `source` as its page (HTML cut at td-mail's input limit, or its
     /// text), and the attachments `band` names below it, laid out for
-    /// `rect` at `scale` over `faces` within a budget of `limit` bytes,
+    /// `rect` at `scale` over `faces` within the window's page budget,
     /// with the `pictures` come. None when td-alloc refuses even the
     /// head's, or when `cancel` is raised.
     #[allow(clippy::too_many_arguments)]
@@ -495,15 +499,14 @@ impl Paged {
         rect: Rect,
         scale: Scale,
         faces: Option<&Faces>,
-        limit: usize,
+        budget: Budget,
         band: &[(usize, String)],
         pictures: Option<&Come>,
         cancel: &AtomicBool,
     ) -> Option<Self> {
         let s = i64::try_from(scale.value()).ok()?.max(1);
         let want = want(rect, s)?;
-        let budget = Budget::new(limit).ok()?;
-        let metrics = Metrics::new(faces, scale);
+        let metrics = Metrics::new_in(faces, scale, &budget);
         let line = i64::from(metrics.line().height.max(1));
         let mut measure = Measure::new(metrics, TextFamily::Sans);
         let head_page = pipeline::text_page(head, want, &mut measure, cancel, &budget).ok()?;
@@ -1320,11 +1323,19 @@ impl Held {
         band: bool,
     ) {
         self.show_within(
-            key, head, content, rect, scale, faces, BUDGET, pictures, band,
+            key,
+            head,
+            content,
+            rect,
+            scale,
+            faces,
+            || Budget::with_reservation_limit(BUDGET, usize::MAX).ok(),
+            pictures,
+            band,
         );
     }
 
-    /// `show` within a budget of `limit` bytes.
+    /// `show` with a budget created only when a fresh page is needed.
     #[allow(clippy::too_many_arguments)]
     fn show_within(
         &mut self,
@@ -1334,7 +1345,7 @@ impl Held {
         rect: Rect,
         scale: Scale,
         faces: Option<&Faces>,
-        limit: usize,
+        make_budget: impl FnOnce() -> Option<Budget>,
         pictures: Option<&Pictures>,
         band: bool,
     ) {
@@ -1371,8 +1382,15 @@ impl Held {
             return;
         }
         self.asked = None;
-        let mut come = pictures.and_then(Pictures::come);
+        let mut come = None;
         if let Some(paged) = self.paged.as_mut().filter(|_| laid) {
+            if let Some(pictures) = pictures {
+                let Some(snapshot) = pictures.come() else {
+                    self.refused = Some(tried);
+                    return;
+                };
+                come = Some(snapshot);
+            }
             // Pictures come that no `img` of the shown page or band names
             // beyond those it lays (a background's, a link's, or the page
             // stepped down to its text) change nothing it lays.
@@ -1408,20 +1426,25 @@ impl Held {
         }
         self.paged = None;
         let job = (|| {
+            let budget = make_budget()?;
             let band = match below {
-                Some(pictures) => pictures.attachments()?,
+                Some(pictures) => pictures.attachments(&budget)?,
                 None => Vec::new(),
             };
             Some(MakeJob {
-                key: td_alloc::string(key).ok()?,
-                head: td_alloc::string(head).ok()?,
-                source: Source::of(content)?,
+                key: td_alloc::string_in(&budget, key).ok()?,
+                head: td_alloc::string_in(&budget, head).ok()?,
+                source: Source::of(&budget, content)?,
                 rect,
                 scale,
                 faces: faces.cloned(),
-                limit,
+                budget,
                 band,
-                pictures: come.or_else(|| pictures.and_then(Pictures::come)),
+                pictures: match (come, pictures) {
+                    (Some(snapshot), _) => Some(snapshot),
+                    (None, Some(pictures)) => Some(pictures.come()?),
+                    (None, None) => None,
+                },
             })
         })();
         match job.and_then(|job| worker::ask(job, Job::Make)) {
@@ -1472,6 +1495,7 @@ impl Held {
         let job = LayJob {
             page,
             band,
+            budget: paged.budget.try_clone().ok()?,
             pictures: come,
             faces: faces.cloned(),
             scale,
@@ -1604,7 +1628,7 @@ impl Held {
             rect,
             scale,
             faces,
-            limit,
+            || Budget::with_reservation_limit(limit, usize::MAX).ok(),
             pictures,
             false,
         );
@@ -1756,7 +1780,9 @@ mod tests {
         use crate::ui::pictures::tests::{attached_come, png};
         let one = Scale::default();
         let come = attached_come(&[("tall.png", &png(40, 3000)), ("wide.png", &png(3000, 40))]);
-        let band = come.attachments().expect("names");
+        let band = come
+            .attachments(&td_alloc::Alloc::UNLIMITED)
+            .expect("names");
         let make = |content, band: &[(usize, String)], pictures| {
             Paged::make_with(
                 "m",
@@ -1800,7 +1826,7 @@ mod tests {
         );
 
         // HTML naming td-mail's own `src` lays no picture for it.
-        let src = crate::ui::pictures::attachment_src(0).expect("src");
+        let src = "td-attachment:0";
         let html = format!("<p>a<img src='{src}'>");
         let page_end = |paged: &Paged| paged.band_top();
         assert_eq!(
@@ -1832,7 +1858,9 @@ mod tests {
         let red = td_png::encode_rgb8(60, 40, &[200, 20, 20].repeat(60 * 40)).unwrap();
         let blue = td_png::encode_rgb8(60, 40, &[20, 20, 200].repeat(60 * 40)).unwrap();
         let pictures = attached_come(&[("red.png", &red), ("blue.png", &blue)]);
-        let band = pictures.attachments().expect("names");
+        let band = pictures
+            .attachments(&td_alloc::Alloc::UNLIMITED)
+            .expect("names");
         let text = "a line of the message\n".repeat(14);
         let mut paged = Paged::make_with(
             "m",
@@ -1879,12 +1907,14 @@ mod tests {
     /// and a press is found on each where it is drawn as well.
     #[test]
     fn an_inline_band_picture_is_found_where_it_is_drawn() {
-        use crate::ui::pictures::{attachment_src, tests::attached_come};
+        use crate::ui::pictures::tests::attached_come;
         let one = Scale::default();
         let red = td_png::encode_rgb8(60, 40, &[200, 20, 20].repeat(60 * 40)).unwrap();
         let blue = td_png::encode_rgb8(60, 40, &[20, 20, 200].repeat(60 * 40)).unwrap();
         let pictures = attached_come(&[("red.png", &red), ("blue.png", &blue)]);
-        let band = pictures.attachments().expect("names");
+        let band = pictures
+            .attachments(&td_alloc::Alloc::UNLIMITED)
+            .expect("names");
         let mut paged = Paged::make_with(
             "m",
             "Subject: Hi",
@@ -1900,8 +1930,7 @@ mod tests {
         let markup = format!(
             "<!doctype html><body><p>red.png</p><img alt=\"\" src=\"{}\">\
              <p>blue.png</p><img alt=\"\" src=\"{}\">",
-            attachment_src(0).unwrap(),
-            attachment_src(1).unwrap()
+            "td-attachment:0", "td-attachment:1"
         );
         let budget = Budget::new(BUDGET).unwrap();
         let wanted = want(BODY, 1).unwrap();
@@ -1975,7 +2004,9 @@ mod tests {
             painted_picture(&cid)
         );
         let pictures = attached_come(&[("photo.png", &png(160, 120))]);
-        let band = pictures.attachments().expect("names");
+        let band = pictures
+            .attachments(&td_alloc::Alloc::UNLIMITED)
+            .expect("names");
         let paged = Paged::make_with(
             "m",
             "Subject: Hi",
@@ -2005,7 +2036,9 @@ mod tests {
         use td_ui::raster::Raster;
         let two = Scale::new(2).expect("scale");
         let pictures = attached_come(&[("photo.png", &png(160, 120))]);
-        let band = pictures.attachments().expect("names");
+        let band = pictures
+            .attachments(&td_alloc::Alloc::UNLIMITED)
+            .expect("names");
         let paged = Paged::make_with(
             "m",
             "Subject: Hi",
@@ -2063,7 +2096,9 @@ mod tests {
     fn no_page_link_is_found_over_the_band() {
         use crate::ui::pictures::tests::{attached_come, png};
         let come = attached_come(&[("a.png", &png(40, 40))]);
-        let band = come.attachments().expect("names");
+        let band = come
+            .attachments(&td_alloc::Alloc::UNLIMITED)
+            .expect("names");
         let html = "<p><a href='https://e.example/1'>one</a>";
         let paged = Paged::make_with(
             "m",
@@ -2602,6 +2637,99 @@ mod tests {
         assert!(roomy.most() > least.most());
     }
 
+    #[test]
+    fn the_window_admits_a_page_before_sending_it_to_the_worker() {
+        let mut held = Held::default();
+        td_alloc::with_reservation_limit(0, || {
+            held.show_html(
+                "m",
+                "Subject: Hi",
+                "<p>hello",
+                BODY,
+                Scale::default(),
+                None,
+                None,
+            );
+            held.settle();
+        });
+        assert!(held.get().is_some_and(|page| page.refused.is_none()));
+    }
+
+    #[test]
+    fn page_input_copies_and_worker_layout_spend_the_same_allowance() {
+        for attempts in [0, 1, 2, 3, usize::MAX] {
+            let root = Budget::with_reservation_limit(BUDGET, attempts).unwrap();
+            let mut held = Held::default();
+            held.show_within(
+                "m",
+                "Subject: Hi",
+                Content::Html("<p>hello"),
+                BODY,
+                Scale::default(),
+                None,
+                || root.try_clone().ok(),
+                None,
+                false,
+            );
+            // The key, head and source are copied before enqueueing.
+            assert_eq!(held.working(), attempts >= 3);
+            held.settle();
+            match held.get() {
+                Some(page) => {
+                    assert_eq!(attempts, usize::MAX);
+                    assert!(root.ptr_eq(&page.budget));
+                }
+                None => {
+                    assert_ne!(attempts, usize::MAX);
+                    assert_eq!(root.used(), Budget::metadata_bytes());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_attachment_band_uses_the_page_allowance_on_both_threads() {
+        use crate::ui::pictures::tests::{answer, attached_asking, png};
+        let mut pictures = attached_asking(&["logo.png"]);
+        let show = |held: &mut Held, pictures: &Pictures, budget: &dyn Fn() -> Option<Budget>| {
+            held.show_within(
+                "m",
+                "Subject",
+                Content::Text("body"),
+                BODY,
+                Scale::default(),
+                None,
+                budget,
+                Some(pictures),
+                true,
+            )
+        };
+        let supply = |attempts| Budget::with_reservation_limit(BUDGET, attempts).ok();
+        let mut tight = Held::default();
+        show(&mut tight, &pictures, &|| supply(1));
+        assert!(!tight.working());
+        assert!(tight.get().is_none());
+        let root = supply(8192).unwrap();
+        let mut held = Held::default();
+        td_alloc::with_reservation_limit(0, || {
+            show(&mut held, &pictures, &|| root.try_clone().ok());
+            held.settle();
+        });
+        assert!(held.get().unwrap().band_laid().is_some());
+        let no_new_root = || panic!("the displayed frame already owns a budget");
+        show(&mut held, &pictures, &no_new_root);
+        assert!(!held.working());
+        let blob = pictures.next_ask().unwrap().blob_id.clone();
+        assert_eq!(answer(&mut pictures, &blob, Some(&png(32, 16))), Some(true));
+        td_alloc::with_reservation_limit(0, || {
+            show(&mut held, &pictures, &no_new_root);
+            held.settle();
+        });
+        let shown = held.get().unwrap();
+        assert!(root.ptr_eq(&shown.budget));
+        assert_eq!(shown.pictures_come(), 1);
+    }
+
     /// Pages are made on the page thread: asked, the window holds none
     /// and says they are being laid out until the answer is taken; let go
     /// before it comes, as before a text renders, none is shown; and pages
@@ -2925,6 +3053,45 @@ mod tests {
             held.get().map(|paged| (paged.y, paged.pictures)),
             Some((y, 1))
         );
+    }
+
+    #[test]
+    fn a_refused_snapshot_keeps_the_shown_page_until_the_frame_changes() {
+        use crate::ui::pictures::tests::decoded_attachment;
+        use td_alloc::Reservations;
+
+        let one = Scale::default();
+        let mut held = Held::default();
+        let show = |held: &mut Held, rect, pictures| {
+            held.show_html("m", "Subject: Hi", "<p>hello", rect, one, None, pictures);
+            held.settle();
+        };
+        let denied = decoded_attachment(64);
+        for _ in 0..64 {
+            if denied.term().admit_allocation().is_err() {
+                break;
+            }
+        }
+        let admitted = decoded_attachment(usize::MAX);
+        show(&mut held, BODY, None);
+        let shown = held.get().unwrap().budget.try_clone().unwrap();
+        for pictures in [&denied, &admitted] {
+            show(&mut held, BODY, Some(pictures));
+            let page = held.get().unwrap();
+            assert!(shown.ptr_eq(&page.budget));
+            assert_eq!(page.pictures, 0);
+        }
+        show(
+            &mut held,
+            Rect {
+                width: BODY.width + 1,
+                ..BODY
+            },
+            Some(&admitted),
+        );
+        let page = held.get().unwrap();
+        assert!(!shown.ptr_eq(&page.budget));
+        assert_eq!(page.pictures, 1);
     }
 
     /// A frame waits a little for the pages it asked: a message laid out

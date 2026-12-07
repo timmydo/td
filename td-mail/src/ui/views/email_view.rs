@@ -592,8 +592,16 @@ impl EmailView {
             None => {
                 // The message's picture terms, the view's to give.
                 let overhead = 4 * td_alloc::Budget::metadata_bytes();
-                let term = td_alloc::Budget::new(crate::ui::pictures::TERM + overhead).ok();
-                let fitted = td_alloc::Budget::new(crate::ui::pictures::FITTED + overhead).ok();
+                let term = td_alloc::Budget::with_reservation_limit(
+                    crate::ui::pictures::TERM + overhead,
+                    usize::MAX,
+                )
+                .ok();
+                let fitted = td_alloc::Budget::with_reservation_limit(
+                    crate::ui::pictures::FITTED + overhead,
+                    usize::MAX,
+                )
+                .ok();
                 self.pictures = term
                     .zip(fitted)
                     .and_then(|(term, fitted)| Pictures::of(email, tree, term, fitted));
@@ -652,24 +660,9 @@ impl EmailView {
             }
             None => {}
         }
-        let Ok(email_id) = td_alloc::string(pictures.email()) else {
-            return;
-        };
-        let Some(part) = pictures.next_ask() else {
-            return;
-        };
-        let (Ok(blob_id), Ok(content_type)) = (
-            td_alloc::string(&part.blob_id),
-            td_alloc::string(&part.content_type),
-        ) else {
-            return;
-        };
-        let _ = self.cmd_tx.send(BackendCommand::FetchPicture {
-            email_id,
-            blob_id,
-            content_type,
-            limit: pictures.limit(),
-        });
+        if let Some(command) = pictures.next_fetch() {
+            let _ = self.cmd_tx.send(command);
+        }
     }
 
     fn download_attachment(&mut self, index: usize) {
@@ -2066,7 +2059,10 @@ mod tests {
         // all three are below it, asked for as attachments.
         assert!(held(&mut view));
         assert_eq!(asked_pictures(&cmd_rx), asked("blob-2"));
-        let below = view.pictures.as_ref().and_then(Pictures::attachments);
+        let below = view
+            .pictures
+            .as_ref()
+            .and_then(|p| p.attachments(&td_alloc::Alloc::UNLIMITED));
         assert_eq!(below.map(|below| below.len()), Some(3));
     }
 
