@@ -9,8 +9,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub(crate) fn error(e: impl std::fmt::Display) -> String {
-    crate::allocation::format(format_args!("{e}")).unwrap_or_default()
+pub(crate) fn error_in(
+    admission: &impl crate::allocation::Reservations,
+    e: impl std::fmt::Display,
+) -> String {
+    crate::allocation::format_in(admission, format_args!("{e}")).unwrap_or_default()
 }
 
 #[derive(Default)]
@@ -145,7 +148,8 @@ pub(crate) fn start(path: &Path, runtime: Arc<Mutex<Runtime>>) -> Result<(), Str
                 let active = Arc::clone(&runtime);
                 if std::thread::Builder::new()
                     .spawn(move || {
-                        let _ = session(stream, &active, &mut [0; MAX_REQUEST]);
+                        let admission = crate::allocation::Alloc::UNLIMITED;
+                        let _ = session(&admission, stream, &active, &mut [0; MAX_REQUEST]);
                         if let Ok(mut rt) = active.lock() {
                             let _ = rt.detach_desktop();
                         }
@@ -158,60 +162,85 @@ pub(crate) fn start(path: &Path, runtime: Arc<Mutex<Runtime>>) -> Result<(), Str
                 }
             }
         })
-        .map_err(error)?;
+        .map_err(|e| {
+            let admission = crate::allocation::Alloc::UNLIMITED;
+            error_in(&admission, e)
+        })?;
     Ok(())
 }
 
-fn answer(stream: &mut UnixStream, reply: Reply<'_>) -> Result<(), String> {
+fn answer(
+    admission: &impl crate::allocation::Reservations,
+    stream: &mut UnixStream,
+    reply: Reply<'_>,
+) -> Result<(), String> {
     reply
         .with_bytes(|fields| {
             let size: usize = fields.iter().map(|field| field.len()).sum();
             stream
-                .write_all(&u32::try_from(size).map_err(error)?.to_be_bytes())
-                .map_err(error)?;
+                .write_all(
+                    &u32::try_from(size)
+                        .map_err(|e| error_in(admission, e))?
+                        .to_be_bytes(),
+                )
+                .map_err(|e| error_in(admission, e))?;
             for field in fields {
-                stream.write_all(field).map_err(error)?;
+                stream
+                    .write_all(field)
+                    .map_err(|e| error_in(admission, e))?;
             }
             Ok(())
         })
-        .map_err(error)?
+        .map_err(|e| error_in(admission, e))?
 }
 
 pub(crate) fn session(
+    admission: &impl crate::allocation::Reservations,
     mut stream: UnixStream,
     runtime: &Mutex<Runtime>,
     scratch: &mut [u8; MAX_REQUEST],
 ) -> Result<(), String> {
     stream
         .set_write_timeout(Some(Duration::from_secs(10)))
-        .map_err(error)?;
+        .map_err(|e| error_in(admission, e))?;
     let mut previous: Option<Image> = None;
+    let mut pixels = Vec::new();
+    let mut text = Vec::new();
+    let mut previous_visible = false;
     loop {
         let mut head = [0; 4];
         // A slow SSH picture may leave the helper idle between complete
         // requests. EOF releases its seat; only incomplete exchanges time out.
         let (first, rest) = head.split_at_mut(1);
-        stream.set_read_timeout(None).map_err(error)?;
-        stream.read_exact(first).map_err(error)?;
+        stream
+            .set_read_timeout(None)
+            .map_err(|e| error_in(admission, e))?;
+        stream
+            .read_exact(first)
+            .map_err(|e| error_in(admission, e))?;
         stream
             .set_read_timeout(Some(Duration::from_secs(15)))
-            .map_err(error)?;
-        stream.read_exact(rest).map_err(error)?;
-        let size = usize::try_from(u32::from_be_bytes(head)).map_err(error)?;
+            .map_err(|e| error_in(admission, e))?;
+        stream
+            .read_exact(rest)
+            .map_err(|e| error_in(admission, e))?;
+        let size = usize::try_from(u32::from_be_bytes(head)).map_err(|e| error_in(admission, e))?;
         let body = scratch
             .get_mut(..size)
             .filter(|bytes| !bytes.is_empty())
-            .ok_or_else(|| error("invalid desktop request length"))?;
-        stream.read_exact(body).map_err(error)?;
-        let request = Request::decode(body).map_err(error)?;
+            .ok_or_else(|| error_in(admission, "invalid desktop request length"))?;
+        stream
+            .read_exact(body)
+            .map_err(|e| error_in(admission, e))?;
+        let request = Request::decode(body).map_err(|e| error_in(admission, e))?;
         match request {
             Request::Frame | Request::SizedFrame { .. } => {
                 let image = runtime
                     .lock()
-                    .map_err(|_| error("runtime lock poisoned"))?
-                    .desktop_frame(request)?;
+                    .map_err(|_| error_in(admission, "runtime lock poisoned"))?
+                    .desktop_frame(admission, &mut pixels, request)?;
                 let reply = match image.as_ref() {
-                    Some(i) if previous.as_ref() == Some(i) => Reply::Applied,
+                    Some(i) if previous_visible && previous.as_ref() == Some(i) => Reply::Applied,
                     Some(i) => Reply::Frame {
                         output: i.output,
                         width: i.width,
@@ -220,35 +249,38 @@ pub(crate) fn session(
                     },
                     None => Reply::Unavailable,
                 };
-                answer(&mut stream, reply)?;
-                previous = image;
+                answer(admission, &mut stream, reply)?;
+                previous_visible = image.is_some();
+                if let Some(image) = image {
+                    pixels = previous.map(|old| old.pixels).unwrap_or_default();
+                    previous = Some(image);
+                }
             }
             Request::ReadText => {
                 let revision = runtime
                     .lock()
-                    .map_err(|_| error("runtime lock poisoned"))?
+                    .map_err(|_| error_in(admission, "runtime lock poisoned"))?
                     .desktop_snapshot();
-                let bytes = revision.ok().and_then(|r| {
+                let selection = revision.and_then(|r| {
                     crate::vm_bridge::read_text(
+                        admission,
                         runtime,
                         r,
                         Instant::now() + crate::vm_wire::TIMEOUT,
                         true,
+                        &mut text,
                     )
                     .ok()
                 });
-                let reply = bytes
-                    .as_deref()
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                    .map_or(Reply::Unavailable, Reply::Text);
-                answer(&mut stream, reply)?;
+                let reply = selection.map_or(Reply::Unavailable, Reply::Text);
+                answer(admission, &mut stream, reply)?;
             }
             other => {
                 let reply = runtime
                     .lock()
-                    .map_err(|_| error("runtime lock poisoned"))?
-                    .desktop_input(other)?;
-                answer(&mut stream, reply)?;
+                    .map_err(|_| error_in(admission, "runtime lock poisoned"))?
+                    .desktop_input(admission, other)?;
+                answer(admission, &mut stream, reply)?;
             }
         }
     }

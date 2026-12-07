@@ -142,16 +142,16 @@ fn unhex(byte: u8) -> Result<u8, String> {
     }
 }
 
-pub fn text(bytes: &[u8]) -> Result<&str, String> {
+pub fn text(bytes: &[u8]) -> Result<&str, &'static str> {
     if bytes.len() > MAX_TEXT {
-        return Err("clipboard exceeds 64 KiB".into());
+        return Err("clipboard exceeds 64 KiB");
     }
     let text = std::str::from_utf8(bytes).map_err(|_| "clipboard is not UTF-8")?;
     if text
         .chars()
         .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
     {
-        return Err("clipboard contains terminal controls".into());
+        return Err("clipboard contains terminal controls");
     }
     Ok(text)
 }

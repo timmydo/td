@@ -30,8 +30,14 @@ pub(crate) fn admitted_size(width: u16, height: u16, screen: OutputDimensions) -
 }
 
 impl Viewport {
-    pub fn new(size: OutputDimensions, screen: OutputDimensions) -> Result<Self, String> {
-        desktop::geometry(size.width, size.height, 0).ok_or("unsupported desktop size")?;
+    pub fn new(
+        admission: &impl crate::allocation::Reservations,
+        size: OutputDimensions,
+        screen: OutputDimensions,
+    ) -> Result<Self, String> {
+        desktop::geometry(size.width, size.height, 0).ok_or_else(|| {
+            crate::allocation::string_in(admission, "unsupported desktop size").unwrap_or_default()
+        })?;
         let width = size
             .width
             .min(screen.width)
@@ -42,8 +48,8 @@ impl Viewport {
             .min(screen.height)
             .min(screen.width.saturating_mul(size.height) / size.width)
             .max(1);
-        let pixels =
-            crate::allocation::filled(size.width * size.height * 4, 0u8).map_err(desktop::error)?;
+        let pixels = crate::allocation::filled_vec(admission, size.width * size.height * 4, 0u8)
+            .map_err(|_| String::new())?;
         Ok(Self {
             size,
             width,

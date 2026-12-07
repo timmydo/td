@@ -1505,9 +1505,9 @@ td-compositor/src/text.rs	allocation-macro	1
 td-compositor/src/ui.rs	allocating-conversion	11
 td-compositor/src/ui.rs	allocation-macro	6
 td-compositor/src/ui.rs	unchecked-growth-or-clone	12
-td-compositor/src/vm_bridge.rs	allocating-conversion	22
-td-compositor/src/vm_bridge.rs	allocation-macro	18
-td-compositor/src/vm_bridge.rs	unchecked-growth-or-clone	3
+td-compositor/src/vm_bridge.rs	allocating-conversion	20
+td-compositor/src/vm_bridge.rs	allocation-macro	17
+td-compositor/src/vm_bridge.rs	unchecked-growth-or-clone	1
 td-compositor/src/vm_wire.rs	allocating-constructor	1
 td-compositor/src/vm_wire.rs	allocating-conversion	7
 td-compositor/src/vm_wire.rs	allocation-macro	9

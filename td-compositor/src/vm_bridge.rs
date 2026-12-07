@@ -94,12 +94,19 @@ pub(crate) fn start(
     Ok(())
 }
 
-#[derive(Default)]
 struct Session {
+    admission: crate::allocation::Alloc,
     lease: Option<(u64, u64, Instant)>,
 }
 
 impl Session {
+    fn new(admission: crate::allocation::Alloc) -> Self {
+        Self {
+            admission,
+            lease: None,
+        }
+    }
+
     fn handle(
         &mut self,
         request: wire::Message,
@@ -150,7 +157,10 @@ impl Session {
                     if !request.data.is_empty() {
                         return Err("get has no payload".into());
                     }
-                    Ok((revision, read_selection(runtime, revision, deadline)?))
+                    Ok((
+                        revision,
+                        read_selection(&self.admission, runtime, revision, deadline)?,
+                    ))
                 }
             }
             wire::KEY if request.revision == 0 => {
@@ -232,7 +242,7 @@ fn serve(
     task_launcher: Option<crate::authority::Launcher>,
 ) {
     let mut decoder = wire::Decoder::default();
-    let mut session = Session::default();
+    let mut session = Session::new(crate::allocation::Alloc::UNLIMITED);
     let mut buffer = [0; 4096];
     let mut idle = 0u8;
     loop {
@@ -297,29 +307,64 @@ fn serve(
 }
 
 fn read_selection(
+    admission: &impl crate::allocation::Reservations,
     runtime: &Arc<Mutex<Runtime>>,
     revision: u64,
     deadline: Instant,
 ) -> Result<Vec<u8>, String> {
-    read_text(runtime, revision, deadline, false)
+    let mut data = Vec::new();
+    read_text(admission, runtime, revision, deadline, false, &mut data)
+        .map_err(|e| crate::desktop::error_in(admission, e))?;
+    Ok(data)
 }
 
-pub(crate) fn read_text(
+#[derive(Debug)]
+pub(crate) enum ClipboardError {
+    Reason(&'static str),
+    Socket(std::io::Error),
+    Read(std::io::Error),
+}
+impl From<&'static str> for ClipboardError {
+    fn from(reason: &'static str) -> Self {
+        Self::Reason(reason)
+    }
+}
+impl std::fmt::Display for ClipboardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Reason(reason) => f.write_str(reason),
+            Self::Socket(e) => write!(f, "{e}"),
+            Self::Read(e) => write!(f, "guest clipboard read: {e}"),
+        }
+    }
+}
+
+pub(crate) fn read_text<'a>(
+    admission: &impl crate::allocation::Reservations,
     runtime: &Mutex<Runtime>,
     revision: u64,
     deadline: Instant,
     desktop: bool,
-) -> Result<Vec<u8>, String> {
-    let (mut reader, writer) = UnixStream::pair().map_err(|e| e.to_string())?;
-    reader.set_nonblocking(true).map_err(|e| e.to_string())?;
+    data: &'a mut Vec<u8>,
+) -> Result<&'a str, ClipboardError> {
+    data.clear();
+    let (mut reader, writer) = UnixStream::pair().map_err(ClipboardError::Socket)?;
+    reader
+        .set_nonblocking(true)
+        .map_err(ClipboardError::Socket)?;
     let file = File::from(OwnedFd::from(writer));
     let cached = runtime
         .lock()
         .map_err(|_| "runtime lock poisoned")?
-        .clipboard_get(revision, TransferEndpoint::from_file(file), desktop)?;
-    let mut data = Vec::new();
+        .clipboard_get(
+            admission,
+            revision,
+            TransferEndpoint::from_file(file),
+            desktop,
+        )?;
     if let Some(bytes) = cached {
-        data.extend_from_slice(&bytes);
+        crate::allocation::extend_from_slice_in(admission, data, &bytes)
+            .map_err(|_| ClipboardError::Reason(""))?;
     } else {
         let mut buffer = [0; 4096];
         loop {
@@ -328,21 +373,26 @@ pub(crate) fn read_text(
                 .map_err(|_| "runtime lock poisoned")?
                 .clipboard_check(revision, desktop)?;
             if Instant::now() >= deadline {
-                return Err("guest clipboard source timed out".into());
+                return Err(ClipboardError::Reason("guest clipboard source timed out"));
             }
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(n) => {
                     if data.len() + n > wire::MAX_TEXT {
-                        return Err("guest clipboard exceeds 64 KiB".into());
+                        return Err(ClipboardError::Reason("guest clipboard exceeds 64 KiB"));
                     }
-                    data.extend_from_slice(buffer.get(..n).ok_or("clipboard read length")?);
+                    crate::allocation::extend_from_slice_in(
+                        admission,
+                        data,
+                        buffer.get(..n).ok_or("clipboard read length")?,
+                    )
+                    .map_err(|_| ClipboardError::Reason(""))?;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(5))
                 }
-                Err(e) => return Err(format!("guest clipboard read: {e}")),
+                Err(e) => return Err(ClipboardError::Read(e)),
             }
         }
     }
@@ -351,14 +401,15 @@ pub(crate) fn read_text(
         .map_err(|_| "runtime lock poisoned")?
         .clipboard_check(revision, desktop)?;
     if desktop {
-        std::str::from_utf8(&data).map_err(|_| "desktop selection is not text")?;
-        return Ok(data);
+        return std::str::from_utf8(data)
+            .map_err(|_| ClipboardError::Reason("desktop selection is not text"));
     }
-    wire::text(&data)?;
     if data.is_empty() {
-        return Err("guest clipboard source returned no text".into());
+        return Err(ClipboardError::Reason(
+            "guest clipboard source returned no text",
+        ));
     }
-    Ok(data)
+    wire::text(data).map_err(ClipboardError::Reason)
 }
 
 fn publish_feed(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -723,7 +774,7 @@ mod tests {
     #[test]
     fn task_requests_refuse_bad_plans_and_revisions_before_launching() {
         let fixture = Fixture::new();
-        let mut session = Session::default();
+        let mut session = Session::new(crate::allocation::Alloc::UNLIMITED);
         for (revision, data) in [(1, wire::workspace::example().encode()), (0, vec![])] {
             let mut launched = false;
             let reply = session.handle(
@@ -784,7 +835,7 @@ mod tests {
     #[test]
     fn poweroff_is_explicit_empty_and_replaces_only_its_request() {
         let f = Fixture::new();
-        let mut session = Session::default();
+        let mut session = Session::new(crate::allocation::Alloc::UNLIMITED);
         let request = f.dir.join("vm-poweroff");
         for (revision, data) in [(1, &b""[..]), (0, &b"reboot"[..])] {
             assert_eq!(
@@ -811,7 +862,7 @@ mod tests {
     #[test]
     fn vm_clipboard_is_explicit_single_use_and_revision_bound() {
         let f = Fixture::new();
-        let mut s = Session::default();
+        let mut s = Session::new(crate::allocation::Alloc::UNLIMITED);
         assert_eq!(f.request(&mut s, 1, wire::PUT, 0, b"bad").verb, wire::ERROR);
         let snapshot = f.request(&mut s, 2, wire::SNAPSHOT, 0, b"");
         assert_eq!(snapshot.verb, wire::OK);
@@ -860,6 +911,45 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_reads_reuse_the_callers_storage_under_its_allowance() {
+        let fixture = Fixture::new();
+        let revision = {
+            let mut runtime = fixture.runtime.lock().unwrap();
+            let revision = runtime.vm_snapshot().unwrap();
+            runtime.vm_put(revision, b"selection".to_vec()).unwrap();
+            runtime.vm_snapshot().unwrap()
+        };
+        let mut bytes = Vec::new();
+        let deadline = Instant::now() + wire::TIMEOUT;
+        crate::allocation::with_reservation_limit(0, || {
+            assert!(read_text(
+                &crate::allocation::Alloc::new(0),
+                &fixture.runtime,
+                revision,
+                deadline,
+                false,
+                &mut bytes
+            )
+            .is_err());
+            let admission = crate::allocation::Alloc::new(1);
+            for _ in 0..3 {
+                assert_eq!(
+                    read_text(
+                        &admission,
+                        &fixture.runtime,
+                        revision,
+                        deadline,
+                        false,
+                        &mut bytes
+                    )
+                    .unwrap(),
+                    "selection"
+                );
+            }
+        });
+    }
+
+    #[test]
     fn focus_round_trip_cancels_a_snapshot_and_instances_are_independent() {
         let f = Fixture::new();
         let other = Fixture::new();
@@ -869,7 +959,7 @@ mod tests {
             runtime.vm_put(revision, b"independent".to_vec()).unwrap();
             runtime.vm_snapshot().unwrap()
         };
-        let mut session = Session::default();
+        let mut session = Session::new(crate::allocation::Alloc::UNLIMITED);
         let snapshot = f.request(&mut session, 8, wire::SNAPSHOT, 0, b"");
         {
             let mut runtime = f.runtime.lock().unwrap();
@@ -892,6 +982,7 @@ mod tests {
         );
         assert_eq!(
             read_selection(
+                &crate::allocation::Alloc::new(usize::MAX),
                 &other.runtime,
                 other_revision,
                 Instant::now() + wire::TIMEOUT
@@ -926,6 +1017,19 @@ mod tests {
             .set_selection(1, Some(source.clone()))
             .unwrap();
         let revision = f.runtime.lock().unwrap().vm_snapshot().unwrap();
+        crate::allocation::with_reservation_limit(0, || {
+            assert!(read_selection(
+                &crate::allocation::Alloc::new(0),
+                &f.runtime,
+                revision,
+                Instant::now() + wire::TIMEOUT
+            )
+            .is_err());
+        });
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
         let writer = thread::spawn(move || {
             let KeyboardDelivery::DataSourceSend {
                 file, mime_type, ..
@@ -940,13 +1044,24 @@ mod tests {
             receiver
         });
         assert_eq!(
-            read_selection(&f.runtime, revision, Instant::now() + wire::TIMEOUT).unwrap(),
+            read_selection(
+                &crate::allocation::Alloc::new(2),
+                &f.runtime,
+                revision,
+                Instant::now() + wire::TIMEOUT
+            )
+            .unwrap(),
             "actual source\n世界".as_bytes()
         );
         let receiver = writer.join().unwrap();
         let runtime = Arc::clone(&f.runtime);
         let empty = thread::spawn(move || {
-            read_selection(&runtime, revision, Instant::now() + wire::TIMEOUT)
+            read_selection(
+                &crate::allocation::Alloc::new(usize::MAX),
+                &runtime,
+                revision,
+                Instant::now() + wire::TIMEOUT,
+            )
         });
         let KeyboardDelivery::DataSourceSend { file, .. } =
             receiver.recv_timeout(wire::TIMEOUT).unwrap()
@@ -957,7 +1072,12 @@ mod tests {
         assert!(empty.join().unwrap().unwrap_err().contains("no text"));
         let runtime = Arc::clone(&f.runtime);
         let reader = thread::spawn(move || {
-            read_selection(&runtime, revision, Instant::now() + wire::TIMEOUT)
+            read_selection(
+                &crate::allocation::Alloc::new(usize::MAX),
+                &runtime,
+                revision,
+                Instant::now() + wire::TIMEOUT,
+            )
         });
         let KeyboardDelivery::DataSourceSend { file, .. } =
             receiver.recv_timeout(wire::TIMEOUT).unwrap()
@@ -996,7 +1116,7 @@ mod tests {
     #[test]
     fn provisioned_feed_is_volatile_data_with_a_fixed_authority() {
         let f = Fixture::new();
-        let mut s = Session::default();
+        let mut s = Session::new(crate::allocation::Alloc::UNLIMITED);
         for endpoint in [
             b"http://host:4".as_slice(),
             b"http://10.0.2.2:4/exec",

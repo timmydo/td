@@ -1385,7 +1385,7 @@ impl Runtime {
                             mime_type,
                             file,
                         },
-                    )?;
+                    );
                     if !sent {
                         return Err("clipboard source unavailable or busy".into());
                     }
@@ -4945,21 +4945,18 @@ impl Runtime {
             .map_or_else(|| self.backend.dimensions(), |v| v.size)
     }
 
-    fn desktop_size(&mut self, size: crate::output::OutputDimensions) -> Result<(), String> {
+    fn install_desktop_viewport(
+        &mut self,
+        viewport: Option<crate::desktop_viewport::Viewport>,
+        epoch: u32,
+    ) -> Result<(), String> {
+        let size = viewport
+            .as_ref()
+            .map_or_else(|| self.backend.dimensions(), |view| view.size);
         if size == self.desktop_dimensions() {
             return Ok(());
         }
-        let native = self.backend.dimensions();
-        let viewport = if size == native {
-            None
-        } else {
-            Some(crate::desktop_viewport::Viewport::new(size, native)?)
-        };
-        self.desktop.geometry_epoch = self
-            .desktop
-            .geometry_epoch
-            .checked_add(1)
-            .ok_or("desktop geometry exhausted")?;
+        self.desktop.geometry_epoch = epoch;
         self.scene.viewport = viewport;
         self.scene.move_pointer(0, 0, size.width, size.height);
         self.owed_damage = Damage::Whole;
@@ -4969,7 +4966,15 @@ impl Runtime {
     pub(crate) fn detach_desktop(&mut self) -> Result<(), String> {
         self.desktop.attached = false;
         let released = self.release_desktop_input();
-        let restored = self.desktop_size(self.backend.dimensions());
+        let restored = if self.scene.viewport.is_some() {
+            self.desktop
+                .geometry_epoch
+                .checked_add(1)
+                .ok_or_else(String::new)
+                .and_then(|epoch| self.install_desktop_viewport(None, epoch))
+        } else {
+            Ok(())
+        };
         let focused = self.refresh_focus();
         released.and(restored).and(focused)
     }
@@ -4985,64 +4990,105 @@ impl Runtime {
 
     pub(crate) fn desktop_frame(
         &mut self,
+        admission: &impl crate::allocation::Reservations,
+        pixels: &mut Vec<u8>,
         request: crate::desktop_wire::Request<'_>,
     ) -> Result<Option<crate::desktop::Image>, String> {
         if !self.desktop_available() {
             return Ok(None);
         }
         // Let an active drag finish in the same coordinate system.
-        if self.desktop.buttons == 0
-            && self.desktop.physical_buttons == 0
-            && self.dragging.is_none()
+        let size = if self.desktop.buttons != 0
+            || self.desktop.physical_buttons != 0
+            || self.dragging.is_some()
         {
-            let size = match request {
+            self.desktop_dimensions()
+        } else {
+            match request {
                 crate::desktop_wire::Request::SizedFrame { width, height }
                     if width > 0 && height > 0 =>
                 {
                     crate::desktop_viewport::admitted_size(width, height, self.backend.dimensions())
                 }
                 crate::desktop_wire::Request::Frame => self.backend.dimensions(),
-                _ => return Err(crate::desktop::error("not a desktop frame request")),
-            };
-            self.desktop_size(size)?;
-        }
-        self.desktop_image()
+                _ => {
+                    return Err(crate::allocation::string_in(
+                        admission,
+                        "not a desktop frame request",
+                    )
+                    .unwrap_or_default())
+                }
+            }
+        };
+        self.capture_desktop(admission, pixels, size)
     }
 
-    pub(crate) fn desktop_image(&mut self) -> Result<Option<crate::desktop::Image>, String> {
+    #[cfg(test)]
+    fn desktop_image(&mut self) -> Result<Option<crate::desktop::Image>, String> {
         if !self.desktop_available() {
             return Ok(None);
         }
-        let crate::output::OutputDimensions { width, height } = self.desktop_dimensions();
-        let Some((w, h, output)) =
-            crate::desktop::geometry(width, height, self.desktop.geometry_epoch)
-        else {
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        self.capture_desktop(&admission, &mut Vec::new(), self.desktop_dimensions())
+    }
+
+    fn capture_desktop(
+        &mut self,
+        admission: &impl crate::allocation::Reservations,
+        pixels: &mut Vec<u8>,
+        size: crate::output::OutputDimensions,
+    ) -> Result<Option<crate::desktop::Image>, String> {
+        let crate::output::OutputDimensions { width, height } = size;
+        let resizing = size != self.desktop_dimensions();
+        let epoch = self
+            .desktop
+            .geometry_epoch
+            .checked_add(u32::from(resizing))
+            .ok_or_else(|| {
+                crate::allocation::string_in(admission, "desktop geometry exhausted")
+                    .unwrap_or_default()
+            })?;
+        let Some((w, h, output)) = crate::desktop::geometry(width, height, epoch) else {
             return Ok(None);
         };
-        let mut pixels =
-            crate::allocation::filled(width * height * 4, 0u8).map_err(crate::desktop::error)?;
+        crate::allocation::resize_in(admission, pixels, width * height * 4, 0u8)
+            .map_err(|_| String::new())?;
+        if resizing {
+            let native = self.backend.dimensions();
+            let viewport = if size == native {
+                None
+            } else {
+                Some(crate::desktop_viewport::Viewport::new(
+                    admission, size, native,
+                )?)
+            };
+            self.install_desktop_viewport(viewport, epoch)?;
+            if !self.desktop_available() {
+                return Ok(None);
+            }
+        }
         self.scene
-            .render_screenshot(&mut pixels, width, height, width * 4);
+            .render_screenshot(pixels, width, height, width * 4);
         if let Some(launcher) = &self.desktop.launcher {
             self.scene
-                .paint_desktop_launcher(launcher, &mut pixels, width, height);
+                .paint_desktop_launcher(launcher, pixels, width, height);
         }
         Ok(Some(crate::desktop::Image {
             width: w,
             height: h,
             output,
-            pixels,
+            pixels: std::mem::take(pixels),
         }))
     }
 
-    pub(crate) fn desktop_snapshot(&self) -> Result<u64, String> {
+    pub(crate) fn desktop_snapshot(&self) -> Option<u64> {
         if !self.desktop_available()
             || self.desktop.launcher.is_some()
             || self.keyboard_target().is_none()
         {
-            return Err(crate::desktop::error("no ordinary desktop focus"));
+            return None;
         }
-        Ok(self.vm_revision)
+        Some(self.vm_revision)
     }
 
     fn desktop_menu_action(
@@ -5085,6 +5131,7 @@ impl Runtime {
 
     fn desktop_menu_key(
         &mut self,
+        admission: &impl crate::allocation::Reservations,
         code: u16,
         down: bool,
     ) -> Result<Option<crate::desktop_wire::Reply<'static>>, String> {
@@ -5099,8 +5146,7 @@ impl Runtime {
             return Ok(None);
         }
         if self.desktop.launcher.is_none() {
-            let admission = crate::allocation::Alloc::UNLIMITED;
-            self.open_desktop_menu(&admission)?;
+            self.open_desktop_menu(admission)?;
         } else {
             Seat::set(&mut self.desktop.menu_keys, key, true);
             match code {
@@ -5261,6 +5307,7 @@ impl Runtime {
 
     pub(crate) fn desktop_input(
         &mut self,
+        admission: &impl crate::allocation::Reservations,
         req: crate::desktop_wire::Request<'_>,
     ) -> Result<crate::desktop_wire::Reply<'static>, String> {
         use crate::desktop_wire::{Reply, Request};
@@ -5273,7 +5320,7 @@ impl Runtime {
         }
         self.refresh_focus()?;
         if let Request::Key { code, down } = req {
-            if let Some(reply) = self.desktop_menu_key(code, down)? {
+            if let Some(reply) = self.desktop_menu_key(admission, code, down)? {
                 return Ok(reply);
             }
         }
@@ -5343,8 +5390,7 @@ impl Runtime {
                     _ => return Ok(Reply::Unavailable),
                 };
                 if self.desktop_pointer_buttons(buttons, scroll)? && self.scene.launcher_pressed() {
-                    let admission = crate::allocation::Alloc::UNLIMITED;
-                    self.open_desktop_menu(&admission)?;
+                    self.open_desktop_menu(admission)?;
                 }
                 self.settle_cursor();
                 if !self.scene.locked() {
@@ -5357,14 +5403,14 @@ impl Runtime {
                     .map_or(Reply::Unavailable, Reply::Revision))
             }
             Request::WriteText { revision, text } => {
-                if self.desktop_snapshot() != Ok(revision) {
+                if self.desktop_snapshot() != Some(revision) {
                     return Ok(Reply::Unavailable);
                 }
                 let Some(focus) = self.keyboard_target() else {
                     return Ok(Reply::Unavailable);
                 };
-                let bytes =
-                    crate::allocation::copy(text.as_bytes()).map_err(crate::desktop::error)?;
+                let bytes = crate::allocation::copy_vec(admission, text.as_bytes())
+                    .map_err(|_| String::new())?;
                 self.own_selection(
                     bytes,
                     OwnedKind::Text,
@@ -6107,21 +6153,17 @@ impl Runtime {
         }
     }
 
-    fn queue_transfer_delivery(
-        &mut self,
-        client: u64,
-        delivery: KeyboardDelivery,
-    ) -> Result<bool, String> {
+    fn queue_transfer_delivery(&mut self, client: u64, delivery: KeyboardDelivery) -> bool {
         let Some(sender) = self.keyboard_subscribers.get(&client).cloned() else {
-            return Ok(false);
+            return false;
         };
         match sender.try_send_transient(delivery) {
-            KeyboardQueueResult::Sent => Ok(true),
+            KeyboardQueueResult::Sent => true,
             KeyboardQueueResult::Closed => {
                 self.keyboard_subscribers.remove(&client);
-                Ok(false)
+                false
             }
-            KeyboardQueueResult::Overflowed => Ok(false),
+            KeyboardQueueResult::Overflowed => false,
         }
     }
 
@@ -6233,21 +6275,19 @@ impl Runtime {
         self.clipboard_writer = writer;
     }
 
-    pub(crate) fn vm_snapshot(&self) -> Result<u64, String> {
+    pub(crate) fn vm_snapshot(&self) -> Result<u64, &'static str> {
         if self.scene.private_screen()
             || self.resume_withholds()
             || self.keyboard.snapshot().focus.is_none()
         {
-            return Err("guest has no ordinary keyboard focus".into());
+            return Err("guest has no ordinary keyboard focus");
         }
         Ok(self.vm_revision)
     }
 
-    pub(crate) fn vm_check(&self, revision: u64) -> Result<(), String> {
+    pub(crate) fn vm_check(&self, revision: u64) -> Result<(), &'static str> {
         if self.vm_snapshot()? != revision {
-            return Err(
-                "guest focus, keyboard or selection changed; retry the explicit action".into(),
-            );
+            return Err("guest focus, keyboard or selection changed; retry the explicit action");
         }
         Ok(())
     }
@@ -6348,34 +6388,41 @@ impl Runtime {
         &mut self,
         revision: u64,
         file: TransferEndpoint,
-    ) -> Result<Option<Arc<Vec<u8>>>, String> {
-        self.clipboard_get(revision, file, false)
+    ) -> Result<Option<Arc<Vec<u8>>>, &'static str> {
+        self.clipboard_get(
+            &crate::allocation::Alloc::new(usize::MAX),
+            revision,
+            file,
+            false,
+        )
     }
 
-    pub(crate) fn clipboard_check(&self, revision: u64, desktop: bool) -> Result<(), String> {
+    pub(crate) fn clipboard_check(&self, revision: u64, desktop: bool) -> Result<(), &'static str> {
         if !desktop {
             return self.vm_check(revision);
         }
-        if self.desktop_snapshot()? == revision {
-            Ok(())
-        } else {
-            Err(crate::desktop::error("desktop selection changed"))
-        }
+        let why = match self.desktop_snapshot() {
+            Some(current) if current == revision => return Ok(()),
+            Some(_) => "desktop selection changed",
+            None => "no ordinary desktop focus",
+        };
+        Err(why)
     }
 
     pub(crate) fn clipboard_get(
         &mut self,
+        admission: &impl crate::allocation::Reservations,
         revision: u64,
         file: TransferEndpoint,
         desktop: bool,
-    ) -> Result<Option<Arc<Vec<u8>>>, String> {
+    ) -> Result<Option<Arc<Vec<u8>>>, &'static str> {
         self.clipboard_check(revision, desktop)?;
         let source = self.selection.clone().ok_or("guest clipboard is empty")?;
         if let Some(owned) = &self.owned_selection {
             if owned.identity == source.identity {
                 return match owned.kind {
                     OwnedKind::Text => Ok(Some(Arc::clone(&owned.bytes))),
-                    OwnedKind::Picture => Err("guest selection is a picture, not text".into()),
+                    OwnedKind::Picture => Err("guest selection is a picture, not text"),
                 };
             }
         }
@@ -6392,11 +6439,11 @@ impl Runtime {
             source.identity.client,
             KeyboardDelivery::DataSourceSend {
                 source: source.identity,
-                mime_type: mime.into(),
+                mime_type: crate::allocation::string_in(admission, mime).map_err(|_| "")?,
                 file,
             },
-        )? {
-            return Err("guest clipboard source unavailable or busy".into());
+        ) {
+            return Err("guest clipboard source unavailable or busy");
         }
         Ok(None)
     }
@@ -6482,14 +6529,14 @@ impl Runtime {
                 }));
             }
         }
-        self.queue_transfer_delivery(
+        Ok(self.queue_transfer_delivery(
             source.client,
             KeyboardDelivery::DataSourceSend {
                 source,
                 mime_type,
                 file,
             },
-        )
+        ))
     }
 
     /// Record that a menu is over, on the thread that decided it.
@@ -9743,9 +9790,7 @@ mod tests {
         assert!(!runtime
             .queue_data_delivery(7, KeyboardDelivery::DeleteId(8))
             .unwrap());
-        assert!(!runtime
-            .queue_transfer_delivery(7, KeyboardDelivery::DeleteId(9))
-            .unwrap());
+        assert!(!runtime.queue_transfer_delivery(7, KeyboardDelivery::DeleteId(9)));
 
         fs::remove_file(path).unwrap();
     }
@@ -18314,6 +18359,8 @@ mod tests {
         }
     }
 
+    static DESKTOP_ALLOWANCE: crate::allocation::Alloc = crate::allocation::Alloc::UNLIMITED;
+
     fn recorded(paired: bool) -> (Runtime, Arc<Mutex<Vec<Vec<u8>>>>) {
         let frames = Arc::new(Mutex::new(Vec::new()));
         let mut runtime = Runtime::new(Recorded {
@@ -18439,7 +18486,8 @@ mod tests {
         let tap = |rt: &mut Runtime, code| {
             for down in [true, false] {
                 assert_eq!(
-                    rt.desktop_input(Request::Key { code, down }).unwrap(),
+                    rt.desktop_input(&DESKTOP_ALLOWANCE, Request::Key { code, down })
+                        .unwrap(),
                     Reply::Applied
                 );
             }
@@ -18453,10 +18501,13 @@ mod tests {
         rt.protect_desktop().unwrap();
         assert!(rt.desktop.launcher.is_none());
         assert_eq!(
-            rt.desktop_input(Request::Key {
-                code: 66,
-                down: true
-            })
+            rt.desktop_input(
+                &DESKTOP_ALLOWANCE,
+                Request::Key {
+                    code: 66,
+                    down: true
+                }
+            )
             .unwrap(),
             Reply::Unavailable
         );
@@ -18468,14 +18519,23 @@ mod tests {
     #[test]
     fn remote_launcher_refusal_preserves_held_input_and_revision() {
         let (mut rt, _) = recorded(true);
+        rt.first_paint(None, None).unwrap();
+        assert!(rt.attach_desktop());
         rt.desktop_key(30, true).unwrap();
         rt.desktop_pointer_buttons(1, PointerScroll::default())
             .unwrap();
         let keys = rt.desktop.remote_keys;
         let revision = rt.vm_revision;
-        assert!(crate::allocation::with_reservation_limit(0, || rt
-            .open_desktop_menu(&crate::allocation::Alloc::new(0)))
-        .is_err());
+        assert!(
+            crate::allocation::with_reservation_limit(0, || rt.desktop_input(
+                &crate::allocation::Alloc::new(0),
+                crate::desktop_wire::Request::Key {
+                    code: 66,
+                    down: true
+                }
+            ))
+            .is_err()
+        );
         assert_eq!(rt.desktop.remote_keys, keys);
         assert_eq!(rt.desktop.buttons, 1);
         assert_eq!(rt.desktop.menu_buttons, 0);
@@ -18507,10 +18567,14 @@ mod tests {
         assert!(rt.attach_desktop());
         let native = rt.desktop_image().unwrap().unwrap().output;
         let image = rt
-            .desktop_frame(Request::SizedFrame {
-                width: 631,
-                height: 419,
-            })
+            .desktop_frame(
+                &crate::allocation::Alloc::new(usize::MAX),
+                &mut Vec::new(),
+                Request::SizedFrame {
+                    width: 631,
+                    height: 419,
+                },
+            )
             .unwrap()
             .unwrap();
         let pointer = |output, x, y, buttons| Request::Pointer {
@@ -18518,11 +18582,12 @@ mod tests {
             buttons,
         };
         assert_eq!(
-            rt.desktop_input(pointer(native, 12, 12, 1)).unwrap(),
+            rt.desktop_input(&DESKTOP_ALLOWANCE, pointer(native, 12, 12, 1))
+                .unwrap(),
             Reply::StaleOutput
         );
         let send = |rt: &mut Runtime, x, y, buttons| {
-            rt.desktop_input(pointer(image.output, x, y, buttons))
+            rt.desktop_input(&DESKTOP_ALLOWANCE, pointer(image.output, x, y, buttons))
                 .unwrap()
         };
         assert_eq!(send(&mut rt, 40, 60, 2), Reply::Applied);
@@ -18571,12 +18636,38 @@ mod tests {
         };
         rt.commit(key, surface([9, 8, 7, 0])).unwrap();
         assert!(rt.attach_desktop());
-        let native = rt.desktop_frame(Request::Frame).unwrap().unwrap();
+        let native = rt
+            .desktop_frame(
+                &crate::allocation::Alloc::new(usize::MAX),
+                &mut Vec::new(),
+                Request::Frame,
+            )
+            .unwrap()
+            .unwrap();
         let small = Request::SizedFrame {
             width: 631,
             height: 419,
         };
-        let resized = rt.desktop_frame(small).unwrap().unwrap();
+        let before = frames.lock().unwrap().len();
+        crate::allocation::with_reservation_limit(0, || {
+            let zero = crate::allocation::Alloc::new(0);
+            assert!(rt
+                .desktop_frame(&zero, &mut Vec::new(), Request::ReleaseAll)
+                .is_err());
+            for attempts in 0..2 {
+                let admission = crate::allocation::Alloc::new(attempts);
+                assert!(rt
+                    .desktop_frame(&admission, &mut Vec::new(), small)
+                    .is_err());
+                assert_eq!(rt.desktop_image().unwrap().unwrap().output, native.output);
+                assert_eq!(frames.lock().unwrap().len(), before);
+            }
+        });
+        let resized = crate::allocation::with_reservation_limit(0, || {
+            rt.desktop_frame(&crate::allocation::Alloc::new(2), &mut Vec::new(), small)
+                .unwrap()
+                .unwrap()
+        });
         assert_eq!((resized.width, resized.height), (631, 419));
         assert_eq!(rt.width(), 800);
         assert_eq!(rt.height(), 600);
@@ -18597,16 +18688,34 @@ mod tests {
             at: original_position,
             buttons: 0,
         };
-        assert_eq!(rt.desktop_input(pointer).unwrap(), Reply::StaleOutput);
-        let restored = rt.desktop_frame(Request::Frame).unwrap().unwrap();
+        assert_eq!(
+            rt.desktop_input(&DESKTOP_ALLOWANCE, pointer).unwrap(),
+            Reply::StaleOutput
+        );
+        let restored = rt
+            .desktop_frame(
+                &crate::allocation::Alloc::new(usize::MAX),
+                &mut Vec::new(),
+                Request::Frame,
+            )
+            .unwrap()
+            .unwrap();
         assert_eq!((restored.width, restored.height), (800, 600));
         assert_ne!(native.output, restored.output);
-        assert_eq!(rt.desktop_input(pointer).unwrap(), Reply::StaleOutput);
+        assert_eq!(
+            rt.desktop_input(&DESKTOP_ALLOWANCE, pointer).unwrap(),
+            Reply::StaleOutput
+        );
         let zero = Fraction {
             numerator: 0,
             denominator: 1,
         };
-        rt.desktop_frame(small).unwrap();
+        rt.desktop_frame(
+            &crate::allocation::Alloc::new(usize::MAX),
+            &mut Vec::new(),
+            small,
+        )
+        .unwrap();
         rt.launcher(LauncherAction::Open).unwrap();
         rt.pointer_frame_at(1, zero, zero, &[], PointerScroll::default())
             .unwrap();
@@ -18615,10 +18724,14 @@ mod tests {
         rt.lock_session(&crate::input::test_origin()).unwrap();
         let lock = frames.lock().unwrap().last().unwrap().clone();
         let large = rt
-            .desktop_frame(Request::SizedFrame {
-                width: 1000,
-                height: 730,
-            })
+            .desktop_frame(
+                &crate::allocation::Alloc::new(usize::MAX),
+                &mut Vec::new(),
+                Request::SizedFrame {
+                    width: 1000,
+                    height: 730,
+                },
+            )
             .unwrap()
             .unwrap();
         assert_eq!((large.width, large.height), (1000, 730));
@@ -18653,10 +18766,13 @@ mod tests {
         assert!(image.pixels.as_chunks::<4>().0.contains(&[9, 8, 7, 0]));
         assert_ne!(image.pixels, lock_surface(Some(&enrolled)));
         assert_eq!(
-            rt.desktop_input(Request::Key {
-                code: 29,
-                down: true
-            })
+            rt.desktop_input(
+                &DESKTOP_ALLOWANCE,
+                Request::Key {
+                    code: 29,
+                    down: true
+                }
+            )
             .unwrap(),
             Reply::Applied
         );
@@ -18669,16 +18785,20 @@ mod tests {
         })
         .unwrap();
         assert_eq!(rt.keyboard_snapshot().keys, vec![29]);
-        rt.desktop_input(Request::Pointer {
-            at: Position {
-                output: image.output,
-                x: 40,
-                y: 60,
+        rt.desktop_input(
+            &DESKTOP_ALLOWANCE,
+            Request::Pointer {
+                at: Position {
+                    output: image.output,
+                    x: 40,
+                    y: 60,
+                },
+                buttons: 1,
             },
-            buttons: 1,
-        })
+        )
         .unwrap();
-        rt.desktop_input(Request::ReleaseAll).unwrap();
+        rt.desktop_input(&DESKTOP_ALLOWANCE, Request::ReleaseAll)
+            .unwrap();
         assert!(rt.keyboard_snapshot().keys.is_empty());
         assert_eq!(
             frames.lock().unwrap().last(),
@@ -18688,25 +18808,31 @@ mod tests {
         rt.attention(&origin, true).unwrap();
         assert!(rt.desktop_image().unwrap().is_none());
         assert_eq!(
-            rt.desktop_input(Request::Key {
-                code: 28,
-                down: true
-            })
+            rt.desktop_input(
+                &DESKTOP_ALLOWANCE,
+                Request::Key {
+                    code: 28,
+                    down: true
+                }
+            )
             .unwrap(),
             Reply::Unavailable
         );
-        assert!(rt.desktop_snapshot().is_err());
+        assert!(rt.desktop_snapshot().is_none());
         rt.attention(&origin, false).unwrap();
         // Detach while the client owns a drag. Inspect the seat before a new
         // viewer can send a buttonless pointer report and clear the grab.
-        rt.desktop_input(Request::Pointer {
-            at: Position {
-                output: image.output,
-                x: 40,
-                y: 60,
+        rt.desktop_input(
+            &DESKTOP_ALLOWANCE,
+            Request::Pointer {
+                at: Position {
+                    output: image.output,
+                    x: 40,
+                    y: 60,
+                },
+                buttons: 1,
             },
-            buttons: 1,
-        })
+        )
         .unwrap();
         assert_eq!(rt.pointer.grab_surface(), Some(key));
         rt.detach_desktop().unwrap();
@@ -18741,62 +18867,84 @@ mod tests {
         };
         rt.key(physical).unwrap();
         assert!(rt.attach_desktop());
-        rt.desktop_input(Request::Key {
-            code: 42,
-            down: true,
-        })
+        rt.desktop_input(
+            &DESKTOP_ALLOWANCE,
+            Request::Key {
+                code: 42,
+                down: true,
+            },
+        )
         .unwrap();
-        rt.desktop_input(Request::ReleaseAll).unwrap();
+        rt.desktop_input(&DESKTOP_ALLOWANCE, Request::ReleaseAll)
+            .unwrap();
         assert_eq!(rt.keyboard_snapshot().keys, vec![42]);
-        rt.desktop_input(Request::Key {
-            code: 29,
-            down: true,
-        })
+        rt.desktop_input(
+            &DESKTOP_ALLOWANCE,
+            Request::Key {
+                code: 29,
+                down: true,
+            },
+        )
         .unwrap();
         let revision = rt.desktop_snapshot().unwrap();
         rt.launcher(LauncherAction::Open).unwrap();
         assert_eq!(rt.keyboard_snapshot().keys, vec![42]);
         rt.launcher(LauncherAction::Close).unwrap();
         assert_eq!(
-            rt.desktop_input(Request::WriteText {
-                revision,
-                text: "old focus"
-            })
+            rt.desktop_input(
+                &DESKTOP_ALLOWANCE,
+                Request::WriteText {
+                    revision,
+                    text: "old focus"
+                }
+            )
             .unwrap(),
             Reply::Unavailable
         );
         rt.protect_desktop().unwrap();
         assert!(rt.desktop_image().unwrap().is_none());
         assert_eq!(
-            rt.desktop_input(Request::WriteText {
-                revision: 0,
-                text: "sample"
-            })
+            rt.desktop_input(
+                &DESKTOP_ALLOWANCE,
+                Request::WriteText {
+                    revision: 0,
+                    text: "sample"
+                }
+            )
             .unwrap(),
             Reply::Unavailable
         );
         rt.unprotect_desktop();
         assert!(rt.desktop_image().unwrap().is_some());
-        rt.desktop_input(Request::Key {
-            code: 29,
-            down: true,
-        })
+        rt.desktop_input(
+            &DESKTOP_ALLOWANCE,
+            Request::Key {
+                code: 29,
+                down: true,
+            },
+        )
         .unwrap();
         rt.remove_client(1).unwrap();
         assert!(rt.keyboard_snapshot().focus.is_none());
         assert_eq!(
-            rt.desktop_input(Request::Key {
-                code: 29,
-                down: false
-            })
+            rt.desktop_input(
+                &DESKTOP_ALLOWANCE,
+                Request::Key {
+                    code: 29,
+                    down: false
+                }
+            )
             .unwrap(),
             Reply::Applied
         );
         assert_eq!(
-            rt.desktop_input(Request::Key {
-                code: 29,
-                down: true
-            })
+            rt.desktop_input(
+                &DESKTOP_ALLOWANCE,
+                Request::Key {
+                    code: 29,
+                    down: true
+                }
+            )
             .unwrap(),
             Reply::Unavailable
         );
@@ -18812,6 +18960,85 @@ mod tests {
         rt.detach_desktop().unwrap();
         assert!(!rt.session_locked());
         assert_eq!(rt.keyboard_snapshot().keys, vec![42]);
+    }
+
+    #[test]
+    fn a_desktop_session_reuses_both_images_and_refuses_a_larger_frame_before_resize() {
+        use crate::desktop_wire::{Reply, Request};
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        let (mut rt, frames) = recorded(true);
+        rt.first_paint(None, None).unwrap();
+        assert!(rt.attach_desktop());
+        let rt = Mutex::new(rt);
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        std::thread::scope(|threads| {
+            let worker = threads.spawn(|| {
+                let admission = crate::allocation::Alloc::new(3);
+                crate::allocation::with_reservation_limit(0, || {
+                    crate::desktop::session(
+                        &admission,
+                        server,
+                        &rt,
+                        &mut [0; crate::desktop_wire::MAX_REQUEST],
+                    )
+                })
+            });
+            let small = Request::SizedFrame {
+                width: 64,
+                height: 48,
+            };
+            let mut request = |req: Request<'_>| {
+                let body = req.with_bytes(|parts| parts.concat()).unwrap();
+                client
+                    .write_all(&(body.len() as u32).to_be_bytes())
+                    .unwrap();
+                client.write_all(&body).unwrap();
+                let mut size = [0; 4];
+                client.read_exact(&mut size)?;
+                let size = u32::from_be_bytes(size) as usize;
+                assert!(size <= crate::desktop_wire::MAX_REPLY);
+                let mut bytes = vec![0; size];
+                client.read_exact(&mut bytes)?;
+                Ok::<_, std::io::Error>(bytes)
+            };
+            assert!(matches!(
+                Reply::decode(&request(small).unwrap()),
+                Ok(Reply::Frame {
+                    width: 64,
+                    height: 48,
+                    ..
+                })
+            ));
+            for _ in 0..4 {
+                assert_eq!(Reply::decode(&request(small).unwrap()), Ok(Reply::Applied));
+            }
+            rt.lock().unwrap().protect_desktop().unwrap();
+            for _ in 0..2 {
+                assert_eq!(
+                    Reply::decode(&request(small).unwrap()),
+                    Ok(Reply::Unavailable)
+                );
+            }
+            rt.lock().unwrap().unprotect_desktop();
+            assert!(matches!(
+                Reply::decode(&request(small).unwrap()),
+                Ok(Reply::Frame { .. })
+            ));
+            assert_eq!(Reply::decode(&request(small).unwrap()), Ok(Reply::Applied));
+            let before = frames.lock().unwrap().len();
+            assert_eq!(
+                request(Request::Frame).unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+            assert!(worker.join().unwrap().is_err());
+            assert_eq!(frames.lock().unwrap().len(), before);
+            assert_eq!(rt.lock().unwrap().desktop_dimensions().width, 64);
+        });
     }
 
     #[test]
@@ -18839,11 +19066,15 @@ mod tests {
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
             threads.spawn(|| {
-                let _ = crate::desktop::session(
-                    server,
-                    &rt,
-                    &mut [0; crate::desktop_wire::MAX_REQUEST],
-                );
+                let admission = crate::allocation::Alloc::new(4);
+                crate::allocation::with_reservation_limit(0, || {
+                    let _ = crate::desktop::session(
+                        &admission,
+                        server,
+                        &rt,
+                        &mut [0; crate::desktop_wire::MAX_REQUEST],
+                    );
+                });
             });
             let mut exchange = |request: Request<'_>| {
                 let encoded = request.with_bytes(|fields| fields.concat()).unwrap();
@@ -18880,6 +19111,12 @@ mod tests {
             else {
                 panic!("expected clipboard focus revision");
             };
+            for _ in 0..3 {
+                assert_eq!(
+                    Reply::decode(&exchange(Request::ReadText)),
+                    Ok(Reply::Unavailable)
+                );
+            }
             assert_eq!(
                 Reply::decode(&exchange(Request::WriteText {
                     revision: revision.wrapping_add(1),
@@ -18894,6 +19131,28 @@ mod tests {
                 })),
                 Ok(Reply::Applied)
             );
+            for _ in 0..3 {
+                assert_eq!(
+                    Reply::decode(&exchange(Request::ReadText)),
+                    Ok(Reply::Text("remote\nselection"))
+                );
+            }
+            {
+                let mut rt = rt.lock().unwrap();
+                let revision = rt.desktop_snapshot().unwrap();
+                crate::allocation::with_reservation_limit(0, || {
+                    assert!(rt
+                        .desktop_input(
+                            &crate::allocation::Alloc::new(0),
+                            Request::WriteText {
+                                revision,
+                                text: "replacement"
+                            }
+                        )
+                        .is_err());
+                });
+                assert_eq!(rt.desktop_snapshot(), Some(revision));
+            }
             assert_eq!(
                 Reply::decode(&exchange(Request::ReadText)),
                 Ok(Reply::Text("remote\nselection"))
