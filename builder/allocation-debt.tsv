@@ -1393,9 +1393,9 @@ td-compositor/src/attention.rs	heap-owner	5
 td-compositor/src/attention.rs	unchecked-growth-or-clone	10
 td-compositor/src/authority.rs	allocating-constructor	2
 td-compositor/src/authority.rs	allocating-conversion	30
-td-compositor/src/authority.rs	allocation-macro	6
+td-compositor/src/authority.rs	allocation-macro	5
 td-compositor/src/authority.rs	heap-owner	1
-td-compositor/src/authority.rs	unchecked-growth-or-clone	28
+td-compositor/src/authority.rs	unchecked-growth-or-clone	24
 td-compositor/src/bar.rs	allocating-conversion	1
 td-compositor/src/bar.rs	allocation-macro	2
 td-compositor/src/bar.rs	unchecked-growth-or-clone	2

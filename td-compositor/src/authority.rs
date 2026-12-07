@@ -631,18 +631,19 @@ fn sandbox_offsets(reply: &[u8]) -> Result<Option<&[[u8; 2]]>, String> {
     Ok(Some(pairs))
 }
 
-fn sandbox_names(pairs: &[[u8; 2]]) -> Option<Vec<(u16, String)>> {
+fn sandbox_names(
+    admission: &crate::allocation::Alloc,
+    ledger: &crate::workload_accounts::Ledger,
+    pairs: &[[u8; 2]],
+) -> Option<Vec<(u16, String)>> {
     use crate::workload_accounts::{self as accounts, Kind};
-    if pairs.is_empty() {
-        return Some(Vec::new());
-    }
-    let ledger = accounts::load().ok()?;
-    let mut names = crate::allocation::with_capacity(pairs.len()).ok()?;
+    let mut names = crate::allocation::with_capacity_in(admission, pairs.len()).ok()?;
     for pair in pairs {
         let id = u16::from_be_bytes(*pair);
         let uid = accounts::WORKLOAD_UIDS.start() + u32::from(id);
-        let name = crate::allocation::string(ledger.name(Kind::Sandbox, uid)?).ok()?;
-        crate::allocation::push(&mut names, (id, name)).ok()?;
+        let name =
+            crate::allocation::string_in(admission, ledger.name(Kind::Sandbox, uid)?).ok()?;
+        crate::allocation::push_in(admission, &mut names, (id, name)).ok()?;
     }
     names.sort_unstable_by(|a, b| a.1.cmp(&b.1));
     names.dedup_by(|a, b| a.0 == b.0);
@@ -677,7 +678,11 @@ impl Installed {
             .sandbox_listing = Some(listing);
     }
 
-    fn follow_sandboxes(&self, wire: &mut impl Exchange) -> Result<(), String> {
+    fn follow_sandboxes(
+        &self,
+        admission: &crate::allocation::Alloc,
+        wire: &mut impl Exchange,
+    ) -> Result<(), String> {
         let wanted = self
             .0
             .lock()
@@ -685,9 +690,15 @@ impl Installed {
             .sandbox_listing
             .take();
         if let Some(listing) = wanted {
-            let reply = wire
-                .exchange(&[0x31])
-                .and_then(|bytes| Ok(sandbox_offsets(&bytes)?.and_then(sandbox_names)));
+            let reply = wire.exchange(&[0x31]).and_then(|bytes| {
+                Ok(match sandbox_offsets(&bytes)? {
+                    Some([]) => Some(Vec::new()),
+                    Some(pairs) => crate::workload_accounts::load()
+                        .ok()
+                        .and_then(|ledger| sandbox_names(admission, &ledger, pairs)),
+                    None => None,
+                })
+            });
             match reply {
                 Ok(names) => {
                     let _ = listing.set(names);
@@ -1800,13 +1811,49 @@ fn cache(wire: &mut impl Exchange, verb: CacheVerb, name: &str) -> Result<CacheA
     CacheAnswer::decode(verb, &wire.exchange(&request)?)
 }
 
-/// `2c`'s first operands: the verb byte, the account's kind byte, and the
-/// name's length and bytes.
-fn grant_head(verb: u8, kind: GrantKind, name: &str) -> Result<Vec<u8>, String> {
-    let length = u8::try_from(name.len()).map_err(|_| "invalid account name")?;
-    let mut request = vec![0x2c, verb, kind.byte(), length];
-    request.extend_from_slice(name.as_bytes());
-    Ok(request)
+/// The complete bounded wire operands for a change or one page of a listing.
+fn grant_frame<'a>(
+    storage: &'a mut [u8],
+    request: &GrantRequest,
+    start: u8,
+) -> Result<&'a [u8], String> {
+    let verb = match request.verb {
+        GrantVerb::List => 0,
+        GrantVerb::Grant(GrantAccess::ReadOnly) => 1,
+        GrantVerb::Grant(GrantAccess::ReadWrite) => 2,
+        GrantVerb::Revoke => 3,
+        GrantVerb::Network(_) => 4,
+    };
+    let byte;
+    let tail = match request.verb {
+        GrantVerb::List | GrantVerb::Network(_) if !request.path.is_empty() => {
+            return Err("invalid grant path".into())
+        }
+        GrantVerb::List => std::slice::from_ref(&start),
+        GrantVerb::Network(network) => {
+            byte = network.byte();
+            std::slice::from_ref(&byte)
+        }
+        _ if request.path.is_empty() || request.path.len() > GRANT_PATH_BYTES => {
+            return Err("invalid grant path".into())
+        }
+        _ => request.path.as_bytes(),
+    };
+    let name_len = u8::try_from(request.name.len()).map_err(|_| "invalid account name")?;
+    let len = storage.len();
+    let mut rest = &mut *storage;
+    for part in [
+        &[0x2c, verb, request.kind.byte(), name_len][..],
+        request.name.as_bytes(),
+        tail,
+    ] {
+        rest.write_all(part)
+            .map_err(|_| "grant request exceeds its wire bound")?;
+    }
+    let used = len - rest.len();
+    storage
+        .get(..used)
+        .ok_or_else(|| "invalid grant frame length".into())
 }
 
 /// A listing's network byte for an application, whose network its
@@ -1903,22 +1950,10 @@ fn grants(
     request: &GrantRequest,
     deadline: Instant,
 ) -> Result<GrantAnswer, String> {
-    let verb = match request.verb {
-        GrantVerb::List => 0,
-        GrantVerb::Grant(GrantAccess::ReadOnly) => 1,
-        GrantVerb::Grant(GrantAccess::ReadWrite) => 2,
-        GrantVerb::Revoke => 3,
-        GrantVerb::Network(_) => 4,
-    };
-    let head = grant_head(verb, request.kind, &request.name)?;
+    let mut storage = [0; 4 + u8::MAX as usize + GRANT_PATH_BYTES];
     if request.verb != GrantVerb::List {
-        let mut bytes = head;
-        if let GrantVerb::Network(network) = request.verb {
-            // A refusal is the empty error, which needs no allocation.
-            crate::allocation::push(&mut bytes, network.byte()).map_err(|_| String::new())?;
-        }
-        bytes.extend_from_slice(request.path.as_bytes());
-        return match decode_grant(request.kind, request.verb, &wire.exchange(&bytes)?)? {
+        let bytes = grant_frame(&mut storage, request, 0)?;
+        return match decode_grant(request.kind, request.verb, &wire.exchange(bytes)?)? {
             Err(answer) => Ok(answer),
             Ok(_) => Err("invalid grant request answer".into()),
         };
@@ -1927,13 +1962,12 @@ fn grants(
     let mut listing = None;
     loop {
         let start = u8::try_from(rows.len()).map_err(|_| "invalid grant listing")?;
-        let mut bytes = head.clone();
-        bytes.push(start);
-        let (stated, page) =
-            match decode_grant(request.kind, request.verb, &wire.exchange(&bytes)?)? {
-                Ok(page) => page,
-                Err(answer) => return Ok(answer),
-            };
+        let bytes = grant_frame(&mut storage, request, start)?;
+        let (stated, page) = match decode_grant(request.kind, request.verb, &wire.exchange(bytes)?)?
+        {
+            Ok(page) => page,
+            Err(answer) => return Ok(answer),
+        };
         // Pages of two tables, of one count or not, are no one listing.
         if listing.is_some_and(|listing| listing != stated) {
             return Ok(GrantAnswer::Moved);
@@ -1982,6 +2016,7 @@ fn worker(
     mut login: LoginPoll,
     (hostnames, application, installed): (Hostnames, Application, Installed),
 ) -> Result<(), String> {
+    let admission = crate::allocation::Alloc::UNLIMITED;
     let mut processes = Processes::new();
     let mut secrets = crate::secret_client::Client::default();
     loop {
@@ -2061,7 +2096,7 @@ fn worker(
         hostnames.follow(&mut wire)?;
         application.follow(&mut wire)?;
         installed.follow(&mut wire, Instant::now())?;
-        installed.follow_sandboxes(&mut wire)?;
+        installed.follow_sandboxes(&admission, &mut wire)?;
     }
 }
 
@@ -3411,6 +3446,72 @@ checked=never\nrefused=none\nprogress=none\n";
         }
     }
 
+    #[test]
+    fn bounded_grant_frames_encode_the_complete_path_or_page() {
+        let mut storage = [0; 4 + u8::MAX as usize + GRANT_PATH_BYTES];
+        let mut change = grant_request(GrantVerb::Revoke, &"a".repeat(GRANT_PATH_BYTES));
+        change.name = "n".repeat(255);
+        crate::allocation::with_reservation_limit(0, || {
+            let frame = grant_frame(&mut storage, &change, 0).unwrap();
+            assert_eq!(&frame[..4], &[0x2c, 3, 0, 255]);
+            assert_eq!(&frame[4..259], change.name.as_bytes());
+            assert_eq!(&frame[259..], change.path.as_bytes());
+            assert!(grant_frame(&mut storage[1..], &change, 0).is_err());
+            change.name.push('n');
+            assert!(grant_frame(&mut storage, &change, 0).is_err());
+            for verb in [GrantVerb::List, GrantVerb::Network(GrantNetwork::Host)] {
+                assert!(grant_frame(&mut storage, &sandbox_request(verb, "extra"), 9).is_err());
+            }
+            let page = grant_frame(&mut storage, &sandbox_request(GrantVerb::List, ""), 9).unwrap();
+            assert_eq!(page, b"\x2c\x00\x01\x07default\x09");
+        });
+    }
+
+    #[test]
+    fn the_sandbox_worker_publishes_empty_unavailable_and_invalid_replies() {
+        let installed = Installed::default();
+        for (reply, expected, failed) in [
+            (vec![0xb1], Some(vec![]), false),
+            (vec![0xff, 2], None, false),
+            (vec![0xb1, 1], None, true),
+        ] {
+            let listing = SandboxListing::default();
+            installed.ask_sandboxes(listing.clone());
+            let mut script = wire(vec![reply]);
+            assert_eq!(
+                installed
+                    .follow_sandboxes(&crate::allocation::Alloc::new(0), &mut script)
+                    .is_err(),
+                failed
+            );
+            assert_eq!(listing.get(), Some(&expected));
+            assert_eq!(script.requests, [vec![0x31]]);
+        }
+    }
+
+    #[test]
+    fn resolved_sandbox_names_charge_the_worker_and_preserve_order() {
+        let ledger = crate::workload_accounts::Ledger::parse(
+            "td-accounts-v1\nsandbox\talpha\t98305\nsandbox\tzeta\t98304\n",
+        )
+        .unwrap();
+        let pairs = [[0, 0], [0, 1]];
+        crate::allocation::with_reservation_limit(0, || {
+            for limit in 0..3 {
+                assert!(
+                    sandbox_names(&crate::allocation::Alloc::new(limit), &ledger, &pairs).is_none()
+                );
+            }
+            let names = sandbox_names(&crate::allocation::Alloc::new(3), &ledger, &pairs).unwrap();
+            assert_eq!(names, [(1, "alpha".to_string()), (0, "zeta".to_string())]);
+        });
+        assert!(
+            sandbox_names(&crate::allocation::Alloc::new(0), &ledger, &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     /// A sandbox's request names kind `01`; its network is one exchange
     /// whose operand is the network byte, answered changed or unchanged.
     #[test]
@@ -3418,7 +3519,8 @@ checked=never\nrefused=none\nprogress=none\n";
         let host = sandbox_request(GrantVerb::Network(GrantNetwork::Host), "");
         let mut script = wire(vec![vec![0x8a, 1]]);
         assert_eq!(
-            grants(&mut script, &host, later()).unwrap(),
+            crate::allocation::with_reservation_limit(0, || grants(&mut script, &host, later()))
+                .unwrap(),
             GrantAnswer::Done(GrantOutcome::Changed)
         );
         assert_eq!(script.requests, [b"\x2c\x04\x01\x07default\x01".to_vec()]);
