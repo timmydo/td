@@ -2488,7 +2488,21 @@ mod tests {
             "nodev\tproc\nnodev\ttmpfs\n\text4\n",
         )
         .unwrap();
+        td_engine::allocation::with_reservation_limit(0, || isolate_ipc(&root)).unwrap();
+        let mut exact = Vec::from(&b"nodev proc\n"[..]);
+        exact.resize(65535, b' ');
+        exact.push(b'x');
+        fs::write(root.join("filesystems"), &exact).unwrap();
         isolate_ipc(&root).unwrap();
+        exact.push(b'\n');
+        fs::write(root.join("filesystems"), &exact).unwrap();
+        assert!(isolate_ipc(&root).is_err());
+        fs::write(root.join("filesystems"), b"nodev proc\n\xff").unwrap();
+        assert_eq!(
+            isolate_ipc(&root).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::write(root.join("filesystems"), b"nodev proc\n").unwrap();
         fs::create_dir_all(root.join("self/ns")).unwrap();
         fs::write(root.join("self/ns/ipc"), b"not a namespace link").unwrap();
         assert!(isolate_ipc(&root).is_err());
@@ -2507,6 +2521,16 @@ mod tests {
     }
 
     #[test]
+    fn an_overlong_proc_entry_refuses_before_unshare() {
+        let root = "x".repeat(4096 - b"/self/ns/ipc".len());
+        let error = td_engine::allocation::with_reservation_limit(0, || {
+            td_engine::ipc_namespace::isolate(Path::new(&root), || panic!("unexpected unshare"))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(36));
+    }
+
+    #[test]
     fn exposed_ipc_requires_successful_unshare_and_a_new_namespace_identity() {
         let root = crate::test_temp::TempDir::new("td-ipc-identity").unwrap();
         let parent = root.join("self/ns");
@@ -2516,9 +2540,11 @@ mod tests {
         use td_engine::ipc_namespace::isolate;
         assert!(isolate(root.path(), || Err(io::ErrorKind::PermissionDenied.into())).is_err());
         assert!(isolate(root.path(), || Ok(())).is_err());
-        isolate(root.path(), || {
-            fs::remove_file(&ipc)?;
-            std::os::unix::fs::symlink("ipc:[2]", &ipc)
+        td_engine::allocation::with_reservation_limit(0, || {
+            isolate(root.path(), || {
+                fs::remove_file(&ipc)?;
+                std::os::unix::fs::symlink("ipc:[2]", &ipc)
+            })
         })
         .unwrap();
     }
