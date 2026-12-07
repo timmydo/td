@@ -27,7 +27,7 @@
 
 use std::io::{Read, Write};
 use td_db_client::schema::migrate::Changes;
-use td_db_client::wire::{Admin, Answer, Head, Kind, Request, BODY_MAX, HEAD};
+use td_db_client::wire::{Admin, Answer, Head, Kind, Writer, BODY_MAX, HEAD};
 
 /// What an admin request was answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,9 +71,22 @@ pub fn call<S: Read + Write>(
     buf: &mut [u8],
     stream: &mut dyn FnMut(&[u8]),
 ) -> Result<Reply, CallError> {
-    let n = Request::Admin { admin, body }
-        .encode(buf)
-        .map_err(|_| CallError::Wire)?;
+    call_parts(s, admin, &[body], buf, stream)
+}
+
+/// Concatenate the borrowed body parts directly in the outgoing frame.
+pub fn call_parts<S: Read + Write>(
+    s: &mut S,
+    admin: Admin,
+    parts: &[&[u8]],
+    buf: &mut [u8],
+    stream: &mut dyn FnMut(&[u8]),
+) -> Result<Reply, CallError> {
+    let mut frame = Writer::frame(buf, admin.kind(), 0).map_err(|_| CallError::Wire)?;
+    for part in parts {
+        frame.bytes(part).map_err(|_| CallError::Wire)?;
+    }
+    let n = frame.finish().map_err(|_| CallError::Wire)?;
     if let Err(e) = s.write_all(buf.get(..n).ok_or(CallError::Wire)?) {
         return match answer(s, buf, stream) {
             Ok(r @ Reply::Other(Kind::Busy, _)) => Ok(r),

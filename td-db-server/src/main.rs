@@ -299,7 +299,10 @@ fn main() -> ExitCode {
         Some(
             c @ ("stats" | "stop" | "prepare" | "begin" | "activate" | "cancel" | "verify"
             | "backup" | "export" | "barrier"),
-        ) => admin(c, &f),
+        ) => {
+            let admission = td_alloc::Alloc::UNLIMITED;
+            admin(&admission, c, &f)
+        }
         _ => usage(),
     }
 }
@@ -675,7 +678,7 @@ fn serve(f: &Flags) -> ExitCode {
 }
 
 /// An admin request over `run`'s admin socket.
-fn admin(cmd: &str, f: &Flags) -> ExitCode {
+fn admin(admission: &td_alloc::Alloc, cmd: &str, f: &Flags) -> ExitCode {
     let Some(run) = f.run() else {
         return usage();
     };
@@ -686,14 +689,31 @@ fn admin(cmd: &str, f: &Flags) -> ExitCode {
     if let Err(e) = td_fs::check_private_socket(path) {
         return fail(1, format_args!("{}: {e}", path.display()));
     }
+    let Ok(mut buf) = td_alloc::filled_vec(admission, BUF, 0u8) else {
+        return fail(1, format_args!("memory"));
+    };
+    let source = if cmd == "prepare" {
+        let Some(schema) = f.schema.as_deref() else {
+            return usage();
+        };
+        match read_schema(admission, Path::new(schema), &mut buf) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                return fail(1, format_args!("memory"))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
+                return fail(2, format_args!("{schema} exceeds {SOURCE_MAX} bytes"))
+            }
+            Err(e) => return fail(2, format_args!("{schema}: {e}")),
+        }
+    } else {
+        Vec::new()
+    };
     let mut s = match UnixStream::connect(path) {
         Ok(s) => s,
         Err(e) => return fail(1, format_args!("{}: {e}", path.display())),
     };
     let _ = s.set_read_timeout(Some(Duration::from_secs(600)));
-    let Ok(mut buf) = td_alloc::filled(BUF, 0u8) else {
-        return fail(1, format_args!("memory"));
-    };
     let mut out = |b: &[u8]| {
         let _ = std::io::stdout().write_all(b);
     };
@@ -738,19 +758,8 @@ fn admin(cmd: &str, f: &Flags) -> ExitCode {
             }
             adm::call(&mut s, Admin::Activate, &op_id, &mut buf, &mut out)
         }
-        _ => {
-            let Some(p) = f.schema.as_deref() else {
-                return usage();
-            };
-            let src = match td_fs::read_bounded(Path::new(p), SOURCE_MAX as u64) {
-                Ok(s) => s,
-                Err(e) => return fail(2, format_args!("{p}: {e}")),
-            };
-            match prepare(&mut s, &src, &mut buf, &mut out) {
-                Ok(r) => Ok(r),
-                Err(e) => return fail(1, format_args!("{e}")),
-            }
-        }
+        "prepare" => prepare(&mut s, &source, &mut buf, &mut out),
+        _ => return usage(),
     };
     match r {
         Ok(Reply::Status(n)) => match adm::status(buf.get(..n).unwrap_or_default()) {
@@ -840,28 +849,52 @@ fn stream_to(s: &mut UnixStream, kind: Admin, out: &Path, buf: &mut [u8]) -> Exi
     }
 }
 
+/// Validate the complete schema before contacting the server. The frame
+/// doubles as read scratch, including the byte probing the size limit.
+fn read_schema(
+    admission: &td_alloc::Alloc,
+    path: &Path,
+    scratch: &mut [u8],
+) -> std::io::Result<Vec<u8>> {
+    use std::io::{ErrorKind, Read};
+    if scratch.is_empty() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let mut file = std::fs::File::open(path)?.take(SOURCE_MAX as u64 + 1);
+    let mut bytes = Vec::new();
+    loop {
+        let n = match file.read(scratch) {
+            Ok(0) => return Ok(bytes),
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if n > SOURCE_MAX - bytes.len() {
+            return Err(ErrorKind::FileTooLarge.into());
+        }
+        td_alloc::extend_from_slice_in(
+            admission,
+            &mut bytes,
+            scratch.get(..n).ok_or(ErrorKind::InvalidData)?,
+        )
+        .map_err(|_| ErrorKind::OutOfMemory)?;
+    }
+}
+
 /// Send `src` as `Prepare` frames; the last one's answer.
 fn prepare(
-    s: &mut UnixStream,
+    s: &mut (impl std::io::Read + std::io::Write),
     src: &[u8],
     buf: &mut [u8],
     out: &mut dyn FnMut(&[u8]),
 ) -> Result<Reply, adm::CallError> {
     let mut chunks = src.chunks(PREPARE_CHUNK).peekable();
-    let mut body_buf =
-        td_alloc::filled(PREPARE_CHUNK + 1, 0u8).map_err(|_| adm::CallError::Wire)?;
     if chunks.peek().is_none() {
         return adm::call(s, Admin::Prepare, &[1], buf, out);
     }
     while let Some(c) = chunks.next() {
         let last = chunks.peek().is_none();
-        let body = body_buf
-            .get_mut(..c.len() + 1)
-            .ok_or(adm::CallError::Wire)?;
-        let (flag, rest) = body.split_first_mut().ok_or(adm::CallError::Wire)?;
-        *flag = u8::from(last);
-        rest.copy_from_slice(c);
-        let r = adm::call(s, Admin::Prepare, body, buf, out)?;
+        let r = adm::call_parts(s, Admin::Prepare, &[&[u8::from(last)], c], buf, out)?;
         if last {
             return Ok(r);
         }
@@ -940,6 +973,168 @@ fn describe(cmd: &str, fields: &[u8], out: &mut [u8]) -> usize {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::{admitted, COMMANDS, FLAG_BITS, USAGE};
+
+    #[test]
+    fn admin_reserves_the_frame_before_opening_the_socket() {
+        use super::{admin, Flags, ADMIN};
+        use std::io::{Read, Write};
+        use std::os::unix::{
+            fs::{DirBuilderExt, PermissionsExt},
+            net::UnixListener,
+        };
+        use std::process::ExitCode;
+        use td_db_client::wire::{self, Answer};
+
+        let root = td_fs::TempDir::new("dbadm").unwrap();
+        let dir = root.join(ADMIN);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let path = dir.join("socket");
+        let listener = UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        td_fs::check_private_socket(&path).unwrap();
+        let schema = root.join("schema");
+        std::fs::write(&schema, b"table").unwrap();
+        let flags = Flags {
+            run: Some(root.to_str().unwrap().to_owned()),
+            schema: Some(schema.to_str().unwrap().to_owned()),
+            ..Default::default()
+        };
+        listener.set_nonblocking(true).unwrap();
+        for attempts in 0..=2 {
+            std::thread::scope(|scope| {
+                let client = scope.spawn(|| {
+                    td_alloc::with_reservation_limit(0, || {
+                        admin(&td_alloc::Alloc::new(attempts), "prepare", &flags)
+                    })
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let connected = loop {
+                    match listener.accept() {
+                        Ok((mut peer, _)) => {
+                            let mut head = [0; wire::HEAD];
+                            peer.read_exact(&mut head).unwrap();
+                            let head = wire::Head::parse(&head).unwrap();
+                            assert_eq!(head.kind, wire::Kind::Prepare);
+                            assert_eq!(head.body, 6);
+                            let mut body = [0; 6];
+                            peer.read_exact(&mut body).unwrap();
+                            assert_eq!(&body, b"\x01table");
+                            let mut reply = [0; 32];
+                            let n = Answer::Status(&[super::adm::OK])
+                                .encode(&mut reply)
+                                .unwrap();
+                            peer.write_all(&reply[..n]).unwrap();
+                            break true;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if client.is_finished() {
+                                break false;
+                            }
+                            assert!(std::time::Instant::now() < deadline);
+                            std::thread::yield_now();
+                        }
+                        other => {
+                            other.unwrap();
+                        }
+                    }
+                };
+                assert_eq!(connected, attempts == 2);
+                assert_eq!(
+                    client.join().unwrap(),
+                    if connected {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                );
+                if !connected {
+                    assert_eq!(
+                        listener.accept().unwrap_err().kind(),
+                        std::io::ErrorKind::WouldBlock
+                    );
+                }
+            });
+        }
+        std::fs::write(&schema, vec![0; super::SOURCE_MAX + 1]).unwrap();
+        let admission = td_alloc::Alloc::UNLIMITED;
+        assert_eq!(admin(&admission, "prepare", &flags), ExitCode::from(2));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn prepare_encodes_in_the_reply_buffer_and_stops_on_refusal() {
+        use super::{adm, prepare, Reply, BUF, PREPARE_CHUNK};
+        use std::io::{self, Cursor, Read, Write};
+        use td_db_client::wire::{self, Answer, Kind};
+
+        struct Peer {
+            replies: Cursor<Vec<u8>>,
+            wire: Vec<u8>,
+        }
+        impl Read for Peer {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.replies.read(out)
+            }
+        }
+        impl Write for Peer {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.wire.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for (size, refuse) in [
+            (0, false),
+            (PREPARE_CHUNK, false),
+            (PREPARE_CHUNK + 1, false),
+            (PREPARE_CHUNK + 1, true),
+        ] {
+            let source: Vec<_> = (0..size).map(|i| i as u8).collect();
+            let mut buf = vec![0; BUF];
+            let mut replies = Vec::new();
+            let status = if refuse {
+                &[adm::REFUSED, 1, b'x'][..]
+            } else {
+                &[adm::OK][..]
+            };
+            let n = Answer::Status(status).encode(&mut buf).unwrap();
+            let sent = if refuse || size <= PREPARE_CHUNK {
+                1
+            } else {
+                2
+            };
+            for _ in 0..sent {
+                replies.extend_from_slice(&buf[..n]);
+            }
+            let mut peer = Peer {
+                replies: Cursor::new(replies),
+                wire: Vec::new(),
+            };
+            let reply = td_alloc::with_reservation_limit(0, || {
+                prepare(&mut peer, &source, &mut buf, &mut |_| {})
+            })
+            .unwrap();
+            assert_eq!(reply, Reply::Status(status.len()));
+            assert_eq!(&buf[..status.len()], status);
+            let mut wire = peer.wire.as_slice();
+            for part in 0..sent {
+                let head = wire::Head::parse(&wire[..wire::HEAD]).unwrap();
+                assert_eq!(head.kind, Kind::Prepare);
+                let (body, rest) = wire[wire::HEAD..].split_at(head.body);
+                let offset = part * PREPARE_CHUNK;
+                let end = (offset + PREPARE_CHUNK).min(size);
+                assert_eq!(body[0], u8::from(end == size));
+                assert_eq!(&body[1..], &source[offset..end]);
+                wire = rest;
+            }
+            assert!(wire.is_empty());
+        }
+    }
 
     /// The bits of the flags a usage token names, `--clear|--set` and
     /// bracketed ones included.
