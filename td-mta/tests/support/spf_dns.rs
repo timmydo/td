@@ -8,6 +8,8 @@ use std::{
     time::Duration,
 };
 
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
 struct Random(u16);
 impl Entropy for Random {
     fn fill(&mut self, output: &mut [u8]) -> Result<(), crate::ports::CryptoError> {
@@ -42,11 +44,27 @@ fn udp_and_tcp() -> (UdpSocket, TcpListener) {
 }
 
 fn with_resolver(servers: &[SocketAddr], run: impl FnOnce(&mut Resolver<'_>)) {
+    with_resolver_in(&UNLIMITED, servers, run)
+}
+
+fn with_resolver_in(
+    admission: &td_alloc::Alloc,
+    servers: &[SocketAddr],
+    run: impl FnOnce(&mut Resolver<'_>),
+) {
     let clock = RuntimeClock::new();
     let deadline = Deadline::after(clock.monotonic().unwrap(), 5_000).unwrap();
     let mut packet = vec![0; dns_transport::PACKET_BYTES];
     let mut random = Random(0);
-    let mut resolver = Resolver::new(servers, &clock, deadline, &mut random, &mut packet).unwrap();
+    let mut resolver = Resolver::new(
+        admission,
+        servers,
+        &clock,
+        deadline,
+        &mut random,
+        &mut packet,
+    )
+    .unwrap();
     run(&mut resolver);
 }
 
@@ -301,13 +319,14 @@ fn bounded_lookups_reject_invalid_names_and_expired_or_exhausted_budgets() {
 #[test]
 fn response_names_keep_labels_and_txt_never_accepts_partial_data() {
     let name = Name::from_labels("%20.+@!_.x.test.").unwrap();
-    assert_eq!(presentation(&name).unwrap(), "%20.+@!_.x.test");
+    assert_eq!(presentation(&UNLIMITED, &name).unwrap(), "%20.+@!_.x.test");
     assert!(Name::from_labels(&format!("{}.test", "x".repeat(64))).is_err());
     let binary = Name::read(b"\x03x.y\x00", 0).unwrap().0;
-    assert!(presentation(&binary).is_err());
-    assert_eq!(text(b"\x00").unwrap(), b"");
-    assert!(text(b"\x05abcde\x03x").is_err());
-    let error = td_alloc::with_reservation_limit(0, || text(b"\x03xyz"));
+    let none = td_alloc::Alloc::new(0);
+    assert_eq!(presentation(&none, &binary), Err(WireError::Invalid));
+    assert_eq!(text(&none, b"\x00").unwrap(), b"");
+    assert_eq!(text(&none, b"\x05abcde\x03x"), Err(WireError::Invalid));
+    let error = text(&td_alloc::Alloc::new(0), b"\x03xyz");
     assert_eq!(error, Err(WireError::Capacity));
 }
 
@@ -353,12 +372,14 @@ fn local_rrset_allocation_failure_is_unavailable_even_for_ptr() {
                 .send_to(&answer(&bytes[..count], 0x8180, &names), peer)
                 .unwrap();
         });
-        with_resolver(&[server.local_addr().unwrap()], |dns| {
-            let result = td_alloc::with_reservation_limit(0, || {
-                dns.lookup("2.0.0.127.in-addr.arpa", Query::Ptr)
-            });
-            assert!(matches!(result, Err(DnsError::Unavailable)));
-        });
+        with_resolver_in(
+            &td_alloc::Alloc::new(0),
+            &[server.local_addr().unwrap()],
+            |dns| {
+                let result = dns.lookup("2.0.0.127.in-addr.arpa", Query::Ptr);
+                assert!(matches!(result, Err(DnsError::Unavailable)));
+            },
+        );
     });
 }
 
@@ -421,6 +442,7 @@ fn only_nxdomain_and_zero_answer_count_spend_void_budget() {
             with_resolver(&[server.local_addr().unwrap()], |dns| {
                 assert_eq!(
                     evaluate(
+                        &UNLIMITED,
                         dns,
                         Ipv4Addr::LOCALHOST.into(),
                         "mx.test",
@@ -461,6 +483,7 @@ fn surplus_ptr_names_need_wire_framing_only() {
             };
             assert!(matches!(
                 decode(
+                    &UNLIMITED,
                     &answer(&bytes[..count], 0x8180, &rows),
                     q,
                     Query::Ptr,
@@ -523,7 +546,7 @@ fn large_dkim_key_verifies_over_udp_and_after_tcp_fallback() {
                 let query = &bytes[..count];
                 let (name, len) = Name::read(query, 12).unwrap();
                 assert_eq!(
-                    presentation(&name).unwrap(),
+                    presentation(&UNLIMITED, &name).unwrap(),
                     "2026-november-notifications._domainkey.mail.service.example.test"
                 );
                 assert_eq!(
@@ -631,7 +654,7 @@ fn opt_validates_owner_section_framing_and_full_rcode() {
     let query = q.write(&mut cell).unwrap();
     let blank = answer(query, 0x8180, &[]);
     let at = blank.len() - 11;
-    let decode = |p: &[u8]| super::decode(p, q, Query::Txt, MAX_ALIASES);
+    let decode = |p: &[u8]| super::decode(&UNLIMITED, p, q, Query::Txt, MAX_ALIASES);
 
     for section in [7, 9] {
         let mut wrong = blank.clone();

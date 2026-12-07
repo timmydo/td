@@ -113,6 +113,7 @@ pub(crate) fn mailfrom_identity<'a>(
 
 /// Called only for a direct SMTP peer. The original envelope remains fixed through recursion.
 pub(crate) fn evaluate(
+    admission: &td_alloc::Alloc,
     dns: &mut impl Dns,
     peer: IpAddr,
     helo: &str,
@@ -122,6 +123,7 @@ pub(crate) fn evaluate(
         return Outcome::None;
     };
     let mut check = Evaluation {
+        admission,
         dns,
         peer: peer.to_canonical(),
         helo,
@@ -142,6 +144,7 @@ struct ValidatedNames {
 }
 
 struct Evaluation<'a, D> {
+    admission: &'a td_alloc::Alloc,
     dns: &'a mut D,
     peer: IpAddr,
     helo: &'a str,
@@ -228,8 +231,9 @@ impl<D: Dns> Evaluation<'_, D> {
         }
         if let Some(target) = redirect {
             self.term()?;
-            let target = self.expand(target, domain)?;
-            match self.domain(&target)? {
+            let mut storage = [0; 255];
+            let target = self.expand(target, domain, &mut storage)?;
+            match self.domain(target)? {
                 Outcome::None => Err(Outcome::Permerror),
                 answer => Ok(answer),
             }
@@ -256,23 +260,24 @@ impl<D: Dns> Evaluation<'_, D> {
             Network(address, prefix) => return Ok(same_network(self.peer, address, prefix)),
             _ => self.term()?,
         }
+        let mut storage = [0; 255];
         let target = match rule.target() {
-            Some(spec) => self.expand(spec, domain)?,
-            None => td_alloc::string(domain)?,
+            Some(spec) => self.expand(spec, domain, &mut storage)?,
+            None => domain,
         };
         match rule {
-            Include(_) => match self.domain(&target)? {
+            Include(_) => match self.domain(target)? {
                 Outcome::None => Err(Outcome::Permerror),
                 result => Ok(result == Outcome::Pass),
             },
             Address(_, v4, v6) => {
                 let prefix = if self.peer.is_ipv4() { v4 } else { v6 };
-                let records = self.addresses(&target)?;
+                let records = self.addresses(target)?;
                 Ok(has_address(&records, self.peer, prefix))
             }
             Mx(_, v4, v6) => {
                 let prefix = if self.peer.is_ipv4() { v4 } else { v6 };
-                let names = self.lookup(&target, Query::Mx)?;
+                let names = self.lookup(target, Query::Mx)?;
                 if names.len() > 10 {
                     return Err(Outcome::Permerror);
                 }
@@ -287,10 +292,10 @@ impl<D: Dns> Evaluation<'_, D> {
             }
             Ptr(_) => {
                 let names = self.validated(false)?;
-                Ok(names.iter().any(|name| within(name, &target)))
+                Ok(names.iter().any(|name| within(name, target)))
             }
             Exists(_) => Ok(self
-                .lookup(&target, Query::A)?
+                .lookup(target, Query::A)?
                 .iter()
                 .any(|record| matches!(record, Record::Address(IpAddr::V4(_))))),
             All | Network(_, _) => Err(Outcome::Permerror),
@@ -302,16 +307,17 @@ impl<D: Dns> Evaluation<'_, D> {
             if macro_lookup {
                 self.term()?;
             }
-            let mut reverse = macros::ip_string(self.peer, true)?;
-            td_alloc::push_str(
-                &mut reverse,
-                if self.peer.is_ipv4() {
-                    ".in-addr.arpa"
-                } else {
-                    ".ip6.arpa"
-                },
-            )?;
-            let ptr = match self.lookup(&reverse, Query::Ptr) {
+            let mut ip = [0; 63];
+            let name = macros::ip_text(&mut ip, self.peer, true)?;
+            let suffix = if self.peer.is_ipv4() {
+                ".in-addr.arpa"
+            } else {
+                ".ip6.arpa"
+            };
+            let mut storage = [0; 63 + ".in-addr.arpa".len()];
+            let reverse = td_alloc::format_into(&mut storage, format_args!("{name}{suffix}"))
+                .map_err(|_| Outcome::Temperror)?;
+            let ptr = match self.lookup(reverse, Query::Ptr) {
                 Ok(records) => records,
                 Err(DnsError::Temporary) => Vec::new(),
                 Err(error) => return Err(error.into()),
@@ -334,7 +340,7 @@ impl<D: Dns> Evaluation<'_, D> {
                         .iter()
                         .any(|r| matches!(r, Record::Address(ip) if *ip == self.peer))
                     {
-                        td_alloc::push(&mut valid.names, name)?;
+                        td_alloc::push_in(self.admission, &mut valid.names, name)?;
                     }
                 }
             }

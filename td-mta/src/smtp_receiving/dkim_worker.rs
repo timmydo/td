@@ -92,8 +92,10 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
         servers: &[SocketAddr],
     ) {
         let clock = RuntimeClock::new();
+        let worker_storage = td_alloc::Alloc::UNLIMITED;
         let mut packet =
-            td_alloc::filled(crate::dns_transport::PACKET_BYTES, 0u8).unwrap_or_default();
+            td_alloc::filled_vec(&worker_storage, crate::dns_transport::PACKET_BYTES, 0u8)
+                .unwrap_or_default();
         let mut entropy = td_crypto::SystemEntropy::try_new().ok();
         while !finished.load(Ordering::Acquire) {
             let mut worked = false;
@@ -139,10 +141,19 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                     if !current() {
                         return None;
                     }
+                    let admission = td_alloc::Alloc::UNLIMITED;
                     let dns = entropy
                         .as_mut()
                         .and_then(|random| {
-                            Resolver::new(servers, &clock, deadline, random, &mut packet).ok()
+                            Resolver::new(
+                                &admission,
+                                servers,
+                                &clock,
+                                deadline,
+                                random,
+                                &mut packet,
+                            )
+                            .ok()
                         })
                         .map(|resolver| resolver.while_current(&current));
                     let envelope = slot

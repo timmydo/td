@@ -472,7 +472,9 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
             .state
             .compare_exchange(0, 5, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| Error::Conflict)?;
+        let worker_storage = td_alloc::Alloc::UNLIMITED;
         let result = crate::smtp_spf::with_worker(
+            &worker_storage,
             self.resources.limits().smtp_sessions,
             resolvers,
             &control.smtp_wake,
@@ -785,6 +787,7 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                                     {
                                         slot.spf_ticket = spf.and_then(|service| {
                                             service.start(
+                                                td_alloc::Alloc::UNLIMITED,
                                                 index,
                                                 peer,
                                                 &envelope.ehlo,

@@ -48,6 +48,7 @@ pub(super) fn wait_until(
 }
 
 struct Query {
+    admission: td_alloc::Alloc,
     order: u64,
     peer: IpAddr,
     helo: String,
@@ -133,20 +134,24 @@ pub(super) struct Service<'a> {
 impl<'a> Service<'a> {
     pub(super) fn start(
         &self,
+        admission: td_alloc::Alloc,
         index: usize,
         peer: IpAddr,
         helo: &str,
         sender: &str,
     ) -> Option<Ticket<'a>> {
         let item = self.shared.cells.get(index)?;
+        let helo = td_alloc::string_in(&admission, helo).ok()?;
+        let sender = td_alloc::string_in(&admission, sender).ok()?;
         // Workers hold a cell lock only for constant-time bookkeeping.
         let mut cell = item.cell.lock().ok()?;
         let generation = cell.generation.checked_add(1)?;
         let query = Query {
             order: self.shared.order.fetch_add(1, Ordering::Relaxed),
             peer,
-            helo: td_alloc::string(helo).ok()?,
-            sender: td_alloc::string(sender).ok()?,
+            helo,
+            sender,
+            admission,
         };
         *cell = Cell {
             generation,
@@ -201,11 +206,24 @@ fn evaluate(
     let Ok(mut entropy) = td_crypto::SystemEntropy::try_new() else {
         return Outcome::Temperror;
     };
-    let Ok(dns) = Resolver::new(servers, clock, deadline, &mut entropy, packet) else {
+    let Ok(dns) = Resolver::new(
+        &query.admission,
+        servers,
+        clock,
+        deadline,
+        &mut entropy,
+        packet,
+    ) else {
         return Outcome::Temperror;
     };
     let mut dns = dns.while_current(current);
-    let outcome = spf::evaluate(&mut dns, query.peer, &query.helo, &query.sender);
+    let outcome = spf::evaluate(
+        &query.admission,
+        &mut dns,
+        query.peer,
+        &query.helo,
+        &query.sender,
+    );
     if clock.monotonic().is_ok_and(|now| !deadline.expired(now)) {
         outcome
     } else {
@@ -251,6 +269,7 @@ impl Drop for Stop<'_> {
 }
 
 pub(super) fn with_worker<T>(
+    admission: &td_alloc::Alloc,
     slots: usize,
     servers: &[SocketAddr],
     wake: &crate::network_wake::Notifications,
@@ -259,27 +278,25 @@ pub(super) fn with_worker<T>(
     if servers.is_empty() || slots == 0 {
         return run(None);
     }
-    let Ok(mut cells) = td_alloc::with_capacity(slots) else {
+    let Ok(mut cells) = td_alloc::with_capacity_in(admission, slots) else {
         return run(None);
     };
     for _ in 0..slots {
-        if td_alloc::push(&mut cells, Mailbox::default()).is_err() {
+        if td_alloc::push_in(admission, &mut cells, Mailbox::default()).is_err() {
             return run(None);
         }
-    }
-    let mut packets: [Vec<u8>; WORKERS] = Default::default();
-    for packet in &mut packets {
-        let Ok(bytes) = td_alloc::filled(crate::dns_transport::PACKET_BYTES, 0u8) else {
-            return run(None);
-        };
-        *packet = bytes;
     }
     let shared = Shared::new(cells);
     let clock = RuntimeClock::new();
     thread::scope(|scope| {
         let mut handles = [const { None }; WORKERS];
-        for (packet, handle) in packets.iter_mut().zip(&mut handles) {
-            let Ok(name) = td_alloc::string("smtp-spf") else {
+        for handle in &mut handles {
+            let Ok(mut packet) =
+                td_alloc::filled_vec(admission, crate::dns_transport::PACKET_BYTES, 0u8)
+            else {
+                break;
+            };
+            let Ok(name) = td_alloc::string_in(admission, "smtp-spf") else {
                 break;
             };
             let (shared, clock) = (&shared, &clock);
@@ -290,7 +307,7 @@ pub(super) fn with_worker<T>(
                     consume(
                         shared,
                         || wake.notify(),
-                        |query, current| evaluate(query, servers, clock, packet, current),
+                        |query, current| evaluate(query, servers, clock, &mut packet, current),
                     )
                 });
             let Ok(spawned) = spawned else {
@@ -390,12 +407,24 @@ mod tests {
             };
             let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
             let first = service
-                .start(0, peer, "mx.example.test", "first@example.test")
+                .start(
+                    td_alloc::Alloc::UNLIMITED,
+                    0,
+                    peer,
+                    "mx.example.test",
+                    "first@example.test",
+                )
                 .unwrap();
             active.recv_timeout(cap).unwrap();
             assert_eq!(service.poll(0, Some(&first)), None);
             let second = service
-                .start(0, peer, "mx.example.test", "next@example.test")
+                .start(
+                    td_alloc::Alloc::UNLIMITED,
+                    0,
+                    peer,
+                    "mx.example.test",
+                    "next@example.test",
+                )
                 .unwrap();
             assert_eq!(service.poll(0, Some(&first)), Some(Outcome::Temperror));
             assert_eq!(service.poll(0, Some(&second)), None);
@@ -423,14 +452,32 @@ mod tests {
         };
         let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let stale = service
-            .start(0, peer, "mx.example.test", "old@example.test")
+            .start(
+                td_alloc::Alloc::UNLIMITED,
+                0,
+                peer,
+                "mx.example.test",
+                "old@example.test",
+            )
             .unwrap();
         // Slot 2 queues before slot 1, so it runs first despite its index.
         let older = service
-            .start(2, peer, "mx.example.test", "older@example.test")
+            .start(
+                td_alloc::Alloc::UNLIMITED,
+                2,
+                peer,
+                "mx.example.test",
+                "older@example.test",
+            )
             .unwrap();
         let newer = service
-            .start(1, peer, "mx.example.test", "newer@example.test")
+            .start(
+                td_alloc::Alloc::UNLIMITED,
+                1,
+                peer,
+                "mx.example.test",
+                "newer@example.test",
+            )
             .unwrap();
         drop(stale);
         let mut calls = Vec::new();
@@ -467,6 +514,8 @@ mod tests {
             if packet.get(question - 3) == Some(&16) {
                 let text: &[u8] = if name.ends_with(SLOW) {
                     b"v=spf1 include:a.slow.example.test include:b.slow.example.test -all"
+                } else if name == b"\x06finite\x04test\x00" {
+                    b"v=spf1 exists:%{s}.test +all"
                 } else {
                     b"v=spf1 +all"
                 };
@@ -490,6 +539,70 @@ mod tests {
     }
 
     #[test]
+    fn admission_follows_the_envelope_onto_the_dns_worker() {
+        let done = AtomicBool::new(false);
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let servers = [socket.local_addr().unwrap()];
+        let wake = crate::network_wake::Notifications::default();
+        let peer = Ipv4Addr::LOCALHOST.into();
+        with_worker(&td_alloc::Alloc::new(0), 1, &servers, &wake, |service| {
+            assert!(service.is_none())
+        });
+        with_worker(&td_alloc::Alloc::new(3), 1, &servers, &wake, |service| {
+            assert_eq!(service.unwrap().workers.iter().flatten().count(), 1);
+        });
+        thread::scope(|scope| {
+            scope.spawn(|| serve(&socket, &done));
+            let _stop = Stop(&done, &[]);
+            td_alloc::with_reservation_limit(0, || {
+                with_worker(
+                    &td_alloc::Alloc::new(1 + 2 * WORKERS),
+                    1,
+                    &servers,
+                    &wake,
+                    |service| {
+                        let service = service.unwrap();
+                        for limit in 0..=5 {
+                            let ticket = service.start(
+                                td_alloc::Alloc::new(limit),
+                                0,
+                                peer,
+                                "mx.test",
+                                "a@finite.test",
+                            );
+                            if limit < 2 {
+                                assert!(ticket.is_none());
+                                continue;
+                            }
+                            let ticket = ticket.unwrap();
+                            let deadline = Instant::now() + Duration::from_secs(5);
+                            loop {
+                                if let Some(result) = service.poll(0, Some(&ticket)) {
+                                    assert_eq!(
+                                        result,
+                                        if limit == 5 {
+                                            Outcome::Pass
+                                        } else {
+                                            Outcome::Temperror
+                                        },
+                                        "limit {limit}"
+                                    );
+                                    break;
+                                }
+                                assert!(Instant::now() < deadline);
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                        }
+                    },
+                )
+            });
+        });
+    }
+
+    #[test]
     fn slow_sender_dns_does_not_spend_another_senders_budget() {
         let done = AtomicBool::new(false);
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -501,20 +614,33 @@ mod tests {
         let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
         thread::scope(|scope| {
             scope.spawn(|| serve(&socket, &done));
-            with_worker(WORKERS + 2, &[address], &wake, |service| {
+            let worker_storage = td_alloc::Alloc::UNLIMITED;
+            with_worker(&worker_storage, WORKERS + 2, &[address], &wake, |service| {
                 let service = service.unwrap();
                 // More slow senders than workers: the ordinary sender queues
                 // behind one that holds a worker past its own two seconds.
                 let slow: Vec<_> = (0..=WORKERS)
                     .map(|slot| {
                         service
-                            .start(slot, peer, "mx.slow.example.test", "a@slow.example.test")
+                            .start(
+                                td_alloc::Alloc::UNLIMITED,
+                                slot,
+                                peer,
+                                "mx.slow.example.test",
+                                "a@slow.example.test",
+                            )
                             .unwrap()
                     })
                     .collect();
                 let started = Instant::now();
                 let ordinary = service
-                    .start(WORKERS + 1, peer, "mx.example.test", "b@fast.example.test")
+                    .start(
+                        td_alloc::Alloc::UNLIMITED,
+                        WORKERS + 1,
+                        peer,
+                        "mx.example.test",
+                        "b@fast.example.test",
+                    )
                     .unwrap();
                 let until = started + Duration::from_secs(15);
                 let result = loop {

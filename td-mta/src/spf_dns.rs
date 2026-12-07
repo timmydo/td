@@ -20,6 +20,7 @@ const WORK: Charge = Charge {
 };
 
 pub(crate) struct Resolver<'a> {
+    admission: &'a td_alloc::Alloc,
     servers: &'a [SocketAddr],
     current: &'a dyn Fn() -> bool,
     clock: &'a RuntimeClock,
@@ -31,6 +32,7 @@ pub(crate) struct Resolver<'a> {
 
 impl<'a> Resolver<'a> {
     pub(crate) fn new(
+        admission: &'a td_alloc::Alloc,
         servers: &'a [SocketAddr],
         clock: &'a RuntimeClock,
         deadline: Deadline,
@@ -44,6 +46,7 @@ impl<'a> Resolver<'a> {
             .get_mut(..dns_transport::PACKET_BYTES)
             .ok_or(Error::Capacity)?;
         Ok(Self {
+            admission,
             servers,
             current: &|| true,
             clock,
@@ -142,6 +145,7 @@ struct Answer {
 }
 
 fn decode(
+    admission: &td_alloc::Alloc,
     packet: &[u8],
     question: WireQuestion<'_>,
     kind: Query,
@@ -155,17 +159,17 @@ fn decode(
         let (path, hops, _) = dns_reply::walk(packet, question, rows, remaining, |rr| {
             let value = match kind {
                 Query::A | Query::Aaaa => Record::Address(dns_reply::address(packet, rr)?),
-                Query::Txt => Record::Text(text(dns_reply::value(packet, rr)?)?),
+                Query::Txt => Record::Text(text(admission, dns_reply::value(packet, rr)?)?),
                 Query::Mx | Query::Ptr => {
                     let skip = if matches!(kind, Query::Mx) { 2 } else { 0 };
                     let target = dns_reply::target(packet, rr, skip)?;
                     if kind == Query::Ptr && values.len() >= MAX_PTR_NAMES {
                         return Ok(());
                     }
-                    Record::Name(presentation(&target)?)
+                    Record::Name(presentation(admission, &target)?)
                 }
             };
-            td_alloc::push(&mut values, value).map_err(|_| WireError::Capacity)
+            td_alloc::push_in(admission, &mut values, value).map_err(|_| WireError::Capacity)
         })?;
         Ok(Some(Answer { values, path, hops }))
     })
@@ -185,10 +189,11 @@ impl Dns for Resolver<'_> {
         let mut name = Name::from_labels(name).map_err(|_| DnsError::Permanent)?;
         let mut seen = [const { None }; MAX_ALIASES];
         let mut hops = 0;
+        let admission = self.admission;
         loop {
             let Message::Answer(Some(answer)) =
                 self.query(&name, code(kind), MAX_ALIASES - hops, |packet, question| {
-                    decode(packet, question, kind, MAX_ALIASES - hops)
+                    decode(admission, packet, question, kind, MAX_ALIASES - hops)
                 })?
             else {
                 return Ok(None);
@@ -224,28 +229,42 @@ fn code(kind: Query) -> u16 {
 }
 
 /// TXT segments concatenate within one RR; unrelated RRs stay separate.
-fn text(mut bytes: &[u8]) -> Result<Vec<u8>, WireError> {
+fn text(admission: &td_alloc::Alloc, bytes: &[u8]) -> Result<Vec<u8>, WireError> {
+    fn segment<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], WireError> {
+        let (&len, rest) = bytes.split_first().ok_or(WireError::Invalid)?;
+        let (part, tail) = rest
+            .split_at_checked(usize::from(len))
+            .ok_or(WireError::Invalid)?;
+        *bytes = tail;
+        Ok(part)
+    }
     if bytes.is_empty() {
         return Err(WireError::Invalid);
     }
-    let mut value = td_alloc::with_capacity(bytes.len()).map_err(|_| WireError::Capacity)?;
-    while let Some((&len, rest)) = bytes.split_first() {
-        let (segment, tail) = rest
-            .split_at_checked(usize::from(len))
-            .ok_or(WireError::Invalid)?;
-        td_alloc::extend_from_slice(&mut value, segment).map_err(|_| WireError::Capacity)?;
-        bytes = tail;
+    let mut rest = bytes;
+    let mut length = 0;
+    while !rest.is_empty() {
+        length += segment(&mut rest)?.len();
+    }
+    let mut value =
+        td_alloc::with_capacity_in(admission, length).map_err(|_| WireError::Capacity)?;
+    rest = bytes;
+    while !rest.is_empty() {
+        td_alloc::extend_from_slice_in(admission, &mut value, segment(&mut rest)?)
+            .map_err(|_| WireError::Capacity)?;
     }
     Ok(value)
 }
 
-fn presentation(name: &Name) -> Result<String, WireError> {
+fn presentation(admission: &td_alloc::Alloc, name: &Name) -> Result<String, WireError> {
+    use std::io::Write;
     if name.wire() == [0] {
-        return td_alloc::string(".").map_err(|_| WireError::Capacity);
+        return td_alloc::string_in(admission, ".").map_err(|_| WireError::Capacity);
     }
+    let mut storage = [0; 255];
+    let mut out = storage.as_mut_slice();
     let mut bytes = name.wire();
-    let mut value = String::new();
-    td_alloc::reserve_string(&mut value, bytes.len()).map_err(|_| WireError::Capacity)?;
+    let mut first = true;
     while let Some((&len, rest)) = bytes.split_first() {
         if len == 0 {
             break;
@@ -253,21 +272,24 @@ fn presentation(name: &Name) -> Result<String, WireError> {
         let (label, tail) = rest
             .split_at_checked(usize::from(len))
             .ok_or(WireError::Invalid)?;
-        // No presentation escaping in SPF. Preserve label boundaries on lookup.
+        // SPF cannot present a literal dot without losing the label boundary.
         if !label
             .iter()
             .all(|b| (0x20..=0x7e).contains(b) && *b != b'.')
         {
             return Err(WireError::Invalid);
         }
-        if !value.is_empty() {
-            td_alloc::push_str(&mut value, ".").map_err(|_| WireError::Capacity)?;
+        if !first {
+            out.write_all(b".").map_err(|_| WireError::Invalid)?;
         }
-        let label = std::str::from_utf8(label).map_err(|_| WireError::Invalid)?;
-        td_alloc::push_str(&mut value, label).map_err(|_| WireError::Capacity)?;
+        out.write_all(label).map_err(|_| WireError::Invalid)?;
+        first = false;
         bytes = tail;
     }
-    Ok(value)
+    let used = 255 - out.len();
+    let name = std::str::from_utf8(storage.get(..used).ok_or(WireError::Invalid)?)
+        .map_err(|_| WireError::Invalid)?;
+    td_alloc::string_in(admission, name).map_err(|_| WireError::Capacity)
 }
 
 #[cfg(test)]

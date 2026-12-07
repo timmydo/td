@@ -95,13 +95,13 @@ pub(super) fn syntax(mut source: &str, require_domain_end: bool) -> Checked<()> 
 
 /// Only the rightmost complete labels of a long expansion can reach DNS.
 /// Two extra bytes suffice for the preceding delimiter and an optional root.
-struct DomainText {
-    tail: [u8; 255],
+struct DomainText<'a> {
+    tail: &'a mut [u8; 255],
     total: usize,
     limit: usize,
 }
 
-impl DomainText {
+impl<'a> DomainText<'a> {
     fn write_byte(&mut self, byte: u8) -> Checked<()> {
         if self.total >= self.limit {
             return Err(Outcome::Temperror);
@@ -114,15 +114,11 @@ impl DomainText {
         Ok(())
     }
 
-    fn finish(self) -> Checked<String> {
-        let mut buf = [0; 255];
-        let start = self.total.saturating_sub(255);
-        let end = self.total - start;
-        for (index, dest) in buf.iter_mut().take(end).enumerate() {
-            *dest = *self
-                .tail
-                .get((start + index) % 255)
-                .ok_or(Outcome::Permerror)?;
+    fn finish(self) -> Checked<&'a str> {
+        let buf = self.tail;
+        let end = self.total.min(buf.len());
+        if self.total > end {
+            buf.rotate_left(self.total % end);
         }
         let text = std::str::from_utf8(buf.get(..end).ok_or(Outcome::Permerror)?)
             .map_err(|_| Outcome::Permerror)?;
@@ -136,12 +132,12 @@ impl DomainText {
         {
             return Err(Outcome::Permerror);
         }
-        Ok(td_alloc::string(name)?)
+        Ok(name)
     }
 
-    fn write_parts<'a>(
+    fn write_parts<'b>(
         &mut self,
-        parts: impl Iterator<Item = &'a str>,
+        parts: impl Iterator<Item = &'b str>,
         escape: bool,
     ) -> Checked<()> {
         for (i, part) in parts.enumerate() {
@@ -170,44 +166,60 @@ fn hex(nibble: u8) -> u8 {
     }
 }
 
-pub(super) fn ip_string(ip: IpAddr, reverse: bool) -> Checked<String> {
+pub(super) fn ip_text(storage: &mut [u8; 63], ip: IpAddr, reverse: bool) -> Checked<&str> {
     match ip {
         IpAddr::V4(ip) => {
-            let [a, b, c, d] = ip.octets();
+            let mut bytes = ip.octets();
             if reverse {
-                td_alloc::format(format_args!("{d}.{c}.{b}.{a}"))
-            } else {
-                td_alloc::format(format_args!("{ip}"))
+                bytes.reverse();
             }
-            .map_err(|_| Outcome::Temperror)
+            td_alloc::format_into(storage, format_args!("{}", std::net::Ipv4Addr::from(bytes)))
+                .map_err(|_| Outcome::Temperror)
         }
         IpAddr::V6(ip) => {
-            let mut result = [b'.'; 63];
+            storage.fill(b'.');
             for (i, n) in ip
                 .octets()
                 .into_iter()
                 .flat_map(|b| [b >> 4, b & 15])
                 .enumerate()
             {
-                *result.get_mut(i * 2).ok_or(Outcome::Permerror)? = hex(n).to_ascii_lowercase();
+                *storage.get_mut(i * 2).ok_or(Outcome::Permerror)? = hex(n).to_ascii_lowercase();
             }
             if reverse {
-                result.reverse();
+                storage.reverse();
             }
-            Ok(td_alloc::string(
-                std::str::from_utf8(&result).map_err(|_| Outcome::Permerror)?,
-            )?)
+            std::str::from_utf8(storage).map_err(|_| Outcome::Permerror)
         }
     }
 }
 
 impl<D: Dns> Evaluation<'_, D> {
-    fn value<'a>(&'a mut self, letter: u8, domain: &'a str) -> Checked<Cow<'a, str>> {
+    fn value<'a>(
+        &'a mut self,
+        letter: u8,
+        domain: &'a str,
+        ip: &'a mut [u8; 63],
+    ) -> Checked<Cow<'a, str>> {
         Ok(match letter.to_ascii_lowercase() {
-            b's' => Cow::Owned(
-                td_alloc::format(format_args!("{}@{}", self.local, self.origin))
-                    .map_err(|_| Outcome::Temperror)?,
-            ),
+            b's' => {
+                let mut text = String::new();
+                td_alloc::reserve_string_in(
+                    self.admission,
+                    &mut text,
+                    self.local
+                        .len()
+                        .saturating_add(1)
+                        .saturating_add(self.origin.len()),
+                )?;
+                td_alloc::write_fmt_in(
+                    self.admission,
+                    &mut text,
+                    format_args!("{}@{}", self.local, self.origin),
+                )
+                .map_err(|_| Outcome::Temperror)?;
+                Cow::Owned(text)
+            }
             b'l' => Cow::Borrowed(self.local),
             b'o' => Cow::Borrowed(self.origin),
             b'd' => Cow::Borrowed(domain),
@@ -217,7 +229,7 @@ impl<D: Dns> Evaluation<'_, D> {
             } else {
                 "ip6"
             }),
-            b'i' => Cow::Owned(ip_string(self.peer, false)?),
+            b'i' => Cow::Borrowed(ip_text(ip, self.peer, false)?),
             b'p' => {
                 let names = self.validated(true)?;
                 let best = names
@@ -231,9 +243,14 @@ impl<D: Dns> Evaluation<'_, D> {
         })
     }
 
-    pub(super) fn expand(&mut self, mut spec: &str, domain: &str) -> Checked<String> {
+    pub(super) fn expand<'a>(
+        &mut self,
+        mut spec: &str,
+        domain: &str,
+        storage: &'a mut [u8; 255],
+    ) -> Checked<&'a str> {
         let mut text = DomainText {
-            tail: [0; 255],
+            tail: storage,
             total: 0,
             limit: self.expanded_bytes,
         };
@@ -250,7 +267,8 @@ impl<D: Dns> Evaluation<'_, D> {
                     reverse,
                     delimiters,
                 } => {
-                    let value = self.value(letter, domain)?;
+                    let mut ip = [0; 63];
+                    let value = self.value(letter, domain, &mut ip)?;
                     let delims = if delimiters.is_empty() {
                         "."
                     } else {
