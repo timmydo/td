@@ -36,7 +36,10 @@ failure. `write_fmt_in` appends into a caller's String under its reservation
 allowance. A storage failure, Display failure or unwind restores the original text and
 retains the available capacity. A Display implementation is arbitrary code: its own allocations
 are outside the guarantee. Use primitives and allocation-free error types
-when formatting on an error path. Formatting a result with ordinary
+when formatting on an error path. `format_into` writes to a caller-supplied
+byte slice and returns the complete borrowed UTF-8 text. If it runs out of
+space or formatting fails, it returns an error and the scratch slice may
+contain a prefix. Formatting a result with ordinary
 `format!` or `to_string` outside this API reintroduces an allocation.
 
 `Error` has no heap storage. Capacity overflow and allocator refusal are

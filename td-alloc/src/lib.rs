@@ -312,6 +312,48 @@ impl fmt::Display for FormatError {
 }
 impl std::error::Error for FormatError {}
 
+/// Format directly into a caller's UTF-8 scratch space. On failure the buffer
+/// can contain a prefix. Only a successful call returns usable text.
+pub fn format_into<'a>(
+    storage: &'a mut [u8],
+    args: fmt::Arguments<'_>,
+) -> Result<&'a str, fmt::Error> {
+    struct SliceWriter<'a> {
+        storage: &'a mut [u8],
+        used: usize,
+        full: bool,
+    }
+    impl fmt::Write for SliceWriter<'_> {
+        fn write_str(&mut self, value: &str) -> fmt::Result {
+            if self.full {
+                return Err(fmt::Error);
+            }
+            let Some(slot) = self
+                .storage
+                .get_mut(self.used..)
+                .and_then(|rest| rest.get_mut(..value.len()))
+            else {
+                self.full = true;
+                return Err(fmt::Error);
+            };
+            slot.copy_from_slice(value.as_bytes());
+            self.used += value.len();
+            Ok(())
+        }
+    }
+    let mut writer = SliceWriter {
+        storage,
+        used: 0,
+        full: false,
+    };
+    fmt::write(&mut writer, args)?;
+    if writer.full {
+        return Err(fmt::Error);
+    }
+    core::str::from_utf8(writer.storage.get(..writer.used).ok_or(fmt::Error)?)
+        .map_err(|_| fmt::Error)
+}
+
 /// Formats into fallibly grown storage. Display implementations must themselves
 /// be allocation-free (as primitive values and td's small error enums are).
 pub fn format(args: fmt::Arguments<'_>) -> Result<String, FormatError> {
@@ -375,6 +417,34 @@ pub fn write_fmt_in(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn fixed_formatting_requires_a_complete_result_and_no_reservations() {
+        struct IgnoreFull;
+        impl fmt::Display for IgnoreFull {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a")?;
+                let _ = f.write_str("over");
+                let _ = f.write_str("x");
+                Ok(())
+            }
+        }
+        struct Reject;
+        impl fmt::Display for Reject {
+            fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+                Err(fmt::Error)
+            }
+        }
+        with_reservation_limit(0, || {
+            let mut bytes = [0xff; 3];
+            assert_eq!(format_into(&mut bytes, format_args!("a")), Ok("a"));
+            assert_eq!(format_into(&mut bytes, format_args!("é{}", 2)), Ok("é2"));
+            assert!(format_into(&mut bytes, format_args!("{}", IgnoreFull)).is_err());
+            assert!(format_into(&mut bytes, format_args!("{}", Reject)).is_err());
+            assert_eq!(format_into(&mut [], format_args!("")), Ok(""));
+            assert!(format_into(&mut [], format_args!("x")).is_err());
+        });
+    }
 
     #[test]
     fn an_empty_vector_spends_one_attempt_only_for_backing_storage() {

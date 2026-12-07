@@ -9,17 +9,36 @@ use std::path::{Path, PathBuf};
 
 type Attachment = (File, File, PathBuf);
 
-fn text(args: std::fmt::Arguments<'_>) -> io::Result<String> {
-    crate::allocation::format(args).map_err(|_| io::ErrorKind::OutOfMemory.into())
+fn text<'a>(storage: &'a mut [u8], args: std::fmt::Arguments<'_>) -> io::Result<&'a str> {
+    crate::allocation::format_into(storage, args).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+fn hidraw_node(storage: &mut [u8; 14], index: u8) -> io::Result<(&str, &str)> {
+    let path = text(storage, format_args!("/dev/hidraw{index}"))?;
+    let name = path
+        .strip_prefix("/dev/")
+        .ok_or(io::ErrorKind::InvalidData)?;
+    Ok((path, name))
+}
+
+fn sysfs_device(storage: &mut [u8; 64], major: u64, minor: u64) -> io::Result<&str> {
+    text(storage, format_args!("/sys/dev/char/{major}:{minor}"))
+}
+
+fn report_descriptor(storage: &mut [u8; 64], fd: std::os::fd::RawFd) -> io::Result<&str> {
+    text(
+        storage,
+        format_args!("/proc/self/fd/{fd}/device/report_descriptor"),
+    )
 }
 
 pub(crate) fn open(index: u8) -> io::Result<Option<Attachment>> {
     use crate::hid_descriptor::{descriptor, key_mode, MAX_DESCRIPTOR};
     use std::os::unix::fs::OpenOptionsExt;
 
-    let name = text(format_args!("hidraw{index}"))?;
-    let path = text(format_args!("/dev/{name}"))?;
-    let Ok(expected) = fs::symlink_metadata(&path) else {
+    let mut node_storage = [0; 14];
+    let (path, name) = hidraw_node(&mut node_storage, index)?;
+    let Ok(expected) = fs::symlink_metadata(path) else {
         return Ok(None);
     };
     let (major, minor) = crate::hid_descriptor::device_numbers(expected.rdev());
@@ -32,20 +51,19 @@ pub(crate) fn open(index: u8) -> io::Result<Option<Attachment>> {
         return Ok(None);
     }
 
-    let char_path = text(format_args!("/sys/dev/char/{major}:{minor}"))?;
-    let Ok(syspath) = fs::canonicalize(&char_path) else {
+    let mut char_storage = [0; 64]; // Two decimal u64s and the sysfs prefix.
+    let char_path = sysfs_device(&mut char_storage, major, minor)?;
+    let Ok(syspath) = fs::canonicalize(char_path) else {
         return Ok(None);
     };
-    if !physical_leaf(&syspath, &name) {
+    if !physical_leaf(&syspath, name) {
         return Ok(None);
     }
     let Ok(sysfs) = fs::File::open(&syspath) else {
         return Ok(None);
     };
-    let descriptor_path = text(format_args!(
-        "/proc/self/fd/{}/device/report_descriptor",
-        sysfs.as_raw_fd()
-    ))?;
+    let mut descriptor_storage = [0; 64]; // A decimal fd and two fixed components.
+    let descriptor_path = report_descriptor(&mut descriptor_storage, sysfs.as_raw_fd())?;
     let Ok(mut raw) = fs::File::open(descriptor_path) else {
         return Ok(None);
     };
@@ -71,7 +89,7 @@ pub(crate) fn open(index: u8) -> io::Result<Option<Attachment>> {
         .read(true)
         .write(true)
         .custom_flags(0o400000 | 0o400 | 0o4000)
-        .open(&path)
+        .open(path)
     else {
         return Ok(None);
     };
@@ -103,6 +121,35 @@ pub(crate) fn physical_leaf(path: &Path, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_path_buffers_cover_the_type_limits_without_a_reservation() -> io::Result<()> {
+        crate::allocation::with_reservation_limit(0, || {
+            for index in 0..=u8::MAX {
+                let mut storage = [0; 14];
+                let (path, name) = hidraw_node(&mut storage, index)?;
+                assert_eq!(name, format!("hidraw{index}"));
+                assert_eq!(path, format!("/dev/hidraw{index}"));
+            }
+            assert_eq!(
+                sysfs_device(&mut [0; 64], u64::MAX, u64::MAX)?,
+                "/sys/dev/char/18446744073709551615:18446744073709551615"
+            );
+            assert_eq!(
+                report_descriptor(&mut [0; 64], i32::MIN)?,
+                "/proc/self/fd/-2147483648/device/report_descriptor"
+            );
+            assert!(text(&mut [], format_args!("x"))
+                .is_err_and(|e| e.kind() == io::ErrorKind::InvalidData));
+            // Only exercise the absent-device path, including on hardware-equipped hosts.
+            if fs::symlink_metadata("/dev/hidraw255")
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                assert!(open(u8::MAX)?.is_none());
+            }
+            Ok(())
+        })
+    }
 
     #[test]
     fn only_the_named_physical_usb_hidraw_leaf_is_eligible() {

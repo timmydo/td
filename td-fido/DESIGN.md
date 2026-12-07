@@ -233,7 +233,9 @@ their optional host generators live under `tests/`.
 Root and desktop admission verify the unnumbered CTAP HID report
 profile with the descriptor parser shared with td-jail. The physical
 attachment probe in `shared/security_key.rs` is shared by td-authd and
-td-jail for Firefox launches. Root accepts
+td-jail for Firefox launches. The probe formats the numbered node, sysfs
+and descriptor names into fixed stack buffers sized for the numeric fields.
+Root accepts
 root-owned private nodes and nodes assigned to Firefox's reserved
 group. The advisory lock coordinates td workers. Direct application
 access can operate concurrently (APPLICATIONS.md, "Using a website
