@@ -53,6 +53,7 @@ pub trait Source {
     /// The receiver's own direct-MX results, or None for any other Email.
     fn email_authentication(
         &mut self,
+        admission: &dyn td_alloc::Reservations,
         email: EmailId,
     ) -> Result<Option<crate::sender_authentication::Results>, Self::Error>;
 }
@@ -121,17 +122,19 @@ impl Stored {
 /// prefix. Original view checks surround callbacks and completion; the caller
 /// additionally checks request authorization before final publication.
 pub fn write_stored<S: Source + ?Sized>(
+    admission: &dyn td_alloc::Reservations,
     view: &mut S,
     email: EmailId,
     selected: Stored,
     scratch: &mut [u8],
     mut emit: impl FnMut(&[u8]) -> Result<(), Error>,
 ) -> Result<bool, S::Error> {
-    write_members(view, email, selected, scratch, &mut emit, true)
+    write_members(admission, view, email, selected, scratch, &mut emit, true)
 }
 
 /// Internal composition keeps the object open for interpreted properties.
 pub(crate) fn write_members<S: Source + ?Sized>(
+    admission: &dyn td_alloc::Reservations,
     view: &mut S,
     email: EmailId,
     selected: Stored,
@@ -236,7 +239,7 @@ pub(crate) fn write_members<S: Source + ?Sized>(
         flush(view, &mut out, &mut emit)?;
     }
     if selected.has(AUTHENTICATION) {
-        let results = view.email_authentication(email)?;
+        let results = view.email_authentication(admission, email)?;
         append(&mut out, ",\"senderAuthentication\":")?;
         match results {
             None => append(&mut out, "null")?,

@@ -450,6 +450,7 @@ trait MailRead: crate::email_response::Source<Error = crate::postgres_read::Erro
     ) -> Result<Option<crate::postgres_body::Metadata>, Error>;
     fn prefetch_metadata(
         &mut self,
+        admission: &dyn td_alloc::Reservations,
         ids: &[crate::ids::EmailId],
         selected: crate::email_response::Stored,
     ) -> Result<(), Error>;
@@ -519,6 +520,7 @@ impl MailRead for crate::postgres_read::Snapshot<'_> {
 
     fn prefetch_metadata(
         &mut self,
+        admission: &dyn td_alloc::Reservations,
         ids: &[crate::ids::EmailId],
         selected: crate::email_response::Stored,
     ) -> Result<(), Error> {
@@ -530,7 +532,7 @@ impl MailRead for crate::postgres_read::Snapshot<'_> {
         )
         .map_err(postgres_read_error)?;
         if selected.selects_authentication() {
-            self.prefetch_authentication(ids)
+            self.prefetch_authentication(admission, ids)
                 .map_err(postgres_read_error)?;
         }
         Ok(())

@@ -253,7 +253,11 @@ impl Worker<'_, '_, '_, '_, '_> {
                 .checked_add(page.ids.len() as u64)
                 .ok_or(Error::StorageCapacity)?;
             'candidates: for window in page.ids.chunks(crate::postgres_body::MAX_METADATA_IDS) {
-                view.prefetch_metadata(window, crate::email_response::Stored::id_only())?;
+                view.prefetch_metadata(
+                    self.budget,
+                    window,
+                    crate::email_response::Stored::id_only(),
+                )?;
                 for &id in window {
                     self.check()?;
                     let matched =

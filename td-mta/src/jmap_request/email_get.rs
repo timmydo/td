@@ -178,16 +178,23 @@ impl View<'_> {
     }
     fn members(
         &mut self,
+        admission: &dyn td_alloc::Reservations,
         id: EmailId,
         selected: Stored,
         row: &mut [u8],
         sink: impl FnMut(&[u8]) -> Result<(), crate::ports::Error>,
     ) -> Result<bool, Error> {
         match self {
-            Self::Postgres(view) => {
-                crate::email_response::write_members(&mut **view, id, selected, row, sink, false)
-                    .map_err(super::postgres_read_error)
-            }
+            Self::Postgres(view) => crate::email_response::write_members(
+                admission,
+                &mut **view,
+                id,
+                selected,
+                row,
+                sink,
+                false,
+            )
+            .map_err(super::postgres_read_error),
         }
     }
 }
@@ -310,7 +317,9 @@ impl Worker<'_, '_, '_, '_, '_> {
                     ids.try_push(id).map_err(|_| Error::ResponseCapacity)?;
                 }
                 match &mut view {
-                    View::Postgres(view) => view.prefetch_metadata(&ids, selected.stored)?,
+                    View::Postgres(view) => {
+                        view.prefetch_metadata(self.budget, &ids, selected.stored)?
+                    }
                 }
                 for item in window {
                     self.check()?;
@@ -325,7 +334,7 @@ impl Worker<'_, '_, '_, '_, '_> {
                     }
                     first = false;
                     let mut sink_error = None;
-                    let found = view.members(id, selected.stored, &mut row, |bytes| {
+                    let found = view.members(self.budget, id, selected.stored, &mut row, |bytes| {
                         self.append(bytes).map_err(|e| {
                             sink_error = Some(e);
                             crate::ports::Error::Invalid

@@ -163,7 +163,7 @@ impl Worker<'_, '_, '_, '_, '_> {
             for id in requested.iter().filter_map(|item| item.id) {
                 selected.try_push(id).map_err(|_| Error::ResponseCapacity)?;
             }
-            view.prefetch_metadata(&selected, Stored::all())?;
+            view.prefetch_metadata(self.budget, &selected, Stored::all())?;
             let mut row =
                 td_alloc::Buffer::filled(self.budget, crate::format::MAX_VALUE_BYTES, 0u8)
                     .map_err(|_| Error::ResponseCapacity)?;
@@ -193,6 +193,7 @@ impl Worker<'_, '_, '_, '_, '_> {
                 first = false;
                 let mut sink_error = None;
                 let found = crate::email_response::write_members(
+                    self.budget,
                     view,
                     id,
                     Stored::all(),

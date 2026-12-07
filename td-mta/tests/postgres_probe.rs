@@ -11,6 +11,7 @@ use std::{
 };
 use td_crypto::{Crypto, Provider, P256_PKCS8_CAPACITY};
 use td_fs::TempDir;
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 use td_mta::postgres_probe::{probe, Error, Request};
 
 #[path = "support/dkim_vectors.rs"]
@@ -6513,7 +6514,9 @@ fn exercise_read_dispatch(
     use std::sync::Arc;
     use td_mta::{
         admission::{DiskLimits, ViewMode, WorkLimits},
-        jmap_request::{dispatch, response, OwnedValidation, CORE, MAIL, SUBMISSION},
+        jmap_request::{
+            dispatch, response, OwnedValidation, CORE, MAIL, SENDER_AUTHENTICATION, SUBMISSION,
+        },
         limits::Limits,
         ports::{Clock, Deadline, Tick},
         store_fs::{PrivateRoot, RequestSpool, ResponseCoordinator},
@@ -6561,7 +6564,7 @@ fn exercise_read_dispatch(
         "\"{second}\",{window_not_found},\"{first}\",\"{second}\",\"foreign\",\"\\u0066oreign\""
     );
     let input = format!(
-        r##"{{"using":["{CORE}","{MAIL}","{SUBMISSION}"],"methodCalls":[
+        r##"{{"using":["{CORE}","{MAIL}","{SUBMISSION}","{SENDER_AUTHENTICATION}"],"methodCalls":[
         ["Mailbox/get",{{"accountId":"{account}","ids":["{mailbox}","{mailbox}","{missing}"],"properties":["name","totalEmails","myRights"]}},"a"],
         ["Mailbox/get",{{"accountId":"{account}","#ids":{{"resultOf":"a","name":"Mailbox/get","path":"/list/*/id"}},"properties":["id"]}},"b"],
         ["Mailbox/get",{{"accountId":"{account}","ids":null,"properties":["name"]}},"c"],
@@ -6569,7 +6572,7 @@ fn exercise_read_dispatch(
         ["Thread/get",{{"accountId":"{account}"}},"e"],
         ["Core/echo",{{"after":true}},"f"],
         ["Email/get",{{"accountId":"{account}","ids":["{second}","{first}","{second}","{absent_email}"],"fetchTextBodyValues":true}},"g"],
-        ["Email/get",{{"accountId":"{account}","#ids":{{"resultOf":"g","name":"Email/get","path":"/list/*/id"}},"properties":["id"]}},"h"],
+        ["Email/get",{{"accountId":"{account}","#ids":{{"resultOf":"g","name":"Email/get","path":"/list/*/id"}},"properties":["id","senderAuthentication"]}},"h"],
         ["Email/get",{{"accountId":"{account}","ids":null,"properties":["id"]}},"i"],
         ["Email/query",{{"accountId":"{account}","filter":{{"inMailbox":"{mailbox}"}},"limit":1,"calculateTotal":true}},"j"],
         ["Email/get",{{"accountId":"{account}","#ids":{{"resultOf":"j","name":"Email/query","path":"/ids"}},"properties":["id"]}},"k"],
@@ -6604,19 +6607,12 @@ fn exercise_read_dispatch(
         header_bytes: smallest_body - 1,
         ..Limits::default()
     };
-    let mut bytes = td_alloc::Buffer::filled(
-        &td_alloc::Budget::new(64 * 1024 * 1024).unwrap(),
-        limits.json_bytes,
-        0,
-    )
-    .unwrap();
+    let memory = td_alloc::Budget::with_reservation_limit(64 * 1024 * 1024, 8192).unwrap();
+    let mut bytes = td_alloc::Buffer::filled(&memory, limits.json_bytes, 0).unwrap();
     bytes[..input.len()].copy_from_slice(input.as_bytes());
-    let tokens = td_alloc::Buffer::filled(
-        &td_alloc::Budget::new(64 * 1024 * 1024).unwrap(),
-        limits.json_tokens,
-        td_json::arena::Token::EMPTY,
-    )
-    .unwrap();
+    let tokens =
+        td_alloc::Buffer::filled(&memory, limits.json_tokens, td_json::arena::Token::EMPTY)
+            .unwrap();
     let mut parser = td_json::arena::OwnedCursor::with_input_length(
         bytes,
         tokens,
@@ -6633,7 +6629,7 @@ fn exercise_read_dispatch(
     let mut validation = OwnedValidation::new(
         parser.finish().unwrap(),
         &resources,
-        &[CORE, MAIL, SUBMISSION],
+        &[CORE, MAIL, SUBMISSION, SENDER_AUTHENTICATION],
     )
     .unwrap();
     while !validation.step().unwrap() {}
@@ -6751,9 +6747,22 @@ fn exercise_read_dispatch(
         output.contains(&format!(r#""notFound":["{absent_email}"]}},"g""#)),
         "{output}"
     );
-    assert!(output.contains(&format!(
-        r#""list":[{{"id":"{second}"}},{{"id":"{first}"}}],"notFound":[]}},"h""#
-    )));
+    let json = td_json::parse(&output).unwrap();
+    let response = json["methodResponses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|response| response[2].as_str() == Some("h"))
+        .unwrap();
+    let list = response[1]["list"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["id"].as_str(), Some(second.as_str()));
+    assert!(list[0]["senderAuthentication"].is_null());
+    assert_eq!(list[1]["id"].as_str(), Some(first.as_str()));
+    assert_eq!(
+        list[1]["senderAuthentication"]["dkim"]["signatures"][0]["selector"].as_str(),
+        Some("s1")
+    );
     assert_eq!(output.matches(r#"["Email/get","#).count(), 5);
     assert!(output.contains(&format!(r#""list":[{{"id":"{second}"}},{{"id":"{first}"}}],"notFound":[{window_not_found}]}},"window""#)));
     assert_eq!(output.matches(r#"["Email/query","#).count(), 7, "{output}");
@@ -8306,6 +8315,45 @@ fn exercise_read(
         password,
         [first.email, second.email],
     );
+    let mut projection = td_mta::email_response::Stored::id_only();
+    projection
+        .include(td_mta::email_property::Field::SenderAuthentication)
+        .unwrap();
+    let id = first.email;
+    sql(fixture, &format!("INSERT INTO td_mta.email_authentication VALUES(decode('{account}','hex'),decode('{id}','hex'),'pass','example.test',false,true,'pass','example.test','example.test','reject',true,false,'dkim')"));
+    for required in [3, 6] {
+        if required == 6 {
+            sql(fixture, &format!("INSERT INTO td_mta.email_dkim_signatures VALUES(decode('{account}','hex'),decode('{id}','hex'),0,'pass','rsa-sha256','example.test','s1',2048)"));
+        }
+        for attempts in 0..=required {
+            let result = read::with_snapshot(request, deadline(), binding, password, |view| {
+                let admission = td_alloc::Alloc::new(attempts);
+                let mut response = Vec::new();
+                assert!(td_alloc::with_reservation_limit(0, || {
+                    td_mta::email_response::write_stored(
+                        &admission,
+                        view,
+                        id,
+                        projection,
+                        &mut [],
+                        |part| {
+                            response.extend_from_slice(part);
+                            Ok(())
+                        },
+                    )
+                })?);
+                let response = std::str::from_utf8(&response).unwrap();
+                assert!(response.contains("example.test"));
+                assert_eq!(response.contains("\"s1\""), required == 6);
+                Ok(())
+            });
+            if attempts < required {
+                assert_eq!(result, Err(read::Error::Capacity), "allowance {attempts}");
+            } else {
+                result.unwrap();
+            }
+        }
+    }
     let slots = read::ReadSlots::new(1).unwrap();
     let mut owned =
         read::Snapshot::open_runtime(&slots, request, deadline(), binding, password).unwrap();
@@ -8324,6 +8372,7 @@ fn exercise_read(
     );
     assert_eq!(sql(fixture, "SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE application_name='td-mta-postgres'"), "1");
     drop(owned);
+    sql(fixture, &format!("DELETE FROM td_mta.email_authentication WHERE account=decode('{account}','hex') AND email_id=decode('{id}','hex')"));
     let mut blocked =
         read::Snapshot::open_runtime(&slots, request, deadline(), binding, password).unwrap();
     exercise_read_dispatch(
@@ -8372,6 +8421,7 @@ fn exercise_read(
     let stored = |view: &mut read::Snapshot<'_>, email| -> Result<Option<String>, read::Error> {
         let mut output = Vec::new();
         let found = td_mta::email_response::write_stored(
+            &UNLIMITED,
             view,
             email,
             td_mta::email_response::Stored::all(),
@@ -8552,6 +8602,7 @@ fn exercise_read(
         assert_eq!(stored(view, first.email)?, None);
         assert_eq!(
             td_mta::email_response::write_stored(
+                &UNLIMITED,
                 view,
                 second.email,
                 td_mta::email_response::Stored::all(),

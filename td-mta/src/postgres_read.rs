@@ -218,16 +218,34 @@ impl crate::email_response::Source for Snapshot<'_> {
     }
     fn email_authentication(
         &mut self,
+        admission: &dyn td_alloc::Reservations,
         email: EmailId,
     ) -> Result<Option<crate::sender_authentication::Results>, Error> {
-        self.sender_authentication(email)
+        self.sender_authentication(admission, email)
     }
 }
 
-type AuthenticationWindow = Vec<(
-    EmailId,
-    Option<Option<crate::sender_authentication::Results>>,
-)>;
+type AuthenticationEntry = (EmailId, Option<crate::sender_authentication::Results>);
+
+#[derive(Default)]
+struct AuthenticationWindow {
+    single: Option<AuthenticationEntry>,
+    batch: Vec<AuthenticationEntry>,
+}
+impl AuthenticationWindow {
+    fn clear(&mut self) {
+        self.single = None;
+        self.batch.clear();
+    }
+
+    fn take(&mut self, email: EmailId) -> Option<Option<crate::sender_authentication::Results>> {
+        if self.single.as_ref().is_some_and(|(id, _)| *id == email) {
+            return self.single.take().map(|(_, value)| value);
+        }
+        let index = self.batch.iter().position(|(id, _)| *id == email)?;
+        Some(self.batch.swap_remove(index).1)
+    }
+}
 
 // One row per signature, or one row for an Email without signatures or results.
 const AUTHENTICATION: &str = "SELECT a.spf_result,a.spf_domain,a.dkim_complete,a.dmarc_result,
@@ -238,13 +256,39 @@ const AUTHENTICATION: &str = "SELECT a.spf_result,a.spf_domain,a.dkim_complete,a
     LEFT JOIN td_mta.email_dkim_signatures s ON s.account=a.account AND s.email_id=a.email_id
     ORDER BY i.id,s.ordinal LIMIT $3";
 
-/// Groups AUTHENTICATION rows by requested Email; every requested ID must
-/// appear once, in byte order, and nothing else.
+/// Bind each requested Email once in the query's byte order.
+fn authentication_keys<'a, 'b>(
+    emails: &'a [EmailId],
+    storage: &'b mut [&'a [u8]; postgres_body::MAX_METADATA_IDS],
+) -> Result<&'b [&'a [u8]], Error> {
+    if emails.len() > storage.len() {
+        return Err(Error::Capacity);
+    }
+    let mut used = 0;
+    for email in emails {
+        let bytes = email.as_bytes().as_slice();
+        if !storage.get(..used).ok_or(Error::Capacity)?.contains(&bytes) {
+            *storage.get_mut(used).ok_or(Error::Capacity)? = bytes;
+            used += 1;
+        }
+    }
+    let keys = storage.get_mut(..used).ok_or(Error::Capacity)?;
+    keys.sort_unstable();
+    Ok(keys)
+}
+
+/// The query must return exactly one contiguous group per bound key.
 fn authentication_window(
+    admission: &dyn td_alloc::Reservations,
     rows: &crate::postgres_probe::Rows,
-    ids: &[EmailId],
-) -> Result<AuthenticationWindow, Error> {
-    let mut window = td_alloc::with_capacity(ids.len()).map_err(|_| Error::Capacity)?;
+    keys: &[&[u8]],
+    window: &mut AuthenticationWindow,
+) -> Result<(), Error> {
+    if keys.len() > 1 {
+        td_alloc::reserve_vec_exact(admission, &mut window.batch, keys.len())
+            .map_err(|_| Error::Capacity)?;
+    }
+    let mut count = 0;
     let id = |row: &crate::postgres_probe::Row| {
         row.try_get::<_, &[u8]>(17)
             .ok()
@@ -263,7 +307,7 @@ fn authentication_window(
             end += 1;
         }
         let group = rows.range(start, end).ok_or(Error::Integrity)?;
-        if ids.get(window.len()) != Some(&email) {
+        if keys.get(count).copied() != Some(email.as_bytes().as_slice()) {
             return Err(Error::Integrity);
         }
         let recorded = first
@@ -271,27 +315,41 @@ fn authentication_window(
             .map_err(|_| Error::Integrity)?
             .is_some();
         let value = if recorded {
-            Some(authentication(group)?.ok_or(Error::Integrity)?)
+            Some(authentication(admission, group)?.ok_or(Error::Integrity)?)
         } else if group.len() == 1 {
             None
         } else {
             return Err(Error::Integrity);
         };
-        td_alloc::push(&mut window, (email, Some(value))).map_err(|_| Error::Capacity)?;
+        if keys.len() == 1 {
+            window.single = Some((email, value));
+        } else {
+            td_alloc::push_in(admission, &mut window.batch, (email, value))
+                .map_err(|_| Error::Capacity)?;
+        }
+        count += 1;
         start = end;
     }
-    if window.len() != ids.len() {
+    if count != keys.len() {
         return Err(Error::Integrity);
     }
-    Ok(window)
+    Ok(())
 }
 
-fn stored_text(row: &crate::postgres_probe::Row, index: usize) -> Result<Option<String>, Error> {
+fn stored_text(
+    admission: &dyn td_alloc::Reservations,
+    row: &crate::postgres_probe::Row,
+    index: usize,
+) -> Result<Option<String>, Error> {
     row.try_get::<_, Option<&str>>(index)
         .map_err(|_| Error::Integrity)?
-        .map(td_alloc::string)
+        .map(|s| {
+            if !crate::sender_authentication::trace_name(s) {
+                return Err(Error::Integrity);
+            }
+            td_alloc::string_in(admission, s).map_err(|_| Error::Capacity)
+        })
         .transpose()
-        .map_err(|_| Error::Capacity)
 }
 
 fn stored_word<T>(
@@ -308,6 +366,7 @@ fn stored_word<T>(
 /// Rows from AUTHENTICATION; any value the schema should have refused is
 /// an integrity failure rather than a partial result.
 fn authentication(
+    admission: &dyn td_alloc::Reservations,
     rows: crate::postgres_probe::RowIter<'_>,
 ) -> Result<Option<crate::sender_authentication::Results>, Error> {
     use crate::{dkim, dmarc, sender_authentication::stored};
@@ -317,12 +376,23 @@ fn authentication(
     if rows.len() > dkim::MAX_SIGNATURES {
         return Err(Error::Integrity);
     }
-    let mut signatures = td_alloc::with_capacity(rows.len()).map_err(|_| Error::Capacity)?;
+    let signed = first
+        .try_get::<_, Option<i64>>(10)
+        .map_err(|_| Error::Integrity)?
+        .is_some();
+    if !signed && rows.len() != 1 {
+        return Err(Error::Integrity);
+    }
+    let mut signatures = td_alloc::with_capacity_in(admission, if signed { rows.len() } else { 0 })
+        .map_err(|_| Error::Capacity)?;
     for row in rows {
         let Some(ordinal) = row
             .try_get::<_, Option<i64>>(10)
             .map_err(|_| Error::Integrity)?
         else {
+            if signed {
+                return Err(Error::Integrity);
+            }
             continue;
         };
         if usize::try_from(ordinal).ok() != Some(signatures.len()) {
@@ -333,13 +403,14 @@ fn authentication(
             .map_err(|_| Error::Integrity)?
             .map(|bits| u16::try_from(bits).map_err(|_| Error::Integrity))
             .transpose()?;
-        td_alloc::push(
+        td_alloc::push_in(
+            admission,
             &mut signatures,
             dkim::SignatureResult {
                 outcome: stored_word(&row, 11, stored::dkim)?.ok_or(Error::Integrity)?,
                 algorithm: stored_word(&row, 12, stored::algorithm)?,
-                domain: stored_text(&row, 13)?,
-                selector: stored_text(&row, 14)?,
+                domain: stored_text(admission, &row, 13)?,
+                selector: stored_text(admission, &row, 14)?,
                 key_bits: bits,
             },
         )
@@ -363,7 +434,7 @@ fn authentication(
     };
     let results = crate::sender_authentication::Results {
         spf: stored_word(&first, 0, stored::spf)?.ok_or(Error::Integrity)?,
-        spf_domain: stored_text(&first, 1)?,
+        spf_domain: stored_text(admission, &first, 1)?,
         spf_helo: first.try_get::<_, bool>(16).map_err(|_| Error::Integrity)?,
         dkim: dkim::Report {
             signatures,
@@ -371,8 +442,8 @@ fn authentication(
         },
         dmarc: dmarc::Report {
             outcome: stored_word(&first, 3, stored::dmarc)?.ok_or(Error::Integrity)?,
-            author: stored_text(&first, 4)?,
-            policy_domain: stored_text(&first, 5)?,
+            author: stored_text(admission, &first, 4)?,
+            policy_domain: stored_text(admission, &first, 5)?,
             policy,
             aligned: stored_word(&first, 9, stored::identifier)?,
         },
@@ -521,7 +592,7 @@ impl<'a> Snapshot<'a> {
             summary_window: None,
             search_window: None,
             value_window: value_reads::Window::default(),
-            authentication_window: Vec::new(),
+            authentication_window: AuthenticationWindow::default(),
             _worker_thread: std::marker::PhantomData,
             _permit: permit,
         };
@@ -734,7 +805,7 @@ impl Snapshot<'_> {
         self.summary_window = None;
         self.search_window = None;
         self.value_window = value_reads::Window::default();
-        self.authentication_window = Vec::new();
+        self.authentication_window.clear();
         self.metadata = None;
         Ok(())
     }
@@ -1168,57 +1239,41 @@ impl Snapshot<'_> {
     /// from the prefetched window when it holds them.
     pub(crate) fn sender_authentication(
         &mut self,
+        admission: &dyn td_alloc::Reservations,
         email: EmailId,
     ) -> Result<Option<crate::sender_authentication::Results>, Error> {
         self.check()?;
-        let cached = self
-            .authentication_window
-            .iter_mut()
-            .find(|(id, slot)| *id == email && slot.is_some())
-            .and_then(|(_, slot)| slot.take());
+        let cached = self.authentication_window.take(email);
         if let Some(value) = cached {
             return Ok(value);
         }
-        self.prefetch_authentication(&[email])?;
+        self.prefetch_authentication(admission, &[email])?;
         let value = self
             .authentication_window
-            .iter_mut()
-            .find(|(id, _)| *id == email)
-            .and_then(|(_, slot)| slot.take())
+            .take(email)
             .ok_or(Error::Integrity);
         self.retain(value)
     }
     /// One account-scoped query for up to sixteen Emails' results; each
     /// cached value is read at most once.
-    pub(crate) fn prefetch_authentication(&mut self, emails: &[EmailId]) -> Result<(), Error> {
+    pub(crate) fn prefetch_authentication(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        emails: &[EmailId],
+    ) -> Result<(), Error> {
         self.check()?;
-        self.authentication_window = Vec::new();
-        if emails.len() > postgres_body::MAX_METADATA_IDS {
-            return self.retain(Err(Error::Capacity));
-        }
-        let mut ids = td_alloc::with_capacity(emails.len()).map_err(|_| Error::Capacity);
-        if let Ok(ids) = ids.as_mut() {
-            for email in emails {
-                if !ids.contains(email) && td_alloc::push(ids, *email).is_err() {
-                    return self.retain(Err(Error::Capacity));
-                }
-            }
-            ids.sort_unstable_by(|a: &EmailId, b| a.as_bytes().cmp(b.as_bytes()));
-        }
-        let ids = self.retain(ids)?;
-        if ids.is_empty() {
+        self.authentication_window.clear();
+        let mut storage = [&[][..]; postgres_body::MAX_METADATA_IDS];
+        let keys = self.retain(authentication_keys(emails, &mut storage))?;
+        if keys.is_empty() {
             return Ok(());
         }
         let identity = self.identity;
+        let window = &mut self.authentication_window;
         let result = self
             .worker
             .run(|client| {
-                let mut keys = td_alloc::with_capacity(ids.len()).map_err(|_| Error::Capacity)?;
-                for id in &ids {
-                    td_alloc::push(&mut keys, id.as_bytes().as_slice())
-                        .map_err(|_| Error::Capacity)?;
-                }
-                let limit = i64::try_from(ids.len())
+                let limit = i64::try_from(keys.len())
                     .ok()
                     .and_then(|n| n.checked_mul(4))
                     .and_then(|n| n.checked_add(1))
@@ -1229,12 +1284,11 @@ impl Snapshot<'_> {
                         &[&identity.account.as_bytes().as_slice(), &keys, &limit],
                     )
                     .map_err(|_| Error::Database)?;
-                authentication_window(&rows, &ids)
+                authentication_window(admission, &rows, keys, window)
             })
             .map_err(Error::Connection)
             .and_then(|result| result);
-        self.authentication_window = self.retain(result)?;
-        Ok(())
+        self.retain(result)
     }
     /// Order received dates in the requested direction and equal dates by ID
     /// ascending, matching the existing td-mail query interpretation.
@@ -1421,6 +1475,29 @@ pub(crate) fn snapshot_error(error: postgres_snapshot::Error) -> Error {
 mod slot_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    #[test]
+    fn authentication_ids_are_sorted_and_bounded_before_deduplication() {
+        let a = EmailId::from_bytes([1; 16]);
+        let b = EmailId::from_bytes([2; 16]);
+        let mut storage = [&[][..]; postgres_body::MAX_METADATA_IDS];
+        let full = [a; postgres_body::MAX_METADATA_IDS];
+        let too_many = [a; postgres_body::MAX_METADATA_IDS + 1];
+        let unordered = [b, a, b];
+        assert_eq!(authentication_keys(&[], &mut storage).unwrap().len(), 0);
+        assert_eq!(
+            authentication_keys(&full, &mut storage).unwrap(),
+            [a.as_bytes()]
+        );
+        assert_eq!(
+            authentication_keys(&unordered, &mut storage).unwrap(),
+            [a.as_bytes(), b.as_bytes()]
+        );
+        assert_eq!(
+            authentication_keys(&too_many, &mut storage),
+            Err(Error::Capacity)
+        );
+    }
+
     #[test]
     fn read_capacity_is_fixed_and_released_by_each_owner() {
         assert!(ReadSlots::new(0).is_err());

@@ -52,7 +52,7 @@ pub struct Results {
     pub(crate) dmarc: dmarc::Report,
 }
 
-fn trace_name(name: &str) -> bool {
+pub(crate) fn trace_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= NAME_BYTES
         && name

@@ -5,6 +5,7 @@ use crate::{
     ids::{AccountId, StoreEpoch},
 };
 use std::cell::Cell;
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 const EMAIL: EmailId = EmailId::from_bytes([3; 16]);
 fn identity() -> ViewIdentity {
     ViewIdentity {
@@ -14,12 +15,14 @@ fn identity() -> ViewIdentity {
         history_floor: Sequence::default(),
     }
 }
+type MakeAuthentication =
+    fn(&dyn td_alloc::Reservations) -> Result<crate::sender_authentication::Results, Error>;
 struct Fixture<'a> {
     count: u16,
     expired: &'a Cell<bool>,
     absent: bool,
     foreign: bool,
-    authentication: Option<fn() -> crate::sender_authentication::Results>,
+    authentication: Option<MakeAuthentication>,
 }
 impl Source for Fixture<'_> {
     type Error = Error;
@@ -97,10 +100,11 @@ impl Source for Fixture<'_> {
     }
     fn email_authentication(
         &mut self,
+        admission: &dyn td_alloc::Reservations,
         _: EmailId,
     ) -> Result<Option<crate::sender_authentication::Results>, Error> {
         self.check_snapshot()?;
-        Ok(self.authentication.map(|make| make()))
+        self.authentication.map(|make| make(admission)).transpose()
     }
 }
 #[test]
@@ -114,14 +118,19 @@ fn complete_projection_pages_sets_and_preserves_wire_fields() {
         authentication: None,
     };
     let mut bytes = Vec::new();
-    assert!(
-        write_stored(&mut source, EMAIL, Stored::all(), &mut [0; 2048], |chunk| {
+    assert!(write_stored(
+        &UNLIMITED,
+        &mut source,
+        EMAIL,
+        Stored::all(),
+        &mut [0; 2048],
+        |chunk| {
             assert!(chunk.len() <= MAX_CHUNK_BYTES);
             bytes.extend_from_slice(chunk);
             Ok(())
-        })
-        .unwrap()
-    );
+        }
+    )
+    .unwrap());
     let json = td_json::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
     assert_eq!(json.as_obj().unwrap().len(), 7);
     assert_eq!(json["mailboxIds"].as_obj().unwrap().len(), 300);
@@ -156,13 +165,18 @@ fn explicit_projection_keeps_id_and_absence_emits_nothing() {
         let mut projection = Stored::id_only();
         projection.include(field).unwrap();
         let mut bytes = Vec::new();
-        assert!(
-            write_stored(&mut source, EMAIL, projection, &mut [0; 2048], |chunk| {
+        assert!(write_stored(
+            &UNLIMITED,
+            &mut source,
+            EMAIL,
+            projection,
+            &mut [0; 2048],
+            |chunk| {
                 bytes.extend_from_slice(chunk);
                 Ok(())
-            })
-            .unwrap()
-        );
+            }
+        )
+        .unwrap());
         let json = td_json::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
         assert_eq!(json.as_obj().unwrap().len(), 2);
         assert!(json.as_obj().unwrap().iter().any(|(key, _)| key == name));
@@ -173,6 +187,7 @@ fn explicit_projection_keeps_id_and_absence_emits_nothing() {
     );
     source.absent = true;
     assert!(!write_stored(
+        &UNLIMITED,
         &mut source,
         EMAIL,
         Stored::all(),
@@ -192,21 +207,34 @@ fn sink_failure_expiry_and_cross_snapshot_values_withhold_completion() {
         authentication: None,
     };
     assert_eq!(
-        write_stored(&mut source, EMAIL, Stored::all(), &mut [0; 2048], |_| Err(
-            Error::Tls
-        )),
+        write_stored(
+            &UNLIMITED,
+            &mut source,
+            EMAIL,
+            Stored::all(),
+            &mut [0; 2048],
+            |_| Err(Error::Tls)
+        ),
         Err(Error::Tls)
     );
     assert_eq!(
-        write_stored(&mut source, EMAIL, Stored::all(), &mut [0; 2048], |_| {
-            expired.set(true);
-            Ok(())
-        }),
+        write_stored(
+            &UNLIMITED,
+            &mut source,
+            EMAIL,
+            Stored::all(),
+            &mut [0; 2048],
+            |_| {
+                expired.set(true);
+                Ok(())
+            }
+        ),
         Err(Error::Deadline)
     );
     expired.set(false);
     source.foreign = true;
     assert!(write_stored(
+        &UNLIMITED,
         &mut source,
         EMAIL,
         Stored::all(),
@@ -218,10 +246,12 @@ fn sink_failure_expiry_and_cross_snapshot_values_withhold_completion() {
 #[test]
 fn sender_authentication_is_opt_in_and_names_every_recorded_value() {
     use crate::{dkim, dmarc, sender_authentication::Results, spf};
-    fn full() -> Results {
-        Results {
+    fn full(admission: &dyn td_alloc::Reservations) -> Result<Results, Error> {
+        Ok(Results {
             spf: spf::Outcome::Softfail,
-            spf_domain: Some("bounce.example".into()),
+            spf_domain: Some(
+                td_alloc::string_in(admission, "bounce.example").map_err(|_| Error::Capacity)?,
+            ),
             spf_helo: false,
             dkim: dkim::Report {
                 signatures: [
@@ -255,7 +285,7 @@ fn sender_authentication_is_opt_in_and_names_every_recorded_value() {
                 }),
                 aligned: Some(dmarc::Identifier::Dkim),
             },
-        }
+        })
     }
     let expired = Cell::new(false);
     let mut source = Fixture {
@@ -270,17 +300,38 @@ fn sender_authentication_is_opt_in_and_names_every_recorded_value() {
     assert!(!Stored::all().selects_authentication());
     let write = |source: &mut Fixture<'_>| {
         let mut bytes = Vec::new();
-        write_stored(source, EMAIL, projection, &mut [0; 2048], |chunk| {
-            assert!(chunk.len() <= MAX_CHUNK_BYTES);
-            td_alloc::extend_from_slice(&mut bytes, chunk).unwrap();
-            Ok(())
-        })
+        write_stored(
+            &UNLIMITED,
+            source,
+            EMAIL,
+            projection,
+            &mut [0; 2048],
+            |chunk| {
+                assert!(chunk.len() <= MAX_CHUNK_BYTES);
+                td_alloc::extend_from_slice_in(&UNLIMITED, &mut bytes, chunk).unwrap();
+                Ok(())
+            },
+        )
         .map(|_| td_json::parse(std::str::from_utf8(&bytes).unwrap()).unwrap())
     };
     let json = write(&mut source).unwrap();
     assert!(json["senderAuthentication"].is_null());
     assert_eq!(json.as_obj().unwrap().len(), 2);
     source.authentication = Some(full);
+    td_alloc::with_reservation_limit(0, || {
+        let mut project = |n| {
+            write_stored(
+                &td_alloc::Alloc::new(n),
+                &mut source,
+                EMAIL,
+                projection,
+                &mut [0; 2048],
+                |_| Ok(()),
+            )
+        };
+        assert_eq!(project(0), Err(Error::Capacity));
+        assert_eq!(project(1), Ok(true));
+    });
     let json = write(&mut source).unwrap();
     assert_eq!(
         json["senderAuthentication"],
@@ -298,13 +349,13 @@ fn sender_authentication_is_opt_in_and_names_every_recorded_value() {
                 "aligned": "dkim"}
         })
     );
-    source.authentication = Some(|| {
-        let mut bare = full();
+    source.authentication = Some(|admission| {
+        let mut bare = full(admission)?;
         bare.dkim.signatures.clear();
         bare.dmarc = dmarc::Report::unavailable();
         bare.spf_helo = true;
         bare.spf_domain = None;
-        bare
+        Ok(bare)
     });
     let json = write(&mut source).unwrap();
     assert_eq!(
@@ -318,8 +369,8 @@ fn sender_authentication_is_opt_in_and_names_every_recorded_value() {
         td_json::json!({"result": "softfail", "identity": "helo", "domain": null})
     );
     // Four signatures with the longest names still fit the fixed chunks.
-    source.authentication = Some(|| {
-        let mut long = full();
+    source.authentication = Some(|admission| {
+        let mut long = full(admission)?;
         let name = || Some(String::from_utf8(td_alloc::filled(253, b'a').unwrap()).unwrap());
         long.spf_domain = name();
         long.dmarc.author = name();
@@ -332,7 +383,7 @@ fn sender_authentication_is_opt_in_and_names_every_recorded_value() {
             key_bits: Some(65535),
         };
         long.dkim.signatures = [row(), row(), row(), row()].into();
-        long
+        Ok(long)
     });
     let json = write(&mut source).unwrap();
     let long = &json["senderAuthentication"];
@@ -346,10 +397,10 @@ fn sender_authentication_is_opt_in_and_names_every_recorded_value() {
     );
     assert_eq!(long["dmarc"]["policyDomain"].as_str().unwrap().len(), 253);
     // A name the field could not state is corruption, never escaped JSON.
-    source.authentication = Some(|| {
-        let mut forged = full();
+    source.authentication = Some(|admission| {
+        let mut forged = full(admission)?;
         forged.spf_domain = Some("a\"b".into());
-        forged
+        Ok(forged)
     });
     assert_eq!(write(&mut source).err(), Some(Error::Corrupt));
 }
