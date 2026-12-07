@@ -29,9 +29,9 @@ pub(crate) use archiver::{ARCHIVER_BYTES, PAUSE};
 #[cfg(test)]
 pub(crate) use conn::{PAUSED_FLAGS, PAUSE_FLAGS};
 pub(crate) use serve::budget_limit;
-#[cfg(test)]
-pub(crate) use serve::AUDIT_BYTES;
 pub use serve::{serve, Exit, Fail, Options, Where};
+#[cfg(test)]
+pub(crate) use serve::{serve_recovered, AUDIT_BYTES};
 pub(crate) use writer::EXEC_BYTES;
 #[cfg(test)]
 pub(crate) use writer::{FAIL_BUILDER, FAIL_GENERATION};
@@ -111,10 +111,10 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Queue {
-    fn new(slots: usize) -> Result<Self, td_alloc::Error> {
+    fn new(budget: &Budget, slots: usize) -> Result<Self, td_alloc::Error> {
         Ok(Self {
             inner: Mutex::new(Ring {
-                buf: td_alloc::filled(slots, 0)?,
+                buf: td_alloc::filled_vec(budget, slots, 0)?,
                 head: 0,
                 len: 0,
                 open: false,
@@ -245,10 +245,10 @@ pub(crate) struct Handoff {
 }
 
 impl Handoff {
-    fn new(cap: usize) -> Result<Self, td_alloc::Error> {
-        let mut v = td_alloc::with_capacity(cap)?;
+    fn new(budget: &Budget, cap: usize) -> Result<Self, td_alloc::Error> {
+        let mut v = td_alloc::with_capacity_in(budget, cap)?;
         for _ in 0..cap {
-            td_alloc::push(&mut v, None)?;
+            td_alloc::push_in(budget, &mut v, None)?;
         }
         Ok(Self {
             inner: Mutex::new((v, 0, 0)),
@@ -760,15 +760,15 @@ pub(crate) fn hub_parts<'d>(
 ) -> io::Result<(Vec<Conn<'d>>, Vec<Mail>, Vec<Obs>)> {
     let memory = |_| io::Error::other("the slots' memory");
     let slots = cfg.slots();
-    let mut conns = td_alloc::with_capacity(slots).map_err(memory)?;
-    let mut mail = td_alloc::with_capacity(slots).map_err(memory)?;
-    let mut obs = td_alloc::with_capacity(slots).map_err(memory)?;
+    let mut conns = td_alloc::with_capacity_in(budget, slots).map_err(memory)?;
+    let mut mail = td_alloc::with_capacity_in(budget, slots).map_err(memory)?;
+    let mut obs = td_alloc::with_capacity_in(budget, slots).map_err(memory)?;
     for i in 0..slots {
         let admin = i >= cfg.connections as usize;
         let c = Conn::new(budget, admin).map_err(|_| io::Error::other("the slots' memory"))?;
-        td_alloc::push(&mut conns, c).map_err(memory)?;
-        td_alloc::push(&mut mail, Mail::new()).map_err(memory)?;
-        td_alloc::push(&mut obs, Obs::new()).map_err(memory)?;
+        td_alloc::push_in(budget, &mut conns, c).map_err(memory)?;
+        td_alloc::push_in(budget, &mut mail, Mail::new()).map_err(memory)?;
+        td_alloc::push_in(budget, &mut obs, Obs::new()).map_err(memory)?;
     }
     Ok((conns, mail, obs))
 }
@@ -777,6 +777,40 @@ pub(crate) fn hub_parts<'d>(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_tables_share_the_connections_reservation_budget() {
+        let cfg = Config::parse("connections 2\nrole app group 1\n").unwrap();
+        let b = Budget::with_reservation_limit(16 << 20, usize::MAX).unwrap();
+        td_alloc::with_reservation_limit(0, || {
+            let (conns, mail, obs) = hub_parts(&cfg, &b).unwrap();
+            assert_eq!(
+                (conns.len(), mail.len(), obs.len()),
+                (cfg.slots(), cfg.slots(), cfg.slots())
+            );
+        });
+        assert_eq!(b.used(), Budget::metadata_bytes());
+        // Three tables, four buffers per connection and a source per admin.
+        let needed = 3 + 4 * cfg.slots() + ADMIN_SLOTS as usize;
+        for attempts in 0..=needed {
+            let b = Budget::with_reservation_limit(16 << 20, attempts).unwrap();
+            assert_eq!(hub_parts(&cfg, &b).is_ok(), attempts == needed);
+            assert_eq!(b.used(), Budget::metadata_bytes());
+        }
+    }
+
+    #[test]
+    fn queue_and_socket_handoffs_spend_one_attempt_per_backing() {
+        let b = Budget::with_reservation_limit(16 << 20, 2).unwrap();
+        td_alloc::with_reservation_limit(0, || {
+            Queue::new(&b, 8).unwrap();
+            Handoff::new(&b, 8).unwrap();
+            assert!(Handoff::new(&b, 2).is_err());
+            assert!(Queue::new(&b, 8).is_err());
+            Queue::new(&b, 0).unwrap();
+            Handoff::new(&b, 0).unwrap();
+        });
+    }
 
     #[test]
     fn a_role_takes_its_reserve_and_only_executors_no_reserve_holds() {

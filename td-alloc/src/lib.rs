@@ -155,8 +155,15 @@ pub fn reserve_exact<T>(out: &mut Vec<T>, additional: usize) -> Result<(), Error
 }
 
 pub fn with_capacity<T>(capacity: usize) -> Result<Vec<T>, Error> {
+    with_capacity_in(&ScopedReservations, capacity)
+}
+
+pub fn with_capacity_in<T>(
+    admission: &(impl Reservations + ?Sized),
+    capacity: usize,
+) -> Result<Vec<T>, Error> {
     let mut out = Vec::new();
-    reserve_exact(&mut out, capacity)?;
+    reserve_vec_exact(admission, &mut out, capacity)?;
     Ok(out)
 }
 
@@ -368,6 +375,22 @@ pub fn write_fmt_in(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn an_empty_vector_spends_one_attempt_only_for_backing_storage() {
+        let one = Alloc::new(1);
+        let admission: &dyn Reservations = &one;
+        with_reservation_limit(0, || {
+            assert!(with_capacity_in::<()>(admission, usize::MAX).is_ok());
+            assert!(with_capacity_in::<u8>(admission, 0).is_ok());
+            let v = with_capacity_in::<u8>(admission, 4).unwrap();
+            assert!(v.is_empty() && v.capacity() >= 4);
+            assert_eq!(with_capacity_in::<u8>(admission, 1), Err(Error));
+        });
+        let one = Alloc::new(1);
+        assert_eq!(with_capacity_in::<u16>(&one, usize::MAX), Err(Error));
+        assert_eq!(with_capacity_in::<u8>(&one, 1), Err(Error));
+    }
 
     #[test]
     fn caller_owned_push_and_string_charge_only_growth() {

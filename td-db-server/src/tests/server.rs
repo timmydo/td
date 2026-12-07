@@ -262,6 +262,54 @@ fn stop_quietly(run: &Path, done: impl Fn() -> bool) {
     }
 }
 
+#[test]
+fn the_recovered_store_admits_its_generations_on_the_service_root() {
+    let _serial = super::hooks();
+    let dir = td_fs::TempDir::new_in(&short_root().unwrap(), "tdsr").unwrap();
+    let store = dir.path().join("store");
+    let run = dir.path().join("run");
+    std::fs::create_dir(&run).unwrap();
+    file::create(
+        &store,
+        &NewStore {
+            size: 64 << 20,
+            log_bytes: file::default_log(64 << 20),
+            schema: Some(V1.as_bytes()),
+        },
+    )
+    .unwrap();
+    let gid = std::fs::metadata("/proc/self").unwrap().gid();
+    let opts = Options {
+        store: &store,
+        run: &run,
+        config: Config::parse(&format!(
+            "connections 2\nexecutors 1\nrole app group {gid}\n"
+        ))
+        .unwrap(),
+    };
+    let start = |attempts| {
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let storage = td_db::io::FileStorage::new(file::open(&store).unwrap()).unwrap();
+                let cache = td_db::cache::Cache::new(&storage, 2048).unwrap();
+                let db =
+                    td_db::db::Db::new(cache, td_db::io::SystemClock::new(), &Default::default())
+                        .unwrap();
+                let (engine, report) = td_db::engine::Engine::open_retrying(&db).unwrap();
+                td_alloc::with_reservation_limit(0, || {
+                    crate::server::serve_recovered(&opts, engine, report, attempts)
+                })
+            });
+            stop_quietly(&run, || server.is_finished());
+            server.join().unwrap()
+        })
+    };
+    // Hub tables, socket handoffs, writer queue and connection buffers.
+    let hub_attempts = 6 + 4 * opts.config.slots() + crate::config::ADMIN_SLOTS as usize;
+    assert_eq!(start(hub_attempts).unwrap(), Exit::Failed);
+    assert_eq!(start(usize::MAX).unwrap(), Exit::Stopped);
+}
+
 /// A failed assertion while served stops the server and comes out as
 /// the panic it was, rather than a scope waiting on the server: the
 /// store then serves again.

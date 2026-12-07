@@ -1094,7 +1094,11 @@ ceiling is
 With the defaults (128 connections, 16 executors) that is 335 MiB, and
 343 MiB with an archive, rounded up;
 `the_budget_is_the_documented_one` holds these figures to the code's
-(`server::budget_limit`). An upload's copy into the archive takes no
+(`server::budget_limit`). The service root also admits reservations for
+slot tables, the writer queue, both socket handoffs and each generation's
+executor and slot tables. It allows unlimited attempts at startup. These
+plain vectors spend attempts only when they acquire backing storage.
+An upload's copy into the archive takes no
 memory: it writes the frame it was sent. Measured
 with the defaults and a small schema the budget holds 148 MB, 115 MB
 with one executor (2.2 MB each); the process is a few MB resident at
