@@ -700,7 +700,9 @@ but no `Strict`. Each fetch's header is reserved at its most
 from a term of `HEADERS`, one for each of `FETCHES` at once (the
 window's `MAX_WORKERS` navigations and saves and `MAX_SUBRESOURCES`
 subresources, each holding its slot while it fetches); a fetch past
-them sends none but still keeps what it is set. A fetch that panics holding the jar leaves it sending
+them sends none but still keeps what it is set. The window gives the jar
+and the header term independent reservation allowances. Each follows its
+budget across fetch threads. A fetch that panics holding the jar leaves it sending
 and keeping nothing more for the session, its state not to be trusted.
 
 ## 7. Other programs

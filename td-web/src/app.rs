@@ -718,7 +718,7 @@ fn short(url: &Url) -> impl fmt::Display + '_ {
     fmt::from_fn(move |f| write!(f, "{head}{tail}{ellipsis}"))
 }
 
-fn save_message(
+fn status_message(
     admission: &td_alloc::Alloc,
     detail: fmt::Arguments<'_>,
     fallback: &'static str,
@@ -763,7 +763,7 @@ fn saved(
                 (name, fetched.as_slice(), loaded.url)
             }
             Ok(loaded) => {
-                return Some(save_message(
+                return Some(status_message(
                     admission,
                     format_args!("not saved: the server answered {}", loaded.reply.status),
                     "not saved: the server did not return a successful status",
@@ -772,7 +772,7 @@ fn saved(
             // Stopped while it fetched: nothing to say.
             Err(_) if state.phase.load(Ordering::SeqCst) == STOPPED => return None,
             Err(why) => {
-                return Some(save_message(
+                return Some(status_message(
                     admission,
                     format_args!("not saved: {why}"),
                     "not saved: fetch failed",
@@ -798,7 +798,7 @@ fn saved(
         Ok(save::Stored {
             name,
             unsynced: None,
-        }) => save_message(
+        }) => status_message(
             admission,
             format_args!(
                 "saved {} bytes of {from} in Downloads as {name}",
@@ -809,7 +809,7 @@ fn saved(
         Ok(save::Stored {
             name,
             unsynced: Some(why),
-        }) => save_message(
+        }) => status_message(
             admission,
             format_args!(
                 "saved {} bytes of {from} in Downloads as {name}, but Downloads could not be \
@@ -843,12 +843,10 @@ impl App {
                 .unwrap_or_default()
         })?;
         let scratch = Scratch::new_empty();
-        let cookies = td_alloc::Budget::new(cookies::TERM)
-            .and_then(|term| {
-                let headers = td_alloc::Budget::new(cookies::HEADERS)?;
-                Cookies::shared(&term, &headers)
-            })
-            .map_err(|_| td_alloc::string("no memory for the cookie jar").unwrap_or_default())?;
+        let cookies = Cookies::for_window(usize::MAX, usize::MAX).map_err(|_| {
+            td_alloc::string_in(renderer.budget(), "no memory for the cookie jar")
+                .unwrap_or_default()
+        })?;
         Ok(Self {
             fetcher,
             cookies,
@@ -1619,7 +1617,7 @@ impl App {
             return;
         }
         if !(200..300).contains(&doc.status) {
-            self.message = Some(save_message(
+            self.message = Some(status_message(
                 &admission,
                 format_args!("not saved: the server answered {}", doc.status),
                 "not saved: the server did not return a successful status",
@@ -1686,7 +1684,7 @@ impl App {
                 })
             }
             Err(why) => {
-                self.message = Some(save_message(
+                self.message = Some(status_message(
                     &state.admission,
                     format_args!("not saved: {why}"),
                     "not saved: the save worker could not start",
@@ -2787,14 +2785,15 @@ impl App {
 
     /// Forgets every cookie the session keeps (DESIGN.md §6, "Cookies"),
     /// and says how many went.
-    fn forget_cookies(&mut self) {
+    fn forget_cookies(&mut self, admission: td_alloc::Alloc) {
         self.message = match self.cookies.forget() {
             0 => Some(Cow::Borrowed("no cookies to forget")),
             1 => Some(Cow::Borrowed("forgot 1 cookie")),
-            many => Some(
-                said(format_args!("forgot {many} cookies"))
-                    .map_or(Cow::Borrowed("forgot every cookie"), Cow::Owned),
-            ),
+            many => Some(status_message(
+                &admission,
+                format_args!("forgot {many} cookies"),
+                "forgot every cookie",
+            )),
         };
     }
 
@@ -2819,7 +2818,7 @@ impl App {
             "C-f" => return self.open_find(),
             "C-c" => return self.copy(clipboard),
             "C-s" => return self.save(td_alloc::Alloc::UNLIMITED),
-            "C-S-Delete" => return self.forget_cookies(),
+            "C-S-Delete" => return self.forget_cookies(td_alloc::Alloc::UNLIMITED),
             "F8" => return self.toggle_body(),
             "F9" => return self.toggle_styles(),
             _ => {}
@@ -4656,7 +4655,7 @@ mod tests {
         // From the page.
         typed(&mut app, "example.org/");
         assert_eq!(app.focus, Focus::Page);
-        key(&mut app, "C-S-Delete");
+        td_alloc::with_reservation_limit(0, || key(&mut app, "C-S-Delete"));
         assert_eq!(app.status_text(), "forgot 2 cookies");
         typed(&mut app, "example.org/next");
         assert_eq!(table.sent().last().unwrap().1, "");
@@ -4666,15 +4665,14 @@ mod tests {
         assert_eq!(app.focus, Focus::Address);
         key(&mut app, "C-S-Delete");
         assert_eq!(app.status_text(), "forgot 1 cookie");
-        // From the find row, its text untouched; with no room to say how
-        // many, it still says what it did.
+        // From the find row, its text untouched.
         typed(&mut app, "example.org/");
         key(&mut app, "C-f");
         assert_eq!(app.focus, Focus::Find);
         key(&mut app, "x");
         assert_eq!(app.query.text(), "x");
-        td_alloc::with_reservation_limit(0, || key(&mut app, "C-S-Delete"));
-        assert_eq!(app.status_text(), "forgot every cookie");
+        key(&mut app, "C-S-Delete");
+        assert_eq!(app.status_text(), "forgot 2 cookies");
         assert_eq!(app.focus, Focus::Find);
         assert_eq!(app.query.text(), "x");
         typed(&mut app, "example.org/next");
@@ -4682,6 +4680,10 @@ mod tests {
         typed(&mut app, "example.org/");
         typed(&mut app, "example.org/next");
         assert_eq!(table.sent().last().unwrap().1, "s=1; l=1", "kept again");
+        app.forget_cookies(td_alloc::Alloc::new(0));
+        assert_eq!(app.status_text(), "forgot every cookie");
+        typed(&mut app, "example.org/next");
+        assert_eq!(table.sent().last().unwrap().1, "");
         assert!(BROWSER_KEYS
             .iter()
             .any(|(keys, _)| *keys == "Ctrl+Shift+Delete"));

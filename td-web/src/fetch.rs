@@ -329,11 +329,7 @@ pub mod tests {
 
     /// An empty jar.
     pub fn jar() -> cookies::Shared {
-        Cookies::shared(
-            &td_alloc::Budget::new(cookies::TERM).unwrap(),
-            &td_alloc::Budget::new(cookies::HEADERS).unwrap(),
-        )
-        .unwrap()
+        Cookies::for_window(usize::MAX, usize::MAX).unwrap()
     }
 
     impl Table {
@@ -723,6 +719,66 @@ pub mod tests {
         let got = navigate(&stopping, &jar, home, Context::SameSite, &stopped);
         assert_eq!(got.err().as_deref(), Some(STOPPED));
         assert_eq!(stopping.table.urls().len(), 1, "nothing asked once stopped");
+    }
+
+    #[test]
+    fn window_cookie_budgets_follow_the_fetch_worker() {
+        let cookies = td_alloc::with_reservation_limit(0, jar);
+        let home = url("https://example.org/");
+        let lines = [("set-cookie".into(), "sid=active".into())];
+        std::thread::spawn(move || {
+            td_alloc::with_reservation_limit(0, || {
+                cookies.keep(&home, &lines);
+                let mut out = cookies.header_buffer().unwrap();
+                cookies.header(&home, Context::SameSite, &mut out);
+                assert_eq!(out.as_str(), "sid=active");
+            });
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn refusing_a_workers_header_still_keeps_its_response_cookie() {
+        let cookies = Cookies::for_window(usize::MAX, 1).unwrap();
+        let at = "https://example.org/";
+        keep(&cookies, at, &["a=1"]);
+        let mut first = cookies.header_buffer().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let table = Table::default().reply(at, 200, &[("set-cookie", "b=2")], b"ok");
+                navigate(&table, &cookies, url(at), Context::SameSite, &going).unwrap();
+                assert_eq!(table.sent(), [(at.into(), "".into())]);
+            });
+        });
+        cookies.header(&url(at), Context::SameSite, &mut first);
+        assert_eq!(first.as_str(), "a=1; b=2");
+    }
+
+    #[test]
+    fn a_worker_with_no_jar_reservations_can_still_send_stored_cookies() {
+        let at = "https://example.org/";
+        // Startup reserves the cookie slots and then the shared jar.
+        for attempts in 0..2 {
+            assert!(matches!(
+                Cookies::for_window(attempts, usize::MAX),
+                Err(td_alloc::BudgetError::Allocation)
+            ));
+        }
+        for (attempts, sent, kept) in [(2, "", ""), (3, "a=1", "a=1"), (4, "a=1", "a=1; b=2")] {
+            let cookies = Cookies::for_window(attempts, usize::MAX).unwrap();
+            keep(&cookies, at, &["a=1"]);
+            let table = Table::default().reply(at, 200, &[("set-cookie", "b=2")], b"ok");
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    navigate(&table, &cookies, url(at), Context::SameSite, &going).unwrap();
+                });
+            });
+            assert_eq!(table.sent(), [(at.into(), sent.into())]);
+            let mut header = cookies.header_buffer().unwrap();
+            cookies.header(&url(at), Context::SameSite, &mut header);
+            assert_eq!(header.as_str(), kept);
+        }
     }
 
     #[test]

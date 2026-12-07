@@ -395,6 +395,14 @@ pub struct Cookies {
 pub type Shared = BudgetShared<Cookies>;
 
 impl Cookies {
+    /// The window owns separate reservation allowances for the session's
+    /// cookies and the headers its fetch workers hold.
+    pub fn for_window(jar_attempts: usize, header_attempts: usize) -> Result<Shared, BudgetError> {
+        let term = Budget::with_reservation_limit(TERM, jar_attempts)?;
+        let headers = Budget::with_reservation_limit(HEADERS, header_attempts)?;
+        Self::shared(&term, &headers)
+    }
+
     /// An empty jar charged to `term`, the caller's (`TERM`), which holds
     /// this too, its headers reserved from `headers` (`HEADERS`); refused
     /// when `term` has not `MAX_TEXT` past them both.
