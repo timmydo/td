@@ -47,11 +47,12 @@ impl Verified {
     }
 }
 
-fn subpath(base: &Path, name: &str) -> Result<PathBuf> {
-    Ok(PathBuf::from(allocation::format(format_args!(
-        "{}/{name}",
-        base.to_str().ok_or("invalid scratch path")?
-    ))?))
+fn subpath(admission: &allocation::Alloc, base: &Path, name: &str) -> Result<PathBuf> {
+    Ok(super::joined_path(
+        admission,
+        base.to_str().ok_or("invalid scratch path")?,
+        name,
+    )?)
 }
 
 fn private_dir(path: &Path) -> io::Result<()> {
@@ -71,7 +72,7 @@ fn new_file(path: &Path, bytes: &[u8]) -> Result<()> {
 // The claim is published in one symlink(2) before the new directory exists.
 // It remains outside the payload until recursive removal succeeds, including
 // after a crash partway through that removal. Never follow the link.
-fn claimed_job(claim: &Path) -> Result<Option<PathBuf>> {
+fn claimed_job(admission: &allocation::Alloc, claim: &Path) -> Result<Option<PathBuf>> {
     let meta = match fs::symlink_metadata(claim) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -94,6 +95,7 @@ fn claimed_job(claim: &Path) -> Result<Option<PathBuf>> {
         return Err("invalid restore scratch claim".into());
     }
     Ok(Some(subpath(
+        admission,
         claim.parent().ok_or("invalid restore claim location")?,
         name,
     )?))
@@ -103,45 +105,39 @@ struct Scratch {
     path: PathBuf,
     claim: PathBuf,
 }
-impl Scratch {
-    fn clean(&self) -> Result<()> {
-        match fs::symlink_metadata(&self.path) {
-            Ok(meta)
-                if meta.is_dir()
-                    && meta.uid() == crate::sys::getuid()
-                    && meta.mode() & 0o777 == 0o700 =>
-            {
-                fs::remove_dir_all(&self.path)?;
-            }
-            Ok(_) => return Err("invalid restore scratch entry".into()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
+fn clean_scratch(path: &Path, claim: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta)
+            if meta.is_dir()
+                && meta.uid() == crate::sys::getuid()
+                && meta.mode() & 0o777 == 0o700 =>
+        {
+            fs::remove_dir_all(path)?;
         }
-        match fs::remove_file(&self.claim) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        Ok(_) => return Err("invalid restore scratch entry".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    match fs::remove_file(claim) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
     }
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = self.clean();
+        let _ = clean_scratch(&self.path, &self.claim);
     }
 }
 
-fn prepare_job(parent: &Path) -> Result<Scratch> {
-    let claim = subpath(parent, CLAIM)?;
-    if let Some(path) = claimed_job(&claim)? {
-        let previous = Scratch {
-            path,
-            claim: subpath(parent, CLAIM)?,
-        };
-        previous.clean()?;
+fn prepare_job(admission: &allocation::Alloc, parent: &Path) -> Result<Scratch> {
+    let claim = subpath(admission, parent, CLAIM)?;
+    if let Some(path) = claimed_job(admission, &claim)? {
+        clean_scratch(&path, &claim)?;
     }
     let nonce = super::install_mta_setup::random_hex(16)?;
-    let name = allocation::format(format_args!("{JOB_PREFIX}{nonce}"))?;
-    let path = subpath(parent, &name)?;
+    let name = allocation::format_in(admission, format_args!("{JOB_PREFIX}{nonce}"))?;
+    let path = subpath(admission, parent, &name)?;
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
         _ => return Err("new restore scratch name is unavailable".into()),
@@ -240,23 +236,24 @@ fn usage(path: &Path, depth: usize, entries: &mut usize) -> Result<u64> {
 }
 
 pub(super) fn verify(
+    admission: &allocation::Alloc,
     archive: &mut File,
     scratch_parent: &Path,
 ) -> std::result::Result<Verified, String> {
-    run(archive, scratch_parent)
-        .map_err(|e| allocation::format(format_args!("{e}")).unwrap_or_default())
+    run(admission, archive, scratch_parent)
+        .map_err(|e| allocation::format_in(admission, format_args!("{e}")).unwrap_or_default())
 }
 
-fn run(archive: &File, parent: &Path) -> Result<Verified> {
+fn run(admission: &allocation::Alloc, archive: &File, parent: &Path) -> Result<Verified> {
     if crate::sys::getuid() == 0 {
         return Err("restore drill requires an unprivileged user".into());
     }
-    let runtime = runtime_from_path()?;
+    let runtime = runtime_from_path(admission)?;
     let lock = File::open(parent)?;
     if !crate::sys::flock_try_exclusive(lock.as_raw_fd())? {
         return Err("restore scratch is busy".into());
     }
-    let job = prepare_job(parent)?;
+    let job = prepare_job(admission, parent)?;
     let ceiling = archive
         .metadata()?
         .len()
@@ -265,9 +262,9 @@ fn run(archive: &File, parent: &Path) -> Result<Verified> {
     if space(parent)? < 2 * GIB + ceiling {
         return Err("insufficient free space for restore drill".into());
     }
-    let work = subpath(&job.path, "work")?;
+    let work = subpath(admission, &job.path, "work")?;
     private_dir(&work)?;
-    let result = subpath(&job.path, "counts")?;
+    let result = subpath(admission, &job.path, "counts")?;
     OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -304,24 +301,43 @@ fn run(archive: &File, parent: &Path) -> Result<Verified> {
     let bytes = buf.get_mut(..size).ok_or("invalid restore result length")?;
     input.read_exact(bytes)?;
     let verified = Verified::parse(std::str::from_utf8(bytes)?)?;
-    job.clean()
+    clean_scratch(&job.path, &job.claim)
         .map_err(|_| "restore verified but scratch cleanup failed")?;
     Ok(verified)
 }
 
-fn runtime_from_path() -> Result<restore_layout::Layout> {
-    Ok(restore_layout::from_path(
-        &std::env::var("PATH")?,
-        std::env::var_os("LD_LIBRARY_PATH").as_deref(),
-    )?)
+fn layout_error(message: String) -> Box<dyn Error> {
+    if message.is_empty() {
+        allocation::Error.into()
+    } else {
+        message.into()
+    }
 }
 
-fn add_bind(binds: &mut Vec<Bind>, from: &Path, to: Option<&str>, writable: bool) -> Result<()> {
-    allocation::push(
+fn runtime_from_path(admission: &allocation::Alloc) -> Result<restore_layout::Layout> {
+    restore_layout::from_path(
+        admission,
+        &std::env::var("PATH")?,
+        std::env::var_os("LD_LIBRARY_PATH").as_deref(),
+    )
+    .map_err(layout_error)
+}
+
+fn add_bind(
+    admission: &allocation::Alloc,
+    binds: &mut Vec<Bind>,
+    from: &Path,
+    to: Option<&str>,
+    writable: bool,
+) -> Result<()> {
+    allocation::push_in(
+        admission,
         binds,
         Bind {
-            src: allocation::string(from.to_str().ok_or("invalid restore bind")?)?,
-            dest: to.map(allocation::string).transpose()?,
+            src: allocation::string_in(admission, from.to_str().ok_or("invalid restore bind")?)?,
+            dest: to
+                .map(|value| allocation::string_in(admission, value))
+                .transpose()?,
             readonly: !writable,
             ro_optional: false,
         },
@@ -329,7 +345,7 @@ fn add_bind(binds: &mut Vec<Bind>, from: &Path, to: Option<&str>, writable: bool
     Ok(())
 }
 
-fn jailed() -> Result<()> {
+fn jailed(admission: &allocation::Alloc) -> Result<()> {
     let uid = crate::sys::getuid();
     let gid = crate::sys::getgid();
     if uid == 0 {
@@ -337,18 +353,18 @@ fn jailed() -> Result<()> {
     }
     let job = std::env::current_dir()?;
     let parent = job.parent().ok_or("invalid restore workspace")?;
-    if claimed_job(&subpath(parent, CLAIM)?)?.as_deref() != Some(&job) {
+    if claimed_job(admission, &subpath(admission, parent, CLAIM)?)?.as_deref() != Some(&job) {
         return Err("restore jail requires a prepared private workspace".into());
     }
     let lock = File::open(job.parent().ok_or("invalid restore workspace")?)?;
     if crate::sys::flock_try_exclusive(lock.as_raw_fd())? {
         return Err("restore jail requires the active supervisor".into());
     }
-    let runtime = runtime_from_path()?;
+    let runtime = runtime_from_path(admission)?;
     let mut binds = Vec::new();
     for path in restore_layout::system_runtime() {
         if path.exists() {
-            add_bind(&mut binds, path, None, false)?;
+            add_bind(admission, &mut binds, path, None, false)?;
         }
     }
     for path in [&runtime.bin, &runtime.lib, &runtime.share]
@@ -359,52 +375,76 @@ fn jailed() -> Result<()> {
             .iter()
             .any(|bind| path.starts_with(Path::new(&bind.src)))
         {
-            add_bind(&mut binds, path, None, false)?;
+            add_bind(admission, &mut binds, path, None, false)?;
         }
     }
-    let passwd = subpath(&job, "passwd")?;
-    let group = subpath(&job, "group")?;
-    new_file(
-        &passwd,
-        allocation::format(format_args!("drill:x:{uid}:{gid}::/tmp:/bin/sh\n"))?.as_bytes(),
-    )?;
-    new_file(
-        &group,
-        allocation::format(format_args!("drill:x:{gid}:\n"))?.as_bytes(),
-    )?;
-    add_bind(&mut binds, &passwd, Some("/etc/passwd"), false)?;
-    add_bind(&mut binds, &group, Some("/etc/group"), false)?;
+    let passwd = subpath(admission, &job, "passwd")?;
+    let group = subpath(admission, &job, "group")?;
+    add_bind(admission, &mut binds, &passwd, Some("/etc/passwd"), false)?;
+    add_bind(admission, &mut binds, &group, Some("/etc/group"), false)?;
     add_bind(
+        admission,
         &mut binds,
         &std::env::current_exe()?,
         Some("/drill-controller"),
         false,
     )?;
-    add_bind(&mut binds, &subpath(&job, "work")?, Some("/work"), true)?;
-    add_bind(&mut binds, &subpath(&job, "counts")?, Some("/counts"), true)?;
+    add_bind(
+        admission,
+        &mut binds,
+        &subpath(admission, &job, "work")?,
+        Some("/work"),
+        true,
+    )?;
+    add_bind(
+        admission,
+        &mut binds,
+        &subpath(admission, &job, "counts")?,
+        Some("/counts"),
+        true,
+    )?;
     let args = [
-        allocation::string("install-td-mta")?,
-        allocation::string("--backup-restore-drill-worker")?,
+        allocation::string_in(admission, "install-td-mta")?,
+        allocation::string_in(admission, "--backup-restore-drill-worker")?,
     ];
     let mut env = Vec::new();
-    let libraries = restore_layout::controller_library_path(runtime.library_path.as_deref())?;
+    let libraries =
+        restore_layout::controller_library_path(admission, runtime.library_path.as_deref())?;
     if !libraries.is_empty() {
-        allocation::push(
+        allocation::push_in(
+            admission,
             &mut env,
-            (allocation::string("LD_LIBRARY_PATH")?, libraries),
+            (
+                allocation::string_in(admission, "LD_LIBRARY_PATH")?,
+                libraries,
+            ),
         )?;
     }
     if let Some(ld) = runtime.library_path {
-        allocation::push(
+        allocation::push_in(
+            admission,
             &mut env,
-            (allocation::string("TD_MTA_DRILL_PG_LIBRARIES")?, ld),
+            (
+                allocation::string_in(admission, "TD_MTA_DRILL_PG_LIBRARIES")?,
+                ld,
+            ),
         )?;
     }
+    let tmp = [allocation::string_in(admission, "/tmp")?];
+    let mut passwd_line = [0; 64];
+    let mut group_line = [0; 32];
+    let passwd_text = allocation::format_into(
+        &mut passwd_line,
+        format_args!("drill:x:{uid}:{gid}::/tmp:/bin/sh\n"),
+    )?;
+    let group_text = allocation::format_into(&mut group_line, format_args!("drill:x:{gid}:\n"))?;
+    new_file(&passwd, passwd_text.as_bytes())?;
+    new_file(&group, group_text.as_bytes())?;
     if !sandbox::host_shell(
         "/drill-controller",
         &args,
         &binds,
-        &[allocation::string("/tmp")?],
+        &tmp,
         runtime
             .bin
             .to_str()
@@ -432,8 +472,8 @@ fn finish(result: Result<()>) -> ExitCode {
         }
     }
 }
-pub(super) fn jail() -> ExitCode {
-    finish(jailed())
+pub(super) fn jail(admission: &allocation::Alloc) -> ExitCode {
+    finish(jailed(admission))
 }
 pub(super) fn worker() -> ExitCode {
     finish(database::run())
@@ -442,22 +482,91 @@ pub(super) fn worker() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static UNLIMITED: allocation::Alloc = allocation::Alloc::UNLIMITED;
     #[test]
     fn scratch_reclaims_partial_cleanup_and_dangling_registration() {
         let tmp = crate::test_temp::TempDir::new("restore-abandoned").unwrap();
-        let first = prepare_job(tmp.path()).unwrap();
+        let first = allocation::with_reservation_limit(0, || {
+            (0..32)
+                .find_map(
+                    |n| match prepare_job(&allocation::Alloc::new(n), tmp.path()) {
+                        Ok(job) => {
+                            assert_ne!(n, 0);
+                            Some(job)
+                        }
+                        Err(e) => {
+                            assert!(
+                                e.is::<allocation::Error>() || e.is::<allocation::FormatError>()
+                            );
+                            assert!(fs::read_dir(tmp.path()).unwrap().next().is_none());
+                            None
+                        }
+                    },
+                )
+                .unwrap()
+        });
         let stale = first.path.clone();
         fs::create_dir(stale.join("pgdata")).unwrap();
         fs::write(stale.join("pgdata/leftover"), b"data").unwrap();
         std::mem::forget(first);
-        let second = prepare_job(tmp.path()).unwrap();
+        let second = prepare_job(&UNLIMITED, tmp.path()).unwrap();
         assert!(!stale.exists());
         // An abrupt exit after the tree disappears but before unlinking the claim.
         fs::remove_dir(&second.path).unwrap();
         std::mem::forget(second);
-        let third = prepare_job(tmp.path()).unwrap();
+        let third = prepare_job(&UNLIMITED, tmp.path()).unwrap();
         drop(third);
         assert!(fs::read_dir(tmp.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn binds_and_abandoned_scratch_respect_the_operation_allowance() {
+        allocation::with_reservation_limit(0, || {
+            let mut binds = Vec::new();
+            for limit in 0..=3 {
+                let result = add_bind(
+                    &allocation::Alloc::new(limit),
+                    &mut binds,
+                    Path::new("/source"),
+                    Some("/target"),
+                    false,
+                );
+                if limit < 3 {
+                    assert!(result.is_err());
+                    assert!(binds.is_empty());
+                } else {
+                    result.unwrap();
+                    assert_eq!(binds.len(), 1);
+                }
+            }
+            for limit in 0..32 {
+                let tmp = crate::test_temp::TempDir::new("restore-abandoned-refusal").unwrap();
+                let first = prepare_job(&UNLIMITED, tmp.path()).unwrap();
+                let stale = first.path.clone();
+                std::mem::forget(first);
+                match prepare_job(&allocation::Alloc::new(limit), tmp.path()) {
+                    Err(e) if stale.exists() => {
+                        assert!(e.is::<allocation::Error>() || e.is::<allocation::FormatError>());
+                        assert_eq!(
+                            fs::read_link(tmp.join(CLAIM)).unwrap(),
+                            Path::new(stale.file_name().unwrap())
+                        );
+                    }
+                    Err(e) => {
+                        assert!(e.is::<allocation::Error>() || e.is::<allocation::FormatError>());
+                        assert!(fs::read_dir(tmp.path()).unwrap().next().is_none());
+                    }
+                    Ok(job) => {
+                        assert_ne!(limit, 0);
+                        assert!(!stale.exists());
+                        drop(job);
+                        assert!(fs::read_dir(tmp.path()).unwrap().next().is_none());
+                        return;
+                    }
+                }
+            }
+            panic!("no allowance reclaimed the abandoned job");
+        });
     }
 
     #[test]
@@ -467,14 +576,14 @@ mod tests {
         private_dir(&unrelated).unwrap();
         let keep = unrelated.join("unknown");
         fs::write(&keep, b"keep").unwrap();
-        drop(prepare_job(tmp.path()).unwrap());
+        drop(prepare_job(&UNLIMITED, tmp.path()).unwrap());
         let claim = tmp.join(CLAIM);
         fs::write(&claim, b"operator file").unwrap();
-        assert!(prepare_job(tmp.path()).is_err());
+        assert!(prepare_job(&UNLIMITED, tmp.path()).is_err());
         assert_eq!(fs::read(&claim).unwrap(), b"operator file");
         fs::remove_file(&claim).unwrap();
         std::os::unix::fs::symlink("../unsafe", &claim).unwrap();
-        assert!(prepare_job(tmp.path()).is_err());
+        assert!(prepare_job(&UNLIMITED, tmp.path()).is_err());
         assert_eq!(fs::read(&keep).unwrap(), b"keep");
     }
 }

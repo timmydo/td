@@ -8,6 +8,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use td_engine::allocation;
 
 #[path = "install_mta_backup/drill.rs"]
 mod drill;
@@ -636,9 +637,14 @@ fn receiver_initialized(dir: &Path) -> Result<bool> {
 }
 
 // Readiness observes the receipt and file length; it does not verify contents.
-fn receipt_created(input: &str, archive: &Archive, receiver: bool) -> Result<u64> {
+fn receipt_created(
+    admission: &allocation::Alloc,
+    input: &str,
+    archive: &Archive,
+    receiver: bool,
+) -> Result<u64> {
     if receiver {
-        let receipt = drill::parse_receipt(input.as_bytes())?;
+        let receipt = drill::parse_receipt(admission, input.as_bytes())?;
         receipt.matches_archive(archive, receiver)?;
         return Ok(receipt.created);
     }
@@ -698,14 +704,22 @@ fn status_options(args: &[String]) -> Result<(PathBuf, u64)> {
     ))
 }
 
-fn backup_status(destination: &Path, maximum_age: u64) -> Result<bool> {
+fn backup_status(
+    admission: &allocation::Alloc,
+    destination: &Path,
+    maximum_age: u64,
+) -> Result<bool> {
     drill::private_directory(destination)?;
-    observe_backup_status(destination, maximum_age)
+    observe_backup_status(admission, destination, maximum_age)
 }
 
 // td-mta-deploy's early retirement judges the newest archive by these
 // rules too (activation_retire_backup.rs); change both together.
-fn observe_backup_status(destination: &Path, maximum_age: u64) -> Result<bool> {
+fn observe_backup_status(
+    admission: &allocation::Alloc,
+    destination: &Path,
+    maximum_age: u64,
+) -> Result<bool> {
     let (archives, total, _) = inventory(destination)?;
     let receiver = receiver_initialized(destination)?;
     let now = SystemTime::now()
@@ -722,7 +736,7 @@ fn observe_backup_status(destination: &Path, maximum_age: u64) -> Result<bool> {
                 65536,
             )?;
             let input = std::str::from_utf8(&bytes).map_err(|_| "invalid receipt encoding")?;
-            let stamp = receipt_created(input, archive, receiver)?;
+            let stamp = receipt_created(admission, input, archive, receiver)?;
             created = Json::Num(stamp.to_string());
             if let Some(seconds) = now.checked_sub(stamp) {
                 age = Json::Num(seconds.to_string());
@@ -748,16 +762,21 @@ fn observe_backup_status(destination: &Path, maximum_age: u64) -> Result<bool> {
     Ok(health == "ready")
 }
 
-pub(super) fn status(args: &[String]) -> ExitCode {
+pub(super) fn status(admission: &allocation::Alloc, args: &[String]) -> ExitCode {
     if args == ["--help"] {
         println!("Usage: ./install-td-mta --backup-status --destination PATH [--maximum-age-seconds N]\n\nRead-only receipt/age check; defaults to 172800 seconds (two days).\nExits 1 unless a recent completed archive and matching receipt exist,\nwith no retained tool failure diagnostic. Does not hash or restore archives.");
         return ExitCode::SUCCESS;
     }
-    match status_options(args).and_then(|(destination, age)| backup_status(&destination, age)) {
+    match status_options(args)
+        .and_then(|(destination, age)| backup_status(admission, &destination, age))
+    {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {
-            eprintln!("install-td-mta backup status: {e}");
+            eprintln!(
+                "install-td-mta backup status: {}",
+                crate::install_mta::error_text(&e)
+            );
             ExitCode::FAILURE
         }
     }
@@ -766,6 +785,7 @@ pub(super) fn status(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static UNLIMITED: allocation::Alloc = allocation::Alloc::UNLIMITED;
 
     #[test]
     fn options_require_headroom_and_bounded_retention() {
@@ -1001,8 +1021,11 @@ mod tests {
             bytes: 12,
         };
         let receipt = r#"{"schema":1,"created_unix_seconds":100,"bytes":12,"archive":"/private/backup-9999-1.dump"}"#;
-        assert_eq!(receipt_created(receipt, &archive, false).unwrap(), 100);
-        assert!(receipt_created(receipt, &archive, true).is_err());
+        assert_eq!(
+            receipt_created(&UNLIMITED, receipt, &archive, false).unwrap(),
+            100
+        );
+        assert!(receipt_created(&UNLIMITED, receipt, &archive, true).is_err());
         assert_eq!(freshness(100, 200, 100, false), "ready");
         assert_eq!(freshness(100, 201, 100, false), "stale");
         assert_eq!(freshness(100, 99, 100, false), "future");
@@ -1016,7 +1039,7 @@ mod tests {
                 "\"created_unix_seconds\":-1",
             ),
         ] {
-            assert!(receipt_created(&bad, &archive, false).is_err());
+            assert!(receipt_created(&UNLIMITED, &bad, &archive, false).is_err());
         }
     }
 

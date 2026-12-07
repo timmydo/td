@@ -15,48 +15,55 @@ const MAGIC: &[u8] = b"td-mta-backup-v1\n";
 const RECEIPT_LIMIT: u32 = 65536;
 const RETAIN: usize = 2;
 
-fn io_error(error: io::Error) -> String {
-    allocation::format(format_args!("{error}")).unwrap_or_default()
+fn io_error(admission: &allocation::Alloc, error: io::Error) -> String {
+    allocation::format_in(admission, format_args!("{error}")).unwrap_or_default()
 }
 
-fn entry(dir: &Path, name: &str) -> Result<PathBuf> {
-    Ok(PathBuf::from(
-        allocation::format(format_args!("{}/{name}", super::text(dir)?))
-            .map_err(|_| "backup path allocation")?,
-    ))
+fn entry(admission: &allocation::Alloc, dir: &Path, name: &str) -> Result<PathBuf> {
+    crate::install_mta::joined_path(admission, super::text(dir)?, name).map_err(|_| String::new())
 }
 
-fn export<W: Write>(dir: &Path, mut out: W) -> Result<()> {
-    let mut backup = drill::latest_for_copy(dir)?;
+fn export<W: Write>(admission: &allocation::Alloc, dir: &Path, mut out: W) -> Result<()> {
+    let mut backup = drill::latest_for_copy(admission, dir)?;
     let len = u32::try_from(backup.receipt.len()).map_err(|_| "backup receipt exceeds limit")?;
     out.write_all(MAGIC)
         .and_then(|_| out.write_all(&len.to_be_bytes()))
         .and_then(|_| out.write_all(&backup.receipt))
-        .map_err(io_error)?;
-    if io::copy(&mut backup.file, &mut out).map_err(io_error)? != backup.metadata.bytes {
+        .map_err(|e| io_error(admission, e))?;
+    if io::copy(&mut backup.file, &mut out).map_err(|e| io_error(admission, e))?
+        != backup.metadata.bytes
+    {
         return Err("archive length changed during export".into());
     }
-    out.flush().map_err(io_error)
+    out.flush().map_err(|e| io_error(admission, e))
 }
 
-fn header(input: &mut impl Read) -> Result<Vec<u8>> {
+fn header(admission: &allocation::Alloc, input: &mut impl Read) -> Result<Vec<u8>> {
     let mut magic = [0; MAGIC.len()];
-    input.read_exact(&mut magic).map_err(io_error)?;
+    input
+        .read_exact(&mut magic)
+        .map_err(|e| io_error(admission, e))?;
     if magic != MAGIC {
         return Err("invalid backup stream".into());
     }
     let mut size = [0; 4];
-    input.read_exact(&mut size).map_err(io_error)?;
+    input
+        .read_exact(&mut size)
+        .map_err(|e| io_error(admission, e))?;
     let len = u32::from_be_bytes(size);
     if !(1..=RECEIPT_LIMIT).contains(&len) {
         return Err("invalid backup receipt size".into());
     }
-    let mut data = allocation::filled(len as usize, 0u8).map_err(|_| "receipt allocation")?;
-    input.read_exact(&mut data).map_err(io_error)?;
+    let mut data =
+        allocation::filled_vec(admission, len as usize, 0u8).map_err(|_| String::new())?;
+    input
+        .read_exact(&mut data)
+        .map_err(|e| io_error(admission, e))?;
     Ok(data)
 }
 
 fn copy_verified(
+    admission: &allocation::Alloc,
     mut input: impl Read,
     mut out: impl Write,
     meta: &drill::ScheduledReceipt,
@@ -67,12 +74,14 @@ fn copy_verified(
     while remaining > 0 {
         let count = remaining.min(CHUNK as u64) as usize;
         let chunk = buf.get_mut(..count).ok_or("invalid backup chunk size")?;
-        input.read_exact(chunk).map_err(io_error)?;
-        out.write_all(chunk).map_err(io_error)?;
+        input
+            .read_exact(chunk)
+            .map_err(|e| io_error(admission, e))?;
+        out.write_all(chunk).map_err(|e| io_error(admission, e))?;
         hash.update(chunk);
         remaining -= count as u64;
     }
-    if input.read(&mut [0]).map_err(io_error)? != 0
+    if input.read(&mut [0]).map_err(|e| io_error(admission, e))? != 0
         || sha256::to_base16(&hash.finalize()) != meta.sha256
     {
         return Err("backup stream differs from source receipt".into());
@@ -80,18 +89,20 @@ fn copy_verified(
     Ok(())
 }
 
-fn sync_dir(dir: &Path) -> Result<()> {
-    File::open(dir).and_then(|f| f.sync_all()).map_err(io_error)
+fn sync_dir(admission: &allocation::Alloc, dir: &Path) -> Result<()> {
+    File::open(dir)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| io_error(admission, e))
 }
 
 // Only a directory initialized by this receiver can be rotated. Never adopt a
 // production backup destination or prune an unrelated collection of archives.
-fn can_initialize(dir: &Path) -> Result<bool> {
+fn can_initialize(admission: &allocation::Alloc, dir: &Path) -> Result<bool> {
     if super::receiver_initialized(dir)? {
         return Ok(false);
     }
-    for item in fs::read_dir(dir).map_err(io_error)? {
-        if item.map_err(io_error)?.file_name() != "lock" {
+    for item in fs::read_dir(dir).map_err(|e| io_error(admission, e))? {
+        if item.map_err(|e| io_error(admission, e))?.file_name() != "lock" {
             return Err("initialize off-host copies in an empty private directory".into());
         }
     }
@@ -99,20 +110,22 @@ fn can_initialize(dir: &Path) -> Result<bool> {
 }
 
 fn receive(
+    admission: &allocation::Alloc,
     dir: &Path,
     ceiling: u64,
     mut input: impl Read,
     finish: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let receipt = header(&mut input)?;
-    let meta = drill::parse_receipt(&receipt)?;
+    let receipt = header(admission, &mut input)?;
+    let meta = drill::parse_receipt(admission, &receipt)?;
     if meta.bytes > ceiling {
         return Err("incoming backup exceeds configured ceiling".into());
     }
-    receive_record(dir, ceiling, input, &receipt, &meta, finish)
+    receive_record(admission, dir, ceiling, input, &receipt, &meta, finish)
 }
 
 fn receive_record(
+    admission: &allocation::Alloc,
     dir: &Path,
     ceiling: u64,
     input: impl Read,
@@ -120,13 +133,15 @@ fn receive_record(
     meta: &drill::ScheduledReceipt,
     finish: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    can_initialize(dir)?;
+    can_initialize(admission, dir)?;
+    let marker = entry(admission, dir, super::RECEIVER_MARKER)?;
+    let target = entry(admission, dir, &meta.name)?;
     let _lock = destination_lock(dir)?;
-    if can_initialize(dir)? {
-        private_file(&entry(dir, super::RECEIVER_MARKER)?)?
+    if can_initialize(admission, dir)? {
+        private_file(&marker)?
             .sync_all()
-            .map_err(io_error)?;
-        sync_dir(dir)?;
+            .map_err(|e| io_error(admission, e))?;
+        sync_dir(admission, dir)?;
     }
     cleanup_interrupted(dir)?;
     // Keep two generations; allow a third during the verified transfer. A bad
@@ -142,7 +157,6 @@ fn receive_record(
             .ok_or("archive size overflow")
     })?;
     let max_total = retained.saturating_add(ceiling + 4 * u64::from(RECEIPT_LIMIT));
-    let target = entry(dir, &meta.name)?;
     if let Some(last) = archives.last() {
         if meta.sequence < last.stamp {
             return Err("source backup is older than the recovery copy".into());
@@ -155,14 +169,14 @@ fn receive_record(
             if target != last.path
                 || meta.bytes != last.bytes
                 || receipt != original
-                || sha256::sha256_file(&target).map_err(io_error)? != meta.sha256
+                || sha256::sha256_file(&target).map_err(|e| io_error(admission, e))? != meta.sha256
             {
                 return Err("conflicting existing recovery copy".into());
             }
-            copy_verified(input, io::sink(), meta)?;
+            copy_verified(admission, input, io::sink(), meta)?;
             finish()?;
             prune(dir, 0, max_total, RETAIN)?;
-            return sync_dir(dir);
+            return sync_dir(admission, dir);
         }
     }
     if used
@@ -174,23 +188,23 @@ fn receive_record(
         return Err("off-host recovery directory has insufficient capacity".into());
     }
     let mut staged = Temporary::create(target.with_extension("partial"))?;
-    copy_verified(input, &mut staged.file, meta)?;
+    copy_verified(admission, input, &mut staged.file, meta)?;
     finish()?;
-    staged.file.sync_all().map_err(io_error)?;
+    staged.file.sync_all().map_err(|e| io_error(admission, e))?;
     let mut record = Temporary::create(target.with_extension("json"))?;
     record
         .file
         .write_all(receipt)
         .and_then(|_| record.file.sync_all())
-        .map_err(io_error)?;
+        .map_err(|e| io_error(admission, e))?;
     // Make the receipt durable before its matching .dump becomes discoverable.
-    sync_dir(dir)?;
-    fs::hard_link(&staged.path, &target).map_err(io_error)?;
+    sync_dir(admission, dir)?;
+    fs::hard_link(&staged.path, &target).map_err(|e| io_error(admission, e))?;
     record.retained = true;
-    sync_dir(dir)?;
+    sync_dir(admission, dir)?;
     drop(staged);
     prune(dir, 0, max_total, RETAIN)?;
-    sync_dir(dir)
+    sync_dir(admission, dir)
 }
 
 pub(in crate::install_mta) fn valid_host(host: &str) -> bool {
@@ -231,7 +245,7 @@ impl Read for TimedStream {
     }
 }
 
-fn pull(dir: &Path, host: &str, ceiling: u64) -> Result<()> {
+fn pull(admission: &allocation::Alloc, dir: &Path, host: &str, ceiling: u64) -> Result<()> {
     let mut command = Command::new("ssh");
     command.args([
         "-nT",
@@ -249,20 +263,33 @@ fn pull(dir: &Path, host: &str, ceiling: u64) -> Result<()> {
         host,
         "td-mta-backup-export",
     ]);
-    pull_from(dir, ceiling, command, Duration::from_secs(30 * 60))
+    pull_from(
+        admission,
+        dir,
+        ceiling,
+        command,
+        Duration::from_secs(30 * 60),
+    )
 }
 
-fn pull_from(dir: &Path, ceiling: u64, mut command: Command, timeout: Duration) -> Result<()> {
-    let (reader, writer) = UnixStream::pair().map_err(io_error)?;
+fn pull_from(
+    admission: &allocation::Alloc,
+    dir: &Path,
+    ceiling: u64,
+    mut command: Command,
+    timeout: Duration,
+) -> Result<()> {
+    let (reader, writer) = UnixStream::pair().map_err(|e| io_error(admission, e))?;
     let until = Instant::now() + timeout;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::from(OwnedFd::from(writer)))
         .stderr(Stdio::null());
     crate::sandbox::die_with_parent(&mut command);
-    let mut ssh = Ssh(command.spawn().map_err(io_error)?);
+    let mut ssh = Ssh(command.spawn().map_err(|e| io_error(admission, e))?);
     drop(command);
     receive(
+        admission,
         dir,
         ceiling,
         TimedStream {
@@ -270,7 +297,7 @@ fn pull_from(dir: &Path, ceiling: u64, mut command: Command, timeout: Duration) 
             until,
         },
         || loop {
-            if let Some(status) = ssh.0.try_wait().map_err(io_error)? {
+            if let Some(status) = ssh.0.try_wait().map_err(|e| io_error(admission, e))? {
                 return if status.success() {
                     Ok(())
                 } else {
@@ -285,7 +312,11 @@ fn pull_from(dir: &Path, ceiling: u64, mut command: Command, timeout: Duration) 
     )
 }
 
-pub(in crate::install_mta) fn run(op: &str, args: &[String]) -> ExitCode {
+pub(in crate::install_mta) fn run(
+    admission: &allocation::Alloc,
+    op: &str,
+    args: &[String],
+) -> ExitCode {
     if args == ["--help"] {
         match op {
             "--export-latest-backup" => println!("--export-latest-backup --destination PATH\nWrite the newest verified receipt and dump to stdout. Protect this secret-bearing stream."),
@@ -323,21 +354,21 @@ pub(in crate::install_mta) fn run(op: &str, args: &[String]) -> ExitCode {
             if io::stdout().is_terminal() {
                 return Err("refusing to send a backup to a terminal".into());
             }
-            export(&path, io::stdout().lock())
+            export(admission, &path, io::stdout().lock())
         } else {
             drill::private_directory(&path)?;
             let ceiling = limit.unwrap_or(GIB);
             if op == "--pull-backup" {
-                pull(&path, host.ok_or("missing --host")?, ceiling)
+                pull(admission, &path, host.ok_or("missing --host")?, ceiling)
             } else {
-                receive(&path, ceiling, io::stdin().lock(), || Ok(()))
+                receive(admission, &path, ceiling, io::stdin().lock(), || Ok(()))
             }
         }
     })();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("backup transfer: {err}");
+            eprintln!("backup transfer: {}", crate::install_mta::error_text(&err));
             ExitCode::FAILURE
         }
     }
@@ -346,6 +377,7 @@ pub(in crate::install_mta) fn run(op: &str, args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static UNLIMITED: allocation::Alloc = allocation::Alloc::UNLIMITED;
     use crate::test_temp::TempDir;
     use td_engine::sha256::hex_digest;
 
@@ -377,9 +409,9 @@ mod tests {
         let second = stream(2, b"two");
         let third = stream(3, b"three");
         for good in [&first, &second, &second] {
-            receive(dir, 100, good.as_slice(), || Ok(())).unwrap();
+            receive(&UNLIMITED, dir, 100, good.as_slice(), || Ok(())).unwrap();
         }
-        assert!(receive(dir, 100, third.as_slice(), || Err(
+        assert!(receive(&UNLIMITED, dir, 100, third.as_slice(), || Err(
             "SSH exited unsuccessfully".into()
         ))
         .is_err());
@@ -393,17 +425,48 @@ mod tests {
             stream(2, b"wrong"),
             first.clone(),
         ] {
-            assert!(receive(dir, 100, bad.as_slice(), || Ok(())).is_err());
+            assert!(receive(&UNLIMITED, dir, 100, bad.as_slice(), || Ok(())).is_err());
             assert_eq!(inventory(dir).unwrap().0.len(), 2);
             assert!(!dir.join("backup-3-1.json").exists());
         }
-        assert!(receive(dir, 4, third.as_slice(), || Ok(())).is_err());
+        assert!(receive(&UNLIMITED, dir, 4, third.as_slice(), || Ok(())).is_err());
         assert_eq!(fs::read(dir.join("backup-1-1.dump")).unwrap(), b"one");
-        receive(dir, 100, third.as_slice(), || Ok(())).unwrap();
+        receive(&UNLIMITED, dir, 100, third.as_slice(), || Ok(())).unwrap();
         assert!(!dir.join("backup-1-1.dump").exists());
         assert_eq!(fs::read(dir.join("backup-3-1.dump")).unwrap(), b"three");
-        let original = header(&mut third.as_slice()).unwrap();
+        let original = header(&UNLIMITED, &mut third.as_slice()).unwrap();
         assert_eq!(fs::read(dir.join("backup-3-1.json")).unwrap(), original);
+    }
+
+    #[test]
+    fn receiving_with_a_finite_allowance_only_publishes_a_complete_generation() {
+        let data = stream(1, b"backup");
+        let mut complete = false;
+        for limit in 0..32 {
+            let tmp = TempDir::new("backup-receiver-allowance").unwrap();
+            let dir = tmp.path();
+            let result = allocation::with_reservation_limit(0, || {
+                receive(
+                    &allocation::Alloc::new(limit),
+                    dir,
+                    100,
+                    data.as_slice(),
+                    || Ok(()),
+                )
+            });
+            if let Err(error) = result {
+                assert!(error.is_empty());
+                assert!(!dir.join(super::super::RECEIVER_MARKER).exists());
+                assert!(fs::read_dir(dir).unwrap().next().is_none());
+                continue;
+            }
+            assert_ne!(limit, 0);
+            assert_eq!(fs::read(dir.join("backup-1-1.dump")).unwrap(), b"backup");
+            assert!(dir.join("backup-1-1.json").is_file());
+            complete = true;
+            break;
+        }
+        assert!(complete);
     }
 
     #[test]
@@ -411,8 +474,8 @@ mod tests {
         let tmp = TempDir::new("backup-smaller-limit").unwrap();
         let dir = tmp.path();
         let old = stream(1, &vec![0; 300_000]);
-        receive(dir, 300_000, old.as_slice(), || Ok(())).unwrap();
-        receive(dir, 1, stream(2, b"x").as_slice(), || Ok(())).unwrap();
+        receive(&UNLIMITED, dir, 300_000, old.as_slice(), || Ok(())).unwrap();
+        receive(&UNLIMITED, dir, 1, stream(2, b"x").as_slice(), || Ok(())).unwrap();
         // A locally truncated retained generation still occupies a rotation
         // slot; the next verified generation must be able to replace it.
         File::options()
@@ -420,7 +483,7 @@ mod tests {
             .truncate(true)
             .open(dir.join("backup-1-1.dump"))
             .unwrap();
-        receive(dir, 1, stream(3, b"x").as_slice(), || Ok(())).unwrap();
+        receive(&UNLIMITED, dir, 1, stream(3, b"x").as_slice(), || Ok(())).unwrap();
         assert!(!dir.join("backup-1-1.dump").exists());
         assert_eq!(inventory(dir).unwrap().0.len(), 2);
     }
@@ -438,10 +501,18 @@ mod tests {
             cmd
         };
         let limit = Duration::from_secs(5);
-        pull_from(&dest, 100, command(r#"exec cat "$1""#), limit).unwrap();
+        pull_from(&UNLIMITED, &dest, 100, command(r#"exec cat "$1""#), limit).unwrap();
         fs::write(&source, stream(2, b"second")).unwrap();
-        assert!(pull_from(&dest, 100, command(r#"cat "$1"; exit 7"#), limit).is_err());
         assert!(pull_from(
+            &UNLIMITED,
+            &dest,
+            100,
+            command(r#"cat "$1"; exit 7"#),
+            limit
+        )
+        .is_err());
+        assert!(pull_from(
+            &UNLIMITED,
             &dest,
             100,
             command("exec sleep 10"),
@@ -457,7 +528,14 @@ mod tests {
         let tmp = TempDir::new("backup-no-adopt").unwrap();
         let prior = tmp.path().join("backup-1-3.dump");
         private_file(&prior).unwrap().write_all(b"keep").unwrap();
-        assert!(receive(tmp.path(), 100, stream(4, b"new").as_slice(), || Ok(())).is_err());
+        assert!(receive(
+            &UNLIMITED,
+            tmp.path(),
+            100,
+            stream(4, b"new").as_slice(),
+            || Ok(())
+        )
+        .is_err());
         assert_eq!(fs::read(&prior).unwrap(), b"keep");
         assert!(!tmp.path().join(super::super::RECEIVER_MARKER).exists());
     }

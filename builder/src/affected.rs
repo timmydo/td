@@ -3500,7 +3500,7 @@ pub(crate) fn gate_crates_cli(args: &[String]) -> ExitCode {
             }
             match crate::crypto_build::run(&root, action, manifest) {
                 Ok(()) => ExitCode::SUCCESS,
-                Err(e) => fail(&e),
+                Err(e) => fail(crate::install_mta::error_text(&e)),
             }
         }
         [op, flag, archive] if op == "crypto-musl-notice" && flag == "--archive" => {

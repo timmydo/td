@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use td_engine::allocation;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -59,7 +60,9 @@ impl Drop for Child {
 }
 
 pub(crate) fn run(root: &Path, action: &str, manifest: &str) -> Result<()> {
-    run_inner(root, action, manifest).map(|_| ())
+    let policy = allocation::Alloc::UNLIMITED;
+    let admission = &policy;
+    run_inner(admission, root, action, manifest).map(|_| ())
 }
 
 pub(crate) struct Release {
@@ -68,12 +71,17 @@ pub(crate) struct Release {
     pub(crate) receipt: String,
 }
 
-pub(crate) fn release(root: &Path) -> Result<Release> {
-    run_inner(root, "build", "td-mta/Cargo.toml")?
+pub(crate) fn release(admission: &allocation::Alloc, root: &Path) -> Result<Release> {
+    run_inner(admission, root, "build", "td-mta/Cargo.toml")?
         .ok_or("release build returned no executable".into())
 }
 
-fn run_inner(root: &Path, action: &str, manifest: &str) -> Result<Option<Release>> {
+fn run_inner(
+    admission: &allocation::Alloc,
+    root: &Path,
+    action: &str,
+    manifest: &str,
+) -> Result<Option<Release>> {
     let postgres = action == crate::integration::POSTGRES;
     if !(matches!(action, "test" | "clippy" | "build" | "perf")
         || postgres && manifest == "td-mta/Cargo.toml")
@@ -125,9 +133,12 @@ fn run_inner(root: &Path, action: &str, manifest: &str) -> Result<Option<Release
         let extra = if postgres { BACKUP_TOOLS } else { &[] };
         if postgres {
             // The native restore fixture clears Cargo's test library path.
-            let layout = crate::install_mta::restore_layout::from_path(&path, None)?;
-            path = td_engine::allocation::format(format_args!("{}:{path}", layout.bin.display()))
-                .map_err(|_| String::new())?;
+            let layout = crate::install_mta::restore_layout::from_path(admission, &path, None)?;
+            path = td_engine::allocation::format_in(
+                admission,
+                format_args!("{}:{path}", layout.bin.display()),
+            )
+            .map_err(|_| String::new())?;
         }
         postgres_bin(&path, extra)?;
     }
@@ -289,9 +300,11 @@ fn run_inner(root: &Path, action: &str, manifest: &str) -> Result<Option<Release
             let fetch_target = target
                 .to_str()
                 .ok_or("crypto fixture target must be UTF-8")?;
-            let fetch_target =
-                td_engine::allocation::format(format_args!("{fetch_target}/net-fixture"))
-                    .map_err(|_| String::new())?;
+            let fetch_target = td_engine::allocation::format_in(
+                admission,
+                format_args!("{fetch_target}/net-fixture"),
+            )
+            .map_err(|_| String::new())?;
             fetch.env("CARGO_TARGET_DIR", fetch_target);
             if inbox_perf {
                 fetch.arg("--release");
@@ -518,6 +531,7 @@ fn fixture_executable(
 #[cfg(test)]
 mod tests {
     use super::*;
+    static UNLIMITED: allocation::Alloc = allocation::Alloc::UNLIMITED;
 
     /// Refused before validation reads the root, so no checkout is needed.
     #[test]
@@ -526,41 +540,52 @@ mod tests {
         let actions =
             Some("crypto-cargo accepts only test, clippy, build, perf or postgres-integration");
         assert_eq!(
-            run_inner(root, crate::integration::POSTGRES, "td-crypto/Cargo.toml")
-                .err()
-                .as_deref(),
+            run_inner(
+                &UNLIMITED,
+                root,
+                crate::integration::POSTGRES,
+                "td-crypto/Cargo.toml"
+            )
+            .err()
+            .as_deref(),
             actions
         );
-        let mail = run_inner(root, crate::integration::POSTGRES, "td-mta/Cargo.toml").err();
+        let mail = run_inner(
+            &UNLIMITED,
+            root,
+            crate::integration::POSTGRES,
+            "td-mta/Cargo.toml",
+        )
+        .err();
         assert!(mail.is_some());
         assert_ne!(mail.as_deref(), actions);
         // td-crypto passes the perf gate and fails only at validation.
-        let crypto = run_inner(root, "perf", "td-crypto/Cargo.toml").err();
+        let crypto = run_inner(&UNLIMITED, root, "perf", "td-crypto/Cargo.toml").err();
         assert!(crypto.is_some());
         assert_ne!(
             crypto.as_deref(),
             Some("crypto-cargo perf measures only td-mta and td-crypto")
         );
         assert_eq!(
-            run_inner(root, "perf", "td-tls-provider/Cargo.toml")
+            run_inner(&UNLIMITED, root, "perf", "td-tls-provider/Cargo.toml")
                 .err()
                 .as_deref(),
             Some("crypto-cargo perf measures only td-mta and td-crypto")
         );
         assert_eq!(
-            run_inner(root, "leakage", "td-crypto/Cargo.toml")
+            run_inner(&UNLIMITED, root, "leakage", "td-crypto/Cargo.toml")
                 .err()
                 .as_deref(),
             actions
         );
         assert_eq!(
-            run_inner(root, "test", "td-primitives/Cargo.toml")
+            run_inner(&UNLIMITED, root, "test", "td-primitives/Cargo.toml")
                 .err()
                 .as_deref(),
             Some("manifest has no crypto admission")
         );
         assert_eq!(
-            run_inner(root, "bench", "td-mta/Cargo.toml")
+            run_inner(&UNLIMITED, root, "bench", "td-mta/Cargo.toml")
                 .err()
                 .as_deref(),
             actions

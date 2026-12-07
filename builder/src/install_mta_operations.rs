@@ -87,16 +87,18 @@ struct PostgresTools {
     library: Option<PathBuf>,
 }
 impl PostgresTools {
-    fn environment(&self) -> Result<Vec<String>> {
-        let mut env = Vec::new();
+    fn environment(&self, admission: &allocation::Alloc) -> Result<Vec<String>> {
+        let mut env =
+            allocation::with_capacity_in(admission, 1 + usize::from(self.library.is_some()))
+                .map_err(|_| String::new())?;
         for (key, dir) in [
             ("PATH", Some(&self.bin)),
             ("LD_LIBRARY_PATH", self.library.as_ref()),
         ] {
             if let Some(dir) = dir {
-                let entry = allocation::format(format_args!("{key}={}", text(dir)?))
+                let entry = allocation::format_in(admission, format_args!("{key}={}", text(dir)?))
                     .map_err(|_| String::new())?;
-                allocation::push(&mut env, entry).map_err(|_| String::new())?;
+                allocation::push_in(admission, &mut env, entry).map_err(|_| String::new())?;
             }
         }
         Ok(env)
@@ -110,7 +112,7 @@ struct Backup {
     bounds: Option<Bounds>,
 }
 
-fn options(args: &[String], home: &str) -> Result<Options> {
+fn options(admission: &allocation::Alloc, args: &[String], home: &str) -> Result<Options> {
     let mut values = BTreeMap::new();
     let mut mail = Vec::new();
     let mut certificates = Vec::new();
@@ -267,7 +269,7 @@ fn options(args: &[String], home: &str) -> Result<Options> {
             })
             .transpose()?;
         Some(BackupPull {
-            host: allocation::string(host).map_err(|_| String::new())?,
+            host: allocation::string_in(admission, host).map_err(|_| String::new())?,
             ceiling,
         })
     } else {
@@ -440,7 +442,7 @@ struct Job {
     timezone: Option<String>,
 }
 
-fn jobs(opts: &Options) -> Result<Vec<Job>> {
+fn jobs(admission: &allocation::Alloc, opts: &Options) -> Result<Vec<Job>> {
     let bin = opts.prefix.join("bin/td-mta");
     let helper = opts.prefix.join("bin/td-mta-operator");
     let mut jobs = Vec::new();
@@ -531,15 +533,16 @@ fn jobs(opts: &Options) -> Result<Vec<Job>> {
         add(
             "backup".into(),
             argv,
-            backup.tools.environment()?,
+            backup.tools.environment(admission)?,
             Schedule::Daily,
         );
     }
     let host_command = |args: &[&str]| -> Result<Vec<String>> {
-        let mut argv = Vec::new();
+        let mut argv = allocation::with_capacity_in(admission, args.len().saturating_add(2))
+            .map_err(|_| String::new())?;
         for arg in [text(&helper)?, "install-td-mta"].iter().chain(args) {
-            let arg = allocation::string(arg).map_err(|_| String::new())?;
-            allocation::push(&mut argv, arg).map_err(|_| String::new())?;
+            let arg = allocation::string_in(admission, arg).map_err(|_| String::new())?;
+            allocation::push_in(admission, &mut argv, arg).map_err(|_| String::new())?;
         }
         Ok(argv)
     };
@@ -556,10 +559,12 @@ fn jobs(opts: &Options) -> Result<Vec<Job>> {
             text(&drill.destination)?,
         ])?;
         if let Some(limit) = pull.ceiling {
-            let flag = allocation::string("--max-archive-bytes").map_err(|_| String::new())?;
-            let value = allocation::format(format_args!("{limit}")).map_err(|_| String::new())?;
-            allocation::push(&mut argv, flag).map_err(|_| String::new())?;
-            allocation::push(&mut argv, value).map_err(|_| String::new())?;
+            let flag = allocation::string_in(admission, "--max-archive-bytes")
+                .map_err(|_| String::new())?;
+            let value = allocation::format_in(admission, format_args!("{limit}"))
+                .map_err(|_| String::new())?;
+            allocation::push_in(admission, &mut argv, flag).map_err(|_| String::new())?;
+            allocation::push_in(admission, &mut argv, value).map_err(|_| String::new())?;
         }
         add("backup-pull".into(), argv, Vec::new(), Schedule::DailyPull);
     }
@@ -593,7 +598,7 @@ fn jobs(opts: &Options) -> Result<Vec<Job>> {
                 "--scratch-directory",
                 text(&drill.scratch)?,
             ])?,
-            drill.tools.environment()?,
+            drill.tools.environment(admission)?,
             Schedule::WeeklyDrill {
                 pull_first: drill.pull.is_some(),
             },
@@ -881,7 +886,7 @@ fn notification_config(opts: &Options, jobs: &[Job]) -> Result<Option<Json>> {
     Ok(Some(config))
 }
 
-fn install(opts: &Options) -> Result<()> {
+fn install(admission: &allocation::Alloc, opts: &Options) -> Result<()> {
     // A check of a file that is not there fails at every run: generation
     // from options naming a removed certificate must not bring it back.
     if opts.tls.iter().any(|path| !path.is_file()) {
@@ -889,11 +894,12 @@ fn install(opts: &Options) -> Result<()> {
     }
     if let Some(drill) = &opts.drill {
         super::restore_layout::qualify(
+            admission,
             &drill.tools.bin,
             drill.tools.library.as_ref().map(|path| path.as_os_str()),
         )?;
     }
-    let jobs = jobs(opts)?;
+    let jobs = jobs(admission, opts)?;
     let notification = notification_config(opts, &jobs)?;
     let config_path = opts.state.join(".operations/notifications/config.json");
     if let Some(config) = &notification {
@@ -991,23 +997,26 @@ fn install(opts: &Options) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn configure(args: &[String], home: &str) -> Result<()> {
-    install(&options(args, home)?)
+pub(super) fn configure(admission: &allocation::Alloc, args: &[String], home: &str) -> Result<()> {
+    install(admission, &options(admission, args, home)?)
 }
 
-pub(super) fn run(args: &[String]) -> ExitCode {
+pub(super) fn run(admission: &allocation::Alloc, args: &[String]) -> ExitCode {
     if args == ["--help"] {
         print!("{HELP}");
         return ExitCode::SUCCESS;
     }
     let result = (|| {
         let home = std::env::var("HOME").map_err(|_| "HOME must be an absolute UTF-8 path")?;
-        configure(args, &home)
+        configure(admission, args, &home)
     })();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("install-td-mta operations: {e}");
+            eprintln!(
+                "install-td-mta operations: {}",
+                crate::install_mta::error_text(&e)
+            );
             ExitCode::FAILURE
         }
     }
@@ -1017,6 +1026,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    static UNLIMITED: allocation::Alloc = allocation::Alloc::UNLIMITED;
     fn args(input: &[&str]) -> Vec<String> {
         input.iter().map(|s| (*s).into()).collect()
     }
@@ -1036,12 +1046,13 @@ mod tests {
             ],
             vec!["--state-dir", "/state", "--tls-certificate", "/ca"],
         ] {
-            assert!(options(&args(&input), "/home/a").is_err());
+            assert!(options(&UNLIMITED, &args(&input), "/home/a").is_err());
         }
     }
     #[test]
     fn independent_jobs_quote_arguments_and_never_start_mail() {
         let opts = options(
+            &UNLIMITED,
             &args(&[
                 "--state-dir",
                 "/a %u $x/quote\"",
@@ -1055,7 +1066,7 @@ mod tests {
             "/home/a",
         )
         .unwrap();
-        let jobs = jobs(&opts).unwrap();
+        let jobs = jobs(&UNLIMITED, &opts).unwrap();
         assert_eq!(jobs.len(), 2);
         let generated = files(&jobs[0], &opts.state).unwrap();
         assert!(generated[0]
@@ -1072,6 +1083,7 @@ mod tests {
     #[test]
     fn backup_has_default_limits_and_explicit_tool_environment() {
         let opts = options(
+            &UNLIMITED,
             &args(&[
                 "--state-dir",
                 "/state",
@@ -1089,7 +1101,7 @@ mod tests {
             "/home/a",
         )
         .unwrap();
-        let jobs = jobs(&opts).unwrap();
+        let jobs = jobs(&UNLIMITED, &opts).unwrap();
         assert_eq!(jobs.len(), 2);
         let backup = files(&jobs[0], &opts.state).unwrap();
         assert!(backup[0].1.contains("Environment=\"PATH=/tools %%u/bin\""));
@@ -1122,8 +1134,8 @@ mod tests {
             "--tool-library-dir",
             "/tools/lib",
         ]);
-        let opts = options(&input, "/home/a").unwrap();
-        let generated = jobs(&opts).unwrap();
+        let opts = options(&UNLIMITED, &input, "/home/a").unwrap();
+        let generated = jobs(&UNLIMITED, &opts).unwrap();
         assert_eq!(generated.len(), 1);
         let drill = generated.first().unwrap();
         assert_eq!(drill.name, "td-mta-maint-backup-drill");
@@ -1159,14 +1171,14 @@ mod tests {
         assert!(generated[2].1.contains("#:wait-for-termination? #t"));
         let mut incomplete = input.clone();
         incomplete.extend(args(&["--backup-retain", "3"]));
-        assert!(options(&incomplete, "/home/a").is_err());
+        assert!(options(&UNLIMITED, &incomplete, "/home/a").is_err());
         for alias in ["/offline/archives", "/offline/archives/nested", "/offline"] {
             let mut overlap = input.clone();
             *overlap
                 .iter_mut()
                 .find(|v| *v == "/scratch/restore space")
                 .unwrap() = alias.into();
-            assert!(options(&overlap, "/home/a").is_err());
+            assert!(options(&UNLIMITED, &overlap, "/home/a").is_err());
         }
         input.extend(args(&[
             "--backup-service",
@@ -1174,8 +1186,8 @@ mod tests {
             "--backup-service-file",
             "/private/service",
         ]));
-        let opts = options(&input, "/home/a").unwrap();
-        let generated = jobs(&opts).unwrap();
+        let opts = options(&UNLIMITED, &input, "/home/a").unwrap();
+        let generated = jobs(&UNLIMITED, &opts).unwrap();
         assert_eq!(
             generated
                 .iter()
@@ -1209,10 +1221,27 @@ mod tests {
             "--backup-pull-host",
             "mx-recovery",
         ]);
-        assert!(options(&input, "/home/a").is_err());
+        assert!(options(&UNLIMITED, &input, "/home/a").is_err());
         input.extend(args(&["--backup-drill-scratch-directory", "/scratch"]));
-        let opts = options(&input, "/home/a").unwrap();
-        let jobs_default = jobs(&opts).unwrap();
+        let opts = options(&UNLIMITED, &input, "/home/a").unwrap();
+        let jobs_default = allocation::with_reservation_limit(0, || {
+            (0..128)
+                .find_map(|n| {
+                    let policy = allocation::Alloc::new(n);
+                    match options(&policy, &input, "/home/a").and_then(|opts| jobs(&policy, &opts))
+                    {
+                        Ok(jobs) => {
+                            assert_ne!(n, 0);
+                            Some(jobs)
+                        }
+                        Err(reason) => {
+                            assert!(reason.is_empty());
+                            None
+                        }
+                    }
+                })
+                .unwrap()
+        });
         assert_eq!(jobs_default.len(), 3);
         let pull = jobs_default.first().unwrap();
         assert_eq!(pull.name, "td-mta-maint-backup-pull");
@@ -1264,15 +1293,18 @@ mod tests {
         ] {
             let mut conflict = input.clone();
             conflict.extend(args(&[flag, value]));
-            assert!(options(&conflict, "/home/a").is_err(), "{flag} {value}");
+            assert!(
+                options(&UNLIMITED, &conflict, "/home/a").is_err(),
+                "{flag} {value}"
+            );
         }
         let mut invalid = input.clone();
         *invalid.iter_mut().find(|a| *a == "mx-recovery").unwrap() = "-oCommand".into();
-        assert!(options(&invalid, "/home/a").is_err());
+        assert!(options(&UNLIMITED, &invalid, "/home/a").is_err());
 
         input.extend(args(&["--backup-max-archive-bytes", "4294967296"]));
-        let opts = options(&input, "/home/a").unwrap();
-        let generated = files(&jobs(&opts).unwrap()[0], &opts.state).unwrap();
+        let opts = options(&UNLIMITED, &input, "/home/a").unwrap();
+        let generated = files(&jobs(&UNLIMITED, &opts).unwrap()[0], &opts.state).unwrap();
         for index in [0, 2] {
             let text = &generated[index].1;
             assert!(text.contains("\"--pull-backup\" \"--host\" \"mx-recovery\""));
@@ -1309,8 +1341,8 @@ mod tests {
             "--backup-retain",
             "7",
         ]));
-        let opts = options(&custom, "/home/a").unwrap();
-        let jobs = jobs(&opts).unwrap();
+        let opts = options(&UNLIMITED, &custom, "/home/a").unwrap();
+        let jobs = jobs(&UNLIMITED, &opts).unwrap();
         let backup = jobs.first().unwrap();
         for (flag, value) in [
             ("--max-archive-bytes", "1073741824"),
@@ -1339,12 +1371,13 @@ mod tests {
         ] {
             let mut invalid = base.clone();
             invalid.extend(args(&[flag, value]));
-            assert!(options(&invalid, "/home/a").is_err());
+            assert!(options(&UNLIMITED, &invalid, "/home/a").is_err());
         }
         let mut duplicate = custom;
         duplicate.extend(args(&["--backup-retain", "7"]));
-        assert!(options(&duplicate, "/home/a").is_err());
+        assert!(options(&UNLIMITED, &duplicate, "/home/a").is_err());
         assert!(options(
+            &UNLIMITED,
             &args(&[
                 "--state-dir",
                 "/state",
@@ -1366,6 +1399,7 @@ mod tests {
             "--postgres-port",
         ] {
             let error = options(
+                &UNLIMITED,
                 &args(&[
                     "--state-dir",
                     "/state",
@@ -1384,6 +1418,7 @@ mod tests {
         }
         // An OpenSSL path no longer stands for renewal: it needs certificates.
         assert!(options(
+            &UNLIMITED,
             &args(&[
                 "--state-dir",
                 "/state",
@@ -1406,6 +1441,7 @@ mod tests {
         fs::create_dir(&bin).unwrap();
         fs::write(bin.join("initdb"), "").unwrap();
         let opts = options(
+            &UNLIMITED,
             &args(&[
                 "--prefix",
                 prefix.to_str().unwrap(),
@@ -1421,7 +1457,7 @@ mod tests {
             "/home/a",
         )
         .unwrap();
-        assert!(install(&opts)
+        assert!(install(&UNLIMITED, &opts)
             .unwrap_err()
             .contains("unsupported PostgreSQL restore package"));
         assert!(!prefix.exists());
@@ -1436,6 +1472,7 @@ mod tests {
         let certificate = tmp.path().join("server.pem");
         let generate = |certificate: &Path| {
             options(
+                &UNLIMITED,
                 &args(&[
                     "--prefix",
                     prefix.to_str().unwrap(),
@@ -1451,18 +1488,18 @@ mod tests {
             .unwrap()
         };
         // A removed certificate's check is not generated.
-        assert!(install(&generate(&certificate))
+        assert!(install(&UNLIMITED, &generate(&certificate))
             .unwrap_err()
             .contains("existing certificate file"));
         assert!(!prefix.exists());
         assert!(!state.exists());
         fs::write(&certificate, "").unwrap();
-        install(&generate(&certificate)).unwrap();
+        install(&UNLIMITED, &generate(&certificate)).unwrap();
         assert!(prefix
             .join("share/td-mta/services/td-mta-maint-tls-0.timer")
             .is_file());
         let opts = generate(Path::new("/var/lib/td-mta/mail/tls/server.pem"));
-        let jobs = jobs(&opts).unwrap();
+        let jobs = jobs(&UNLIMITED, &opts).unwrap();
         let generated = files(&jobs[0], &opts.state).unwrap();
         assert_eq!(generated[0].0, "td-mta-maint-tls-0.service");
         assert_eq!(
@@ -1483,6 +1520,7 @@ mod tests {
         let prefix = tmp.path().join("prefix");
         let state = tmp.path().join("state");
         let opts = options(
+            &UNLIMITED,
             &args(&[
                 "--prefix",
                 prefix.to_str().unwrap(),
@@ -1494,12 +1532,12 @@ mod tests {
             "/home/a",
         )
         .unwrap();
-        install(&opts).unwrap();
+        install(&UNLIMITED, &opts).unwrap();
         let services = prefix.join("share/td-mta/services");
         let unit = services.join("td-mta-maint-mail-frontend.service");
         fs::write(&unit, "operator edit").unwrap();
         fs::remove_file(services.join("td-mta-maint-mail-frontend.timer")).unwrap();
-        assert!(install(&opts).is_err());
+        assert!(install(&UNLIMITED, &opts).is_err());
         assert_eq!(fs::read_to_string(unit).unwrap(), "operator edit");
         assert!(!services.join("td-mta-maint-mail-frontend.timer").exists());
     }
@@ -1515,8 +1553,8 @@ mod tests {
             "--search-epoch",
             "01010101010101010101010101010101",
         ]);
-        let opts = options(&base, "/home/a").unwrap();
-        let jobs = jobs(&opts).unwrap();
+        let opts = options(&UNLIMITED, &base, "/home/a").unwrap();
+        let jobs = jobs(&UNLIMITED, &opts).unwrap();
         assert_eq!(jobs.len(), 2);
         assert!(jobs[0].argv.iter().any(|v| v == "search-prepare"));
         assert!(jobs[1].argv.iter().any(|v| v == "search-prepare-status"));
@@ -1534,7 +1572,7 @@ mod tests {
                 .filter(|(i, _)| *i != omitted)
                 .flat_map(|(_, pair)| pair.iter().cloned())
                 .collect::<Vec<_>>();
-            assert!(options(&input, "/home/a").is_err());
+            assert!(options(&UNLIMITED, &input, "/home/a").is_err());
         }
         let mut conflict = base.clone();
         conflict.extend(args(&[
@@ -1545,7 +1583,7 @@ mod tests {
             "--scrub-epoch",
             "01010101010101010101010101010101",
         ]));
-        assert!(options(&conflict, "/home/a").is_err());
+        assert!(options(&UNLIMITED, &conflict, "/home/a").is_err());
     }
     #[test]
     fn scrub_has_separate_bounded_worker_and_credential_free_status() {
@@ -1559,8 +1597,8 @@ mod tests {
             "--scrub-epoch",
             "01010101010101010101010101010101",
         ]);
-        let opts = options(&base, "/home/a").unwrap();
-        let jobs = jobs(&opts).unwrap();
+        let opts = options(&UNLIMITED, &base, "/home/a").unwrap();
+        let jobs = jobs(&UNLIMITED, &opts).unwrap();
         assert_eq!(jobs.len(), 2);
         assert!(jobs[0].argv.iter().any(|v| v == "blob-scrub"));
         assert!(jobs[1].argv.iter().any(|v| v == "blob-scrub-status"));
@@ -1582,7 +1620,7 @@ mod tests {
                 .filter(|(i, _)| *i != omitted)
                 .flat_map(|(_, pair)| pair.iter().cloned())
                 .collect::<Vec<_>>();
-            assert!(options(&input, "/home/a").is_err());
+            assert!(options(&UNLIMITED, &input, "/home/a").is_err());
         }
     }
     #[test]
@@ -1605,8 +1643,8 @@ mod tests {
             "--notify-df-bin",
             "/usr/bin/df",
         ]);
-        let opts = options(&input, "/home/test").unwrap();
-        let jobs = jobs(&opts).unwrap();
+        let opts = options(&UNLIMITED, &input, "/home/test").unwrap();
+        let jobs = jobs(&UNLIMITED, &opts).unwrap();
         let config = notification_config(&opts, &jobs).unwrap().unwrap();
         assert_eq!(
             config.get("smtp").and_then(Json::as_str),
@@ -1632,7 +1670,7 @@ mod tests {
         for extra in [["--notify-smtp", "192.0.2.1:25"], ["--notify-hour", "24"]] {
             let mut modified = input.clone();
             modified.extend(extra.map(String::from));
-            assert!(options(&modified, "/home/test")
+            assert!(options(&UNLIMITED, &modified, "/home/test")
                 .and_then(|o| notification_config(&o, &jobs))
                 .is_err());
         }

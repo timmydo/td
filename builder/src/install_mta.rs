@@ -3,6 +3,7 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+use td_engine::allocation;
 
 type Result<T> = std::result::Result<T, String>;
 #[path = "install_mta_backup.rs"]
@@ -72,7 +73,11 @@ fn profile_name(value: &str) -> bool {
 }
 
 fn absolute(value: &str) -> Result<PathBuf> {
-    let path = PathBuf::from(value);
+    checked_absolute(value).map(PathBuf::from)
+}
+
+fn checked_absolute(value: &str) -> Result<&Path> {
+    let path = Path::new(value);
     if !path.is_absolute()
         || path.components().any(|p| matches!(p, Component::ParentDir))
         || value.chars().any(|c| c.is_control())
@@ -82,6 +87,32 @@ fn absolute(value: &str) -> Result<PathBuf> {
         );
     }
     Ok(path)
+}
+
+pub(crate) fn error_text(message: &str) -> &str {
+    if message.is_empty() {
+        "buffer allocation refused"
+    } else {
+        message
+    }
+}
+
+fn joined_path(
+    admission: &allocation::Alloc,
+    parent: &str,
+    name: &str,
+) -> std::result::Result<PathBuf, allocation::Error> {
+    let mut path = String::new();
+    let size = parent
+        .len()
+        .checked_add(1)
+        .and_then(|n| n.checked_add(name.len()))
+        .ok_or(allocation::Error)?;
+    allocation::reserve_string_in(admission, &mut path, size)?;
+    for part in [parent, "/", name] {
+        allocation::push_str_in(admission, &mut path, part)?;
+    }
+    Ok(path.into())
 }
 
 fn options(args: &[String], home: &str) -> Result<Options> {
@@ -367,12 +398,12 @@ fn retain_services(services: &Path, name: &str, files: (String, String)) -> Resu
     Ok(())
 }
 
-fn install(root: &Path, opts: &Options) -> Result<()> {
+fn install(admission: &allocation::Alloc, root: &Path, opts: &Options) -> Result<()> {
     let bin_dir = opts.prefix.join("bin");
     let bin = bin_dir.join("td-mta");
     if !opts.services_only {
         crate::check_loop::warm_mail_sources(root)?;
-        let built = crate::crypto_build::release(root)?;
+        let built = crate::crypto_build::release(admission, root)?;
         let executable = &built.executable;
         let releases = opts.prefix.join("lib/td-mta/releases");
         directory(&releases, 0o755)?;
@@ -458,6 +489,8 @@ fn install(root: &Path, opts: &Options) -> Result<()> {
 }
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
+    let policy = allocation::Alloc::UNLIMITED;
+    let admission = &policy;
     for (flag, mode) in [
         ("--notifications-monitor", "monitor"),
         ("--notifications-preview", "preview"),
@@ -471,25 +504,25 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         }
     }
     if args.first().is_some_and(|v| v == "--operations-services") {
-        return install_mta_operations::run(args.get(1..).unwrap_or_default());
+        return install_mta_operations::run(admission, args.get(1..).unwrap_or_default());
     }
     if args == ["--backup-restore-drill-jail"] {
-        return install_mta_restore_engine::jail();
+        return install_mta_restore_engine::jail(admission);
     }
     if args == ["--backup-restore-drill-worker"] {
         return install_mta_restore_engine::worker();
     }
     if let Some((flag, rest)) = args.split_first() {
         match flag.as_str() {
-            "--restore-drill" => return install_mta_backup::restore_drill(rest),
+            "--restore-drill" => return install_mta_backup::restore_drill(admission, rest),
             "--export-latest-backup" | "--receive-backup" | "--pull-backup" => {
-                return install_mta_backup::transfer::run(flag, rest);
+                return install_mta_backup::transfer::run(admission, flag, rest);
             }
             _ => (),
         }
     }
     if args.first().is_some_and(|v| v == "--backup-status") {
-        return install_mta_backup::status(args.get(1..).unwrap_or_default());
+        return install_mta_backup::status(admission, args.get(1..).unwrap_or_default());
     }
     if args.first().is_some_and(|v| v == "--backup") {
         return install_mta_backup::run(args.get(1..).unwrap_or_default());
@@ -508,12 +541,12 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         let home = std::env::var("HOME").map_err(|_| "HOME must be an absolute UTF-8 path")?;
         let opts = options(args, &home)?;
         let root = std::env::current_dir().map_err(|e| e.to_string())?;
-        install(&root, &opts)
+        install(admission, &root, &opts)
     })();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("install-td-mta: {e}");
+            eprintln!("install-td-mta: {}", error_text(&e));
             ExitCode::FAILURE
         }
     }
@@ -522,6 +555,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static UNLIMITED: allocation::Alloc = allocation::Alloc::UNLIMITED;
     #[test]
     fn options_refuse_incomplete_or_injectable_profiles() {
         for args in [
@@ -635,13 +669,13 @@ mod tests {
         opts.state = Some(tmp.path().join("state"));
         directory(&opts.prefix.join("bin"), 0o755).unwrap();
         write_new(&opts.prefix.join("bin/td-mta"), b"fixture").unwrap();
-        install(tmp.path(), &opts).unwrap();
-        install(tmp.path(), &opts).unwrap();
+        install(&UNLIMITED, tmp.path(), &opts).unwrap();
+        install(&UNLIMITED, tmp.path(), &opts).unwrap();
         let file = opts
             .prefix
             .join("share/td-mta/services/td-mta-acme-public.scm");
         fs::write(&file, "operator edit").unwrap();
-        assert!(install(tmp.path(), &opts).is_err());
+        assert!(install(&UNLIMITED, tmp.path(), &opts).is_err());
         assert_eq!(fs::read_to_string(file).unwrap(), "operator edit");
     }
 
@@ -659,11 +693,11 @@ mod tests {
             services_only: true,
             acme: None,
         };
-        install(tmp.path(), &opts).unwrap();
-        install(tmp.path(), &opts).unwrap();
+        install(&UNLIMITED, tmp.path(), &opts).unwrap();
+        install(&UNLIMITED, tmp.path(), &opts).unwrap();
         let file = prefix.join("share/td-mta/services/td-mta-relay.service");
         fs::write(&file, "operator edit").unwrap();
-        assert!(install(tmp.path(), &opts).is_err());
+        assert!(install(&UNLIMITED, tmp.path(), &opts).is_err());
         assert_eq!(fs::read_to_string(file).unwrap(), "operator edit");
     }
 }

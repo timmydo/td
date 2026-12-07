@@ -24,34 +24,37 @@ pub(crate) struct Layout {
     pub library_path: Option<String>,
 }
 
-fn diagnostic(message: &str, path: &Path) -> String {
-    allocation::format(format_args!("{message}: {}", path.display())).unwrap_or_default()
+fn diagnostic(admission: &allocation::Alloc, message: &str, path: &Path) -> String {
+    allocation::format_in(admission, format_args!("{message}: {}", path.display()))
+        .unwrap_or_default()
 }
 
-fn subpath(root: &Path, child: &str) -> Result<PathBuf, String> {
-    Ok(PathBuf::from(
-        allocation::format(format_args!(
-            "{}/{child}",
-            root.to_str().ok_or("invalid runtime path")?
-        ))
-        .map_err(|_| String::new())?,
-    ))
+fn subpath(admission: &allocation::Alloc, root: &Path, child: &str) -> Result<PathBuf, String> {
+    crate::install_mta::joined_path(
+        admission,
+        root.to_str().ok_or("invalid runtime path")?,
+        child,
+    )
+    .map_err(|_| String::new())
 }
 
-fn package_dirs(bin: &Path) -> Result<(PathBuf, PathBuf), String> {
+fn package_dirs(admission: &allocation::Alloc, bin: &Path) -> Result<(PathBuf, PathBuf), String> {
     let root = bin.parent().ok_or(UNSUPPORTED)?;
     let share = match bin.to_str() {
-        Some("/usr/lib/postgresql/17/bin") => PathBuf::from("/usr/share/postgresql/17"),
+        Some("/usr/lib/postgresql/17/bin") => PathBuf::from(
+            allocation::string_in(admission, "/usr/share/postgresql/17")
+                .map_err(|_| String::new())?,
+        ),
         Some("/opt/td-mta/postgresql/usr/lib/postgresql/17/bin") => {
-            subpath(Path::new(EXTRACTED), "share/postgresql/17")?
+            subpath(admission, Path::new(EXTRACTED), "share/postgresql/17")?
         }
-        Some("/usr/local/pgsql/bin" | "/usr/pgsql-17/bin") => subpath(root, "share")?,
+        Some("/usr/local/pgsql/bin" | "/usr/pgsql-17/bin") => subpath(admission, root, "share")?,
         _ if root.parent() == Some(Path::new("/gnu/store")) && bin.ends_with("bin") => {
-            subpath(root, "share")?
+            subpath(admission, root, "share")?
         }
-        _ => return Err(diagnostic(UNSUPPORTED, bin)),
+        _ => return Err(diagnostic(admission, UNSUPPORTED, bin)),
     };
-    Ok((subpath(root, "lib")?, share))
+    Ok((subpath(admission, root, "lib")?, share))
 }
 
 fn multiarch(name: &OsStr) -> bool {
@@ -87,9 +90,10 @@ fn mapped_compiler_library(maps: &[u8]) -> Option<&str> {
 }
 
 pub(super) fn controller_library_path(
+    admission: &allocation::Alloc,
     postgres: Option<&str>,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let mut result = allocation::string(postgres.unwrap_or_default())?;
+    let mut result = allocation::string_in(admission, postgres.unwrap_or_default())?;
     if Path::new("/gnu/store").is_dir() {
         let mut buffer = [0u8; 64 * 1024];
         let mut out = &mut buffer[..];
@@ -100,9 +104,9 @@ pub(super) fn controller_library_path(
         if let Some(dir) = buffer.get(..used).and_then(mapped_compiler_library) {
             if !result.split(':').any(|entry| entry == dir) {
                 if !result.is_empty() {
-                    allocation::push_str(&mut result, ":")?;
+                    allocation::push_str_in(admission, &mut result, ":")?;
                 }
-                allocation::push_str(&mut result, dir)?;
+                allocation::push_str_in(admission, &mut result, dir)?;
             }
         }
     }
@@ -130,36 +134,46 @@ pub(crate) fn version_17(name: &str, banner: &str) -> bool {
 
 // Starting at the executable resolves Guix profiles, whose bin directory
 // contains links to executables in multiple independent store packages.
-pub(crate) fn from_path(path: &str, libraries: Option<&OsStr>) -> Result<Layout, String> {
+pub(crate) fn from_path(
+    admission: &allocation::Alloc,
+    path: &str,
+    libraries: Option<&OsStr>,
+) -> Result<Layout, String> {
     let initdb = crate::stage0::find_in_path(path, "initdb")
         .ok_or("PostgreSQL 17 initdb is missing from PATH")?;
     let bin = initdb
         .parent()
         .filter(|dir| dir.is_absolute())
         .ok_or("expected an absolute PostgreSQL tool directory")?;
-    qualify(bin, libraries)
+    qualify(admission, bin, libraries)
 }
 
-pub(crate) fn qualify(bin: &Path, libraries: Option<&OsStr>) -> Result<Layout, String> {
-    let initdb = subpath(bin, "initdb")?;
-    let initdb = initdb
+pub(crate) fn qualify(
+    admission: &allocation::Alloc,
+    bin: &Path,
+    libraries: Option<&OsStr>,
+) -> Result<Layout, String> {
+    let initdb = subpath(admission, bin, "initdb")?;
+    let mut initdb = initdb
         .canonicalize()
-        .map_err(|_| diagnostic("cannot locate PostgreSQL 17 initdb", &initdb))?;
+        .map_err(|_| diagnostic(admission, "cannot locate PostgreSQL 17 initdb", &initdb))?;
     let bin = initdb
         .parent()
         .filter(|_| initdb.ends_with("initdb"))
         .ok_or(UNSUPPORTED)?;
-    let (lib, share) = package_dirs(bin)?;
+    let (lib, share) = package_dirs(admission, bin)?;
     for path in [&lib, &share] {
         if !path.is_dir() || path.canonicalize().ok().as_deref() != Some(path.as_path()) {
             return Err(diagnostic(
+                admission,
                 "missing or redirected PostgreSQL runtime directory",
                 path,
             ));
         }
     }
-    if !subpath(&share, "postgres.bki")?.is_file() {
+    if !subpath(admission, &share, "postgres.bki")?.is_file() {
         return Err(diagnostic(
+            admission,
             "missing PostgreSQL bootstrap catalog in",
             &share,
         ));
@@ -171,32 +185,40 @@ pub(crate) fn qualify(bin: &Path, libraries: Option<&OsStr>) -> Result<Layout, S
             if !part.is_absolute() || extra_libs.len() >= 16 {
                 return Err("expected at most 16 absolute PostgreSQL library directories".into());
             }
-            let resolved = part
-                .canonicalize()
-                .map_err(|_| diagnostic("cannot locate PostgreSQL library directory", &part))?;
+            let resolved = part.canonicalize().map_err(|_| {
+                diagnostic(
+                    admission,
+                    "cannot locate PostgreSQL library directory",
+                    &part,
+                )
+            })?;
             if !resolved.is_dir() || !supported_lib(&resolved, &lib, bin) {
                 return Err(diagnostic(
+                    admission,
                     "unsupported PostgreSQL library directory",
                     &part,
                 ));
             }
             if !library_path.is_empty() {
-                allocation::push_str(&mut library_path, ":").map_err(|_| String::new())?;
+                allocation::push_str_in(admission, &mut library_path, ":")
+                    .map_err(|_| String::new())?;
             }
-            allocation::push_str(
+            allocation::push_str_in(
+                admission,
                 &mut library_path,
                 resolved.to_str().ok_or("invalid library path")?,
             )
             .map_err(|_| String::new())?;
-            allocation::push(&mut extra_libs, resolved).map_err(|_| String::new())?;
+            allocation::push_in(admission, &mut extra_libs, resolved).map_err(|_| String::new())?;
         }
     }
     for &name in DRILL_TOOLS {
-        let path = subpath(bin, name)?;
+        let path = subpath(admission, bin, name)?;
         if !crate::stage0::is_exec(&path)
             || path.canonicalize().ok().as_deref() != Some(path.as_path())
         {
             return Err(diagnostic(
+                admission,
                 "missing or redirected PostgreSQL 17 restore executable",
                 &path,
             ));
@@ -211,18 +233,23 @@ pub(crate) fn qualify(bin: &Path, libraries: Option<&OsStr>) -> Result<Layout, S
         }
         let output = tool
             .output()
-            .map_err(|_| diagnostic("cannot execute PostgreSQL restore tool", &path))?;
+            .map_err(|_| diagnostic(admission, "cannot execute PostgreSQL restore tool", &path))?;
         if !output.status.success()
             || !version_17(
                 name,
                 std::str::from_utf8(&output.stdout).unwrap_or_default(),
             )
         {
-            return Err(diagnostic("restore tool must report PostgreSQL 17", &path));
+            return Err(diagnostic(
+                admission,
+                "restore tool must report PostgreSQL 17",
+                &path,
+            ));
         }
     }
+    initdb.pop();
     Ok(Layout {
-        bin: bin.into(),
+        bin: initdb,
         lib,
         share,
         extra_libs,
@@ -243,6 +270,7 @@ pub(crate) fn system_runtime() -> impl Iterator<Item = &'static Path> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static UNLIMITED: allocation::Alloc = allocation::Alloc::UNLIMITED;
 
     #[test]
     fn controller_uses_the_loaded_store_library_without_exposing_profile_paths() {
@@ -266,7 +294,9 @@ mod tests {
         std::fs::write(&init, b"fixture").unwrap();
         std::fs::set_permissions(&init, std::fs::Permissions::from_mode(0o755)).unwrap();
         symlink(init, profile.join("initdb")).unwrap();
-        let err = from_path(profile.to_str().unwrap(), None).err().unwrap();
+        let err = from_path(&UNLIMITED, profile.to_str().unwrap(), None)
+            .err()
+            .unwrap();
         assert!(err.ends_with(package.to_str().unwrap()));
         assert!(err.contains("unsupported PostgreSQL restore package"));
     }
@@ -300,7 +330,16 @@ mod tests {
                 "/gnu/store/package-postgresql-17/share",
             ),
         ] {
-            let dirs = package_dirs(Path::new(bin)).unwrap();
+            let dirs = allocation::with_reservation_limit(0, || {
+                for attempts in 0..2 {
+                    assert_eq!(
+                        package_dirs(&allocation::Alloc::new(attempts), Path::new(bin))
+                            .unwrap_err(),
+                        ""
+                    );
+                }
+                package_dirs(&allocation::Alloc::new(2), Path::new(bin)).unwrap()
+            });
             assert_eq!(
                 (dirs.0.as_path(), dirs.1.as_path()),
                 (Path::new(lib), Path::new(share))
@@ -318,7 +357,7 @@ mod tests {
             "/usr/pgsql-17/data",
             "/gnu/store/pkg/etc/bin",
         ] {
-            assert!(package_dirs(Path::new(bad))
+            assert!(package_dirs(&UNLIMITED, Path::new(bad))
                 .unwrap_err()
                 .contains("unsupported PostgreSQL restore package"));
         }
@@ -327,7 +366,7 @@ mod tests {
     #[test]
     fn library_paths_cannot_expose_other_package_trees() {
         let bin = Path::new("/opt/td-mta/postgresql/usr/lib/postgresql/17/bin");
-        let (lib, _) = package_dirs(bin).unwrap();
+        let (lib, _) = package_dirs(&UNLIMITED, bin).unwrap();
         for dir in [
             "/home/mail",
             "/usr/lib",
