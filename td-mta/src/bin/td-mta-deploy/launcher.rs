@@ -376,9 +376,11 @@ impl Local<'_> {
         self.host.out(&mut self.ssh(args)?)
     }
     fn sudo(&self, args: &[&str]) -> R<String> {
-        let mut command = Vec::new();
-        td_alloc::extend_from_slice(&mut command, &["sudo", "-n"])?;
-        td_alloc::extend_from_slice(&mut command, args)?;
+        let admission = &self.host.admission;
+        let count = args.len().checked_add(2).ok_or(td_alloc::Error)?;
+        let mut command = td_alloc::with_capacity_in(admission, count)?;
+        td_alloc::extend_from_slice_in(admission, &mut command, &["sudo", "-n"])?;
+        td_alloc::extend_from_slice_in(admission, &mut command, args)?;
         self.remote(&command)
     }
     fn is_ancestor(&self, earlier: &str, later: &str) -> R<bool> {
@@ -770,11 +772,16 @@ fn session<'a>(host: &'a Host, config: Option<&str>) -> R<(Local<'a>, Target)> {
     let root = PathBuf::from(host.out(
         clear_git_location(&mut Command::new("git")).args(["rev-parse", "--show-toplevel"]),
     )?);
-    let home = operator_home()?;
+    let home = operator_home(&host.admission)?;
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-    let target = Target::load(config.map(Path::new), &home, xdg.as_deref())?;
-    let path = crate::target::target_path(config.map(Path::new), &home, xdg.as_deref())?;
-    let ssh_options = host_key::ssh_options(&path)?;
+    let path = crate::target::target_path(
+        &host.admission,
+        config.map(Path::new),
+        &home,
+        xdg.as_deref(),
+    )?;
+    let target = Target::load(&host.admission, &path, &home)?;
+    let ssh_options = host_key::ssh_options(&host.admission, &path)?;
     let local = Local {
         ssh_options,
         host,
@@ -790,9 +797,13 @@ fn session<'a>(host: &'a Host, config: Option<&str>) -> R<(Local<'a>, Target)> {
     };
     Ok((local, target))
 }
-fn operator_home() -> R<PathBuf> {
+fn operator_home(admission: &td_alloc::Alloc) -> R<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("operator home")?);
-    require(home.is_absolute(), "operator home must be absolute")?;
+    crate::common::require_in(
+        admission,
+        home.is_absolute(),
+        "operator home must be absolute",
+    )?;
     Ok(home)
 }
 /// A command saved by the decision or assembled from borrowed arguments.
@@ -922,9 +933,7 @@ pub(super) fn run(host: &Host, args: &[String]) -> R<()> {
         return Ok(());
     }
     match args.split_first() {
-        Some((first, rest)) if first == "--write-target" => {
-            return files::write_target(admission, rest)
-        }
+        Some((first, rest)) if first == "--write-target" => return files::write_target(host, rest),
         Some((first, rest)) if first == "--provision-host" => {
             return files::provision_host(host, rest)
         }
@@ -1029,10 +1038,8 @@ fn deploy(
     let account = opts.account.unwrap_or(&target.jmap_account);
     local.login()?;
     // The host's own description names its build mirror and identity.
-    let site = local.sudo(&["cat", "--", HOST_CONFIG]).map_err(|_| {
-        "cannot read /var/lib/td-mta-operator/host.json over SSH and sudo: provision it with td-mta/deploy --provision-host (td-mta/PRODUCTION.md, \"Deploy target configuration\")"
-    })?;
-    let site = HostConfig::parse(site.as_bytes())?;
+    let site = local.sudo(&["cat", "--", HOST_CONFIG]).map_err(|error| crate::common::command_error(error, "cannot read /var/lib/td-mta-operator/host.json over SSH and sudo: provision it with td-mta/deploy --provision-host (td-mta/PRODUCTION.md, \"Deploy target configuration\")"))?;
+    let site = HostConfig::parse(&host.admission, site.as_bytes())?;
     require(
         site.host_name == target.host_name,
         "the host's host.json names another host than target.json's host_name",
@@ -1134,7 +1141,7 @@ fn deploy(
     };
     if selected != live {
         let key = local.key.to_str().ok_or("invalid SSH key path")?;
-        let mirror = site.mirror()?;
+        let mirror = site.mirror(&host.admission)?;
         let remote = fmt(format_args!(
             "{}:{}",
             local.destination,

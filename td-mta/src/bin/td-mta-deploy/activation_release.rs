@@ -22,17 +22,17 @@ pub(super) struct Builder {
 }
 
 impl Builder {
-    pub(super) fn new(config: &HostConfig) -> R<Self> {
-        let home = PathBuf::from(owned(&config.build_home)?);
+    pub(super) fn new(admission: &td_alloc::Alloc, config: &HostConfig) -> R<Self> {
+        let home = PathBuf::from(td_alloc::string_in(admission, &config.build_home)?);
         Ok(Self {
-            account: owned(&config.build_account)?,
-            root: child(&home, ".local/state/td-mta-candidates")?,
-            mirror: config.mirror()?,
-            home_env: fmt(format_args!("HOME={}", config.build_home))?,
-            path_env: fmt(format_args!(
-                "PATH={}/.cargo/bin:{SAFE_PATH}",
-                config.build_home
-            ))?,
+            account: td_alloc::string_in(admission, &config.build_account)?,
+            root: crate::common::child_in(admission, &home, ".local/state/td-mta-candidates")?,
+            mirror: config.mirror(admission)?,
+            home_env: td_alloc::format_in(admission, format_args!("HOME={}", config.build_home))?,
+            path_env: td_alloc::format_in(
+                admission,
+                format_args!("PATH={}/.cargo/bin:{SAFE_PATH}", config.build_home),
+            )?,
             home,
         })
     }
@@ -514,10 +514,11 @@ mod tests {
     use super::*;
     #[test]
     fn the_build_account_and_its_paths_come_from_host_json() -> R<()> {
-        let config = HostConfig::parse(
+        let allocation = td_alloc::Alloc::UNLIMITED;
+        let config = HostConfig::parse(&allocation,
             br#"{"host_name":"mx1","build_account":"alice","build_home":"/home/alice","public_name":"mx.example.org"}"#,
         )?;
-        let b = Builder::new(&config)?;
+        let b = crate::tests::admitted(|admission| Builder::new(admission, &config));
         assert_eq!(b.account, "alice");
         assert_eq!(b.home, Path::new("/home/alice"));
         assert_eq!(b.mirror, Path::new("/home/alice/src/td"));

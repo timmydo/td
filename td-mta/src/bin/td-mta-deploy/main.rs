@@ -28,7 +28,8 @@ use std::{
     path::Path,
     process::ExitCode,
 };
-pub type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+type DeployError = Box<dyn std::error::Error + Send + Sync>;
+pub type R<T> = Result<T, DeployError>;
 fn load_job(work: &Path, owner: u32) -> R<td_json::Json> {
     let path = child(work, "job.json")?;
     let (mut file, meta) = td_fs::open_real_file(&path, "job")?;
@@ -167,6 +168,19 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[allow(clippy::panic)]
+    pub(crate) fn admitted<T>(mut operation: impl FnMut(&td_alloc::Alloc) -> R<T>) -> T {
+        td_alloc::with_reservation_limit(0, || {
+            for limit in 0..64 {
+                match operation(&td_alloc::Alloc::new(limit)) {
+                    Ok(value) => return value,
+                    Err(error) => assert!(common::allocation_error(&*error), "{error}"),
+                }
+            }
+            panic!("operation never admitted")
+        })
+    }
 
     #[test]
     fn a_refusal_before_the_receipt_is_recorded_beside_it() -> R<()> {

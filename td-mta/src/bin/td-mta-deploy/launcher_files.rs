@@ -5,11 +5,11 @@
 //! anything is written.
 use super::*;
 use crate::{
-    common::random_hex,
+    common::require_in,
     target::{target_path, HOST_FLAGS, TARGET_FLAGS},
 };
 use std::{
-    io::{ErrorKind, Write},
+    io::{ErrorKind, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
 };
 
@@ -31,6 +31,7 @@ pub(super) struct Values<'a> {
 /// Exactly one `FLAG VALUE` for each of `flags`, an optional `--config
 /// FILE` and the `--replace` switch. No value starts with `--`.
 pub(super) fn values<'a>(
+    admission: &td_alloc::Alloc,
     args: &'a [String],
     flags: &[(&str, &'static str)],
     required: &str,
@@ -44,32 +45,41 @@ pub(super) fn values<'a>(
     let mut it = args.iter();
     let value = |it: &mut std::slice::Iter<'a, String>| -> R<&'a str> {
         let value = it.next().ok_or("an option needs a value")?;
-        require(!value.starts_with("--"), "an option needs a value")?;
+        require_in(
+            admission,
+            !value.starts_with("--"),
+            "an option needs a value",
+        )?;
         Ok(value.as_str())
     };
     while let Some(arg) = it.next() {
         if arg == "--replace" {
-            require(!out.replace, "--replace is repeated")?;
+            require_in(admission, !out.replace, "--replace is repeated")?;
             out.replace = true;
         } else if arg == "--config" {
-            require(out.config.is_none(), "--config is repeated")?;
+            require_in(admission, out.config.is_none(), "--config is repeated")?;
             out.config = Some(value(&mut it)?);
         } else if arg == "--host-key-sha256" {
-            require(out.host_key.is_none(), "--host-key-sha256 is repeated")?;
-            out.host_key = Some(host_key::fingerprint(value(&mut it)?)?);
+            require_in(
+                admission,
+                out.host_key.is_none(),
+                "--host-key-sha256 is repeated",
+            )?;
+            out.host_key = Some(host_key::fingerprint(admission, value(&mut it)?)?);
         } else {
             let (_, key) = flags
                 .iter()
                 .find(|(flag, _)| flag == arg)
                 .ok_or("unknown option: see td-mta/deploy --help")?;
-            require(
+            require_in(
+                admission,
                 !out.fields.iter().any(|(k, _)| k == key),
                 "a configuration flag is repeated",
             )?;
-            td_alloc::push(&mut out.fields, (*key, value(&mut it)?))?;
+            td_alloc::push_in(admission, &mut out.fields, (*key, value(&mut it)?))?;
         }
     }
-    require(out.fields.len() == flags.len(), required)?;
+    require_in(admission, out.fields.len() == flags.len(), required)?;
     Ok(out)
 }
 
@@ -109,24 +119,26 @@ fn reported(admission: &td_alloc::Alloc, command: impl FnOnce() -> R<&'static st
 }
 
 /// `--write-target`: target.json from its six values.
-pub(super) fn write_target(admission: &td_alloc::Alloc, args: &[String]) -> R<()> {
+pub(super) fn write_target(host: &Host, args: &[String]) -> R<()> {
+    let admission = &host.admission;
     let mut config = None;
     let mut enrolled = None;
     let result = (|| -> R<&'static str> {
         let v = values(
-            args,
+            admission, args,
             TARGET_FLAGS,
             "--write-target needs --host, --host-name, --account, --identity, --jmap-account and --jmap-url",
         )?;
         config = v.config;
-        let home = operator_home()?;
+        let home = operator_home(admission)?;
         let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-        let path = target_path(v.config.map(Path::new), &home, xdg.as_deref())?;
-        let (text, target) = Target::render(&v.fields, &home)?;
-        private_key(&target.identity)?;
+        let path = target_path(admission, v.config.map(Path::new), &home, xdg.as_deref())?;
+        let (text, target) = Target::render(admission, &v.fields, &home)?;
+        private_key(admission, &target.identity)?;
         // Decided before anything is written, applied after target.json.
         let plan = match v.host_key {
             Some(expected) => Some(host_key::Enrollment::plan(
+                host,
                 target.host().ok_or("deploy target: no host")?,
                 expected,
                 &path,
@@ -134,7 +146,15 @@ pub(super) fn write_target(admission: &td_alloc::Alloc, args: &[String]) -> R<()
             )?),
             None => None,
         };
-        let stored = store_target(&path, &text, &target, &home, v.replace, v.config.is_none())?;
+        let stored = store_target(
+            admission,
+            &path,
+            &text,
+            &target,
+            &home,
+            v.replace,
+            v.config.is_none(),
+        )?;
         if let Some(plan) = plan {
             plan.apply()?;
             enrolled = Some(plan.result);
@@ -165,9 +185,10 @@ pub(super) fn write_target(admission: &td_alloc::Alloc, args: &[String]) -> R<()
 }
 
 /// ssh reads only a private key file, and `-i` names a file.
-pub(super) fn private_key(path: &Path) -> R<()> {
+pub(super) fn private_key(admission: &td_alloc::Alloc, path: &Path) -> R<()> {
     let meta = fs::metadata(path).map_err(|_| "deploy target: no identity key file there")?;
-    require(
+    require_in(
+        admission,
         meta.is_file() && meta.mode() & 0o077 == 0,
         "deploy target: the identity key must be a regular file only its owner can read",
     )
@@ -178,6 +199,7 @@ pub(super) fn private_key(path: &Path) -> R<()> {
 /// `create` makes the default configuration directory, private, if it is
 /// missing.
 pub(super) fn store_target(
+    admission: &td_alloc::Alloc,
     path: &Path,
     text: &str,
     target: &Target,
@@ -188,25 +210,32 @@ pub(super) fn store_target(
     let directory = parent(path)?;
     let result = match fs::symlink_metadata(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => {
+            let staged = stage_path(admission, directory)?;
             if create {
                 fs::DirBuilder::new()
                     .recursive(true)
                     .mode(0o700)
                     .create(directory)?;
             }
-            publish(directory, path, text, false)?;
+            publish(&staged, directory, path, text, false)?;
             "target-written"
         }
         Err(e) => return Err(e.into()),
         Ok(_) => {
-            let same = Target::load(Some(path), home, None).is_ok_and(|old| old == *target);
+            let same = target.matches_file(path, home).unwrap_or(false);
             // A link to a private file with these values stays as it is.
             let private = fs::metadata(path).is_ok_and(|m| m.is_file() && m.mode() & 0o077 == 0);
             if same && private {
                 "target-unchanged"
             } else {
-                require(same || replace, DIFFERS)?;
-                publish(directory, path, text, true)?;
+                require_in(admission, same || replace, DIFFERS)?;
+                publish(
+                    &stage_path(admission, directory)?,
+                    directory,
+                    path,
+                    text,
+                    true,
+                )?;
                 if same {
                     "target-repaired"
                 } else {
@@ -215,8 +244,9 @@ pub(super) fn store_target(
             }
         }
     };
-    require(
-        Target::load(Some(path), home, None)? == *target,
+    require_in(
+        admission,
+        target.matches_file(path, home)?,
         "target.json does not read back as written",
     )?;
     Ok(result)
@@ -230,27 +260,45 @@ pub(super) fn parent(path: &Path) -> R<&Path> {
     }
 }
 
+fn nonce() -> R<u64> {
+    let mut bytes = [0; 8];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(u64::from_be_bytes(bytes))
+}
+
+pub(super) fn stage_path(admission: &td_alloc::Alloc, directory: &Path) -> R<PathBuf> {
+    let nonce = nonce()?;
+    let mut storage = [0; 24];
+    let name = td_alloc::format_into(&mut storage, format_args!(".target-{nonce:016x}"))?;
+    crate::common::child_in(admission, directory, name)
+}
+
 /// A private file under a fresh name, synced, then moved to `path`: over
 /// what is there if `replace`, else only where nothing is.
-pub(super) fn publish(directory: &Path, path: &Path, text: &str, replace: bool) -> R<()> {
-    let staged = child(directory, &fmt(format_args!(".target-{}", random_hex(8)?))?)?;
+pub(super) fn publish(
+    staged: &Path,
+    directory: &Path,
+    path: &Path,
+    text: &str,
+    replace: bool,
+) -> R<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(staged)?;
     let result = (|| -> R<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&staged)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         if replace {
-            fs::rename(&staged, path)?;
+            fs::rename(staged, path)?;
         } else {
-            fs::hard_link(&staged, path)?;
+            fs::hard_link(staged, path)?;
         }
         File::open(directory)?.sync_all()?;
         Ok(())
     })();
-    match fs::remove_file(&staged) {
+    match fs::remove_file(staged) {
         Err(e) if e.kind() != ErrorKind::NotFound && result.is_ok() => Err(e.into()),
         _ => result,
     }
@@ -261,11 +309,13 @@ pub(super) fn publish(directory: &Path, path: &Path, text: &str, replace: bool) 
 pub(super) fn provision_host(host: &Host, args: &[String]) -> R<()> {
     reported(&host.admission, || {
         let v = values(
+            &host.admission,
             args,
             HOST_FLAGS,
             "--provision-host needs --build-account, --build-home and --public-name",
         )?;
-        require(
+        require_in(
+            &host.admission,
             v.host_key.is_none(),
             "--host-key-sha256 belongs to --write-target",
         )?;
@@ -276,36 +326,40 @@ pub(super) fn provision_host(host: &Host, args: &[String]) -> R<()> {
             &mut fields,
             ("host_name", target.host_name.as_str()),
         )?;
-        let (text, config) = HostConfig::render(&fields)?;
-        require(
+        let (text, config) = HostConfig::render(&host.admission, &fields)?;
+        require_in(&host.admission,
             target.account() == Some(config.build_account.as_str()),
             "--build-account must be target.json's account: the launcher pushes into the build account's mirror",
         )?;
         local.login()?;
         // Everything that can refuse, before anything changes.
-        require(
+        require_in(
+            &host.admission,
             local.remote_status(&["sudo", "-n", "true"])? == Some(0),
             NO_SUDO,
         )?;
-        require(
+        require_in(
+            &host.admission,
             local.remote(&["cat", "/proc/sys/kernel/hostname"])? == config.host_name,
             "the host's kernel host name is not target.json's host_name",
         )?;
         let entry = local.remote(&["getent", "passwd", "--", &config.build_account])?;
-        passwd_home(&entry, &config.build_home)?;
+        passwd_home(&host.admission, &entry, &config.build_home)?;
         let home = Path::new(&config.build_home);
-        let cargo = child(home, ".cargo/bin/cargo")?;
-        require(
+        let cargo = crate::common::child_in(&host.admission, home, ".cargo/bin/cargo")?;
+        require_in(
+            &host.admission,
             local.remote_status(&["test", "-x", cargo.to_str().ok_or("build home")?])? == Some(0),
             "the build account has no Cargo in .cargo/bin under its home",
         )?;
-        let candidates = child(home, CANDIDATES)?;
+        let candidates = crate::common::child_in(&host.admission, home, CANDIDATES)?;
         let candidates = candidates.to_str().ok_or("candidate directory")?;
-        require(
+        require_in(
+            &host.admission,
             local.remote(&["readlink", "-m", "--", candidates])? == candidates,
             "the build account's candidate directory path has a symbolic link",
         )?;
-        let mirror = config.mirror()?;
+        let mirror = config.mirror(&host.admission)?;
         let mirror = mirror.to_str().ok_or("source mirror")?;
         let mirror_exists =
             exit_flag(local.remote_status(&["test", "-e", mirror, "-o", "-L", mirror])?)?;
@@ -323,7 +377,8 @@ pub(super) fn provision_host(host: &Host, args: &[String]) -> R<()> {
             OPERATOR_DIR,
         ])?)?;
         if operator_exists {
-            require(
+            require_in(
+                &host.admission,
                 local.sudo(&["stat", "-c", "%u:%F", "--", OPERATOR_DIR])? == "0:directory",
                 "/var/lib/td-mta-operator must be a root-owned directory",
             )?;
@@ -338,21 +393,24 @@ pub(super) fn provision_host(host: &Host, args: &[String]) -> R<()> {
             "-L",
             HOST_CONFIG,
         ])?)? {
-            let old = local.sudo(&["cat", "--", HOST_CONFIG]);
+            let same = match local.sudo(&["cat", "--", HOST_CONFIG]) {
+                Ok(old) => config.matches(old.as_bytes()).unwrap_or(false),
+                Err(error) if crate::common::allocation_error(&*error) => return Err(error),
+                Err(_) => false,
+            };
             Some(Existing {
-                same: old.is_ok_and(|old| {
-                    HostConfig::parse(old.as_bytes()).is_ok_and(|old| old == config)
-                }),
+                same,
                 private: local.sudo(&["stat", "-c", "%u:%a:%F", "--", HOST_CONFIG])?
                     == "0:600:regular file",
             })
         } else {
             None
         };
-        let result = host_decision(existing.as_ref(), v.replace)?;
+        let result = host_decision(&host.admission, existing.as_ref(), v.replace)?;
 
         local.remote(&["install", "-d", "-m", "0700", "--", candidates])?;
-        require(
+        require_in(
+            &host.admission,
             local.remote(&["readlink", "-e", "--", candidates])? == candidates,
             "the build account's candidate directory path has a symbolic link",
         )?;
@@ -376,8 +434,9 @@ pub(super) fn provision_host(host: &Host, args: &[String]) -> R<()> {
         if result != "host-unchanged" {
             local.publish_host_config(&text, existing.is_some())?;
         }
-        require(
-            HostConfig::parse(local.sudo(&["cat", "--", HOST_CONFIG])?.as_bytes())? == config
+        require_in(
+            &host.admission,
+            config.matches(local.sudo(&["cat", "--", HOST_CONFIG])?.as_bytes())?
                 && local.sudo(&["stat", "-c", "%u:%a:%F", "--", HOST_CONFIG])?
                     == "0:600:regular file",
             "host.json does not read back as written",
@@ -404,7 +463,11 @@ pub(super) struct Existing {
 }
 
 /// The result of provisioning over `existing`, or the refusal.
-pub(super) fn host_decision(existing: Option<&Existing>, replace: bool) -> R<&'static str> {
+pub(super) fn host_decision(
+    admission: &td_alloc::Alloc,
+    existing: Option<&Existing>,
+    replace: bool,
+) -> R<&'static str> {
     Ok(match existing {
         None => "host-provisioned",
         Some(Existing {
@@ -413,14 +476,14 @@ pub(super) fn host_decision(existing: Option<&Existing>, replace: bool) -> R<&'s
         }) => "host-unchanged",
         Some(Existing { same: true, .. }) => "host-repaired",
         Some(_) => {
-            require(replace, DIFFERS)?;
+            require_in(admission, replace, DIFFERS)?;
             "host-replaced"
         }
     })
 }
 
 /// A `getent passwd` entry of an unprivileged account whose home is `home`.
-pub(super) fn passwd_home(entry: &str, home: &str) -> R<()> {
+pub(super) fn passwd_home(admission: &td_alloc::Alloc, entry: &str, home: &str) -> R<()> {
     // name:password:uid:gid:gecos:home:shell
     let mut fields = entry.split(':');
     let uid = fields.nth(2);
@@ -430,11 +493,13 @@ pub(super) fn passwd_home(entry: &str, home: &str) -> R<()> {
     else {
         return Err("unexpected account entry on the host".into());
     };
-    require(
+    require_in(
+        admission,
         uid.parse::<u32>().is_ok_and(|uid| uid != 0),
         "--build-account must be an unprivileged account on the host",
     )?;
-    require(
+    require_in(
+        admission,
         directory == home,
         "--build-home must be the build account's home directory",
     )
@@ -444,7 +509,7 @@ impl Local<'_> {
     /// The SSH login works: the host key is known, the key is authorized
     /// and the host answers.
     pub(super) fn login(&self) -> R<()> {
-        require(
+        require_in(&self.host.admission,
             self.remote_status(&["true"])? == Some(0),
             "cannot log in over SSH as target.json's account with its key: the host must be reachable, its key enrolled (--write-target --host-key-sha256) and the identity key authorized",
         )
@@ -458,7 +523,8 @@ impl Local<'_> {
             Duration::from_secs(40),
             false,
         )?;
-        require(
+        require_in(
+            &self.host.admission,
             top.status.success() && std::str::from_utf8(&top.stdout)?.trim() == mirror,
             "src/td under the build home exists and is not its own Git repository",
         )
@@ -467,25 +533,35 @@ impl Local<'_> {
     /// Stage under a fresh name, then move into place; only where nothing
     /// is unless `replace`.
     fn publish_host_config(&self, text: &str, replace: bool) -> R<()> {
-        let staged = fmt(format_args!("{HOST_CONFIG}.{}", random_hex(8)?))?;
-        self.host.exec(
-            &mut self.ssh(&["sudo", "-n", "install", "-m", "0600", "/dev/stdin", &staged])?,
-            text.as_bytes(),
-            Duration::from_secs(30),
-            true,
+        let staged = td_alloc::format_in(
+            &self.host.admission,
+            format_args!("{HOST_CONFIG}.{:016x}", nonce()?),
         )?;
-        if replace {
-            let moved = self.sudo(&["mv", "-T", "--", &staged, HOST_CONFIG]);
-            if moved.is_err() {
-                self.sudo(&["rm", "-f", "--", &staged])?;
-            }
-            moved.map_err(|_| "cannot move host.json into place on the host")?;
+        let action = if replace { "mv" } else { "ln" };
+        let mut install =
+            self.ssh(&["sudo", "-n", "install", "-m", "0600", "/dev/stdin", &staged])?;
+        let mut publish = self.ssh(&["sudo", "-n", action, "-T", "--", &staged, HOST_CONFIG])?;
+        let mut cleanup = self.ssh(&["sudo", "-n", "rm", "-f", "--", &staged])?;
+        let mut sync = self.ssh(&["sudo", "-n", "sync", "-f", HOST_CONFIG])?;
+        self.host
+            .exec(&mut install, text.as_bytes(), Duration::from_secs(30), true)?;
+        let published = self
+            .host
+            .exec(&mut publish, &[], Duration::from_secs(40), false);
+        let cleaned = if !replace || !published.as_ref().is_ok_and(|out| out.status.success()) {
+            self.host.run(&mut cleanup)
         } else {
-            let link = self.sudo(&["ln", "-T", "--", &staged, HOST_CONFIG]);
-            self.sudo(&["rm", "--", &staged])?;
-            link.map_err(|_| "host.json appeared on the host while it was being provisioned")?;
+            Ok(())
+        };
+        if !published?.status.success() {
+            return Err(if replace {
+                "cannot move host.json into place on the host"
+            } else {
+                "host.json appeared on the host while it was being provisioned"
+            }
+            .into());
         }
-        self.sudo(&["sync", "-f", HOST_CONFIG])?;
-        Ok(())
+        cleaned?;
+        self.host.run(&mut sync)
     }
 }

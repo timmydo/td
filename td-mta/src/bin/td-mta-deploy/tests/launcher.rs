@@ -621,13 +621,15 @@ const TARGET_ARGS: &[&str] = &[
 #[test]
 fn the_file_commands_take_each_field_once_by_flag() {
     let args = strings(TARGET_ARGS);
-    let v = files::values(&args, crate::target::TARGET_FLAGS, "all").unwrap();
+    let v = crate::tests::admitted(|admission| {
+        files::values(admission, &args, crate::target::TARGET_FLAGS, "all")
+    });
     assert_eq!((v.config, v.replace), (None, false));
     assert_eq!(v.fields.len(), 6);
     assert!(v.fields.contains(&("identity", "~/.ssh/deploy")));
     let mut more = args.clone();
     more.extend(strings(&["--replace", "--config", "/tmp/t.json"]));
-    let v = files::values(&more, crate::target::TARGET_FLAGS, "all").unwrap();
+    let v = files::values(&UNLIMITED, &more, crate::target::TARGET_FLAGS, "all").unwrap();
     assert_eq!((v.config, v.replace), (Some("/tmp/t.json"), true));
     for refused in [
         strings(&TARGET_ARGS[2..]),
@@ -641,7 +643,7 @@ fn the_file_commands_take_each_field_once_by_flag() {
         strings(&[TARGET_ARGS, &["--config", "--replace"]].concat()),
     ] {
         assert!(
-            files::values(&refused, crate::target::TARGET_FLAGS, "all").is_err(),
+            files::values(&UNLIMITED, &refused, crate::target::TARGET_FLAGS, "all").is_err(),
             "{refused:?}"
         );
     }
@@ -653,11 +655,11 @@ fn the_file_commands_take_each_field_once_by_flag() {
         "--public-name",
         "mx.example.org",
     ]);
-    let v = files::values(&host, crate::target::HOST_FLAGS, "all").unwrap();
+    let v = files::values(&UNLIMITED, &host, crate::target::HOST_FLAGS, "all").unwrap();
     assert_eq!(v.fields.len(), 3);
     // host_name comes from target.json, never from a flag.
     let named = [&host[..], &strings(&["--host-name", "mx1"])].concat();
-    assert!(files::values(&named, crate::target::HOST_FLAGS, "all").is_err());
+    assert!(files::values(&UNLIMITED, &named, crate::target::HOST_FLAGS, "all").is_err());
 }
 
 #[test]
@@ -666,15 +668,41 @@ fn write_target_creates_keeps_and_replaces_only_on_request() {
     let scratch = TempDir::new("deploy-write-target").unwrap();
     let home = scratch.path().join("home");
     let args = strings(TARGET_ARGS);
-    let v = files::values(&args, crate::target::TARGET_FLAGS, "all").unwrap();
-    let (text, target) = Target::render(&v.fields, &home).unwrap();
-    let path = crate::target::target_path(None, &home, None).unwrap();
+    let v = crate::tests::admitted(|admission| {
+        files::values(admission, &args, crate::target::TARGET_FLAGS, "all")
+    });
+    let (text, target) = Target::render(&UNLIMITED, &v.fields, &home).unwrap();
+    let path = crate::target::target_path(&UNLIMITED, None, &home, None).unwrap();
     assert_eq!(path, home.join(".config/td-mta-deploy/target.json"));
     // The default directory is created private; an explicit file's is not.
     let explicit = scratch.path().join("absent/target.json");
-    assert!(files::store_target(&explicit, &text, &target, &home, false, false).is_err());
+    assert!(
+        files::store_target(&UNLIMITED, &explicit, &text, &target, &home, false, false).is_err()
+    );
+    td_alloc::with_reservation_limit(0, || {
+        assert!(files::store_target(
+            &td_alloc::Alloc::new(0),
+            &path,
+            &text,
+            &target,
+            &home,
+            false,
+            true
+        )
+        .is_err());
+        assert!(!home.exists());
+    });
     assert_eq!(
-        files::store_target(&path, &text, &target, &home, false, true).unwrap(),
+        td_alloc::with_reservation_limit(0, || files::store_target(
+            &td_alloc::Alloc::new(1),
+            &path,
+            &text,
+            &target,
+            &home,
+            false,
+            true
+        ))
+        .unwrap(),
         "target-written"
     );
     assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
@@ -682,25 +710,46 @@ fn write_target_creates_keeps_and_replaces_only_on_request() {
         fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o7777,
         0o700
     );
-    assert_eq!(Target::load(None, &home, None).unwrap(), target);
     assert_eq!(
-        files::store_target(&path, &text, &target, &home, false, true).unwrap(),
+        crate::tests::admitted(|admission| Target::load(admission, &path, &home)),
+        target
+    );
+    assert_eq!(
+        crate::tests::admitted(|admission| files::store_target(
+            admission, &path, &text, &target, &home, false, true
+        )),
         "target-unchanged"
     );
     let other = args
         .iter()
         .map(|a| a.replace("192.0.2.10", "192.0.2.20"))
         .collect::<Vec<_>>();
-    let w = files::values(&other, crate::target::TARGET_FLAGS, "all").unwrap();
-    let (new_text, new_target) = Target::render(&w.fields, &home).unwrap();
-    let refused = files::store_target(&path, &new_text, &new_target, &home, false, true);
+    let w = files::values(&UNLIMITED, &other, crate::target::TARGET_FLAGS, "all").unwrap();
+    let (new_text, new_target) = Target::render(&UNLIMITED, &w.fields, &home).unwrap();
+    let refused = files::store_target(
+        &UNLIMITED,
+        &path,
+        &new_text,
+        &new_target,
+        &home,
+        false,
+        true,
+    );
     assert!(refused.unwrap_err().to_string().contains("--replace"));
-    assert_eq!(Target::load(None, &home, None).unwrap(), target);
+    assert_eq!(Target::load(&UNLIMITED, &path, &home).unwrap(), target);
     assert_eq!(
-        files::store_target(&path, &new_text, &new_target, &home, true, true).unwrap(),
+        crate::tests::admitted(|admission| files::store_target(
+            admission,
+            &path,
+            &new_text,
+            &new_target,
+            &home,
+            true,
+            true
+        )),
         "target-replaced"
     );
-    assert_eq!(Target::load(None, &home, None).unwrap(), new_target);
+    assert_eq!(Target::load(&UNLIMITED, &path, &home).unwrap(), new_target);
     // No staging file is left beside it.
     let names: Vec<_> = fs::read_dir(path.parent().unwrap())
         .unwrap()
@@ -710,53 +759,64 @@ fn write_target_creates_keeps_and_replaces_only_on_request() {
     // The same values in a file others can read are rewritten private.
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(
-        files::store_target(&path, &new_text, &new_target, &home, false, true).unwrap(),
+        crate::tests::admitted(|admission| files::store_target(
+            admission,
+            &path,
+            &new_text,
+            &new_target,
+            &home,
+            false,
+            true
+        )),
         "target-repaired"
     );
     assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
     // An unreadable or invalid file is replaced only on request too.
     fs::write(&path, "{}").unwrap();
-    let refused = files::store_target(&path, &text, &target, &home, false, true);
+    let refused = files::store_target(&UNLIMITED, &path, &text, &target, &home, false, true);
     assert_eq!(refused.unwrap_err().to_string(), files::DIFFERS);
     assert_eq!(fs::read(&path).unwrap(), b"{}");
     // A bare relative --config names a file in the working directory.
     assert_eq!(
-        crate::target::target_path(Some(Path::new("t.json")), &home, None).unwrap(),
+        crate::target::target_path(&UNLIMITED, Some(Path::new("t.json")), &home, None).unwrap(),
         Path::new("t.json")
     );
     // The key must be a private regular file.
     let key = scratch.path().join("key");
-    assert!(files::private_key(&key).is_err());
+    assert!(files::private_key(&UNLIMITED, &key).is_err());
     fs::write(&key, "k").unwrap();
     fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(files::private_key(&key).is_err());
+    assert!(files::private_key(&UNLIMITED, &key).is_err());
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
-    files::private_key(&key).unwrap();
-    assert!(files::private_key(scratch.path()).is_err());
+    files::private_key(&UNLIMITED, &key).unwrap();
+    assert!(files::private_key(&UNLIMITED, scratch.path()).is_err());
 }
 
 #[test]
 fn host_json_is_written_only_where_absent_wrong_or_replaced_on_request() {
     use files::{host_decision, Existing};
     let state = |same, private| Existing { same, private };
-    assert_eq!(host_decision(None, false).unwrap(), "host-provisioned");
     assert_eq!(
-        host_decision(Some(&state(true, true)), false).unwrap(),
+        host_decision(&UNLIMITED, None, false).unwrap(),
+        "host-provisioned"
+    );
+    assert_eq!(
+        host_decision(&UNLIMITED, Some(&state(true, true)), false).unwrap(),
         "host-unchanged"
     );
     assert_eq!(
-        host_decision(Some(&state(true, true)), true).unwrap(),
+        host_decision(&UNLIMITED, Some(&state(true, true)), true).unwrap(),
         "host-unchanged"
     );
     assert_eq!(
-        host_decision(Some(&state(true, false)), false).unwrap(),
+        host_decision(&UNLIMITED, Some(&state(true, false)), false).unwrap(),
         "host-repaired"
     );
     for private in [true, false] {
-        let differs = host_decision(Some(&state(false, private)), false);
+        let differs = host_decision(&UNLIMITED, Some(&state(false, private)), false);
         assert_eq!(differs.unwrap_err().to_string(), files::DIFFERS);
         assert_eq!(
-            host_decision(Some(&state(false, private)), true).unwrap(),
+            host_decision(&UNLIMITED, Some(&state(false, private)), true).unwrap(),
             "host-replaced"
         );
     }
@@ -904,7 +964,7 @@ fn a_refused_outcome_leaves_the_sink_untouched() {
 #[test]
 fn the_build_account_is_unprivileged_and_owns_the_build_home() {
     let entry = "alice:x:1000:1000:Alice:/home/alice:/bin/bash";
-    files::passwd_home(entry, "/home/alice").unwrap();
+    files::passwd_home(&UNLIMITED, entry, "/home/alice").unwrap();
     for (entry, home) in [
         (entry, "/home/bob"),
         ("root:x:0:0:root:/home/alice:/bin/sh", "/home/alice"),
@@ -915,7 +975,10 @@ fn the_build_account_is_unprivileged_and_owns_the_build_home() {
         ),
         ("alice:x:u:1000:Alice:/home/alice:/bin/sh", "/home/alice"),
     ] {
-        assert!(files::passwd_home(entry, home).is_err(), "{entry}");
+        assert!(
+            files::passwd_home(&UNLIMITED, entry, home).is_err(),
+            "{entry}"
+        );
     }
 }
 
@@ -923,18 +986,18 @@ fn the_build_account_is_unprivileged_and_owns_the_build_home() {
 fn a_host_key_is_enrolled_only_with_the_given_fingerprint() {
     use host_key::{decision, fingerprint, line, scanned, Key, KEY_DIFFERS};
     let good = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU";
-    assert_eq!(fingerprint(good).unwrap(), good);
+    assert_eq!(fingerprint(&UNLIMITED, good).unwrap(), good);
     for refused in [
         "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
         "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuF",
         "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
         "MD5:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
     ] {
-        assert!(fingerprint(refused).is_err(), "{refused}");
+        assert!(fingerprint(&UNLIMITED, refused).is_err(), "{refused}");
     }
     let scan =
         "# mx1:22 SSH-2.0-OpenSSH_9.6\nmx1 ssh-ed25519 AAAAC3k\nmx1 ecdsa-sha2-nistp256 AAAAE2v\n";
-    let keys = scanned(scan, "mx1").unwrap();
+    let keys = scanned(&UNLIMITED, scan, "mx1").unwrap();
     assert_eq!(
         keys.first(),
         Some(&Key {
@@ -943,27 +1006,18 @@ fn a_host_key_is_enrolled_only_with_the_given_fingerprint() {
         })
     );
     assert_eq!(keys.len(), 2);
-    assert!(scanned("other ssh-ed25519 AAAA\n", "mx1").is_err());
-    let wanted = line("mx1", &keys[0]).unwrap();
+    assert!(scanned(&UNLIMITED, "other ssh-ed25519 AAAA\n", "mx1").is_err());
+    let wanted = line(&UNLIMITED, "mx1", &keys[0]).unwrap();
     assert_eq!(wanted, "mx1 ssh-ed25519 AAAAC3k\n");
-    assert_eq!(decision(None, &wanted, false).unwrap(), "host-key-enrolled");
-    assert_eq!(
-        decision(Some(&wanted), &wanted, false).unwrap(),
-        "host-key-unchanged"
-    );
-    let other = "mx1 ssh-rsa AAAAB3\n";
-    let refused = decision(Some(other), &wanted, false)
-        .unwrap_err()
-        .to_string();
+    assert_eq!(decision(None, false).unwrap(), "host-key-enrolled");
+    assert_eq!(decision(Some(true), false).unwrap(), "host-key-unchanged");
+    let refused = decision(Some(false), false).unwrap_err().to_string();
     assert_eq!(refused, KEY_DIFFERS);
-    assert_eq!(
-        decision(Some(other), &wanted, true).unwrap(),
-        "host-key-replaced"
-    );
+    assert_eq!(decision(Some(false), true).unwrap(), "host-key-replaced");
     let args = strings(&["--host-key-sha256", good, "--host-key-sha256", good]);
-    assert!(files::values(&args, &[], "x").is_err());
+    assert!(files::values(&UNLIMITED, &args, &[], "x").is_err());
     let args = strings(&["--host-key-sha256", "--replace"]);
-    assert!(files::values(&args, &[], "x").is_err());
+    assert!(files::values(&UNLIMITED, &args, &[], "x").is_err());
 }
 
 #[test]
@@ -971,7 +1025,7 @@ fn the_plan_picks_the_offered_key_with_the_fingerprint_before_writing() {
     use std::os::unix::fs::PermissionsExt;
     let dir = TempDir::new("host-key-plan").unwrap();
     let target = dir.path().join("target.json");
-    let file = host_key::known_hosts(&target).unwrap();
+    let file = host_key::known_hosts(&UNLIMITED, &target).unwrap();
     let (ed, ec) = (
         "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
         "SHA256:ypeBEsobvcr6wjGzmiPcTaeG7/gUfE5yuYB3ha/uSLs",
@@ -994,10 +1048,21 @@ fn the_plan_picks_the_offered_key_with_the_fingerprint_before_writing() {
         Ok(printed.into_bytes())
     };
     let plan = |expected, offered, replace| {
-        host_key::Enrollment::plan_with("mx1", expected, &target, replace, scan(offered), print)
+        host_key::Enrollment::plan_with(
+            &UNLIMITED,
+            "mx1",
+            expected,
+            &target,
+            replace,
+            scan(offered),
+            print,
+        )
     };
     let refused = |r: R<host_key::Enrollment>| r.err().map(|e| e.to_string()).unwrap();
-    let chosen = plan(ec, offered, false).unwrap();
+    let chosen = crate::tests::admitted(|admission| {
+        host_key::Enrollment::plan_with(admission, "mx1", ec, &target, false, scan(offered), print)
+            .inspect_err(|_| assert!(!target.exists() && !file.exists()))
+    });
     assert_eq!(chosen.line, "mx1 ecdsa-sha2-nistp256 AAAAE2v\n");
     assert_eq!(chosen.result, "host-key-enrolled");
     assert_eq!(chosen.file, file);
@@ -1008,9 +1073,16 @@ fn the_plan_picks_the_offered_key_with_the_fingerprint_before_writing() {
     assert!(refusal.contains("none of the keys"), "{refusal}");
     let none = refused(plan(ed, "# mx1:22 SSH-2.0-OpenSSH_9.6\n", false));
     assert!(none.contains("offered no SSH key"), "{none}");
-    assert!(
-        host_key::Enrollment::plan_with("MX1", ed, &target, false, scan(offered), print).is_err()
-    );
+    assert!(host_key::Enrollment::plan_with(
+        &UNLIMITED,
+        "MX1",
+        ed,
+        &target,
+        false,
+        scan(offered),
+        print
+    )
+    .is_err());
     // An enrolled file decides unchanged, repaired or, with the other
     // key, refused unless replaced.
     fs::write(&file, "mx1 ssh-ed25519 AAAAC3k\n").unwrap();
@@ -1019,6 +1091,10 @@ fn the_plan_picks_the_offered_key_with_the_fingerprint_before_writing() {
         plan(ed, offered, false).unwrap().result,
         "host-key-unchanged"
     );
+    let unchanged = crate::tests::admitted(|admission| {
+        host_key::Enrollment::plan_with(admission, "mx1", ed, &target, false, scan(offered), print)
+    });
+    assert_eq!(unchanged.result, "host-key-unchanged");
     let differs = refused(plan(ec, offered, false));
     assert_eq!(differs, host_key::KEY_DIFFERS);
     assert_eq!(plan(ec, offered, true).unwrap().result, "host-key-replaced");
@@ -1037,15 +1113,31 @@ fn the_plan_picks_the_offered_key_with_the_fingerprint_before_writing() {
 fn the_enrolled_key_lives_beside_the_target_and_pins_ssh() {
     let dir = TempDir::new("known-hosts").unwrap();
     let target = dir.path().join("target.json");
-    let file = host_key::known_hosts(&target).unwrap();
+    let file = host_key::known_hosts(&UNLIMITED, &target).unwrap();
     assert_eq!(file, dir.path().join("target.json.known_hosts"));
     // Nothing enrolled: ssh's own known_hosts, as before.
-    assert!(host_key::ssh_options(&target).unwrap().is_empty());
-    let enroll = |result| host_key::Enrollment {
-        line: "mx1 ssh-ed25519 AAAAC3k\n".into(),
-        file: file.clone(),
-        result,
+    assert!(host_key::ssh_options(&UNLIMITED, &target)
+        .unwrap()
+        .is_empty());
+    let enroll = |result| {
+        host_key::Enrollment::prepare(
+            &UNLIMITED,
+            "mx1 ssh-ed25519 AAAAC3k\n".into(),
+            file.clone(),
+            result,
+        )
+        .unwrap()
     };
+    fs::write(dir.path().join("occupied"), "keep").unwrap();
+    assert!(files::publish(
+        &dir.path().join("occupied"),
+        dir.path(),
+        &file,
+        "new",
+        false
+    )
+    .is_err());
+    assert_eq!(fs::read(dir.path().join("occupied")).unwrap(), b"keep");
     enroll("host-key-enrolled").apply().unwrap();
     assert_eq!(
         fs::read_to_string(&file).unwrap(),
@@ -1056,7 +1148,7 @@ fn the_enrolled_key_lives_beside_the_target_and_pins_ssh() {
         std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
         0o600
     );
-    let options = host_key::ssh_options(&target).unwrap();
+    let options = crate::tests::admitted(|admission| host_key::ssh_options(admission, &target));
     assert_eq!(
         options,
         [
@@ -1069,11 +1161,13 @@ fn the_enrolled_key_lives_beside_the_target_and_pins_ssh() {
     );
     // Enrolling where a key is already enrolled needs the replace path.
     assert!(enroll("host-key-enrolled").apply().is_err());
-    let replaced = host_key::Enrollment {
-        line: "mx1 ssh-rsa AAAAB3\n".into(),
-        file: file.clone(),
-        result: "host-key-replaced",
-    };
+    let replaced = host_key::Enrollment::prepare(
+        &UNLIMITED,
+        "mx1 ssh-rsa AAAAB3\n".into(),
+        file.clone(),
+        "host-key-replaced",
+    )
+    .unwrap();
     replaced.apply().unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), "mx1 ssh-rsa AAAAB3\n");
     enroll("host-key-unchanged").apply().unwrap();
@@ -1094,18 +1188,18 @@ fn only_a_private_key_file_at_a_literal_path_pins_ssh() {
     use std::os::unix::fs::PermissionsExt;
     let dir = TempDir::new("known-hosts-checks").unwrap();
     let target = dir.path().join("t.json");
-    let file = host_key::known_hosts(&target).unwrap();
+    let file = host_key::known_hosts(&UNLIMITED, &target).unwrap();
     fs::write(&file, "mx1 ssh-ed25519 AAAAC3k\n").unwrap();
     fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
     // A file the tool did not write, readable by others, is refused.
-    assert!(host_key::ssh_options(&target).is_err());
+    assert!(host_key::ssh_options(&UNLIMITED, &target).is_err());
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(host_key::ssh_options(&target).unwrap().len(), 5);
+    assert_eq!(host_key::ssh_options(&UNLIMITED, &target).unwrap().len(), 5);
     // A link to a private file is not the file the tool wrote.
     let other = dir.path().join("other");
     fs::rename(&file, &other).unwrap();
     std::os::unix::fs::symlink(&other, &file).unwrap();
-    assert!(host_key::ssh_options(&target).is_err());
+    assert!(host_key::ssh_options(&UNLIMITED, &target).is_err());
     for bad in [
         "a b/t.json",
         "%h/t.json",
@@ -1115,13 +1209,15 @@ fn only_a_private_key_file_at_a_literal_path_pins_ssh() {
         "a\\\\b/t.json",
     ] {
         assert!(
-            host_key::known_hosts(&dir.path().join(bad)).is_err(),
+            host_key::known_hosts(&UNLIMITED, &dir.path().join(bad)).is_err(),
             "{bad}"
         );
     }
-    assert!(host_key::known_hosts(Path::new("relative.json"))
-        .unwrap()
-        .is_absolute());
+    assert!(
+        host_key::known_hosts(&UNLIMITED, Path::new("relative.json"))
+            .unwrap()
+            .is_absolute()
+    );
 }
 
 #[test]

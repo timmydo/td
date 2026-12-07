@@ -197,7 +197,7 @@ pub(super) struct Deployment {
 
 pub(super) fn run(job: Json, mode: &str) -> R<()> {
     let host = Host::new(td_alloc::Alloc::UNLIMITED);
-    let config = HostConfig::load()?;
+    let config = HostConfig::load(&host.admission)?;
     require(
         fs::read_to_string("/proc/sys/kernel/hostname")?.trim() == config.host_name
             && host.out(host.cmd("id").arg("-u"))? == "0",
@@ -267,6 +267,7 @@ impl Deployment {
         set(&mut job, "events", Json::Arr(Vec::new()))?;
         // A recovery removes the partial install its job left.
         let isolated = !(recover && isolation::partial()?) && isolation::installed()?;
+        let builder = release::Builder::new(&host.admission, config)?;
         Ok(Self {
             host,
             previous,
@@ -284,7 +285,7 @@ impl Deployment {
             epoch: String::new(),
             selected: String::new(),
             passwords: None,
-            builder: release::Builder::new(config)?,
+            builder,
             probes: Probes::new(&config.public_name)?,
             timers: Vec::new(),
             drops: Vec::new(),

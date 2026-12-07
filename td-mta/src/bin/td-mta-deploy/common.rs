@@ -31,6 +31,33 @@ pub fn require(condition: bool, message: &str) -> R<()> {
         Err(owned(message)?.into())
     }
 }
+pub(crate) fn require_in(admission: &td_alloc::Alloc, condition: bool, message: &str) -> R<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(td_alloc::string_in(admission, message)?.into())
+    }
+}
+
+pub(crate) fn allocation_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.is::<td_alloc::Error>()
+        || matches!(
+            error.downcast_ref(),
+            Some(td_alloc::FormatError::Allocation)
+        )
+}
+
+pub(crate) fn command_error(
+    error: crate::DeployError,
+    message: &'static str,
+) -> crate::DeployError {
+    if allocation_error(&*error) {
+        error
+    } else {
+        message.into()
+    }
+}
+
 pub fn owned(s: &str) -> R<String> {
     Ok(td_alloc::string(s)?)
 }
