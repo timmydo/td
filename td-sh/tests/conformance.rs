@@ -5004,7 +5004,7 @@ fn an_interactive_shell_keeps_no_history_for_a_session_nobody_typed_at(
 
 /// The continuation half of the same reader: a construct left open at the end of
 /// a line is more input rather than an error, so PS2 is written and the next
-/// line finishes it. This is the only end-to-end exercise of `parse_probe`'s
+/// line finishes it. This is the only end-to-end exercise of the interactive parser's
 /// incomplete arm -- every other caller of it is a unit test.
 #[test]
 fn an_interactive_shell_asks_for_the_rest_of_an_open_construct(

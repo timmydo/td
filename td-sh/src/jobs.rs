@@ -247,8 +247,11 @@ impl Jobs {
         id
     }
 
-    pub fn reserve_terminal(&mut self) -> Result<(), crate::allocation::Error> {
-        crate::allocation::reserve(&mut self.jobs, 1)
+    pub fn reserve_terminal(
+        &mut self,
+        allowance: &impl crate::allocation::Reservations,
+    ) -> Result<(), crate::allocation::Error> {
+        crate::allocation::reserve_vec(allowance, &mut self.jobs, 1)
     }
 
     pub fn remember_terminal(&mut self, task: TerminalJob) {
@@ -933,6 +936,7 @@ pub fn spawn(mut child: Subshell, and_or: &AndOr) -> Result<JoinHandle<i32>, Str
                 // ended it reached the whole process and the shell dies of it
                 // too, or was already ignored.
                 Err(Sig::Interrupt(code)) => code,
+                Err(Sig::Allocation) => child.allocation_status(),
                 Err(_) => child.status,
             };
             // The EXIT trap RUNS even for that interrupt, where `run_pipeline`
@@ -943,7 +947,7 @@ pub fn spawn(mut child: Subshell, and_or: &AndOr) -> Result<JoinHandle<i32>, Str
             // inferred from a CHILD of the job dying, and the job itself is
             // ending normally with 130 -- nothing killed it, so its trap is
             // owed.
-            exec::run_exit_trap(&mut child, status)
+            exec::finish_environment(&mut child, status)
         })
         .map_err(|e| e.to_string())
 }

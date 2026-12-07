@@ -7,6 +7,7 @@
 //! reason -- only the grammar knows which positions can start a command word --
 //! and happens at the token fetch, as dash's does.
 
+use crate::exec::ShellAllowance;
 use std::sync::Arc;
 
 use crate::ast::{
@@ -22,15 +23,18 @@ pub type Aliases = std::collections::BTreeMap<String, String>;
 /// is the grammar tests' entry point.
 #[cfg(test)]
 fn parse(src: &str) -> Syn<List> {
-    parse_aliased_at(src, &Aliases::new(), 1)
+    parse_aliased_at(&ShellAllowance::default(), src, &Aliases::new(), 1)
 }
 
-/// Parse all of `src` under one alias table, for the callers that run nothing
-/// while parsing: the interactive line and command substitution. `line` numbers
-/// the text's first line, which only `$(...)` needs anything but 1 for -- dash
-/// reads that body from the outer input rather than re-scanning it as a string.
-pub fn parse_aliased_at(src: &str, aliases: &Aliases, line: u32) -> Syn<List> {
-    drain(Units::at(src, line), aliases)
+/// Parse a complete test input using one alias table and line offset.
+#[cfg(test)]
+pub fn parse_aliased_at(
+    allowance: &ShellAllowance,
+    src: &str,
+    aliases: &Aliases,
+    line: u32,
+) -> Syn<List> {
+    drain(Units::at(allowance, src, line), aliases)
 }
 
 /// The same for a command-substitution BODY. `backtick` is which spelling wrote
@@ -64,23 +68,61 @@ pub fn parse_aliased_at(src: &str, aliases: &Aliases, line: u32) -> Syn<List> {
 /// lateness lets an alias defined earlier in the same parse unit reach a body
 /// that ash reads with no alias in force. Both belong to deferred body parsing,
 /// which is its own increment. All rows measured against busybox ash 1.37.0.
-pub fn parse_subst_body(src: &str, aliases: &Aliases, line: u32, backtick: bool) -> Syn<List> {
-    let mut units = Units::at(src, line);
+pub fn parse_subst_body(
+    allowance: &ShellAllowance,
+    src: &str,
+    aliases: &Aliases,
+    line: u32,
+    backtick: bool,
+) -> Syn<List> {
+    let mut units = Units::at(allowance, src, line);
     units.end_at_closer = backtick;
     drain(units, aliases)
 }
 
-/// The interactive reader's probe: does what it has read so far parse, and if
-/// not, could another line finish it? Everything else about `parse_aliased_at`,
-/// but the text is a snapshot of a source that can still be asked -- so a
-/// trailing `\<newline>` is a request for the next line rather than a fold the
-/// input ended on. The same buffer is parsed for REAL through `parse_aliased_at`
-/// once the reader has stopped asking.
-pub fn parse_probe(src: &str, aliases: &Aliases) -> Syn<List> {
-    drain(Units::probe(src), aliases)
+/// Read a prompt unit directly from the editor. A continuation resumes the
+/// same parser. A blank line finishes immediately and returns to PS1.
+pub fn prompt_unit(
+    allowance: &ShellAllowance,
+    aliases: &Aliases,
+    line: u32,
+    source: &mut dyn FnMut() -> More,
+) -> Syn<List> {
+    let mut units = Units::over(Scan::new_at(allowance, "", line), Some(source));
+    let mut list = List { items: Vec::new() };
+    // Read the first editor submission. It may contain several pasted lines.
+    let _ = units.peek();
+    loop {
+        while matches!(
+            units.toks.get(units.pos).map(|p| &p.tok),
+            Some(Tok::Newline)
+        ) {
+            units.bump();
+        }
+        if units.pos >= units.toks.len() {
+            return units.pending.take().map_or(Ok(list), Err);
+        }
+        match units.next_unit(aliases) {
+            Some(unit) => {
+                let unit = unit?;
+                if list.items.is_empty() {
+                    list = unit;
+                } else {
+                    crate::allocation::reserve_vec(allowance, &mut list.items, unit.items.len())
+                        .map_err(|_| SynErr::out_of_memory())?;
+                    for item in unit.items {
+                        crate::allocation::push_in(allowance, &mut list.items, item)
+                            .map_err(|_| SynErr::out_of_memory())?;
+                    }
+                }
+            }
+            None => break,
+        }
+    }
+    Ok(list)
 }
 
-fn drain(mut units: Units, aliases: &Aliases) -> Syn<List> {
+fn drain(mut units: Units<'_>, aliases: &Aliases) -> Syn<List> {
     let mut items = Vec::new();
     while let Some(unit) = units.next_unit(aliases) {
         items.extend(unit?.items);
@@ -185,7 +227,7 @@ struct Region {
 /// and-or lists up to the first newline the grammar does not consume. Running each
 /// unit before the next is parsed is what makes an `alias` visible to the next line
 /// but not to the rest of its own, and it costs one lexing pass, not one per line.
-pub struct Units {
+pub struct Units<'input> {
     toks: Vec<Placed>,
     /// The scan this source's tokens come from, kept alive because it OWNS the
     /// here-document bodies: an id is minted (and a placeholder pushed) when
@@ -207,7 +249,7 @@ pub struct Units {
     force_at: Option<usize>,
     /// Where more input comes from, for a script arriving a line at a time.
     /// `None` is a whole-string source, which is sealed from the start.
-    source: Option<fn() -> More>,
+    source: Option<&'input mut dyn FnMut() -> More>,
     /// A source that FAILED rather than ended. Kept rather than raised, because
     /// the units already parsed have run and the driver reports it after them.
     source_error: Option<String>,
@@ -228,34 +270,23 @@ pub enum More {
     Failed(String),
 }
 
-impl Units {
-    pub fn new(src: &str) -> Units {
-        Units::at(src, 1)
+impl<'input> Units<'input> {
+    pub fn new(allowance: &ShellAllowance, src: &str) -> Self {
+        Units::at(allowance, src, 1)
     }
 
     /// A whole-string source whose first line is numbered `line`.
-    pub fn at(src: &str, line: u32) -> Units {
-        let mut scan = Scan::new_at(src, line);
+    pub fn at(allowance: &ShellAllowance, src: &str, line: u32) -> Self {
+        let mut scan = Scan::new_at(allowance, src, line);
         scan.seal();
-        Units::over(scan, None)
-    }
-
-    /// The same over a snapshot the reader can still add to; see `parse_probe`.
-    /// Sealed as well, because an unsealed scan reports an unfinished construct
-    /// by rewinding rather than by erroring, and with no source to ask that
-    /// becomes a silent partial parse -- half a line RUN instead of prompted for.
-    pub fn probe(src: &str) -> Units {
-        let mut scan = Scan::new_at(src, 1);
-        scan.seal();
-        scan.resumable();
         Units::over(scan, None)
     }
 
     /// A source read a line at a time, parsed ONCE however many lines a unit
     /// spans: running off the end of the tokens asks `source` for another line
     /// and resumes, rather than re-lexing and re-parsing everything before it.
-    pub fn streaming(source: fn() -> More) -> Units {
-        Units::over(Scan::new(""), Some(source))
+    pub fn streaming(allowance: &ShellAllowance, source: &'input mut dyn FnMut() -> More) -> Self {
+        Units::over(Scan::new(allowance, ""), Some(source))
     }
 
     /// Nothing is pulled here. Every token this parse sees arrives through
@@ -263,7 +294,7 @@ impl Units {
     /// ask after an error returns a fresh `Eof` -- the scanner having consumed
     /// the input the error was found in -- and that `Eof` would mask `hit_end`,
     /// leaving the lexer's error unreported and its half-read command run.
-    fn over(scan: Scan, source: Option<fn() -> More>) -> Units {
+    fn over(scan: Scan, source: Option<&'input mut dyn FnMut() -> More>) -> Self {
         Units {
             toks: Vec::new(),
             scan,
@@ -310,7 +341,7 @@ impl Units {
             if self.toks.len() > upto {
                 return;
             }
-            let Some(source) = self.source else {
+            let Some(source) = self.source.as_mut() else {
                 self.spent = true;
                 return;
             };
@@ -345,7 +376,7 @@ impl Units {
             if !self.scan.heredoc_pending(id) {
                 return;
             }
-            let Some(source) = self.source else {
+            let Some(source) = self.source.as_mut() else {
                 self.spent = true;
                 return;
             };
@@ -389,18 +420,19 @@ impl Units {
                 return Some(Err(e));
             }
         }
-        match parsed {
-            Ok(list) if list.items.is_empty() => None,
-            other => Some(other),
-        }
+        parsed.transpose()
     }
 
-    fn parse_unit(&mut self) -> Syn<List> {
+    fn parse_unit(&mut self) -> Syn<Option<List>> {
         let mut items = Vec::new();
         loop {
-            self.open_command()?;
+            self.check_alias(Chk::Command)?;
+            if matches!(self.peek(), Some(Tok::Newline)) {
+                self.bump();
+                return Ok(Some(List { items }));
+            }
             if self.at_eof() || self.at_backtick_end() {
-                return Ok(List { items });
+                return Ok((!items.is_empty()).then_some(List { items }));
             }
             let and_or = self.parse_and_or()?;
             let (sep, explicit) = match self.peek_op() {
@@ -417,7 +449,7 @@ impl Units {
             items.push((and_or, sep));
             if matches!(self.peek(), Some(Tok::Newline)) {
                 self.bump();
-                return Ok(List { items });
+                return Ok(Some(List { items }));
             }
             if !explicit {
                 break;
@@ -428,7 +460,7 @@ impl Units {
         // the list, so a backtick body stops at anything that is not a
         // separator: `` `echo A )` `` and `` `echo A ((` `` print `A` there.
         if self.at_eof() || self.end_at_closer {
-            return Ok(List { items });
+            return Ok(Some(List { items }));
         }
         Err(self.unexpected(None))
     }
@@ -506,16 +538,29 @@ impl Units {
         // replacement, so the unit loop must stop rather than read on. Both go
         // through `From<String>`, which clears the flag whatever the wrapped
         // message says.
-        let lexed = tokenize(value, line).map_err(|e| format!("alias `{name}': {e}"))?;
+        let allowance = self.scan.allowance();
+        let lexed = tokenize(allowance, value, line).map_err(|e| {
+            if e.is_out_of_memory() {
+                return e;
+            }
+            crate::allocation::format_in(allowance, format_args!("alias `{name}': {e}"))
+                .map(SynErr::from)
+                .unwrap_or_else(|_| SynErr::out_of_memory())
+        })?;
         // A here-document the replacement OPENED but did not close is refused
         // rather than run. ash reads that body from the enclosing input, this
         // splices TOKENS and cannot; ending it here would give the alias an
         // empty body and hand the script's here-document DATA back to the
         // parser as commands.
         if let Some(delim) = lexed.heredoc_ran_out {
-            return Err(SynErr::from(format!(
-                "alias `{name}': syntax error: unexpected end of file (expecting {delim:?})"
-            )));
+            let text = crate::allocation::format_in(
+                allowance,
+                format_args!(
+                    "alias `{name}': syntax error: unexpected end of file (expecting {delim:?})"
+                ),
+            )
+            .map_err(|_| SynErr::out_of_memory())?;
+            return Err(text.into());
         }
         let base = self.scan.push_heredocs(lexed.heredocs);
         let sub: Vec<Placed> = lexed
@@ -1433,7 +1478,7 @@ impl Units {
                     // Only a leading run of `name=value` words are assignments;
                     // after the command word they are ordinary arguments.
                     let w = if words.is_empty() {
-                        match as_assignment(w)? {
+                        match as_assignment(self.scan.allowance(), w)? {
                             Ok(a) => {
                                 assigns.push(a);
                                 self.bump();
@@ -1511,6 +1556,11 @@ impl Units {
             // by the lexer at the end of the line.
             let _delim = self.take_word(None)?;
             self.ensure_heredoc(id);
+            if self.scan.heredoc_pending(id) {
+                if let Some(error) = self.pending.take_if(|error| error.is_out_of_memory()) {
+                    return Err(error);
+                }
+            }
             let body = self.scan.heredocs().get(id).cloned().unwrap_or_default();
             return Ok(Redir {
                 fd,
@@ -1551,16 +1601,17 @@ fn reindex(e: usize, a: usize, b: usize, added: usize) -> usize {
 /// `name[sub]+=v`, with the name and operator unquoted literal text -- into its
 /// parts, or hand the word back when it is not one. By value, so its segments
 /// move into the parts (`ast::split_word`).
-fn as_assignment(w: Word) -> Syn<Result<Assign, Word>> {
+fn as_assignment(allowance: &ShellAllowance, w: Word) -> Syn<Result<Assign, Word>> {
     let Some(shape) = crate::ast::assignment_shape(&w.0) else {
         return Ok(Err(w));
     };
     let oom = |_| SynErr::out_of_memory();
-    let name = crate::allocation::string(shape.name).map_err(oom)?;
+    let name = crate::allocation::string_in(allowance, shape.name).map_err(oom)?;
     let index_from = shape.name.len() + 1;
     let (index_end, append) = (shape.index_end, shape.append);
     let value_at = (shape.value_seg, shape.value_byte);
-    let (index, value) = crate::ast::split_word(w, index_from, index_end, value_at).map_err(oom)?;
+    let (index, value) =
+        crate::ast::split_word(allowance, w, index_from, index_end, value_at).map_err(oom)?;
     Ok(Ok(Assign {
         name,
         index,
@@ -1643,6 +1694,108 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn prompt_continuations_spend_one_parse_and_leave_the_next_command_unread() {
+        let aliases = Aliases::new();
+        let lines = ["if :\n", "then a=([2]=word)\n", "fi\n"];
+        let whole = lines.concat();
+        for attempts in 0..64 {
+            let policy = || ShellAllowance(Some(Arc::new(crate::allocation::Alloc::new(attempts))));
+            let mut reads = 0;
+            let parsed = crate::allocation::with_reservation_limit(0, || {
+                prompt_unit(&policy(), &aliases, 11, &mut || {
+                    let text = *lines.get(reads).expect("read beyond this prompt unit");
+                    reads += 1;
+                    More::Line(text.into())
+                })
+            });
+            match (parse_aliased_at(&policy(), &whole, &aliases, 11), parsed) {
+                (Ok(expected), Ok(actual)) => {
+                    assert_eq!(reads, 3);
+                    assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+                    return;
+                }
+                (Err(expected), Err(actual)) => {
+                    assert!(expected.is_out_of_memory() && actual.is_out_of_memory());
+                }
+                _ => panic!("prompt and complete input differ at allowance {attempts}"),
+            }
+        }
+        panic!("complete prompt never admitted");
+    }
+
+    #[test]
+    fn pasted_lines_keep_input_after_a_blank_and_preserve_trailing_lexer_failure() {
+        let aliases = Aliases::new();
+        let parse = |policy: &ShellAllowance, text: &str| {
+            let mut first = Some(text);
+            prompt_unit(policy, &aliases, 1, &mut || {
+                More::Line(first.take().expect("read another prompt").into())
+            })
+        };
+        assert_eq!(
+            parse(&ShellAllowance::default(), "\n:\n")
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
+        let empty = ShellAllowance(Some(Arc::new(crate::allocation::Alloc::new(0))));
+        assert!(parse(&empty, ":\na=([2]=word)\n")
+            .unwrap_err()
+            .is_out_of_memory());
+    }
+
+    #[test]
+    fn a_command_alias_that_disappears_ends_at_its_input_line() {
+        for replacement in ["", "   ", "# comment", "\n"] {
+            let aliases = Aliases::from([("nop".into(), replacement.into())]);
+            for (line, count) in [("nop\n", 0), ("echo hi; nop\n", 1), ("echo hi & nop\n", 1)] {
+                let mut first = Some(line);
+                let list = prompt_unit(&ShellAllowance::default(), &aliases, 1, &mut || {
+                    More::Line(first.take().expect("read past an empty alias").into())
+                })
+                .unwrap();
+                assert_eq!(list.items.len(), count);
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_prompt_returns_without_reading_a_second_line() {
+        for line in ["\n", "# comment\n"] {
+            let mut first = Some(line);
+            let list = prompt_unit(&ShellAllowance::default(), &Aliases::new(), 4, &mut || {
+                More::Line(first.take().expect("read past a blank prompt").into())
+            })
+            .unwrap();
+            assert!(list.items.is_empty());
+        }
+    }
+
+    #[test]
+    fn alias_tokenization_preserves_allocation_refusal() {
+        let mut aliases = Aliases::new();
+        aliases.insert("q".into(), "a=([2]=word)".into());
+        let mut completed = false;
+        for attempts in 0..64 {
+            let allowance = ShellAllowance(Some(Arc::new(crate::allocation::Alloc::new(attempts))));
+            match crate::allocation::with_reservation_limit(0, || {
+                parse_aliased_at(&allowance, "q", &aliases, 1)
+            }) {
+                Ok(_) => {
+                    completed = true;
+                    break;
+                }
+                Err(e) => {
+                    assert!(e.is_out_of_memory());
+                    assert!(e.msg.is_empty());
+                }
+            }
+        }
+        assert!(completed);
+    }
+
     /// Splitting an assignment word and classifying a literal's elements grow
     /// only through td-alloc, so a refused reservation is the parser's
     /// out-of-memory error, and the same source parses once it is covered.
@@ -1651,7 +1804,14 @@ mod tests {
         let src = "a[$i]+=x b=([2]=y z \"$q\")";
         let mut limit = 0;
         loop {
-            match crate::allocation::with_reservation_limit(limit, || parse(src)) {
+            match crate::allocation::with_reservation_limit(0, || {
+                parse_aliased_at(
+                    &ShellAllowance(Some(Arc::new(crate::allocation::Alloc::new(limit)))),
+                    src,
+                    &Aliases::new(),
+                    1,
+                )
+            }) {
                 Ok(_) => break,
                 Err(e) => assert_eq!(e.text(), "out of memory", "allowance {limit}"),
             }
@@ -1852,18 +2012,29 @@ mod tests {
         assert!(parse("while :; do :; done").is_ok());
     }
 
-    /// The flag and the message are separate things, and the alias splice is
-    /// where they disagree: the same unclosed here-document is more input
-    /// where it is typed and a refusal where it is a replacement, since no
-    /// line completes an alias. Both messages carry the same phrase, which is
-    /// why matching that text got this right only by accident of the prefix.
+    fn first_prompt(src: &str, aliases: &Aliases) -> (Syn<List>, bool) {
+        let mut first = Some(src);
+        let mut requested_more = false;
+        let parsed = prompt_unit(&ShellAllowance::default(), aliases, 1, &mut || {
+            if let Some(line) = first.take() {
+                More::Line(line.into())
+            } else {
+                requested_more = true;
+                More::Eof
+            }
+        });
+        (parsed, requested_more)
+    }
+
     #[test]
     fn an_alias_that_opens_a_here_document_is_refused_rather_than_continued() {
-        let typed = parse_probe("cat <<EOF\n", &Aliases::new()).unwrap_err();
-        assert!(typed.is_incomplete(), "{typed}");
+        let (typed, requested_more) = first_prompt("cat <<EOF\n", &Aliases::new());
+        assert!(typed.is_ok() && requested_more);
         let mut aliases = Aliases::new();
         aliases.insert("q".to_string(), "cat <<EOF".to_string());
-        let spliced = parse_probe("q\n", &aliases).unwrap_err();
+        let (spliced, requested_more) = first_prompt("q\n", &aliases);
+        assert!(!requested_more);
+        let spliced = spliced.unwrap_err();
         assert!(!spliced.is_incomplete(), "{spliced}");
         // Named, so this is the here-document refusal and not some other one,
         // and carrying the ENDED wording without being one -- a message and a
@@ -1875,31 +2046,24 @@ mod tests {
         // inside has to come back escaped rather than closing it early.
         let mut odd = Aliases::new();
         odd.insert("q".to_string(), "cat <<'E\"F'".to_string());
-        let e = parse_probe("q\n", &odd).unwrap_err();
+        let (error, requested_more) = first_prompt("q\n", &odd);
+        assert!(!requested_more);
+        let e = error.unwrap_err();
         assert!(e.msg.contains(r#"(expecting "E\"F")"#), "{e}");
         assert!(spliced.msg.contains("unexpected end of file"), "{spliced}");
     }
 
-    /// An assignment-shaped name is the shape where "ended" and "cannot be
-    /// repaired" come apart: at EOF the flag is set, because the token named
-    /// IS end of file and ash prompts there too. What the reader sees is the
-    /// probe of a line it has already ended, which stops on the NEWLINE and is
-    /// hard -- so no prompt waits for input that cannot arrive.
     #[test]
     fn a_name_that_no_line_can_repair_never_holds_the_prompt() {
         let a = Aliases::new();
-        assert!(!parse_probe("function a=1\n", &a)
-            .unwrap_err()
-            .is_incomplete());
-        assert!(!parse_probe("function ;\n", &a).unwrap_err().is_incomplete());
-        // A construct that another line really does finish still asks, so this
-        // is about THIS shape rather than about newline-ended probes at large.
-        assert!(parse_probe("if :\n", &a).unwrap_err().is_incomplete());
+        for line in ["function a=1\n", "function ;\n"] {
+            let (result, requested_more) = first_prompt(line, &a);
+            assert!(result.is_err() && !requested_more);
+        }
+        let (result, requested_more) = first_prompt("if :\n", &a);
+        assert!(result.is_err() && requested_more);
     }
 
-    /// The flag is the interactive reader's request for another line, so a
-    /// token that is merely WRONG must not carry it -- `parse_probe` would go
-    /// to PS2 and never come back.
     #[test]
     fn only_a_name_that_never_arrived_is_incomplete() {
         let ended = parse("function").unwrap_err();
@@ -1963,20 +2127,9 @@ mod tests {
         Ok(())
     }
 
-    /// Two constructs answer the two parses of one buffer differently, and by
-    /// one rule: text running out means "ask" to the reader's PROBE, which has a
-    /// source it can still ask, and "that was all" to the parse that finally
-    /// RUNS it. So a trailing `\<newline>` is spent and `echo x \` runs `echo
-    /// x`, and an unterminated here-document ends its body and the command runs
-    /// -- both what ash does at `-c`, at end of a script, and at end of an
-    /// interactive session alike.
-    ///
-    /// Without it the probe would report the line COMPLETE, and an operator
-    /// typing a continuation would watch the shell run half of what they meant.
-    /// This is the level it can be tested at: `repl` needs a terminal, since a
-    /// shell whose stdin is not one reads it as a script however `-i` is set.
+    /// The editor asks for another line while a continuation can still arrive.
     #[test]
-    fn the_probe_asks_for_more_where_the_real_parse_takes_what_it_has() -> Syn<()> {
+    fn the_prompt_requests_continuation_before_accepting_real_eof() -> Syn<()> {
         let aliases = Aliases::new();
         for src in [
             "echo x \\\n",
@@ -1991,11 +2144,10 @@ mod tests {
             "cat <<E\nE",
             "cat <<A\none\nA\ncat <<B\ntwo\n",
         ] {
-            match parse_probe(src, &aliases) {
-                Err(e) => assert!(e.is_incomplete(), "{src:?}: {e}"),
-                Ok(_) => return Err(format!("{src:?}: the probe must ask for more").into()),
-            }
-            parse_aliased_at(src, &aliases, 1)
+            let (parsed, requested_more) = first_prompt(src, &aliases);
+            assert!(requested_more, "{src:?}");
+            parsed?;
+            parse_aliased_at(&ShellAllowance::default(), src, &aliases, 1)
                 .map_err(|e| format!("{src:?}: the real parse must take it: {e}"))?;
         }
         // Everything else answers the same to both, because more input really
@@ -2004,8 +2156,8 @@ mod tests {
         // body was never opened, and ash refuses `cat <<` at end of input too.
         for src in ["if true; then", "echo 'abc", "echo x |", "cat <<"] {
             for got in [
-                parse_probe(src, &aliases),
-                parse_aliased_at(src, &aliases, 1),
+                first_prompt(src, &aliases).0,
+                parse_aliased_at(&ShellAllowance::default(), src, &aliases, 1),
             ] {
                 match got {
                     Err(e) => assert!(e.is_incomplete(), "{src:?}: {e}"),

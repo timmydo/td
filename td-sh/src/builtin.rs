@@ -385,6 +385,7 @@ fn status(sh: &mut Shell, code: i32) -> R<()> {
 fn out(sh: &mut Shell, bytes: &[u8]) -> R<()> {
     match write_fd(sh, 1, bytes) {
         Ok(()) => sh.set_status(0),
+        Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => return Err(Sig::Allocation),
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Err(sigpipe()),
         Err(_) => sh.set_status(1),
     }
@@ -536,6 +537,7 @@ fn printf(sh: &mut Shell, argv: &[String]) -> R<()> {
     }
     match write_fd(sh, 1, &out_buf) {
         Ok(()) => sh.set_status(if st.error { 1 } else { 0 }),
+        Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => return Err(Sig::Allocation),
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Err(sigpipe()),
         Err(_) => sh.set_status(1),
     }
@@ -1866,8 +1868,11 @@ fn unset_element(sh: &mut Shell, name: &str, sub: &str) -> R<bool> {
             return Ok(false);
         }
         if sub != "0" {
-            let msg = crate::allocation::format(format_args!("{name}: not an array variable"))
-                .map_err(|_| Sig::Abort(1))?;
+            let msg = crate::allocation::format_in(
+                &sh.allowance,
+                format_args!("{name}: not an array variable"),
+            )
+            .map_err(|_| Sig::Allocation)?;
             err_line(sh, &msg);
             return Ok(true);
         }
@@ -1876,8 +1881,9 @@ fn unset_element(sh: &mut Shell, name: &str, sub: &str) -> R<bool> {
             false => sh.unset_var(name),
         };
         if !gone {
-            let msg = crate::allocation::format(format_args!("{name}: is read only"))
-                .map_err(|_| Sig::Abort(1))?;
+            let msg =
+                crate::allocation::format_in(&sh.allowance, format_args!("{name}: is read only"))
+                    .map_err(|_| Sig::Allocation)?;
             special_usage_error(sh, &msg)?;
         }
         return Ok(false);
@@ -1888,20 +1894,24 @@ fn unset_element(sh: &mut Shell, name: &str, sub: &str) -> R<bool> {
             false => sh.unset_var(name),
         }
     } else {
-        let word = crate::lexer::subscript_word(sub).map_err(|e| sh.fatal(e.text(), 2))?;
+        let word =
+            crate::lexer::subscript_word(&sh.allowance, sub).map_err(|e| sh.syntax_error(e))?;
         let text = crate::expand::expand_single(sh, &word)?;
         let at = crate::arith::eval(sh, &text)?;
         let Some(at) = sh.resolve_index(name, at) else {
-            let msg = crate::allocation::format(format_args!("{name}[{sub}]: bad array subscript"))
-                .map_err(|_| Sig::Abort(1))?;
+            let msg = crate::allocation::format_in(
+                &sh.allowance,
+                format_args!("{name}[{sub}]: bad array subscript"),
+            )
+            .map_err(|_| Sig::Allocation)?;
             special_usage_error(sh, &msg)?;
             return Ok(false);
         };
         !sh.unset_element(name, at)
     };
     if refused {
-        let msg = crate::allocation::format(format_args!("{name}: is read only"))
-            .map_err(|_| Sig::Abort(1))?;
+        let msg = crate::allocation::format_in(&sh.allowance, format_args!("{name}: is read only"))
+            .map_err(|_| Sig::Allocation)?;
         special_usage_error(sh, &msg)?;
     }
     Ok(false)
@@ -1912,16 +1922,17 @@ fn unset_element(sh: &mut Shell, name: &str, sub: &str) -> R<bool> {
 /// listing stays one `eval` can restore.
 fn list_array(text: &mut String, sh: &Shell, name: &str) -> R<()> {
     let oom = crate::exec::oom;
-    crate::allocation::push_str(text, "=(").map_err(oom)?;
+    crate::allocation::push_str_in(&sh.allowance, text, "=(").map_err(oom)?;
     for (n, (at, v)) in sh.elements(name).enumerate() {
         if n > 0 {
-            crate::allocation::push_str(text, " ").map_err(oom)?;
+            crate::allocation::push_str_in(&sh.allowance, text, " ").map_err(oom)?;
         }
-        let key = crate::allocation::format(format_args!("[{at}]=")).map_err(|_| Sig::Abort(1))?;
-        crate::allocation::push_str(text, &key).map_err(oom)?;
-        crate::allocation::push_str(text, &single_quote(v)).map_err(oom)?;
+        let key = crate::allocation::format_in(&sh.allowance, format_args!("[{at}]="))
+            .map_err(|_| Sig::Allocation)?;
+        crate::allocation::push_str_in(&sh.allowance, text, &key).map_err(oom)?;
+        crate::allocation::push_str_in(&sh.allowance, text, &single_quote(v)).map_err(oom)?;
     }
-    crate::allocation::push_str(text, ")").map_err(oom)
+    crate::allocation::push_str_in(&sh.allowance, text, ")").map_err(oom)
 }
 
 fn export(sh: &mut Shell, argv: &[String], readonly: bool) -> R<()> {
@@ -2127,7 +2138,7 @@ fn local(sh: &mut Shell, argv: &[String]) -> R<()> {
         // After the value, which becomes element 0 -- and after the unset, so
         // a fresh `local -a x` is an empty array rather than an unset name.
         if array {
-            sh.make_array(&crate::allocation::Alloc::UNLIMITED, name)?;
+            sh.make_array(name)?;
         }
     }
     ok(sh)
@@ -3064,6 +3075,9 @@ fn alias(sh: &mut Shell, argv: &[String]) -> R<()> {
             // BROKEN one ends the shell there, for the reason `sigpipe` gives.
             match write_fd(sh, 1, line.as_bytes()) {
                 Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                    return Err(Sig::Allocation)
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Err(sigpipe()),
                 Err(_) => ret = 1,
             }
@@ -3091,6 +3105,9 @@ fn alias(sh: &mut Shell, argv: &[String]) -> R<()> {
                     // head -1` spins forever on a reader that is gone.
                     match write_fd(sh, 1, line.as_bytes()) {
                         Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                            return Err(Sig::Allocation)
+                        }
                         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
                             return Err(sigpipe())
                         }

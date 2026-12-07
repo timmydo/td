@@ -39,6 +39,8 @@ pub enum Sig {
     /// shell) and "return Ok if interactive" (which resumes the very loop the
     /// failing command was meant to leave, and spins).
     Abort(i32),
+    /// A refused reservation invalidates the enclosing evaluation, including captured output.
+    Allocation,
     /// The terminal interrupted the shell -- inferred from a foreground child
     /// dying of SIGINT, since td-sh installs no handler to be told directly.
     ///
@@ -169,7 +171,30 @@ impl Opts {
     }
 }
 
+/// Forked shell threads share a finite allowance supplied by the caller.
+#[derive(Default)]
+pub struct ShellAllowance(pub Option<Arc<Alloc>>);
+
+impl ShellAllowance {
+    pub fn share(&self) -> Self {
+        Self(self.0.as_ref().map(Arc::clone))
+    }
+}
+
+impl Reservations for ShellAllowance {
+    fn admit_allocation(&self) -> Result<(), crate::allocation::Error> {
+        self.0
+            .as_deref()
+            .map_or(Ok(()), Reservations::admit_allocation)
+    }
+}
+
 pub struct Shell {
+    pub allowance: ShellAllowance,
+    /// This environment reached its terminal allocation failure.
+    pub allocation_refused: bool,
+    /// The enclosing command substitution, including while a job redirects stdout.
+    pub capture: Option<Arc<std::sync::Mutex<process::CaptureBuffer>>>,
     pub vars: HashMap<String, Var>,
     pub funcs: crate::funcs::Funcs,
     pub params: Vec<String>, // positional parameters $1..
@@ -442,6 +467,10 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 
 impl Shell {
     pub fn new() -> Self {
+        Self::with_allowance(ShellAllowance::default())
+    }
+
+    pub fn with_allowance(allowance: ShellAllowance) -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
         let mut vars = HashMap::new();
         let mut opaque_env = Vec::new();
@@ -470,6 +499,9 @@ impl Shell {
             );
         }
         let mut sh = Shell {
+            allowance,
+            allocation_refused: false,
+            capture: None,
             vars,
             funcs: crate::funcs::Funcs::default(),
             params: Vec::new(),
@@ -597,6 +629,9 @@ impl Shell {
     #[cfg(test)]
     pub fn new_for_test() -> Self {
         let mut sh = Shell {
+            allowance: ShellAllowance::default(),
+            allocation_refused: false,
+            capture: None,
             vars: HashMap::new(),
             funcs: crate::funcs::Funcs::default(),
             params: Vec::new(),
@@ -1050,10 +1085,10 @@ impl Shell {
     /// The entry for `name`, made an array: created if absent, and keeping a
     /// scalar's value as its element 0. Every write ORs in `set -a`'s export,
     /// as `set_var` does, though an array never reaches the environment.
-    fn array_entry(&mut self, admission: &impl Reservations, name: &str) -> R<&mut Var> {
+    fn array_entry(&mut self, name: &str) -> R<&mut Var> {
         let allexport = self.opts.allexport;
         if !self.vars.contains_key(name) {
-            let key = crate::allocation::string_in(admission, name).map_err(oom)?;
+            let key = crate::allocation::string_in(&self.allowance, name).map_err(oom)?;
             let var = Var {
                 value: None,
                 exported: false,
@@ -1062,7 +1097,7 @@ impl Shell {
                 dynamic: None,
                 array: None,
             };
-            crate::hash_map::insert(admission, &mut self.vars, key, var).map_err(oom)?;
+            crate::hash_map::insert(&self.allowance, &mut self.vars, key, var).map_err(oom)?;
         }
         let var = self.vars.get_mut(name).ok_or(Sig::Abort(1))?;
         var.exported |= allexport;
@@ -1080,58 +1115,48 @@ impl Shell {
     }
 
     /// `local -a name`: the name is an array from here on.
-    pub fn make_array(&mut self, admission: &impl Reservations, name: &str) -> R<()> {
+    pub fn make_array(&mut self, name: &str) -> R<()> {
         self.writable(name)?;
-        self.array_entry(admission, name).map(|_| ())
+        self.array_entry(name).map(|_| ())
     }
 
     /// `name[at]=value`. Element 0 goes through `set_var`, so the hooks a plain
     /// assignment fires (`OPTIND`, `RANDOM`) fire for it too.
-    pub fn set_element(
-        &mut self,
-        admission: &impl Reservations,
-        name: &str,
-        at: usize,
-        value: String,
-    ) -> R<()> {
+    pub fn set_element(&mut self, name: &str, at: usize, value: String) -> R<()> {
         self.writable(name)?;
         if at == 0 {
-            self.array_entry(admission, name)?;
+            self.array_entry(name)?;
             return self.store_var(name, value.into());
         }
         if let Some(var) = self.vars.get_mut(name) {
             if let Some(rest) = var.array.as_mut() {
-                store_sorted(admission, rest, at, value).map_err(oom)?;
+                store_sorted(&self.allowance, rest, at, value).map_err(oom)?;
                 var.exported |= self.opts.allexport;
                 return Ok(());
             }
         }
         let mut rest = Vec::new();
-        store_sorted(admission, &mut rest, at, value).map_err(oom)?;
-        self.array_entry(admission, name)?.array = Some(rest);
+        store_sorted(&self.allowance, &mut rest, at, value).map_err(oom)?;
+        self.array_entry(name)?.array = Some(rest);
         Ok(())
     }
 
     /// `name=(…)`: the elements replaced by `list`, which is sorted by index
     /// with no index twice.
-    pub fn set_elements(
-        &mut self,
-        admission: &impl Reservations,
-        name: &str,
-        list: Vec<(usize, String)>,
-    ) -> R<()> {
+    pub fn set_elements(&mut self, name: &str, list: Vec<(usize, String)>) -> R<()> {
         self.writable(name)?;
         let mut rest = Vec::new();
-        crate::allocation::reserve_vec_exact(admission, &mut rest, list.len()).map_err(oom)?;
+        crate::allocation::reserve_vec_exact(&self.allowance, &mut rest, list.len())
+            .map_err(oom)?;
         let mut first = None;
         for (at, value) in list {
             if at == 0 {
                 first = Some(value);
             } else {
-                crate::allocation::push_in(admission, &mut rest, (at, value)).map_err(oom)?;
+                crate::allocation::push_in(&self.allowance, &mut rest, (at, value)).map_err(oom)?;
             }
         }
-        self.array_entry(admission, name)?;
+        self.array_entry(name)?;
         match first {
             Some(value) => self.store_var(name, value.into())?,
             None => {
@@ -1172,9 +1197,17 @@ impl Shell {
         }
     }
 
-    /// busybox ash declares `$?` as `uint8_t exitstatus` (ash.c), so a status wider
-    /// than a byte is narrowed the moment it is stored -- `return 300` leaves 44.
-    /// dash's is an `int` and keeps 300; the chain puts ash first.
+    pub fn allocation_status(&mut self) -> i32 {
+        self.allocation_refused = true;
+        if let Some(capture) = &self.capture {
+            if let Ok(mut capture) = capture.lock() {
+                capture.refused = true;
+            }
+        }
+        1
+    }
+
+    /// ash stores the exit status in one byte.
     pub fn set_status(&mut self, code: i32) {
         self.status = code & 0xff;
     }
@@ -1191,6 +1224,7 @@ impl Default for Shell {
 pub fn run_program(sh: &mut Shell, src: &str) -> i32 {
     let status = match run_source(sh, src) {
         Ok(()) => sh.status,
+        Err(Sig::Allocation) => sh.allocation_status(),
         Err(Sig::Exit(code) | Sig::Abort(code) | Sig::Interrupt(code)) => code,
         // A stray break/continue/return at the top level is not an error worth
         // aborting the process over; POSIX leaves it unspecified.
@@ -1198,7 +1232,7 @@ pub fn run_program(sh: &mut Shell, src: &str) -> i32 {
     };
     // Narrowed here so the return really is `$?`: an `exit 300` reaches this arm
     // whole, and this is where the shell environment ends.
-    run_exit_trap(sh, status) & 0xff
+    finish_environment(sh, status) & 0xff
 }
 
 /// Run one unit read at an interactive prompt. `Some(code)` means the shell is
@@ -1208,6 +1242,11 @@ pub fn run_interactive_unit(sh: &mut Shell, list: &List) -> Option<i32> {
     match run_list(sh, list) {
         Ok(()) => None,
         Err(Sig::Exit(code)) => Some(code),
+        Err(Sig::Allocation) => {
+            unwind_pending_to(sh, 0);
+            sh.set_status(1);
+            None
+        }
         Err(Sig::Abort(code) | Sig::Interrupt(code)) => {
             // The shell is recovering, not exiting, so whatever the unwind left
             // standing goes now rather than into the next prompt. Nothing outer
@@ -1222,11 +1261,25 @@ pub fn run_interactive_unit(sh: &mut Shell, list: &List) -> Option<i32> {
     }
 }
 
+/// Observe any remaining substitution workers once their owner releases its descriptors.
+pub fn finish_environment(sh: &mut Shell, status: i32) -> i32 {
+    let status = if sh.allocation_refused {
+        1
+    } else {
+        run_exit_trap(sh, status)
+    };
+    if sh.procsubs.finish(&mut sh.fds, &mut sh.jobs) {
+        sh.allocation_status()
+    } else {
+        status
+    }
+}
+
 /// Run the EXIT trap on the way out of a shell environment. POSIX: the action sees
 /// the exiting status in `$?`, its own status is discarded, and only an `exit` WITH
 /// an operand replaces the status (`trap_status` is what makes a bare one report the
 /// status being exited with). Taken out of the table first, so it cannot re-enter.
-pub fn run_exit_trap(sh: &mut Shell, status: i32) -> i32 {
+fn run_exit_trap(sh: &mut Shell, status: i32) -> i32 {
     let Some(action) = sh.traps.remove(&0) else {
         return status;
     };
@@ -1241,6 +1294,7 @@ pub fn run_exit_trap(sh: &mut Shell, status: i32) -> i32 {
     let saved = sh.trap_status.replace(status);
     let code = match run_source(sh, &action) {
         Ok(()) => status,
+        Err(Sig::Allocation) => sh.allocation_status(),
         Err(Sig::Exit(code) | Sig::Abort(code) | Sig::Interrupt(code)) => code,
         Err(_) => status,
     };
@@ -1253,10 +1307,11 @@ pub fn run_exit_trap(sh: &mut Shell, status: i32) -> i32 {
 /// visible to the next line but not to the rest of its own line. A syntax error
 /// stops the run with status 2, reported as `$0: {what}{error}`.
 pub fn run_source(sh: &mut Shell, src: &str) -> R<()> {
-    let mut units = parser::Units::new(src);
+    let mut units = parser::Units::new(&sh.allowance, src);
     loop {
         match units.next_unit(&sh.aliases) {
             None => return Ok(()),
+            Some(Err(e)) if e.is_out_of_memory() => return Err(Sig::Allocation),
             Some(Err(e)) => {
                 // The parser's position, not `$LINENO`: nothing RAN at the
                 // point a parse failed, so the line the shell is otherwise
@@ -1517,7 +1572,7 @@ pub(crate) fn epipe_pending(sh: &Shell) -> R<()> {
 fn run_command_inner(sh: &mut Shell, cmd: &Cmd) -> R<()> {
     let mark = sh.procsub_seq;
     let outcome = run_command_dispatch(sh, cmd);
-    process::close_procsubs(sh, mark);
+    process::close_procsubs(sh, mark)?;
     outcome
 }
 
@@ -1901,11 +1956,11 @@ fn run_case(sh: &mut Shell, word: &Word, items: &[crate::ast::CaseItem]) -> R<()
 /// `errout` overrides the destination with what fd 2 held before this command's
 /// redirections ran -- `Some(None)` for "it held nothing", which fails the write
 /// rather than falling back to the redirected fd. `None` writes to fd 2 as it stands.
-fn trace(sh: &mut Shell, parts: &[String], errout: Option<Option<&process::Fd>>) {
+fn trace(sh: &mut Shell, parts: &[String], errout: Option<Option<&process::Fd>>) -> R<()> {
     // dash's `inps4` guard: a `$(...)` inside PS4 must not trace its own
     // commands, which would re-enter here forever.
     if !sh.opts.xtrace || sh.in_ps4 {
-        return;
+        return Ok(());
     }
     // An UNSET PS4 prefixes nothing. Both references reach the value as
     // `vps4.text + 4` -- past the "PS4=" of a variable they never let go of --
@@ -1921,7 +1976,8 @@ fn trace(sh: &mut Shell, parts: &[String], errout: Option<Option<&process::Fd>>)
     let expanded = (|| {
         // `fatal` here is only a way to get the diagnostic onto stderr: the `Sig` it
         // builds is dropped with the rest of the error below, so the status is inert.
-        let word = crate::lexer::word_from_str(&ps4).map_err(|e| sh.fatal(e.text(), 2))?;
+        let word =
+            crate::lexer::word_from_str(&sh.allowance, &ps4).map_err(|e| sh.syntax_error(e))?;
         expand::expand_single(sh, &word)
     })();
     sh.in_ps4 = false;
@@ -1932,29 +1988,50 @@ fn trace(sh: &mut Shell, parts: &[String], errout: Option<Option<&process::Fd>>)
     // expansion and fall back to the unexpanded string ("readtoken1() might die
     // horribly", as busybox puts it), so the diagnostic is already on stderr and
     // the trace goes out with the raw value.
-    let prefix = expanded.unwrap_or(ps4);
-    let line = format!("{prefix}{}\n", parts.join(" "));
-    let _ = note_epipe(
+    let mut line = match expanded {
+        Ok(prefix) => prefix,
+        Err(Sig::Allocation) => return Err(Sig::Allocation),
+        Err(_) => ps4,
+    };
+    let additional = parts
+        .iter()
+        .try_fold(parts.len().max(1), |size, part| {
+            size.checked_add(part.len())
+        })
+        .ok_or(Sig::Allocation)?;
+    crate::allocation::reserve_string_in(&sh.allowance, &mut line, additional).map_err(oom)?;
+    for (i, part) in parts.iter().enumerate() {
+        if i != 0 {
+            crate::allocation::push_str_in(&sh.allowance, &mut line, " ").map_err(oom)?;
+        }
+        crate::allocation::push_str_in(&sh.allowance, &mut line, part).map_err(oom)?;
+    }
+    crate::allocation::push_str_in(&sh.allowance, &mut line, "\n").map_err(oom)?;
+    let written = note_epipe(
         sh,
         match errout {
-            Some(target) => process::write_target(target, line.as_bytes()),
+            Some(target) => process::write_target(&sh.allowance, target, line.as_bytes()),
             None => process::write_fd(sh, 2, line.as_bytes()),
         },
     );
+    if written.is_err_and(|e| e.kind() == std::io::ErrorKind::OutOfMemory) {
+        return Err(Sig::Allocation);
+    }
+    Ok(())
 }
 
 /// A reservation failed. Silent and fatal, as the job table's is
 /// (`process::exec_external`): a diagnostic would need the memory that is
 /// missing.
 pub fn oom(_: crate::allocation::Error) -> Sig {
-    Sig::Abort(1)
+    Sig::Allocation
 }
 
 /// `sh.fatal` over a formatted message, built through the fallible path.
 pub fn fatal_args(sh: &Shell, args: std::fmt::Arguments<'_>, status: i32) -> Sig {
-    match crate::allocation::format(args) {
+    match crate::allocation::format_in(&sh.allowance, args) {
         Ok(msg) => sh.fatal(&msg, status),
-        Err(_) => Sig::Abort(status),
+        Err(_) => Sig::Allocation,
     }
 }
 
@@ -1984,9 +2061,9 @@ pub fn store_sorted(
 }
 
 /// `old` with `more` after it: bash's `+=` on a string.
-fn appended(old: Option<&str>, more: &str) -> R<String> {
-    let mut out = crate::allocation::string(old.unwrap_or_default()).map_err(oom)?;
-    crate::allocation::push_str(&mut out, more).map_err(oom)?;
+fn appended(allowance: &impl Reservations, old: Option<&str>, more: &str) -> R<String> {
+    let mut out = crate::allocation::string_in(allowance, old.unwrap_or_default()).map_err(oom)?;
+    crate::allocation::push_str_in(allowance, &mut out, more).map_err(oom)?;
     Ok(out)
 }
 
@@ -2010,7 +2087,6 @@ fn element_index(sh: &mut Shell, name: &str, index: &Word) -> R<usize> {
 /// index after the one before it. `name=(…)` starts from an empty array and
 /// index 0; `name+=(…)` keeps the elements and starts past the highest.
 pub fn store_compound(
-    admission: &impl Reservations,
     sh: &mut Shell,
     name: &str,
     append: bool,
@@ -2018,7 +2094,7 @@ pub fn store_compound(
 ) -> R<()> {
     let mut next = if append { sh.next_index(name) } else { 0 };
     if append {
-        sh.make_array(admission, name)?;
+        sh.make_array(name)?;
     }
     let mut list: Vec<(usize, String)> = Vec::new();
     for (at, value) in items {
@@ -2029,34 +2105,39 @@ pub fn store_compound(
         };
         next = at.saturating_add(1);
         if append {
-            sh.set_element(admission, name, at, value)?;
+            sh.set_element(name, at, value)?;
         } else {
-            store_sorted(admission, &mut list, at, value).map_err(oom)?;
+            store_sorted(&sh.allowance, &mut list, at, value).map_err(oom)?;
         }
     }
     if append {
         return Ok(());
     }
-    sh.set_elements(admission, name, list)
+    sh.set_elements(name, list)
 }
 
 /// What xtrace shows for a compound assignment: the words it stored.
-fn show_compound(name: &str, append: bool, items: &[(Option<i64>, String)]) -> R<String> {
+fn show_compound(
+    allowance: &impl Reservations,
+    name: &str,
+    append: bool,
+    items: &[(Option<i64>, String)],
+) -> R<String> {
     let op = if append { "+=(" } else { "=(" };
-    let mut out = crate::allocation::string(name).map_err(oom)?;
-    crate::allocation::push_str(&mut out, op).map_err(oom)?;
+    let mut out = crate::allocation::string_in(allowance, name).map_err(oom)?;
+    crate::allocation::push_str_in(allowance, &mut out, op).map_err(oom)?;
     for (n, (at, value)) in items.iter().enumerate() {
         if n > 0 {
-            crate::allocation::push_str(&mut out, " ").map_err(oom)?;
+            crate::allocation::push_str_in(allowance, &mut out, " ").map_err(oom)?;
         }
         if let Some(i) = at {
-            let key =
-                crate::allocation::format(format_args!("[{i}]=")).map_err(|_| Sig::Abort(1))?;
-            crate::allocation::push_str(&mut out, &key).map_err(oom)?;
+            let key = crate::allocation::format_in(allowance, format_args!("[{i}]="))
+                .map_err(|_| Sig::Allocation)?;
+            crate::allocation::push_str_in(allowance, &mut out, &key).map_err(oom)?;
         }
-        crate::allocation::push_str(&mut out, value).map_err(oom)?;
+        crate::allocation::push_str_in(allowance, &mut out, value).map_err(oom)?;
     }
-    crate::allocation::push_str(&mut out, ")").map_err(oom)?;
+    crate::allocation::push_str_in(allowance, &mut out, ")").map_err(oom)?;
     Ok(out)
 }
 
@@ -2066,27 +2147,33 @@ fn show_compound(name: &str, append: bool, items: &[(Option<i64>, String)]) -> R
 pub fn assign(sh: &mut Shell, a: &crate::ast::Assign) -> R<String> {
     if let Some(elems) = a.elements() {
         let items = expand::expand_compound(sh, elems)?;
-        let shown = show_compound(&a.name, a.append, &items)?;
-        store_compound(&Alloc::UNLIMITED, sh, &a.name, a.append, items)?;
+        let shown = show_compound(&sh.allowance, &a.name, a.append, &items)?;
+        store_compound(sh, &a.name, a.append, items)?;
         return Ok(shown);
     }
     let value = expand::expand_assign(sh, &a.value)?;
     let op = if a.append { "+=" } else { "=" };
     if let Some(index) = &a.index {
         let at = element_index(sh, &a.name, index)?;
-        let shown = crate::allocation::format(format_args!("{}[{at}]{op}{value}", a.name))
-            .map_err(|_| Sig::Abort(1))?;
+        let shown = crate::allocation::format_in(
+            &sh.allowance,
+            format_args!("{}[{at}]{op}{value}", a.name),
+        )
+        .map_err(|_| Sig::Allocation)?;
         let value = match a.append {
-            true => appended(sh.element(&a.name, at), &value)?,
+            true => appended(&sh.allowance, sh.element(&a.name, at), &value)?,
             false => value,
         };
-        sh.set_element(&Alloc::UNLIMITED, &a.name, at, value)?;
+        sh.set_element(&a.name, at, value)?;
         return Ok(shown);
     }
-    let shown = crate::allocation::format(format_args!("{}{op}{value}", a.name))
-        .map_err(|_| Sig::Abort(1))?;
+    let shown = crate::allocation::format_in(&sh.allowance, format_args!("{}{op}{value}", a.name))
+        .map_err(|_| Sig::Allocation)?;
     let value = match a.append {
-        true => appended(expand::var_value(sh, &a.name).as_deref(), &value)?,
+        true => {
+            let old = expand::var_value(sh, &a.name);
+            appended(&sh.allowance, old.as_deref(), &value)?
+        }
         false => value,
     };
     sh.set_var(&a.name, &value)?;
@@ -2107,7 +2194,10 @@ pub fn transient_value(sh: &mut Shell, a: &crate::ast::Assign) -> R<String> {
     }
     let value = expand::expand_assign(sh, &a.value)?;
     match a.append {
-        true => appended(expand::var_value(sh, &a.name).as_deref(), &value),
+        true => {
+            let old = expand::var_value(sh, &a.name);
+            appended(&sh.allowance, old.as_deref(), &value)
+        }
         false => Ok(value),
     }
 }
@@ -2127,7 +2217,7 @@ fn bind_scalar(sh: &mut Shell, name: &str, value: &str) -> R<()> {
 /// Store a declaration builtin's compound operands.
 fn store_decls(sh: &mut Shell, list: Vec<expand::Compound>) -> R<()> {
     for c in list {
-        store_compound(&Alloc::UNLIMITED, sh, &c.name, c.append, c.items)?;
+        store_compound(sh, &c.name, c.append, c.items)?;
     }
     Ok(())
 }
@@ -2162,7 +2252,7 @@ fn run_simple(
             }
             // Through the stderr this command redirected AWAY from: `x=1 2>/dev/null`
             // still traces, because dash traces to `preverrout` and not to fd 2.
-            trace(sh, &traced, saved.prev_stderr());
+            trace(sh, &traced, saved.prev_stderr())?;
             if sh.cmdsubst_count == cmdsubst_before {
                 sh.set_status(0);
             }
@@ -2189,7 +2279,7 @@ fn run_simple(
     if framed {
         sh.localvar_depth = sh.localvar_depth.saturating_add(1);
     }
-    trace(sh, &argv, None);
+    let traced = trace(sh, &argv, None);
     // A declaration builtin's `name=(…)` operands were expanded above and reach
     // it as bare names. `export` and `readonly` then mark a name that already
     // holds the array -- `readonly` would refuse the write after -- while
@@ -2198,7 +2288,8 @@ fn run_simple(
         true => (Vec::new(), decl.compounds),
         false => (decl.compounds, Vec::new()),
     };
-    let result = store_decls(sh, before)
+    let result = traced
+        .and_then(|()| store_decls(sh, before))
         .and_then(|()| dispatch_simple(sh, &argv, assigns, redirs))
         .and_then(|()| store_decls(sh, after));
     // Same rule as the frame's bindings: a terminating unwind leaves it standing so
@@ -2428,7 +2519,10 @@ fn swallows_abort(bi: builtin::Builtin) -> bool {
 /// than with those: the EXIT trap is owed the dying function's `local`s, and a
 /// trap that says `local` at all needs the frame still standing to say it in.
 pub fn terminating(sig: &Sig) -> bool {
-    matches!(sig, Sig::Exit(_) | Sig::Abort(_) | Sig::Interrupt(_))
+    matches!(
+        sig,
+        Sig::Allocation | Sig::Exit(_) | Sig::Abort(_) | Sig::Interrupt(_)
+    )
 }
 
 /// Put back what one binding displaced. `None` means the name did not exist, so
@@ -3117,10 +3211,10 @@ mod tests {
     fn refusing_the_first_sparse_element_preserves_the_variable() {
         let mut sh = super::Shell::new_for_test();
         sh.set_var("scalar", "original").unwrap();
+        sh.allowance =
+            super::ShellAllowance(Some(std::sync::Arc::new(crate::allocation::Alloc::new(0))));
         for name in ["absent", "scalar"] {
-            assert!(sh
-                .set_element(&crate::allocation::Alloc::new(0), name, 4, "x".into())
-                .is_err());
+            assert!(sh.set_element(name, 4, "x".into()).is_err());
             assert!(!sh.is_array(name));
         }
         assert!(!sh.vars.contains_key("absent"));
@@ -3131,7 +3225,7 @@ mod tests {
     }
 
     /// An array store grows only through td-alloc: under each smaller allowance
-    /// it is refused with the silent `Abort(1)` and nothing else, and once the
+    /// it is refused with the silent allocation error and nothing else, and once the
     /// allowance covers it the store lands whole.
     #[test]
     fn an_array_store_refuses_cleanly_when_storage_is_refused() {
@@ -3145,21 +3239,17 @@ mod tests {
         let mut limit = 0;
         let stored = loop {
             let mut sh = super::Shell::new_for_test();
-            let admission = crate::allocation::Alloc::new(limit);
+            sh.allowance = super::ShellAllowance(Some(std::sync::Arc::new(
+                crate::allocation::Alloc::new(limit),
+            )));
             let r = crate::allocation::with_reservation_limit(0, || {
-                super::store_compound(&admission, &mut sh, "a", false, items())?;
-                super::store_compound(
-                    &admission,
-                    &mut sh,
-                    "a",
-                    true,
-                    vec![(None, "w".to_string())],
-                )?;
-                sh.set_element(&admission, "b", 3, "e".to_string())
+                super::store_compound(&mut sh, "a", false, items())?;
+                super::store_compound(&mut sh, "a", true, vec![(None, "w".to_string())])?;
+                sh.set_element("b", 3, "e".to_string())
             });
             match r {
                 Ok(()) => break sh,
-                Err(sig) => assert!(matches!(sig, super::Sig::Abort(1)), "allowance {limit}"),
+                Err(sig) => assert!(matches!(sig, super::Sig::Allocation), "allowance {limit}"),
             }
             limit += 1;
             assert!(limit < 64, "never stored");

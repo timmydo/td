@@ -8,6 +8,7 @@
 //! which only the parser knows.
 
 use crate::ast::{is_name, Elem, Param, ParamOp, Seg, Subscript, Syn, SynErr, Word};
+use crate::exec::ShellAllowance;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -217,8 +218,9 @@ fn is_word_end(c: char) -> bool {
 
 /// `syntax error: unexpected "c"`, the parser's spelling for a token it did
 /// not want, for the characters an array literal refuses.
-fn unexpected_char(c: char) -> SynErr {
-    match crate::allocation::format(format_args!("syntax error: unexpected \"{c}\"")) {
+fn unexpected_char(allowance: &ShellAllowance, c: char) -> SynErr {
+    match crate::allocation::format_in(allowance, format_args!("syntax error: unexpected \"{c}\""))
+    {
         Ok(msg) => SynErr::from(msg),
         Err(_) => SynErr::out_of_memory(),
     }
@@ -661,8 +663,8 @@ const MAX_EXPANSION_DEPTH: u32 = 100;
 /// parameter: dash reads a replacement from the input stream at the point the
 /// NAME stood, so a `$( )` inside one reports the invocation's line and a body
 /// with a newline in it reports the line after.
-pub fn tokenize(src: &str, line: u32) -> Syn<Lexed> {
-    let lexed = tokenize_prefix(src, line);
+pub fn tokenize(allowance: &ShellAllowance, src: &str, line: u32) -> Syn<Lexed> {
+    let lexed = tokenize_prefix(allowance, src, line);
     match lexed.error {
         Some(e) => Err(e),
         None => Ok(lexed),
@@ -670,8 +672,8 @@ pub fn tokenize(src: &str, line: u32) -> Syn<Lexed> {
 }
 
 /// Lex as much of `src` as scans, reporting what stopped it in `Lexed::error`.
-pub fn tokenize_prefix(src: &str, line: u32) -> Lexed {
-    let mut scan = Scan::new_at(src, line);
+pub fn tokenize_prefix(allowance: &ShellAllowance, src: &str, line: u32) -> Lexed {
+    let mut scan = Scan::new_at(allowance, src, line);
     scan.seal();
     let chunk = scan.pull();
     Lexed {
@@ -719,16 +721,20 @@ pub struct Scan {
 }
 
 impl Scan {
-    pub fn new(src: &str) -> Scan {
-        Scan::new_at(src, 1)
+    pub fn allowance(&self) -> &ShellAllowance {
+        &self.lx.allowance
+    }
+    pub fn new(allowance: &ShellAllowance, src: &str) -> Scan {
+        Scan::new_at(allowance, src, 1)
     }
 
     /// A scan whose first line is numbered `line`. `$(...)` needs it: dash
     /// parses that body from the SAME input, so a `$LINENO` inside one is the
     /// outer script's line, not an offset into text with no line of its own.
-    pub fn new_at(src: &str, line: u32) -> Scan {
+    pub fn new_at(allowance: &ShellAllowance, src: &str, line: u32) -> Scan {
         Scan {
             lx: Lexer {
+                allowance: allowance.share(),
                 sc: Scanner {
                     src: src.chars().collect(),
                     pos: 0,
@@ -737,7 +743,7 @@ impl Scan {
                 },
                 ended_in_comment: false,
                 sealed: false,
-                resumable: false,
+
                 heredoc_ran_out: None,
                 owed_newline: false,
                 committed: false,
@@ -766,13 +772,6 @@ impl Scan {
     pub fn seal(&mut self) {
         self.sealed = true;
         self.lx.sealed = true;
-    }
-
-    /// Mark the text a SNAPSHOT of a source that can still be asked for more.
-    /// Only the interactive reader needs it: its buffer is whole at every probe
-    /// and grows between them, so `sealed` alone would say the input had ended.
-    pub fn resumable(&mut self) {
-        self.lx.resumable = true;
     }
 
     pub fn ended_in_comment(&self) -> bool {
@@ -914,16 +913,16 @@ struct Mark {
 /// its brace, not by blanks. A nested `${…}` operand re-enters here one level
 /// deeper; the depth cap is checked before any scanning so the mutual recursion
 /// `scan_dollar -> parse_braced -> word_from_str_at` is bounded.
-fn word_from_str_at(text: &str, depth: u32, line: u32) -> Syn<Word> {
-    let mut lx = lexer_over(text, depth, line)?;
+fn word_from_str_at(allowance: &ShellAllowance, text: &str, depth: u32, line: u32) -> Syn<Word> {
+    let mut lx = lexer_over(allowance, text, depth, line)?;
     lx.in_braces = true;
     lx.scan_word(false)
 }
 
 /// An array subscript written as runtime text, `unset 'a[$i]'`'s: an ordinary
 /// word, so its quotes come off and its expansions expand.
-pub fn subscript_word(text: &str) -> Syn<Word> {
-    word_from_str_at(text, 0, 1)
+pub fn subscript_word(allowance: &ShellAllowance, text: &str) -> Syn<Word> {
+    word_from_str_at(allowance, text, 0, 1)
 }
 
 /// Scan a whole runtime string as if it were the body of a `"..."` -- dash's
@@ -935,10 +934,10 @@ pub fn subscript_word(text: &str) -> Syn<Word> {
 /// marker, and its backslash guard (parser.c:951) spares `\"` when one is set,
 /// so `a\"b` traces with the backslash still on. `\$`, `` \` `` and `\\` lose
 /// theirs as they would inside real quotes.
-pub fn word_from_str(text: &str) -> Syn<Word> {
+pub fn word_from_str(allowance: &ShellAllowance, text: &str) -> Syn<Word> {
     // Line 1: a runtime string (`$PS4`) is not part of the script and has no
     // line of the script's to count from.
-    lexer_over(text, 0, 1)?.scan_dq_run(false, false)
+    lexer_over(allowance, text, 0, 1)?.scan_dq_run(false, false)
 }
 
 /// The WORD of `${x-word}` when the whole expansion sits inside double quotes.
@@ -947,8 +946,8 @@ pub fn word_from_str(text: &str) -> Syn<Word> {
 /// `"${u-"c d"}"` loses them. The escape set is double-quote's plus `}`, which
 /// is special here and nowhere else. The PATTERN operators are not this --
 /// there a `'` quotes as usual, the asymmetry `var-sub-quote` grades.
-fn dq_word_from_str_at(text: &str, depth: u32, line: u32) -> Syn<Word> {
-    let mut lx = lexer_over(text, depth, line)?;
+fn dq_word_from_str_at(allowance: &ShellAllowance, text: &str, depth: u32, line: u32) -> Syn<Word> {
+    let mut lx = lexer_over(allowance, text, depth, line)?;
     lx.in_braces = true;
     lx.scan_dq_run(true, true)
 }
@@ -957,21 +956,22 @@ fn dq_word_from_str_at(text: &str, depth: u32, line: u32) -> Syn<Word> {
 /// "except that a double-quote inside the expression is not treated specially",
 /// so NEITHER quote character quotes here: both reach the arithmetic lexer, which
 /// rejects them. That is why `$(( '1' + 2 ))` is an error and not 3.
-fn arith_from_str_at(text: &str, depth: u32, line: u32) -> Syn<Word> {
-    lexer_over(text, depth, line)?.scan_dq_run(true, false)
+fn arith_from_str_at(allowance: &ShellAllowance, text: &str, depth: u32, line: u32) -> Syn<Word> {
+    lexer_over(allowance, text, depth, line)?.scan_dq_run(true, false)
 }
 
 /// `line` is where `text` begins in the SCRIPT, not in `text`: an operand is a
 /// substring of the outer input, and a `$( )` inside one reports the script's
 /// line as dash does -- which it only can if the sub-lexer starts counting
 /// where the substring starts.
-fn lexer_over(text: &str, depth: u32, line: u32) -> Syn<Lexer> {
+fn lexer_over(allowance: &ShellAllowance, text: &str, depth: u32, line: u32) -> Syn<Lexer> {
     if depth > MAX_EXPANSION_DEPTH {
         return Err("expansion nested too deeply".into());
     }
     Ok(Lexer {
+        allowance: allowance.share(),
         sealed: true,
-        resumable: false,
+
         heredoc_ran_out: None,
         owed_newline: false,
         committed: false,
@@ -1039,17 +1039,12 @@ impl AssignPos {
 }
 
 struct Lexer {
+    allowance: ShellAllowance,
     sc: Scanner,
     ended_in_comment: bool,
     /// Set once no more input can arrive, which is what makes an unterminated
     /// final line the last line rather than half of one still being typed.
     sealed: bool,
-    /// The text is a SNAPSHOT whose source can still be asked for more, even
-    /// though the snapshot itself is sealed. Only the interactive reader sets
-    /// it, and only `more_can_arrive` consults it: `sealed` is a fact about the
-    /// string, this is a fact about where the string came from, and they differ
-    /// exactly where running out has to mean "ask" rather than "that was all".
-    resumable: bool,
     /// Set when a body ended because the input did; see `Lexed::heredoc_ran_out`.
     /// Recorded rather than acted on -- ending the body is right for text that
     /// owns its own end, and only a caller knows whether this text does.
@@ -1113,20 +1108,13 @@ impl Lexer {
         }
     }
 
-    /// Whether the input can still GROW. Both callers ask it where the text ran
-    /// out, and both are the same question: request the rest, or take what is
-    /// here.
-    fn more_can_arrive(&self) -> bool {
-        !self.sealed || self.resumable
-    }
-
     /// A `\<newline>` was the last thing consumed and nothing follows it. While
     /// more input can arrive, that is a request for the rest of the line; once
     /// it cannot, the fold is simply SPENT -- ash reads it through
     /// `pgetc_eatbnl` and then gets PEOF, so `sh -c 'echo x \<newline>'` prints
     /// `x` rather than failing.
     fn fold_wants_more(&self) -> bool {
-        self.sc.continued && self.sc.peek().is_none() && self.more_can_arrive()
+        self.sc.continued && self.sc.peek().is_none() && !self.sealed
     }
 
     fn restore(&mut self, m: Mark) {
@@ -1447,12 +1435,13 @@ impl Lexer {
                 }
                 // `<(` and `>(` open a word here as they do anywhere else.
                 Some(c) if is_word_end(c) && self.at_procsub().is_none() => {
-                    return Err(unexpected_char(c))
+                    return Err(unexpected_char(&self.allowance, c))
                 }
                 Some(_) => {
                     let word = self.scan_word(true)?;
-                    let elem = crate::ast::element(word).map_err(|_| SynErr::out_of_memory())?;
-                    crate::allocation::push(&mut elems, elem)
+                    let elem = crate::ast::element(&self.allowance, word)
+                        .map_err(|_| SynErr::out_of_memory())?;
+                    crate::allocation::push_in(&self.allowance, &mut elems, elem)
                         .map_err(|_| SynErr::out_of_memory())?;
                 }
             }
@@ -1577,7 +1566,7 @@ impl Lexer {
         // while it can, the rest is still coming, so give the characters back
         // rather than treat half a line as whole -- it might be the delimiter
         // with its tail unread.
-        if !self.more_can_arrive() {
+        if self.sealed {
             Some((line, false))
         } else {
             self.sc.pos = start;
@@ -1604,7 +1593,7 @@ impl Lexer {
                     // `eofmark == NULL`, so `cat <<E` runs what it collected and
                     // says nothing. While more can still arrive this is the
                     // reader's PS2 instead.
-                    if !self.more_can_arrive() {
+                    if self.sealed {
                         self.heredoc_ran_out.get_or_insert_with(|| delim.clone());
                         break;
                     }
@@ -1644,7 +1633,7 @@ impl Lexer {
                 // construct inside it is a syntax error and NOT a request for
                 // another line -- `fatal` says so without changing the text,
                 // which is the same diagnostic the whole-of-input path gives.
-                match heredoc_body_word(&body, body_line) {
+                match heredoc_body_word(&self.allowance, &body, body_line) {
                     Ok(w) => w,
                     Err(e) => {
                         self.fatal = true;
@@ -1760,12 +1749,14 @@ impl Lexer {
             }
             if c == '(' && stop_at_delims && self.at_compound(&buf.segs) {
                 let elems = self.scan_array()?;
-                crate::allocation::push(&mut buf.segs, Seg::Array(elems))
+                crate::allocation::push_in(&self.allowance, &mut buf.segs, Seg::Array(elems))
                     .map_err(|_| SynErr::out_of_memory())?;
                 // The literal is the whole value: bash reads nothing glued
                 // after its `)` as part of the assignment.
                 match self.sc.peek() {
-                    Some(next) if !is_word_end(next) => return Err(unexpected_char(next)),
+                    Some(next) if !is_word_end(next) => {
+                        return Err(unexpected_char(&self.allowance, next))
+                    }
                     _ => {}
                 }
                 ran_out = false;
@@ -2041,7 +2032,13 @@ impl Lexer {
                 // After the `{`, so this is where the braced text begins.
                 let line = self.sc.line;
                 let inner = self.scan_braced(in_dq)?;
-                buf.push_seg(parse_braced(&inner, in_dq, self.depth, line)?);
+                buf.push_seg(parse_braced(
+                    &self.allowance,
+                    &inner,
+                    in_dq,
+                    self.depth,
+                    line,
+                )?);
             }
             '(' => {
                 self.sc.bump();
@@ -2052,7 +2049,7 @@ impl Lexer {
                     let line = self.sc.line;
                     let text = self.scan_arith()?;
                     buf.push_seg(Seg::Arith {
-                        expr: arith_from_str_at(&text, self.depth + 1, line)?,
+                        expr: arith_from_str_at(&self.allowance, &text, self.depth + 1, line)?,
                         quoted: in_dq,
                     });
                 } else {
@@ -2331,7 +2328,7 @@ impl Lexer {
             // so the parens are counted instead -- the split this code had
             // before. Only a body that ran OUT is decided here: a `)` that has
             // not arrived is not one the count reaches either.
-            Err(e) if e.is_incomplete() => return Err(e),
+            Err(e) if e.is_incomplete() || e.is_out_of_memory() => return Err(e),
             Err(_) => return self.count_paren_body(),
         };
         let mut out = String::new();
@@ -2437,8 +2434,9 @@ impl Lexer {
     /// `committed` and `ended_in_comment` are that second pass's to set.
     fn nested_at_cursor(&mut self, depth: u32) -> Lexer {
         Lexer {
+            allowance: self.allowance.share(),
             sealed: self.sealed,
-            resumable: false,
+
             heredoc_ran_out: None,
             owed_newline: false,
             committed: false,
@@ -2533,10 +2531,11 @@ impl Lexer {
 /// Lex a here-document body: expansions are live, but `"` and `'` are ordinary
 /// characters and the result is never field-split, so every literal character
 /// is recorded as quoted.
-fn heredoc_body_word(body: &str, line: u32) -> Syn<Word> {
+fn heredoc_body_word(allowance: &ShellAllowance, body: &str, line: u32) -> Syn<Word> {
     let mut lx = Lexer {
+        allowance: allowance.share(),
         sealed: true,
-        resumable: false,
+
         heredoc_ran_out: None,
         owed_newline: false,
         committed: false,
@@ -2605,7 +2604,13 @@ fn heredoc_body_word(body: &str, line: u32) -> Syn<Word> {
 ///
 /// A body that is none of those becomes a `Seg::BadSub`, which raises when the
 /// word is expanded; only one that could not be READ stays a `SynErr`.
-fn parse_braced(inner: &str, quoted: bool, depth: u32, line: u32) -> Syn<Seg> {
+fn parse_braced(
+    allowance: &ShellAllowance,
+    inner: &str,
+    quoted: bool,
+    depth: u32,
+    line: u32,
+) -> Syn<Seg> {
     let chars: Vec<char> = inner.chars().collect();
     if chars.is_empty() {
         return Ok(Seg::BadSub("${}".to_string()));
@@ -2663,7 +2668,7 @@ fn parse_braced(inner: &str, quoted: bool, depth: u32, line: u32) -> Syn<Seg> {
     if chars.get(i) == Some(&'[') && is_name(&name) {
         // Byte offsets: everything before the `[` is ASCII, so `i` is one too.
         let Some(close) = closing_bracket(inner, i) else {
-            return bad_sub(inner);
+            return bad_sub(allowance, inner);
         };
         let sub = inner.get(i + 1..close).unwrap_or_default();
         let all = match sub {
@@ -2673,12 +2678,17 @@ fn parse_braced(inner: &str, quoted: bool, depth: u32, line: u32) -> Syn<Seg> {
         };
         index = match (lead, all) {
             (Some('!'), Some(star)) => Some(Subscript::Keys { star }),
-            (Some('!'), None) => return bad_sub(inner),
+            (Some('!'), None) => return bad_sub(allowance, inner),
             (_, Some(star)) => Some(Subscript::All { star }),
-            _ if sub.trim().is_empty() => return bad_sub(inner),
+            _ if sub.trim().is_empty() => return bad_sub(allowance, inner),
             // An ordinary word, so its quotes come off before the arithmetic
             // sees it, as they do from an assignment's subscript.
-            _ => Some(Subscript::At(word_from_str_at(sub, depth + 1, line)?)),
+            _ => Some(Subscript::At(word_from_str_at(
+                allowance,
+                sub,
+                depth + 1,
+                line,
+            )?)),
         };
         i += 2 + sub.chars().count();
     }
@@ -2714,9 +2724,9 @@ fn parse_braced(inner: &str, quoted: bool, depth: u32, line: u32) -> Syn<Seg> {
         return Ok(Seg::Param(Box::new(Param {
             name,
             op: Some(ParamOp::Substring {
-                offset: arith_from_str_at(&offset, depth + 1, line)?,
+                offset: arith_from_str_at(allowance, &offset, depth + 1, line)?,
                 length: match length {
-                    Some(l) => Some(arith_from_str_at(&l, depth + 1, line)?),
+                    Some(l) => Some(arith_from_str_at(allowance, &l, depth + 1, line)?),
                     None => None,
                 },
             }),
@@ -2736,8 +2746,9 @@ fn parse_braced(inner: &str, quoted: bool, depth: u32, line: u32) -> Syn<Seg> {
         return Ok(Seg::Param(Box::new(Param {
             name,
             op: Some(ParamOp::Replace {
-                pat: word_from_str_at(&pat, depth + 1, line)?,
+                pat: word_from_str_at(allowance, &pat, depth + 1, line)?,
                 repl: word_from_str_at(
+                    allowance,
                     &repl,
                     depth + 1,
                     line.saturating_add(
@@ -2759,9 +2770,9 @@ fn parse_braced(inner: &str, quoted: bool, depth: u32, line: u32) -> Syn<Seg> {
     }
     let operand: String = chars.iter().skip(i).collect();
     let word = if quoted && matches!(opc, '-' | '=' | '?' | '+') {
-        dq_word_from_str_at(&operand, depth + 1, line)?
+        dq_word_from_str_at(allowance, &operand, depth + 1, line)?
     } else {
-        word_from_str_at(&operand, depth + 1, line)?
+        word_from_str_at(allowance, &operand, depth + 1, line)?
     };
     let op = match opc {
         '-' => ParamOp::Default { word, colon },
@@ -2836,8 +2847,8 @@ fn closing_bracket(text: &str, open: usize) -> Option<usize> {
 }
 
 /// A `${...}` body that is not served, deferred to expansion as `BadSub`.
-fn bad_sub(inner: &str) -> Syn<Seg> {
-    match crate::allocation::format(format_args!("${{{inner}}}")) {
+fn bad_sub(allowance: &ShellAllowance, inner: &str) -> Syn<Seg> {
+    match crate::allocation::format_in(allowance, format_args!("${{{inner}}}")) {
         Ok(text) => Ok(Seg::BadSub(text)),
         Err(_) => Err(SynErr::out_of_memory()),
     }
@@ -3000,7 +3011,7 @@ mod tests {
     use super::*;
 
     fn words(src: &str) -> Syn<Vec<Word>> {
-        Ok(tokenize(src, 1)?
+        Ok(tokenize(&ShellAllowance::default(), src, 1)?
             .toks
             .into_iter()
             .filter_map(|p| match p.tok {
@@ -3093,6 +3104,17 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn refused_nested_lexing_keeps_the_allocation_error() {
+        let allowance = ShellAllowance(Some(std::sync::Arc::new(crate::allocation::Alloc::new(0))));
+        for source in ["echo $(a=(word))", "echo <(a=(word))"] {
+            assert!(
+                matches!(tokenize(&allowance, source, 1), Err(e) if e.is_out_of_memory()),
+                "{source}"
+            );
+        }
+    }
+
     /// The literal's storage grows through td-alloc, so a refused reservation
     /// is the lexer's out-of-memory error and never a partial literal, and the
     /// same source lexes once the allowance covers it.
@@ -3100,7 +3122,15 @@ mod tests {
     fn an_array_literal_refuses_cleanly_when_storage_is_refused() {
         let mut limit = 0;
         loop {
-            let lexed = crate::allocation::with_reservation_limit(limit, || words("a=(x y z)"));
+            let lexed = crate::allocation::with_reservation_limit(0, || {
+                tokenize(
+                    &ShellAllowance(Some(std::sync::Arc::new(crate::allocation::Alloc::new(
+                        limit,
+                    )))),
+                    "a=(x y z)",
+                    1,
+                )
+            });
             match lexed {
                 Ok(_) => break,
                 Err(e) => assert_eq!(e.text(), "out of memory", "allowance {limit}"),
@@ -3243,7 +3273,7 @@ mod tests {
     }
 
     fn heredoc0(src: &str) -> Syn<Word> {
-        tokenize(src, 1)?
+        tokenize(&ShellAllowance::default(), src, 1)?
             .heredocs
             .into_iter()
             .next()
@@ -3319,7 +3349,11 @@ mod tests {
     #[test]
     fn a_process_substitution_needs_a_bare_paren_at_the_very_next_character() -> Syn<()> {
         let op_at = |src: &str, i: usize| -> Syn<Op> {
-            match tokenize(src, 1)?.toks.get(i).map(|p| &p.tok) {
+            match tokenize(&ShellAllowance::default(), src, 1)?
+                .toks
+                .get(i)
+                .map(|p| &p.tok)
+            {
                 Some(Tok::Op(op)) => Ok(*op),
                 other => Err(format!("token {i} is {other:?}").into()),
             }
@@ -3347,11 +3381,17 @@ mod tests {
     #[test]
     fn io_number_is_recognised_only_when_glued() -> Syn<()> {
         assert!(matches!(
-            tokenize("echo 2>x", 1)?.toks.get(1).map(|p| &p.tok),
+            tokenize(&ShellAllowance::default(), "echo 2>x", 1)?
+                .toks
+                .get(1)
+                .map(|p| &p.tok),
             Some(Tok::IoNumber(2))
         ));
         assert!(matches!(
-            tokenize("echo 2 >x", 1)?.toks.get(1).map(|p| &p.tok),
+            tokenize(&ShellAllowance::default(), "echo 2 >x", 1)?
+                .toks
+                .get(1)
+                .map(|p| &p.tok),
             Some(Tok::Word(_))
         ));
         Ok(())
@@ -3360,7 +3400,7 @@ mod tests {
     #[test]
     fn heredoc_body_is_collected_after_the_line() -> Syn<()> {
         assert!(matches!(
-            tokenize("cat <<EOF\nhi\nEOF\n", 1)?
+            tokenize(&ShellAllowance::default(), "cat <<EOF\nhi\nEOF\n", 1)?
                 .toks
                 .get(1)
                 .map(|p| &p.tok),
@@ -3425,7 +3465,7 @@ mod tests {
         for _ in 0..500 {
             s.push('}');
         }
-        assert!(word_from_str_at(&s, 0, 1).is_err());
+        assert!(word_from_str_at(&ShellAllowance::default(), &s, 0, 1).is_err());
         // patsub re-enters TWICE per level, once for the pattern and once for the
         // replacement, so it needs the same cap -- and it is charged separately
         // from the operator above, since nothing else reaches these two words.
@@ -3437,7 +3477,7 @@ mod tests {
         for _ in 0..500 {
             s.push('}');
         }
-        assert!(word_from_str_at(&s, 0, 1).is_err());
+        assert!(word_from_str_at(&ShellAllowance::default(), &s, 0, 1).is_err());
         // The arith body shares the cap through the same constructor.
         let mut a = String::new();
         for _ in 0..500 {
@@ -3447,7 +3487,7 @@ mod tests {
         for _ in 0..500 {
             a.push_str("))");
         }
-        assert!(arith_from_str_at(&a, 0, 1).is_err());
+        assert!(arith_from_str_at(&ShellAllowance::default(), &a, 0, 1).is_err());
     }
 
     #[test]
@@ -3457,7 +3497,7 @@ mod tests {
         // (literal before anything but `$`, backtick, `"`, `\`). Every one of these
         // reaches the arithmetic lexer, which rejects them — as dash does.
         for src in ["'1' + 2", "\"1\" + 2", "1 \\+ 2", "\\1"] {
-            let w = arith_from_str_at(src, 0, 1)?;
+            let w = arith_from_str_at(&ShellAllowance::default(), src, 0, 1)?;
             let text: String =
                 w.0.iter()
                     .map(|s| match s {
@@ -3468,7 +3508,7 @@ mod tests {
             assert_eq!(text, src);
         }
         // The expansions a double-quoted body still performs are unaffected.
-        let w = arith_from_str_at("$x + `echo 1`", 0, 1)?;
+        let w = arith_from_str_at(&ShellAllowance::default(), "$x + `echo 1`", 0, 1)?;
         assert!(w.0.iter().any(|s| matches!(s, Seg::Param(_))));
         assert!(w.0.iter().any(|s| matches!(s, Seg::Cmd { .. })));
         Ok(())
@@ -3519,7 +3559,7 @@ mod tests {
     /// lexed to rather than only the words in it.
     fn shape(src: &str) -> Syn<String> {
         let mut out = String::new();
-        for p in tokenize(src, 1)?.toks {
+        for p in tokenize(&ShellAllowance::default(), src, 1)?.toks {
             if !out.is_empty() {
                 out.push(' ');
             }
@@ -3580,7 +3620,7 @@ mod tests {
     /// syntax error on the rest, while `sh -c` on the same text ran it.
     #[test]
     fn an_operator_left_open_by_a_fold_asks_for_the_rest_of_it() -> Syn<()> {
-        let mut scan = Scan::new("true &\\\n");
+        let mut scan = Scan::new(&ShellAllowance::default(), "true &\\\n");
         let first = scan.pull();
         assert!(first.incomplete, "the operator is unfinished");
         assert_eq!(first.toks.len(), 1, "only the word is banked");
@@ -3607,7 +3647,7 @@ mod tests {
     /// here rather than left to the corpus.
     #[test]
     fn an_unterminated_here_document_owes_a_newline_that_consumes_nothing() {
-        let mut scan = Scan::new("cat <<EOF\nunterminated\n");
+        let mut scan = Scan::new(&ShellAllowance::default(), "cat <<EOF\nunterminated\n");
         // The unsealed pull BANKS the body line and returns without rewinding,
         // which is what leaves the newline owed at the end of the input.
         let first = scan.pull();
@@ -3630,7 +3670,7 @@ mod tests {
 
     #[test]
     fn unterminated_quote_reports_incomplete_input() -> Syn<()> {
-        match tokenize("echo 'abc", 1) {
+        match tokenize(&ShellAllowance::default(), "echo 'abc", 1) {
             Err(e) => {
                 assert!(e.is_incomplete(), "{e}");
                 Ok(())
@@ -3810,7 +3850,7 @@ mod tests {
         // And a body that never closes is incomplete rather than silently
         // ending at whatever `\c` swallowed.
         for src in [r"echo $'\c", r"echo $'\c\", r"echo $'a\'"] {
-            match tokenize(src, 1) {
+            match tokenize(&ShellAllowance::default(), src, 1) {
                 Err(e) => assert!(e.is_incomplete(), "{src}: {e}"),
                 Ok(_) => return Err(format!("`{src}` must not tokenize").into()),
             }
@@ -3860,8 +3900,8 @@ mod tests {
             // body-finding phase meets the escapes: a syntax error is a fine
             // answer, hanging or panicking is not.
             let src: String = body.iter().collect();
-            let _ = tokenize(&format!("echo $'{src}'"), 1);
-            let _ = tokenize(&format!("echo $({src})"), 1);
+            let _ = tokenize(&ShellAllowance::default(), &format!("echo $'{src}'"), 1);
+            let _ = tokenize(&ShellAllowance::default(), &format!("echo $({src})"), 1);
         }
     }
 
@@ -3982,7 +4022,7 @@ mod tests {
     #[test]
     fn an_unterminated_ansi_c_quote_reports_incomplete_input() -> Syn<()> {
         for src in ["echo $'abc", "echo $'a\\", "echo $'a\\c"] {
-            match tokenize(src, 1) {
+            match tokenize(&ShellAllowance::default(), src, 1) {
                 Err(e) => assert!(e.is_incomplete(), "{src}: {e}"),
                 Ok(_) => return Err(format!("`{src}` must not tokenize").into()),
             }

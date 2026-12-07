@@ -45,6 +45,10 @@ impl SynErr {
         }
     }
 
+    pub fn is_out_of_memory(&self) -> bool {
+        self.oom
+    }
+
     pub fn is_incomplete(&self) -> bool {
         self.incomplete
     }
@@ -393,6 +397,7 @@ fn close_subscript(segs: &[Seg], open: usize) -> Option<(usize, usize)> {
 /// segment lies wholly inside one part, so it MOVES there: copying an
 /// expansion segment would be an allocation with no fallible form.
 pub fn split_word(
+    allowance: &impl crate::allocation::Reservations,
     w: Word,
     index_from: usize,
     index_end: Option<(usize, usize)>,
@@ -408,12 +413,12 @@ pub fn split_word(
                     if n <= end_seg {
                         let from = if n == 0 { index_from } else { 0 };
                         let to = if n == end_seg { end_byte } else { text.len() };
-                        push_lit(&mut index, text.get(from..to))?;
+                        push_lit(allowance, &mut index, text.get(from..to))?;
                     }
                 }
                 if n >= value_seg {
                     let from = if n == value_seg { value_byte } else { 0 };
-                    push_lit(&mut value, text.get(from..))?;
+                    push_lit(allowance, &mut value, text.get(from..))?;
                 }
             }
             other => {
@@ -421,7 +426,7 @@ pub fn split_word(
                     Some((end_seg, _)) if n < end_seg => &mut index,
                     _ => &mut value,
                 };
-                crate::allocation::push(into, other)?;
+                crate::allocation::push_in(allowance, into, other)?;
             }
         }
     }
@@ -429,11 +434,15 @@ pub fn split_word(
 }
 
 /// Append the non-empty part of a split literal.
-fn push_lit(out: &mut Vec<Seg>, text: Option<&str>) -> Result<(), crate::allocation::Error> {
+fn push_lit(
+    allowance: &impl crate::allocation::Reservations,
+    out: &mut Vec<Seg>,
+    text: Option<&str>,
+) -> Result<(), crate::allocation::Error> {
     match text {
         Some(t) if !t.is_empty() => {
-            let lit = crate::allocation::string(t)?;
-            crate::allocation::push(out, Seg::Lit(lit))
+            let lit = crate::allocation::string_in(allowance, t)?;
+            crate::allocation::push_in(allowance, out, Seg::Lit(lit))
         }
         _ => Ok(()),
     }
@@ -441,7 +450,10 @@ fn push_lit(out: &mut Vec<Seg>, text: Option<&str>) -> Result<(), crate::allocat
 
 /// Classify one word of a compound assignment: `[sub]=value`, with the
 /// brackets and the `=` unquoted, or a plain word.
-pub fn element(w: Word) -> Result<Elem, crate::allocation::Error> {
+pub fn element(
+    allowance: &impl crate::allocation::Reservations,
+    w: Word,
+) -> Result<Elem, crate::allocation::Error> {
     let keyed = match w.0.first() {
         Some(Seg::Lit(first)) if first.starts_with('[') => {
             close_subscript(&w.0, 0).filter(|&(seg, at)| match w.0.get(seg) {
@@ -454,7 +466,7 @@ pub fn element(w: Word) -> Result<Elem, crate::allocation::Error> {
     let Some((seg, at)) = keyed else {
         return Ok(Elem::Plain(w));
     };
-    let (index, value) = split_word(w, 1, Some((seg, at)), (seg, at + 2))?;
+    let (index, value) = split_word(allowance, w, 1, Some((seg, at)), (seg, at + 2))?;
     Ok(Elem::Keyed {
         index: index.unwrap_or_default(),
         value,

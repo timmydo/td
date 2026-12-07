@@ -45,9 +45,31 @@ pub enum Fd {
     /// The process's real stdin/stdout/stderr (0/1/2).
     Inherit(u8),
     File(Arc<File>),
-    WriteBuf(Arc<Mutex<Vec<u8>>>),
+    WriteBuf(Arc<Mutex<CaptureBuffer>>),
     Null,
     Closed,
+}
+
+#[derive(Default)]
+pub struct CaptureBuffer {
+    pub(super) bytes: Vec<u8>,
+    pub(super) refused: bool,
+}
+
+impl CaptureBuffer {
+    pub(super) fn write_bytes(
+        &mut self,
+        allowance: &exec::ShellAllowance,
+        bytes: &[u8],
+    ) -> std::io::Result<()> {
+        if self.refused
+            || crate::allocation::extend_from_slice_in(allowance, &mut self.bytes, bytes).is_err()
+        {
+            self.refused = true;
+            return Err(std::io::ErrorKind::OutOfMemory.into());
+        }
+        Ok(())
+    }
 }
 
 pub struct Fds {
@@ -158,12 +180,16 @@ impl Clone for Fds {
 /// Write bytes to a shell descriptor. An unwritable or closed descriptor is an
 /// error, surfaced to the caller as an `io::Error` (EBADF-like).
 pub fn write_fd(sh: &Shell, fd: u32, bytes: &[u8]) -> std::io::Result<()> {
-    write_target(sh.fds.get(fd), bytes)
+    write_target(&sh.allowance, sh.fds.get(fd), bytes)
 }
 
 /// Write to a descriptor's target directly, for a caller holding one that is no
 /// longer in the table -- dash's `preverrout`.
-pub fn write_target(target: Option<&Fd>, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_target(
+    allowance: &exec::ShellAllowance,
+    target: Option<&Fd>,
+    bytes: &[u8],
+) -> std::io::Result<()> {
     match target {
         Some(Fd::Inherit(0)) | Some(Fd::Closed) | None => {
             Err(std::io::Error::other("bad file descriptor"))
@@ -183,8 +209,7 @@ pub fn write_target(target: Option<&Fd>, bytes: &[u8]) -> std::io::Result<()> {
         Some(Fd::File(f)) => file_write(f, bytes),
         Some(Fd::WriteBuf(b)) => {
             if let Ok(mut v) = b.lock() {
-                v.extend_from_slice(bytes);
-                Ok(())
+                v.write_bytes(allowance, bytes)
             } else {
                 Err(std::io::Error::other("poisoned buffer"))
             }
@@ -850,6 +875,7 @@ fn open_file(sh: &mut Shell, name: &str, opts: &OpenOptions, kind: OpenKind) -> 
 
 /// Why a stage did not simply return a status.
 enum StageError {
+    Allocation,
     /// The interrupt that ended it, carried back to be re-raised on the joining
     /// thread where the enclosing shell's own disposition decides.
     Interrupted(i32),
@@ -1011,9 +1037,15 @@ pub fn run_pipeline(sh: &mut Shell, cmds: &[Stage]) -> R<()> {
                         // so this returns before `run_exit_trap` rather than
                         // through it.
                         Err(Sig::Interrupt(code)) => return Err(StageError::Interrupted(code)),
+                        Err(Sig::Allocation) => return Err(StageError::Allocation),
                         Err(_) => stage.status,
                     };
-                    Ok(exec::run_exit_trap(&mut stage, status))
+                    let code = exec::finish_environment(&mut stage, status);
+                    if stage.allocation_refused {
+                        Err(StageError::Allocation)
+                    } else {
+                        Ok(code)
+                    }
                 })
             })
             .collect();
@@ -1038,6 +1070,9 @@ pub fn run_pipeline(sh: &mut Shell, cmds: &[Stage]) -> R<()> {
     // ended.
     let mut unstarted = false;
     for outcome in &outcomes {
+        if matches!(outcome, Err(StageError::Allocation)) {
+            return Err(Sig::Allocation);
+        }
         if let Err(StageError::Unstarted(e)) = outcome {
             let _ = exec::diag(sh, &format!("pipeline stage did not start: {e}"));
             unstarted = true;
@@ -1066,6 +1101,7 @@ pub fn run_pipeline(sh: &mut Shell, cmds: &[Stage]) -> R<()> {
     let status_of = |o: &Result<i32, StageError>| match o {
         Ok(code) | Err(StageError::Interrupted(code)) => *code & 0xff,
         Err(StageError::Unstarted(_)) => 126,
+        Err(StageError::Allocation) => 1,
     };
     let last_status = if sh.opts.pipefail {
         outcomes
@@ -1105,6 +1141,7 @@ pub fn run_subshell(sh: &mut Shell, body: &List, redirs: &[Redir]) -> R<()> {
             // its parent rather than reporting a status to it.
             Err(Sig::Interrupt(code)) => return leave_clone(sh, child, code),
             // break/continue/return that escape a subshell are confined to it.
+            Err(Sig::Allocation) => return Err(Sig::Allocation),
             Err(_) => child.status,
         },
         // A failed redirection skips the subshell body, and reports the fatal
@@ -1125,9 +1162,13 @@ pub fn run_subshell(sh: &mut Shell, body: &List, redirs: &[Redir]) -> R<()> {
         // bash and zsh side with td-sh on both, so ash is alone in the shape.
         Err(Sig::Exit(code) | Sig::Abort(code)) => code,
         Err(Sig::Interrupt(code)) => return leave_clone(sh, child, code),
+        Err(Sig::Allocation) => return Err(Sig::Allocation),
         Err(_) => child.status,
     };
-    let status = exec::run_exit_trap(&mut child, status);
+    let status = exec::finish_environment(&mut child, status);
+    if child.allocation_refused {
+        return Err(Sig::Allocation);
+    }
     sh.set_status(status);
     Ok(())
 }
@@ -1375,7 +1416,7 @@ fn spawn_uninherited(sh: &mut Shell, cmd: &mut Command) -> std::io::Result<crate
     // Under the guard's lock, so two stages cannot interleave here and neither
     // can race a guard being taken or given back.
     let Ok(_guard) = GUARD.lock() else {
-        return crate::fd_exec::spawn(&sh.fds, cmd);
+        return crate::fd_exec::spawn(&sh.allowance, &sh.fds, cmd);
     };
     let mut saved = Vec::with_capacity(want.len());
     for (sig, want) in &want {
@@ -1386,7 +1427,7 @@ fn spawn_uninherited(sh: &mut Shell, cmd: &mut Command) -> std::io::Result<crate
             _ => {}
         }
     }
-    let spawned = crate::fd_exec::spawn(&sh.fds, cmd);
+    let spawned = crate::fd_exec::spawn(&sh.allowance, &sh.fds, cmd);
     for (sig, was) in saved {
         let _ = crate::sys::signal_set(sig, was);
     }
@@ -1662,6 +1703,9 @@ pub fn fork_shell(sh: &Shell) -> Subshell {
     // Taken before the clone, so the guard's life spans the child's.
     let mask = UmaskScope::capture();
     let shell = Shell {
+        allowance: sh.allowance.share(),
+        allocation_refused: false,
+        capture: sh.capture.as_ref().map(Arc::clone),
         vars: sh.vars.clone(),
         funcs: sh.funcs.clone(),
         params: sh.params.clone(),
@@ -1755,10 +1799,11 @@ pub fn fork_shell(sh: &Shell) -> Subshell {
 /// `$(code)`: run `code` in a subshell with stdout captured to a buffer, and
 /// return the captured bytes as text.
 pub fn capture_stdout(sh: &mut Shell, code: &str, line: u32, backtick: bool) -> R<String> {
-    let list = match crate::parser::parse_subst_body(code, &sh.aliases, line, backtick) {
-        Ok(l) => l,
-        Err(e) => return Err(sh.fatal(e.text(), 2)),
-    };
+    let list =
+        match crate::parser::parse_subst_body(&sh.allowance, code, &sh.aliases, line, backtick) {
+            Ok(l) => l,
+            Err(e) => return Err(sh.syntax_error(e)),
+        };
     // ash makes no child for an empty body: `evalbackcmd` returns at
     // `if (n == NULL)` (ash.c:6608) before it forks. So a substitution that ran
     // NOTHING answers 0, where the subshell would otherwise report the status
@@ -1769,8 +1814,9 @@ pub fn capture_stdout(sh: &mut Shell, code: &str, line: u32, backtick: bool) -> 
         sh.set_status(0);
         return Ok(String::new());
     }
-    let buf = Arc::new(Mutex::new(Vec::new()));
+    let buf = Arc::new(Mutex::new(CaptureBuffer::default()));
     let mut child = fork_shell(sh);
+    child.capture = Some(Arc::clone(&buf));
     child.fds.set(1, Fd::WriteBuf(buf.clone()));
     let outcome = exec::run_list(&mut child, &list);
     let status = match outcome {
@@ -1784,9 +1830,13 @@ pub fn capture_stdout(sh: &mut Shell, code: &str, line: u32, backtick: bool) -> 
             leave_clone(sh, child, code)?;
             return read_capture(sh, &buf);
         }
+        Err(Sig::Allocation) => return Err(Sig::Allocation),
         Err(_) => child.status,
     };
-    let status = exec::run_exit_trap(&mut child, status);
+    let status = exec::finish_environment(&mut child, status);
+    if child.allocation_refused {
+        return Err(Sig::Allocation);
+    }
     // BEFORE the buffer is read, because dropping the clone is what joins the
     // background jobs it started and they write into that same buffer:
     // `x=$( { sleep .1; echo hi; } & )` is `hi` in bash, whose substitution reads
@@ -1799,12 +1849,28 @@ pub fn capture_stdout(sh: &mut Shell, code: &str, line: u32, backtick: bool) -> 
 }
 
 /// The captured bytes of a command substitution, as text.
-fn read_capture(sh: &mut Shell, buf: &Arc<Mutex<Vec<u8>>>) -> R<String> {
-    let bytes = buf
+fn read_capture(sh: &mut Shell, buf: &Arc<Mutex<CaptureBuffer>>) -> R<String> {
+    let mut capture = buf
         .lock()
-        .map(|v| v.clone())
         .map_err(|_| sh.fatal("command substitution: poisoned capture buffer", 1))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    if capture.refused {
+        return Err(Sig::Allocation);
+    }
+    match String::from_utf8(std::mem::take(&mut capture.bytes)) {
+        Ok(text) => Ok(text),
+        Err(e) => {
+            let mut text = String::new();
+            for chunk in e.as_bytes().utf8_chunks() {
+                crate::allocation::push_str_in(&sh.allowance, &mut text, chunk.valid())
+                    .map_err(exec::oom)?;
+                if !chunk.invalid().is_empty() {
+                    crate::allocation::push_str_in(&sh.allowance, &mut text, "\u{fffd}")
+                        .map_err(exec::oom)?;
+                }
+            }
+            Ok(text)
+        }
+    }
 }
 
 /// One live process substitution: this shell's own end of the pipe between it
@@ -1828,7 +1894,7 @@ pub struct ProcSub {
     /// two events, not one: the end goes at the end of the COMMAND that named
     /// it, and the wait is owed at the end of the shell ENVIRONMENT.
     ours: Option<File>,
-    job: Option<JoinHandle<i32>>,
+    job: Option<JoinHandle<bool>>,
 }
 
 impl ProcSub {
@@ -1836,6 +1902,10 @@ impl ProcSub {
     /// and the path stops resolving.
     fn release(&mut self) {
         self.ours = None;
+    }
+
+    fn join_refused(&mut self) -> bool {
+        self.job.take().and_then(|job| job.join().ok()) == Some(true)
     }
 
     /// Whether this shell has already let its end go, so nothing can name the
@@ -1893,6 +1963,20 @@ impl ProcSubs {
             ps.release();
         }
     }
+
+    pub(super) fn finish(&mut self, fds: &mut Fds, jobs: &mut crate::jobs::Jobs) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        fds.release();
+        self.release_all();
+        jobs.wait_all();
+        let mut refused = false;
+        for mut worker in self.0.drain(..) {
+            refused |= worker.join_refused();
+        }
+        refused
+    }
 }
 
 impl Drop for ProcSubs {
@@ -1914,9 +1998,7 @@ impl Drop for ProcSub {
         // is `[a]` in ash, whose substitution reads the capture pipe until the
         // BODY closes its inherited end too (measured, sleep included). This is
         // the same trade `&` already makes; `Subshell::drop` waits its jobs.
-        if let Some(job) = self.job.take() {
-            let _ = job.join();
-        }
+        self.join_refused();
     }
 }
 
@@ -1928,9 +2010,10 @@ impl Drop for ProcSub {
 pub fn open_procsub(sh: &mut Shell, code: &str, write: bool, line: u32) -> R<String> {
     // `false`: there is no backtick spelling of a process substitution, and ash
     // refuses a closing word in one (`echo <(fi)` is a syntax error there).
-    let list = match crate::parser::parse_subst_body(code, &sh.aliases, line, false) {
+    let list = match crate::parser::parse_subst_body(&sh.allowance, code, &sh.aliases, line, false)
+    {
         Ok(l) => l,
-        Err(e) => return Err(sh.fatal(e.text(), 2)),
+        Err(e) => return Err(sh.syntax_error(e)),
     };
     // ash makes neither pipe nor child for an empty body: `evalbackcmd` leaves
     // `result->fd` at -1 and the word becomes the path of a descriptor that
@@ -1988,9 +2071,11 @@ pub fn open_procsub(sh: &mut Shell, code: &str, write: bool, line: u32) -> R<Str
                 // body took no interrupt guard, so the signal that ended it
                 // reached the whole process anyway.
                 Err(Sig::Interrupt(code)) => code,
+                Err(Sig::Allocation) => child.allocation_status(),
                 Err(_) => child.status,
             };
-            exec::run_exit_trap(&mut child, status)
+            exec::finish_environment(&mut child, status);
+            child.allocation_refused
         });
     let job = match started {
         Ok(job) => job,
@@ -2067,15 +2152,26 @@ fn dev_fd_path(fd: std::os::fd::RawFd) -> String {
 /// the descriptor a body might still be waiting on: `exec 3> >(cat)` keeps a
 /// writer on fd 3 long after the `exec` itself is over, and joining there
 /// deadlocked (measured) where ash, which waits for nothing, prints `hi`.
-pub fn close_procsubs(sh: &mut Shell, mark: u64) {
+pub fn close_procsubs(sh: &mut Shell, mark: u64) -> R<()> {
     for ps in &mut sh.procsubs.0 {
         if ps.seq >= mark {
             ps.release();
         }
     }
-    // `retain` DROPS what it removes, and dropping joins -- which is why only an
-    // entry that has already ended may be dropped here.
-    sh.procsubs.0.retain(|ps| !(ps.spent() && ps.ended()));
+    let mut refused = false;
+    sh.procsubs.0.retain_mut(|worker| {
+        if worker.spent() && worker.ended() {
+            refused |= worker.join_refused();
+            false
+        } else {
+            true
+        }
+    });
+    if refused {
+        Err(Sig::Allocation)
+    } else {
+        Ok(())
+    }
 }
 
 /// `exec command …`: replace this shell process with `command`.
@@ -2123,7 +2219,11 @@ pub fn exec_replace(sh: &mut Shell, argv: &[String], arg0: Option<&str>) -> R<()
         argv.iter().skip(1).map(OsStr::new),
     );
     // Safe: `CommandExt::exec` returns the error rather than trapping it.
-    let e = crate::fd_exec::replace(&sh.fds, &mut cmd);
+    let e = crate::fd_exec::replace(&sh.allowance, &sh.fds, &mut cmd);
+    if e.kind() == std::io::ErrorKind::OutOfMemory {
+        let code = sh.allocation_status();
+        return failed_exec(sh, code);
+    }
     let (why, code) = exec_failure(&e);
     let _ = exec::diag(sh, &format!("{program}: {why}"));
     failed_exec(sh, code)
@@ -2268,7 +2368,9 @@ fn run_external(
     let mut cmd = external_command(sh, resolved.as_os_str(), word, args.iter().copied());
     let controlled = sh.interactive && !sh.cloned && !replacing && crate::sys::owns_terminal();
     if controlled {
-        sh.jobs.reserve_terminal().map_err(|_| Sig::Abort(1))?;
+        sh.jobs
+            .reserve_terminal(&sh.allowance)
+            .map_err(|_| Sig::Allocation)?;
     }
     let launch = |sh: &mut Shell, cmd: &mut Command| {
         if controlled {
@@ -2301,6 +2403,7 @@ fn run_external(
 
     let mut child = match spawned {
         Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => return Err(Sig::Allocation),
         Err(e) => {
             let (why, code) = exec_failure(&e);
             let _ = exec::diag(sh, &format!("{program}: {why}"));
@@ -2337,6 +2440,7 @@ fn run_external(
 
     match status {
         Ok(status) => job_status(sh, status),
+        Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => return Err(Sig::Allocation),
         Err(e) => {
             let (why, code) = exec_failure(&e);
             let _ = exec::diag(sh, &format!("{program}: {why}"));
@@ -2493,8 +2597,8 @@ fn is_executable(m: &std::fs::Metadata) -> bool {
 #[cfg(test)]
 pub fn run_capturing(src: &str) -> (i32, String, String) {
     on_shell_stack(|| {
-        let out = Arc::new(Mutex::new(Vec::new()));
-        let err = Arc::new(Mutex::new(Vec::new()));
+        let out = Arc::new(Mutex::new(CaptureBuffer::default()));
+        let err = Arc::new(Mutex::new(CaptureBuffer::default()));
         let mut sh = Shell::new_for_test();
         sh.fds.set(1, Fd::WriteBuf(out.clone()));
         sh.fds.set(2, Fd::WriteBuf(err.clone()));
@@ -2505,11 +2609,11 @@ pub fn run_capturing(src: &str) -> (i32, String, String) {
         drop(sh);
         let out_s = out
             .lock()
-            .map(|v| String::from_utf8_lossy(&v).into_owned())
+            .map(|v| String::from_utf8_lossy(&v.bytes).into_owned())
             .unwrap_or_default();
         let err_s = err
             .lock()
-            .map(|v| String::from_utf8_lossy(&v).into_owned())
+            .map(|v| String::from_utf8_lossy(&v.bytes).into_owned())
             .unwrap_or_default();
         (status, out_s, err_s)
     })
@@ -2525,12 +2629,12 @@ pub fn run_capturing(src: &str) -> (i32, String, String) {
 #[cfg(test)]
 pub fn run_capturing_bytes(src: &str) -> (i32, Vec<u8>) {
     on_shell_stack(|| {
-        let out = Arc::new(Mutex::new(Vec::new()));
+        let out = Arc::new(Mutex::new(CaptureBuffer::default()));
         let mut sh = Shell::new_for_test();
         sh.fds.set(1, Fd::WriteBuf(out.clone()));
         let status = exec::run_program(&mut sh, src);
         drop(sh);
-        let bytes = out.lock().map(|v| v.clone()).unwrap_or_default();
+        let bytes = out.lock().map(|v| v.bytes.clone()).unwrap_or_default();
         (status, bytes)
     })
     .expect("could not start the shell thread")
@@ -2544,14 +2648,14 @@ pub fn run_capturing_bytes(src: &str) -> (i32, Vec<u8>) {
 #[cfg(test)]
 pub fn run_capturing_interactive_units(units: &[&str]) -> (i32, String, String) {
     on_shell_stack(|| {
-        let out = Arc::new(Mutex::new(Vec::new()));
-        let err = Arc::new(Mutex::new(Vec::new()));
+        let out = Arc::new(Mutex::new(CaptureBuffer::default()));
+        let err = Arc::new(Mutex::new(CaptureBuffer::default()));
         let mut sh = Shell::new_for_test();
         sh.interactive = true;
         sh.fds.set(1, Fd::WriteBuf(out.clone()));
         sh.fds.set(2, Fd::WriteBuf(err.clone()));
         for unit in units {
-            match crate::parser::parse_aliased_at(unit, &sh.aliases, 1) {
+            match crate::parser::parse_aliased_at(&sh.allowance, unit, &sh.aliases, 1) {
                 Ok(list) => {
                     if let Some(code) = exec::run_interactive_unit(&mut sh, &list) {
                         sh.set_status(code);
@@ -2563,9 +2667,9 @@ pub fn run_capturing_interactive_units(units: &[&str]) -> (i32, String, String) 
         }
         let status = sh.status;
         drop(sh);
-        let text = |b: &Arc<Mutex<Vec<u8>>>| {
+        let text = |b: &Arc<Mutex<CaptureBuffer>>| {
             b.lock()
-                .map(|v| String::from_utf8_lossy(&v).into_owned())
+                .map(|v| String::from_utf8_lossy(&v.bytes).into_owned())
                 .unwrap_or_default()
         };
         (status, text(&out), text(&err))
@@ -2603,6 +2707,173 @@ mod thread_state {
 #[cfg(test)]
 mod tests {
     use super::{exec, OpenKind, EEXIST, ENOENT, ENOTDIR};
+
+    #[test]
+    fn an_external_capture_returns_a_complete_value_or_an_error() {
+        let mut passed = false;
+        for attempts in 0..64 {
+            let mut sh = exec::Shell::new_for_test();
+            sh.fds.set(2, super::Fd::Null);
+            sh.allowance = exec::ShellAllowance(Some(std::sync::Arc::new(
+                crate::allocation::Alloc::new(attempts),
+            )));
+            let capture = super::capture_stdout(&mut sh, "/bin/echo word", 1, false);
+            match capture {
+                Ok(s) => {
+                    assert_eq!(s, "word\n", "allowance {attempts}");
+                    assert!(attempts > 0);
+                    passed = true;
+                    break;
+                }
+                Err(e) => assert!(matches!(e, exec::Sig::Allocation)),
+            }
+        }
+        assert!(passed);
+    }
+
+    #[test]
+    fn worker_refusals_reach_the_owner_of_each_result() {
+        for (script, expected) in [
+            ("{ fail_alloc; } & wait \"$!\"", 1),
+            ("{ fail_alloc; } & wait; :", 0),
+            ("trap 'exit 0' EXIT; fail_alloc", 1),
+            ("trap 'exit 0' EXIT; exec / 3>&1", 1),
+            ("read value < <(printf 'part\\n'; fail_alloc); :", 1),
+            ("(read value < <(printf 'part\\n'; fail_alloc)); :", 1),
+            (": > >(fail_alloc); :", 1),
+            ("cat <(exit 7) >/dev/null; :", 0),
+            (": > >(exit 7); :", 0),
+            (
+                "trap 'exit 0' EXIT; read value < <(printf 'part\\n'; fail_alloc)",
+                1,
+            ),
+        ] {
+            let mut sh = exec::Shell::new_for_test();
+            exec::run_source(&mut sh, "fail_alloc() { a=([2]=word); }").unwrap();
+            sh.allowance =
+                exec::ShellAllowance(Some(std::sync::Arc::new(crate::allocation::Alloc::new(0))));
+            sh.fds.set(2, super::Fd::Null);
+            let status = exec::run_program(&mut sh, script);
+            assert_eq!(status, expected, "{script}");
+            if script.starts_with("read value") {
+                assert_eq!(sh.get_var("value").as_deref(), Some("part"));
+            }
+        }
+    }
+
+    #[test]
+    fn jobs_substitutions_and_exit_traps_refuse_partial_capture() {
+        for body in [
+            "printf pre; { a=(more); printf done; } &",
+            "printf pre; /bin/cat <(a=(more); printf done)",
+            "trap 'a=(more); printf done' EXIT; printf pre",
+            "PS4='$(a=(more); printf trace)'; set -x; printf pre; printf done",
+        ] {
+            let mut complete = false;
+            for attempts in 0..160 {
+                let mut sh = exec::Shell::new_for_test();
+                sh.fds.set(2, super::Fd::Null);
+                sh.allowance = exec::ShellAllowance(Some(std::sync::Arc::new(
+                    crate::allocation::Alloc::new(attempts),
+                )));
+                let result = crate::allocation::with_reservation_limit(0, || {
+                    super::capture_stdout(&mut sh, body, 1, false)
+                });
+                match result {
+                    Ok(value) => {
+                        assert_eq!(value, "predone", "{body} with allowance {attempts}");
+                        complete = true;
+                        break;
+                    }
+                    Err(sig) => assert!(
+                        matches!(sig, exec::Sig::Allocation),
+                        "{body} with allowance {attempts}"
+                    ),
+                }
+            }
+            assert!(complete, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_backtick_closer_preserves_heredoc_refusal() {
+        let body = "/bin/cat <<EOF; )\n${a[]}word\nEOF\n";
+        let mut sh = exec::Shell::new_for_test();
+        sh.fds.set(2, super::Fd::Null);
+        sh.allowance =
+            exec::ShellAllowance(Some(std::sync::Arc::new(crate::allocation::Alloc::new(0))));
+        assert!(
+            matches!(crate::parser::parse_subst_body(&sh.allowance, body, &sh.aliases, 1, true), Err(error) if error.is_out_of_memory())
+        );
+        sh.allowance = exec::ShellAllowance::default();
+        assert!(crate::parser::parse_subst_body(&sh.allowance, body, &sh.aliases, 1, true).is_ok());
+        assert_eq!(
+            super::capture_stdout(&mut sh, "/bin/cat <<EOF; )\nword\nEOF\n", 1, true).unwrap(),
+            "word\n"
+        );
+    }
+
+    #[test]
+    fn external_capture_refusal_never_publishes_partial_output() {
+        for script in [
+            "value=$(/bin/echo word); result=yes",
+            "value=$(exec /bin/echo word); result=yes",
+            "value=$(printf '%s' word); result=yes",
+        ] {
+            let mut completed = false;
+            for attempts in 0..96 {
+                let mut shell = exec::Shell::new_for_test();
+                shell.fds.set(2, super::Fd::Null);
+                shell.allowance = exec::ShellAllowance(Some(std::sync::Arc::new(
+                    crate::allocation::Alloc::new(attempts),
+                )));
+                let status = crate::allocation::with_reservation_limit(0, || {
+                    exec::run_program(&mut shell, script)
+                });
+                let value = shell.get_var("value");
+                if status == 0 {
+                    assert_eq!(
+                        value.as_deref(),
+                        Some("word"),
+                        "{script}, allowance {attempts}"
+                    );
+                    assert_eq!(shell.get_var("result").as_deref(), Some("yes"));
+                    completed = true;
+                    break;
+                }
+                assert!(
+                    value.is_none() || value.as_deref() == Some("word"),
+                    "{script}, allowance {attempts}: {value:?}"
+                );
+                assert!(shell.get_var("result").is_none());
+            }
+            assert!(completed, "{script}");
+        }
+    }
+
+    #[test]
+    fn command_substitution_and_parent_share_the_script_allowance() {
+        let script = "value=$(a=([2]=word); printf '%s' \"${a[2]}\"); result=$value";
+        let mut passed = false;
+        for attempts in 0..128 {
+            let mut shell = exec::Shell::new_for_test();
+            shell.fds.set(2, crate::process::Fd::Null);
+            shell.allowance = exec::ShellAllowance(Some(std::sync::Arc::new(
+                crate::allocation::Alloc::new(attempts),
+            )));
+            let status = crate::allocation::with_reservation_limit(0, || {
+                exec::run_program(&mut shell, script)
+            });
+            if shell.get_var("result").as_deref() == Some("word") {
+                assert_eq!(status, 0);
+                assert!(attempts > 0);
+                passed = true;
+                break;
+            }
+            assert!(matches!(status, 1 | 2), "limit {attempts}: status {status}");
+        }
+        assert!(passed);
+    }
 
     /// The `$0` a script without `#!` gets is the name ash builds, not the
     /// path this shell resolved: measured on busybox 1.37.0. The re-exec
@@ -2930,7 +3201,7 @@ mod tests {
     #[test]
     fn a_loop_of_substitutions_does_not_accumulate_entries() {
         let (kept, out) = super::on_shell_stack(|| {
-            let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let out = std::sync::Arc::new(std::sync::Mutex::new(super::CaptureBuffer::default()));
             let mut sh = crate::exec::Shell::new_for_test();
             sh.fds.set(1, super::Fd::WriteBuf(out.clone()));
             let _ = crate::exec::run_program(
@@ -2958,7 +3229,9 @@ mod tests {
             let _ = crate::exec::run_program(&mut sh, ":");
             let kept = sh.procsubs.len();
             drop(sh);
-            let text = out.lock().map(|v| String::from_utf8_lossy(&v).into_owned());
+            let text = out
+                .lock()
+                .map(|v| String::from_utf8_lossy(&v.bytes).into_owned());
             (kept, text.unwrap_or_default())
         })
         .expect("could not start the shell thread");

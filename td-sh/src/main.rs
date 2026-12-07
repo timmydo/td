@@ -80,13 +80,14 @@ fn main() -> ExitCode {
     // ending the shell: that is what every version before this ran on, and a
     // guard that may sit above the end of a small stack beats a `/bin/sh` that
     // exits before reading the script.
+    let allowance = exec::ShellAllowance::default();
     let mut fds = process::Fds::new();
-    if let Err(e) = fds.import_inherited(&allocation::Alloc::UNLIMITED) {
+    if let Err(e) = fds.import_inherited(&allowance) {
         let _ = writeln!(std::io::stderr(), "td-sh: inherited descriptors: {e}");
         return ExitCode::from(2);
     }
-    let started =
-        process::on_shell_stack(|| run(&args, &mut fds)).unwrap_or_else(|_| run(&args, &mut fds));
+    let started = process::on_shell_stack(|| run(&args, &mut fds, &allowance))
+        .unwrap_or_else(|_| run(&args, &mut fds, &allowance));
     let code = match started {
         Ok(code) => code,
         Err(msg) => {
@@ -105,8 +106,12 @@ fn main() -> ExitCode {
 }
 
 /// Parse the command line and dispatch to the right execution mode.
-fn run(args: &[String], fds: &mut process::Fds) -> Result<i32, String> {
-    let mut sh = Shell::new();
+fn run(
+    args: &[String],
+    fds: &mut process::Fds,
+    allowance: &exec::ShellAllowance,
+) -> Result<i32, String> {
+    let mut sh = Shell::with_allowance(allowance.share());
     sh.owns_limits = true;
     std::mem::swap(&mut sh.fds, fds);
     // Settle "was this signal ignored when we started?" while this is still the
@@ -275,7 +280,7 @@ fn run(args: &[String], fds: &mut process::Fds) -> Result<i32, String> {
     // asked for. An `exit` in one ends the shell THERE, so nothing below runs.
     if login {
         if let Some(code) = read_profiles(&mut sh) {
-            return Ok(exec::run_exit_trap(&mut sh, code) & 0xff);
+            return Ok(exec::finish_environment(&mut sh, code) & 0xff);
         }
     }
 
@@ -296,11 +301,11 @@ fn run(args: &[String], fds: &mut process::Fds) -> Result<i32, String> {
         }
         Start::Repl => {
             let code = repl(&mut sh);
-            Ok(exec::run_exit_trap(&mut sh, code) & 0xff)
+            Ok(exec::finish_environment(&mut sh, code) & 0xff)
         }
         Start::Stdin => {
             let code = stdin_script(&mut sh);
-            Ok(exec::run_exit_trap(&mut sh, code) & 0xff)
+            Ok(exec::finish_environment(&mut sh, code) & 0xff)
         }
     }
 }
@@ -370,6 +375,12 @@ fn read_profile(sh: &mut Shell, path: &str) -> Option<i32> {
         // td's own `/etc/profile` ends its autotest branch with `exit 0`, which
         // is what powers the VM off; a shell that swallowed it would sit at a
         // prompt on ttyS0 until the harness timed the boot out.
+        Err(exec::Sig::Allocation) if !sh.interactive => Some(sh.allocation_status()),
+        Err(exec::Sig::Allocation) => {
+            exec::unwind_pending_to(sh, 0);
+            sh.set_status(1);
+            None
+        }
         Err(exec::Sig::Exit(code)) => Some(code),
         // A FATAL error -- a syntax error, or `${x:?}` -- ends the login too,
         // unless the shell is interactive. That is ash's rule rather than a
@@ -412,8 +423,7 @@ fn read_profile(sh: &mut Shell, path: &str) -> Option<i32> {
     }
 }
 
-/// Where `stdin_script`'s parser gets its next line. A free function because
-/// `Units` holds a plain `fn` pointer rather than a closure.
+/// Read one line from the script's shared input descriptor.
 fn next_stdin_line() -> parser::More {
     match line::read_script_line() {
         // Verbatim, terminator included: whether the last line ended in a
@@ -443,7 +453,8 @@ fn stdin_script(sh: &mut Shell) -> i32 {
     // The parser PULLS lines as the grammar needs them, so a unit spanning many
     // lines is lexed and parsed once rather than from the top per line, and the
     // shell consumes no more of a shared stdin than the commands it has run.
-    let mut units = parser::Units::streaming(next_stdin_line);
+    let mut input = next_stdin_line;
+    let mut units = parser::Units::streaming(&sh.allowance, &mut input);
     loop {
         let unit = units.next_unit(&sh.aliases);
         // A script whose input FAILED did not end, it broke. Checked before the
@@ -460,6 +471,7 @@ fn stdin_script(sh: &mut Shell) -> i32 {
         match outcome {
             Ok(list) => match exec::run_list(sh, &list) {
                 Ok(()) => {}
+                Err(exec::Sig::Allocation) => return sh.allocation_status(),
                 Err(
                     exec::Sig::Exit(code) | exec::Sig::Abort(code) | exec::Sig::Interrupt(code),
                 ) => return code,
@@ -469,6 +481,7 @@ fn stdin_script(sh: &mut Shell) -> i32 {
                 // `run_list` catches those lower down.
                 Err(_) => return sh.status,
             },
+            Err(e) if e.is_out_of_memory() => return sh.allocation_status(),
             Err(e) => {
                 // Through the shell's own fd 2, as `run_source` reported a parse
                 // error before this, so a script that redirected it still sees
@@ -504,32 +517,23 @@ fn repl(sh: &mut Shell) -> i32 {
     let mut line_base: u32 = 1;
     loop {
         sh.jobs.reap();
-        let mut buffer = String::new();
-        let outcome = read_complete(&mut editor, sh, &mut buffer);
-        // Counted before the run, and outside the emptiness test below: a blank
-        // line at the prompt is a line the session read.
-        let typed = u32::try_from(buffer.matches('\n').count()).unwrap_or(0);
-        // POSIX's 128 + signal number, the status a shell reports for a command
-        // its own SIGINT ended -- even though this one arrived as a keystroke.
-        if matches!(outcome, ReadResult::Interrupted) {
-            sh.set_status(130);
-        }
-        let ended = matches!(outcome, ReadResult::Eof);
-        if !buffer.trim().is_empty() {
-            match parser::parse_aliased_at(&buffer, &sh.aliases, line_base) {
-                Ok(list) => {
-                    if let Some(code) = exec::run_interactive_unit(sh, &list) {
-                        return code;
-                    }
-                }
-                Err(e) => {
-                    let _ = exec::diag(sh, e.text());
-                    sh.set_status(2);
+        let (read, typed, eof) = read_complete(&mut editor, sh, line_base);
+        line_base = line_base.saturating_add(typed);
+        match read {
+            ReadResult::Interrupted => sh.set_status(130),
+            ReadResult::Unit(Ok(list)) if !list.items.is_empty() => {
+                if let Some(code) = exec::run_interactive_unit(sh, &list) {
+                    return code;
                 }
             }
+            ReadResult::Unit(Err(error)) if error.is_out_of_memory() => sh.set_status(1),
+            ReadResult::Unit(Err(error)) => {
+                let _ = exec::diag(sh, error.text());
+                sh.set_status(2);
+            }
+            ReadResult::Unit(Ok(_)) => {}
         }
-        line_base = line_base.saturating_add(typed);
-        if ended {
+        if eof {
             break;
         }
     }
@@ -538,47 +542,49 @@ fn repl(sh: &mut Shell) -> i32 {
 
 /// What one read at the prompt ended with.
 enum ReadResult {
-    Ready,
-    Eof,
-    /// Ctrl-C at the prompt. Distinct from `Ready` with an empty buffer because
-    /// it also sets `$?`, which an operator can see with `echo $?`.
+    Unit(crate::ast::Syn<crate::ast::List>),
     Interrupted,
 }
 
-/// Read lines into `buffer` until it parses (or fails with a non-continuation
-/// error), or input ends.
-fn read_complete(editor: &mut line::Editor, sh: &mut Shell, buffer: &mut String) -> ReadResult {
+fn read_complete(editor: &mut line::Editor, sh: &mut Shell, line: u32) -> (ReadResult, u32, bool) {
     // Expanded per call rather than once, because `\w` is a fact about where
     // the shell is NOW and the command just run may have been a `cd`. The cwd
     // is the shell's LOGICAL one -- what `$PWD` and `pwd` report, and what
     // bash's `\w` follows -- and not the process's, which `cd` never moves.
+    // `trap '' INT` makes SIGINT do nothing, and the Ctrl-C keystroke only
+    // stands in for SIGINT while the editor has signal generation off — so
+    // it must do nothing too. BOTH ignores count: the shell's own, and the
+    // one it may have been started under, which POSIX says it cannot reset
+    // and which is what makes `nohup sh` stay un-interruptible. With `ISIG`
+    // cleared the kernel no longer enforces the second, so this is the only
+    // thing that does.
+    // A NON-EMPTY `trap 'action' INT` is not consulted: the keystroke
+    // abandons the line and sets `$?`, and the action does not run. That
+    // follows from catching being deferred — the disposition surface can
+    // ask for `SIG_DFL` or `SIG_IGN` and nothing else — and it is where
+    // td-sh differs from dash, which runs the action.
+    let ignored_on_entry = !builtin::may_set_signal(sh, SIGINT);
+    let interruptible = !ignored_on_entry && !sh.traps.get(&SIGINT).is_some_and(String::is_empty);
     let home = sh.get_var("HOME");
     let user = sh.get_var("USER").or_else(|| sh.get_var("LOGNAME"));
     let env = line::PromptEnv {
         home: home.as_deref(),
         user: user.as_deref(),
-        cwd: &sh.logical_cwd.clone(),
+        cwd: &sh.logical_cwd,
     };
-    let mut prompt = line::expand_prompt(
-        &sh.get_var("PS1").unwrap_or_else(|| r"\$ ".to_string()),
-        &env,
-    );
-    loop {
-        // `trap '' INT` makes SIGINT do nothing, and the Ctrl-C keystroke only
-        // stands in for SIGINT while the editor has signal generation off — so
-        // it must do nothing too. BOTH ignores count: the shell's own, and the
-        // one it may have been started under, which POSIX says it cannot reset
-        // and which is what makes `nohup sh` stay un-interruptible. With `ISIG`
-        // cleared the kernel no longer enforces the second, so this is the only
-        // thing that does.
-        // A NON-EMPTY `trap 'action' INT` is not consulted: the keystroke
-        // abandons the line and sets `$?`, and the action does not run. That
-        // follows from catching being deferred — the disposition surface can
-        // ask for `SIG_DFL` or `SIG_IGN` and nothing else — and it is where
-        // td-sh differs from dash, which runs the action.
-        let ignored_on_entry = !builtin::may_set_signal(sh, SIGINT);
-        let interruptible =
-            !ignored_on_entry && !sh.traps.get(&SIGINT).is_some_and(String::is_empty);
+    let mut typed = 0u32;
+    let mut interrupted = false;
+    let mut eof = false;
+    let mut refused = false;
+    let mut input = || {
+        let prompt = line::expand_prompt(
+            &if typed == 0 {
+                sh.get_var("PS1").unwrap_or_else(|| r"\$ ".to_string())
+            } else {
+                sh.get_var("PS2").unwrap_or_else(|| "> ".to_string())
+            },
+            &env,
+        );
         // Built per line rather than once: `commands` reads `PATH` and the
         // filesystem, and the command just run may have changed either.
         let cmds = |p: &str| complete::commands(sh, p);
@@ -588,31 +594,34 @@ fn read_complete(editor: &mut line::Editor, sh: &mut Shell, buffer: &mut String)
             entries: &ents,
         };
         match editor.read(&prompt, interruptible, &src) {
-            line::Input::Eof => return ReadResult::Eof,
-            // Ctrl-C throws away the WHOLE unit, not just the line it arrived
-            // on: half of an unfinished `if` is not something the operator
-            // wants to keep typing into, and dash abandons the same way.
+            line::Input::Eof => {
+                eof = true;
+                parser::More::Eof
+            }
             line::Input::Interrupted => {
-                buffer.clear();
-                return ReadResult::Interrupted;
+                interrupted = true;
+                parser::More::Eof
             }
-            line::Input::Line(text) => {
-                buffer.push_str(&text);
-                buffer.push('\n');
+            line::Input::Line(mut text) => {
+                typed = typed.saturating_add(1);
+                if crate::allocation::push_str_in(&sh.allowance, &mut text, "\n").is_err() {
+                    refused = true;
+                    parser::More::Eof
+                } else {
+                    parser::More::Line(text)
+                }
             }
         }
-        match parser::parse_probe(buffer, &sh.aliases) {
-            Ok(_) => return ReadResult::Ready,
-            Err(e) if e.is_incomplete() => {
-                prompt = line::expand_prompt(
-                    &sh.get_var("PS2").unwrap_or_else(|| "> ".to_string()),
-                    &env,
-                );
-            }
-            // A real syntax error: hand the buffer back so the caller reports it.
-            Err(_) => return ReadResult::Ready,
-        }
-    }
+    };
+    let unit = parser::prompt_unit(&sh.allowance, &sh.aliases, line, &mut input);
+    let outcome = if refused {
+        ReadResult::Unit(Err(crate::ast::SynErr::out_of_memory()))
+    } else if interrupted {
+        ReadResult::Interrupted
+    } else {
+        ReadResult::Unit(unit)
+    };
+    (outcome, typed, eof)
 }
 
 /// Assertions about this crate's own SOURCE, which the compiler cannot make:
@@ -683,29 +692,15 @@ mod confinement {
         );
     }
 
-    /// The reader at the prompt must probe with `parse_probe` and nothing else:
-    /// it is the one caller that can be asked for another line, and swapping it
-    /// back to the parse that RUNS the text would make a trailing `\<newline>`
-    /// look finished and run half a typed line. `parse_probe` is tested
-    /// directly, so that swap leaves every test green -- `repl` wants a
-    /// terminal, exactly as the history call above does. Over `code_only` for
-    /// the same reason that one is: a needle can match a comment.
+    /// A continuation belongs to the same streaming parser and allowance.
     #[test]
-    fn the_reader_at_the_prompt_probes_rather_than_parses() {
+    fn the_editor_feeds_one_parser_for_the_whole_unit() {
         let src = code_only(source("main.rs"));
-        let read = src
-            .split_once(concat!("fn ", "read_complete("))
-            .map_or("", |(_, rest)| rest)
-            .to_string();
-        assert!(
-            squeeze(&read).contains(concat!("parser::", "parse_probe(buffer")),
-            "the prompt's reader no longer probes"
-        );
-        // And the mark that makes the probe one is set in a single place, which
-        // is what `Scan::resumable`'s own doc claims and nothing else enforces.
-        // Not a count of `parse_probe` CALLS beside it: tests call it too, and
-        // a number that moves whenever one is added pins nothing.
-        assert_eq!(count_code(concat!("scan.", "resumable()")), 1);
+        let read = src.split_once(concat!("fn ", "read_complete(")).unwrap().1;
+        assert!(squeeze(read).contains(concat!(
+            "parser::",
+            "prompt_unit(&sh.allowance,&sh.aliases,line,&mutinput)"
+        )));
     }
 
     fn count(needle: &str) -> usize {
@@ -989,10 +984,7 @@ mod confinement {
         assert!(sys.contains(concat!("unsafe", "{std::fs::File::from_raw_fd(fd)}")));
         let main = source("main.rs").split("fn run(").next().unwrap();
         let import = main
-            .find(concat!(
-                "fds.import_",
-                "inherited(&allocation::Alloc::UNLIMITED)"
-            ))
+            .find(concat!("fds.import_", "inherited(&allowance)"))
             .unwrap();
         let evaluate = main.find(concat!("process::on_", "shell_stack(")).unwrap();
         assert!(import < evaluate);

@@ -270,15 +270,15 @@ pub fn expand_command_words(sh: &mut Shell, words: &[Word]) -> R<(Vec<String>, D
     for w in words {
         if let Some((name, append, elems)) = compound_operand(w).filter(|_| compound) {
             let items = expand_compound(sh, elems)?;
-            let bare = crate::allocation::string(name).map_err(exec::oom)?;
-            let name = crate::allocation::string(name).map_err(exec::oom)?;
-            crate::allocation::push(&mut argv, bare).map_err(exec::oom)?;
+            let bare = crate::allocation::string_in(&sh.allowance, name).map_err(exec::oom)?;
+            let name = crate::allocation::string_in(&sh.allowance, name).map_err(exec::oom)?;
+            crate::allocation::push_in(&sh.allowance, &mut argv, bare).map_err(exec::oom)?;
             let c = Compound {
                 name,
                 append,
                 items,
             };
-            crate::allocation::push(&mut decl.compounds, c).map_err(exec::oom)?;
+            crate::allocation::push_in(&sh.allowance, &mut decl.compounds, c).map_err(exec::oom)?;
             continue;
         }
         if protect {
@@ -735,13 +735,9 @@ fn expand_param(
                 let text = QChar::text(&expand_chars(sh, word, quoted, false)?);
                 match element {
                     Some(e) => {
-                        let stored = crate::allocation::string(&text).map_err(exec::oom)?;
-                        sh.set_element(
-                            &crate::allocation::Alloc::UNLIMITED,
-                            &p.name,
-                            e.at,
-                            stored,
-                        )?;
+                        let stored = crate::allocation::string_in(&sh.allowance, &text)
+                            .map_err(exec::oom)?;
+                        sh.set_element(&p.name, e.at, stored)?;
                     }
                     None => {
                         if !crate::ast::is_name(&p.name) {
@@ -829,7 +825,7 @@ fn read_element(sh: &mut Shell, name: &str, index: &Word) -> R<Element> {
     // Element 0 is the plain reading, so a dynamic name computes it.
     let value = match (at, sh.element(name, at)) {
         (0, _) => var_value(sh, name),
-        (_, Some(v)) => Some(crate::allocation::string(v).map_err(exec::oom)?),
+        (_, Some(v)) => Some(crate::allocation::string_in(&sh.allowance, v).map_err(exec::oom)?),
         (_, None) => None,
     };
     Ok(Element { at, value })
@@ -838,9 +834,9 @@ fn read_element(sh: &mut Shell, name: &str, index: &Word) -> R<Element> {
 /// What `p` reads: the element `${name[i]}` named, or the parameter itself.
 fn read_param(sh: &mut Shell, p: &Param, element: Option<&Element>) -> R<Option<String>> {
     match element {
-        Some(Element { value: Some(v), .. }) => {
-            Ok(Some(crate::allocation::string(v).map_err(exec::oom)?))
-        }
+        Some(Element { value: Some(v), .. }) => Ok(Some(
+            crate::allocation::string_in(&sh.allowance, v).map_err(exec::oom)?,
+        )),
         Some(Element { value: None, .. }) => Ok(None),
         None => Ok(lookup(sh, &p.name)),
     }
@@ -886,29 +882,34 @@ fn expand_elements(
         if quoted {
             cur.quote();
         }
-        let count = crate::allocation::format(format_args!("{}", sh.element_count(&p.name)))
-            .map_err(|_| Sig::Abort(1))?;
+        let count = crate::allocation::format_in(
+            &sh.allowance,
+            format_args!("{}", sh.element_count(&p.name)),
+        )
+        .map_err(|_| Sig::Allocation)?;
         push_expanded(&mut cur.chars, &count, quoted);
         return Ok(());
     }
     let mut list: Vec<(usize, String)> =
-        crate::allocation::with_capacity(sh.element_count(&p.name)).map_err(exec::oom)?;
+        crate::allocation::with_capacity_in(&sh.allowance, sh.element_count(&p.name))
+            .map_err(exec::oom)?;
     // A dynamic name's element 0 is computed, as its plain reading is.
     let dynamic = sh.vars.get(&p.name).is_some_and(|v| v.dynamic.is_some());
     if dynamic {
         let value = var_value(sh, &p.name).unwrap_or_default();
         let item = match keys {
-            true => crate::allocation::string("0").map_err(exec::oom)?,
+            true => crate::allocation::string_in(&sh.allowance, "0").map_err(exec::oom)?,
             false => value,
         };
-        crate::allocation::push(&mut list, (0, item)).map_err(exec::oom)?;
+        crate::allocation::push_in(&sh.allowance, &mut list, (0, item)).map_err(exec::oom)?;
     }
     for (at, v) in sh.elements(&p.name).skip(usize::from(dynamic)) {
         let item = match keys {
-            true => crate::allocation::format(format_args!("{at}")).map_err(|_| Sig::Abort(1))?,
-            false => crate::allocation::string(v).map_err(exec::oom)?,
+            true => crate::allocation::format_in(&sh.allowance, format_args!("{at}"))
+                .map_err(|_| Sig::Allocation)?,
+            false => crate::allocation::string_in(&sh.allowance, v).map_err(exec::oom)?,
         };
-        crate::allocation::push(&mut list, (at, item)).map_err(exec::oom)?;
+        crate::allocation::push_in(&sh.allowance, &mut list, (at, item)).map_err(exec::oom)?;
     }
     match &p.op {
         None | Some(ParamOp::Length) => {}
@@ -1094,7 +1095,7 @@ fn push_list(
     for (n, (_, v)) in list.iter().enumerate() {
         if n > 0 {
             let next = std::mem::replace(cur, Field::opened(quoted));
-            crate::allocation::push(done, next).map_err(exec::oom)?;
+            crate::allocation::push_in(&sh.allowance, done, next).map_err(exec::oom)?;
         }
         push_expanded(&mut cur.chars, v, quoted);
     }
@@ -1120,11 +1121,13 @@ pub fn expand_compound(sh: &mut Shell, elems: &[Elem]) -> R<Vec<(Option<i64>, St
                 }
                 let at = arith::eval(sh, &text)?;
                 let value = expand_assign(sh, value)?;
-                crate::allocation::push(&mut out, (Some(at), value)).map_err(exec::oom)?;
+                crate::allocation::push_in(&sh.allowance, &mut out, (Some(at), value))
+                    .map_err(exec::oom)?;
             }
             Elem::Plain(w) => {
                 for field in expand_fields(sh, w)? {
-                    crate::allocation::push(&mut out, (None, field)).map_err(exec::oom)?;
+                    crate::allocation::push_in(&sh.allowance, &mut out, (None, field))
+                        .map_err(exec::oom)?;
                 }
             }
         }
@@ -1594,6 +1597,13 @@ fn tilde_after_colons(sh: &Shell, s: &str, at_start: bool) -> String {
 }
 
 impl Shell {
+    pub fn syntax_error(&self, error: crate::ast::SynErr) -> Sig {
+        if error.is_out_of_memory() {
+            return Sig::Allocation;
+        }
+        self.fatal(error.text(), 2)
+    }
+
     /// Report `msg` on stderr and unwind with `status` — used for the expansion
     /// errors POSIX makes fatal in a non-interactive shell (`set -u`, `${x:?}`).
     pub fn fatal(&self, msg: &str, status: i32) -> Sig {
@@ -1624,7 +1634,7 @@ mod tests {
     /// The single word `src` lexes to, for the cases that assert an ERROR --
     /// `fields` swallows one to keep the passing assertions readable.
     fn word(src: &str) -> Word {
-        crate::lexer::tokenize(src, 1)
+        crate::lexer::tokenize(&crate::exec::ShellAllowance::default(), src, 1)
             .ok()
             .and_then(|l| {
                 l.toks.into_iter().find_map(|p| match p.tok {
@@ -1636,7 +1646,7 @@ mod tests {
     }
 
     fn fields(sh: &mut Shell, src: &str) -> Vec<String> {
-        let words = crate::lexer::tokenize(src, 1)
+        let words = crate::lexer::tokenize(&crate::exec::ShellAllowance::default(), src, 1)
             .ok()
             .map(|l| {
                 l.toks
@@ -1746,7 +1756,8 @@ mod tests {
     /// Expand one source word, KEEPING the error -- `fields` swallows it, and
     /// whether an expansion fails is exactly what these assertions are about.
     fn try_expand(sh: &mut Shell, src: &str) -> R<Vec<String>> {
-        let toks = crate::lexer::tokenize(src, 1).map_err(|e| sh.fatal(&e.msg, 2))?;
+        let toks = crate::lexer::tokenize(&crate::exec::ShellAllowance::default(), src, 1)
+            .map_err(|e| sh.fatal(&e.msg, 2))?;
         let mut out = Vec::new();
         for p in toks.toks {
             if let crate::lexer::Tok::Word(w) = p.tok {

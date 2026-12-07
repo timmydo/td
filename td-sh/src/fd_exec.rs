@@ -2,7 +2,8 @@
 //! Numbered destinations are installed on a short-lived Linux thread with
 //! a private fd table. Only the PID or an error crosses back to the caller.
 use crate::allocation;
-use crate::process::{Fd, Fds};
+use crate::exec::ShellAllowance;
+use crate::process::{CaptureBuffer, Fd, Fds};
 use crate::sys;
 use std::fs::OpenOptions;
 use std::io::{self, Read};
@@ -17,16 +18,28 @@ fn oom(_: allocation::Error) -> io::Error {
 }
 
 struct Capture {
-    buffer: Arc<Mutex<Vec<u8>>>,
+    buffer: Arc<Mutex<CaptureBuffer>>,
     writer: std::io::PipeWriter,
-    drain: JoinHandle<io::Result<()>>,
+    reader: std::io::PipeReader,
 }
 
 impl Capture {
-    fn new(buffer: &Arc<Mutex<Vec<u8>>>) -> io::Result<Self> {
-        let (mut reader, writer) = io::pipe()?;
-        let sink = Arc::clone(buffer);
-        let drain = std::thread::Builder::new().spawn(move || {
+    fn new(buffer: &Arc<Mutex<CaptureBuffer>>) -> io::Result<Self> {
+        let (reader, writer) = io::pipe()?;
+        Ok(Self {
+            buffer: Arc::clone(buffer),
+            writer,
+            reader,
+        })
+    }
+
+    fn start(self, allowance: ShellAllowance) -> io::Result<JoinHandle<io::Result<()>>> {
+        let Self {
+            buffer: sink,
+            mut reader,
+            ..
+        } = self;
+        std::thread::Builder::new().spawn(move || {
             let mut block = [0; 8192];
             loop {
                 let n = match reader.read(&mut block) {
@@ -37,21 +50,17 @@ impl Capture {
                 };
                 let mut out = sink.lock().map_err(|_| io::ErrorKind::Other)?;
                 if let Some(bytes) = block.get(..n) {
-                    allocation::extend_from_slice(&mut out, bytes).map_err(oom)?;
+                    out.write_bytes(&allowance, bytes)?;
                 }
             }
-        })?;
-        Ok(Self {
-            buffer: Arc::clone(buffer),
-            writer,
-            drain,
         })
     }
 }
 
 fn capture_writer<'a>(
+    allowance: &ShellAllowance,
     captures: &'a mut Vec<Capture>,
-    buffer: &Arc<Mutex<Vec<u8>>>,
+    buffer: &Arc<Mutex<CaptureBuffer>>,
 ) -> io::Result<BorrowedFd<'a>> {
     let index = match captures
         .iter()
@@ -60,7 +69,8 @@ fn capture_writer<'a>(
         Some(index) => index,
         None => {
             let index = captures.len();
-            allocation::push(captures, Capture::new(buffer)?).map_err(oom)?;
+            allocation::reserve_vec(allowance, captures, 1).map_err(oom)?;
+            allocation::push_in(allowance, captures, Capture::new(buffer)?).map_err(oom)?;
             index
         }
     };
@@ -104,7 +114,7 @@ fn source_stays_open(fds: &Fds, raw: i32) -> bool {
 }
 
 impl<'a> Io<'a> {
-    fn prepare(fds: &'a Fds, cmd: &mut Command) -> io::Result<Self> {
+    fn prepare(allowance: &ShellAllowance, fds: &'a Fds, cmd: &mut Command) -> io::Result<Self> {
         let numbered = fds.slots().any(|(n, _)| *n > 2);
         let mut io = Self {
             mappings: Vec::new(),
@@ -128,7 +138,8 @@ impl<'a> Io<'a> {
                 retained.filter(|fd| numbered && source_stays_open(fds, fd.as_raw_fd()))
             {
                 let dest = i32::try_from(dest).map_err(|_| io::ErrorKind::InvalidInput)?;
-                allocation::push(
+                allocation::push_in(
+                    allowance,
                     &mut io.mappings,
                     Mapping {
                         dest,
@@ -141,10 +152,11 @@ impl<'a> Io<'a> {
             let temp;
             let source = match (retained, entry) {
                 (Some(source), _) => source,
-                (_, Fd::WriteBuf(buf)) => capture_writer(&mut io.captures, buf)?,
+                (_, Fd::WriteBuf(buf)) => capture_writer(allowance, &mut io.captures, buf)?,
                 (_, Fd::Closed) if dest > 2 => {
                     if let Ok(dest) = i32::try_from(dest) {
-                        allocation::push(
+                        allocation::push_in(
+                            allowance,
                             &mut io.mappings,
                             Mapping {
                                 dest,
@@ -183,11 +195,12 @@ impl<'a> Io<'a> {
                             }
                         };
                         let index = io.copies.len();
-                        allocation::push(&mut io.copies, (key, copy)).map_err(oom)?;
+                        allocation::push_in(allowance, &mut io.copies, (key, copy)).map_err(oom)?;
                         index
                     }
                 };
-                allocation::push(
+                allocation::push_in(
+                    allowance,
                     &mut io.mappings,
                     Mapping {
                         dest,
@@ -250,10 +263,19 @@ impl Child {
     }
 
     fn finish_drains(&mut self) -> io::Result<()> {
+        let mut result = Ok(());
         for thread in self.drains.drain(..) {
-            JoinHandle::join(thread).map_err(|_| io::ErrorKind::Other)??;
+            let joined =
+                JoinHandle::join(thread).unwrap_or_else(|_| Err(io::ErrorKind::Other.into()));
+            if result.is_ok()
+                || joined
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::OutOfMemory)
+            {
+                result = joined;
+            }
         }
-        Ok(())
+        result
     }
 
     pub(super) fn id(&self) -> u32 {
@@ -351,29 +373,37 @@ impl TerminalJob {
     }
 }
 
-pub(super) fn spawn(fds: &Fds, cmd: &mut Command) -> io::Result<Child> {
-    let io = Io::prepare(fds, cmd)?;
-    let mut drains = allocation::with_capacity(io.captures.len()).map_err(oom)?;
-    let process = if io.mappings.is_empty() {
-        let result = cmd.spawn();
-        cmd.stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-        Process::Native(result?)
-    } else {
-        // Drop the std Child and any OS handles in the table that created
-        // them. Linux allows the interpreter thread to reap this exact PID.
-        Process::Pid(io.private(|| cmd.spawn().map(|child| child.id()))?)
-    };
-    for capture in io.captures {
-        // Capacity was reserved before spawning the child.
-        allocation::push(&mut drains, capture.drain).map_err(oom)?;
+pub(super) fn spawn(allowance: &ShellAllowance, fds: &Fds, cmd: &mut Command) -> io::Result<Child> {
+    let mut io = Io::prepare(allowance, fds, cmd)?;
+    let mut drains = allocation::with_capacity_in(allowance, io.captures.len()).map_err(oom)?;
+    let result = (|| {
+        for capture in std::mem::take(&mut io.captures) {
+            allocation::push_in(allowance, &mut drains, capture.start(allowance.share())?)
+                .map_err(oom)?;
+        }
+        if io.mappings.is_empty() {
+            cmd.spawn().map(Process::Native)
+        } else {
+            io.private(|| cmd.spawn().map(|child| Process::Pid(child.id())))
+        }
+    })();
+    drop(io);
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    match result {
+        Ok(process) => Ok(Child { process, drains }),
+        Err(error) => {
+            for handle in drains {
+                let _ = JoinHandle::join(handle);
+            }
+            Err(error)
+        }
     }
-    Ok(Child { process, drains })
 }
 
-pub(super) fn replace(fds: &Fds, cmd: &mut Command) -> io::Error {
-    let io = match Io::prepare(fds, cmd) {
+pub(super) fn replace(allowance: &ShellAllowance, fds: &Fds, cmd: &mut Command) -> io::Error {
+    let io = match Io::prepare(allowance, fds, cmd) {
         Ok(io) => io,
         Err(e) => return e,
     };
@@ -383,5 +413,34 @@ pub(super) fn replace(fds: &Fds, cmd: &mut Command) -> io::Error {
     match io.private(|| Err::<(), _>(cmd.exec())) {
         Err(e) => e,
         Ok(()) => io::ErrorKind::Other.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocation::{Alloc, Reservations};
+    use std::io::Write;
+
+    #[test]
+    fn a_capture_worker_spends_the_shells_allowance() {
+        for attempts in 0..=1 {
+            let term = ShellAllowance(Some(Arc::new(Alloc::new(attempts))));
+            let sink = Arc::new(Mutex::new(CaptureBuffer::default()));
+            let capture = Capture::new(&sink).unwrap();
+            let mut writer = capture.writer.try_clone().unwrap();
+            let drain = capture.start(term.share()).unwrap();
+            writer.write_all(b"captured").unwrap();
+            drop(writer);
+            let result = drain.join().unwrap();
+            if attempts == 0 {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::OutOfMemory);
+                assert!(sink.lock().unwrap().refused);
+            } else {
+                result.unwrap();
+                assert_eq!(&sink.lock().unwrap().bytes, b"captured");
+            }
+            assert!(term.admit_allocation().is_err());
+        }
     }
 }
