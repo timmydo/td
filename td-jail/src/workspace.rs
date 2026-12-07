@@ -320,10 +320,13 @@ pub(crate) struct NativeAbi {
 
 /// td's glibc ABI, which `runtime=native-glibc` selects: compiled into a
 /// target build, absent from a host build, which refuses the choice.
-pub(crate) fn native_abi() -> io::Result<NativeAbi> {
+pub(crate) fn native_abi(
+    admission: &impl crate::allocation::Reservations,
+) -> io::Result<NativeAbi> {
     match (NATIVE_GLIBC_LIB, NATIVE_LIBGCC) {
         (Some(glibc_lib), Some(libgcc)) => Ok(NativeAbi { glibc_lib, libgcc }),
-        _ => Err(crate::error(
+        _ => Err(crate::error_in(
+            admission,
             io::ErrorKind::PermissionDenied,
             format_args!(
                 "runtime={} is td's alone: this td-jail was built without td's glibc",
@@ -371,12 +374,16 @@ fn versioned_shared_object(name: &str) -> bool {
 /// `libgcc_s.so.1`, each to its store file. The loader's default search
 /// reaches `/lib`, so a program built against another glibc finds these
 /// with no cache, and `/lib64`'s loader is the same file.
-pub(crate) fn native_lib_links(abi: &NativeAbi) -> io::Result<Vec<(String, PathBuf)>> {
+pub(crate) fn native_lib_links(
+    admission: &impl crate::allocation::Reservations,
+    abi: &NativeAbi,
+) -> io::Result<Vec<(String, PathBuf)>> {
     let glibc_lib = Path::new(abi.glibc_lib);
     let libgcc = Path::new(abi.libgcc);
     for path in [glibc_lib, libgcc] {
         if !path.starts_with("/td/store") || authority::validate_filesystem_target(path).is_err() {
-            return Err(crate::error(
+            return Err(crate::error_in(
+                admission,
                 io::ErrorKind::Other,
                 format_args!(
                     "native glibc path {} is not a canonical td store path",
@@ -385,12 +392,17 @@ pub(crate) fn native_lib_links(abi: &NativeAbi) -> io::Result<Vec<(String, PathB
             ));
         }
     }
-    native_lib_links_in(glibc_lib, libgcc)
+    native_lib_links_in(admission, glibc_lib, libgcc)
 }
 
 /// `native_lib_links` past its store-path check.
-fn native_lib_links_in(glibc_lib: &Path, libgcc: &Path) -> io::Result<Vec<(String, PathBuf)>> {
-    let refused = |args: std::fmt::Arguments<'_>| crate::error(io::ErrorKind::Other, args);
+fn native_lib_links_in(
+    admission: &impl crate::allocation::Reservations,
+    glibc_lib: &Path,
+    libgcc: &Path,
+) -> io::Result<Vec<(String, PathBuf)>> {
+    let refused =
+        |args: std::fmt::Arguments<'_>| crate::error_in(admission, io::ErrorKind::Other, args);
     let oom = |_| io::Error::from(io::ErrorKind::OutOfMemory);
     if libgcc.file_name() != Some(OsStr::new(NATIVE_LIBGCC_NAME)) {
         return Err(refused(format_args!(
@@ -421,9 +433,11 @@ fn native_lib_links_in(glibc_lib: &Path, libgcc: &Path) -> io::Result<Vec<(Strin
                 "native glibc object {name} is not a regular file"
             )));
         }
-        let name = crate::allocation::string(name).map_err(oom)?;
-        let target = joined(glibc_lib, &file_name)?;
-        crate::allocation::push(&mut links, (name, target)).map_err(oom)?;
+        let target = joined(admission, glibc_lib, &file_name)?;
+        let Ok(name) = file_name.into_string() else {
+            continue;
+        };
+        crate::allocation::push_in(admission, &mut links, (name, target)).map_err(oom)?;
     }
     if !links.iter().any(|(name, _)| name == NATIVE_LOADER) {
         return Err(refused(format_args!(
@@ -442,8 +456,19 @@ fn native_lib_links_in(glibc_lib: &Path, libgcc: &Path) -> io::Result<Vec<(Strin
             libgcc.display()
         )));
     }
-    let libgcc_name = crate::allocation::string(NATIVE_LIBGCC_NAME).map_err(oom)?;
-    crate::allocation::push(&mut links, (libgcc_name, PathBuf::from(libgcc))).map_err(oom)?;
+    let libgcc_name = crate::allocation::string_in(admission, NATIVE_LIBGCC_NAME).map_err(oom)?;
+    crate::allocation::push_in(
+        admission,
+        &mut links,
+        (
+            libgcc_name,
+            PathBuf::from(OsString::from_vec(
+                crate::allocation::copy_vec(admission, libgcc.as_os_str().as_bytes())
+                    .map_err(oom)?,
+            )),
+        ),
+    )
+    .map_err(oom)?;
     // In place: names are unique, so no stable order is needed.
     links.sort_unstable();
     Ok(links)
@@ -856,7 +881,15 @@ where
         _ => vec![real_home],
     };
     let arguments = authority::collect_arguments(arguments)?;
-    let mut plan = admit(spec, spec_path, uid, gid, &real_home, arguments, RESERVED)?;
+    let mut plan = admit(
+        admission,
+        spec,
+        spec_path,
+        (uid, gid),
+        &real_home,
+        arguments,
+        RESERVED,
+    )?;
     if caller == Caller::Account(Kind::Sandbox) {
         let human = crate::primary_account::load()?.persistent_home();
         if personal_home_path {
@@ -885,7 +918,7 @@ where
         plan.runtime = Some(spec_runtime(runtime, &td_runtime_source())?);
     }
     if native_glibc {
-        plan.native_abi = Some(native_abi()?);
+        plan.native_abi = Some(native_abi(admission)?);
         require_td_for_runtime(Path::new(authority::CONFIG_PATH))?;
     }
     Ok(plan)
@@ -1336,10 +1369,10 @@ fn read_spec_of(path: &Path, owner: u32, sealed: bool) -> io::Result<String> {
 }
 
 fn admit(
+    admission: &impl crate::allocation::Reservations,
     mut spec: Spec,
     spec_path: &Path,
-    uid: u32,
-    gid: u32,
+    (uid, gid): (u32, u32),
     real_home: &[PathBuf],
     arguments: Vec<OsString>,
     reserved: &[&str],
@@ -1409,13 +1442,16 @@ fn admit(
     // jail made.
     if !repositories.is_empty() {
         for tree in worktrees.iter().take(spec.worktrees.len()) {
-            match fs::symlink_metadata(joined(&tree.source, ".git".as_ref())?) {
+            match fs::symlink_metadata(joined(admission, &tree.source, ".git".as_ref())?) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 _ => {
-                    return Err(invalid(format!(
+                    return Err(layout_error(
+                        admission,
+                        format_args!(
                     "workspace worktree {} holds a `.git` beside repositories; name it a checkout",
                     tree.target.display()
-                )))
+                ),
+                    ))
                 }
             }
         }
@@ -1424,20 +1460,32 @@ fn admit(
     // account, at its tree's target.
     let mut chain = Vec::new();
     for checkout in worktrees.iter().skip(spec.worktrees.len()) {
-        chain.push(admit_git_entry(
-            joined(&checkout.source, ".git".as_ref())?,
-            joined(&checkout.target, ".git".as_ref())?,
-            FilesystemSourceKind::File,
-            true,
-        )?);
+        if chain.len() >= MAX_CHAIN {
+            return Err(layout_error(
+                admission,
+                format_args!("workspace git chains need more than {MAX_CHAIN} mounts"),
+            ));
+        }
+        crate::allocation::push_in(
+            admission,
+            &mut chain,
+            admit_git_entry(
+                admission,
+                joined(admission, &checkout.source, ".git".as_ref())?,
+                joined(admission, &checkout.target, ".git".as_ref())?,
+                FilesystemSourceKind::File,
+                true,
+            )?,
+        )
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
     }
     for repository in &repositories {
-        chain.extend(repository_chain(&repository.source, &repository.target)?);
-    }
-    if chain.len() > MAX_CHAIN {
-        return Err(invalid(format!(
-            "workspace git chains need more than {MAX_CHAIN} mounts"
-        )));
+        repository_chain(
+            admission,
+            &mut chain,
+            &repository.source,
+            &repository.target,
+        )?;
     }
     check_plan_bytes(
         std::iter::once(&spec.home)
@@ -1464,7 +1512,7 @@ fn admit(
     // Moved, not copied: `first_view` finds them again below.
     let first_view = shared.len();
     for view in std::mem::take(&mut spec.views) {
-        crate::allocation::push(&mut shared, view)
+        crate::allocation::push_in(admission, &mut shared, view)
             .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
     }
     let scratch = spec
@@ -1591,7 +1639,8 @@ fn admit(
             .filter(|grant| paths_overlap(&grant.target, &view.target))
             .count();
         if met > 1 {
-            return Err(crate::error(
+            return Err(crate::error_in(
+                admission,
                 io::ErrorKind::InvalidInput,
                 format_args!(
                     "grant view at {} overlaps another workspace directory",
@@ -1722,66 +1771,95 @@ fn check_plan_bytes<'a>(paths: impl Iterator<Item = &'a PathBuf>, most: usize) -
 /// absent one cannot be protected. Each entry is reached below `source`,
 /// a workspace account's view of the repository or the repository itself,
 /// and bound at the same name below `target`, where the repository is.
-fn repository_chain(source: &Path, target: &Path) -> io::Result<Vec<FilesystemGrant>> {
+fn repository_chain(
+    admission: &impl crate::allocation::Reservations,
+    chain: &mut Vec<FilesystemGrant>,
+    source: &Path,
+    target: &Path,
+) -> io::Result<()> {
     use FilesystemSourceKind::{Directory, File};
     let entry = |name: &OsStr, kind, read_only| {
         admit_git_entry(
-            joined(source, name)?,
-            joined(target, name)?,
+            admission,
+            joined(admission, source, name)?,
+            joined(admission, target, name)?,
             kind,
             read_only,
         )
     };
-    let mut chain = vec![
-        entry("objects".as_ref(), Directory, false)?,
-        entry("objects/info".as_ref(), Directory, true)?,
-    ];
+    let mut append = |name: &OsStr, kind, read_only| -> io::Result<()> {
+        if chain.len() >= MAX_CHAIN {
+            return Err(layout_error(
+                admission,
+                format_args!("workspace git chains need more than {MAX_CHAIN} mounts"),
+            ));
+        }
+        crate::allocation::push_in(admission, chain, entry(name, kind, read_only)?)
+            .map_err(|_| io::ErrorKind::OutOfMemory.into())
+    };
+    append("objects".as_ref(), Directory, false)?;
+    append("objects/info".as_ref(), Directory, true)?;
     for name in REPOSITORY_FILES {
-        chain.push(entry(name.as_ref(), File, true)?);
+        append(name.as_ref(), File, true)?;
     }
     for name in REPOSITORY_DIRECTORIES {
-        chain.push(entry(name.as_ref(), Directory, true)?);
+        append(name.as_ref(), Directory, true)?;
     }
-    let linked = joined(source, "worktrees".as_ref())?;
-    chain.push(entry("worktrees".as_ref(), Directory, true)?);
-    let mut ids = fs::read_dir(&linked)?
-        .take(MAX_TREES + 1)
-        .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect::<io::Result<Vec<_>>>()?;
-    if ids.len() > MAX_TREES {
-        return Err(invalid(format!(
-            "workspace repository {} has more than {MAX_TREES} linked worktrees",
-            target.display()
-        )));
+    let linked = joined(admission, source, "worktrees".as_ref())?;
+    append("worktrees".as_ref(), Directory, true)?;
+    let mut ids = Vec::new();
+    for item in fs::read_dir(&linked)? {
+        let id = item?.file_name();
+        if ids.len() == MAX_TREES {
+            return Err(layout_error(
+                admission,
+                format_args!(
+                    "workspace repository {} has more than {MAX_TREES} linked worktrees",
+                    target.display()
+                ),
+            ));
+        }
+        crate::allocation::push_in(admission, &mut ids, id)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
     }
-    ids.sort();
+    ids.sort_unstable();
     for id in ids {
-        let linked = joined("worktrees".as_ref(), &id)?;
-        chain.push(entry(linked.as_os_str(), Directory, false)?);
+        let linked = joined(admission, "worktrees".as_ref(), &id)?;
+        append(linked.as_os_str(), Directory, false)?;
         for name in LINKED_FILES {
-            chain.push(entry(
-                joined(&linked, name.as_ref())?.as_os_str(),
+            append(
+                joined(admission, &linked, name.as_ref())?.as_os_str(),
                 File,
                 true,
-            )?);
+            )?;
         }
     }
-    Ok(chain)
+    Ok(())
 }
 
 /// `base` joined with the relative `name`, as `Path::join` joins them, in
 /// fallibly grown storage.
-pub(crate) fn joined(base: &Path, name: &OsStr) -> io::Result<PathBuf> {
+pub(crate) fn joined(
+    admission: &impl crate::allocation::Reservations,
+    base: &Path,
+    name: &OsStr,
+) -> io::Result<PathBuf> {
     let oom = |_| io::Error::from(io::ErrorKind::OutOfMemory);
     let (base, name) = (base.as_os_str().as_bytes(), name.as_bytes());
     let slash = !base.is_empty() && !base.ends_with(b"/");
-    let mut bytes = crate::allocation::with_capacity(base.len() + usize::from(slash) + name.len())
-        .map_err(oom)?;
-    crate::allocation::extend_from_slice(&mut bytes, base).map_err(oom)?;
+    let mut bytes = crate::allocation::with_capacity_in(
+        admission,
+        base.len()
+            .checked_add(usize::from(slash))
+            .and_then(|n| n.checked_add(name.len()))
+            .ok_or(io::ErrorKind::OutOfMemory)?,
+    )
+    .map_err(oom)?;
+    crate::allocation::extend_from_slice_in(admission, &mut bytes, base).map_err(oom)?;
     if slash {
-        crate::allocation::push(&mut bytes, b'/').map_err(oom)?;
+        crate::allocation::push_in(admission, &mut bytes, b'/').map_err(oom)?;
     }
-    crate::allocation::extend_from_slice(&mut bytes, name).map_err(oom)?;
+    crate::allocation::extend_from_slice_in(admission, &mut bytes, name).map_err(oom)?;
     Ok(PathBuf::from(OsString::from_vec(bytes)))
 }
 
@@ -1789,6 +1867,7 @@ pub(crate) fn joined(base: &Path, name: &OsStr) -> io::Result<PathBuf> {
 /// link, and a file with no other name; bound at `target`, the same name
 /// where the instance sees its repository or checkout.
 fn admit_git_entry(
+    admission: &impl crate::allocation::Reservations,
     source: PathBuf,
     target: PathBuf,
     kind: FilesystemSourceKind,
@@ -1797,9 +1876,18 @@ fn admit_git_entry(
     let path = source.as_path();
     authority::validate_filesystem_target(path)
         .and_then(|()| authority::validate_filesystem_target(&target))
-        .map_err(|_| invalid(format!("workspace git entry {path:?} is not canonical")))?;
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|error| invalid(format!("workspace git entry {}: {error}", path.display())))?;
+        .map_err(|_| {
+            layout_error(
+                admission,
+                format_args!("workspace git entry {path:?} is not canonical"),
+            )
+        })?;
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        layout_error(
+            admission,
+            format_args!("workspace git entry {}: {error}", path.display()),
+        )
+    })?;
     // A protected file is its owner's to write, so that stage 2's write
     // to it fails for the mount alone (EROFS) and not for its mode.
     let fits = match kind {
@@ -1811,15 +1899,18 @@ fn admit_git_entry(
         }
     };
     if !fits {
-        return Err(invalid(format!(
-            "workspace git entry {} is not a direct {}",
-            path.display(),
-            if kind == FilesystemSourceKind::File {
-                "file with one name, its owner's to write"
-            } else {
-                "directory"
-            }
-        )));
+        return Err(layout_error(
+            admission,
+            format_args!(
+                "workspace git entry {} is not a direct {}",
+                path.display(),
+                if kind == FilesystemSourceKind::File {
+                    "file with one name, its owner's to write"
+                } else {
+                    "directory"
+                }
+            ),
+        ));
     }
     Ok(FilesystemGrant {
         source,
@@ -2885,10 +2976,10 @@ mod tests {
         let spec_path = base.join("spec");
         let admit_spec = |spec: Spec| {
             admit(
+                &MOUNT_ADMISSION,
                 spec,
                 &spec_path,
-                uid,
-                uid,
+                (uid, uid),
                 real_home,
                 Vec::new(),
                 &["/proc"],
@@ -2951,10 +3042,10 @@ mod tests {
         assert!(admit_spec(spec(&[&entry, &entry], &home, &[], &[])).is_err());
         // A spec inside a tree it grants.
         assert!(admit(
+            &MOUNT_ADMISSION,
             spec(&[&entry], &home, &[&tree], &[]),
             &tree.join("spec"),
-            uid,
-            uid,
+            (uid, uid),
             real_home,
             Vec::new(),
             &["/proc"],
@@ -2994,10 +3085,10 @@ mod tests {
         assert!(admit_spec(spec(&[&entry], &home, &[&tree], &[&tree])).is_err());
         // A tree containing the caller's real home.
         assert!(admit(
+            &MOUNT_ADMISSION,
             spec(&[&entry], &home, &[&tree], &[]),
             &spec_path,
-            uid,
-            uid,
+            (uid, uid),
             &[PathBuf::from("/elsewhere"), tree.join("me")],
             Vec::new(),
             &["/proc"],
@@ -3005,10 +3096,10 @@ mod tests {
         .is_err());
         // A reserved tree.
         assert!(admit(
+            &MOUNT_ADMISSION,
             spec(&[&entry], &home, &[&tree], &[]),
             &spec_path,
-            uid,
-            uid,
+            (uid, uid),
             real_home,
             Vec::new(),
             &[base.to_str().unwrap()],
@@ -3097,6 +3188,7 @@ mod tests {
     /// chain: checked where the view shows it, bound where the instance
     /// sees the repository.
     #[test]
+    #[allow(clippy::panic)]
     fn a_workspace_accounts_git_chain_is_bound_from_its_views() {
         let temp = crate::test_temp::TempDir::new("td-jail-chain-views").unwrap();
         let base = fs::canonicalize(temp.path()).unwrap();
@@ -3121,26 +3213,65 @@ mod tests {
                 source_inode: metadata.ino(),
             }
         };
-        let spec = Spec {
+        let extra = base.join("views/3");
+        fs::create_dir(&extra).unwrap();
+        let spec = || Spec {
             programs: vec![entry.clone()],
             home: home.clone(),
             checkouts: vec![human.join("tree/r")],
             repositories: vec![human.join("ws/r.git")],
             views_only: true,
+            views: vec![viewed(&extra, "share")],
             viewed_trees: vec![viewed(&checkout, "tree/r")],
             viewed_repositories: vec![viewed(&repository, "ws/r.git")],
             ..Spec::default()
         };
-        let plan = admit(
-            spec,
-            &base.join("spec"),
-            uid,
-            uid,
-            &[PathBuf::from("/nonexistent-td-jail-home")],
-            Vec::new(),
-            &["/proc"],
-        )
-        .unwrap();
+        for (plain, diagnostic) in [
+            (true, "name it a checkout"),
+            (false, "overlaps another workspace directory"),
+        ] {
+            let mut bad = spec();
+            if plain {
+                bad.worktrees = std::mem::take(&mut bad.checkouts);
+            } else {
+                bad.views[0].target = human.join("tree/r/subdir");
+            }
+            let error = crate::allocation::with_reservation_limit(0, || {
+                admit(
+                    &crate::allocation::Alloc::new(256),
+                    bad,
+                    &base.join("spec"),
+                    (uid, uid),
+                    &[PathBuf::from("/nonexistent-td-jail-home")],
+                    Vec::new(),
+                    &["/proc"],
+                )
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains(diagnostic), "{error}");
+        }
+        let plan = crate::allocation::with_reservation_limit(0, || {
+            for attempts in 0..256 {
+                let result = admit(
+                    &crate::allocation::Alloc::new(attempts),
+                    spec(),
+                    &base.join("spec"),
+                    (uid, uid),
+                    &[PathBuf::from("/nonexistent-td-jail-home")],
+                    Vec::new(),
+                    &["/proc"],
+                );
+                match result {
+                    Ok(plan) => {
+                        assert!(attempts > 0);
+                        return plan;
+                    }
+                    Err(error) => assert_eq!(error.kind(), io::ErrorKind::OutOfMemory, "{error}"),
+                }
+            }
+            panic!("workspace git plan never admitted")
+        });
         assert_eq!(plan.working_directory(), human.join("tree/r"));
         let relative = |path: &Path| path.strip_prefix(&base).unwrap().display().to_string();
         let chain: Vec<(String, String)> = plan
@@ -3208,10 +3339,10 @@ mod tests {
         };
         let admit_spec = || {
             admit(
+                &MOUNT_ADMISSION,
                 spec(),
                 &base.join("spec"),
-                uid,
-                uid,
+                (uid, uid),
                 &[PathBuf::from("/nonexistent-td-jail-home")],
                 Vec::new(),
                 &["/proc"],
@@ -3288,10 +3419,10 @@ mod tests {
         // another directory, nor hold the program.
         let admit_with = |spec: Spec| {
             admit(
+                &MOUNT_ADMISSION,
                 spec,
                 &base.join("spec"),
-                uid,
-                uid,
+                (uid, uid),
                 &[PathBuf::from("/nonexistent-td-jail-home")],
                 Vec::new(),
                 &["/proc"],
@@ -3658,9 +3789,17 @@ mod tests {
             ..Spec::default()
         };
         for spec in [path, alias, native] {
-            let refused = admit(spec, Path::new("/s/spec"), 1, 1, &[], Vec::new(), RESERVED)
-                .unwrap_err()
-                .to_string();
+            let refused = admit(
+                &MOUNT_ADMISSION,
+                spec,
+                Path::new("/s/spec"),
+                (1, 1),
+                &[],
+                Vec::new(),
+                RESERVED,
+            )
+            .unwrap_err()
+            .to_string();
             assert!(refused.contains("runtime replaces"), "{refused}");
         }
     }
@@ -3690,7 +3829,10 @@ mod tests {
     #[test]
     fn a_host_build_has_no_native_abi() {
         if NATIVE_GLIBC_LIB.is_none() || NATIVE_LIBGCC.is_none() {
-            let refused = native_abi().unwrap_err();
+            let refused = crate::allocation::with_reservation_limit(0, || {
+                native_abi(&crate::allocation::Alloc::new(8))
+            })
+            .unwrap_err();
             assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
             assert!(refused.to_string().contains("native-glibc"), "{refused}");
         }
@@ -3726,6 +3868,7 @@ mod tests {
     /// directory, the loader required, nothing else of it, and
     /// `libgcc_s.so.1` beside them, in order.
     #[test]
+    #[allow(clippy::panic)]
     fn native_lib_links_take_glibcs_shared_objects_and_libgcc() {
         // A store-shaped tree below a scratch root stands in for /td/store,
         // whose prefix the paths must carry, so this checks shape alone.
@@ -3757,7 +3900,7 @@ mod tests {
         ] {
             let abi = NativeAbi { glibc_lib, libgcc };
             assert!(
-                native_lib_links(&abi)
+                native_lib_links(&MOUNT_ADMISSION, &abi)
                     .unwrap_err()
                     .to_string()
                     .contains("td store"),
@@ -3765,7 +3908,19 @@ mod tests {
             );
         }
         // The shape, past the store-prefix check.
-        let links = native_lib_links_in(&glibc, &libgcc).unwrap();
+        let links = crate::allocation::with_reservation_limit(0, || {
+            for attempts in 0..32 {
+                match native_lib_links_in(&crate::allocation::Alloc::new(attempts), &glibc, &libgcc)
+                {
+                    Ok(links) => {
+                        assert!(attempts > 0);
+                        return links;
+                    }
+                    Err(error) => assert_eq!(error.kind(), io::ErrorKind::OutOfMemory, "{error}"),
+                }
+            }
+            panic!("native library links never admitted")
+        });
         let names: Vec<&str> = links.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(
             names,
@@ -3786,20 +3941,20 @@ mod tests {
         }
         // No loader: refused.
         fs::remove_file(glibc.join("ld-linux-x86-64.so.2")).unwrap();
-        assert!(native_lib_links_in(&glibc, &libgcc).is_err());
+        assert!(native_lib_links_in(&MOUNT_ADMISSION, &glibc, &libgcc).is_err());
         fs::write(glibc.join("ld-linux-x86-64.so.2"), b"").unwrap();
         // A shared object that is a link, which could lead out of the
         // store: refused.
         fs::remove_file(glibc.join("libm.so.6")).unwrap();
         std::os::unix::fs::symlink("/elsewhere", glibc.join("libm.so.6")).unwrap();
-        assert!(native_lib_links_in(&glibc, &libgcc).is_err());
+        assert!(native_lib_links_in(&MOUNT_ADMISSION, &glibc, &libgcc).is_err());
         fs::remove_file(glibc.join("libm.so.6")).unwrap();
         // A libgcc the glibc directory already holds: refused.
         fs::write(glibc.join("libgcc_s.so.1"), b"").unwrap();
-        assert!(native_lib_links_in(&glibc, &libgcc).is_err());
+        assert!(native_lib_links_in(&MOUNT_ADMISSION, &glibc, &libgcc).is_err());
         fs::remove_file(glibc.join("libgcc_s.so.1")).unwrap();
         // A libgcc path that names another file: refused.
-        assert!(native_lib_links_in(&glibc, &glibc.join("libc.so.6")).is_err());
+        assert!(native_lib_links_in(&MOUNT_ADMISSION, &glibc, &glibc.join("libc.so.6")).is_err());
     }
 
     #[test]

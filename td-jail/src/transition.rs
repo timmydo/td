@@ -1628,13 +1628,18 @@ fn mount_bind_read_only(source: &str, target: &str) -> io::Result<()> {
     remount_read_only(target, sys::MS_BIND | sys::MS_NOSUID | sys::MS_NOEXEC)
 }
 
-fn require_kvm_node(node: &fs::Metadata, uid: u32) -> io::Result<()> {
+fn require_kvm_node(
+    admission: &impl crate::allocation::Reservations,
+    node: &fs::Metadata,
+    uid: u32,
+) -> io::Result<()> {
     if !node.file_type().is_char_device()
         || node.rdev() != KVM_RDEV
         || (node.uid(), node.gid(), node.mode() & 0o7777) != (uid, uid, 0o600)
         || node.nlink() != 1
     {
-        return Err(crate::error(
+        return Err(crate::error_in(
+            admission,
             io::ErrorKind::InvalidData,
             format_args!("sandbox KVM node has the wrong type, identity or permissions"),
         ));
@@ -1642,7 +1647,11 @@ fn require_kvm_node(node: &fs::Metadata, uid: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn mount_sandbox_kvm(source: &Path, uid: u32) -> io::Result<()> {
+fn mount_sandbox_kvm(
+    admission: &impl crate::allocation::Reservations,
+    source: &Path,
+    uid: u32,
+) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let pinned = OpenOptions::new()
@@ -1650,14 +1659,15 @@ fn mount_sandbox_kvm(source: &Path, uid: u32) -> io::Result<()> {
         .custom_flags(authority::O_PATH | crate::workload_accounts::O_NOFOLLOW)
         .open(source)?;
     let expected = pinned.metadata()?;
-    require_kvm_node(&expected, uid)?;
+    require_kvm_node(admission, &expected, uid)?;
     let source = source.to_str().ok_or(io::ErrorKind::InvalidInput)?;
-    let target = crate::text(format_args!("{NEW_ROOT}{KVM_DEVICE}"))?;
+    let target = crate::text_in(admission, format_args!("{NEW_ROOT}{KVM_DEVICE}"))?;
     fs::File::create_new(&target)?;
     mount_bind_read_only(source, &target)?;
     let actual = fs::symlink_metadata(&target)?;
     if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
-        return Err(crate::error(
+        return Err(crate::error_in(
+            admission,
             io::ErrorKind::InvalidData,
             format_args!("sandbox KVM bind changed identity"),
         ));
@@ -3077,35 +3087,54 @@ fn device_nodes(terminal: bool) -> impl Iterator<Item = (&'static str, u64, u64)
         .chain(terminal.then_some(TERMINAL_NODE))
 }
 
-fn require_devices(terminal: bool, key_names: &[String], kvm: bool) -> io::Result<()> {
-    let mut names = vec![
+fn require_devices(
+    admission: &impl crate::allocation::Reservations,
+    terminal: bool,
+    key_names: &[String],
+    kvm: bool,
+) -> io::Result<()> {
+    const BASE: &[&str] = &[
         "fd", "full", "null", "ptmx", "pts", "random", "shm", "stderr", "stdin", "stdout",
         "urandom", "zero",
     ];
-    if terminal {
-        names.push(TERMINAL_NODE.0);
-    }
-    if kvm {
-        crate::allocation::push(&mut names, "kvm").map_err(|_| io::ErrorKind::OutOfMemory)?;
-    }
-    for name in key_names {
-        crate::allocation::push(&mut names, name.as_str())
+    let extra = usize::from(terminal) + usize::from(kvm);
+    let count = key_names
+        .len()
+        .checked_add(BASE.len() + extra)
+        .ok_or(io::ErrorKind::OutOfMemory)?;
+    let mut names = crate::allocation::with_capacity_in(admission, count)
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    crate::allocation::extend_from_slice_in(admission, &mut names, BASE)
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    for name in terminal
+        .then_some(TERMINAL_NODE.0)
+        .into_iter()
+        .chain(kvm.then_some("kvm"))
+        .chain(key_names.iter().map(String::as_str))
+    {
+        crate::allocation::push_in(admission, &mut names, name)
             .map_err(|_| io::ErrorKind::OutOfMemory)?;
     }
     require_names("/dev", &names)?;
     for (name, expected_major, expected_minor) in device_nodes(terminal) {
-        let path = format!("/dev/{name}");
+        let path = crate::text_in(admission, format_args!("/dev/{name}"))?;
         let metadata = fs::metadata(&path)?;
         if !metadata.file_type().is_char_device() {
-            return Err(io::Error::other(format!(
-                "{path} is not a character device"
-            )));
+            return Err(crate::error_in(
+                admission,
+                io::ErrorKind::Other,
+                format_args!("{path} is not a character device"),
+            ));
         }
         let (major, minor) = device_numbers(metadata.rdev());
         if (major, minor) != (expected_major, expected_minor) {
-            return Err(io::Error::other(format!(
-                "{path} is device {major}:{minor}, expected {expected_major}:{expected_minor}"
-            )));
+            return Err(crate::error_in(
+                admission,
+                io::ErrorKind::Other,
+                format_args!(
+                    "{path} is device {major}:{minor}, expected {expected_major}:{expected_minor}"
+                ),
+            ));
         }
     }
     for (path, target) in [
@@ -3116,9 +3145,11 @@ fn require_devices(terminal: bool, key_names: &[String], kvm: bool) -> io::Resul
         ("/dev/stderr", "/proc/self/fd/2"),
     ] {
         if fs::read_link(path)? != *target {
-            return Err(io::Error::other(format!(
-                "{path} does not target the compiled descriptor path"
-            )));
+            return Err(crate::error_in(
+                admission,
+                io::ErrorKind::Other,
+                format_args!("{path} does not target the compiled descriptor path"),
+            ));
         }
     }
     OpenOptions::new()
@@ -3758,6 +3789,7 @@ struct Stage2MountExpectation<'a> {
 /// the read-only root, `/dev` and its nodes, the fresh procfs holding only
 /// PID 1, and the writable scratch trees; returns the mountinfo it read.
 fn require_base_plan(
+    admission: &impl crate::allocation::Reservations,
     key_names: &[String],
     kvm: bool,
     token: &[u8; TOKEN_LEN],
@@ -3770,7 +3802,7 @@ fn require_base_plan(
     require_mode("/dev/shm", 0o1777)?;
     require_mode("/tmp", 0o1777)?;
     require_mode("/var/tmp", 0o1777)?;
-    require_devices(terminal, key_names, kvm)?;
+    require_devices(admission, terminal, key_names, kvm)?;
 
     let numeric = read_dir_names("/proc")?
         .into_iter()
@@ -3870,6 +3902,7 @@ fn require_mount_plan(
     token: &[u8; TOKEN_LEN],
     identity: Identity,
 ) -> io::Result<()> {
+    let admission = crate::allocation::Alloc::UNLIMITED;
     let Stage2MountExpectation {
         security_keys,
         filesystems,
@@ -3896,7 +3929,7 @@ fn require_mount_plan(
         filesystems.unwrap_or_default(),
     )? {
         if !security_keys.is_empty() && path == Path::new("/") {
-            expected.insert(crate::text(format_args!("sys"))?);
+            expected.insert(crate::text_in(&admission, format_args!("sys"))?);
         }
         let path_text = path
             .to_str()
@@ -3911,10 +3944,12 @@ fn require_mount_plan(
     let mut key_names = Vec::new();
     let mut class_names = Vec::new();
     for index in security_keys {
-        let name = crate::text(format_args!("hidraw{index}"))?;
-        crate::allocation::push(&mut key_names, name).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        let name = crate::text_in(&admission, format_args!("hidraw{index}"))?;
+        crate::allocation::push_in(&admission, &mut key_names, name)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
     }
     let mountinfo = require_base_plan(
+        &admission,
         &key_names,
         false,
         token,
@@ -3927,13 +3962,13 @@ fn require_mount_plan(
         require_names("/sys/bus", &[])?;
         require_names("/sys/class", &["hidraw"])?;
         for name in &key_names {
-            crate::allocation::push(&mut class_names, name.as_str())
+            crate::allocation::push_in(&admission, &mut class_names, name.as_str())
                 .map_err(|_| io::ErrorKind::OutOfMemory)?;
         }
         require_names("/sys/class/hidraw", &class_names)?;
     }
     for (index, name) in security_keys.iter().zip(&key_names) {
-        let path = crate::text(format_args!("/dev/{name}"))?;
+        let path = crate::text_in(&admission, format_args!("/dev/{name}"))?;
         let meta = fs::symlink_metadata(&path)?;
         if !meta.file_type().is_char_device() || device_numbers(meta.rdev()).1 != u64::from(*index)
         {
@@ -3946,7 +3981,10 @@ fn require_mount_plan(
             &["ro", "nosuid", "noexec"],
             &["rw", "nodev"],
         )?;
-        let leaf = fs::read_link(crate::text(format_args!("/sys/class/hidraw/{name}"))?)?;
+        let leaf = fs::read_link(crate::text_in(
+            &admission,
+            format_args!("/sys/class/hidraw/{name}"),
+        )?)?;
         if !crate::security_key::physical_leaf(&leaf, name) {
             return Err(io::Error::other("invalid security key sysfs leaf"));
         }
@@ -6937,7 +6975,10 @@ fn require_stage2_channel() -> io::Result<()> {
     Ok(())
 }
 
-pub fn launch_workspace(plan: WorkspacePlan) -> io::Result<()> {
+pub fn launch_workspace(
+    admission: &impl crate::allocation::Reservations,
+    plan: WorkspacePlan,
+) -> io::Result<()> {
     let outside_identity = current_identity()?;
     if outside_identity.uid == 0
         || outside_identity.gid == 0
@@ -6978,7 +7019,7 @@ pub fn launch_workspace(plan: WorkspacePlan) -> io::Result<()> {
         .transpose()
         .map_err(|e| io::Error::other(format!("runtime lock descriptor: {e}")))?;
     close_inherited_descriptors(runtime_hold.as_slice())?;
-    prepare_workspace_mount_plan(&plan, inside_identity)?;
+    prepare_workspace_mount_plan(admission, &plan, inside_identity)?;
     prepare_capability_bridge()?;
 
     let (proof_reader, mut proof_writer) = io::pipe()?;
@@ -7423,7 +7464,11 @@ fn refresh_workspace_run_link(target: &Path, resolved: &Path) -> io::Result<()> 
     }
 }
 
-fn prepare_workspace_mount_plan(plan: &WorkspacePlan, identity: Identity) -> io::Result<()> {
+fn prepare_workspace_mount_plan(
+    admission: &impl crate::allocation::Reservations,
+    plan: &WorkspacePlan,
+    identity: Identity,
+) -> io::Result<()> {
     let root = cstring("/")?;
     sys::mount(None, &root, None, sys::MS_REC | sys::MS_PRIVATE, None)
         .map_err(|e| io::Error::other(format!("make mount tree private: {e}")))?;
@@ -7464,7 +7509,7 @@ fn prepare_workspace_mount_plan(plan: &WorkspacePlan, identity: Identity) -> io:
         ScratchMounts::for_workspace(plan),
     )?;
     if let Some(source) = &plan.kvm {
-        mount_sandbox_kvm(source, identity.uid)?;
+        mount_sandbox_kvm(admission, source, identity.uid)?;
     }
     for grant in &plan.scratch {
         mount_grant(grant, grant.target != Path::new("/dev/shm"))?;
@@ -7494,7 +7539,7 @@ fn prepare_workspace_mount_plan(plan: &WorkspacePlan, identity: Identity) -> io:
         bind_system_tree(name)?;
     }
     if let Some(abi) = &plan.native_abi {
-        install_native_abi(abi)?;
+        install_native_abi(admission, abi)?;
     }
     if !workspace::PROGRAM_TREES.iter().any(|name| {
         fs::symlink_metadata(format!("{NEW_ROOT}/{name}")).is_ok_and(|tree| tree.is_dir())
@@ -7504,9 +7549,9 @@ fn prepare_workspace_mount_plan(plan: &WorkspacePlan, identity: Identity) -> io:
         ));
     }
     if let Some(runtime) = &plan.runtime {
-        let bin = crate::text(format_args!("{NEW_ROOT}/bin"))?;
+        let bin = crate::text_in(admission, format_args!("{NEW_ROOT}/bin"))?;
         create_dir(&bin, 0o755)?;
-        install_workspace_bin_links(Path::new("/bin"), Path::new(&bin))?;
+        install_workspace_bin_links(admission, Path::new("/bin"), Path::new(&bin))?;
         create_dir(&format!("{NEW_ROOT}{RUNTIME_ROOT}"), 0o555)?;
         mount_runtime_tree(&runtime.files, WORKSPACE_RUNTIME_ALIASES)?;
         let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
@@ -7526,7 +7571,7 @@ fn prepare_workspace_mount_plan(plan: &WorkspacePlan, identity: Identity) -> io:
     }
     for (index, grant) in plan.shared.iter().enumerate() {
         if plan.sandbox && grant.target.starts_with(&plan.home.target) {
-            mount_home_view(&plan.home.target, grant, index)?;
+            mount_home_view(admission, &plan.home.target, grant, index)?;
         } else {
             mount_grant(grant, plan.development)?;
         }
@@ -7543,36 +7588,52 @@ fn prepare_workspace_mount_plan(plan: &WorkspacePlan, identity: Identity) -> io:
 /// Prepare the policy in our private staging tmpfs. A concurrent sandbox can
 /// rename entries in the private home, so no mount or remount follows those
 /// pathnames. Only the final recursive bind uses the pinned destination.
-fn mount_home_view(home: &Path, grant: &FilesystemGrant, index: usize) -> io::Result<()> {
+fn mount_home_view(
+    admission: &impl crate::allocation::Reservations,
+    home: &Path,
+    grant: &FilesystemGrant,
+    index: usize,
+) -> io::Result<()> {
     let relative = grant.target.strip_prefix(home).map_err(io::Error::other)?;
-    let root = crate::text(format_args!("{NEW_ROOT}{}", home.display()))?;
-    let staging = crate::text(format_args!("{SCRATCH_ROOT}/td-sandbox-grant-{index}"))?;
-    attach_home_view(Path::new(&root), relative, staging, grant)
+    let root = crate::text_in(admission, format_args!("{NEW_ROOT}{}", home.display()))?;
+    let staging = crate::text_in(
+        admission,
+        format_args!("{SCRATCH_ROOT}/td-sandbox-grant-{index}"),
+    )?;
+    attach_home_view(admission, Path::new(&root), relative, staging, grant)
 }
 
 fn attach_home_view(
+    admission: &impl crate::allocation::Reservations,
     home: &Path,
     relative: &Path,
     staging: String,
     grant: &FilesystemGrant,
 ) -> io::Result<()> {
-    let target = home_mountpoint(home, relative)?;
+    let target = home_mountpoint(admission, home, relative)?;
     create_dir(&staging, 0o700)?;
     require_filesystem_source_identity(grant)?;
     let staged = mount_grant_at(grant, true, PathBuf::from(staging))?;
-    let pinned = crate::text(format_args!("/proc/self/fd/{}", target.as_raw_fd()))?;
+    let pinned = crate::text_in(
+        admission,
+        format_args!("/proc/self/fd/{}", target.as_raw_fd()),
+    )?;
     mount_bind_kind(
         &staged.target,
         Path::new(&pinned),
         FilesystemSourceKind::Directory,
         "sandbox home grant",
     )?;
-    let attached = workspace::joined(home, relative.as_os_str())?;
+    let attached = workspace::joined(admission, home, relative.as_os_str())?;
     let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
     require_bind_source(&mountinfo, &grant.source, &attached)
 }
 
-fn home_mountpoint(home: &Path, relative: &Path) -> io::Result<fs::File> {
+fn home_mountpoint(
+    admission: &impl crate::allocation::Reservations,
+    home: &Path,
+    relative: &Path,
+) -> io::Result<fs::File> {
     use crate::workload_accounts::{O_DIRECTORY, O_NOFOLLOW};
     use std::os::unix::fs::OpenOptionsExt;
     let open = |path: &Path| {
@@ -7589,8 +7650,11 @@ fn home_mountpoint(home: &Path, relative: &Path) -> io::Result<fs::File> {
         let std::path::Component::Normal(name) = component else {
             return Err(io::Error::other("invalid grant mountpoint"));
         };
-        let parent = crate::text(format_args!("/proc/self/fd/{}", directory.as_raw_fd()))?;
-        let child = workspace::joined(Path::new(&parent), name)?;
+        let parent = crate::text_in(
+            admission,
+            format_args!("/proc/self/fd/{}", directory.as_raw_fd()),
+        )?;
+        let child = workspace::joined(admission, Path::new(&parent), name)?;
         match fs::create_dir(&child) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -7608,23 +7672,34 @@ fn bind_workspace_system_tree(name: &str, runtime: bool, native: bool) -> bool {
 /// `native-glibc`'s `/lib`, a directory of links to td's glibc shared
 /// objects and `libgcc_s.so.1`, and `/lib64`, a link to it, on the root
 /// before it becomes read-only.
-fn install_native_abi(abi: &workspace::NativeAbi) -> io::Result<()> {
-    install_native_lib(NEW_ROOT, &workspace::native_lib_links(abi)?)
+fn install_native_abi(
+    admission: &impl crate::allocation::Reservations,
+    abi: &workspace::NativeAbi,
+) -> io::Result<()> {
+    install_native_lib(
+        admission,
+        NEW_ROOT,
+        &workspace::native_lib_links(admission, abi)?,
+    )
 }
 
 /// `install_native_abi` below `base`, which holds no `lib` or `lib64`.
-fn install_native_lib(base: &str, links: &[(String, PathBuf)]) -> io::Result<()> {
-    let lib = crate::text(format_args!("{base}/lib"))?;
+fn install_native_lib(
+    admission: &impl crate::allocation::Reservations,
+    base: &str,
+    links: &[(String, PathBuf)],
+) -> io::Result<()> {
+    let lib = crate::text_in(admission, format_args!("{base}/lib"))?;
     create_dir(&lib, 0o755)?;
     for (name, target) in links {
         symlink(
             target,
-            workspace::joined(Path::new(&lib), OsStr::new(name))?,
+            workspace::joined(admission, Path::new(&lib), OsStr::new(name))?,
         )?;
     }
     symlink(
         NATIVE_LIB64_TARGET,
-        crate::text(format_args!("{base}/lib64"))?,
+        crate::text_in(admission, format_args!("{base}/lib64"))?,
     )
 }
 
@@ -7632,16 +7707,28 @@ fn install_native_lib(base: &str, links: &[(String, PathBuf)]) -> io::Result<()>
 /// root holding exactly the links the ABI derives, again, from td's glibc,
 /// and `/lib64` is the link to it. `require_planned_rows` refuses a mount
 /// at or below either.
-fn require_native_abi(abi: &workspace::NativeAbi) -> io::Result<()> {
-    require_native_lib("", &workspace::native_lib_links(abi)?)
+fn require_native_abi(
+    admission: &impl crate::allocation::Reservations,
+    abi: &workspace::NativeAbi,
+) -> io::Result<()> {
+    require_native_lib(admission, "", &workspace::native_lib_links(admission, abi)?)
 }
 
 /// `require_native_abi` of the tree below `base`, `""` for `/`.
-fn require_native_lib(base: &str, links: &[(String, PathBuf)]) -> io::Result<()> {
-    let lib = crate::text(format_args!("{base}/lib"))?;
-    let lib64 = crate::text(format_args!("{base}/lib64"))?;
-    let context =
-        |what: &str, e: io::Error| crate::error(e.kind(), format_args!("native-glibc {what}: {e}"));
+fn require_native_lib(
+    admission: &impl crate::allocation::Reservations,
+    base: &str,
+    links: &[(String, PathBuf)],
+) -> io::Result<()> {
+    let lib = crate::text_in(admission, format_args!("{base}/lib"))?;
+    let lib64 = crate::text_in(admission, format_args!("{base}/lib64"))?;
+    let context = |what: &str, e: io::Error| {
+        crate::error_in(
+            admission,
+            e.kind(),
+            format_args!("native-glibc {what}: {e}"),
+        )
+    };
     if !fs::symlink_metadata(&lib)
         .map_err(|e| context("/lib", e))?
         .is_dir()
@@ -7652,20 +7739,18 @@ fn require_native_lib(base: &str, links: &[(String, PathBuf)]) -> io::Result<()>
             "native-glibc /lib or /lib64 is not the plan's",
         ));
     }
-    let present = read_dir_names(&lib)?;
-    if present.len() != links.len()
-        || links
-            .iter()
-            .any(|(name, _)| !present.contains(name.as_str()))
-    {
+    let count =
+        fs::read_dir(&lib)?.try_fold(0usize, |n, entry| entry.map(|_| n.saturating_add(1)))?;
+    if count != links.len() {
         return Err(io::Error::other(
             "native-glibc /lib does not hold exactly its planned links",
         ));
     }
     for (name, target) in links {
-        let link = workspace::joined(Path::new(&lib), OsStr::new(name))?;
+        let link = workspace::joined(admission, Path::new(&lib), OsStr::new(name))?;
         if fs::read_link(link).map_err(|e| context(name, e))? != *target {
-            return Err(crate::error(
+            return Err(crate::error_in(
+                admission,
                 io::ErrorKind::Other,
                 format_args!("native-glibc /lib/{name} is not its planned link"),
             ));
@@ -7676,7 +7761,11 @@ fn require_native_lib(base: &str, links: &[(String, PathBuf)]) -> io::Result<()>
 
 // td's image provides a farm of links into its store. Recreate the farm
 // on the new root before it becomes read-only so shebangs and PATH agree.
-fn install_workspace_bin_links(host: &Path, bin: &Path) -> io::Result<()> {
+fn install_workspace_bin_links(
+    admission: &impl crate::allocation::Reservations,
+    host: &Path,
+    bin: &Path,
+) -> io::Result<()> {
     for entry in fs::read_dir(host)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -7686,11 +7775,11 @@ fn install_workspace_bin_links(host: &Path, bin: &Path) -> io::Result<()> {
         {
             continue;
         }
-        let target = fs::read_link(entry.path())?;
-        symlink(target, workspace::joined(bin, &name)?)?;
+        let target = fs::read_link(workspace::joined(admission, host, &name)?)?;
+        symlink(target, workspace::joined(admission, bin, &name)?)?;
     }
     for (tool, target) in WORKSPACE_RUNTIME_TOOLS {
-        symlink(target, workspace::joined(bin, OsStr::new(tool))?)?;
+        symlink(target, workspace::joined(admission, bin, OsStr::new(tool))?)?;
     }
     Ok(())
 }
@@ -7931,13 +8020,25 @@ fn workspace_etc_name(name: &str, development: bool, runtime: Option<&[RuntimeEt
 }
 
 /// Stage 2's readback of a workspace plan.
-fn require_workspace_mount_plan(plan: &Stage2Workspace, token: &[u8; TOKEN_LEN]) -> io::Result<()> {
+fn require_workspace_mount_plan(
+    admission: &impl crate::allocation::Reservations,
+    plan: &Stage2Workspace,
+    token: &[u8; TOKEN_LEN],
+) -> io::Result<()> {
     if fs::symlink_metadata(OLD_ROOT).is_ok() {
         return Err(io::Error::other(
             "detached host root remains reachable in the fresh root",
         ));
     }
-    let mountinfo = require_base_plan(&[], plan.kvm, token, plan.development, true, plan.scratch)?;
+    let mountinfo = require_base_plan(
+        admission,
+        &[],
+        plan.kvm,
+        token,
+        plan.development,
+        true,
+        plan.scratch,
+    )?;
     if plan.kvm {
         require_mount(
             &mountinfo,
@@ -8023,7 +8124,7 @@ fn require_workspace_mount_plan(plan: &Stage2Workspace, token: &[u8; TOKEN_LEN])
     if plan.runtime {
         require_runtime_tree(&mountinfo, token, WORKSPACE_RUNTIME_ALIASES)?;
         for (tool, target) in WORKSPACE_RUNTIME_TOOLS {
-            let link = workspace::joined(Path::new("/bin"), OsStr::new(tool))?;
+            let link = workspace::joined(admission, Path::new("/bin"), OsStr::new(tool))?;
             if fs::read_link(link)? != Path::new(target) {
                 return Err(io::Error::other(
                     "workspace tool link differs from the plan",
@@ -8033,7 +8134,7 @@ fn require_workspace_mount_plan(plan: &Stage2Workspace, token: &[u8; TOKEN_LEN])
         }
     }
     if plan.native {
-        require_native_abi(&workspace::native_abi()?)?;
+        require_native_abi(admission, &workspace::native_abi(admission)?)?;
     }
     for name in if plan.scratch == ScratchMounts::Workspace {
         BTreeSet::new()
@@ -8472,14 +8573,15 @@ fn run_stage2_workspace(
     token: &[u8; TOKEN_LEN],
     identity: Identity,
 ) -> io::Result<()> {
-    require_workspace_mount_plan(plan, token)?;
+    let admission = crate::allocation::Alloc::UNLIMITED;
+    require_workspace_mount_plan(&admission, plan, token)?;
     if current_identity()? != identity {
         return Err(io::Error::other("workspace stage 2 identity changed"));
     }
     clear_and_require_empty_capabilities()?;
     install_workspace_seccomp_filter(plan.development)?;
     if plan.kvm {
-        require_kvm_node(&fs::symlink_metadata(KVM_DEVICE)?, identity.uid)?;
+        require_kvm_node(&admission, &fs::symlink_metadata(KVM_DEVICE)?, identity.uid)?;
         // Device I/O works through a read-only bind, which prevents metadata writes.
         drop(OpenOptions::new().read(true).write(true).open(KVM_DEVICE)?);
     }
@@ -8516,14 +8618,54 @@ fn run_stage2_workspace(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::indexing_slicing, clippy::panic, clippy::unwrap_used)]
+    static MOUNT_ADMISSION: crate::allocation::Alloc = crate::allocation::Alloc::UNLIMITED;
 
     use super::*;
 
     #[test]
+    fn staged_workspace_links_and_mountpoints_share_the_supplied_allowance() -> io::Result<()> {
+        let links = vec![(
+            "libc.so.6".to_owned(),
+            PathBuf::from("/td/store/g/lib/libc.so.6"),
+        )];
+        for attempts in 0..64 {
+            let root = td_fs::TempDir::new("workspace-allowance")?;
+            let host = root.join("host");
+            let bin = root.join("bin");
+            fs::create_dir(&host)?;
+            fs::create_dir(&bin)?;
+            symlink("/td/store/git/bin/git", host.join("git"))?;
+            let base = root.to_str().unwrap();
+            let allowance = crate::allocation::Alloc::new(attempts);
+            let result = crate::allocation::with_reservation_limit(0, || {
+                home_mountpoint(&allowance, &root, Path::new("src/td"))?;
+                install_workspace_bin_links(&allowance, &host, &bin)?;
+                install_native_lib(&allowance, base, &links)?;
+                require_native_lib(&allowance, base, &links)
+            });
+            match result {
+                Ok(()) => {
+                    assert!(attempts > 0);
+                    assert!(root.join("src/td").is_dir());
+                    assert_eq!(
+                        fs::read_link(bin.join("git"))?,
+                        Path::new("/td/store/git/bin/git")
+                    );
+                    assert_eq!(fs::read_link(bin.join("sh"))?, Path::new("/usr/bin/bash"));
+                    assert_eq!(fs::read_link(root.join("lib64"))?, Path::new("/lib"));
+                    return Ok(());
+                }
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::OutOfMemory, "{error}"),
+            }
+        }
+        panic!("workspace mount staging never admitted")
+    }
+
+    #[test]
     fn nested_home_grant_targets_require_real_directories() -> io::Result<()> {
         let home = td_fs::TempDir::new("sandbox-home-targets")?;
-        home_mountpoint(&home, Path::new("src/td"))?;
-        home_mountpoint(&home, Path::new("src/td"))?;
+        home_mountpoint(&MOUNT_ADMISSION, &home, Path::new("src/td"))?;
+        home_mountpoint(&MOUNT_ADMISSION, &home, Path::new("src/td"))?;
         symlink("src", home.join("link"))?;
         fs::write(home.join("file"), "")?;
         for invalid in [
@@ -8535,7 +8677,7 @@ mod tests {
             "src/../child",
         ] {
             assert!(
-                home_mountpoint(&home, Path::new(invalid)).is_err(),
+                home_mountpoint(&MOUNT_ADMISSION, &home, Path::new(invalid)).is_err(),
                 "{invalid}"
             );
         }
@@ -8587,6 +8729,7 @@ mod tests {
             let relative = Path::new("src").join(name);
             let staging = fixture.join(format!("staging-{name}"));
             attach_home_view(
+                &MOUNT_ADMISSION,
                 &private,
                 &relative,
                 staging.to_str().unwrap().to_owned(),
@@ -9116,44 +9259,44 @@ mod tests {
             let base = temp.join(name);
             fs::create_dir(&base).unwrap();
             let base = base.to_str().unwrap().to_string();
-            install_native_lib(&base, &links).unwrap();
+            install_native_lib(&MOUNT_ADMISSION, &base, &links).unwrap();
             base
         };
         let base = fresh("good");
-        require_native_lib(&base, &links).unwrap();
+        require_native_lib(&MOUNT_ADMISSION, &base, &links).unwrap();
         assert_eq!(
             fs::read_link(format!("{base}/lib/libc.so.6")).unwrap(),
             Path::new("/td/store/g/lib/libc.so.6")
         );
-        assert!(require_native_lib(&base, links.get(..1).unwrap()).is_err());
+        assert!(require_native_lib(&MOUNT_ADMISSION, &base, links.get(..1).unwrap()).is_err());
 
         let base = fresh("extra");
         symlink("/td/store/x", format!("{base}/lib/libx.so.1")).unwrap();
-        assert!(require_native_lib(&base, &links).is_err());
+        assert!(require_native_lib(&MOUNT_ADMISSION, &base, &links).is_err());
 
         let base = fresh("repointed");
         fs::remove_file(format!("{base}/lib/libc.so.6")).unwrap();
         symlink("/elsewhere/libc.so.6", format!("{base}/lib/libc.so.6")).unwrap();
-        assert!(require_native_lib(&base, &links).is_err());
+        assert!(require_native_lib(&MOUNT_ADMISSION, &base, &links).is_err());
 
         let base = fresh("lost");
         fs::remove_file(format!("{base}/lib/libc.so.6")).unwrap();
-        assert!(require_native_lib(&base, &links).is_err());
+        assert!(require_native_lib(&MOUNT_ADMISSION, &base, &links).is_err());
 
         // The right count, one name swapped for another.
         let base = fresh("swapped");
         fs::remove_file(format!("{base}/lib/libc.so.6")).unwrap();
         symlink("/td/store/g/lib/libc.so.6", format!("{base}/lib/libc.so.7")).unwrap();
-        assert!(require_native_lib(&base, &links).is_err());
+        assert!(require_native_lib(&MOUNT_ADMISSION, &base, &links).is_err());
 
         let base = fresh("lib64");
         fs::remove_file(format!("{base}/lib64")).unwrap();
         symlink("/usr/lib", format!("{base}/lib64")).unwrap();
-        assert!(require_native_lib(&base, &links).is_err());
+        assert!(require_native_lib(&MOUNT_ADMISSION, &base, &links).is_err());
 
         let base = temp.join("empty");
         fs::create_dir(&base).unwrap();
-        assert!(require_native_lib(base.to_str().unwrap(), &links).is_err());
+        assert!(require_native_lib(&MOUNT_ADMISSION, base.to_str().unwrap(), &links).is_err());
     }
 
     #[test]
@@ -9170,7 +9313,7 @@ mod tests {
         ] {
             symlink(target, host.join(tool)).unwrap();
         }
-        install_workspace_bin_links(&host, &bin).unwrap();
+        install_workspace_bin_links(&MOUNT_ADMISSION, &host, &bin).unwrap();
         for (tool, target) in [
             ("git", "/td/store/git/bin/git"),
             ("sh", "/usr/bin/bash"),

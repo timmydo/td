@@ -97,12 +97,25 @@ const RESERVED_LAUNCHER_NAMES: &[&str] = &["td-jail", "td-jail-reaper-probe"];
 /// Text formatted into fallibly grown storage (td-alloc/DESIGN.md); a
 /// refusal is `OutOfMemory`, an error that allocates nothing.
 pub(crate) fn text(args: std::fmt::Arguments<'_>) -> std::io::Result<String> {
-    allocation::format(args).map_err(|_| std::io::ErrorKind::OutOfMemory.into())
+    text_in(&allocation::ScopedReservations, args)
+}
+pub(crate) fn text_in(
+    admission: &impl crate::allocation::Reservations,
+    args: std::fmt::Arguments<'_>,
+) -> std::io::Result<String> {
+    allocation::format_in(admission, args).map_err(|_| std::io::ErrorKind::OutOfMemory.into())
 }
 
 /// A `kind` error carrying the formatted text, or `text`'s refusal.
 pub(crate) fn error(kind: std::io::ErrorKind, args: std::fmt::Arguments<'_>) -> std::io::Error {
-    match text(args) {
+    error_in(&allocation::ScopedReservations, kind, args)
+}
+pub(crate) fn error_in(
+    admission: &impl crate::allocation::Reservations,
+    kind: std::io::ErrorKind,
+    args: std::fmt::Arguments<'_>,
+) -> std::io::Error {
+    match text_in(admission, args) {
         Ok(message) => std::io::Error::new(kind, message),
         Err(refused) => refused,
     }
@@ -216,7 +229,10 @@ where
             drop(arguments.next());
             let spec = arguments.next().ok_or_else(host_usage_error)?;
             let admission = allocation::Alloc::UNLIMITED;
-            transition::launch_workspace(workspace::resolve(&admission, &spec, arguments)?)
+            transition::launch_workspace(
+                &admission,
+                workspace::resolve(&admission, &spec, arguments)?,
+            )
         }
         None => Err(host_usage_error()),
     }
@@ -563,7 +579,7 @@ mod confinement {
                     "close_inherited_descriptors(runtime_hold.as_slice())?;"
                 ) < at(
                     launch,
-                    "prepare_workspace_mount_plan(&plan, inside_identity)?;"
+                    "prepare_workspace_mount_plan(admission, &plan, inside_identity)?;"
                 )
                 && at(launch, "prepare_capability_bridge()?;") < at(launch, "command.spawn()?")
                 && at(launch, "require_child_pid_namespace_changed(")
@@ -609,8 +625,10 @@ mod confinement {
             .unwrap()
             .0;
         assert!(
-            at(stage2, "require_workspace_mount_plan(plan, token)?;")
-                < at(stage2, "clear_and_require_empty_capabilities()?;")
+            at(
+                stage2,
+                "require_workspace_mount_plan(&admission, plan, token)?;"
+            ) < at(stage2, "clear_and_require_empty_capabilities()?;")
                 && at(stage2, "clear_and_require_empty_capabilities()?;")
                     < at(
                         stage2,
