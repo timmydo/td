@@ -34,7 +34,8 @@ pub(super) fn boot(
 ) -> Result<BootResult, String> {
     let endpoints = native_console::Endpoints::new("td-live")?;
     let root = endpoints.files();
-    let sockets = endpoints.sockets();
+    let mut directory = [0; native_console::FD_PATH_BYTES];
+    let sockets = endpoints.sockets(&mut directory)?;
     let mut command = Command::new(vmm);
     let disk = plan.disk.as_ref().ok_or("native desktop requires a disk")?;
     let screen = child(sockets, "screen")?;

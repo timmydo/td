@@ -13,12 +13,20 @@ pub(super) fn error(context: &str, cause: impl std::fmt::Display) -> String {
 pub(super) struct Endpoints {
     owner: super::release_delivery::fixture_temp::TempDir,
     directory: File,
-    client: PathBuf,
+}
+
+pub(super) const FD_PATH_BYTES: usize = b"/proc/self/fd/".len() + 10;
+
+pub(super) fn fd_path<'a>(file: &'a File, storage: &'a mut [u8]) -> Result<&'a Path, String> {
+    use std::os::fd::AsRawFd;
+    allocation::format_into(storage, format_args!("/proc/self/fd/{}", file.as_raw_fd()))
+        .map(Path::new)
+        .map_err(|_| String::new())
 }
 
 impl Endpoints {
     pub(super) fn new(tag: &str) -> Result<Self, String> {
-        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
         let owner = super::release_delivery::fixture_temp::TempDir::new(tag)
             .map_err(|e| error("create endpoint directory", e))?;
         let directory = OpenOptions::new()
@@ -26,20 +34,13 @@ impl Endpoints {
             .custom_flags(0x10000 | 0x20000)
             .open(owner.path())
             .map_err(|e| error("open endpoint directory", e))?;
-        let client = allocation::format(format_args!("/proc/self/fd/{}", directory.as_raw_fd()))
-            .map_err(|_| String::new())?
-            .into();
-        Ok(Self {
-            owner,
-            directory,
-            client,
-        })
+        Ok(Self { owner, directory })
     }
     pub(super) fn files(&self) -> &Path {
         self.owner.path()
     }
-    pub(super) fn sockets(&self) -> &Path {
-        &self.client
+    pub(super) fn sockets<'a>(&'a self, storage: &'a mut [u8]) -> Result<&'a Path, String> {
+        fd_path(&self.directory, storage)
     }
     pub(super) fn grant(&self, command: &mut Command) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt;
@@ -47,11 +48,17 @@ impl Endpoints {
             .directory
             .metadata()
             .map_err(|e| error("stat endpoint directory", e))?;
+        let mut dev = [0; 20];
+        let mut ino = [0; 20];
+        let device = allocation::format_into(&mut dev, format_args!("{}", info.dev()))
+            .map_err(|_| String::new())?;
+        let inode = allocation::format_into(&mut ino, format_args!("{}", info.ino()))
+            .map_err(|_| String::new())?;
         command
             .arg("--endpoint-dir")
             .arg(self.files())
-            .arg(allocation::format(format_args!("{}", info.dev())).map_err(|_| String::new())?)
-            .arg(allocation::format(format_args!("{}", info.ino())).map_err(|_| String::new())?);
+            .arg(device)
+            .arg(inode);
         Ok(())
     }
 }
@@ -224,6 +231,36 @@ fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    fn endpoint_grant_names_the_pinned_directory_without_reservations() {
+        use std::os::unix::fs::MetadataExt;
+        allocation::with_reservation_limit(0, || {
+            let endpoints = Endpoints::new("td-endpoint-grant").unwrap();
+            let mut storage = [0; FD_PATH_BYTES];
+            let path = endpoints.sockets(&mut storage).unwrap();
+            let info = std::fs::metadata(path).unwrap();
+            let len = path.as_os_str().len();
+            assert!(endpoints
+                .sockets(&mut storage[..len - 1])
+                .unwrap_err()
+                .is_empty());
+            assert!(endpoints.sockets(&mut storage[..len]).is_ok());
+            let mut command = Command::new("td-vmm");
+            endpoints.grant(&mut command).unwrap();
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(
+                args,
+                [
+                    std::ffi::OsStr::new("--endpoint-dir"),
+                    endpoints.files().as_os_str(),
+                    std::ffi::OsStr::new(&info.dev().to_string()),
+                    std::ffi::OsStr::new(&info.ino().to_string())
+                ]
+            );
+        });
+    }
 
     #[test]
     fn a_completed_reset_can_satisfy_media_but_never_an_installer_power_cut() -> std::io::Result<()>

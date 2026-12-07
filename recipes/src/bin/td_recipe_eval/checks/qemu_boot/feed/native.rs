@@ -1,12 +1,12 @@
 //! Serve the warmed, signed application refs on a private guest-to-guest link.
 use super::super::{
     build_kernel,
-    native_console::error,
+    native_console::{error, fd_path, FD_PATH_BYTES},
     native_server::{child, Guest},
     *,
 };
 use std::os::{
-    fd::{AsRawFd, OwnedFd},
+    fd::OwnedFd,
     unix::net::{UnixDatagram, UnixStream},
 };
 use td_engine::cpio::{Entry, Kind};
@@ -42,16 +42,11 @@ fn regular(path: &Path) -> Result<File, String> {
 
 // The configured store is the root. Every directory below it is opened
 // relative to an already pinned descriptor, without following final links.
-fn fd_path(file: &File) -> Result<PathBuf, String> {
-    td_engine::allocation::format(format_args!("/proc/self/fd/{}", file.as_raw_fd()))
-        .map(PathBuf::from)
-        .map_err(|_| String::new())
-}
-
 fn pinned_dir(root: &File, relative: &Path) -> Result<File, String> {
     let mut dir = root
         .try_clone()
         .map_err(|e| error("clone feed directory", e))?;
+    let mut path = [0; FD_PATH_BYTES];
     for component in relative.components() {
         let std::path::Component::Normal(name) = component else {
             return Err(error("feed path", "invalid directory component"));
@@ -60,7 +55,7 @@ fn pinned_dir(root: &File, relative: &Path) -> Result<File, String> {
         dir = OpenOptions::new()
             .read(true)
             .custom_flags(0o200000 | 0o400000)
-            .open(child(&fd_path(&dir)?, name)?)
+            .open(child(fd_path(&dir, &mut path)?, name)?)
             .map_err(|e| error("pin feed directory", e))?;
     }
     Ok(dir)
@@ -108,7 +103,10 @@ fn object_tree(source: &File, dest: &Path) -> Result<u64, String> {
     let mut bytes = 0u64;
     let mut entries = 0usize;
     directory(dest)?;
-    for dir in fs::read_dir(fd_path(source)?).map_err(|e| error("open object directories", e))? {
+    let mut directory_path = [0; FD_PATH_BYTES];
+    for dir in fs::read_dir(fd_path(source, &mut directory_path)?)
+        .map_err(|e| error("open object directories", e))?
+    {
         let dir = dir.map_err(|e| error("read object directory", e))?;
         if !dir
             .file_type()
@@ -128,9 +126,9 @@ fn object_tree(source: &File, dest: &Path) -> Result<u64, String> {
         let group = child(dest, name)?;
         directory(&group)?;
         let src_group = pinned_dir(source, Path::new(name))?;
-        let src_path = fd_path(&src_group)?;
-        let _objects = publication_lock(&src_path)?;
-        for obj in fs::read_dir(&src_path).map_err(|e| error("open object group", e))? {
+        let src_path = fd_path(&src_group, &mut directory_path)?;
+        let _objects = publication_lock(src_path)?;
+        for obj in fs::read_dir(src_path).map_err(|e| error("open object group", e))? {
             let obj = obj.map_err(|e| error("read object group", e))?;
             let name = obj.file_name();
             // td-feed takes private snapshots beside the objects it serves.
@@ -193,14 +191,15 @@ fn disk(mkfs: &Path, root: &Path) -> Result<PathBuf, String> {
             directory(dest.parent().ok_or("invalid feed ref")?)?;
             let rel = Path::new(&path);
             let parent = pinned_dir(&store, rel.parent().ok_or("invalid ref parent")?)?;
-            let src = fd_path(&parent)?;
+            let mut directory_path = [0; FD_PATH_BYTES];
+            let src = fd_path(&parent, &mut directory_path)?;
             let leaf = rel
                 .file_name()
                 .and_then(|n| n.to_str())
                 .ok_or("invalid ref leaf")?;
-            let _published_ref = publication_lock(&src)?;
+            let _published_ref = publication_lock(src)?;
             let mut input = [0; 66];
-            let mut data = regular(&child(&src, leaf)?)?.take(66);
+            let mut data = regular(&child(src, leaf)?)?.take(66);
             let mut cursor = std::io::Cursor::new(&mut input[..]);
             let size = std::io::copy(&mut data, &mut cursor)
                 .map_err(|e| error("read application ref", e))? as usize;
@@ -210,13 +209,17 @@ fn disk(mkfs: &Path, root: &Path) -> Result<PathBuf, String> {
             if !td_engine::flathub_app::valid_hex64(id) {
                 return Err(error("application feed", "invalid commit"));
             }
-            let object_dir = td_engine::allocation::format(format_args!("ostree/{id}/objects"))
-                .map_err(|_| String::new())?;
-            let objects = child(&tree, &object_dir)?;
+            let mut object_buffer = [0; "ostree//objects".len() + 64];
+            let object_dir = td_engine::allocation::format_into(
+                &mut object_buffer,
+                format_args!("ostree/{id}/objects"),
+            )
+            .map_err(|_| String::new())?;
+            let objects = child(&tree, object_dir)?;
             if !objects.exists() {
                 bytes = bytes
                     .checked_add(object_tree(
-                        &pinned_dir(&store, Path::new(&object_dir))?,
+                        &pinned_dir(&store, Path::new(object_dir))?,
                         &objects,
                     )?)
                     .ok_or("application feed size overflow")?;
@@ -227,7 +230,7 @@ fn disk(mkfs: &Path, root: &Path) -> Result<PathBuf, String> {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .ok_or("invalid ref digest")?;
-            copy(&child(&src, leaf_side)?, &child(&tree, &side)?, 65)?;
+            copy(&child(src, leaf_side)?, &child(&tree, &side)?, 65)?;
             fs::write(dest, raw).map_err(|e| error("stage application ref", e))?;
         }
     }
@@ -238,12 +241,13 @@ fn disk(mkfs: &Path, root: &Path) -> Result<PathBuf, String> {
         .checked_mul(2)
         .and_then(|n| n.checked_add(512 << 20))
         .ok_or("application feed capacity overflow")?;
-    let size =
-        td_engine::allocation::format(format_args!("{capacity}")).map_err(|_| String::new())?;
+    let mut size = [0; 20];
+    let size = td_engine::allocation::format_into(&mut size, format_args!("{capacity}"))
+        .map_err(|_| String::new())?;
     let status = Command::new(mkfs)
         .arg("--rootdir")
         .arg(&tree)
-        .args(["--label", "td-feed", "--byte-count", &size])
+        .args(["--label", "td-feed", "--byte-count", size])
         .arg(&image)
         .status()
         .map_err(|e| error("format private feed disk", e))?;

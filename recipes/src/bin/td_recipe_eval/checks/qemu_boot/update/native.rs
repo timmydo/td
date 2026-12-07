@@ -74,20 +74,26 @@ impl Desktop {
         };
         // Pathname sockets have a 107-byte limit independent of the volume path.
         let dir = Endpoints::new("td-rb")?;
+        let mut directory = [0; crate::checks::qemu_boot::native_console::FD_PATH_BYTES];
+        let sockets = dir.sockets(&mut directory)?;
         let desktop = Self {
-            serial: child(dir.sockets(), "serial")?,
-            keyboard: child(dir.sockets(), "keyboard")?,
-            screen: child(dir.sockets(), "screen")?,
-            control: child(dir.sockets(), "power")?,
+            serial: child(sockets, "serial")?,
+            keyboard: child(sockets, "keyboard")?,
+            screen: child(sockets, "screen")?,
+            control: child(sockets, "power")?,
             tx: UnixDatagram::unbound().map_err(|e| error("open desktop control sender", e))?,
             dir,
         };
-        let log_name = td_engine::allocation::format(format_args!("serial-{pass}.log"))
-            .map_err(|_| String::new())?;
-        let err_name = td_engine::allocation::format(format_args!("vmm-{pass}.log"))
-            .map_err(|_| String::new())?;
-        let log = super::private_file(&child(&options.work, &log_name)?)?;
-        let err = super::private_file(&child(&options.work, &err_name)?)?;
+        let mut log_buffer = [0; "serial-.log".len() + 20];
+        let mut err_buffer = [0; "vmm-.log".len() + 20];
+        let log_name =
+            td_engine::allocation::format_into(&mut log_buffer, format_args!("serial-{pass}.log"))
+                .map_err(|_| String::new())?;
+        let err_name =
+            td_engine::allocation::format_into(&mut err_buffer, format_args!("vmm-{pass}.log"))
+                .map_err(|_| String::new())?;
+        let log = super::private_file(&child(&options.work, log_name)?)?;
+        let err = super::private_file(&child(&options.work, err_name)?)?;
         let mut cmd = Command::new(vmm);
         cmd.arg(&options.kernel)
             .arg(&options.selector)

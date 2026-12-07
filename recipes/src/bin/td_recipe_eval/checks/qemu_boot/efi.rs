@@ -29,7 +29,8 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
     write_disk(&installer, &populated, Some((&kernel, &initramfs)))?;
 
     let endpoints = native_console::Endpoints::new("td-gop")?;
-    let screen = child(endpoints.sockets(), "screen")?;
+    let mut directory = [0; native_console::FD_PATH_BYTES];
+    let screen = child(endpoints.sockets(&mut directory)?, "screen")?;
     let boot = |phase: &str,
                 primary: &Path,
                 access: &str,
