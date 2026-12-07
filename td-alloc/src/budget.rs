@@ -1,5 +1,5 @@
 use crate::raw::Shared;
-use crate::{Alloc, Reservations, ScopedReservations};
+use crate::{Alloc, Reservations};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -30,7 +30,7 @@ impl std::error::Error for BudgetError {}
 pub struct Budget(Shared<State>);
 struct State {
     parent: Option<Budget>,
-    attempts: Option<Alloc>,
+    attempts: Alloc,
     limited_chain: bool,
     limit: usize,
     used: AtomicUsize,
@@ -49,16 +49,26 @@ impl Budget {
         Shared::<State>::bytes()
     }
 
-    /// A byte budget using the calling thread's scoped failure policy.
+    /// A root byte budget with unlimited reservation attempts.
     pub fn new(limit: usize) -> Result<Self, BudgetError> {
-        Self::create(None, limit, 1, None, &ScopedReservations)
+        Self::with_reservation_limit(limit, usize::MAX)
     }
     /// The root's own allowance starts after allocating its metadata.
     pub fn with_reservation_limit(limit: usize, attempts: usize) -> Result<Self, BudgetError> {
-        Self::create(None, limit, 1, Some(attempts), &Alloc::UNLIMITED)
+        let metadata = Alloc::UNLIMITED;
+        Self::root_in(&metadata, limit, attempts)
+    }
+
+    /// The caller admits the root's metadata. Its own allowance starts after creation.
+    pub fn root_in(
+        metadata: &(impl Reservations + ?Sized),
+        limit: usize,
+        attempts: usize,
+    ) -> Result<Self, BudgetError> {
+        Self::create(None, limit, 1, attempts, metadata)
     }
     pub fn child(&self, limit: usize) -> Result<Self, BudgetError> {
-        self.make_child(limit, self.0.get().attempts.as_ref().map(|_| usize::MAX))
+        self.child_with_reservation_limit(limit, usize::MAX)
     }
     /// Child metadata spends one of the parent's allocation attempts.
     pub fn child_with_reservation_limit(
@@ -66,9 +76,6 @@ impl Budget {
         limit: usize,
         attempts: usize,
     ) -> Result<Self, BudgetError> {
-        self.make_child(limit, Some(attempts))
-    }
-    fn make_child(&self, limit: usize, attempts: Option<usize>) -> Result<Self, BudgetError> {
         let depth = self
             .0
             .get()
@@ -84,15 +91,15 @@ impl Budget {
         parent: Option<Budget>,
         limit: usize,
         depth: usize,
-        attempts: Option<usize>,
-        metadata: &impl Reservations,
+        attempts: usize,
+        metadata: &(impl Reservations + ?Sized),
     ) -> Result<Self, BudgetError> {
         let bytes = Self::metadata_bytes();
         if limit < bytes {
             return Err(BudgetError::Limit);
         }
-        let limited_chain = attempts.is_some_and(|n| n != usize::MAX)
-            || parent.as_ref().is_some_and(|p| p.0.get().limited_chain);
+        let limited_chain =
+            attempts != usize::MAX || parent.as_ref().is_some_and(|p| p.0.get().limited_chain);
         if let Some(parent) = &parent {
             parent.acquire(bytes)?;
         }
@@ -101,7 +108,7 @@ impl Budget {
             metadata,
             State {
                 parent,
-                attempts: attempts.map(Alloc::new),
+                attempts: Alloc::new(attempts),
                 limited_chain,
                 limit,
                 used: AtomicUsize::new(bytes),
@@ -173,13 +180,10 @@ impl Budget {
 impl Reservations for Budget {
     fn admit_allocation(&self) -> Result<(), crate::Error> {
         let state = self.0.get();
-        let Some(local) = &state.attempts else {
-            return ScopedReservations.admit_allocation();
-        };
         if !state.limited_chain {
             return Ok(());
         }
-        local.admit_with(|| {
+        state.attempts.admit_with(|| {
             if let Some(parent) = &state.parent {
                 if parent.0.get().limited_chain {
                     return parent.admit_allocation();
@@ -277,7 +281,7 @@ mod tests {
         let root = Budget::with_reservation_limit(8192, 1).unwrap();
         let child = root.child_with_reservation_limit(4096, 1).unwrap();
         assert_eq!(child.admit_allocation(), Err(crate::Error));
-        let local = child.0.get().attempts.as_ref().unwrap();
+        let local = &child.0.get().attempts;
         assert_eq!(local.admit_allocation(), Ok(()));
         assert_eq!(local.admit_allocation(), Err(crate::Error));
     }

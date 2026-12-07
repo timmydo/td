@@ -97,12 +97,13 @@ A normal child inherits its parent's policy with no tighter local limit.
 Every actual allocation spends one attempt on each finite ancestor and
 on the allocating budget if finite. An ancestor refusal restores any
 partial decrements; an allocator refusal consumes the admitted attempt.
-Sharing a budget across threads shares these counters. All-unlimited
-explicit lineages skip the attempt-counter updates.
+Sharing a budget across threads shares these counters. When all ancestors
+and the allocating budget have unlimited attempts, growth skips counter updates.
 
-`Budget::new` retains scoped admission. An explicit child's construction
-uses its parent's policy; its subsequent storage uses explicit admission.
-The two admission policies never count the same allocation. The
+Every byte budget owns its allowance. `Budget::new` admits unlimited
+attempts. `Budget::root_in` takes the caller's separate reservation
+policy for the root's metadata and starts the new root's allowance
+after construction. All descendants share their ancestors' policy. The
 `filled_vec` and `copy_vec` helpers take the caller's reservation policy
 before allocating their single exact-capacity backing store.
 

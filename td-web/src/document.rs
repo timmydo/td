@@ -938,13 +938,16 @@ impl Renderer {
     pub fn faces(&self) -> Option<&Faces> {
         self.0.faces.as_ref().as_ref()
     }
-    /// A relayout's parts: the faces, a cancel flag and an answer slot,
-    /// in the renderer's budget.
-    pub fn relayout_parts(&self) -> Result<(SharedFaces, Cancel, Answer), BudgetError> {
+    /// Share the renderer's faces and allocate the cancel flag and answer
+    /// slot from the caller's handoff budget.
+    pub fn relayout_parts(
+        &self,
+        handoff: &Budget,
+    ) -> Result<(SharedFaces, Cancel, Answer), BudgetError> {
         Ok((
             self.0.faces.try_clone()?,
-            BudgetShared::new(self.budget(), AtomicBool::new(false))?,
-            BudgetShared::new(self.budget(), Mutex::new(None))?,
+            BudgetShared::new(handoff, AtomicBool::new(false))?,
+            BudgetShared::new(handoff, Mutex::new(None))?,
         ))
     }
     /// A page td-web writes, laid on the calling thread.
@@ -1086,6 +1089,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments, clippy::result_large_err)]
     pub fn navigated(
         &self,
+        handoff: &Budget,
         url: Url,
         status: u16,
         content_type: Option<&str>,
@@ -1099,7 +1103,7 @@ impl Renderer {
         let shown = url.clone();
         let made = (|| {
             let kind = content_type
-                .map(|kind| ContentType::copy(self.budget(), kind))
+                .map(|kind| ContentType::copy(handoff, kind))
                 .transpose()?;
             let reply = Reply {
                 url,
@@ -1212,7 +1216,15 @@ impl Renderer {
         want: Want,
         stopped: &Arc<AtomicBool>,
     ) -> Option<Document> {
-        match self.navigated(url, status, content_type, body, want, stopped)? {
+        match self.navigated(
+            self.budget(),
+            url,
+            status,
+            content_type,
+            body,
+            want,
+            stopped,
+        )? {
             Ok(Made::Document(document)) => Some(document),
             // No sheet comes: the page styled at once, those wanted late.
             Ok(Made::Styles(styling)) => match self.styles(styling, Default::default(), true)? {
@@ -2153,6 +2165,7 @@ pub(crate) mod tests {
         let going = Arc::new(AtomicBool::new(false));
         let body = b"<link rel=stylesheet href=/a.css><p>x".to_vec();
         let made = renderer.navigated(
+            renderer.budget(),
             Url::parse(url).unwrap(),
             200,
             Some("text/html"),
@@ -2244,7 +2257,7 @@ pub(crate) mod tests {
 
     #[test]
     fn renderer_handoff_refusal_keeps_the_old_page_and_returns_credit() {
-        let root = memory::scoped_test_root().unwrap();
+        let root = memory::root(usize::MAX).unwrap();
         let renderer = Renderer::with_budget(&root, None).unwrap();
         let going = Arc::new(AtomicBool::new(false));
         let old = renderer
@@ -2264,10 +2277,17 @@ pub(crate) mod tests {
             for allowance in 0..=needed {
                 let url = base();
                 let body = b"new".to_vec();
-                let doc = td_alloc::with_reservation_limit(allowance, || {
-                    renderer.document(url, 200, Some(kind), body, WANT, &going)
-                })
-                .unwrap();
+                let handoff = root
+                    .child_with_reservation_limit(root.limit(), allowance)
+                    .unwrap();
+                let doc = match renderer
+                    .navigated(&handoff, url, 200, Some(kind), body, WANT, &going)
+                    .unwrap()
+                {
+                    Ok(Made::Document(doc)) => doc,
+                    _ => panic!("expected a plain text document or resource diagnostic"),
+                };
+                drop(handoff);
                 assert_eq!(resources(&doc), allowance < needed);
                 drop(doc);
                 renderer.idle();
@@ -2405,7 +2425,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         let page = doc.page().unwrap();
-        let (faces, cancel, answer) = renderer.relayout_parts().unwrap();
+        let (faces, cancel, answer) = renderer.relayout_parts(renderer.budget()).unwrap();
         let want = Want {
             width: PANICS,
             ..WANT
@@ -2441,7 +2461,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         let page = doc.page().unwrap();
-        let (faces, cancel, answer) = renderer.relayout_parts().unwrap();
+        let (faces, cancel, answer) = renderer.relayout_parts(renderer.budget()).unwrap();
         let want = Want {
             width: CANCELLED,
             ..WANT
@@ -2482,7 +2502,7 @@ pub(crate) mod tests {
             width: 160.0,
             ..WANT
         };
-        let (faces, cancel, answer) = renderer.relayout_parts().unwrap();
+        let (faces, cancel, answer) = renderer.relayout_parts(renderer.budget()).unwrap();
         let posted = renderer.post(Lane::Again {
             again: again_of(page, narrow),
             faces,
@@ -2498,7 +2518,7 @@ pub(crate) mod tests {
         let old = page.laid.as_ref().unwrap();
         assert!(new.lines().len() > old.lines().len());
         assert_eq!(copy_of(new), copy_of(old));
-        let (faces, cancel, answer) = renderer.relayout_parts().unwrap();
+        let (faces, cancel, answer) = renderer.relayout_parts(renderer.budget()).unwrap();
         cancel.store(true, Ordering::SeqCst);
         let posted = renderer.post(Lane::Again {
             again: again_of(page, narrow),

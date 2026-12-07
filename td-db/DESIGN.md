@@ -4305,8 +4305,8 @@ answer.
   under its measured arena cannot run, a `contains` with a residual
   stays within its bounds, and calls each within their own cross the
   engine's 65,536 visits; a group re-applied after a discard decides
-  the same; queries, commands, searches, merge and vacuum steps run
-  under `td_alloc::with_reservation_limit(0)`.
+  the same. Queries, commands, searches, merge and vacuum steps run
+  with the executor's setup allowance spent and plain reservations refused.
 - **Concurrency**: readers on four threads hold snapshots and a
   part-read cursor across two checkpoints each while the writer
   commits and checkpoints, each checked against the model at its
@@ -4402,7 +4402,8 @@ answer.
   nothing. A step stops where the next row's worst case passes its
   visits, operations or log, reads nothing one row short, and takes
   more than 100 rows at the engine's bounds. Steps, the hook, merges
-  and the program run under `td_alloc::with_reservation_limit(0)`.
+  and the program run after spending the builder and executor's shared
+  setup allowance, with plain reservations also refused.
   Verified red: a write at the cursor left to the pass, rows above it
   maintained too, the unique probe off, an activation not waiting for
   `built`, a program command not counted, an activation not holding

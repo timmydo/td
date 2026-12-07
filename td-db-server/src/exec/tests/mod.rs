@@ -50,6 +50,19 @@ fn budget() -> td_alloc::Budget {
     td_alloc::Budget::new(64 << 20).unwrap()
 }
 
+fn setup_budget() -> td_alloc::Budget {
+    td_alloc::Budget::with_reservation_limit(64 << 20, 1024).unwrap()
+}
+
+fn exhaust_setup(memory: &td_alloc::Budget) {
+    for _ in 0..=1024 {
+        if td_alloc::Reservations::admit_allocation(memory).is_err() {
+            return;
+        }
+    }
+    panic!("expected a finite setup allowance");
+}
+
 fn schema(src: &str) -> Schema<'_> {
     match Schema::parse(src.as_bytes(), &budget()) {
         Ok(s) => s,
@@ -1125,11 +1138,18 @@ query find(a u32, term text(200)) for r {
 fn small_world<R>(
     f: impl FnOnce(&SDb<'_>, &mut Eng<'_>, &mut Executor<'_>, &mut World<'_>) -> R,
 ) -> R {
+    small_world_in(&budget(), f)
+}
+
+fn small_world_in<R>(
+    memory: &td_alloc::Budget,
+    f: impl FnOnce(&SDb<'_>, &mut Eng<'_>, &mut Executor<'_>, &mut World<'_>) -> R,
+) -> R {
     let s = schema(SMALL);
     let p = plans(&s);
     with_store(|db, e| {
         let cat = bootstrap(e, &s);
-        let mut ex = Executor::new(&s, &p, &cat, &key(), &budget()).unwrap();
+        let mut ex = Executor::new(&s, &p, &cat, &key(), memory).unwrap();
         let mut w = World {
             s: &s,
             cat: &cat,
@@ -1667,7 +1687,9 @@ fn a_group_applied_again_decides_the_same() {
 
 #[test]
 fn statements_allocate_nothing() {
-    small_world(|_, e, ex, w| {
+    let memory = setup_budget();
+    small_world_in(&memory, |_, e, ex, w| {
+        exhaust_setup(&memory);
         let r = "r";
         let st = w.st("cs");
         td_alloc::with_reservation_limit(0, || {
@@ -1693,11 +1715,8 @@ fn statements_allocate_nothing() {
         let s = w.s;
         let p = plans(s);
         let k = key();
-        let b = budget();
-        assert!(td_alloc::with_reservation_limit(0, || Executor::new(
-            s, &p, w.cat, &k, &b
-        )
-        .is_err()));
+        let b = td_alloc::Budget::with_reservation_limit(64 << 20, 0).unwrap();
+        assert!(Executor::new(s, &p, w.cat, &k, &b).is_err());
     });
 }
 

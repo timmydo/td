@@ -559,6 +559,9 @@ pub struct App {
     /// The session's cookies (DESIGN.md §6, "Cookies"), which its
     /// navigations, saves and own-site subresources send and keep.
     cookies: cookies::Shared,
+    /// Admission for window-side commands and handoffs. The render worker
+    /// retains its root while a window operation can use a tighter child.
+    window_budget: td_alloc::Budget,
     renderer: Renderer,
     workers: Arc<AtomicUsize>,
     /// The subresource fetches out, every page's.
@@ -663,6 +666,7 @@ fn arrive(
                 .position(|(name, _)| name == "content-disposition")
                 .map(|at| loaded.reply.headers.swap_remove(at).1);
             let made = renderer.navigated(
+                renderer.budget(),
                 loaded.url,
                 loaded.reply.status,
                 content_type.as_deref(),
@@ -889,6 +893,7 @@ impl App {
         Ok(Self {
             fetcher,
             cookies,
+            window_budget: renderer.budget().try_clone().map_err(|_| String::new())?,
             renderer,
             workers: Arc::new(AtomicUsize::new(0)),
             slots,
@@ -1129,7 +1134,7 @@ impl App {
             refused(self, url, fragment, top);
             return;
         }
-        let budget = self.renderer.budget();
+        let budget = &self.window_budget;
         let prepare = || {
             let renderer = self.renderer.try_clone().ok()?;
             let sheets = Sheets {
@@ -1854,7 +1859,7 @@ impl App {
         let headroom = root.limit().saturating_sub(root.used());
         // None shown: a relayout that let it go first was cancelled.
         let keep = laid.is_some_and(|laid| pipeline::fits_beside(laid, want, headroom));
-        let parts = self.renderer.relayout_parts();
+        let parts = self.renderer.relayout_parts(&self.window_budget);
         let Some(page) = self.current.doc.page_mut() else {
             return;
         };
@@ -2079,20 +2084,18 @@ impl App {
     }
 
     fn refind(&mut self) {
-        let query = self.query.text().to_string();
         let pane = self.pane();
         let Some(laid) = self.current.laid().and_then(|laid| laid.try_clone().ok()) else {
             return;
         };
-        let memory = match self.current.doc.page() {
-            Some(page) => page.budget.try_clone(),
-            None => return,
+        let Some(page) = self.current.doc.page() else {
+            return;
         };
-        let Ok(memory) = memory else {
+        let Ok(memory) = page.budget.try_clone() else {
             self.current.find_refused = true;
             return;
         };
-        match td_page::search::find(&laid, &query, &memory) {
+        match td_page::search::find(&laid, self.query.text(), &memory) {
             Ok(hits) => {
                 self.current.find_refused = false;
                 let none = hits.is_empty();
@@ -2469,7 +2472,7 @@ impl App {
             }
             "C-c" => {
                 if let Ok(Some(text)) = field.entry.selected_text() {
-                    let text = OwnedText::copy(self.renderer.budget(), text);
+                    let text = OwnedText::copy(&self.window_budget, text);
                     self.offer_copy(text, clipboard);
                 }
                 return true;
@@ -2509,7 +2512,7 @@ impl App {
                 &mut field.entry,
                 chord,
                 clipboard,
-                self.renderer.budget(),
+                &self.window_budget,
                 &mut self.message,
             ) == Edited::Changed;
         }
@@ -2860,7 +2863,7 @@ impl App {
     }
 
     fn copy(&mut self, clipboard: &mut dyn Clipboard) {
-        let memory = self.renderer.budget();
+        let memory = &self.window_budget;
         let entry = match self.focus {
             Focus::Address => self.address.selected_text().ok().flatten(),
             Focus::Find => self.query.selected_text().ok().flatten(),
@@ -2998,7 +3001,7 @@ impl App {
                         &mut self.address,
                         chord,
                         clipboard,
-                        self.renderer.budget(),
+                        &self.window_budget,
                         &mut self.message,
                     );
                 }
@@ -3032,7 +3035,7 @@ impl App {
                             &mut self.query,
                             chord,
                             clipboard,
-                            self.renderer.budget(),
+                            &self.window_budget,
                             &mut self.message,
                         ) != Edited::Ignored
                         {
@@ -3321,7 +3324,7 @@ impl App {
     }
 
     fn status_text(&self) -> Cow<'_, str> {
-        self.try_status_text(self.renderer.budget())
+        self.try_status_text(&self.window_budget)
             .unwrap_or_else(|partial| partial)
     }
 
@@ -4085,12 +4088,30 @@ mod tests {
         app_over(Arc::new(table))
     }
 
-    pub(super) fn app_with_scoped_page_root(table: Table) -> App {
-        let root = memory::scoped_test_root().unwrap();
-        let renderer = Renderer::with_budget(&root, None).unwrap();
-        let mut app = App::with_renderer(Arc::new(table), surface(800), renderer).unwrap();
-        app.style_wait = std::time::Duration::from_secs(60);
-        app
+    pub(super) fn with_window_admission<R>(
+        app: &mut App,
+        attempts: usize,
+        run: impl FnOnce(&mut App) -> R,
+    ) -> R {
+        let parent = &app.window_budget;
+        let child = parent
+            .child_with_reservation_limit(parent.limit(), attempts)
+            .unwrap();
+        let owner = std::mem::replace(&mut app.window_budget, child);
+        let result = run(app);
+        app.window_budget = owner;
+        result
+    }
+
+    fn with_page_admission(app: &mut App, attempts: usize, run: impl FnOnce(&mut App)) {
+        let page = app.current.doc.page_mut().unwrap();
+        let child = page
+            .budget
+            .child_with_reservation_limit(page.budget.limit(), attempts)
+            .unwrap();
+        let owner = std::mem::replace(&mut page.budget, child);
+        run(app);
+        app.current.doc.page_mut().unwrap().budget = owner;
     }
 
     /// Waits for the fetch out to answer and takes it: a deadline rather
@@ -4408,7 +4429,7 @@ mod tests {
     #[test]
     fn browser_diagnostic_for_a_refused_navigation_keeps_the_restored_entry() {
         let worker = fetch::tests::observe_worker(204, |fetcher| {
-            let root = crate::memory::scoped_test_root().unwrap();
+            let root = crate::memory::root(usize::MAX).unwrap();
             let renderer = Renderer::with_budget(&root, None).unwrap();
             let mut app = App::with_renderer(fetcher.clone(), surface(800), renderer).unwrap();
             let entry = Entry {
@@ -4422,7 +4443,7 @@ mod tests {
             // The host, origin, path and fragment each need one buffer.
             for attempts in 0..=4 {
                 app.message = None;
-                td_alloc::with_reservation_limit(attempts, || {
+                with_window_admission(&mut app, attempts, |app| {
                     app.load_restoring(entry.clone(), Motion::Reload, true, Context::SameSite);
                 });
                 if attempts < 4 {
@@ -4455,12 +4476,12 @@ mod tests {
     #[test]
     fn browser_diagnostic_for_a_refused_replacement_keeps_the_pending_fetch() {
         let (gate, release) = gate(site(), &["https://example.org/a"]);
-        let root = crate::memory::scoped_test_root().unwrap();
+        let root = crate::memory::root(usize::MAX).unwrap();
         let renderer = Renderer::with_budget(&root, None).unwrap();
         let mut app = App::with_renderer(gate.clone(), surface(800), renderer).unwrap();
         app.open("https://example.org/a");
         wait(&mut app, |_| out(&gate) == 1);
-        td_alloc::with_reservation_limit(0, || app.open("https://example.org/b"));
+        with_window_admission(&mut app, 0, |app| app.open("https://example.org/b"));
         assert!(matches!(
             app.message,
             Some(Cow::Borrowed(
@@ -5257,12 +5278,12 @@ mod tests {
             pixels[first..end].to_vec()
         }
         for chord in ["C-c", "C-x"] {
-            let mut app = app_with_scoped_page_root(site());
+            let mut app = app(site());
             key(&mut app, "C-f");
             let query = "abcdefghij".repeat(10);
             app.query.set_text(&query).unwrap();
             app.query.act(Action::SelectAll).unwrap();
-            td_alloc::with_reservation_limit(0, || key(&mut app, chord));
+            with_window_admission(&mut app, 0, |app| key(app, chord));
             assert_eq!(app.status_text(), "not copied: memory limit");
             assert_eq!(app.query.selected_text().unwrap(), Some(query.as_str()));
             let actual = status_pixels(&mut app);
@@ -5616,7 +5637,7 @@ mod tests {
             ..app.want()
         };
         let again = again_of(page, want);
-        let (faces, cancel, answer) = app.renderer.relayout_parts().unwrap();
+        let (faces, cancel, answer) = app.renderer.relayout_parts(&app.window_budget).unwrap();
         let posted = app.renderer.post(Lane::Again {
             again,
             faces,
@@ -5839,7 +5860,7 @@ mod tests {
             ..app.want()
         };
         let again = again_of(app.current.doc.page().unwrap(), want);
-        let (faces, cancel, answer) = app.renderer.relayout_parts().unwrap();
+        let (faces, cancel, answer) = app.renderer.relayout_parts(&app.window_budget).unwrap();
         let posted = app.renderer.post(Lane::Again {
             again,
             faces,
@@ -5976,7 +5997,7 @@ mod tests {
         }
         let anchor = top(&app);
         let laid = app.current.doc.page_mut().unwrap().laid.take();
-        let (_, cancel, answer) = app.renderer.relayout_parts().unwrap();
+        let (_, cancel, answer) = app.renderer.relayout_parts(&app.window_budget).unwrap();
         app.current.relayout = Some(Relayout {
             answer,
             cancel,
@@ -6039,7 +6060,7 @@ mod tests {
         let Body::Page(page) = std::mem::replace(&mut { other }.body, Body::Blank) else {
             panic!("a page");
         };
-        let (_, cancel, answer) = app.renderer.relayout_parts().unwrap();
+        let (_, cancel, answer) = app.renderer.relayout_parts(&app.window_budget).unwrap();
         *answer.lock().unwrap() = Some(Ok(page));
         app.current.relayout = Some(Relayout {
             answer,
@@ -6101,7 +6122,7 @@ mod tests {
     #[test]
     fn a_lost_relayout_is_answered_and_a_lost_thread_started_again() {
         let renderer = Renderer::start(None).unwrap();
-        let (_, _, answer) = renderer.relayout_parts().unwrap();
+        let (_, _, answer) = renderer.relayout_parts(renderer.budget()).unwrap();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _unanswered = document::tests::unanswered(&answer);
             panic!("the job");
@@ -6166,14 +6187,21 @@ mod tests {
 
     #[test]
     fn a_refused_status_note_leaves_whole_parts_on_the_window() {
-        let mut app = app_with_scoped_page_root(site());
+        let mut app = app(site());
         app.current.doc.status = 503;
         app.current.doc.note = Some("long note ".repeat(80));
         let full = app.status_text();
         let parts: Vec<_> = full.split(" · ").collect();
         let mut saw_partial = false;
         for attempts in 0..32 {
-            let shown = td_alloc::with_reservation_limit(attempts, || app.status_text());
+            let budget = app
+                .renderer
+                .budget()
+                .child_with_reservation_limit(1 << 20, attempts)
+                .unwrap();
+            let shown = app
+                .try_status_text(&budget)
+                .unwrap_or_else(|partial| partial);
             if shown == full {
                 assert!(saw_partial);
                 return;
@@ -7430,27 +7458,27 @@ mod tests {
     #[test]
     fn copying_addresses_reserves_only_the_clipboard_backing() {
         let long = format!("mailto:{}", "x".repeat(160));
-        let mut app = app_with_scoped_page_root(Table::default().page(
+        let mut app = app(Table::default().page(
             "https://example.org/p",
             "text/html",
             &format!("<a href='/a#x\u{2028}y'>short</a><a href='{long}'>long</a>"),
         ));
         typed(&mut app, "example.org/p");
         let mut board = Board::default();
-        td_alloc::with_reservation_limit(0, || app.copy(&mut board));
+        with_window_admission(&mut app, 0, |app| app.copy(&mut board));
         key(&mut app, "Tab");
-        td_alloc::with_reservation_limit(0, || app.copy(&mut board));
+        with_window_admission(&mut app, 0, |app| app.copy(&mut board));
         assert_eq!(
             board.copies,
             ["https://example.org/p", "https://example.org/a#x%E2%80%A8y"]
         );
         key(&mut app, "Tab");
         for attempts in 0..2 {
-            td_alloc::with_reservation_limit(attempts, || app.copy(&mut board));
+            with_window_admission(&mut app, attempts, |app| app.copy(&mut board));
             assert_eq!(app.message.as_deref(), Some("not copied: memory limit"));
             assert_eq!(board.copies.len(), 2);
         }
-        td_alloc::with_reservation_limit(2, || app.copy(&mut board));
+        with_window_admission(&mut app, 2, |app| app.copy(&mut board));
         assert_eq!(board.copies.last(), Some(&long));
         let oversized = "\x7f".repeat(MAX_COPY / 3 + 1);
         let address = ShownAddress::Written(&oversized);
@@ -7463,7 +7491,7 @@ mod tests {
 
     #[test]
     fn copying_refuses_every_reservation_without_replacing_the_clipboard_or_selection() {
-        let mut app = app_with_scoped_page_root(site().page(
+        let mut app = app(site().page(
             "https://example.org/copy",
             "text/plain",
             &"second para\n".repeat(100),
@@ -7483,7 +7511,7 @@ mod tests {
             let mut board = Board {
                 copies: vec!["previous".into()],
             };
-            td_alloc::with_reservation_limit(allowed, || app.copy(&mut board));
+            with_page_admission(&mut app, allowed, |app| app.copy(&mut board));
             assert_eq!(
                 (
                     app.current.view.selection,
@@ -7937,7 +7965,7 @@ mod tests {
 
     #[test]
     fn a_refused_query_keeps_old_results_and_enter_retries_the_new_query() {
-        let mut app = app_with_scoped_page_root(site().page(
+        let mut app = app(site().page(
             "https://example.org/search",
             "text/html",
             "<p>alpha beta beta a-long-target</p>",
@@ -7948,7 +7976,7 @@ mod tests {
         app.refind();
         let before = search_state(&app);
         app.query.set_text("beta").unwrap();
-        td_alloc::with_reservation_limit(0, || app.refind());
+        with_page_admission(&mut app, 0, App::refind);
         assert!(app.current.find_refused);
         assert_eq!(search_state(&app), before);
         // Unrelated navigation cannot dismiss the failed-query indication.
@@ -7963,7 +7991,7 @@ mod tests {
         );
         assert_eq!(app.selected_text().unwrap().unwrap(), "beta");
         app.query.set_text("a-long-target").unwrap();
-        td_alloc::with_reservation_limit(0, || app.refind());
+        with_page_admission(&mut app, 0, App::refind);
         assert!(app.current.find_refused);
         key(&mut app, "Escape");
         key(&mut app, "n");
@@ -7977,7 +8005,7 @@ mod tests {
     fn reflow_keeps_a_refused_query_pending_until_find_and_reveal_succeed() {
         for change in ["resize", "font", "refused-resize"] {
             for retry in ["Return", "n"] {
-                let mut app = app_with_scoped_page_root(site().page(
+                let mut app = app(site().page(
                     "https://example.org/search",
                     "text/html",
                     "<p>alpha beta beta</p>",
@@ -7989,11 +8017,11 @@ mod tests {
                 let old = app.current.view.hits().to_vec();
                 let selected = app.current.view.selection;
                 app.query.set_text("beta").unwrap();
-                td_alloc::with_reservation_limit(0, || app.refind());
+                with_page_admission(&mut app, 0, App::refind);
                 assert!(app.current.find_refused);
                 match change {
                     "font" => key(&mut app, "F8"),
-                    "refused-resize" => td_alloc::with_reservation_limit(0, || {
+                    "refused-resize" => with_window_admission(&mut app, 0, |app| {
                         app.input(Input::Resize(surface(300)), &mut Board::default());
                     }),
                     _ => {
@@ -8030,11 +8058,7 @@ mod tests {
     fn every_refused_resize_preserves_search_results_until_reflow_commits() {
         let text = format!("<pre>needle {} needle</pre>", "x".repeat(50)).repeat(10);
         let prepared = || {
-            let mut app = app_with_scoped_page_root(site().page(
-                "https://example.org/search",
-                "text/html",
-                &text,
-            ));
+            let mut app = app(site().page("https://example.org/search", "text/html", &text));
             typed(&mut app, "example.org/search");
             app.focus = Focus::Find;
             app.query.set_text("needle").unwrap();
@@ -8050,7 +8074,7 @@ mod tests {
         for n in 0..32 {
             let mut app = prepared();
             let before = search_state(&app);
-            td_alloc::with_reservation_limit(n, || {
+            with_window_admission(&mut app, n, |app| {
                 app.input(Input::Resize(surface(300)), &mut Board::default());
             });
             assert_eq!(search_state(&app), before, "allowance {n}");
@@ -8066,11 +8090,10 @@ mod tests {
     #[test]
     fn keyboard_extension_takes_no_reservation() {
         let text = "alpha beta gamma delta ".repeat(2000);
-        let mut app =
-            app_with_scoped_page_root(site().page("https://example.org/p", "text/plain", &text));
+        let mut app = app(site().page("https://example.org/p", "text/plain", &text));
         typed(&mut app, "example.org/p");
         let (start, end) = text::page_bounds(laid(&app));
-        td_alloc::with_reservation_limit(0, || key(&mut app, "S-Right"));
+        with_page_admission(&mut app, 0, |app| key(app, "S-Right"));
         let first = Place {
             offset: start.offset + 1,
             ..start
@@ -8082,7 +8105,7 @@ mod tests {
                 focus: first
             })
         );
-        td_alloc::with_reservation_limit(0, || key(&mut app, "S-Down"));
+        with_page_admission(&mut app, 0, |app| key(app, "S-Down"));
         let selection = app.current.view.selection.unwrap();
         assert_eq!((selection.anchor, selection.focus), (start, end));
         assert!(app.current.view.y > 0, "its end shown");
@@ -8093,8 +8116,7 @@ mod tests {
     #[test]
     fn refused_resize_keeps_the_page_view_and_copy_then_retries() {
         let text = "alpha beta gamma delta ".repeat(2000);
-        let mut app =
-            app_with_scoped_page_root(site().page("https://example.org/p", "text/plain", &text));
+        let mut app = app(site().page("https://example.org/p", "text/plain", &text));
         typed(&mut app, "example.org/p");
         for _ in 0..20 {
             key(&mut app, "Down");
@@ -8105,7 +8127,7 @@ mod tests {
         let text = copied(&mut app);
         assert!(!text.is_empty());
         for allowance in [0, 1, 3, 8] {
-            td_alloc::with_reservation_limit(allowance, || {
+            with_window_admission(&mut app, allowance, |app| {
                 app.input(Input::Resize(surface(300)), &mut Board::default());
             });
             assert_eq!((app.current.view.y, app.current.view.selection), before);
@@ -14706,7 +14728,7 @@ mod tests {
             ..app.want()
         };
         let again = again_of(page, want);
-        let (faces, cancel, answer) = app.renderer.relayout_parts().unwrap();
+        let (faces, cancel, answer) = app.renderer.relayout_parts(&app.window_budget).unwrap();
         assert!(app
             .renderer
             .post(Lane::Again {
@@ -15102,7 +15124,7 @@ mod tests {
                 Ok(page)
             };
             let held = hold_render(&app);
-            let (_, cancel, answer) = app.renderer.relayout_parts().unwrap();
+            let (_, cancel, answer) = app.renderer.relayout_parts(&app.window_budget).unwrap();
             *answer.lock().unwrap() = Some(answer_with);
             app.current.relayout = Some(Relayout {
                 answer,

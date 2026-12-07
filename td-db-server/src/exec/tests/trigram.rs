@@ -331,11 +331,18 @@ const BD: usize = 1;
 fn tri_world<R>(
     f: impl FnOnce(&SDb<'_>, &mut Eng<'_>, &mut Executor<'_>, &mut World<'_>) -> R,
 ) -> R {
+    tri_world_in(&budget(), f)
+}
+
+fn tri_world_in<R>(
+    memory: &td_alloc::Budget,
+    f: impl FnOnce(&SDb<'_>, &mut Eng<'_>, &mut Executor<'_>, &mut World<'_>) -> R,
+) -> R {
     let s = schema(TRI);
     let p = plans(&s);
     with_store(|db, e| {
         let cat = bootstrap(e, &s);
-        let mut ex = Executor::new(&s, &p, &cat, &key(), &budget()).unwrap();
+        let mut ex = Executor::new(&s, &p, &cat, &key(), memory).unwrap();
         let mut w = World {
             s: &s,
             cat: &cat,
@@ -778,7 +785,9 @@ fn a_step_and_a_search_are_held_to_their_bounds() {
 
 #[test]
 fn merging_searching_and_vacuuming_allocate_nothing() {
-    tri_world(|db, e, ex, w| {
+    let memory = setup_budget();
+    tri_world_in(&memory, |db, e, ex, w| {
+        exhaust_setup(&memory);
         let mut rng = Rng(9);
         let rows: Rows = (0..300u64).map(|i| (1, i, text(&mut rng))).collect();
         put_rows(e, ex, w, &rows);

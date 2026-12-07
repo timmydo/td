@@ -356,7 +356,7 @@ impl Controller for Remote<'_> {
 
     fn state(&self) -> Result<String, Refusal> {
         let app = self.app.try_borrow().map_err(|_| Refusal::Limit)?;
-        facts(&app).map_err(|_| Refusal::Limit)
+        facts(&app, &app.window_budget).map_err(|_| Refusal::Limit)
     }
 
     fn compose<R>(&self, view: impl FnOnce(&dyn Composition) -> R) -> Result<R, Refusal> {
@@ -387,8 +387,7 @@ impl Controller for Remote<'_> {
 
 /// `state`'s body: `KEY=VALUE` fields, a tab between, a value's tabs,
 /// line ends and other controls each a space.
-fn facts(app: &App) -> Result<String, td_alloc::Error> {
-    let budget = app.renderer.budget();
+fn facts(app: &App, budget: &td_alloc::Budget) -> Result<String, td_alloc::Error> {
     let mut fields = StateFields {
         text: String::new(),
         budget,
@@ -825,7 +824,7 @@ mod tests {
 
     #[test]
     fn a_state_request_refuses_the_painted_loading_and_link_fallbacks() {
-        let mut app = crate::app::tests::app_with_scoped_page_root(site());
+        let mut app = crate::app::tests::app(site());
         app.open("https://example.org/");
         let request = "1\t3\tstate";
         for (fallback, full) in [
@@ -835,12 +834,16 @@ mod tests {
             let expected = ask(&mut app, request);
             assert!(body(&expected).ends_with(&format!("line={full}")));
             assert_eq!(
-                td_alloc::with_reservation_limit(0, || app.status_text()),
+                crate::app::tests::with_window_admission(&mut app, 0, |app| app
+                    .status_text()
+                    .into_owned()),
                 fallback
             );
             let mut complete = false;
             for attempts in 0..64 {
-                let reply = td_alloc::with_reservation_limit(attempts, || ask(&mut app, request));
+                let reply = crate::app::tests::with_window_admission(&mut app, attempts, |app| {
+                    ask(app, request)
+                });
                 if reply == expected {
                     assert!(attempts > 0);
                     complete = true;

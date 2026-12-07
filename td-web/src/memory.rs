@@ -12,13 +12,6 @@ pub(crate) fn root(attempts: usize) -> Result<Budget, BudgetError> {
     Budget::with_reservation_limit(PAGE_ROOT_BYTES, attempts)
 }
 
-// Window-operation tests can deny reservations on the calling thread only
-// while allowing the render thread to complete and the window to retry.
-#[cfg(test)]
-pub(crate) fn scoped_test_root() -> Result<Budget, BudgetError> {
-    Budget::new(PAGE_ROOT_BYTES)
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

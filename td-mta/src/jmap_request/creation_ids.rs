@@ -247,10 +247,10 @@ mod allocation_tests {
         let mut refused = false;
         let mut succeeded = false;
         for allowance in 0..8 {
-            let budget = td_alloc::Budget::new(128 * 1024).unwrap();
+            let budget = td_alloc::Budget::with_reservation_limit(128 * 1024, allowance).unwrap();
             let mut map = CreationIds::new(&budget).unwrap();
             let mut remaining = 100000;
-            let result = td_alloc::with_reservation_limit(allowance, || {
+            let result = (|| {
                 for index in 0..MAX_CREATED {
                     let key = format!("key{index:02}");
                     let length = map.len();
@@ -267,15 +267,16 @@ mod allocation_tests {
                     }
                 }
                 Ok(())
-            });
+            })();
             assert!(budget.used() <= budget.limit());
             if result.is_ok() {
                 let used = budget.used();
-                td_alloc::with_reservation_limit(0, || {
+                while td_alloc::Reservations::admit_allocation(&budget).is_ok() {}
+                {
                     let slot = map.prepare(b"key00", &mut remaining, || Ok(())).unwrap();
                     map.created(slot, crate::ids::EmailId::from_bytes([99; 16]))
                         .unwrap();
-                });
+                }
                 assert_eq!(budget.used(), used);
                 succeeded = true;
             } else {

@@ -1316,20 +1316,23 @@ pub(crate) mod tests {
         let page = Budget::new(1 << 20).unwrap();
         let mut whole = BudgetString::new(&page).unwrap();
         tree.svg_markup(svg, &mut whole, 4096).unwrap();
-        let mut out = BudgetString::copy(&page, BEFORE).unwrap();
-        let mut refused = 0;
         for limit in 0.. {
-            match td_alloc::with_reservation_limit(limit, || tree.svg_markup(svg, &mut out, 4096)) {
-                Ok(()) => break,
+            let op = page
+                .child_with_reservation_limit(page.limit(), limit + 1)
+                .unwrap();
+            let mut out = BudgetString::copy(&op, BEFORE).unwrap();
+            match tree.svg_markup(svg, &mut out, 4096) {
+                Ok(()) => {
+                    assert!(limit > 0);
+                    assert_eq!(out.as_str(), format!("{BEFORE}{}", whole.as_str()));
+                    break;
+                }
                 Err(refusal) => {
                     assert_eq!(refusal, MarkupRefused::Memory, "{limit}");
                     assert_eq!(out.as_str(), BEFORE, "{limit}");
-                    refused += 1;
                 }
             }
         }
-        assert!(refused > 0);
-        assert_eq!(out.as_str(), format!("{BEFORE}{}", whole.as_str()));
     }
 
     /// The pictures are the `img`s naming one and the inline drawings,

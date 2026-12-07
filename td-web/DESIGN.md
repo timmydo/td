@@ -1779,7 +1779,11 @@ the render thread with its slot, and one no longer waited for is
 dropped there, as a stopped navigation's is. Naming a fetch thread uses
 the page root's reservation allowance for a navigation or sheet and the
 pictures term's allowance for a picture. A fetch runs unnamed if that
-reservation fails.
+reservation fails. The window holds its own handle to the page root for
+navigation handoffs, relayout replies, clipboard commands and state
+replies. A tighter child for a window operation can refuse its handoff
+while the render thread finishes a previously queued job on its root.
+Selected page text and find results still use the displayed page's term.
 
 A sheet's answer, whether it came or was refused, holds its slot until
 its page takes it, so a page never has more answers waiting than its
@@ -3310,7 +3314,7 @@ kinds above alone; a `data:` URL makes none. No executable memory (§2).
    relayout's, and a relayout kept beside refused whole; a job
    cancelled at each step, at td-layout's reads and between rungs; and
    each step's charge refused, the last reservation of its own refused
-   in turn (`td_alloc::with_reservation_limit`) and every charge
+   in turn on a finite child budget and every charge
    returned, and shrunk once the step is done to what the page keeps;
    the cell measurements above (in "Relayout", "Memory", "Painting" and
    "Time"); the allowlist derived again and unchanged; and main's system boot still printing

@@ -1161,15 +1161,12 @@ pub(crate) mod tests {
     fn reserved(text: &str, n: usize) -> (Option<Refusal>, Vec<Step>, bool) {
         let root = Budget::new(64 << 20).unwrap();
         let markup = markup(&root, text);
-        let page = root.child(64 << 20).unwrap();
+        let page = root.child_with_reservation_limit(64 << 20, n).unwrap();
         let used = page.used();
         let mut measure = measure(WANT);
         let cancel = AtomicBool::new(false);
-        let (made, mut passed) = passing(|| {
-            td_alloc::with_reservation_limit(n, || {
-                markup_page(markup, WANT, &mut measure, &cancel, &page)
-            })
-        });
+        let (made, mut passed) =
+            passing(|| markup_page(markup, WANT, &mut measure, &cancel, &page));
         let refused = made.err();
         let first = passed.iter().position(|&step| step == Step::Down);
         passed.truncate(first.unwrap_or(passed.len()));

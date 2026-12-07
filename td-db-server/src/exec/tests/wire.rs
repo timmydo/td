@@ -748,13 +748,15 @@ fn grants_and_an_activation_answer_over_the_wire() {
 
 #[test]
 fn steady_state_over_the_wire_reserves_nothing() {
-    small_world(|_, e, ex, w| {
+    let memory = setup_budget();
+    small_world_in(&memory, |_, e, ex, w| {
         let (s, cat) = (ex.s, ex.c);
         let st = |n: &str| s.statement(n).unwrap();
         let epoch = e.superblock().store_epoch;
         let mut srv = Server::new(e, ex, "r");
-        let b = cbudget();
+        let b = memory.try_clone().unwrap();
         let mut c = Client::new(srv.connect(), s, &b).unwrap();
+        exhaust_setup(&memory);
         let used = b.used();
         let ks: Vec<O> = (0..12u64).map(O::Uint).collect();
         let fill = vec![u(1), MArg::A(ks)];

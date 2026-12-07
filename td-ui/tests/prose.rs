@@ -1921,9 +1921,7 @@ fn wrap_at_most(metrics: &mut Metrics, runs: &[Run], width: u32, most: usize) ->
 
 #[test]
 fn every_wrapping_allocation_may_refuse_and_owners_return_their_credit() {
-    use td_alloc::{with_reservation_limit, Budget};
-    let budget = Budget::new(2 << 20).unwrap();
-    let base = budget.used();
+    use td_alloc::{Budget, BudgetError};
     let runs = [
         run("a long word and\n", TextFamily::Sans, 3),
         run("miiii  mii", TextFamily::Serif, 4),
@@ -1931,9 +1929,12 @@ fn every_wrapping_allocation_may_refuse_and_owners_return_their_credit() {
     let expected = wrap(&mut Metrics::new(None, scale(1)), &runs, 40);
     let mut succeeded = false;
     for n in 0..256 {
-        let result = with_reservation_limit(n, || {
-            td_ui::prose::wrap(&mut Metrics::new(None, scale(1)), &runs, 40, &budget)
-        });
+        let budget = Budget::with_reservation_limit(2 << 20, n).unwrap();
+        let base = budget.used();
+        let result = td_ui::prose::wrap(&mut Metrics::new(None, scale(1)), &runs, 40, &budget);
+        if let Err(e) = &result {
+            assert_eq!(*e, BudgetError::Allocation);
+        }
         if let Ok(lines) = result {
             assert_eq!(lines.as_slice(), expected.as_slice());
             assert!(budget.used() > base);
@@ -1943,6 +1944,7 @@ fn every_wrapping_allocation_may_refuse_and_owners_return_their_credit() {
             drop(moved);
             assert!(budget.used() > base);
             drop(first);
+            assert!(n > 0);
             succeeded = true;
         }
         assert_eq!(budget.used(), base, "allowance {n}");
@@ -1951,6 +1953,7 @@ fn every_wrapping_allocation_may_refuse_and_owners_return_their_credit() {
         }
     }
     assert!(succeeded);
+    let budget = Budget::new(2 << 20).unwrap();
     let blocker = budget.charge(budget.limit() - budget.used()).unwrap();
     assert!(td_ui::prose::wrap(&mut Metrics::new(None, scale(1)), &runs, 40, &budget).is_err());
     drop(blocker);
@@ -1959,30 +1962,29 @@ fn every_wrapping_allocation_may_refuse_and_owners_return_their_credit() {
 
 #[test]
 fn cache_refusal_is_exact_and_clones_keep_the_same_budget() {
-    use td_alloc::{with_reservation_limit, Budget};
+    use td_alloc::Budget;
     let faces = faces_with_mono();
-    let budget = Budget::new(1 << 20).unwrap();
-    let base = budget.used();
     let text = "mi0 Tj\u{301}─🦀 ";
     let mut expected = Metrics::new(Some(&faces), scale(2));
     for allowance in 0..10 {
+        let budget = Budget::with_reservation_limit(1 << 20, allowance).unwrap();
+        let base = budget.used();
         let mut metrics = Metrics::new_in(Some(&faces), scale(2), &budget);
-        with_reservation_limit(allowance, || {
-            for _ in 0..3 {
-                for family in [TextFamily::Sans, TextFamily::Serif, TextFamily::Mono] {
-                    for scalar in text.chars() {
-                        assert_eq!(
-                            metrics.advance(family, Style::Italic, scalar),
-                            expected.advance(family, Style::Italic, scalar)
-                        );
-                        assert_eq!(
-                            metrics.source(family, Style::Italic, scalar),
-                            expected.source(family, Style::Italic, scalar)
-                        );
-                    }
+        for _ in 0..3 {
+            for family in [TextFamily::Sans, TextFamily::Serif, TextFamily::Mono] {
+                for scalar in text.chars() {
+                    assert_eq!(
+                        metrics.advance(family, Style::Italic, scalar),
+                        expected.advance(family, Style::Italic, scalar)
+                    );
+                    assert_eq!(
+                        metrics.source(family, Style::Italic, scalar),
+                        expected.source(family, Style::Italic, scalar)
+                    );
                 }
             }
-        });
+        }
+        assert_eq!(budget.used() > base, allowance > 0);
         let mut copied = metrics.clone();
         drop(metrics);
         assert_eq!(
@@ -1992,6 +1994,8 @@ fn cache_refusal_is_exact_and_clones_keep_the_same_budget() {
         drop(copied);
         assert_eq!(budget.used(), base);
     }
+    let budget = Budget::new(1 << 20).unwrap();
+    let base = budget.used();
     // Actual shared cap refusal also uses the uncached result.
     let blocker = budget.charge(budget.limit() - budget.used()).unwrap();
     let mut uncached = Metrics::new_in(Some(&faces), scale(2), &budget);

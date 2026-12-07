@@ -6,7 +6,7 @@ use td_alloc::{
 #[test]
 fn shrinking_returns_only_excess_to_all_ancestors_without_allocating() {
     let meta = Budget::metadata_bytes();
-    let root = Budget::new(3 * meta + 100).unwrap();
+    let root = Budget::with_reservation_limit(3 * meta + 100, 2).unwrap();
     let child = root.child(2 * meta + 100).unwrap();
     let leaf = child.child(meta + 100).unwrap();
     let mut charge = leaf.charge(100).unwrap();
@@ -110,22 +110,38 @@ fn growth_admits_overlap_and_preserves_original_on_refusal() {
 fn every_allocator_refusal_returns_admission() {
     let meta = Budget::metadata_bytes();
     assert!(matches!(
-        with_reservation_limit(0, || Budget::new(4096)),
+        Budget::root_in(
+            &td_alloc::Alloc::new(0) as &dyn td_alloc::Reservations,
+            4096,
+            usize::MAX
+        ),
         Err(BudgetError::Allocation)
     ));
-    let root = Budget::new(4096).unwrap();
+    let exhausted = Budget::with_reservation_limit(4096, 1).unwrap();
+    let mut bytes = BudgetVec::filled(&exhausted, 16, 4u8).unwrap();
     assert!(matches!(
-        with_reservation_limit(0, || root.child(1024)),
+        exhausted.child(1024),
         Err(BudgetError::Allocation)
     ));
-    assert_eq!(root.used(), meta);
-    let mut bytes = BudgetVec::filled(&root, 16, 4u8).unwrap();
     assert!(matches!(
-        with_reservation_limit(0, || bytes.try_reserve_exact(16)),
+        bytes.try_reserve_exact(16),
         Err(BudgetError::Allocation)
     ));
-    assert_eq!(root.used(), meta + 16);
+    assert_eq!(exhausted.used(), meta + 16);
     assert_eq!(&*bytes, &[4; 16]);
+    drop(bytes);
+    assert_eq!(exhausted.used(), meta);
+
+    let root = Budget::new(4096).unwrap();
+    let mut bytes = BudgetVec::filled(&root, 16, 4u8).unwrap();
+    let pressure = root.charge(root.limit() - root.used()).unwrap();
+    assert!(matches!(
+        bytes.try_reserve_exact(16),
+        Err(BudgetError::Limit)
+    ));
+    assert_eq!(&*bytes, &[4; 16]);
+    drop(pressure);
+    assert_eq!(root.used(), meta + 16);
     bytes.try_reserve_exact(16).unwrap();
     assert_eq!(root.used(), meta + 32);
 }
@@ -136,7 +152,8 @@ fn zero_sized_values_overalignment_and_overflow() {
     #[repr(align(256))]
     struct Aligned(u8);
     let root = Budget::new(4096).unwrap();
-    let zero = with_reservation_limit(0, || Buffer::filled(&root, 100, ())).unwrap();
+    let none = Budget::with_reservation_limit(4096, 0).unwrap();
+    let zero = Buffer::filled(&none, 100, ()).unwrap();
     assert_eq!(zero.len(), 100);
     assert_eq!(root.used(), Budget::metadata_bytes());
     let data = Buffer::filled(&root, 3, Aligned(5)).unwrap();
@@ -253,12 +270,16 @@ fn depth_limit_and_unwind_return_all_charges() {
 fn tight_budget_vector_growth_uses_one_allocation_instead_of_exact_steps() {
     let meta = Budget::metadata_bytes();
     for ancestor_limited in [false, true] {
-        let root = Budget::new(2 * meta + if ancestor_limited { 5000 } else { 8000 }).unwrap();
+        let root = Budget::with_reservation_limit(
+            2 * meta + if ancestor_limited { 5000 } else { 8000 },
+            3,
+        )
+        .unwrap();
         let child = root
             .child(meta + if ancestor_limited { 8000 } else { 5000 })
             .unwrap();
         let mut values = BudgetVec::filled(&child, 2048, 7u8).unwrap();
-        with_reservation_limit(1, || {
+        with_reservation_limit(0, || {
             for _ in 2048..2500 {
                 values.try_push(7).unwrap();
             }
@@ -276,12 +297,12 @@ fn tight_budget_vector_growth_uses_one_allocation_instead_of_exact_steps() {
 #[test]
 fn tight_budget_string_growth_uses_one_allocation_instead_of_exact_steps() {
     let meta = Budget::metadata_bytes();
-    let root = Budget::new(meta + 5000).unwrap();
+    let root = Budget::with_reservation_limit(meta + 5000, 2).unwrap();
     let mut text = BudgetString::with_capacity(&root, 2048).unwrap();
     for _ in 0..2048 {
         text.try_push_str("x").unwrap();
     }
-    with_reservation_limit(1, || {
+    with_reservation_limit(0, || {
         for _ in 2048..2500 {
             text.try_push_str("x").unwrap();
         }
@@ -295,12 +316,12 @@ fn tight_budget_string_growth_uses_one_allocation_instead_of_exact_steps() {
 
 #[test]
 fn tight_budget_arena_growth_uses_one_allocation_instead_of_exact_steps() {
-    let root = Budget::new(Budget::metadata_bytes() + 5000).unwrap();
+    let root = Budget::with_reservation_limit(Budget::metadata_bytes() + 5000, 2).unwrap();
     let mut arena = Arena::with_capacity(&root, 2048).unwrap();
     for index in 0..2048 {
         assert_eq!(arena.try_insert(7u8).unwrap(), index);
     }
-    with_reservation_limit(1, || {
+    with_reservation_limit(0, || {
         for index in 2048..2500 {
             assert_eq!(arena.try_insert(7).unwrap(), index);
         }
@@ -314,7 +335,7 @@ fn tight_budget_arena_growth_uses_one_allocation_instead_of_exact_steps() {
 #[test]
 fn shared_values_charge_once_and_release_nested_storage_after_the_last_owner() {
     use td_alloc::BudgetShared;
-    let root = Budget::new(4096).unwrap();
+    let root = Budget::with_reservation_limit(4096, 3).unwrap();
     let nested = Buffer::filled(&root, 128, 9u8).unwrap();
     let value = BudgetShared::new(&root, nested).unwrap();
     let charged = root.used();
@@ -328,7 +349,7 @@ fn shared_values_charge_once_and_release_nested_storage_after_the_last_owner() {
     assert_eq!(root.used(), Budget::metadata_bytes());
     let nested = Buffer::filled(&root, 128, 9u8).unwrap();
     assert!(matches!(
-        with_reservation_limit(0, || BudgetShared::new(&root, nested)),
+        BudgetShared::new(&root, nested),
         Err(BudgetError::Allocation)
     ));
     assert_eq!(root.used(), Budget::metadata_bytes());
@@ -362,13 +383,24 @@ fn growing_preserves_overaligned_values_and_drops_each_once() {
 
 #[test]
 fn string_growth_and_copy_preserve_utf8_and_refused_owners() {
+    let exhausted = Budget::with_reservation_limit(4096, 1).unwrap();
+    let mut denied = BudgetString::copy(&exhausted, "é🌎").unwrap();
+    let charged = exhausted.used();
+    assert!(matches!(
+        denied.try_push('語'),
+        Err(BudgetError::Allocation)
+    ));
+    assert_eq!(denied.as_str(), "é🌎");
+    assert_eq!(exhausted.used(), charged);
+    drop(denied);
+    assert_eq!(exhausted.used(), Budget::metadata_bytes());
+
     let root = Budget::new(4096).unwrap();
     let mut text = BudgetString::copy(&root, "é🌎").unwrap();
     let before = root.used();
-    assert!(matches!(
-        with_reservation_limit(0, || text.try_push('語')),
-        Err(BudgetError::Allocation)
-    ));
+    let pressure = root.charge(root.limit() - before).unwrap();
+    assert!(matches!(text.try_push('語'), Err(BudgetError::Limit)));
+    drop(pressure);
     assert_eq!(text.as_str(), "é🌎");
     assert_eq!(root.used(), before);
     text.try_push('語').unwrap();
@@ -432,7 +464,7 @@ fn reserved_push_returns_unstored_values_without_allocation_or_early_drop() {
 #[test]
 fn sorted_map_refusal_preserves_entries_and_borrowed_lookup() {
     use td_alloc::BudgetMap;
-    let root = Budget::new(65536).unwrap();
+    let root = Budget::with_reservation_limit(65536, 7).unwrap();
     let mut map = BudgetMap::with_capacity(&root, 3).unwrap();
     for (key, value) in [("z", 1), ("a", 2), ("m", 3)] {
         map.try_insert(BudgetString::copy(&root, key).unwrap(), value)
@@ -449,22 +481,16 @@ fn sorted_map_refusal_preserves_entries_and_borrowed_lookup() {
     );
     assert!(map.get_index(map.len()).is_none());
     let replacement = BudgetString::copy(&root, "m").unwrap();
-    assert_eq!(
-        with_reservation_limit(0, || map.try_insert(replacement, 4)).unwrap(),
-        Some(3)
-    );
     let key = BudgetString::copy(&root, "b").unwrap();
+    let retry_key = BudgetString::copy(&root, "b").unwrap();
+    assert_eq!(map.try_insert(replacement, 4).unwrap(), Some(3));
     let charged = root.used() - key.capacity();
-    assert_eq!(
-        with_reservation_limit(0, || map.try_insert(key, 5)),
-        Err(BudgetError::Allocation)
-    );
+    assert_eq!(map.try_insert(key, 5), Err(BudgetError::Allocation));
     assert_eq!(map.len(), 3);
     assert_eq!(root.used(), charged);
     assert_eq!(map.remove("m"), Some(4));
     assert_eq!(map.remove("m"), None);
-    let key = BudgetString::copy(&root, "b").unwrap();
-    *map.try_get_or_insert_with(key, |_| Ok(6)).unwrap() += 1;
+    *map.try_get_or_insert_with(retry_key, |_| Ok(6)).unwrap() += 1;
     assert_eq!(map.get("b"), Some(&7));
     drop(map);
     assert_eq!(root.used(), Budget::metadata_bytes());
@@ -574,6 +600,25 @@ fn owned_storage_uses_one_explicit_allowance_for_allocations_and_replacements() 
         assert_eq!(root.used(), baseline);
         assert!(matches!(root.child(4096), Err(BudgetError::Allocation)));
         assert_eq!(root.used(), baseline);
+    });
+}
+
+#[test]
+fn default_budget_owns_its_policy_from_metadata_through_worker_growth() {
+    with_reservation_limit(0, || {
+        let root = Budget::new(65536).unwrap();
+        let child = root.child(32768).unwrap();
+        let values = std::thread::scope(|scope| {
+            scope
+                .spawn(|| with_reservation_limit(0, || BudgetVec::filled(&child, 8, 1u8)))
+                .join()
+                .unwrap()
+        })
+        .unwrap();
+        assert_eq!(&*values, &[1; 8]);
+        assert_eq!(root.used(), 2 * Budget::metadata_bytes() + 8);
+        drop((values, child));
+        assert_eq!(root.used(), Budget::metadata_bytes());
     });
 }
 

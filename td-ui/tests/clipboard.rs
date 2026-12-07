@@ -316,9 +316,11 @@ fn owned_text_refuses_each_allocation_and_retains_credit_until_the_last_send() {
     let expected = format!("é\n{payload}");
     let pieces = ["é", "\n", payload.as_str()];
     for allowed in 0..=2 {
-        let result = with_reservation_limit(allowed, || {
-            OwnedText::from_pieces(&root, pieces.into_iter(), MAX_BYTES)
-        });
+        let root = root
+            .child_with_reservation_limit(root.limit(), allowed)
+            .unwrap();
+        let empty = root.used();
+        let result = OwnedText::from_pieces(&root, pieces.into_iter(), MAX_BYTES);
         if allowed < 2 {
             assert!(matches!(
                 result,
@@ -346,9 +348,10 @@ fn owned_text_refuses_each_allocation_and_retains_credit_until_the_last_send() {
             assert_eq!(root.used(), empty);
         }
     }
+    let spent = Budget::with_reservation_limit(root.limit(), 0).unwrap();
     let large = "x".repeat(MAX_BYTES + 1);
     assert!(matches!(
-        with_reservation_limit(0, || OwnedText::copy(&root, &large)),
+        with_reservation_limit(0, || OwnedText::copy(&spent, &large)),
         Err(TextError::TooLong)
     ));
     let pressure = root.charge(root.limit() - root.used()).unwrap();
@@ -459,10 +462,11 @@ fn inline_text_needs_no_allocation_and_long_replacements_keep_both_charges() {
     use td_ui::clipboard::{OwnedText, TextError};
     let root = Budget::new(3 * MAX_BYTES).unwrap();
     let empty = root.used();
-    let short = with_reservation_limit(0, || OwnedText::copy(&root, "é hello")).unwrap();
+    let spent = Budget::with_reservation_limit(root.limit(), 0).unwrap();
+    let short = with_reservation_limit(0, || OwnedText::copy(&spent, "é hello")).unwrap();
     let clone = with_reservation_limit(0, || short.try_clone()).unwrap();
     assert_eq!(clone.as_str(), "é hello");
-    assert_eq!(root.used(), empty, "inline values allocate no backing");
+    assert_eq!(spent.used(), empty, "inline values allocate no backing");
     let payload = "x".repeat(MAX_BYTES);
     let old = OwnedText::copy(&root, &payload).unwrap();
     let old_usage = root.used();

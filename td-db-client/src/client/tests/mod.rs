@@ -820,8 +820,9 @@ fn steady_state_calls_allocate_nothing() {
         })
         .answer(Answer::Forgotten)
         .answer(Answer::Busy("full"));
-    let b = budget();
+    let b = td_alloc::Budget::with_reservation_limit(64 << 20, 128).unwrap();
     let mut c = Client::new(&mut sc, &s, &b).unwrap();
+    assert!((0..=128).any(|_| td_alloc::Reservations::admit_allocation(&b).is_err()));
     let used = b.used();
     let ids = [Value::Uint(1)];
     let args = [Arg::Value(Value::Uint(5)), Arg::Value(Value::Text("x"))];

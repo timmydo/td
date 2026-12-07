@@ -755,8 +755,8 @@ mod allocation_tests {
             Ok(())
         }
     }
-    fn selection(memory: &td_alloc::Budget) -> Selection {
-        let mut selected = Selection::new(memory).unwrap();
+    fn selection(memory: &td_alloc::Budget) -> Result<Selection, Error> {
+        let mut selected = Selection::new(memory)?;
         for name in [
             "subject",
             "from",
@@ -766,14 +766,13 @@ mod allocation_tests {
             "attachments",
             "bodyValues",
         ] {
-            selected.include(name, &mut work(), &Fixed).unwrap();
+            selected.include(name, &mut work(), &Fixed)?;
         }
-        selected
+        Ok(selected)
     }
     fn run(
         memory: &td_alloc::Budget,
         selected: &Selection,
-        attempts: usize,
         cancel: usize,
     ) -> (Result<(), Error>, usize, usize) {
         let mut output = Observe {
@@ -785,22 +784,20 @@ mod allocation_tests {
         };
         let mut result = Err(Error::State);
         crate::store_fs::with_pinned_fixture(MESSAGE, &Fixed, |mut pin| {
-            result = td_alloc::with_reservation_limit(attempts, || {
-                write_verified(
-                    &mut output,
-                    &mut pin,
-                    &Limits::default(),
-                    (
-                        selected,
-                        Options {
-                            fetch_all: true,
-                            ..Options::default()
-                        },
-                    ),
-                    &Fixed,
-                    &mut work(),
-                )
-            });
+            result = write_verified(
+                &mut output,
+                &mut pin,
+                &Limits::default(),
+                (
+                    selected,
+                    Options {
+                        fetch_all: true,
+                        ..Options::default()
+                    },
+                ),
+                &Fixed,
+                &mut work(),
+            );
         });
         if result.is_ok() {
             let json = format!(
@@ -821,11 +818,16 @@ mod allocation_tests {
     fn projection_allocation_refusals_release_scratch_and_recover() {
         let parent = td_alloc::Budget::new(4 * 1024 * 1024).unwrap();
         let memory = parent.child(2 * 1024 * 1024).unwrap();
-        let selected = selection(&memory);
+        let selected = selection(&memory).unwrap();
         let retained = memory.used();
         let mut succeeded = None;
         for attempts in 0..32 {
-            let (result, _, _) = run(&memory, &selected, attempts, usize::MAX);
+            let result = {
+                let operation = memory
+                    .child_with_reservation_limit(memory.limit(), attempts)
+                    .unwrap();
+                selection(&operation).and_then(|fields| run(&operation, &fields, usize::MAX).0)
+            };
             assert_eq!(memory.used(), retained, "attempts={attempts}");
             if result.is_ok() {
                 succeeded = Some(attempts);
@@ -837,7 +839,7 @@ mod allocation_tests {
             succeeded.is_some_and(|n| n >= 10),
             "all MIME backing must take fallible admission: {succeeded:?}"
         );
-        let (result, peak, _) = run(&memory, &selected, usize::MAX, usize::MAX);
+        let (result, peak, _) = run(&memory, &selected, usize::MAX);
         assert_eq!(result, Ok(()));
         assert!(peak > retained + 300_000);
         assert!(peak < memory.limit());
@@ -851,25 +853,25 @@ mod allocation_tests {
     fn projection_byte_exhaustion_and_late_cancellation_release_child_storage() {
         let parent = td_alloc::Budget::new(4 * 1024 * 1024).unwrap();
         let memory = parent.child(2 * 1024 * 1024).unwrap();
-        let selected = selection(&memory);
+        let selected = selection(&memory).unwrap();
         let retained = memory.used();
-        let (result, peak, checks) = run(&memory, &selected, usize::MAX, usize::MAX);
+        let (result, peak, checks) = run(&memory, &selected, usize::MAX);
         assert_eq!(result, Ok(()));
         let occupied = memory
             .charge(memory.limit() - retained - 128 * 1024)
             .unwrap();
         assert_eq!(
-            run(&memory, &selected, usize::MAX, usize::MAX).0,
+            run(&memory, &selected, usize::MAX).0,
             Err(Error::ResponseCapacity)
         );
         assert_eq!(memory.used(), retained + occupied.bytes());
         drop(occupied);
         for cancel in [1, checks / 2, checks - 1] {
-            let (result, _, _) = run(&memory, &selected, usize::MAX, cancel);
+            let (result, _, _) = run(&memory, &selected, cancel);
             assert_eq!(result, Err(Error::ExecutionDeadline));
             assert_eq!(memory.used(), retained);
         }
-        assert_eq!(run(&memory, &selected, usize::MAX, usize::MAX).0, Ok(()));
+        assert_eq!(run(&memory, &selected, usize::MAX).0, Ok(()));
         assert_eq!(memory.used(), retained);
         assert!(peak < 2 * 1024 * 1024);
     }
@@ -877,7 +879,7 @@ mod allocation_tests {
     fn maximum_default_parts_fit_the_original_method_allowance() {
         let limits = Limits::default();
         let memory = td_alloc::Budget::new(limits.jmap_method_bytes).unwrap();
-        let selected = selection(&memory);
+        let selected = selection(&memory).unwrap();
         let retained = memory.used();
         let mut source = String::from(
             "Subject: Many parts\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n",
@@ -927,7 +929,8 @@ mod allocation_tests {
                 .unwrap();
         }
         let retained = memory.used();
-        td_alloc::with_reservation_limit(0, || {
+        let pressure = memory.charge(memory.limit() - retained).unwrap();
+        {
             assert_eq!(
                 selected.include("header:X-8:asText", &mut work(), &Fixed),
                 Err(Error::ResponseCapacity)
@@ -935,7 +938,8 @@ mod allocation_tests {
             selected
                 .include("header:X-0:asText", &mut work(), &Fixed)
                 .unwrap();
-        });
+        }
+        drop(pressure);
         assert_eq!(selected.headers.len(), 8);
         assert_eq!(memory.used(), retained);
         selected

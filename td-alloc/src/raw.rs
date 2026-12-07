@@ -145,7 +145,10 @@ impl<T> Shared<T> {
     }
 
     #[allow(unsafe_code)]
-    pub(super) fn new(admission: &impl Reservations, value: T) -> Result<Self, BudgetError> {
+    pub(super) fn new(
+        admission: &(impl Reservations + ?Sized),
+        value: T,
+    ) -> Result<Self, BudgetError> {
         admission.admit_allocation()?;
         // SAFETY: Inner includes an AtomicUsize and is nonzero sized. Initialize
         // exactly once before publishing; on null, value is dropped normally.

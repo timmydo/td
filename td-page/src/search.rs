@@ -301,7 +301,9 @@ mod tests {
         let laid = laid("<p>abc abc");
         let page = Budget::new(64 << 20).unwrap();
         let before = page.used();
-        assert!(td_alloc::with_reservation_limit(0, || find(&laid, "abc", &page)).is_err());
+        let limited = page.child_with_reservation_limit(page.limit(), 0).unwrap();
+        assert!(find(&laid, "abc", &limited).is_err());
+        drop(limited);
         assert_eq!(page.used(), before);
         let hits = find(&laid, "abc", &page).unwrap();
         assert_eq!(hits.len(), 2);

@@ -4325,7 +4325,7 @@ td-vm/src/vm_provision.rs	unchecked-growth-or-clone	1
 td-vm/src/vm_workspace.rs	allocating-conversion	4
 td-vm/src/vm_workspace.rs	allocation-macro	6
 td-vm/src/vm_workspace.rs	unchecked-growth-or-clone	9
-td-web/src/app.rs	allocating-conversion	5
+td-web/src/app.rs	allocating-conversion	4
 td-web/src/app.rs	allocation-macro	9
 td-web/src/app.rs	heap-owner	4
 td-web/src/app.rs	unchecked-growth-or-clone	9
