@@ -191,6 +191,11 @@ pub trait Device {
     /// only takes its text.
     fn glyph(&mut self, glyph: &Glyph<'_>) -> Result<(), Error>;
 
+    /// Pushes, as one clip, the outlines of the glyphs handed with `clip`
+    /// since the last push, and forgets them; popped by `pop_clip` like
+    /// any other.
+    fn push_text_clip(&mut self) -> Result<(), Error>;
+
     /// A substitute face's advance for a character, in ems, for a font
     /// that gives no widths of its own.
     fn advance(&mut self, face: Face, scalar: char) -> f64;
@@ -225,6 +230,10 @@ pub enum GlyphSource<'a> {
     /// A substitute face and the character to find in it; none where the
     /// code has no Unicode, which draws nothing.
     Face { face: Face, scalar: Option<char> },
+    /// A Type 3 glyph, whose procedure the interpreter plays into the
+    /// device's other calls just after: handed over for its text, not
+    /// drawn.
+    Played,
 }
 
 /// One glyph shown, whole.
@@ -245,4 +254,7 @@ pub struct Glyph<'a> {
     /// The colour and line it is stroked with, if its render mode
     /// strokes.
     pub stroke: Option<(Rgba, Line<'a>)>,
+    /// Whether its outline joins the text object's clip (render modes 4
+    /// to 7), which `push_text_clip` pushes at its end.
+    pub clip: bool,
 }

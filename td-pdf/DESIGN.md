@@ -302,9 +302,11 @@ as the lexer charges any (§2).
 The device is given each primitive whole: `fill` (a path, its rule,
 the current transform and an RGBA colour), `stroke` (a path; its
 `Line`, the width, cap, join, miter limit, dash and phase in the space
-the transform maps from; the transform; the colour), `push_clip` and
-`pop_clip`. Paths are `Segment`s: move, line, cubic curve and close;
-`re` is a move, three lines and a close; a rectangle whose corners are
+the transform maps from; the transform; the colour), `push_clip`,
+`pop_clip`, `image` (§6.3), and `glyph`, `push_text_clip` and
+`advance` (§6.4). Paths are `Segment`s: move, line, cubic curve and
+close; `re` is a move, three lines and a close; a rectangle whose
+corners are
 not finite is no rectangle. A closed subpath closed again is unchanged,
 and a segment after a close begins a new subpath at the closed one's
 start (ISO 32000-2 §8.5.2.1). A path with nothing past its moves is
@@ -556,15 +558,56 @@ stroke by the render mode: fill (0, 4), stroke (1, 5), both (2, 6),
 neither (3, 7), each with the state's colour and alpha, a stroke with
 the state's `Line` in user space as a path's is, and a paint of `/None`
 colorants none. A glyph with neither is still handed over, for its
-text, as an OCR layer's is. The clipping modes (4 to 7) are drawn as
-their painting part and reported `Missing::TEXT` until the clip is
-kept (§8.2). An empty string reports nothing.
+text, as an OCR layer's is. An empty string reports nothing.
+
+A glyph in a clipping mode (4 to 7) carries `clip`: its outline joins
+the text object's clip, which `Device::push_text_clip` pushes at `ET`
+as one clip scope, counted among the state's clips and popped by `Q`
+or the stream's end as any clip is (ISO 32000-2 §9.3.6). The clip is
+pending once a glyph has been handed over with `clip`, so a text object
+that hands none (nothing shown, or no glyph placeable) pushes nothing;
+one left open is closed where the next `BT` begins or its stream ends;
+`BT` or `ET` with operands is skipped and closes nothing. The device
+keeps one pending clip: a glyph in a clipping mode shown while another
+stream's text object holds it (a form's or a Type 3 glyph's, inside an
+open text object) cannot join it, and is drawn as its painting part
+and reported `Missing::TEXT`.
+
+**Type 3 fonts.** A `Type3` font's `/FontMatrix` (six finite numbers,
+else the font is one this reader does not show) maps glyph space to
+text space. Each code's name comes from its `/Encoding`'s
+`/Differences`, else the base encoding (a name, or the dictionary's
+`/BaseEncoding`, of the three Latin ones; another makes the font
+approximate), and names its procedure in `/CharProcs` (a name past 128
+bytes names none) and its text, unless `/ToUnicode` says it; a later
+name replaces both. `/Widths` from `/FirstChar` to `/LastChar`,
+through the matrix's first column (its `a`, as readers place a
+horizontal glyph), else `/FontDescriptor`'s `/MissingWidth` through
+it, place it. Each code is handed to the device as
+`GlyphSource::Played`, for its text, with no paint; then, unless the
+mode is invisible (3, 7), its procedure is played as a form is, a
+level deeper within `MAX_FORM_DEPTH` (past it, `Missing::RESOURCE`,
+which ends a glyph that shows itself): in a saved state, the current
+transform the font matrix, then the glyph's `em`, then the CTM (a
+glyph whose `em` or transform would not be finite is not played,
+`Missing::TEXT`); with the font's `/Resources`, else those it is shown
+with; and with its own text and line matrices, starting at the
+identity, the caller's again after it. A procedure whose first keyword
+(an inline image or a compatibility section counting) is `d1` is
+uncoloured (§9.6.4): a stencil in the colour it is shown with, its
+stroke colour and alpha set to its fill's, and colour operators and
+`sh` in it, in what it plays and in glyphs it shows, ignored. Images a
+`d1` glyph draws are drawn as they are, though §9.6.4 allows it only
+masks. A procedure that does not decode is `Missing::TEXT`, as is a
+Type 3 string in a clipping mode, whose glyphs have no outline to clip
+by, or in an approximate font. The string's bytes are held apart while
+its glyphs play, so a glyph may show text of its own.
 
 **Simple fonts.** `Type1`, `MMType1` and `TrueType` font dictionaries
 are read once a page, the first time `Tf` or `gs` names one (by the
 value it resolves to, so names for one font are one font), at most
 `MAX_FONTS` a page (one past it is `Missing::BOUND`, its text not
-shown); `Type3` fonts, Type0 fonts below that cannot be read, and what
+shown); Type0 fonts below that cannot be read, and what
 is not a font are read once as fonts this reader does not show, whose
 strings are `Missing::TEXT`, as a string shown with no font is.
 
@@ -666,9 +709,9 @@ The CID font's `CIDFontType2` `FontFile2` is read through td-font,
 each CID drawn by glyph `/CIDToGIDMap` names (the identity by default
 or `/Identity`, else a stream of two bytes a CID, a CID past it glyph
 0; any other value, or a stream that cannot be read, leaves the font
-drawn by the face, approximately). Any other CID font (`CIDFontType0`, with CFF §8.7
-brings, or none embedded) is drawn by the face its name and flags
-choose, by its `/ToUnicode` text's first character, approximately. A
+drawn by the face, approximately). Any other CID font
+(`CIDFontType0`, with CFF §8.7 brings, or none embedded) is drawn by
+the face its name and flags choose, by its `/ToUnicode` text's first character, approximately. A
 CID is placed by `/W` (`c [w ...]`, or `c_first c_last w`), else `/DW`
 (1000). In a vertical font, by `/W2` (`c [w1y vx vy ...]` or a range),
 else `/DW2` (`[880 -1000]`: `vy`, `w1y`) with `vx` half the CID's width:
@@ -768,9 +811,9 @@ go-to action, or a URI action's bytes (§1).
 
 ### 8.2 Text and fonts
 
-Built: §6.4, simple and composite fonts with embedded TrueType
-programs or drawn by a substitute face. What follows is what text
-gains, in the commits §8.7 lists.
+Built: §6.4, simple, composite and Type 3 fonts and clipping text, by
+an embedded TrueType program or a substitute face. What follows is
+what text gains, in the commits §8.7 lists.
 
 The viewer draws a glyph's outline as a path under its `em` and
 current transform (`Rasterizer::fill` and `stroke`), not through
@@ -784,8 +827,6 @@ storage charged to a caller's budget comes with the viewer
 
 **Fonts.**
 
-- `Type3` glyphs are content streams the interpreter plays itself,
-  within `MAX_FORM_DEPTH`.
 - `FontFile3` programs (`/Subtype` `Type1C`, `CIDFontType0C` or
   `OpenType`, the last carrying either `glyf` or a `CFF ` table) with
   CFF, and `FontFile` Type 1 later (§8.7), each handed over by kind
@@ -796,7 +837,6 @@ storage charged to a caller's budget comes with the viewer
   mathematical and dingbat ones, found by Unicode in the substitute
   face, whose cmap is by Unicode; the glyph-name table gains their
   names, and MacExpertEncoding comes beside the three Latin ones.
-- The clipping render modes' glyphs join one clip scope at `ET`.
 - A marked-content `/ActualText` (`BDC` ... `EMC`) replaces the text of
   the glyphs inside it.
 
@@ -1010,10 +1050,9 @@ Each a reviewed commit that passes on its own:
 2. Interpreter, colour, images, TrueType text, standard-font
    substitution; the device trait and golden-image tests of a reference
    painter. Built so far: the core (§6.1), colour and functions (§6.2),
-   images (§6.3), simple and composite fonts (§6.4). Then, each its
-   own commit: Type 3 fonts, the clipping text modes,
-   `/ActualText` and the symbol encodings; transparency, shadings,
-   patterns and annotations.
+   images (§6.3), simple, composite and Type 3 fonts and clipping text
+   (§6.4). Then, each its own commit: `/ActualText` and the symbol
+   encodings; transparency, shadings, patterns and annotations.
 3. td-pdf-view, run on a host as `td-pdf-view FILE`.
 4. CFF fonts.
 5. The host route (§8.5): the companion install, `TD_PDF_VIEWER`, the
@@ -1188,10 +1227,29 @@ only on a held one-byte 32, and no text outside the codespace;
 inverted codespaces, and partial matches over two- and four-byte
 ranges; names in a `bfrange` array, and a simple font's wide range
 passed over; an embedded vertical CMap with `/W2` ranges, `/DW2`,
-character spacing and `Tz`; every seventh byte of budget
-and every 1009th unit of work short of a page of text refused by name,
-and every 101st for composite fonts; and a thousand mutated programs
-and CMaps, and as many embedded and `/ToUnicode` CMaps.
+character spacing and `Tz`; Type 3 glyphs played through the font
+matrix and placed by their widths, `d1` taking the fill colour and `d0`
+keeping its own, a glyph's own text matrix kept to it, invisible
+glyphs not played, a font showing itself ended at the depth bound,
+and a Type 3 string in a clipping mode reported; clipping text pushed
+at `ET` and popped by `Q`, a text object left open closed by the next
+or its stream's end, one showing nothing pushing nothing, and a fill
+clipped to a glyph in the painter; clipping text inside another
+stream's open text object drawn unclipped and reported, `1 ET` and
+an unplaceable glyph pushing nothing, Type 3 named and base encodings
+and a later name replacing an earlier, a seven-number matrix refused,
+a glyph taking the resources it is shown with, a `d1` glyph's strokes
+and the glyphs it shows in its fill colour and `d1` after a colour
+ignored, and a device refusing each call of a page of clipping text
+and Type 3 glyphs leaving every clip balanced; `d1` not first after an
+inline image or a compatibility section, a `d1` glyph's `sh` ignored, an
+unknown Type 3 base encoding reported, `/MissingWidth` placing a Type
+3 code, and an unplaceable Type 3 glyph reported; every seventh byte of
+budget and every 1009th unit of work short of a page of text refused
+by name, and every 101st for composite fonts and 97th for Type 3; and
+a thousand
+mutated programs and CMaps, as many embedded and `/ToUnicode` CMaps,
+and as many Type 3 procedures, every clip balanced.
 `tests/confinement.rs` holds the sources to `no_std` and no `unsafe`,
 the manifest to its six siblings, and the bounds to this document's
 table.

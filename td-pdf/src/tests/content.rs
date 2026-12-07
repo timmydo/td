@@ -42,6 +42,7 @@ pub(super) enum Call {
     Image(usize, usize, Vec<u8>, Matrix),
     Glyph(Shown),
     Pop,
+    TextClip,
 }
 
 /// One glyph as the device was handed it.
@@ -55,12 +56,14 @@ pub(super) struct Shown {
     pub(super) fill: Option<Rgba>,
     /// The stroke's colour and width.
     pub(super) stroke: Option<(Rgba, f64)>,
+    pub(super) clip: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Source {
     TrueType(u16),
     Face(Face, Option<char>),
+    Played,
 }
 
 impl Shown {
@@ -69,12 +72,14 @@ impl Shown {
             source: match glyph.source {
                 GlyphSource::TrueType { glyph, .. } => Source::TrueType(glyph),
                 GlyphSource::Face { face, scalar } => Source::Face(face, scalar),
+                GlyphSource::Played => Source::Played,
             },
             text: glyph.text.to_string(),
             em: glyph.em,
             ctm: glyph.ctm,
             fill: glyph.fill,
             stroke: glyph.stroke.map(|(c, line)| (c, line.width)),
+            clip: glyph.clip,
         }
     }
 }
@@ -95,6 +100,10 @@ pub(super) struct Recorder {
 }
 
 impl Device for Recorder {
+    fn push_text_clip(&mut self) -> Result<(), Error> {
+        self.calls.push(Call::TextClip);
+        Ok(())
+    }
     fn glyph(&mut self, glyph: &Glyph<'_>) -> Result<(), Error> {
         self.calls.push(Call::Glyph(Shown::of(glyph)));
         Ok(())
@@ -158,11 +167,11 @@ pub(super) fn record(data: &[u8]) -> (Vec<Call>, Missing) {
 }
 
 /// Every push has its pop, and none comes before its push.
-fn balanced(calls: &[Call]) -> bool {
+pub(super) fn balanced(calls: &[Call]) -> bool {
     let mut open = 0usize;
     for call in calls {
         match call {
-            Call::Push(..) => open += 1,
+            Call::Push(..) | Call::TextClip => open += 1,
             Call::Pop => match open.checked_sub(1) {
                 Some(n) => open = n,
                 None => return false,
@@ -262,6 +271,8 @@ pub(super) struct Painter {
     size: usize,
     pixels: Vec<char>,
     clips: Vec<Vec<bool>>,
+    /// The em boxes of glyphs handed with `clip`, in device space.
+    text_clip: Vec<Vec<Segment>>,
 }
 
 impl Painter {
@@ -270,6 +281,7 @@ impl Painter {
             size,
             pixels: vec!['.'; size * size],
             clips: Vec::new(),
+            text_clip: Vec::new(),
         }
     }
 
@@ -315,20 +327,35 @@ impl Painter {
 
 impl Device for Painter {
     /// A glyph fills its em box's lower half, the size of a lowercase
-    /// letter, where its mode fills.
+    /// letter, where its mode fills, and joins the text clip with it
+    /// where its mode clips.
     fn glyph(&mut self, glyph: &Glyph<'_>) -> Result<(), Error> {
+        let m = glyph.em.then(&glyph.ctm);
+        let corners = [(0.0, 0.0), (0.5, 0.0), (0.5, 0.5), (0.0, 0.5)];
+        let path: Vec<Segment> = corners
+            .iter()
+            .enumerate()
+            .map(|(i, &(x, y))| {
+                let (x, y) = m.apply(x, y);
+                if i == 0 {
+                    Segment::Move(x, y)
+                } else {
+                    Segment::Line(x, y)
+                }
+            })
+            .chain([Segment::Close])
+            .collect();
         if let Some(colour) = glyph.fill {
-            let m = glyph.em.then(&glyph.ctm);
-            let path = [
-                Segment::Move(0.0, 0.0),
-                Segment::Line(0.5, 0.0),
-                Segment::Line(0.5, 0.5),
-                Segment::Line(0.0, 0.5),
-                Segment::Close,
-            ];
-            self.fill(&path, FillRule::NonZero, &m, colour)?;
+            self.fill(&path, FillRule::NonZero, &Matrix::IDENTITY, colour)?;
+        }
+        if glyph.clip {
+            self.text_clip.push(path);
         }
         Ok(())
+    }
+    fn push_text_clip(&mut self) -> Result<(), Error> {
+        let path: Vec<Segment> = self.text_clip.drain(..).flatten().collect();
+        self.push_clip(&path, FillRule::NonZero, &Matrix::IDENTITY)
     }
     fn advance(&mut self, face: Face, scalar: char) -> f64 {
         half_em(face, scalar)
@@ -401,7 +428,12 @@ impl Device for Painter {
 }
 
 /// The page drawn by the reference painter at one pixel a point.
-fn picture(size: u32, content: &str, resources: &str, extra: &[(u32, &str)]) -> (String, Missing) {
+pub(super) fn picture(
+    size: u32,
+    content: &str,
+    resources: &str,
+    extra: &[(u32, &str)],
+) -> (String, Missing) {
     let data = page(size, content.as_bytes(), resources, extra);
     let mut painter = Painter::new(size as usize);
     let missing = draw(&data, &mut painter).unwrap();
@@ -410,7 +442,7 @@ fn picture(size: u32, content: &str, resources: &str, extra: &[(u32, &str)]) -> 
 }
 
 /// A picture written as an indented block, one row a line.
-fn golden(block: &str) -> String {
+pub(super) fn golden(block: &str) -> String {
     block
         .lines()
         .map(str::trim)
@@ -888,6 +920,10 @@ impl Refusing {
 }
 
 impl Device for Refusing {
+    fn push_text_clip(&mut self) -> Result<(), Error> {
+        self.turn()?;
+        self.inner.push_text_clip()
+    }
     fn glyph(&mut self, glyph: &Glyph<'_>) -> Result<(), Error> {
         self.turn()?;
         self.inner.glyph(glyph)
@@ -1077,6 +1113,9 @@ struct Cancelling<'c> {
 }
 
 impl Device for Cancelling<'_> {
+    fn push_text_clip(&mut self) -> Result<(), Error> {
+        self.inner.push_text_clip()
+    }
     fn glyph(&mut self, glyph: &Glyph<'_>) -> Result<(), Error> {
         self.inner.glyph(glyph)
     }
@@ -1325,4 +1364,28 @@ fn broken_operands_before_bi_or_ex_leave_them_their_effect() {
     assert!(missing.contains(Missing::OPERATOR));
     let (_, missing) = record(&page(8, b"BX xyz EX", "", &[]));
     assert!(missing.is_none());
+}
+
+/// Refuses each of the page's device calls in turn: each refusal stops
+/// the page with every clip it pushed popped.
+pub(super) fn every_refusal_leaves_clips_balanced(data: &[u8]) {
+    let (all, _) = record(data);
+    for (fail, call) in all.iter().enumerate() {
+        let mut device = Refusing {
+            inner: Recorder::default(),
+            fail,
+            seen: 0,
+        };
+        assert_eq!(
+            draw(data, &mut device),
+            Err(Error::Resources),
+            "call {fail}"
+        );
+        assert!(
+            balanced(&device.inner.calls),
+            "call {fail} ({:?}): {:?}",
+            call,
+            device.inner.calls
+        );
+    }
 }

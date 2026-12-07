@@ -374,7 +374,7 @@ fn ids(shown: &[Shown]) -> Vec<u16> {
         .iter()
         .map(|s| match s.source {
             Source::TrueType(id) => id,
-            Source::Face(..) => panic!("{s:?} drawn by a face"),
+            Source::Face(..) | Source::Played => panic!("{s:?} not drawn by a program"),
         })
         .collect()
 }
@@ -443,18 +443,19 @@ fn render_modes_fill_stroke_and_hide() {
         (None, None, "C")
     );
     assert_eq!((shown[3].fill, shown[3].stroke), (None, None));
-    // The clipping modes are drawn as their painting part, and reported
-    // until the clip is kept.
+    // The clipping modes are drawn as their painting part, each glyph
+    // joining the clip.
     let (shown, missing) = show(HELVETICA, "BT /F1 10 Tf 4 Tr (A) Tj 7 Tr (B) Tj ET");
-    assert_eq!(missing, Missing::TEXT);
+    assert_eq!(missing, Missing::NONE);
     assert_eq!((shown[0].fill, shown[1].fill), (Some(black), None));
+    assert!(shown[0].clip && shown[1].clip);
 }
 
 #[test]
 fn fonts_this_reader_does_not_show_are_reported() {
     for font in [
         "<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H >>",
-        "<< /Type /Font /Subtype /Type3 /FontMatrix [0.001 0 0 0.001 0 0] >>",
+        "<< /Type /Font /Subtype /Type3 /FontMatrix [0.001 0 0] >>",
         "(not a font)",
     ] {
         let (shown, missing) = show(font, "BT /F1 10 Tf (A) Tj ET");
@@ -1399,4 +1400,506 @@ fn wide_array_ranges_and_unexpected_maps_are_not_taken() {
     );
     assert_eq!(missing, Missing::TEXT);
     assert_eq!(shown[0].source, Source::Face(Face::Sans, None));
+}
+
+/// A Type 3 font whose `/a` (code 65) is `proc`, 600 units wide, in
+/// thousandths of its glyph space; with `more` in its dictionary.
+fn type3_font(more: &str) -> String {
+    format!(
+        "<< /Type /Font /Subtype /Type3 /FontMatrix [0.001 0 0 0.001 0 0] /FontBBox [0 0 1000 1000] \
+         /CharProcs << /a 6 0 R >> /Encoding << /Differences [65 /a] >> /FirstChar 65 /LastChar 65 \
+         /Widths [600] {more} >>"
+    )
+}
+
+fn type3(proc: &str, content: &str) -> (Vec<Call>, Missing) {
+    let stream = format!("stream:|{proc}");
+    let data = page(
+        100,
+        content.as_bytes(),
+        "/Font << /F1 5 0 R >>",
+        &[(5, &type3_font("")), (6, &stream)],
+    );
+    record(&data)
+}
+
+#[test]
+fn type3_glyphs_are_played_in_glyph_space() {
+    let (calls, missing) = type3(
+        "600 0 d0 0 0 500 500 re f",
+        "1 0 0 rg BT /F1 10 Tf 1 0 0 1 20 30 Tm (AA) Tj ET",
+    );
+    assert_eq!(missing, Missing::NONE);
+    let red = Rgba {
+        r: 1.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    let glyph = |x: f64| Matrix {
+        a: 0.01,
+        b: 0.0,
+        c: 0.0,
+        d: 0.01,
+        e: x,
+        f: 30.0,
+    };
+    let fills: Vec<(Matrix, Rgba)> = calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Fill(_, _, m, colour) => Some((*m, *colour)),
+            _ => None,
+        })
+        .collect();
+    // Each glyph's square through the font matrix, the size and the text
+    // matrix; the second 600 thousandths of 10 on.
+    assert_eq!(fills, [(glyph(20.0), red), (glyph(26.0), red)]);
+    let shown = glyphs(&calls);
+    assert_eq!(shown[0].source, Source::Played);
+    assert_eq!(texts(&shown), "aa");
+}
+
+#[test]
+fn an_uncoloured_type3_glyph_takes_the_fill_colour() {
+    let red = Rgba {
+        r: 1.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    let green = Rgba {
+        r: 0.0,
+        g: 1.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    let colour = |proc: &str| {
+        let (calls, _) = type3(proc, "1 0 0 rg BT /F1 10 Tf (A) Tj ET 0 0 1 1 re f");
+        calls
+            .iter()
+            .filter_map(|c| match c {
+                Call::Fill(_, _, _, colour) => Some(*colour),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // d1 ignores the glyph's own colour; d0 keeps it; neither leaks out.
+    assert_eq!(
+        colour("600 0 0 0 500 500 d1 0 1 0 rg 0 0 1 1 re f"),
+        [red, red]
+    );
+    assert_eq!(colour("600 0 d0 0 1 0 rg 0 0 1 1 re f"), [green, red]);
+}
+
+#[test]
+fn a_type3_glyph_keeps_the_text_state_and_its_own_depth() {
+    // A glyph that moves its own text matrix leaves the caller's.
+    let (calls, _) = type3(
+        "600 0 d0 BT 100 100 Td ET 0 0 1 1 re f",
+        "BT /F1 10 Tf (AA) Tj ET",
+    );
+    let xs: Vec<f64> = glyphs(&calls).iter().map(|s| s.em.e).collect();
+    assert_eq!(xs, [0.0, 6.0]);
+    // Invisible text plays nothing, but is handed over.
+    let (calls, _) = type3("600 0 d0 0 0 1 1 re f", "BT /F1 10 Tf 3 Tr (A) Tj ET");
+    assert!(!calls.iter().any(|c| matches!(c, Call::Fill(..))));
+    assert_eq!(glyphs(&calls).len(), 1);
+    // A glyph showing itself ends at the depth bound.
+    let stream = "stream:|600 0 d0 BT /T 1 Tf (A) Tj ET 0 0 1 1 re f";
+    let font = type3_font("/Resources << /Font << /T 5 0 R >> >>");
+    let data = page(
+        100,
+        b"BT /F1 10 Tf (A) Tj ET",
+        "/Font << /F1 5 0 R >>",
+        &[(5, &font), (6, stream)],
+    );
+    let (calls, missing) = record(&data);
+    assert!(missing.contains(Missing::RESOURCE));
+    let fills = calls.iter().filter(|c| matches!(c, Call::Fill(..))).count();
+    assert_eq!(fills, crate::MAX_FORM_DEPTH);
+    // A Type 3 glyph has no outline to clip by.
+    let (_, missing) = type3("600 0 d0", "BT /F1 10 Tf 7 Tr (A) Tj ET");
+    assert_eq!(missing, Missing::TEXT);
+}
+
+#[test]
+fn clipping_text_is_pushed_at_et_and_popped_as_any_clip() {
+    let (calls, missing) = show(HELVETICA, "q BT /F1 10 Tf 7 Tr (A) Tj ET Q");
+    assert_eq!(missing, Missing::NONE);
+    let resources = format!("/Font << /F1 {HELVETICA} >>");
+    let data = page(100, b"q BT /F1 10 Tf 7 Tr (A) Tj ET Q", &resources, &[]);
+    let (calls_all, _) = record(&data);
+    let kinds: Vec<&str> = calls_all
+        .iter()
+        .map(|c| match c {
+            Call::Glyph(_) => "glyph",
+            Call::TextClip => "clip",
+            Call::Pop => "pop",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(kinds, ["glyph", "clip", "pop"]);
+    assert_eq!(calls.len(), 1);
+    // A text object left open is closed where the next begins and where
+    // its stream ends; every clip is popped.
+    for content in [
+        "BT /F1 10 Tf 7 Tr (A) Tj BT ET",
+        "BT /F1 10 Tf 7 Tr (A) Tj",
+        "q BT /F1 10 Tf 4 Tr (A) Tj",
+    ] {
+        let data = page(100, content.as_bytes(), &resources, &[]);
+        let (calls, _) = record(&data);
+        assert!(super::content::balanced(&calls), "{content}");
+        assert_eq!(
+            calls.iter().filter(|c| matches!(c, Call::TextClip)).count(),
+            1,
+            "{content}"
+        );
+    }
+    // A text object showing nothing in a clipping mode pushes nothing.
+    let data = page(100, b"BT /F1 10 Tf 7 Tr () Tj ET", &resources, &[]);
+    let (calls, _) = record(&data);
+    assert!(!calls.iter().any(|c| matches!(c, Call::TextClip)));
+    // The painter: a fill clipped to the glyph's (lower half) em box.
+    let (picture, _) = super::content::picture(
+        8,
+        "BT /F1 8 Tf 7 Tr (A) Tj ET 0 0 8 8 re f",
+        &resources,
+        &[],
+    );
+    assert_eq!(
+        picture,
+        super::content::golden(
+            "
+            ........
+            ........
+            ........
+            ........
+            ####....
+            ####....
+            ####....
+            ####....
+            "
+        )
+    );
+}
+
+#[test]
+fn budget_work_and_mutation_hold_type3_fonts() {
+    const PROC: &str = "600 0 0 0 500 500 d1 0 1 0 rg q 0 0 500 500 re W n BT /F1 1 Tf (A) Tj ET Q";
+    let page_of = |proc: &[u8]| {
+        let font = type3_font("/Resources << /Font << /F1 5 0 R >> >>");
+        doc(
+            b"BT /F1 10 Tf 7 Tr (A) Tj 0 Tr (AA) Tj ET",
+            "/Font << /F1 5 0 R >>",
+            &[(5, &font, None), (6, "", Some(proc))],
+        )
+    };
+    let data = page_of(PROC.as_bytes());
+    let mut doc = open(&data).unwrap();
+    let page = doc.page(0).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut bytes = 1;
+    loop {
+        let Ok(budget) = Budget::new(bytes) else {
+            bytes += 1;
+            continue;
+        };
+        let mut recorder = super::content::Recorder::default();
+        match doc.draw_page(&page, &mut recorder, &budget, 1 << 20, &mut effort(&cancel)) {
+            Ok(_) => {
+                assert!(super::content::balanced(&recorder.calls));
+                break;
+            }
+            Err(e) => assert_eq!(e, Error::Resources, "at {bytes}"),
+        }
+        assert!(super::content::balanced(&recorder.calls), "at {bytes}");
+        bytes += 7;
+    }
+    let mut work = 0;
+    loop {
+        let mut recorder = super::content::Recorder::default();
+        match doc.draw_page(
+            &page,
+            &mut recorder,
+            &scratch(),
+            1 << 20,
+            &mut Effort::new(work, &cancel),
+        ) {
+            Ok(_) => break,
+            Err(e) => assert_eq!(e, Error::Work, "at {work}"),
+        }
+        assert!(super::content::balanced(&recorder.calls), "at {work}");
+        work += 97;
+    }
+    let mut seed = 0x2545_f491u64;
+    let table = b"[]()<>/ 0123456789qQBTEfdWnTjr";
+    for _ in 0..1000 {
+        let mut proc = PROC.as_bytes().to_vec();
+        for _ in 0..3 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let at = (seed % proc.len() as u64) as usize;
+            proc[at] = table[(seed >> 32) as usize % table.len()];
+        }
+        let data = page_of(&proc);
+        let mut doc = open(&data).unwrap();
+        let page = doc.page(0).unwrap();
+        let mut recorder = super::content::Recorder::default();
+        doc.draw_page(
+            &page,
+            &mut recorder,
+            &scratch(),
+            1 << 20,
+            &mut effort(&cancel),
+        )
+        .unwrap();
+        assert!(super::content::balanced(&recorder.calls));
+    }
+}
+
+#[test]
+fn clipping_text_inside_another_streams_text_object_is_reported_unclipped() {
+    let resources = format!("/Font << /F1 {HELVETICA} >> /XObject << /X 5 0 R >>");
+    let data = page(
+        100,
+        b"BT /F1 10 Tf 7 Tr (A) Tj /X Do ET",
+        &resources,
+        &[(5, "stream:/Type /XObject /Subtype /Form /BBox [0 0 9 9]|BT /F1 1 Tf 7 Tr (B) Tj ET 0 0 1 1 re f")],
+    );
+    let (calls, missing) = record(&data);
+    let shown = glyphs(&calls);
+    assert_eq!((shown[0].clip, shown[1].clip), (true, false));
+    assert!(missing.contains(Missing::TEXT));
+    assert_eq!(
+        calls.iter().filter(|c| matches!(c, Call::TextClip)).count(),
+        1
+    );
+    assert!(super::content::balanced(&calls));
+}
+
+#[test]
+fn malformed_text_operators_and_unplaceable_glyphs_push_no_clip() {
+    let resources = format!("/Font << /F1 {HELVETICA} >>");
+    // `1 ET` is skipped: the clip is pushed at the real ET, after the fill.
+    let data = page(
+        100,
+        b"BT /F1 10 Tf 7 Tr (A) Tj 1 ET 0 0 1 1 re f ET",
+        &resources,
+        &[],
+    );
+    let (calls, _) = record(&data);
+    let order: Vec<bool> = calls
+        .iter()
+        .filter(|c| matches!(c, Call::Fill(..) | Call::TextClip))
+        .map(|c| matches!(c, Call::TextClip))
+        .collect();
+    assert_eq!(order, [false, true]);
+    // A glyph past binary64 is not handed over, and joins no clip.
+    let nines = "9".repeat(320);
+    let huge = format!("BT /F1 {nines}.0 Tf {nines}.0 Tz 7 Tr (A) Tj ET");
+    let data = page(100, huge.as_bytes(), &resources, &[]);
+    let (calls, _) = record(&data);
+    assert!(!calls
+        .iter()
+        .any(|c| matches!(c, Call::TextClip | Call::Glyph(_))));
+}
+
+#[test]
+fn type3_encodings_name_and_override_each_code() {
+    let procs = "/CharProcs << /A 6 0 R /x 7 0 R /g1 8 0 R >>";
+    let font = |encoding: &str, more: &str| {
+        format!(
+            "<< /Type /Font /Subtype /Type3 /FontMatrix [0.001 0 0 0.001 0 0] {procs} \
+             /Encoding {encoding} /FirstChar 65 /LastChar 66 /Widths [500 500] {more} >>"
+        )
+    };
+    let run = |font: &str, content: &str, resources: &str| {
+        let res = format!("/Font << /F1 5 0 R >> {resources}");
+        let data = page(
+            100,
+            content.as_bytes(),
+            &res,
+            &[
+                (5, font),
+                (6, "stream:|500 0 d0 0 0 1 1 re f"),
+                (7, "stream:|500 0 d0 0 0 2 2 re f"),
+                (8, "stream:/Filter /Unknown|x"),
+                (9, "stream:|1 beginbfchar <41> <0051> endbfchar"),
+            ],
+        );
+        record(&data)
+    };
+    let fill_count = |calls: &[Call]| calls.iter().filter(|c| matches!(c, Call::Fill(..))).count();
+    // A named encoding.
+    let (calls, missing) = run(&font("/StandardEncoding", ""), "BT /F1 10 Tf (A) Tj ET", "");
+    assert_eq!((fill_count(&calls), missing), (1, Missing::NONE));
+    assert_eq!(texts(&glyphs(&calls)), "A");
+    // A base encoding with differences: A by the base, B named x.
+    let (calls, _) = run(
+        &font(
+            "<< /BaseEncoding /WinAnsiEncoding /Differences [66 /x] >>",
+            "",
+        ),
+        "BT /F1 10 Tf (AB) Tj ET",
+        "",
+    );
+    assert_eq!(fill_count(&calls), 2);
+    assert_eq!(texts(&glyphs(&calls)), "Ax");
+    // A later name replaces text and procedure: g1 has no character, and
+    // its procedure does not decode.
+    let (calls, missing) = run(
+        &font("<< /Differences [65 /A 65 /g1] >>", ""),
+        "BT /F1 10 Tf (A) Tj ET",
+        "",
+    );
+    assert_eq!(
+        (fill_count(&calls), texts(&glyphs(&calls))),
+        (0, String::new())
+    );
+    assert_eq!(missing, Missing::TEXT);
+    // /ToUnicode overrides the name's text.
+    let (calls, _) = run(
+        &font("<< /Differences [65 /A] >>", "/ToUnicode 9 0 R"),
+        "BT /F1 10 Tf (A) Tj ET",
+        "",
+    );
+    assert_eq!(texts(&glyphs(&calls)), "Q");
+    // A matrix of seven numbers is no matrix.
+    let seven = font("/StandardEncoding", "").replace("0.001 0 0]", "0.001 0 0 0]");
+    let (calls, missing) = run(&seven, "BT /F1 10 Tf (A) Tj ET", "");
+    assert!(glyphs(&calls).is_empty());
+    assert_eq!(missing, Missing::TEXT);
+    // Without its own resources, a glyph takes those it is shown with.
+    let data = page(
+        100,
+        b"BT /F1 10 Tf (A) Tj ET",
+        "/Font << /F1 5 0 R >> /ExtGState << /G << /ca 0.5 >> >>",
+        &[
+            (5, &font("/StandardEncoding", "")),
+            (6, "stream:|500 0 d0 /G gs 0 0 1 1 re f"),
+        ],
+    );
+    let (calls, missing) = record(&data);
+    assert_eq!(missing, Missing::NONE);
+    assert!(calls
+        .iter()
+        .any(|c| matches!(c, Call::Fill(_, _, _, colour) if colour.a == 0.5)));
+}
+
+#[test]
+fn an_uncoloured_glyph_strokes_and_nests_in_its_fill_colour() {
+    let red = Rgba {
+        r: 1.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    let green = Rgba {
+        r: 0.0,
+        g: 1.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    let paints = |proc: &str, more: &[(u32, &str)]| {
+        let font = type3_font("/Resources << /Font << /F1 5 0 R >> >>");
+        let stream = format!("stream:|{proc}");
+        let mut extra: Vec<(u32, &str)> = vec![(5, &font), (6, &stream)];
+        extra.extend_from_slice(more);
+        let data = page(
+            100,
+            b"1 0 0 rg BT /F1 10 Tf (A) Tj ET",
+            "/Font << /F1 5 0 R >>",
+            &extra,
+        );
+        let (calls, _) = record(&data);
+        calls
+            .iter()
+            .filter_map(|c| match c {
+                Call::Fill(_, _, _, colour) | Call::Stroke(_, _, _, _, colour) => Some(*colour),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // Its strokes in the fill colour.
+    assert_eq!(paints("600 0 0 0 500 500 d1 0 0 1 1 re S", &[]), [red]);
+    // d1 only as the first operator: not after a colour.
+    assert_eq!(
+        paints("0 1 0 rg 600 0 0 0 500 500 d1 0 0 1 1 re f", &[]),
+        [green]
+    );
+    // A glyph it shows keeps its colour, whatever that glyph says.
+    let nested = "600 0 0 0 500 500 d1 BT /F1 1 Tf 1 Tr (A) Tj ET";
+    let colours = paints(nested, &[]);
+    assert!(colours.iter().all(|&c| c == red), "{colours:?}");
+}
+
+#[test]
+fn a_refusing_device_leaves_text_clips_balanced() {
+    let font = type3_font("");
+    let resources = format!("/Font << /F1 {HELVETICA} /T 5 0 R >>");
+    let data = page(
+        100,
+        b"q BT /F1 10 Tf 7 Tr (AB) Tj ET 0 0 1 1 re f Q q BT /T 10 Tf (A) Tj 4 Tr /F1 10 Tf (C) Tj ET Q",
+        &resources,
+        &[
+            (5, &font),
+            (6, "stream:|600 0 d0 q 0 0 9 9 re W n 0 0 1 1 re f Q"),
+        ],
+    );
+    super::content::every_refusal_leaves_clips_balanced(&data);
+}
+
+#[test]
+fn d1_counts_after_any_operator_and_type3_gaps_are_reported() {
+    let green = Rgba {
+        r: 0.0,
+        g: 1.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    // An inline image or a compatibility section before d1: d1 is not
+    // first, and the glyph keeps its own colour.
+    for proc in [
+        "BI /W 1 /H 1 /BPC 1 /IM true ID x EI 600 0 0 0 500 500 d1 0 1 0 rg 0 0 1 1 re f",
+        "BX EX 600 0 0 0 500 500 d1 0 1 0 rg 0 0 1 1 re f",
+    ] {
+        let (calls, _) = type3(proc, "1 0 0 rg BT /F1 10 Tf (A) Tj ET");
+        let fills: Vec<Rgba> = calls
+            .iter()
+            .filter_map(|c| match c {
+                Call::Fill(_, _, _, colour) => Some(*colour),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills, [green], "{proc}");
+    }
+
+    // A d1 glyph's own shading is ignored, not reported.
+    let (_, missing) = type3("600 0 0 0 500 500 d1 /S sh", "BT /F1 10 Tf (A) Tj ET");
+    assert_eq!(missing, Missing::NONE);
+    // A base encoding this reader lacks is reported; /MissingWidth places
+    // what /Widths does not give.
+    let font = "<< /Type /Font /Subtype /Type3 /FontMatrix [0.001 0 0 0.001 0 0] \
+                /CharProcs << /a 6 0 R >> /Encoding << /BaseEncoding /MacExpertEncoding \
+                /Differences [65 /a] >> /FirstChar 65 /LastChar 65 /Widths [600] \
+                /FontDescriptor << /MissingWidth 250 >> >>";
+    let data = page(
+        100,
+        b"BT /F1 10 Tf (BA) Tj ET",
+        "/Font << /F1 5 0 R >>",
+        &[(5, font), (6, "stream:|600 0 d0")],
+    );
+    let (calls, missing) = record(&data);
+    assert_eq!(missing, Missing::TEXT);
+    let xs: Vec<f64> = glyphs(&calls).iter().map(|s| s.em.e).collect();
+    assert_eq!(xs, [0.0, 2.5]);
+    // A visible glyph that cannot be placed is reported.
+    let nines = "9".repeat(320);
+    let (_, missing) = type3(
+        "600 0 d0",
+        &format!("BT /F1 {nines}.0 Tf {nines}.0 Tz (A) Tj ET"),
+    );
+    assert_eq!(missing, Missing::TEXT);
 }

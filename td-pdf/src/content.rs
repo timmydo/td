@@ -6,13 +6,14 @@
 
 use crate::colour::{self, Space};
 use crate::device::{
-    Device, FillRule, Glyph, Image, Line, LineCap, LineJoin, Matrix, Missing, Rgba, Segment,
+    Device, FillRule, Glyph, GlyphSource, Image, Line, LineCap, LineJoin, Matrix, Missing, Rgba,
+    Segment,
 };
 use crate::function::{Context, MAX_COMPONENTS};
 use crate::image::{self, Drawn, Fill, Inline, Source};
 use crate::lex::{is_white, Lexer, Token};
 use crate::store::{decode_hex, decode_literal, decode_name, Dict, Object, Value};
-use crate::text::{self, Loaded, Unusable};
+use crate::text::{self, Loaded, Text, Unusable};
 use crate::{
     Document, Effort, Error, Page, MAX_FONTS, MAX_FORM_DEPTH, MAX_GSTATE, MAX_NESTING, MAX_OPERANDS,
 };
@@ -154,6 +155,9 @@ impl<'a> Document<'a> {
             text_matrix: Matrix::IDENTITY,
             line_matrix: Matrix::IDENTITY,
             shown: BudgetVec::new(budget)?,
+            text_clip: None,
+            in_glyph: false,
+            uncoloured: false,
         };
         let resources = run.doc.dict(page.resources, effort)?;
         let contents = run.doc.get(page.dict, b"Contents", effort)?;
@@ -190,6 +194,12 @@ struct Interpreter<'i, 'a> {
     fonts: BudgetVec<(Value, Option<Loaded<'a>>)>,
     text_matrix: Matrix,
     line_matrix: Matrix,
+    /// The depth of the stream whose text object has shown glyphs in a
+    /// clipping mode, their clip not yet pushed.
+    text_clip: Option<usize>,
+    /// Whether a Type 3 glyph is being played, and whether it said `d1`.
+    in_glyph: bool,
+    uncoloured: bool,
     /// A shown string's bytes, decoded.
     shown: BudgetVec<u8>,
 }
@@ -326,6 +336,11 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         let outer = self.base;
         self.base = self.saved.len();
         let result = self.play_tokens(bytes, resources, depth, effort);
+        // A text object the stream leaves open is closed at its end.
+        let result = result.and_then(|()| self.end_text(depth));
+        if self.text_clip == Some(depth) {
+            self.text_clip = None;
+        }
         // The stack is unwound at the end of each content stream and form;
         // an error the play met is the one returned.
         let unwound = self.unwind_to(self.base);
@@ -419,6 +434,10 @@ impl<'i, 'a> Interpreter<'i, 'a> {
 
                 Token::Keyword(b"null") => Operand::Null,
                 Token::Keyword(word) => {
+                    // Whether this is a Type 3 glyph's first operator, where
+                    // alone `d1` marks it uncoloured: any keyword, run or
+                    // not, takes it.
+                    let first_in_glyph = core::mem::take(&mut self.in_glyph);
                     // An operator inside an array: what was open is not an
                     // operand.
                     if nesting > 0 {
@@ -444,7 +463,14 @@ impl<'i, 'a> Interpreter<'i, 'a> {
                                 all: ops.as_slice(),
                                 tops: tops.get(..count).unwrap_or(&[]),
                             };
-                            let known = self.operator(word, &operands, resources, depth, effort)?;
+                            let known = self.operator(
+                                word,
+                                &operands,
+                                resources,
+                                depth,
+                                effort,
+                                first_in_glyph,
+                            )?;
                             if !known && compatibility == 0 {
                                 self.missing.add(Missing::OPERATOR);
                             }
@@ -618,6 +644,7 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         resources: Option<Dict>,
         depth: usize,
         effort: &mut Effort,
+        first_in_glyph: bool,
     ) -> Result<bool, Error> {
         let ok = match word {
             // Graphics state.
@@ -753,7 +780,14 @@ impl<'i, 'a> Interpreter<'i, 'a> {
             }
             b"W" => self.pending_clip(ops, FillRule::NonZero),
             b"W*" => self.pending_clip(ops, FillRule::EvenOdd),
-            // Colour.
+            // Colour, which an uncoloured Type 3 glyph does not set (ISO
+            // 32000-2 §9.6.4).
+            b"g" | b"G" | b"rg" | b"RG" | b"k" | b"K" | b"cs" | b"CS" | b"sc" | b"scn" | b"SC"
+            | b"SCN"
+                if self.uncoloured =>
+            {
+                true
+            }
             b"g" => self.device_colour(ops, Space::Gray, false),
             b"G" => self.device_colour(ops, Space::Gray, true),
             b"rg" => self.device_colour(ops, Space::Rgb, false),
@@ -777,12 +811,20 @@ impl<'i, 'a> Interpreter<'i, 'a> {
             // Text (§6.4).
             b"BT" => {
                 if ops.len() == 0 {
+                    // A text object left open is closed where the next
+                    // begins.
+                    self.end_text(depth)?;
                     self.text_matrix = Matrix::IDENTITY;
                     self.line_matrix = Matrix::IDENTITY;
                 }
                 ops.len() == 0
             }
-            b"ET" => ops.len() == 0,
+            b"ET" => {
+                if ops.len() == 0 {
+                    self.end_text(depth)?;
+                }
+                ops.len() == 0
+            }
             b"T*" => {
                 if ops.len() == 0 {
                     self.next_line(0.0, -self.state.text.leading);
@@ -829,7 +871,7 @@ impl<'i, 'a> Interpreter<'i, 'a> {
             },
             b"Tj" => match (ops.len(), ops.get(0)) {
                 (1, Some(Operand::String(raw, hex))) => {
-                    self.show(raw, hex, effort)?;
+                    self.show(raw, hex, depth, resources, effort)?;
                     true
                 }
                 _ => false,
@@ -837,7 +879,7 @@ impl<'i, 'a> Interpreter<'i, 'a> {
             b"'" => match (ops.len(), ops.get(0)) {
                 (1, Some(Operand::String(raw, hex))) => {
                     self.next_line(0.0, -self.state.text.leading);
-                    self.show(raw, hex, effort)?;
+                    self.show(raw, hex, depth, resources, effort)?;
                     true
                 }
                 _ => false,
@@ -847,7 +889,7 @@ impl<'i, 'a> Interpreter<'i, 'a> {
                     self.state.text.word_spacing = aw;
                     self.state.text.char_spacing = ac;
                     self.next_line(0.0, -self.state.text.leading);
-                    self.show(raw, hex, effort)?;
+                    self.show(raw, hex, depth, resources, effort)?;
                     true
                 }
                 _ => false,
@@ -864,7 +906,9 @@ impl<'i, 'a> Interpreter<'i, 'a> {
                 {
                     for entry in entries {
                         match *entry {
-                            Operand::String(raw, hex) => self.show(raw, hex, effort)?,
+                            Operand::String(raw, hex) => {
+                                self.show(raw, hex, depth, resources, effort)?
+                            }
                             Operand::Int(i) => self.adjust(i as f64),
                             Operand::Real(r) => self.adjust(r),
                             _ => {}
@@ -875,7 +919,20 @@ impl<'i, 'a> Interpreter<'i, 'a> {
                 _ => false,
             },
             b"d0" => ops.numbers::<2>().is_some(),
-            b"d1" => ops.numbers::<6>().is_some(),
+            b"d1" => {
+                let known = ops.numbers::<6>().is_some();
+                // Only a glyph's first operator: the glyph is uncoloured,
+                // a stencil in the colour it is shown with, its strokes
+                // too.
+                if known && first_in_glyph {
+                    self.uncoloured = true;
+                    self.state.stroke = self.state.fill;
+                    self.state.stroke_alpha = self.state.fill_alpha;
+                }
+                known
+            }
+            // An uncoloured glyph paints no shading of its own.
+            b"sh" if self.uncoloured => ops.name().is_some(),
             b"sh" => {
                 self.missing.add(Missing::SHADING);
                 ops.name().is_some()
@@ -970,9 +1027,180 @@ impl<'i, 'a> Interpreter<'i, 'a> {
         Ok(Some(at))
     }
 
+    /// Ends a text object of the stream at `depth`: the clip its glyphs
+    /// in a clipping mode make is pushed, to be popped as any clip is.
+    fn end_text(&mut self, depth: usize) -> Result<(), Error> {
+        if self.text_clip == Some(depth) {
+            self.text_clip = None;
+            self.device.push_text_clip()?;
+            self.state.clips += 1;
+        }
+        Ok(())
+    }
+
+    /// Shows a string in a Type 3 font: each code's glyph handed to the
+    /// device for its text, then its procedure played, and the text
+    /// matrix moved past it.
+    fn show_type3(
+        &mut self,
+        depth: usize,
+        resources: Option<Dict>,
+        effort: &mut Effort,
+    ) -> Result<(), Error> {
+        let text = self.state.text;
+        let Some(index) = text.font else {
+            return Ok(());
+        };
+        // A Type 3 glyph has no outline to clip by; a font whose base
+        // encoding this reader lacks is approximate.
+        let approximate = self
+            .fonts
+            .get(index)
+            .and_then(|(_, font)| font.as_ref())
+            .is_some_and(Loaded::approximate);
+        if (text.render >= 4 || approximate) && !self.shown.is_empty() {
+            self.missing.add(Missing::TEXT);
+        }
+        // The string's bytes are kept apart, as a glyph may show its own.
+        let bytes = core::mem::replace(&mut self.shown, BudgetVec::new(self.budget)?);
+        let result = self.type3_glyphs(&bytes, index, depth, resources, effort);
+        self.shown = bytes;
+        result
+    }
+
+    fn type3_glyphs(
+        &mut self,
+        bytes: &[u8],
+        index: usize,
+        depth: usize,
+        resources: Option<Dict>,
+        effort: &mut Effort,
+    ) -> Result<(), Error> {
+        let text = self.state.text;
+        let size = Matrix {
+            a: text.size * text.scale,
+            b: 0.0,
+            c: 0.0,
+            d: text.size,
+            e: 0.0,
+            f: text.rise,
+        };
+        let mut tm = self.text_matrix;
+        for &code in bytes {
+            effort.charge(1)?;
+            let c = usize::from(code);
+            let Some((_, Some(Loaded::Type3(font)))) = self.fonts.get(index) else {
+                break;
+            };
+            let proc = font.procs.get(c).copied().unwrap_or(Value::NULL);
+            let (matrix, own) = (font.matrix, font.resources);
+            let shown = font.texts.get(c).copied().unwrap_or(Text::EMPTY);
+            let width = font.widths.get(c).copied().unwrap_or(0.0);
+            let em = size.then(&tm);
+            if em.is_finite() {
+                self.device.glyph(&Glyph {
+                    source: GlyphSource::Played,
+                    text: shown.as_str(),
+                    em,
+                    ctm: self.state.ctm,
+                    fill: None,
+                    stroke: None,
+                    clip: false,
+                })?;
+                // Invisible text plays nothing.
+                if !matches!(text.render, 3 | 7) && proc != Value::NULL {
+                    self.play_glyph(proc, matrix.then(&em), own.or(resources), depth, effort)?;
+                }
+            } else if !matches!(text.render, 3 | 7) && proc != Value::NULL {
+                // A glyph that cannot be placed is not drawn.
+                self.missing.add(Missing::TEXT);
+            }
+            let word = if code == b' ' { text.word_spacing } else { 0.0 };
+            let moved = translate(
+                (width * text.size + text.char_spacing + word) * text.scale,
+                0.0,
+            )
+            .then(&tm);
+            if moved.is_finite() {
+                tm = moved;
+            }
+        }
+        self.text_matrix = tm;
+        Ok(())
+    }
+
+    /// Plays a Type 3 glyph's procedure as a form is played, under
+    /// `matrix` (glyph space to user space), a level deeper; the text and
+    /// line matrices and whether a glyph is uncoloured are the caller's
+    /// again after it.
+    fn play_glyph(
+        &mut self,
+        proc: Value,
+        matrix: Matrix,
+        resources: Option<Dict>,
+        depth: usize,
+        effort: &mut Effort,
+    ) -> Result<(), Error> {
+        if depth >= MAX_FORM_DEPTH {
+            self.missing.add(Missing::RESOURCE);
+            return Ok(());
+        }
+        let Some(decoded) =
+            crate::function::lenient(self.doc.stream(proc, self.limit, self.budget, effort))?
+        else {
+            self.missing.add(Missing::TEXT);
+            return Ok(());
+        };
+        if decoded.image.is_some() {
+            self.missing.add(Missing::TEXT);
+            return Ok(());
+        }
+        // A glyph whose transform would not be finite is not played.
+        let ctm = matrix.then(&self.state.ctm);
+        if !ctm.is_finite() {
+            self.missing.add(Missing::TEXT);
+            return Ok(());
+        }
+        let base = self.saved.len();
+        let mut saved = self.state;
+        saved.pool = self.pool.len();
+        self.saved.try_push(saved)?;
+        self.state.clips = 0;
+        self.state.ctm = ctm;
+        let outer = (
+            self.text_matrix,
+            self.line_matrix,
+            self.in_glyph,
+            self.uncoloured,
+        );
+        // Its own text matrices; an uncoloured glyph's colour holds in
+        // what it plays.
+        self.text_matrix = Matrix::IDENTITY;
+        self.line_matrix = Matrix::IDENTITY;
+        self.in_glyph = true;
+        self.clear_path();
+        let result = self.play(decoded.bytes(), resources, depth + 1, effort);
+        let unwound = self.unwind_to(base);
+        (
+            self.text_matrix,
+            self.line_matrix,
+            self.in_glyph,
+            self.uncoloured,
+        ) = outer;
+        self.clear_path();
+        result.and(unwound)
+    }
+
     /// Shows a string: each code's glyph handed to the device and the
     /// text matrix moved past it (ISO 32000-2 §9.4.4).
-    fn show(&mut self, raw: &[u8], hex: bool, effort: &mut Effort) -> Result<(), Error> {
+    fn show(
+        &mut self,
+        raw: &[u8],
+        hex: bool,
+        depth: usize,
+        resources: Option<Dict>,
+        effort: &mut Effort,
+    ) -> Result<(), Error> {
         effort.charge_len(raw.len())?;
         self.shown.clear();
         let mut refused = None;
@@ -1003,9 +1231,19 @@ impl<'i, 'a> Interpreter<'i, 'a> {
             }
             return Ok(());
         };
-        // An approximate font, and the modes that clip, which this reader
-        // does not yet keep.
-        if (font.approximate() || text.render >= 4) && !self.shown.is_empty() {
+        if matches!(font, Loaded::Type3(_)) {
+            return self.show_type3(depth, resources, effort);
+        }
+        if font.approximate() && !self.shown.is_empty() {
+            self.missing.add(Missing::TEXT);
+        }
+        // The clipping modes' glyphs join the text object's clip; one
+        // shown while another stream's text object holds a clip (a Type 3
+        // glyph's, a form's inside an open text object) cannot join it,
+        // and is drawn unclipped and reported.
+        let clipping = text.render >= 4;
+        let clip = clipping && self.text_clip.is_none_or(|d| d == depth);
+        if clipping && !clip && !self.shown.is_empty() {
             self.missing.add(Missing::TEXT);
         }
         let fills = matches!(text.render, 0 | 2 | 4 | 6) && self.state.fill.visible;
@@ -1046,11 +1284,15 @@ impl<'i, 'a> Interpreter<'i, 'a> {
                 self.device.glyph(&Glyph {
                     source: next.source,
                     text: next.text.as_str(),
+                    clip,
                     em,
                     ctm: self.state.ctm,
                     fill,
                     stroke,
                 })?;
+                if clip && self.text_clip.is_none() {
+                    self.text_clip = Some(depth);
+                }
             }
             // The glyph's advance, then the spacing, a word's only after
             // the single-byte code 32; across, horizontally scaled, or

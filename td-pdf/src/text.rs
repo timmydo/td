@@ -5,10 +5,10 @@
 
 use crate::cmap::{self, Entry};
 use crate::composite::{self, Composite};
-use crate::device::GlyphSource;
 use crate::device::{Device, Face};
+use crate::device::{GlyphSource, Matrix};
 use crate::function::{lenient, Context};
-use crate::store::{Object, Value};
+use crate::store::{Dict, Object, Value};
 use crate::{Decoded, Effort, Error};
 use td_font::sfnt;
 
@@ -69,8 +69,9 @@ pub(crate) struct Font<'a> {
 
 /// Why a font cannot be shown at all.
 pub(crate) enum Unusable {
-    /// Type3 fonts, Type0 fonts whose CMap or CID font this reader cannot
-    /// read, and fonts that are not fonts.
+    /// Type3 fonts without a six-number matrix, Type0 fonts whose CMap
+    /// or CID font this reader cannot read, and fonts that are not
+    /// fonts.
     Kind,
 }
 
@@ -87,6 +88,7 @@ const NONSYMBOLIC: i64 = 1 << 5;
 pub(crate) enum Loaded<'a> {
     Simple(Font<'a>),
     Composite(Composite<'a>),
+    Type3(Type3),
 }
 
 /// One glyph a string's next code shows.
@@ -108,6 +110,7 @@ impl Loaded<'_> {
         match self {
             Loaded::Simple(font) => font.approximate,
             Loaded::Composite(font) => font.approximate,
+            Loaded::Type3(font) => font.approximate,
         }
     }
 
@@ -137,6 +140,20 @@ impl Loaded<'_> {
                     },
                     text: font.texts.get(c).copied().unwrap_or(Text::EMPTY),
                     width: font.widths.get(c).copied().unwrap_or(0.0),
+                    vertical: None,
+                    space: code == b' ',
+                }
+            }
+            Loaded::Type3(font) => {
+                effort.charge(1)?;
+                let code = bytes.first().copied().unwrap_or(0);
+                let c = usize::from(code);
+                Next {
+                    len: 1,
+                    source: GlyphSource::Played,
+                    text: font.texts.get(c).copied().unwrap_or(Text::EMPTY),
+                    // Thousandths, as `Next` counts.
+                    width: font.widths.get(c).copied().unwrap_or(0.0) * 1000.0,
                     vertical: None,
                     space: code == b' ',
                 }
@@ -178,6 +195,7 @@ pub(crate) fn load<'a>(
     let subtype = cx.doc.get(dict, b"Subtype", effort)?;
     match cx.doc.object(subtype) {
         Object::Name(b"Type1" | b"MMType1" | b"TrueType") => {}
+        Object::Name(b"Type3") => return type3(cx, dict, effort),
         Object::Name(b"Type0") => {
             return Ok(composite::load(cx, dict, effort)?.map(Loaded::Composite));
         }
@@ -500,6 +518,170 @@ fn truetype_glyph(
         return Ok(symbol().unwrap_or(0));
     }
     Ok(0)
+}
+
+/// A Type 3 font: each code's glyph a content stream the interpreter
+/// plays, in glyph space, which `matrix` maps to text space.
+pub(crate) struct Type3 {
+    pub(crate) matrix: Matrix,
+    /// Each code's glyph procedure; null for none.
+    pub(crate) procs: [Value; 256],
+    /// The font's `/Resources`; without, those the text is shown with.
+    pub(crate) resources: Option<Dict>,
+    pub(crate) texts: [Text; 256],
+    /// Each code's width in text space: its `/Widths` entry through the
+    /// font matrix's first column, as readers place a horizontal glyph.
+    pub(crate) widths: [f64; 256],
+    /// A base encoding this reader does not have named its codes.
+    pub(crate) approximate: bool,
+}
+
+/// Reads a Type 3 font: its `/FontMatrix` (six finite numbers, else the
+/// font is unusable), its `/Encoding`'s names to `/CharProcs` streams,
+/// each name's text unless `/ToUnicode` says it, and its `/Widths`
+/// through the matrix.
+fn type3<'a>(
+    cx: &mut Context<'_, 'a>,
+    dict: Dict,
+    effort: &mut Effort,
+) -> Result<Result<Loaded<'a>, Unusable>, Error> {
+    let matrix = cx.doc.get(dict, b"FontMatrix", effort)?;
+    let Object::Array(matrix) = cx.doc.object(matrix) else {
+        return Ok(Err(Unusable::Kind));
+    };
+    if matrix.len() != 6 {
+        return Ok(Err(Unusable::Kind));
+    }
+    let mut m = [0.0f64; 6];
+    for (i, slot) in m.iter_mut().enumerate() {
+        let v = match matrix.get(i) {
+            Some(v) => cx.doc.resolve(v, effort)?,
+            None => return Ok(Err(Unusable::Kind)),
+        };
+        match cx.doc.number(v).filter(|v| v.is_finite()) {
+            Some(v) => *slot = v,
+            None => return Ok(Err(Unusable::Kind)),
+        }
+    }
+    let [a, b, c, d, e, f] = m;
+    let mut font = Type3 {
+        matrix: Matrix { a, b, c, d, e, f },
+        procs: [Value::NULL; 256],
+        approximate: false,
+        resources: None,
+        texts: [Text::EMPTY; 256],
+        widths: [0.0; 256],
+    };
+    let resources = cx.doc.get(dict, b"Resources", effort)?;
+    font.resources = cx.doc.dict(resources, effort)?;
+    let procs = cx.doc.get(dict, b"CharProcs", effort)?;
+    let procs = cx.doc.dict(procs, effort)?;
+    // Each code's name: `/Differences`, else the base encoding (named, or
+    // the dictionary's `/BaseEncoding`); then each code's text and
+    // procedure in one pass, so a later name replaces both.
+    let encoding = cx.doc.get(dict, b"Encoding", effort)?;
+    let mut base = None;
+    let mut names = [Value::NULL; 256];
+    match cx.doc.object(encoding) {
+        Object::Name(name) => {
+            base = encoding_named(name);
+            font.approximate = base.is_none();
+        }
+        Object::Dict(encoding) => {
+            let named = cx.doc.get(encoding, b"BaseEncoding", effort)?;
+            if let Object::Name(name) = cx.doc.object(named) {
+                base = encoding_named(name);
+                font.approximate = base.is_none();
+            }
+            let differences = cx.doc.get(encoding, b"Differences", effort)?;
+            if let Object::Array(differences) = cx.doc.object(differences) {
+                effort.charge_len(differences.len())?;
+                let mut code = 0usize;
+                for item in differences.iter() {
+                    let item = cx.doc.resolve(item, effort)?;
+                    match cx.doc.object(item) {
+                        Object::Int(i) => code = usize::try_from(i).unwrap_or(256),
+                        Object::Name(_) => {
+                            if let Some(slot) = names.get_mut(code) {
+                                *slot = item;
+                            }
+                            code = code.saturating_add(1);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    effort.charge_len(256 * GLYPH_NAMES.len())?;
+    for code in 0..256usize {
+        // The name, copied from the store to look it up there; a name
+        // past 128 bytes names no procedure.
+        let mut buffer = [0u8; 128];
+        let name: Option<&[u8]> = match names.get(code).map(|&v| cx.doc.object(v)) {
+            Some(Object::Name(name)) => buffer.get_mut(..name.len()).map(|b| {
+                b.copy_from_slice(name);
+                &*b
+            }),
+            _ => base
+                .map(|e| name_in(e, code))
+                .filter(|n| !n.is_empty())
+                .map(|n| n.as_bytes()),
+        };
+        let Some(name) = name else {
+            continue;
+        };
+        if let (Some(c), Some(text)) = (unicode_of(name), font.texts.get_mut(code)) {
+            text.put(c);
+        }
+        if let Some(procs) = procs {
+            let proc = cx.doc.get(procs, name, effort)?;
+            if let Some(slot) = font.procs.get_mut(code) {
+                *slot = proc;
+            }
+        }
+    }
+    let to_unicode = cx.doc.get(dict, b"ToUnicode", effort)?;
+    if to_unicode != Value::NULL {
+        let cmap = lenient(cx.doc.stream(to_unicode, cx.limit, cx.budget, effort))?;
+        if let Some(cmap) = cmap.filter(|c| c.image.is_none()) {
+            read_to_unicode(cmap.bytes(), &mut font.texts, effort)?;
+        }
+    }
+    // Widths in glyph space, through the matrix to text space;
+    // `/MissingWidth` for the codes they do not give.
+    let descriptor = cx.doc.get(dict, b"FontDescriptor", effort)?;
+    if let Some(descriptor) = cx.doc.dict(descriptor, effort)? {
+        let missing = cx.doc.get_number(descriptor, b"MissingWidth", effort)?;
+        if let Some(missing) = missing.map(|w| w * a).filter(|w| w.is_finite()) {
+            for slot in font.widths.iter_mut() {
+                *slot = missing;
+            }
+        }
+    }
+    let first = cx.doc.get_int(dict, b"FirstChar", effort)?.unwrap_or(0);
+    let last = cx.doc.get_int(dict, b"LastChar", effort)?;
+    let widths = cx.doc.get(dict, b"Widths", effort)?;
+    if let Object::Array(widths) = cx.doc.object(widths) {
+        effort.charge_len(widths.len())?;
+        for (i, w) in widths.iter().enumerate() {
+            let Some(code) = usize::try_from(first).ok().and_then(|f| f.checked_add(i)) else {
+                break;
+            };
+            if code > 255 || last.is_some_and(|l| i64::try_from(code).is_ok_and(|c| c > l)) {
+                break;
+            }
+            let w = cx.doc.resolve(w, effort)?;
+            let width = cx.doc.number(w).map(|w| w * a);
+            if let (Some(width), Some(slot)) = (width, font.widths.get_mut(code)) {
+                if width.is_finite() {
+                    *slot = width;
+                }
+            }
+        }
+    }
+    Ok(Ok(Loaded::Type3(font)))
 }
 
 /// Reads a `/ToUnicode` CMap's text for one-byte codes (written as one
