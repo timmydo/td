@@ -6,7 +6,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 const LIMIT: u64 = 8960;
-const FILE: &str = "workspace";
+pub const FILE: &str = "workspace";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -290,11 +290,15 @@ impl Workspace {
 }
 
 pub fn load(dir: &Path) -> Result<Option<Workspace>> {
+    load_at(&dir.join(FILE))
+}
+
+pub fn load_at(path: &Path) -> Result<Option<Workspace>> {
     let file = match OpenOptions::new()
         .read(true)
         // Linux x86-64 O_NOFOLLOW | O_NONBLOCK; validate before reading.
         .custom_flags(0x20000 | 0x800)
-        .open(dir.join(FILE))
+        .open(path)
     {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),

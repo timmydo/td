@@ -4292,10 +4292,10 @@ td-vm/src/bin/td-vm-registrar.rs	allocating-constructor	1
 td-vm/src/bin/td-vm-registrar.rs	allocating-conversion	9
 td-vm/src/bin/td-vm-registrar.rs	allocation-macro	8
 td-vm/src/bin/td-vm-registrar.rs	unchecked-growth-or-clone	2
-td-vm/src/bin/td-vm.rs	allocating-conversion	101
-td-vm/src/bin/td-vm.rs	allocation-macro	84
+td-vm/src/bin/td-vm.rs	allocating-conversion	64
+td-vm/src/bin/td-vm.rs	allocation-macro	74
 td-vm/src/bin/td-vm.rs	heap-owner	1
-td-vm/src/bin/td-vm.rs	unchecked-growth-or-clone	15
+td-vm/src/bin/td-vm.rs	unchecked-growth-or-clone	12
 td-vm/src/term.rs	allocating-constructor	1
 td-vm/src/term.rs	allocating-conversion	11
 td-vm/src/term.rs	allocation-macro	8
@@ -4316,8 +4316,8 @@ td-vm/src/vm_git_registry.rs	allocating-constructor	1
 td-vm/src/vm_git_registry.rs	allocating-conversion	7
 td-vm/src/vm_git_registry.rs	allocation-macro	9
 td-vm/src/vm_git_registry.rs	unchecked-growth-or-clone	6
-td-vm/src/vm_provision.rs	allocating-conversion	3
-td-vm/src/vm_provision.rs	allocation-macro	6
+td-vm/src/vm_provision.rs	allocating-conversion	1
+td-vm/src/vm_provision.rs	allocation-macro	5
 td-vm/src/vm_provision.rs	heap-owner	2
 td-vm/src/vm_provision.rs	unchecked-growth-or-clone	1
 td-vm/src/vm_workspace.rs	allocating-conversion	4

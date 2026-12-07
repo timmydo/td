@@ -62,9 +62,9 @@ impl Provision {
         !matches!(self.phase, Phase::Done) && now >= self.next
     }
 
-    pub fn poll(&mut self, host: &mut impl Host, now: Instant) {
+    pub fn poll(&mut self, host: &mut impl Host, now: Instant) -> Result<(), String> {
         if now < self.next {
-            return;
+            return Ok(());
         }
         self.next = now + RETRY;
         match &self.phase {
@@ -76,6 +76,10 @@ impl Provision {
                         "Enrolling the guest Git key and retaining its starting commit.".into(),
                     );
                 }
+                Err(error) if error.is_empty() => {
+                    self.phase = Phase::Done;
+                    return Err(error);
+                }
                 Err(error) => self.unavailable(host, now, "the guest Git key", error),
             },
             Phase::Enroll => match host.enroll() {
@@ -86,6 +90,10 @@ impl Provision {
                         host,
                         "Preparing the private guest clone and task worktree.".into(),
                     );
+                }
+                Err(error) if error.is_empty() => {
+                    self.phase = Phase::Done;
+                    return Err(error);
                 }
                 Err(error) => {
                     self.phase = Phase::Done;
@@ -113,12 +121,20 @@ impl Provision {
                     self.phase = Phase::Done;
                     self.report(host, format!("Blocked: guest workspace preparation failed: {error}. Repair the cause and use workspace clone to request a retry."));
                 }
+                Err(error) if error.is_empty() => {
+                    self.phase = Phase::Done;
+                    return Err(error);
+                }
                 Err(error) => self.unavailable(host, now, "guest workspace progress", error),
             },
             Phase::Launch(plan) => match host.launch(plan) {
                 Ok(()) => {
                     self.phase = Phase::Done;
                     self.report(host, "Prepared: private build state is ready and a task terminal is queued in the primary task worktree. Agent login remains pending.".into());
+                }
+                Err(error) if error.is_empty() => {
+                    self.phase = Phase::Done;
+                    return Err(error);
                 }
                 Err(error) => {
                     self.phase = Phase::Done;
@@ -127,6 +143,7 @@ impl Provision {
             },
             Phase::Done => {}
         }
+        Ok(())
     }
 }
 
@@ -137,7 +154,12 @@ pub struct Worker {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl Worker {
-    pub fn start(root: std::path::PathBuf, name: String, lifetime: std::fs::File) -> Self {
+    pub fn start(
+        admission: td_alloc::Budget,
+        root: std::path::PathBuf,
+        name: String,
+        lifetime: std::fs::File,
+    ) -> Self {
         use std::sync::{
             atomic::{AtomicBool, Ordering},
             Arc,
@@ -149,21 +171,19 @@ impl Worker {
             .spawn(move || {
                 let _lifetime = lifetime;
                 let result = (|| -> Result<(), String> {
-                    let manager = crate::Manager::existing(&root)?;
+                    let manager = crate::Manager::existing(admission, &root)?;
                     let dir = manager.instance(&name)?;
-                    if crate::vm_workspace::load(&dir)?.is_none() {
+                    if manager.load_workspace(&dir)?.is_none() {
                         return Ok(());
                     }
+                    let key = manager.render(format_args!("instance-{name}"))?;
+                    let lock_path = manager.lock_path(&key)?;
                     let mut provision = Provision::new(Instant::now());
                     while !cancel.load(Ordering::Relaxed) && !matches!(provision.phase, Phase::Done)
                     {
                         if provision.due(Instant::now()) {
                             // Contention is not an attempted or uncertain mutation.
-                            if let Some(lock) = crate::optional_lock(
-                                &root.join("locks").join(format!("instance-{name}")),
-                                &name,
-                                false,
-                            )? {
+                            if let Some(lock) = crate::optional_lock(&lock_path, &name, false)? {
                                 if cancel.load(Ordering::Relaxed) {
                                     break;
                                 }
@@ -172,7 +192,7 @@ impl Worker {
                                     dir: &dir,
                                     lock: &lock,
                                 };
-                                provision.poll(&mut host, Instant::now());
+                                provision.poll(&mut host, Instant::now())?;
                             }
                         }
                         std::thread::sleep(Duration::from_millis(100));
@@ -180,7 +200,12 @@ impl Worker {
                     Ok(())
                 })();
                 if let Err(error) = result {
-                    eprintln!("automatic workspace provisioning unavailable: {error}");
+                    let reason = if error.is_empty() {
+                        "out of memory"
+                    } else {
+                        &error
+                    };
+                    eprintln!("automatic workspace provisioning unavailable: {reason}");
                 }
             });
         let thread = match thread {
@@ -301,6 +326,31 @@ mod tests {
     }
 
     #[test]
+    fn an_exhausted_worker_stops_at_the_first_refused_stage() {
+        for stage in ["key", "enroll", "ensure", "launch"] {
+            let now = Instant::now();
+            let mut run = Provision::new(now);
+            let mut host = Fixture::default();
+            match stage {
+                "key" => host.key.push_back(Err(String::new())),
+                "enroll" => host.enrollment_error = Some(String::new()),
+                "ensure" => host.replies.push_back(Err(String::new())),
+                _ => {
+                    host.replies.push_back(Ok(Progress::Ready));
+                    host.launches.push_back(Err(String::new()));
+                }
+            }
+            let refusal = (0..4).find_map(|n| run.poll(&mut host, now + RETRY * n).err());
+            assert_eq!(refusal.as_deref(), Some(""));
+            assert_eq!(host.calls.last(), Some(&stage));
+            let later = now + UNAVAILABLE;
+            assert!(!run.due(later));
+            run.poll(&mut host, later).unwrap();
+            assert_eq!(host.calls.iter().filter(|c| **c == stage).count(), 1);
+        }
+    }
+
+    #[test]
     fn slow_clone_polls_without_reenrolling_or_restarting_and_stops_at_ready() {
         let now = Instant::now();
         let mut run = Provision::new(now);
@@ -316,7 +366,8 @@ mod tests {
             ..Fixture::default()
         };
         for seconds in [0, 1, 2, 4, 6, 8, 10, 900, 1800] {
-            run.poll(&mut host, now + Duration::from_secs(seconds));
+            run.poll(&mut host, now + Duration::from_secs(seconds))
+                .unwrap();
         }
         assert_eq!(
             host.calls,
@@ -335,7 +386,8 @@ mod tests {
                 ..Fixture::default()
             };
             for seconds in [0, 2, 4, 6, 900] {
-                run.poll(&mut host, now + Duration::from_secs(seconds));
+                run.poll(&mut host, now + Duration::from_secs(seconds))
+                    .unwrap();
             }
             let expected = if enrollment {
                 vec!["key", "enroll"]
@@ -356,7 +408,8 @@ mod tests {
             ..Fixture::default()
         };
         for seconds in [0, 2, 4, 6, 8] {
-            run.poll(&mut host, now + Duration::from_secs(seconds));
+            run.poll(&mut host, now + Duration::from_secs(seconds))
+                .unwrap();
         }
         assert_eq!(host.calls, ["key", "enroll", "ensure", "launch"]);
         assert!(host.reports.last().unwrap().contains("outcome unconfirmed"));
@@ -370,13 +423,14 @@ mod tests {
             ..Fixture::default()
         };
         for seconds in [0, 600, 1200] {
-            run.poll(&mut host, now + Duration::from_secs(seconds));
+            run.poll(&mut host, now + Duration::from_secs(seconds))
+                .unwrap();
         }
         assert_eq!(host.calls, ["key", "key"]);
         assert!(host.reports.last().unwrap().starts_with("Blocked:"));
         let mut resumed = Provision::new(now);
-        resumed.poll(&mut host, now);
-        resumed.poll(&mut host, now + RETRY);
+        resumed.poll(&mut host, now).unwrap();
+        resumed.poll(&mut host, now + RETRY).unwrap();
         assert_eq!(host.calls, ["key", "key", "key", "enroll"]);
     }
 }
