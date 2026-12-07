@@ -204,17 +204,22 @@ struct Asked {
     mailbox: BudgetShared<Mailbox>,
 }
 
+/// A refused thread name leaves the fetch free to run unnamed.
+pub(super) fn fetch_thread(budget: &Budget, name: &str) -> std::thread::Builder {
+    let builder = std::thread::Builder::new();
+    match td_alloc::string_in(budget, name) {
+        Ok(name) => builder.name(name),
+        Err(_) => builder,
+    }
+}
+
 /// Fetches sheet `asked.at` on a thread of its own, holding `slot` until
 /// its answer is taken, and a body that came until it is let go. A page
 /// stopped, or past its deadline, before a hop asks no more and answers
 /// nothing: it is let go, or late.
 fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
     let fetcher = fetch::Shared::clone(fetcher);
-    let builder = match td_alloc::string("td-web sheet") {
-        Ok(name) => std::thread::Builder::new().name(name),
-        Err(_) => std::thread::Builder::new(),
-    };
-    builder
+    fetch_thread(asked.url.budget(), "td-web sheet")
         .spawn(move || {
             let Asked {
                 at,
@@ -391,6 +396,39 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     use td_alloc::Budget;
+
+    #[test]
+    fn sheet_worker_names_use_the_page_root() {
+        let url = Url::parse("https://example.org/a.css").unwrap();
+        let fixture = Budget::with_reservation_limit(1 << 20, usize::MAX).unwrap();
+        let slots = Slots::new(&fixture).unwrap();
+        for (attempts, ambient, name) in [(2, 0, Some("td-web sheet")), (1, usize::MAX, None)] {
+            // Copying the request URL spends the first root reservation.
+            let root = Budget::with_reservation_limit(1 << 20, attempts).unwrap();
+            let mailbox = BudgetShared::new(&fixture, mailbox()).unwrap();
+            let asked = Asked {
+                at: 0,
+                url: BudgetString::copy(&root, &url.text()).unwrap(),
+                site: Site::of(&url, &fixture).unwrap(),
+                foreign: false,
+                cookies: fetch::tests::jar(),
+                deadline: Instant::now() + Duration::from_secs(60),
+                stopped: Stop(Arc::new(AtomicBool::new(false))),
+                mailbox: mailbox.try_clone().unwrap(),
+            };
+            let worker = fetch::tests::observe_worker(200, |fetcher| {
+                td_alloc::with_reservation_limit(ambient, || {
+                    spawn(fetcher, asked, slots.take().unwrap()).unwrap();
+                });
+            });
+            assert_eq!(worker.name(), name);
+            assert_eq!(slots.out(), 1, "the sheet answer holds its slot");
+            mailbox.take(Duration::ZERO, |answer| {
+                assert!(matches!(answer, Answer::Came(_)))
+            });
+            assert_eq!(slots.out(), 0);
+        }
+    }
 
     /// Answers from a table, stopping the navigation once asked.
     struct StopsNavigation {

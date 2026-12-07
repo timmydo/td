@@ -1768,7 +1768,9 @@ own, its slot held by the thread and given back when the service has
 answered and the thread ends, whether or not anyone still waits for the
 answer. A sheet's body stays on its fetch thread until it is handed to
 the render thread with its slot, and one no longer waited for is
-dropped there, as a stopped navigation's is.
+dropped there, as a stopped navigation's is. Naming a fetch thread uses
+the page root's reservation allowance for a sheet and the pictures term's
+allowance for a picture. A fetch runs unnamed if that reservation fails.
 
 A sheet's answer, whether it came or was refused, holds its slot until
 its page takes it, so a page never has more answers waiting than its

@@ -19,7 +19,7 @@ use crate::cookies::{self, Site};
 use crate::document::{Dropped, Lane, Renderer};
 use crate::fetch::{self, Ask, Failure, Loaded};
 use crate::picture::{self, Format};
-use crate::subresource::{Slot, Slots};
+use crate::subresource::{fetch_thread, Slot, Slots};
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec};
 use td_html::document::NodeId;
 use td_page::inline::{Inline, Set, Shown, Witness, MAX_PICTURES};
@@ -2174,11 +2174,7 @@ impl Drop for Owed {
 /// render thread has decoded it and let its body go, or it was refused.
 fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
     let fetcher = fetch::Shared::clone(fetcher);
-    let builder = match td_alloc::string("td-web picture") {
-        Ok(name) => std::thread::Builder::new().name(name),
-        Err(_) => std::thread::Builder::new(),
-    };
-    builder
+    fetch_thread(&asked.term, "td-web picture")
         .spawn(move || {
             let Asked {
                 mut owed,
@@ -2960,6 +2956,43 @@ pub(crate) mod tests {
 
     fn empty_inbox() -> Inbox {
         Inbox::new(Budget::new(REPAINT_BODIES).unwrap())
+    }
+
+    #[test]
+    fn picture_worker_names_use_the_pictures_term() {
+        let url = Url::parse("https://example.org/a.png").unwrap();
+        let renderer = Renderer::start(None).unwrap();
+        let fixture = renderer.budget();
+        let slots = Slots::new(fixture).unwrap();
+        for (attempts, ambient, name) in [(1, 0, Some("td-web picture")), (0, usize::MAX, None)] {
+            let inbox = BudgetShared::new(fixture, empty_inbox()).unwrap();
+            let asked = Asked {
+                owed: Owed {
+                    at: 0,
+                    inbox: inbox.try_clone().unwrap(),
+                    armed: false,
+                },
+                url: BudgetString::copy(fixture, &url.text()).unwrap(),
+                density: 1.0,
+                scale: 1.0,
+                site: Site::of(&url, fixture).unwrap(),
+                cookies: fetch::tests::jar(),
+                deadline: Instant::now() + Duration::from_secs(60),
+                term: Budget::with_reservation_limit(1 << 20, attempts).unwrap(),
+                renderer: renderer.try_clone().unwrap(),
+            };
+            let worker = fetch::tests::observe_worker(404, |fetcher| {
+                td_alloc::with_reservation_limit(ambient, || {
+                    spawn(fetcher, asked, slots.take_within(1).unwrap()).unwrap();
+                });
+            });
+            assert_eq!(worker.name(), name);
+            assert_eq!(slots.out(), 0);
+            assert!(matches!(
+                inbox.places.lock().unwrap().first(),
+                Some(Place::Ready(Outcome::Refused(Why::Failed), _))
+            ));
+        }
     }
 
     /// A job painting `SVG` again at `laid` device pixels at scale 1, its

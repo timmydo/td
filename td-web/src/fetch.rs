@@ -322,6 +322,37 @@ pub mod tests {
         pub cookies: Mutex<Vec<(String, String)>>,
     }
 
+    /// Runs one fetch and observes its thread. The last sender drops when
+    /// the detached worker releases the fetcher after posting its answer.
+    pub fn observe_worker(status: u16, launch: impl FnOnce(&Shared)) -> std::thread::Thread {
+        use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+        use std::thread::{self, Thread};
+        use std::time::Duration;
+
+        struct Probe(u16, Sender<Thread>);
+        impl Fetcher for Probe {
+            fn get(&self, _: &str, _: Ask, _: &str) -> Result<Reply, String> {
+                self.1.send(thread::current()).unwrap();
+                Ok(Reply {
+                    status: self.0,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                })
+            }
+        }
+        let (sender, calls) = channel();
+        let fetcher: Shared = Arc::new(Probe(status, sender));
+        launch(&fetcher);
+        drop(fetcher);
+        let wait = Duration::from_secs(20);
+        let worker = calls.recv_timeout(wait).unwrap();
+        assert!(matches!(
+            calls.recv_timeout(wait),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        worker
+    }
+
     /// A navigation never stopped.
     pub fn going() -> bool {
         false
