@@ -12,6 +12,8 @@ use std::process::Stdio;
 use td_fs::TempDir;
 use td_json::Json;
 
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
 #[test]
 fn service_units_and_sudoers_bind_only_their_named_role() {
     let files = crate::tests::admitted(files::production);
@@ -106,7 +108,11 @@ fn legacy_checks() -> Json {
 #[test]
 fn monitor_keeps_other_settings_and_rejects_ambiguous_or_changed_commands() {
     let mut config = legacy_checks();
-    scoped::notification_config(&mut config).unwrap();
+    let original = config.clone();
+    crate::tests::admitted(|admission| {
+        scoped::notification_config(admission, &mut config)
+            .inspect_err(|_| assert_eq!(config, original))
+    });
     assert_eq!(config.get("state").unwrap().as_str(), Some("preserved"));
     let Json::Arr(checks) = config.get("checks").unwrap() else {
         panic!()
@@ -137,7 +143,7 @@ fn monitor_keeps_other_settings_and_rejects_ambiguous_or_changed_commands() {
         want.extend(["--runtime", role.runtime]);
         assert_eq!(actual, want);
     }
-    assert!(scoped::notification_config(&mut config).is_err());
+    assert!(scoped::notification_config(&UNLIMITED, &mut config).is_err());
     for missing in [true, false] {
         let mut config = legacy_checks();
         let Json::Arr(checks) = config.get_mut("checks").unwrap() else {
@@ -148,8 +154,63 @@ fn monitor_keeps_other_settings_and_rejects_ambiguous_or_changed_commands() {
         } else {
             checks.push(checks.last().unwrap().clone());
         }
-        assert!(scoped::notification_config(&mut config).is_err());
+        assert!(scoped::notification_config(&UNLIMITED, &mut config).is_err());
     }
+}
+
+fn no_staging_files(root: &Path) {
+    assert!(fs::read_dir(root).unwrap().all(|entry| !entry
+        .unwrap()
+        .file_name()
+        .as_encoded_bytes()
+        .starts_with(b".td-mta-pending-")));
+}
+
+#[test]
+fn service_identity_reads_effective_ids_across_chunk_boundaries() {
+    let mut input = vec![b'x'; 508];
+    input.extend_from_slice(b"\nGid:\t11\t22\t33\t44\nUid:\t5\t6\t7\t8\n");
+    let account =
+        td_alloc::with_reservation_limit(0, || scoped::effective_account(input.as_slice()))
+            .unwrap();
+    assert_eq!((account.uid, account.gid), (6, 22));
+    assert!(scoped::effective_account(&b"Uid: 1 2 3 4\n"[..]).is_err());
+}
+
+#[test]
+fn service_dac_checks_use_the_supplied_allowance() {
+    let tmp = TempDir::new("service-dac-allowance").unwrap();
+    let home = tmp.path().join("acme");
+    make_directory(&home, 0o700).unwrap();
+    let connection = home.join("runtime-connection");
+    File::create(&connection).unwrap();
+    fs::set_permissions(&connection, fs::Permissions::from_mode(0o600)).unwrap();
+    let m = fs::metadata(&home).unwrap();
+    let account = Account {
+        uid: m.uid(),
+        gid: m.gid(),
+    };
+    crate::tests::admitted(|admission| {
+        let mut peers = ROLES.iter().filter(|r| r.name != "acme");
+        scoped::check_dac(
+            admission,
+            tmp.path(),
+            role("acme")?,
+            account,
+            &[],
+            |_, path| {
+                assert_eq!(
+                    path,
+                    tmp.path()
+                        .join(peers.next().unwrap().name)
+                        .join("runtime-connection")
+                );
+                Ok(())
+            },
+        )?;
+        assert!(peers.next().is_none());
+        Ok(())
+    });
 }
 
 #[test]
@@ -161,10 +222,20 @@ fn refresh_publishes_changes_reuses_current_config_and_refuses_symlink() {
     let isolated = root.join("isolated.json");
     let mut config = legacy_checks();
     fs::write(&source, config.to_canonical()).unwrap();
-    scoped::notifications(root, uid).unwrap();
+    crate::tests::admitted(|admission| {
+        scoped::notifications(admission, root, uid).inspect_err(|_| {
+            assert!(!isolated.exists());
+            no_staging_files(root);
+        })
+    });
     let initial = fs::metadata(&isolated).unwrap();
     assert_eq!(initial.mode() & 0o7777, 0o600);
-    scoped::notifications(root, uid).unwrap();
+    crate::tests::admitted(|admission| {
+        scoped::notifications(admission, root, uid).inspect_err(|_| {
+            assert_eq!(fs::metadata(&isolated).unwrap().ino(), initial.ino());
+            no_staging_files(root);
+        })
+    });
     assert_eq!(fs::metadata(&isolated).unwrap().ino(), initial.ino());
     crate::common::set(
         &mut config,
@@ -173,7 +244,12 @@ fn refresh_publishes_changes_reuses_current_config_and_refuses_symlink() {
     )
     .unwrap();
     fs::write(&source, config.to_canonical()).unwrap();
-    scoped::notifications(root, uid).unwrap();
+    crate::tests::admitted(|admission| {
+        scoped::notifications(admission, root, uid).inspect_err(|_| {
+            assert_eq!(fs::metadata(&isolated).unwrap().ino(), initial.ino());
+            no_staging_files(root);
+        })
+    });
     assert_ne!(fs::metadata(&isolated).unwrap().ino(), initial.ino());
     assert_eq!(
         td_json::parse(&fs::read_to_string(&isolated).unwrap())
@@ -183,7 +259,7 @@ fn refresh_publishes_changes_reuses_current_config_and_refuses_symlink() {
     );
     fs::remove_file(&isolated).unwrap();
     symlink(&source, &isolated).unwrap();
-    assert!(scoped::notifications(root, uid).is_err());
+    assert!(scoped::notifications(&UNLIMITED, root, uid).is_err());
     assert_eq!(fs::read_to_string(source).unwrap(), config.to_canonical());
 }
 
@@ -196,11 +272,12 @@ fn clock_transfer_carries_or_clears_evidence_and_refuses_linked_ancestors() {
     let isolated = Path::new("isolated");
     for (relative, generation) in [(shared, 1), (isolated, 2)] {
         make_directory(&tmp.path().join(relative), 0o700).unwrap();
-        scoped::write_clock(&root, relative, uid, &[generation; 96]).unwrap();
+        scoped::write_clock(&UNLIMITED, &root, relative, uid, &[generation; 96]).unwrap();
     }
     let transfer = |src: &Path, dst: &Path| {
         let current = scoped::read_clock(&root, src, uid)?;
         scoped::write_clock(
+            &UNLIMITED,
             &root,
             dst,
             uid,
@@ -211,14 +288,24 @@ fn clock_transfer_carries_or_clears_evidence_and_refuses_linked_ancestors() {
     let dest = tmp.path().join(isolated).join("queue-clock");
     assert_eq!(fs::read(&dest).unwrap(), [1; 96]);
     assert_eq!(fs::metadata(&dest).unwrap().mode() & 0o7777, 0o600);
-    scoped::write_clock(&root, isolated, uid, &[3; 96]).unwrap();
+    crate::tests::admitted(|admission| {
+        scoped::write_clock(admission, &root, isolated, uid, &[3; 96])
+            .inspect_err(|_| assert_eq!(fs::read(&dest).unwrap(), [1; 96]))
+    });
     transfer(isolated, shared).unwrap();
     assert_eq!(
         scoped::read_clock(&root, shared, uid).unwrap(),
         Some([3; 96])
     );
     fs::remove_file(&dest).unwrap();
-    transfer(isolated, shared).unwrap();
+    crate::tests::admitted(|admission| {
+        scoped::write_clock(admission, &root, shared, uid, &[]).inspect_err(|_| {
+            assert_eq!(
+                scoped::read_clock(&root, shared, uid).unwrap(),
+                Some([3; 96])
+            )
+        })
+    });
     assert!(scoped::read_clock(&root, shared, uid).unwrap().is_none());
     let sentinel = tmp.path().join("sentinel");
     fs::write(&sentinel, [4; 96]).unwrap();
@@ -339,10 +426,12 @@ fn scoped_worker() {
     let r = role(&name).unwrap();
     if arg == "dac" {
         scoped::check_dac(
+            &UNLIMITED,
             &root.join("services"),
             r,
             Account { uid, gid: uid },
             &[root.join("legacy/owner-connection").to_str().unwrap()],
+            scoped::inaccessible,
         )
         .unwrap();
         assert_eq!(
@@ -363,7 +452,7 @@ fn scoped_worker() {
     };
     let root = File::open(root).unwrap();
     match arg.as_str() {
-        "write" => scoped::write_clock(&root, Path::new(&rel), uid, &[42; 96]).unwrap(),
+        "write" => scoped::write_clock(&UNLIMITED, &root, Path::new(&rel), uid, &[42; 96]).unwrap(),
         "read" => assert_eq!(
             scoped::read_clock(&root, Path::new(&rel), uid).unwrap(),
             Some([42; 96])

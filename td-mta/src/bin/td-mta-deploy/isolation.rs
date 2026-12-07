@@ -220,9 +220,7 @@ fn run_helper(host: &Host, user: &str, args: &[&str], input: &[u8]) -> R<Output>
     )
 }
 
-pub(crate) fn helper(args: &[String]) -> R<()> {
-    scoped::dispatch(args)
-}
+pub(crate) use scoped::dispatch as helper;
 
 pub(crate) fn prepare_notifications(host: &Host) -> R<()> {
     run_helper(host, LEGACY, &["notifications"], &[])?;

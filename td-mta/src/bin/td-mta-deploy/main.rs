@@ -135,7 +135,7 @@ fn run() -> R<()> {
         td_alloc::push_in(&host.admission, &mut args, a)?;
     }
     match args.as_slice() {
-        [s, rest @ ..] if s == "__isolation" => isolation::helper(rest),
+        [s, rest @ ..] if s == "__isolation" => isolation::helper(&host.admission, rest),
         [s] if s == "--activate" => supervise("activate"),
         [s] if s == "--postgres-binaries" => supervise("postgres-binaries"),
         [s] if s == "--postgres-to-debian" => supervise("postgres-to-debian"),
@@ -172,7 +172,7 @@ mod tests {
     #[allow(clippy::panic)]
     pub(crate) fn admitted<T>(mut operation: impl FnMut(&td_alloc::Alloc) -> R<T>) -> T {
         td_alloc::with_reservation_limit(0, || {
-            for limit in 0..64 {
+            for limit in 0..256 {
                 match operation(&td_alloc::Alloc::new(limit)) {
                     Ok(value) => return value,
                     Err(error) => assert!(common::allocation_error(&*error), "{error}"),
