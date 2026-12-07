@@ -79,6 +79,11 @@ pub use td_db::types::Value;
 pub use td_db_client::wire::{Arg, ArgRef, Args, Array};
 pub use vacuum::{Vacuum, VACUUM_MIN, VACUUM_SLICE};
 
+// td-db-bench measures the text trigram extraction and the posting
+// intersections themselves (DESIGN.md §20).
+pub(crate) use lookup::{sort_u32, trigram};
+pub(crate) use postings::{gallop_short, intersect, merge, BLOCK as POSTING_BLOCK};
+
 /// The `Busy` reason of an insert into a trigram index whose pending
 /// rows are at their cap (DESIGN.md §14): retry once a merge ran.
 pub const BUSY_TRIGRAM: &str = "trigram index pending full";

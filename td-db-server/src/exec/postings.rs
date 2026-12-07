@@ -82,7 +82,7 @@ pub(crate) fn merge(a: &mut [u32], n: usize, b: &[u32]) -> usize {
 }
 
 /// `a` much shorter: each of its numbers sought in `b`.
-fn gallop_short(a: &mut [u32], n: usize, b: &[u32]) -> usize {
+pub(crate) fn gallop_short(a: &mut [u32], n: usize, b: &[u32]) -> usize {
     let (mut j, mut k) = (0usize, 0usize);
     for i in 0..n {
         let Some(&x) = a.get(i) else { break };

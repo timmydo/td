@@ -10,6 +10,7 @@
 
 pub mod archive;
 pub mod audit;
+pub mod bench;
 pub mod catalog;
 pub mod config;
 pub mod exec;

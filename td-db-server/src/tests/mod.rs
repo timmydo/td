@@ -160,7 +160,7 @@ fn the_nocow_boundary_is_one_instruction_and_three_pinned_calls() {
         let unsafe_count = match name {
             "nocow_sys.rs" => 2,
             // `#![deny(unsafe_code)]`.
-            "lib.rs" | "main.rs" => 1,
+            "lib.rs" | "main.rs" | "bin/td-db-bench.rs" => 1,
             _ => 0,
         };
         assert_eq!(text.matches("unsafe").count(), unsafe_count, "{name}");

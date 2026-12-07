@@ -86,7 +86,7 @@ impl From<Error> for FileError {
 }
 
 /// Whether `file` lies on btrfs.
-fn on_btrfs(file: &File) -> Result<bool, FileError> {
+pub(crate) fn on_btrfs(file: &File) -> Result<bool, FileError> {
     let kind = nocow_sys::fs_type(file).map_err(|e| FileError::Io("fstatfs", e))?;
     Ok(kind == BTRFS_SUPER_MAGIC)
 }

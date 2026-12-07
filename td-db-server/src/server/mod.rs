@@ -28,8 +28,9 @@ pub(crate) use archiver::FAIL_SEGMENT_SYNC;
 pub(crate) use archiver::{ARCHIVER_BYTES, PAUSE};
 #[cfg(test)]
 pub(crate) use conn::{PAUSED_FLAGS, PAUSE_FLAGS};
+pub(crate) use serve::budget_limit;
 #[cfg(test)]
-pub(crate) use serve::{budget_limit, AUDIT_BYTES};
+pub(crate) use serve::AUDIT_BYTES;
 pub use serve::{serve, Exit, Fail, Options, Where};
 pub(crate) use writer::EXEC_BYTES;
 #[cfg(test)]

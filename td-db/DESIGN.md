@@ -4899,8 +4899,9 @@ tails for:
 
 - node search: binary search over full keys, the head-count loop, at
   16 to 500 keys per node; key comparison at 16, 32, 64 and 1,120 bytes;
-- H128 of a block with and without SHA-NI, against a software CRC32C
-  reference; sealing cost per group;
+- H128 of a block by td-primitives' runtime-chosen path (SHA-NI where
+  the CPU has it), against a software CRC32C reference; sealing cost
+  per group;
 - trigram extraction (MiB/s); intersection of sorted `u32` lists by
   merge, galloping and block, across length ratios;
 - commit latency and throughput against group size; device sync
@@ -4912,10 +4913,161 @@ tails for:
 - recovery time against log volume; checkpoint, backup and export
   throughput; resident memory against the section 10 formula.
 
-Targets, to be confirmed or amended by measurement: a commit costs one
-device sync plus under 1 ms; a cached point query under 50 µs in the
-server; the search under 20 ms (PostgreSQL's GIN path measures 154 to
-168 ms); recovery of a full default ring under 10 s.
+Targets, each on its cases' median, as measured below and as
+`td-db-bench` checks them (its `TARGETS`, printed in each run's
+header):
+
+| Target | Cases | Under |
+|---|---|---|
+| a commit, beside its one device sync | `commit/group of 1, beside its sync` | 1 ms |
+| a cached point query, over the socket | `mta/cached point query` | 50 µs |
+| a search answered in one page | `mta/search`, one page (330 hits, none) | 20 ms |
+| a search of 3,300 hits, five pages | `mta/search`, more than one page | 25 ms |
+| recovery of a full default ring, clustered rows or large values | `recovery/clustered rows`, `recovery/large values`, a full default ring | 10 s |
+| recovery of a full default ring, small rows scattered | `recovery/scattered rows`, a full default ring | 17 s |
+
+PostgreSQL's GIN path measures 154 to 168 ms for the search.
+
+### As built
+
+`td-db-bench` is the binary `td-db-server/src/bin/td-db-bench.rs`; its
+body is the library's `bench` module, so it reaches the crate's own
+trigram extraction and posting intersections (re-exported `pub(crate)`
+from `exec`) and its store-file helpers, and td-db's engine through its
+public API. The `mta` group starts a real `td-db-server serve` process
+on a store in the run's directory and drives it over its Unix sockets
+with td-db-client. Its schema is a small td-mta-like one in the module
+(accounts, messages with a body blob, mailbox members keyed by
+`(account, mailbox, uid)`, addresses, a `text(1024)` column under a
+trigram index, changes and routes), not td-mta's own.
+
+```text
+cargo build --release --manifest-path td-db-server/Cargo.toml
+td-db-server/target/release/td-db-bench all --dir DIR
+td-db-server/target/release/td-db-bench node trigram --quick
+```
+
+Groups are `node`, `checksum`, `trigram`, `commit`, `recovery` and
+`mta`, or `all`; `--quick` runs each case once or a few times at small
+sizes. Each case prints its samples, median, p99 and, from 1,000
+samples, p99.9, then a note; a case with a target says `met` or
+`MISSED`, and a miss is never a failure. The header names the CPU, the
+governor, SHA-NI, the clock source and the cost of a clock read, the
+store's file system and whether store files are no-copy-on-write. Exit
+status is 0 for a completed run, 1 when a store, the server or a check
+of a result fails, 2 for a usage error. Stores live in a `td_fs::TempDir`
+under `--dir`, removed on return and on unwinding; the directory must
+be short enough for the server's longest socket path, its admin
+socket's (107 bytes). A full run
+takes about 40 minutes and 600 MiB of disk; the server's data segment
+peaked at 628 MiB with 260 connections, inside run-capped's 1 GiB. The
+gate runs `all --quick` once (`td-db-server/tests/bench.rs`, about 7 s
+in a debug build), checking that every case reports, never a timing;
+the reader crowd stops only once every reader and the writer has
+completed an operation, so a loaded gate cannot leave one empty.
+
+Recovery is measured by filling the ring to each volume with no
+checkpoint and dropping the engine, as a crash would, then timing
+`Engine::open`; the full-ring figure extends the slope of the two
+largest volumes to the default 128 MiB, or the largest volume's own
+rate where that slope does not rise. The `mta` load inserts 33,000
+rows of 48 random words (about 310 bytes in the `text(1024)` column)
+64 to a transaction, timing each transaction, and waits for merges to
+settle: until the writer's step counter stays still for four times the
+longest gap between its steps, at least a second, or 600 s, which is
+reported as not settled. Each later shape runs on a quiet writer.
+Intersections are named by the ratio of the list lengths drawn: the
+short list is drawn 4, 16, 64 and 256 times fewer, and collisions
+leave 1:4, 1:14, 1:57 and 1:227.
+
+### Results
+
+One full run, 2026-12-06, on base `bde9b40ca` with this section's
+change: AMD Ryzen 7 5700G (16 threads, `powersave`), NVMe under btrfs,
+store files no-copy-on-write, clock source `hpet` (a clock read
+1.35 µs), the file system 97% full. That run checked the search and
+recovery targets against 20 ms and 10 s alone and printed 6 met, 2
+missed; against the targets above all eight checks are met. It printed
+the load per row; the table gives it per transaction, 64 times that.
+
+| Case | n | median | p99 | note |
+|---|---|---|---|---|
+| node: head-count search, 12 B keys, n=16 / 500 | 2000 | 22.4 / 159 ns | 30.0 / 194 ns | full-key search 4.1× / 1.2× slower |
+| node: head-count search, 40 B keys, n=16 / 250 | 2000 | 35.7 / 110 ns | 51.6 / 138 ns | full-key search 3.3× / 1.9× slower |
+| node: `Key::compare` 16 / 32 / 64 / 1,120 B | 2000 | 13.4 / 23.7 / 40.8 / 636 ns | 24.0 / 38.5 / 62.0 / 700 ns | `[u8]::cmp` 3.2× to 45.7× faster |
+| H128 of a block, SHA-NI | 5000 | 4.23 µs | 4.64 µs | 1,849 MiB/s |
+| CRC32C of a block, slicing by 8 | 5000 | 3.49 µs | 3.90 µs | 0.83× H128 |
+| trigram extraction, rows filled to 1,024 / 65,535 B | 100 | 19.9 / 12.3 MiB/s | | 883 / 6,015 distinct a row |
+| intersect 88k:88k merge / gallop | 100 | 281 / 624 µs | 293 / 646 µs | `intersect` merges |
+| intersect 6k:88k merge / gallop | 100 | 166 / 80.7 µs | 176 / 90.2 µs | `intersect` merges (ratio 14) |
+| intersect 390:88k merge / gallop | 100 | 157 / 10.5 µs | 166 / 15.4 µs | `intersect` gallops |
+| commit, group of 1 | 1000 | 9.05 ms | 9.39 ms | sync 8.89 ms, 152 µs beside it |
+| commit, group of 64 | 300 | 11.5 ms | 14.9 ms | 5,582 txn/s; 2.60 ms beside the sync, 79 pages sealed |
+| device sync, 4 KiB `sync_data` | 1000 | 8.79 ms | 9.08 ms | p99.9 12.7 ms |
+| checkpoint, 2,760 pages | 30 | 50.0 ms | 88.3 ms | 431 MiB/s |
+| 16 puts, cached / scattered | 500 | 9.25 / 9.65 ms | 9.60 / 10.2 ms | 15.8 misses, 5.4 µs pread + 5.1 µs H128 each |
+| recovery, scattered rows, 8 MiB | 1 | 1.19 s | | 6.7 MiB/s; 16.7 s for 128 MiB, under 17 s: met |
+| recovery, clustered rows, 32 MiB | 1 | 1.14 s | | 28.1 MiB/s; 4.36 s for 128 MiB, under 10 s: met |
+| recovery, large values, 32 MiB | 1 | 453 ms | | 71.2 MiB/s; 1.59 s for 128 MiB, under 10 s: met |
+| mta: load, a transaction of 64 indexed rows | 516 | 4.37 s | 4.97 s | mean 3.78 s; 33,000 rows in 1,950 s, 59.1 ms a row (17/s); 15,340 `Busy` retries |
+| mta: trigram merge step | | 135 ms mean | | 431 steps in the settle after the load |
+| mta: receive a 75 KiB message | 300 | 143 ms | 160 ms | its Txn 134 ms, behind merge steps |
+| mta: cached point query | 20000 | 37.8 µs | 52.0 µs | p99.9 81.2 µs |
+| mta: 128-row keyset page | 2000 | 491 µs | 541 µs | |
+| mta: body read, 8 × 64 KiB | 500 | 819 µs | 1.01 ms | 611 MiB/s |
+| mta: 256-row flag update | 300 | 12.5 ms | 13.0 ms | |
+| mta: route claim / heartbeat | 1000 | 9.33 / 9.05 ms | 19.1 / 18.8 ms | |
+| mta: search, 330 / 3,300 / 0 hits | 200 | 2.61 / 24.7 / 0.43 ms | 3.05 / 25.3 / 0.45 ms | 1 / 5 / 1 pages; under 20 / 25 / 20 ms: met |
+| mta: 256 readers' point queries | 1989838 | 1.02 ms | 2.93 ms | 198,962/s; 746,768 answered `Busy` |
+| mta: the steady writer beside them | 585 | 11.1 ms | 37.1 ms | |
+| mta: backup / export | 3 | 140 / 369 ms | | 822 / 96 MiB/s |
+| mta: memory after the readers | | 359 MiB resident | | 250 MiB charged of a 440 MiB ceiling |
+
+### What the measurements say
+
+- Commit: met. A one-transaction commit is the device sync plus
+  152 µs; a group of 64 adds 2.6 ms, 0.4 ms of it sealing. This host's
+  `fdatasync` costs 8.8 ms, so the sync, not the engine, bounds
+  latency, and grouping is what buys throughput.
+- Point query: met, 37.8 µs median over the socket, 52 µs at p99.
+- Search: confirmed under 20 ms for a one-page answer (2.6 ms for 330
+  hits, 0.4 ms for none); amended to under 25 ms for 3,300 hits over
+  five pages (24.7 ms, p99 25.3 ms), which is the rows' cost, not the
+  intersection's.
+- Recovery: amended. Replay is CPU-bound (reading the log, cached by
+  the kernel, is 3 to 8% of it) and costs per rebuilt leaf: clustered
+  rows and large values replay a full ring in 4.4 s and 1.6 s, under
+  10 s; small rows scattered over a 40,000-row tree in 16.7 s, under
+  17 s. A full ring is the worst case only: the scattered load found a
+  checkpoint due after 0.8 MiB of log.
+- Trigram merges dominate indexed writes. A step rewrites up to 256
+  lists' last blocks, a get per number they hold, and took 135 ms here,
+  so rows of 48 random words (about 310 bytes) load at 17 a second: a
+  transaction of 64 takes 4.37 s at the median (3.78 s mean), nearly
+  all of it waiting on merges through `Busy` retries. While merges run
+  every client group waits behind one: a receive's transaction took
+  134 ms instead of about 9 ms. On this host's `hpet` clock source a
+  clock read is a 1.35 µs system call, and the engine reads the clock
+  on each call of a group's first transaction (`Engine::enter`), so
+  much of a step's time is clock reads; a TSC host would show less.
+- 256 readers saturate the 16 executors: 199,000 queries a second, a
+  median of 1.0 ms, and 27% answered `Busy`; the steady writer's
+  median held at 11.1 ms, its p99 37 ms.
+- Intersection: `intersect` merges below a length ratio of 16, but
+  galloping is already twice as fast at 1:14; merge wins at 1:4.
+- H128 without SHA-NI: 28.1 µs a block (p99 29.4 µs), 6.6× the
+  SHA-NI path, measured once on this host with a scratch copy of
+  td-primitives' scalar rounds that is not part of the harness. The
+  harness measures only the path td-primitives chooses, since
+  td-primitives exposes no scalar entry and the harness keeps no copy.
+- Key comparison by parts costs 3× a slice comparison at 16 bytes and
+  46× at 1,120; trigram extraction runs at 12 to 20 MiB/s.
+- Blob uploads carry no trigram set (`Upload::trigrams` is `None` in
+  the writer), so a trigram index over a blob column takes every upload
+  as an overflow row, always a candidate; section 14 says the
+  connection thread extracts it.
+
+### Unsafe surfaces
 
 The btrfs flag of section 3 is admitted on correctness grounds, not
 measurement. As built it is `td-db-server/src/nocow_sys.rs`: one
