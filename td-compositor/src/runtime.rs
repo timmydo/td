@@ -644,7 +644,34 @@ impl PresentedRequest {
     }
 }
 
+#[derive(Default)]
+struct PointerFailures {
+    first: Option<String>,
+    truncated: bool,
+}
+
+impl PointerFailures {
+    fn record(&mut self, admission: &crate::allocation::Alloc, error: String) {
+        let Some(first) = &mut self.first else {
+            self.first = Some(error);
+            return;
+        };
+        if self.truncated {
+            return;
+        }
+        let Some(extra) = error.len().checked_add("; ".len()) else {
+            self.truncated = true;
+            return;
+        };
+        self.truncated = crate::allocation::reserve_string_in(admission, first, extra)
+            .and_then(|()| crate::allocation::push_str_in(admission, first, "; "))
+            .and_then(|()| crate::allocation::push_str_in(admission, first, &error))
+            .is_err();
+    }
+}
+
 pub struct Runtime {
+    pub(crate) admission: crate::allocation::Alloc,
     desktop: crate::desktop::Seat,
     scene: Scene,
     attention_enabled: bool,
@@ -956,6 +983,7 @@ impl Drag {
 impl Runtime {
     pub fn new(backend: impl OutputBackend + Send + 'static) -> Runtime {
         Runtime {
+            admission: crate::allocation::Alloc::UNLIMITED,
             scene: Scene::new(),
             desktop: Default::default(),
             attention_enabled: false,
@@ -3875,7 +3903,13 @@ impl Runtime {
         if matches!(reading, crate::audio::Reading::Level { .. }) {
             self.audio_reading(reading);
         }
-        let Ok(text) = crate::allocation::format(format_args!("{}", reading.notice())) else {
+        let mut buffer = [0; 32];
+        let Ok(text) =
+            crate::allocation::format_into(&mut buffer, format_args!("{}", reading.notice()))
+        else {
+            return Ok(());
+        };
+        let Ok(text) = crate::allocation::string_in(&self.admission, text) else {
             return Ok(());
         };
         self.notice_until = Some(Instant::now() + NOTICE_TIME);
@@ -4370,10 +4404,10 @@ impl Runtime {
         // report carrying motion AND the Alt press that starts a gesture lost
         // the gesture to a failed paint — with the press already withheld from
         // its client, leaving nothing to retry it with.
-        let mut failures = Vec::new();
+        let mut failures = PointerFailures::default();
         if let Some(hovered) = hovered {
             if let Err(error) = self.focus_surface(hovered) {
-                failures.push(error);
+                failures.record(&self.admission, error);
             }
         }
         // Click to focus, which the hover above does not make redundant: it
@@ -4387,7 +4421,7 @@ impl Runtime {
         // control.
         if let Some(clicked) = result.pressed_on {
             if let Err(error) = self.focus_surface(clicked) {
-                failures.push(error);
+                failures.record(&self.admission, error);
             }
         }
         // The strip's other gesture, and the notch after it: a report can
@@ -4400,7 +4434,7 @@ impl Runtime {
         let named_workspace = match self.drag(input_modal, moved, buttons, &result.owners) {
             Ok(named) => named,
             Err(error) => {
-                failures.push(error);
+                failures.record(&self.admission, error);
                 true
             }
         };
@@ -4444,9 +4478,7 @@ impl Runtime {
             .flatten();
         if let Some(key) = volume {
             if let Err(error) = self.volume(key) {
-                // An error that cannot be held goes unreported; the key's
-                // notice already said what it could.
-                let _ = crate::allocation::push(&mut failures, error);
+                failures.record(&self.admission, error);
             }
         }
         let desk_scroll = if !wheel_free || volume.is_some() {
@@ -4456,7 +4488,7 @@ impl Runtime {
         };
         if let Some(number) = desk_scroll {
             if let Err(error) = self.switch_workspace(number) {
-                failures.push(error);
+                failures.record(&self.admission, error);
             }
         }
         // LAST, and after the drag rather than before it: the press that
@@ -4464,12 +4496,9 @@ impl Runtime {
         // picked a window up with it, and the grabs have to survive the hover
         // gate above reading them.
         if let Err(error) = self.dismiss_popups(&dismissed) {
-            failures.push(error);
+            failures.record(&self.admission, error);
         }
-        if failures.is_empty() {
-            return Ok(());
-        }
-        Err(failures.join("; "))
+        failures.first.map_or(Ok(()), Err)
     }
 
     /// The drag. A press picks a window up and focuses it; once the pointer
@@ -7755,6 +7784,43 @@ mod tests {
         assert!(runtime.scene.take_chooser().is_none());
     }
 
+    #[test]
+    fn audio_start_refusal_keeps_the_queue_unpublished() {
+        let (_cleanup, runtime, _events, _source, _window) = clipboard_fixture();
+        let runtime = Arc::new(Mutex::new(runtime));
+        for limit in 0..2 {
+            runtime.lock().unwrap().admission = crate::allocation::Alloc::new(limit);
+            let error = crate::allocation::with_reservation_limit(0, || {
+                crate::audio::start(&runtime, std::path::Path::new("/audio"))
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory);
+            assert!(runtime.lock().unwrap().audio.is_none());
+        }
+    }
+
+    #[test]
+    fn pointer_failures_retain_a_prefix_and_reserve_once_per_join() {
+        crate::allocation::with_reservation_limit(0, || {
+            let mut failures = PointerFailures::default();
+            let primary = String::with_capacity(8) + "first";
+            let denied = crate::allocation::Alloc::new(0);
+            failures.record(&denied, primary);
+            failures.record(&denied, "lengthy second failure".into());
+            failures.record(&denied, "x".into());
+            assert_eq!(failures.first.as_deref(), Some("first"));
+
+            let allowed = crate::allocation::Alloc::new(1);
+            let mut failures = PointerFailures::default();
+            failures.record(&allowed, "first".into());
+            failures.record(&allowed, "lengthy second failure".into());
+            assert_eq!(
+                failures.first.as_deref(),
+                Some("first; lengthy second failure")
+            );
+        });
+    }
+
     /// Without the audio threads a volume key says so, and nothing puts a
     /// field on the bar. With them, a key is queued without waiting, a
     /// repeat with no room is dropped, a reading reaches the bar's field
@@ -7764,7 +7830,13 @@ mod tests {
     fn volume_keys_queue_and_their_outcome_reaches_the_bar() {
         use crate::audio::{Key, Reading};
         let (_cleanup, mut runtime, _events, _source, _window) = clipboard_fixture();
+        runtime.admission = crate::allocation::Alloc::new(0);
         runtime.volume(Key::Up).unwrap();
+        assert_eq!(runtime.scene.notice(), None);
+        assert_eq!(runtime.notice_until, None);
+        runtime.admission = crate::allocation::Alloc::new(1);
+        crate::allocation::with_reservation_limit(0, || runtime.volume(Key::Up)).unwrap();
+        runtime.admission = crate::allocation::Alloc::UNLIMITED;
         assert_eq!(runtime.scene.notice(), Some("NO AUDIO"));
         runtime.audio_reading(Reading::Unavailable);
         assert_eq!(runtime.audio_shown(), None, "no thread, no field");
@@ -7796,7 +7868,15 @@ mod tests {
             })
             .unwrap();
         assert_eq!(runtime.scene.notice(), Some("MUTED"));
+        let deadline = runtime.notice_until;
+        runtime.admission = crate::allocation::Alloc::new(0);
         runtime.audio_notice(level).unwrap();
+        assert_eq!(runtime.scene.notice(), Some("MUTED"));
+        assert_eq!(runtime.notice_until, deadline);
+        assert_eq!(runtime.audio_shown(), Some(level));
+        runtime.admission = crate::allocation::Alloc::new(1);
+        crate::allocation::with_reservation_limit(0, || runtime.audio_notice(level)).unwrap();
+        runtime.admission = crate::allocation::Alloc::UNLIMITED;
         assert_eq!(runtime.scene.notice(), Some("VOLUME 45%"));
         // A key that failed says so, and leaves the field to the watcher.
         runtime.audio_notice(Reading::Unavailable).unwrap();

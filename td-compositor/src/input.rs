@@ -2910,7 +2910,10 @@ impl InputTarget for LiveInputTarget {
     fn volume(&mut self, key: crate::audio::Key) -> Result<(), String> {
         self.runtime
             .lock()
-            .map_err(|_| crate::allocation::string("runtime lock poisoned").unwrap_or_default())?
+            .map_err(|poison| {
+                crate::allocation::string_in(&poison.get_ref().admission, "runtime lock poisoned")
+                    .unwrap_or_default()
+            })?
             .volume(key)
     }
     fn confirm_install(&mut self, timestamp: u128) -> Result<(), String> {
@@ -5695,6 +5698,38 @@ mod tests {
             )
             .unwrap();
         (cleanup, runtime)
+    }
+
+    #[test]
+    fn volume_poison_uses_the_runtime_allowance() {
+        let (_cleanup, runtime) = automation_runtime();
+        let runtime = Arc::new(Mutex::new(runtime));
+        let launches = LaunchProcesses::new(LaunchOptions {
+            socket: PathBuf::from("/socket"),
+            client: PathBuf::from("/client"),
+            terminal: PathBuf::from("/terminal"),
+        })
+        .unwrap();
+        let mut target = LiveInputTarget {
+            runtime: Arc::clone(&runtime),
+            launches: LaunchBackend::Direct(launches),
+            secret_attempt: None,
+            seat: Seat::default(),
+        };
+        let poison = Arc::clone(&runtime);
+        assert!(std::thread::spawn(move || {
+            let _guard = poison.lock().unwrap();
+            panic!("poison volume test runtime");
+        })
+        .join()
+        .is_err());
+        crate::allocation::with_reservation_limit(0, || {
+            for (limit, expected) in [(0, ""), (1, "runtime lock poisoned")] {
+                runtime.lock().err().unwrap().into_inner().admission =
+                    crate::allocation::Alloc::new(limit);
+                assert_eq!(target.volume(crate::audio::Key::Up).unwrap_err(), expected);
+            }
+        });
     }
 
     fn pointer_report(x: u32, y: u32, buttons: u8) -> AutomationPointer {

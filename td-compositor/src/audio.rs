@@ -350,12 +350,16 @@ fn watch(runtime: &Mutex<Runtime>, socket: &Path) {
 /// queue, and the caller reports it and carries on: a session without
 /// audio control is one whose volume keys say `NO AUDIO`.
 pub fn start(runtime: &Arc<Mutex<Runtime>>, socket: &'static Path) -> io::Result<()> {
-    let (keys, queued) = mpsc::sync_channel(QUEUE);
-    runtime
-        .lock()
-        .map_err(|_| io::Error::other("runtime lock poisoned"))?
-        .enable_audio(keys);
-    let started = spawn(runtime, socket, queued);
+    let (names, queued) = {
+        let mut locked = runtime
+            .lock()
+            .map_err(|_| io::Error::other("runtime lock poisoned"))?;
+        let names = thread_names(&locked.admission)?;
+        let (keys, queued) = mpsc::sync_channel(QUEUE);
+        locked.enable_audio(keys);
+        (names, queued)
+    };
+    let started = spawn(runtime, socket, queued, names);
     if started.is_err() {
         if let Ok(mut runtime) = runtime.lock() {
             runtime.disable_audio();
@@ -364,21 +368,26 @@ pub fn start(runtime: &Arc<Mutex<Runtime>>, socket: &'static Path) -> io::Result
     started
 }
 
+fn thread_names(admission: &crate::allocation::Alloc) -> io::Result<[String; 2]> {
+    let name = |value| {
+        crate::allocation::string_in(admission, value).map_err(|_| io::ErrorKind::OutOfMemory)
+    };
+    Ok([name("td-audio-control")?, name("td-audio-watch")?])
+}
+
 fn spawn(
     runtime: &Arc<Mutex<Runtime>>,
     socket: &'static Path,
     queued: Receiver<Key>,
+    [control_name, watch_name]: [String; 2],
 ) -> io::Result<()> {
-    let name = |name| {
-        crate::allocation::string(name).map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))
-    };
     let control_runtime = Arc::clone(runtime);
     thread::Builder::new()
-        .name(name("td-audio-control")?)
+        .name(control_name)
         .spawn(move || control(&control_runtime, socket, &queued))?;
     let watch_runtime = Arc::clone(runtime);
     thread::Builder::new()
-        .name(name("td-audio-watch")?)
+        .name(watch_name)
         .spawn(move || watch(&watch_runtime, socket))?;
     Ok(())
 }
@@ -400,6 +409,24 @@ mod tests {
     use td_pulse::proto::{self, command};
     use td_pulse::tag::{Reader, Writer};
     use td_pulse::wire::{self, Decoder, Frame};
+
+    #[test]
+    fn worker_names_are_admitted_before_publishing_the_queue() {
+        crate::allocation::with_reservation_limit(0, || {
+            for limit in 0..2 {
+                assert_eq!(
+                    thread_names(&crate::allocation::Alloc::new(limit))
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::OutOfMemory
+                );
+            }
+            assert_eq!(
+                thread_names(&crate::allocation::Alloc::new(2)).unwrap(),
+                ["td-audio-control", "td-audio-watch"]
+            );
+        });
+    }
 
     #[test]
     fn a_step_lands_on_the_grid_and_clamps() {
