@@ -19,6 +19,7 @@ const MIN_RETRY: Duration = Duration::from_secs(2);
 const MAX_RETRY: Duration = Duration::from_secs(60);
 
 pub(crate) struct Source {
+    admission: td_alloc::Alloc,
     url: String,
     auth: String,
     account: String,
@@ -26,6 +27,7 @@ pub(crate) struct Source {
 
 impl Source {
     pub(super) fn new(
+        admission: td_alloc::Alloc,
         configured: &str,
         discovery: &str,
         template: &str,
@@ -34,13 +36,13 @@ impl Source {
     ) -> Option<Self> {
         // A session obtained after a cross-origin redirect is untrusted even
         // if it advertises an event URL at the configured site.
-        let origin = JmapClient::origin(configured)?;
-        if !origin.starts_with("https://")
+        let origin = JmapClient::origin_slice(configured)?;
+        if !origin.get(..8)?.eq_ignore_ascii_case("https://")
             || template.len() > MAX_URL
             || template.bytes().any(|b| !b.is_ascii_graphic())
             || template.contains(['\\', '#'])
-            || JmapClient::origin(discovery).as_ref() != Some(&origin)
-            || JmapClient::origin(template).as_ref() != Some(&origin)
+            || !JmapClient::origin_slice(discovery)?.eq_ignore_ascii_case(origin)
+            || !JmapClient::origin_slice(template)?.eq_ignore_ascii_case(origin)
             || !super::client::valid_id(account)
         {
             return None;
@@ -49,7 +51,7 @@ impl Source {
         let mut rest = template;
         let mut seen = 0;
         while let Some(i) = rest.find(['{', '}']) {
-            td_alloc::push_str(&mut url, rest.get(..i)?).ok()?;
+            td_alloc::push_str_in(&admission, &mut url, rest.get(..i)?).ok()?;
             let (name, remaining) = rest.get(i..)?.strip_prefix('{')?.split_once('}')?;
             let (bit, value) = match name {
                 "types" => (1, "Mailbox%2CEmail"),
@@ -61,18 +63,27 @@ impl Source {
                 return None;
             }
             seen |= bit;
-            td_alloc::push_str(&mut url, value).ok()?;
+            td_alloc::push_str_in(&admission, &mut url, value).ok()?;
             rest = remaining;
         }
-        td_alloc::push_str(&mut url, rest).ok()?;
-        (seen == 7 && url.len() <= MAX_URL).then_some(Self {
+        td_alloc::push_str_in(&admission, &mut url, rest).ok()?;
+        if seen != 7 || url.len() > MAX_URL {
+            return None;
+        }
+        Some(Self {
             url,
             auth,
-            account: td_alloc::string(account).ok()?,
+            account: td_alloc::string_in(&admission, account).ok()?,
+            admission,
         })
     }
 
-    fn read(&self, control: &Control, response: &Sender<BackendResponse>) {
+    fn read(
+        &self,
+        events: &mut Events,
+        control: &Control,
+        response: &Sender<BackendResponse>,
+    ) -> Result<(), td_alloc::Error> {
         let stream = td_fetch_client::get_stream_with_connector(
             &self.url,
             &[
@@ -91,7 +102,9 @@ impl Source {
                 Ok(socket)
             },
         );
-        let Ok(mut stream) = stream else { return };
+        let Ok(mut stream) = stream else {
+            return Ok(());
+        };
         if stream.status != 200
             || !stream.header("content-type").is_some_and(|value| {
                 value
@@ -100,17 +113,20 @@ impl Source {
                     .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
             })
         {
-            return;
+            return Ok(());
         }
         // Every successful (re)connection fetches current mail through the
         // ordinary authenticated methods, including changes during a gap.
         control.notify(response);
-        let mut events = Events::default();
+        events.reset();
         while let Ok(Some(chunk)) = stream.next_chunk() {
-            if !events.consume(chunk, &self.account, || control.notify(response)) {
+            if !events.consume(&self.admission, chunk, &self.account, || {
+                control.notify(response)
+            })? {
                 break;
             }
         }
+        Ok(())
     }
 }
 
@@ -118,46 +134,79 @@ impl Source {
 struct Events {
     line: Vec<u8>,
     data: Vec<u8>,
+    tokens: Vec<td_json::arena::Token>,
     is_state: bool,
     after_cr: bool,
     size: usize,
 }
 
 impl Events {
-    fn consume(&mut self, bytes: &[u8], account: &str, mut notify: impl FnMut()) -> bool {
+    fn reset(&mut self) {
+        self.line.clear();
+        self.data.clear();
+        self.is_state = false;
+        self.after_cr = false;
+        self.size = 0;
+    }
+    fn consume(
+        &mut self,
+        admission: &td_alloc::Alloc,
+        bytes: &[u8],
+        account: &str,
+        mut notify: impl FnMut(),
+    ) -> Result<bool, td_alloc::Error> {
         for &byte in bytes {
             if std::mem::take(&mut self.after_cr) && byte == b'\n' {
                 continue;
             }
             self.size += 1;
             if self.size > MAX_EVENT {
-                return false;
+                return Ok(false);
             }
             if !matches!(byte, b'\n' | b'\r') {
-                if td_alloc::push(&mut self.line, byte).is_err() {
-                    return false;
-                }
+                td_alloc::push_in(admission, &mut self.line, byte)?;
                 continue;
             }
             self.after_cr = byte == b'\r';
             if self.line.is_empty() {
-                if self.is_state
-                    && td_json::parse_slice(&self.data).ok().is_some_and(|json| {
-                        json.get("@type").and_then(td_json::Json::as_str) == Some("StateChange")
-                            && json
-                                .get("changed")
-                                .and_then(|changed| changed.get(account))
-                                .is_some_and(|types| {
-                                    ["Email", "Mailbox"].iter().any(|name| {
-                                        types
-                                            .get(name)
-                                            .and_then(td_json::Json::as_str)
-                                            .is_some_and(|token| !token.is_empty())
+                if self.is_state && !self.data.is_empty() {
+                    // Containers need a pair of brackets; adjacent scalars need a separator.
+                    let count = self.data.len() / 2 + 1;
+                    if count > self.tokens.len() {
+                        let additional = count - self.tokens.len();
+                        td_alloc::reserve_vec(admission, &mut self.tokens, additional)?;
+                        td_alloc::resize_in(
+                            admission,
+                            &mut self.tokens,
+                            count,
+                            td_json::arena::Token::EMPTY,
+                        )?;
+                    }
+                    let limits = td_json::arena::ParseLimits {
+                        max_bytes: MAX_EVENT,
+                        max_tokens: count,
+                        max_depth: td_json::MAX_DEPTH,
+                    };
+                    if td_json::arena::parse(&mut self.data, &mut self.tokens, limits)
+                        .ok()
+                        .is_some_and(|doc| {
+                            let json = doc.root();
+                            json.get("@type").and_then(|v| v.as_str()) == Some("StateChange")
+                                && json
+                                    .get("changed")
+                                    .and_then(|changed| changed.get(account))
+                                    .is_some_and(|types| {
+                                        ["Email", "Mailbox"].iter().any(|name| {
+                                            types
+                                                .get(name)
+                                                .and_then(|v| v.as_str())
+                                                .is_some_and(|token| !token.is_empty())
+                                        })
                                     })
-                                })
-                    })
-                {
-                    notify();
+                        })
+                    {
+                        notify();
+                    }
                 }
                 self.is_state = false;
                 self.data.clear();
@@ -165,19 +214,16 @@ impl Events {
             } else if let Some(value) = self.line.strip_prefix(b"event:") {
                 self.is_state = value.strip_prefix(b" ").unwrap_or(value) == b"state";
             } else if let Some(value) = self.line.strip_prefix(b"data:") {
-                if td_alloc::extend_from_slice(
+                td_alloc::extend_from_slice_in(
+                    admission,
                     &mut self.data,
                     value.strip_prefix(b" ").unwrap_or(value),
-                )
-                .is_err()
-                    || td_alloc::push(&mut self.data, b'\n').is_err()
-                {
-                    return false;
-                }
+                )?;
+                td_alloc::push_in(admission, &mut self.data, b'\n')?;
             }
             self.line.clear();
         }
-        true
+        Ok(true)
     }
 }
 
@@ -209,13 +255,14 @@ impl Control {
     }
 
     fn watch(&self, source: Source, response: &Sender<BackendResponse>) {
+        let mut events = Events::default();
         let mut retry = MIN_RETRY;
         loop {
             let started = Instant::now();
-            source.read(self, response);
+            let read = source.read(&mut events, self, response);
             let mut state = self.lock();
             state.socket.take();
-            if state.stopped {
+            if state.stopped || read.is_err() {
                 return;
             }
             if started.elapsed() >= MAX_RETRY {
@@ -341,7 +388,15 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(7);
 
     fn source() -> Source {
-        Source::new(ORIGIN, ORIGIN, TEMPLATE, "Basic dTpw".into(), "a1").unwrap()
+        Source::new(
+            td_alloc::Alloc::UNLIMITED,
+            ORIGIN,
+            ORIGIN,
+            TEMPLATE,
+            "Basic dTpw".into(),
+            "a1",
+        )
+        .unwrap()
     }
 
     #[test]
@@ -368,12 +423,21 @@ mod tests {
                 "https://example.test/?{types}/{closeafter}/{ping}#fragment",
             ),
         ] {
-            assert!(Source::new(ORIGIN, discovery, template, String::new(), "a1").is_none());
+            assert!(Source::new(
+                td_alloc::Alloc::UNLIMITED,
+                ORIGIN,
+                discovery,
+                template,
+                String::new(),
+                "a1"
+            )
+            .is_none());
         }
     }
 
     #[test]
     fn fragmented_state_frames_match_the_selected_account_and_types() {
+        let admission = td_alloc::Alloc::UNLIMITED;
         let mut parsed = Events::default();
         let mut hints = 0;
         for event in [
@@ -383,12 +447,62 @@ mod tests {
             CHANGE,
         ] {
             for byte in event {
-                assert!(parsed.consume(&[*byte], "a1", || hints += 1));
+                assert!(parsed.consume(&admission, &[*byte], "a1", || hints += 1).unwrap());
             }
         }
         assert_eq!(hints, 1);
-        assert!(parsed.consume(&[b'x'; MAX_EVENT], "a1", || hints += 1));
-        assert!(!parsed.consume(b"x", "a1", || hints += 1));
+        assert!(parsed
+            .consume(&admission, &[b'x'; MAX_EVENT], "a1", || hints += 1)
+            .unwrap());
+        assert!(!parsed
+            .consume(&admission, b"x", "a1", || hints += 1)
+            .unwrap());
+    }
+
+    #[test]
+    fn a_worker_uses_the_discovery_allowance_and_reuses_storage_after_reconnect() {
+        let result = |attempts| {
+            let source = td_alloc::with_reservation_limit(0, || {
+                Source::new(
+                    td_alloc::Alloc::new(attempts),
+                    ORIGIN,
+                    ORIGIN,
+                    TEMPLATE,
+                    String::new(),
+                    "a1",
+                )
+            })?;
+            Some(
+                std::thread::spawn(move || {
+                    td_alloc::with_reservation_limit(0, || {
+                        let mut events = Events::default();
+                        let mut hints = 0;
+                        let full =
+                            match events.consume(&source.admission, CHANGE, "a1", || hints += 1) {
+                                Ok(fits) => {
+                                    assert!(fits, "valid event fits");
+                                    true
+                                }
+                                Err(td_alloc::Error) => false,
+                            };
+                        assert_eq!(hints, usize::from(full));
+                        if full {
+                            events.reset();
+                            assert!(events
+                                .consume(&td_alloc::Alloc::new(0), CHANGE, "a1", || hints += 1)
+                                .unwrap());
+                            assert_eq!(hints, 2);
+                        }
+                        full
+                    })
+                })
+                .join()
+                .unwrap(),
+            )
+        };
+        assert!(result(0).is_none());
+        let outcomes: Vec<_> = (1..48).filter_map(result).collect();
+        assert!(outcomes.contains(&false) && outcomes.contains(&true));
     }
 
     struct RestoreRuntime(Option<OsString>);
@@ -452,34 +566,54 @@ mod tests {
             ))
         };
 
-        let discovered = thread::scope(|scope| {
-            let discover = scope.spawn(|| {
-                JmapClient::discover(
-                    "https://example.test/.well-known/jmap",
-                    "u",
-                    "p",
-                    None,
-                    None,
+        let discover_with = |attempts| {
+            thread::scope(|scope| {
+                let discover = scope.spawn(move || {
+                    JmapClient::discover(
+                        td_alloc::Alloc::new(attempts),
+                        "https://example.test/.well-known/jmap",
+                        "u",
+                        "p",
+                        None,
+                        None,
+                    )
+                });
+                let (mut socket, head) = accept_request(&listener);
+                assert!(head.contains("url https://example.test/.well-known/jmap\n"));
+                assert!(head.contains("header authorization: Basic dTpw\n"));
+                let session = td_json::json!({
+                    "username":"u", "apiUrl":"https://example.test/api",
+                    "eventSourceUrl":TEMPLATE, "accounts":{"a1":{"name":"Inbox"}}
+                });
+                td_alloc::with_reservation_limit(0, || {
+                    for limit in [0, 1] {
+                        let parsed = super::super::types::JmapSession::from_json(
+                            &td_alloc::Alloc::new(limit),
+                            &session,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            parsed.event_source_url.as_deref(),
+                            (limit == 1).then_some(TEMPLATE)
+                        );
+                    }
+                });
+                let session = session.to_string();
+                write!(
+                    socket,
+                    "td-fetch 1\nstatus 200\nbody {}\n\n{}",
+                    session.len(),
+                    session
                 )
-            });
-            let (mut socket, head) = accept_request(&listener);
-            assert!(head.contains("url https://example.test/.well-known/jmap\n"));
-            assert!(head.contains("header authorization: Basic dTpw\n"));
-            let session = td_json::json!({
-                "username":"u", "apiUrl":"https://example.test/api",
-                "eventSourceUrl":TEMPLATE, "accounts":{"a1":{"name":"Inbox"}}
+                .unwrap();
+                discover.join().unwrap()
             })
-            .to_string();
-            write!(
-                socket,
-                "td-fetch 1\nstatus 200\nbody {}\n\n{}",
-                session.len(),
-                session
-            )
-            .unwrap();
-            let (_, client) = discover.join().unwrap().unwrap();
-            client.events.unwrap()
-        });
+        };
+        let Err(super::super::client::JmapError::Memory) = discover_with(0) else {
+            panic!("discovery must report account allocation refusal");
+        };
+        let (_, client) = discover_with(64).unwrap();
+        let discovered = client.events.unwrap();
         during(true, &tx, |watch| {
             let watch = watch.unwrap();
             watch.select(Some(discovered));
@@ -502,6 +636,25 @@ mod tests {
             let mut opening = accept_fetch(&listener);
             watch.select(None);
             assert_eq!(opening.read(&mut [0u8]).unwrap(), 0);
+            // Spend the source's last attempt before the next worker receives a frame.
+            let mut exhausted = source();
+            exhausted.admission = td_alloc::Alloc::new(0);
+            watch.select(Some(exhausted));
+            let mut stream = accept_fetch(&listener);
+            stream.write_all(reply).unwrap();
+            hint();
+            writeln!(stream, "chunk {}", CHANGE.len()).unwrap();
+            stream.write_all(CHANGE).unwrap();
+            let deadline = Instant::now() + WAIT;
+            while !watch.worker.as_ref().unwrap().is_finished() {
+                assert!(
+                    Instant::now() < deadline,
+                    "worker retried on resource refusal"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(stream.read(&mut [0u8]).unwrap(), 0);
+            assert!(watch.control.lock().socket.is_none());
         });
     }
 }

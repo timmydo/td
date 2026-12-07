@@ -426,6 +426,7 @@ impl JmapClient {
 
 #[derive(Debug)]
 pub enum JmapError {
+    Memory,
     Http(String),
     Parse(String),
     Api(String),
@@ -441,6 +442,7 @@ pub enum JmapError {
 impl std::fmt::Display for JmapError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            JmapError::Memory => f.write_str("mail account allocation refused"),
             JmapError::Http(e) => write!(f, "HTTP error: {}", e),
             JmapError::Parse(e) => write!(f, "Parse error: {}", e),
             JmapError::Api(e) => write!(f, "API error: {}", e),
@@ -570,13 +572,17 @@ impl JmapClient {
     /// host are case-insensitive, and without the scheme's default port,
     /// which names the same receiver spelled or not.
     pub(super) fn origin(url: &str) -> Option<String> {
+        Self::origin_slice(url).map(str::to_ascii_lowercase)
+    }
+
+    pub(super) fn origin_slice(url: &str) -> Option<&str> {
         let scheme_end = url.find("://")?;
         let rest = url.get(scheme_end + 3..)?;
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let mut origin = url.get(..scheme_end + 3 + end)?.to_ascii_lowercase();
-        for (scheme, port) in [("http://", ":80"), ("https://", ":443")] {
-            if origin.starts_with(scheme) && origin.ends_with(port) {
-                origin.truncate(origin.len().saturating_sub(port.len()));
+        let origin = url.get(..scheme_end + 3 + end)?;
+        for (scheme, port) in [("http", ":80"), ("https", ":443")] {
+            if url.get(..scheme_end)?.eq_ignore_ascii_case(scheme) {
+                return Some(origin.strip_suffix(port).unwrap_or(origin));
             }
         }
         Some(origin)
@@ -619,6 +625,7 @@ impl JmapClient {
     }
 
     pub fn discover(
+        admission: td_alloc::Alloc,
         well_known_url: &str,
         username: &str,
         password: &str,
@@ -644,7 +651,7 @@ impl JmapClient {
 
         let session = td_json::parse(&response_text)
             .map_err(|e| e.to_string())
-            .and_then(|value| JmapSession::from_json(&value))
+            .and_then(|value| JmapSession::from_json(&admission, &value))
             .map_err(|e| {
                 JmapError::Parse(format!(
                     "Failed to parse session: {}. Response was: {}",
@@ -684,11 +691,26 @@ impl JmapClient {
             account_id,
             if submission { "listed" } else { "not listed" }
         );
+        let account_origin = Self::origin_slice(well_known_url)
+            .map(|origin| {
+                let mut owned =
+                    td_alloc::string_in(&admission, origin).map_err(|_| JmapError::Memory)?;
+                owned.make_ascii_lowercase();
+                Ok::<_, JmapError>(owned)
+            })
+            .transpose()?;
         let events = session.event_source_url.as_deref().and_then(|template| {
             if trust.pem.is_some() || trust.unix_socket.is_some() {
                 return None;
             }
-            super::events::Source::new(well_known_url, &final_url, template, auth, &account_id)
+            super::events::Source::new(
+                admission,
+                well_known_url,
+                &final_url,
+                template,
+                auth,
+                &account_id,
+            )
         });
         let client = JmapClient {
             events,
@@ -696,7 +718,7 @@ impl JmapClient {
             username: username.to_string(),
             password: password.to_string(),
             api_url: session.api_url.clone(),
-            account_origin: Self::origin(well_known_url),
+            account_origin,
             account_id,
             download_url: session.download_url.clone(),
             upload_url: session.upload_url.clone(),

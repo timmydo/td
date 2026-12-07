@@ -465,6 +465,7 @@ pub fn connect_account(account: &AccountConfig) -> Result<JmapClient, String> {
         ));
     }
     let (_session, client) = JmapClient::discover(
+        td_alloc::Alloc::UNLIMITED,
         &account.well_known_url,
         &account.username,
         &password,

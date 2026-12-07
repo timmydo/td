@@ -201,7 +201,7 @@ pub struct JmapSession {
 }
 
 impl JmapSession {
-    pub fn from_json(value: &Json) -> Result<Self, JsonError> {
+    pub fn from_json(admission: &td_alloc::Alloc, value: &Json) -> Result<Self, JsonError> {
         let obj = object(value, "JmapSession")?;
         let accounts = match present(obj, "accounts") {
             None => HashMap::new(),
@@ -245,7 +245,7 @@ impl JmapSession {
             event_source_url: present(obj, "eventSourceUrl")
                 .and_then(Json::as_str)
                 .filter(|url| url.len() <= super::events::MAX_URL)
-                .and_then(|url| td_alloc::string(url).ok()),
+                .and_then(|url| td_alloc::string_in(admission, url).ok()),
             max_size_upload,
             max_objects_in_set,
             max_objects_in_get,
@@ -974,18 +974,24 @@ mod tests {
             (json!(256), Some(256)),
             (json!(u64::MAX), Some(u64::MAX)),
         ] {
-            let session = JmapSession::from_json(&json!({
-                "username":"test", "apiUrl":"https://example.test/api",
-                "capabilities": {CORE_CAPABILITY: {"maxObjectsInGet": limit}}
-            }))
+            let session = JmapSession::from_json(
+                &td_alloc::Alloc::new(usize::MAX),
+                &json!({
+                    "username":"test", "apiUrl":"https://example.test/api",
+                    "capabilities": {CORE_CAPABILITY: {"maxObjectsInGet": limit}}
+                }),
+            )
             .unwrap();
             assert_eq!(session.max_objects_in_get, expected);
         }
         for limit in [json!(0), json!(-1), json!(1.5), json!("256"), json!(true)] {
-            assert!(JmapSession::from_json(&json!({
-                "username":"test", "apiUrl":"https://example.test/api",
-                "capabilities": {CORE_CAPABILITY: {"maxObjectsInGet": limit}}
-            }))
+            assert!(JmapSession::from_json(
+                &td_alloc::Alloc::new(usize::MAX),
+                &json!({
+                    "username":"test", "apiUrl":"https://example.test/api",
+                    "capabilities": {CORE_CAPABILITY: {"maxObjectsInGet": limit}}
+                })
+            )
             .is_err());
         }
     }
@@ -998,18 +1004,24 @@ mod tests {
             (json!(64), Some(64)),
             (json!(u64::MAX), Some(u64::MAX)),
         ] {
-            let session = JmapSession::from_json(&json!({
-                "username":"test", "apiUrl":"https://example.test/api",
-                "capabilities": {CORE_CAPABILITY: {"maxObjectsInSet": limit}}
-            }))
+            let session = JmapSession::from_json(
+                &td_alloc::Alloc::new(usize::MAX),
+                &json!({
+                    "username":"test", "apiUrl":"https://example.test/api",
+                    "capabilities": {CORE_CAPABILITY: {"maxObjectsInSet": limit}}
+                }),
+            )
             .unwrap();
             assert_eq!(session.max_objects_in_set, expected);
         }
         for limit in [json!(0), json!(-1), json!(1.5), json!("64"), json!(true)] {
-            assert!(JmapSession::from_json(&json!({
-                "username":"test", "apiUrl":"https://example.test/api",
-                "capabilities": {CORE_CAPABILITY: {"maxObjectsInSet": limit}}
-            }))
+            assert!(JmapSession::from_json(
+                &td_alloc::Alloc::new(usize::MAX),
+                &json!({
+                    "username":"test", "apiUrl":"https://example.test/api",
+                    "capabilities": {CORE_CAPABILITY: {"maxObjectsInSet": limit}}
+                })
+            )
             .is_err());
         }
     }
@@ -1020,7 +1032,7 @@ mod tests {
             "username": "user@example.com",
             "apiUrl": "https://api.example.com/jmap"
         });
-        let session = JmapSession::from_json(&data).unwrap();
+        let session = JmapSession::from_json(&td_alloc::Alloc::new(usize::MAX), &data).unwrap();
         assert_eq!(session.username, "user@example.com");
         assert_eq!(session.api_url, "https://api.example.com/jmap");
         assert!(session.download_url.is_none());
@@ -1045,7 +1057,7 @@ mod tests {
                 }
             }
         });
-        let session = JmapSession::from_json(&data).unwrap();
+        let session = JmapSession::from_json(&td_alloc::Alloc::new(usize::MAX), &data).unwrap();
         assert_eq!(
             session.download_url.as_deref(),
             Some("https://api.example.com/download/{blobId}")
@@ -1091,7 +1103,7 @@ mod tests {
                 }
             }
         });
-        let session = JmapSession::from_json(&data).unwrap();
+        let session = JmapSession::from_json(&td_alloc::Alloc::new(usize::MAX), &data).unwrap();
         assert_eq!(
             session.upload_url.as_deref(),
             Some("https://api.e.com/upload/{accountId}/")
@@ -1101,7 +1113,7 @@ mod tests {
         assert!(!session.submits("b"));
         assert!(!session.submits("nobody"));
         let bare = json!({ "username": "u", "apiUrl": "https://api.e.com/jmap" });
-        let session = JmapSession::from_json(&bare).unwrap();
+        let session = JmapSession::from_json(&td_alloc::Alloc::new(usize::MAX), &bare).unwrap();
         assert!(session.upload_url.is_none());
         assert!(session.max_size_upload.is_none());
         assert!(!session.submits("a"));
@@ -1144,7 +1156,7 @@ mod tests {
                 "other-id": { "name": "Other", "isPersonal": false }
             }
         });
-        let session = JmapSession::from_json(&data).unwrap();
+        let session = JmapSession::from_json(&td_alloc::Alloc::new(usize::MAX), &data).unwrap();
         assert_eq!(session.mail_account_id(), Some("primary-id"));
     }
 
@@ -1157,7 +1169,7 @@ mod tests {
                 "only-one": { "name": "Solo", "isPersonal": true }
             }
         });
-        let session = JmapSession::from_json(&data).unwrap();
+        let session = JmapSession::from_json(&td_alloc::Alloc::new(usize::MAX), &data).unwrap();
         assert_eq!(session.mail_account_id(), Some("only-one"));
     }
 
@@ -1171,7 +1183,7 @@ mod tests {
                 "acc-2": { "name": "B", "isPersonal": false }
             }
         });
-        let session = JmapSession::from_json(&data).unwrap();
+        let session = JmapSession::from_json(&td_alloc::Alloc::new(usize::MAX), &data).unwrap();
         assert_eq!(session.mail_account_id(), None);
     }
 
