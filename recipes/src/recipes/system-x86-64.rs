@@ -39,6 +39,9 @@ use crate::shared::{
     TD_WEB_LINK_TARGET, TD_WEB_NAME, UUTILS_RUNTIME_MARKER,
 };
 use crate::types::{Recipe, Step};
+use td_engine::allocation;
+#[cfg(test)]
+static TEST_ALLOC: allocation::Alloc = allocation::Alloc::UNLIMITED;
 
 use crate::td_boot_protocol;
 
@@ -5478,6 +5481,23 @@ fn build_initramfs_spec(init: &str, phase: Phase) -> String {
     s
 }
 
+#[derive(Debug)]
+enum RootError {
+    Storage,
+    Policy(String),
+}
+
+impl From<allocation::Error> for RootError {
+    fn from(_: allocation::Error) -> Self {
+        Self::Storage
+    }
+}
+impl From<String> for RootError {
+    fn from(reason: String) -> Self {
+        Self::Policy(reason)
+    }
+}
+
 /// Stage the REAL ROOT tree under `{root}/real-root` build scratch. The typed
 /// PackErofs step later packs it into the deployment output. Uses typed steps (no shell): each
 /// packaged multicall is copied to its /td/store path, /bin is a symlink farm into them
@@ -5486,8 +5506,19 @@ fn build_initramfs_spec(init: &str, phase: Phase) -> String {
 /// (stage-1/init mount over them). `/home` and `/root`
 /// are immutable symlinks into the writable `/var` mount; per-user ownership is fixed at
 /// boot by `/etc/rootcheck`.
-fn real_root_steps(sys: &SystemDef) -> Result<Vec<Step>, String> {
-    let mut steps = Vec::new();
+fn collect_root_steps(
+    admission: &allocation::Alloc,
+    mut steps: Vec<Step>,
+    sys: &SystemDef,
+) -> Result<Vec<Step>, RootError> {
+    // Each declared applet contributes at least one symlink step.
+    let applets = TD_SH_APPLETS.len()
+        + TD_TXT_APPLETS.len()
+        + TD_LOGIN_APPLETS.len()
+        + TD_UTIL_APPLETS.len()
+        + UUTILS_APPLETS.len();
+    allocation::reserve_vec(admission, &mut steps, applets)?;
+    let mut add = |step| allocation::push_in(admission, &mut steps, step);
     // Empty mountpoints and the immutable root-image skeleton. State directories are
     // created after /var is mounted, rather than hidden content packed into EROFS.
     for d in [
@@ -5503,392 +5534,384 @@ fn real_root_steps(sys: &SystemDef) -> Result<Vec<Step>, String> {
         "/td",
         "/td/store",
     ] {
-        steps.push(Step::MkDir {
+        add(Step::MkDir {
             path: format!("{{root}}/real-root{d}"),
-        });
+        })?;
     }
     for (link, target) in [("/home", "var/home"), ("/root", "var/root")] {
-        steps.push(Step::Symlink {
+        add(Step::Symlink {
             target: target.into(),
             link: format!("{{root}}/real-root{link}"),
-        });
+        })?;
     }
     // td-netd is STATIC (empty runtime closure, like busybox), so copy its package
     // directly rather than through StageRuntimeClosure — scanning it as a runtime
     // root would mistake build-provenance strings for edges and pull its toolchain in.
-    steps.push(Step::CopyTree {
+    add(Step::CopyTree {
         from: "{in:td-netd}".into(),
         dest: "{root}/real-root{in:td-netd}".into(),
-    });
+    })?;
     // td-boot is static and serves both initramfs selection and root-side
     // deployment transactions.
-    steps.push(Step::CopyTree {
+    add(Step::CopyTree {
         from: "{in:td-boot}".into(),
         dest: "{root}/real-root{in:td-boot}".into(),
-    });
+    })?;
     // td-util is static too (ET_EXEC, empty closure — assert_static fail-closes on it),
     // so it copies directly rather than through StageRuntimeClosure.
-    steps.push(Step::CopyTree {
+    add(Step::CopyTree {
         from: "{in:td-util}".into(),
         dest: "{root}/real-root{in:td-util}".into(),
-    });
+    })?;
     // td-txt is static too, and its empty closure matters for the same reason td-util's
     // does: /etc/rootcheck greps /proc/mounts to decide whether the root came up correctly,
     // so a text tool that needs a working runtime closure would be unusable exactly when the
     // machine is being asked to prove it has one.
-    steps.push(Step::CopyTree {
+    add(Step::CopyTree {
         from: "{in:td-txt}".into(),
         dest: "{root}/real-root{in:td-txt}".into(),
-    });
-    steps.push(Step::CopyTree {
+    })?;
+    add(Step::CopyTree {
         from: "{in:td-sh}".into(),
         dest: "{root}/real-root{in:td-sh}".into(),
-    });
+    })?;
     // td-init likewise — and here the empty closure is load-bearing rather than merely
     // convenient: this same binary is /init (PID 1) and the initramfs pivot, both of which
     // run where no dynamic loader is reachable.
-    steps.push(Step::CopyTree {
+    add(Step::CopyTree {
         from: "{in:td-init}".into(),
         dest: "{root}/real-root{in:td-init}".into(),
-    });
+    })?;
     // td-firstboot is static too, and here the empty closure matters for the same
     // reason it does for td-util: this runs at sysinit on a machine with no identity
     // yet, and a provisioning tool that needs a working closure cannot report why
     // the machine has none.
-    steps.push(Step::CopyTree {
+    add(Step::CopyTree {
         from: "{in:td-firstboot}".into(),
         dest: "{root}/real-root{in:td-firstboot}".into(),
-    });
+    })?;
     // td-ssh is static like td-netd: copied directly, since scanning it as a
     // runtime root would mistake build-provenance strings for edges.
-    steps.push(Step::CopyTree {
+    add(Step::CopyTree {
         from: "{in:td-ssh}".into(),
         dest: "{root}/real-root{in:td-ssh}".into(),
-    });
+    })?;
     // The session and elevation authority: a server has no session to serve
     // and grants no elevation.
     if sys.desktop() {
-        steps.push(Step::CopyTree {
+        add(Step::CopyTree {
             from: "{in:td-authd}".into(),
             dest: "{root}/real-root{in:td-authd}".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-authd}/bin/td-authd".into(),
             link: "{root}/real-root/bin/td-authd".into(),
-        });
+        })?;
     }
     // td-login the same way, and for the same reason as td-util plus one of its own: a
     // `login` that cannot run without the dynamic closure locks an operator out of the
     // console exactly when the closure is what broke.
-    steps.push(Step::CopyTree {
+    add(Step::CopyTree {
         from: "{in:td-login}".into(),
         dest: "{root}/real-root{in:td-login}".into(),
-    });
+    })?;
     // td-svc the same way. Its empty closure is load-bearing like td-init's: PID 1 execs
     // this before anything has established that the dynamic loader works, and it is the
     // process that would otherwise be reporting that it does not.
-    steps.push(Step::CopyTree {
+    add(Step::CopyTree {
         from: "{in:td-svc}".into(),
         dest: "{root}/real-root{in:td-svc}".into(),
-    });
+    })?;
     // The static system-wide collector and offline reader. It opens perf while
     // privileged, then runs and writes captures as the dedicated account.
-    steps.push(Step::CopyTree {
+    add(Step::CopyTree {
         from: "{in:td-profiler}".into(),
         dest: "{root}/real-root{in:td-profiler}".into(),
-    });
+    })?;
     // The td-ui window programs, the terminal among them, have no display
     // on a server. td-term's terminfo entry stays: an SSH client running in
     // td-term names TERM=td-term.
     if sys.desktop() {
-        steps.push(Step::CopyTree {
+        add(Step::CopyTree {
             from: "{in:td-time}".into(),
             dest: "{root}/real-root{in:td-time}".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-time}/bin/td-time".into(),
             link: "{root}/real-root/bin/td-time".into(),
-        });
-        steps.push(Step::CopyTree {
+        })?;
+        add(Step::CopyTree {
             from: "{in:td-disks}".into(),
             dest: "{root}/real-root{in:td-disks}".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-disks}/bin/td-disks".into(),
             link: "{root}/real-root/bin/td-disks".into(),
-        });
-        steps.push(Step::CopyTree {
+        })?;
+        add(Step::CopyTree {
             from: "{in:td-taskmgr}".into(),
             dest: "{root}/real-root{in:td-taskmgr}".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-taskmgr}/bin/td-taskmgr".into(),
             link: "{root}/real-root/bin/td-taskmgr".into(),
-        });
+        })?;
         // td-review, the integrator's review and landing window: a static
         // system-tree program over the image's own `/bin/git`.
-        steps.push(Step::CopyTree {
+        add(Step::CopyTree {
             from: "{in:td-review}".into(),
             dest: "{root}/real-root{in:td-review}".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-review}/bin/td-review".into(),
             link: "{root}/real-root/bin/td-review".into(),
-        });
+        })?;
         // td-agent, the coding agent's window (td-agent/DESIGN.md §8): a static
         // system-tree program of td's account that runs its tools through
         // `/bin/td-jail --workspace` and `/bin/td-txt`, its workspaces' network
         // through the egress relay below, and its model requests through the
         // fetch service.
-        steps.push(Step::CopyTree {
+        add(Step::CopyTree {
             from: "{in:td-agent}".into(),
             dest: "{root}/real-root{in:td-agent}".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-agent}/bin/td-agent".into(),
             link: "{root}/real-root/bin/td-agent".into(),
-        });
+        })?;
         // td-term, the terminal (td-term/DESIGN.md): a static system-tree program
         // the session starts and the launcher opens, and its compiled terminfo
         // entry, a data package `/etc/terminfo` names.
-        steps.push(Step::CopyTree {
+        add(Step::CopyTree {
             from: "{in:td-term}".into(),
             dest: "{root}/real-root{in:td-term}".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-term}/bin/td-term".into(),
             link: "{root}/real-root/bin/td-term".into(),
-        });
-        steps.push(Step::CopyTree {
+        })?;
+        add(Step::CopyTree {
             from: "{in:td-sandbox}".into(),
             dest: "{root}/real-root{in:td-sandbox}".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-sandbox}/bin/td-sandbox".into(),
             link: "{root}/real-root/bin/td-sandbox".into(),
-        });
+        })?;
     }
-    steps.push(Step::CopyTree {
+    add(Step::CopyTree {
         from: "{in:td-term-terminfo}".into(),
         dest: "{root}/real-root{in:td-term-terminfo}".into(),
-    });
+    })?;
     if sys.desktop() {
         // td-photo, the photo tool, a static system-tree program run from the
         // terminal (td-photo/DESIGN.md).
-        steps.push(Step::CopyTree {
+        add(Step::CopyTree {
             from: "{in:td-photo}".into(),
             dest: "{root}/real-root{in:td-photo}".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-photo}/bin/td-photo".into(),
             link: "{root}/real-root/bin/td-photo".into(),
-        });
+        })?;
         // td-pass, the encrypted notebook (td-pass/DESIGN.md): the same static
         // executable a foreign host runs. On td it refuses until td mode is
         // built, so the image carries the artifact and its debug companion.
-        steps.push(Step::CopyTree {
+        add(Step::CopyTree {
             from: "{in:td-pass}".into(),
             dest: "{root}/real-root{in:td-pass}".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-pass}/bin/td-pass".into(),
             link: "{root}/real-root/bin/td-pass".into(),
-        });
-        td_engine::allocation::push(
-            &mut steps,
-            Step::CopyTree {
-                from: "{in:td-desktop}".into(),
-                dest: "{root}/real-root{in:td-desktop}".into(),
-            },
-        )
-        .map_err(|_| String::new())?;
-        td_engine::allocation::push(
-            &mut steps,
-            Step::Symlink {
-                target: "{in:td-desktop}/bin/td-desktop".into(),
-                link: "{root}/real-root/bin/td-desktop".into(),
-            },
-        )
-        .map_err(|_| String::new())?;
+        })?;
+        add(Step::CopyTree {
+            from: "{in:td-desktop}".into(),
+            dest: "{root}/real-root{in:td-desktop}".into(),
+        })?;
+        add(Step::Symlink {
+            target: "{in:td-desktop}/bin/td-desktop".into(),
+            link: "{root}/real-root/bin/td-desktop".into(),
+        })?;
         // td-dua, the disk usage analyzer, a static system-tree program run from
         // the terminal (td-dua/DESIGN.md).
-        steps.push(Step::CopyTree {
+        add(Step::CopyTree {
             from: "{in:td-dua}".into(),
             dest: "{root}/real-root{in:td-dua}".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-dua}/bin/td-dua".into(),
             link: "{root}/real-root/bin/td-dua".into(),
-        });
+        })?;
         // td-software, the application manager, a static system-tree program
         // the launcher card starts (td-software/DESIGN.md).
-        steps.push(Step::CopyTree {
+        add(Step::CopyTree {
             from: "{in:td-software}".into(),
             dest: "{root}/real-root{in:td-software}".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-software}/bin/td-software".into(),
             link: "{root}/real-root/bin/td-software".into(),
-        });
+        })?;
         // td-mixer, the sound panel, a static system-tree program the
         // launcher's SOUND entry starts (APPLICATIONS.md §K.5).
-        steps.push(Step::CopyTree {
+        add(Step::CopyTree {
             from: "{in:td-mixer}".into(),
             dest: "{root}/real-root{in:td-mixer}".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-mixer}/bin/td-mixer".into(),
             link: "{root}/real-root/bin/td-mixer".into(),
-        });
+        })?;
         // td-editor, the text editor, a static system-tree program run from the
         // terminal (td-editor/DESIGN.md).
-        steps.push(Step::CopyTree {
+        add(Step::CopyTree {
             from: "{in:td-editor}".into(),
             dest: "{root}/real-root{in:td-editor}".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-editor}/bin/td-editor".into(),
             link: "{root}/real-root/bin/td-editor".into(),
-        });
+        })?;
     }
     // td-jail is static so the running-kernel transition oracle does not depend
     // on the dynamic userland it helps confine.
-    steps.push(Step::CopyTree {
+    add(Step::CopyTree {
         from: "{in:td-jail}".into(),
         dest: "{root}/real-root{in:td-jail}".into(),
-    });
+    })?;
     // In-guest update, installation, the installer wizard, the development
     // VM bridge and the graphical session substrate: an immutable server is
     // replaced, not updated or installed from, and has no seat or session.
     if sys.desktop() {
-        steps.push(Step::CopyTree {
+        add(Step::CopyTree {
             from: "{in:td-update}".into(),
             dest: "{root}/real-root{in:td-update}".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-update}/bin/td-update".into(),
             link: "{root}/real-root/bin/td-update".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-update}/bin/td-update".into(),
             link: "{root}/real-root/bin/td-admin".into(),
-        });
+        })?;
         // The installer core a live boot serves from, started by td-authd for
         // the installer wizard below.
-        steps.push(Step::CopyTree {
+        add(Step::CopyTree {
             from: "{in:td-install}".into(),
             dest: "{root}/real-root{in:td-install}".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-install}/bin/td-install".into(),
             link: "{root}/real-root/bin/td-install".into(),
-        });
+        })?;
         // The installer wizard, a static td-ui client the live session starts
         // ([setup]); it holds no disk authority.
-        steps.push(Step::CopyTree {
+        add(Step::CopyTree {
             from: "{in:td-setup}".into(),
             dest: "{root}/real-root{in:td-setup}".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-setup}/bin/td-setup".into(),
             link: "{root}/real-root/bin/td-setup".into(),
-        });
+        })?;
         // The software UI is static and owns no dynamic runtime closure.
-        steps.push(Step::CopyTree {
+        add(Step::CopyTree {
             from: "{in:td-vm-guest}".into(),
             dest: "{root}/real-root{in:td-vm-guest}".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-vm-guest}/bin/td-vm-guest".into(),
             link: "{root}/real-root/bin/td-vm-guest".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-vm-guest}/bin/td-vm-ssh".into(),
             link: "{root}/real-root/bin/td-vm-ssh".into(),
-        });
-        steps.push(Step::CopyTree {
+        })?;
+        add(Step::CopyTree {
             from: "{in:td-seatd}".into(),
             dest: "{root}/real-root{in:td-seatd}".into(),
-        });
-        steps.push(Step::CopyTree {
+        })?;
+        add(Step::CopyTree {
             from: "{in:td-audio}".into(),
             dest: "{root}/real-root{in:td-audio}".into(),
-        });
-        steps.push(Step::CopyTree {
+        })?;
+        add(Step::CopyTree {
             from: "{in:td-compositor}".into(),
             dest: "{root}/real-root{in:td-compositor}".into(),
-        });
+        })?;
         // The session bus broker: static, dependency-free, and copied directly like
         // the rest of the session substrate above it.
-        steps.push(Step::CopyTree {
+        add(Step::CopyTree {
             from: "{in:td-busd}".into(),
             dest: "{root}/real-root{in:td-busd}".into(),
-        });
+        })?;
     }
     // The fetch service (APPLICATIONS.md §W.8): the target-built td-net
     // multicall, static, copied whole like the session substrate; the
     // /bin/td-fetchd link below selects its applet by name.
-    steps.push(Step::CopyTree {
+    add(Step::CopyTree {
         from: "{in:td-net}".into(),
         dest: "{root}/real-root{in:td-net}".into(),
-    });
+    })?;
     // The activated Settings portal is a separate static process. Its root
     // supervisor and unprivileged child execute the same binary, while the
     // broker retains the capability that authorizes only that direct child.
     if sys.desktop() {
-        steps.push(Step::CopyTree {
+        add(Step::CopyTree {
             from: "{in:td-portal}".into(),
             dest: "{root}/real-root{in:td-portal}".into(),
-        });
+        })?;
     }
     // The CA extract is immutable data, not an executable runtime closure. Copy
     // the package at its canonical store path so IMMUTABLE_ETC can expose the
     // conventional filename without duplicating the bundle in /etc.
-    steps.push(Step::CopyTree {
+    add(Step::CopyTree {
         from: "{in:ca-certificates}".into(),
         dest: "{root}/real-root{in:ca-certificates}".into(),
-    });
+    })?;
     // td-ui's faces are pinned upstream data with no ELF runtime closure.
     if sys.desktop() {
-        steps.push(Step::CopyTree {
+        add(Step::CopyTree {
             from: "{in:jetbrains-mono-nerd-font}".into(),
             dest: "{root}/real-root{in:jetbrains-mono-nerd-font}".into(),
-        });
-        steps.push(Step::CopyTree {
+        })?;
+        add(Step::CopyTree {
             from: "{in:noto-fonts}".into(),
             dest: "{root}/real-root{in:noto-fonts}".into(),
-        });
+        })?;
     }
     // Device firmware for the drivers in the kernel, after switch_root: ath11k
     // asks again to recover a crashed device. Its ELFs run on the device's own
     // processor, so the profiler index below leaves this store item out.
     if sys.desktop() {
-        steps.push(Step::CopyTree {
+        add(Step::CopyTree {
             from: "{in:device-firmware}".into(),
             dest: "{root}/real-root{in:device-firmware}".into(),
-        });
-        steps.push(Step::MkDir {
+        })?;
+        add(Step::MkDir {
             path: "{root}/real-root/lib".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: format!("{{in:device-firmware}}/{}", super::device_firmware::DIR),
             link: "{root}/real-root/lib/firmware".into(),
-        });
+        })?;
     }
     // Microcode's licences, in every profile. Its files are only in the initramfs.
-    steps.push(Step::MkDir {
+    add(Step::MkDir {
         path: "{root}/real-root{in:cpu-microcode}".into(),
-    });
-    steps.push(Step::CopyTree {
+    })?;
+    add(Step::CopyTree {
         from: "{in:cpu-microcode}/share".into(),
         dest: "{root}/real-root{in:cpu-microcode}/share".into(),
-    });
+    })?;
     // Timezone data is an immutable package with no ELF runtime closure.
-    steps.push(Step::CopyTree {
+    add(Step::CopyTree {
         from: "{in:tzdata}".into(),
         dest: "{root}/real-root{in:tzdata}".into(),
-    });
-    steps.push(Step::Require {
+    })?;
+    add(Step::Require {
         paths: [
             "share/zoneinfo/Etc/UTC",
             "share/zoneinfo/America/Vancouver",
@@ -5903,44 +5926,44 @@ fn real_root_steps(sys: &SystemDef) -> Result<Vec<Step>, String> {
         .map(|path| format!("{{root}}/real-root{{in:tzdata}}/{path}"))
         .collect(),
         exec: false,
-    });
+    })?;
     // A live boot's deployment initramfs runs mkfs.btrfs from this package; the
     // image carries the static binary and its debug companion.
-    steps.push(Step::MkDir {
+    add(Step::MkDir {
         path: "{root}/real-root{in:td-btrfs}".into(),
-    });
+    })?;
     for child in ["bin", "lib/debug"] {
-        steps.push(Step::CopyTree {
+        add(Step::CopyTree {
             from: format!("{{in:td-btrfs}}/{child}"),
             dest: format!("{{root}}/real-root{{in:td-btrfs}}/{child}"),
-        });
+        })?;
     }
     // A live installer formats the destination with the same static binary,
     // bound at /bin in the hashed root rather than found through PATH (D7).
     // td-btrfs is mkfs.btrfs when run by that name.
-    steps.push(Step::Symlink {
+    add(Step::Symlink {
         target: "{in:td-btrfs}/bin/td-btrfs".into(),
         link: format!("{{root}}/real-root/bin/{}", td_boot_protocol::MKFS_BTRFS),
-    });
+    })?;
     // A live installer formats a device-bound volume with the static
     // td-luks, bound at /bin in the hashed root as mkfs.btrfs is (D6). The
     // image carries the binary and its debug companion; both initramfs
     // carry the binary, the selector's for its release and the deployment
     // initramfs's for its unlock (ENCRYPTION.md increment 6), the companion
     // staying here.
-    steps.push(Step::MkDir {
+    add(Step::MkDir {
         path: "{root}/real-root{in:td-luks}".into(),
-    });
+    })?;
     for child in ["bin", "lib/debug"] {
-        steps.push(Step::CopyTree {
+        add(Step::CopyTree {
             from: format!("{{in:td-luks}}/{child}"),
             dest: format!("{{root}}/real-root{{in:td-luks}}/{child}"),
-        });
+        })?;
     }
-    steps.push(Step::Symlink {
+    add(Step::Symlink {
         target: format!("{{in:td-luks}}/bin/{}", td_boot_protocol::TD_LUKS),
         link: format!("{{root}}/real-root/bin/{}", td_boot_protocol::TD_LUKS),
-    });
+    })?;
     // Stage the dynamically linked userland and every transitively referenced store item
     // at its canonical absolute path. uutils, ripgrep, fd and Git pull their
     // td glibc closures. The engine admits only direct recipe inputs, so a Rust bootstrap
@@ -5954,16 +5977,16 @@ fn real_root_steps(sys: &SystemDef) -> Result<Vec<Step>, String> {
         "{in:zlib-x86-64}".into(),
         "{in:td-link-runtime}".into(),
     ];
-    runtime_roots.extend(
-        application_payload_inputs(sys)
-            .into_iter()
-            .map(|input| format!("{{payload:{input}}}")),
-    );
-    steps.push(Step::StageRuntimeClosure {
+    for input in application_payload_inputs(sys) {
+        let value = allocation::format_in(admission, format_args!("{{payload:{input}}}"))
+            .map_err(|_| RootError::Storage)?;
+        allocation::push_in(admission, &mut runtime_roots, value)?;
+    }
+    add(Step::StageRuntimeClosure {
         roots: runtime_roots,
         dest: "{root}/real-root".into(),
-    });
-    steps.push(Step::CompileApplicationTables {
+    })?;
+    add(Step::CompileApplicationTables {
         names: sys
             .applications
             .iter()
@@ -5977,24 +6000,24 @@ fn real_root_steps(sys: &SystemDef) -> Result<Vec<Step>, String> {
         runtimes: sys.applications.iter().map(shipped_runtime).collect(),
         registry: format!("{{root}}/real-root{APPLICATION_REGISTRY}"),
         launcher: format!("{{root}}/real-root{APPLICATION_LAUNCHER_TABLE}"),
-    });
+    })?;
     // The shell. Two names, ONE static binary — td-sh is not a multicall and does not
     // dispatch on argv[0]; `ash` runs the same program `sh` does, which is what makes a
     // script that spells either one get the same shell.
     for app in TD_SH_APPLETS {
-        steps.push(Step::Symlink {
+        add(Step::Symlink {
             target: "{in:td-sh}/bin/td-sh".into(),
             link: format!("{{root}}/real-root/bin/{app}"),
-        });
+        })?;
     }
     // The core file/text userland resolves into the uutils `coreutils` multicall instead of
     // busybox (#547). uutils dispatches on argv[0]'s basename exactly like busybox, so a
     // /bin/<applet> -> coreutils symlink runs that applet.
     for app in UUTILS_APPLETS {
-        steps.push(Step::Symlink {
+        add(Step::Symlink {
             target: "{in:uutils}/bin/coreutils".into(),
             link: format!("{{root}}/real-root/bin/{app}"),
-        });
+        })?;
     }
     for (name, target) in [
         ("rg", "{in:ripgrep}/bin/rg"),
@@ -6013,10 +6036,10 @@ fn real_root_steps(sys: &SystemDef) -> Result<Vec<Step>, String> {
         ),
         ("git-upload-pack", "{in:git-x86-64}/bin/git-upload-pack"),
     ] {
-        steps.push(Step::Symlink {
+        add(Step::Symlink {
             target: target.into(),
             link: format!("{{root}}/real-root/bin/{name}"),
-        });
+        })?;
     }
     // Application launches go through root; a human shell has no direct
     // /bin/APP route to td-jail.
@@ -6025,72 +6048,72 @@ fn real_root_steps(sys: &SystemDef) -> Result<Vec<Step>, String> {
     // OPERAND's name (`/init`), so argv[0]'s basename is `init` and the multicall dispatches
     // to the init applet exactly as a /bin/<applet> symlink would — the symlink's TARGET
     // name never enters that decision.
-    steps.push(Step::Symlink {
+    add(Step::Symlink {
         target: "{in:td-init}/bin/td-init".into(),
         link: "{root}/real-root/init".into(),
-    });
+    })?;
     // /bin/td-netd resolves into the store td-netd package (a single static binary,
     // NOT a multicall — it is its own /bin entry, unlike the busybox/uutils farms).
-    steps.push(Step::Symlink {
+    add(Step::Symlink {
         target: "{in:td-netd}/bin/td-netd".into(),
         link: "{root}/real-root/bin/td-netd".into(),
-    });
-    steps.push(Step::Symlink {
+    })?;
+    add(Step::Symlink {
         target: "{in:td-boot}/bin/td-boot".into(),
         link: "{root}/real-root/bin/td-boot".into(),
-    });
-    steps.push(Step::CopyTree {
+    })?;
+    add(Step::CopyTree {
         from: "{in:td-secret}".into(),
         dest: "{root}/real-root{in:td-secret}".into(),
-    });
-    steps.push(Step::Symlink {
+    })?;
+    add(Step::Symlink {
         target: "{in:td-secret}/bin/td-secret".into(),
         link: "{root}/real-root/bin/td-secret".into(),
-    });
+    })?;
     // /bin/td-firstboot — a single static binary, not a multicall, so it is its own
     // /bin entry. The inittab runs it at sysinit; nothing else invokes it.
-    steps.push(Step::Symlink {
+    add(Step::Symlink {
         target: "{in:td-firstboot}/bin/td-firstboot".into(),
         link: "{root}/real-root/bin/td-firstboot".into(),
-    });
+    })?;
     // /bin/td-svc — the service supervisor, a single static binary. PID 1's ONLY
     // respawn line, so its absence is not a degraded boot but no userland at all: no
     // identity, no network, no sshd, no console. Static with an empty runtime closure
     // for exactly that reason.
-    steps.push(Step::Symlink {
+    add(Step::Symlink {
         target: "{in:td-svc}/bin/td-svc".into(),
         link: "{root}/real-root/bin/td-svc".into(),
-    });
-    steps.push(Step::Symlink {
+    })?;
+    add(Step::Symlink {
         target: "{in:td-jail}/bin/td-jail".into(),
         link: "{root}/real-root/bin/td-jail".into(),
-    });
+    })?;
     if sys.desktop() {
-        steps.push(Step::Symlink {
+        add(Step::Symlink {
             target: "{in:td-seatd}/bin/td-seatd".into(),
             link: "{root}/real-root/bin/td-seatd".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-audio}/bin/td-audio".into(),
             link: "{root}/real-root/bin/td-audio".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-compositor}/bin/td-compositor".into(),
             link: "{root}/real-root/bin/td-compositor".into(),
-        });
+        })?;
         // /bin/td-ctl — the control client. A name in `/bin` because a person in a
         // terminal is who runs it, and the session hands it its socket through the
         // environment the compositor was started with.
-        steps.push(Step::Symlink {
+        add(Step::Symlink {
             target: "{in:td-compositor}/bin/td-ctl".into(),
             link: "{root}/real-root/bin/td-ctl".into(),
-        });
+        })?;
         // /bin/td-busd — the session bus. Named in full by the busd unit's exec and
         // ready lines; no basename dispatch and no applet farm.
-        steps.push(Step::Symlink {
+        add(Step::Symlink {
             target: "{in:td-busd}/bin/td-busd".into(),
             link: "{root}/real-root/bin/td-busd".into(),
-        });
+        })?;
     }
     // Small launchers fetch the pinned toolchain on first use.
     for name in [
@@ -6103,16 +6126,16 @@ fn real_root_steps(sys: &SystemDef) -> Result<Vec<Step>, String> {
         "rustfmt",
         "cargo-fmt",
     ] {
-        steps.push(Step::Symlink {
+        add(Step::Symlink {
             target: "{in:td-net}/bin/td-net".into(),
             link: format!("{{root}}/real-root/bin/{name}"),
-        });
+        })?;
     }
     for name in ["td-link", "cc"] {
-        steps.push(Step::Symlink {
+        add(Step::Symlink {
             target: "{in:td-link-runtime}/bin/td-link".into(),
             link: format!("{{root}}/real-root/bin/{name}"),
-        });
+        })?;
     }
     let mut rust_config = format!("td-rust-v1\n{}\n{}\n{{in:gcc-runtime}}/lib/libgcc_s.so.1\n{{in:zlib-x86-64}}/lib/libz.so.1\n", super::rust_toolchain::recipe().version, crate::shared::BUILD_ROOT_GLIBC);
     for (name, key) in [
@@ -6124,108 +6147,113 @@ fn real_root_steps(sys: &SystemDef) -> Result<Vec<Step>, String> {
     ] {
         let pin =
             crate::source_pins::by_key(key).ok_or_else(|| format!("missing Rust pin {key}"))?;
-        rust_config.push_str(&format!("{name}\t{}\t{}\n", pin.url, pin.sha256));
+        allocation::write_fmt_in(
+            admission,
+            &mut rust_config,
+            format_args!("{name}\t{}\t{}\n", pin.url, pin.sha256),
+        )
+        .map_err(|_| RootError::Storage)?;
     }
-    steps.push(Step::WriteFile {
+    add(Step::WriteFile {
         path: "{root}/real-root/etc/td-rust.tsv".into(),
         content: rust_config,
         exec: false,
-    });
+    })?;
     // /bin/td-fetchd — the fetch service (APPLICATIONS.md §W.8), an applet of
     // the target-built td-net multicall: the link's basename selects it, as
     // the applet links do on the host. Named in full by the fetchd unit's
     // exec, ready and evidence lines.
     if sys.desktop() {
-        steps.push(Step::Symlink {
+        add(Step::Symlink {
             target: "{in:td-net}/bin/td-net".into(),
             link: "{root}/real-root/bin/td-fetchd".into(),
-        });
+        })?;
         // /bin/td-egressd — the egress relay (td-agent/DESIGN.md §10), the same
         // multicall's applet, named in full by the egressd unit.
-        steps.push(Step::Symlink {
+        add(Step::Symlink {
             target: "{in:td-net}/bin/td-net".into(),
             link: "{root}/real-root/bin/td-egressd".into(),
-        });
+        })?;
     }
     // The explicit source-cache consumer shares the already shipped multicall.
-    steps.push(Step::Symlink {
+    add(Step::Symlink {
         target: "{in:td-net}/bin/td-net".into(),
         link: "{root}/real-root/bin/td-feed".into(),
-    });
-    steps.push(Step::Symlink {
+    })?;
+    add(Step::Symlink {
         target: "{in:td-net}/bin/td-net".into(),
         link: "{root}/real-root/bin/td-release".into(),
-    });
+    })?;
     // The application cache, the Firefox fixture origin and the portal: a
     // server ships no application and has no session.
     if sys.desktop() {
         // /bin/td-app — the Flathub cache's applet (APPLICATIONS.md §W.9), which
         // td-jail runs by this full path as the application's account.
-        steps.push(Step::Symlink {
+        add(Step::Symlink {
             target: "{in:td-net}/bin/td-net".into(),
             link: "{root}/real-root/bin/td-app".into(),
-        });
+        })?;
         // /bin/td-test-https — the QEMU-only Firefox HTTPS origin's mint, server
         // and readiness probe (APPLICATIONS.md §B.8 item 6).
-        steps.push(Step::Symlink {
+        add(Step::Symlink {
             target: "{in:td-net}/bin/td-net".into(),
             link: "{root}/real-root/bin/td-test-https".into(),
-        });
-        steps.push(Step::Symlink {
+        })?;
+        add(Step::Symlink {
             target: "{in:td-portal}/bin/td-portal".into(),
             link: "{root}/real-root/bin/td-portal".into(),
-        });
+        })?;
     }
     // /bin/td-util is the multicall's own entry (`td-util <applet>`, and `--list`); the loop
     // below is the argv[0] farm the diagnostics names resolve through.
-    steps.push(Step::Symlink {
+    add(Step::Symlink {
         target: "{in:td-util}/bin/td-util".into(),
         link: "{root}/real-root/bin/td-util".into(),
-    });
+    })?;
     for app in TD_UTIL_APPLETS {
-        steps.push(Step::Symlink {
+        add(Step::Symlink {
             target: "{in:td-util}/bin/td-util".into(),
             link: format!("{{root}}/real-root/bin/{app}"),
-        });
+        })?;
     }
     // /bin/td-txt is the multicall's own entry (`td-txt <applet>`, and `--list`); the loop
     // below is the argv[0] farm `grep` and `sed` resolve through — the two names that left
     // busybox once the conformance corpus covered the image's own invocation shapes.
-    steps.push(Step::Symlink {
+    add(Step::Symlink {
         target: "{in:td-txt}/bin/td-txt".into(),
         link: "{root}/real-root/bin/td-txt".into(),
-    });
+    })?;
     for app in TD_TXT_APPLETS {
-        steps.push(Step::Symlink {
+        add(Step::Symlink {
             target: "{in:td-txt}/bin/td-txt".into(),
             link: format!("{{root}}/real-root/bin/{app}"),
-        });
+        })?;
     }
     // /bin/td-init is the multicall's own entry (`td-init <applet>`, and `--list`); the loop
     // below is the argv[0] farm the boot-glue names resolve through.
-    steps.push(Step::Symlink {
+    add(Step::Symlink {
         target: "{in:td-init}/bin/td-init".into(),
         link: "{root}/real-root/bin/td-init".into(),
-    });
+    })?;
     for app in td_init_applets() {
-        steps.push(Step::Symlink {
+        add(Step::Symlink {
             target: "{in:td-init}/bin/td-init".into(),
             link: format!("{{root}}/real-root/bin/{app}"),
-        });
+        })?;
     }
     // /bin/td-login is the multicall's own entry (`td-login <applet>`, `--list`, and the
     // `verify-credentials` readback the health target runs); the loop below is the argv[0]
     // farm `login` resolves through. The probe deliberately gets NO symlink — it is
     // not an applet, and a /bin name no farm list accounts for is a name nothing checks.
-    steps.push(Step::Symlink {
+    add(Step::Symlink {
         target: "{in:td-login}/bin/td-login".into(),
         link: "{root}/real-root/bin/td-login".into(),
-    });
+    })?;
     for app in TD_LOGIN_APPLETS {
-        steps.push(Step::Symlink {
+        add(Step::Symlink {
             target: "{in:td-login}/bin/td-login".into(),
             link: format!("{{root}}/real-root/bin/{app}"),
-        });
+        })?;
     }
     // The mutable /etc: one symlink per reviewed MUTABLE_ETC entry, out of the
     // read-only erofs /etc into writable state. Every one is deliberately DANGLING
@@ -6234,44 +6262,44 @@ fn real_root_steps(sys: &SystemDef) -> Result<Vec<Step>, String> {
     // correct shipped state: it is what makes "this file is per-machine" a property
     // of the image rather than a convention.
     for dir in etc_dirs(sys) {
-        steps.push(Step::MkDir {
+        add(Step::MkDir {
             path: format!("{{root}}/real-root/etc/{dir}"),
-        });
+        })?;
     }
     for entry in MUTABLE_ETC {
-        steps.push(Step::Symlink {
+        add(Step::Symlink {
             target: entry.target.into(),
             link: format!("{{root}}/real-root/etc/{}", entry.etc),
-        });
+        })?;
     }
     // The immutable /etc: names that resolve INTO the store. Unlike the table
     // above these are not dangling — the target is image content — and nothing
     // ever writes through them.
     for entry in immutable_etc(sys) {
-        steps.push(Step::Symlink {
+        add(Step::Symlink {
             target: entry.target.into(),
             link: format!("{{root}}/real-root/etc/{}", entry.etc),
-        });
+        })?;
     }
     // td-ssh's client, key tool and daemon, each stage of which re-executes its
     // own file: nothing else of an SSH implementation is in the image.
     for (name, binary) in SSH_BIN_LINKS {
-        steps.push(Step::Symlink {
+        add(Step::Symlink {
             target: format!("{{in:td-ssh}}/bin/{binary}"),
             link: format!("{{root}}/real-root/bin/{name}"),
-        });
+        })?;
     }
-    steps.push(Step::Symlink {
+    add(Step::Symlink {
         target: "{in:td-profiler}/bin/td-profiler".into(),
         link: "{root}/real-root/bin/td-profiler".into(),
-    });
+    })?;
     // Generated /etc.
     for (name, content, exec) in etc_files(sys)? {
-        steps.push(Step::WriteFile {
+        add(Step::WriteFile {
             path: format!("{{root}}/real-root/etc/{name}"),
             content,
             exec,
-        });
+        })?;
     }
     // Compile the final deployment's object map only after all source-built
     // closures and generated application tables exist. The registry names exact
@@ -6290,14 +6318,22 @@ fn real_root_steps(sys: &SystemDef) -> Result<Vec<Step>, String> {
         "{in:gcc-runtime}",
     ];
     if sys.desktop() {
-        index.extend(["--exclude-store-item", "{in:device-firmware}"]);
+        allocation::extend_from_slice_in(
+            admission,
+            &mut index,
+            &["--exclude-store-item", "{in:device-firmware}"],
+        )?;
     }
-    index.extend([
-        "--exclude-registry",
-        "{root}/real-root/etc/td-applications.tsv",
-        "{root}/real-root/etc/td-profiler-application-roots.tsv",
-    ]);
-    steps.push(Step::run("{root}", &index));
+    allocation::extend_from_slice_in(
+        admission,
+        &mut index,
+        &[
+            "--exclude-registry",
+            "{root}/real-root/etc/td-applications.tsv",
+            "{root}/real-root/etc/td-profiler-application-roots.tsv",
+        ],
+    )?;
+    add(Step::run("{root}", &index))?;
     Ok(steps)
 }
 
@@ -6327,14 +6363,8 @@ fn real_root_steps(sys: &SystemDef) -> Result<Vec<Step>, String> {
 /// each into a named build error on a per-change check instead of an unbootable artifact on
 /// a nightly one. The boot ITSELF is still exercised by `td-recipe-eval run` and the headless
 /// `qemu-boot-system` oracle; this only moves the cheaply-decidable half earlier.
-fn shape_check(sys: &SystemDef) -> String {
+fn render_shape_check(sys: &SystemDef, server_absent_bin: &str) -> String {
     let immutable = immutable_etc(sys);
-    // Only the server's section names it; the desktop strips it unread.
-    let server_absent_bin = if sys.desktop() {
-        String::new()
-    } else {
-        server_absent_bin_sweep()
-    };
     profile_sections(sys.profile, "selector='{out}/boot/selector-initramfs.cpio'; selector_manifest='{out}/boot/manifest'; init='{out}/deployment/initramfs.cpio'; root='{root}/real-root'; disk='{out}/deployment/root.erofs'; manifest='{out}/deployment/manifest'; tu='{in:td-util}/bin/td-util'; \
      for archive in \"$selector\" \"$init\"; do \
          sz=$(wc -c < \"$archive\"); \
@@ -6640,7 +6670,7 @@ fn shape_check(sys: &SystemDef) -> String {
          grep -q -E \"^[0-9a-f]{64}  $a$\" \"$manifest\" || { echo \"manifest: missing strict SHA-256 entry for $a\" >&2; exit 1; }; \
      done")
         .replace("@ETC_FILES@", &shape_etc_files(sys).join(" "))
-        .replace("@SERVER_ABSENT_BIN@", &server_absent_bin)
+        .replace("@SERVER_ABSENT_BIN@", server_absent_bin)
         // Validate EVERY packed applet, not just the greeter-critical few. Names are all
         // shell-safe identifiers, so a space-joined `for` list is safe unquoted. Compare
         // symlink text without resolving it: a /bin link names its target as the booted
@@ -6851,10 +6881,15 @@ fn invalid_system_policy(sys: &SystemDef, why: &str) -> Recipe {
             }
         })
         .collect();
+    failed_recipe(
+        sys,
+        format!("{{out}}/invalid-system-application-policy--{reason}"),
+    )
+}
+
+fn failed_recipe(sys: &SystemDef, path: String) -> Recipe {
     Recipe::mesboot(sys.stem, "0.2").steps(vec![Step::Require {
-        paths: vec![format!(
-            "{{out}}/invalid-system-application-policy--{reason}"
-        )],
+        paths: vec![path],
         exec: false,
     }])
 }
@@ -6868,12 +6903,12 @@ fn selector_template_dir() -> &'static str {
 }
 
 pub fn recipe() -> Recipe {
-    system_recipe(&SYSTEM)
+    system_recipe(&allocation::Alloc::UNLIMITED, &SYSTEM)
 }
 
 /// The headless variant (`server-x86-64`), built by the same steps.
 pub(super) fn server_recipe() -> Recipe {
-    system_recipe(&SERVER)
+    system_recipe(&allocation::Alloc::UNLIMITED, &SERVER)
 }
 
 /// The packages only the desktop packs: the session substrate, the td-ui
@@ -6920,63 +6955,118 @@ fn profile_inputs(sys: &SystemDef, inputs: &[&'static str]) -> Vec<&'static str>
 
 /// The desktop's `/bin` names the server does not pack, from both profiles'
 /// staging, so the server shape check's absent list cannot drift from it.
-fn desktop_only_bin() -> Result<Vec<String>, String> {
-    let links = |sys: &SystemDef| -> Result<std::collections::BTreeSet<String>, String> {
-        Ok(real_root_steps(sys)?
-            .iter()
-            .filter_map(|step| match step {
-                Step::Symlink { link, .. } => link
-                    .strip_prefix("{root}/real-root/bin/")
-                    .map(str::to_string),
-                _ => None,
-            })
-            .collect())
-    };
-    let server = links(&SERVER)?;
-    Ok(links(&SYSTEM)?.difference(&server).cloned().collect())
+fn absent_bin_names(
+    admission: &allocation::Alloc,
+    server_steps: &[Step],
+) -> Result<Vec<String>, RootError> {
+    const BIN: &str = "{root}/real-root/bin/";
+    let mut server = Vec::new();
+    allocation::reserve_vec_exact(admission, &mut server, server_steps.len())?;
+    for step in server_steps {
+        if let Step::Symlink { link, .. } = step {
+            if let Some(name) = link.strip_prefix(BIN) {
+                allocation::push_in(admission, &mut server, name)?;
+            }
+        }
+    }
+    server.sort_unstable();
+    let desktop = collect_root_steps(admission, Vec::new(), &SYSTEM)?;
+    let mut names = Vec::new();
+    for step in desktop {
+        if let Step::Symlink { mut link, .. } = step {
+            if link
+                .strip_prefix(BIN)
+                .is_some_and(|name| server.binary_search(&name).is_err())
+            {
+                link.drain(..BIN.len());
+                allocation::push_in(admission, &mut names, link)?;
+            }
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    Ok(names)
 }
 
-/// The server shape check's sweep over `desktop_only_bin`; a roster that
-/// cannot be derived fails the check rather than emptying it.
-fn server_absent_bin_sweep() -> String {
-    match desktop_only_bin() {
-        Ok(names) if !names.is_empty() => format!(
-            "for a in {}; do \
-             if [ -e \"$root/bin/$a\" ] || [ -L \"$root/bin/$a\" ]; then echo \"root tree: /bin/$a is packed, but a server packs no graphical, session, application, update or installation program\" >&2; exit 1; fi; \
-             done;",
-            names.join(" ")
-        ),
-        _ => "echo 'root tree: the desktop-only /bin roster could not be derived' >&2; exit 1;"
-            .to_string(),
+/// Reject a server image with a desktop-only link or an empty exclusion roster.
+fn server_absent_bin_sweep(
+    admission: &allocation::Alloc,
+    steps: &[Step],
+) -> Result<String, RootError> {
+    let names = absent_bin_names(admission, steps)?;
+    if names.is_empty() {
+        return Ok(allocation::string_in(
+            admission,
+            "echo 'root tree: the desktop-only /bin roster could not be derived' >&2; exit 1;",
+        )?);
+    }
+    const START: &str = "for a in ";
+    const END: &str = "; do if [ -e \"$root/bin/$a\" ] || [ -L \"$root/bin/$a\" ]; then echo \"root tree: /bin/$a is packed, but a server packs no graphical, session, application, update or installation program\" >&2; exit 1; fi; done;";
+    let size = names
+        .iter()
+        .try_fold(START.len() + END.len() + names.len() - 1, |size, name| {
+            size.checked_add(name.len())
+        })
+        .ok_or(RootError::Storage)?;
+    let mut sweep = String::new();
+    allocation::reserve_string_in(admission, &mut sweep, size)?;
+    allocation::push_str_in(admission, &mut sweep, START)?;
+    for (index, name) in names.iter().enumerate() {
+        if index > 0 {
+            allocation::push_str_in(admission, &mut sweep, " ")?;
+        }
+        allocation::push_str_in(admission, &mut sweep, name)?;
+    }
+    allocation::push_str_in(admission, &mut sweep, END)?;
+    Ok(sweep)
+}
+
+fn system_recipe(admission: &allocation::Alloc, sys: &SystemDef) -> Recipe {
+    // The registry takes infallible constructors. Prepare its failure result
+    // before trying any of this profile's reservations.
+    let refused = failed_recipe(sys, "{out}/system-root-step-storage-refused".into());
+    match try_system_recipe(admission, sys) {
+        Ok(recipe) => recipe,
+        Err(RootError::Storage) => refused,
+        Err(RootError::Policy(reason)) => invalid_system_policy(sys, &reason),
     }
 }
 
-fn system_recipe(sys: &SystemDef) -> Recipe {
+fn try_system_recipe(admission: &allocation::Alloc, sys: &SystemDef) -> Result<Recipe, RootError> {
     // The recipe's own shell steps run under td-sh with the post-Rust tool
     // farm; nothing the farm links is packed by that route.
-    let mut steps = vec![post_rust_tool_farm()];
-    steps.push(Step::MkDir {
-        path: "{out}".into(),
-    });
+    let steps = vec![
+        post_rust_tool_farm(),
+        Step::MkDir {
+            path: "{out}".into(),
+        },
+    ];
 
     // 1) Stage the real-root tree in build scratch. WriteFile exposes a fixed
     //    mode. Every staged copy is made writable by its owner, so the td-term terminfo
     //    entry goes back to 0444, the mode td-jail's terminal grant admits
     //    the file it binds at; the packer keeps modes as staged.
-    let root_steps = match real_root_steps(sys) {
-        Ok(steps) => steps,
-        Err(why) => return invalid_system_policy(sys, &why),
+    let mut steps = collect_root_steps(admission, steps, sys)?;
+    let absent = if sys.desktop() {
+        String::new()
+    } else {
+        server_absent_bin_sweep(admission, &steps)?
     };
-    steps.extend(root_steps);
+    let mut add = |step| allocation::push_in(admission, &mut steps, step);
     // Both profiles reserve the primary session's principals; the elevation
     // and bus tables are the desktop's alone.
     let mut read_only_tables = format!(" '{{root}}/real-root{PRINCIPALS_PATH}'");
     if sys.desktop() {
-        read_only_tables.push_str(&format!(
+        allocation::write_fmt_in(
+            admission,
+            &mut read_only_tables,
+            format_args!(
             " '{{root}}/real-root{ELEVATION_TABLE}' '{{root}}/real-root{BUS_APPLICATION_POLICY}'"
-        ));
+        ),
+        )
+        .map_err(|_| RootError::Storage)?;
     }
-    steps.push(
+    add(
         Step::run(
             "{out}",
             &[
@@ -6988,7 +7078,7 @@ fn system_recipe(sys: &SystemDef) -> Recipe {
             ],
         )
         .env("PATH", "{tools}"),
-    );
+    )?;
 
     // A desktop must declare its applications, each it ships in the image
     // with a carried ledger row (td-authd allocates a Flathub one's at
@@ -6999,11 +7089,11 @@ fn system_recipe(sys: &SystemDef) -> Recipe {
         "{root}/real-root",
     ];
     if sys.desktop() {
-        check_principals.push("--applications");
+        allocation::push_in(admission, &mut check_principals, "--applications")?;
     }
-    steps.push(Step::run("{root}", &check_principals));
+    add(Step::run("{root}", &check_principals))?;
 
-    steps.push(Step::run(
+    add(Step::run(
         "{root}",
         &[
             "{in:td-firstboot}/bin/td-firstboot",
@@ -7011,36 +7101,36 @@ fn system_recipe(sys: &SystemDef) -> Recipe {
             "{root}/real-root",
             UI_USER,
         ],
-    ));
+    ))?;
 
     // 2) Pack distinct direct-boot selector and selected-deployment initramfs
     //    artifacts. Only the selector contains td-kexec.
-    steps.push(Step::WriteFile {
+    add(Step::WriteFile {
         path: "{root}/selector-init".into(),
         content: build_selector_init(),
         exec: true,
-    });
-    steps.push(Step::WriteFile {
+    })?;
+    add(Step::WriteFile {
         path: "{root}/selector.spec".into(),
         content: build_initramfs_spec("selector-init", Phase::Selector),
         exec: false,
-    });
-    steps.push(Step::WriteFile {
+    })?;
+    add(Step::WriteFile {
         path: "{root}/deployment-init".into(),
         content: build_deployment_init(sys),
         exec: true,
-    });
-    steps.push(Step::WriteFile {
+    })?;
+    add(Step::WriteFile {
         path: LOGIN_TIER_SOURCE.into(),
         content: LOGIN_TIER_MARKER.into(),
         exec: false,
-    });
-    steps.push(Step::WriteFile {
+    })?;
+    add(Step::WriteFile {
         path: "{root}/deployment.spec".into(),
         content: deployment_spec(sys),
         exec: false,
-    });
-    steps.push(
+    })?;
+    add(
         Step::run(
             "{root}",
             &[
@@ -7051,54 +7141,54 @@ fn system_recipe(sys: &SystemDef) -> Recipe {
             ],
         )
         .env("PATH", "{tools}"),
-    );
+    )?;
 
     // 3) Materialise the first-class deployment bundle. PackErofs is executed
     //    by the derivation engine itself, never exposed to recipe argv/PATH.
-    steps.push(Step::MkDir {
+    add(Step::MkDir {
         path: "{out}/deployment".into(),
-    });
-    steps.push(Step::MkDir {
+    })?;
+    add(Step::MkDir {
         path: "{out}/boot".into(),
-    });
-    steps.push(Step::CopyFiles {
+    })?;
+    add(Step::CopyFiles {
         files: vec![
             "{in:linux-x86-64}/bzImage".into(),
             "{root}/initramfs.cpio".into(),
         ],
         dest: "{out}/deployment".into(),
-    });
-    steps.push(Step::CopyFiles {
+    })?;
+    add(Step::CopyFiles {
         files: vec!["{root}/selector-initramfs.cpio".into()],
         dest: "{out}/boot".into(),
-    });
+    })?;
     // The live installer's selector template, inside the image live-root
     // hashes rather than on the medium's unauthenticated ESP.
-    steps.push(Step::MkDir {
+    add(Step::MkDir {
         path: format!("{{root}}/real-root/{}", selector_template_dir()),
-    });
-    steps.push(Step::CopyFiles {
+    })?;
+    add(Step::CopyFiles {
         files: vec!["{root}/selector-initramfs.cpio".into()],
         dest: format!("{{root}}/real-root/{}", selector_template_dir()),
-    });
-    steps.push(Step::Sha256Manifest {
+    })?;
+    add(Step::Sha256Manifest {
         output: "{out}/boot/manifest".into(),
         entries: vec![(
             "selector-initramfs.cpio".into(),
             "{out}/boot/selector-initramfs.cpio".into(),
         )],
-    });
-    steps.push(Step::assert_debug_size(
+    })?;
+    add(Step::assert_debug_size(
         "{root}/real-root",
         "{out}/deployment/debug-size",
         "deployment",
         td_engine::target_profile::DEPLOYMENT_DEBUG_CEILING_BYTES,
-    ));
-    steps.push(Step::PackErofs {
+    ))?;
+    add(Step::PackErofs {
         root: "{root}/real-root".into(),
         output: "{out}/deployment/root.erofs".into(),
-    });
-    steps.push(Step::Sha256Manifest {
+    })?;
+    add(Step::Sha256Manifest {
         output: "{out}/deployment/manifest".into(),
         entries: vec![
             ("bzImage".into(), "{out}/deployment/bzImage".into()),
@@ -7108,10 +7198,10 @@ fn system_recipe(sys: &SystemDef) -> Recipe {
             ),
             ("root.erofs".into(), "{out}/deployment/root.erofs".into()),
         ],
-    });
+    })?;
 
     // 4) Require the complete contract and shape-check every payload.
-    steps.push(Step::Require {
+    add(Step::Require {
         paths: vec![
             "{out}/deployment/bzImage".into(),
             "{out}/deployment/initramfs.cpio".into(),
@@ -7122,8 +7212,12 @@ fn system_recipe(sys: &SystemDef) -> Recipe {
             "{out}/boot/manifest".into(),
         ],
         exec: false,
-    });
-    steps.push(Step::run("{out}", &[POST_RUST_SH, "-c", &shape_check(sys)]).env("PATH", "{tools}"));
+    })?;
+    add(Step::run(
+        "{out}",
+        &[POST_RUST_SH, "-c", &render_shape_check(sys, &absent)],
+    )
+    .env("PATH", "{tools}"))?;
 
     let recipe = Recipe::mesboot(sys.stem, "0.2")
         // This recipe's own steps run under td-sh with the post-Rust tool farm,
@@ -7244,11 +7338,11 @@ fn system_recipe(sys: &SystemDef) -> Recipe {
         )))
         .steps(steps);
     let application_inputs = application_payload_inputs(sys);
-    if application_inputs.is_empty() {
+    Ok(if application_inputs.is_empty() {
         recipe
     } else {
         recipe.payload_inputs(&application_inputs)
-    }
+    })
 }
 
 #[cfg(test)]
@@ -7256,8 +7350,91 @@ fn system_recipe(sys: &SystemDef) -> Recipe {
 mod hostname;
 
 #[cfg(test)]
+fn real_root_steps(admission: &allocation::Alloc, sys: &SystemDef) -> Result<Vec<Step>, String> {
+    collect_root_steps(admission, Vec::new(), sys).map_err(|error| match error {
+        RootError::Policy(reason) => reason,
+        RootError::Storage => String::new(),
+    })
+}
+
+#[cfg(test)]
+fn desktop_only_bin(admission: &allocation::Alloc) -> Result<Vec<String>, RootError> {
+    absent_bin_names(
+        admission,
+        &collect_root_steps(admission, Vec::new(), &SERVER)?,
+    )
+}
+
+#[cfg(test)]
+fn shape_check(admission: &allocation::Alloc, sys: &SystemDef) -> String {
+    let sweep = if sys.desktop() {
+        String::new()
+    } else {
+        server_absent_bin_sweep(admission, &real_root_steps(admission, sys).unwrap()).unwrap()
+    };
+    render_shape_check(sys, &sweep)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_system_root_step_plan_admits_its_backing_before_returning_it() {
+        let snapshot = |steps| {
+            Recipe::mesboot("fixture", "1")
+                .steps(steps)
+                .to_json()
+                .to_canonical()
+        };
+        allocation::with_reservation_limit(0, || {
+            for sys in [&SYSTEM, &SERVER] {
+                let expected = snapshot(real_root_steps(&TEST_ALLOC, sys).unwrap());
+                let first = (0..usize::BITS as usize).find(|count| {
+                    match real_root_steps(&allocation::Alloc::new(*count), sys) {
+                        Err(reason) => {
+                            assert!(reason.is_empty(), "{reason}");
+                            false
+                        }
+                        Ok(steps) => {
+                            assert_eq!(snapshot(steps), expected);
+                            true
+                        }
+                    }
+                });
+                assert!(first.is_some_and(|count| count > 0));
+                assert_eq!(
+                    snapshot(real_root_steps(&TEST_ALLOC, sys).unwrap()),
+                    expected
+                );
+                let expected = try_system_recipe(&TEST_ALLOC, sys)
+                    .unwrap()
+                    .to_json()
+                    .to_canonical();
+                let completed = (0..=128)
+                    .find(
+                        |count| match try_system_recipe(&allocation::Alloc::new(*count), sys) {
+                            Err(RootError::Storage) => false,
+                            Err(RootError::Policy(reason)) => panic!("{reason}"),
+                            Ok(recipe) => {
+                                assert_eq!(recipe.to_json().to_canonical(), expected);
+                                true
+                            }
+                        },
+                    )
+                    .expect("complete profile must fit its allowance");
+                assert!(completed > first.unwrap());
+                let refusal = system_recipe(&allocation::Alloc::new(completed - 1), sys);
+                assert!(
+                    matches!(refusal.steps.as_deref(), Some([Step::Require { paths, .. }]) if paths == &["{out}/system-root-step-storage-refused"])
+                );
+                assert_eq!(
+                    system_recipe(&TEST_ALLOC, sys).to_json().to_canonical(),
+                    expected
+                );
+            }
+        });
+    }
 
     /// Every unit whose leader is td-login declares `cgroup=session`, and no
     /// other unit does.
@@ -7347,7 +7524,11 @@ mod tests {
             let why = build_autologin(&tailored).unwrap_err();
             assert!(why.contains("is not the primary account"), "{name}: {why}");
             assert_eq!(etc_files(&tailored).err(), Some(why.clone()), "{name}");
-            assert_eq!(real_root_steps(&tailored).err(), Some(why), "{name}");
+            assert_eq!(
+                real_root_steps(&TEST_ALLOC, &tailored).err(),
+                Some(why),
+                "{name}"
+            );
         }
         // No generated file logs anyone in by the forced front end.
         for (name, content, _) in etc_files(&SYSTEM).unwrap() {
@@ -7816,7 +7997,7 @@ mod tests {
             "profiler evidence is an ordering boundary, not deployment health"
         );
 
-        let steps = real_root_steps(&SYSTEM).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         assert!(steps.iter().any(|step| matches!(
             step,
             Step::WriteFile { path, content, exec: false }
@@ -9398,7 +9579,7 @@ mod tests {
             "unstaged direct client flags: {client_flags:?}"
         );
         assert_eq!(unit_key("wayland", "cgroup").as_deref(), Some("service"));
-        let steps = real_root_steps(&SYSTEM).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         for (name, package) in [
             ("td-authd", "td-authd"),
             ("td-term", "td-term"),
@@ -9781,7 +9962,7 @@ mod tests {
         // The shape check names the binary, its companion, and both
         // initramfs's copies and links; nothing refuses td-luks in
         // either any longer.
-        let check = shape_check(&SYSTEM);
+        let check = shape_check(&TEST_ALLOC, &SYSTEM);
         for needle in [
             "\"$root/bin/td-luks\"",
             "{in:td-luks}/bin/td-luks",
@@ -10778,7 +10959,7 @@ mod tests {
             applications: MISSING,
             ..SYSTEM
         };
-        let why = real_root_steps(&system).err().unwrap();
+        let why = real_root_steps(&TEST_ALLOC, &system).err().unwrap();
         assert!(why.contains("fixture has no application permissions"));
         let recipe = invalid_system_policy(&system, &why);
         assert!(
@@ -10814,7 +10995,7 @@ mod tests {
             ..SYSTEM
         };
         assert!(build_bus_application_policy(&system).is_err());
-        assert!(real_root_steps(&system).is_err());
+        assert!(real_root_steps(&TEST_ALLOC, &system).is_err());
     }
 
     /// The engine's permission parser and the broker's deployment grammar
@@ -10900,8 +11081,9 @@ mod tests {
             .unwrap();
         assert_eq!(file.1, text);
         assert!(!file.2);
-        assert!(shape_check(&SYSTEM).contains(application_etc_name(BUS_APPLICATION_POLICY)));
-        assert!(shape_check(&SYSTEM).contains(&format!(
+        assert!(shape_check(&TEST_ALLOC, &SYSTEM)
+            .contains(application_etc_name(BUS_APPLICATION_POLICY)));
+        assert!(shape_check(&TEST_ALLOC, &SYSTEM).contains(&format!(
             "$(ls -ld \"$root{BUS_APPLICATION_POLICY}\" | cut -c1-10)\" = -r--r--r--"
         )));
         let mode_step = format!("'{{root}}/real-root{BUS_APPLICATION_POLICY}'");
@@ -10911,7 +11093,7 @@ mod tests {
                 .any(|argument| argument.contains("chmod 0444") && argument.contains(&mode_step)),
             _ => false,
         }));
-        let staged = real_root_steps(&SYSTEM).unwrap();
+        let staged = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         assert!(staged.iter().any(
             |step| matches!(step, Step::WriteFile { path, content, exec: false }
             if path == &format!("{{root}}/real-root{BUS_APPLICATION_POLICY}") && content == &text)
@@ -10934,7 +11116,7 @@ mod tests {
             .any(|(name, contents, exec)| *name == "td-elevation.tsv"
                 && *contents == build_elevation_table()
                 && !exec));
-        assert!(shape_check(&SYSTEM).contains(
+        assert!(shape_check(&TEST_ALLOC, &SYSTEM).contains(
             "[ \"$(ls -ld \"$root/etc/td-elevation.tsv\" | cut -c1-10)\" = -r--r--r-- ]"
         ));
         let mode_step = format!("'{{root}}/real-root{ELEVATION_TABLE}'");
@@ -10944,7 +11126,7 @@ mod tests {
                 .any(|argument| argument.contains("chmod 0444") && argument.contains(&mode_step)),
             _ => false,
         }));
-        assert!(real_root_steps(&SYSTEM).unwrap().iter().any(
+        assert!(real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap().iter().any(
             |step| matches!(step, Step::WriteFile { path, content, exec: false }
             if path == &format!("{{root}}/real-root{ELEVATION_TABLE}")
                 && content == &build_elevation_table())
@@ -10959,7 +11141,7 @@ mod tests {
     fn the_root_has_no_usr() {
         let usr = "{root}/real-root/usr";
         for sys in [&SYSTEM, &SERVER] {
-            for step in real_root_steps(sys).unwrap() {
+            for step in real_root_steps(&TEST_ALLOC, sys).unwrap() {
                 let made = match &step {
                     Step::MkDir { path } | Step::WriteFile { path, .. } => Some(path),
                     Step::Symlink { link, .. } => Some(link),
@@ -10976,7 +11158,7 @@ mod tests {
                     sys.stem
                 );
             }
-            assert!(shape_check(sys)
+            assert!(shape_check(&TEST_ALLOC, sys)
                 .contains("[ ! -e \"$root/usr\" ] && [ ! -L \"$root/usr\" ] || { echo 'root tree: /usr present"));
             assert!(build_rootcheck(sys).contains(
                 "if [ -e /usr ] || [ -L /usr ]; then \
@@ -12029,7 +12211,7 @@ mod tests {
             users: SYSTEM.users,
             applications: APPLICATIONS,
         };
-        let steps = real_root_steps(&fixture).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &fixture).unwrap();
         assert_eq!(
             application_payload_inputs(&fixture),
             vec!["fixture-package", "fixture-runtime"]
@@ -12058,7 +12240,7 @@ mod tests {
                 if target == "/bin/td-jail"
                     || link == "{root}/real-root/bin/fixture"
         )));
-        let shipped_links: Vec<_> = real_root_steps(&SYSTEM)
+        let shipped_links: Vec<_> = real_root_steps(&TEST_ALLOC, &SYSTEM)
             .unwrap()
             .into_iter()
             .filter_map(|step| match step {
@@ -12199,7 +12381,7 @@ mod tests {
         // The build-time half, asserted the way the td-init legs above it are. Match each
         // leg's whole condition, not just the loop header: the header survives every
         // weakening the legs can suffer, `-L` included.
-        let shape = shape_check(&SYSTEM);
+        let shape = shape_check(&TEST_ALLOC, &SYSTEM);
         assert!(
             shape.contains(&format!(
                 "for a in {}; do if [ -e \"$root/bin/$a\" ] || [ -L \"$root/bin/$a\" ]; then",
@@ -12669,7 +12851,7 @@ mod tests {
     fn packed_bin_names_for(sys: &SystemDef) -> Vec<String> {
         const LINK_PREFIX: &str = "{root}/real-root/bin/";
         let mut names = Vec::new();
-        for step in real_root_steps(sys).unwrap() {
+        for step in real_root_steps(&TEST_ALLOC, sys).unwrap() {
             if let Step::Symlink { link, .. } = step {
                 if let Some(name) = link.strip_prefix(LINK_PREFIX) {
                     names.push(name.to_string());
@@ -12737,7 +12919,7 @@ mod tests {
             applications: COLLIDING,
         };
         assert_eq!(application_name_collisions(&fixture), vec!["rg", "td-netd"]);
-        let shape = shape_check(&SYSTEM);
+        let shape = shape_check(&TEST_ALLOC, &SYSTEM);
         assert_eq!(
             application_names(&SYSTEM),
             vec![FIREFOX_NAME, TD_MAIL_NAME, TD_NEWS_NAME, TD_WEB_NAME]
@@ -13183,7 +13365,7 @@ mod tests {
     /// that cannot resolve TERM just draws badly.
     #[test]
     fn every_immutable_etc_entry_points_into_the_store() {
-        let steps = real_root_steps(&SYSTEM).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         for entry in IMMUTABLE_ETC {
             let link = format!("{{root}}/real-root/etc/{}", entry.etc);
             assert!(
@@ -13260,7 +13442,7 @@ mod tests {
     /// runs inside the image build, which is why it is asserted here.
     #[test]
     fn the_etc_symlink_sweep_counts_both_tables() {
-        let check = shape_check(&SYSTEM);
+        let check = shape_check(&TEST_ALLOC, &SYSTEM);
         let names = |table: &[&str]| format!("for a in {}; do", table.join(" "));
         let immutable: Vec<&str> = IMMUTABLE_ETC.iter().map(|entry| entry.etc).collect();
         let mutable = mutable_etc_names();
@@ -13357,7 +13539,7 @@ mod tests {
     /// inputs so their `{in:...}` names resolve.
     #[test]
     fn the_terminal_is_packaged_as_bin_td_term() {
-        let steps = real_root_steps(&SYSTEM).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         for package in ["td-term", "td-term-terminfo"] {
             assert!(
                 steps.iter().any(|step| matches!(
@@ -13399,7 +13581,7 @@ mod tests {
     /// that never became a staging step reds here rather than in a full image build.
     #[test]
     fn every_mutable_etc_entry_is_staged_as_a_symlink() {
-        let steps = real_root_steps(&SYSTEM).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         for entry in MUTABLE_ETC {
             let link = format!("{{root}}/real-root/etc/{}", entry.etc);
             assert!(
@@ -13629,7 +13811,7 @@ mod tests {
     #[test]
     fn the_root_tree_holds_td_ssh_and_no_openssh() {
         for sys in [&SYSTEM, &SERVER] {
-            let check = shape_check(sys);
+            let check = shape_check(&TEST_ALLOC, sys);
             assert_eq!(
                 check
                     .matches("for pair in ssh:td-ssh ssh-keygen:td-ssh-keygen td-ssh:td-ssh td-ssh-keygen:td-ssh-keygen td-sshd:td-sshd; do")
@@ -14510,7 +14692,7 @@ mod tests {
 
     #[test]
     fn homes_are_immutable_links_into_var() {
-        let steps = real_root_steps(&SYSTEM).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         for (link, target) in [("/home", "var/home"), ("/root", "var/root")] {
             let path = format!("{{root}}/real-root{link}");
             assert!(
@@ -15454,7 +15636,7 @@ mod tests {
     #[test]
     fn boot_markers_are_wired() {
         let rootcheck = build_rootcheck(&SYSTEM);
-        let steps = real_root_steps(&SYSTEM).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         assert!(
             rootcheck.contains(SYSTEM_ROOT_RO_MARKER),
             "rootcheck must emit the ro-root marker"
@@ -16060,7 +16242,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
     /// into a cargo-test failure.
     #[test]
     fn shape_check_asks_the_initramfs_for_members_it_actually_packs() {
-        let check = shape_check(&SYSTEM);
+        let check = shape_check(&TEST_ALLOC, &SYSTEM);
         let specs = [
             (
                 "selector",
@@ -16269,7 +16451,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
         // `ls -ld` and `cut`, because the check runs under the post-Rust tool
         // farm, which links no `stat`: a check that named `stat` would
         // refuse every image build.
-        let check = shape_check(&SYSTEM);
+        let check = shape_check(&TEST_ALLOC, &SYSTEM);
         assert!(
             check.contains(&format!(
                 "[ \"$(ls -ld \"{TERMINFO_ENTRY}\" | cut -c1-10)\" = -r--r--r-- ]"
@@ -16320,7 +16502,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
         // The provider, gone. Same scan as `nothing_on_the_image_is_busybox`,
         // asserted here too because THIS is the test that claims these two
         // names are unreachable, and they are reachable the moment it is back.
-        for step in real_root_steps(&SYSTEM).unwrap() {
+        for step in real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap() {
             if let Step::CopyTree { from, .. } = &step {
                 assert!(
                     !from.contains("busybox"),
@@ -16397,7 +16579,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
         // not derive. The wildcard below is a runtime backstop, NOT a
         // compile-time one: a new variant compiles fine here and fails only if
         // `real_root_steps` emits it — which is the moment it would matter.
-        for step in real_root_steps(&SYSTEM).unwrap() {
+        for step in real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap() {
             let paths: Vec<String> = match step {
                 Step::Symlink { target, link } => vec![target, link],
                 Step::CopyTree { from, dest } => vec![from, dest],
@@ -16449,7 +16631,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
         // with the rest because a symlink to a target the build tree does not
         // hold is DANGLING, which `-e` alone reads as absent: exactly how a
         // repacked multiplexer entry would slip through.
-        let shape = shape_check(&SYSTEM);
+        let shape = shape_check(&TEST_ALLOC, &SYSTEM);
         for leg in [r#"if [ -e "$root/bin/busybox" ] || [ -L "$root/bin/busybox" ]; then"#] {
             assert!(
                 shape.contains(leg),
@@ -16463,7 +16645,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
         // store path is outside the image's staging paths, which take only
         // declared inputs (StageRuntimeClosure refuses any other reference).
         assert!(
-            shape_check(&SYSTEM).contains("\"$tu\" cpio -t"),
+            shape_check(&TEST_ALLOC, &SYSTEM).contains("\"$tu\" cpio -t"),
             "shape_check no longer parses the archives with td-util's cpio"
         );
         assert!(
@@ -16545,7 +16727,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
             .unwrap();
         assert!(written[0] < packed);
         // The build's own listing of both archives agrees.
-        let check = shape_check(&SYSTEM);
+        let check = shape_check(&TEST_ALLOC, &SYSTEM);
         assert!(
             check.contains("printf '%s\\n' \"$init_list\" | grep -q -x -F etc/td-login-tier || {")
         );
@@ -16748,7 +16930,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
             )) && !deployment.contains(&format!("slink /bin/{reboot} ")),
             "only the selector initramfs may link /bin/{reboot}"
         );
-        let shape = shape_check(&SYSTEM);
+        let shape = shape_check(&TEST_ALLOC, &SYSTEM);
         for leg in [
             "grep -q -x -F 'bin/reboot -> {in:td-init}/bin/td-init'",
             "printf '%s\\n' \"$init_list\" | grep -q -x -F bin/reboot; then",
@@ -16771,7 +16953,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
     /// therefore asserts a match AND a non-match, and this test pins both halves.
     #[test]
     fn td_txt_serves_its_farm_and_the_grep_probe_discriminates() {
-        let steps = real_root_steps(&SYSTEM).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         assert!(
             steps.iter().any(|s| matches!(
                 s,
@@ -17134,7 +17316,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
 
     #[test]
     fn td_jail_is_packed_and_its_target_probe_gates_boot_success() {
-        let steps = real_root_steps(&SYSTEM).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         assert!(steps.iter().any(|step| matches!(
             step,
             Step::CopyTree { from, dest }
@@ -17238,7 +17420,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
     /// symlink text — `shape_check` compares link targets and cannot execute an applet.
     #[test]
     fn td_util_serves_its_farm_and_every_name_is_probed() {
-        let steps = real_root_steps(&SYSTEM).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         assert!(
             steps.iter().any(|s| matches!(
                 s,
@@ -17359,7 +17541,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
     /// the real parser at build time.
     #[test]
     fn td_init_serves_its_farm_and_every_name_is_probed() {
-        let steps = real_root_steps(&SYSTEM).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         assert!(
             steps.iter().any(|s| matches!(
                 s,
@@ -17476,7 +17658,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
         // line of the shipped inittab" and "the pivot's fail-early refusal is gone" into a
         // named per-change failure instead of an image that does not come up; they run in the
         // recipe-checks tier, so nothing else here would notice their deletion.
-        let shape = shape_check(&SYSTEM);
+        let shape = shape_check(&TEST_ALLOC, &SYSTEM);
         assert!(
             shape.contains("init --dry-run -f \"$root/etc/inittab\""),
             "shape_check must dry-run the image's OWN /etc/inittab through the packed td-init \
@@ -17522,14 +17704,14 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
         // setuid exec cannot reach the switch. This is the other half: the shipped
         // artifact is inspected, because the crate's own tests can only see modes
         // td-login itself constructs, never the one the packer left on the file.
-        let shape = shape_check(&SYSTEM);
+        let shape = shape_check(&TEST_ALLOC, &SYSTEM);
         assert!(
             shape.contains("*[sS]*)") && shape.contains("setuid/setgid bit"),
             "the shape check must refuse a packed td-login carrying a setuid or \
              setgid bit"
         );
 
-        let steps = real_root_steps(&SYSTEM).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         assert!(
             steps.iter().any(|s| matches!(
                 s,
@@ -17961,7 +18143,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
     /// reverts the /etc files to plain writes would silently break network bring-up.
     #[test]
     fn td_netd_is_packed_and_etc_is_run_backed() {
-        let steps = real_root_steps(&SYSTEM).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         assert!(
             steps.iter().any(|s| matches!(
                 s,
@@ -18011,7 +18193,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
     /// would verify nothing at all and stay green. Cheaper to assert none survive.
     #[test]
     fn the_shape_check_ships_no_unreplaced_placeholders() {
-        let shape = shape_check(&SYSTEM);
+        let shape = shape_check(&TEST_ALLOC, &SYSTEM);
         let mut left: Vec<String> = Vec::new();
         let mut rest = shape.as_str();
         while let Some(open) = rest.find('@') {
@@ -18099,7 +18281,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
     /// the real-root half of its own new binary.
     #[test]
     fn td_sh_is_packed_and_not_merely_symlinked() {
-        let steps = real_root_steps(&SYSTEM).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         assert!(
             steps.iter().any(|s| matches!(
                 s,
@@ -18145,7 +18327,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
     /// paying the same rent.
     #[test]
     fn td_svc_is_packed_and_not_merely_symlinked() {
-        let steps = real_root_steps(&SYSTEM).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         assert!(
             steps.iter().any(|s| matches!(
                 s,
@@ -18188,7 +18370,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
     /// mistake visible where the change is made.
     #[test]
     fn td_busd_is_packed_and_not_merely_symlinked() {
-        let steps = real_root_steps(&SYSTEM).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         assert!(
             steps.iter().any(|s| matches!(
                 s,
@@ -18224,7 +18406,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
     /// shape check that names the link and the packed binary behind it.
     #[test]
     fn td_net_is_packed_and_not_merely_symlinked() {
-        let steps = real_root_steps(&SYSTEM).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         for applet in ["td-feed", "td-app"] {
             assert!(
                 steps.iter().any(|step| matches!(step,
@@ -18263,7 +18445,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
 
     #[test]
     fn td_taskmgr_is_packed_and_not_merely_symlinked() {
-        let steps = real_root_steps(&SYSTEM).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         assert!(
             steps.iter().any(|step| matches!(
                 step,
@@ -18291,7 +18473,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
 
     #[test]
     fn td_agent_is_packed_beside_its_jail_its_tools_and_its_relay() {
-        let steps = real_root_steps(&SYSTEM).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         assert!(
             steps.iter().any(|step| matches!(
                 step,
@@ -18341,7 +18523,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
 
     #[test]
     fn td_review_is_packed_beside_the_images_git() {
-        let steps = real_root_steps(&SYSTEM).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         assert!(
             steps.iter().any(|step| matches!(
                 step,
@@ -18371,7 +18553,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
 
     #[test]
     fn the_static_desktop_programs_are_packed_and_not_merely_symlinked() {
-        let steps = real_root_steps(&SYSTEM).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         let native_inputs = recipe().native_inputs.expect("system native inputs");
         for name in [
             "td-photo",
@@ -18410,7 +18592,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
 
     #[test]
     fn td_portal_is_packed_and_not_merely_symlinked() {
-        let steps = real_root_steps(&SYSTEM).unwrap();
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         assert!(
             steps.iter().any(|step| matches!(
                 step,
@@ -18586,7 +18768,7 @@ mod principal_tests {
     #[test]
     fn the_image_check_names_whether_the_deployment_declares_applications() {
         let argv = |sys: &SystemDef| -> Vec<String> {
-            system_recipe(sys)
+            system_recipe(&TEST_ALLOC, sys)
                 .steps
                 .unwrap_or_default()
                 .into_iter()
@@ -18782,7 +18964,7 @@ mod server_tests {
     #[test]
     fn only_a_desktop_deployment_carries_device_firmware() {
         let spec = |sys: &SystemDef| -> String {
-            system_recipe(sys)
+            system_recipe(&TEST_ALLOC, sys)
                 .steps
                 .unwrap_or_default()
                 .into_iter()
@@ -18882,7 +19064,7 @@ mod server_tests {
     /// the server's, so every desktop program is covered by construction.
     #[test]
     fn the_server_sweeps_every_desktop_only_bin_name() {
-        let names = desktop_only_bin().unwrap();
+        let names = desktop_only_bin(&TEST_ALLOC).unwrap();
         for name in [
             "td-seatd",
             "td-compositor",
@@ -18914,7 +19096,7 @@ mod server_tests {
         ] {
             assert!(names.iter().any(|packed| packed == name), "{name}");
         }
-        let server = real_root_steps(&SERVER).unwrap();
+        let server = real_root_steps(&TEST_ALLOC, &SERVER).unwrap();
         for step in &server {
             if let Step::Symlink { link, .. } = step {
                 assert!(
@@ -18925,7 +19107,7 @@ mod server_tests {
                 );
             }
         }
-        assert!(shape_check(&SERVER).contains("td-taskmgr"));
+        assert!(shape_check(&TEST_ALLOC, &SERVER).contains("td-taskmgr"));
     }
 
     #[test]
@@ -18939,7 +19121,7 @@ mod server_tests {
             "a; @DESKTOP{@b"
         );
         for sys in [&SYSTEM, &SERVER] {
-            let check = shape_check(sys);
+            let check = shape_check(&TEST_ALLOC, sys);
             for marker in [DESKTOP_OPEN, DESKTOP_CLOSE, SERVER_OPEN, SERVER_CLOSE] {
                 assert!(!check.contains(marker), "{:?}: {marker}", sys.profile);
             }
@@ -18951,10 +19133,10 @@ mod server_tests {
             });
             assert_eq!(placeholder, None, "{:?}", sys.profile);
         }
-        let server = shape_check(&SERVER);
+        let server = shape_check(&TEST_ALLOC, &SERVER);
         assert!(server.contains("a server packs no graphical"));
         assert!(!server.contains("{in:td-seatd}"));
-        assert!(!shape_check(&SYSTEM).contains("a server packs no graphical"));
+        assert!(!shape_check(&TEST_ALLOC, &SYSTEM).contains("a server packs no graphical"));
     }
 
     #[test]
