@@ -303,6 +303,7 @@ const UI_STORAGE_SOURCES: &[&str] = &[
     "td-page/src/view.rs",
     "td-web/src/forms.rs",
     "td-web/src/pictures.rs",
+    "td-web/src/submit.rs",
     "td-web/src/subresource.rs",
     "td-ui/src/clipboard_text.rs",
 ];

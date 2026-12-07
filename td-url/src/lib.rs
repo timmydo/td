@@ -440,6 +440,60 @@ fn slashed(text: &str) -> bool {
     )
 }
 
+/// Writes `pairs` as `application/x-www-form-urlencoded` (WHATWG URL
+/// §5.2, its serializer, in UTF-8): each name and value byte-serialized,
+/// a space as `+`, `*-._` and ASCII alphanumerics as they are, every
+/// other byte `%XX` in upper case; a name and its value joined by `=`,
+/// pairs by `&`. It streams into `out`, the caller's storage, which may
+/// refuse a piece and so stop the rest.
+pub fn form_urlencoded<'a, E>(
+    pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+    out: &mut dyn FnMut(&str) -> Result<(), E>,
+) -> Result<(), E> {
+    for (at, (name, value)) in pairs.into_iter().enumerate() {
+        if at > 0 {
+            out("&")?;
+        }
+        form_component(name, out)?;
+        out("=")?;
+        form_component(value, out)?;
+    }
+    Ok(())
+}
+
+/// `text`'s bytes as the urlencoded byte serializer writes them: one
+/// name or value, for a caller joining its own pairs.
+pub fn form_component<E>(text: &str, out: &mut dyn FnMut(&str) -> Result<(), E>) -> Result<(), E> {
+    let bytes = text.as_bytes();
+    let mut kept = 0;
+    for (at, &byte) in bytes.iter().enumerate() {
+        let as_is = byte.is_ascii_alphanumeric() || matches!(byte, b'*' | b'-' | b'.' | b'_');
+        if as_is {
+            continue;
+        }
+        // The run of bytes kept as they are, then this one escaped.
+        if let Some(run) = text.get(kept..at) {
+            if !run.is_empty() {
+                out(run)?;
+            }
+        }
+        if byte == b' ' {
+            out("+")?;
+        } else {
+            let digit = |nibble: u8| HEX.get(usize::from(nibble)).copied().unwrap_or(b'0');
+            let escaped = [b'%', digit(byte >> 4), digit(byte & 0xf)];
+            out(core::str::from_utf8(&escaped).unwrap_or("%3F"))?;
+        }
+        kept = at + 1;
+    }
+    if let Some(run) = text.get(kept..) {
+        if !run.is_empty() {
+            out(run)?;
+        }
+    }
+    Ok(())
+}
+
 fn split_fragment(text: &str) -> (String, Option<String>) {
     match text.split_once('#') {
         Some((reference, fragment)) => (reference.to_string(), Some(fragment.to_string())),
@@ -510,6 +564,42 @@ fn encode(reference: &str) -> Result<String, String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+
+    fn urlencoded(pairs: &[(&str, &str)]) -> String {
+        let mut out = String::new();
+        form_urlencoded(pairs.iter().copied(), &mut |piece: &str| {
+            out.push_str(piece);
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        out
+    }
+
+    /// WHATWG's serializer: space as `+`, `*-._` and alphanumerics kept,
+    /// the rest of UTF-8 escaped in upper case, `=` and `&` between; a
+    /// refusing sink stops it.
+    #[test]
+    fn form_data_is_urlencoded_as_whatwg_serializes_it() {
+        assert_eq!(urlencoded(&[]), "");
+        assert_eq!(urlencoded(&[("q", "a b")]), "q=a+b");
+        assert_eq!(
+            urlencoded(&[("a&b", "c=d"), ("é", "*-._~!+/%")]),
+            "a%26b=c%3Dd&%C3%A9=*-._%7E%21%2B%2F%25"
+        );
+        assert_eq!(urlencoded(&[("", ""), ("x", "")]), "=&x=");
+        assert_eq!(urlencoded(&[("k", "😀\r\n")]), "k=%F0%9F%98%80%0D%0A");
+        let mut pieces = 0;
+        let refused = form_urlencoded([("a", "b"), ("c", "d")], &mut |_: &str| {
+            pieces += 1;
+            if pieces > 2 {
+                Err("full")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(refused, Err("full"));
+        assert_eq!(pieces, 3, "stopped at the refused piece");
+    }
 
     #[test]
     fn copying_reuses_supplied_capacity_for_every_part() {

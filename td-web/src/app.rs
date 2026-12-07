@@ -98,6 +98,10 @@ struct Entry {
     top: Option<Anchor>,
 }
 
+/// The prompt a form carrying a password over plain http waits under.
+const PASSWORD_PROMPT: &str =
+    "this form sends a password unencrypted (http): Enter sends it, any other key does not";
+
 /// What an entry made of a key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Edited {
@@ -380,6 +384,9 @@ struct Current {
     forms: Forms,
     /// The focused text field's editor.
     field: Option<Field>,
+    /// A form's submission waiting on the person: a password it carries
+    /// would go unencrypted, `Enter` sends it, any other key does not.
+    pending: Option<Reference>,
 }
 
 impl Current {
@@ -393,6 +400,7 @@ impl Current {
             },
             forms: Forms::default(),
             field: None,
+            pending: None,
             measure: None,
             relayout: None,
             again: false,
@@ -1098,6 +1106,13 @@ impl App {
     /// `load`; with `restores`, `entry` is the page let go for a picture's
     /// room, held again if this navigation does not start.
     fn load_restoring(&mut self, entry: Entry, motion: Motion, restores: bool, context: Context) {
+        // A navigation begun, whoever asked it, lets a waiting submission
+        // go, its prompt with it.
+        if self.current.pending.take().is_some()
+            && matches!(&self.message, Some(Cow::Borrowed(m)) if *m == PASSWORD_PROMPT)
+        {
+            self.message = None;
+        }
         let Entry { url, fragment, top } = entry;
         let refused = |app: &mut Self, url: Url, fragment: Option<String>, top| {
             if restores {
@@ -2424,8 +2439,13 @@ impl App {
                 self.sync_field(false);
                 return true;
             }
-            // Submission is §11's next increment.
-            "Return" => return true,
+            // `Enter` submits the field's form, as HTML's implicit
+            // submission does.
+            "Return" => {
+                let node = field.node;
+                self.submit_implicitly(node);
+                return true;
+            }
             "C-c" | "C-x" if field.password => {
                 if field.entry.selection().is_some() {
                     self.message = Some(Cow::Borrowed("not copied: a password does not copy"));
@@ -2548,13 +2568,106 @@ impl App {
         self.sync_field(false);
     }
 
+    /// Submits form `form` by `submitter`, or by `Enter` with none
+    /// (DESIGN.md §10, "Form controls"): a GET goes as a link the page
+    /// followed; a password it carries to a host not this machine's over
+    /// `http` waits for the person's `Enter`.
+    fn submit_form(&mut self, form: NodeId, submitter: Option<NodeId>) {
+        let (Some(page), Some(base), Some(url)) = (
+            self.current.doc.page(),
+            self.base(),
+            self.current.doc.url.as_ref(),
+        ) else {
+            return;
+        };
+        let made = crate::submit::submission(
+            &page.tree,
+            form,
+            submitter,
+            &self.current.forms,
+            (url, &base),
+            &page.budget,
+        );
+        match made {
+            Ok(crate::submit::Submission::Get(reference, entries)) => {
+                let exposed = match &reference {
+                    Reference::Fetch { url, .. } => {
+                        entries.password && !url.https && !crate::submit::local(url)
+                    }
+                    Reference::Other { .. } => false,
+                };
+                if exposed {
+                    self.current.pending = Some(reference);
+                    self.message = Some(Cow::Borrowed(PASSWORD_PROMPT));
+                } else {
+                    self.follow(reference, Chooser::Page);
+                }
+            }
+            Ok(crate::submit::Submission::Post) => {
+                self.message = Some(Cow::Borrowed(
+                    "the form is not sent: td-web does not send POST forms yet",
+                ));
+            }
+            Ok(crate::submit::Submission::Nowhere) => {}
+            Err(refusal) => self.message = Some(Cow::Borrowed(refusal.says())),
+        }
+    }
+
+    /// Whether a waiting submission's prompt is what the person sees: the
+    /// status row says it and the page has the keys. A navigation
+    /// begun lets it go (`load`).
+    fn prompted(&self) -> bool {
+        self.current.pending.is_some()
+            && self.focus == Focus::Page
+            && matches!(&self.message, Some(Cow::Borrowed(m)) if *m == PASSWORD_PROMPT)
+    }
+
+    /// Presses `node` if it is a submit button, an enabled one submitting
+    /// the form it is in by itself: whether it is one.
+    fn press_button(&mut self, node: NodeId) -> bool {
+        use td_page::controls;
+        let Some(page) = self.current.doc.page() else {
+            return false;
+        };
+        let document = page.tree.document();
+        if !controls::submits(document, node) {
+            return false;
+        }
+        if !controls::disabled(&page.tree, node) {
+            if let Some(form) = controls::form_owner(document, node) {
+                self.submit_form(form, Some(node));
+            }
+        }
+        true
+    }
+
+    /// Submits the form control `node` is in as `Enter` does: by its
+    /// default button, else by itself where HTML allows (implicit
+    /// submission); outside a form, nothing.
+    fn submit_implicitly(&mut self, node: NodeId) {
+        use td_page::controls;
+        let Some(page) = self.current.doc.page() else {
+            return;
+        };
+        let Some(form) = controls::form_owner(page.tree.document(), node) else {
+            return;
+        };
+        if let Some(submitter) = controls::implicit(&page.tree, form) {
+            self.submit_form(form, submitter);
+        }
+    }
+
     fn page_key(&mut self, chord: &str) {
         if self.current.find_refused && matches!(chord, "n" | "N" | "S-n") {
             self.refind();
             return;
         }
-        // A focused control takes its own keys before the page's.
+        // A focused control takes its own keys before the page's: a
+        // submit button `Space` and `Enter`.
         if let Some(node) = self.focused_control() {
+            if matches!(chord, "space" | "Return") && self.press_button(node) {
+                return;
+            }
             let act = match chord {
                 "space" => Some(ControlAct::Toggle),
                 "Up" => Some(ControlAct::Step(false)),
@@ -3093,7 +3206,10 @@ impl App {
                 match control {
                     Some(node) => {
                         self.current.view.focus = Some(link);
-                        self.act_on_control(node, ControlAct::Click);
+                        // A submit button clicked submits its form.
+                        if !self.press_button(node) {
+                            self.act_on_control(node, ControlAct::Click);
+                        }
                         // A text field clicked takes its caret where
                         // clicked, read through the scroll it was painted
                         // with: its caret's if it was being edited, else
@@ -3351,10 +3467,13 @@ fn push_bounded(list: &mut Vec<Entry>, entry: Entry) {
 
 const PAGE_KEYS: &[(&str, &str)] = &[
     ("Tab, Shift+Tab", "next or previous link or form control"),
-    ("Return", "follow the focused link"),
+    (
+        "Return",
+        "follow the focused link, press a submit button, or send a text field's form",
+    ),
     (
         "Space (control)",
-        "toggle the focused check box, check the radio button",
+        "toggle the focused check box, check the radio button, press a submit button",
     ),
     (
         "Up, Down (select)",
@@ -3414,10 +3533,52 @@ impl Handler for App {
         // The editor as the focus stands before this input, whatever moved
         // it since the last.
         self.track_field();
+        // An act of the person's other than a key lets a waiting
+        // submission go unsent: a press, the wheel, a paste, a context
+        // click. Its prompt is then replaced at once, whatever the arm
+        // below does, so no prompt is shown that nothing answers.
+        let acts = matches!(
+            input,
+            Input::Pointer {
+                phase: PointerPhase::Press,
+                ..
+            } | Input::Wheel { .. }
+                | Input::Paste(_)
+                | Input::PasteImage { .. }
+                | Input::Context { .. }
+        );
+        let mut unsent = false;
+        if acts && self.current.pending.is_some() {
+            unsent = self.prompted();
+            self.current.pending = None;
+            if unsent {
+                self.message = Some(Cow::Borrowed("the form is not sent"));
+                self.redraw = true;
+            }
+        }
         match input {
+            // A key held past the repeat delay repeats the press that
+            // raised a prompt: never its answer, nor anything else while
+            // it waits.
+            Input::Key { repeat: true, .. } if self.prompted() => {}
             Input::Key { chord, .. } => {
+                // A submission waiting on the person is the next key's
+                // only while its prompt is what the person sees: the
+                // status row still says it and the page has the keys.
+                // Then `Enter` sends it and any other key does not; else
+                // it is let go and the key is the window's.
+                let prompted = self.prompted();
                 self.message = None;
-                self.key(chord, clipboard);
+                match self.current.pending.take() {
+                    Some(reference) if prompted => {
+                        if chord == "Return" {
+                            self.follow(reference, Chooser::Page);
+                        } else {
+                            self.message = Some(Cow::Borrowed("the form is not sent"));
+                        }
+                    }
+                    _ => self.key(chord, clipboard),
+                }
             }
             Input::Pointer {
                 phase,
@@ -3455,6 +3616,9 @@ impl Handler for App {
             }
             Input::Close => self.quit = true,
             _ => return self.flow(),
+        }
+        if unsent {
+            self.message = Some(Cow::Borrowed("the form is not sent"));
         }
         // The one place an input may have moved the focus onto a text
         // field or off it: its editor follows.
@@ -6868,6 +7032,168 @@ mod tests {
         assert_eq!(app.focused(), Some(g));
         key(&mut app, "5");
         assert_eq!(value(&app, g).as_deref(), Some("5"));
+    }
+
+    /// A GET form is sent as a link the page followed: `Enter` in a field
+    /// by the form's default button, its typed text urlencoded; a click,
+    /// `Space` or `Enter` on a submit button by that button; a password
+    /// to a host not this machine's over plain http waits on the
+    /// person's `Enter`, any other key or a press not sending it; a POST
+    /// form is not sent yet.
+    #[test]
+    fn a_get_form_is_sent_as_the_page_followed_it() {
+        let form = "<title>F</title><form action=/s>\
+                    <input name=q id=q value=a><input type=submit name=btn value=Go id=go>\
+                    <input type=submit name=btn value=Other id=other></form>\
+                    <form method=post action=/p><input name=x id=x><input type=submit id=post></form>";
+        let login = "<title>L</title><form action=/in><input type=password name=p id=p>\
+                     <input type=submit id=in></form>";
+        let table = Arc::new(
+            site()
+                .page("https://example.org/f", "text/html", form)
+                .page(
+                    "https://example.org/s?q=ab+c&btn=Go",
+                    "text/html",
+                    "<title>S</title>",
+                )
+                .page("http://example.org/l", "text/html", login)
+                .page(
+                    "http://example.org/in?p=pw",
+                    "text/html",
+                    "<title>In</title>",
+                ),
+        );
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/f");
+        // `Enter` in the field: by the default button, the first.
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(by_id(&app, "q")));
+        for chord in ["b", "space", "c", "Return"] {
+            key(&mut app, chord);
+        }
+        settle(&mut app);
+        assert_eq!(app.title(), "S - td-web");
+        assert!(table
+            .urls()
+            .contains(&"https://example.org/s?q=ab+c&btn=Go".to_string()));
+        // Back, and a click on the second button: by it.
+        key(&mut app, "M-Left");
+        settle(&mut app);
+        let at = on_control(&app, by_id(&app, "other"));
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        settle(&mut app);
+        assert!(
+            table
+                .urls()
+                .iter()
+                .any(|u| u == "https://example.org/s?q=a&btn=Other"),
+            "{:?}",
+            table.urls()
+        );
+        // `Space` on the focused first button: by it.
+        key(&mut app, "M-Left");
+        settle(&mut app);
+        let asked = table.urls().len();
+        key(&mut app, "Tab");
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(by_id(&app, "go")));
+        key(&mut app, "space");
+        settle(&mut app);
+        assert_eq!(table.urls().len(), asked + 1);
+        assert_eq!(
+            table.urls().last().map(String::as_str),
+            Some("https://example.org/s?q=a&btn=Go")
+        );
+        // `Enter` on it: by it.
+        key(&mut app, "M-Left");
+        settle(&mut app);
+        let asked = table.urls().len();
+        key(&mut app, "Tab");
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(by_id(&app, "go")));
+        key(&mut app, "Return");
+        settle(&mut app);
+        assert_eq!(table.urls().len(), asked + 1);
+        // A POST form: not sent yet.
+        key(&mut app, "M-Left");
+        settle(&mut app);
+        let asked = table.urls().len();
+        let at = on_control(&app, by_id(&app, "post"));
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        settle(&mut app);
+        assert_eq!(table.urls().len(), asked);
+        assert_eq!(
+            app.status_text(),
+            "the form is not sent: td-web does not send POST forms yet"
+        );
+        // A password over plain http waits; another key does not send it;
+        // `Enter` does.
+        typed(&mut app, "http://example.org/l");
+        key(&mut app, "Tab");
+        for chord in ["p", "w", "Return"] {
+            key(&mut app, chord);
+        }
+        settle(&mut app);
+        let asked = table.urls().len();
+        assert!(
+            app.status_text().contains("password unencrypted"),
+            "{}",
+            app.status_text()
+        );
+        key(&mut app, "x");
+        settle(&mut app);
+        assert_eq!(table.urls().len(), asked, "not sent");
+        assert_eq!(app.status_text(), "the form is not sent");
+        assert_eq!(
+            app.current.forms.typed(by_id(&app, "p")),
+            Some("pw"),
+            "the key was the prompt's, not the field's"
+        );
+        // The `Enter` that raised it, held and repeating, is no answer;
+        // hover and the window's focus leave it waiting.
+        key(&mut app, "Return");
+        assert!(app.prompted());
+        let mut board = Board::default();
+        app.input(
+            Input::Key {
+                chord: "Return",
+                repeat: true,
+            },
+            &mut board,
+        );
+        app.input(Input::Hover(None), &mut board);
+        app.input(Input::Focus(false), &mut board);
+        settle(&mut app);
+        assert_eq!(table.urls().len(), asked, "not sent by a repeat");
+        assert!(app.prompted(), "still waiting");
+        // Another input lets it go unsent: the wheel.
+        app.input(
+            Input::Wheel {
+                rows: 1,
+                columns: 0,
+            },
+            &mut board,
+        );
+        assert!(app.current.pending.is_none());
+        assert_eq!(app.status_text(), "the form is not sent");
+        // A prompt no longer shown (another message over it) is no
+        // consent: the next `Enter` is the field's, which asks again.
+        key(&mut app, "Return");
+        assert!(app.prompted());
+        app.message = Some(Cow::Borrowed("saved in Downloads"));
+        key(&mut app, "Return");
+        settle(&mut app);
+        assert_eq!(table.urls().len(), asked, "not sent");
+        assert!(app.prompted(), "asked again");
+        key(&mut app, "Return");
+        settle(&mut app);
+        assert_eq!(app.title(), "In - td-web");
+        assert_eq!(
+            table.urls().last().map(String::as_str),
+            Some("http://example.org/in?p=pw")
+        );
     }
 
     /// Each glyph a paint of the page draws: its pen, its scalar and

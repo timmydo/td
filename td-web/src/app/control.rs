@@ -104,7 +104,7 @@ pub const BINDINGS: &[Binding] = &[
         name: "follow",
         chord: Some("Return"),
         arguments: "",
-        help: "On the page: follow the focused link. In the address row: go to its text.",
+        help: "On the page: follow the focused link, press a focused submit button, or submit the form of a focused text field. In the address row: go to its text.",
     },
     Binding {
         name: "find",

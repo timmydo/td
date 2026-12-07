@@ -59,7 +59,12 @@ A page made, laid out and painted, and the places over it:
   font scrolled so the caret stays in the field, the selection's band
   and the caret, and `controls::field_scroll`, `field_first` and
   `field_hit` give paint and a click one scroll and one column
-  (`View::control_at` finds the box clicked).
+  (`View::control_at` finds the box clicked). A form's submission is
+  read here, its sending td-web's: `controls::form_entries` streams
+  HTML's entry list, each control as the caller's state holds it, to a
+  caller's sink, saying whether a password with a value is among them;
+  `controls::implicit` says how `Enter` in a field submits a form;
+  `controls::submits` which controls are submit buttons.
 
 td-web/DESIGN.md is the contract for what these do: §10's "Pipeline
 and threads" (the steps; the threads are the caller's), "Memory" (a

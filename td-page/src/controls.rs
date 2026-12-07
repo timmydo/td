@@ -283,6 +283,292 @@ pub fn step_option(
     (!forward && from.is_none()).then_some(previous).flatten()
 }
 
+/// Where a form's entries go: each a name's and a value's scalars, the
+/// sink refusing one to stop the rest.
+pub type EntrySink<'a, E> =
+    dyn FnMut(&mut dyn Iterator<Item = char>, &mut dyn Iterator<Item = char>) -> Result<(), E> + 'a;
+
+/// What a form's entries held that a submission must say before it goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Entries {
+    /// A password field with a value is among them.
+    pub password: bool,
+}
+
+/// Form `form`'s entry list (HTML §4.10.21.4, "constructing the entry
+/// list"), each entry handed to `out` as a name and a value's scalars:
+/// the submittable elements it holds, in tree order, each as the person
+/// left it (`state`) else as its markup gives it. Passed by: a nested
+/// form's or a `datalist`'s subtree; a disabled control; one with no
+/// name, but an image button; a button other than `submitter`; a check
+/// box or radio not checked; an option disabled, itself or by its group;
+/// a subtree not HTML. A check box or radio sends its `value` or `on`; a
+/// select its chosen option's `value` or text (the person's choice where
+/// they made one, else a `multiple` one each option its markup selects);
+/// an image button `x` and `y` of 0, prefixed by its name; a file input
+/// its name with no file; a hidden input named `_charset_` `UTF-8`; a
+/// text area its text; any other input its value as its editor holds it
+/// (`field_scalars`). Every name and value has its line breaks as CR LF.
+/// A form the tree does not rank sends nothing. The form's controls
+/// owned by a `form` attribute are not read yet.
+pub fn form_entries<E>(
+    tree: &Tree,
+    form: NodeId,
+    submitter: Option<NodeId>,
+    state: &dyn State,
+    sink: &mut EntrySink<'_, E>,
+) -> Result<Entries, E> {
+    let document = tree.document();
+    let mut entries = Entries::default();
+    // A form the tree does not rank (in a template's content) has none.
+    if tree.rank(form) == u32::MAX {
+        return Ok(entries);
+    }
+    let last = tree.rank(tree.last_within(form));
+    // Each entry's name and value with every line break as CR LF (HTML's
+    // "create an entry").
+    let mut out = |name: &mut dyn Iterator<Item = char>, value: &mut dyn Iterator<Item = char>| {
+        sink(&mut Crlf::new(name), &mut Crlf::new(value))
+    };
+    let mut at = tree.next(form, false);
+    while let Some(id) = at {
+        if tree.rank(id) > last {
+            break;
+        }
+        let Some(element) = document.node(id).and_then(|n| n.element()) else {
+            at = tree.next(id, false);
+            continue;
+        };
+        // Nothing inside a drawing, or any subtree not HTML, is the
+        // page's (td-page/DESIGN.md §6): passed by whole.
+        if element.namespace != Namespace::Html {
+            at = tree.next(id, true);
+            continue;
+        }
+        let tag = element.name.as_str();
+        if matches!(tag, "form" | "datalist") {
+            at = tree.next(id, true);
+            continue;
+        }
+        at = tree.next(id, false);
+        if !matches!(tag, "input" | "button" | "select" | "textarea") || disabled(tree, id) {
+            continue;
+        }
+        let name = element.attribute("name").unwrap_or("");
+        let kind = element.attribute("type").unwrap_or("");
+        let is = |k: &str| kind.eq_ignore_ascii_case(k);
+        let submits = submitter == Some(id);
+        if tag == "input" && is("image") {
+            // The point clicked is not kept: `x` and `y` of 0, as for a
+            // button pressed by a key.
+            if submits {
+                for axis in ["x", "y"] {
+                    let dot = if name.is_empty() { "" } else { "." };
+                    let mut key = name.chars().chain(dot.chars()).chain(axis.chars());
+                    out(&mut key, &mut "0".chars())?;
+                }
+            }
+            continue;
+        }
+        if name.is_empty() {
+            continue;
+        }
+        let value = element.attribute("value");
+        match tag {
+            "button" => {
+                if submits && self::submits(document, id) {
+                    out(&mut name.chars(), &mut value.unwrap_or("").chars())?;
+                }
+            }
+            "select" => {
+                // The person's choice, where they made one, as the select
+                // shows it; else its markup's: each option a `multiple`
+                // one selects, or the one a single one shows. An option
+                // disabled, itself or by its group, is never sent.
+                let person = state.chosen(document, id);
+                if person.is_none() && element.attribute("multiple").is_some() {
+                    for (option, group) in options(document, id) {
+                        if has(document, option, "selected")
+                            && !group
+                            && !has(document, option, "disabled")
+                        {
+                            out(&mut name.chars(), &mut option_value(document, option))?;
+                        }
+                    }
+                } else {
+                    let chosen = person.or_else(|| chosen(document, id));
+                    if let Some(option) = chosen.filter(|&o| !option_disabled(document, o)) {
+                        out(&mut name.chars(), &mut option_value(document, option))?;
+                    }
+                }
+            }
+            "textarea" => {
+                let text = document
+                    .children(id)
+                    .find_map(|(_, child)| child.text())
+                    .unwrap_or("");
+                out(&mut name.chars(), &mut text.chars())?;
+            }
+            _ if is("submit") || is("reset") || is("button") => {
+                if submits && is("submit") {
+                    out(&mut name.chars(), &mut value.unwrap_or("").chars())?;
+                }
+            }
+            _ if is("checkbox") || is("radio") => {
+                let markup = element.attribute("checked").is_some();
+                if state.checked(document, id).unwrap_or(markup) {
+                    out(&mut name.chars(), &mut value.unwrap_or("on").chars())?;
+                }
+            }
+            _ if is("file") => out(&mut name.chars(), &mut "".chars())?,
+            _ if is("hidden") => {
+                if name.eq_ignore_ascii_case("_charset_") && value.is_none_or(str::is_empty) {
+                    out(&mut name.chars(), &mut "UTF-8".chars())?;
+                } else {
+                    out(&mut name.chars(), &mut value.unwrap_or("").chars())?;
+                }
+            }
+            _ => {
+                let text = state.typed(id).unwrap_or(value.unwrap_or(""));
+                if is("password") && field_scalars(text).next().is_some() {
+                    entries.password = true;
+                }
+                out(&mut name.chars(), &mut field_scalars(text))?;
+            }
+        }
+    }
+    Ok(entries)
+}
+
+/// Whether `node` is a submit button: an `input` of type `submit` or
+/// `image`, or a `button` whose type is `submit` or none or unknown.
+pub fn submits(document: &Document, node: NodeId) -> bool {
+    let Some(element) = document
+        .node(node)
+        .and_then(|n| n.element())
+        .filter(|e| e.namespace == Namespace::Html)
+    else {
+        return false;
+    };
+    let kind = element.attribute("type");
+    let is = |k: &str| kind.is_some_and(|t| t.eq_ignore_ascii_case(k));
+    match element.name.as_str() {
+        "input" => is("submit") || is("image"),
+        "button" => !is("reset") && !is("button"),
+        _ => false,
+    }
+}
+
+/// How `Enter` in a field of form `form` submits it (HTML §4.10.21.2,
+/// "implicit submission"): by its default button, the first submit
+/// button it holds in tree order, which, disabled, submits nothing;
+/// else by itself when it holds at most one field that blocks implicit
+/// submission (a text, search, URL, telephone, email, password, date,
+/// time or number input). None: `Enter` does nothing.
+pub fn implicit(tree: &Tree, form: NodeId) -> Option<Option<NodeId>> {
+    let document = tree.document();
+    // A form the tree does not rank (in a template's content) submits
+    // nothing.
+    if tree.rank(form) == u32::MAX {
+        return None;
+    }
+    let last = tree.rank(tree.last_within(form));
+    let mut blocking = 0usize;
+    let mut at = tree.next(form, false);
+    while let Some(id) = at {
+        if tree.rank(id) > last {
+            break;
+        }
+        let element = document.node(id).and_then(|n| n.element());
+        // A nested form's subtree, and any not HTML, is not this form's.
+        if element.is_some_and(|e| e.namespace != Namespace::Html || e.name == "form") {
+            at = tree.next(id, true);
+            continue;
+        }
+        at = tree.next(id, false);
+        if submits(document, id) {
+            return (!disabled(tree, id)).then_some(Some(id));
+        }
+        let blocks = element.is_some_and(|e| {
+            let kind = e.attribute("type").unwrap_or("");
+            let is = |k: &str| kind.eq_ignore_ascii_case(k);
+            e.name == "input"
+                && ![
+                    "hidden", "checkbox", "radio", "file", "range", "color", "reset", "button",
+                ]
+                .iter()
+                .any(|k| is(k))
+        });
+        blocking += usize::from(blocks);
+    }
+    (blocking <= 1).then_some(None)
+}
+
+/// Scalars with every line break, a lone CR, a lone LF or a CR LF, as
+/// CR LF.
+struct Crlf<'a> {
+    inner: core::iter::Peekable<&'a mut dyn Iterator<Item = char>>,
+    lf: bool,
+}
+
+impl<'a> Crlf<'a> {
+    fn new(inner: &'a mut dyn Iterator<Item = char>) -> Self {
+        Self {
+            inner: inner.peekable(),
+            lf: false,
+        }
+    }
+}
+
+impl Iterator for Crlf<'_> {
+    type Item = char;
+    fn next(&mut self) -> Option<char> {
+        if core::mem::take(&mut self.lf) {
+            return Some('\n');
+        }
+        let c = self.inner.next()?;
+        match c {
+            '\r' => {
+                self.inner.next_if_eq(&'\n');
+                self.lf = true;
+                Some('\r')
+            }
+            '\n' => {
+                self.lf = true;
+                Some('\r')
+            }
+            other => Some(other),
+        }
+    }
+}
+
+/// Whether option `option` is disabled, itself or by its `optgroup`
+/// (HTML §4.10.10).
+fn option_disabled(document: &Document, option: NodeId) -> bool {
+    has(document, option, "disabled")
+        || document
+            .node(option)
+            .and_then(|n| n.parent())
+            .is_some_and(|parent| {
+                named(document, parent, "optgroup") && has(document, parent, "disabled")
+            })
+}
+
+/// An option's submitted value: its `value` attribute, else its text.
+fn option_value(document: &Document, option: NodeId) -> impl Iterator<Item = char> + '_ {
+    let value = document
+        .node(option)
+        .and_then(|n| n.element())
+        .and_then(|e| e.attribute("value"));
+    let text = value
+        .is_none()
+        .then(|| option_text(document, option, MAX_FIELD_SCAN));
+    value
+        .into_iter()
+        .flat_map(str::chars)
+        .chain(text.into_iter().flatten())
+}
+
 /// The deepest a form owner is looked for above a control.
 const MAX_OWNER_DEPTH: usize = 1024;
 
@@ -505,6 +791,24 @@ fn chosen(document: &Document, node: NodeId) -> Option<NodeId> {
     selected.or(enabled)
 }
 
+/// An option's text: its text children, comments passed by, its ASCII
+/// white space stripped and collapsed (HTML §4.10.10); at most `scan`
+/// scalars read, a label's fewer than a submitted value's.
+fn option_text(
+    document: &Document,
+    option: NodeId,
+    scan: usize,
+) -> impl Iterator<Item = char> + '_ {
+    Collapsed::new(
+        document
+            .children(option)
+            .take(MAX_OPTION_NODES)
+            .filter_map(|(_, child)| child.text())
+            .flat_map(str::chars)
+            .take(scan),
+    )
+}
+
 /// An option's label as scalars: its `label` attribute as written when
 /// it is not empty, else its text (its text children, comments passed
 /// by), its ASCII white space stripped and collapsed to single spaces
@@ -515,16 +819,9 @@ pub fn label(document: &Document, option: NodeId) -> impl Iterator<Item = char> 
         .and_then(|n| n.element())
         .and_then(|e| e.attribute("label"))
         .filter(|label| !label.is_empty());
-    let text = written.is_none().then(|| {
-        Collapsed::new(
-            document
-                .children(option)
-                .take(MAX_OPTION_NODES)
-                .filter_map(|(_, child)| child.text())
-                .flat_map(str::chars)
-                .take(MAX_LABEL_SCAN),
-        )
-    });
+    let text = written
+        .is_none()
+        .then(|| option_text(document, option, MAX_LABEL_SCAN));
     written
         .into_iter()
         .flat_map(str::chars)
@@ -1086,6 +1383,196 @@ mod tests {
             4
         );
         assert_eq!(field_hit(m, s, "abcdefgh", false, 0, (60.0, 0.0)), 0);
+    }
+
+    /// The person's changes to a form: a box cleared, a field typed, an
+    /// option chosen.
+    #[derive(Debug)]
+    struct Person {
+        cleared: Option<NodeId>,
+        typed: Option<(NodeId, &'static str)>,
+        chosen: Option<(NodeId, NodeId)>,
+    }
+    impl State for Person {
+        fn checked(&self, _: &Document, node: NodeId) -> Option<bool> {
+            (self.cleared == Some(node)).then_some(false)
+        }
+        fn chosen(&self, _: &Document, node: NodeId) -> Option<NodeId> {
+            self.chosen.filter(|&(at, _)| at == node).map(|(_, o)| o)
+        }
+        fn typed(&self, node: NodeId) -> Option<&str> {
+            self.typed.filter(|&(at, _)| at == node).map(|(_, t)| t)
+        }
+    }
+
+    fn tree_of(html: &str) -> Tree {
+        let page = td_alloc::Budget::new(1 << 22).unwrap();
+        Tree::parse(html, crate::tree::Source::Markup, &page).unwrap()
+    }
+
+    fn node_by_id(tree: &Tree, id: &str) -> NodeId {
+        tree.document()
+            .nodes()
+            .find(|(_, n)| n.element().and_then(|e| e.attribute("id")) == Some(id))
+            .map(|(node, _)| node)
+            .unwrap()
+    }
+
+    fn entries_of(
+        tree: &Tree,
+        form: &str,
+        submitter: Option<&str>,
+        state: &dyn State,
+    ) -> (Vec<(String, String)>, Entries) {
+        let mut list = Vec::new();
+        let form = node_by_id(tree, form);
+        let submitter = submitter.map(|id| node_by_id(tree, id));
+        let entries = form_entries(tree, form, submitter, state, &mut |name, value| {
+            list.push((name.collect(), value.collect()));
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        (list, entries)
+    }
+
+    /// A form's entry list as HTML builds it: in tree order, each control
+    /// as the person left it else as its markup gives it; the passed-by
+    /// ones passed by; buttons only the submitter; an image's `x` and
+    /// `y`; a select's chosen value or text; a text area's CR LF; a
+    /// nested form's and a datalist's controls not its own.
+    #[test]
+    fn a_forms_entries_are_its_controls_as_left_in_tree_order() {
+        let tree = tree_of(
+            "<form id=f><input name=q value='a\nb'><input name=n><input value=nameless>\
+             <input type=checkbox name=c checked><input type=checkbox name=v value=yes checked id=cv>\
+             <input type=checkbox name=off>\
+             <input type=radio name=r value=1><input type=radio name=r value=2 checked>\
+             <input type=password name=p id=p><input name=d disabled value=x>\
+             <fieldset disabled><input name=fd value=y></fieldset>\
+             <select name=s id=s><option>One<option value=2 id=two>Two<option disabled>Off</select>\
+             <select name=m multiple><option selected>a<option selected disabled>b<option selected value=c>C</select>\
+             <textarea name=t>x\ny</textarea><input type=hidden name=_charset_><input type=hidden name=h value=k>\
+             <input type=hidden name=sig value='h1&#10;h2'><textarea name=t2>a&#13;&#10;b</textarea>\
+             <select name=l><option label=Label>Text</select>\
+             <select name=g><optgroup disabled><option selected value=off>Off</optgroup><option value=on>On</select>\
+             <input type=file name=up><datalist><input name=dl value=z></datalist>\
+             <input type=submit name=go value=Go id=go><input type=submit name=other value=No>\
+             <input type=image name=map id=map><button name=b value=B id=b>B</button></form>\
+             <input name=outside value=o>",
+        );
+        let none = Person {
+            cleared: None,
+            typed: None,
+            chosen: None,
+        };
+        let (list, entries) = entries_of(&tree, "f", Some("go"), &none);
+        let pairs: Vec<(&str, &str)> = list.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        assert_eq!(
+            pairs,
+            [
+                ("q", "ab"),
+                ("n", ""),
+                ("c", "on"),
+                ("v", "yes"),
+                ("r", "2"),
+                ("p", ""),
+                ("s", "One"),
+                ("m", "a"),
+                ("m", "c"),
+                ("t", "x\r\ny"),
+                ("_charset_", "UTF-8"),
+                ("h", "k"),
+                ("sig", "h1\r\nh2"),
+                ("t2", "a\r\nb"),
+                ("l", "Text"),
+                ("up", ""),
+                ("go", "Go"),
+            ]
+        );
+        assert!(!entries.password, "an empty password is none");
+        // The person's: a box cleared, a password typed, an option chosen;
+        // an image button and a button element as submitters.
+        let person = Person {
+            cleared: Some(node_by_id(&tree, "cv")),
+            typed: Some((node_by_id(&tree, "p"), "pw")),
+            chosen: Some((node_by_id(&tree, "s"), node_by_id(&tree, "two"))),
+        };
+        let (list, entries) = entries_of(&tree, "f", Some("map"), &person);
+        let has = |name: &str, value: &str| list.iter().any(|(n, v)| n == name && v == value);
+        assert!(!list.iter().any(|(n, _)| n == "v"), "cleared: {list:?}");
+        assert!(has("p", "pw") && has("s", "2") && has("map.x", "0") && has("map.y", "0"));
+        assert!(!list.iter().any(|(n, _)| n == "go"), "not the submitter");
+        assert!(entries.password);
+        let (list, _) = entries_of(&tree, "f", Some("b"), &none);
+        assert_eq!(
+            list.last().map(|(n, v)| (n.as_str(), v.as_str())),
+            Some(("b", "B"))
+        );
+    }
+
+    /// A `multiple` select the person stepped sends their choice, not its
+    /// markup's; a form nested in another by the parser's table rules
+    /// keeps its controls from the outer form's list.
+    #[test]
+    fn a_stepped_select_and_a_nested_forms_controls() {
+        let tree = tree_of(
+            "<form id=f><select name=m id=m multiple><option selected value=a>A\
+             <option value=b id=b>B</select>\
+             <table><tr><td></form><form id=inner><input name=nested value=1></form>\
+             </td></tr></table><input name=after value=2>\
+             <svg><foreignObject><input name=drawn value=3></foreignObject></svg></form>\
+             <template><form id=t><input><input></form><input type=submit id=ts></template>",
+        );
+        assert_eq!(
+            implicit(&tree, node_by_id(&tree, "t")),
+            None,
+            "a template's form"
+        );
+        let inner = node_by_id(&tree, "inner");
+        let f = node_by_id(&tree, "f");
+        let nested = form_owner(tree.document(), inner) == Some(f);
+        let person = Person {
+            cleared: None,
+            typed: None,
+            chosen: Some((node_by_id(&tree, "m"), node_by_id(&tree, "b"))),
+        };
+        let (list, _) = entries_of(&tree, "f", None, &person);
+        assert!(list.iter().any(|(n, v)| n == "m" && v == "b"), "{list:?}");
+        assert!(!list.iter().any(|(n, v)| n == "m" && v == "a"), "{list:?}");
+        assert!(nested, "the parser nests the inner form");
+        assert!(!list.iter().any(|(n, _)| n == "nested"), "{list:?}");
+        assert!(
+            list.iter().any(|(n, v)| n == "after" && v == "2"),
+            "walked on: {list:?}"
+        );
+        assert!(
+            !list.iter().any(|(n, _)| n == "drawn"),
+            "a drawing's: {list:?}"
+        );
+    }
+
+    /// `Enter` in a field: by the default button, the first submit button
+    /// (a disabled one, nothing); else by the form, when one field at
+    /// most blocks implicit submission.
+    #[test]
+    fn implicit_submission_is_by_the_default_button_or_one_field() {
+        let tree = tree_of(
+            "<form id=a><input><input type=checkbox></form>\
+             <form id=b><input><input type=password></form>\
+             <form id=c><input><input><button type=button>x</button><input type=submit id=s1><input type=submit></form>\
+             <form id=d><input><input type=submit disabled></form>\
+             <form id=e><input type=image id=img></form>",
+        );
+        let of = |id: &str| implicit(&tree, node_by_id(&tree, id));
+        assert_eq!(of("a"), Some(None), "one field: the form");
+        assert_eq!(of("b"), None, "two fields, no button: nothing");
+        assert_eq!(
+            of("c"),
+            Some(Some(node_by_id(&tree, "s1"))),
+            "the first submit button"
+        );
+        assert_eq!(of("d"), None, "a disabled default button: nothing");
+        assert_eq!(of("e"), Some(Some(node_by_id(&tree, "img"))));
     }
 
     /// HTML's rules for non-negative integers, and a field's scalars: no

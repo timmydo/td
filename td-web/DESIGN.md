@@ -775,8 +775,8 @@ its URL, then ` - td-web`.
 | `Enter` (address) | navigate to it: a text with no scheme is taken as `https://` |
 | `Escape` (address) | restore the current URL and return to the page |
 | `Tab`, `Shift+Tab` | focus the next or previous link or form control, clearing the selection |
-| `Enter` (page) | follow the focused link; on a focused control, nothing yet (§11, "Forms") |
-| `Space` (control) | toggle a focused check box, check a focused radio button (its group cleared) |
+| `Enter` (page) | follow the focused link; on a focused submit button, submit its form by it; in a text field, submit its form as HTML's implicit submission does |
+| `Space` (control) | toggle a focused check box, check a focused radio button (its group cleared), press a focused submit button |
 | typing (text field) | edit the focused text field in place: letters, `Space` and `/` its text, the arrows, `Home`, `End`, `Backspace`, `Delete`, `Ctrl+A`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V` on it (§10, "Form controls") |
 | `Ctrl+Shift+H` (password) | show or mask the focused password's characters; masked again when the focus leaves |
 | `Up`, `Down` (control) | a focused select's option before or after, disabled ones passed by, not past its ends |
@@ -3062,7 +3062,7 @@ letters are its text; `Ctrl+A`, the arrows with `Ctrl` and `Shift`,
 act on it; the page's own moves are a single line's (`Ctrl+Home` and
 `Ctrl+End` its ends, `Shift+Up` and `Shift+Down` selecting to them);
 `Tab`, `Escape`, `Up`, `Down` and the window's keys pass to the page,
-and `Enter` waits for submission. Its text is the person's once typed,
+and `Enter` submits its form (below). Its text is the person's once typed,
 else its markup's `value` with what one line and HTML's value
 sanitization drop (control characters, line and paragraph
 separators), at most 4 KiB. A read-only field moves and selects but
@@ -3094,11 +3094,48 @@ its characters, on the page alone, until the focus leaves it, when it
 is masked again. A paste's first line goes in at the caret, over the
 selection; `Ctrl+V` asks the clipboard, whose answer comes as a paste.
 
+A form is submitted by a submit button, clicked or given `Space` or
+`Enter` while focused (an enabled one, inside a form), or by `Enter` in
+one of its text fields, as HTML's implicit submission does: by the
+form's default button, its first submit button (which, disabled,
+submits nothing), else by the form itself when it holds at most one
+field that blocks implicit submission. Its entries are HTML's entry
+list (td-page's `controls::form_entries`): its submittable controls in
+tree order, each as the person left it (`forms.rs`) else as its markup
+gives it, a disabled or nameless one, an unchecked box or radio and a
+button not the submitter passed by. The method and action are the
+submitter's `formmethod` and `formaction` before the form's `method`
+and `action`; an empty or absent action is the page's URL (a blank one
+is a reference, resolved against the base), another
+resolved against the base, one not `http` or `https` refused. A GET
+goes to the action's URL with its query the entries urlencoded in
+UTF-8 (td-url's `form_urlencoded`, WHATWG URL §5.2) and the action's
+fragment kept, as a link the page followed (its cookies so, §6),
+refused past `MAX_URL`; a POST is not sent yet, and says so; a
+`dialog` form goes nowhere. A form that carries a password with a
+value to a host not this machine's (`localhost` itself, a loopback
+IPv4 address written as one, or `::1`; not a name under `localhost`,
+which the network's resolver may answer, nor a name whose first label
+is `127`) over plain `http` waits: the status row says the password
+would go unencrypted, and the next key is the prompt's only while
+that prompt is what the person sees (the row still says it, the page
+has the keys, nothing loads): `Enter` sends it, any other key does
+not; any other input but the pointer's moving (a paste, a press, the
+wheel) lets it go unsent, and a key once the prompt is gone is the
+window's. Line breaks in every entry's name and value are CR LF,
+as HTML's "create an entry" makes them; an option disabled by its
+group is never sent; a `multiple` select sends the person's choice
+where they made one, and the markup's selected options else. A
+control's `form`
+attribute naming its form is not read yet, and a `button` element,
+though the default button and a submitter's entry, is not yet in the
+focus ring nor clicked.
+
 ### Out, and the security posture
 
 Not shown, each a later amendment: script (§1); forms beyond
-focusing, checking, choosing and typing (§10, "Form controls": nothing is
-submitted); positioning other than
+focusing, checking, choosing, typing and a GET's submission (§10,
+"Form controls": a POST is not sent); positioning other than
 static and relative (td-css computes no other, so `absolute`, `fixed`
 and `sticky` stay in flow); flex layout's reversed lines and columns
 (`wrap-reverse` laid as `wrap`, `column-reverse` as `column`), a
@@ -3449,10 +3486,10 @@ order; each is its own design amendment when it starts:
   the focus ring, a box checked, a radio chosen, an option chosen
   (§10, "Form controls"), a field edited inline (td-ui's
   `EntryModel`, painted in the page's font), a key showing a
-  password's value, all built; submission,
-  `application/x-www-form-urlencoded` in UTF-8 (a
-  serializer in td-url), a GET's query joined to its action, a POST
-  through the fetch service, which follows none of its redirects (a
+  password's value, and a GET submission (§10, "Form controls"), all
+  built; then a POST, its body `application/x-www-form-urlencoded`
+  in UTF-8 as a GET's query is, through the fetch service, which
+  follows none of its redirects (a
   303, 301 or 302 followed as a GET, a 307 or 308 sent again), a
   cross-site POST sending only `SameSite=None` cookies, the history
   entry keeping its method and body; then a text area's lines.

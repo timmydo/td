@@ -65,6 +65,7 @@ mod name;
 mod picture;
 mod pictures;
 mod save;
+mod submit;
 mod subresource;
 #[path = "../../td-busd/src/wire.rs"]
 // Its own tests, compiled here too, keep their unwraps and panics.
