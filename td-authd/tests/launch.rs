@@ -693,7 +693,7 @@ fn the_sound_panel_has_fixed_unprivileged_exec_and_display_only() {
 /// draw unless its frames can live on a memory filesystem.
 #[test]
 fn the_notebook_helper_adds_only_the_display_and_the_runtime_directory() {
-    let command = notebook_command(1000).unwrap();
+    let command = crate::allocation::with_reservation_limit(0, || notebook_command(1000)).unwrap();
     assert_eq!(command.get_program(), "/bin/td-pass");
     assert_eq!(command.get_args().collect::<Vec<_>>(), ["--trusted"]);
     assert_eq!(

@@ -390,17 +390,21 @@ pub(crate) fn notebook_ui(arguments: &[String]) -> Result<(), String> {
 /// passed on neither, and td-pass refuses to draw without a memory-backed
 /// directory.
 fn notebook_command(uid: u32) -> Result<Command, String> {
+    let mut path = [0; 64];
     let mut command = Command::new("/bin/td-pass");
-    command
-        .arg("--trusted")
-        .env(
-            "WAYLAND_DISPLAY",
-            crate::text(format_args!("/run/td-compositor/{uid}/wayland-protected"))?,
+    command.arg("--trusted").env(
+        "WAYLAND_DISPLAY",
+        crate::allocation::format_into(
+            &mut path,
+            format_args!("/run/td-compositor/{uid}/wayland-protected"),
         )
-        .env(
-            "XDG_RUNTIME_DIR",
-            crate::text(format_args!("/run/user/{uid}"))?,
-        );
+        .map_err(|_| "notebook display path exceeds its bound")?,
+    );
+    command.env(
+        "XDG_RUNTIME_DIR",
+        crate::allocation::format_into(&mut path, format_args!("/run/user/{uid}"))
+            .map_err(|_| "notebook runtime path exceeds its bound")?,
+    );
     Ok(command)
 }
 
