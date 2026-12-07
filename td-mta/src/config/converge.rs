@@ -80,7 +80,7 @@ pub struct Policy {
 }
 
 impl Policy {
-    pub fn parse(input: &[u8]) -> Result<Self, Error> {
+    pub fn parse(admission: &td_alloc::Alloc, input: &[u8]) -> Result<Self, Error> {
         if input.len() > MAX_POLICY_BYTES {
             return Err(Error::PolicyTooLarge);
         }
@@ -100,7 +100,11 @@ impl Policy {
                     let profile = match policy.profiles.iter().position(|p| p == label) {
                         Some(index) => index,
                         None => {
-                            td_alloc::push(&mut policy.profiles, td_alloc::string(label)?)?;
+                            td_alloc::push_in(
+                                admission,
+                                &mut policy.profiles,
+                                td_alloc::string_in(admission, label)?,
+                            )?;
                             policy
                                 .profiles
                                 .len()
@@ -111,7 +115,7 @@ impl Policy {
                     if blocks.contains(&(profile, section)) {
                         return Err(Error::Policy(line));
                     }
-                    td_alloc::push(&mut blocks, (profile, section))?;
+                    td_alloc::push_in(admission, &mut blocks, (profile, section))?;
                     current = Some((profile, section));
                 }
                 Statement::Assignment { key, value, .. } => {
@@ -132,7 +136,8 @@ impl Policy {
                     {
                         return Err(Error::Policy(line));
                     }
-                    td_alloc::push(
+                    td_alloc::push_in(
+                        admission,
                         &mut policy.entries,
                         Entry {
                             profile,
@@ -255,7 +260,12 @@ fn stanza(name: &str, label: Option<&str>, listeners: &mut usize) -> Result<Stan
 /// Remove every resource stanza, append the policy's for `name`, and set
 /// the sole SMTP listener's `session_limit` and `per_peer_limit` to the
 /// planned pool and per-peer cap. Comments and other lines are kept.
-pub fn profile(name: &str, source: &[u8], policy: &Policy) -> Result<Converged, Error> {
+pub fn profile(
+    admission: &td_alloc::Alloc,
+    name: &str,
+    source: &[u8],
+    policy: &Policy,
+) -> Result<Converged, Error> {
     let plan = policy.plan(name)?;
     let profile = policy.index(name);
     // First pass: which listener stanzas are SMTP, by their `kind`.
@@ -272,11 +282,12 @@ pub fn profile(name: &str, source: &[u8], policy: &Policy) -> Result<Converged, 
                     let mut count = labels.len();
                     current = stanza(name, label, &mut count)?;
                     if let Stanza::Listener(_) = current {
-                        td_alloc::push(
+                        td_alloc::push_in(
+                            admission,
                             &mut labels,
-                            td_alloc::string(label.ok_or(Error::Source)?)?,
+                            td_alloc::string_in(admission, label.ok_or(Error::Source)?)?,
                         )?;
-                        td_alloc::push(&mut smtp, false)?;
+                        td_alloc::push_in(admission, &mut smtp, false)?;
                     }
                 }
                 Statement::Assignment { key, value, .. } => {
@@ -296,7 +307,7 @@ pub fn profile(name: &str, source: &[u8], policy: &Policy) -> Result<Converged, 
     }
     let sessions = u64::try_from(plan.limits().smtp_sessions).map_err(|_| Error::Capacity)?;
     let per_peer = u64::try_from(plan.limits().smtp_per_peer).map_err(|_| Error::Capacity)?;
-    let mut out = td_alloc::with_capacity(source.len().saturating_add(1024))?;
+    let mut out = td_alloc::with_capacity_in(admission, source.len().saturating_add(1024))?;
     let mut changes = Vec::new();
     let mut removed: Vec<(Section, &'static str, u64)> = Vec::new();
     let mut seen = [false; 2];
@@ -329,7 +340,7 @@ pub fn profile(name: &str, source: &[u8], policy: &Policy) -> Result<Converged, 
                         let Value::Integer(value) = value else {
                             return Err(Error::Source);
                         };
-                        td_alloc::push(&mut removed, (section, field, value))?;
+                        td_alloc::push_in(admission, &mut removed, (section, field, value))?;
                         return Ok(());
                     }
                     Stanza::Listener(index)
@@ -353,21 +364,24 @@ pub fn profile(name: &str, source: &[u8], policy: &Policy) -> Result<Converged, 
                                 .ok_or(Error::Source)?;
                             let rest = raw.get(start..).ok_or(Error::Source)?;
                             let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-                            td_alloc::extend_from_slice(
+                            td_alloc::extend_from_slice_in(
+                                admission,
                                 &mut out,
                                 raw.get(..start).ok_or(Error::Source)?,
                             )?;
-                            decimal(after, &mut out)?;
-                            td_alloc::extend_from_slice(
+                            decimal(admission, after, &mut out)?;
+                            td_alloc::extend_from_slice_in(
+                                admission,
                                 &mut out,
                                 rest.get(digits..).ok_or(Error::Source)?,
                             )?;
                             let label = labels.get(index).ok_or(Error::Source)?;
-                            td_alloc::push(
+                            td_alloc::push_in(
+                                admission,
                                 &mut changes,
                                 Change {
                                     section: "listener",
-                                    listener: Some(td_alloc::string(label)?),
+                                    listener: Some(td_alloc::string_in(admission, label)?),
                                     key: field,
                                     before: Some(before),
                                     after: Some(after),
@@ -380,7 +394,7 @@ pub fn profile(name: &str, source: &[u8], policy: &Policy) -> Result<Converged, 
                 },
                 Statement::Empty => {}
             }
-            td_alloc::extend_from_slice(&mut out, raw)?;
+            td_alloc::extend_from_slice_in(admission, &mut out, raw)?;
             Ok(())
         },
     )?;
@@ -393,7 +407,8 @@ pub fn profile(name: &str, source: &[u8], policy: &Policy) -> Result<Converged, 
             .find(|e| e.field == field)
             .map(|e| e.value);
         if after != Some(before) {
-            td_alloc::push(
+            td_alloc::push_in(
+                admission,
                 &mut changes,
                 Change {
                     section: section.name(),
@@ -412,7 +427,8 @@ pub fn profile(name: &str, source: &[u8], policy: &Policy) -> Result<Converged, 
                 .iter()
                 .any(|(s, field, _)| *s == section && *field == entry.field)
             {
-                td_alloc::push(
+                td_alloc::push_in(
+                    admission,
                     &mut changes,
                     Change {
                         section: section.name(),
@@ -425,28 +441,27 @@ pub fn profile(name: &str, source: &[u8], policy: &Policy) -> Result<Converged, 
             }
             if !header {
                 if out.last().is_some_and(|byte| *byte != b'\n') {
-                    td_alloc::push(&mut out, b'\n')?;
+                    td_alloc::push_in(admission, &mut out, b'\n')?;
                 }
-                td_alloc::push(&mut out, b'[')?;
-                td_alloc::extend_from_slice(&mut out, section.name().as_bytes())?;
-                td_alloc::extend_from_slice(&mut out, b"]\n")?;
+                td_alloc::push_in(admission, &mut out, b'[')?;
+                td_alloc::extend_from_slice_in(admission, &mut out, section.name().as_bytes())?;
+                td_alloc::extend_from_slice_in(admission, &mut out, b"]\n")?;
                 header = true;
             }
-            td_alloc::extend_from_slice(&mut out, entry.field.as_bytes())?;
-            td_alloc::extend_from_slice(&mut out, b" = ")?;
-            decimal(entry.value, &mut out)?;
-            td_alloc::push(&mut out, b'\n')?;
+            td_alloc::extend_from_slice_in(admission, &mut out, entry.field.as_bytes())?;
+            td_alloc::extend_from_slice_in(admission, &mut out, b" = ")?;
+            decimal(admission, entry.value, &mut out)?;
+            td_alloc::push_in(admission, &mut out, b'\n')?;
         }
     }
     // A rewrite that changes no setting keeps the stored bytes, so an
     // unchanged report never publishes a respelled copy.
-    let source = if changes.is_empty() {
-        td_alloc::copy(source)?
-    } else {
-        out
-    };
+    if changes.is_empty() {
+        out.clear();
+        td_alloc::extend_from_slice_in(admission, &mut out, source)?;
+    }
     Ok(Converged {
-        source,
+        source: out,
         changes,
         plan,
     })
@@ -471,7 +486,7 @@ fn walk(
     Ok(())
 }
 
-fn decimal(value: u64, out: &mut Vec<u8>) -> Result<(), Error> {
+fn decimal(admission: &td_alloc::Alloc, value: u64, out: &mut Vec<u8>) -> Result<(), Error> {
     let mut digits = [0; 20];
     let mut start = digits.len();
     let mut rest = value;
@@ -484,7 +499,7 @@ fn decimal(value: u64, out: &mut Vec<u8>) -> Result<(), Error> {
             break;
         }
     }
-    td_alloc::extend_from_slice(out, digits.get(start..).ok_or(Error::Capacity)?)?;
+    td_alloc::extend_from_slice_in(admission, out, digits.get(start..).ok_or(Error::Capacity)?)?;
     Ok(())
 }
 
@@ -528,8 +543,9 @@ mod tests {
 
     #[test]
     fn empty_policy_removes_resource_stanzas_and_sizes_the_listener_to_the_pool() {
-        let policy = Policy::parse(b"# No differences.\n\n").unwrap();
-        let frontend = profile("frontend", FRONTEND.as_bytes(), &policy).unwrap();
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let policy = Policy::parse(&admission, b"# No differences.\n\n").unwrap();
+        let frontend = profile(&admission, "frontend", FRONTEND.as_bytes(), &policy).unwrap();
         assert_eq!(
             text(&frontend),
             "[server]\nhostname = \"mx.example.test\"\n\
@@ -540,7 +556,7 @@ mod tests {
             ["limits.event_streams Some(4)->None"]
         );
         assert_eq!(frontend.plan.limits().event_streams, 8);
-        let receive = profile("receive", RECEIVE.as_bytes(), &policy).unwrap();
+        let receive = profile(&admission, "receive", RECEIVE.as_bytes(), &policy).unwrap();
         assert!(text(&receive).contains("# Inbound mail.\n"));
         assert!(text(&receive).contains("session_limit = 32\nper_peer_limit = 2\n"));
         assert!(!text(&receive).contains("[network]"));
@@ -553,7 +569,7 @@ mod tests {
         );
         // Converging again changes nothing.
         for (name, first) in [("frontend", &frontend), ("receive", &receive)] {
-            let again = profile(name, &first.source, &policy).unwrap();
+            let again = profile(&admission, name, &first.source, &policy).unwrap();
             assert_eq!(again.source, first.source);
             assert!(again.changes.is_empty());
         }
@@ -561,13 +577,15 @@ mod tests {
 
     #[test]
     fn policy_values_replace_explicit_ones_and_follow_into_the_listener() {
+        let admission = td_alloc::Alloc::UNLIMITED;
         let policy = Policy::parse(
+            &admission,
             b"[limits \"frontend\"]\nevent_streams = 6\n\
     [limits \"receive\"]\nsmtp_sessions = 16\nsmtp_per_peer = 4\n\
     [network \"receive\"]\nsmtp_idle_seconds = 300\n",
         )
         .unwrap();
-        let frontend = profile("frontend", FRONTEND.as_bytes(), &policy).unwrap();
+        let frontend = profile(&admission, "frontend", FRONTEND.as_bytes(), &policy).unwrap();
         assert!(
             text(&frontend).ends_with("certificate = \"public\"\n[limits]\nevent_streams = 6\n")
         );
@@ -575,7 +593,7 @@ mod tests {
             summary(&frontend.changes),
             ["limits.event_streams Some(4)->Some(6)"]
         );
-        let receive = profile("receive", RECEIVE.as_bytes(), &policy).unwrap();
+        let receive = profile(&admission, "receive", RECEIVE.as_bytes(), &policy).unwrap();
         assert!(text(&receive).contains("session_limit = 16\nper_peer_limit = 4\n"));
         assert!(text(&receive).ends_with(
             "[limits]\nsmtp_sessions = 16\nsmtp_per_peer = 4\n[network]\nsmtp_idle_seconds = 300\n"
@@ -590,40 +608,43 @@ mod tests {
             ]
         );
         for (name, first) in [("frontend", &frontend), ("receive", &receive)] {
-            let again = profile(name, &first.source, &policy).unwrap();
+            let again = profile(&admission, name, &first.source, &policy).unwrap();
             assert_eq!(again.source, first.source);
             assert!(again.changes.is_empty(), "{:?}", summary(&again.changes));
         }
         // A profile the policy does not name takes every default.
-        let relay = profile("relay", FRONTEND.as_bytes(), &policy).unwrap();
+        let relay = profile(&admission, "relay", FRONTEND.as_bytes(), &policy).unwrap();
         assert_eq!(relay.plan.limits().event_streams, 8);
     }
 
     #[test]
     fn line_endings_comments_and_a_final_unterminated_line_survive() {
+        let admission = td_alloc::Alloc::UNLIMITED;
         let source = "[server]\r\nhostname = \"mx.example.test\" # name\r\n\
     [listener \"mx\"]\r\nkind = \"direct_smtp\"\r\nper_peer_limit = 1\r\nsession_limit = 1";
-        let policy = Policy::parse(b"[limits \"p\"]\nevent_streams = 2").unwrap();
-        let converged = profile("p", source.as_bytes(), &policy).unwrap();
+        let policy = Policy::parse(&admission, b"[limits \"p\"]\nevent_streams = 2").unwrap();
+        let converged = profile(&admission, "p", source.as_bytes(), &policy).unwrap();
         assert_eq!(
             text(&converged),
             "[server]\r\nhostname = \"mx.example.test\" # name\r\n\
     [listener \"mx\"]\r\nkind = \"direct_smtp\"\r\nper_peer_limit = 2\r\nsession_limit = 32\n\
     [limits]\nevent_streams = 2\n"
         );
-        let again = profile("p", &converged.source, &policy).unwrap();
+        let again = profile(&admission, "p", &converged.source, &policy).unwrap();
         assert_eq!(again.source, converged.source);
     }
 
     #[test]
     fn only_the_changed_integer_is_rewritten_and_no_change_keeps_the_bytes() {
-        let policy = Policy::parse(b"[network \"p\"]\nsmtp_idle_seconds = 300\n").unwrap();
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let policy =
+            Policy::parse(&admission, b"[network \"p\"]\nsmtp_idle_seconds = 300\n").unwrap();
         // Limits before `kind`, indentation and trailing comments.
         let source =
             "[listener \"mx\"]\n  session_limit=8   # tuned\n\tper_peer_limit = 2 # peer\n\
     kind = \"loopback_smtp_fixture\"\n[network]\nsmtp_idle_seconds = 300 # dropped with its line\n\
     [limits]\n[server]\nhostname = \"mx.example.test\"\n";
-        let converged = profile("p", source.as_bytes(), &policy).unwrap();
+        let converged = profile(&admission, "p", source.as_bytes(), &policy).unwrap();
         assert_eq!(
             text(&converged),
             "[listener \"mx\"]\n  session_limit=32   # tuned\n\tper_peer_limit = 2 # peer\n\
@@ -637,41 +658,43 @@ mod tests {
         // Restated values in another place or spelling are no change: the
         // stored bytes stay as they are.
         let settled = source.replace("session_limit=8", "session_limit=32");
-        let unchanged = profile("p", settled.as_bytes(), &policy).unwrap();
+        let unchanged = profile(&admission, "p", settled.as_bytes(), &policy).unwrap();
         assert!(unchanged.changes.is_empty());
         assert_eq!(unchanged.source, settled.as_bytes());
-        let again = profile("p", &converged.source, &policy).unwrap();
+        let again = profile(&admission, "p", &converged.source, &policy).unwrap();
         assert!(again.changes.is_empty());
         assert_eq!(again.source, converged.source);
     }
 
     #[test]
     fn defaults_cannot_divide_one_pool_among_several_smtp_listeners() {
-        let policy = Policy::parse(b"").unwrap();
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let policy = Policy::parse(&admission, b"").unwrap();
         let two = format!("{RECEIVE}[listener \"gateway\"]\nkind = \"gateway_smtp\"\nsession_limit = 4\nper_peer_limit = 1\n");
         assert_eq!(
-            profile("receive", two.as_bytes(), &policy).err(),
+            profile(&admission, "receive", two.as_bytes(), &policy).err(),
             Some(Error::SmtpListeners)
         );
         let missing = RECEIVE.replace("per_peer_limit = 2\n", "");
         assert_eq!(
-            profile("receive", missing.as_bytes(), &policy).err(),
+            profile(&admission, "receive", missing.as_bytes(), &policy).err(),
             Some(Error::ListenerLimits)
         );
         // An HTTPS listener's fields are never rewritten.
-        assert!(profile("frontend", FRONTEND.as_bytes(), &policy).is_ok());
+        assert!(profile(&admission, "frontend", FRONTEND.as_bytes(), &policy).is_ok());
         assert_eq!(
-            profile("x", b"[limits \"label\"]\n", &policy).err(),
+            profile(&admission, "x", b"[limits \"label\"]\n", &policy).err(),
             Some(Error::Source)
         );
         assert_eq!(
-            profile("x", b"[server\n", &policy).err(),
+            profile(&admission, "x", b"[server\n", &policy).err(),
             Some(Error::Source)
         );
     }
 
     #[test]
     fn policy_grammar_is_closed() {
+        let admission = td_alloc::Alloc::UNLIMITED;
         for (input, line) in [
             ("[server \"p\"]\n", 1),
             ("[limits]\n", 1),
@@ -687,16 +710,20 @@ mod tests {
             ("[limits \"p\"]\nevent_streams = 99999999999999999999\n", 2),
         ] {
             assert_eq!(
-                Policy::parse(input.as_bytes()).err(),
+                Policy::parse(&admission, input.as_bytes()).err(),
                 Some(Error::Policy(line)),
                 "{input}"
             );
         }
         assert_eq!(
-            Policy::parse(&vec![b'#'; MAX_POLICY_BYTES + 1]).err(),
+            Policy::parse(&admission, &vec![b'#'; MAX_POLICY_BYTES + 1]).err(),
             Some(Error::PolicyTooLarge)
         );
-        let policy = Policy::parse(b"[limits \"a\"]\n[disk \"b\"]\n[limits \"b\"]\n").unwrap();
+        let policy = Policy::parse(
+            &admission,
+            b"[limits \"a\"]\n[disk \"b\"]\n[limits \"b\"]\n",
+        )
+        .unwrap();
         assert!(policy.check_profiles(&["a", "b", "c"]).is_ok());
         assert_eq!(
             policy.check_profiles(&["a"]).err(),
@@ -706,8 +733,9 @@ mod tests {
 
     #[test]
     fn policy_plans_keep_one_message_buffer_unassigned() {
+        let admission = td_alloc::Alloc::UNLIMITED;
         // RESOURCES.md: the defaults leave about 35.94 MiB unassigned.
-        let plan = Policy::parse(b"").unwrap().plan("p").unwrap();
+        let plan = Policy::parse(&admission, b"").unwrap().plan("p").unwrap();
         assert_eq!(
             plan.total_bytes(),
             Limits::default().plan().unwrap().total_bytes()
@@ -717,22 +745,24 @@ mod tests {
         for field in ["smtp_sessions = 64", "event_streams = 32"] {
             let input = format!("[limits \"p\"]\n{field}\n");
             assert_eq!(
-                Policy::parse(input.as_bytes()).err(),
+                Policy::parse(&admission, input.as_bytes()).err(),
                 Some(Error::Headroom),
                 "{field}"
             );
         }
         // A larger budget funds them.
-        let funded =
-            Policy::parse(b"[limits \"p\"]\nsmtp_sessions = 64\nmemory_budget_bytes = 570425344\n")
-                .unwrap();
+        let funded = Policy::parse(
+            &admission,
+            b"[limits \"p\"]\nsmtp_sessions = 64\nmemory_budget_bytes = 570425344\n",
+        )
+        .unwrap();
         assert_eq!(funded.plan("p").unwrap().limits().smtp_sessions, 64);
         assert!(matches!(
-            Policy::parse(b"[limits \"p\"]\nhttps_connections = 64\n").err(),
+            Policy::parse(&admission, b"[limits \"p\"]\nhttps_connections = 64\n").err(),
             Some(Error::Plan(ResourceError::MemoryBudget { .. }))
         ));
         assert!(matches!(
-            Policy::parse(b"[limits \"p\"]\nevent_streams = 33\n").err(),
+            Policy::parse(&admission, b"[limits \"p\"]\nevent_streams = 33\n").err(),
             Some(Error::Plan(ResourceError::OutOfRange { .. }))
         ));
         assert_eq!(

@@ -352,7 +352,8 @@ fn convergence_is_its_own_job_and_plan_needs_it() {
 fn the_reviewed_policy_parses_and_names_only_production_profiles() {
     let policy = include_bytes!("../../../../production-overrides.conf");
     assert!(policy.len() <= MAX_POLICY_BYTES);
-    let policy = td_mta::config::converge::Policy::parse(policy).unwrap();
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let policy = td_mta::config::converge::Policy::parse(&admission, policy).unwrap();
     policy.check_profiles(crate::activate::PROFILES).unwrap();
 }
 
