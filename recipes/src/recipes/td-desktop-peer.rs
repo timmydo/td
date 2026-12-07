@@ -4,7 +4,7 @@ use crate::types::Recipe;
 pub fn recipe() -> Recipe {
     Recipe::rust("td-desktop-peer", "0.1.0")
         .local_source("td-desktop-peer")
-        .local_source_trees(&["td-alloc"])
+        .local_source_trees(&["td-alloc", "td-fs"])
         .build_root()
         .native_inputs(&["rust-toolchain", "td-link", "glibc-x86-64"])
         .cargo_subdir("td-desktop-peer")

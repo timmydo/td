@@ -24,3 +24,6 @@ indexing_slicing = "deny"
 
 [dependencies]
 td-alloc = { path = "../td-alloc" }
+
+[dev-dependencies]
+td-fs = { path = "../td-fs" }

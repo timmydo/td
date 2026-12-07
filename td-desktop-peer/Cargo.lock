@@ -11,4 +11,9 @@ name = "td-desktop-peer"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-fs",
 ]
+
+[[package]]
+name = "td-fs"
+version = "0.1.0"
