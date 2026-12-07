@@ -173,7 +173,8 @@ pub const FILES: &str = "files";
 
 pub const MAX_STATE_BYTES: usize = 4096;
 const SELECTION_FORMAT: &str = "format=1";
-const MAX_REF_BYTES: usize = 255;
+/// Maximum byte length of a complete application or runtime ref.
+pub const MAX_REF_BYTES: usize = 255;
 const MAX_NAME_BYTES: usize = 64;
 
 /// One admitted commit of one ref.

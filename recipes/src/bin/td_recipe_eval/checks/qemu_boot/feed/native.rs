@@ -9,9 +9,12 @@ use std::os::{
     fd::OwnedFd,
     unix::net::{UnixDatagram, UnixStream},
 };
+use td_engine::allocation::{self, Alloc};
 use td_engine::cpio::{Entry, Kind};
 
 pub(in super::super) const ENDPOINT: &str = "http://10.0.2.2:8080";
+const READY: &[u8] = b"td-feed: serving /feed on http://10.0.2.2:8080/";
+const STARTUP_BYTES: usize = 256 * 1024;
 
 const INIT: &[u8] = br#"#!/bin/sh
 set -e
@@ -180,16 +183,20 @@ fn disk(mkfs: &Path, root: &Path) -> Result<PathBuf, String> {
     let store = File::open(super::feed_store()).map_err(|e| error("open feed store", e))?;
     let tree = child(root, "feed-files")?;
     let mut bytes = 0u64;
+    const HEADS: &str = "flathub/refs/heads/";
+    let mut ref_storage = [0; HEADS.len() + td_engine::flathub_app::MAX_REF_BYTES];
+    let mut side_storage = [0; td_engine::flathub_app::MAX_REF_BYTES + ".sha256".len()];
     for source in td_engine::flathub_app::FLATHUB_SOURCES {
         for name in [source.application, source.runtime.exact_ref] {
-            let path = td_engine::allocation::format(format_args!("flathub/refs/heads/{name}"))
+            let path = allocation::format_into(&mut ref_storage, format_args!("{HEADS}{name}"))
                 .map_err(|_| String::new())?;
-            let dest = child(&tree, &path)?;
+            let dest = child(&tree, path)?;
             if dest.exists() {
                 continue;
             }
-            directory(dest.parent().ok_or("invalid feed ref")?)?;
-            let rel = Path::new(&path);
+            let dest_parent = dest.parent().ok_or("invalid feed ref")?;
+            directory(dest_parent)?;
+            let rel = Path::new(path);
             let parent = pinned_dir(&store, rel.parent().ok_or("invalid ref parent")?)?;
             let mut directory_path = [0; FD_PATH_BYTES];
             let src = fd_path(&parent, &mut directory_path)?;
@@ -210,11 +217,9 @@ fn disk(mkfs: &Path, root: &Path) -> Result<PathBuf, String> {
                 return Err(error("application feed", "invalid commit"));
             }
             let mut object_buffer = [0; "ostree//objects".len() + 64];
-            let object_dir = td_engine::allocation::format_into(
-                &mut object_buffer,
-                format_args!("ostree/{id}/objects"),
-            )
-            .map_err(|_| String::new())?;
+            let object_dir =
+                allocation::format_into(&mut object_buffer, format_args!("ostree/{id}/objects"))
+                    .map_err(|_| String::new())?;
             let objects = child(&tree, object_dir)?;
             if !objects.exists() {
                 bytes = bytes
@@ -224,13 +229,10 @@ fn disk(mkfs: &Path, root: &Path) -> Result<PathBuf, String> {
                     )?)
                     .ok_or("application feed size overflow")?;
             }
-            let side = td_engine::allocation::format(format_args!("{path}.sha256"))
-                .map_err(|_| String::new())?;
-            let leaf_side = Path::new(&side)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or("invalid ref digest")?;
-            copy(&child(src, leaf_side)?, &child(&tree, &side)?, 65)?;
+            let leaf_side =
+                allocation::format_into(&mut side_storage, format_args!("{leaf}.sha256"))
+                    .map_err(|_| String::new())?;
+            copy(&child(src, leaf_side)?, &child(dest_parent, leaf_side)?, 65)?;
             fs::write(dest, raw).map_err(|e| error("stage application ref", e))?;
         }
     }
@@ -242,7 +244,7 @@ fn disk(mkfs: &Path, root: &Path) -> Result<PathBuf, String> {
         .and_then(|n| n.checked_add(512 << 20))
         .ok_or("application feed capacity overflow")?;
     let mut size = [0; 20];
-    let size = td_engine::allocation::format_into(&mut size, format_args!("{capacity}"))
+    let size = allocation::format_into(&mut size, format_args!("{capacity}"))
         .map_err(|_| String::new())?;
     let status = Command::new(mkfs)
         .arg("--rootdir")
@@ -279,6 +281,8 @@ pub(in super::super) fn start(
     mkfs: &Path,
     root: &Path,
 ) -> Result<(Peer, UnixDatagram), String> {
+    let mut bytes =
+        allocation::filled_vec(runner.admission, STARTUP_BYTES, 0).map_err(|_| String::new())?;
     let image = disk(mkfs, root)?;
     let (kernel, base) = build_kernel(runner)?;
     let binary = |name| {
@@ -335,8 +339,36 @@ pub(in super::super) fn start(
             .map_err(|e| error("start native application feed", e))?,
     );
     let deadline = Instant::now() + Duration::from_secs(90);
-    let mut log = Vec::new();
-    while log.len() < 256 * 1024 {
+    await_feed(runner.admission, &mut observer, &mut bytes, deadline)?;
+    // Keep the peer console open and drained while it serves objects.
+    let console = std::thread::Builder::new()
+        .spawn(move || {
+            let _ = std::io::copy(&mut observer, &mut std::io::sink());
+        })
+        .map_err(|e| {
+            allocation::format_in(runner.admission, format_args!("drain feed peer: {e}"))
+                .unwrap_or_default()
+        })?;
+    Ok((
+        Peer {
+            guest: Some(guest),
+            console: Some(console),
+        },
+        system,
+    ))
+}
+
+fn await_feed(
+    admission: &Alloc,
+    observer: &mut UnixStream,
+    storage: &mut [u8],
+    deadline: Instant,
+) -> Result<(), String> {
+    let failure = |context: &str, cause: std::io::Error| {
+        allocation::format_in(admission, format_args!("{context}: {cause}")).unwrap_or_default()
+    };
+    let mut used: usize = 0;
+    while let Some(rest) = storage.get_mut(used..).filter(|rest| !rest.is_empty()) {
         let Some(left) = deadline.checked_duration_since(Instant::now()) else {
             break;
         };
@@ -345,9 +377,9 @@ pub(in super::super) fn start(
         }
         observer
             .set_read_timeout(Some(left))
-            .map_err(|e| error("set feed startup timeout", e))?;
-        let mut buf = [0; 4096];
-        let n = match observer.read(&mut buf) {
+            .map_err(|e| failure("set feed startup timeout", e))?;
+        let count = rest.len().min(8192);
+        let n = match observer.read(rest.get_mut(..count).ok_or_else(String::new)?) {
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e)
@@ -358,37 +390,134 @@ pub(in super::super) fn start(
             {
                 break
             }
-            Err(e) => return Err(error("read feed boot log", e)),
+            Err(e) => return Err(failure("read feed boot log", e)),
         };
         if n == 0 {
             break;
         }
-        td_engine::allocation::extend_from_slice(
-            &mut log,
-            buf.get(..n).ok_or("invalid peer read")?,
-        )
-        .map_err(|_| String::new())?;
-        if contains(&log, b"td-feed: serving /feed on http://10.0.2.2:8080/") {
+        let previous = used;
+        used += n;
+        let window = storage
+            .get(previous.saturating_sub(READY.len() - 1)..used)
+            .ok_or_else(String::new)?;
+        if contains(window, READY) {
             observer
                 .set_read_timeout(None)
-                .map_err(|e| error("clear feed startup timeout", e))?;
-            // Keep the peer console open and drained while it serves objects.
-            let console = std::thread::Builder::new()
-                .spawn(move || {
-                    let _ = std::io::copy(&mut observer, &mut std::io::sink());
-                })
-                .map_err(|e| error("drain feed peer", e))?;
-            return Ok((
-                Peer {
-                    guest: Some(guest),
-                    console: Some(console),
-                },
-                system,
-            ));
+                .map_err(|e| failure("clear feed startup timeout", e))?;
+            return Ok(());
         }
     }
-    Err(error(
-        "feed peer failed to start",
-        tail(&String::from_utf8_lossy(&log), 32),
-    ))
+    let log = storage.get(..used).ok_or_else(String::new)?;
+    let last = log.strip_suffix(b"\n").unwrap_or(log);
+    let offset = last
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, b)| **b == b'\n')
+        .nth(31)
+        .map_or(0, |(index, _)| index + 1);
+    const PREFIX: &str = "feed peer failed to start: ";
+    let lines = || {
+        log.get(offset..)
+            .unwrap_or_default()
+            .split_inclusive(|b| *b == b'\n')
+            .map(|line| {
+                if let Some(line) = line.strip_suffix(b"\n") {
+                    line.strip_suffix(b"\r").unwrap_or(line)
+                } else {
+                    line
+                }
+            })
+    };
+    let bytes = lines()
+        .enumerate()
+        .try_fold(PREFIX.len(), |size, (i, line)| {
+            let size = size.checked_add(usize::from(i > 0))?;
+            line.utf8_chunks().try_fold(size, |n, chunk| {
+                n.checked_add(chunk.valid().len())?
+                    .checked_add(if chunk.invalid().is_empty() {
+                        0
+                    } else {
+                        "�".len()
+                    })
+            })
+        })
+        .ok_or_else(String::new)?;
+    let mut report = String::new();
+    allocation::reserve_string_in(admission, &mut report, bytes).map_err(|_| String::new())?;
+    let mut append =
+        |s: &str| allocation::push_str_in(admission, &mut report, s).map_err(|_| String::new());
+    append(PREFIX)?;
+    for (index, line) in lines().enumerate() {
+        if index > 0 {
+            append("\n")?;
+        }
+        for chunk in line.utf8_chunks() {
+            append(chunk.valid())?;
+            if !chunk.invalid().is_empty() {
+                append("�")?;
+            }
+        }
+    }
+    Err(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn readiness_must_fit_entirely_in_the_callers_buffer() {
+        let marker = b"td-feed: serving /feed on http://10.0.2.2:8080/";
+        for extra in [0, 1] {
+            let mut bytes = [0; 8192 + 1];
+            let (mut reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(&vec![0; 8192 + 1 - marker.len()]).unwrap();
+            writer.write_all(marker).unwrap();
+            drop(writer);
+            let capacity = bytes.len() - extra;
+            let end = Instant::now() + Duration::from_secs(1);
+            let log = bytes.get_mut(..capacity).unwrap();
+            let result = allocation::with_reservation_limit(0, || {
+                await_feed(&Alloc::new(0), &mut reader, log, end)
+            });
+            assert_eq!(result.is_ok(), extra == 0);
+            if extra == 0 {
+                assert_eq!(reader.read_timeout().unwrap(), None);
+            }
+            if extra == 1 {
+                let mut last = [0];
+                reader.read_exact(&mut last).unwrap();
+                assert_eq!(&last, b"/");
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn startup_failure_reports_the_last_32_lossy_lines_from_the_supplied_bytes() {
+        for attempts in 0..=1 {
+            let (mut reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(b"old\n").unwrap();
+            for _ in 0..31 {
+                writer.write_all(b"line\r\n").unwrap();
+            }
+            writer.write_all(b"last\xff").unwrap();
+            drop(writer);
+            let mut log = [0; 256];
+            let end = Instant::now() + Duration::from_secs(1);
+            let report = allocation::with_reservation_limit(0, || {
+                await_feed(&Alloc::new(attempts), &mut reader, &mut log, end)
+            })
+            .unwrap_err();
+            if attempts == 0 {
+                assert!(report.is_empty());
+            } else {
+                assert_eq!(
+                    report,
+                    format!("feed peer failed to start: {}last�", "line\n".repeat(31))
+                );
+            }
+        }
+    }
 }
