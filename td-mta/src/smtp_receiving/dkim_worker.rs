@@ -53,29 +53,43 @@ impl Dns for ObservationDns<'_> {
     }
 }
 
-fn evaluate_message(
-    raw: &[u8],
+struct Message<'a> {
+    raw: &'a [u8],
     header_limit: usize,
-    envelope: &crate::smtp_session::Envelope,
+    envelope: &'a crate::smtp_session::Envelope,
     spf: Option<crate::spf::Outcome>,
+}
+
+fn evaluate_message(
+    admission: &td_alloc::Alloc,
+    message: Message<'_>,
     dns: &mut impl Dns,
     now: u64,
     current: &dyn Fn() -> bool,
 ) -> MessageAuthentication {
-    let dkim = dkim::evaluate(raw, header_limit, dns, now, current);
+    let dkim = dkim::evaluate(
+        admission,
+        message.raw,
+        message.header_limit,
+        dns,
+        now,
+        current,
+    );
     let observe_dmarc = || {
-        let author = match dmarc::author::domain(raw, header_limit, current) {
-            Ok(author) => author,
-            Err(dmarc::author::Error::Invalid) => {
-                return dmarc::PendingReport::complete(dmarc::Report::invalid_author());
-            }
-            Err(dmarc::author::Error::Unavailable) => {
-                return dmarc::PendingReport::complete(dmarc::Report::unavailable());
-            }
-        };
-        let domain = crate::spf::mailfrom_identity(&envelope.ehlo, &envelope.reverse_path)
-            .map(|(_, domain)| domain);
-        dmarc::evaluate(&author, domain, spf, &dkim, dns, current)
+        let author =
+            match dmarc::author::domain(admission, message.raw, message.header_limit, current) {
+                Ok(author) => author,
+                Err(dmarc::author::Error::Invalid) => {
+                    return dmarc::PendingReport::complete(dmarc::Report::invalid_author());
+                }
+                Err(dmarc::author::Error::Unavailable) => {
+                    return dmarc::PendingReport::complete(dmarc::Report::unavailable());
+                }
+            };
+        let domain =
+            crate::spf::mailfrom_identity(&message.envelope.ehlo, &message.envelope.reverse_path)
+                .map(|(_, domain)| domain);
+        dmarc::evaluate(admission, author, domain, message.spf, &dkim, dns, current)
     };
     // A failed DMARC worker operation cannot erase completed signature results.
     let dmarc = std::panic::catch_unwind(std::panic::AssertUnwindSafe(observe_dmarc))
@@ -164,10 +178,13 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                         .session()
                         .envelope()?;
                     Some(evaluate_message(
-                        raw,
-                        self.resources.limits().header_bytes,
-                        envelope,
-                        slot.spf_result,
+                        &admission,
+                        Message {
+                            raw,
+                            header_limit: self.resources.limits().header_bytes,
+                            envelope,
+                            spf: slot.spf_result,
+                        },
                         &mut ObservationDns(dns),
                         u64::try_from(time.utc_ms.div_euclid(1000)).ok()?,
                         &current,
@@ -228,17 +245,36 @@ mod tests {
                 eight_bit: false,
                 declared_bytes: None,
             };
-            let report = evaluate_message(
-                b"From: Sender <owner@author.example>\r\n\r\nbody\r\n",
-                4096,
-                &envelope,
-                None,
-                &mut Policy,
-                0,
-                &|| true,
-            );
-            assert!(report.dkim.signatures.is_empty() && !report.dkim.incomplete);
-            assert_eq!(report.dmarc.finish(spf).outcome.as_str(), expected);
+            let run = |limit| {
+                td_alloc::with_reservation_limit(0, || {
+                    evaluate_message(
+                        &td_alloc::Alloc::new(limit),
+                        Message {
+                            raw: b"From: Sender <owner@author.example>\r\n\r\nbody\r\n",
+                            header_limit: 4096,
+                            envelope: &envelope,
+                            spf: None,
+                        },
+                        &mut Policy,
+                        0,
+                        &|| true,
+                    )
+                })
+            };
+            let mut completed = false;
+            for limit in 0..=10 {
+                let report = run(limit);
+                assert!(report.dkim.signatures.is_empty());
+                assert_eq!(report.dkim.incomplete, limit == 0);
+                let outcome = report.dmarc.finish(spf).outcome;
+                if outcome == dmarc::Outcome::Temperror {
+                    assert!(!completed);
+                } else {
+                    assert_eq!(outcome.as_str(), expected);
+                    completed = true;
+                }
+            }
+            assert!(completed);
         }
     }
 }

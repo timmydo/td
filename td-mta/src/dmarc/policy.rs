@@ -120,7 +120,11 @@ fn reporting_uri(input: &[u8], current: &dyn Fn() -> bool) -> Checked<bool> {
     Ok(validator.finish().is_ok())
 }
 
-fn parse(record: &[u8], current: &dyn Fn() -> bool) -> Checked<Policy> {
+fn parse(
+    admission: &td_alloc::Alloc,
+    record: &[u8],
+    current: &dyn Fn() -> bool,
+) -> Checked<Policy> {
     if record.len() > POLICY_BYTES || !current() {
         return Err(Outcome::Temperror);
     }
@@ -137,7 +141,7 @@ fn parse(record: &[u8], current: &dyn Fn() -> bool) -> Checked<Policy> {
         if tag.is_empty() || !tag.iter().all(u8::is_ascii_alphabetic) {
             continue;
         }
-        td_alloc::push(&mut names, tag).map_err(|_| Outcome::Temperror)?;
+        td_alloc::push_in(admission, &mut names, tag).map_err(|_| Outcome::Temperror)?;
         let slot = if tag.eq_ignore_ascii_case(b"p") {
             &mut p
         } else if tag.eq_ignore_ascii_case(b"sp") {
@@ -213,7 +217,11 @@ enum Node {
     Valid(Policy),
 }
 
-fn read(records: Option<Vec<Record>>, current: &dyn Fn() -> bool) -> Checked<Node> {
+fn read(
+    admission: &td_alloc::Alloc,
+    records: Option<Vec<Record>>,
+    current: &dyn Fn() -> bool,
+) -> Checked<Node> {
     let mut selected = None;
     for rr in records.into_iter().flatten() {
         let Record::Text(text) = rr else { continue };
@@ -231,7 +239,7 @@ fn read(records: Option<Vec<Record>>, current: &dyn Fn() -> bool) -> Checked<Nod
     let Some(text) = selected else {
         return Ok(Node::Absent);
     };
-    match parse(&text, current) {
+    match parse(admission, &text, current) {
         Ok(policy) => Ok(Node::Valid(policy)),
         Err(Outcome::Permerror) => Ok(Node::Unusable),
         Err(other) => Err(other),
@@ -239,6 +247,7 @@ fn read(records: Option<Vec<Record>>, current: &dyn Fn() -> bool) -> Checked<Nod
 }
 
 pub(super) struct Discovery<'a, 'd, D> {
+    admission: &'d td_alloc::Alloc,
     dns: &'d mut D,
     current: &'d dyn Fn() -> bool,
     answers: Vec<(&'a str, Checked<Node>)>,
@@ -251,8 +260,13 @@ pub(super) struct Tree<'a> {
 }
 
 impl<'a, 'd, D: Dns> Discovery<'a, 'd, D> {
-    pub fn new(dns: &'d mut D, current: &'d dyn Fn() -> bool) -> Self {
+    pub fn new(
+        admission: &'d td_alloc::Alloc,
+        dns: &'d mut D,
+        current: &'d dyn Fn() -> bool,
+    ) -> Self {
         Self {
+            admission,
             dns,
             current,
             answers: Vec::new(),
@@ -288,22 +302,24 @@ impl<'a, 'd, D: Dns> Discovery<'a, 'd, D> {
         if domain.len() > 253 - "_dmarc.".len() {
             return Ok(Node::Absent);
         }
-        let name =
-            td_alloc::format(format_args!("_dmarc.{domain}")).map_err(|_| Outcome::Temperror)?;
+        let mut storage = [0; 253];
+        let name = td_alloc::format_into(&mut storage, format_args!("_dmarc.{domain}"))
+            .map_err(|_| Outcome::Temperror)?;
         let result = self
             .dns
-            .lookup(&name, Query::Txt)
+            .lookup(name, Query::Txt)
             .map_err(|e| match e {
                 DnsError::Permanent => Outcome::Permerror,
                 DnsError::Temporary | DnsError::Unavailable => Outcome::Temperror,
             })
-            .and_then(|records| read(records, self.current));
+            .and_then(|records| read(self.admission, records, self.current));
         let result = if (self.current)() {
             result
         } else {
             Err(Outcome::Temperror)
         };
-        td_alloc::push(&mut self.answers, (domain, result)).map_err(|_| Outcome::Temperror)?;
+        td_alloc::push_in(self.admission, &mut self.answers, (domain, result))
+            .map_err(|_| Outcome::Temperror)?;
         result
     }
 

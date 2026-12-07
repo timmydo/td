@@ -17,7 +17,12 @@ pub(super) struct Headers<'a> {
 }
 
 impl<'a> Headers<'a> {
-    pub fn read(raw: &'a [u8], limit: usize, current: &dyn Fn() -> bool) -> Checked<Self> {
+    pub fn read(
+        admission: &td_alloc::Alloc,
+        raw: &'a [u8],
+        limit: usize,
+        current: &dyn Fn() -> bool,
+    ) -> Checked<Self> {
         let cap = limit.min(MAX_HEADERS);
         let prefix = raw.get(..cap + 2).unwrap_or(raw);
         let mut scan = Scanner::new(0, cap as u64);
@@ -43,7 +48,7 @@ impl<'a> Headers<'a> {
                     if fields.len() == MAX_FIELDS {
                         return Err(Error::Unavailable);
                     }
-                    td_alloc::push(&mut fields, field)?;
+                    td_alloc::push_in(admission, &mut fields, field)?;
                 }
                 Status::Yield => {}
                 Status::NeedInput => return Err(Error::Unavailable),

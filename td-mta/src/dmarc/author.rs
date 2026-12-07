@@ -164,6 +164,7 @@ impl Scan<'_> {
 }
 
 pub(crate) fn domain(
+    admission: &td_alloc::Alloc,
     raw: &[u8],
     header_limit: usize,
     current: &dyn Fn() -> bool,
@@ -230,7 +231,11 @@ pub(crate) fn domain(
                 match &chosen {
                     Some(old) if old != name => return Err(Error::Invalid),
                     Some(_) => {}
-                    None => chosen = Some(td_alloc::string(name).map_err(|_| Error::Unavailable)?),
+                    None => {
+                        chosen = Some(
+                            td_alloc::string_in(admission, name).map_err(|_| Error::Unavailable)?,
+                        )
+                    }
                 }
             }
             items::Status::Complete => return chosen.ok_or(Error::Invalid),
@@ -242,9 +247,10 @@ pub(crate) fn domain(
 #[cfg(test)]
 mod tests {
     use super::*;
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
     fn extract(raw: &[u8]) -> Result<String, Error> {
-        domain(raw, MAX_HEADERS, &|| true)
+        domain(&UNLIMITED, raw, MAX_HEADERS, &|| true)
     }
 
     #[test]
@@ -313,8 +319,14 @@ mod tests {
     #[test]
     fn unsupported_input_and_resource_limits_are_inconclusive() {
         let raw = b"From: a@example.org\r\nOther: too much\r\n\r\n";
-        assert_eq!(domain(raw, 22, &|| true), Err(Error::Unavailable));
-        assert_eq!(domain(raw, MAX_HEADERS, &|| false), Err(Error::Unavailable));
+        assert_eq!(
+            domain(&UNLIMITED, raw, 22, &|| true),
+            Err(Error::Unavailable)
+        );
+        assert_eq!(
+            domain(&UNLIMITED, raw, MAX_HEADERS, &|| false),
+            Err(Error::Unavailable)
+        );
         let mut raw = b"From: a@example.org\r\n".to_vec();
         for _ in 0..MAX_FIELDS {
             raw.extend_from_slice(b"X: 1\r\n");

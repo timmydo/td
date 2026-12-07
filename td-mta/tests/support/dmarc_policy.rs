@@ -47,6 +47,26 @@ fn signature(domain: &str, outcome: dkim::Outcome) -> dkim::SignatureResult {
     }
 }
 
+fn evaluate(
+    author: &str,
+    spf_domain: Option<&str>,
+    spf: Option<spf::Outcome>,
+    dkim: &dkim::Report,
+    dns: &mut impl spf::Dns,
+    current: &dyn Fn() -> bool,
+) -> PendingReport {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    super::evaluate(
+        &admission,
+        author.into(),
+        spf_domain,
+        spf,
+        dkim,
+        dns,
+        current,
+    )
+}
+
 fn check(
     author: &str,
     envelope: Option<&str>,
@@ -161,6 +181,37 @@ fn policy_discovery_uses_highest_record_and_skips_deep_intermediate_labels() {
             "_dmarc.com"
         ]
     );
+}
+
+#[test]
+fn finite_attempts_cover_inherited_policy_and_relaxed_alignment() {
+    let mut completed = false;
+    for limit in 0..=24 {
+        let mut zone = Zone::default();
+        zone.publish("example.test", &["v=DMARC1; p=reject"]);
+        let report = td_alloc::with_reservation_limit(0, || {
+            super::evaluate(
+                &td_alloc::Alloc::new(limit),
+                "a.mail.example.test".into(),
+                Some("b.mail.example.test"),
+                Some(spf::Outcome::Pass),
+                &dkim::Report::default(),
+                &mut zone,
+                &|| true,
+            )
+            .finish(spf::Outcome::Pass)
+        });
+        assert_eq!(report.author.as_deref(), Some("a.mail.example.test"));
+        if report.outcome == Outcome::Temperror {
+            assert!(!completed);
+        } else {
+            assert_eq!(report.outcome, Outcome::Pass);
+            assert_eq!(report.policy_domain.as_deref(), Some("example.test"));
+            assert_eq!(report.aligned, Some(Identifier::Spf));
+            completed = true;
+        }
+    }
+    assert!(completed);
 }
 
 #[test]

@@ -205,24 +205,23 @@ fn is_at_or_below(domain: &str, suffix: &str) -> bool {
 }
 
 pub(crate) fn evaluate(
-    author: &str,
+    admission: &td_alloc::Alloc,
+    owned_author: String,
     spf_domain: Option<&str>,
     spf: Option<spf::Outcome>,
     dkim: &dkim::Report,
     dns: &mut impl spf::Dns,
     current: &dyn Fn() -> bool,
 ) -> PendingReport {
-    let Ok(owned_author) = td_alloc::string(author) else {
-        return PendingReport::complete(Report::unavailable());
-    };
+    let author = owned_author.as_str();
     let mut report = Report {
         outcome: Outcome::None,
-        author: Some(owned_author),
+        author: None,
         policy_domain: None,
         policy: None,
         aligned: None,
     };
-    let mut discovery = Discovery::new(dns, current);
+    let mut discovery = Discovery::new(admission, dns, current);
     let mut align = Alignment { author, tree: None };
     let computation = (|| {
         let (name, policy) = match discovery.direct(author)? {
@@ -236,7 +235,8 @@ pub(crate) fn evaluate(
                 found
             }
         };
-        report.policy_domain = Some(td_alloc::string(name).map_err(|_| Outcome::Temperror)?);
+        report.policy_domain =
+            Some(td_alloc::string_in(admission, name).map_err(|_| Outcome::Temperror)?);
         report.policy = Some(policy.requested(!name.eq_ignore_ascii_case(author), || {
             discovery.exists(author)
         })?);
@@ -288,6 +288,7 @@ pub(crate) fn evaluate(
     })();
     let (outcome, aligned, spf_alignment) =
         computation.unwrap_or_else(|error| (error, None, Ok(false)));
+    report.author = Some(owned_author);
     report.outcome = outcome;
     report.aligned = aligned;
     PendingReport {

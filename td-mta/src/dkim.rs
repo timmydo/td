@@ -78,6 +78,7 @@ struct BodyHash {
 }
 
 struct Evaluation<'a, D> {
+    admission: &'a td_alloc::Alloc,
     headers: canon::Headers<'a>,
     bodies: Vec<BodyHash>,
     dns: &'a mut D,
@@ -97,7 +98,8 @@ impl<D: Dns> Evaluation<'_, D> {
             return Ok(cache.digest);
         }
         let digest = canon::body(self.headers.body, relaxed, length, self.current)?;
-        td_alloc::push(
+        td_alloc::push_in(
+            self.admission,
             &mut self.bodies,
             BodyHash {
                 relaxed,
@@ -114,23 +116,27 @@ impl<D: Dns> Evaluation<'_, D> {
         observation: &mut SignatureResult,
     ) -> Checked<Outcome> {
         alive(self.current)?;
-        let tags = tags::Tags::read(self.headers.value(field)?)?;
-        observation.domain = tags.domain().map(td_alloc::string).transpose()?;
-        observation.selector = tags.selector().map(td_alloc::string).transpose()?;
+        let tags = tags::Tags::read(self.admission, self.headers.value(field)?)?;
+        observation.domain = tags
+            .domain()
+            .map(|s| td_alloc::string_in(self.admission, s))
+            .transpose()?;
+        observation.selector = tags
+            .selector()
+            .map(|s| td_alloc::string_in(self.admission, s))
+            .transpose()?;
         observation.algorithm = tags.algorithm();
-        let signature = tags::Signature::read(&tags, self.now)?;
-        let name = td_alloc::format(format_args!(
-            "{}._domainkey.{}",
-            signature.selector, signature.domain
-        ))
-        .map_err(|_| Error::Unavailable)?;
-        if name.len() > 253 {
-            return Err(Error::Invalid);
-        }
+        let signature = tags::Signature::read(self.admission, &tags, self.now)?;
+        let mut storage = [0; 253];
+        let name = td_alloc::format_into(
+            &mut storage,
+            format_args!("{}._domainkey.{}", signature.selector, signature.domain),
+        )
+        .map_err(|_| Error::Invalid)?;
         alive(self.current)?;
         let records = self
             .dns
-            .lookup(&name, Query::Txt)
+            .lookup(name, Query::Txt)
             .map_err(|err| match err {
                 DnsError::Temporary => Error::RemoteDns,
                 DnsError::Unavailable => Error::Unavailable,
@@ -146,7 +152,7 @@ impl<D: Dns> Evaluation<'_, D> {
         if keys.next().is_some() {
             return Err(Error::Invalid);
         }
-        let key = tags::key(&key, &signature)?;
+        let key = tags::key(self.admission, &key, &signature)?;
         let digest = canon::header_hash(
             &self.headers,
             field,
@@ -177,16 +183,18 @@ impl<D: Dns> Evaluation<'_, D> {
 }
 
 pub(crate) fn evaluate(
+    admission: &td_alloc::Alloc,
     raw: &[u8],
     header_limit: usize,
     dns: &mut impl Dns,
     now_unix: u64,
     current: &dyn Fn() -> bool,
 ) -> Report {
-    let Ok(headers) = canon::Headers::read(raw, header_limit, current) else {
+    let Ok(headers) = canon::Headers::read(admission, raw, header_limit, current) else {
         return Report::unavailable();
     };
     let mut evaluation = Evaluation {
+        admission,
         headers,
         bodies: Vec::new(),
         dns,
@@ -227,7 +235,7 @@ pub(crate) fn evaluate(
                 Outcome::Temperror
             }
         };
-        if td_alloc::push(&mut report.signatures, item).is_err() {
+        if td_alloc::push_in(admission, &mut report.signatures, item).is_err() {
             report.incomplete = true;
             break;
         }

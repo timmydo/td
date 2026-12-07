@@ -570,7 +570,8 @@ fn large_dkim_key_verifies_over_udp_and_after_tcp_fallback() {
             }
         });
         with_resolver(&[endpoint], |dns| {
-            let mut observe = || crate::dkim::evaluate(MESSAGE.as_bytes(), 65536, dns, 0, &|| true);
+            let mut observe =
+                || crate::dkim::evaluate(&UNLIMITED, MESSAGE.as_bytes(), 65536, dns, 0, &|| true);
             let udp = observe();
             let fallback = observe();
             assert_eq!(udp, fallback);

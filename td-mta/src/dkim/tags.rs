@@ -28,7 +28,7 @@ struct Tag<'a> {
 
 pub(super) struct Tags<'a>(Vec<Tag<'a>>);
 impl<'a> Tags<'a> {
-    pub fn read(raw: &'a [u8]) -> Checked<Self> {
+    pub fn read(admission: &td_alloc::Alloc, raw: &'a [u8]) -> Checked<Self> {
         if raw.len() > MAX_TAG_BYTES {
             return Err(Error::Unavailable);
         }
@@ -63,7 +63,8 @@ impl<'a> Tags<'a> {
             {
                 return Err(invalid());
             }
-            td_alloc::push(
+            td_alloc::push_in(
+                admission,
                 &mut tags,
                 Tag {
                     name,
@@ -163,9 +164,8 @@ fn validate_notes(notes: &str) -> Checked<()> {
     Ok(())
 }
 
-fn qp(encoded: &str) -> Checked<Vec<u8>> {
+fn qp(encoded: &str, mut emit: impl FnMut(u8) -> Checked<()>) -> Checked<()> {
     let mut input = encoded.bytes().filter(|b| !b.is_ascii_whitespace());
-    let mut out = td_alloc::with_capacity(encoded.len())?;
     while let Some(b) = input.next() {
         let byte = if b == b'=' {
             let hi = nibble(input.next().ok_or_else(invalid)?)?;
@@ -174,26 +174,34 @@ fn qp(encoded: &str) -> Checked<Vec<u8>> {
         } else {
             b
         };
-        td_alloc::push(&mut out, byte)?;
+        emit(byte)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 fn identity_exact(identity: Option<&str>, domain: &str) -> Checked<bool> {
     let Some(value) = identity else {
         return Ok(true);
     };
-    let decoded = qp(value)?;
-    let id = std::str::from_utf8(&decoded).map_err(|_| invalid())?;
+    let mut decoded = [0; 64 + 1 + 253];
+    let mut used = 0;
+    qp(value, |byte| {
+        *decoded.get_mut(used).ok_or_else(invalid)? = byte;
+        used += 1;
+        Ok(())
+    })?;
+    let id =
+        std::str::from_utf8(decoded.get(..used).ok_or_else(invalid)?).map_err(|_| invalid())?;
     let (local, host) = id.rsplit_once('@').ok_or_else(invalid)?;
     if !local.is_empty() && local != "\"\"" {
         let mut address = [0; crate::format::row::MAX_ADDRESS];
         if local.len() > 64 {
             return Err(invalid());
         }
-        let test =
-            td_alloc::format(format_args!("{local}@x.test")).map_err(|_| Error::Unavailable)?;
-        crate::config::values::mailbox_key(&test, &mut address).map_err(|_| invalid())?;
+        let mut candidate = [0; 64 + b"@x.test".len()];
+        let test = td_alloc::format_into(&mut candidate, format_args!("{local}@x.test"))
+            .map_err(|_| invalid())?;
+        crate::config::values::mailbox_key(test, &mut address).map_err(|_| invalid())?;
     }
     if !dns_labels(host) {
         return Err(invalid());
@@ -225,7 +233,7 @@ pub(super) struct Signature<'a> {
 }
 
 impl<'a> Signature<'a> {
-    pub fn read(tags: &Tags<'a>, now: u64) -> Checked<Self> {
+    pub fn read(admission: &td_alloc::Alloc, tags: &Tags<'a>, now: u64) -> Checked<Self> {
         if tags.need("v")? != "1" {
             return Err(invalid());
         }
@@ -246,7 +254,7 @@ impl<'a> Signature<'a> {
                 if p.contains('|') {
                     return Err(invalid());
                 }
-                qp(p)?;
+                qp(p, |_| Ok(()))?;
             }
             dns_query |= method == "dns/txt";
         }
@@ -269,7 +277,7 @@ impl<'a> Signature<'a> {
                 if !field_name(trim(name)) {
                     return Err(invalid());
                 }
-                qp(value)?;
+                qp(value, |_| Ok(()))?;
             }
         }
         let mut signed = Vec::new();
@@ -280,12 +288,12 @@ impl<'a> Signature<'a> {
             if !field_name(name) {
                 return Err(invalid());
             }
-            td_alloc::push(&mut signed, name)?;
+            td_alloc::push_in(admission, &mut signed, name)?;
         }
         if !signed.iter().any(|name| name.eq_ignore_ascii_case("from")) {
             return Err(invalid());
         }
-        let body_hash = decode(tags.need("bh")?, 32)?
+        let body_hash = decode(admission, tags.need("bh")?, 32)?
             .as_slice()
             .try_into()
             .map_err(|_| invalid())?;
@@ -294,7 +302,7 @@ impl<'a> Signature<'a> {
             .iter()
             .find(|tag| tag.name == "b")
             .ok_or_else(invalid)?;
-        let signature = decode(b.value, 512)?;
+        let signature = decode(admission, b.value, 512)?;
         Ok(Self {
             alg,
             domain,
@@ -331,8 +339,12 @@ fn words(value: &str, target: &str, wildcard: bool) -> Checked<bool> {
     Ok(found)
 }
 
-pub(super) fn key(record: &[u8], sig: &Signature<'_>) -> Checked<Vec<u8>> {
-    let tags = Tags::read(record)?;
+pub(super) fn key(
+    admission: &td_alloc::Alloc,
+    record: &[u8],
+    sig: &Signature<'_>,
+) -> Checked<Vec<u8>> {
+    let tags = Tags::read(admission, record)?;
     if let Some(version) = tags.get("v") {
         if version != "DKIM1" || !tags.0.first().is_some_and(|tag| tag.name == "v") {
             return Err(invalid());
@@ -356,10 +368,10 @@ pub(super) fn key(record: &[u8], sig: &Signature<'_>) -> Checked<Vec<u8>> {
             return Err(invalid());
         }
     }
-    decode(tags.need("p")?, 1024)
+    decode(admission, tags.need("p")?, 1024)
 }
 
-fn decode(text: &str, maximum: usize) -> Checked<Vec<u8>> {
+fn decode(admission: &td_alloc::Alloc, text: &str, maximum: usize) -> Checked<Vec<u8>> {
     let encoded = text.bytes().filter(|b| !b.is_ascii_whitespace()).count();
     if encoded == 0
         || encoded > maximum.div_ceil(3) * 4
@@ -368,7 +380,7 @@ fn decode(text: &str, maximum: usize) -> Checked<Vec<u8>> {
         return Err(invalid());
     }
     let mut decoder = Decoder::default();
-    let mut decoded = td_alloc::filled(maximum + 1, 0)?;
+    let mut decoded = td_alloc::filled_vec(admission, maximum + 1, 0)?;
     let mut input = text.as_bytes();
     let mut length = 0;
     let budget = (text.len() as u64 + 1) * 8;
@@ -397,4 +409,32 @@ fn decode(text: &str, maximum: usize) -> Checked<Vec<u8>> {
     }
     decoded.truncate(length);
     Ok(decoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_accepts_sixty_four_local_bytes_and_a_full_dns_name() {
+        let host = [
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61),
+        ]
+        .join(".");
+        for (local, expected) in [(64, Ok(true)), (65, Err(Error::Invalid))] {
+            let identity = format!("{}=40{host}", "x".repeat(local));
+            assert_eq!(
+                td_alloc::with_reservation_limit(0, || identity_exact(Some(&identity), &host)),
+                expected
+            );
+        }
+        let too_long = format!("{}@x.test", "x".repeat(65));
+        assert_eq!(
+            identity_exact(Some(&too_long), "x.test"),
+            Err(Error::Invalid)
+        );
+    }
 }

@@ -24,12 +24,24 @@ fn dns(name: &str) -> Result<Option<Vec<Record>>, DnsError> {
     };
     Ok(Some(vec![Record::Text(key.as_bytes().to_vec())]))
 }
+fn evaluate(
+    raw: &[u8],
+    header_limit: usize,
+    dns: &mut impl Dns,
+    now: u64,
+    current: &dyn Fn() -> bool,
+) -> Report {
+    super::evaluate(&UNLIMITED, raw, header_limit, dns, now, current)
+}
+
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
 fn check(raw: &[u8]) -> Report {
     evaluate(raw, 256 * 1024, &mut Zone(dns), 2_000_000_000, &|| true)
 }
 #[test]
 fn rfc8463_appendix_both_signatures_verify_and_report_key_bits() {
-    let result = check(vectors::MESSAGE);
+    let result = td_alloc::with_reservation_limit(0, || check(vectors::MESSAGE));
     assert!(!result.incomplete);
     assert_eq!(result.signatures.len(), 2);
     for (record, (selector, bits)) in result
@@ -89,7 +101,7 @@ fn canonicalizes_body_octets_before_length_truncation() {
 #[test]
 fn signed_headers_select_bottom_up_and_exclude_only_own_b_value() {
     let raw = b"From : A\r\nSubject: first\r\nSubject:\tlast \r\n \tpart  \r\nDKIM-Signature: prior\r\nDKIM-Signature:  a=x ; b =   line1\r\n \tline2  ; foo=a  b\r\n\r\nbody\r\n";
-    let headers = canon::Headers::read(raw, 65536, &|| true).unwrap();
+    let headers = canon::Headers::read(&UNLIMITED, raw, 65536, &|| true).unwrap();
     let own = *headers.fields.last().unwrap();
     let value = headers.value(own).unwrap();
     let skip = value.windows(4).position(|s| s == b"b = ").unwrap() + 3
@@ -287,14 +299,28 @@ fn local_incompletion_retains_partial_rows_and_distinguishes_remote_dns_errors()
     assert!(late.incomplete);
     assert_eq!(late.signatures[0].outcome, Outcome::Pass);
     assert_eq!(late.signatures[1].outcome, Outcome::Temperror);
+    let mut completed = false;
     for limit in 0..64 {
-        let report = td_alloc::with_reservation_limit(limit, || check(vectors::MESSAGE));
+        let report = td_alloc::with_reservation_limit(0, || {
+            super::evaluate(
+                &td_alloc::Alloc::new(limit),
+                vectors::MESSAGE,
+                256 * 1024,
+                &mut Zone(dns),
+                2_000_000_000,
+                &|| true,
+            )
+        });
         if report.signatures.len() != 2
             || report.signatures.iter().any(|s| s.outcome != Outcome::Pass)
         {
-            assert!(report.incomplete, "reservation {limit}");
+            assert!(report.incomplete && !completed, "reservation {limit}");
+        } else {
+            assert!(!report.incomplete, "reservation {limit}");
+            completed = true;
         }
     }
+    assert!(completed);
 }
 
 #[test]
