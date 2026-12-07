@@ -947,7 +947,7 @@ reader td-ui's TrueType reader moved into (td-font/DESIGN.md), which
 td-ui re-exports and the compositor and the recipe evaluator mount by
 file: this crate for the mapping, the viewer for the outline. Outline
 storage charged to a caller's budget comes with the viewer
-(td-font/DESIGN.md §4).
+(td-font/DESIGN.md §1, `Outline::with_storage`).
 
 **Fonts.**
 

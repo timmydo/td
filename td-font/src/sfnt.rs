@@ -28,6 +28,8 @@ pub enum Error {
     Unsupported(&'static str),
     Malformed(&'static str),
     Limit(&'static str),
+    /// The caller's outline storage refused to grow (`Grow`).
+    Refused(&'static str),
 }
 
 impl core::fmt::Display for Error {
@@ -38,6 +40,7 @@ impl core::fmt::Display for Error {
             Self::Unsupported(item) => ("unsupported", item),
             Self::Malformed(item) => ("malformed", item),
             Self::Limit(item) => ("limit", item),
+            Self::Refused(item) => ("refused", item),
         };
         write!(f, "sfnt: {kind} {item}")
     }
@@ -53,13 +56,66 @@ pub struct Point {
     pub on: bool,
 }
 
+/// Storage an `Outline` grows into, which the caller may supply: a vector
+/// that may refuse to grow, its refusal the outline's `Error::Refused`.
+/// `Vec` grows unrefused; a caller charging a budget implements it over
+/// its own storage.
+pub trait Grow<T> {
+    fn as_slice(&self) -> &[T];
+    fn as_mut_slice(&mut self) -> &mut [T];
+    fn clear(&mut self);
+    /// Appends `value`; false where the storage refuses.
+    fn put(&mut self, value: T) -> bool;
+    /// Appends `values`; false, appending none, where it refuses.
+    fn put_slice(&mut self, values: &[T]) -> bool;
+    /// Keeps the first `len` items, dropping the rest; none past them.
+    fn truncate(&mut self, len: usize);
+}
+
+impl<T: Copy> Grow<T> for Vec<T> {
+    fn as_slice(&self) -> &[T] {
+        self
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        self
+    }
+
+    fn clear(&mut self) {
+        Vec::clear(self);
+    }
+
+    fn put(&mut self, value: T) -> bool {
+        self.push(value);
+        true
+    }
+
+    fn put_slice(&mut self, values: &[T]) -> bool {
+        self.extend_from_slice(values);
+        true
+    }
+
+    fn truncate(&mut self, len: usize) {
+        Vec::truncate(self, len);
+    }
+}
+
+/// A storage's answer as the outline's: a refusal names `item`.
+fn grown(ok: bool, item: &'static str) -> Result<(), Error> {
+    match ok {
+        true => Ok(()),
+        false => Err(Error::Refused(item)),
+    }
+}
+
 /// One glyph's closed contours, reused across glyphs so a caller's steady
-/// state allocates nothing.
+/// state allocates nothing; its points, contour ends and decoding flags
+/// held in `Vec`s, or in storage the caller supplies (`with_storage`).
 #[derive(Clone, Debug, Default)]
-pub struct Outline {
-    points: Vec<Point>,
-    ends: Vec<usize>,
-    flags: Vec<u8>,
+pub struct Outline<P = Vec<Point>, E = Vec<usize>, F = Vec<u8>> {
+    points: P,
+    ends: E,
+    flags: F,
     overlap: bool,
 }
 
@@ -67,10 +123,25 @@ impl Outline {
     pub fn new() -> Self {
         Self::default()
     }
+}
+
+impl<P: Grow<Point>, E: Grow<usize>, F: Grow<u8>> Outline<P, E, F> {
+    /// An outline over the caller's storage, which it clears.
+    pub fn with_storage(points: P, ends: E, flags: F) -> Self {
+        let mut outline = Outline {
+            points,
+            ends,
+            flags,
+            overlap: false,
+        };
+        outline.clear();
+        outline
+    }
 
     pub fn clear(&mut self) {
         self.points.clear();
         self.ends.clear();
+        self.flags.clear();
         self.overlap = false;
     }
 
@@ -87,40 +158,49 @@ impl Outline {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.points.is_empty()
+        self.points.as_slice().is_empty()
     }
 
     pub fn points(&self) -> &[Point] {
-        &self.points
+        self.points.as_slice()
     }
 
     /// Each contour's points in order; the last joins the first.
     pub fn contours(&self) -> impl Iterator<Item = &[Point]> {
+        let points = self.points.as_slice();
         let mut start = 0;
-        self.ends.iter().filter_map(move |&end| {
-            let contour = self.points.get(start..end);
+        self.ends.as_slice().iter().filter_map(move |&end| {
+            let contour = points.get(start..end);
             start = end;
             contour
         })
     }
 
     /// Appends one contour under the same budgets a font's glyph meets; an
-    /// empty one is refused.
+    /// empty one is refused. A refusal leaves the contours before it as
+    /// they were.
     pub fn push_contour(&mut self, points: &[Point]) -> Result<(), Error> {
         if points.is_empty() {
             return Err(Error::Malformed("empty contour"));
         }
         self.reserve(1, points.len())?;
-        self.points.extend_from_slice(points);
-        self.ends.push(self.points.len());
-        Ok(())
+        let start = self.points.as_slice().len();
+        // Taken back whatever a refusing store appended.
+        let grew = grown(self.points.put_slice(points), "points").and_then(|()| {
+            let end = self.points.as_slice().len();
+            grown(self.ends.put(end), "contours")
+        });
+        if grew.is_err() {
+            self.points.truncate(start);
+        }
+        grew
     }
 
     fn reserve(&self, contours: usize, points: usize) -> Result<(), Error> {
-        if self.ends.len().saturating_add(contours) > MAX_CONTOURS {
+        if self.ends.as_slice().len().saturating_add(contours) > MAX_CONTOURS {
             return Err(Error::Limit("contours"));
         }
-        if self.points.len().saturating_add(points) > MAX_POINTS {
+        if self.points.as_slice().len().saturating_add(points) > MAX_POINTS {
             return Err(Error::Limit("points"));
         }
         Ok(())
@@ -517,7 +597,11 @@ impl<'a> Font<'a> {
 
     /// Decodes the glyph's outline into `into`, replacing what it held.
     /// An empty glyph (a space) leaves it empty.
-    pub fn outline(&self, glyph: u16, into: &mut Outline) -> Result<(), Error> {
+    pub fn outline<P: Grow<Point>, E: Grow<usize>, F: Grow<u8>>(
+        &self,
+        glyph: u16,
+        into: &mut Outline<P, E, F>,
+    ) -> Result<(), Error> {
         into.clear();
         let mut components = 0;
         let result = self.append(glyph, Transform::IDENTITY, 0, into, &mut components);
@@ -546,12 +630,12 @@ impl<'a> Font<'a> {
         self.glyf.get(start..end).ok_or(Error::Truncated("glyf"))
     }
 
-    fn append(
+    fn append<P: Grow<Point>, E: Grow<usize>, F: Grow<u8>>(
         &self,
         glyph: u16,
         transform: Transform,
         depth: usize,
-        out: &mut Outline,
+        out: &mut Outline<P, E, F>,
         components: &mut usize,
     ) -> Result<(), Error> {
         if depth > MAX_DEPTH {
@@ -572,12 +656,12 @@ impl<'a> Font<'a> {
         }
     }
 
-    fn composite(
+    fn composite<P: Grow<Point>, E: Grow<usize>, F: Grow<u8>>(
         &self,
         data: &[u8],
         transform: Transform,
         depth: usize,
-        out: &mut Outline,
+        out: &mut Outline<P, E, F>,
         components: &mut usize,
     ) -> Result<(), Error> {
         const ITEM: &str = "composite glyph";
@@ -590,7 +674,7 @@ impl<'a> Font<'a> {
         const SCALED_OFFSET: u16 = 0x0800;
         const OVERLAP_COMPOUND: u16 = 0x0400;
         const UNSCALED_OFFSET: u16 = 0x1000;
-        let composite_base = out.points.len();
+        let composite_base = out.points.as_slice().len();
         let mut reader = Reader::new(data, 10);
         loop {
             *components += 1;
@@ -623,7 +707,7 @@ impl<'a> Font<'a> {
                 local.c = reader.f2dot14(ITEM)?;
                 local.d = reader.f2dot14(ITEM)?;
             }
-            let base = out.points.len();
+            let base = out.points.as_slice().len();
             if flags & XY_VALUES != 0 {
                 let (x, y) = (first as f32, second as f32);
                 (local.e, local.f) = if flags & SCALED_OFFSET != 0 && flags & UNSCALED_OFFSET == 0 {
@@ -640,16 +724,21 @@ impl<'a> Font<'a> {
                     .ok()
                     .and_then(|i| composite_base.checked_add(i))
                     .filter(|&i| i < base)
-                    .and_then(|i| out.points.get(i).copied());
+                    .and_then(|i| out.points.as_slice().get(i).copied());
                 let moved = usize::try_from(second)
                     .ok()
                     .and_then(|i| base.checked_add(i))
-                    .and_then(|i| out.points.get(i).copied());
+                    .and_then(|i| out.points.as_slice().get(i).copied());
                 let (Some(anchor), Some(moved)) = (anchor, moved) else {
                     return Err(Error::Malformed("matched point"));
                 };
                 let (dx, dy) = (anchor.x - moved.x, anchor.y - moved.y);
-                for point in out.points.get_mut(base..).unwrap_or_default() {
+                for point in out
+                    .points
+                    .as_mut_slice()
+                    .get_mut(base..)
+                    .unwrap_or_default()
+                {
                     point.x += dx;
                     point.y += dy;
                 }
@@ -661,11 +750,11 @@ impl<'a> Font<'a> {
     }
 }
 
-fn simple(
+fn simple<P: Grow<Point>, E: Grow<usize>, F: Grow<u8>>(
     data: &[u8],
     contours: usize,
     transform: Transform,
-    out: &mut Outline,
+    out: &mut Outline<P, E, F>,
 ) -> Result<(), Error> {
     const ITEM: &str = "simple glyph";
     const ON_CURVE: u8 = 0x01;
@@ -682,7 +771,7 @@ fn simple(
     let mut reader = Reader::new(data, 10);
     // A refusal part way leaves `out` for the caller to clear, as
     // `Font::outline` does.
-    let base = out.points.len();
+    let base = out.points.as_slice().len();
     let mut previous: Option<usize> = None;
     for _ in 0..contours {
         let end = usize::from(reader.u16(ITEM)?);
@@ -690,7 +779,7 @@ fn simple(
             return Err(Error::Malformed("contour ends"));
         }
         previous = Some(end);
-        out.ends.push(base + end + 1);
+        grown(out.ends.put(base + end + 1), "contours")?;
     }
     let points = previous.map_or(0, |last| last + 1);
     out.reserve(0, points)?;
@@ -698,21 +787,23 @@ fn simple(
     reader.skip(instructions, ITEM)?;
 
     out.flags.clear();
-    while out.flags.len() < points {
-        let first = out.flags.is_empty();
+    while out.flags.as_slice().len() < points {
+        let first = out.flags.as_slice().is_empty();
         let flag = reader.u8(ITEM)?;
         out.overlap |= first && flag & OVERLAP_SIMPLE != 0;
-        out.flags.push(flag);
+        grown(out.flags.put(flag), "flags")?;
         if flag & REPEAT != 0 {
             let repeat = usize::from(reader.u8(ITEM)?);
-            if out.flags.len() + repeat > points {
+            if out.flags.as_slice().len() + repeat > points {
                 return Err(Error::Malformed("flag repeat"));
             }
-            out.flags.extend(core::iter::repeat_n(flag, repeat));
+            for _ in 0..repeat {
+                grown(out.flags.put(flag), "flags")?;
+            }
         }
     }
     let mut x = 0i32;
-    for &flag in &out.flags {
+    for &flag in out.flags.as_slice() {
         x += if flag & X_SHORT != 0 {
             let delta = i32::from(reader.u8(ITEM)?);
             if flag & X_SAME != 0 {
@@ -725,19 +816,21 @@ fn simple(
         } else {
             i32::from(reader.i16(ITEM)?)
         };
-        out.points.push(Point {
+        let pushed = out.points.put(Point {
             x: x as f32,
             y: 0.0,
             on: flag & ON_CURVE != 0,
         });
+        grown(pushed, "points")?;
     }
     let mut y = 0i32;
     for (point, &flag) in out
         .points
+        .as_mut_slice()
         .get_mut(base..)
         .unwrap_or_default()
         .iter_mut()
-        .zip(&out.flags)
+        .zip(out.flags.as_slice())
     {
         y += if flag & Y_SHORT != 0 {
             let delta = i32::from(reader.u8(ITEM)?);

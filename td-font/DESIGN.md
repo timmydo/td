@@ -40,13 +40,14 @@ overlap flags (`OVERLAP_SIMPLE` on a simple glyph's first flag,
 Its surface: `Font` (`parse` over a caller's bytes, `units_per_em`,
 `ascender`, `descender`, `line_gap`, `y_min` and `y_max` (the `head`
 bounds of every glyph), `glyph_count`, `glyph` for a scalar, `advance`
-and `outline`); `Outline` (`new`, `clear`, `is_empty`, `points`,
-`contours`, `push_contour`, and `overlap` with `set_overlap` for the
-font's overlap flags), the caller's storage, reused across glyphs so a
-steady state allocates nothing; `Point` in font units with its
-on-curve bit; `Error` (`Truncated`, `Missing`, `Unsupported`,
-`Malformed`, `Limit`, each naming its item); and the bounds
-`MAX_FONT_BYTES` (32 MiB), `MAX_TABLES`, `MAX_POINTS`,
+and `outline`); `Outline` (`new`, `with_storage`, `clear`, `is_empty`,
+`points`, `contours`, `push_contour`, and `overlap` with `set_overlap`
+for the font's overlap flags), the caller's storage, reused across
+glyphs so a steady state allocates nothing; `Point` in font units with
+its on-curve bit; `Error` (`Truncated`, `Missing`, `Unsupported`,
+`Malformed`, `Limit`, `Refused`, each naming its item); `Grow`, the
+storage an outline grows into; and the bounds `MAX_FONT_BYTES` (32
+MiB), `MAX_TABLES`, `MAX_POINTS`,
 `MAX_CONTOURS`, `MAX_COMPONENTS` and `MAX_DEPTH`.
 
 ### Programs a document embeds
@@ -98,10 +99,20 @@ What a program is read through:
   glyphs at all (format 1 or 2), so a caller asks it before paying for
   lookups, whatever glyph 0's own name is.
 
-The reader's growth (an outline's vectors, the table directory) is the
-allocation debt `builder/allocation-debt.tsv` records for
-`td-font/src/sfnt.rs`; moving it onto caller-supplied storage
-throughout is its own increment.
+An `Outline` is generic over its three stores, its points, its contour
+ends and its decoding flags, each a `Grow`: `Vec` by default (`new`),
+which grows unrefused, or storage the caller supplies (`with_storage`,
+which clears it), for a caller that charges its outlines to a budget
+of its own, as the PDF viewer is to (td-pdf/DESIGN.md §8.4). A store
+that refuses to grow is `Error::Refused`, naming it (`points`,
+`contours` or `flags`): `Font::outline` leaves the outline empty, as
+any refused glyph's is, and `push_contour` leaves the contours before
+it as they were, its points taken back (`Grow::truncate`) whichever
+store refused. `clear` empties all three stores. `Vec`'s growth, and
+the table directory's, are the allocation debt
+`builder/allocation-debt.tsv` records for `td-font/src/sfnt.rs`; `Grow`
+keeps `sfnt.rs` naming nothing but `td_std`, so every mounter (§2)
+compiles it as before.
 
 ## 2. How it is consumed
 
@@ -142,7 +153,9 @@ segment, trimmed and group maps by code and through a resolved
 directories that do not hold together, `post` formats 1 and 2 both ways
 (the standard names' order checked at its ends and through it, a
 standard name among the table's own strings, an own name twice), and
-`post` tables that do not hold together.
+`post` tables that do not hold together. `tests/storage.rs` decodes a
+glyph into storage the test supplies alike, and refuses each store in
+turn, the refusal named and the outline left empty.
 
 ## 4. Roadmap (not normative)
 
@@ -151,6 +164,4 @@ here when it lands (td-pdf/DESIGN.md §8.2):
 
 - CFF, alone (`FontFile3` `/Type1C`, `/CIDFontType0C`) or in an
   OpenType program, with its charset, encoding and charstrings, its
-  subroutine depth bounded;
-- an outline's storage charged to a caller's td-alloc budget, in place of
-  `Outline`'s unchecked growth, for td-pdf's budgeted interpreter.
+  subroutine depth bounded.
