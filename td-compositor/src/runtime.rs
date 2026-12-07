@@ -3107,6 +3107,7 @@ impl Runtime {
         let epoch = self.paints.checked_add(1).ok_or("paint epochs exhausted")?;
         let size = self.backend.dimensions();
         self.scene.prepare_attention_request_with_time(
+            &self.admission,
             request,
             size.width,
             size.height,
@@ -8998,6 +8999,28 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn a_refused_prompt_spends_the_attention_lifetimes_attempt() {
+        let (chain, _) = crate::drm::testing::chain(800, 600);
+        let mut runtime = Runtime::new(chain);
+        let origin = crate::input::test_origin();
+        runtime.enable_attention(true);
+        runtime.attention(&origin, true).unwrap();
+        let request = unlock_request();
+        runtime.admission = crate::allocation::Alloc::new(0);
+        assert!(crate::allocation::with_reservation_limit(0, || runtime
+            .begin_attention_presentation(&origin, request.clone(), None))
+        .err()
+        .unwrap()
+        .is_empty());
+        assert!(runtime.scene.attention_request().is_none());
+        assert!(runtime
+            .begin_attention_presentation(&origin, request, None)
+            .err()
+            .unwrap()
+            .contains("exact operation step"));
+    }
+
     /// A trusted prompt under a backend that queues is presented only once
     /// ITS paint is on glass: not at submission, and not at the completion
     /// of the flip that was already in flight when it was prepared.
@@ -9010,6 +9033,7 @@ mod tests {
         runtime.attention(&origin, true).unwrap();
         let overlay = runtime.frame_in_flight().unwrap();
         let request = unlock_request();
+        runtime.admission = crate::allocation::Alloc::new(1);
         let presentation = runtime
             .begin_attention_presentation(&origin, request.clone(), None)
             .unwrap();

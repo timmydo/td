@@ -1389,9 +1389,9 @@ td-civil/src/tzif.rs	allocating-constructor	3
 td-civil/src/tzif.rs	allocating-conversion	4
 td-civil/src/tzif.rs	unchecked-growth-or-clone	18
 td-compositor/src/attention.rs	allocating-conversion	9
-td-compositor/src/attention.rs	allocation-macro	8
+td-compositor/src/attention.rs	allocation-macro	6
 td-compositor/src/attention.rs	heap-owner	5
-td-compositor/src/attention.rs	unchecked-growth-or-clone	14
+td-compositor/src/attention.rs	unchecked-growth-or-clone	10
 td-compositor/src/authority.rs	allocating-constructor	2
 td-compositor/src/authority.rs	allocating-conversion	30
 td-compositor/src/authority.rs	allocation-macro	6

@@ -170,7 +170,14 @@ impl Prepared {
         height: usize,
         stride: usize,
     ) -> Result<Self, String> {
-        Self::with_time(request, width, height, stride, None)
+        Self::with_time(
+            &crate::allocation::Alloc::UNLIMITED,
+            request,
+            width,
+            height,
+            stride,
+            None,
+        )
     }
 
     /// At the doubled scale where the output allows it. A disk proof's
@@ -178,6 +185,7 @@ impl Prepared {
     /// there falls back to the single scale, and only then; any other
     /// prompt is refused as too tall.
     pub fn with_time(
+        admission: &crate::allocation::Alloc,
         request: Request,
         width: usize,
         height: usize,
@@ -187,27 +195,25 @@ impl Prepared {
         let doubled = width >= 800 && height >= 600;
         // A disk proof's, an upgrade's and protector management's prompts
         // fall back to the single scale where the doubled cannot hold them.
-        if !doubled
-            || (request.login_proof().is_none()
-                && request.upgrade_step().is_none()
-                && request.protector_step().is_none())
-        {
-            let scale = if doubled { 2 } else { 1 };
-            return Self::at_scale(request, width, height, stride, remaining, scale);
-        }
-        match Self::at_scale(request.clone(), width, height, stride, remaining, 2) {
-            Ok(prepared) => Ok(prepared),
-            Err(_) => Self::at_scale(request, width, height, stride, remaining, 1),
-        }
+        let fallback = request.login_proof().is_some()
+            || request.upgrade_step().is_some()
+            || request.protector_step().is_some();
+        let scales: &[usize] = match (doubled, fallback) {
+            (true, true) => &[2, 1],
+            (true, false) => &[2],
+            (false, _) => &[1],
+        };
+        Self::at_scale(admission, request, width, height, stride, remaining, scales)
     }
 
     fn at_scale(
+        admission: &crate::allocation::Alloc,
         request: Request,
         width: usize,
         height: usize,
         stride: usize,
         remaining: Option<u64>,
-        scale: usize,
+        scales: &[usize],
     ) -> Result<Self, String> {
         let length = stride
             .checked_mul(height)
@@ -220,67 +226,113 @@ impl Prepared {
             return Err("output cannot hold a complete trusted prompt".into());
         }
         let font = crate::font::pinned()?;
-        let cell_width = font
-            .width()
-            .checked_mul(scale)
-            .ok_or("prompt cell overflow")?;
-        let cell_height = font
-            .height()
-            .checked_mul(scale)
-            .ok_or("prompt cell overflow")?;
-        let columns = width
-            .saturating_sub(48)
-            .checked_div(cell_width)
-            .filter(|value| *value >= 24)
-            .ok_or("output cannot hold a complete trusted prompt")?;
-        let mut lines = Vec::new();
-        if !request.bounded_rows(|args| {
-            let line = crate::allocation::format(args).map_err(|_| String::new())?;
-            crate::allocation::push(&mut lines, line).map_err(|_| String::new())
-        })? {
-            lines = request.lines();
-        }
-        let ceiling = request
-            .ceiling()
-            .map_or(OPERATION_SECONDS, |ceiling| ceiling.as_secs());
-        if let Some(seconds) = remaining {
+        let ceiling = request.ceiling().map_or(OPERATION_SECONDS, |c| c.as_secs());
+        let mut time_storage = [0; 64];
+        let time = if let Some(seconds) = remaining {
             if !(1..=ceiling).contains(&seconds) {
                 return Err("invalid trusted operation time budget".into());
             }
             let unit = if seconds == 1 { "SECOND" } else { "SECONDS" };
-            lines.push(format!("TIME LEFT WHEN SHOWN: {seconds} {unit}"));
-        }
-        let mut rows = Vec::new();
-        for line in &lines {
-            if !line.is_ascii() || !line.chars().all(|character| font.covers(character)) {
-                return Err("trusted prompt contains an unsupported glyph".into());
+            Some(
+                crate::allocation::format_into(
+                    &mut time_storage,
+                    format_args!("TIME LEFT WHEN SHOWN: {seconds} {unit}"),
+                )
+                .map_err(|_| "time row exceeds its bound")?,
+            )
+        } else {
+            None
+        };
+        let legacy = std::cell::OnceCell::new();
+        let visit = |columns: usize, emit: &mut dyn FnMut(usize, &str)| -> Result<(), String> {
+            let mut line = |text: &str| -> Result<(), String> {
+                if !text.is_ascii() || !text.chars().all(|c| font.covers(c)) {
+                    return Err("trusted prompt contains an unsupported glyph".into());
+                }
+                let mut rest = text;
+                let mut indent = 0;
+                while !rest.is_empty() {
+                    let count = (columns - indent).min(rest.len());
+                    let (chunk, tail) = rest
+                        .split_at_checked(count)
+                        .ok_or("invalid trusted prompt text")?;
+                    emit(indent, chunk);
+                    rest = tail;
+                    indent = 2;
+                }
+                Ok(())
+            };
+            if !request.bounded_rows(|args| {
+                let mut storage = [0; 256];
+                line(
+                    crate::allocation::format_into(&mut storage, args)
+                        .map_err(|_| "trusted prompt row exceeds its bound")?,
+                )
+            })? {
+                for text in legacy.get_or_init(|| request.lines()) {
+                    line(text)?;
+                }
             }
-            let mut remaining = line.as_str();
-            let mut indent = 0;
-            while !remaining.is_empty() {
-                let count = (columns - indent).min(remaining.len());
-                let chunk = remaining
-                    .get(..count)
-                    .ok_or("invalid trusted prompt text")?;
-                rows.push((indent, chunk));
-                remaining = remaining
-                    .get(count..)
-                    .ok_or("invalid trusted prompt text")?;
-                indent = 2;
+            if let Some(time) = time {
+                line(time)?;
             }
+            Ok(())
+        };
+        let mut chosen = None;
+        let mut refusal = PROMPT_TOO_TALL;
+        for &scale in scales {
+            let cell_width = font
+                .width()
+                .checked_mul(scale)
+                .ok_or("prompt cell overflow")?;
+            let cell_height = font
+                .height()
+                .checked_mul(scale)
+                .ok_or("prompt cell overflow")?;
+            let Some(columns) = width
+                .saturating_sub(48)
+                .checked_div(cell_width)
+                .filter(|n| *n >= 24)
+            else {
+                refusal = "output cannot hold a complete trusted prompt";
+                continue;
+            };
+            let mut rows = 0usize;
+            visit(columns, &mut |_, _| rows += 1)?;
+            let row_height = cell_height
+                .checked_add(4 * scale)
+                .ok_or("prompt row overflow")?;
+            let text_height = rows
+                .checked_mul(row_height)
+                .and_then(|h| h.checked_sub(4 * scale))
+                .ok_or("prompt height overflow")?;
+            if text_height > height.saturating_sub(48) {
+                refusal = PROMPT_TOO_TALL;
+                continue;
+            }
+            let top = (height - text_height) / 2;
+            let foot = top + text_height;
+            if request.asks_pin()
+                && field_positions(width, height, foot, scale, cell_height).is_none()
+            {
+                refusal = "output cannot hold the PIN field beneath this prompt";
+                continue;
+            }
+            chosen = Some((
+                scale,
+                cell_width,
+                cell_height,
+                columns,
+                row_height,
+                top,
+                foot,
+            ));
+            break;
         }
-        let row_height = cell_height
-            .checked_add(4 * scale)
-            .ok_or("prompt row overflow")?;
-        let text_height = rows
-            .len()
-            .checked_mul(row_height)
-            .and_then(|height| height.checked_sub(4 * scale))
-            .ok_or("prompt height overflow")?;
-        if text_height > height.saturating_sub(48) {
-            return Err(PROMPT_TOO_TALL.into());
-        }
-        let mut pixels = vec![0; length];
+        let (scale, cell_width, cell_height, columns, row_height, top, foot) =
+            chosen.ok_or(refusal)?;
+        let mut pixels =
+            crate::allocation::filled_vec(admission, length, 0u8).map_err(|_| String::new())?;
         ui::fill(
             &mut pixels,
             width,
@@ -289,8 +341,8 @@ impl Prepared {
             (0, 0, width, height),
             [0x28, 0x20, 0x18, 0],
         );
-        let top = (height - text_height) / 2;
-        for (row, (indent, text)) in rows.iter().enumerate() {
+        let mut row = 0;
+        visit(columns, &mut |indent, text| {
             for (column, character) in text.chars().enumerate() {
                 let glyph = font.index(character);
                 for y in 0..font.height() {
@@ -313,7 +365,8 @@ impl Prepared {
                     }
                 }
             }
-        }
+            row += 1;
+        })?;
         let field_rows = if request.asks_pin() {
             let recovery = request.asks_recovery_key();
             let choose =
@@ -327,27 +380,21 @@ impl Prepared {
             };
             Some(FieldRows {
                 height: cell_height,
-                pin: ink(&font, pin, scale)?,
-                touch: ink(&font, touch, scale)?,
+                pin: ink(admission, &font, pin, scale)?,
+                touch: ink(admission, &font, touch, scale)?,
                 recovery,
             })
         } else {
             None
         };
-        let prepared = Self {
+        Ok(Self {
             request,
             pixels,
             geometry: (width, height, stride),
             scale,
-            foot: top + text_height,
+            foot,
             field_rows,
-        };
-        // A PIN step whose field could not open beneath it is not shown, so
-        // its operation fails before any PIN reaches the key.
-        if prepared.field_rows.is_some() && !prepared.holds_field() {
-            return Err("output cannot hold the PIN field beneath this prompt".into());
-        }
-        Ok(prepared)
+        })
     }
 
     pub fn request(&self) -> &Request {
@@ -370,16 +417,8 @@ impl Prepared {
     fn field_layout(&self) -> Option<(&FieldRows, usize, usize)> {
         let rows = self.field_rows.as_ref()?;
         let (width, height, _) = self.geometry;
-        let gap = 4 * self.scale;
-        let text = self.foot.checked_add(gap)?;
-        let masks = text.checked_add(rows.height)?.checked_add(gap)?;
-        let bottom = masks
-            .checked_add(MASK_SIDE * self.scale)?
-            .checked_add(gap)?;
-        let row = MASKS
-            .checked_mul(MASK_ADVANCE * self.scale)?
-            .checked_add(48)?;
-        (bottom <= height && row <= width).then_some((rows, text, masks))
+        let (text, masks) = field_positions(width, height, self.foot, self.scale, rows.height)?;
+        Some((rows, text, masks))
     }
 
     /// Whether the band beneath this prompt holds the PIN field.
@@ -441,22 +480,47 @@ impl Prepared {
     }
 }
 
+fn field_positions(
+    width: usize,
+    height: usize,
+    foot: usize,
+    scale: usize,
+    cell_height: usize,
+) -> Option<(usize, usize)> {
+    let gap = 4 * scale;
+    let text = foot.checked_add(gap)?;
+    let masks = text.checked_add(cell_height)?.checked_add(gap)?;
+    let bottom = masks.checked_add(MASK_SIDE * scale)?.checked_add(gap)?;
+    let row = MASKS.checked_mul(MASK_ADVANCE * scale)?.checked_add(48)?;
+    (bottom <= height && row <= width).then_some((text, masks))
+}
+
 /// `text`'s ink in the prompt's font at `scale`: each set font pixel's
 /// offset from the row's origin.
-fn ink(font: &crate::font::Font, text: &str, scale: usize) -> Result<Vec<(usize, usize)>, String> {
-    let mut ink = Vec::new();
-    for (column, character) in text.chars().enumerate() {
-        if !font.covers(character) {
-            return Err("PIN field contains an unsupported glyph".into());
-        }
-        let glyph = font.index(character);
-        for y in 0..font.height() {
-            for x in 0..font.width() {
-                if font.pixel(glyph, x, y) {
-                    ink.push(((column * font.width() + x) * scale, y * scale));
-                }
-            }
-        }
+fn ink(
+    admission: &crate::allocation::Alloc,
+    font: &crate::font::Font,
+    text: &str,
+    scale: usize,
+) -> Result<Vec<(usize, usize)>, String> {
+    if !text.chars().all(|c| font.covers(c)) {
+        return Err("PIN field contains an unsupported glyph".into());
+    }
+    let pixels = || {
+        text.chars().enumerate().flat_map(|(column, c)| {
+            let glyph = font.index(c);
+            (0..font.height()).flat_map(move |y| {
+                (0..font.width()).filter_map(move |x| {
+                    font.pixel(glyph, x, y)
+                        .then_some(((column * font.width() + x) * scale, y * scale))
+                })
+            })
+        })
+    };
+    let mut ink = crate::allocation::with_capacity_in(admission, pixels().count())
+        .map_err(|_| String::new())?;
+    for pixel in pixels() {
+        crate::allocation::push_in(admission, &mut ink, pixel).map_err(|_| String::new())?;
     }
     Ok(ink)
 }
@@ -869,6 +933,7 @@ fn notice_rows(notice: Notice) -> Vec<String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+    static UNLIMITED: crate::allocation::Alloc = crate::allocation::Alloc::UNLIMITED;
     use crate::authority::consent::Operation;
 
     fn request(name: &str) -> Request {
@@ -884,6 +949,37 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn signal_prompt_renders_when_ambient_reservations_are_denied() {
+        let make = || {
+            Request::new(
+                [3; 32],
+                1000,
+                Operation::SignalProcesses {
+                    requester: 1000,
+                    setting: "SIGTERM sandbox demo 82 subtree 3 514".into(),
+                },
+            )
+            .unwrap()
+        };
+        let chosen = crate::allocation::with_reservation_limit(0, || {
+            let render = |limit| {
+                Prepared::with_time(
+                    &crate::allocation::Alloc::new(limit),
+                    make(),
+                    800,
+                    600,
+                    3200,
+                    Some(90),
+                )
+            };
+            assert!(render(0).unwrap_err().is_empty());
+            render(1).unwrap()
+        });
+        let ordinary = Prepared::with_time(&UNLIMITED, make(), 800, 600, 3200, Some(90)).unwrap();
+        assert_eq!(ordinary.pixels, chosen.pixels);
     }
 
     #[test]
@@ -929,9 +1025,11 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(Prepared::with_time(widest.clone(), 1024, 768, 4096, Some(120)).is_ok());
+        assert!(
+            Prepared::with_time(&UNLIMITED, widest.clone(), 1024, 768, 4096, Some(120)).is_ok()
+        );
         assert_eq!(
-            Prepared::with_time(widest, 800, 600, 3200, Some(120))
+            Prepared::with_time(&UNLIMITED, widest, 800, 600, 3200, Some(120))
                 .err()
                 .unwrap(),
             "output cannot hold every trusted prompt argument"
@@ -953,7 +1051,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(Prepared::with_time(typical, 800, 600, 3200, Some(120)).is_ok());
+        assert!(Prepared::with_time(&UNLIMITED, typical, 800, 600, 3200, Some(120)).is_ok());
     }
 
     /// The returning notice is drawn whole at a 1280-wide output, and is
@@ -1039,9 +1137,11 @@ mod tests {
         ]
         .map(|operation| Request::new([1; 32], 65533, operation).unwrap());
         for request in prompts {
-            assert!(Prepared::with_time(request.clone(), 800, 600, 3200, Some(120)).is_ok());
+            assert!(
+                Prepared::with_time(&UNLIMITED, request.clone(), 800, 600, 3200, Some(120)).is_ok()
+            );
             assert_eq!(
-                Prepared::with_time(request, 320, 200, 1280, Some(120))
+                Prepared::with_time(&UNLIMITED, request, 320, 200, 1280, Some(120))
                     .err()
                     .unwrap(),
                 "output cannot hold every trusted prompt argument"
@@ -1089,7 +1189,14 @@ mod tests {
         };
         let prompt = |request: &Request, width: usize, height: usize| {
             let ceiling = request.login_ceiling().unwrap().as_secs();
-            Prepared::with_time(request.clone(), width, height, width * 4, Some(ceiling))
+            Prepared::with_time(
+                &UNLIMITED,
+                request.clone(),
+                width,
+                height,
+                width * 4,
+                Some(ceiling),
+            )
         };
         for request in disclosures() {
             for (width, height) in [(1024, 768), (1366, 768), (1280, 800), (640, 480)] {
@@ -1135,17 +1242,21 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(Prepared::with_time(widest.clone(), 320, 480, 1280, Some(120)).is_ok());
-        assert!(Prepared::with_time(widest.clone(), 319, 480, 1276, Some(120)).is_err());
+        assert!(Prepared::with_time(&UNLIMITED, widest.clone(), 320, 480, 1280, Some(120)).is_ok());
+        assert!(
+            Prepared::with_time(&UNLIMITED, widest.clone(), 319, 480, 1276, Some(120)).is_err()
+        );
         assert_eq!(
-            Prepared::with_time(widest.clone(), 800, 600, 3200, Some(120))
+            Prepared::with_time(&UNLIMITED, widest.clone(), 800, 600, 3200, Some(120))
                 .err()
                 .unwrap(),
             "output cannot hold the PIN field beneath this prompt"
         );
-        assert!(Prepared::with_time(widest, 1024, 768, 4096, Some(120))
-            .unwrap()
-            .holds_field());
+        assert!(
+            Prepared::with_time(&UNLIMITED, widest, 1024, 768, 4096, Some(120))
+                .unwrap()
+                .holds_field()
+        );
     }
 
     /// A login prompt's time budget is its operation's ceiling, up to 240
@@ -1178,13 +1289,19 @@ mod tests {
         .unwrap();
         for (request, ceiling) in [(add, 240), (unlock, 120), (request("main"), 120)] {
             for seconds in [1, ceiling] {
-                assert!(
-                    Prepared::with_time(request.clone(), 800, 600, 3200, Some(seconds)).is_ok()
-                );
+                assert!(Prepared::with_time(
+                    &UNLIMITED,
+                    request.clone(),
+                    800,
+                    600,
+                    3200,
+                    Some(seconds)
+                )
+                .is_ok());
             }
             for seconds in [0, ceiling + 1] {
                 assert_eq!(
-                    Prepared::with_time(request.clone(), 800, 600, 3200, Some(seconds))
+                    Prepared::with_time(&UNLIMITED, request.clone(), 800, 600, 3200, Some(seconds))
                         .err()
                         .unwrap(),
                     "invalid trusted operation time budget"
@@ -1561,8 +1678,15 @@ mod tests {
             let seconds = 240 + 120 * u64::from(count);
             for (width, height) in outputs {
                 let review = upgrade(shape, count, UpgradeStep::Review);
-                let prepared =
-                    Prepared::with_time(review, width, height, width * 4, Some(seconds)).unwrap();
+                let prepared = Prepared::with_time(
+                    &UNLIMITED,
+                    review,
+                    width,
+                    height,
+                    width * 4,
+                    Some(seconds),
+                )
+                .unwrap();
                 let doubled = shape == UpgradeShape::Tpm && height >= 768;
                 assert_eq!(
                     prepared.scale,
@@ -1584,6 +1708,7 @@ mod tests {
                         LoginStep::Probe { key: [1; 4] },
                     ] {
                         let prepared = Prepared::with_time(
+                            &UNLIMITED,
                             upgrade(shape, count, UpgradeStep::Key { key, step }),
                             width,
                             height,
@@ -1694,9 +1819,15 @@ mod tests {
             let request = Request::new([1; 32], 1000, operation).unwrap();
             let ceiling = request.ceiling().unwrap().as_secs();
             for (width, height) in [(1366, 768), (1280, 800), (1024, 768), (800, 600)] {
-                let prepared =
-                    Prepared::with_time(request.clone(), width, height, width * 4, Some(ceiling))
-                        .unwrap();
+                let prepared = Prepared::with_time(
+                    &UNLIMITED,
+                    request.clone(),
+                    width,
+                    height,
+                    width * 4,
+                    Some(ceiling),
+                )
+                .unwrap();
                 let asks = request.ceremony_step().unwrap().asks_pin();
                 assert_eq!(prepared.field_rows.is_some(), asks, "{request:?}");
                 // DESIGN.md: one falls back at the oracle outputs, a TPM
@@ -1725,7 +1856,7 @@ mod tests {
             },
         )
         .unwrap();
-        let prompt = Prepared::with_time(choose, 1280, 800, 5120, Some(360)).unwrap();
+        let prompt = Prepared::with_time(&UNLIMITED, choose, 1280, 800, 5120, Some(360)).unwrap();
         for field in [Field::Pin(1), Field::Touch] {
             let mut painted = vec![0; 5120 * 800];
             assert!(prompt.paint_field(&mut painted, 1280, 800, 5120, field));
@@ -2366,7 +2497,15 @@ mod tests {
     /// The prompt with its whole time line, the longest a login prompt shows.
     fn pin_prompt(request: &Request, width: usize, height: usize) -> Option<Prepared> {
         let ceiling = request.login_ceiling().unwrap().as_secs();
-        Prepared::with_time(request.clone(), width, height, width * 4, Some(ceiling)).ok()
+        Prepared::with_time(
+            &UNLIMITED,
+            request.clone(),
+            width,
+            height,
+            width * 4,
+            Some(ceiling),
+        )
+        .ok()
     }
 
     /// The field drawn independently of `paint_field`: the prompt's pixels,
@@ -2460,12 +2599,50 @@ mod tests {
     /// ever falls back. At the single scale the field still masks: its
     /// row, one square per byte and no digit, the prompt untouched.
     #[test]
+    fn a_field_that_fits_at_single_scale_spends_only_its_rendering_allowance() {
+        let request = tallest_proof_steps().remove(0);
+        let width = 1024;
+        let height = 768;
+        let ceiling = request.login_ceiling().unwrap().as_secs();
+        let chosen = crate::allocation::with_reservation_limit(0, || {
+            let render = |limit| {
+                Prepared::with_time(
+                    &crate::allocation::Alloc::new(limit),
+                    request.clone(),
+                    width,
+                    height,
+                    width * 4,
+                    Some(ceiling),
+                )
+            };
+            for limit in 0..3 {
+                assert!(render(limit).unwrap_err().is_empty());
+            }
+            render(3).unwrap()
+        });
+        assert_eq!(chosen.scale, 1);
+        let ordinary = pin_prompt(&request, width, height).unwrap();
+        assert_eq!(chosen.pixels, ordinary.pixels);
+        assert_eq!(
+            expected_field(&chosen, Field::Pin(7)),
+            expected_field(&ordinary, Field::Pin(7))
+        );
+    }
+
+    #[test]
     fn only_a_disk_proof_prompt_falls_back_to_the_single_scale() {
         for (width, height) in [(1024, 768), (1280, 800)] {
             for (index, step) in tallest_proof_steps().iter().enumerate() {
                 let ceiling = step.login_ceiling().unwrap().as_secs();
-                let doubled =
-                    Prepared::at_scale(step.clone(), width, height, width * 4, Some(ceiling), 2);
+                let doubled = Prepared::at_scale(
+                    &UNLIMITED,
+                    step.clone(),
+                    width,
+                    height,
+                    width * 4,
+                    Some(ceiling),
+                    &[2],
+                );
                 let prompt = pin_prompt(step, width, height).unwrap();
                 // Only the recovery-key enrollment's is refused at 800 rows.
                 if height == 768 || index == 0 {
@@ -2518,7 +2695,7 @@ mod tests {
             pin_prompt(&enroll, 800, 600).map(|prompt| prompt.scale),
             None
         );
-        assert!(Prepared::at_scale(enroll, 800, 600, 3200, Some(240), 1).is_ok());
+        assert!(Prepared::at_scale(&UNLIMITED, enroll, 800, 600, 3200, Some(240), &[1]).is_ok());
     }
 
     /// Every recovery-key step: an enrollment, addition or removal by the
@@ -2678,7 +2855,8 @@ mod tests {
         let ceiling = widest.login_ceiling().unwrap().as_secs();
         let (mut held, mut refused) = (0, 0);
         for height in 200..=600 {
-            match Prepared::with_time(widest.clone(), 320, height, 1280, Some(ceiling)) {
+            match Prepared::with_time(&UNLIMITED, widest.clone(), 320, height, 1280, Some(ceiling))
+            {
                 Ok(prompt) => {
                     assert!(height - prompt.foot >= 4 + 16 + 4 + 3 + 4, "{height}");
                     assert!(prompt.holds_field());
@@ -2695,7 +2873,14 @@ mod tests {
             .iter()
             .filter(|step| {
                 let ceiling = step.login_ceiling().unwrap().as_secs();
-                match Prepared::with_time((*step).clone(), 800, 600, 3200, Some(ceiling)) {
+                match Prepared::with_time(
+                    &UNLIMITED,
+                    (*step).clone(),
+                    800,
+                    600,
+                    3200,
+                    Some(ceiling),
+                ) {
                     Ok(prompt) => {
                         assert!(prompt.holds_field());
                         false

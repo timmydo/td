@@ -3531,11 +3531,19 @@ impl Scene {
         height: usize,
         stride: usize,
     ) -> Result<(), String> {
-        self.prepare_attention_request_with_time(request, width, height, stride, None)
+        self.prepare_attention_request_with_time(
+            &crate::allocation::Alloc::UNLIMITED,
+            request,
+            width,
+            height,
+            stride,
+            None,
+        )
     }
 
     pub(crate) fn prepare_attention_request_with_time(
         &mut self,
+        admission: &crate::allocation::Alloc,
         request: crate::authority::consent::Request,
         width: usize,
         height: usize,
@@ -3569,7 +3577,7 @@ impl Scene {
         }
         self.attention_request_attempted = true;
         self.attention_request = Some(crate::attention::Prepared::with_time(
-            request, width, height, stride, remaining,
+            admission, request, width, height, stride, remaining,
         )?);
         Ok(())
     }
@@ -10388,6 +10396,7 @@ mod tests {
             scene.set_attention(true);
             scene
                 .prepare_attention_request_with_time(
+                    &crate::allocation::Alloc::UNLIMITED,
                     step(LoginStep::Identify),
                     800,
                     600,
@@ -10397,14 +10406,28 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 scene
-                    .prepare_attention_request_with_time(next, 800, 600, 3200, Some(119))
+                    .prepare_attention_request_with_time(
+                        &crate::allocation::Alloc::UNLIMITED,
+                        next,
+                        800,
+                        600,
+                        3200,
+                        Some(119)
+                    )
                     .is_ok(),
                 admitted
             );
             // The unlock step is the operation's last: nothing follows it,
             // and a refused successor leaves no predecessor to retry.
             assert!(scene
-                .prepare_attention_request_with_time(unlock.clone(), 800, 600, 3200, Some(118))
+                .prepare_attention_request_with_time(
+                    &crate::allocation::Alloc::UNLIMITED,
+                    unlock.clone(),
+                    800,
+                    600,
+                    3200,
+                    Some(118)
+                )
                 .is_err());
         }
     }
@@ -10457,6 +10480,7 @@ mod tests {
             scene.set_attention(true);
             scene
                 .prepare_attention_request_with_time(
+                    &crate::allocation::Alloc::UNLIMITED,
                     step(0, LoginStep::Choose),
                     1280,
                     800,
@@ -10466,7 +10490,14 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 scene
-                    .prepare_attention_request_with_time(next, 1280, 800, 5120, Some(359))
+                    .prepare_attention_request_with_time(
+                        &crate::allocation::Alloc::UNLIMITED,
+                        next,
+                        1280,
+                        800,
+                        5120,
+                        Some(359)
+                    )
                     .is_ok(),
                 admitted
             );
@@ -10527,11 +10558,25 @@ mod tests {
             let mut scene = Scene::new();
             scene.set_attention(true);
             scene
-                .prepare_attention_request_with_time(first, 1280, 800, 5120, Some(360))
+                .prepare_attention_request_with_time(
+                    &crate::allocation::Alloc::UNLIMITED,
+                    first,
+                    1280,
+                    800,
+                    5120,
+                    Some(360),
+                )
                 .unwrap();
             assert_eq!(
                 scene
-                    .prepare_attention_request_with_time(next, 1280, 800, 5120, Some(359))
+                    .prepare_attention_request_with_time(
+                        &crate::allocation::Alloc::UNLIMITED,
+                        next,
+                        1280,
+                        800,
+                        5120,
+                        Some(359)
+                    )
                     .is_ok(),
                 admitted
             );
@@ -10568,6 +10613,7 @@ mod tests {
             scene.set_attention(true);
             scene
                 .prepare_attention_request_with_time(
+                    &crate::allocation::Alloc::UNLIMITED,
                     step(UpgradeStep::Review),
                     1280,
                     800,
@@ -10577,7 +10623,14 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 scene
-                    .prepare_attention_request_with_time(next, 1280, 800, 5120, Some(359))
+                    .prepare_attention_request_with_time(
+                        &crate::allocation::Alloc::UNLIMITED,
+                        next,
+                        1280,
+                        800,
+                        5120,
+                        Some(359)
+                    )
                     .is_ok(),
                 admitted
             );
@@ -10585,10 +10638,18 @@ mod tests {
         let mut scene = Scene::new();
         scene.set_attention(true);
         scene
-            .prepare_attention_request_with_time(connect, 1280, 800, 5120, Some(300))
+            .prepare_attention_request_with_time(
+                &crate::allocation::Alloc::UNLIMITED,
+                connect,
+                1280,
+                800,
+                5120,
+                Some(300),
+            )
             .unwrap();
         assert!(scene
             .prepare_attention_request_with_time(
+                &crate::allocation::Alloc::UNLIMITED,
                 step(key(LoginStep::Create { retries: 8 })),
                 1280,
                 800,
