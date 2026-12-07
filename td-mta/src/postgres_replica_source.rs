@@ -194,10 +194,26 @@ fn login(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
 }
 
+// One bounded batch, including both maximum-length PostgreSQL names.
+const GRANT_BYTES: usize = 24 * 1024;
+
 /// The statements that leave `publisher` and `reader` exactly their
 /// replica access to the mail schema, whatever they held before.
-fn grant_sql(publisher: &str, reader: &str) -> Result<String, Error> {
-    let mut sql = td_alloc::format(format_args!(
+fn grant_sql<'a>(
+    out: &'a mut TextBuffer<'_>,
+    publisher: &str,
+    reader: &str,
+) -> Result<&'a str, Error> {
+    out.clear();
+    if append_grants(out, publisher, reader).is_err() {
+        out.clear();
+        return Err(Error::Capacity);
+    }
+    out.as_str().map_err(|_| Error::Capacity)
+}
+
+fn append_grants(out: &mut TextBuffer<'_>, publisher: &str, reader: &str) -> Result<(), Error> {
+    out.format(format_args!(
         "REVOKE ALL ON ALL TABLES IN SCHEMA td_mta FROM \"{publisher}\", \"{reader}\";\n\
          REVOKE ALL ON SCHEMA td_mta FROM \"{publisher}\", \"{reader}\";\n\
          GRANT USAGE ON SCHEMA td_mta TO \"{publisher}\", \"{reader}\";\n"
@@ -205,14 +221,13 @@ fn grant_sql(publisher: &str, reader: &str) -> Result<String, Error> {
     .map_err(|_| Error::Capacity)?;
     for (role, reading) in [(publisher, false), (reader, true)] {
         for (table, privileges) in crate::postgres_runtime_access::replica_grants(reading) {
-            let line = td_alloc::format(format_args!(
+            out.format(format_args!(
                 "GRANT {privileges} ON td_mta.{table} TO \"{role}\";\n"
             ))
             .map_err(|_| Error::Capacity)?;
-            td_alloc::push_str(&mut sql, &line).map_err(|_| Error::Capacity)?;
         }
     }
-    Ok(sql)
+    Ok(())
 }
 
 /// Give a bound replica's publisher and reader logins exactly the access
@@ -236,7 +251,9 @@ pub fn grant(
     {
         return Err(Error::Logins);
     }
-    let sql = grant_sql(publisher.user, reader.user)?;
+    let mut storage = [0; GRANT_BYTES];
+    let mut out = TextBuffer::new(&mut storage);
+    let sql = grant_sql(&mut out, publisher.user, reader.user)?;
     let source = postgres_probe::with_schema_client(owner, deadline, |client| {
         client.batch("BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL synchronous_commit=on; SET LOCAL idle_in_transaction_session_timeout=10000").map_err(|_| Error::Database)?;
         let receipt =
@@ -246,7 +263,7 @@ pub fn grant(
         }
         postgres_maintenance::owner(client).map_err(|_| Error::Owner)?;
         let source = read(client)?.ok_or(Error::Unbound)?;
-        client.batch(&sql).map_err(|_| Error::Database)?;
+        client.batch(sql).map_err(|_| Error::Database)?;
         // Replacing grants twice leaves them as once: a rerun settles it.
         client.commit().map_err(|_| Error::Indeterminate)?;
         Ok(source)
@@ -284,7 +301,12 @@ mod tests {
         for name in ["", "Td", "1r", "a-b", "a\"b", "a b", &"a".repeat(64)] {
             assert!(!login(name));
         }
-        let sql = grant_sql("td_mta_runtime", "td_mta_reader").unwrap();
+        let mut storage = [0; GRANT_BYTES];
+        let mut out = TextBuffer::new(&mut storage);
+        let sql = td_alloc::with_reservation_limit(0, || {
+            grant_sql(&mut out, "td_mta_runtime", "td_mta_reader")
+        })
+        .unwrap();
         assert!(sql.starts_with(
             "REVOKE ALL ON ALL TABLES IN SCHEMA td_mta FROM \"td_mta_runtime\", \"td_mta_reader\";\n"
         ));
@@ -306,6 +328,31 @@ mod tests {
         // tables are added, where an ordinary client's 128 did not.
         assert!(sql.lines().count() * 4 < postgres_probe::SCHEMA_FRAMES);
     }
+    #[test]
+    fn both_maximum_login_names_fit_and_short_storage_refuses_the_batch() {
+        let publisher = "p".repeat(63);
+        let reader = "r".repeat(63);
+        let mut storage = [0; GRANT_BYTES];
+        let needed = grant_sql(&mut TextBuffer::new(&mut storage), &publisher, &reader)
+            .unwrap()
+            .len();
+        let mut short = TextBuffer::new(storage.get_mut(..needed - 1).unwrap());
+        assert_eq!(
+            grant_sql(&mut short, &publisher, &reader),
+            Err(Error::Capacity)
+        );
+        assert_eq!(short.len(), 0);
+        let mut exact = TextBuffer::new(storage.get_mut(..needed).unwrap());
+        assert_eq!(
+            grant_sql(&mut exact, &publisher, &reader).unwrap().len(),
+            needed
+        );
+        assert_eq!(
+            grant_sql(&mut exact, &publisher, &reader).unwrap().len(),
+            needed
+        );
+    }
+
     #[test]
     fn source_identity_is_canonical_and_contains_no_credentials_or_path() {
         let epoch = StoreEpoch::from_bytes([7; 16]);
