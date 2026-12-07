@@ -104,6 +104,7 @@ fn classify(error: postgres_logs::Error) -> AttemptError {
         Error::Invalid => "invalid-request",
         Error::Database => "query-failed",
         Error::Integrity => "log-integrity",
+        Error::Capacity => "capacity",
     };
     AttemptError::Failed("logs", code)
 }

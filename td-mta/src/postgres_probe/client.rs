@@ -1,14 +1,14 @@
 //! One worker's PostgreSQL session: td-postgres's client under the
 //! worker's deadline, its failures sorted into connection faults (the
 //! worker's own error) and statement errors (the operation's), and its
-//! rows read in place or copied through td-alloc.
+//! rows decoded in place. Callers charge retained copies to the session.
 use super::{wire::Wire, Error};
 use std::{
     cell::{Cell, RefCell},
     time::Instant,
 };
-use td_postgres::{Array, Decode, RowRef, Severity};
 pub(crate) use td_postgres::{CommitError, DecodeError, Encode, Error as DbError, SqlState};
+use td_postgres::{Decode, RowRef, Severity};
 
 /// The relay's wake channel: an empty NOTIFY on it is the only hint read.
 const RELAY_CHANNEL: &str = "td_mta_relay";
@@ -22,6 +22,16 @@ pub(crate) struct Client {
     relay: Cell<bool>,
     dropped: Cell<u64>,
     pub(super) runtime_schema: Option<crate::postgres_schema::Receipt>,
+}
+
+impl td_alloc::Reservations for Client {
+    fn admit_allocation(&self) -> Result<(), td_alloc::Error> {
+        self.session
+            .try_borrow()
+            .map_err(|_| td_alloc::Error)?
+            .request_admission()
+            .admit_allocation()
+    }
 }
 
 impl Client {
@@ -320,20 +330,18 @@ pub(crate) struct Row<'a> {
 }
 
 impl<'a> Row<'a> {
-    fn cell(&self) -> Result<RowRef<'a>, ColumnError> {
-        self.rows
-            .row(self.index)
-            .ok_or(ColumnError::Decode(DecodeError::Column))
+    fn cell(&self) -> Result<RowRef<'a>, DecodeError> {
+        self.rows.row(self.index).ok_or(DecodeError::Column)
     }
 
     pub(crate) fn len(&self) -> usize {
         self.rows.width()
     }
 
-    pub(crate) fn try_get<I: Column, T: FromColumn<'a>>(&self, index: I) -> Result<T, ColumnError> {
+    pub(crate) fn try_get<I: Column, T: Decode<'a>>(&self, index: I) -> Result<T, DecodeError> {
         let rows = self.rows;
         let column = index.locate(rows.width(), |at| rows.column_name(at))?;
-        T::from_column(self.cell()?, column)
+        self.cell()?.get(column)
     }
 }
 
@@ -348,31 +356,11 @@ impl OneRow {
         }
     }
 
-    pub(crate) fn try_get<'a, I: Column, T: FromColumn<'a>>(
+    pub(crate) fn try_get<'a, I: Column, T: Decode<'a>>(
         &'a self,
         index: I,
-    ) -> Result<T, ColumnError> {
+    ) -> Result<T, DecodeError> {
         self.row().try_get(index)
-    }
-}
-
-/// Why a column could not be read: td-postgres's decode error, or a copy
-/// td-alloc refused.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ColumnError {
-    Decode(DecodeError),
-    Allocation,
-}
-
-impl From<DecodeError> for ColumnError {
-    fn from(error: DecodeError) -> Self {
-        Self::Decode(error)
-    }
-}
-
-impl From<td_alloc::Error> for ColumnError {
-    fn from(_: td_alloc::Error) -> Self {
-        Self::Allocation
     }
 }
 
@@ -382,7 +370,7 @@ pub(crate) trait Column {
         &self,
         width: usize,
         name: impl Fn(usize) -> Option<&'n str>,
-    ) -> Result<usize, ColumnError>;
+    ) -> Result<usize, DecodeError>;
 }
 
 impl Column for usize {
@@ -390,11 +378,11 @@ impl Column for usize {
         &self,
         width: usize,
         _: impl Fn(usize) -> Option<&'n str>,
-    ) -> Result<usize, ColumnError> {
+    ) -> Result<usize, DecodeError> {
         if *self < width {
             Ok(*self)
         } else {
-            Err(ColumnError::Decode(DecodeError::Column))
+            Err(DecodeError::Column)
         }
     }
 }
@@ -404,80 +392,9 @@ impl Column for &str {
         &self,
         width: usize,
         name: impl Fn(usize) -> Option<&'n str>,
-    ) -> Result<usize, ColumnError> {
+    ) -> Result<usize, DecodeError> {
         (0..width)
             .find(|&at| name(at) == Some(*self))
-            .ok_or(ColumnError::Decode(DecodeError::Column))
-    }
-}
-
-/// A Rust value read from one column: td-postgres's in-place forms, or
-/// owned copies through td-alloc.
-pub(crate) trait FromColumn<'a>: Sized {
-    fn from_column(row: RowRef<'a>, column: usize) -> Result<Self, ColumnError>;
-}
-
-macro_rules! in_place {
-    ($($type:ty),*) => {$(
-        impl<'a> FromColumn<'a> for $type {
-            fn from_column(row: RowRef<'a>, column: usize) -> Result<Self, ColumnError> {
-                Ok(row.get::<$type>(column)?)
-            }
-        }
-    )*};
-}
-
-in_place!(bool, i16, i32, i64, &'a str, &'a [u8], Array<'a>);
-
-impl<'a, T: FromColumn<'a>> FromColumn<'a> for Option<T> {
-    fn from_column(row: RowRef<'a>, column: usize) -> Result<Self, ColumnError> {
-        match row.raw(column)? {
-            None => Ok(None),
-            Some(_) => T::from_column(row, column).map(Some),
-        }
-    }
-}
-
-impl<'a> FromColumn<'a> for String {
-    fn from_column(row: RowRef<'a>, column: usize) -> Result<Self, ColumnError> {
-        Ok(td_alloc::string(row.get::<&str>(column)?)?)
-    }
-}
-
-impl<'a> FromColumn<'a> for Vec<u8> {
-    fn from_column(row: RowRef<'a>, column: usize) -> Result<Self, ColumnError> {
-        Ok(td_alloc::copy(row.get::<&[u8]>(column)?)?)
-    }
-}
-
-/// Each element of a one-dimensional array, copied.
-fn elements<'a, E: Decode<'a>, T>(
-    row: RowRef<'a>,
-    column: usize,
-    copy: impl Fn(E) -> Result<T, ColumnError>,
-) -> Result<Vec<T>, ColumnError> {
-    let array = row.get::<Array<'a>>(column)?;
-    let mut out = td_alloc::with_capacity(array.len())?;
-    for element in array.iter::<E>() {
-        td_alloc::push(&mut out, copy(element?)?)?;
-    }
-    Ok(out)
-}
-
-impl<'a> FromColumn<'a> for Vec<Vec<u8>> {
-    fn from_column(row: RowRef<'a>, column: usize) -> Result<Self, ColumnError> {
-        elements(row, column, |bytes: &[u8]| Ok(td_alloc::copy(bytes)?))
-    }
-}
-
-impl<'a> FromColumn<'a> for Vec<String> {
-    fn from_column(row: RowRef<'a>, column: usize) -> Result<Self, ColumnError> {
-        elements(row, column, |text: &str| Ok(td_alloc::string(text)?))
-    }
-}
-
-impl<'a> FromColumn<'a> for Vec<i64> {
-    fn from_column(row: RowRef<'a>, column: usize) -> Result<Self, ColumnError> {
-        elements(row, column, |value: i64| Ok(value))
+            .ok_or(DecodeError::Column)
     }
 }

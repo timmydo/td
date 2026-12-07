@@ -153,7 +153,7 @@ pub(crate) fn consume(
     Ok(())
 }
 pub(crate) struct Subset {
-    pub attempt: Vec<u8>,
+    pub attempt: [u8; 16],
     pub ordinals: Vec<i64>,
 }
 /// Expiry must finish one reserved subset in a single bounded publication.
@@ -166,15 +166,14 @@ pub(crate) fn expiry_subset(
     let Some(row) = rows.first() else {
         return Ok(None);
     };
-    let attempt: Vec<u8> = row.try_get(0).map_err(|_| Error::Integrity)?;
+    let attempt: [u8; 16] = row
+        .try_get::<_, &[u8]>(0)
+        .map_err(|_| Error::Integrity)?
+        .try_into()
+        .map_err(|_| Error::Integrity)?;
     let bytes: &[u8] = row.try_get(1).map_err(|_| Error::Integrity)?;
     let active: bool = row.try_get(2).map_err(|_| Error::Integrity)?;
-    if attempt.len() != 16
-        || !active
-        || bytes.is_empty()
-        || bytes.len() > 400
-        || !bytes.len().is_multiple_of(4)
-    {
+    if !active || bytes.is_empty() || bytes.len() > 400 || !bytes.len().is_multiple_of(4) {
         return Err(Error::Integrity);
     }
     let mut ordinals = Vec::new();

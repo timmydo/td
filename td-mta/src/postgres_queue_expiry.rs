@@ -236,7 +236,7 @@ pub fn publish(
         let rows = if let Some(crate::postgres_final_capacity::Subset { attempt, ordinals }) =
             &reserved
         {
-            let rows = client.query("SELECT ordinal,state,uncertain,attempt_id,attempt_count,last_attempt_at,phase,next_attempt_at,rcpt_reply,data_reply,reason,changed FROM td_mta.recipients WHERE account=$1 AND submission_id=$2 AND attempt_id=$3 AND state=2 AND phase=3 ORDER BY ordinal LIMIT 101 FOR UPDATE", &[&account,&submission,attempt]).map_err(|_|Error::Database)?;
+            let rows = client.query("SELECT ordinal,state,uncertain,attempt_id,attempt_count,last_attempt_at,phase,next_attempt_at,rcpt_reply,data_reply,reason,changed FROM td_mta.recipients WHERE account=$1 AND submission_id=$2 AND attempt_id=$3 AND state=2 AND phase=3 ORDER BY ordinal LIMIT 101 FOR UPDATE", &[&account,&submission,&attempt.as_slice()]).map_err(|_|Error::Database)?;
             if rows.len() != ordinals.len() {
                 return Err(Error::Integrity);
             }

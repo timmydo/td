@@ -405,11 +405,14 @@ fn manifest_digest(
     hash.finish().ok()
 }
 
-pub(crate) fn validate(
-    length: u64,
-    body_digest: &[u8; 32],
-    prepared: Prepared,
-) -> Option<Evidence> {
+pub(crate) struct Manifest<'a> {
+    pub(crate) header_bytes: u64,
+    pub(crate) table: &'a [u8],
+    pub(crate) chunks: &'a [u8],
+    pub(crate) digest: &'a [u8; 32],
+}
+
+fn valid_manifest(length: u64, body_digest: &[u8; 32], prepared: &Manifest<'_>) -> Option<()> {
     if length > crate::postgres_body::MAX_BODY_BYTES
         || prepared.header_bytes > HEADER_BYTES as u64
         || prepared.table.is_empty()
@@ -421,24 +424,26 @@ pub(crate) fn validate(
                 length,
                 body_digest,
                 prepared.header_bytes,
-                &prepared.table,
-                &prepared.chunks,
+                prepared.table,
+                prepared.chunks,
             )?,
-            &prepared.digest,
+            prepared.digest,
         )
     {
         return None;
     }
-    let mut parts: Vec<Part> = Vec::new();
-    parts
-        .try_reserve_exact(prepared.table.len() / PART_BYTES)
-        .ok()?;
     let mut ancestors = [None::<Part>; DEPTH];
     let mut previous = [None::<Part>; DEPTH];
-    for bytes in prepared.table.as_chunks::<PART_BYTES>().0 {
+    for (index, bytes) in prepared
+        .table
+        .as_chunks::<PART_BYTES>()
+        .0
+        .iter()
+        .enumerate()
+    {
         let part = decode(bytes)?;
         let depth = usize::from(part.depth);
-        if part.ordinal as usize != parts.len() + 1
+        if part.ordinal as usize != index + 1
             || !(1..=DEPTH).contains(&depth)
             || part.entity_start > part.body_start
             || part.body_start > part.entity_end
@@ -454,7 +459,7 @@ pub(crate) fn validate(
         {
             return None;
         }
-        if parts.is_empty() {
+        if index == 0 {
             if depth != 1 || part.parent != 0 || part.entity_start != 0 || part.entity_end != length
             {
                 return None;
@@ -476,17 +481,36 @@ pub(crate) fn validate(
             *deeper = None;
         }
         *previous.get_mut(depth - 1)? = Some(part);
-        parts.push(part);
     }
-    Some(Evidence {
+    Some(())
+}
+
+pub(crate) fn validate(
+    admission: &impl td_alloc::Reservations,
+    length: u64,
+    body_digest: &[u8; 32],
+    manifest: Manifest<'_>,
+) -> Result<Option<Evidence>, td_alloc::Error> {
+    if valid_manifest(length, body_digest, &manifest).is_none() {
+        return Ok(None);
+    }
+    let entries = manifest.table.as_chunks::<PART_BYTES>().0;
+    let mut parts = td_alloc::with_capacity_in(admission, entries.len())?;
+    for bytes in entries {
+        let Some(part) = decode(bytes) else {
+            return Ok(None);
+        };
+        td_alloc::push_in(admission, &mut parts, part)?;
+    }
+    Ok(Some(Evidence {
         parts,
-        header_bytes: prepared.header_bytes,
+        header_bytes: manifest.header_bytes,
         chunks: ChunkEvidence {
             length,
             body_digest: *body_digest,
-            hashes: prepared.chunks,
+            hashes: td_alloc::copy_vec(admission, manifest.chunks)?,
         },
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -494,6 +518,61 @@ pub(crate) fn validate(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    fn manifest(prepared: &Prepared) -> Manifest<'_> {
+        Manifest {
+            header_bytes: prepared.header_bytes,
+            table: &prepared.table,
+            chunks: &prepared.chunks,
+            digest: &prepared.digest,
+        }
+    }
+
+    fn validate(length: u64, body: &[u8; 32], prepared: Prepared) -> Option<Evidence> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        super::validate(&admission, length, body, manifest(&prepared)).unwrap()
+    }
+
+    #[test]
+    fn validate_before_retaining_parts_and_chunk_hashes() {
+        let bytes = b"Subject: x\r\n\r\nbody";
+        let length = bytes.len() as u64;
+        let body = digest(bytes);
+        let mut prepared = prepare(bytes, &body, Instant::now() + Duration::from_secs(30)).unwrap();
+        for attempts in 0..2 {
+            assert!(super::validate(
+                &td_alloc::Alloc::new(attempts),
+                length,
+                &body,
+                manifest(&prepared)
+            )
+            .is_err());
+        }
+        assert!(
+            super::validate(&td_alloc::Alloc::new(2), length, &body, manifest(&prepared))
+                .unwrap()
+                .is_some()
+        );
+        // A matching digest alone does not validate an impossible root ordinal.
+        prepared
+            .table
+            .get_mut(48..50)
+            .unwrap()
+            .copy_from_slice(&0u16.to_be_bytes());
+        prepared.digest = manifest_digest(
+            length,
+            &body,
+            prepared.header_bytes,
+            &prepared.table,
+            &prepared.chunks,
+        )
+        .unwrap();
+        assert!(
+            super::validate(&td_alloc::Alloc::new(0), length, &body, manifest(&prepared))
+                .unwrap()
+                .is_none()
+        );
+    }
 
     fn digest(bytes: &[u8]) -> [u8; 32] {
         let mut hash = BulkSha256::try_new().unwrap();

@@ -24,6 +24,7 @@ pub enum Error {
     Invalid,
     Database,
     Integrity,
+    Capacity,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Written {
@@ -202,25 +203,27 @@ fn read(
     let evicted: i64 = row.try_get(1).map_err(|_| Error::Integrity)?;
     let relation_bytes: i64 = row.try_get(2).map_err(|_| Error::Integrity)?;
     let rows=client.query("SELECT id,recorded_ms,profile,event FROM td_mta.application_logs WHERE id<$1 AND recorded_ms>=(extract(epoch FROM clock_timestamp())*1000)::bigint-$2 ORDER BY id DESC LIMIT $3",&[&before,&RETENTION_MS,&limit]).map_err(|_|Error::Database)?;
-    let mut records = Vec::with_capacity(rows.len());
+    let mut records =
+        td_alloc::with_capacity_in(client, rows.len()).map_err(|_| Error::Capacity)?;
     for row in &rows {
         let id: i64 = row.try_get(0).map_err(|_| Error::Integrity)?;
         let recorded_ms: i64 = row.try_get(1).map_err(|_| Error::Integrity)?;
-        let profile: String = row.try_get(2).map_err(|_| Error::Integrity)?;
-        let event: String = row.try_get(3).map_err(|_| Error::Integrity)?;
+        let profile: &str = row.try_get(2).map_err(|_| Error::Integrity)?;
+        let event: &str = row.try_get(3).map_err(|_| Error::Integrity)?;
         if id <= 0
             || recorded_ms < 0
-            || !profile_valid(&profile)
+            || !profile_valid(profile)
             || event.len() > crate::observability::MAX_EVENT_BYTES
         {
             return Err(Error::Integrity);
         }
-        records.push(Record {
+        let record = Record {
             id,
             recorded_ms,
-            profile,
-            event,
-        });
+            profile: td_alloc::string_in(client, profile).map_err(|_| Error::Capacity)?,
+            event: td_alloc::string_in(client, event).map_err(|_| Error::Capacity)?,
+        };
+        td_alloc::push_in(client, &mut records, record).map_err(|_| Error::Capacity)?;
     }
     client.rollback().map_err(|_| Error::Database)?;
     Ok(Page {

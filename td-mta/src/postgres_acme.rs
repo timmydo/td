@@ -96,7 +96,7 @@ pub fn active(
     name: &str,
 ) -> Result<Active, Error> {
     profile(name)?;
-    let name = name.to_owned();
+
     let query = if crate::postgres_service_materials::scoped(request) {
         "SELECT active_generation,chain,key,settings_hash FROM td_mta_service.active_certificates WHERE profile=$1 AND active_generation>0"
     } else {
@@ -108,28 +108,39 @@ pub fn active(
             .query_opt(query, &[&name])
             .map_err(|_| Error::Database)?
             .ok_or(Error::Conflict)?;
-        let active = Active {
-            generation: row.try_get(0).map_err(|_| Error::Database)?,
-            settings: row
-                .try_get::<_, &[u8]>(3)
-                .map_err(|_| Error::Database)?
-                .try_into()
-                .map_err(|_| Error::Invalid)?,
-            chain: row.try_get(1).map_err(|_| Error::Database)?,
-            key: row.try_get(2).map_err(|_| Error::Database)?,
-        };
-        if active.generation <= 0
-            || active.chain.is_empty()
-            || active.chain.len() > 65536
-            || active.key.is_empty()
-            || active.key.len() > 1024
-        {
-            return Err(Error::Invalid);
-        }
-        Ok(active)
+        Active::from_columns(
+            client,
+            row.try_get(0).map_err(|_| Error::Database)?,
+            row.try_get(1).map_err(|_| Error::Database)?,
+            row.try_get(2).map_err(|_| Error::Database)?,
+            row.try_get(3).map_err(|_| Error::Database)?,
+        )
     })
     .map_err(|_| Error::Database)?
 }
+impl Active {
+    fn from_columns(
+        admission: &impl td_alloc::Reservations,
+        generation: i64,
+        chain: &[u8],
+        key: &[u8],
+        settings: &[u8],
+    ) -> Result<Self, Error> {
+        if generation <= 0
+            || !(1..=65536).contains(&chain.len())
+            || !(1..=1024).contains(&key.len())
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            generation,
+            settings: settings.try_into().map_err(|_| Error::Invalid)?,
+            chain: td_alloc::copy_vec(admission, chain).map_err(|_| Error::Capacity)?,
+            key: td_alloc::copy_vec(admission, key).map_err(|_| Error::Capacity)?,
+        })
+    }
+}
+
 pub struct Writer<'a, 'r> {
     pub request: &'a Request<'r>,
     pub epoch: StoreEpoch,
@@ -230,12 +241,14 @@ pub fn generations(
         if rows.len() > 16 {
             return Err(Error::Capacity);
         }
-        let mut result = Vec::with_capacity(rows.len());
+        let mut result =
+            td_alloc::with_capacity_in(client, rows.len()).map_err(|_| Error::Capacity)?;
         for row in &rows {
-            result.push((
-                row.try_get(0).map_err(|_| Error::Database)?,
-                row.try_get(1).map_err(|_| Error::Database)?,
-            ));
+            let name: &str = row.try_get(0).map_err(|_| Error::Database)?;
+            let generation = row.try_get(1).map_err(|_| Error::Database)?;
+            let name = td_alloc::string_in(client, name).map_err(|_| Error::Capacity)?;
+            td_alloc::push_in(client, &mut result, (name, generation))
+                .map_err(|_| Error::Capacity)?;
         }
         Ok(result)
     })
@@ -263,4 +276,35 @@ pub fn status(
         let state=State::decode(row.try_get(1).map_err(|_|Error::Database)?)?;
         Ok(Status {generation:row.try_get(0).map_err(|_|Error::Database)?,next_ms:state.next_ms,expires_ms:state.expires_ms,failures:state.failures,leased:row.try_get(2).map_err(|_|Error::Database)?})
     }).map_err(|_|Error::Database)?
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_certificate_columns_use_the_callers_allowance_after_validation() {
+        let admission = td_alloc::Alloc::new(2);
+        for (generation, chain, key, settings) in [
+            (0, &b"cert"[..], &b"key"[..], &[7; 32][..]),
+            (1, b"", b"key", &[7; 32]),
+            (1, b"cert", b"", &[7; 32]),
+            (1, b"cert", b"key", &[7; 31]),
+        ] {
+            assert_eq!(
+                Active::from_columns(&admission, generation, chain, key, settings).err(),
+                Some(Error::Invalid)
+            );
+        }
+        let read = |allowance: &td_alloc::Alloc| {
+            Active::from_columns(allowance, 1, b"cert", b"key", &[7; 32])
+        };
+        assert_eq!(read(&td_alloc::Alloc::new(1)).err(), Some(Error::Capacity));
+        let pair = read(&admission).unwrap();
+        assert_eq!(pair.chain, b"cert");
+        assert_eq!(pair.key, b"key");
+        assert_eq!(pair.settings, [7; 32]);
+        assert_eq!(read(&admission).err(), Some(Error::Capacity));
+    }
 }

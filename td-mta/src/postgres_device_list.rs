@@ -38,21 +38,23 @@ pub fn list(
             if rows.len() > DEVICE_RECORDS {
                 return Err(Error::Capacity);
             }
-            let mut devices = Vec::new();
-            devices.try_reserve_exact(rows.len()).map_err(|_| Error::Capacity)?;
+            let mut devices = td_alloc::with_capacity_in(client, rows.len()).map_err(|_| Error::Capacity)?;
             for row in &rows {
                 let id: &[u8] = row.try_get(0).map_err(|_| Error::Invalid)?;
                 let id = DeviceId::from_bytes(id.try_into().map_err(|_| Error::Invalid)?);
-                let label: String = row.try_get(1).map_err(|_| Error::Invalid)?;
-                device_credentials::valid_label(&label).map_err(|_| Error::Invalid)?;
+                let label: &str = row.try_get(1).map_err(|_| Error::Invalid)?;
+                device_credentials::valid_label(label).map_err(|_| Error::Invalid)?;
                 let created: i64 = row.try_get(2).map_err(|_| Error::Invalid)?;
                 let revoked: Option<i64> = row.try_get(3).map_err(|_| Error::Invalid)?;
-                devices.push(DeviceSummary {
+                let created_at = u64::try_from(created).map_err(|_| Error::Invalid)?;
+                let revoked_at = revoked.map(u64::try_from).transpose().map_err(|_| Error::Invalid)?;
+                let device = DeviceSummary {
                     id,
-                    label,
-                    created_at: u64::try_from(created).map_err(|_| Error::Invalid)?,
-                    revoked_at: revoked.map(u64::try_from).transpose().map_err(|_| Error::Invalid)?,
-                });
+                    label: td_alloc::string_in(client, label).map_err(|_| Error::Capacity)?,
+                    created_at,
+                    revoked_at,
+                };
+                td_alloc::push_in(client, &mut devices, device).map_err(|_| Error::Capacity)?;
             }
             client.rollback().map_err(|_| Error::Database)?;
             Ok(devices)

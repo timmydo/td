@@ -605,6 +605,10 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
+    pub(crate) fn result_admission(&self) -> Result<&impl td_alloc::Reservations, Error> {
+        self.client.as_deref().ok_or(Error::Database)
+    }
+
     pub(crate) fn begin_validation_turn(&mut self) -> Result<(), Error> {
         self.validation_window
             .as_ref()
@@ -742,9 +746,7 @@ fn remaining(deadline: Instant) -> Result<Duration, Error> {
 }
 
 mod client;
-pub(crate) use client::{
-    Client, DbError, Encode, FromColumn, OneRow, Row, RowIter, Rows, SqlState,
-};
+pub(crate) use client::{Client, DbError, Encode, OneRow, Row, RowIter, Rows, SqlState};
 
 mod wire;
 use wire::Wire;

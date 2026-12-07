@@ -17,8 +17,8 @@ The client covers exactly this surface, read from td-mta's sources
 (`td-mta/src/postgres_*.rs`, `postgres_probe.rs` and its modules), and
 nothing past it. td-mta reaches it through `postgres_probe::Client`, a
 per-worker adapter that holds the worker's deadline, makes a deadline or
-broken session sticky for the worker, and copies owned results through
-td-alloc.
+broken session sticky for the worker, and exposes borrowed row columns.
+Callers that retain column data charge the copy to the session.
 
 | Concern | What td-mta does |
 | --- | --- |
@@ -77,8 +77,8 @@ enforced by td-mta's stream-level filter before the client reads.
 - `Client::commit(deadline) -> Result<(), CommitError>` and
   `Client::rollback(deadline)`.
 - `Client::wait(until)`, `take_notification`, `dropped_notifications`.
-- `Client::transaction_status`, `is_broken`, `limits`, `set_limits`,
-  `close`.
+- `Client::transaction_status`, `is_broken`, `request_admission`, `limits`,
+  `set_limits`, `close`.
 - `Rows`, `Row` (the one row of `query_one`/`query_opt`) and `RowRef`:
   `get::<T>(index)`, `get_named::<T>(name)`, `raw(index)`.
 - `Encode`, `Typed`, `Element` and `Decode<'a>`, implemented for the types
@@ -183,7 +183,8 @@ or PANIC breaks it.
   Startup discards existing request contents and keeps capacity.
   Login, SCRAM responses and query parameters are encoded directly into
   that reusable buffer. Retaining a result's column names, values and
-  descriptors spends from the same allowance. Discarding rows needs no
+  descriptors spends from the same allowance. A result consumer can borrow
+  it through `Client::request_admission` to retain decoded values. Discarding rows needs no
   result storage. The receive and notification allowances are independent.
   The other startup forms use empty request storage with unlimited
   attempts. Changing protocol bounds preserves storage and allowances.

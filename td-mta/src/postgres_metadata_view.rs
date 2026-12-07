@@ -9,7 +9,7 @@ use crate::{
     ports::{ChangeCursor, ChangeStep, Error, ReadView, Record, ViewIdentity},
     postgres_probe::{self, Worker},
 };
-use postgres_probe::{Encode, FromColumn, OneRow, Row as SqlRow, Rows};
+use postgres_probe::{Encode, OneRow, Row as SqlRow, Rows};
 use std::sync::Mutex;
 
 pub(super) struct View<'a> {
@@ -20,7 +20,7 @@ pub(super) struct View<'a> {
     pub failure: Option<postgres_probe::Error>,
 }
 
-fn field<'a, T: FromColumn<'a>>(row: &SqlRow<'a>, name: &str) -> Result<T, Error> {
+fn field<'a, T: td_postgres::Decode<'a>>(row: &SqlRow<'a>, name: &str) -> Result<T, Error> {
     row.try_get(name).map_err(|_| Error::Corrupt)
 }
 fn fixed<const N: usize>(row: &SqlRow<'_>, name: &str) -> Result<[u8; N], Error> {

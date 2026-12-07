@@ -2737,9 +2737,8 @@ td-mta/src/postgres_account_admin.rs	unchecked-growth-or-clone	12
 td-mta/src/postgres_account_audit.rs	allocating-conversion	1
 td-mta/src/postgres_accounts.rs	heap-owner	1
 td-mta/src/postgres_accounts.rs	unchecked-growth-or-clone	1
-td-mta/src/postgres_acme.rs	allocating-constructor	1
-td-mta/src/postgres_acme.rs	allocating-conversion	7
-td-mta/src/postgres_acme.rs	unchecked-growth-or-clone	3
+td-mta/src/postgres_acme.rs	allocating-conversion	6
+td-mta/src/postgres_acme.rs	unchecked-growth-or-clone	2
 td-mta/src/postgres_attempt_body.rs	unchecked-growth-or-clone	2
 td-mta/src/postgres_attempt_envelope.rs	direct-reservation	3
 td-mta/src/postgres_attempt_envelope.rs	unchecked-growth-or-clone	4
@@ -2769,8 +2768,6 @@ td-mta/src/postgres_configuration_store.rs	direct-reservation	3
 td-mta/src/postgres_configuration_store.rs	heap-owner	1
 td-mta/src/postgres_configuration_store.rs	unchecked-growth-or-clone	4
 td-mta/src/postgres_delivery_body.rs	unchecked-growth-or-clone	1
-td-mta/src/postgres_device_list.rs	direct-reservation	1
-td-mta/src/postgres_device_list.rs	unchecked-growth-or-clone	1
 td-mta/src/postgres_devices.rs	heap-owner	1
 td-mta/src/postgres_devices.rs	unchecked-growth-or-clone	2
 td-mta/src/postgres_dispatch.rs	direct-reservation	1
@@ -2833,9 +2830,9 @@ td-mta/src/postgres_imports/reconcile/deletion.rs	heap-owner	1
 td-mta/src/postgres_imports/reconcile/deletion.rs	unchecked-growth-or-clone	7
 td-mta/src/postgres_input.rs	direct-reservation	4
 td-mta/src/postgres_input.rs	unchecked-growth-or-clone	4
-td-mta/src/postgres_logs.rs	allocating-constructor	2
+td-mta/src/postgres_logs.rs	allocating-constructor	1
 td-mta/src/postgres_logs.rs	allocating-conversion	2
-td-mta/src/postgres_logs.rs	unchecked-growth-or-clone	2
+td-mta/src/postgres_logs.rs	unchecked-growth-or-clone	1
 td-mta/src/postgres_mailbox_set.rs	direct-reservation	10
 td-mta/src/postgres_mailbox_set.rs	heap-owner	1
 td-mta/src/postgres_mailbox_set.rs	unchecked-growth-or-clone	26
@@ -2853,8 +2850,8 @@ td-mta/src/postgres_metadata_view.rs	allocating-conversion	19
 td-mta/src/postgres_metadata_view.rs	allocation-macro	15
 td-mta/src/postgres_metadata_view.rs	heap-owner	18
 td-mta/src/postgres_metadata_view.rs	unchecked-growth-or-clone	4
-td-mta/src/postgres_mime_evidence.rs	direct-reservation	6
-td-mta/src/postgres_mime_evidence.rs	unchecked-growth-or-clone	12
+td-mta/src/postgres_mime_evidence.rs	direct-reservation	5
+td-mta/src/postgres_mime_evidence.rs	unchecked-growth-or-clone	11
 td-mta/src/postgres_phase_current.rs	unchecked-growth-or-clone	5
 td-mta/src/postgres_prepared_failure.rs	heap-owner	3
 td-mta/src/postgres_prepared_failure.rs	unchecked-growth-or-clone	5
@@ -2880,8 +2877,8 @@ td-mta/src/postgres_read_search.rs	direct-reservation	4
 td-mta/src/postgres_read_search.rs	unchecked-growth-or-clone	4
 td-mta/src/postgres_read_submissions.rs	direct-reservation	1
 td-mta/src/postgres_read_submissions.rs	unchecked-growth-or-clone	1
-td-mta/src/postgres_read_values.rs	direct-reservation	4
-td-mta/src/postgres_read_values.rs	unchecked-growth-or-clone	4
+td-mta/src/postgres_read_values.rs	direct-reservation	1
+td-mta/src/postgres_read_values.rs	unchecked-growth-or-clone	1
 td-mta/src/postgres_receiving.rs	heap-owner	4
 td-mta/src/postgres_receiving.rs	unchecked-growth-or-clone	3
 td-mta/src/postgres_receiving/fanout.rs	heap-owner	1

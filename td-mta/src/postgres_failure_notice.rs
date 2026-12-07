@@ -46,10 +46,7 @@ pub enum Error {
     Crypto,
     Indeterminate,
 }
-fn field<'a, T: crate::postgres_probe::FromColumn<'a>>(
-    row: Row<'a>,
-    column: usize,
-) -> Result<T, Error> {
+fn field<'a, T: td_postgres::Decode<'a>>(row: Row<'a>, column: usize) -> Result<T, Error> {
     row.try_get(column).map_err(|_| Error::Integrity)
 }
 fn number(bytes: &[u8]) -> Result<u64, Error> {

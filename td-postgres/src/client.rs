@@ -476,6 +476,10 @@ impl<S: Stream> Client<S> {
         self.broken
     }
 
+    pub fn request_admission(&self) -> &td_alloc::Alloc {
+        &self.request_admission
+    }
+
     pub fn limits(&self) -> Limits {
         self.limits
     }
@@ -1759,6 +1763,30 @@ mod tests {
             }
         }
         panic!("no allowance completed the query");
+    }
+
+    #[test]
+    fn retaining_data_uses_the_same_allowance_as_the_session() {
+        let mut client = connect_with(
+            handshake(),
+            SessionOptions {
+                connection: limits().into(),
+                request_buffer: vec![0; 256],
+                request_admission: td_alloc::Alloc::new(1),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            td_alloc::copy_vec(client.request_admission(), b"kept").unwrap(),
+            b"kept"
+        );
+        client.stream.written.clear();
+        assert_eq!(
+            client.query("SELECT $1", &[&vec![0u8; 600]], later()).err(),
+            Some(Error::Allocation)
+        );
+        assert!(client.stream.written.is_empty());
+        assert!(!client.is_broken());
     }
 
     #[test]

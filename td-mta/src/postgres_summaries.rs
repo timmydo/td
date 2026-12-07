@@ -22,9 +22,10 @@ pub(crate) fn field_index(name: &[u8]) -> Option<usize> {
         .position(|candidate| candidate.as_bytes() == name)
 }
 
-pub(crate) fn valid(fields: &[Vec<u8>]) -> bool {
+pub(crate) fn valid<T: AsRef<[u8]>>(fields: &[T]) -> bool {
     fields.len() == NAMES.len()
-        && fields.iter().enumerate().all(|(index, bytes)| {
+        && fields.iter().enumerate().all(|(index, field)| {
+            let bytes = field.as_ref();
             if bytes.is_empty() || bytes.len() > FIELD_LIMIT {
                 return false;
             }

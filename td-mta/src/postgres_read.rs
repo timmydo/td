@@ -861,11 +861,17 @@ impl Snapshot<'_> {
                 {
                     return Ok(None);
                 }
-                let fields: Vec<Vec<u8>> = row.try_get(3).map_err(|_| Error::Integrity)?;
-                if !crate::postgres_summaries::valid(&fields) {
+                let fields: td_postgres::Array<'_> =
+                    row.try_get(3).map_err(|_| Error::Integrity)?;
+                let mut borrowed = [&[][..]; crate::postgres_summaries::NAMES.len()];
+                if fields.len() != borrowed.len() {
                     return Ok(None);
                 }
-                return Ok(Some(fields));
+                for (slot, bytes) in borrowed.iter_mut().zip(fields.iter::<&[u8]>()) {
+                    *slot = bytes.map_err(|_| Error::Integrity)?;
+                }
+                let admission = self.worker.result_admission().map_err(Error::Connection)?;
+                return retain_summary(admission, &borrowed);
             }
             Ok(None)
         })();
@@ -1004,16 +1010,30 @@ impl Snapshot<'_> {
                 return None;
             }
             let headers: i64 = row.try_get(2).ok()?;
-            let prepared = mime::Prepared {
+            Some(mime::Manifest {
                 header_bytes: u64::try_from(headers).ok()?,
-                table: row.try_get(3).ok()?,
-                chunks: row.try_get(4).ok()?,
+                table: row.try_get::<_, &[u8]>(3).ok()?,
+                chunks: row.try_get::<_, &[u8]>(4).ok()?,
                 digest: row.try_get::<_, &[u8]>(5).ok()?.try_into().ok()?,
-            };
-            mime::validate(metadata.body.length, &metadata.body.digest, prepared)
+            })
         })();
-        self.check()?;
-        Ok(evidence)
+        let result = match evidence {
+            Some(manifest) => self
+                .worker
+                .result_admission()
+                .map_err(Error::Connection)
+                .and_then(|admission| {
+                    mime::validate(
+                        admission,
+                        metadata.body.length,
+                        &metadata.body.digest,
+                        manifest,
+                    )
+                    .map_err(|_| Error::Capacity)
+                }),
+            None => Ok(None),
+        };
+        self.retain(result)
     }
     /// Prefetch bounded value prefixes; pagination continues after their tail.
     pub fn prefetch_values(
@@ -1452,6 +1472,22 @@ fn copy_text(text: &str) -> Result<String, Error> {
     owned.push_str(text);
     Ok(owned)
 }
+fn retain_summary(
+    admission: &impl td_alloc::Reservations,
+    fields: &[&[u8]],
+) -> Result<Option<Vec<Vec<u8>>>, Error> {
+    if !crate::postgres_summaries::valid(fields) {
+        return Ok(None);
+    }
+    let mut owned =
+        td_alloc::with_capacity_in(admission, fields.len()).map_err(|_| Error::Capacity)?;
+    for bytes in fields {
+        let value = td_alloc::copy_vec(admission, bytes).map_err(|_| Error::Capacity)?;
+        td_alloc::push_in(admission, &mut owned, value).map_err(|_| Error::Capacity)?;
+    }
+    Ok(Some(owned))
+}
+
 fn check_changed(bytes: &[u8], identity: ViewIdentity) -> Result<(), Error> {
     let sequence = u64::from_be_bytes(bytes.try_into().map_err(|_| Error::Integrity)?);
     if sequence > identity.committed_sequence.number() {
@@ -1475,6 +1511,26 @@ pub(crate) fn snapshot_error(error: postgres_snapshot::Error) -> Error {
 mod slot_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    #[test]
+    fn cached_summary_validates_all_fields_before_charging_to_keep_them() {
+        let valid: &[&[u8]] = &[b"[]", b"null", b"[]", br#""subject""#];
+        for attempts in 0..=4 {
+            assert_eq!(
+                super::retain_summary(&td_alloc::Alloc::new(attempts), valid),
+                Err(super::Error::Capacity)
+            );
+        }
+        let fields = retain_summary(&td_alloc::Alloc::new(5), valid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fields, valid);
+        let invalid: &[&[u8]] = &[b"[]", b"null", b"[]", b"123"];
+        assert_eq!(
+            super::retain_summary(&td_alloc::Alloc::new(0), invalid),
+            Ok(None)
+        );
+    }
+
     #[test]
     fn authentication_ids_are_sorted_and_bounded_before_deduplication() {
         let a = EmailId::from_bytes([1; 16]);
