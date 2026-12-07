@@ -5,7 +5,7 @@ builder/build.rs	unchecked-growth-or-clone	7
 builder/src/affected.rs	allocating-constructor	1
 builder/src/affected.rs	allocating-conversion	133
 builder/src/affected.rs	allocation-macro	155
-builder/src/affected.rs	heap-owner	2
+builder/src/affected.rs	heap-owner	1
 builder/src/affected.rs	unchecked-growth-or-clone	126
 builder/src/affected/source_reads.rs	allocating-conversion	13
 builder/src/affected/source_reads.rs	allocation-macro	5

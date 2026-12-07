@@ -30,7 +30,6 @@ mod source_reads;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::rc::Rc;
 use td_engine::allocation;
 
 // ---------------------------------------------------------------------------
@@ -1969,6 +1968,7 @@ fn run_net_test(admission: &allocation::Alloc, root: &Path) -> Result<ExitCode, 
 
 fn preflight_cmd(
     admission: &allocation::Alloc,
+    memo: Option<&mut ReaderGraphMemo>,
     root: &Path,
     name: &str,
     changed: &[String],
@@ -1980,7 +1980,7 @@ fn preflight_cmd(
         "heal-revert" => Some("  sh tests/heal-revert.sh".to_string()),
         // Rendered from the SAME list that runs, so a scoped run cannot print a
         // command it will not issue — the dry run is what a reader trusts.
-        "cargo-test" => match cargo_test_cmds(admission, root, changed) {
+        "cargo-test" => match cargo_test_cmds(admission, memo, root, changed) {
             Ok(cmds) => Some(render_cargo_test(&cmds)),
             // A dry run must not print a command set it could not compute. The
             // render is what a reader trusts, so an unreadable roster says so
@@ -2057,6 +2057,7 @@ struct Header<'a> {
 /// including the trailing "Dry run only" note when `run` is false.
 fn format_output(
     admission: &allocation::Alloc,
+    mut memo: Option<&mut ReaderGraphMemo>,
     root: &Path,
     header: &Header,
     changed: &[String],
@@ -2084,7 +2085,7 @@ fn format_output(
     } else {
         o.push_str("Selected checks:\n");
         for pre in &sel.preflights {
-            if let Some(cmd) = preflight_cmd(admission, root, pre, changed) {
+            if let Some(cmd) = preflight_cmd(admission, memo.as_deref_mut(), root, pre, changed) {
                 o.push_str(&cmd);
                 o.push('\n');
             }
@@ -2290,7 +2291,12 @@ still required.
 
 /// The dry-run render for `--path PATH` (explicit mode, run=0) — the exact text
 /// the shell `$0 --path PATH` prints, used by the self-test and the differential.
-fn path_output(admission: &allocation::Alloc, root: &Path, path: &str) -> String {
+fn path_output(
+    admission: &allocation::Alloc,
+    memo: Option<&mut ReaderGraphMemo>,
+    root: &Path,
+    path: &str,
+) -> String {
     let mut changed: Vec<String> = vec![path.to_string()];
     changed.retain(|s| !s.is_empty());
     changed.sort();
@@ -2301,7 +2307,7 @@ fn path_output(admission: &allocation::Alloc, root: &Path, path: &str) -> String
         base: "origin/main",
         merge_base: "",
     };
-    format_output(admission, root, &header, &changed, &sel, false)
+    format_output(admission, memo, root, &header, &changed, &sel, false)
 }
 
 /// The command that runs `targets`, printed VERBATIM as `--run` executes it
@@ -2328,20 +2334,16 @@ fn last_check_targets(output: &str) -> Vec<String> {
 
 fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     // Every assertion selects over this one unchanging tree.
-    with_reader_graphs(|| run_self_test_over(admission, root))
-}
-
-fn run_self_test_over(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
+    let mut memo = ReaderGraphMemo::default();
     let mut failures: Vec<String> = Vec::new();
     let mut fail = |m: String| failures.push(m);
 
     // The printed command IS the executed one, so one predicate covers both.
-    let has_target = |path: &str, target: &str| -> bool {
-        last_check_targets(&path_output(admission, root, path))
+    let has_target = |memo: &mut ReaderGraphMemo, path: &str, target: &str| -> bool {
+        last_check_targets(&path_output(admission, Some(memo), root, path))
             .iter()
             .any(|t| t == target)
     };
-    let runs_target = has_target;
     // Preflights are not on the check-target lines at all, so a target
     // assertion cannot see them: read the selection directly.
     let selects_preflight = |path: &str, preflight: &str| -> bool {
@@ -2352,14 +2354,14 @@ fn run_self_test_over(admission: &allocation::Alloc, root: &Path) -> Vec<String>
     };
     macro_rules! assert_target {
         ($path:expr, $target:expr) => {
-            if !has_target($path, $target) {
+            if !has_target(&mut memo, $path, $target) {
                 fail(format!("{}: expected check target '{}'", $path, $target));
             }
         };
     }
     macro_rules! assert_runs {
         ($path:expr, $target:expr) => {
-            if !runs_target($path, $target) {
+            if !has_target(&mut memo, $path, $target) {
                 fail(format!(
                     "{}: expected PER-PR (run) target '{}'",
                     $path, $target
@@ -2386,14 +2388,14 @@ fn run_self_test_over(admission: &allocation::Alloc, root: &Path) -> Vec<String>
     }
     macro_rules! assert_no_target {
         ($path:expr, $target:expr) => {
-            if has_target($path, $target) {
+            if has_target(&mut memo, $path, $target) {
                 fail(format!("{}: must NOT select target '{}'", $path, $target));
             }
         };
     }
     macro_rules! assert_contains {
         ($path:expr, $needle:expr) => {{
-            let out = path_output(admission, root, $path);
+            let out = path_output(admission, Some(&mut memo), root, $path);
             if !out.contains($needle) {
                 fail(format!("{}: missing '{}'", $path, $needle));
             }
@@ -2401,7 +2403,7 @@ fn run_self_test_over(admission: &allocation::Alloc, root: &Path) -> Vec<String>
     }
     macro_rules! assert_not_contains {
         ($path:expr, $needle:expr) => {{
-            let out = path_output(admission, root, $path);
+            let out = path_output(admission, Some(&mut memo), root, $path);
             if out.contains($needle) {
                 fail(format!("{}: must not mention '{}'", $path, $needle));
             }
@@ -2409,7 +2411,7 @@ fn run_self_test_over(admission: &allocation::Alloc, root: &Path) -> Vec<String>
     }
     macro_rules! assert_branch_policy {
         ($path:expr, $policy:expr) => {{
-            let out = path_output(admission, root, $path);
+            let out = path_output(admission, Some(&mut memo), root, $path);
             let needle = format!("Branch-mode policy for these paths: {}", $policy);
             if !out.contains(&needle) {
                 fail(format!("{}: missing '{}'", $path, needle));
@@ -3963,7 +3965,8 @@ fn run_cargo_groups_on(
     // to hold still until the groups start, as each weighing already took
     // it to.
     let vouchers = match (&journal, &key, &tree) {
-        (Some(journal), Some(key), Some(tree)) => with_reader_graphs(|| {
+        (Some(journal), Some(key), Some(tree)) => {
+            let mut memo = ReaderGraphMemo::default();
             let wanted: Vec<String> = cmds.iter().map(|c| canon(c)).collect();
             shared_preflight_passes(
                 &journal.read_lines(key),
@@ -3977,10 +3980,10 @@ fn run_cargo_groups_on(
                 },
                 |from| {
                     let changed = deltas.borrow_mut().remove(from)?;
-                    cleared_preflights(admission, root, &changed, &canon)
+                    cleared_preflights(admission, Some(&mut memo), root, &changed, &canon)
                 },
             )
-        }),
+        }
         _ => std::collections::HashMap::new(),
     };
     // Appends verdicts for this run's tree; nothing without a journal.
@@ -4353,12 +4356,13 @@ fn tree_delta(root: &Path, from: &str, to: &str) -> Option<Vec<String>> {
 /// clears nothing.
 fn cleared_preflights(
     admission: &allocation::Alloc,
+    memo: Option<&mut ReaderGraphMemo>,
     root: &Path,
     changed: &[String],
     canon: &impl Fn(&str) -> String,
 ) -> Option<std::collections::HashSet<String>> {
     let known = cargo_test_cmds_all(admission, root).ok()?;
-    let owed: std::collections::HashSet<String> = cargo_test_cmds(admission, root, changed)
+    let owed: std::collections::HashSet<String> = cargo_test_cmds(admission, memo, root, changed)
         .ok()?
         .iter()
         .map(|c| canon(c))
@@ -6056,6 +6060,7 @@ fn may_read_recipe_definitions(text: &str) -> bool {
 /// `include_str!` td-busd's spec and transport source, and td-login names
 /// td-busd's directory in a test's argument string, which is no read at all
 /// and only widens.
+#[derive(Default)]
 struct CrateReaderGraph {
     readers: Vec<(String, Vec<String>)>,
     recipe_definitions: bool,
@@ -6138,59 +6143,26 @@ fn crate_readers(root: &Path, roster: &[GateCrate]) -> Result<Vec<(String, Vec<S
     Ok(crate_reader_graph(root, roster)?.readers)
 }
 
-/// The graph a root and roster give, while a caller that holds the tree
-/// still has said so (`with_reader_graphs`): one build costs a read of every
-/// roster crate's sources, and one selection over many paths or journaled
-/// trees would otherwise pay it each time.
-type ReaderGraphMemo = Option<(PathBuf, Vec<GateCrate>, Rc<CrateReaderGraph>)>;
-
-thread_local! {
-    /// None outside every scope; Some(None) inside one before its first build.
-    static READER_GRAPHS: std::cell::RefCell<Option<ReaderGraphMemo>> =
-        const { std::cell::RefCell::new(None) };
+/// Kept by operations that hold the source tree still while selecting checks.
+#[derive(Default)]
+struct ReaderGraphMemo {
+    root: Option<PathBuf>,
+    roster: Vec<GateCrate>,
+    graph: CrateReaderGraph,
 }
 
-/// Runs `f` with each reader graph built once per root and roster. The
-/// caller promises no roster crate's sources change while `f` runs. A
-/// nested scope is the outer one; the memo is gone when the outermost ends,
-/// unwinding included.
-fn with_reader_graphs<T>(f: impl FnOnce() -> T) -> T {
-    struct Scope(bool);
-    impl Drop for Scope {
-        fn drop(&mut self) {
-            if self.0 {
-                READER_GRAPHS.with(|memo| *memo.borrow_mut() = None);
-            }
+impl ReaderGraphMemo {
+    fn graph(&mut self, root: &Path, roster: &[GateCrate]) -> Result<&CrateReaderGraph, String> {
+        if self.root.as_deref() != Some(root) || self.roster != roster {
+            let graph = crate_reader_graph(root, roster)?;
+            *self = Self {
+                root: Some(root.to_path_buf()),
+                roster: roster.to_vec(),
+                graph,
+            };
         }
+        Ok(&self.graph)
     }
-    let outermost = READER_GRAPHS.with(|memo| {
-        let mut memo = memo.borrow_mut();
-        let outermost = memo.is_none();
-        if outermost {
-            *memo = Some(None);
-        }
-        outermost
-    });
-    let _scope = Scope(outermost);
-    f()
-}
-
-/// `crate_reader_graph`, from the memo inside `with_reader_graphs`.
-fn reader_graph(root: &Path, roster: &[GateCrate]) -> Result<Rc<CrateReaderGraph>, String> {
-    let (scoped, held) = READER_GRAPHS.with(|memo| match &*memo.borrow() {
-        None => (false, None),
-        Some(Some((r, k, graph))) if r == root && k == roster => (true, Some(Rc::clone(graph))),
-        Some(_) => (true, None),
-    });
-    if let Some(graph) = held {
-        return Ok(graph);
-    }
-    let graph = Rc::new(crate_reader_graph(root, roster)?);
-    if scoped {
-        let entry = (root.to_path_buf(), roster.to_vec(), Rc::clone(&graph));
-        READER_GRAPHS.with(|memo| *memo.borrow_mut() = Some(Some(entry)));
-    }
-    Ok(graph)
 }
 
 /// Files under `builder/src` that are NOT the build engine, and so do not owe
@@ -6264,6 +6236,7 @@ const WORKSPACE_EXEMPT: &[(&str, &[&str])] = &[(
 /// list, so every unknown fails safe.
 fn cargo_test_cmds(
     admission: &allocation::Alloc,
+    memo: Option<&mut ReaderGraphMemo>,
     root: &Path,
     changed: &[String],
 ) -> Result<Vec<String>, String> {
@@ -6275,7 +6248,14 @@ fn cargo_test_cmds(
     let Some(mut selected) = changed_roster_crates(&roster, changed) else {
         return Ok(all);
     };
-    let graph = reader_graph(root, &roster)?;
+    let uncached;
+    let graph = match memo {
+        Some(owner) => owner.graph(root, &roster)?,
+        None => {
+            uncached = crate_reader_graph(root, &roster)?;
+            &uncached
+        }
+    };
     if changed.iter().any(|p| recipe_definition(p)) && graph.recipe_definitions {
         return Ok(all);
     }
@@ -7059,7 +7039,7 @@ fn run_preflight(
             // `#[ignore]`d so the git-less sandbox gate stays honest, and run
             // HERE through the `test-args` it declares — this preflight is
             // their only tier.
-            let cmds = match cargo_test_cmds(admission, root, changed) {
+            let cmds = match cargo_test_cmds(admission, None, root, changed) {
                 Ok(cmds) => cmds,
                 Err(e) => {
                     eprintln!("affected-checks: {e}");
@@ -7288,7 +7268,7 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
     };
     print!(
         "{}",
-        format_output(admission, root, &header, &changed, &sel, run)
+        format_output(admission, None, root, &header, &changed, &sel, run)
     );
 
     if !run {
@@ -7355,7 +7335,7 @@ mod tests {
 
     use super::*;
     fn preflight_cmd(root: &Path, name: &str, changed: &[String]) -> Option<String> {
-        super::preflight_cmd(&allocation::Alloc::UNLIMITED, root, name, changed)
+        super::preflight_cmd(&allocation::Alloc::UNLIMITED, None, root, name, changed)
     }
 
     fn cargo_test_cmds_all(root: &Path) -> Result<Vec<String>, String> {
@@ -7363,11 +7343,11 @@ mod tests {
     }
 
     fn cargo_test_cmds(root: &Path, changed: &[String]) -> Result<Vec<String>, String> {
-        super::cargo_test_cmds(&allocation::Alloc::UNLIMITED, root, changed)
+        super::cargo_test_cmds(&allocation::Alloc::UNLIMITED, None, root, changed)
     }
 
     fn path_output(root: &Path, path: &str) -> String {
-        super::path_output(&allocation::Alloc::UNLIMITED, root, path)
+        super::path_output(&allocation::Alloc::UNLIMITED, None, root, path)
     }
 
     #[test]
@@ -8069,53 +8049,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A reader graph is built once per root and roster inside a scope and
-    /// every time outside one; a nested scope is its outer one, and the memo
-    /// is gone when the outermost ends, by unwinding too.
     #[test]
-    fn a_reader_graph_is_built_once_per_root_and_roster_only_in_a_scope() {
-        let root = repo_root();
-        let Ok(roster) = discover_gate_crates(&root) else {
-            eprintln!("SKIP: no roster crates (builder-only sandbox)");
-            return;
+    fn selections_share_a_reader_graph_only_through_their_owner() {
+        let dir = crate::test_temp::TempDir::new("td-reader-graph-owner").unwrap();
+        let one = dir.join("one");
+        let two = dir.join("two");
+        for (root, reads) in [
+            (&one, "include_str!(\"../../td-aa/src/lib.rs\");"),
+            (&two, ""),
+        ] {
+            for (name, source) in [("td-aa", ""), ("td-bb", reads)] {
+                std::fs::create_dir_all(root.join(name).join("src")).unwrap();
+                std::fs::write(root.join(name).join("src/lib.rs"), source).unwrap();
+                std::fs::write(
+                    root.join(name).join("Cargo.toml"),
+                    format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+                )
+                .unwrap();
+            }
+        }
+        let changed = ["td-aa/Cargo.toml".to_string()];
+        let admission = allocation::Alloc::UNLIMITED;
+        let mut render = ReaderGraphMemo::default();
+        let mut journal = ReaderGraphMemo::default();
+        let output = super::path_output(&admission, Some(&mut render), &one, &changed[0]);
+        assert!(output.contains("td-bb/Cargo.toml"), "{output}");
+        let address = |owner: &ReaderGraphMemo| {
+            assert_eq!(owner.root.as_deref(), Some(one.as_path()));
+            assert_eq!(owner.graph.readers.len(), 2);
+            owner.graph.readers.as_ptr()
         };
-        let held = || READER_GRAPHS.with(|memo| memo.borrow().is_some());
-        let built = || READER_GRAPHS.with(|memo| matches!(&*memo.borrow(), Some(Some(_))));
-        let same = |x: &CrateReaderGraph, y: &CrateReaderGraph| {
-            assert_eq!(x.readers, y.readers);
-            assert_eq!(x.recipe_definitions, y.recipe_definitions);
-            assert_eq!(x.evaluator_readers, y.evaluator_readers);
-        };
-        let a = reader_graph(&root, &roster).unwrap();
-        let b = reader_graph(&root, &roster).unwrap();
-        assert!(!Rc::ptr_eq(&a, &b), "no memo outside a scope");
-        assert!(!held());
-        with_reader_graphs(|| {
-            // The selection itself takes its graph from the memo.
-            assert!(!built());
-            let changed = [format!("{}/src/lib.rs", roster[0].name)];
-            cargo_test_cmds(&root, &changed).unwrap();
-            assert!(built(), "a selection in a scope keeps its graph");
-            let c = reader_graph(&root, &roster).unwrap();
-            let d = with_reader_graphs(|| reader_graph(&root, &roster).unwrap());
-            assert!(Rc::ptr_eq(&c, &d), "a nested scope shares the outer memo");
-            assert!(held(), "a nested scope leaves the outer memo in place");
-            same(&c, &a);
-            let fewer = reader_graph(&root, &roster[..1]).unwrap();
-            assert!(!Rc::ptr_eq(&c, &fewer), "another roster, another graph");
-            let again = reader_graph(&root, &roster).unwrap();
-            assert!(!Rc::ptr_eq(&c, &again), "one graph is held at a time");
-            same(&again, &c);
-        });
-        assert!(!held(), "the scope's end drops the memo");
-        let unwound = std::panic::catch_unwind(|| {
-            with_reader_graphs(|| {
-                reader_graph(&root, &roster).unwrap();
-                panic!("unwinding out of the scope");
-            })
-        });
-        assert!(unwound.is_err());
-        assert!(!held(), "unwinding out of the scope drops the memo");
+        let held = address(&render);
+        cleared_preflights(
+            &admission,
+            Some(&mut journal),
+            &one,
+            &changed,
+            &canonical_preflight(),
+        )
+        .unwrap();
+        let independent = address(&journal);
+        assert_ne!(held, independent);
+        super::path_output(&admission, Some(&mut journal), &one, &changed[0]);
+        cleared_preflights(
+            &admission,
+            Some(&mut render),
+            &one,
+            &changed,
+            &canonical_preflight(),
+        )
+        .unwrap();
+        assert_eq!(address(&render), held);
+        assert_eq!(address(&journal), independent);
+
+        let roster = discover_gate_crates(&one).unwrap();
+        assert_eq!(
+            journal.graph(&one, &roster).unwrap().readers[0].1,
+            ["td-bb"]
+        );
+        assert!(journal.graph(&two, &roster).unwrap().readers[0]
+            .1
+            .is_empty());
+        assert_eq!(journal.graph(&two, &roster[..1]).unwrap().readers.len(), 1);
+        assert_eq!(render.graph(&one, &roster).unwrap().readers[0].1, ["td-bb"]);
     }
 
     /// The one-pass scan finds exactly the crate directories the one-name
@@ -10605,20 +10601,24 @@ mod tests {
             eprintln!("SKIP: no roster crates (builder-only sandbox)");
             return;
         };
-        with_reader_graphs(|| {
-            for krate in roster {
-                let mine = cargo_test_cmds(&root, &[format!("{}/src/lib.rs", krate.name)])
-                    .expect("narrowing");
-                for want in ["cargo test ", "cargo clippy "] {
-                    assert!(
-                        mine.iter().any(|c| cargo_driver(c, want)
-                            && cmd_manifest_crate(c) == Some(krate.name.as_str())),
-                        "{} has no `{want}` command: {mine:?}",
-                        krate.name
-                    );
-                }
+        let mut memo = ReaderGraphMemo::default();
+        for krate in roster {
+            let mine = super::cargo_test_cmds(
+                &allocation::Alloc::UNLIMITED,
+                Some(&mut memo),
+                &root,
+                &[format!("{}/src/lib.rs", krate.name)],
+            )
+            .expect("narrowing");
+            for want in ["cargo test ", "cargo clippy "] {
+                assert!(
+                    mine.iter().any(|c| cargo_driver(c, want)
+                        && cmd_manifest_crate(c) == Some(krate.name.as_str())),
+                    "{} has no `{want}` command: {mine:?}",
+                    krate.name
+                );
             }
-        });
+        }
     }
 
     /// `cmd_manifest_crate` is the whole of what decides which suites a
@@ -12468,6 +12468,7 @@ mod tests {
         let canon = canonical_preflight();
         let cleared = cleared_preflights(
             &allocation::Alloc::UNLIMITED,
+            None,
             &root,
             &[probe.to_string()],
             &canon,
@@ -12498,7 +12499,7 @@ mod tests {
         // A path the rule does not recognise owes everything.
         let stray = with("td-preflight-probe.txt", b"stray\n");
         let stray = tree_delta(&root, &base, &stray).and_then(|changed| {
-            cleared_preflights(&allocation::Alloc::UNLIMITED, &root, &changed, &canon)
+            cleared_preflights(&allocation::Alloc::UNLIMITED, None, &root, &changed, &canon)
         });
         assert!(stray.is_none_or(|cleared| cleared.is_empty()));
         assert_eq!(tree_delta(&root, "--output=x", &base), None);
