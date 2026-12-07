@@ -10,7 +10,7 @@ pub(super) const POLICY_PATH: &str = "td-mta/production-overrides.conf";
 
 /// The policy as the live release's revision has it, so the defaults it
 /// differs from and the policy were reviewed together.
-pub(super) fn policy(local: &Local, live: &str) -> R<Vec<u8>> {
+pub(super) fn policy(local: &Local<'_>, live: &str) -> R<Vec<u8>> {
     let spec = fmt(format_args!("{live}:{POLICY_PATH}"))?;
     let out = local.host.exec(
         local.git().args(["cat-file", "blob", &spec]),

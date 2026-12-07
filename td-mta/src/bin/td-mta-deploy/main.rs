@@ -128,9 +128,10 @@ fn operate(work: &Path, operator: &Path, mode: &str) -> R<()> {
     }
 }
 fn run() -> R<()> {
+    let host = common::Host::default();
     let mut args = Vec::new();
     for a in std::env::args().skip(1) {
-        td_alloc::push(&mut args, a)?;
+        td_alloc::push_in(&host.admission, &mut args, a)?;
     }
     match args.as_slice() {
         [s, rest @ ..] if s == "__isolation" => isolation::helper(rest),
@@ -148,9 +149,9 @@ fn run() -> R<()> {
                 .file_name()
                 .is_some_and(|name| name == "deploy") =>
         {
-            launcher::run(rest)
+            launcher::run(&host, rest)
         }
-        _ => launcher::run(&args),
+        _ => launcher::run(&host, &args),
     }
 }
 fn main() -> ExitCode {

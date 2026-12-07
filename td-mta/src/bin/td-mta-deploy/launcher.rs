@@ -323,8 +323,8 @@ fn words(admission: &td_alloc::Alloc, parts: &[&str]) -> R<String> {
     }
     Ok(out)
 }
-struct Local {
-    host: Host,
+struct Local<'a> {
+    host: &'a Host,
     root: PathBuf,
     destination: String,
     key: PathBuf,
@@ -350,7 +350,7 @@ fn clear_git_location(command: &mut Command) -> &mut Command {
     }
     command.env("GIT_NO_REPLACE_OBJECTS", "1")
 }
-impl Local {
+impl Local<'_> {
     fn git(&self) -> Command {
         let mut c = Command::new("git");
         clear_git_location(&mut c).current_dir(&self.root);
@@ -766,8 +766,7 @@ impl Local {
     }
 }
 /// Load the selected target configuration and connect using the enrolled host key.
-fn session(config: Option<&str>) -> R<(Local, Target)> {
-    let host = Host::new(td_alloc::Alloc::UNLIMITED);
+fn session<'a>(host: &'a Host, config: Option<&str>) -> R<(Local<'a>, Target)> {
     let root = PathBuf::from(host.out(
         clear_git_location(&mut Command::new("git")).args(["rev-parse", "--show-toplevel"]),
     )?);
@@ -780,8 +779,9 @@ fn session(config: Option<&str>) -> R<(Local, Target)> {
         ssh_options,
         host,
         root,
-        destination: owned(&target.destination)?,
-        key: PathBuf::from(owned(
+        destination: td_alloc::string_in(&host.admission, &target.destination)?,
+        key: PathBuf::from(td_alloc::string_in(
+            &host.admission,
             target
                 .identity
                 .to_str()
@@ -862,22 +862,25 @@ fn write_outcome(out: &mut impl std::io::Write, outcome: &Outcome<'_>) -> R<()> 
     out.flush()?;
     Ok(())
 }
-pub(super) fn run(args: &[String]) -> R<()> {
+pub(super) fn run(host: &Host, args: &[String]) -> R<()> {
+    let admission = &host.admission;
     if matches!(args,[s] if s=="--help"||s=="-h") {
         println!("{HELP}");
         return Ok(());
     }
     match args.split_first() {
         Some((first, rest)) if first == "--write-target" => return files::write_target(rest),
-        Some((first, rest)) if first == "--provision-host" => return files::provision_host(rest),
+        Some((first, rest)) if first == "--provision-host" => {
+            return files::provision_host(host, rest)
+        }
         _ => (),
     }
     let mut session = converge::Session {
-        again: again(args, &[])?,
+        again: again(admission, args, &[])?,
         ..converge::Session::default()
     };
-    let result = parse(args).and_then(|opts| match deploy(&opts, args, &mut session)? {
-        Some(job) => Ok(Some((ended(&opts, args, &job)?, job))),
+    let result = parse(args).and_then(|opts| match deploy(host, &opts, args, &mut session)? {
+        Some(job) => Ok(Some((ended(admission, &opts, args, &job)?, job))),
         None => Ok(None),
     });
     let (end, job) = match result {
@@ -886,14 +889,14 @@ pub(super) fn run(args: &[String]) -> R<()> {
         Ok(Some(done)) => done,
         Err(error) => {
             let mut out = std::io::stdout().lock();
-            let message = fmt(format_args!("{error}"))?;
+            let message = td_alloc::format_in(admission, format_args!("{error}"))?;
             // A convergence reports its own refusal.
             if args.iter().any(|arg| arg == "--converge-config") {
                 converge::unreported(&mut out, &mut session, &message, &converge::carried(args)?)?;
                 return Err(error);
             }
-            let next = refused_next(&message, args)?;
-            let end = refused_end(message, next);
+            let next = refused_next(admission, &message, args)?;
+            let end = refused_end(admission, message, next);
             write_ended(&mut out, &end, Json::Obj(Vec::new()))?;
             return Err(end.error.unwrap_or_default().into());
         }
@@ -965,8 +968,13 @@ fn write_ended(out: &mut impl std::io::Write, end: &Ended, mut details: Json) ->
 
 /// Everything up to and including the job: refusals before it are the
 /// caller's to report. A convergence reports its own end and gives None.
-fn deploy(opts: &Options<'_>, args: &[String], state: &mut converge::Session) -> R<Option<Job>> {
-    let (local, target) = session(opts.config)?;
+fn deploy(
+    host: &Host,
+    opts: &Options<'_>,
+    args: &[String],
+    state: &mut converge::Session,
+) -> R<Option<Job>> {
+    let (local, target) = session(host, opts.config)?;
     let account = opts.account.unwrap_or(&target.jmap_account);
     local.login()?;
     // The host's own description names its build mirror and identity.
@@ -1451,13 +1459,15 @@ const DECISIONS: &[(&str, &str)] = &[
 
 /// `end` with a `next` that takes a decision moved to `approve`: what
 /// follows is never a decision an agent takes by following it.
-fn held(mut end: Ended) -> Ended {
+fn held(admission: &td_alloc::Alloc, mut end: Ended) -> Ended {
     let Some(argv) = end.next.take() else {
         return end;
     };
     let mut needs = Vec::new();
     for (flag, decision) in DECISIONS {
-        if argv.iter().any(|word| word == flag) && td_alloc::push(&mut needs, *decision).is_err() {
+        if argv.iter().any(|word| word == flag)
+            && td_alloc::push_in(admission, &mut needs, *decision).is_err()
+        {
             // Without room to name the decision, offer no command at all.
             return end;
         }
@@ -1484,19 +1494,38 @@ fn command_json(argv: &[String], needs: &[&str]) -> R<Json> {
 
 /// `td-mta/deploy`, `flags`, and the options this run was given that
 /// every mode shares.
-fn command(opts: &Options<'_>, flags: &[&str]) -> R<Vec<String>> {
-    let mut argv = Vec::new();
-    td_alloc::push(&mut argv, owned("td-mta/deploy")?)?;
-    for flag in flags {
-        td_alloc::push(&mut argv, owned(flag)?)?;
-    }
-    if let Some(config) = opts.config {
-        td_alloc::push(&mut argv, owned("--config")?)?;
-        td_alloc::push(&mut argv, owned(config)?)?;
-    }
-    if let Some(account) = opts.account {
-        td_alloc::push(&mut argv, owned("--jmap-account")?)?;
-        td_alloc::push(&mut argv, owned(account)?)?;
+fn command(
+    admission: &td_alloc::Alloc,
+    opts: &Options<'_>,
+    flags: &str,
+    count: usize,
+) -> R<Vec<String>> {
+    let config = opts.config.into_iter().flat_map(|path| ["--config", path]);
+    let account = opts
+        .account
+        .into_iter()
+        .flat_map(|name| ["--jmap-account", name]);
+    let capacity =
+        count + 2 * (usize::from(opts.config.is_some()) + usize::from(opts.account.is_some()));
+    deploy_argv(
+        admission,
+        capacity,
+        flags
+            .split_ascii_whitespace()
+            .take(count)
+            .chain(config)
+            .chain(account),
+    )
+}
+
+fn deploy_argv<'a>(
+    admission: &td_alloc::Alloc,
+    count: usize,
+    words: impl Iterator<Item = &'a str>,
+) -> R<Vec<String>> {
+    let mut argv = td_alloc::with_capacity_in(admission, count.saturating_add(1))?;
+    for word in std::iter::once("td-mta/deploy").chain(words) {
+        td_alloc::push_in(admission, &mut argv, td_alloc::string_in(admission, word)?)?;
     }
     Ok(argv)
 }
@@ -1513,35 +1542,42 @@ fn activation(opts: &Options<'_>) -> bool {
 }
 
 /// This run's own command again, with `extra` after its arguments.
-fn again(args: &[String], extra: &[&str]) -> R<Vec<String>> {
-    let mut argv = Vec::new();
-    td_alloc::push(&mut argv, owned("td-mta/deploy")?)?;
-    for arg in args {
-        td_alloc::push(&mut argv, owned(arg)?)?;
-    }
-    for arg in extra {
-        td_alloc::push(&mut argv, owned(arg)?)?;
-    }
-    Ok(argv)
+fn again(admission: &td_alloc::Alloc, args: &[String], extra: &[&str]) -> R<Vec<String>> {
+    deploy_argv(
+        admission,
+        args.len().saturating_add(extra.len()),
+        args.iter().map(String::as_str).chain(extra.iter().copied()),
+    )
 }
 
 /// The end of a run refused before its job, naming `next`.
-fn refused_end(error: String, next: Option<Vec<String>>) -> Ended {
-    held(Ended {
-        result: "refused",
-        next,
-        error: Some(error),
-        approve: None,
-        not_before: None,
-    })
+fn refused_end(admission: &td_alloc::Alloc, error: String, next: Option<Vec<String>>) -> Ended {
+    held(
+        admission,
+        Ended {
+            result: "refused",
+            next,
+            error: Some(error),
+            approve: None,
+            not_before: None,
+        },
+    )
 }
 
 /// What follows a refusal before any job: after main moved past an
 /// authorised revision, the run without the authorisation, which finds
 /// what the new one migrates; otherwise nothing.
-fn refused_next(message: &str, args: &[String]) -> R<Option<Vec<String>>> {
+fn refused_next(
+    admission: &td_alloc::Alloc,
+    message: &str,
+    args: &[String],
+) -> R<Option<Vec<String>>> {
     if message == MOVED {
-        Ok(Some(again(&unauthorised(args)?, &[])?))
+        Ok(Some(deploy_argv(
+            admission,
+            unauthorised(args).count(),
+            unauthorised(args),
+        )?))
     } else {
         Ok(None)
     }
@@ -1560,48 +1596,51 @@ fn migration(error: &str) -> Option<(&str, &str)> {
     (digits(target) && hex).then_some((target, revision))
 }
 
-/// This run's arguments without the migration it authorised.
-fn unauthorised(args: &[String]) -> R<Vec<String>> {
-    let mut kept = Vec::new();
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
+/// Skip the migration's approval and its two values. A value belonging to
+/// another option survives even when it is spelled like an approval flag.
+fn unauthorised(args: &[String]) -> impl Iterator<Item = &str> {
+    let mut words = args.iter().map(String::as_str);
+    let mut keep_value = false;
+    std::iter::from_fn(move || loop {
+        let word = words.next()?;
+        if keep_value {
+            keep_value = false;
+            return Some(word);
+        }
+        match word {
             "--irreversible" => {}
             "--schema-target" | "--revision" => {
-                it.next();
+                words.next();
             }
-            // Values of the options that take one are kept as given.
             "--config" | "--jmap-account" | "--window-seconds" => {
-                td_alloc::push(&mut kept, owned(arg)?)?;
-                if let Some(value) = it.next() {
-                    td_alloc::push(&mut kept, owned(value)?)?;
-                }
+                keep_value = true;
+                return Some(word);
             }
-            _ => td_alloc::push(&mut kept, owned(arg)?)?,
+            _ => return Some(word),
         }
-    }
-    Ok(kept)
+    })
 }
 
 /// The flags of the command a refusal names in its `run td-mta/deploy
 /// --FLAG [VALUE]...`, up to the first word that is neither.
-fn named(error: &str) -> Option<Vec<&str>> {
+fn named(error: &str) -> Option<(&str, usize)> {
     let (_, rest) = error.split_once("run td-mta/deploy ")?;
-    let mut flags = Vec::new();
+    let mut count = 0;
     for word in rest.split_ascii_whitespace() {
-        let value = word.bytes().all(|b| b.is_ascii_digit());
-        if !(word.starts_with("--") || (value && !flags.is_empty())) {
+        if word == "--irreversible" {
+            return None;
+        }
+        if !(word.starts_with("--") || (count != 0 && word.bytes().all(|b| b.is_ascii_digit()))) {
             break;
         }
-        td_alloc::push(&mut flags, word).ok()?;
+        count += 1;
     }
-    // An irreversible step is never a follow-up a message can name.
-    (!flags.is_empty() && !flags.contains(&"--irreversible")).then_some(flags)
+    (count != 0).then_some((rest, count))
 }
 
 /// What `job`'s end says: its receipt's error and fields, the fence, the
 /// exit code and the public check after it. `args` repeats this run.
-fn ended(opts: &Options<'_>, args: &[String], job: &Job) -> R<Ended> {
+fn ended(admission: &td_alloc::Alloc, opts: &Options<'_>, args: &[String], job: &Job) -> R<Ended> {
     let text = |key| {
         job.record
             .as_ref()
@@ -1614,14 +1653,14 @@ fn ended(opts: &Options<'_>, args: &[String], job: &Job) -> R<Ended> {
         .and_then(|r| r.get("rollback_retire_not_before"))
         .and_then(Json::as_u64);
     let error = match text("error") {
-        Some(e) => Some(owned(e)?),
+        Some(e) => Some(td_alloc::string_in(admission, e)?),
         None => None,
     };
-    let recover = || command(opts, &["--recover"]);
+    let recover = || command(admission, opts, "--recover", 1);
     let unknown = |why: &str| -> R<Ended> {
         Ok(Ended {
             result: "unknown",
-            error: Some(owned(why)?),
+            error: Some(td_alloc::string_in(admission, why)?),
             next: Some(recover()?),
             approve: None,
             not_before: None,
@@ -1633,9 +1672,9 @@ fn ended(opts: &Options<'_>, args: &[String], job: &Job) -> R<Ended> {
     // tree for, or the retirement still to come.
     let finished = || -> R<Option<Vec<String>>> {
         Ok(if text("debian_tree_kept").is_some() {
-            Some(command(opts, &["--postgres-binaries"])?)
+            Some(command(admission, opts, "--postgres-binaries", 1)?)
         } else if not_before.is_some() {
-            Some(again(args, &[])?)
+            Some(again(admission, args, &[])?)
         } else {
             None
         })
@@ -1647,7 +1686,7 @@ fn ended(opts: &Options<'_>, args: &[String], job: &Job) -> R<Ended> {
         // Whether to roll back is the operator's decision, not a step.
         (Some(0), _) if job.post == Some(false) && activation(opts) => Ended {
             result: "check-failed",
-            error: Some(owned(
+            error: Some(td_alloc::string_in(admission,
                 "the deployment finished but the public JMAP check after it failed: if the failure persists, td-mta/deploy --rollback returns to the release before the live one",
             )?),
             next: None,
@@ -1656,7 +1695,7 @@ fn ended(opts: &Options<'_>, args: &[String], job: &Job) -> R<Ended> {
         },
         (Some(0), _) if job.post == Some(false) => Ended {
             result: "check-failed",
-            error: Some(owned(
+            error: Some(td_alloc::string_in(admission,
                 "the job finished but the public JMAP check after it failed",
             )?),
             next: finished()?,
@@ -1674,13 +1713,13 @@ fn ended(opts: &Options<'_>, args: &[String], job: &Job) -> R<Ended> {
         (Some(_), _) if error.as_deref() == Some(crate::LOCKED) => Ended {
             result: "busy",
             error,
-            next: Some(again(args, &[])?),
+            next: Some(again(admission, args, &[])?),
             approve: None,
             not_before: None,
         },
         (Some(_), Some(true)) => Ended {
             result: "failed",
-            error: Some(error.map_or_else(|| owned("the job failed"), Ok)?),
+            error: Some(error.map_or_else(|| td_alloc::string_in(admission, "the job failed"), Ok)?),
             next: if unrecoverable {
                 None
             } else {
@@ -1697,26 +1736,17 @@ fn ended(opts: &Options<'_>, args: &[String], job: &Job) -> R<Ended> {
                 Some(e) if e.starts_with(crate::activate::MIGRATES) => (
                     "refused-irreversible",
                     match migration(e) {
-                        Some((target, revision)) => Some(again(
-                            &unauthorised(args)?,
-                            &[
-                                "--irreversible",
-                                "--schema-target",
-                                target,
-                                "--revision",
-                                revision,
-                            ],
-                        )?),
+                        Some((target, revision)) => Some(deploy_argv(admission, unauthorised(args).count().saturating_add(5), unauthorised(args).chain(["--irreversible", "--schema-target", target, "--revision", revision]))?),
                         None => None,
                     },
                 ),
-                Some(crate::activate::INSIDE_WINDOW) => ("deferred", Some(again(args, &[])?)),
+                Some(crate::activate::INSIDE_WINDOW) => ("deferred", Some(again(admission, args, &[])?)),
                 Some(e) if e.starts_with(crate::activate::NO_BACKUP) => {
-                    ("deferred", Some(again(args, &[])?))
+                    ("deferred", Some(again(admission, args, &[])?))
                 }
                 Some(e) => match named(e) {
-                    Some(flags) if !(unrecoverable || opts.recover && flags == ["--recover"]) => {
-                        ("failed", Some(command(opts, &flags)?))
+                    Some((flags, count)) if !(unrecoverable || opts.recover && count == 1 && flags.split_ascii_whitespace().next() == Some("--recover")) => {
+                        ("failed", Some(command(admission, opts, flags, count)?))
                     }
                     _ => ("failed", None),
                 },
@@ -1725,7 +1755,7 @@ fn ended(opts: &Options<'_>, args: &[String], job: &Job) -> R<Ended> {
             Ended {
                 result,
                 error: Some(error.map_or_else(
-                    || owned("the job failed before it wrote a record: see the host's journal for its unit"),
+                    || td_alloc::string_in(admission, "the job failed before it wrote a record: see the host's journal for its unit"),
                     Ok,
                 )?),
                 next,
@@ -1743,13 +1773,13 @@ fn ended(opts: &Options<'_>, args: &[String], job: &Job) -> R<Ended> {
     if opts.all && end.result == "succeeded" && text(crate::activate::RETIRE_MODE) != Some("all") {
         return Ok(Ended {
             result: "failed",
-            error: Some(owned(NOT_EARLY)?),
+            error: Some(td_alloc::string_in(admission, NOT_EARLY)?),
             next: None,
             approve: None,
             not_before: None,
         });
     }
-    Ok(held(end))
+    Ok(held(admission, end))
 }
 
 #[cfg(test)]

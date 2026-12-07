@@ -72,7 +72,7 @@ fn forward_and_maintenance_select_their_release_and_both_require_live_ancestry()
     git(root, &["checkout", "-qb", "side", &before]);
     let side = commit(root, "side");
     let local = Local {
-        host: Host::default(),
+        host: &Host::default(),
         root: root.into(),
         destination: "alice@192.0.2.10".into(),
         key: PathBuf::new(),
@@ -155,7 +155,7 @@ fn fetches_only_advertised_main_and_requires_an_already_submitted_controller() {
     let client = root.join("client");
     let tip = commit(&origin, "tip");
     let local = Local {
-        host: Host::default(),
+        host: &Host::default(),
         root: client.clone(),
         destination: "alice@192.0.2.10".into(),
         key: PathBuf::new(),
@@ -1098,6 +1098,9 @@ fn the_restore_and_the_refresh_are_jobs_of_their_own() {
 
 #[test]
 fn a_refusal_names_the_command_it_asks_for() {
+    fn named(error: &str) -> Option<Vec<&str>> {
+        super::named(error).map(|(text, count)| text.split_ascii_whitespace().take(count).collect())
+    }
     assert_eq!(
         named("unfinished deployment fence: run td-mta/deploy --recover"),
         Some(vec!["--recover"])
@@ -1140,10 +1143,10 @@ fn a_refusal_names_the_command_it_asks_for() {
     .map(|a| a.to_string())
     .collect();
     assert_eq!(
-        refused_next(MOVED, &moved).unwrap().unwrap(),
+        refused_next(&UNLIMITED, MOVED, &moved).unwrap().unwrap(),
         ["td-mta/deploy", "--config", "/t.json"]
     );
-    assert!(refused_next("other", &moved).unwrap().is_none());
+    assert!(refused_next(&UNLIMITED, "other", &moved).unwrap().is_none());
     // A run that skipped tests is offered again only for approval.
     let skipped: Vec<String> = [
         "--skip-tests",
@@ -1156,25 +1159,31 @@ fn a_refusal_names_the_command_it_asks_for() {
     .iter()
     .map(|a| a.to_string())
     .collect();
-    let end = held(Ended {
-        result: "refused",
-        error: Some(MOVED.to_string()),
-        next: refused_next(MOVED, &skipped).unwrap(),
-        approve: None,
-        not_before: None,
-    });
+    let end = held(
+        &UNLIMITED,
+        Ended {
+            result: "refused",
+            error: Some(MOVED.to_string()),
+            next: refused_next(&UNLIMITED, MOVED, &skipped).unwrap(),
+            approve: None,
+            not_before: None,
+        },
+    );
     assert!(end.next.is_none());
     let (argv, needs) = end.approve.unwrap();
     assert_eq!(argv, ["td-mta/deploy", "--skip-tests"]);
     assert_eq!(needs, ["skip-tests-approval"]);
     // --all is a decision of its own, whatever else the command takes.
-    let only_all = held(Ended {
-        result: "refused",
-        error: None,
-        next: Some(vec!["td-mta/deploy".to_string(), "--all".to_string()]),
-        approve: None,
-        not_before: None,
-    });
+    let only_all = held(
+        &UNLIMITED,
+        Ended {
+            result: "refused",
+            error: None,
+            next: Some(vec!["td-mta/deploy".to_string(), "--all".to_string()]),
+            approve: None,
+            not_before: None,
+        },
+    );
     assert!(only_all.next.is_none());
     assert_eq!(only_all.approve.unwrap().1, ["early-retire-approval"]);
     let early: Vec<String> = ["--retire-rollback", "--irreversible", "--all"]
@@ -1182,8 +1191,8 @@ fn a_refusal_names_the_command_it_asks_for() {
         .map(|a| a.to_string())
         .collect();
     // A refusal before the job that names this run again holds it too.
-    let again_early = again(&early, &[]).unwrap();
-    let refused = refused_end("x".to_string(), Some(again_early));
+    let again_early = again(&UNLIMITED, &early, &[]).unwrap();
+    let refused = refused_end(&UNLIMITED, "x".to_string(), Some(again_early));
     assert_eq!(refused.result, "refused");
     assert!(refused.next.is_none());
     let (argv, needs) = refused.approve.unwrap();
@@ -1219,7 +1228,7 @@ fn a_refusal_names_the_command_it_asks_for() {
     .map(|a| a.to_string())
     .collect();
     assert_eq!(
-        unauthorised(&given).unwrap(),
+        unauthorised(&given).collect::<Vec<_>>(),
         ["--config", "--irreversible", "--skip-tests"]
     );
     assert_eq!(
@@ -1246,7 +1255,9 @@ fn a_job_outcome_names_what_follows_from_its_end() {
         fence,
         post,
     };
-    let at_deploy = |j: &Job| ended(&deploy, deploy_args, j).unwrap();
+    let at_deploy = |j: &Job| {
+        td_alloc::with_reservation_limit(0, || ended(&UNLIMITED, &deploy, deploy_args, j)).unwrap()
+    };
     let argv = |end: &Ended| end.next.clone().unwrap_or_default().join(" ");
     // A command that takes a decision is offered only as `approve`.
     let approval = |end: &Ended| {
@@ -1307,6 +1318,7 @@ fn a_job_outcome_names_what_follows_from_its_end() {
     assert!(unchecked.next.is_none());
     assert!(unchecked.error.unwrap().contains("--rollback"));
     let restored = ended(
+        &UNLIMITED,
         &restore,
         restore_args,
         &job(Some(0), "{}", Some(false), Some(false)),
@@ -1316,7 +1328,7 @@ fn a_job_outcome_names_what_follows_from_its_end() {
     assert!(restored.next.is_none());
     // A held fence and an unknown end are followed by recovery, a
     // recovery's own too.
-    let at_recover = |j: &Job| ended(&recover, recover_args, j).unwrap();
+    let at_recover = |j: &Job| ended(&UNLIMITED, &recover, recover_args, j).unwrap();
     for end in [
         at_deploy(&job(Some(1), r#"{"error":"x"}"#, Some(true), Some(false))),
         at_deploy(&job(Some(255), "{}", Some(false), Some(false))),
@@ -1373,6 +1385,32 @@ fn a_job_outcome_names_what_follows_from_its_end() {
     );
     let both = vec!["irreversible-approval", "skip-tests-approval"];
     assert_eq!(approval(&refused), (authorised.clone(), both.clone()));
+    let receipt = job(Some(1), &migrates, Some(false), Some(true));
+    let mut complete = false;
+    let mut suppressed = false;
+    let mut exhausted = false;
+    for limit in 0..=24 {
+        let result = td_alloc::with_reservation_limit(0, || {
+            ended(&td_alloc::Alloc::new(limit), &deploy, deploy_args, &receipt)
+        });
+        match result {
+            Err(error) => {
+                assert!(error.is::<td_alloc::Error>(), "{error}");
+                exhausted = true;
+            }
+            Ok(end) => {
+                assert_eq!(end.result, "refused-irreversible");
+                assert!(end.next.is_none());
+                if end.approve.is_some() {
+                    assert_eq!(approval(&end), (authorised.clone(), both.clone()));
+                    complete = true;
+                    break;
+                }
+                suppressed = true;
+            }
+        }
+    }
+    assert!(exhausted && suppressed && complete);
     let mut written = Vec::new();
     write_job_outcome(
         &mut written,
@@ -1412,6 +1450,7 @@ fn a_job_outcome_names_what_follows_from_its_end() {
         "90",
     ]);
     let stale = ended(
+        &UNLIMITED,
         &stale.unwrap(),
         stale_args,
         &job(Some(1), &migrates, Some(false), Some(true)),
@@ -1425,7 +1464,9 @@ fn a_job_outcome_names_what_follows_from_its_end() {
         r#"{{"error":"{}","rollback_retire_not_before":1700000000}}"#,
         crate::activate::INSIDE_WINDOW
     );
-    let at_retire = |j: &Job| ended(&retire, retire_args, j).unwrap();
+    let at_retire = |j: &Job| {
+        td_alloc::with_reservation_limit(0, || ended(&UNLIMITED, &retire, retire_args, j)).unwrap()
+    };
     let deferred = at_retire(&job(Some(1), &window, Some(false), Some(true)));
     assert_eq!(deferred.result, "deferred");
     assert_eq!(deferred.not_before, Some(1_700_000_000));
@@ -1453,7 +1494,9 @@ fn a_job_outcome_names_what_follows_from_its_end() {
         "/t.json",
     ]);
     let early = early.unwrap();
-    let at_early = |j: &Job| ended(&early, early_args, j).unwrap();
+    let at_early = |j: &Job| {
+        td_alloc::with_reservation_limit(0, || ended(&UNLIMITED, &early, early_args, j)).unwrap()
+    };
     let early_again = (
         "td-mta/deploy --retire-rollback --irreversible --all --config /t.json".to_string(),
         vec!["irreversible-approval", "early-retire-approval"],
@@ -1517,6 +1560,20 @@ fn a_job_outcome_names_what_follows_from_its_end() {
     // A refusal naming a command, whether recorded in the receipt or
     // before it, is followed by that command; any other names none.
     let slow = r#"{"status":"refused","error":"too slow: run td-mta/deploy --postgres-binaries --window-seconds 1320"}"#;
+    let (args, options) = run_of(&["--config", "/t.json", "--jmap-account", "user@example.org"]);
+    let options = options.unwrap();
+    let receipt = job(Some(1), slow, Some(false), Some(true));
+    for limit in 0..=14 {
+        let end = td_alloc::with_reservation_limit(0, || {
+            ended(&td_alloc::Alloc::new(limit), &options, args, &receipt)
+        });
+        // One copy of the error, one argv vector and eight argument strings.
+        if limit < 10 {
+            assert!(end.err().unwrap().is::<td_alloc::Error>());
+        } else {
+            assert_eq!(argv(&end.unwrap()), "td-mta/deploy --postgres-binaries --window-seconds 1320 --config /t.json --jmap-account user@example.org");
+        }
+    }
     let named = at_deploy(&job(Some(1), slow, Some(false), Some(true)));
     assert_eq!(named.result, "failed");
     assert_eq!(
@@ -1589,8 +1646,8 @@ fn a_job_outcome_names_what_follows_from_its_end() {
         "{line}"
     );
     // Refused by the launcher before any job, it names none either.
-    let next = refused_next(&message, deploy_args).unwrap();
-    let refused = refused_end(message, next);
+    let next = refused_next(&UNLIMITED, &message, deploy_args).unwrap();
+    let refused = refused_end(&UNLIMITED, message, next);
     assert_eq!(refused.result, "refused");
     assert!(refused.next.is_none() && refused.approve.is_none());
     let changed = r#"{"error":"production release changed"}"#;
@@ -1607,7 +1664,7 @@ fn an_upload_refused_by_the_launcher_never_starts_ssh() -> R<()> {
     let nar = dir.path().join("fixture.nar");
     fs::write(&nar, b"test")?;
     let local = Local {
-        host: Host::new(td_alloc::Alloc::new(0)),
+        host: &Host::new(td_alloc::Alloc::new(0)),
         root: dir.path().into(),
         key: PathBuf::new(),
         destination: String::new(),

@@ -57,7 +57,7 @@ fn check(cmd: &mut Command, checkout: &Path, label: &'static str) -> R<()> {
     )
 }
 
-impl Local {
+impl Local<'_> {
     // The shared package build cache can release a registered worktree's roots
     // after Git removes it. A standalone clone would pin its outputs indefinitely.
     pub(super) fn with_mail_source(

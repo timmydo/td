@@ -420,7 +420,7 @@ fn elf_files(admission: &Alloc, companions: &Path, dir: &Path, out: &mut Vec<Pat
     Ok(())
 }
 
-impl Local {
+impl Local<'_> {
     /// Build both outputs in `temp/source`, require that every interpreter
     /// and run path stays inside them and that everything the PostgreSQL
     /// output loads resolves there, and dump each as a NAR in `temp`.

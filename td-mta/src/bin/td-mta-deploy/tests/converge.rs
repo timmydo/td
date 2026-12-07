@@ -281,7 +281,7 @@ fn the_policy_comes_from_the_live_revision_or_the_command_refuses() {
     fs::write(root.join(POLICY_PATH), b"[limits \"x\"]\n").unwrap();
     let local = Local {
         ssh_options: Vec::new(),
-        host: Host::default(),
+        host: &Host::default(),
         root: root.into(),
         destination: "alice@192.0.2.10".into(),
         key: PathBuf::new(),

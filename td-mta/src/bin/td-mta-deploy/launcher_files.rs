@@ -250,7 +250,7 @@ pub(super) fn publish(directory: &Path, path: &Path, text: &str, replace: bool) 
 
 /// `--provision-host`: the build account's directories and the host's
 /// host.json, from three values and target.json's host_name.
-pub(super) fn provision_host(args: &[String]) -> R<()> {
+pub(super) fn provision_host(host: &Host, args: &[String]) -> R<()> {
     reported(|| {
         let v = values(
             args,
@@ -261,9 +261,13 @@ pub(super) fn provision_host(args: &[String]) -> R<()> {
             v.host_key.is_none(),
             "--host-key-sha256 belongs to --write-target",
         )?;
-        let (local, target) = session(v.config)?;
+        let (local, target) = session(host, v.config)?;
         let mut fields = v.fields;
-        td_alloc::push(&mut fields, ("host_name", target.host_name.as_str()))?;
+        td_alloc::push_in(
+            &host.admission,
+            &mut fields,
+            ("host_name", target.host_name.as_str()),
+        )?;
         let (text, config) = HostConfig::render(&fields)?;
         require(
             target.account() == Some(config.build_account.as_str()),
@@ -428,7 +432,7 @@ pub(super) fn passwd_home(entry: &str, home: &str) -> R<()> {
     )
 }
 
-impl Local {
+impl Local<'_> {
     /// The SSH login works: the host key is known, the key is authorized
     /// and the host answers.
     pub(super) fn login(&self) -> R<()> {
