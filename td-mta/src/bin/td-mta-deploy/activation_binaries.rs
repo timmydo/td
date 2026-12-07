@@ -1014,7 +1014,7 @@ impl Deployment {
         // Each path holds the source's setting or the new one, never none.
         for new in switch.dropin.iter().chain(&switch.backup) {
             match switch.previous_at(&new.path) {
-                Some(previous) => files::replace(previous, new)?,
+                Some(previous) => files::replace(&self.host.admission, previous, new)?,
                 None => files::install(&self.host, std::slice::from_ref(new))?,
             }
         }
@@ -1156,7 +1156,7 @@ impl Deployment {
             self.control_state(Path::new(PGDATA))? == "shut down",
             "clean PostgreSQL shutdown",
         )?;
-        files::rollback(&switch.previous)?;
+        files::rollback(&self.host.admission, &switch.previous)?;
         require(
             !Path::new(BINARIES_DROPIN).try_exists()? && !Path::new(BACKUP_DROPIN).try_exists()?,
             "PostgreSQL binaries drop-in remains",
@@ -1665,8 +1665,12 @@ impl Deployment {
                     None => None,
                 };
                 match (restore_step(held, before)?, new, previous) {
-                    (Restore::Remove, Some(new), _) => files::rollback([new])?,
-                    (Restore::Replace, Some(new), Some(previous)) => files::replace(new, previous)?,
+                    (Restore::Remove, Some(new), _) => {
+                        files::rollback(&self.host.admission, [new])?
+                    }
+                    (Restore::Replace, Some(new), Some(previous)) => {
+                        files::replace(&self.host.admission, new, previous)?
+                    }
                     (Restore::PutBack, _, Some(previous)) => {
                         files::install(&self.host, std::slice::from_ref(previous))?
                     }

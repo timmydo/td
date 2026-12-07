@@ -73,30 +73,28 @@ pub(crate) fn runtime(name: &str) -> R<&'static str> {
     Ok(role(name)?.runtime)
 }
 
-pub(crate) fn backup_files() -> R<Vec<PathBuf>> {
-    let mut paths = Vec::new();
-    for file in files::production()? {
-        td_alloc::push(&mut paths, file.path)?;
-    }
-    Ok(paths)
+pub(crate) fn backup_files(admission: &td_alloc::Alloc) -> R<impl Iterator<Item = PathBuf>> {
+    Ok(files::production(admission)?
+        .into_iter()
+        .map(|setting| setting.path))
 }
 
-pub(crate) fn installed() -> R<bool> {
-    files::installed(&files::production()?)
+pub(crate) fn installed(admission: &td_alloc::Alloc) -> R<bool> {
+    files::installed(&files::production(admission)?)
 }
 
 /// Whether some but not all identity settings are in place.
-pub(crate) fn partial() -> R<bool> {
-    files::partial(&files::production()?)
+pub(crate) fn partial(admission: &td_alloc::Alloc) -> R<bool> {
+    files::partial(&files::production(admission)?)
 }
 
 pub(crate) fn install(host: &Host) -> R<()> {
-    files::install(host, &files::production()?)?;
+    files::install(host, &files::production(&host.admission)?)?;
     host.run(host.cmd("systemctl").arg("daemon-reload"))
 }
 
 pub(crate) fn rollback(host: &Host) -> R<()> {
-    files::rollback(&files::production()?)?;
+    files::rollback(&host.admission, &files::production(&host.admission)?)?;
     host.run(host.cmd("systemctl").arg("daemon-reload"))
 }
 
@@ -528,7 +526,11 @@ fn live_groups(groups: &str, own: u32, db: u32) -> R<bool> {
 }
 
 pub(crate) fn verify(host: &Host, live: bool) -> R<()> {
-    require(installed()?, "isolated unit settings missing")?;
+    crate::common::require_in(
+        &host.admission,
+        installed(&host.admission)?,
+        "isolated unit settings missing",
+    )?;
     let db = db_group(host)?;
     for (role, account) in accounts(host, false)? {
         verify_unit(host, role.unit, role.user)?;

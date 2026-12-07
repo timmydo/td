@@ -266,7 +266,8 @@ impl Deployment {
         set(&mut job, "started", now()?.into())?;
         set(&mut job, "events", Json::Arr(Vec::new()))?;
         // A recovery removes the partial install its job left.
-        let isolated = !(recover && isolation::partial()?) && isolation::installed()?;
+        let isolated = !(recover && isolation::partial(&host.admission)?)
+            && isolation::installed(&host.admission)?;
         let builder = release::Builder::new(&host.admission, config)?;
         Ok(Self {
             host,

@@ -1,6 +1,19 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 use super::*;
 
+fn validator(check: impl Fn(&Alloc) -> R<()>) -> bool {
+    td_alloc::with_reservation_limit(0, || match check(&Alloc::new(0)) {
+        Ok(()) => true,
+        Err(error) => {
+            if crate::common::allocation_error(&*error) {
+                let diagnostic = check(&Alloc::new(1)).unwrap_err();
+                assert!(!crate::common::allocation_error(&*diagnostic));
+            }
+            false
+        }
+    })
+}
+
 fn command(line: &str) -> Json {
     let args: Vec<_> = line.split_ascii_whitespace().map(Json::from).collect();
     Json::Arr(vec![
@@ -11,12 +24,14 @@ fn command(line: &str) -> Json {
 }
 
 fn checks(rows: &[Json], legacy: bool) -> bool {
-    check_commands(
-        &Json::Obj(vec![("data".into(), Json::Arr(rows.to_vec()))]),
-        legacy,
-        HEALTH_CHECKS,
-    )
-    .is_ok()
+    validator(|admission| {
+        check_commands(
+            admission,
+            &Json::Obj(vec![("data".into(), Json::Arr(rows.to_vec()))]),
+            legacy,
+            HEALTH_CHECKS,
+        )
+    })
 }
 
 #[test]
@@ -46,8 +61,8 @@ fn aggregate_preserves_effective_commands_and_refuses_drift() {
 #[test]
 fn four_ordered_readiness_jobs_survive_identity_rollback() {
     let root = Path::new("/etc/systemd/system");
-    let permanent = settings(root).unwrap();
-    let reversible = crate::isolation::backup_files().unwrap();
+    let permanent = crate::tests::admitted(|admission| settings(admission, root));
+    let reversible: Vec<_> = crate::tests::admitted(crate::isolation::backup_files).collect();
     assert!(permanent.iter().all(|s| !reversible.contains(&s.path)));
     let (aggregate, jobs) = permanent.split_last().unwrap();
     assert_eq!(jobs.len(), 4);
@@ -80,11 +95,13 @@ fn four_ordered_readiness_jobs_survive_identity_rollback() {
 fn each_profile_must_run_its_exact_probe_with_literal_arguments() {
     let mut row = command("/opt/td-mta/bin/td-mta status --json --require-ready --runtime /var/lib/td-mta/mail/receive/runtime");
     let probe = |row: &Json, role| {
-        check_job(
-            &Json::Obj(vec![("data".into(), Json::Arr(vec![row.clone()]))]),
-            role,
-        )
-        .is_ok()
+        validator(|admission| {
+            check_job(
+                admission,
+                &Json::Obj(vec![("data".into(), Json::Arr(vec![row.clone()]))]),
+                role,
+            )
+        })
     };
     assert!(!probe(&row, "receive"));
     if let Json::Arr(fields) = &mut row {

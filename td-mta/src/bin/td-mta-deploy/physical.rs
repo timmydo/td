@@ -446,7 +446,7 @@ impl Recovery {
             }
         }
         if h.isolated {
-            for path in isolation::backup_files()? {
+            for path in isolation::backup_files(&h.host.admission)? {
                 include(&path)?;
             }
         }

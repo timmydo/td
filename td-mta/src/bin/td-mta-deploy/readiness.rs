@@ -1,8 +1,9 @@
 //! Permanent production readiness jobs shared by both service identity layouts.
-use crate::common::{child, fmt, owned, require, Host};
+use crate::common::{child_in, require_in, Host};
 use crate::isolation::files::{self, Setting};
 use crate::R;
 use std::path::Path;
+use td_alloc::Alloc;
 use td_json::Json;
 
 const HEALTH: &str = "td-mta-health.service";
@@ -10,28 +11,35 @@ const HEALTH_CHECKS: &str = include_str!("units/zz-readiness-jobs.conf");
 const UNIT_DIR: &str = "/etc/systemd/system";
 const BUS_PATH: &str = "/org/freedesktop/systemd1/unit/td_2dmta_2dhealth_2eservice";
 
-pub(crate) fn settings(dir: &Path) -> R<Vec<Setting>> {
-    let mut list = Vec::new();
+pub(crate) fn settings(admission: &Alloc, dir: &Path) -> R<Vec<Setting>> {
+    let mut list = td_alloc::with_capacity_in(admission, crate::activate::PROFILES.len() + 1)?;
     for role in crate::activate::PROFILES {
-        let name = fmt(format_args!("td-mta-maint-mail-{role}"))?;
-        let text = fmt(format_args!(
-            include_str!("units/readiness.service.in"),
-            role
-        ))?;
-        td_alloc::push(
+        let mut name = [0; 128];
+        let unit =
+            td_alloc::format_into(&mut name, format_args!("td-mta-maint-mail-{role}.service"))?;
+        td_alloc::push_in(
+            admission,
             &mut list,
             Setting {
-                path: child(dir, &fmt(format_args!("{name}.service"))?)?,
-                text,
+                path: child_in(admission, dir, unit)?,
+                text: td_alloc::format_in(
+                    admission,
+                    format_args!(include_str!("units/readiness.service.in"), role),
+                )?,
                 mode: 0o644,
             },
         )?;
     }
-    td_alloc::push(
+    td_alloc::push_in(
+        admission,
         &mut list,
         Setting {
-            path: child(dir, "td-mta-health.service.d/zz-readiness-jobs.conf")?,
-            text: owned(HEALTH_CHECKS)?,
+            path: child_in(
+                admission,
+                dir,
+                "td-mta-health.service.d/zz-readiness-jobs.conf",
+            )?,
+            text: td_alloc::string_in(admission, HEALTH_CHECKS)?,
             mode: 0o644,
         },
     )?;
@@ -60,12 +68,13 @@ fn socket_role(argv: &[Json]) -> Option<&str> {
         .strip_suffix("/runtime")
 }
 
-fn arguments<'a>(row: &'a Json, expected_flags: &[&str]) -> R<&'a [Json]> {
+fn arguments<'a>(admission: &Alloc, row: &'a Json, expected_flags: &[&str]) -> R<&'a [Json]> {
     let [path, argv, flags, ..] = row.as_arr().ok_or("invalid ExecStartEx row")? else {
         return Err("short ExecStartEx row".into());
     };
     let argv = argv.as_arr().ok_or("invalid ExecStartEx arguments")?;
-    require(
+    require_in(
+        admission,
         flags.as_arr().is_some_and(|flags| {
             flags
                 .iter()
@@ -80,7 +89,12 @@ fn arguments<'a>(row: &'a Json, expected_flags: &[&str]) -> R<&'a [Json]> {
 
 // ExecStart= resets the whole list. Compare systemd's parsed argv and flags
 // before publishing it so a host-local check cannot silently disappear.
-fn check_commands(property: &Json, allow_old_sockets: bool, expected: &str) -> R<()> {
+fn check_commands(
+    admission: &Alloc,
+    property: &Json,
+    allow_old_sockets: bool,
+    expected: &str,
+) -> R<()> {
     let rows = property
         .get("data")
         .and_then(Json::as_arr)
@@ -90,13 +104,14 @@ fn check_commands(property: &Json, allow_old_sockets: bool, expected: &str) -> R
         .filter_map(|l| l.strip_prefix("ExecStart="))
         .filter(|l| !l.is_empty());
     for row in rows {
-        let argv = arguments(row, &[])?;
+        let argv = arguments(admission, row, &[])?;
         if allow_old_sockets
             && socket_role(argv).is_some_and(|r| crate::activate::PROFILES.contains(&r))
         {
             continue;
         }
-        require(
+        require_in(
+            admission,
             retained.next().is_some_and(|line| {
                 argv.iter()
                     .map(Json::as_str)
@@ -105,13 +120,15 @@ fn check_commands(property: &Json, allow_old_sockets: bool, expected: &str) -> R
             "production aggregate health command differs from the managed checks",
         )?;
     }
-    require(
+    require_in(
+        admission,
         retained.next().is_none(),
         "missing production aggregate health check",
     )
 }
 
 fn command_property(host: &Host, unit: &str, path: &str) -> R<Json> {
+    let admission = &host.admission;
     let props = host.out(host.cmd("systemctl").args([
         "show",
         "-p",
@@ -122,7 +139,8 @@ fn command_property(host: &Host, unit: &str, path: &str) -> R<Json> {
         "RemainAfterExit",
         unit,
     ]))?;
-    require(
+    require_in(
+        admission,
         ["LoadState=loaded", "Type=oneshot", "RemainAfterExit=no"]
             .iter()
             .all(|p| props.lines().any(|l| l == *p)),
@@ -144,34 +162,49 @@ pub(crate) fn exec_start(host: &Host, path: &str) -> R<Json> {
     Ok(td_json::parse(&reply)?)
 }
 
-fn check_job(property: &Json, role: &str) -> R<()> {
+fn check_job(admission: &Alloc, property: &Json, role: &str) -> R<()> {
     let Some([row]) = property.get("data").and_then(Json::as_arr) else {
         return Err("readiness job must run exactly one command".into());
     };
-    require(
-        socket_role(arguments(row, &["no-env-expand"])?) == Some(role),
+    require_in(
+        admission,
+        socket_role(arguments(admission, row, &["no-env-expand"])?) == Some(role),
         "readiness job must check its own runtime",
     )
 }
 
 fn qualify(host: &Host) -> R<()> {
+    let admission = &host.admission;
     check_commands(
+        admission,
         &command_property(host, HEALTH, BUS_PATH)?,
         false,
         HEALTH_CHECKS,
     )?;
+    let mut unit_name = [0; 128];
+    let mut bus_path = [0; 128];
     for role in crate::activate::PROFILES {
-        let unit = fmt(format_args!("td-mta-maint-mail-{role}.service"))?;
-        let path = fmt(format_args!(
-            "/org/freedesktop/systemd1/unit/td_2dmta_2dmaint_2dmail_2d{role}_2eservice"
-        ))?;
-        check_job(&command_property(host, &unit, &path)?, role)?;
+        let unit = td_alloc::format_into(
+            &mut unit_name,
+            format_args!("td-mta-maint-mail-{role}.service"),
+        )?;
+        let path = td_alloc::format_into(
+            &mut bus_path,
+            format_args!(
+                "/org/freedesktop/systemd1/unit/td_2dmta_2dmaint_2dmail_2d{role}_2eservice"
+            ),
+        )?;
+        check_job(admission, &command_property(host, unit, path)?, role)?;
     }
     for property in ["Requires", "After"] {
         let names = host.out(host.cmd("systemctl").args(["show", "-P", property, HEALTH]))?;
         for role in crate::activate::PROFILES {
-            let unit = fmt(format_args!("td-mta-maint-mail-{role}.service"))?;
-            require(
+            let unit = td_alloc::format_into(
+                &mut unit_name,
+                format_args!("td-mta-maint-mail-{role}.service"),
+            )?;
+            require_in(
+                admission,
                 names.split_ascii_whitespace().any(|v| v == unit),
                 "missing aggregate readiness dependency",
             )?;
@@ -181,10 +214,11 @@ fn qualify(host: &Host) -> R<()> {
 }
 
 pub(crate) fn prepare(host: &Host) -> R<()> {
+    let admission = &host.admission;
     let mut missing = Vec::new();
-    for file in settings(Path::new(UNIT_DIR))? {
+    for file in settings(admission, Path::new(UNIT_DIR))? {
         if !files::present(&file)? {
-            td_alloc::push(&mut missing, file)?;
+            td_alloc::push_in(admission, &mut missing, file)?;
         }
     }
     host.run(host.cmd("systemctl").arg("daemon-reload"))?;
@@ -192,20 +226,21 @@ pub(crate) fn prepare(host: &Host) -> R<()> {
         return qualify(host);
     }
     check_commands(
+        admission,
         &command_property(host, HEALTH, BUS_PATH)?,
         true,
         HEALTH_CHECKS,
     )?;
-    let mut created = td_alloc::with_capacity(missing.len())?;
+    let mut created = td_alloc::with_capacity_in(admission, missing.len())?;
     let result = files::install_tracking(host, &missing, |file| {
-        Ok(td_alloc::push(&mut created, file)?)
+        Ok(td_alloc::push_in(admission, &mut created, file)?)
     })
     .and_then(|()| host.run(host.cmd("systemctl").arg("daemon-reload")))
     .and_then(|()| qualify(host));
     if result.is_err() {
         let recovery = Host::default();
         recovery.recover();
-        files::rollback(created)?;
+        files::rollback(&recovery.admission, created)?;
         recovery.run(recovery.cmd("systemctl").arg("daemon-reload"))?;
     }
     result

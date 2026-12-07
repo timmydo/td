@@ -1,12 +1,13 @@
 //! Fixed systemd and sudoers settings, including their pre-Rust file format.
 use super::{Role, BASE, BIN, DB_GROUP, LEGACY, MAIL, NOTIFY, ROLES};
-use crate::common::{child, fmt, require, Host};
+use crate::common::{child_in, child_with_suffix, file_matches, require_in, Host};
 use crate::R;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use td_alloc::{push, push_str};
+use td_alloc::Alloc;
 
 const SYSTEMD: &str = "/etc/systemd/system";
 const SUDOERS: &str = "/etc/sudoers.d/td-mta-readiness";
@@ -24,100 +25,107 @@ pub(super) fn status_args(performance: bool) -> &'static [&'static str] {
     }
 }
 
-fn dropin(units: &Path, unit: &str) -> R<PathBuf> {
-    child(
-        units,
-        &fmt(format_args!("{unit}.d/95-td-mta-identity.conf"))?,
-    )
+fn dropin(admission: &Alloc, units: &Path, unit: &str) -> R<PathBuf> {
+    child_with_suffix(admission, units, unit, ".d/95-td-mta-identity.conf")
 }
 
 // A service daemon reaches PostgreSQL's shared socket through its group; a
 // readiness job never touches the database.
-fn service_settings(role: &Role, daemon: bool) -> R<String> {
+fn service_settings(admission: &Alloc, role: &Role, daemon: bool) -> R<String> {
     let user = role.user;
     let group = if daemon { DB_GROUP } else { "" };
-    let mut settings = fmt(format_args!("[Service]\nUser={user}\nGroup={user}\nSupplementaryGroups={group}\nUMask=0077\nNoNewPrivileges=yes\nAmbientCapabilities=\nCapabilityBoundingSet=\n"))?;
-    if daemon && role.low_port {
-        push_str(&mut settings,"CapabilityBoundingSet=CAP_NET_BIND_SERVICE\nAmbientCapabilities=CAP_NET_BIND_SERVICE\n")?;
-    }
-    push_str(&mut settings,"ProtectSystem=strict\nPrivateTmp=yes\nPrivateDevices=yes\nProtectHome=yes\nWorkingDirectory=/\nTemporaryFileSystem=/var/lib/td-mta:ro,mode=0755\nInaccessiblePaths=-/var/lib/td-mta-operator -/data/td-mta -/data/td-mta-physical-recovery\n")?;
-    if daemon {
-        push_str(
-            &mut settings,
-            &fmt(format_args!(
-                "BindPaths={BASE}/{}:{MAIL}\nReadWritePaths={MAIL}\n",
-                role.name
-            ))?,
-        )?;
+    let capabilities = if daemon && role.low_port {
+        "CapabilityBoundingSet=CAP_NET_BIND_SERVICE\nAmbientCapabilities=CAP_NET_BIND_SERVICE\n"
     } else {
-        push_str(
-            &mut settings,
-            &fmt(format_args!(
-                "BindReadOnlyPaths={BASE}/{}:{MAIL}\n",
-                role.name
-            ))?,
-        )?;
-    }
-    Ok(settings)
+        ""
+    };
+    let mount = if daemon {
+        "BindPaths"
+    } else {
+        "BindReadOnlyPaths"
+    };
+    let writable = if daemon {
+        format_args!("ReadWritePaths={MAIL}\n")
+    } else {
+        format_args!("")
+    };
+    let mut storage = [0; 1024];
+    let text = td_alloc::format_into(&mut storage, format_args!("[Service]\nUser={user}\nGroup={user}\nSupplementaryGroups={group}\nUMask=0077\nNoNewPrivileges=yes\nAmbientCapabilities=\nCapabilityBoundingSet=\n{capabilities}ProtectSystem=strict\nPrivateTmp=yes\nPrivateDevices=yes\nProtectHome=yes\nWorkingDirectory=/\nTemporaryFileSystem=/var/lib/td-mta:ro,mode=0755\nInaccessiblePaths=-/var/lib/td-mta-operator -/data/td-mta -/data/td-mta-physical-recovery\n{mount}={BASE}/{}:{MAIL}\n{writable}", role.name))?;
+    Ok(td_alloc::string_in(admission, text)?)
 }
 
-pub(super) fn settings(units: &Path, sudoers: &Path) -> R<Vec<Setting>> {
-    let mut settings = Vec::new();
+pub(super) fn settings(admission: &Alloc, units: &Path, sudoers: &Path) -> R<Vec<Setting>> {
+    let mut settings = td_alloc::with_capacity_in(admission, 2 * ROLES.len() + 3)?;
     let mut sudo = String::new();
     for role in ROLES {
-        push(
+        td_alloc::push_in(
+            admission,
             &mut settings,
             Setting {
-                path: dropin(units, role.unit)?,
-                text: service_settings(role, true)?,
+                path: dropin(admission, units, role.unit)?,
+                text: service_settings(admission, role, true)?,
                 mode: 0o644,
             },
         )?;
         if role.name == "acme" {
             continue;
         }
-        let unit = fmt(format_args!("td-mta-maint-mail-{}.service", role.name))?;
-        push(
+        let mut name = [0; 128];
+        let unit = td_alloc::format_into(
+            &mut name,
+            format_args!("td-mta-maint-mail-{}.service", role.name),
+        )?;
+        td_alloc::push_in(
+            admission,
             &mut settings,
             Setting {
-                path: dropin(units, &unit)?,
-                text: service_settings(role, false)?,
+                path: dropin(admission, units, unit)?,
+                text: service_settings(admission, role, false)?,
                 mode: 0o644,
             },
         )?;
         for performance in [false, true] {
-            push_str(
+            td_alloc::write_fmt_in(
+                admission,
                 &mut sudo,
-                &fmt(format_args!(
-                    "{LEGACY} ALL=({}) NOPASSWD: NOSETENV: {BIN}",
-                    role.user
-                ))?,
+                format_args!("{LEGACY} ALL=({}) NOPASSWD: NOSETENV: {BIN}", role.user),
             )?;
             for arg in status_args(performance) {
-                push_str(&mut sudo, " ")?;
-                push_str(&mut sudo, arg)?;
+                td_alloc::push_str_in(admission, &mut sudo, " ")?;
+                td_alloc::push_str_in(admission, &mut sudo, arg)?;
             }
-            push_str(
+            td_alloc::write_fmt_in(
+                admission,
                 &mut sudo,
-                &fmt(format_args!(" --runtime {}\n", role.runtime))?,
+                format_args!(" --runtime {}\n", role.runtime),
             )?;
         }
     }
-    push(
+    let path = std::ffi::OsString::from_vec(td_alloc::copy_vec(
+        admission,
+        sudoers.as_os_str().as_bytes(),
+    )?);
+    td_alloc::push_in(
+        admission,
         &mut settings,
         Setting {
-            path: PathBuf::from(sudoers),
+            path: path.into(),
             text: sudo,
             mode: 0o440,
         },
     )?;
     for job in ["monitor", "digest"] {
-        let unit = fmt(format_args!("td-mta-maint-notifications-{job}.service"))?;
-        let text = fmt(format_args!("[Service]\nUser={LEGACY}\nGroup={LEGACY}\nNoNewPrivileges=no\nExecStart=\nExecStart=:/opt/td-mta/bin/td-mta-operator install-td-mta --notifications-{job} --config-file {NOTIFY}/isolated.json\n"))?;
-        push(
+        let mut name = [0; 128];
+        let unit = td_alloc::format_into(
+            &mut name,
+            format_args!("td-mta-maint-notifications-{job}.service"),
+        )?;
+        let text = td_alloc::format_in(admission,format_args!("[Service]\nUser={LEGACY}\nGroup={LEGACY}\nNoNewPrivileges=no\nExecStart=\nExecStart=:/opt/td-mta/bin/td-mta-operator install-td-mta --notifications-{job} --config-file {NOTIFY}/isolated.json\n"))?;
+        td_alloc::push_in(
+            admission,
             &mut settings,
             Setting {
-                path: dropin(units, &unit)?,
+                path: dropin(admission, units, unit)?,
                 text,
                 mode: 0o644,
             },
@@ -126,8 +134,8 @@ pub(super) fn settings(units: &Path, sudoers: &Path) -> R<Vec<Setting>> {
     Ok(settings)
 }
 
-pub(crate) fn production() -> R<Vec<Setting>> {
-    settings(Path::new(SYSTEMD), Path::new(SUDOERS))
+pub(crate) fn production(admission: &Alloc) -> R<Vec<Setting>> {
+    settings(admission, Path::new(SYSTEMD), Path::new(SUDOERS))
 }
 
 // Check from the root down so no lookup traverses an unchecked parent.
@@ -187,19 +195,17 @@ pub(crate) fn present(file: &Setting) -> R<bool> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
         result => result?,
     };
-    require(
-        m.uid() == 0 && m.gid() == 0 && m.mode() & 0o7777 == file.mode && m.nlink() == 1,
-        "isolation setting metadata drift",
-    )?;
-    let mut bytes = td_alloc::with_capacity(file.text.len() + 1)?;
-    source
-        .take((file.text.len() + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    require(
-        bytes == file.text.as_bytes(),
-        "isolation setting content drift",
-    )?;
-    Ok(true)
+    if m.uid() != 0 || m.gid() != 0 || m.mode() & 0o7777 != file.mode || m.nlink() != 1 {
+        return Err("isolation setting metadata drift".into());
+    }
+    match file_matches(source, file.text.as_bytes(), file.text.len()) {
+        Ok(true) => Ok(true),
+        Ok(false) => Err("isolation setting content drift".into()),
+        Err(error) if error.kind() == ErrorKind::InvalidData => {
+            Err("isolation setting content drift".into())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn count_present(files: &[Setting]) -> R<usize> {
@@ -219,10 +225,9 @@ pub(crate) fn partial(files: &[Setting]) -> R<bool> {
 
 pub(crate) fn installed(files: &[Setting]) -> R<bool> {
     let count = count_present(files)?;
-    require(
-        count == 0 || count == files.len(),
-        "incomplete isolated service installation",
-    )?;
+    if count != 0 && count != files.len() {
+        return Err("incomplete isolated service installation".into());
+    }
     Ok(count == files.len())
 }
 
@@ -265,7 +270,7 @@ pub(crate) fn install_tracking<'a>(
         }
         safe_parents(&file.path)?;
         let temp = td_fs::TempDir::new_in(parent, ".td-mta-identity")?;
-        let staged = child(temp.path(), "setting")?;
+        let staged = child_in(&host.admission, temp.path(), "setting")?;
         let mut out = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -313,15 +318,16 @@ pub(crate) fn held(file: &Setting) -> R<Held> {
 
 /// Replaces `old`, which must be in place, with `new` at the same path in
 /// one rename, so the path always holds one of them.
-pub(crate) fn replace(old: &Setting, new: &Setting) -> R<()> {
-    require(
+pub(crate) fn replace(admission: &Alloc, old: &Setting, new: &Setting) -> R<()> {
+    require_in(
+        admission,
         old.path == new.path && present(old)?,
         "the setting to replace is not in place",
     )?;
     let parent = new.path.parent().ok_or("missing setting parent")?;
     safe_parents(&new.path)?;
     let temp = td_fs::TempDir::new_in(parent, ".td-mta-identity")?;
-    let staged = child(temp.path(), "setting")?;
+    let staged = child_in(admission, temp.path(), "setting")?;
     let mut out = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -335,11 +341,14 @@ pub(crate) fn replace(old: &Setting, new: &Setting) -> R<()> {
     Ok(())
 }
 
-pub(crate) fn rollback<'a>(files: impl IntoIterator<Item = &'a Setting>) -> R<()> {
+pub(crate) fn rollback<'a>(
+    admission: &Alloc,
+    files: impl IntoIterator<Item = &'a Setting>,
+) -> R<()> {
     let mut managed = Vec::new();
     for file in files {
         if present(file)? {
-            push(&mut managed, &file.path)?;
+            td_alloc::push_in(admission, &mut managed, &file.path)?;
         }
     }
     for file in managed.into_iter().rev() {

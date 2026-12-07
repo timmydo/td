@@ -14,14 +14,14 @@ use td_json::Json;
 
 #[test]
 fn service_units_and_sudoers_bind_only_their_named_role() {
-    let files = files::production().unwrap();
+    let files = crate::tests::admitted(files::production);
     let names: BTreeSet<_> = ROLES.iter().map(|r| role_user(r.name).unwrap()).collect();
     let connections: BTreeSet<_> = ROLES.iter().map(|r| connection(r.name).unwrap()).collect();
     assert_eq!((names.len(), connections.len()), (5, 5));
     assert_eq!(role("acme").unwrap().unit, "td-mta-acme-production.service");
     assert!(role("operator").is_err());
     assert_eq!(
-        backup_files().unwrap(),
+        crate::tests::admitted(backup_files).collect::<Vec<_>>(),
         files.iter().map(|f| f.path.as_path()).collect::<Vec<_>>()
     );
     for role in ROLES {
@@ -247,66 +247,71 @@ fn clock_transfer_carries_or_clears_evidence_and_refuses_linked_ancestors() {
 #[test]
 #[ignore = "requires root-owned fixture in /run"]
 fn unit_install_and_rollback_recover_partial_install_and_preserve_operator_files() {
-    let tmp = TempDir::new_in(Path::new("/run"), "isolation-settings").unwrap();
-    let list = files::settings(tmp.path(), &tmp.path().join("sudoers")).unwrap();
-    let host = Host::default();
-    let readiness = crate::readiness::settings(tmp.path()).unwrap();
-    // Adopt an existing installation with just the three original jobs.
-    files::install(&host, &readiness[..3]).unwrap();
-    let existing = fs::metadata(&readiness[0].path).unwrap().ino();
-    let mut added = Vec::new();
-    files::install_tracking(&host, &readiness, |file| {
-        added.push(file);
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(added.len(), 2);
-    files::rollback(added).unwrap();
-    assert!(readiness[..3]
-        .iter()
-        .all(|file| files::present(file).unwrap()));
-    assert!(readiness[3..]
-        .iter()
-        .all(|file| !files::present(file).unwrap()));
-    files::install(&host, &readiness).unwrap();
-    files::install(&host, &readiness).unwrap();
-    assert_eq!(existing, fs::metadata(&readiness[0].path).unwrap().ino());
-    assert!(files::installed(&readiness).unwrap());
-    files::install(&host, &list[..1]).unwrap();
-    assert!(files::installed(&list)
-        .unwrap_err()
-        .to_string()
-        .contains("incomplete"));
-    let install = || files::install(&host, &list);
-    install().unwrap();
-    install().unwrap();
-    assert!(files::installed(&list).unwrap());
-    let unit = &list[0];
-    // An interruption immediately after publication can leave the staging
-    // directory in place. The published inode must already have one link.
-    let staged_tree = TempDir::new_in(unit.path.parent().unwrap(), ".td-mta-identity").unwrap();
-    let staged = staged_tree.path().join("setting");
-    fs::rename(&unit.path, &staged).unwrap();
-    files::publish(&host, &staged, &unit.path).unwrap();
-    assert_eq!(fs::metadata(&unit.path).unwrap().nlink(), 1);
-    assert!(files::installed(&list).unwrap());
-    // A conflicting entry that appears after verification must survive.
-    fs::write(&staged, "replacement").unwrap();
-    assert!(files::publish(&host, &staged, &unit.path).is_err());
-    assert_eq!(fs::read_to_string(&unit.path).unwrap(), unit.text);
-    let foreign = unit.path.with_file_name("10-operator.conf");
-    fs::write(&foreign, b"[Service]\nPrivateTmp=yes\n").unwrap();
-    fs::write(&unit.path, "drift").unwrap();
-    assert!(install().is_err());
-    assert!(files::rollback(&list).is_err());
-    fs::write(&unit.path, &unit.text).unwrap();
-    files::rollback(&list).unwrap();
-    files::rollback(&list).unwrap();
-    assert!(!files::installed(&list).unwrap());
-    assert!(files::installed(&readiness).unwrap());
-    symlink(&foreign, &unit.path).unwrap();
-    assert!(install().is_err());
-    assert_eq!(fs::read(&foreign).unwrap(), b"[Service]\nPrivateTmp=yes\n");
+    td_alloc::with_reservation_limit(0, || {
+        let tmp = TempDir::new_in(Path::new("/run"), "isolation-settings").unwrap();
+        let host = Host::default();
+        let list =
+            files::settings(&host.admission, tmp.path(), &tmp.path().join("sudoers")).unwrap();
+        let readiness = crate::readiness::settings(&host.admission, tmp.path()).unwrap();
+        // Adopt an existing installation with just the three original jobs.
+        files::install(&host, &readiness[..3]).unwrap();
+        let existing = fs::metadata(&readiness[0].path).unwrap().ino();
+        let mut added = Vec::new();
+        files::install_tracking(&host, &readiness, |file| {
+            added.push(file);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(added.len(), 2);
+        assert!(files::rollback(&td_alloc::Alloc::new(0), added.iter().copied()).is_err());
+        assert!(files::installed(&readiness).unwrap());
+        files::rollback(&host.admission, added).unwrap();
+        assert!(readiness[..3]
+            .iter()
+            .all(|file| files::present(file).unwrap()));
+        assert!(readiness[3..]
+            .iter()
+            .all(|file| !files::present(file).unwrap()));
+        files::install(&host, &readiness).unwrap();
+        files::install(&host, &readiness).unwrap();
+        assert_eq!(existing, fs::metadata(&readiness[0].path).unwrap().ino());
+        assert!(files::installed(&readiness).unwrap());
+        files::install(&host, &list[..1]).unwrap();
+        assert!(files::installed(&list)
+            .unwrap_err()
+            .to_string()
+            .contains("incomplete"));
+        let install = || files::install(&host, &list);
+        install().unwrap();
+        install().unwrap();
+        assert!(files::installed(&list).unwrap());
+        let unit = &list[0];
+        // An interruption immediately after publication can leave the staging
+        // directory in place. The published inode must already have one link.
+        let staged_tree = TempDir::new_in(unit.path.parent().unwrap(), ".td-mta-identity").unwrap();
+        let staged = staged_tree.path().join("setting");
+        fs::rename(&unit.path, &staged).unwrap();
+        files::publish(&host, &staged, &unit.path).unwrap();
+        assert_eq!(fs::metadata(&unit.path).unwrap().nlink(), 1);
+        assert!(files::installed(&list).unwrap());
+        // A conflicting entry that appears after verification must survive.
+        fs::write(&staged, "replacement").unwrap();
+        assert!(files::publish(&host, &staged, &unit.path).is_err());
+        assert_eq!(fs::read_to_string(&unit.path).unwrap(), unit.text);
+        let foreign = unit.path.with_file_name("10-operator.conf");
+        fs::write(&foreign, b"[Service]\nPrivateTmp=yes\n").unwrap();
+        fs::write(&unit.path, "drift").unwrap();
+        assert!(install().is_err());
+        assert!(files::rollback(&host.admission, &list).is_err());
+        fs::write(&unit.path, &unit.text).unwrap();
+        files::rollback(&host.admission, &list).unwrap();
+        files::rollback(&host.admission, &list).unwrap();
+        assert!(!files::installed(&list).unwrap());
+        assert!(files::installed(&readiness).unwrap());
+        symlink(&foreign, &unit.path).unwrap();
+        assert!(install().is_err());
+        assert_eq!(fs::read(&foreign).unwrap(), b"[Service]\nPrivateTmp=yes\n");
+    });
 }
 
 #[test]
