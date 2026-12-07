@@ -427,7 +427,11 @@ fn application_account(uid: u32, name: &str, policy: &crate::app_policy::Policy)
     ))
 }
 
-pub(crate) fn resolve<I>(name: &str, arguments: I) -> io::Result<LaunchPlan>
+pub(crate) fn resolve<I>(
+    admission: &impl crate::allocation::Reservations,
+    name: &str,
+    arguments: I,
+) -> io::Result<LaunchPlan>
 where
     I: Iterator<Item = OsString>,
 {
@@ -439,6 +443,7 @@ where
         identity.0
     )));
     resolve_with_config(
+        admission,
         name,
         arguments,
         identity,
@@ -479,6 +484,7 @@ pub(crate) fn is_host_argument(argument: &OsStr) -> bool {
 }
 
 pub(crate) fn resolve_host<I>(
+    admission: &impl crate::allocation::Reservations,
     config_path: &OsStr,
     name: &OsStr,
     arguments: I,
@@ -492,10 +498,11 @@ where
     let outside = effective_identity()?;
     let inside = (APPLICATION_UID, APPLICATION_GID);
     let config = host_config(Path::new(config_path), outside)?;
-    resolve_with_config(name, arguments, outside, inside, config)
+    resolve_with_config(admission, name, arguments, outside, inside, config)
 }
 
 fn resolve_with_config<I>(
+    admission: &impl crate::allocation::Reservations,
     name: &str,
     arguments: I,
     outside_identity: (u32, u32),
@@ -512,7 +519,7 @@ where
             "td-jail requires the nonzero application identity",
         ));
     }
-    let arguments = collect_arguments(arguments)?;
+    let arguments = collect_arguments(admission, arguments)?;
     let (package, spec) = read_application_spec(name, &config)?;
 
     let (package_files, runtime_files, generation) =
@@ -1086,7 +1093,10 @@ fn read_application_spec(name: &str, config: &ProductConfig) -> io::Result<(Path
     Ok((package, spec))
 }
 
-pub(crate) fn collect_arguments<I>(arguments: I) -> io::Result<Vec<OsString>>
+pub(crate) fn collect_arguments<I>(
+    admission: &impl crate::allocation::Reservations,
+    arguments: I,
+) -> io::Result<Vec<OsString>>
 where
     I: Iterator<Item = OsString>,
 {
@@ -1094,24 +1104,35 @@ where
     let mut bytes = 0usize;
     for argument in arguments {
         if out.len() >= MAX_APPLICATION_ARGUMENTS {
-            return Err(invalid(format!(
-                "application invocation exceeds {MAX_APPLICATION_ARGUMENTS} arguments"
-            )));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "application invocation exceeds 256 arguments",
+            ));
         }
         let raw = argument.as_bytes();
         if raw.contains(&0) {
-            return Err(invalid("application argument contains NUL"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "application argument contains NUL",
+            ));
         }
         bytes = bytes
             .checked_add(raw.len())
             .and_then(|value| value.checked_add(1))
-            .ok_or_else(|| invalid("application argument size overflow"))?;
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "application argument size overflow",
+                )
+            })?;
         if bytes > MAX_APPLICATION_ARGUMENT_BYTES {
-            return Err(invalid(format!(
-                "application arguments exceed {MAX_APPLICATION_ARGUMENT_BYTES} bytes"
-            )));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "application arguments exceed 65536 bytes",
+            ));
         }
-        out.push(argument);
+        crate::allocation::push_in(admission, &mut out, argument)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
     }
     Ok(out)
 }
@@ -5365,14 +5386,42 @@ mod tests {
     #[test]
     fn arguments_are_bounded_without_requiring_utf8() {
         assert_eq!(
-            collect_arguments([OsString::from("--flag")].into_iter())
-                .unwrap()
-                .len(),
+            collect_arguments(
+                &crate::allocation::Alloc::UNLIMITED,
+                [OsString::from("--flag")].into_iter()
+            )
+            .unwrap()
+            .len(),
             1
         );
+        for limit in 0..=2 {
+            let result = crate::allocation::with_reservation_limit(0, || {
+                collect_arguments(
+                    &crate::allocation::Alloc::new(limit),
+                    (0..5).map(|_| OsString::from("x")),
+                )
+            });
+            if limit < 2 {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::OutOfMemory);
+            } else {
+                assert_eq!(result.unwrap().len(), 5);
+            }
+        }
+        for bad in [
+            OsString::from("a\0b"),
+            OsString::from("x".repeat(MAX_APPLICATION_ARGUMENT_BYTES)),
+        ] {
+            assert_eq!(
+                collect_arguments(&crate::allocation::Alloc::new(0), [bad].into_iter())
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
         let many = (0..=MAX_APPLICATION_ARGUMENTS).map(|_| OsString::from("x"));
-        assert!(collect_arguments(many).is_err());
+        assert!(collect_arguments(&crate::allocation::Alloc::UNLIMITED, many).is_err());
         assert!(collect_arguments(
+            &crate::allocation::Alloc::UNLIMITED,
             [OsString::from("x".repeat(MAX_APPLICATION_ARGUMENT_BYTES))].into_iter()
         )
         .is_err());

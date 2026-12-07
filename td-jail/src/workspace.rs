@@ -880,7 +880,7 @@ where
         Ok(resolved) if resolved != real_home => vec![real_home, resolved],
         _ => vec![real_home],
     };
-    let arguments = authority::collect_arguments(arguments)?;
+    let arguments = authority::collect_arguments(admission, arguments)?;
     let mut plan = admit(
         admission,
         spec,

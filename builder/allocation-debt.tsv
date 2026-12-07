@@ -2014,8 +2014,8 @@ td-install/src/timezones.rs	allocation-macro	11
 td-install/src/timezones.rs	unchecked-growth-or-clone	5
 td-jail/src/authority.rs	allocating-constructor	1
 td-jail/src/authority.rs	allocating-conversion	72
-td-jail/src/authority.rs	allocation-macro	131
-td-jail/src/authority.rs	unchecked-growth-or-clone	43
+td-jail/src/authority.rs	allocation-macro	129
+td-jail/src/authority.rs	unchecked-growth-or-clone	42
 td-jail/src/bus.rs	allocating-conversion	8
 td-jail/src/bus.rs	allocation-macro	20
 td-jail/src/bus.rs	heap-owner	1
@@ -2036,11 +2036,11 @@ td-jail/src/seccomp.rs	allocating-conversion	1
 td-jail/src/seccomp.rs	allocation-macro	13
 td-jail/src/seccomp.rs	unchecked-growth-or-clone	5
 td-jail/src/sys.rs	allocation-macro	4
-td-jail/src/transition.rs	allocating-constructor	10
-td-jail/src/transition.rs	allocating-conversion	114
-td-jail/src/transition.rs	allocation-macro	369
+td-jail/src/transition.rs	allocating-constructor	2
+td-jail/src/transition.rs	allocating-conversion	87
+td-jail/src/transition.rs	allocation-macro	368
 td-jail/src/transition.rs	heap-owner	3
-td-jail/src/transition.rs	unchecked-growth-or-clone	123
+td-jail/src/transition.rs	unchecked-growth-or-clone	69
 td-jail/src/workspace.rs	allocating-conversion	17
 td-jail/src/workspace.rs	allocation-macro	26
 td-jail/src/workspace.rs	unchecked-growth-or-clone	18

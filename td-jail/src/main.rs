@@ -149,14 +149,15 @@ fn run() -> std::io::Result<()> {
         }
         return transition::spawn_application_session(argv0, arguments);
     }
-    match transition::parse_mode(arguments)? {
+    let admission = allocation::Alloc::UNLIMITED;
+    match transition::parse_mode(&admission, arguments)? {
         transition::Mode::ApplicationSession {
             parent,
             argv0,
             arguments,
         } => {
             transition::contain_application_session(parent)?;
-            launch_selected_application(argv0, arguments.into_iter())
+            launch_selected_application(argv0, arguments.into_iter(), &admission)
         }
         transition::Mode::Probe => transition::probe_transition(),
         transition::Mode::ResourceProbe { application } => {
@@ -203,35 +204,38 @@ fn run() -> std::io::Result<()> {
     }
 }
 
-fn launch_selected_application<I>(argv0: std::ffi::OsString, arguments: I) -> std::io::Result<()>
+fn launch_selected_application<I>(
+    argv0: std::ffi::OsString,
+    arguments: I,
+    admission: &allocation::Alloc,
+) -> std::io::Result<()>
 where
     I: Iterator<Item = std::ffi::OsString>,
 {
     let name = authority::application_name(&argv0)?;
     let mut arguments = arguments.peekable();
     match application_launch_kind(name, arguments.peek()) {
-        Some(ApplicationLaunchKind::Product) => {
-            transition::launch_application(authority::resolve(name, arguments)?)
-        }
+        Some(ApplicationLaunchKind::Product) => transition::launch_application(
+            admission,
+            authority::resolve(admission, name, arguments)?,
+        ),
         Some(ApplicationLaunchKind::Host) => {
             drop(arguments.next());
             let config = arguments.next().ok_or_else(host_usage_error)?;
             let application = arguments.next().ok_or_else(host_usage_error)?;
-            transition::launch_application(authority::resolve_host(
-                &config,
-                &application,
-                arguments,
-            )?)
+            transition::launch_application(
+                admission,
+                authority::resolve_host(admission, &config, &application, arguments)?,
+            )
         }
         Some(ApplicationLaunchKind::Workspace) => {
             drop(arguments.next());
             // The launcher's pid, which the outer process was tied to.
             drop(arguments.next());
             let spec = arguments.next().ok_or_else(host_usage_error)?;
-            let admission = allocation::Alloc::UNLIMITED;
             transition::launch_workspace(
-                &admission,
-                workspace::resolve(&admission, &spec, arguments)?,
+                admission,
+                workspace::resolve(admission, &spec, arguments)?,
             )
         }
         None => Err(host_usage_error()),

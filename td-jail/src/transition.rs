@@ -601,7 +601,10 @@ pub struct Stage2Filesystem {
     source_kind: FilesystemSourceKind,
 }
 
-pub fn parse_mode<I>(mut args: I) -> io::Result<Mode>
+pub fn parse_mode<I>(
+    admission: &impl crate::allocation::Reservations,
+    mut args: I,
+) -> io::Result<Mode>
 where
     I: Iterator<Item = OsString>,
 {
@@ -722,10 +725,15 @@ where
     if mode == APPLICATION_SESSION_ARG {
         let parent = parse_positive_pid(args.next())?;
         let argv0 = args.next().ok_or_else(usage_error)?;
+        let mut arguments = Vec::new();
+        for arg in args {
+            crate::allocation::push_in(admission, &mut arguments, arg)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        }
         return Ok(Mode::ApplicationSession {
             parent,
             argv0,
-            arguments: args.collect(),
+            arguments,
         });
     }
     if mode == CGROUP_CLEANUP_ARG {
@@ -758,7 +766,7 @@ where
         let gid = parse_id(args.next(), "gid")?;
         let outside_uid = parse_id(args.next(), "outside uid")?;
         let outside_gid = parse_id(args.next(), "outside gid")?;
-        let action = parse_stage2_action(&mut args, uid)?;
+        let action = parse_stage2_action(admission, &mut args, uid)?;
         return Ok(Mode::Stage2 {
             token: decode_token(&encoded)?,
             identity: Identity { uid, gid },
@@ -824,7 +832,11 @@ where
     Err(usage_error())
 }
 
-fn parse_stage2_action<I>(args: &mut I, uid: u32) -> io::Result<Stage2Action>
+fn parse_stage2_action<I>(
+    admission: &impl crate::allocation::Reservations,
+    args: &mut I,
+    uid: u32,
+) -> io::Result<Stage2Action>
 where
     I: Iterator<Item = OsString>,
 {
@@ -848,7 +860,8 @@ where
         return Ok(Stage2Action::KillHold { cgroup_membership });
     }
     if action == STAGE2_WORKSPACE_ARG {
-        return parse_stage2_workspace(args).map(|plan| Stage2Action::Workspace(Box::new(plan)));
+        return parse_stage2_workspace(admission, args)
+            .map(|plan| Stage2Action::Workspace(Box::new(plan)));
     }
     if action == STAGE2_LAUNCH_ARG {
         let entry = args
@@ -981,7 +994,8 @@ where
         if count > max_entries {
             return Err(usage_error());
         }
-        let mut environment = Vec::with_capacity(count);
+        let mut environment = crate::allocation::with_capacity_in(admission, count)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
         for _ in 0..count {
             let key = args.next().ok_or_else(usage_error)?;
             let value = args.next().ok_or_else(usage_error)?;
@@ -1005,8 +1019,8 @@ where
         if filesystem_count > crate::permissions::MAX_FILESYSTEM_ENTRIES {
             return Err(usage_error());
         }
-        let mut filesystems = Vec::with_capacity(filesystem_count);
-        let mut previous: Option<PathBuf> = None;
+        let mut filesystems = crate::allocation::with_capacity_in(admission, filesystem_count)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
         for _ in 0..filesystem_count {
             let target = args
                 .next()
@@ -1015,7 +1029,10 @@ where
                 .map_err(|_| usage_error())?;
             let target = PathBuf::from(target);
             authority::validate_filesystem_target(&target)?;
-            if previous.as_ref().is_some_and(|prior| prior >= &target) {
+            if filesystems
+                .last()
+                .is_some_and(|prior: &Stage2Filesystem| prior.target >= target)
+            {
                 return Err(usage_error());
             }
             if filesystems
@@ -1032,7 +1049,6 @@ where
                 Some("rw-file") => (false, FilesystemSourceKind::File),
                 _ => return Err(usage_error()),
             };
-            previous = Some(target.clone());
             filesystems.push(Stage2Filesystem {
                 target,
                 read_only,
@@ -1081,7 +1097,7 @@ where
                 })
                 .filter(|index| security_keys.last().is_none_or(|last| last < index))
                 .ok_or_else(usage_error)?;
-            crate::allocation::push(&mut security_keys, index)
+            crate::allocation::push_in(admission, &mut security_keys, index)
                 .map_err(|_| io::ErrorKind::OutOfMemory)?;
             delimiter = args.next();
         }
@@ -1105,7 +1121,7 @@ where
             filesystems,
             resources,
             cgroup_membership,
-            arguments: authority::collect_arguments(args)?,
+            arguments: authority::collect_arguments(admission, args)?,
         })));
     }
     Err(usage_error())
@@ -1157,129 +1173,186 @@ fn parse_positive_pid(value: Option<OsString>) -> io::Result<u32> {
     Ok(pid)
 }
 
+struct LaunchArguments {
+    bytes: Vec<u8>,
+    lengths: Vec<usize>,
+}
+
+impl LaunchArguments {
+    fn iter(&self) -> impl Iterator<Item = &OsStr> {
+        use std::os::unix::ffi::OsStrExt;
+        self.lengths
+            .iter()
+            .scan(self.bytes.as_slice(), |remaining, &len| {
+                let (word, rest) = remaining.split_at_checked(len)?;
+                *remaining = rest;
+                Some(OsStr::from_bytes(word))
+            })
+    }
+}
+
+struct LaunchWords<'a, R> {
+    admission: &'a R,
+    arguments: LaunchArguments,
+}
+
+impl<'a, R: crate::allocation::Reservations> LaunchWords<'a, R> {
+    fn new(admission: &'a R, capacity: usize) -> io::Result<Self> {
+        let lengths = crate::allocation::with_capacity_in(admission, capacity)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        Ok(Self {
+            admission,
+            arguments: LaunchArguments {
+                lengths,
+                bytes: Vec::new(),
+            },
+        })
+    }
+
+    fn header(
+        &mut self,
+        token: &[u8; TOKEN_LEN],
+        identity_map: LaunchIdentityMap,
+    ) -> io::Result<()> {
+        self.word(STAGE2_ARG)?;
+        let mut hex = [0; TOKEN_LEN * 2];
+        for (slot, digit) in hex.iter_mut().zip(token_digits(token)) {
+            *slot = digit as u8;
+        }
+        self.word(std::str::from_utf8(&hex).map_err(|_| io::ErrorKind::InvalidData)?)?;
+        for id in [
+            identity_map.inside.uid,
+            identity_map.inside.gid,
+            identity_map.outside.uid,
+            identity_map.outside.gid,
+        ] {
+            self.number(id)?;
+        }
+        Ok(())
+    }
+
+    fn word(&mut self, value: impl AsRef<OsStr>) -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = value.as_ref().as_bytes();
+        crate::allocation::extend_from_slice_in(self.admission, &mut self.arguments.bytes, bytes)
+            .and_then(|()| {
+                crate::allocation::push_in(self.admission, &mut self.arguments.lengths, bytes.len())
+            })
+            .map_err(|_| io::ErrorKind::OutOfMemory.into())
+    }
+
+    fn number(&mut self, value: impl std::fmt::Display) -> io::Result<()> {
+        let mut digits = [0; 20];
+        self.word(
+            crate::allocation::format_into(&mut digits, format_args!("{value}"))
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        )
+    }
+
+    fn presence(&mut self, field: &str, present: bool) -> io::Result<()> {
+        self.word(field)?;
+        self.word(if present { "present" } else { "absent" })
+    }
+}
+
+struct Stage2Invocation<'a> {
+    entry: &'a str,
+    environment: &'a [(OsString, OsString)],
+    arguments: &'a [OsString],
+}
+
 fn stage2_launch_arguments(
+    admission: &impl crate::allocation::Reservations,
     token: &[u8; TOKEN_LEN],
     identity_map: LaunchIdentityMap,
-    entry: &str,
-    environment: &[(OsString, OsString)],
+    invocation: Stage2Invocation<'_>,
     mounts: Stage2MountBinding<'_>,
     resources: Stage2ResourceBinding<'_>,
-    arguments: &[OsString],
-) -> io::Result<Vec<OsString>> {
-    let mut stage2 = Vec::with_capacity(
-        26usize
-            .saturating_add(environment.len().saturating_mul(2))
-            .saturating_add(mounts.filesystems.len().saturating_mul(2))
-            .saturating_add(mounts.security_keys.len().saturating_mul(2))
-            .saturating_add(arguments.len()),
-    );
-    stage2.extend([
-        OsString::from(STAGE2_ARG),
-        OsString::from(encode_token(token)),
-        OsString::from(identity_map.inside.uid.to_string()),
-        OsString::from(identity_map.inside.gid.to_string()),
-        OsString::from(identity_map.outside.uid.to_string()),
-        OsString::from(identity_map.outside.gid.to_string()),
-        OsString::from(STAGE2_LAUNCH_ARG),
-        OsString::from(entry),
-        OsString::from(STAGE2_RESOLV_CONF_ARG),
-        OsString::from(if mounts.resolv_conf {
-            "present"
-        } else {
-            "absent"
-        }),
-        OsString::from(STAGE2_MACHINE_ID_ARG),
-        OsString::from(mounts.machine_id),
-        OsString::from(STAGE2_TIMEZONE_ARG),
-        OsString::from(mounts.timezone.unwrap_or(NO_TIMEZONE)),
-        OsString::from(STAGE2_FIREFOX_AUTOTEST_POLICY_ARG),
-        OsString::from(if mounts.firefox_autotest_policy {
-            "present"
-        } else {
-            "absent"
-        }),
-        OsString::from(STAGE2_FIREFOX_SECCOMP_PROBE_ARG),
-        OsString::from(if mounts.firefox_seccomp_probe {
-            "present"
-        } else {
-            "absent"
-        }),
-        OsString::from(STAGE2_APPLICATION_FILTER_ARG),
-        OsString::from(mounts.application_filter.wire()),
-        OsString::from(STAGE2_FETCH_SOCKET_ARG),
-        OsString::from(if mounts.fetch_socket {
-            "present"
-        } else {
-            "absent"
-        }),
-    ]);
-    stage2.extend([
-        OsString::from(STAGE2_RUNTIME_ALIASES_ARG),
-        OsString::from(if mounts.runtime_aliases {
-            "present"
-        } else {
-            "absent"
-        }),
-    ]);
-    stage2.push(OsString::from(STAGE2_LOADER_LIBRARY_PATH_ARG));
-    match mounts.loader_library_path {
-        Some(value) => {
-            stage2.push(OsString::from("present"));
-            stage2.push(OsString::from(value));
-        }
-        None => stage2.push(OsString::from("absent")),
+) -> io::Result<LaunchArguments> {
+    let Stage2Invocation {
+        entry,
+        environment,
+        arguments,
+    } = invocation;
+    // Up to 44 fixed words when both optional paths are present.
+    let capacity = 44usize
+        .saturating_add(environment.len().saturating_mul(2))
+        .saturating_add(mounts.filesystems.len().saturating_mul(2))
+        .saturating_add(mounts.security_keys.len().saturating_mul(2))
+        .saturating_add(arguments.len());
+    let mut out = LaunchWords::new(admission, capacity)?;
+    out.header(token, identity_map)?;
+    out.word(STAGE2_LAUNCH_ARG)?;
+    out.word(entry)?;
+    out.presence(STAGE2_RESOLV_CONF_ARG, mounts.resolv_conf)?;
+    for value in [
+        STAGE2_MACHINE_ID_ARG,
+        mounts.machine_id,
+        STAGE2_TIMEZONE_ARG,
+        mounts.timezone.unwrap_or(NO_TIMEZONE),
+    ] {
+        out.word(value)?;
     }
-    stage2.extend([
-        OsString::from(STAGE2_TERMINAL_ARG),
-        OsString::from(if mounts.terminal { "present" } else { "absent" }),
-    ]);
-    stage2.push(OsString::from(STAGE2_WORKING_DIRECTORY_ARG));
-    match mounts.working_directory {
-        Some(value) => {
-            stage2.push(OsString::from("present"));
-            stage2.push(value.as_os_str().to_os_string());
-        }
-        None => stage2.push(OsString::from("absent")),
+    out.presence(
+        STAGE2_FIREFOX_AUTOTEST_POLICY_ARG,
+        mounts.firefox_autotest_policy,
+    )?;
+    out.presence(
+        STAGE2_FIREFOX_SECCOMP_PROBE_ARG,
+        mounts.firefox_seccomp_probe,
+    )?;
+    out.word(STAGE2_APPLICATION_FILTER_ARG)?;
+    out.word(mounts.application_filter.wire())?;
+    out.presence(STAGE2_FETCH_SOCKET_ARG, mounts.fetch_socket)?;
+    out.presence(STAGE2_RUNTIME_ALIASES_ARG, mounts.runtime_aliases)?;
+    out.presence(
+        STAGE2_LOADER_LIBRARY_PATH_ARG,
+        mounts.loader_library_path.is_some(),
+    )?;
+    if let Some(value) = mounts.loader_library_path {
+        out.word(value)?;
     }
-    stage2.extend([
-        OsString::from(STAGE2_ENVIRONMENT_ARG),
-        OsString::from(environment.len().to_string()),
-    ]);
-    stage2.extend(
-        environment
-            .iter()
-            .flat_map(|(key, value)| [key.clone(), value.clone()]),
-    );
-    stage2.push(OsString::from(STAGE2_FILESYSTEMS_ARG));
-    stage2.push(OsString::from(mounts.filesystems.len().to_string()));
-    for filesystem in mounts.filesystems {
-        stage2.push(filesystem.target.as_os_str().to_os_string());
-        let mode = match (filesystem.read_only, filesystem.source_kind) {
+    out.presence(STAGE2_TERMINAL_ARG, mounts.terminal)?;
+    out.presence(
+        STAGE2_WORKING_DIRECTORY_ARG,
+        mounts.working_directory.is_some(),
+    )?;
+    if let Some(path) = mounts.working_directory {
+        out.word(path)?;
+    }
+    out.word(STAGE2_ENVIRONMENT_ARG)?;
+    out.number(environment.len())?;
+    for (key, value) in environment {
+        out.word(key)?;
+        out.word(value)?;
+    }
+    out.word(STAGE2_FILESYSTEMS_ARG)?;
+    out.number(mounts.filesystems.len())?;
+    for grant in mounts.filesystems {
+        out.word(&grant.target)?;
+        out.word(match (grant.read_only, grant.source_kind) {
             (true, FilesystemSourceKind::Directory) => "ro-dir",
             (false, FilesystemSourceKind::Directory) => "rw-dir",
             (true, FilesystemSourceKind::File) => "ro-file",
             (false, FilesystemSourceKind::File) => "rw-file",
-        };
-        stage2.push(OsString::from(mode));
+        })?;
     }
-    stage2.extend([
-        OsString::from(STAGE2_RESOURCES_ARG),
-        OsString::from(resources.limits.memory_high_bytes.to_string()),
-        OsString::from(resources.limits.memory_max_bytes.to_string()),
-        OsString::from(resources.limits.pids_max.to_string()),
-        OsString::from(resources.limits.cpu_quota_usec.to_string()),
-        OsString::from(resources.limits.cpu_period_usec.to_string()),
-        OsString::from(resources.membership),
-    ]);
+    out.word(STAGE2_RESOURCES_ARG)?;
+    out.number(resources.limits.memory_high_bytes)?;
+    out.number(resources.limits.memory_max_bytes)?;
+    out.number(resources.limits.pids_max)?;
+    out.number(resources.limits.cpu_quota_usec)?;
+    out.number(resources.limits.cpu_period_usec)?;
+    out.word(resources.membership)?;
     for key in mounts.security_keys {
-        stage2.extend([
-            OsString::from("--security-key"),
-            OsString::from(crate::text(format_args!("{}", key.index))?),
-        ]);
+        out.word("--security-key")?;
+        out.number(key.index)?;
     }
-    stage2.push(OsString::from(STAGE2_ARGUMENTS_ARG));
-    stage2.extend(arguments.iter().cloned());
-    Ok(stage2)
+    out.word(STAGE2_ARGUMENTS_ARG)?;
+    for argument in arguments {
+        out.word(argument)?;
+    }
+    Ok(out.arguments)
 }
 
 fn parse_count(value: Option<OsString>, name: &str) -> io::Result<usize> {
@@ -1457,11 +1530,14 @@ fn instance_name(application: &str) -> io::Result<String> {
 
 fn encode_token(token: &[u8; TOKEN_LEN]) -> String {
     let mut encoded = String::with_capacity(TOKEN_LEN * 2);
-    for byte in token {
-        encoded.push(encode_nibble(byte >> 4));
-        encoded.push(encode_nibble(byte & 0x0f));
-    }
+    encoded.extend(token_digits(token));
     encoded
+}
+
+fn token_digits(token: &[u8; TOKEN_LEN]) -> impl Iterator<Item = char> + '_ {
+    token
+        .iter()
+        .flat_map(|byte| [encode_nibble(byte >> 4), encode_nibble(byte & 0x0f)])
 }
 
 fn encode_nibble(nibble: u8) -> char {
@@ -2478,18 +2554,29 @@ struct SecurityKey {
 }
 
 impl SecurityKey {
-    fn acquire(plan: &LaunchPlan) -> io::Result<Vec<Self>> {
-        let mut keys = Vec::new();
+    fn acquire(
+        admission: &impl crate::allocation::Reservations,
+        plan: &LaunchPlan,
+    ) -> io::Result<Vec<Self>> {
         if plan.host_mode
             || plan.name != "firefox"
             || plan.entry != "/app/bin/firefox"
             || plan.outside_gid != crate::hid_descriptor::FIREFOX_KEY_GROUP
         {
-            return Ok(keys);
+            return Ok(Vec::new());
         }
+        Self::available(admission, Self::open)
+    }
+
+    fn available(
+        admission: &impl crate::allocation::Reservations,
+        mut open: impl FnMut(u8) -> io::Result<Option<Self>>,
+    ) -> io::Result<Vec<Self>> {
+        let mut keys = Vec::new();
         for index in 0..=u8::MAX {
-            if let Some(key) = Self::open(index)? {
-                crate::allocation::push(&mut keys, key).map_err(|_| io::ErrorKind::OutOfMemory)?;
+            if let Some(key) = open(index)? {
+                crate::allocation::push_in(admission, &mut keys, key)
+                    .map_err(|_| io::ErrorKind::OutOfMemory)?;
             }
         }
         Ok(keys)
@@ -2511,24 +2598,33 @@ impl SecurityKey {
         }))
     }
 
-    fn mount(&self) -> io::Result<()> {
-        let name = crate::text(format_args!("hidraw{}", self.index))?;
-        let node = crate::text(format_args!("{NEW_ROOT}/dev/{name}"))?;
+    fn mount(&self, admission: &impl crate::allocation::Reservations) -> io::Result<()> {
+        let name = crate::text_in(admission, format_args!("hidraw{}", self.index))?;
+        let node = crate::text_in(admission, format_args!("{NEW_ROOT}/dev/{name}"))?;
         fs::File::create_new(&node)?;
         // Bind through this namespace's devtmpfs and sysfs mounts. A proc
         // descriptor link may still refer to the original mount namespace.
-        mount_bind_read_only(&crate::text(format_args!("/dev/{name}"))?, &node)?;
+        mount_bind_read_only(
+            &crate::text_in(admission, format_args!("/dev/{name}"))?,
+            &node,
+        )?;
         Self::require_pinned_bind(&self.node, &node)?;
         let syspath = self
             .syspath
             .to_str()
             .ok_or_else(|| io::Error::other("invalid HID sysfs path"))?;
-        let leaf = crate::text(format_args!("{NEW_ROOT}{syspath}"))?;
+        let leaf = crate::text_in(admission, format_args!("{NEW_ROOT}{syspath}"))?;
         fs::create_dir_all(&leaf)?;
-        let class = crate::text(format_args!("{NEW_ROOT}/sys/class/hidraw"))?;
+        let class = crate::text_in(admission, format_args!("{NEW_ROOT}/sys/class/hidraw"))?;
         fs::create_dir_all(&class)?;
-        fs::create_dir_all(crate::text(format_args!("{NEW_ROOT}/sys/bus"))?)?;
-        symlink(syspath, crate::text(format_args!("{class}/{name}"))?)?;
+        fs::create_dir_all(crate::text_in(
+            admission,
+            format_args!("{NEW_ROOT}/sys/bus"),
+        )?)?;
+        symlink(
+            syspath,
+            crate::text_in(admission, format_args!("{class}/{name}"))?,
+        )?;
         mount_private_bind(&self.syspath, &leaf, true)?;
         Self::require_pinned_bind(&self.sysfs, &leaf)
     }
@@ -2544,6 +2640,7 @@ impl SecurityKey {
 }
 
 fn prepare_mount_plan(
+    admission: &impl crate::allocation::Reservations,
     identity: Identity,
     executable: &Path,
     application: Option<&LaunchPlan>,
@@ -2587,7 +2684,7 @@ fn prepare_mount_plan(
     let terminal = application.is_some_and(|plan| plan.terminal);
     let dev = prepare_base_mounts(identity, terminal, false, ScratchMounts::Ephemeral)?;
     for key in security_keys {
-        key.mount()?;
+        key.mount(admission)?;
     }
     if let Some(application) = application {
         if let Some(probe) = &application.firefox_seccomp_probe {
@@ -4612,7 +4709,8 @@ fn start_probe_instance(
     if let Some(descriptor) = test_leak {
         require_descriptor_closed(descriptor)?;
     }
-    prepare_mount_plan(identity, &executable, None, &[])?;
+    let admission = crate::allocation::Alloc::UNLIMITED;
+    prepare_mount_plan(&admission, identity, &executable, None, &[])?;
     prepare_capability_bridge()?;
 
     let (proof_reader, mut proof_writer) = io::pipe()?;
@@ -6549,7 +6647,10 @@ fn mapped_caller_directory(caller: &Path, grants: &[FilesystemGrant]) -> Option<
     Some(directory)
 }
 
-pub fn launch_application(application: LaunchPlan) -> io::Result<()> {
+pub fn launch_application(
+    admission: &impl crate::allocation::Reservations,
+    application: LaunchPlan,
+) -> io::Result<()> {
     let outside_identity = current_identity()?;
     if outside_identity.uid == 0 || outside_identity.gid == 0 {
         return Err(io::Error::new(
@@ -6587,7 +6688,7 @@ pub fn launch_application(application: LaunchPlan) -> io::Result<()> {
         };
         crate::bus::require_accepting_endpoint(socket, FETCH_CONNECT_TIMEOUT, what)?;
     }
-    let security_keys = SecurityKey::acquire(&application)?;
+    let security_keys = SecurityKey::acquire(admission, &application)?;
     let inside_identity = Identity {
         uid: application.inside_uid,
         gid: application.inside_gid,
@@ -6699,6 +6800,7 @@ pub fn launch_application(application: LaunchPlan) -> io::Result<()> {
             .collect();
         close_inherited_descriptors(&preserved)?;
         prepare_mount_plan(
+            admission,
             inside_identity,
             &executable,
             Some(&application),
@@ -6709,13 +6811,17 @@ pub fn launch_application(application: LaunchPlan) -> io::Result<()> {
         let (proof_reader, mut proof_writer) = io::pipe()?;
         let (mut stage2_error, stage2_error_writer) = io::pipe()?;
         let stage2_arguments = stage2_launch_arguments(
+            admission,
             &token,
             LaunchIdentityMap {
                 inside: inside_identity,
                 outside: outside_identity,
             },
-            &application.entry,
-            &application.environment,
+            Stage2Invocation {
+                entry: &application.entry,
+                environment: &application.environment,
+                arguments: &application.arguments,
+            },
             Stage2MountBinding {
                 security_keys: &security_keys,
                 filesystems: &application.filesystems,
@@ -6735,7 +6841,6 @@ pub fn launch_application(application: LaunchPlan) -> io::Result<()> {
                 limits: application.resources,
                 membership: application_cgroup.membership()?,
             },
-            &application.arguments,
         )?;
         // The acquired terminal travels as stage 2's stdout, cloned only
         // now, after the descriptor sweep, so the sweep has nothing to
@@ -6747,7 +6852,7 @@ pub fn launch_application(application: LaunchPlan) -> io::Result<()> {
         };
         let mut command = Command::new(executable);
         command
-            .args(&stage2_arguments)
+            .args(stage2_arguments.iter())
             .env_clear()
             .stdin(Stdio::from(proof_reader))
             .stdout(stage2_output)
@@ -7025,19 +7130,20 @@ pub fn launch_workspace(
     let (proof_reader, mut proof_writer) = io::pipe()?;
     let (mut stage2_error, stage2_error_writer) = io::pipe()?;
     let arguments = stage2_workspace_arguments(
+        admission,
         &token,
         LaunchIdentityMap {
             inside: inside_identity,
             outside: outside_identity,
         },
         &plan,
-    );
+    )?;
     // The channel travels as stage 2's stdout, cloned after the sweep as
     // the terminal is.
     let channel = io::stdout().as_fd().try_clone_to_owned()?;
     let mut command = Command::new(executable);
     command
-        .args(&arguments)
+        .args(arguments.iter())
         .env_clear()
         .stdin(Stdio::from(proof_reader))
         .stdout(Stdio::from(channel))
@@ -7099,105 +7205,104 @@ pub fn launch_workspace(
 }
 
 fn stage2_workspace_arguments(
+    admission: &impl crate::allocation::Reservations,
     token: &[u8; TOKEN_LEN],
     identity_map: LaunchIdentityMap,
     plan: &WorkspacePlan,
-) -> Vec<OsString> {
-    let mut stage2 = vec![
-        OsString::from(STAGE2_ARG),
-        OsString::from(encode_token(token)),
-        OsString::from(identity_map.inside.uid.to_string()),
-        OsString::from(identity_map.inside.gid.to_string()),
-        OsString::from(identity_map.outside.uid.to_string()),
-        OsString::from(identity_map.outside.gid.to_string()),
-        OsString::from(STAGE2_WORKSPACE_ARG),
-        OsString::from(if plan.development {
-            "development"
-        } else {
-            "confined"
-        }),
-        OsString::from(match ScratchMounts::for_workspace(plan) {
-            ScratchMounts::Ephemeral => "ephemeral",
-            ScratchMounts::Workspace => "persistent",
-            ScratchMounts::Sandbox => "sandbox-tmp",
-        }),
-        OsString::from(if plan.runtime.is_some() {
-            "runtime"
-        } else if plan.native_abi.is_some() {
-            crate::flathub_app::NATIVE_GLIBC
-        } else {
-            "native"
-        }),
-        OsString::from(STAGE2_PROGRAMS_ARG),
-        OsString::from(plan.programs.len().to_string()),
-    ];
-    stage2.extend(
-        plan.programs
-            .iter()
-            .map(|program| OsString::from(&program.name)),
-    );
-    stage2.push(OsString::from(STAGE2_ALIASES_ARG));
-    stage2.push(OsString::from(plan.aliases.len().to_string()));
-    for alias in &plan.aliases {
-        stage2.push(OsString::from(&alias.name));
-        stage2.push(alias.source.as_os_str().to_os_string());
+) -> io::Result<LaunchArguments> {
+    let capacity = 29usize
+        .saturating_add(plan.programs.len())
+        .saturating_add(plan.aliases.len().saturating_mul(2))
+        .saturating_add(plan.path.len())
+        .saturating_add(plan.worktrees.len())
+        .saturating_add(plan.repositories.len())
+        .saturating_add(plan.chain.len().saturating_mul(3))
+        .saturating_add(plan.shared.len().saturating_mul(2))
+        .saturating_add(plan.arguments.len());
+    let mut out = LaunchWords::new(admission, capacity)?;
+    out.header(token, identity_map)?;
+    out.word(STAGE2_WORKSPACE_ARG)?;
+    out.word(if plan.development {
+        "development"
+    } else {
+        "confined"
+    })?;
+    out.word(match ScratchMounts::for_workspace(plan) {
+        ScratchMounts::Ephemeral => "ephemeral",
+        ScratchMounts::Workspace => "persistent",
+        ScratchMounts::Sandbox => "sandbox-tmp",
+    })?;
+    out.word(if plan.runtime.is_some() {
+        "runtime"
+    } else if plan.native_abi.is_some() {
+        crate::flathub_app::NATIVE_GLIBC
+    } else {
+        "native"
+    })?;
+    out.word(STAGE2_PROGRAMS_ARG)?;
+    out.number(plan.programs.len())?;
+    for program in &plan.programs {
+        out.word(&program.name)?;
     }
-    stage2.push(OsString::from(STAGE2_PATH_ARG));
-    stage2.push(OsString::from(plan.path.len().to_string()));
-    stage2.extend(
-        plan.path
-            .iter()
-            .map(|directory| directory.as_os_str().to_os_string()),
-    );
-    stage2.push(OsString::from(if plan.kvm.is_some() {
+    out.word(STAGE2_ALIASES_ARG)?;
+    out.number(plan.aliases.len())?;
+    for alias in &plan.aliases {
+        out.word(&alias.name)?;
+        out.word(&alias.source)?;
+    }
+    out.word(STAGE2_PATH_ARG)?;
+    out.number(plan.path.len())?;
+    for directory in &plan.path {
+        out.word(directory)?;
+    }
+    out.word(if plan.kvm.is_some() {
         "--sandbox-kvm-home"
     } else if plan.sandbox {
         "--sandbox-home"
     } else {
         STAGE2_HOME_ARG
-    }));
-    stage2.push(plan.home.target.as_os_str().to_os_string());
-    stage2.push(OsString::from(STAGE2_WORKTREES_ARG));
-    stage2.push(OsString::from(plan.worktrees.len().to_string()));
-    stage2.extend(
-        plan.worktrees
-            .iter()
-            .map(|tree| tree.target.as_os_str().to_os_string()),
-    );
-    stage2.push(OsString::from(STAGE2_REPOSITORIES_ARG));
-    stage2.push(OsString::from(plan.repositories.len().to_string()));
-    stage2.extend(
-        plan.repositories
-            .iter()
-            .map(|tree| tree.target.as_os_str().to_os_string()),
-    );
-    stage2.push(OsString::from(STAGE2_CHAIN_ARG));
-    stage2.push(OsString::from(plan.chain.len().to_string()));
+    })?;
+    out.word(&plan.home.target)?;
+    for (name, trees) in [
+        (STAGE2_WORKTREES_ARG, &plan.worktrees),
+        (STAGE2_REPOSITORIES_ARG, &plan.repositories),
+    ] {
+        out.word(name)?;
+        out.number(trees.len())?;
+        for tree in trees {
+            out.word(&tree.target)?;
+        }
+    }
+    out.word(STAGE2_CHAIN_ARG)?;
+    out.number(plan.chain.len())?;
     for entry in &plan.chain {
-        stage2.push(entry.target.as_os_str().to_os_string());
-        stage2.push(OsString::from(if entry.read_only { "ro" } else { "rw" }));
-        stage2.push(OsString::from(
-            if entry.source_kind == FilesystemSourceKind::File {
-                "file"
-            } else {
-                "dir"
-            },
-        ));
+        out.word(&entry.target)?;
+        out.word(if entry.read_only { "ro" } else { "rw" })?;
+        out.word(if entry.source_kind == FilesystemSourceKind::File {
+            "file"
+        } else {
+            "dir"
+        })?;
     }
-    stage2.push(OsString::from(STAGE2_SHARED_ARG));
-    stage2.push(OsString::from(plan.shared.len().to_string()));
+    out.word(STAGE2_SHARED_ARG)?;
+    out.number(plan.shared.len())?;
     for grant in &plan.shared {
-        stage2.push(grant.target.as_os_str().to_os_string());
-        stage2.push(OsString::from(if grant.read_only { "ro" } else { "rw" }));
+        out.word(&grant.target)?;
+        out.word(if grant.read_only { "ro" } else { "rw" })?;
     }
-    stage2.push(OsString::from(STAGE2_WORKING_DIRECTORY_ARG));
-    stage2.push(plan.working_directory().as_os_str().to_os_string());
-    stage2.push(OsString::from(STAGE2_ARGUMENTS_ARG));
-    stage2.extend(plan.arguments.iter().cloned());
-    stage2
+    out.word(STAGE2_WORKING_DIRECTORY_ARG)?;
+    out.word(plan.working_directory())?;
+    out.word(STAGE2_ARGUMENTS_ARG)?;
+    for argument in &plan.arguments {
+        out.word(argument)?;
+    }
+    Ok(out.arguments)
 }
 
-fn parse_stage2_workspace<I>(args: &mut I) -> io::Result<Stage2Workspace>
+fn parse_stage2_workspace<I>(
+    admission: &impl crate::allocation::Reservations,
+    args: &mut I,
+) -> io::Result<Stage2Workspace>
 where
     I: Iterator<Item = OsString>,
 {
@@ -7235,7 +7340,8 @@ where
     if count == 0 || count > workspace::MAX_PROGRAMS {
         return Err(usage_error());
     }
-    let mut programs = Vec::with_capacity(count);
+    let mut programs = crate::allocation::with_capacity_in(admission, count)
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
     for _ in 0..count {
         let name = args
             .next()
@@ -7252,7 +7358,9 @@ where
     if count > crate::host_path::MAX_ALIASES {
         return Err(usage_error());
     }
-    let mut aliases: Vec<crate::host_path::Alias> = Vec::with_capacity(count);
+    let mut aliases: Vec<crate::host_path::Alias> =
+        crate::allocation::with_capacity_in(admission, count)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
     for _ in 0..count {
         let name = args
             .next()
@@ -7273,7 +7381,8 @@ where
     if count > workspace::MAX_PATH_DIRECTORIES {
         return Err(usage_error());
     }
-    let mut path: Vec<PathBuf> = Vec::with_capacity(count);
+    let mut path: Vec<PathBuf> = crate::allocation::with_capacity_in(admission, count)
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
     for _ in 0..count {
         let directory = PathBuf::from(args.next().ok_or_else(usage_error)?);
         if !workspace::path_directory_named(&directory)
@@ -7296,23 +7405,30 @@ where
     if count > workspace::MAX_TREES {
         return Err(usage_error());
     }
-    let worktrees = (0..count)
-        .map(|_| tree(args.next()))
-        .collect::<io::Result<Vec<_>>>()?;
+    let mut worktrees = crate::allocation::with_capacity_in(admission, count)
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    for _ in 0..count {
+        crate::allocation::push_in(admission, &mut worktrees, tree(args.next())?)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    }
     expect(STAGE2_REPOSITORIES_ARG, args)?;
     let count = parse_count(args.next(), "repository count")?;
     if count.saturating_add(worktrees.len()) > workspace::MAX_TREES {
         return Err(usage_error());
     }
-    let repositories = (0..count)
-        .map(|_| tree(args.next()))
-        .collect::<io::Result<Vec<_>>>()?;
+    let mut repositories = crate::allocation::with_capacity_in(admission, count)
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    for _ in 0..count {
+        crate::allocation::push_in(admission, &mut repositories, tree(args.next())?)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    }
     expect(STAGE2_CHAIN_ARG, args)?;
     let count = parse_count(args.next(), "git chain count")?;
     if count > workspace::MAX_CHAIN {
         return Err(usage_error());
     }
-    let mut chain = Vec::with_capacity(count);
+    let mut chain = crate::allocation::with_capacity_in(admission, count)
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
     for _ in 0..count {
         let target = tree(args.next())?;
         let read_only = match args.next().as_deref().and_then(OsStr::to_str) {
@@ -7333,7 +7449,10 @@ where
             .any(|top| target != *top && path_is_same_or_child(&target, top))
             || (read_only
                 && source_kind == FilesystemSourceKind::File
-                && worktrees.iter().any(|top| target == top.join(".git")));
+                && target.file_name() == Some(OsStr::new(".git"))
+                && target
+                    .parent()
+                    .is_some_and(|parent| worktrees.iter().any(|top| parent == top)));
         if !inside
             || chain
                 .iter()
@@ -7360,7 +7479,8 @@ where
     {
         return Err(usage_error());
     }
-    let mut shared = Vec::with_capacity(count);
+    let mut shared = crate::allocation::with_capacity_in(admission, count)
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
     for _ in 0..count {
         let target = tree(args.next())?;
         let read_only = match args.next().as_deref().and_then(OsStr::to_str) {
@@ -7395,7 +7515,7 @@ where
         chain,
         shared,
         working_directory,
-        arguments: authority::collect_arguments(args)?,
+        arguments: authority::collect_arguments(admission, args)?,
     };
     if sandbox_home {
         let name = plan
@@ -7422,10 +7542,10 @@ where
             return Err(usage_error());
         }
     }
-    let trees: Vec<&Path> = plan.trees().skip(usize::from(sandbox_home)).collect();
-    for (index, tree) in trees.iter().enumerate() {
-        if trees
-            .iter()
+    let skip = usize::from(sandbox_home);
+    for (index, tree) in plan.trees().enumerate().skip(skip) {
+        if plan
+            .trees()
             .skip(index + 1)
             .any(|other| paths_overlap(tree, other))
         {
@@ -8618,6 +8738,14 @@ fn run_stage2_workspace(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::indexing_slicing, clippy::panic, clippy::unwrap_used)]
+    fn parse_mode(args: impl Iterator<Item = OsString>) -> io::Result<Mode> {
+        super::parse_mode(&MOUNT_ADMISSION, args)
+    }
+    fn parse_stage2_workspace(
+        args: &mut impl Iterator<Item = OsString>,
+    ) -> io::Result<Stage2Workspace> {
+        super::parse_stage2_workspace(&MOUNT_ADMISSION, args)
+    }
     static MOUNT_ADMISSION: crate::allocation::Alloc = crate::allocation::Alloc::UNLIMITED;
 
     use super::*;
@@ -8780,6 +8908,43 @@ mod tests {
     }
 
     #[test]
+    fn acquired_security_keys_release_their_descriptors_on_refusal() -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        for attempts in 0..=2 {
+            let mut peers = Vec::new();
+            let keys = crate::allocation::with_reservation_limit(0, || {
+                SecurityKey::available(&crate::allocation::Alloc::new(attempts), |index| {
+                    if !(17..22).contains(&index) {
+                        return Ok(None);
+                    }
+                    let (owned, peer) = std::os::unix::net::UnixStream::pair()?;
+                    peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
+                    peers.push(peer);
+                    let node = fs::File::from(std::os::fd::OwnedFd::from(owned));
+                    Ok(Some(SecurityKey {
+                        index,
+                        sysfs: node.try_clone()?,
+                        node,
+                        syspath: PathBuf::new(),
+                    }))
+                })
+            });
+            if attempts < 2 {
+                assert_eq!(keys.err().unwrap().kind(), io::ErrorKind::OutOfMemory);
+            } else {
+                let keys = keys?;
+                assert_eq!(keys[0].index, 17);
+                assert_ne!(keys[0].node.as_raw_fd(), keys[0].sysfs.as_raw_fd());
+            }
+            assert_eq!(peers.len(), if attempts == 0 { 1 } else { 5 });
+            for mut peer in peers {
+                assert_eq!(std::io::Read::read(&mut peer, &mut [0; 1])?, 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn security_key_bind_refuses_a_replacement_at_the_same_name() {
         let dir = td_fs::TempDir::new("security-key-bind").unwrap();
         let target = dir.path().join("hidraw0");
@@ -8919,13 +9084,52 @@ mod tests {
             gid: 1000,
         };
         let arguments = stage2_workspace_arguments(
+            &MOUNT_ADMISSION,
             &[7; TOKEN_LEN],
             LaunchIdentityMap {
                 inside: identity,
                 outside: identity,
             },
             &plan,
-        );
+        )
+        .unwrap()
+        .iter()
+        .map(OsStr::to_os_string)
+        .collect::<Vec<_>>();
+        let shell = fs::canonicalize("/bin/sh").unwrap();
+        plan.aliases.push(crate::host_path::Alias {
+            name: "td-test-sh".into(),
+            source: shell.clone(),
+        });
+        let mut accepted = false;
+        for limit in 0..=32 {
+            let result = crate::allocation::with_reservation_limit(0, || {
+                let admission = crate::allocation::Alloc::new(limit);
+                let wire = super::stage2_workspace_arguments(
+                    &admission,
+                    &[7; TOKEN_LEN],
+                    LaunchIdentityMap {
+                        inside: identity,
+                        outside: identity,
+                    },
+                    &plan,
+                )?;
+                let mut words = wire.iter().skip(7).map(OsStr::to_os_string);
+                super::parse_stage2_workspace(&admission, &mut words)
+            });
+            match result {
+                Ok(parsed) => {
+                    assert!(limit > 0);
+                    assert_eq!(parsed.aliases.len(), 1);
+                    assert_eq!(parsed.aliases[0].source, shell);
+                    accepted = true;
+                    break;
+                }
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::OutOfMemory),
+            }
+        }
+        assert!(accepted);
+        plan.aliases.clear();
         let mut rest = arguments.clone().into_iter().skip(7);
         let parsed = parse_stage2_workspace(&mut rest).unwrap();
         assert!(!parsed.runtime);
@@ -8953,13 +9157,18 @@ mod tests {
             libgcc: "/td/store/c/lib/libgcc_s.so.1",
         });
         let emitted = stage2_workspace_arguments(
+            &MOUNT_ADMISSION,
             &[7; TOKEN_LEN],
             LaunchIdentityMap {
                 inside: identity,
                 outside: identity,
             },
             &plan,
-        );
+        )
+        .unwrap()
+        .iter()
+        .map(OsStr::to_os_string)
+        .collect::<Vec<_>>();
         assert!(emitted.iter().any(|word| word == "native-glibc"));
         assert!(!emitted.iter().any(|word| word == "native"));
         let emitted = parse_stage2_workspace(&mut emitted.into_iter().skip(7)).unwrap();
@@ -9115,13 +9324,18 @@ mod tests {
             hold: fs::File::open("/dev/null").unwrap(),
         });
         let arguments = stage2_workspace_arguments(
+            &MOUNT_ADMISSION,
             &[7; TOKEN_LEN],
             LaunchIdentityMap {
                 inside: identity,
                 outside: identity,
             },
             &plan,
-        );
+        )
+        .unwrap()
+        .iter()
+        .map(OsStr::to_os_string)
+        .collect::<Vec<_>>();
         assert_eq!(arguments.get(9).unwrap(), "runtime");
         let parsed = parse_stage2_workspace(&mut arguments.into_iter().skip(7)).unwrap();
         assert!(parsed.runtime);
@@ -9658,6 +9872,21 @@ mod tests {
                 arguments: vec![OsString::from("--safe-mode")],
             }
         );
+        for limit in 0..=1 {
+            let result = crate::allocation::with_reservation_limit(0, || {
+                super::parse_mode(
+                    &crate::allocation::Alloc::new(limit),
+                    args(&[APPLICATION_SESSION_ARG, "42", "/bin/app", "--one"]),
+                )
+            });
+            if limit == 0 {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::OutOfMemory);
+            } else {
+                assert!(
+                    matches!(result, Ok(Mode::ApplicationSession { arguments, .. }) if arguments == [OsString::from("--one")])
+                );
+            }
+        }
         assert!(parse_mode(args(&[APPLICATION_SESSION_ARG])).is_err());
         assert!(parse_mode(args(&[APPLICATION_SESSION_ARG, "0", "/bin/firefox"])).is_err());
         assert!(parse_mode(args(&[APPLICATION_SESSION_ARG, "+42", "/bin/firefox"])).is_err());
@@ -10276,17 +10505,25 @@ mod tests {
             source_device: 1,
             source_inode: 2,
         }];
-        let emit = |firefox_seccomp_probe, application_filter| {
+        let emit_in = |admission: &crate::allocation::Alloc,
+                       keys: &[SecurityKey],
+                       entry: &str,
+                       firefox_seccomp_probe,
+                       application_filter| {
             stage2_launch_arguments(
+                admission,
                 &token,
                 LaunchIdentityMap {
                     inside: identity,
                     outside: outside_identity,
                 },
-                "/app/bin/app",
-                &environment,
+                Stage2Invocation {
+                    entry,
+                    environment: &environment,
+                    arguments: &arguments,
+                },
                 Stage2MountBinding {
-                    security_keys: &[],
+                    security_keys: keys,
                     filesystems: &filesystems,
                     resolv_conf: false,
                     machine_id,
@@ -10304,10 +10541,49 @@ mod tests {
                     limits: resources,
                     membership,
                 },
-                &arguments,
             )
-            .unwrap()
         };
+        let emit = |probe, filter| {
+            emit_in(&MOUNT_ADMISSION, &[], "/app/bin/app", probe, filter)
+                .unwrap()
+                .iter()
+                .map(OsStr::to_os_string)
+                .collect::<Vec<_>>()
+        };
+        let key = SecurityKey {
+            index: 17,
+            node: fs::File::open("/dev/null").unwrap(),
+            sysfs: fs::File::open("/dev/null").unwrap(),
+            syspath: "/sys/devices/test".into(),
+        };
+        let mut accepted = false;
+        for limit in 0..128 {
+            let result = crate::allocation::with_reservation_limit(0, || {
+                let admission = crate::allocation::Alloc::new(limit);
+                let words = emit_in(
+                    &admission,
+                    std::slice::from_ref(&key),
+                    "/app/bin/firefox",
+                    false,
+                    authority::ApplicationFilter::Standard,
+                )?;
+                super::parse_mode(&admission, words.iter().map(OsStr::to_os_string))
+            });
+            match result {
+                Ok(Mode::Stage2 {
+                    action: Stage2Action::Launch(launch),
+                    ..
+                }) => {
+                    assert!(limit > 0);
+                    assert_eq!(launch.security_keys, [17]);
+                    accepted = true;
+                    break;
+                }
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::OutOfMemory),
+                result => panic!("unexpected launch {result:?}"),
+            }
+        }
+        assert!(accepted);
         // A constant in the emitter would leave mail on the wider program, and
         // only this could tell.
         for filter in [
@@ -10324,7 +10600,7 @@ mod tests {
             ));
         }
         let emitted = emit(true, authority::ApplicationFilter::Standard);
-        let with_keys = |entry: &str, indices: &[&str]| {
+        let with_keys = |limit: usize, entry: &str, indices: &[&str]| {
             let mut wire = emitted.clone();
             let app = wire.iter().position(|arg| arg == "/app/bin/app").unwrap();
             wire[app] = entry.into();
@@ -10338,14 +10614,25 @@ mod tests {
                     .iter()
                     .flat_map(|index| [OsString::from("--security-key"), (*index).into()]),
             );
-            parse_mode(wire.into_iter())
+            crate::allocation::with_reservation_limit(0, || {
+                super::parse_mode(&crate::allocation::Alloc::new(limit), wire.into_iter())
+            })
         };
         assert!(
-            matches!(with_keys("/app/bin/firefox", &["0", "17", "255"]), Ok(Mode::Stage2 {
+            matches!(with_keys(usize::MAX, "/app/bin/firefox", &["0", "17", "255"]), Ok(Mode::Stage2 {
             action: Stage2Action::Launch(launch), ..
         }) if launch.security_keys == [0, 17, 255])
         );
-        assert!(with_keys("/app/bin/app", &["0"]).is_err());
+        for limit in 0..4 {
+            assert_eq!(
+                with_keys(limit, "/app/bin/firefox", &["0", "17", "255"])
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::OutOfMemory
+            );
+        }
+        assert!(with_keys(4, "/app/bin/firefox", &["0", "17", "255"]).is_ok());
+        assert!(with_keys(usize::MAX, "/app/bin/app", &["0"]).is_err());
         for invalid in [
             &["01"][..],
             &["+1"],
@@ -10355,7 +10642,7 @@ mod tests {
             &["3", "3"],
             &["5", "3"],
         ] {
-            assert!(with_keys("/app/bin/firefox", invalid).is_err());
+            assert!(with_keys(usize::MAX, "/app/bin/firefox", invalid).is_err());
         }
         // The sentinel is the value EVERY launch emits until a writer for
         // `/etc/timezone` exists, so it needs a POSITIVE assertion: every
@@ -10412,13 +10699,17 @@ mod tests {
         unstated.remove(fetch_index);
         assert!(parse_mode(unstated.into_iter()).is_err());
         let fetched_emission = stage2_launch_arguments(
+            &MOUNT_ADMISSION,
             &token,
             LaunchIdentityMap {
                 inside: identity,
                 outside: outside_identity,
             },
-            "/app/bin/app",
-            &environment,
+            Stage2Invocation {
+                entry: "/app/bin/app",
+                environment: &environment,
+                arguments: &arguments,
+            },
             Stage2MountBinding {
                 security_keys: &[],
                 filesystems: &filesystems,
@@ -10438,9 +10729,11 @@ mod tests {
                 limits: resources,
                 membership,
             },
-            &arguments,
         )
-        .unwrap();
+        .unwrap()
+        .iter()
+        .map(OsStr::to_os_string)
+        .collect::<Vec<_>>();
         assert_eq!(fetched_emission[fetch_index], STAGE2_FETCH_SOCKET_ARG);
         assert_eq!(fetched_emission[fetch_index + 1], "present");
         assert!(matches!(
@@ -10556,13 +10849,17 @@ mod tests {
         unstated_directory.drain(directory_index..directory_index + 3);
         assert!(parse_mode(unstated_directory.into_iter()).is_err());
         let granted_emission = stage2_launch_arguments(
+            &MOUNT_ADMISSION,
             &token,
             LaunchIdentityMap {
                 inside: identity,
                 outside: outside_identity,
             },
-            "/app/bin/app",
-            &environment,
+            Stage2Invocation {
+                entry: "/app/bin/app",
+                environment: &environment,
+                arguments: &arguments,
+            },
             Stage2MountBinding {
                 security_keys: &[],
                 filesystems: &filesystems,
@@ -10582,9 +10879,11 @@ mod tests {
                 limits: resources,
                 membership,
             },
-            &arguments,
         )
-        .unwrap();
+        .unwrap()
+        .iter()
+        .map(OsStr::to_os_string)
+        .collect::<Vec<_>>();
         assert_eq!(granted_emission[terminal_index], STAGE2_TERMINAL_ARG);
         assert_eq!(granted_emission[terminal_index + 1], "present");
         assert_eq!(
