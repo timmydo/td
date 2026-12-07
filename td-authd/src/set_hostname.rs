@@ -27,6 +27,10 @@ use std::time::{Duration, Instant};
 pub(crate) struct Setting(String);
 impl Setting {
     fn parse(text: &str) -> Result<Self, String> {
+        Ok(Self(Self::validate(text)?.into()))
+    }
+
+    fn validate(text: &str) -> Result<&str, String> {
         if let Some(fingerprint) = text.strip_prefix("publisher ") {
             if !crate::consent::deployment_id(fingerprint) {
                 return Err("invalid publisher fingerprint".into());
@@ -46,7 +50,7 @@ impl Setting {
         } else {
             Hostname::parse(text)?;
         }
-        Ok(Self(text.into()))
+        Ok(text)
     }
     fn name(&self) -> &str {
         &self.0
@@ -189,6 +193,7 @@ struct Peer {
 }
 
 struct Pending {
+    admission: crate::allocation::Alloc,
     stream: UnixStream,
     owner: u32,
     greeting: usize,
@@ -202,7 +207,11 @@ struct Pending {
 }
 
 impl Pending {
-    fn new(stream: UnixStream, owner: u32) -> io::Result<Self> {
+    fn new(
+        admission: crate::allocation::Alloc,
+        stream: UnixStream,
+        owner: u32,
+    ) -> io::Result<Self> {
         if sys::peer_uid(&stream)? != owner {
             return Err(error("hostname requester has the wrong UID"));
         }
@@ -212,7 +221,9 @@ impl Pending {
             stream,
             owner,
             greeting: 0,
-            bytes: Vec::with_capacity(80),
+            bytes: crate::allocation::with_capacity_in(&admission, 80)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?,
+            admission,
             peer: None,
             name: None,
             signal: None,
@@ -267,7 +278,12 @@ impl Pending {
     fn poll(
         &mut self,
         admit: impl FnOnce(&Setting) -> Result<(), Refused>,
-        prepare: impl Fn(&[u8], &UnixStream, i32) -> Result<crate::process_signals::Plan, String>,
+        prepare: impl Fn(
+            &crate::allocation::Alloc,
+            &[u8],
+            &UnixStream,
+            i32,
+        ) -> Result<crate::process_signals::Plan, String>,
     ) -> io::Result<()> {
         let mut admit = Some(admit);
         self.live()?;
@@ -336,6 +352,7 @@ impl Pending {
                         .get(3..)
                         .ok_or_else(|| error("missing process signal body"))?;
                     let plan = prepare(
+                        &self.admission,
                         body,
                         &self.stream,
                         self.peer
@@ -344,10 +361,30 @@ impl Pending {
                             .credentials
                             .pid,
                     )
-                    .map_err(error)?;
-                    let name = Setting(
-                        crate::text(format_args!("process {}", plan.summary())).map_err(error)?,
-                    );
+                    .map_err(|why| {
+                        if why.is_empty() {
+                            io::ErrorKind::OutOfMemory.into()
+                        } else {
+                            io::Error::other(why)
+                        }
+                    })?;
+                    let mut name = String::new();
+                    crate::allocation::reserve_string_in(
+                        &self.admission,
+                        &mut name,
+                        "process ".len() + plan.summary().len(),
+                    )
+                    .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                    crate::allocation::push_str_in(&self.admission, &mut name, "process ")
+                        .and_then(|()| {
+                            crate::allocation::push_str_in(
+                                &self.admission,
+                                &mut name,
+                                plan.summary(),
+                            )
+                        })
+                        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                    let name = Setting(name);
                     self.signal = Some(plan);
                     name
                 } else {
@@ -357,7 +394,11 @@ impl Pending {
                             .ok_or_else(|| error("missing hostname"))?,
                     )
                     .map_err(error)?;
-                    Setting::parse(text).map_err(error)?
+                    let name = Setting::validate(text).map_err(error)?;
+                    Setting(
+                        crate::allocation::string_in(&self.admission, name)
+                            .map_err(|_| io::ErrorKind::OutOfMemory)?,
+                    )
                 };
                 let admit = admit
                     .take()
@@ -379,13 +420,20 @@ impl Pending {
             match sys::receive(&self.stream, bytes) {
                 Ok((count, sender)) => {
                     self.sender(sender)?;
-                    crate::allocation::extend_from_slice(
+                    crate::allocation::reserve_vec_exact(
+                        &self.admission,
+                        &mut self.bytes,
+                        remaining,
+                    )
+                    .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                    crate::allocation::extend_from_slice_in(
+                        &self.admission,
                         &mut self.bytes,
                         bytes
                             .get(..count)
                             .ok_or_else(|| error("hostname receive count"))?,
                     )
-                    .map_err(|_| error("request buffer unavailable"))?;
+                    .map_err(|_| io::ErrorKind::OutOfMemory)?;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
@@ -488,11 +536,17 @@ impl Intake {
 
     fn tick_with(
         &mut self,
-        prepare: impl Fn(&[u8], &UnixStream, i32) -> Result<crate::process_signals::Plan, String>,
+        prepare: impl Fn(
+            &crate::allocation::Alloc,
+            &[u8],
+            &UnixStream,
+            i32,
+        ) -> Result<crate::process_signals::Plan, String>,
     ) {
         if let Ok((stream, _)) = self.listener.accept() {
             if self.pending.is_none() && !self.in_flight {
-                self.pending = Pending::new(stream, self.owner).ok();
+                self.pending =
+                    Pending::new(crate::allocation::Alloc::UNLIMITED, stream, self.owner).ok();
             }
         }
         let Self {
@@ -558,7 +612,10 @@ impl Intake {
             .map(|peer| peer.credentials.uid)
             .ok_or("hostname request without a sender")?;
         let ready = Ready {
-            name: Setting(crate::owned(name.name())?),
+            name: Setting(
+                crate::allocation::string_in(&pending.admission, name.name())
+                    .map_err(crate::refused)?,
+            ),
             requester,
         };
         pending.selected = true;
@@ -724,10 +781,12 @@ impl Change {
         let request = Request::new(
             nonce,
             owner,
-            if let Some(summary) = ready.name.name().strip_prefix("process ") {
+            if ready.name.name().starts_with("process ") {
+                let mut setting = ready.name.0;
+                setting.drain(.."process ".len());
                 Operation::SignalProcesses {
                     requester: ready.requester,
-                    setting: crate::owned(summary)?,
+                    setting,
                 }
             } else if let Some(fingerprint) = ready.name.name().strip_prefix("publisher ") {
                 Operation::ReplacePublisher {

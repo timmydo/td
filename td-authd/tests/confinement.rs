@@ -10,8 +10,8 @@ fn the_production_source_and_raw_boundary_are_closed() {
         "inode",
         ".metadata()",
         "NStgid:",
-        "in_workload(&cgroup",
-        "process_signal_summary(&summary)",
+        "in_workload(cgroup",
+        "process_signal_summary(summary)",
         "Command::new(\"/bin/td-login\")",
         "\"exec-service-as\"",
         "\"/bin/td-taskmgr\"",
@@ -1931,7 +1931,7 @@ const SHARED_LOGIN_TIER_FINGERPRINT: u64 = 0xb0d5ccf021f64f9d;
 const SHARED_MEMORY_FINGERPRINT: u64 = 0xe860c6bf21db03b0;
 const ROLLBACK_FINGERPRINT: u64 = 0xf96a32041165e345;
 const ELEVATION_FINGERPRINT: u64 = 0xf1b6c4eceb548dea;
-const SET_HOSTNAME_FINGERPRINT: u64 = 0x7d4b8faaf486b5ed;
+const SET_HOSTNAME_FINGERPRINT: u64 = 0xabd5973fb6b28ecb;
 const BACKOFF_FINGERPRINT: u64 = 0x2749dbb039baaa3a;
 const SHARED_SAVED_FINGERPRINT: u64 = 0x181983faf45559fa;
 const REVOCATION_FINGERPRINT: u64 = 0x65addeaec2b8d9eb;

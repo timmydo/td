@@ -1,6 +1,6 @@
 //! One requester's observed process set, held from admission to delivery.
 use crate::workload_accounts::{self as accounts, Kind};
-use crate::{allocation, application, refused, text};
+use crate::{allocation, refused};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -20,7 +20,6 @@ pub(crate) struct Plan {
     members: Vec<Member>,
     uid: u32,
     kind: Kind,
-    signal: String,
     summary: String,
     reply: UnixStream,
     cursor: usize,
@@ -33,21 +32,23 @@ fn number(value: Option<&str>) -> Result<u32, String> {
         .ok_or_else(|| "invalid signal process field".into())
 }
 
-fn status<'a>(directory: &File, buffer: &'a mut [u8]) -> Result<&'a [u8], String> {
+fn record<'a>(directory: &File, leaf: &str, buffer: &'a mut [u8]) -> Result<&'a [u8], String> {
     let fd = directory.as_raw_fd();
-    let mut file = File::open(text(format_args!("/proc/self/fd/{fd}/status"))?)
-        .map_err(|_| "signal member exited")?;
+    let mut path = [0; 64];
+    let path = allocation::format_into(&mut path, format_args!("/proc/self/fd/{fd}/{leaf}"))
+        .map_err(|_| String::new())?;
+    let mut file = File::open(path).map_err(|_| "signal member exited")?;
     let mut size = 0;
     loop {
         let remaining = buffer
             .get_mut(size..)
             .filter(|tail| !tail.is_empty())
-            .ok_or("process status exceeds bound")?;
+            .ok_or("process record exceeds bound")?;
         match file.read(remaining) {
             Ok(0) => return buffer.get(..size).ok_or_else(String::new),
             Ok(count) => size += count,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err("signal member status unavailable".into()),
+            Err(_) => return Err("signal member record unavailable".into()),
         }
     }
 }
@@ -64,9 +65,11 @@ fn field<'a>(status: &'a [u8], prefix: &str) -> Result<&'a str, String> {
 
 fn in_workload(cgroup: &str, uid: u32, kind: Kind, name: &str) -> Result<bool, String> {
     let delegation = accounts::delegation(uid).ok_or("target has no workload account")?;
-    let prefix = text(format_args!("0::/{delegation}/"))?;
+    let mut prefix = [0; 64];
+    let prefix = allocation::format_into(&mut prefix, format_args!("0::/{delegation}/"))
+        .map_err(|_| String::new())?;
     let Some(leaf) = cgroup
-        .strip_prefix(&prefix)
+        .strip_prefix(prefix)
         .and_then(|path| path.strip_suffix('\n'))
     else {
         return Ok(false);
@@ -84,11 +87,17 @@ fn in_workload(cgroup: &str, uid: u32, kind: Kind, name: &str) -> Result<bool, S
 }
 
 impl Plan {
-    pub fn prepare(body: &[u8], stream: &UnixStream, requester: i32) -> Result<Self, String> {
-        Self::prepare_in(body, stream, requester, "/proc", accounts::load)
+    pub fn prepare(
+        admission: &allocation::Alloc,
+        body: &[u8],
+        stream: &UnixStream,
+        requester: i32,
+    ) -> Result<Self, String> {
+        Self::prepare_in(admission, body, stream, requester, "/proc", accounts::load)
     }
 
     pub(super) fn prepare_in(
+        admission: &allocation::Alloc,
         body: &[u8],
         stream: &UnixStream,
         requester: i32,
@@ -100,11 +109,20 @@ impl Plan {
         let signal = words.next().ok_or("missing signal")?;
         let scope = words.next().ok_or("missing scope")?;
         let selected_pid = number(words.next())?;
-        let mut members: Vec<Member> = Vec::new();
+        let count = input.split_ascii_whitespace().skip(3).count();
+        if count > MEMBERS {
+            return Err("invalid signal set".into());
+        }
+        let mut members: Vec<Member> =
+            allocation::with_capacity_in(admission, count).map_err(refused)?;
         let mut account = None;
-        let mut instance: Option<String> = None;
+        // A validated cgroup contains only the delegation, a bounded account
+        // name, a 16-digit instance suffix, and their separators.
+        let mut instance = [0; accounts::MAX_NAME_BYTES + 64];
+        let mut instance_len = 0;
         let ledger = ledger()?;
         let mut buffer = [0; 65537];
+        let mut path = [0; 4096];
         for pair in words {
             let (pid, inode) = pair.split_once('.').ok_or("invalid signal member")?;
             let pid = number(Some(pid))?;
@@ -112,8 +130,9 @@ impl Plan {
             if pid <= 1 || members.len() >= MEMBERS || members.iter().any(|m| m.pid == pid) {
                 return Err("invalid signal set".into());
             }
-            let directory = File::open(text(format_args!("{proc_root}/{pid}"))?)
+            let path = allocation::format_into(&mut path, format_args!("{proc_root}/{pid}"))
                 .map_err(|_| "signal member exited")?;
+            let directory = File::open(path).map_err(|_| "signal member exited")?;
             if directory
                 .metadata()
                 .map_err(|_| "signal member exited")?
@@ -122,10 +141,9 @@ impl Plan {
             {
                 return Err("signal member changed".into());
             }
-            let fd = directory.as_raw_fd();
-            let record = status(&directory, &mut buffer)?;
-            let uid = number(field(record, "Uid:")?.split_ascii_whitespace().next())?;
-            if !field(record, "Uid:")?
+            let status = record(&directory, "status", &mut buffer)?;
+            let uid = number(field(status, "Uid:")?.split_ascii_whitespace().next())?;
+            if !field(status, "Uid:")?
                 .split_ascii_whitespace()
                 .map(|v| v.parse::<u32>().ok())
                 .eq([Some(uid); 4])
@@ -136,7 +154,7 @@ impl Plan {
                 return Err("signal set spans workload accounts".into());
             }
             account = Some(uid);
-            let mut ns = field(record, "NStgid:")?.split_ascii_whitespace();
+            let mut ns = field(status, "NStgid:")?.split_ascii_whitespace();
             if number(ns.next())? != pid
                 || ns
                     .next()
@@ -150,19 +168,27 @@ impl Plan {
                 .into_iter()
                 .find_map(|kind| ledger.name(kind, uid).map(|name| (kind, name)))
                 .ok_or("unknown workload account")?;
-            let cgroup = application::bounded(&text(format_args!("/proc/self/fd/{fd}/cgroup"))?)?;
-            if !in_workload(&cgroup, uid, kind, name)?
-                || instance
-                    .as_ref()
-                    .is_some_and(|original| original != &cgroup)
-            {
+            let parent = number(Some(field(status, "PPid:")?))?;
+            let bytes = record(
+                &directory,
+                "cgroup",
+                buffer.get_mut(..8193).ok_or("process record buffer")?,
+            )?;
+            let cgroup = std::str::from_utf8(bytes).map_err(|_| "invalid process cgroup")?;
+            if !in_workload(cgroup, uid, kind, name)? {
                 return Err("signal set leaves its workload instance".into());
             }
-            if instance.is_none() {
-                instance = Some(cgroup);
+            if members.is_empty() {
+                instance_len = cgroup.len();
+                instance
+                    .get_mut(..instance_len)
+                    .ok_or("invalid process cgroup")?
+                    .copy_from_slice(cgroup.as_bytes());
+            } else if instance.get(..instance_len) != Some(cgroup.as_bytes()) {
+                return Err("signal set leaves its workload instance".into());
             }
-            let parent = number(Some(field(record, "PPid:")?))?;
-            allocation::push(
+            allocation::push_in(
+                admission,
                 &mut members,
                 Member {
                     pid,
@@ -177,12 +203,17 @@ impl Plan {
             .into_iter()
             .find_map(|k| ledger.name(k, uid).map(|name| (k, name)))
             .ok_or("unknown workload account")?;
-        let summary = text(format_args!(
-            "{signal} {} {name} {selected_pid} {scope} {} {requester}",
-            kind.as_str(),
-            members.len()
-        ))?;
-        if !crate::consent::process_signal_summary(&summary)
+        let mut summary = [0; 256];
+        let summary = allocation::format_into(
+            &mut summary,
+            format_args!(
+                "{signal} {} {name} {selected_pid} {scope} {} {requester}",
+                kind.as_str(),
+                members.len()
+            ),
+        )
+        .map_err(|_| "invalid signal selection")?;
+        if !crate::consent::process_signal_summary(summary)
             || !members.iter().any(|m| m.pid == selected_pid)
         {
             return Err("invalid signal selection".into());
@@ -199,10 +230,10 @@ impl Plan {
                 .iter()
                 .position(|m| m.pid == member.parent)
                 .ok_or("signal set leaves the selected subtree")?;
-            let record = status(&member.directory, &mut buffer)?;
+            let status = record(&member.directory, "status", &mut buffer)?;
             if parent_index == index
                 || (parent_index < index) != parent_first
-                || number(Some(field(record, "PPid:")?))? != member.parent
+                || number(Some(field(status, "PPid:")?))? != member.parent
             {
                 return Err("signal subtree changed or is out of order".into());
             }
@@ -211,8 +242,7 @@ impl Plan {
             members,
             uid,
             kind,
-            signal: crate::owned(signal)?,
-            summary,
+            summary: allocation::string_in(admission, summary).map_err(refused)?,
             cursor: 0,
             deadline: None,
             reply: stream
@@ -231,14 +261,18 @@ impl Plan {
         } else {
             "tdw"
         };
+        let mut account = [0; 16];
+        let account = allocation::format_into(&mut account, format_args!("{prefix}{}", self.uid))
+            .map_err(|_| String::new())?;
+        let signal = self.summary.split_once(' ').ok_or("missing signal")?.0;
         let mut command = Command::new("/bin/td-login");
         command.args([
             "exec-service-as",
-            &text(format_args!("{prefix}{}", self.uid))?,
+            account,
             "--",
             "/bin/td-taskmgr",
             "--deliver-workload-signal",
-            &self.signal,
+            signal,
         ]);
         Ok(command)
     }
@@ -342,8 +376,10 @@ mod tests {
         let sibling = member(22, 10, 4, uid);
         let init = member(19, 10, 1, uid);
         let foreign = member(23, 20, 4, uid + 1);
+        let admission = allocation::Alloc::UNLIMITED;
         let prepare = |signal, scope, members| {
             Plan::prepare_in(
+                &admission,
                 format!("{signal} {scope} 20 {members}").as_bytes(),
                 &server,
                 100,
@@ -351,9 +387,33 @@ mod tests {
                 || accounts::Ledger::parse("td-accounts-v1\nsandbox\tdemo\t98304\n"),
             )
         };
-        let mut plan = prepare("SIGTERM", "subtree", format!("{child} {selected_member}")).unwrap();
+        let body = format!("SIGTERM subtree 20 {child} {selected_member}");
+        for limit in 0..=2 {
+            let plan = allocation::with_reservation_limit(0, || {
+                Plan::prepare_in(
+                    &allocation::Alloc::new(limit),
+                    body.as_bytes(),
+                    &server,
+                    100,
+                    tree.path().to_str().unwrap(),
+                    || accounts::Ledger::parse("td-accounts-v1\nsandbox\tdemo\t98304\n"),
+                )
+            });
+            if limit < 2 {
+                assert_eq!(plan.err().as_deref(), Some(""));
+            } else {
+                assert_eq!(
+                    plan.unwrap().summary(),
+                    "SIGTERM sandbox demo 20 subtree 2 100"
+                );
+            }
+        }
+        let mut plan = crate::allocation::with_reservation_limit(0, || {
+            prepare("SIGTERM", "subtree", format!("{child} {selected_member}"))
+        })
+        .unwrap();
         assert_eq!(plan.summary(), "SIGTERM sandbox demo 20 subtree 2 100");
-        let cmd = plan.command().unwrap();
+        let cmd = allocation::with_reservation_limit(0, || plan.command()).unwrap();
         let args = cmd
             .get_args()
             .map(|a| a.to_str().unwrap())
@@ -407,8 +467,10 @@ mod tests {
             members.push(format!("{pid}.{}", dir.metadata().unwrap().ino()));
         }
         let frame = format!("SIGTERM subtree 20 {}", members.join(" "));
+        let admission = allocation::Alloc::UNLIMITED;
         let prepare = || {
             Plan::prepare_in(
+                &admission,
                 frame.as_bytes(),
                 &server,
                 100,

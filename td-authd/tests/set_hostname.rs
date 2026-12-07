@@ -195,10 +195,14 @@ fn a_requester_of_another_uid_is_refused() {
     assert!(Intake::bind(0).is_err());
     let (server, _client) = UnixStream::pair().unwrap();
     assert_eq!(
-        Pending::new(server, fixture.uid().wrapping_add(1))
-            .err()
-            .unwrap()
-            .to_string(),
+        Pending::new(
+            crate::allocation::Alloc::UNLIMITED,
+            server,
+            fixture.uid().wrapping_add(1)
+        )
+        .err()
+        .unwrap()
+        .to_string(),
         "hostname requester has the wrong UID"
     );
     let mut intake = fixture.intake_for(fixture.uid().wrapping_add(1), granted);
@@ -900,13 +904,33 @@ fn a_signal_frame_requires_a_pinned_review_and_one_trusted_consent() {
     .unwrap();
     fs::write(dir.join("cgroup"), b"0::/td-workload-98304/session\n").unwrap();
     let body = format!("SIGSTOP selected 20 20.{}", dir.metadata().unwrap().ino());
-    for expire in [false, true] {
+    let body = format!("{body}{:2112}", "");
+    for (limit, expire) in [
+        (0, false),
+        (1, false),
+        (2, false),
+        (3, false),
+        (4, false),
+        (5, false),
+        (6, false),
+        (6, true),
+    ] {
         let fixture = Fixture::new("td");
         let mut intake = fixture.intake(granted);
         let mut client = UnixStream::connect(fixture.scratch.path.join("intake")).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
+        let (stream, _) = intake.listener.accept().unwrap();
+        let pending = crate::allocation::with_reservation_limit(0, || {
+            Pending::new(crate::allocation::Alloc::new(limit), stream, intake.owner)
+        });
+        if limit == 0 {
+            assert_eq!(pending.err().unwrap().kind(), io::ErrorKind::OutOfMemory);
+            assert_eq!(intake.state(), [0x9f, 0, 0]);
+            continue;
+        }
+        intake.pending = Some(pending.unwrap());
         intake.tick();
         let mut greeting = [0; 8];
         client.read_exact(&mut greeting).unwrap();
@@ -915,30 +939,56 @@ fn a_signal_frame_requires_a_pinned_review_and_one_trusted_consent() {
         client
             .write_all(&(body.len() as u16).to_be_bytes())
             .unwrap();
-        client.write_all(body.as_bytes()).unwrap();
-        let prepare = |body: &[u8], stream: &UnixStream, pid| {
-            crate::process_signals::Plan::prepare_in(
-                body,
-                stream,
-                pid,
-                tree.path().to_str().unwrap(),
-                || {
-                    crate::workload_accounts::Ledger::parse(
-                        "td-accounts-v1\nsandbox\tdemo\t98304\n",
-                    )
-                },
-            )
-        };
+        client.write_all(&body.as_bytes()[..8]).unwrap();
+        let prepare =
+            |admission: &crate::allocation::Alloc, body: &[u8], stream: &UnixStream, pid| {
+                crate::process_signals::Plan::prepare_in(
+                    admission,
+                    body,
+                    stream,
+                    pid,
+                    tree.path().to_str().unwrap(),
+                    || {
+                        crate::workload_accounts::Ledger::parse(
+                            "td-accounts-v1\nsandbox\tdemo\t98304\n",
+                        )
+                    },
+                )
+            };
+        crate::allocation::with_reservation_limit(0, || intake.tick_with(prepare));
+        if limit == 1 {
+            assert!(intake.pending.is_none());
+            assert_eq!(intake.state(), [0x9f, 0, 0]);
+            continue;
+        }
+        assert!(intake.pending.as_ref().unwrap().name.is_none());
+        client.write_all(&body.as_bytes()[8..]).unwrap();
         for _ in 0..8 {
-            intake.tick_with(prepare);
+            crate::allocation::with_reservation_limit(0, || intake.tick_with(prepare));
+        }
+        if limit < 5 {
+            assert!(intake.pending.is_none());
+            assert_eq!(intake.state(), [0x9f, 0, 0]);
+            continue;
         }
         let mut reply = [0];
         client.read_exact(&mut reply).unwrap();
         assert_eq!(reply, [ADMITTED]);
         set_consent_requester(&mut intake, PRIMARY_UID);
-        let ready = intake.select().unwrap();
+        let ready = crate::allocation::with_reservation_limit(0, || intake.select());
+        if limit == 5 {
+            assert_eq!(ready.err().as_deref(), Some(""));
+            assert!(!intake.in_flight);
+            assert_eq!(intake.state(), [0x9f, 1, 0]);
+            let pending = intake.pending.as_ref().unwrap();
+            assert!(!pending.selected && pending.signal.is_some());
+            continue;
+        }
+        let ready = ready.unwrap();
         assert_eq!(ready.operation(), elevation::Operation::SignalProcesses);
-        let mut change = intake.describe(PRIMARY_UID, ready).unwrap();
+        let mut change =
+            crate::allocation::with_reservation_limit(0, || intake.describe(PRIMARY_UID, ready))
+                .unwrap();
         let request = change.request().clone();
         assert!(change.commit(&request).is_err());
         assert!(matches!(change.poll().unwrap(), Event::Present(_)));
@@ -960,5 +1010,46 @@ fn a_signal_frame_requires_a_pinned_review_and_one_trusted_consent() {
         intake.finish(false);
         client.read_exact(&mut reply).unwrap();
         assert_eq!(reply, [0]);
+    }
+}
+
+#[test]
+fn hostname_frames_spend_the_request_allowance_before_admission() {
+    for limit in 1..=3 {
+        let fixture = Fixture::new("td");
+        let mut intake = fixture.intake(granted);
+        let mut client = UnixStream::connect(fixture.scratch.path.join("intake")).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (stream, _) = intake.listener.accept().unwrap();
+        crate::allocation::with_reservation_limit(0, || {
+            intake.pending = Some(
+                Pending::new(crate::allocation::Alloc::new(limit), stream, intake.owner).unwrap(),
+            );
+            intake.tick();
+            let mut hello = [0; 8];
+            client.read_exact(&mut hello).unwrap();
+            assert_eq!(&hello, GREETING);
+            client.write_all(&frame("notebook")).unwrap();
+            for _ in 0..8 {
+                intake.tick();
+            }
+            if limit == 1 {
+                assert!(intake.pending.is_none());
+                assert_eq!(intake.state(), [0x9f, 0, 0]);
+            } else {
+                let mut reply = [0];
+                client.read_exact(&mut reply).unwrap();
+                assert_eq!(reply, [ADMITTED]);
+                let selection = intake.select();
+                if limit == 2 {
+                    assert_eq!(selection.err().as_deref(), Some(""));
+                    assert!(!intake.in_flight);
+                } else {
+                    assert_eq!(selection.unwrap().name.name(), "notebook");
+                }
+            }
+        });
     }
 }
