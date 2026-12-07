@@ -1098,6 +1098,15 @@ With the defaults (128 connections, 16 executors) that is 335 MiB, and
 slot tables, the writer queue, both socket handoffs and each generation's
 executor and slot tables. It allows unlimited attempts at startup. These
 plain vectors spend attempts only when they acquire backing storage.
+The service creates that root before opening its page cache. The frames,
+shard tables, reader slots, upload buffers and B+tree writer scratch use
+its reservation allowance. Offline opens reuse the command allowance when
+recovery needs a larger cache. The simulator uses its run allowance.
+The same allowance admits free-set bitmaps, group and transaction tables,
+maintenance scratch, and the recovery log buffer. Creating a store admits
+these structures before extending empty storage. Reopening admits them
+before repairing a superblock twin or installing the free set. Group processing only
+writes within the capacities reserved at startup.
 An upload's copy into the archive takes no
 memory: it writes the frame it was sent. Measured
 with the defaults and a small schema the budget holds 148 MB, 115 MB
@@ -4822,8 +4831,8 @@ alone determines it, and it returns a `Summary` of what it did or a
 The run's own memory (the model, the workload's batch, the digests' and
 checks' scratch) is the caller's budget; `td-db-sim` gives each run
 `RUN_BUDGET` (512 MiB). The simulated disk, 4 to 12 MiB, owns its
-allowance as above, and the cache and `Db` take theirs as the engine's
-do.
+allowance as above. The cache, reader tables and engine scratch use
+the run's reservation allowance.
 
 A run draws its plan from the seed: the store and log sizes (a 1 or 2
 MiB ring), a cache of up to 255 frames above the engine's minimum, the

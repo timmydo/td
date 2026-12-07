@@ -525,9 +525,9 @@ pub struct GroupBuf {
 }
 
 impl GroupBuf {
-    pub fn new() -> Result<Self, Error> {
+    pub fn new(admission: &(impl td_alloc::Reservations + ?Sized)) -> Result<Self, Error> {
         Ok(Self {
-            buf: td_alloc::filled(MAX_ENTRY, 0)?,
+            buf: td_alloc::filled_vec(admission, MAX_ENTRY, 0)?,
             len: 0,
             count: 0,
             open: None,
@@ -866,7 +866,7 @@ mod tests {
         let ops = sample_ops();
         let a = TxnRecord { ops: &ops };
         let b = TxnRecord { ops: &[] };
-        let mut g = GroupBuf::new().unwrap();
+        let mut g = GroupBuf::new(&td_alloc::Alloc::new(usize::MAX)).unwrap();
         g.encode(&a).unwrap();
         g.encode(&b).unwrap();
         assert_eq!(
@@ -898,7 +898,7 @@ mod tests {
 
     #[test]
     fn limits_refuse_before_appending() {
-        let mut g = GroupBuf::new().unwrap();
+        let mut g = GroupBuf::new(&td_alloc::Alloc::new(usize::MAX)).unwrap();
         let long = vec![0u8; 70_000];
         let ops = [Op::Delete {
             tree: 1,
@@ -916,7 +916,7 @@ mod tests {
         assert_eq!(g.encode(&small), Err(Error::Busy("group full")));
         assert_eq!(g.count(), MAX_COUNT);
         // Payload: two 4 MiB transactions fill a group.
-        let mut g = GroupBuf::new().unwrap();
+        let mut g = GroupBuf::new(&td_alloc::Alloc::new(usize::MAX)).unwrap();
         let value = vec![1u8; 4000];
         let n = (MAX_TXN_PAYLOAD - TXN_FIXED) / (11 + 4000);
         let ops: Vec<Op<'_>> = (0..n)
@@ -933,7 +933,7 @@ mod tests {
         // One op more than a transaction may hold is refused, op by op
         // as whole.
         let more: Vec<Op<'_>> = ops.iter().chain(&ops[..1]).copied().collect();
-        let mut h = GroupBuf::new().unwrap();
+        let mut h = GroupBuf::new(&td_alloc::Alloc::new(usize::MAX)).unwrap();
         assert_eq!(
             h.encode(&TxnRecord { ops: &more }),
             Err(Error::Invalid("transaction too large"))
@@ -955,7 +955,7 @@ mod tests {
 
     #[test]
     fn decoder_refuses_unknown_codes() {
-        let mut g = GroupBuf::new().unwrap();
+        let mut g = GroupBuf::new(&td_alloc::Alloc::new(usize::MAX)).unwrap();
         let ops = [Op::TreeDrop { tree: 5 }];
         g.encode(&TxnRecord { ops: &ops }).unwrap();
         let (entry, h) = g.seal(&seal_for(0)).unwrap();
@@ -975,7 +975,7 @@ mod tests {
     #[test]
     fn decoder_checks_blob_ops() {
         let encode = |op: Op<'_>| {
-            let mut g = GroupBuf::new().unwrap();
+            let mut g = GroupBuf::new(&td_alloc::Alloc::new(usize::MAX)).unwrap();
             g.encode(&TxnRecord { ops: &[op] }).unwrap();
             let (entry, h) = g.seal(&seal_for(0)).unwrap();
             entry[HEADER..HEADER + h.payload_len()].to_vec()
@@ -1023,7 +1023,7 @@ mod tests {
     #[test]
     fn seeded_mutations_never_panic() {
         let ops = sample_ops();
-        let mut g = GroupBuf::new().unwrap();
+        let mut g = GroupBuf::new(&td_alloc::Alloc::new(usize::MAX)).unwrap();
         for _ in 0..3 {
             g.encode(&TxnRecord { ops: &ops }).unwrap();
         }
@@ -1062,7 +1062,7 @@ mod tests {
 
     #[test]
     fn header_parse_checks_its_fields() {
-        let mut g = GroupBuf::new().unwrap();
+        let mut g = GroupBuf::new(&td_alloc::Alloc::new(usize::MAX)).unwrap();
         g.encode(&TxnRecord { ops: &[] }).unwrap();
         let (entry, _) = g.seal(&seal_for(0)).unwrap();
         let entry = entry.to_vec();

@@ -382,12 +382,17 @@ fn checkpointer(hub: &Hub<'_>) {
 /// Serve the store `opts.store` until an orderly stop or a failure.
 /// An error is one before the first request is served.
 pub fn serve(opts: &Options<'_>) -> Result<Exit, Fail> {
+    let budget = Budget::new(budget_limit(&opts.config)).map_err(|_| MEMORY)?;
+    serve_with_budget(opts, budget)
+}
+
+pub(crate) fn serve_with_budget(opts: &Options<'_>, budget: Budget) -> Result<Exit, Fail> {
     let cfg = opts.config;
     let file = file::open(opts.store).map_err(Fail::File)?;
     let storage =
         FileStorage::new(file).map_err(|e| Fail::Store("the store", td_db::error::Error::Io(e)))?;
-    let cache =
-        Cache::new(&storage, cfg.cache_frames as usize).map_err(|e| Fail::Store("the cache", e))?;
+    let cache = Cache::new(&budget, &storage, cfg.cache_frames as usize)
+        .map_err(|e| Fail::Store("the cache", e))?;
     let dbc = DbConfig {
         readers: (cfg.slots() * READERS_PER_SLOT + EXTRA_READERS).min(MAX_READERS),
         snapshot_max_ms: u64::from(cfg.snapshot_max_ms),
@@ -395,15 +400,15 @@ pub fn serve(opts: &Options<'_>) -> Result<Exit, Fail> {
     };
     let db = Db::new(cache, SystemClock::new(), &dbc).map_err(|e| Fail::Store("open", e))?;
     let (engine, report) = Engine::open_retrying(&db).map_err(|e| Fail::Store("recovery", e))?;
-    serve_recovered(opts, engine, report, usize::MAX)
+    serve_recovered(opts, engine, report, budget)
 }
 
 /// Start the service and its generations after the storage engine has opened.
-pub(crate) fn serve_recovered(
+fn serve_recovered(
     opts: &Options<'_>,
     mut engine: SEngine<'_>,
     report: td_db::engine::RecoveryReport,
-    attempts: usize,
+    budget: Budget,
 ) -> Result<Exit, Fail> {
     let cfg = opts.config;
     let mut key = [0u8; 32];
@@ -430,8 +435,6 @@ pub(crate) fn serve_recovered(
             ))
         }
     };
-    let budget =
-        Budget::with_reservation_limit(budget_limit(&cfg), attempts).map_err(|_| MEMORY)?;
     let (mut conns, mail, obs) = hub_parts(&cfg, &budget).map_err(|e| Fail::Io("memory", e))?;
     let hub = Hub {
         db: engine.db(),

@@ -31,7 +31,7 @@ pub(crate) use conn::{PAUSED_FLAGS, PAUSE_FLAGS};
 pub(crate) use serve::budget_limit;
 pub use serve::{serve, Exit, Fail, Options, Where};
 #[cfg(test)]
-pub(crate) use serve::{serve_recovered, AUDIT_BYTES};
+pub(crate) use serve::{serve_with_budget, AUDIT_BYTES};
 pub(crate) use writer::EXEC_BYTES;
 #[cfg(test)]
 pub(crate) use writer::{FAIL_BUILDER, FAIL_GENERATION};

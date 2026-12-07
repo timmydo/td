@@ -218,8 +218,16 @@ fn served_with(store: &Path, run: &Path, extra: &str, f: impl FnOnce()) {
 /// `f` or while the server starts, still stops the server, or the scope
 /// would wait on it forever.
 fn serving<T>(opts: &Options<'_>, f: impl FnOnce() -> T) -> (Exit, T) {
+    serving_using(opts, || serve(opts), f)
+}
+
+fn serving_using<T>(
+    opts: &Options<'_>,
+    start: impl FnOnce() -> Result<Exit, crate::server::Fail> + Send,
+    f: impl FnOnce() -> T,
+) -> (Exit, T) {
     std::thread::scope(|sc| {
-        let server = sc.spawn(|| serve(opts));
+        let server = sc.spawn(start);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let until = Instant::now() + Duration::from_secs(20);
             while UnixStream::connect(opts.run.join("admin/socket")).is_err() {
@@ -287,27 +295,94 @@ fn the_recovered_store_admits_its_generations_on_the_service_root() {
         ))
         .unwrap(),
     };
-    let start = |attempts| {
-        std::thread::scope(|scope| {
+    let limit = crate::server::budget_limit(&opts.config);
+    let root = |attempts| Budget::with_reservation_limit(limit, attempts).unwrap();
+    // Measure the engine's startup cost on this store, then exercise both
+    // sides of the handoff to the service with a single finite root.
+    let engine_attempts = {
+        let budget = root(8192);
+        let disk = td_db::io::FileStorage::new(file::open(&store).unwrap()).unwrap();
+        let cache =
+            td_db::cache::Cache::new(&budget, &disk, opts.config.cache_frames as usize).unwrap();
+        let db =
+            td_db::db::Db::new(cache, td_db::io::SystemClock::new(), &Default::default()).unwrap();
+        let (_engine, _report) = td_db::engine::Engine::open_retrying(&db).unwrap();
+        let mut used = 8192;
+        while td_alloc::Reservations::admit_allocation(&budget).is_ok() {
+            used -= 1;
+        }
+        used
+    };
+    let cache_attempts = 2 + 2 * td_db::cache::SHARDS;
+    let hub_attempts = 6 + 4 * opts.config.slots() + crate::config::ADMIN_SLOTS as usize;
+    for (attempts, stage) in [
+        (0, "the cache"),
+        (cache_attempts, "open"),
+        (cache_attempts + 2 + td_db::blob::MAX_UPLOADS, "recovery"),
+        (engine_attempts, "memory"),
+        (engine_attempts + hub_attempts, "generation"),
+    ] {
+        let result = std::thread::scope(|scope| {
             let server = scope.spawn(|| {
-                let storage = td_db::io::FileStorage::new(file::open(&store).unwrap()).unwrap();
-                let cache = td_db::cache::Cache::new(&storage, 2048).unwrap();
-                let db =
-                    td_db::db::Db::new(cache, td_db::io::SystemClock::new(), &Default::default())
-                        .unwrap();
-                let (engine, report) = td_db::engine::Engine::open_retrying(&db).unwrap();
                 td_alloc::with_reservation_limit(0, || {
-                    crate::server::serve_recovered(&opts, engine, report, attempts)
+                    crate::server::serve_with_budget(&opts, root(attempts))
                 })
             });
             stop_quietly(&run, || server.is_finished());
             server.join().unwrap()
-        })
-    };
-    // Hub tables, socket handoffs, writer queue and connection buffers.
-    let hub_attempts = 6 + 4 * opts.config.slots() + crate::config::ADMIN_SLOTS as usize;
-    assert_eq!(start(hub_attempts).unwrap(), Exit::Failed);
-    assert_eq!(start(usize::MAX).unwrap(), Exit::Stopped);
+        });
+        let observed = match &result {
+            Err(crate::server::Fail::Store(at, td_db::error::Error::Alloc))
+            | Err(crate::server::Fail::Io(at, _)) => Some(*at),
+            Ok(Exit::Failed) => Some("generation"),
+            _ => None,
+        };
+        assert_eq!(observed, Some(stage), "{result:?}");
+    }
+    let budget = root(8192);
+    let (exit, ()) = serving_using(
+        &opts,
+        || td_alloc::with_reservation_limit(0, || crate::server::serve_with_budget(&opts, budget)),
+        || {
+            assert!(put_soon(&run, 71));
+            call(&mut admin(&run), Admin::Checkpoint, &[adm::STOP]).unwrap();
+        },
+    );
+    assert_eq!(exit, Exit::Stopped);
+}
+
+#[test]
+fn offline_growth_retries_after_a_caller_refusal() {
+    use td_db::io::{FileStorage, Storage};
+    let dir = td_fs::TempDir::new("db-grow-admission").unwrap();
+    let path = dir.path().join("store");
+    let size = 8 << 20;
+    let next = 2 * size;
+    file::create(
+        &path,
+        &NewStore {
+            size,
+            log_bytes: 1 << 20,
+            schema: None,
+        },
+    )
+    .unwrap();
+    let disk = FileStorage::new(file::open(&path).unwrap()).unwrap();
+    td_alloc::with_reservation_limit(0, || {
+        let denied = Budget::with_reservation_limit(usize::MAX, 0).unwrap();
+        assert!(matches!(
+            file::grow_storage(&denied, &disk, next),
+            Err(file::FileError::Store(td_db::error::Error::Alloc))
+        ));
+        assert_eq!(disk.size().unwrap(), size);
+        let admission = Budget::new(usize::MAX).unwrap();
+        file::grow_storage(&admission, &disk, next).unwrap();
+        let (store, _, _) = td_db::store::Store::open(&admission, &disk).unwrap();
+        assert_eq!(
+            store.superblock().block_count * td_db::layout::BLOCK64,
+            next
+        );
+    });
 }
 
 /// A failed assertion while served stops the server and comes out as

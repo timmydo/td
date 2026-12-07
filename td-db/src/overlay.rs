@@ -30,15 +30,18 @@ pub(crate) struct IdTable {
 }
 
 impl IdTable {
-    pub(crate) fn new(entries: usize) -> Result<Self, Error> {
+    pub(crate) fn new(
+        admission: &(impl td_alloc::Reservations + ?Sized),
+        entries: usize,
+    ) -> Result<Self, Error> {
         let slots = entries
             .checked_mul(2)
             .and_then(usize::checked_next_power_of_two)
             .ok_or(Error::Invalid("id table"))?;
         Ok(Self {
-            keys: td_alloc::filled(slots, NO_ID)?,
-            vals: td_alloc::filled(slots, 0)?,
-            filled: td_alloc::with_capacity(entries)?,
+            keys: td_alloc::filled_vec(admission, slots, NO_ID)?,
+            vals: td_alloc::filled_vec(admission, slots, 0)?,
+            filled: td_alloc::with_capacity_in(admission, entries)?,
             cap: entries,
             mask: slots - 1,
         })
@@ -74,8 +77,8 @@ impl IdTable {
             if self.filled.len() >= self.cap {
                 return Err(Error::Busy("too many trees"));
             }
+            td_alloc::push_in(&td_alloc::Alloc::new(0), &mut self.filled, i)?;
             *key = u64::from(id);
-            td_alloc::push(&mut self.filled, i)?;
         }
         if let Some(v) = self.vals.get_mut(i) {
             *v = val;
@@ -137,13 +140,18 @@ pub(crate) struct Overlay {
 impl Overlay {
     /// Room for `entries` distinct keys, `bytes` of keys and values and
     /// `trees` created or dropped trees.
-    pub(crate) fn new(entries: usize, bytes: usize, trees: usize) -> Result<Self, Error> {
+    pub(crate) fn new(
+        admission: &(impl td_alloc::Reservations + ?Sized),
+        entries: usize,
+        bytes: usize,
+        trees: usize,
+    ) -> Result<Self, Error> {
         Ok(Self {
-            entries: td_alloc::with_capacity(entries)?,
-            order: td_alloc::with_capacity(entries)?,
-            arena: td_alloc::with_capacity(bytes)?,
-            trees: td_alloc::with_capacity(trees)?,
-            tree_ix: Some(IdTable::new(trees)?),
+            entries: td_alloc::with_capacity_in(admission, entries)?,
+            order: td_alloc::with_capacity_in(admission, entries)?,
+            arena: td_alloc::with_capacity_in(admission, bytes)?,
+            trees: td_alloc::with_capacity_in(admission, trees)?,
+            tree_ix: Some(IdTable::new(admission, trees)?),
         })
     }
 
@@ -197,7 +205,7 @@ impl Overlay {
                     .as_mut()
                     .ok_or(Error::Invalid("overlay tree"))?
                     .set(tree, i)?;
-                td_alloc::push(&mut self.trees, next(0))?;
+                td_alloc::push_in(&td_alloc::Alloc::new(0), &mut self.trees, next(0))?;
             }
         }
         Ok(())
@@ -293,11 +301,11 @@ impl Overlay {
         } else {
             let at = len32(self.arena.len())?;
             // Within the capacity checked above, so nothing grows.
-            td_alloc::extend_from_slice(&mut self.arena, key)?;
+            td_alloc::extend_from_slice_in(&td_alloc::Alloc::new(0), &mut self.arena, key)?;
             (at, len32(self.entries.len())?)
         };
         if let Some(v) = value {
-            td_alloc::extend_from_slice(&mut self.arena, v)?;
+            td_alloc::extend_from_slice_in(&td_alloc::Alloc::new(0), &mut self.arena, v)?;
         }
         let e = Entry {
             tree,
@@ -313,8 +321,8 @@ impl Overlay {
                 *slot = e;
             }
         } else {
-            td_alloc::push(&mut self.entries, e)?;
-            td_alloc::push(&mut self.order, 0)?;
+            td_alloc::push_in(&td_alloc::Alloc::new(0), &mut self.entries, e)?;
+            td_alloc::push_in(&td_alloc::Alloc::new(0), &mut self.order, 0)?;
             let n = self.order.len();
             self.order.copy_within(pos..n - 1, pos + 1);
             if let Some(slot) = self.order.get_mut(pos) {
@@ -405,7 +413,7 @@ mod tests {
     #[test]
     fn overlay_matches_a_map() {
         let mut rng = crate::sim::Rng::new(3);
-        let mut o = Overlay::new(512, 1 << 16, 8).unwrap();
+        let mut o = Overlay::new(&td_alloc::Alloc::UNLIMITED, 512, 1 << 16, 8).unwrap();
         for round in 0..20 {
             o.clear();
             let mut m = Model::new();
@@ -481,7 +489,7 @@ mod tests {
 
     #[test]
     fn id_table_maps_and_clears() {
-        let mut t = IdTable::new(100).unwrap();
+        let mut t = IdTable::new(&td_alloc::Alloc::UNLIMITED, 100).unwrap();
         for id in 0..100u32 {
             t.set(id * 7919, id).unwrap();
         }
@@ -501,7 +509,7 @@ mod tests {
 
     #[test]
     fn a_full_overlay_refuses_with_budget() {
-        let mut o = Overlay::new(2, 7, 1).unwrap();
+        let mut o = Overlay::new(&td_alloc::Alloc::UNLIMITED, 2, 7, 1).unwrap();
         o.write(16, b"a", Some(b"12")).unwrap();
         // A replaced value takes new arena bytes; the key does not.
         o.write(16, b"a", Some(b"34")).unwrap();

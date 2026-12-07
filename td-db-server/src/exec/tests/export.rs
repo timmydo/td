@@ -104,7 +104,7 @@ fn load_log<R>(
     let s = SimStorage::new(0, 36 << 20, 1).unwrap();
     let clock = SimClock::new(clock_ms);
     let db = Db::new(
-        Cache::new(&s, FRAMES).unwrap(),
+        Cache::new(&td_alloc::Budget::new(usize::MAX).unwrap(), &s, FRAMES).unwrap(),
         &clock,
         &DbConfig::default(),
     )

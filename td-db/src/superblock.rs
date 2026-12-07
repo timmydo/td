@@ -219,17 +219,26 @@ pub struct Selected {
 /// A newest checkpoint present in only one copy is complete: its pages
 /// were synced before either copy was written (DESIGN.md §6).
 pub fn select(storage: &dyn Storage) -> Result<Selected, Error> {
-    choose(storage, true)
+    let (superblock, slot) = choose(storage)?;
+    let repaired = repair(storage, &superblock, slot)?;
+    Ok(Selected {
+        superblock,
+        repaired,
+    })
 }
 
 /// [`select`] writing nothing: `repaired` says that the newest copy's
 /// twin would be rewritten, which an open does (DESIGN.md §17's
 /// offline verify).
 pub fn select_read_only(storage: &dyn Storage) -> Result<Selected, Error> {
-    choose(storage, false)
+    let (superblock, slot) = choose(storage)?;
+    Ok(Selected {
+        superblock,
+        repaired: slot.is_some(),
+    })
 }
 
-fn choose(storage: &dyn Storage, repair: bool) -> Result<Selected, Error> {
+pub(crate) fn choose(storage: &dyn Storage) -> Result<(Superblock, Option<u32>), Error> {
     let mut copies: [Option<Superblock>; 4] = [None; 4];
     let mut buf = [0u8; LEN];
     let mut marked = false;
@@ -265,23 +274,26 @@ fn choose(storage: &dyn Storage, repair: bool) -> Result<Selected, Error> {
     if twins.iter().all(|t| *t != Some(sb)) {
         return Err(Error::corrupt("superblock in the wrong pair", 0));
     }
-    let mut repaired = false;
-    for (slot, twin) in slots.into_iter().zip(twins) {
-        if twin != Some(sb) {
-            if repair {
-                sb.encode(slot, &mut buf);
-                storage.write_at(&buf, u64::from(slot) * BLOCK64)?;
-            }
-            repaired = true;
-        }
-    }
-    if repaired && repair {
-        storage.sync()?;
-    }
-    Ok(Selected {
-        superblock: sb,
-        repaired,
-    })
+    let slot = slots
+        .into_iter()
+        .zip(twins)
+        .find_map(|(slot, twin)| (twin != Some(sb)).then_some(slot));
+    Ok((sb, slot))
+}
+
+pub(crate) fn repair(
+    storage: &dyn Storage,
+    sb: &Superblock,
+    slot: Option<u32>,
+) -> Result<bool, Error> {
+    let Some(slot) = slot else {
+        return Ok(false);
+    };
+    let mut buf = [0; LEN];
+    sb.encode(slot, &mut buf);
+    storage.write_at(&buf, u64::from(slot) * BLOCK64)?;
+    storage.sync()?;
+    Ok(true)
 }
 
 #[cfg(test)]

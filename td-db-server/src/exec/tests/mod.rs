@@ -112,7 +112,7 @@ fn with_store<R>(f: impl FnOnce(&SDb<'_>, &mut Eng<'_>) -> R) -> R {
     let s = SimStorage::new(0, 36 << 20, 1).unwrap();
     let clock = SimClock::new(NOW);
     let db = Db::new(
-        Cache::new(&s, FRAMES).unwrap(),
+        Cache::new(&td_alloc::Budget::new(usize::MAX).unwrap(), &s, FRAMES).unwrap(),
         &clock,
         &DbConfig::default(),
     )

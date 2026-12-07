@@ -8,9 +8,12 @@ pub(crate) struct Bits {
 }
 
 impl Bits {
-    pub(crate) fn new(len: u64) -> Result<Self, td_alloc::Error> {
+    pub(crate) fn new(
+        admission: &(impl td_alloc::Reservations + ?Sized),
+        len: u64,
+    ) -> Result<Self, td_alloc::Error> {
         Ok(Self {
-            words: td_alloc::filled(words(len)?, 0)?,
+            words: td_alloc::filled_vec(admission, words(len)?, 0)?,
             len,
         })
     }
@@ -168,7 +171,7 @@ mod tests {
 
     #[test]
     fn set_count_each() {
-        let mut b = Bits::new(200).unwrap();
+        let mut b = Bits::new(&td_alloc::Alloc::UNLIMITED, 200).unwrap();
         for i in [0, 3, 64, 130, 199] {
             b.set(i, true);
         }
@@ -181,7 +184,7 @@ mod tests {
 
     #[test]
     fn last_set_finds_the_top_of_a_run() {
-        let mut b = Bits::new(200).unwrap();
+        let mut b = Bits::new(&td_alloc::Alloc::UNLIMITED, 200).unwrap();
         assert_eq!(b.last_set(0, 200), None);
         for i in [3, 64, 130, 131] {
             b.set(i, true);
@@ -196,7 +199,7 @@ mod tests {
 
     #[test]
     fn search_both_ways() {
-        let mut b = Bits::new(200).unwrap();
+        let mut b = Bits::new(&td_alloc::Alloc::UNLIMITED, 200).unwrap();
         for i in 0..200 {
             b.set(i, true);
         }
@@ -218,7 +221,7 @@ mod tests {
 
     #[test]
     fn resize_clears_new_and_cut_bits() {
-        let mut b = Bits::new(70).unwrap();
+        let mut b = Bits::new(&td_alloc::Alloc::UNLIMITED, 70).unwrap();
         for i in 0..70 {
             b.set(i, true);
         }

@@ -138,8 +138,12 @@ fn new_store(path: &Path, size: u64, log: u64) -> Result<Metered, Fail> {
 
 type Eng<'d> = Engine<'d, &'d Metered, SystemClock>;
 
-fn db(m: &Metered, frames: usize) -> Result<Db<&Metered, SystemClock>, Fail> {
-    let cache = Cache::new(m, frames).map_err(|e| Fail::Store("the cache", e))?;
+fn db<'m>(
+    budget: &td_alloc::Budget,
+    m: &'m Metered,
+    frames: usize,
+) -> Result<Db<&'m Metered, SystemClock>, Fail> {
+    let cache = Cache::new(budget, m, frames).map_err(|e| Fail::Store("the cache", e))?;
     Db::new(cache, SystemClock::new(), &DbConfig::default()).map_err(|e| Fail::Store("open", e))
 }
 
@@ -313,7 +317,7 @@ pub(crate) fn commit(b: &mut Bench<'_>) -> Result<(), Fail> {
     let mut ids = Ids(0);
     let h128 = h128_block(b)?;
     {
-        let db = db(&m, frames)?;
+        let db = db(b.budget, &m, frames)?;
         let mut e = open(&db)?;
         populate(&mut e, &mut ids, rows, &value, true)?;
         let mut commit_ms = Summary::default();
@@ -489,7 +493,7 @@ fn stall(b: &mut Bench<'_>, h128: f64) -> Result<(), Fail> {
     let mut ids = Ids(0);
     let mut rng = Rng::new(5);
     {
-        let db = db(&m, MIN_FRAMES)?;
+        let db = db(b.budget, &m, MIN_FRAMES)?;
         let mut e = open(&db)?;
         populate(&mut e, &mut ids, rows, &value, true)?;
         let pages = e
@@ -612,7 +616,7 @@ pub(crate) fn recovery(b: &mut Bench<'_>) -> Result<(), Fail> {
     let mut value = [0x63u8; 3_800];
     rng.fill(&mut value);
     {
-        let db = db(&m, frames)?;
+        let db = db(b.budget, &m, frames)?;
         let mut e = open(&db)?;
         populate(
             &mut e,
@@ -627,7 +631,7 @@ pub(crate) fn recovery(b: &mut Bench<'_>) -> Result<(), Fail> {
         let keys = b.pick(load.keys, load.keys.min(200));
         {
             // Every key of the load once, checkpointed.
-            let db = db(&m, frames)?;
+            let db = db(b.budget, &m, frames)?;
             let mut e = open(&db)?;
             let mut next = 0u64;
             while next < keys {
@@ -659,7 +663,7 @@ pub(crate) fn recovery(b: &mut Bench<'_>) -> Result<(), Fail> {
             // Fill the ring to the volume with no checkpoint, then stop
             // as a crash would: the cache's dirty pages are lost.
             let (seq, used) = {
-                let db = db(&m, frames)?;
+                let db = db(b.budget, &m, frames)?;
                 let mut e = open(&db)?;
                 while e.log_used() < vol {
                     if due.is_none() && e.needs_checkpoint() {
@@ -677,7 +681,7 @@ pub(crate) fn recovery(b: &mut Bench<'_>) -> Result<(), Fail> {
                 }
                 (e.commit_seq(), e.log_used())
             };
-            let db = db(&m, frames)?;
+            let db = db(b.budget, &m, frames)?;
             let before = m.now();
             let t = Instant::now();
             let (_, report) = Engine::open(&db).map_err(|e| Fail::Store("recover", e))?;

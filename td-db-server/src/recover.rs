@@ -209,17 +209,17 @@ fn replay_entry(
 /// to `target` applied. A pass that ends short for the cache is taken
 /// up by the next from where the store is.
 fn replay(
+    budget: &Budget,
     engine: &mut FEngine<'_>,
     dir: &Path,
     h: &ArchiveHeader,
     target: Target,
     p: &mut Progress,
 ) -> Result<(), Short> {
-    let budget = Budget::new(READ_BUDGET).map_err(|_| refused("memory"))?;
     let memory = |_| refused("memory");
-    let mut buf = BudgetVec::filled(&budget, MAX_ENTRY, 0u8).map_err(memory)?;
-    let mut chunk = BudgetVec::filled(&budget, CHUNK as usize, 0u8).map_err(memory)?;
-    let listing = list(dir, &budget)?;
+    let mut buf = BudgetVec::filled(budget, MAX_ENTRY, 0u8).map_err(memory)?;
+    let mut chunk = BudgetVec::filled(budget, CHUNK as usize, 0u8).map_err(memory)?;
+    let listing = list(dir, budget)?;
     let last = *p.listed.get_or_insert_with(|| {
         let last = listing.last().copied().filter(|&l| l >= h.start.pos.lsn);
         p.listed_end = match last {
@@ -411,6 +411,7 @@ fn fill(
     summary: &Summary,
     line: &mut dyn FnMut(fmt::Arguments<'_>) -> bool,
 ) -> Result<Recovered, FileError> {
+    let admission = Budget::new(usize::MAX).map_err(|_| refused("memory"))?;
     let base = summary.superblock;
     let storage = FileStorage::new(f).map_err(Error::Io)?;
     input
@@ -424,7 +425,7 @@ fn fill(
     }
     let have = storage.size().map_err(Error::Io)?;
     if let Some(n) = o.size.filter(|&n| n > have) {
-        file::grow_storage(&storage, n)?;
+        file::grow_storage(&admission, &storage, n)?;
     }
     let config = DbConfig {
         blob_max: BLOB_MAX_CEILING,
@@ -441,10 +442,17 @@ fn fill(
     // does not fit, to what any group fits: whatever the cache of the
     // store that wrote it.
     let mut frames = DEFAULT_FRAMES;
+    let read_budget = admission
+        .child(READ_BUDGET)
+        .map_err(|_| refused("memory"))?;
     let pos: LogPos = loop {
-        let db = Db::new(Cache::new(&storage, frames)?, SystemClock::new(), &config)?;
+        let db = Db::new(
+            Cache::new(&admission, &storage, frames)?,
+            SystemClock::new(),
+            &config,
+        )?;
         let (mut engine, _) = Engine::open_retrying(&db)?;
-        let r = replay(&mut engine, dir, h, o.target, &mut progress);
+        let r = replay(&read_budget, &mut engine, dir, h, o.target, &mut progress);
         match r {
             Ok(()) => {
                 engine.checkpoint()?;
@@ -467,7 +475,10 @@ fn fill(
     file::sync_parent(p.tmp())?;
     // The verify's report is the first written once the replay needs no
     // more cache: one that cannot be written leaves nothing published.
-    let v = file::verify_storage(&storage, line).map_err(|e| match e {
+    let verification = admission
+        .child(file::VERIFY_BUDGET)
+        .map_err(|_| refused("memory"))?;
+    let v = file::verify_storage(&verification, &storage, line).map_err(|e| match e {
         FileError::Verify(crate::audit::VerifyError::Gone) => {
             refused("standard output failed: nothing is made")
         }

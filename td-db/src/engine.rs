@@ -643,10 +643,13 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// may begin once it returns.
     pub fn create(db: &'d Db<S, C>, opts: &CreateOptions) -> Result<Self, Error> {
         failing(db, || {
-            let attached = db.attach()?;
-            let (store, free) = db.synced(|| Store::create(*db.cache().storage(), opts))?;
+            let attached = Self::attach(db)?;
+            let cache = db.cache();
+            let (store, mut free) =
+                Store::prepare_creation(cache.admission(), *cache.storage(), opts)?;
+            let mut engine = Self::assemble(db, attached, store)?;
+            db.synced(|| engine.store.publish_creation(&mut free))?;
             db.install_free(free)?;
-            let engine = Self::assemble(db, attached, store)?;
             engine.publish_log_start()?;
             engine.db.publish(engine.published)?;
             engine.serve()?;
@@ -664,10 +667,13 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// [`RECOVERY_RETRIES`] times, then treats the store as damaged.
     pub fn open(db: &'d Db<S, C>) -> Result<(Self, RecoveryReport), Error> {
         failing(db, || {
-            let attached = db.attach()?;
-            let (store, free, repaired) = db.synced(|| Store::open(*db.cache().storage()))?;
-            db.install_free(free)?;
+            let attached = Self::attach(db)?;
+            let cache = db.cache();
+            let (store, free, slot) =
+                db.synced(|| Store::prepare_open(cache.admission(), *cache.storage()))?;
             let mut engine = Self::assemble(db, attached, store)?;
+            let repaired = db.synced(|| engine.store.repair(slot))?;
+            db.install_free(free)?;
             engine.publish_log_start()?;
             let report = engine.recover(repaired)?;
             engine.serve()?;
@@ -681,7 +687,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     ///
     /// The `Db` keeps the frames an abandoned attempt left, which is
     /// safe. `LogChanged` comes between replayed entries, each sealed, so
-    /// none is unsealed (`assemble` would refuse one). A clean frame
+    /// none is unsealed (`attach` would refuse one). A clean frame
     /// holds what its block holds. A dirty one holds a page replay wrote
     /// to a block free in the durable checkpoint: written out early it
     /// lands on a free block, as early write-out does (DESIGN.md §6); a
@@ -692,12 +698,8 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         retry_open(|| Self::open(db))
     }
 
-    /// Everything allocated at open.
-    fn assemble(
-        db: &'d Db<S, C>,
-        attached: Attached<'d, S, C>,
-        store: Store<S>,
-    ) -> Result<Self, Error> {
+    fn attach(db: &'d Db<S, C>) -> Result<Attached<'d, S, C>, Error> {
+        let attached = db.attach()?;
         let cache = db.cache();
         if cache.frames() < MIN_ENGINE_FRAMES {
             return Err(Error::Invalid("cache too small for the engine"));
@@ -705,8 +707,19 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         if cache.unsealed() != 0 {
             return Err(Error::Invalid("cache holds unsealed pages"));
         }
+        Ok(attached)
+    }
+
+    /// Everything allocated at open.
+    fn assemble(
+        db: &'d Db<S, C>,
+        attached: Attached<'d, S, C>,
+        store: Store<S>,
+    ) -> Result<Self, Error> {
+        let cache = db.cache();
         let sb = *store.superblock();
         let ring = Ring::new(sb.log_first, sb.log_blocks)?;
+        let admission = cache.admission();
         let now = db.clock().monotonic_ns();
         Ok(Self {
             writer: Writer::new(cache, DIRECTORY)?,
@@ -714,7 +727,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             cache,
             _attached: attached,
             ring,
-            group: GroupBuf::new()?,
+            group: GroupBuf::new(admission)?,
             next_lsn: sb.log_lsn,
             chain: sb.log_chain,
             published: Published {
@@ -725,15 +738,15 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             },
             trees: 0,
             trees_start: 0,
-            touched: td_alloc::with_capacity(GROUP_TREES)?,
-            touched_ix: IdTable::new(GROUP_TREES)?,
+            touched: td_alloc::with_capacity_in(admission, GROUP_TREES)?,
+            touched_ix: IdTable::new(admission, GROUP_TREES)?,
             changed_trees: 0,
-            ov: Overlay::new(MAX_TXN_OPS, MAX_TXN_PAYLOAD, TXN_TREE_OPS)?,
-            txn_blobs: td_alloc::with_capacity(MAX_BLOB_CHANGES)?,
+            ov: Overlay::new(admission, MAX_TXN_OPS, MAX_TXN_PAYLOAD, TXN_TREE_OPS)?,
+            txn_blobs: td_alloc::with_capacity_in(admission, MAX_BLOB_CHANGES)?,
             cursors: {
-                let mut v = td_alloc::with_capacity(MAX_CURSORS)?;
+                let mut v = td_alloc::with_capacity_in(admission, MAX_CURSORS)?;
                 for _ in 0..MAX_CURSORS {
-                    td_alloc::push(&mut v, Slot::new()?)?;
+                    td_alloc::push_in(admission, &mut v, Slot::new()?)?;
                 }
                 v
             },
@@ -744,12 +757,13 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             txn_pending: 0,
             engine_ops: false,
             digests: [[0; 32]; GROUP_MAX],
-            answers: td_alloc::filled(GROUP_MAX * MAX_RESULT, 0)?,
+            answers: td_alloc::filled_vec(admission, GROUP_MAX * MAX_RESULT, 0)?,
             answers_len: [None; GROUP_MAX],
-            victims: td_alloc::with_capacity(MAINTENANCE_RECEIPTS)?,
+            victims: td_alloc::with_capacity_in(admission, MAINTENANCE_RECEIPTS)?,
             new_horizon: None,
             reserve: space_reserve(sb.block_count.saturating_sub(store.grid_first())),
-            link_hashes: td_alloc::filled(
+            link_hashes: td_alloc::filled_vec(
+                admission,
                 usize::try_from(blob::chunks(db.blob_max()?).saturating_mul(16))
                     .map_err(|_| Error::Invalid("blob_max"))?,
                 0,
@@ -767,7 +781,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             #[cfg(test)]
             guards: 0,
             checkpoint_need: sb.block_count.div_ceil(BITS_PER_PAGE) + 1,
-            scratch: td_alloc::filled(1, [0; BLOCK])?,
+            scratch: td_alloc::filled_vec(admission, 1, [0; BLOCK])?,
             failed: false,
             last_checkpoint_ns: now,
             ring_refused: false,
@@ -2136,7 +2150,8 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         }
         let index = u32::try_from(self.touched.len()).map_err(|_| Error::Invalid("touched"))?;
         self.touched_ix.set(id, index)?;
-        td_alloc::push(
+        td_alloc::push_in(
+            &td_alloc::Alloc::new(0),
             &mut self.touched,
             Touched {
                 id,
@@ -2732,7 +2747,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                         parts: 0,
                         dead: false,
                     };
-                    if let Err(e) = td_alloc::push(victims, v) {
+                    if let Err(e) = td_alloc::push_in(&td_alloc::Alloc::new(0), victims, v) {
                         bad = Some(e.into());
                         return false;
                     }
@@ -2829,7 +2844,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                     parts: u8::try_from(head.parts()).unwrap_or(u8::MAX),
                     dead: true,
                 };
-                if let Err(e) = td_alloc::push(victims, victim) {
+                if let Err(e) = td_alloc::push_in(&td_alloc::Alloc::new(0), victims, victim) {
                     bad = Some(e.into());
                     return false;
                 }
@@ -3649,7 +3664,7 @@ impl<S: Storage + Copy, C: Clock> Engine<'_, S, C> {
         }
         r.payload += n;
         // Within the capacity checked above, so nothing grows.
-        td_alloc::push(&mut self.txn_blobs, change)?;
+        td_alloc::push_in(&td_alloc::Alloc::new(0), &mut self.txn_blobs, change)?;
         Ok(())
     }
 
@@ -5284,7 +5299,7 @@ mod tests {
         };
         for (copy, tree) in [(a, 20), (a + ring, 21)] {
             let ops = [Op::TreeNew { tree, kind: 0 }];
-            let mut g = GroupBuf::new().unwrap();
+            let mut g = GroupBuf::new(&td_alloc::Alloc::new(usize::MAX)).unwrap();
             g.encode(&TxnRecord { ops: &ops }).unwrap();
             let (entry, _) = g.seal(&seal).unwrap();
             s.write_at(entry, copy).unwrap();
@@ -5684,29 +5699,98 @@ mod tests {
     }
 
     #[test]
-    fn open_steps_through_allocation_refusal() {
-        let s = sim(13);
+    fn invalid_engine_cache_is_refused_before_reservation_or_io() {
+        let disk = sim(13);
         let clock = SimClock::new(1);
-        let db = new_db(&s, FRAMES, &clock);
-        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
-        run(
-            &mut e,
-            &[T {
-                tag: 0,
-                ops: vec![O::New(16, 0)],
-            }],
-        )
-        .unwrap();
-        drop(e);
-        let mut limit = 0;
-        loop {
-            match td_alloc::with_reservation_limit(limit, || Engine::open(&db)) {
-                Ok(_) => break,
-                Err(err) => assert_eq!(err, Error::Alloc, "limit {limit}"),
+        for (frames, error) in [
+            (MIN_ENGINE_FRAMES - 1, "cache too small for the engine"),
+            (MIN_ENGINE_FRAMES, "cache holds unsealed pages"),
+        ] {
+            let budget = td_alloc::Budget::with_reservation_limit(usize::MAX, 2048).unwrap();
+            let cache = Cache::with_frames(&budget, &disk, frames).unwrap();
+            let db = Db::new(cache, &clock, &DbConfig::default()).unwrap();
+            if frames == MIN_ENGINE_FRAMES {
+                let mut block = [0; BLOCK];
+                Header::new(Kind::Bitmap, 1, 2).encode(&mut block);
+                db.cache().install(1, &block).unwrap();
             }
-            limit += 1;
+            while td_alloc::Reservations::admit_allocation(&budget).is_ok() {}
+            let before = disk.stats().unwrap();
+            assert_eq!(
+                Engine::create(&db, &options(4 << 20)).err(),
+                Some(Error::Invalid(error))
+            );
+            assert_eq!(Engine::open(&db).err(), Some(Error::Invalid(error)));
+            assert_eq!(disk.stats().unwrap(), before);
         }
-        assert!(limit > 0);
+    }
+
+    #[test]
+    fn create_and_reopen_step_through_caller_admission() {
+        let disk = sim(13);
+        let clock = SimClock::new(1);
+        let opts = options(4 << 20);
+        for creating in [true, false] {
+            if !creating {
+                let selected = superblock::select_read_only(&disk).unwrap();
+                let [_, twin] = superblock::pair_slots(selected.superblock.sequence);
+                disk.write_at(&[0; 4096], u64::from(twin) * BLOCK64)
+                    .unwrap();
+                disk.sync().unwrap();
+            }
+            let before = disk.stats().unwrap();
+            let mut refused_engine = false;
+            let mut finished = false;
+            for attempts in 0..512 {
+                let budget =
+                    td_alloc::Budget::with_reservation_limit(usize::MAX, attempts).unwrap();
+                let result = td_alloc::with_reservation_limit(0, || -> Result<(), Error> {
+                    let cache = Cache::with_frames(&budget, &disk, MIN_ENGINE_FRAMES)?;
+                    let config = DbConfig {
+                        readers: 4,
+                        blob_max: 1 << 20,
+                        ..DbConfig::default()
+                    };
+                    let db = Db::new(cache, &clock, &config)?;
+                    let engine = if creating {
+                        Engine::create(&db, &opts)
+                    } else {
+                        Engine::open(&db).map(|(engine, report)| {
+                            assert!(report.superblock_repaired);
+                            engine
+                        })
+                    };
+                    if matches!(engine, Err(Error::Alloc)) {
+                        assert_eq!(db.available().unwrap(), 0);
+                        refused_engine = true;
+                    }
+                    let mut engine = engine?;
+                    if creating {
+                        run(
+                            &mut engine,
+                            &[T {
+                                tag: 0,
+                                ops: vec![O::New(16, 0)],
+                            }],
+                        )?;
+                    } else {
+                        assert!(engine.commit_seq() > 0);
+                    }
+                    Ok(())
+                });
+                if result.is_ok() {
+                    finished = true;
+                    break;
+                }
+                assert_eq!(result, Err(Error::Alloc), "limit {attempts}");
+                let after = disk.stats().unwrap();
+                assert_eq!((after.writes, after.syncs), (before.writes, before.syncs));
+                if creating {
+                    assert_eq!(disk.size().unwrap(), 0);
+                }
+            }
+            assert!(refused_engine && finished);
+        }
     }
 
     /// A transaction that would pin more than half the cache aborts
@@ -6088,7 +6172,7 @@ mod tests {
                 1 => seal.first_seq += 1,
                 _ => seal.now_ms -= 1,
             }
-            let mut g = GroupBuf::new().unwrap();
+            let mut g = GroupBuf::new(&td_alloc::Alloc::new(usize::MAX)).unwrap();
             g.encode(&txn).unwrap();
             let (entry, _) = g.seal(&seal).unwrap();
             e.ring.write(e.store().storage(), seal.lsn, entry).unwrap();
@@ -7783,7 +7867,7 @@ mod tests {
                 first_seq: e.commit_seq() + 1,
                 now_ms: e.published().now_ms,
             };
-            let mut g = GroupBuf::new().unwrap();
+            let mut g = GroupBuf::new(&td_alloc::Alloc::new(usize::MAX)).unwrap();
             g.encode(&TxnRecord { ops: &ops }).unwrap();
             let (entry, _) = g.seal(&seal).unwrap();
             e.ring.write(e.store().storage(), seal.lsn, entry).unwrap();
@@ -8974,7 +9058,7 @@ mod tests {
                 first_seq: e.commit_seq() + 1,
                 now_ms: e.published().now_ms,
             };
-            let mut g = GroupBuf::new().unwrap();
+            let mut g = GroupBuf::new(&td_alloc::Alloc::new(usize::MAX)).unwrap();
             g.encode(&TxnRecord { ops: &ops }).unwrap();
             let (entry, _) = g.seal(&seal).unwrap();
             e.ring.write(e.store().storage(), seal.lsn, entry).unwrap();

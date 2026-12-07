@@ -320,15 +320,16 @@ pub(crate) enum Taken {
 }
 
 impl Uploads {
-    pub(crate) fn new(blob_max: u64) -> Result<Self, Error> {
+    pub(crate) fn new(admission: &td_alloc::Budget, blob_max: u64) -> Result<Self, Error> {
         if !(1..=BLOB_MAX_CEILING).contains(&blob_max) {
             return Err(Error::Invalid("blob_max"));
         }
         let hashes = usize::try_from(chunks(blob_max).saturating_mul(HASH as u64))
             .map_err(|_| Error::Invalid("blob_max"))?;
-        let mut slots = td_alloc::with_capacity(MAX_UPLOADS)?;
+        let mut slots = td_alloc::with_capacity_in(admission, MAX_UPLOADS)?;
         for _ in 0..MAX_UPLOADS {
-            td_alloc::push(
+            td_alloc::push_in(
+                admission,
                 &mut slots,
                 Slot {
                     gen: 0,
@@ -338,7 +339,7 @@ impl Uploads {
                     runs: [Run::default(); MAX_RUNS],
                     n: 0,
                     deadline_ns: 0,
-                    hashes: td_alloc::filled(hashes, 0)?,
+                    hashes: td_alloc::filled_vec(admission, hashes, 0)?,
                     linking_seq: 0,
                     orphaned: false,
                     in_flight: false,

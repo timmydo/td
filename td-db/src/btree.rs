@@ -844,9 +844,9 @@ impl<'c, S: Storage> Writer<'c, S> {
             commit: 0,
             mark: None,
             broken: false,
-            path: td_alloc::filled(MAX_HEIGHT, [0; BLOCK])?,
-            out: td_alloc::filled(2, [0; BLOCK])?,
-            sib: td_alloc::filled(1, [0; BLOCK])?,
+            path: td_alloc::filled_vec(cache.admission(), MAX_HEIGHT, [0; BLOCK])?,
+            out: td_alloc::filled_vec(cache.admission(), 2, [0; BLOCK])?,
+            sib: td_alloc::filled_vec(cache.admission(), 1, [0; BLOCK])?,
             ptrs: [Pointer::NULL; MAX_HEIGHT],
             idxs: [0; MAX_HEIGHT],
             sep_a: [0; KEY_MAX],
@@ -1414,7 +1414,7 @@ mod tests {
         let blocks = 1500;
         let s = storage(blocks);
         let cache = Cache::small(&s, 200).unwrap();
-        let mut free = FreeSet::new(blocks, GRID).unwrap();
+        let mut free = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
         let mut w = Writer::new(&cache, 9).unwrap();
         let mut rng = Rng::new(42);
         let mut model = Model::new();
@@ -1480,7 +1480,7 @@ mod tests {
         let blocks = 1200;
         let s = storage(blocks);
         let cache = Cache::small(&s, 600).unwrap();
-        let mut free = FreeSet::new(blocks, GRID).unwrap();
+        let mut free = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
         let mut w = Writer::new(&cache, 1).unwrap();
         let mut rng = Rng::new(7);
         let mut model = Model::new();
@@ -1564,7 +1564,7 @@ mod tests {
         let blocks = 600;
         let s = storage(blocks);
         let cache = Cache::small(&s, 500).unwrap();
-        let mut free = FreeSet::new(blocks, GRID).unwrap();
+        let mut free = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
         let mut w = Writer::new(&cache, 1).unwrap();
         let mut rng = Rng::new(3);
         let mut model = Model::new();
@@ -1612,7 +1612,7 @@ mod tests {
         let blocks = 1200;
         let s = storage(blocks);
         let cache = Cache::small(&s, 24).unwrap();
-        let mut free = FreeSet::new(blocks, GRID).unwrap();
+        let mut free = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
         let mut w = Writer::new(&cache, 1).unwrap();
         let mut rng = Rng::new(17);
         let mut model = Model::new();
@@ -1658,7 +1658,7 @@ mod tests {
         // The writer pins its group: a group larger than the cache is
         // refused with Busy, not grown.
         let tiny = Cache::small(&s, 4).unwrap();
-        let mut free2 = FreeSet::new(blocks, GRID).unwrap();
+        let mut free2 = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
         let mut w2 = Writer::new(&tiny, 2).unwrap();
         w2.begin(&mut free2, 1).unwrap();
         let mut r2 = Root::EMPTY;
@@ -1681,7 +1681,7 @@ mod tests {
         let blocks = 1500;
         let s = storage(blocks);
         let cache = Cache::small(&s, 64).unwrap();
-        let mut free = FreeSet::new(blocks, GRID).unwrap();
+        let mut free = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
         let mut w = Writer::new(&cache, 1).unwrap();
         let mut rng = Rng::new(23);
         let mut model = Model::new();
@@ -1761,7 +1761,7 @@ mod tests {
         let blocks = 800;
         let s = storage(blocks);
         let cache = Cache::small(&s, 48).unwrap();
-        let mut free = FreeSet::new(blocks, GRID).unwrap();
+        let mut free = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
         let mut w = Writer::new(&cache, 1).unwrap();
         let mut root = Root::EMPTY;
         td_alloc::with_reservation_limit(0, || {
@@ -1845,7 +1845,7 @@ mod tests {
     fn errors_inside_reads_lose_no_rows() {
         let blocks = 500;
         let s = storage(blocks);
-        let mut free = FreeSet::new(blocks, GRID).unwrap();
+        let mut free = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
         let (root, model) = written_tree(&s, &mut free);
         assert_eq!(root.height, 2);
         let mut rng = Rng::new(31);
@@ -1907,7 +1907,7 @@ mod tests {
     fn callbacks_run_with_no_lock_held() {
         let blocks = 500;
         let s = storage(blocks);
-        let mut free = FreeSet::new(blocks, GRID).unwrap();
+        let mut free = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
         let (root, model) = written_tree(&s, &mut free);
         let cache = Cache::small(&s, 8).unwrap();
         // A callback that writes back, reads the same tree and evicts:
@@ -1983,7 +1983,7 @@ mod tests {
         let blocks = 1500;
         let s = storage(blocks);
         let cache = Cache::small(&s, 200).unwrap();
-        let mut free = FreeSet::new(blocks, GRID).unwrap();
+        let mut free = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
         let mut w = Writer::new(&cache, 4).unwrap();
         let mut rng = Rng::new(77);
         let mut model = Model::new();
@@ -2068,7 +2068,7 @@ mod tests {
         w.begin(&mut free, commit).unwrap();
         assert!(w.put(&mut free, root, &[0; KEY_MAX + 1], b"").is_err());
         assert!(!w.must_discard());
-        let mut unmarked = FreeSet::new(blocks, GRID).unwrap();
+        let mut unmarked = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
         assert_eq!(
             w.put(&mut unmarked, root, b"k", b"v"),
             Err(Error::Invalid("no group"))
@@ -2083,7 +2083,7 @@ mod tests {
         let blocks = 400;
         let s = storage(blocks);
         let cache = Cache::small(&s, 100).unwrap();
-        let mut free = FreeSet::new(blocks, GRID).unwrap();
+        let mut free = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
         let mut w = Writer::new(&cache, 1).unwrap();
         let mut root = Root::EMPTY;
         w.begin(&mut free, 1).unwrap();

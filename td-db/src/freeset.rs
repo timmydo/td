@@ -162,8 +162,12 @@ impl Growth<'_> {
 impl FreeSet {
     /// An empty free set for a new store: everything below `grid_first`
     /// is live, the grid is free, and every bitmap page needs writing.
-    pub fn new(blocks: u64, grid_first: u64) -> Result<Self, Error> {
-        let mut free = Self::empty(blocks, grid_first)?;
+    pub fn new(
+        admission: &(impl td_alloc::Reservations + ?Sized),
+        blocks: u64,
+        grid_first: u64,
+    ) -> Result<Self, Error> {
+        let mut free = Self::empty(admission, blocks, grid_first)?;
         for b in 0..grid_first {
             free.live.set(b, true);
             free.busy.set(b, true);
@@ -181,25 +185,25 @@ impl FreeSet {
         Ok(Self {
             blocks: 0,
             grid_first: 0,
-            live: Bits::new(0)?,
-            busy: Bits::new(0)?,
-            reserved: Bits::new(0)?,
+            live: Bits::default(),
+            busy: Bits::default(),
+            reserved: Bits::default(),
             live_count: 0,
             busy_count: 0,
-            dirty_pages: Bits::new(0)?,
+            dirty_pages: Bits::default(),
             pages: Vec::new(),
             index: Pointer::NULL,
             releases: Vec::new(),
             low: 0,
             allocs: Vec::new(),
             marked: None,
-            bulk: Bits::new(0)?,
+            bulk: Bits::default(),
             bulk_count: 0,
             bulk_after: 0,
-            closed: Bits::new(0)?,
+            closed: Bits::default(),
             closed_count: 0,
             closed_after: 0,
-            group_bulk: Bits::new(0)?,
+            group_bulk: Bits::default(),
             group_bulk_count: 0,
             group_bulk_after: 0,
             release_cap: 0,
@@ -210,47 +214,51 @@ impl FreeSet {
         })
     }
 
-    fn empty(blocks: u64, grid_first: u64) -> Result<Self, Error> {
+    fn empty(
+        admission: &(impl td_alloc::Reservations + ?Sized),
+        blocks: u64,
+        grid_first: u64,
+    ) -> Result<Self, Error> {
         if blocks > MAX_BLOCKS || grid_first == 0 || grid_first >= blocks {
             return Err(Error::Invalid("free set geometry"));
         }
         let pages = page_count(blocks);
-        let mut pointers = td_alloc::with_capacity(INDEX_SLOTS)?;
+        let mut pointers = td_alloc::with_capacity_in(admission, INDEX_SLOTS)?;
         td_alloc::resize_in(
             &td_alloc::Alloc::new(0),
             &mut pointers,
             usize::try_from(pages).map_err(|_| Error::Alloc)?,
             Pointer::NULL,
         )?;
-        let mut dirty_pages = Bits::new(INDEX_SLOTS as u64)?;
+        let mut dirty_pages = Bits::new(admission, INDEX_SLOTS as u64)?;
         dirty_pages.set_len(pages)?;
         Ok(Self {
             blocks,
             grid_first,
-            live: Bits::new(blocks)?,
-            busy: Bits::new(blocks)?,
-            reserved: Bits::new(blocks)?,
+            live: Bits::new(admission, blocks)?,
+            busy: Bits::new(admission, blocks)?,
+            reserved: Bits::new(admission, blocks)?,
             live_count: 0,
             busy_count: 0,
             dirty_pages,
             pages: pointers,
             index: Pointer::NULL,
-            releases: td_alloc::with_capacity(RELEASE_RUNS)?,
+            releases: td_alloc::with_capacity_in(admission, RELEASE_RUNS)?,
             low: grid_first,
-            allocs: td_alloc::with_capacity(GROUP_ALLOCS)?,
+            allocs: td_alloc::with_capacity_in(admission, GROUP_ALLOCS)?,
             marked: None,
-            bulk: Bits::new(blocks)?,
+            bulk: Bits::new(admission, blocks)?,
             bulk_count: 0,
             bulk_after: 0,
-            closed: Bits::new(blocks)?,
+            closed: Bits::new(admission, blocks)?,
             closed_count: 0,
             closed_after: 0,
-            group_bulk: Bits::new(blocks)?,
+            group_bulk: Bits::new(admission, blocks)?,
             group_bulk_count: 0,
             group_bulk_after: 0,
             release_cap: RELEASE_RUNS,
             reserved_count: 0,
-            group_runs: td_alloc::with_capacity(GROUP_BLOB_RUNS)?,
+            group_runs: td_alloc::with_capacity_in(admission, GROUP_BLOB_RUNS)?,
             claim: 0,
             group_net: 0,
         })
@@ -360,7 +368,7 @@ impl FreeSet {
             .ok_or(Error::Space)?;
         if self.marked.is_some() {
             // Within the capacity checked above, so nothing grows.
-            td_alloc::push(&mut self.allocs, found)?;
+            td_alloc::push_in(&td_alloc::Alloc::new(0), &mut self.allocs, found)?;
             self.group_net += 1;
         }
         self.set_busy(found, true);
@@ -599,7 +607,11 @@ impl FreeSet {
             if self.group_runs.len() >= GROUP_BLOB_RUNS {
                 return Err(Error::Invalid("group blob runs"));
             }
-            td_alloc::push(&mut self.group_runs, (start, blocks, change))?;
+            td_alloc::push_in(
+                &td_alloc::Alloc::new(0),
+                &mut self.group_runs,
+                (start, blocks, change),
+            )?;
         }
         Ok(())
     }
@@ -881,12 +893,13 @@ impl FreeSet {
 
     /// Load a persisted free set and check it describes itself.
     pub fn load(
+        admission: &(impl td_alloc::Reservations + ?Sized),
         storage: &dyn Storage,
         index: Pointer,
         blocks: u64,
         grid_first: u64,
     ) -> Result<Self, Error> {
-        let mut free = Self::empty(blocks, grid_first)?;
+        let mut free = Self::empty(admission, blocks, grid_first)?;
         let mut block: Block = [0; BLOCK];
         let header = read_block(storage, index, Kind::BitmapIndex, &mut block)?;
         if u64::from(header.count) != page_count(blocks) {
@@ -990,7 +1003,7 @@ mod tests {
 
     #[test]
     fn allocation_order_and_reservation() {
-        let mut f = FreeSet::new(100, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, 100, 10).unwrap();
         assert_eq!((f.used(), f.available()), (10, 90));
         assert_eq!(f.alloc_low().unwrap(), 10);
         assert_eq!(f.alloc_low().unwrap(), 11);
@@ -1018,7 +1031,7 @@ mod tests {
     /// undone.
     #[test]
     fn blob_runs_roll_back_to_reserved() {
-        let mut f = FreeSet::new(100, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, 100, 10).unwrap();
         let (a, _) = f.reserve_high(4, u64::MAX).unwrap();
         let (b, _) = f.reserve_high(4, u64::MAX).unwrap();
         let (c, _) = f.reserve_high(4, u64::MAX).unwrap();
@@ -1051,7 +1064,7 @@ mod tests {
 
     #[test]
     fn allocation_is_lowest_first() {
-        let mut f = FreeSet::new(100, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, 100, 10).unwrap();
         let a = f.alloc_low().unwrap();
         let b = f.alloc_low().unwrap();
         f.free_unreferenced(a, 1).unwrap();
@@ -1063,7 +1076,7 @@ mod tests {
 
     #[test]
     fn released_runs_are_not_reservations() {
-        let mut f = FreeSet::new(100, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, 100, 10).unwrap();
         let a = f.alloc_low().unwrap();
         f.release(a, 1, 5, 5).unwrap();
         assert!(f.unreserve(a, 1).is_err());
@@ -1077,7 +1090,7 @@ mod tests {
 
     #[test]
     fn release_waits_for_checkpoint_and_pins() {
-        let mut f = FreeSet::new(100, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, 100, 10).unwrap();
         let a = f.alloc_low().unwrap();
         let b = f.alloc_low().unwrap();
         f.release(a, 1, 7, 0).unwrap();
@@ -1096,7 +1109,7 @@ mod tests {
 
     #[test]
     fn what_a_pin_keeps_is_seen_in_the_queue_and_the_bulk_alike() {
-        let mut f = FreeSet::new(100, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, 100, 10).unwrap();
         let b: Vec<u64> = (0..6).map(|_| f.alloc_low().unwrap()).collect();
         // Bulk blocks alone, kept by a snapshot of commit 2.
         f.release_bulk(b[0], 3).unwrap();
@@ -1147,7 +1160,7 @@ mod tests {
 
     #[test]
     fn bulk_release_takes_no_queue_room_and_rolls_back() {
-        let mut f = FreeSet::new(100, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, 100, 10).unwrap();
         let blocks: Vec<u64> = (0..20).map(|_| f.alloc_low().unwrap()).collect();
         f.cap_release_queue(2);
         // A marked group's bulk release is undone by its rollback.
@@ -1179,7 +1192,7 @@ mod tests {
 
     #[test]
     fn drops_under_a_moving_pin_do_not_starve_the_bulk() {
-        let mut f = FreeSet::new(200, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, 200, 10).unwrap();
         let blocks: Vec<u64> = (0..100).map(|_| f.alloc_low().unwrap()).collect();
         // Each round drops at the next commit while the oldest snapshot
         // stays one commit behind it, as readers that keep renewing do.
@@ -1205,7 +1218,7 @@ mod tests {
 
     #[test]
     fn rollback_restores_a_marked_group() {
-        let mut f = FreeSet::new(100, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, 100, 10).unwrap();
         let kept: Vec<u64> = (0..5).map(|_| f.alloc_low().unwrap()).collect();
         f.release(kept[0], 1, 1, 0).unwrap();
         let before = (f.used(), f.available(), f.pending_releases());
@@ -1245,7 +1258,7 @@ mod tests {
 
     #[test]
     fn release_queue_is_bounded() {
-        let mut f = FreeSet::new(RELEASE_RUNS as u64 + 100, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, RELEASE_RUNS as u64 + 100, 10).unwrap();
         let slots = (f.releases.as_ptr(), f.releases.capacity());
         td_alloc::with_reservation_limit(0, || {
             for _ in 0..RELEASE_RUNS {
@@ -1274,7 +1287,7 @@ mod tests {
         // Pages are allocated lowest first, so storage need only hold
         // the low blocks.
         let s = store(400);
-        let mut f = FreeSet::new(blocks, 20).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, blocks, 20).unwrap();
         for _ in 0..50 {
             f.alloc_low().unwrap();
         }
@@ -1282,7 +1295,7 @@ mod tests {
         assert_eq!(start, blocks - 30);
         f.link(start, n).unwrap();
         let root = f.persist(&s, 1, 1).unwrap();
-        let g = FreeSet::load(&s, root, blocks, 20).unwrap();
+        let g = FreeSet::load(&UNLIMITED, &s, root, blocks, 20).unwrap();
         assert!(g.live_equals(&f.live));
         assert_eq!(g.used(), f.used());
         // 50 pages, 30 extent blocks, 3 bitmap pages and an index.
@@ -1295,10 +1308,10 @@ mod tests {
         let root2 = f.persist(&s, 2, 2).unwrap();
         assert_ne!(root2, old_root);
         assert_eq!(f.pending_releases(), 2);
-        let g = FreeSet::load(&s, root2, blocks, 20).unwrap();
+        let g = FreeSet::load(&UNLIMITED, &s, root2, blocks, 20).unwrap();
         assert!(g.live_equals(&f.live));
         // The old checkpoint's free set is still intact on disk.
-        assert!(FreeSet::load(&s, old_root, blocks, 20).is_ok());
+        assert!(FreeSet::load(&UNLIMITED, &s, old_root, blocks, 20).is_ok());
         // Nothing changed: the same root, nothing written.
         assert_eq!(f.persist(&s, 3, 3).unwrap(), root2);
     }
@@ -1339,9 +1352,9 @@ mod tests {
         let blocks = 3 * BITS_PER_PAGE;
         let grid_first = BITS_PER_PAGE - 1;
         let s = Sparse(Default::default(), blocks * BLOCK64);
-        let mut f = FreeSet::new(blocks, grid_first).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, blocks, grid_first).unwrap();
         let root = f.persist(&s, 1, 1).unwrap();
-        let g = FreeSet::load(&s, root, blocks, grid_first).unwrap();
+        let g = FreeSet::load(&UNLIMITED, &s, root, blocks, grid_first).unwrap();
         assert!(g.live_equals(&f.live));
         // Dirty only page 2; persisting then allocates on page 1, a
         // page nothing else changed, which a second pass picks up.
@@ -1349,7 +1362,7 @@ mod tests {
         f.link(start, n).unwrap();
         f.persist(&s, 2, 2).unwrap();
         let root = f.index();
-        let g = FreeSet::load(&s, root, blocks, grid_first).unwrap();
+        let g = FreeSet::load(&UNLIMITED, &s, root, blocks, grid_first).unwrap();
         assert!(g.live_equals(&f.live));
         assert_eq!(g.used(), f.used());
     }
@@ -1357,7 +1370,7 @@ mod tests {
     #[test]
     fn persist_refuses_before_changing_anything() {
         let s = store(100);
-        let mut f = FreeSet::new(40, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, 40, 10).unwrap();
         while f.available() > 1 {
             f.alloc_low().unwrap();
         }
@@ -1370,13 +1383,13 @@ mod tests {
     #[test]
     fn load_refuses_damage() {
         let s = store(4000);
-        let mut f = FreeSet::new(4000, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, 4000, 10).unwrap();
         let root = f.persist(&s, 1, 1).unwrap();
-        assert!(FreeSet::load(&s, root, BITS_PER_PAGE + 1, 10).is_err());
+        assert!(FreeSet::load(&UNLIMITED, &s, root, BITS_PER_PAGE + 1, 10).is_err());
         let page = f.pages[0];
         s.rot(page.address * BLOCK64 + 200, 1).unwrap();
         assert!(matches!(
-            FreeSet::load(&s, root, 4000, 10),
+            FreeSet::load(&UNLIMITED, &s, root, 4000, 10),
             Err(Error::Corrupt(_))
         ));
     }
@@ -1404,7 +1417,7 @@ mod tests {
     fn grow_dirties_the_tail() {
         let blocks = BITS_PER_PAGE + 10;
         let s = store(400);
-        let mut f = FreeSet::new(blocks, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, blocks, 10).unwrap();
         f.persist(&s, 1, 1).unwrap();
         let larger = 2 * BITS_PER_PAGE + 5;
         td_alloc::with_reservation_limit(0, || {
@@ -1413,7 +1426,7 @@ mod tests {
             f.grow(&td_alloc::Alloc::new(3), larger).unwrap();
         });
         let root = f.persist(&s, 2, 2).unwrap();
-        let g = FreeSet::load(&s, root, 2 * BITS_PER_PAGE + 5, 10).unwrap();
+        let g = FreeSet::load(&UNLIMITED, &s, root, 2 * BITS_PER_PAGE + 5, 10).unwrap();
         assert!(g.live_equals(&f.live));
         assert!(f.grow(&UNLIMITED, 10).is_err());
     }

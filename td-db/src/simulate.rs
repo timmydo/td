@@ -1669,7 +1669,8 @@ impl<'b> Sim<'b> {
         let mut cuts = 0;
         let mut flakes = 0;
         loop {
-            let cache = Cache::small(&storage, self.plan.frames).map_err(|e| self.harness(e))?;
+            let cache = Cache::with_frames(self.budget, &storage, self.plan.frames)
+                .map_err(|e| self.harness(e))?;
             let config = DbConfig {
                 blob_max: BLOB_MAX,
                 ..DbConfig::default()

@@ -161,6 +161,7 @@ pub struct NewStore<'a> {
 /// first checkpoint written and its directory synced. Any failure
 /// removes the file.
 pub fn create(path: &Path, new: &NewStore<'_>) -> Result<(), FileError> {
+    let budget = Budget::new(SCHEMA_BUDGET).map_err(|_| Error::Alloc)?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -170,7 +171,7 @@ pub fn create(path: &Path, new: &NewStore<'_>) -> Result<(), FileError> {
         .map_err(|e| FileError::Io("create", e))?;
     let r = lock(&file)
         .and_then(|()| prepare_new(&file))
-        .and_then(|()| initialise(file, new))
+        .and_then(|()| initialise(&budget, file, new))
         .and_then(|()| sync_parent(path));
     if r.is_err() {
         let _ = std::fs::remove_file(path);
@@ -195,7 +196,7 @@ pub(crate) fn random16() -> Result<[u8; 16], FileError> {
     Ok(b)
 }
 
-fn initialise(file: File, new: &NewStore<'_>) -> Result<(), FileError> {
+fn initialise(budget: &Budget, file: File, new: &NewStore<'_>) -> Result<(), FileError> {
     let storage = FileStorage::new(file).map_err(Error::Io)?;
     let clock = SystemClock::new();
     let opts = CreateOptions {
@@ -206,13 +207,13 @@ fn initialise(file: File, new: &NewStore<'_>) -> Result<(), FileError> {
         now_ms: clock.wall_ms(),
     };
     let db = Db::new(
-        Cache::new(&storage, MIN_FRAMES)?,
+        Cache::new(budget, &storage, MIN_FRAMES)?,
         clock,
         &DbConfig::default(),
     )?;
     let mut engine = Engine::create(&db, &opts)?;
     if let Some(source) = new.schema {
-        bootstrap(&mut engine, source)?;
+        bootstrap(&mut engine, source, budget)?;
     }
     engine.checkpoint()?;
     Ok(())
@@ -226,11 +227,11 @@ pub(crate) const SCHEMA_BUDGET: usize = 40 << 20;
 pub(crate) fn bootstrap<S: Storage + Copy, C: Clock>(
     engine: &mut Engine<'_, S, C>,
     source: &[u8],
+    budget: &Budget,
 ) -> Result<(), FileError> {
-    let budget = Budget::new(SCHEMA_BUDGET).map_err(|_| FileError::Schema("memory"))?;
-    let s = Schema::parse(source, &budget).map_err(|_| FileError::Schema("does not validate"))?;
-    Plans::new(&s, &budget).map_err(|_| FileError::Schema("does not plan"))?;
-    let first = Prepared::first(&s, &budget).map_err(|_| FileError::Schema("no catalog"))?;
+    let s = Schema::parse(source, budget).map_err(|_| FileError::Schema("does not validate"))?;
+    Plans::new(&s, budget).map_err(|_| FileError::Schema("does not plan"))?;
+    let first = Prepared::first(&s, budget).map_err(|_| FileError::Schema("no catalog"))?;
     activate_first(engine, &s, &first)
 }
 
@@ -278,21 +279,25 @@ pub(crate) fn activate_first<S: Storage + Copy, C: Clock>(
 /// append zeros, sync, and publish the new block count in the next
 /// superblock.
 pub fn grow(path: &Path, size: u64) -> Result<(), FileError> {
+    let budget = Budget::new(usize::MAX).map_err(|_| Error::Alloc)?;
     let file = open(path)?;
     let storage = FileStorage::new(file).map_err(Error::Io)?;
-    grow_storage(&storage, size)
+    grow_storage(&budget, &storage, size)
 }
 
 /// Grow the store `storage` to `size` bytes: recovered and
 /// checkpointed, then grown by a checkpoint of its own.
-pub(crate) fn grow_storage(storage: &FileStorage, size: u64) -> Result<(), FileError> {
-    with_recovered(storage, &DbConfig::default(), |engine| {
+pub(crate) fn grow_storage(
+    budget: &Budget,
+    storage: &FileStorage,
+    size: u64,
+) -> Result<(), FileError> {
+    with_recovered(budget, storage, &DbConfig::default(), |engine| {
         engine.checkpoint().map_err(FileError::Store)
     })?;
-    let (mut store, mut free, _) = Store::open(storage)?;
+    let (mut store, mut free, _) = Store::open(budget, storage)?;
     let next = Checkpoint::of(store.superblock());
-    let admission = td_alloc::Alloc::UNLIMITED;
-    store.grow(&admission, &mut free, size, &next, td_db::db::Pins::NONE)?;
+    store.grow(budget, &mut free, size, &next, td_db::db::Pins::NONE)?;
     Ok(())
 }
 
@@ -312,13 +317,18 @@ pub(crate) fn needs_cache(e: &Error) -> bool {
 /// A failed open writes nothing but the selected superblock pair's own
 /// bytes, so trying again is safe.
 pub(crate) fn with_recovered<R>(
+    budget: &Budget,
     storage: &FileStorage,
     config: &DbConfig,
     f: impl FnOnce(&mut Engine<'_, &FileStorage, SystemClock>) -> Result<R, FileError>,
 ) -> Result<R, FileError> {
     let mut frames = DEFAULT_FRAMES;
     loop {
-        let db = Db::new(Cache::new(storage, frames)?, SystemClock::new(), config)?;
+        let db = Db::new(
+            Cache::new(budget, storage, frames)?,
+            SystemClock::new(),
+            config,
+        )?;
         let opened = Engine::open_retrying(&db);
         match opened {
             Ok((mut engine, _)) => return f(&mut engine),
@@ -361,14 +371,14 @@ pub(crate) fn with_executor<S: Storage, C: Clock, R>(
 /// open does, checkpoint and hold that checkpoint, then run every check
 /// on it, each finding and the sums to `line`.
 pub(crate) fn verify_storage(
+    budget: &Budget,
     storage: &FileStorage,
     line: &mut dyn FnMut(std::fmt::Arguments<'_>) -> bool,
 ) -> Result<Verified, FileError> {
-    with_recovered(storage, &DbConfig::default(), |engine| {
+    with_recovered(budget, storage, &DbConfig::default(), |engine| {
         let (snap, sb) = engine.hold(u64::MAX / 2_000_000)?;
-        let budget = Budget::new(VERIFY_BUDGET).map_err(|_| FileError::Schema("memory"))?;
-        let r = with_executor(&snap, &budget, |ex| {
-            audit::run(storage, &snap, &sb, ex, &budget, &|| true, line)
+        let r = with_executor(&snap, budget, |ex| {
+            audit::run(storage, &snap, &sb, ex, budget, &|| true, line)
         })?;
         r.map_err(FileError::Verify)
     })
@@ -431,10 +441,10 @@ pub fn verify(
         ));
         drop(reader);
         let storage = FileStorage::new(open(path)?).map_err(Error::Io)?;
-        return verify_storage(&storage, line);
+        return verify_storage(&budget, &storage, line);
     }
     let db = Db::new(
-        Cache::new(&reader, DEFAULT_FRAMES)?,
+        Cache::new(&budget, &reader, DEFAULT_FRAMES)?,
         SystemClock::new(),
         &DbConfig::default(),
     )?;
@@ -489,15 +499,16 @@ fn restore_into(
     size: Option<u64>,
     line: &mut dyn FnMut(std::fmt::Arguments<'_>) -> bool,
 ) -> Result<(Summary, Verified), FileError> {
+    let budget = Budget::new(VERIFY_BUDGET).map_err(|_| FileError::Schema("memory"))?;
     let storage = FileStorage::new(file).map_err(Error::Io)?;
     let (summary, _) =
         backup::restore(&storage, source, random16()?, size).map_err(FileError::Stream)?;
     sync_parent(path)?;
     let have = storage.size().map_err(Error::Io)?;
     if let Some(n) = size.filter(|&n| n > have) {
-        grow_storage(&storage, n)?;
+        grow_storage(&budget, &storage, n)?;
     }
-    let v = verify_storage(&storage, line)?;
+    let v = verify_storage(&budget, &storage, line)?;
     if v.findings > 0 {
         return Err(FileError::Findings(v.findings));
     }

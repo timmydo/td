@@ -160,7 +160,7 @@ fn a_restored_backup_digests_the_same_state() {
         assert_eq!(physical(&r), Vec::<String>::new());
         let clock = SimClock::new(NOW);
         let rdb = Db::new(
-            Cache::new(&r, FRAMES).unwrap(),
+            Cache::new(&td_alloc::Budget::new(usize::MAX).unwrap(), &r, FRAMES).unwrap(),
             &clock,
             &DbConfig::default(),
         )

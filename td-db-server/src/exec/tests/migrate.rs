@@ -29,7 +29,7 @@ pub(super) fn disk() -> Disk {
 
 pub(super) fn db(d: &Disk) -> SDb<'_> {
     Db::new(
-        Cache::new(&d.s, FRAMES).unwrap(),
+        Cache::new(&td_alloc::Budget::new(usize::MAX).unwrap(), &d.s, FRAMES).unwrap(),
         &d.clock,
         &DbConfig::default(),
     )

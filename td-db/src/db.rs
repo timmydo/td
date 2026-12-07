@@ -167,9 +167,12 @@ impl<S: Storage, C: Clock> Db<S, C> {
         if !(1..=MAX_SNAPSHOT_MAX_MS).contains(&config.snapshot_max_ms) {
             return Err(Error::Invalid("snapshot age limit"));
         }
-        let mut slots = td_alloc::with_capacity(config.readers)?;
+        let admission = cache.admission();
+        let uploads = Uploads::new(admission, config.blob_max)?;
+        let mut slots = td_alloc::with_capacity_in(admission, config.readers)?;
         for _ in 0..config.readers {
-            td_alloc::push(
+            td_alloc::push_in(
+                admission,
                 &mut slots,
                 Slot {
                     word: AtomicU64::new(FREE),
@@ -189,7 +192,7 @@ impl<S: Storage, C: Clock> Db<S, C> {
                 open: false,
             }),
             free: Mutex::new(FreeSet::detached()?),
-            uploads: Mutex::new(Uploads::new(config.blob_max)?),
+            uploads: Mutex::new(uploads),
             uploads_idle: Condvar::new(),
             sync_gate: Mutex::new(()),
             slots,

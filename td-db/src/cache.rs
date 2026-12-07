@@ -115,10 +115,10 @@ struct Table {
 }
 
 impl Table {
-    fn new(capacity: usize) -> Result<Self, Error> {
+    fn new(admission: &td_alloc::Budget, capacity: usize) -> Result<Self, Error> {
         Ok(Self {
-            keys: td_alloc::filled(capacity, 0)?,
-            frames: td_alloc::filled(capacity, 0)?,
+            keys: td_alloc::filled_vec(admission, capacity, 0)?,
+            frames: td_alloc::filled_vec(admission, capacity, 0)?,
             len: 0,
         })
     }
@@ -208,6 +208,7 @@ impl Table {
 }
 
 pub struct Cache<S: Storage> {
+    admission: td_alloc::Budget,
     storage: S,
     frames: Vec<Frame>,
     shards: Vec<Mutex<Table>>,
@@ -231,28 +232,46 @@ fn fill(dst: &mut Block, src: &Block) {
 }
 
 impl<S: Storage> Cache<S> {
-    /// A cache of `frames` frames, at least [`MIN_FRAMES`], all
-    /// allocated now.
-    pub fn new(storage: S, frames: usize) -> Result<Self, Error> {
+    /// Open the cache and its dependent reader and writer storage on the caller's allowance.
+    pub fn new(admission: &td_alloc::Budget, storage: S, frames: usize) -> Result<Self, Error> {
         if frames < MIN_FRAMES {
             return Err(Error::Invalid("cache frames"));
         }
-        Self::with_frames(storage, frames)
+        Self::with_frames(admission, storage, frames)
+    }
+
+    pub(crate) fn admission(&self) -> &td_alloc::Budget {
+        &self.admission
     }
 
     /// A cache below the production minimum, for tests and the
     /// simulation soak.
+    #[cfg(test)]
     pub(crate) fn small(storage: S, frames: usize) -> Result<Self, Error> {
-        Self::with_frames(storage, frames)
+        let admission = td_alloc::Budget::new(usize::MAX).map_err(|_| Error::Alloc)?;
+        Self::with_frames(&admission, storage, frames)
     }
 
-    fn with_frames(storage: S, frames: usize) -> Result<Self, Error> {
+    pub(crate) fn with_frames(
+        admission: &td_alloc::Budget,
+        storage: S,
+        frames: usize,
+    ) -> Result<Self, Error> {
         if frames == 0 || u32::try_from(frames).is_err() {
             return Err(Error::Invalid("cache frames"));
         }
-        let mut all = td_alloc::with_capacity(frames)?;
+        let per_shard = frames
+            .checked_mul(SLOTS_PER_FRAME)
+            .map(|n| n.div_ceil(SHARDS))
+            .and_then(usize::checked_next_power_of_two)
+            .ok_or(Error::Invalid("cache frames"))?
+            .max(MIN_SHARD_SLOTS);
+
+        let owner = admission.try_clone().map_err(|_| Error::Alloc)?;
+        let mut all = td_alloc::with_capacity_in(admission, frames)?;
         for _ in 0..frames {
-            td_alloc::push(
+            td_alloc::push_in(
+                admission,
                 &mut all,
                 Frame {
                     slot: RwLock::new(Slot {
@@ -264,17 +283,16 @@ impl<S: Storage> Cache<S> {
                 },
             )?;
         }
-        let per_shard = frames
-            .checked_mul(SLOTS_PER_FRAME)
-            .map(|n| n.div_ceil(SHARDS))
-            .and_then(usize::checked_next_power_of_two)
-            .ok_or(Error::Invalid("cache frames"))?
-            .max(MIN_SHARD_SLOTS);
-        let mut shards = td_alloc::with_capacity(SHARDS)?;
+        let mut shards = td_alloc::with_capacity_in(admission, SHARDS)?;
         for _ in 0..SHARDS {
-            td_alloc::push(&mut shards, Mutex::new(Table::new(per_shard)?))?;
+            td_alloc::push_in(
+                admission,
+                &mut shards,
+                Mutex::new(Table::new(admission, per_shard)?),
+            )?;
         }
         Ok(Self {
+            admission: owner,
             storage,
             frames: all,
             shards,
@@ -701,8 +719,56 @@ mod tests {
     }
 
     #[test]
+    fn cache_reader_slots_uploads_and_writer_share_startup_admission() {
+        use crate::db::{Db, DbConfig};
+        use crate::sim::SimClock;
+        let disk = storage(8);
+        let mut reached = [false; 3];
+        let config = DbConfig {
+            readers: 4,
+            blob_max: 1 << 20,
+            ..DbConfig::default()
+        };
+        let admitted = td_alloc::with_reservation_limit(0, || {
+            for attempts in 0..256 {
+                let budget =
+                    td_alloc::Budget::with_reservation_limit(usize::MAX, attempts).unwrap();
+                let mut phase = 0;
+                let open = (|| -> Result<(), Error> {
+                    let cache = Cache::with_frames(&budget, &disk, 4)?;
+                    assert!(cache.admission().ptr_eq(&budget));
+                    phase = 1;
+                    let db = Db::new(cache, SimClock::new(0), &config)?;
+                    phase = 2;
+                    crate::btree::Writer::new(db.cache(), 1)?;
+                    Ok(())
+                })();
+                if open.is_ok() {
+                    assert_eq!(reached, [true; 3]);
+                    return true;
+                }
+                assert_eq!(open, Err(Error::Alloc));
+                reached[phase] = true;
+            }
+            false
+        });
+        assert!(admitted, "startup never admitted");
+        let budget = td_alloc::Budget::with_reservation_limit(usize::MAX, 256).unwrap();
+        let cache = Cache::with_frames(&budget, &disk, 4).unwrap();
+        while td_alloc::Reservations::admit_allocation(&budget).is_ok() {}
+        let invalid = DbConfig {
+            blob_max: 0,
+            ..config
+        };
+        assert_eq!(
+            Db::new(cache, SimClock::new(0), &invalid).err(),
+            Some(Error::Invalid("blob_max"))
+        );
+    }
+
+    #[test]
     fn table_matches_a_map() {
-        let mut t = Table::new(64).unwrap();
+        let mut t = Table::new(&td_alloc::Budget::new(usize::MAX).unwrap(), 64).unwrap();
         let mut model = HashMap::new();
         let mut rng = Rng::new(5);
         for _ in 0..20_000 {
@@ -746,7 +812,7 @@ mod tests {
         }
         let cache = Cache::small(&s, 8).unwrap();
         assert_eq!(
-            Cache::new(&s, 8).err(),
+            Cache::new(&td_alloc::Budget::new(usize::MAX).unwrap(), &s, 8).err(),
             Some(Error::Invalid("cache frames"))
         );
         for round in 0..3 {

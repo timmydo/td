@@ -93,16 +93,27 @@ impl<S: Storage> Store<S> {
     /// Create a store on empty storage: zero-fill it to `size`, write
     /// the free set, and make checkpoint 0 durable in pair A. Returns
     /// the store and its free set.
-    pub fn create(storage: S, opts: &CreateOptions) -> Result<(Self, FreeSet), Error> {
+    pub fn create(
+        admission: &(impl td_alloc::Reservations + ?Sized),
+        storage: S,
+        opts: &CreateOptions,
+    ) -> Result<(Self, FreeSet), Error> {
+        let (mut store, mut free) = Self::prepare_creation(admission, storage, opts)?;
+        store.publish_creation(&mut free)?;
+        Ok((store, free))
+    }
+
+    pub(crate) fn prepare_creation(
+        admission: &(impl td_alloc::Reservations + ?Sized),
+        storage: S,
+        opts: &CreateOptions,
+    ) -> Result<(Self, FreeSet), Error> {
         let (blocks, log_blocks) = geometry(opts.size, opts.log_bytes)?;
         if storage.size()? != 0 {
             return Err(Error::Invalid("storage is not empty"));
         }
-        storage.extend_to(opts.size)?;
         let grid_first = LOG_FIRST + log_blocks;
-        let mut free = FreeSet::new(blocks, grid_first)?;
-        let root = free.persist(&storage, 0, 0)?;
-        storage.sync()?;
+        let free = FreeSet::new(admission, blocks, grid_first)?;
         let sb = Superblock {
             store_id: opts.store_id,
             store_epoch: opts.store_epoch,
@@ -116,12 +127,11 @@ impl<S: Storage> Store<S> {
             log_chain: H128::ZERO,
             now_ms: opts.now_ms,
             directory_root: Pointer::NULL,
-            free_set_root: root,
-            blocks_used: free.used(),
+            free_set_root: Pointer::NULL,
+            blocks_used: 0,
             flags: 0,
             archived_lsn: 0,
         };
-        superblock::write_pair(&storage, &sb)?;
         Ok((
             Self {
                 storage,
@@ -132,13 +142,44 @@ impl<S: Storage> Store<S> {
         ))
     }
 
+    // All cache, writer and free-set storage has been admitted before extension.
+    pub(crate) fn publish_creation(&mut self, free: &mut FreeSet) -> Result<(), Error> {
+        self.guarded(|store| {
+            if store.storage.size()? != 0 {
+                return Err(Error::Invalid("storage is not empty"));
+            }
+            store
+                .storage
+                .extend_to(store.superblock.block_count * BLOCK64)?;
+            store.superblock.free_set_root = free.persist(&store.storage, 0, 0)?;
+            store.storage.sync()?;
+            store.superblock.blocks_used = free.used();
+            superblock::write_pair(&store.storage, &store.superblock)
+        })
+    }
+
     /// Open a store: select its superblock (repairing a damaged twin),
     /// check its geometry against the storage, and load its free set.
     /// Returns the store, its free set and whether a superblock copy
     /// was repaired.
-    pub fn open(storage: S) -> Result<(Self, FreeSet, bool), Error> {
-        let selected = superblock::select(&storage)?;
-        let sb = selected.superblock;
+    pub fn open(
+        admission: &(impl td_alloc::Reservations + ?Sized),
+        storage: S,
+    ) -> Result<(Self, FreeSet, bool), Error> {
+        let (mut store, free, slot) = Self::prepare_open(admission, storage)?;
+        let repaired = store.repair(slot)?;
+        Ok((store, free, repaired))
+    }
+
+    pub(crate) fn repair(&mut self, slot: Option<u32>) -> Result<bool, Error> {
+        self.guarded(|store| superblock::repair(&store.storage, &store.superblock, slot))
+    }
+
+    pub(crate) fn prepare_open(
+        admission: &(impl td_alloc::Reservations + ?Sized),
+        storage: S,
+    ) -> Result<(Self, FreeSet, Option<u32>), Error> {
+        let (sb, slot) = superblock::choose(&storage)?;
         let (blocks, log_blocks) = geometry(
             sb.block_count.saturating_mul(BLOCK64),
             sb.log_blocks.saturating_mul(BLOCK64),
@@ -151,7 +192,13 @@ impl<S: Storage> Store<S> {
         if storage.size()? < blocks * BLOCK64 {
             return Err(Error::corrupt("store truncated", blocks));
         }
-        let free = FreeSet::load(&storage, sb.free_set_root, blocks, LOG_FIRST + log_blocks)?;
+        let free = FreeSet::load(
+            admission,
+            &storage,
+            sb.free_set_root,
+            blocks,
+            LOG_FIRST + log_blocks,
+        )?;
         if free.used() != sb.blocks_used {
             return Err(Error::corrupt("superblock block count", 0));
         }
@@ -162,7 +209,7 @@ impl<S: Storage> Store<S> {
                 failed: false,
             },
             free,
-            selected.repaired,
+            slot,
         ))
     }
 
@@ -324,14 +371,14 @@ mod tests {
     #[test]
     fn create_then_open() {
         let s = sim();
-        let (store, _free) = Store::create(&s, &options()).unwrap();
+        let (store, _free) = Store::create(&UNLIMITED, &s, &options()).unwrap();
         let sb = *store.superblock();
         assert_eq!((sb.sequence, sb.block_count, sb.log_blocks), (0, 512, 128));
         assert_eq!(store.grid_first(), 132);
         // Prefix, one bitmap page and the index.
         assert_eq!(sb.blocks_used, 132 + 2);
         s.crash_with(|_| Fate::Garbage).unwrap();
-        let (store, free, repaired) = Store::open(&s).unwrap();
+        let (store, free, repaired) = Store::open(&UNLIMITED, &s).unwrap();
         assert!(!repaired);
         assert_eq!(*store.superblock(), sb);
         assert_eq!(free.used(), sb.blocks_used);
@@ -342,15 +389,15 @@ mod tests {
         let s = sim();
         let mut o = options();
         o.size = SIZE + 1;
-        assert!(Store::create(&s, &o).is_err());
+        assert!(Store::create(&UNLIMITED, &s, &o).is_err());
         o.size = 2 << 20;
-        assert!(Store::create(&s, &o).is_err());
+        assert!(Store::create(&UNLIMITED, &s, &o).is_err());
         o.size = SIZE;
         o.log_bytes = 2 << 20;
-        assert!(Store::create(&s, &o).is_err());
-        Store::create(&s, &options()).unwrap();
+        assert!(Store::create(&UNLIMITED, &s, &o).is_err());
+        Store::create(&UNLIMITED, &s, &options()).unwrap();
         assert_eq!(
-            Store::create(&s, &options()).err(),
+            Store::create(&UNLIMITED, &s, &options()).err(),
             Some(Error::Invalid("storage is not empty"))
         );
     }
@@ -358,7 +405,7 @@ mod tests {
     #[test]
     fn checkpoints_alternate_pairs_and_chain() {
         let s = sim();
-        let (mut store, mut free) = Store::create(&s, &options()).unwrap();
+        let (mut store, mut free) = Store::create(&UNLIMITED, &s, &options()).unwrap();
         let first = *store.superblock();
         let mut next = Checkpoint::of(&first);
         for i in 1..=5u64 {
@@ -368,7 +415,7 @@ mod tests {
         }
         let last = *store.superblock();
         assert_eq!((last.sequence, last.commit_seq), (5, 50));
-        let (store, free, _) = Store::open(&s).unwrap();
+        let (store, free, _) = Store::open(&UNLIMITED, &s).unwrap();
         assert_eq!(*store.superblock(), last);
         assert_eq!(free.used(), last.blocks_used);
     }
@@ -380,7 +427,7 @@ mod tests {
             let mut completed = false;
             for fate in [Fate::Keep, Fate::Drop, Fate::Garbage] {
                 let s = sim();
-                let (mut store, mut free) = Store::create(&s, &options()).unwrap();
+                let (mut store, mut free) = Store::create(&UNLIMITED, &s, &options()).unwrap();
                 let mut next = Checkpoint::of(store.superblock());
                 next.commit_seq = 99;
                 free.alloc_low().unwrap();
@@ -389,7 +436,7 @@ mod tests {
                 assert_eq!(store.failed(), !completed);
                 assert_eq!(s.stats().unwrap().unsynced_rewrites, 0);
                 s.crash_with(|_| fate).unwrap();
-                let (opened, _, _) = Store::open(&s).unwrap();
+                let (opened, _, _) = Store::open(&UNLIMITED, &s).unwrap();
                 let seq = opened.superblock().commit_seq;
                 assert!(seq == 0 || seq == 99, "cut {cut}: {seq}");
                 if completed {
@@ -408,7 +455,7 @@ mod tests {
     #[test]
     fn checkpoints_reclaim_what_they_replace() {
         let s = sim();
-        let (mut store, mut free) = Store::create(&s, &options()).unwrap();
+        let (mut store, mut free) = Store::create(&UNLIMITED, &s, &options()).unwrap();
         let mut next = Checkpoint::of(store.superblock());
         let available = free.available();
         for i in 1..=1000 {
@@ -423,7 +470,7 @@ mod tests {
         // Reused blocks still recover through a crash at every cut of
         // the next checkpoint, under per-unit random fates.
         for cut in 0..8 {
-            let (mut store, mut free, _) = Store::open(&s).unwrap();
+            let (mut store, mut free, _) = Store::open(&UNLIMITED, &s).unwrap();
             let base = store.superblock().commit_seq;
             let mut next = Checkpoint::of(store.superblock());
             next.commit_seq = base + 1;
@@ -431,7 +478,7 @@ mod tests {
             s.power_off_after(cut).unwrap();
             let _ = store.checkpoint(&mut free, &next, Pins::NONE);
             s.crash_random().unwrap();
-            let (store, _, _) = Store::open(&s).unwrap();
+            let (store, _, _) = Store::open(&UNLIMITED, &s).unwrap();
             let seq = store.superblock().commit_seq;
             assert!(seq == base || seq == base + 1);
         }
@@ -440,7 +487,7 @@ mod tests {
     #[test]
     fn invalid_checkpoints_are_refused_unwritten() {
         let s = sim();
-        let (mut store, mut free) = Store::create(&s, &options()).unwrap();
+        let (mut store, mut free) = Store::create(&UNLIMITED, &s, &options()).unwrap();
         let mut next = Checkpoint::of(store.superblock());
         next.commit_seq = 5;
         next.log_lsn = 4096;
@@ -461,13 +508,13 @@ mod tests {
         }
         assert_eq!(s.stats().unwrap().writes, writes);
         assert!(!store.failed());
-        assert!(Store::open(&s).is_ok());
+        assert!(Store::open(&UNLIMITED, &s).is_ok());
     }
 
     #[test]
     fn io_failure_is_fatal() {
         let s = sim();
-        let (mut store, mut free) = Store::create(&s, &options()).unwrap();
+        let (mut store, mut free) = Store::create(&UNLIMITED, &s, &options()).unwrap();
         let next = Checkpoint::of(store.superblock());
         free.alloc_low().unwrap();
         s.fail_next_sync().unwrap();
@@ -486,26 +533,29 @@ mod tests {
     #[test]
     fn damaged_twin_is_repaired_and_damage_is_detected() {
         let s = sim();
-        let (mut store, mut free) = Store::create(&s, &options()).unwrap();
+        let (mut store, mut free) = Store::create(&UNLIMITED, &s, &options()).unwrap();
         let next = Checkpoint::of(store.superblock());
         store.checkpoint(&mut free, &next, Pins::NONE).unwrap();
         // Checkpoint 1 lives in pair B: blocks 1 and 3.
         s.rot(3 * BLOCK64 + 100, 1).unwrap();
-        let (_, _, repaired) = Store::open(&s).unwrap();
+        let (_, _, repaired) = Store::open(&UNLIMITED, &s).unwrap();
         assert!(repaired);
-        let (store, _, repaired) = Store::open(&s).unwrap();
+        let (store, _, repaired) = Store::open(&UNLIMITED, &s).unwrap();
         assert!(!repaired);
         // Damage the free set's index page: open refuses.
         let index = store.superblock().free_set_root.address;
         s.rot(index * BLOCK64 + 300, 1).unwrap();
-        assert!(matches!(Store::open(&s), Err(Error::Corrupt(_))));
+        assert!(matches!(
+            Store::open(&UNLIMITED, &s),
+            Err(Error::Corrupt(_))
+        ));
     }
 
     #[test]
     fn bitmap_refusal_precedes_file_extension_and_allows_retry() {
         for attempts in 0..6 {
             let disk = sim();
-            let (mut store, mut free) = Store::create(&disk, &options()).unwrap();
+            let (mut store, mut free) = Store::create(&UNLIMITED, &disk, &options()).unwrap();
             let next = Checkpoint::of(store.superblock());
             let blocks = free.blocks();
             let stats = disk.stats().unwrap();
@@ -535,14 +585,17 @@ mod tests {
                     .unwrap();
             });
             assert_eq!(disk.size().unwrap(), SIZE * 2);
-            assert_eq!(Store::open(&disk).unwrap().1.blocks(), 2 * blocks);
+            assert_eq!(
+                Store::open(&UNLIMITED, &disk).unwrap().1.blocks(),
+                2 * blocks
+            );
         }
     }
 
     #[test]
     fn grow_refuses_a_bad_checkpoint_before_extending() {
         let s = sim();
-        let (mut store, mut free) = Store::create(&s, &options()).unwrap();
+        let (mut store, mut free) = Store::create(&UNLIMITED, &s, &options()).unwrap();
         let mut next = Checkpoint::of(store.superblock());
         next.commit_seq = 3;
         store.checkpoint(&mut free, &next, Pins::NONE).unwrap();
@@ -568,7 +621,7 @@ mod tests {
     #[test]
     fn a_checkpoint_refuses_an_archived_lsn_that_does_not_fit() {
         let s = sim();
-        let (mut store, mut free) = Store::create(&s, &options()).unwrap();
+        let (mut store, mut free) = Store::create(&UNLIMITED, &s, &options()).unwrap();
         let mut next = Checkpoint::of(store.superblock());
         next.commit_seq = 3;
         next.log_lsn = 8192;
@@ -609,7 +662,7 @@ mod tests {
             Some(Error::Invalid("a checkpoint's archived LSN"))
         );
         store.checkpoint(&mut free, &good, Pins::NONE).unwrap();
-        let (mut store, mut free, _) = Store::open(&s).unwrap();
+        let (mut store, mut free, _) = Store::open(&UNLIMITED, &s).unwrap();
         assert_eq!(store.superblock().archived_lsn, 4096);
         let clear = Checkpoint {
             flags: 0,
@@ -625,7 +678,7 @@ mod tests {
     #[test]
     fn a_checkpoint_refuses_a_log_lsn_that_does_not_fit() {
         let s = sim();
-        let (mut store, mut free) = Store::create(&s, &options()).unwrap();
+        let (mut store, mut free) = Store::create(&UNLIMITED, &s, &options()).unwrap();
         let next = Checkpoint::of(store.superblock());
         for log_lsn in [8193, u64::MAX - 4095] {
             let bad = Checkpoint { log_lsn, ..next };
@@ -639,14 +692,14 @@ mod tests {
             ..next
         };
         store.checkpoint(&mut free, &good, Pins::NONE).unwrap();
-        let (store, _, _) = Store::open(&s).unwrap();
+        let (store, _, _) = Store::open(&UNLIMITED, &s).unwrap();
         assert_eq!(store.superblock().log_lsn, 8192);
     }
 
     #[test]
     fn grow_extends_and_publishes() {
         let s = sim();
-        let (mut store, mut free) = Store::create(&s, &options()).unwrap();
+        let (mut store, mut free) = Store::create(&UNLIMITED, &s, &options()).unwrap();
         let next = Checkpoint::of(store.superblock());
         store
             .grow(&UNLIMITED, &mut free, SIZE * 2, &next, Pins::NONE)
@@ -654,21 +707,21 @@ mod tests {
         assert_eq!(store.superblock().block_count, 1024);
         let b = free.alloc_low().unwrap();
         assert!(b < 1024);
-        let (store, _, _) = Store::open(&s).unwrap();
+        let (store, _, _) = Store::open(&UNLIMITED, &s).unwrap();
         assert_eq!(store.superblock().block_count, 1024);
         assert_eq!(s.size().unwrap(), SIZE * 2);
 
         // A crash after extending but before publishing: still opens,
         // and growing again completes.
         let s = sim();
-        let (mut store, mut free) = Store::create(&s, &options()).unwrap();
+        let (mut store, mut free) = Store::create(&UNLIMITED, &s, &options()).unwrap();
         let next = Checkpoint::of(store.superblock());
         s.power_off_after(1).unwrap();
         assert!(store
             .grow(&UNLIMITED, &mut free, SIZE * 2, &next, Pins::NONE)
             .is_err());
         s.crash_with(|_| Fate::Keep).unwrap();
-        let (mut store, mut free, _) = Store::open(&s).unwrap();
+        let (mut store, mut free, _) = Store::open(&UNLIMITED, &s).unwrap();
         assert_eq!(store.superblock().block_count, 512);
         store
             .grow(&UNLIMITED, &mut free, SIZE * 2, &next, Pins::NONE)
@@ -682,7 +735,7 @@ mod tests {
     #[test]
     fn open_refuses_a_truncated_file() {
         let s = sim();
-        Store::create(&s, &options()).unwrap();
+        Store::create(&UNLIMITED, &s, &options()).unwrap();
         // Rebuild the same bytes on smaller storage.
         let small = SimStorage::new(SIZE - BLOCK64, SIZE, 1).unwrap();
         let mut buf = vec![0u8; 1 << 20];
@@ -694,7 +747,7 @@ mod tests {
             at += n as u64;
         }
         assert_eq!(
-            Store::open(&small).err(),
+            Store::open(&UNLIMITED, &small).err(),
             Some(Error::corrupt("store truncated", 512))
         );
     }

@@ -1886,7 +1886,7 @@ fn import_into(
             ..DbConfig::default()
         };
         let db = Db::new(
-            Cache::new(&storage, DEFAULT_FRAMES)?,
+            Cache::new(budget, &storage, DEFAULT_FRAMES)?,
             SystemClock::new(),
             &config,
         )?;
@@ -1896,7 +1896,10 @@ fn import_into(
         l
     };
     file::sync_parent(p.tmp.path())?;
-    let v = file::verify_storage(&storage, line)?;
+    let verification = budget
+        .child(file::VERIFY_BUDGET)
+        .map_err(|_| FileError::Schema("memory"))?;
+    let v = file::verify_storage(&verification, &storage, line)?;
     if v.findings > 0 {
         return Err(FileError::Findings(v.findings));
     }
@@ -2079,13 +2082,13 @@ fn write_store_export(
         ));
         drop(reader);
         let storage = FileStorage::new(file::open(path)?).map_err(Error::Io)?;
-        file::with_recovered(&storage, &DbConfig::default(), |engine| {
+        file::with_recovered(budget, &storage, &DbConfig::default(), |engine| {
             let (snap, sb) = engine.hold(u64::MAX / 2_000_000)?;
             write_export(&snap, &sb, budget, dst)
         })?
     } else {
         let db = Db::new(
-            Cache::new(&reader, DEFAULT_FRAMES)?,
+            Cache::new(budget, &reader, DEFAULT_FRAMES)?,
             SystemClock::new(),
             &DbConfig::default(),
         )?;

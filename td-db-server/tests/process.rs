@@ -1533,7 +1533,12 @@ fn root_of_rows(store: &Path, rows: u64) -> u64 {
         .unwrap()
         .superblock;
     let db = Db::new(
-        Cache::new(&storage, DEFAULT_FRAMES).unwrap(),
+        Cache::new(
+            &td_alloc::Budget::new(usize::MAX).unwrap(),
+            &storage,
+            DEFAULT_FRAMES,
+        )
+        .unwrap(),
         SystemClock::new(),
         &DbConfig::default(),
     )

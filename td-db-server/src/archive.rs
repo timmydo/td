@@ -1372,9 +1372,10 @@ fn with_engine<R>(
         &mut td_db::engine::Engine<'_, &td_db::io::FileStorage, td_db::io::SystemClock>,
     ) -> Result<R, FileError>,
 ) -> Result<R, FileError> {
+    let admission = Budget::new(usize::MAX).map_err(|_| FileError::Archive("memory"))?;
     let file = crate::file::open(path)?;
     let storage = td_db::io::FileStorage::new(file).map_err(td_db::error::Error::Io)?;
-    crate::file::with_recovered(&storage, &td_db::db::DbConfig::default(), f)
+    crate::file::with_recovered(&admission, &storage, &td_db::db::DbConfig::default(), f)
 }
 
 /// `archive-enable` (DESIGN.md §17): the store at `store`, offline, has
