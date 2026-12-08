@@ -1289,6 +1289,23 @@ impl Laid {
         (g.replaced && crate::controls::is_control(document, node)).then_some(g.border)
     }
 
+    /// A control's style and its box's width and height, in CSS px, laid
+    /// block-level or inline (the first box laid for it), for measuring
+    /// its text as paint does; a walk of the lines for an inline one.
+    pub fn control_extent(&self, node: NodeId) -> Option<(StyleId, f64, f64)> {
+        let block = self
+            .geometry_of(node)
+            .and_then(|g| self.geometry(g))
+            .filter(|g| g.replaced);
+        if let Some(g) = block {
+            return Some((g.style, g.border.width, g.border.height));
+        }
+        self.lines()
+            .iter()
+            .find_map(|line| line.replaced.iter().find(|r| r.node == node))
+            .map(|r| (r.style, r.width, r.height))
+    }
+
     /// The block-level control drawn at a point of the layout: its border
     /// box, within the clip paint draws it in, holds the point; the last
     /// painted where they overlap. Only the chunks of boxes reaching the

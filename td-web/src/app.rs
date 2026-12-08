@@ -379,6 +379,9 @@ struct Field {
     entry: EntryModel,
     /// A text area's: its lines its own, `Return` a line break.
     area: bool,
+    /// A text area's lines wrapped at its width (not `wrap=off`): its
+    /// line keys move by the rows it shows.
+    wrap: bool,
     password: bool,
     /// A password's characters shown (`Ctrl+Shift+H`), until the focus
     /// leaves it.
@@ -2650,9 +2653,9 @@ impl App {
             return;
         };
         let document = page.tree.document();
-        let (value, masked, area) = match controls::control(document, node) {
-            Some(Control::Field { value, masked, .. }) => (value, masked, false),
-            Some(Control::Area { text, .. }) => (text, false, true),
+        let (value, masked, area, wrap) = match controls::control(document, node) {
+            Some(Control::Field { value, masked, .. }) => (value, masked, false, false),
+            Some(Control::Area { text, wrap, .. }) => (text, false, true, wrap),
             _ => return,
         };
         let Some(element) = document.node(node).and_then(|n| n.element()) else {
@@ -2682,6 +2685,7 @@ impl App {
             node,
             entry,
             area,
+            wrap,
             password: masked,
             shown: false,
             // As HTML applies them (§4.10.5): `readonly` but to a range
@@ -2748,12 +2752,35 @@ impl App {
         self.redraw = true;
     }
 
-    /// A key for the focused text field: whether it took it. It takes
-    /// what edits or moves in it, the clipboard's chords, `Ctrl+Shift+H`
-    /// on a password, `Return`, and the page's own moves (`Shift+Up`,
-    /// `Shift+Down`, `Ctrl+Home`, `Ctrl+End`) as the field's; `Tab`,
-    /// `Escape`, `Up` and `Down` and the window's keys pass to the page.
+    /// A key for the focused text field or area: whether it took it. It
+    /// takes what edits or moves in it, the clipboard's chords,
+    /// `Ctrl+Shift+H` on a password, `Return`, and the page's own moves
+    /// (`Shift+Up`, `Shift+Down`, `Ctrl+Home`, `Ctrl+End`) as the
+    /// field's; `Tab`, `Escape`, `Up` and `Down` and the window's keys
+    /// pass to the page. A text area takes `Return` as a line break and
+    /// `Up` and `Down` too, moving by the rows it shows when wrapped
+    /// (`Home` and `End` as well), else by its lines.
     fn field_key(&mut self, chord: &str, clipboard: &mut dyn Clipboard) -> bool {
+        use td_page::controls::AreaStep;
+        let wrapped = self
+            .current
+            .field
+            .as_ref()
+            .is_some_and(|f| f.area && f.wrap);
+        let step = match chord {
+            "Up" | "S-Up" => Some(AreaStep::Up),
+            "Down" | "S-Down" => Some(AreaStep::Down),
+            "Home" | "S-Home" => Some(AreaStep::Home),
+            "End" | "S-End" => Some(AreaStep::End),
+            _ => None,
+        };
+        // A wrapped text area's moves by the rows it shows; its line's,
+        // as unwrapped, if its box cannot be measured.
+        if let Some(step) = step.filter(|_| wrapped) {
+            if self.step_in_area(step, chord.starts_with("S-")) {
+                return true;
+            }
+        }
         let Some(field) = self.current.field.as_mut() else {
             return false;
         };
@@ -2916,8 +2943,7 @@ impl App {
             td_page::controls::area_hit(
                 measure,
                 style,
-                field.entry.text(),
-                painted,
+                (field.entry.text(), painted, field.wrap),
                 (point.width, point.height),
                 (point.x, point.y),
             )
@@ -2933,6 +2959,34 @@ impl App {
         };
         field.entry.put(column, false);
         self.sync_field(false);
+    }
+
+    /// Moves the focused text area's caret by the rows it shows, its
+    /// lines wrapped at its box as paint wraps them (`area_step`);
+    /// `extend` selecting from where it was: whether it could, its box and
+    /// style found as laid.
+    fn step_in_area(&mut self, step: td_page::controls::AreaStep, extend: bool) -> bool {
+        let Some((laid, measure)) =
+            measure_of(&self.current.doc, &mut self.current.measure, &self.renderer)
+        else {
+            return false;
+        };
+        let Some(field) = self.current.field.as_mut() else {
+            return false;
+        };
+        let Some((style, width, _)) = laid.control_extent(field.node) else {
+            return false;
+        };
+        let Some(style) = laid.styled().style(style) else {
+            return false;
+        };
+        let room = td_page::controls::text_room(width);
+        let caret = field.entry.caret();
+        let text = field.entry.text();
+        let to = td_page::controls::area_step(measure, style, (text, caret), room, step);
+        field.entry.put(to, extend);
+        self.sync_field(false);
+        true
     }
 
     /// Submits form `form` by `submitter`, or by `Enter` with none
@@ -7614,6 +7668,65 @@ mod tests {
         settle(&mut app);
         assert_eq!(table.urls().last().map(String::as_str), Some(sent));
         assert_eq!(app.title(), "S - td-web");
+    }
+
+    /// A text area's lines wrap at its box, one word a row here: all three
+    /// painted in its three rows; `Home`, `End`, `Up` and `Down` move by
+    /// the rows, keeping the caret's place across (a wrapped row's end
+    /// before its space), `Shift` selecting; a click on the second row
+    /// finds it; `wrap=off` keeps the line whole and `Home` at its start.
+    #[test]
+    fn a_text_areas_lines_wrap_and_its_keys_move_by_rows() {
+        let page = "<title>T</title>\
+                    <textarea id=a rows=3 style=width:60px>aaaaaa bbbbbb cccccc</textarea>\
+                    <textarea id=o rows=3 wrap=off style=width:60px>aaaaaa bbbbbb</textarea>\
+                    <textarea id=k rows=3 style=display:block;width:60px>aaaaaa bbbbbb cccccc\
+                    </textarea>";
+        let table = Arc::new(site().page("https://example.org/t", "text/html", page));
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/t");
+        let [a, o] = ["a", "o"].map(|id| by_id(&app, id));
+        let editing =
+            |app: &App, node| app.current.forms.editing(node).map(|e| (e.anchor, e.caret));
+        let text = framed_text(&mut app);
+        for word in ["aaaaaa", "bbbbbb", "cccccc"] {
+            assert!(text.contains(word), "{word} in {text}");
+        }
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(a));
+        assert_eq!(editing(&app, a), Some((None, 20)));
+        for (chord, at) in [
+            ("Home", 14),
+            ("Up", 7),
+            ("End", 13),
+            ("Down", 20),
+            ("Up", 13),
+            ("Up", 6),
+            ("Up", 0),
+        ] {
+            key(&mut app, chord);
+            assert_eq!(editing(&app, a).map(|e| e.1), Some(at), "{chord}");
+        }
+        key(&mut app, "C-End");
+        key(&mut app, "S-Up");
+        assert_eq!(editing(&app, a), Some((Some(20), 13)));
+        // A click 2 px into the box's left on its second row.
+        let (x, y) = on_control(&app, a);
+        let row = (16.0 * app.pane().scale as f64) as i64;
+        app.mouse(PointerPhase::Press, (x, y + row), false);
+        app.mouse(PointerPhase::Release, (x, y + row), false);
+        assert_eq!(editing(&app, a), Some((None, 7)));
+        // Not wrapped: one row, its `Home` the line's start.
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(o));
+        key(&mut app, "Home");
+        assert_eq!(editing(&app, o), Some((None, 0)));
+        // A block-level one's box is found as an inline one's.
+        key(&mut app, "Tab");
+        let k = by_id(&app, "k");
+        assert_eq!(app.focused(), Some(k));
+        key(&mut app, "Home");
+        assert_eq!(editing(&app, k), Some((None, 14)));
     }
 
     /// A text field's rules as HTML's: `maxlength` read by its integer

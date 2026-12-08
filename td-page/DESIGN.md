@@ -57,11 +57,14 @@ A page made, laid out and painted, and the places over it:
   field's or text area's state is its typed text and, focused, its
   `Editing` (caret, selection, a password shown); paint draws the text
   in the page's font scrolled so the caret stays in the box, the
-  selection's band and the caret, a text area's line by line from the
-  first in sight. `controls::Shown` measures a line for paint and a
-  click alike, and `controls::field_hit`, `area_view` and `area_hit`
-  give them one scroll and one column (`View::control_at` finds the
-  box clicked and the point in it). A form's submission is
+  selection's band and the caret, a text area's row by row from the
+  first in sight, its lines wrapped at its box unless `wrap=off`
+  (`controls::AreaRows`). `controls::Shown` measures a row for paint
+  and a click alike, and `controls::field_hit`, `area_view`,
+  `area_hit` and `area_step` give paint, a click and the caret's moves
+  by rows one scroll and one column (`View::control_at` finds the box
+  clicked and the point in it, `Laid::control_extent` the box a key
+  moves in). A form's submission is
   read here, its sending td-web's: `controls::form_entries` streams
   HTML's entry list, each control as the caller's state holds it, to a
   caller's sink, saying whether a password with a value is among them;

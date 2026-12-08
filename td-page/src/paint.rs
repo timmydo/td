@@ -1543,11 +1543,14 @@ fn paint_control(
                 }
             }
         }
-        // The caret, a CSS px wide down the band.
+        // The caret, a CSS px wide down the band, at most at the text's
+        // last px across: a wrapped row as wide as the box, or spaces
+        // hanging past it, leave it in sight at the edge.
         if let Some(caret) = caret {
             let Some(x) = at(p, measure, caret) else {
                 return false;
             };
+            let x = x.min(r.x + r.width - inset.0 - 1.0).max(left);
             if let (Some(bar), Some(inside)) = (frame.rect(x, top, 1.0, high), inside) {
                 p.fill(bar, ink, inside);
             }
@@ -1665,6 +1668,7 @@ fn paint_control(
         Control::Area {
             text: written,
             placeholder,
+            wrap,
             ..
         } => {
             let Some(inside) = inside else {
@@ -1677,96 +1681,87 @@ fn paint_control(
             let at_line = |k: usize| r.y + inset.1 + k as f64 * line_height;
             let baseline_of = |k: usize| frame.y(at_line(k) + crate::page::px(line.baseline));
             let bottom = inside.y + i64::from(inside.height);
-            // Row `k` lies wholly below the box's inside, or wholly above.
-            let below = |k: usize| frame.y(at_line(k)) >= bottom;
-            let above = |k: usize| frame.y(at_line(k + 1)) <= inside.y;
+            let room = ((r.width - 2.0 * inset.0).max(0.0) * f64::from(UNIT)) as u32;
+            let wrapped = wrap.then_some(room);
+            // The rows of `walk` from row `first`, as many as the box
+            // shows, those above the clip passed by; each row's walk
+            // charged as it is made. Edited, each row's part of the
+            // selection and the caret on the row that holds it.
+            let rows_of = |p: &mut Painter,
+                           measure: &mut Measure,
+                           mut walk: controls::AreaRows<'_>,
+                           (first, scroll): (usize, u32),
+                           edit: Option<(Option<(usize, usize)>, usize)>,
+                           ink| {
+                while let Some(row) = walk.next(measure, style) {
+                    let shown = row.shown();
+                    if !p.work(shown.scan().max(1)) {
+                        return;
+                    }
+                    let Some(k) = walk.index.checked_sub(first) else {
+                        continue;
+                    };
+                    if frame.y(at_line(k)) >= bottom {
+                        return;
+                    }
+                    if frame.y(at_line(k + 1)) <= inside.y {
+                        continue;
+                    }
+                    let end = row.start + row.count;
+                    let (part, caret) = match edit {
+                        Some((selection, caret)) => (
+                            selection
+                                .filter(|&(from, to)| from < end && to > row.start)
+                                .map(|(from, to)| {
+                                    (from.max(row.start) - row.start, to.min(end) - row.start)
+                                }),
+                            Some(caret).filter(|&c| row.holds(c)).map(|c| c - row.start),
+                        ),
+                        None => (None, None),
+                    };
+                    let band = (at_line(k), line_height, baseline_of(k));
+                    let shown = (shown, row.count);
+                    if !line_of(p, measure, shown, band, scroll, part, caret, ink) {
+                        return;
+                    }
+                }
+            };
+            let shade = p.colour(PLACEHOLDER);
             let Some(e) = editing else {
-                // Unedited, its markup's lines from the top, as many as its
-                // box shows, those above the clip passed by, each a step's
-                // work; its placeholder's if it has no text.
+                // Unedited, its markup's rows from the top, each line
+                // bounded alone; its placeholder's if it has no text.
                 let (lines, ink) = if written.is_empty() {
-                    (placeholder, p.colour(PLACEHOLDER))
+                    (placeholder, shade)
                 } else {
                     (written, ink)
                 };
-                for (k, row) in lines.split('\n').enumerate() {
-                    if below(k) || !p.work(1) {
-                        break;
-                    }
-                    if above(k) {
-                        continue;
-                    }
-                    let shown = controls::Shown::line(row);
-                    if !p.work(shown.scan()) {
-                        return;
-                    }
-                    let shown = (shown, shown.scalars().count());
-                    let band = (at_line(k), line_height, baseline_of(k));
-                    if !line_of(p, measure, shown, band, 0, None, None, ink) {
-                        return;
-                    }
-                }
+                let walk = controls::AreaRows::markup(lines, wrapped);
+                rows_of(p, measure, walk, (0, 0), None, ink);
                 return;
             };
-            // Edited, the lines its editor holds (`area_lines`), each walk
-            // of them charged, from the line that keeps the caret in sight,
-            // scrolled across as the caret's line; its placeholder above
-            // them while it has no text.
-            let walk = written.len().min(controls::MAX_AREA_SCAN);
+            // Edited, the rows of the lines its editor holds
+            // (`area_lines`), from the row that keeps the caret in sight,
+            // scrolled across as the caret's line when not wrapped (the
+            // view's walk charged first); its placeholder's above them
+            // while it has no text.
             let (rows, _) = controls::area_rows(r.height, line.height);
-            let room = ((r.width - 2.0 * inset.0).max(0.0) * f64::from(UNIT)) as u32;
-            if !p.work(walk) {
+            if !p.work(written.len().min(controls::MAX_AREA_SCAN)) {
                 return;
             }
-            let (first, scroll) = controls::area_view(measure, style, written, e.caret, rows, room);
+            let view = controls::area_view(measure, style, written, e.caret, (rows, room), wrap);
             if written.is_empty() {
-                let shade = p.colour(PLACEHOLDER);
-                for (k, row) in placeholder.split('\n').enumerate() {
-                    if below(k) || !p.work(1) {
-                        break;
-                    }
-                    if above(k) {
-                        continue;
-                    }
-                    let shown = controls::Shown::line(row);
-                    if !p.work(shown.scan()) {
-                        return;
-                    }
-                    let shown = (shown, shown.scalars().count());
-                    let band = (at_line(k), line_height, baseline_of(k));
-                    if !line_of(p, measure, shown, band, 0, None, None, shade) {
-                        return;
-                    }
-                }
+                let walk = controls::AreaRows::markup(placeholder, wrapped);
+                rows_of(p, measure, walk, (0, 0), None, shade);
             }
-            if !p.work(walk) {
-                return;
-            }
-            let selection = selected(editing);
-            for (index, (start, shown, count)) in
-                controls::area_lines(written).enumerate().skip(first)
-            {
-                let k = index.saturating_sub(first);
-                if below(k) || !p.work(1) {
-                    break;
-                }
-                if above(k) {
-                    continue;
-                }
-                let end = start + count;
-                // The selection's and the caret's part of this line, in
-                // its own columns.
-                let part = selection
-                    .filter(|&(from, to)| from < end && to > start)
-                    .map(|(from, to)| (from.max(start) - start, to.min(end) - start));
-                let caret = Some(e.caret)
-                    .filter(|&c| (start..=end).contains(&c))
-                    .map(|c| c - start);
-                let band = (at_line(k), line_height, baseline_of(k));
-                if !line_of(p, measure, (shown, count), band, scroll, part, caret, ink) {
-                    return;
-                }
-            }
+            let walk = controls::AreaRows::edited(written, wrapped);
+            rows_of(
+                p,
+                measure,
+                walk,
+                view,
+                Some((selected(editing), e.caret)),
+                ink,
+            );
         }
     }
 }
@@ -2798,6 +2793,86 @@ mod tests {
         fn editing(&self, node: NodeId) -> Option<crate::controls::Editing> {
             self.editing.filter(|_| node == self.node)
         }
+    }
+
+    /// A wrapped text area edited: the caret on the boundary of two rows
+    /// drawn once, at the second's start; the selection banded on both
+    /// rows, each its own part; a row's end in sight at the edge.
+    #[test]
+    fn a_wrapped_text_area_draws_its_caret_and_selection_by_rows() {
+        use crate::controls::Editing;
+        let laid = laid("<body style=margin:0><textarea rows=2 style=width:60px>x</textarea>");
+        let document = laid.tree().document();
+        let area = document
+            .nodes()
+            .find(|(_, n)| n.element().is_some_and(|e| e.name == "textarea"))
+            .map(|(id, _)| id)
+            .unwrap();
+        let paint_with = |text: &'static str, caret, anchor| {
+            let state = Typing {
+                node: area,
+                text,
+                editing: Some(Editing {
+                    caret,
+                    anchor,
+                    shown: false,
+                }),
+            };
+            let marks = Marks {
+                controls: Some(&state),
+                focus: Some(area),
+                ..Marks::default()
+            };
+            let memory = Budget::new(64 << 20).unwrap();
+            let mut scratch = Scratch::new(&memory);
+            let mut out = Vec::new();
+            paint(
+                &laid,
+                &mut measure(WANT),
+                &frame(),
+                frame().pane,
+                &marks,
+                &mut scratch,
+                &mut |d| out.push(d),
+            );
+            out
+        };
+        let carets = |out: &[Draw]| {
+            fills(out)
+                .iter()
+                .filter(|&&(rect, colour)| colour == CONTROL_INK && rect.width == 1)
+                .map(|&(rect, _)| rect)
+                .collect::<Vec<_>>()
+        };
+        let out = paint_with("aaaaaa bbbbbb", 7, None);
+        let first = |wanted: char| {
+            glyph_draws(&out)
+                .into_iter()
+                .find(|&(c, ..)| c == wanted)
+                .unwrap()
+        };
+        let (a, b) = (first('a'), first('b'));
+        assert!(b.2 > a.2, "bbbbbb wrapped below");
+        assert_eq!(b.1, a.1, "each row from the box's left");
+        let caret = carets(&out);
+        assert_eq!(caret.len(), 1, "{caret:?}");
+        assert!(caret[0].y > a.2 && caret[0].x <= b.1, "{caret:?}");
+        // From the third `a` to the third `b`: a band a row.
+        let out = paint_with("aaaaaa bbbbbb", 10, Some(3));
+        let bands: Vec<Rect> = fills(&out)
+            .iter()
+            .filter(|&&(rect, colour)| colour == SELECTED && rect.width > 2 && rect.height > 2)
+            .map(|&(rect, _)| rect)
+            .collect();
+        assert_eq!(bands.len(), 2, "{bands:?}");
+        assert!(bands[0].y < bands[1].y);
+        assert!(bands[1].x <= b.1 + 1, "the second from the row's start");
+        // Among spaces hanging far past the edge: drawn at it, in sight.
+        let out = paint_with("aaaaaa      bbbbbb", 11, None);
+        let caret = carets(&out);
+        assert_eq!(caret.len(), 1, "{caret:?}");
+        let edge = laid.lines()[0].replaced[0].width as i64 - 3;
+        assert!(caret[0].x < edge, "{caret:?} within {edge}");
     }
 
     /// A text area edited: the typed lines drawn, not the markup's, from

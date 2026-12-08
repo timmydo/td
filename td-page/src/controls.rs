@@ -50,12 +50,13 @@ pub enum Control<'a> {
     /// A drop-down list: the option it shows, if any.
     Select { chosen: Option<NodeId> },
     /// A text area: its text, else its placeholder, `cols` wide and
-    /// `rows` high.
+    /// `rows` high, its lines wrapped at its width unless `wrap=off`.
     Area {
         text: &'a str,
         placeholder: &'a str,
         cols: u32,
         rows: u32,
+        wrap: bool,
     },
 }
 
@@ -264,7 +265,7 @@ impl<'a> Shown<'a> {
 
 /// The room across a text control's box `width` CSS px wide leaves its
 /// text, in 1/64 CSS px.
-fn room(width: f64) -> u32 {
+pub fn text_room(width: f64) -> u32 {
     let inset = f64::from(BORDER + FIELD_PADDING.0);
     ((width - 2.0 * inset).max(0.0) * f64::from(UNIT)) as u32
 }
@@ -288,7 +289,7 @@ pub fn field_hit(
     (width, x): (f64, f64),
 ) -> usize {
     let shown = Shown::field(text, masked);
-    let scroll = shown.scroll(measure, style, caret, room(width));
+    let scroll = shown.scroll(measure, style, caret, text_room(width));
     shown.column(measure, style, along(x).saturating_add(scroll))
 }
 
@@ -377,62 +378,317 @@ pub fn area_rows(height: f64, line: u32) -> (usize, usize) {
 }
 
 /// How a text area edited with its caret at `caret` is scrolled, `rows`
-/// whole lines and `room` 1/64 CSS px across in sight: its first line
-/// shown and how far its lines are scrolled left (its caret's line's
-/// scroll, as a field's), so that the caret is in sight. A walk of its
-/// lines (`area_lines`).
+/// whole rows and `room` 1/64 CSS px across in sight, its lines wrapped
+/// at `room` when `wrap`: its first row shown and how far its rows are
+/// scrolled left (none when wrapped; else its caret's line's scroll, as a
+/// field's), so that the caret is in sight. A walk of its rows.
 pub fn area_view(
     measure: &mut dyn FontMetrics,
     style: &ComputedStyle,
     text: &str,
     caret: usize,
-    rows: usize,
-    room: u32,
+    (rows, room): (usize, u32),
+    wrap: bool,
 ) -> (usize, u32) {
+    let mut walk = AreaRows::edited(text, wrap.then_some(room));
     let mut last = None;
-    for (index, (start, shown, count)) in area_lines(text).enumerate() {
-        last = Some((index, start, shown));
-        if caret <= start + count {
+    while let Some(row) = walk.next(measure, style) {
+        last = Some((walk.index, row));
+        if row.holds(caret) {
             break;
         }
     }
-    let Some((index, start, shown)) = last else {
+    let Some((index, row)) = last else {
         return (0, 0);
     };
     let first = index.saturating_sub(rows.saturating_sub(1));
-    let scroll = shown.scroll(measure, style, caret.saturating_sub(start), room);
+    let scroll = if wrap {
+        0
+    } else {
+        row.shown()
+            .scroll(measure, style, caret.saturating_sub(row.start), room)
+    };
     (first, scroll)
 }
 
 /// The column a click puts a text area's caret at: `(x, y)` CSS px from
-/// its box's top left, the box `(width, height)`, its text scrolled as
-/// paint scrolls it for the caret at `caret`; a click below the rows
-/// drawn is on the last of them.
+/// its box's top left, the box `(width, height)`, its rows wrapped and
+/// scrolled as paint draws them for the caret at `caret`; a click below
+/// the rows drawn is on the last of them, and one past a wrapped row's
+/// end before its last scalar, the next row's start being that row's.
 pub fn area_hit(
     measure: &mut dyn FontMetrics,
     style: &ComputedStyle,
-    text: &str,
-    caret: usize,
+    (text, caret, wrap): (&str, usize, bool),
     (width, height): (f64, f64),
     (x, y): (f64, f64),
 ) -> usize {
     let line = measure.line(style).height.max(1);
     let (rows, drawn) = area_rows(height, line);
-    let (first, scroll) = area_view(measure, style, text, caret, rows, room(width));
+    let room = text_room(width);
+    let (first, scroll) = area_view(measure, style, text, caret, (rows, room), wrap);
     let inset = f64::from(BORDER + FIELD_PADDING.1);
     let down = ((y - inset).max(0.0) * f64::from(UNIT) / f64::from(line)) as usize;
     let wanted = first.saturating_add(down.min(drawn.saturating_sub(1)));
+    let mut walk = AreaRows::edited(text, wrap.then_some(room));
     let mut at = None;
-    for (index, (start, shown, _)) in area_lines(text).enumerate() {
-        at = Some((start, shown));
-        if index >= wanted {
+    while let Some(row) = walk.next(measure, style) {
+        at = Some(row);
+        if walk.index >= wanted {
             break;
         }
     }
-    let Some((start, shown)) = at else {
+    let Some(row) = at else {
         return 0;
     };
-    start.saturating_add(shown.column(measure, style, along(x).saturating_add(scroll)))
+    let column = row
+        .shown()
+        .column(measure, style, along(x).saturating_add(scroll));
+    row.start + row.clamp(column)
+}
+
+/// A caret's move by the rows a text area shows: to the row above or
+/// below, keeping its place across, or to its row's start or end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AreaStep {
+    Up,
+    Down,
+    Home,
+    End,
+}
+
+/// Where `step` takes a text area's caret from `caret`, its lines
+/// wrapped at `room` 1/64 CSS px: the row above or below at the caret's
+/// place across, the text's start or end from its first or last row,
+/// and its row's start or end (a wrapped row's end before its last
+/// scalar, the next row's start being that row's).
+pub fn area_step(
+    measure: &mut dyn FontMetrics,
+    style: &ComputedStyle,
+    (text, caret): (&str, usize),
+    room: u32,
+    step: AreaStep,
+) -> usize {
+    let mut walk = AreaRows::edited(text, Some(room));
+    let (mut before, mut here, mut after) = (None, None, None);
+    let mut end = 0;
+    while let Some(row) = walk.next(measure, style) {
+        end = row.start + row.count;
+        if here.is_some() {
+            after = Some(row);
+            break;
+        }
+        if row.holds(caret) {
+            here = Some(row);
+        } else {
+            before = Some(row);
+        }
+    }
+    let Some(here) = here else {
+        return caret;
+    };
+    let across = |measure: &mut dyn FontMetrics, row: Row<'_>| {
+        let x = here
+            .shown()
+            .advance(measure, style, caret.saturating_sub(here.start));
+        row.start + row.clamp(row.shown().column(measure, style, x))
+    };
+    match step {
+        AreaStep::Home => here.start,
+        AreaStep::End => here.start + here.clamp(here.count),
+        AreaStep::Up => before.map_or(0, |row| across(measure, row)),
+        AreaStep::Down => after.map_or(end, |row| across(measure, row)),
+    }
+}
+
+/// One row a text area shows: a run of its line's text, at column
+/// `start` of the area's text, `count` scalars, and whether it ends its
+/// line (a wrapped row's end column is the next row's start).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Row<'a> {
+    pub text: &'a str,
+    pub start: usize,
+    pub count: usize,
+    pub last: bool,
+}
+
+impl<'a> Row<'a> {
+    /// Its text as a line shows it: every scalar of it a field keeps.
+    pub fn shown(self) -> Shown<'a> {
+        Shown {
+            text: self.text,
+            masked: false,
+            most: self.text.len(),
+            scan: self.text.len(),
+        }
+    }
+
+    /// Whether the caret at text column `caret` stands on it.
+    pub fn holds(self, caret: usize) -> bool {
+        let end = self.start + self.count;
+        (self.start..end).contains(&caret) || self.last && caret == end
+    }
+
+    /// A column of it as the caret may stand on it: a wrapped row's end
+    /// is the next row's start, so before its last scalar.
+    pub fn clamp(self, column: usize) -> usize {
+        if self.last || self.count == 0 {
+            column.min(self.count)
+        } else {
+            column.min(self.count - 1)
+        }
+    }
+}
+
+/// The lines an `AreaRows` wraps: the editor's (`area_lines`), or an
+/// unedited area's markup, each line bounded alone (`Shown::line`).
+enum Lines<'a> {
+    Edited(AreaLines<'a>),
+    Markup(core::str::Split<'a, char>),
+}
+
+/// A line being wrapped: its text, its column in the area's text, and
+/// where its next row starts, in bytes and columns, with the scalars
+/// looked at and the bytes kept before it, so its bounds hold across
+/// rows.
+#[derive(Clone, Copy)]
+struct Wrapping<'a> {
+    shown: Shown<'a>,
+    start: usize,
+    byte: usize,
+    column: usize,
+    looked: usize,
+    bytes: usize,
+}
+
+/// A walk of a text area's rows: each line, wrapped at `room` 1/64 CSS
+/// px if any, after the last space that fits, or before the scalar that
+/// does not if none does, a row holding one scalar at least and spaces
+/// never starting one. A scalar is measured once, or twice when its
+/// word is carried to the next row, a scalar's work its caller charges
+/// for the row it ends in. Not an `Iterator`: its `next`
+/// borrows the caller's measure for the step alone.
+pub(crate) struct AreaRows<'a> {
+    lines: Lines<'a>,
+    room: Option<u32>,
+    line: Option<Wrapping<'a>>,
+    /// The column the next markup line starts at.
+    next_start: usize,
+    /// The row last given, from 0.
+    pub index: usize,
+    given: bool,
+}
+
+impl<'a> AreaRows<'a> {
+    /// The rows of the lines an editor holds of `text` (`area_lines`).
+    pub fn edited(text: &'a str, room: Option<u32>) -> Self {
+        Self::of(Lines::Edited(area_lines(text)), room)
+    }
+
+    /// The rows of an unedited area's markup `text`.
+    pub fn markup(text: &'a str, room: Option<u32>) -> Self {
+        Self::of(Lines::Markup(text.split('\n')), room)
+    }
+
+    fn of(lines: Lines<'a>, room: Option<u32>) -> Self {
+        Self {
+            lines,
+            room,
+            line: None,
+            next_start: 0,
+            index: 0,
+            given: false,
+        }
+    }
+
+    pub fn next(
+        &mut self,
+        measure: &mut dyn FontMetrics,
+        style: &ComputedStyle,
+    ) -> Option<Row<'a>> {
+        let mut line = match self.line.take() {
+            Some(line) => line,
+            None => {
+                let (start, shown) = match &mut self.lines {
+                    Lines::Edited(lines) => lines.next().map(|(start, shown, _)| (start, shown))?,
+                    Lines::Markup(lines) => (self.next_start, Shown::line(lines.next()?)),
+                };
+                Wrapping {
+                    shown,
+                    start,
+                    byte: 0,
+                    column: 0,
+                    looked: 0,
+                    bytes: 0,
+                }
+            }
+        };
+        let (byte, column) = (line.byte, line.column);
+        let last = wrap_row(measure, style, &mut line, self.room);
+        if last {
+            self.next_start = line.start + line.column + 1;
+        } else {
+            self.line = Some(line);
+        }
+        if self.given {
+            self.index += 1;
+        }
+        self.given = true;
+        Some(Row {
+            text: line.shown.text.get(byte..line.byte).unwrap_or(""),
+            start: line.start + column,
+            count: line.column - column,
+            last,
+        })
+    }
+}
+
+/// Walks `line`'s next row, `room` 1/64 CSS px wide if any, leaving
+/// `line` where it ends (the next row's start): whether it ends the
+/// line. The scalars it keeps are `line.shown.scalars()`'s.
+fn wrap_row(
+    measure: &mut dyn FontMetrics,
+    style: &ComputedStyle,
+    line: &mut Wrapping<'_>,
+    room: Option<u32>,
+) -> bool {
+    let (from, first) = (line.byte, line.column);
+    let shown = line.shown;
+    let mut x = 0u32;
+    // The last place after a space, as `line` would be there.
+    let mut space: Option<Wrapping<'_>> = None;
+    for (offset, c) in shown.text.get(from..).unwrap_or("").char_indices() {
+        if line.looked >= shown.scan {
+            return true;
+        }
+        if field_keeps(c) {
+            if line.bytes + c.len_utf8() > shown.most {
+                return true;
+            }
+            // Unwrapped, a row is its line: nothing to measure.
+            let advance = match room {
+                Some(_) => measure.advance(style, c),
+                None => 0,
+            };
+            if let Some(room) = room {
+                if c != ' ' && line.column > first && x.saturating_add(advance) > room {
+                    if let Some(after) = space.filter(|s| s.column > first) {
+                        *line = after;
+                    }
+                    return false;
+                }
+            }
+            line.bytes += c.len_utf8();
+            line.column += 1;
+            x = x.saturating_add(advance);
+        }
+        line.looked += 1;
+        line.byte = from + offset + c.len_utf8();
+        if c == ' ' {
+            space = Some(*line);
+        }
+    }
+    true
 }
 
 /// No control changed: each as its markup gives it.
@@ -908,6 +1164,10 @@ pub fn control(document: &Document, node: NodeId) -> Option<Control<'_>> {
             placeholder: attribute("placeholder"),
             cols: count(element.attribute("cols"), 20),
             rows: count(element.attribute("rows"), 2),
+            // `soft`, the default, and `hard` wrap as shown; `off` does not.
+            wrap: !element
+                .attribute("wrap")
+                .is_some_and(|w| w.eq_ignore_ascii_case("off")),
         }),
         _ => None,
     }
@@ -1476,14 +1736,15 @@ mod tests {
 
     #[test]
     fn a_textarea_keeps_its_text_placeholder_and_size() {
-        let area = |text, placeholder, cols, rows| {
+        let area = |text, placeholder, cols, rows, wrap| {
             Some(format!(
                 "{:?}",
                 Control::Area {
                     text,
                     placeholder,
                     cols,
-                    rows
+                    rows,
+                    wrap
                 }
             ))
         };
@@ -1492,12 +1753,17 @@ mod tests {
                 "<textarea cols=30 rows=4>\nline one\nline two</textarea>",
                 "textarea"
             ),
-            area("line one\nline two", "", 30, 4)
+            area("line one\nline two", "", 30, 4, true)
         );
         assert_eq!(
             of("<textarea placeholder=Note></textarea>", "textarea"),
-            area("", "Note", 20, 2)
+            area("", "Note", 20, 2, true)
         );
+        // `off`, in any case, does not wrap; `hard` wraps as shown.
+        for (wrap, wraps) in [("OFF", false), ("hard", true), ("soft", true)] {
+            let markup = format!("<textarea wrap={wrap}>a</textarea>");
+            assert_eq!(of(&markup, "textarea"), area("a", "", 20, 2, wraps));
+        }
     }
 
     /// Every scalar 8 px, a line 16 px.
@@ -1599,6 +1865,122 @@ mod tests {
         assert_eq!(field_hit(m, s, "abcdefgh", false, 0, (60.0, 0.0)), 0);
     }
 
+    /// A wrapped text area's rows: a line broken after the last space
+    /// that fits, a word longer than the room before the scalar that
+    /// does not fit, spaces never starting a row; the view scrolls by
+    /// rows, none across; the caret steps up and down a row at its place
+    /// across, to the text's ends past the first and last, and to its
+    /// row's start and end (a wrapped row's before its last scalar); a
+    /// click finds the row under it and a place past a wrapped row's end
+    /// is before its last scalar.
+    #[test]
+    fn a_wrapped_text_areas_rows_agree_on_view_steps_and_clicks() {
+        let style = td_css::StyleSet::new(&[])
+            .unwrap()
+            .compute(&P, None, 16.0, "")
+            .unwrap();
+        let m = &mut Fixed;
+        let s = &style;
+        let rows = |text, room| {
+            let mut walk = AreaRows::edited(text, Some(room));
+            let mut all = Vec::new();
+            while let Some(row) = walk.next(&mut Fixed, s) {
+                all.push((row.text.to_string(), row.start, row.count, row.last));
+            }
+            all
+        };
+        let row = |text: &str, start, count, last| (text.to_string(), start, count, last);
+        // Five scalars of 8 px to a row.
+        let text = "aaa bbb ccc";
+        assert_eq!(
+            rows(text, units(40)),
+            [
+                row("aaa ", 0, 4, false),
+                row("bbb ", 4, 4, false),
+                row("ccc", 8, 3, true)
+            ]
+        );
+        assert_eq!(
+            rows("abcdefghijkl", units(40)),
+            [
+                row("abcde", 0, 5, false),
+                row("fghij", 5, 5, false),
+                row("kl", 10, 2, true)
+            ]
+        );
+        assert_eq!(
+            rows("ab\ncdefghi", units(40)),
+            [
+                row("ab", 0, 2, true),
+                row("cdefg", 3, 5, false),
+                row("hi", 8, 2, true)
+            ]
+        );
+        assert_eq!(
+            rows("      x", units(40)),
+            [row("      ", 0, 6, false), row("x", 6, 1, true)],
+            "spaces hang past the room"
+        );
+        // Wrapped, the rows hold exactly what the editor holds, its
+        // bounds carried across rows, dropped scalars none of them: each
+        // row's scalars and its count agree, and joined, a break after
+        // each line's last row, they are `area_scalars`.
+        let long = format!("{}\n{}", "a b".repeat(14_000), "c d".repeat(14_000));
+        let tabs = format!("{}\nhello", "\t".repeat(MAX_AREA_SCAN));
+        let near = format!("{}\nb", "abc ".repeat(MAX_AREA / 4));
+        for text in ["a\tb\r\n cd  e", "ab\n", "", &long, &tabs, &near] {
+            let mut walk = AreaRows::edited(text, Some(units(40)));
+            let mut joined = String::new();
+            let mut at = 0;
+            while let Some(row) = walk.next(&mut Fixed, s) {
+                assert_eq!(row.start, at, "{:?}", text.get(..12));
+                assert_eq!(row.shown().scalars().count(), row.count);
+                joined.extend(row.shown().scalars());
+                at += row.count;
+                if row.last {
+                    joined.push('\n');
+                    at += 1;
+                }
+            }
+            joined.pop();
+            assert!(
+                joined.chars().eq(area_scalars(text)),
+                "{:?}",
+                text.get(..12)
+            );
+        }
+        // An unedited area's markup: its lines' starts counted as the
+        // editor's would be.
+        let mut walk = AreaRows::markup("ab\ncd ef", Some(units(16)));
+        let mut starts = Vec::new();
+        while let Some(row) = walk.next(&mut Fixed, s) {
+            starts.push((row.start, row.count, row.last));
+        }
+        assert_eq!(starts, [(0, 2, true), (3, 3, false), (6, 2, true)]);
+        // Unwrapped, a row is its line.
+        let mut walk = AreaRows::edited(text, None);
+        let whole = walk.next(&mut Fixed, s).unwrap();
+        assert_eq!((whole.count, whole.last), (11, true));
+        assert!(walk.next(&mut Fixed, s).is_none());
+        // Two rows in sight: the caret's row last; a row's end is the
+        // next row's start.
+        assert_eq!(area_view(m, s, text, 10, (2, units(40)), true), (1, 0));
+        assert_eq!(area_view(m, s, text, 4, (2, units(40)), true), (0, 0));
+        assert_eq!(area_view(m, s, text, 8, (2, units(40)), true), (1, 0));
+        let step = |caret, step| area_step(&mut Fixed, s, (text, caret), units(40), step);
+        assert_eq!(step(9, AreaStep::Up), 5, "column 1 kept");
+        assert_eq!(step(5, AreaStep::Down), 9);
+        assert_eq!(step(9, AreaStep::Down), 11, "the last row: the end");
+        assert_eq!(step(1, AreaStep::Up), 0, "the first row: the start");
+        assert_eq!(step(6, AreaStep::Home), 4);
+        assert_eq!(step(5, AreaStep::End), 7, "before the wrapped row's space");
+        assert_eq!(step(8, AreaStep::End), 11, "the last row: its end");
+        // A box 46 wide (40 px of room) and 36 high (two rows).
+        let hit = |at| area_hit(&mut Fixed, s, (text, 0, true), (46.0, 36.0), at);
+        assert_eq!(hit((3.0 + 9.0, 2.0 + 17.0)), 5, "the second row");
+        assert_eq!(hit((99.0, 2.0)), 3, "past the first row's end");
+    }
+
     /// A text area keeps its line breaks and a field's scalars between
     /// them; counts each line's columns from its first, a break one; shows
     /// as many lines as its box's inside holds, one at least; scrolls so
@@ -1666,19 +2048,22 @@ mod tests {
         assert_eq!(area_rows(44.0, units(16)), (2, 3));
         assert_eq!(area_rows(1.0, units(16)), (1, 1), "one at least");
         let text = "l0\nl1\nl2\nl3";
-        assert_eq!(area_view(m, s, text, 10, 2, units(54)), (2, 0));
-        assert_eq!(area_view(m, s, text, 1, 2, units(54)), (0, 0));
-        assert_eq!(area_view(m, s, text, 4, 2, units(54)), (0, 0));
-        assert_eq!(area_view(m, s, text, 6, 2, units(54)), (1, 0));
+        assert_eq!(area_view(m, s, text, 10, (2, units(54)), false), (2, 0));
+        assert_eq!(area_view(m, s, text, 1, (2, units(54)), false), (0, 0));
+        assert_eq!(area_view(m, s, text, 4, (2, units(54)), false), (0, 0));
+        assert_eq!(area_view(m, s, text, 6, (2, units(54)), false), (1, 0));
         // The caret's line scrolled as a field's: 64 + 1 - 40 px.
         assert_eq!(
-            area_view(m, s, "abcdefgh\nx", 8, 2, units(40)),
+            area_view(m, s, "abcdefgh\nx", 8, (2, units(40)), false),
             (0, units(25))
         );
-        assert_eq!(area_view(m, s, "abcdefgh\nx", 10, 2, units(40)), (0, 0));
+        assert_eq!(
+            area_view(m, s, "abcdefgh\nx", 10, (2, units(40)), false),
+            (0, 0)
+        );
         // A box 60 by 36: two rows, lines 2 and 3 in sight for the caret
         // at 10; 9 px along is past `l`'s middle.
-        let hit = |caret, at| area_hit(&mut Fixed, s, text, caret, (60.0, 36.0), at);
+        let hit = |caret, at| area_hit(&mut Fixed, s, (text, caret, false), (60.0, 36.0), at);
         assert_eq!(hit(10, (3.0 + 9.0, 2.0 + 17.0)), 10, "line 3, column 1");
         assert_eq!(hit(10, (0.0, 0.0)), 6, "line 2's start");
         assert_eq!(hit(10, (99.0, 99.0)), 11, "below: the last row's");
@@ -1686,7 +2071,7 @@ mod tests {
         assert_eq!(hit(0, (3.0 + 9.0, 2.0 + 17.0)), 4, "unscrolled: line 1");
         // A box 44 high draws a third row in part: a click on it is on
         // line 2, not the last whole row's.
-        let hit = |at| area_hit(&mut Fixed, s, text, 0, (60.0, 44.0), at);
+        let hit = |at| area_hit(&mut Fixed, s, (text, 0, false), (60.0, 44.0), at);
         assert_eq!(hit((0.0, 2.0 + 36.0)), 6, "the row drawn in part");
         assert_eq!(hit((0.0, 99.0)), 6, "below it: that row's");
     }
