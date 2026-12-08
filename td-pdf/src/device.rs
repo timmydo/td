@@ -247,6 +247,9 @@ pub enum Face {
 pub enum GlyphSource<'a> {
     /// An embedded TrueType program (`FontFile2`) and the glyph's id in it;
     /// its outline is in the program's units, `units_per_em` to the em.
+    /// The bytes stay where they are until `draw_page` returns, and any
+    /// other program of the page at their place is the same bytes
+    /// (DESIGN.md §6.4).
     TrueType { program: &'a [u8], glyph: u16 },
     /// A substitute face and the character to find in it; none where the
     /// code has no Unicode, which draws nothing.

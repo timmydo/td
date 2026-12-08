@@ -579,6 +579,16 @@ the state's `Line` in user space as a path's is, and a paint of `/None`
 colorants none. A glyph with neither is still handed over, for its
 text, as an OCR layer's is. An empty string reports nothing.
 
+An embedded program's bytes are those the page's font table holds:
+each font is read at its first use and kept until the page ends,
+never let go before it, so for one play of a page a program is one
+slice, at one place and length, for every glyph it draws, and two
+programs at one place are the same bytes. A device may key what it
+keeps of a program on where it is for that long, as td-pdf-paint's
+display list does; `tests/text.rs` holds two programs decoded into the
+page's storage to their places across six glyphs, one in a form
+XObject that names its font by its own resources.
+
 A glyph in a clipping mode (4 to 7) carries `clip`: its outline joins
 the text object's clip, which `Device::push_text_clip` pushes at `ET`
 as one clip scope, counted among the state's clips and popped by `Q`
@@ -1009,12 +1019,12 @@ follows is their roadmap. Its contract with this crate:
   them back, so the `&mut Document` is never shared and the window
   never waits on a render. Each request carries a child budget, a work
   allowance and a cancel flag the window sets when the view moves on.
-- A page is interpreted once into a display list the render thread keeps
-  for the pages near the view, under a cache budget of its own; tiles
-  are painted from it, so panning does not decode a page's content,
-  fonts and images again per tile. Decoded images and font programs are
-  kept with the list and charged to the same cache, which lets the
-  oldest pages go when it is full.
+- A page is played once into a display list (built:
+  td-pdf-paint/DESIGN.md §4) the render thread keeps for the pages
+  near the view, under a budget of its own; tiles are painted from it,
+  so panning does not decode a page's content, fonts and images again
+  per tile. The list holds the images' pixels and each font program
+  once, and the oldest pages' lists go when it is full.
 - It reads the document from a path or from standard input (`-`) and
   opens no other document: a link to a page moves the view; a URI is passed
   to the program's opener only when the person activates it (on td,
@@ -1023,10 +1033,10 @@ follows is their roadmap. Its contract with this crate:
   pinned faces and its theme file.
 - Its memory is the document's bytes; its object store (§2); eight
   times one stream's limit (§2); the image decoder's reckoned peak
-  (§8.1); the page cache; the tiles held, and their group layers (§8.1);
-  the rasterizer's scratch; td-ui's window buffers (three, of the
-  window's size), its pinned faces and their atlases. The budgets it
-  chooses fit within its jail's cap on td (§8.5).
+  (§8.1); the pages' display lists; the tiles held, and their group
+  layers (§8.1); the rasterizer's scratch; td-ui's window buffers
+  (three, of the window's size), its pinned faces and their atlases.
+  The budgets it chooses fit within its jail's cap on td (§8.5).
 
 ### 8.5 Reaching the viewer
 
@@ -1177,7 +1187,8 @@ Each a reviewed commit that passes on its own:
 3. td-pdf-view, run on a host as `td-pdf-view FILE`. Built: the
    painter and the view (td-pdf-paint/DESIGN.md), which links no std
    and was built for bare metal by hand, and the program
-   (td-pdf-view/DESIGN.md); the page cache of display lists remains.
+   (td-pdf-view/DESIGN.md), which paints a page's tiles from its
+   display list: the step is built.
 4. CFF fonts.
 5. The host route (§8.5): the companion install, `TD_PDF_VIEWER`, the
    session's runtime directory, and td-mail and td-web opening PDFs.

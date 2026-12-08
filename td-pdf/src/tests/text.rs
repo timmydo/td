@@ -2199,3 +2199,119 @@ fn stray_keys_suffixes_and_unknown_bases_are_read_as_the_store_reads_them() {
     let (shown, missing) = show(unknown, "BT /F1 10 Tf (a) Tj ET");
     assert_eq!((texts(&shown), missing), ("a".to_string(), Missing::TEXT));
 }
+
+/// Where each TrueType glyph's program was, as a device is handed it.
+#[derive(Default)]
+struct Programs(Vec<(usize, usize)>);
+
+impl crate::Device for Programs {
+    fn fill(
+        &mut self,
+        _: &[crate::Segment],
+        _: crate::FillRule,
+        _: &Matrix,
+        _: Rgba,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+    fn stroke(
+        &mut self,
+        _: &[crate::Segment],
+        _: &crate::Line<'_>,
+        _: &Matrix,
+        _: Rgba,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+    fn push_clip(
+        &mut self,
+        _: &[crate::Segment],
+        _: crate::FillRule,
+        _: &Matrix,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+    fn pop_clip(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+    fn image(&mut self, _: &crate::Image<'_>, _: &Matrix) -> Result<(), Error> {
+        Ok(())
+    }
+    fn glyph(&mut self, glyph: &crate::Glyph<'_>) -> Result<(), Error> {
+        if let crate::GlyphSource::TrueType { program, .. } = glyph.source {
+            self.0.push((program.as_ptr() as usize, program.len()));
+        }
+        Ok(())
+    }
+    fn push_text_clip(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+    fn begin_group(&mut self, _: Option<[f64; 4]>, _: &Matrix, _: f32) -> Result<(), Error> {
+        Ok(())
+    }
+    fn shade(&mut self, _: crate::Area<'_>, _: &crate::Shading<'_>) -> Result<(), Error> {
+        Ok(())
+    }
+    fn end_group(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+    fn advance(&mut self, face: Face, scalar: char) -> f64 {
+        super::content::half_em(face, scalar)
+    }
+}
+
+/// A device may key what it keeps of a program on where it is
+/// (DESIGN.md §6.4): each font read is kept until the page ends, so a
+/// program decoded into the page's storage stays where it is, and two
+/// decoded apart are at two places.
+#[test]
+fn a_programs_bytes_stay_where_they_are_for_the_page() {
+    let hex = |bytes: &[u8]| -> Vec<u8> {
+        let mut out: Vec<u8> = bytes
+            .iter()
+            .flat_map(|b| format!("{b:02x}").into_bytes())
+            .collect();
+        out.push(b'>');
+        out
+    };
+    let (one, two) = (program(16, &[]), program(32, &[]));
+    let (one_hex, two_hex) = (hex(&one), hex(&two));
+    let font = |descriptor: u32| {
+        format!(
+            "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Arial /FirstChar 65 \
+             /LastChar 65 /Widths [500] /FontDescriptor {descriptor} 0 R >>"
+        )
+    };
+    let (f1, f2) = (font(6), font(9));
+    let d1 = "<< /Type /FontDescriptor /Flags 32 /FontFile2 7 0 R >>";
+    let d2 = "<< /Type /FontDescriptor /Flags 32 /FontFile2 10 0 R >>";
+    let s1 = format!("/Length1 {} /Filter /ASCIIHexDecode", one.len());
+    let s2 = format!("/Length1 {} /Filter /ASCIIHexDecode", two.len());
+    let data = doc(
+        b"BT /F1 1 Tf (AA) Tj /F2 1 Tf (A) Tj /F1 1 Tf (A) Tj ET \
+          BT /F2 1 Tf (A) Tj ET /Fm Do",
+        "/Font << /F1 5 0 R /F2 8 0 R >> /XObject << /Fm 11 0 R >>",
+        &[
+            (5, &f1, None),
+            (6, d1, None),
+            (7, &s1, Some(&one_hex)),
+            (8, &f2, None),
+            (9, d2, None),
+            (10, &s2, Some(&two_hex)),
+            // A form naming F1 by its own resources: the same font.
+            (
+                11,
+                "/Type /XObject /Subtype /Form /BBox [0 0 8 8] /Resources << /Font << /F1 5 0 R >> >>",
+                Some(b"BT /F1 1 Tf (A) Tj ET"),
+            ),
+        ],
+    );
+    let mut programs = Programs::default();
+    super::content::draw(&data, &mut programs).unwrap();
+    let seen = programs.0;
+    assert_eq!(seen.len(), 6);
+    let (a, b) = (seen[0], seen[2]);
+    assert_eq!((a.1, b.1), (one.len(), two.len()));
+    assert_ne!(a.0, b.0);
+    assert_eq!(seen, [a, a, b, a, b, a]);
+}

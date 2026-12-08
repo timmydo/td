@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use td_alloc::Budget;
 use td_pdf::{Document, Effort, Face};
-use td_pdf_paint::{draw_tile, extent, Drawn, Error, Faces, Request, Tile};
+use td_pdf_paint::{draw_list, draw_tile, extent, Drawn, Error, Faces, List, Request, Tile};
 
 /// A document writer that records where each object starts.
 struct Pdf {
@@ -140,15 +140,58 @@ fn paint(data: &[u8]) -> Picture {
     paint_tile(data, 1.0, whole(100, 100))
 }
 
+/// The tile painted from the document, held to the same tile painted
+/// from the page's display list: every pixel test holds the list too.
 fn paint_tile(data: &[u8], scale: f64, tile: Tile) -> Picture {
     let cancel = AtomicBool::new(false);
-    let (result, out) = paint_with(data, scale, tile, &Faces::none(), 64 << 20, BIG, &cancel);
+    let faces = Faces::none();
+    let (result, out) = paint_with(data, scale, tile, &faces, 64 << 20, BIG, &cancel);
     let drawn = result.unwrap();
+    let (listed, from_list) = paint_listed(data, scale, tile, &faces);
+    assert_eq!(listed, drawn, "the list met what the page met");
+    assert!(from_list == out, "the list paints the page's pixels");
     Picture {
         width: tile.width,
         out,
         drawn,
     }
+}
+
+/// The tile painted from the page's display list, recorded once.
+fn paint_listed(data: &[u8], scale: f64, tile: Tile, faces: &Faces<'_>) -> (Drawn, Vec<u8>) {
+    let document = Budget::new(64 << 20).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut effort = Effort::new(BIG, &cancel);
+    let mut doc = Document::open(data, &document, 16 << 20, &mut effort).unwrap();
+    let page = doc.page(0).unwrap();
+    let lists = Budget::new(64 << 20).unwrap();
+    let scratch = Budget::new(64 << 20).unwrap();
+    let list = List::record(
+        &mut doc,
+        &page,
+        faces,
+        &lists,
+        &scratch,
+        16 << 20,
+        &mut effort,
+    )
+    .unwrap()
+    .expect("the list fits");
+    drop(doc);
+    let budget = Budget::new(64 << 20).unwrap();
+    let request = Request {
+        page: &page,
+        scale,
+        tile,
+        faces,
+        budget: &budget,
+        stream_limit: 16 << 20,
+        work: BIG,
+        cancel: &cancel,
+    };
+    let mut out = vec![0u8; tile.width * tile.height * 4];
+    let drawn = draw_list(&list, &request, &mut out).unwrap();
+    (drawn, out)
 }
 
 fn whole(width: usize, height: usize) -> Tile {
@@ -593,6 +636,10 @@ fn a_substitute_face_draws_by_the_face_and_advances_by_it() {
             drawn: result.unwrap(),
         };
         assert_eq!(page.drawn.skipped, 0, "{font}");
+        // Recorded, its advances are the faces' too.
+        let (listed, from_list) = paint_listed(&data, 1.0, tile, &faces);
+        assert_eq!(listed, page.drawn, "{font}");
+        assert!(from_list == page.out, "{font}");
         // The square, 5 to 45 across at 50 to the em from 10, rows 55
         // to 90; the second 30 further, by the face's advance.
         assert_eq!(page.at(35, 72), BLACK, "{font}");
@@ -1012,4 +1059,72 @@ fn every_glyph_read_is_paid_for() {
     let tile = whole(100, 100);
     let (result, _) = paint_with(&data, 1.0, tile, &faces, 64 << 20, 5_000, &cancel);
     assert_eq!(result.unwrap_err(), Error::Pdf(td_pdf::Error::Work));
+}
+
+/// The first page of `data`, recorded into `lists`.
+fn record(data: &[u8], lists: &Budget, cancel: &AtomicBool) -> Result<Option<List>, Error> {
+    let document = Budget::new(64 << 20).unwrap();
+    let open = AtomicBool::new(false);
+    let mut effort = Effort::new(BIG, &open);
+    let mut doc = Document::open(data, &document, 16 << 20, &mut effort).unwrap();
+    let page = doc.page(0).unwrap();
+    let scratch = Budget::new(64 << 20).unwrap();
+    let mut effort = Effort::new(BIG, cancel);
+    List::record(
+        &mut doc,
+        &page,
+        &Faces::none(),
+        lists,
+        &scratch,
+        16 << 20,
+        &mut effort,
+    )
+}
+
+#[test]
+fn a_program_shown_by_many_glyphs_is_kept_once() {
+    // A program padded to 64 KiB, which a copy a glyph would pass
+    // many times over.
+    let mut padded = square_program();
+    padded.resize(64 << 10, 0);
+    let data = text(
+        &[b"BT /F1 10 Tf 0 0 Td (".as_slice(), &[b'A'; 64], b") Tj ET"].concat(),
+        &padded,
+    );
+    let lists = Budget::new(16 << 20).unwrap();
+    let cancel = AtomicBool::new(false);
+    let list = record(&data, &lists, &cancel).unwrap().expect("it fits");
+    assert!(lists.used() < (64 << 10) * 2, "{}", lists.used());
+    // And the glyphs it draws are the page's.
+    let painted = paint(&data);
+    assert!(painted.drawn.skipped == 0);
+    drop(list);
+}
+
+#[test]
+fn a_list_its_budget_refuses_is_none_and_lets_its_storage_go() {
+    // A 64 by 64 image: 16 KiB of pixels to copy.
+    let mut content = b"q 100 0 0 100 0 0 cm BI /W 64 /H 64 /CS /RGB /BPC 8 ID\n".to_vec();
+    content.extend_from_slice(&[128; 64 * 64 * 3]);
+    content.extend_from_slice(b"\nEI Q");
+    let data = doc("", &content, "", &[]);
+    let lists = Budget::new(8 << 10).unwrap();
+    let before = lists.used();
+    let cancel = AtomicBool::new(false);
+    assert!(record(&data, &lists, &cancel).unwrap().is_none());
+    assert_eq!(lists.used(), before);
+    // With room, it is kept.
+    let roomy = Budget::new(1 << 20).unwrap();
+    assert!(record(&data, &roomy, &cancel).unwrap().is_some());
+}
+
+#[test]
+fn a_recording_cancelled_stops() {
+    let data = doc("", b"0 0 1 rg 0 0 50 50 re f", "", &[]);
+    let lists = Budget::new(1 << 20).unwrap();
+    let cancel = AtomicBool::new(true);
+    assert!(matches!(
+        record(&data, &lists, &cancel),
+        Err(Error::Pdf(td_pdf::Error::Cancelled))
+    ));
 }

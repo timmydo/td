@@ -10,7 +10,7 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use td_alloc::{Budget, BudgetShared, BudgetVec, Charge};
 use td_pdf::{Document, Effort};
 use td_pdf_paint::view::{Key, Layout};
-use td_pdf_paint::{draw_tile, extent, Error, Faces, Request, Tile};
+use td_pdf_paint::{draw_list, draw_tile, extent, Error, Faces, List, Request, Tile};
 use td_ui::face_file::{self, Family};
 use td_ui::picture::Fitted;
 
@@ -29,6 +29,13 @@ pub const TILE_WORK: u64 = 1 << 34;
 /// any window: its cross-reference, repaired if it must be, and its page
 /// tree.
 pub const OPEN_WORK: u64 = 1 << 32;
+/// The display lists' budget: the pages near the view, each played once
+/// and kept so its tiles are painted without playing it again
+/// (td-pdf-paint/DESIGN.md §4).
+pub const LIST_BYTES: usize = 128 << 20;
+/// The pages whose lists are kept at most, and whose lists did not fit
+/// are remembered at most.
+pub const MAX_LISTS: usize = 16;
 
 /// A tile painted, its pixels charged to the window's cache.
 pub struct Painted {
@@ -247,9 +254,19 @@ fn run(
     let serif = face(Family::SERIF, false);
     let mono = face(Family::MONO, false);
     let faces = Faces::new(sans.as_deref(), serif.as_deref(), mono.as_deref());
+    // None without room for any list: then each tile plays its page.
+    let mut lists = Lists::new();
     let mut asked = Some(first);
     while let Some((key, tile)) = asked.take().or_else(|| next(mailbox)) {
-        let result = paint(&mut doc, key, tile, &faces, &cache, &mailbox.cancel);
+        let result = paint(
+            &mut doc,
+            key,
+            tile,
+            &faces,
+            &cache,
+            lists.as_mut(),
+            &mailbox.cancel,
+        );
         mailbox.lock().done = Some(Done { key, result });
     }
 }
@@ -274,6 +291,7 @@ fn paint(
     tile: Tile,
     faces: &Faces<'_>,
     cache: &Budget,
+    lists: Option<&mut Lists>,
     cancel: &AtomicBool,
 ) -> Result<Painted, Error> {
     // A tile cancelled while it waited takes nothing.
@@ -290,6 +308,10 @@ fn paint(
     let charge = cache.charge(bytes).map_err(|_| resources)?;
     let mut picture = Fitted::transparent(cache, tile.width, tile.height).ok_or(resources)?;
     let budget = Budget::new(TILE_BYTES).map_err(|_| resources)?;
+    let list = match lists {
+        Some(lists) => lists.list(doc, key.page, &page, faces, &budget, cancel)?,
+        None => None,
+    };
     let request = Request {
         page: &page,
         scale: f64::from_bits(key.zoom),
@@ -300,9 +322,97 @@ fn paint(
         work: TILE_WORK,
         cancel,
     };
-    let mut effort = Effort::new(TILE_WORK, cancel);
-    draw_tile(doc, &request, &mut effort, &mut picture.bgra)?;
+    match list {
+        Some(list) => draw_list(list, &request, &mut picture.bgra)?,
+        None => {
+            let mut effort = Effort::new(TILE_WORK, cancel);
+            draw_tile(doc, &request, &mut effort, &mut picture.bgra)?
+        }
+    };
     Ok(Painted { picture, charge })
+}
+
+/// The pages' display lists the render thread keeps, under their own
+/// budget.
+struct Lists {
+    budget: Budget,
+    /// Each page's list, the one used last at the end.
+    kept: BudgetVec<(usize, List)>,
+    /// Pages whose list did not fit with no other kept, which are painted
+    /// from the document, the one met last at the end.
+    unfit: BudgetVec<usize>,
+}
+
+impl Lists {
+    fn new() -> Option<Self> {
+        Self::within(LIST_BYTES)
+    }
+
+    fn within(bytes: usize) -> Option<Self> {
+        let budget = Budget::new(bytes).ok()?;
+        // Spelled through td_alloc, as the allocation guard reads it.
+        let kept = td_alloc::BudgetVec::with_capacity(&budget, MAX_LISTS).ok()?;
+        let unfit = td_alloc::BudgetVec::with_capacity(&budget, MAX_LISTS).ok()?;
+        Some(Self {
+            budget,
+            kept,
+            unfit,
+        })
+    }
+
+    /// The list of page `index`, played into the cache the first time it
+    /// is asked, with `scratch` for the play; none for a page whose list
+    /// does not fit even alone, which is painted from the document.
+    fn list(
+        &mut self,
+        doc: &mut Document<'_>,
+        index: usize,
+        page: &td_pdf::Page,
+        faces: &Faces<'_>,
+        scratch: &Budget,
+        cancel: &AtomicBool,
+    ) -> Result<Option<&List>, Error> {
+        let held = self.kept.as_slice().iter().position(|(at, _)| *at == index);
+        if let Some(entry) = held.and_then(|at| self.kept.remove(at)) {
+            // Within the capacity its removal left.
+            let _ = self.kept.push_within_capacity(entry);
+            return Ok(self.kept.as_slice().last().map(|(_, list)| list));
+        }
+        if self.unfit.as_slice().contains(&index) {
+            return Ok(None);
+        }
+        loop {
+            let mut effort = Effort::new(TILE_WORK, cancel);
+            let played = List::record(
+                doc,
+                page,
+                faces,
+                &self.budget,
+                scratch,
+                STREAM_LIMIT,
+                &mut effort,
+            )?;
+            match played {
+                Some(list) => {
+                    // The oldest goes only for a list played whole, not
+                    // for a play cancelled or refused.
+                    if self.kept.len() >= MAX_LISTS {
+                        self.kept.remove(0);
+                    }
+                    let _ = self.kept.push_within_capacity((index, list));
+                    return Ok(self.kept.as_slice().last().map(|(_, list)| list));
+                }
+                // The others let go make room for it, once.
+                None if !self.kept.is_empty() => self.kept.clear(),
+                None => break,
+            }
+        }
+        if self.unfit.len() >= MAX_LISTS {
+            self.unfit.remove(0);
+        }
+        let _ = self.unfit.push_within_capacity(index);
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
@@ -395,6 +505,188 @@ mod tests {
         // Asked again, it paints.
         renderer.ask(placed.key, placed.tile);
         assert!(wait(&renderer).result.is_ok());
+    }
+
+    /// The document's first page, with what painting a tile of it needs.
+    fn opened(data: &[u8], run: impl FnOnce(&mut Document<'_>, &td_pdf::Page)) {
+        let document = Budget::new(16 << 20).unwrap();
+        let never = AtomicBool::new(false);
+        let mut effort = Effort::new(OPEN_WORK, &never);
+        let mut doc = Document::open(data, &document, STREAM_LIMIT, &mut effort).unwrap();
+        let page = doc.page(0).unwrap();
+        run(&mut doc, &page);
+    }
+
+    #[test]
+    fn a_page_is_played_once_and_its_list_kept() {
+        opened(&document(), |doc, page| {
+            let mut lists = Lists::new().unwrap();
+            let scratch = Budget::new(TILE_BYTES).unwrap();
+            let cancel = AtomicBool::new(false);
+            let faces = Faces::none();
+            let first = lists
+                .list(doc, 0, page, &faces, &scratch, &cancel)
+                .unwrap()
+                .map(|list| list as *const List);
+            assert!(first.is_some());
+            let again = lists
+                .list(doc, 0, page, &faces, &scratch, &cancel)
+                .unwrap()
+                .map(|list| list as *const List);
+            assert_eq!(first, again, "the list kept, not played again");
+            assert_eq!(lists.kept.len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_page_whose_list_does_not_fit_is_painted_from_the_document() {
+        opened(&document(), |doc, page| {
+            // Room for the stores of lists kept and pages unfit, and for
+            // no list.
+            let stores =
+                MAX_LISTS * (core::mem::size_of::<(usize, List)>() + core::mem::size_of::<usize>());
+            let mut lists = Lists::within(Budget::metadata_bytes() + stores + 64).unwrap();
+            let scratch = Budget::new(TILE_BYTES).unwrap();
+            let cancel = AtomicBool::new(false);
+            let faces = Faces::none();
+            let list = lists.list(doc, 0, page, &faces, &scratch, &cancel).unwrap();
+            assert!(list.is_none());
+            assert_eq!(lists.unfit.as_slice(), [0]);
+            let key = Key {
+                page: 0,
+                zoom: 1f64.to_bits(),
+                column: 0,
+                row: 0,
+            };
+            let tile = Tile {
+                left: 0,
+                top: 0,
+                width: 100,
+                height: 100,
+            };
+            let cache = Budget::new(1 << 20).unwrap();
+            let painted = paint(doc, key, tile, &faces, &cache, Some(&mut lists), &cancel).unwrap();
+            assert_eq!(painted.picture.pixel(50, 75), Some([0, 0, 255, 255]));
+        });
+    }
+
+    /// Asks `lists` for page `index` (each a play of the same page), and
+    /// says whether it came back a list.
+    fn ask(lists: &mut Lists, doc: &mut Document<'_>, page: &td_pdf::Page, index: usize) -> bool {
+        let scratch = Budget::new(TILE_BYTES).unwrap();
+        let cancel = AtomicBool::new(false);
+        lists
+            .list(doc, index, page, &Faces::none(), &scratch, &cancel)
+            .unwrap()
+            .is_some()
+    }
+
+    fn kept(lists: &Lists) -> Vec<usize> {
+        lists.kept.as_slice().iter().map(|(at, _)| *at).collect()
+    }
+
+    #[test]
+    fn the_list_used_least_lately_goes_first() {
+        opened(&document(), |doc, page| {
+            let mut lists = Lists::new().unwrap();
+            for index in 0..MAX_LISTS {
+                assert!(ask(&mut lists, doc, page, index));
+            }
+            // Page 0 used again goes to the end; page 1 is then the oldest.
+            assert!(ask(&mut lists, doc, page, 0));
+            assert!(ask(&mut lists, doc, page, MAX_LISTS));
+            let mut expected: Vec<usize> = (2..MAX_LISTS).collect();
+            expected.extend([0, MAX_LISTS]);
+            assert_eq!(kept(&lists), expected);
+        });
+    }
+
+    #[test]
+    fn a_list_refused_lets_the_others_go_and_plays_once_more() {
+        opened(&document(), |doc, page| {
+            // The least room one list fits in: its stores grow by what
+            // the budget has, so a list takes more where there is more.
+            let stores =
+                MAX_LISTS * (core::mem::size_of::<(usize, List)>() + core::mem::size_of::<usize>());
+            let base = Budget::metadata_bytes() + stores;
+            let least = (0..1 << 16)
+                .step_by(8)
+                .find(|&extra| ask(&mut Lists::within(base + extra).unwrap(), doc, page, 0))
+                .unwrap();
+            // Room for one list and half another: the second is refused
+            // beside the first, and fits once the first is let go.
+            let mut lists = Lists::within(base + least + least / 2).unwrap();
+            assert!(ask(&mut lists, doc, page, 0));
+            assert!(ask(&mut lists, doc, page, 1));
+            assert_eq!(kept(&lists), [1]);
+            assert!(lists.unfit.is_empty());
+        });
+    }
+
+    #[test]
+    fn a_play_cancelled_lets_no_list_go() {
+        opened(&document(), |doc, page| {
+            let mut lists = Lists::new().unwrap();
+            for index in 0..MAX_LISTS {
+                assert!(ask(&mut lists, doc, page, index));
+            }
+            let scratch = Budget::new(TILE_BYTES).unwrap();
+            let cancel = AtomicBool::new(true);
+            let played = lists.list(doc, MAX_LISTS, page, &Faces::none(), &scratch, &cancel);
+            assert!(matches!(played, Err(Error::Pdf(td_pdf::Error::Cancelled))));
+            let all: Vec<usize> = (0..MAX_LISTS).collect();
+            assert_eq!(kept(&lists), all);
+        });
+    }
+
+    #[test]
+    fn pages_remembered_unfit_are_the_last_sixteen() {
+        opened(&document(), |doc, page| {
+            let stores =
+                MAX_LISTS * (core::mem::size_of::<(usize, List)>() + core::mem::size_of::<usize>());
+            let mut lists = Lists::within(Budget::metadata_bytes() + stores + 64).unwrap();
+            for index in 0..=MAX_LISTS {
+                assert!(!ask(&mut lists, doc, page, index));
+            }
+            let expected: Vec<usize> = (1..=MAX_LISTS).collect();
+            assert_eq!(lists.unfit.as_slice(), expected.as_slice());
+        });
+    }
+
+    #[test]
+    fn a_tile_is_painted_from_its_pages_list() {
+        opened(&document(), |doc, _| {
+            let mut lists = Lists::new().unwrap();
+            let cancel = AtomicBool::new(false);
+            let cache = Budget::new(1 << 20).unwrap();
+            let key = Key {
+                page: 0,
+                zoom: 1f64.to_bits(),
+                column: 0,
+                row: 0,
+            };
+            // The bottom half's tile, then the top half's, both of one list.
+            for (top, colour) in [(50, [0, 0, 255, 255]), (0, [255, 255, 255, 255])] {
+                let tile = Tile {
+                    left: 0,
+                    top,
+                    width: 100,
+                    height: 50,
+                };
+                let painted = paint(
+                    doc,
+                    key,
+                    tile,
+                    &Faces::none(),
+                    &cache,
+                    Some(&mut lists),
+                    &cancel,
+                )
+                .unwrap();
+                assert_eq!(painted.picture.pixel(50, 25), Some(colour), "{top}");
+            }
+            assert_eq!(kept(&lists), [0]);
+        });
     }
 
     #[test]

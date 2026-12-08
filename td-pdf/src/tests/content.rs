@@ -179,7 +179,7 @@ impl Device for Recorder {
 }
 
 /// Plays the document's first page into `device`.
-fn draw(data: &[u8], device: &mut dyn Device) -> Result<Missing, Error> {
+pub(super) fn draw(data: &[u8], device: &mut dyn Device) -> Result<Missing, Error> {
     let mut doc = open(data)?;
     let page = doc.page(0).unwrap();
     let cancel = AtomicBool::new(false);

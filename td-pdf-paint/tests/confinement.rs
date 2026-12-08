@@ -17,7 +17,9 @@ fn read(path: &str) -> String {
     std::fs::read_to_string(root().join(path)).unwrap()
 }
 
-const SOURCES: &[&str] = &["glyph.rs", "lib.rs", "paint.rs", "shade.rs", "view.rs"];
+const SOURCES: &[&str] = &[
+    "glyph.rs", "lib.rs", "list.rs", "paint.rs", "shade.rs", "view.rs",
+];
 
 /// Whether `text` holds `word` as a whole identifier.
 fn names_word(text: &str, word: &str) -> bool {

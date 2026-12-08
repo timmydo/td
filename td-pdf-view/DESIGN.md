@@ -3,10 +3,10 @@
 td's PDF viewer: `td-pdf-view FILE`, run on a host, shows a document's
 pages in a td-ui window, each tile painted on a render thread by
 td-pdf-paint (td-pdf-paint/DESIGN.md), the library that holds the
-painter and the view. This document states the program. A page cache of
-display lists, the routes from td-mail and td-web, the program on td,
-find and links are the roadmap's (td-pdf/DESIGN.md §8.4, §8.5 and §8.7)
-until they land and state themselves here.
+painter and the view. This document states the program. The routes
+from td-mail and td-web, the program on td, find and links are the
+roadmap's (td-pdf/DESIGN.md §8.4, §8.5 and §8.7) until they land and
+state themselves here.
 
 ## 1. Scope
 
@@ -43,6 +43,24 @@ tile done, and a cancel flag the tile's `Request` and `Effort` read.
 Nothing queues: the window asks for a tile only once the one before is
 done. A tile cancelled before the thread takes it up is refused before
 anything is charged for it.
+
+**Display lists.** The thread paints a tile from its page's display
+list (td-pdf-paint/DESIGN.md §4), playing the page into one the first
+time a tile of it is asked, so the page's content, fonts and images
+are decoded once however its tiles pan and zoom. It keeps the lists
+of up to `MAX_LISTS` (16) pages under `LIST_BYTES`, the one used last
+kept longest: a new page's list, once played whole, lets the oldest go
+when sixteen are kept, so a play cancelled or that td-pdf refuses lets
+none go. A list its own budget refuses lets every other go and is
+played again, once: a play so refused cannot say how much room it
+needed, and letting the oldest go one at a time would play the page
+again for each. The cost is that pages still in view are played again
+at their next tile. A page whose list does not fit alone is painted
+from the document, tile by tile, as before, and remembered (the last
+sixteen such) so it is not played into a list again; its first tile
+plays it up to three times, twice into a list and once to paint. A
+play cancelled or that td-pdf refuses stops the tile, as a paint does,
+and keeps no list.
 
 **The window** asks for the first tile shown that it does not hold, top
 to bottom and left to right, after every move and every tile done, and
@@ -82,27 +100,38 @@ spelled as `td_ui::keys::check` requires, which a test holds.
   (td-pdf/DESIGN.md §2), and the painter's (td-pdf-paint/DESIGN.md §3);
 - the cache's, 65 MiB: each tile's pixels, at most a mebibyte, charged
   as it is painted and returned when the window lets it go;
+- the lists', 128 MiB (`LIST_BYTES`): the pages' display lists, each
+  page's paths, image pixels, glyph programs and text, and the lists'
+  bookkeeping;
 - the window's, 64 MiB: the layout (24 bytes a page), the title and
   the mailbox;
 - uncharged: td-ui's window buffers, its pinned faces and their
   atlases, the three substitute faces' bytes as td-ui reads them, and
   the threads' stacks.
 
-Work: 2³⁴ units of td-pdf's and 2³⁴ of the painter's for each tile.
+Work: 2³⁴ units of td-pdf's and 2³⁴ of the painter's for each tile; a
+page played into its list spends td-pdf's for the tile that asked it,
+each play its own allowance (up to three for an unfit page's first tile),
+and a tile painted from a list spends only the painter's.
 
 Not yet: tiles of the zoom before are not scaled while a new zoom's
-paint, so paper shows meanwhile; each tile plays its page's content
-again, fonts and images included (the display-list cache is the
-roadmap's); and what a page met and did not draw, and the primitives
-the painter skipped, are not shown to the person.
+paint, so paper shows meanwhile; a page whose list does not fit plays
+its content again for each tile, fonts and images included; and what
+a page met and did not draw, and the primitives the painter skipped,
+are not shown to the person.
 
 ## 3. Tests
 
-The render thread's own tests ask it for a tile and hold the picture to
-the page, cancel one and ask it again, and refuse a document that does
-not open; the program's read holds a document to its limit and its room
-to it, and says why it refused when it has room to; its key list is
-made under its admission or not at all, and spelled as td-ui checks.
+The render thread's own tests ask it for a tile and hold the picture
+to the page, cancel one and ask it again, and refuse a document that
+does not open. Its lists: a page asked twice is played once and the
+list kept; a tile is painted from its page's list; the list used least
+lately goes first; a play cancelled lets none go; a list refused is
+played again, alone, once the others go; and a page whose list does
+not fit is painted from the document and remembered, the last sixteen
+such. The program's read holds a document to its limit and its room to
+it, and says why it refused when it has room to; its key list is made
+under its admission or not at all, and spelled as td-ui checks.
 `tests/control_process.rs` runs the program under the real headless
 td-compositor (`native-compositor-tests`): its toplevel maps, and its
 captured pixels show the page's two colours where the view lays the

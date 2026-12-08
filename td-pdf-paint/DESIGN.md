@@ -21,7 +21,7 @@ and read nothing of the environment: the caller brings an open
 document does not embed, and its bounds (§3). Its float arithmetic is
 td-math's. `tests/confinement.rs` holds the sources to naming no `std`
 and the manifest to its five siblings, with td-ui in no part of its
-lock.
+lock. A page's display list (§4) is the caller's to keep.
 
 ## 2. The painter
 
@@ -156,7 +156,39 @@ What the painter does not charge: td-font's table directory, which
 `Font::parse_program` reads again for each embedded glyph into a vector
 of its own (td-font's recorded allocation debt), and the stack.
 
-## 4. The view
+## 4. Display lists
+
+`List::record` plays a page once into a `List`, the page's content as
+its device met it: each call td-pdf makes, in order, its paths, dash
+arrays, image pixels, glyphs' text and shading stops copied, every
+byte charged to the list's budget, and td-pdf's `Missing` for the
+page. `draw_list` paints a tile from it as `draw_tile` paints it from
+the document: the same pixels and the same `Drawn`, since td-pdf's
+calls do not depend on the tile or the scale, and the painter's are
+the same calls with the same values. A tile painted from a list reads
+nothing of the document, so panning over a page and zooming it decode
+its content, fonts and images once.
+
+A glyph's embedded program is copied the first time one of its
+glyphs is met and named by place after: td-pdf keeps each program it
+reads in its page's font table until the page ends (td-pdf/DESIGN.md
+§6.4), so one address and length name one program's bytes for the
+whole play, and a list holds each program once however many glyphs it
+draws. An advance a substitute face gives is the faces' own, as the
+painter's is.
+
+Recording charges td-pdf's interpreter and content streams to the
+caller's scratch budget and td-pdf's `Effort`, as a tile does. A list
+its budget refuses is none, not an error: what it had taken is let go
+and the caller paints from the document. td-pdf's refusal, work or
+cancel is the recording's error. Painting from a list charges the
+painter's scratch to the request's budget and spends its work, as §3
+has it; `stream_limit` is unused. A list's stores keep the room they
+grew into, td-alloc's growth taking at most what the budget has left, so
+a kept list may be charged up to about twice what it holds; there is
+no shrinking it after the play.
+
+## 5. The view
 
 `view::Layout` holds each page's size in points as shown (`extent` at
 scale one; a size not finite and positive is a point square, and a
@@ -187,7 +219,7 @@ zoom in the surface's pixels per point:
   last column and row narrower, each named by its page, its column and
   row and the zoom's bits, so a tile of another zoom is another tile.
 
-## 5. Tests
+## 6. Tests
 
 `tests/confinement.rs` pins the manifest to its five siblings, the lock
 to its nine packages, and the sources to no `std`, `unsafe`, `#[path`,
@@ -223,6 +255,13 @@ among them, the point where tangent circles touch taking the end, and
 an axis or a circle past binary64 painting nothing. Clipping text
 whose glyphs were skipped clips nothing away, and every glyph read is
 paid for, drawn or not.
+
+Every tile those tests paint through `paint_tile` is painted a second
+time from its page's display list, recorded and then replayed with the
+document let go, and held to the same pixels and the same `Drawn`; so
+are the substitute faces' glyphs, advances and all. A program padded to
+64 KiB and shown by 64 glyphs is held once; a list its budget refuses
+is none, its budget whole again; a cancelled recording stops.
 
 `tests/view.rs` holds the view to its layout: pages stacked with their
 gaps and a narrower one centred, the width fitted at scale one and two

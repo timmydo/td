@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod glyph;
+mod list;
 mod paint;
 mod shade;
 pub mod view;
@@ -16,6 +17,7 @@ use td_alloc::Budget;
 use td_pdf::{Document, Effort, Matrix, Missing, Page};
 
 pub use glyph::Faces;
+pub use list::{draw_list, List};
 
 /// A tile's width and height at most.
 pub const MAX_TILE_AXIS: usize = 2048;
@@ -134,6 +136,25 @@ pub fn draw_tile(
     effort: &mut Effort<'_>,
     out: &mut [u8],
 ) -> Result<Drawn, Error> {
+    let device = begin(request, out)?;
+    let mut painter = paint::Painter::new(request, device, out)?;
+    let missing = doc.draw_page(
+        request.page,
+        &mut painter,
+        request.budget,
+        request.stream_limit,
+        effort,
+    )?;
+    Ok(Drawn {
+        missing,
+        skipped: painter.skipped(),
+    })
+}
+
+/// Checks `request` and `out` against the painter's bounds, lays the
+/// paper, and gives the map from the page's default user space to the
+/// tile's pixels.
+fn begin(request: &Request<'_, '_>, out: &mut [u8]) -> Result<Matrix, Error> {
     let tile = request.tile;
     let pixels = tile
         .width
@@ -153,21 +174,9 @@ pub fn draw_tile(
     }
     out.fill(255);
     let page = page_matrix(request.page, request.scale);
-    let device = Matrix {
+    Ok(Matrix {
         e: page.e - f64::from(tile.left),
         f: page.f - f64::from(tile.top),
         ..page
-    };
-    let mut painter = paint::Painter::new(request, device, out)?;
-    let missing = doc.draw_page(
-        request.page,
-        &mut painter,
-        request.budget,
-        request.stream_limit,
-        effort,
-    )?;
-    Ok(Drawn {
-        missing,
-        skipped: painter.skipped(),
     })
 }
