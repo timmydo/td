@@ -11,6 +11,7 @@ description = "Bounded MIME parsing and decoding with caller-owned storage"
 clippy-all-targets = true
 
 [dependencies]
+td-calendar = { path = "../td-calendar" }
 td-header = { path = "../td-header" }
 td-json = { path = "../td-json" }
 td-nfc = { path = "../td-nfc" }

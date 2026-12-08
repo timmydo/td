@@ -1977,7 +1977,7 @@ sources replaced by symlinks), nonempty trailers
 and aggregate member/archive limit overruns. Disposable filesystem
 fixtures use the shared `td-fs::TempDir` guard.
 Both direct target recipes stage that guard, the appender, its cpio
-writer and its td-civil date reader for their unit-test builds. A recipe
+writer and its td-calendar date reader for their unit-test builds. A recipe
 test follows every staged Rust file's literal imports and requires the
 named files to be staged too, including transitive test-only imports.
 

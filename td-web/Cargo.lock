@@ -27,6 +27,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-calendar"
+version = "0.1.0"
+
+[[package]]
 name = "td-charset"
 version = "0.1.0"
 dependencies = [
@@ -37,6 +41,9 @@ dependencies = [
 [[package]]
 name = "td-civil"
 version = "0.1.0"
+dependencies = [
+ "td-calendar",
+]
 
 [[package]]
 name = "td-coverage"

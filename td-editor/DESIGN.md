@@ -1222,7 +1222,7 @@ td-compositor/assets/unifont-OFL-1.1.txt
 
 The target recipe `td-editor` (`recipes/src/recipes/td-editor.rs`) builds
 the crate with cargo on td's Rust toolchain, staging the
-`td-civil`, `td-ui` and `td-compositor` trees beside it so the calendar
+`td-calendar`, `td-civil`, `td-ui` and `td-compositor` trees beside it so the calendar
 resolves and those five files arrive as the sources above name them,
 links the binary fully static and splits its debug companion. The system
 image (`recipes/src/recipes/system-x86-64.rs`)
@@ -1454,7 +1454,7 @@ the control socket, replay, spelling, the prompts and `preview`, the fixed
 reference-renderer frame over the shared scene. The source bundle is the td
 git checkout; `cargo build --manifest-path td-editor/Cargo.toml` builds the
 standalone binary without an installed td system, resolving td-ui offline
-from the checkout. The target recipe must stage the td-ui and td-civil
+from the checkout. The target recipe must stage the td-ui, td-calendar and td-civil
 trees beside this one (the cargo `local_source_trees` shape td-net uses;
 a flat direct-rustc staging cannot link a second crate) with the shared
 sources and licenses

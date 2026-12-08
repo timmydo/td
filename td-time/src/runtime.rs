@@ -12,6 +12,8 @@ use td_time::request::{format_utc, parse_utc, Change};
 #[path = "../../td-civil/src/tzif.rs"]
 #[allow(dead_code, reason = "shared TZif validator")]
 mod calendar;
+#[path = "../../td-calendar/src/gregorian.rs"]
+mod gregorian;
 
 pub(crate) fn utc() -> Result<u64, String> {
     u64::try_from(

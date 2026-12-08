@@ -1336,7 +1336,7 @@ const BUILDER_FP_ROOTS: &[&str] = &[
     "builder/build.rs",
     "builder/Cargo.toml",
     "td-review/src/reviewer.rs",
-    "td-civil/src/tzif.rs",
+    "td-calendar/src/gregorian.rs",
     "engine/src",
     "td-inflate/src/gzip.rs",
     "td-alloc/src/lib.rs",
@@ -2351,7 +2351,7 @@ mod tests {
     fn shared_calendar_source_invalidates_builder_placement() {
         let d = builder_fp_fixture("builder-calendar-fingerprint");
         let before = builder_source_fingerprint(&d).unwrap();
-        std::fs::write(d.join("td-civil/src/tzif.rs"), "new calendar").unwrap();
+        std::fs::write(d.join("td-calendar/src/gregorian.rs"), "new calendar").unwrap();
         assert_ne!(before, builder_source_fingerprint(&d).unwrap());
     }
 

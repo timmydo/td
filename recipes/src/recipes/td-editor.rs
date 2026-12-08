@@ -7,7 +7,7 @@ use crate::types::Recipe;
 /// `#[path]`, and embeds the licence notices under `td-compositor/assets` by
 /// `include_str!`, so both sibling trees are staged beside td-editor and
 /// cargo compiles exactly what the crate names: the td-taskmgr shape. Its
-/// lock lists only itself, td-civil, td-remote, td-ui (with its td-alloc,
+/// lock lists only itself, td-calendar, td-civil, td-remote, td-ui (with its td-alloc,
 /// td-coverage, td-font, td-math and td-std), td-fs (td-remote's,
 /// and the PATH lookup its tests use) and td-test-compositor, the native
 /// harness its tests use (each staged too: cargo reads a dev-dependency to
@@ -21,6 +21,7 @@ pub fn recipe() -> Recipe {
     Recipe::rust("td-editor", "0.1.0")
         .local_source("td-editor")
         .local_source_trees(&[
+            "td-calendar",
             "td-civil",
             "td-remote",
             "td-alloc",
@@ -53,6 +54,7 @@ mod tests {
         assert_eq!(
             recipe.local_source_trees,
             Some(vec![
+                "td-calendar".to_string(),
                 "td-civil".to_string(),
                 "td-remote".to_string(),
                 "td-alloc".to_string(),

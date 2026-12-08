@@ -12,7 +12,7 @@ The system clock and the hardware RTC use UTC. The timezone is display
 policy only, stored in the existing `/var/lib/td/timezone` and the new
 `/var/lib/td/localtime` TZif file, linked from `/etc/localtime`. Existing
 application sandboxes retain their timezone snapshot until relaunched. Changing it never shifts either clock. Manual UTC input is an exact
-`YYYY-MM-DDTHH:MM:SSZ` in 2020 through 2099, validated with td-civil. The
+`YYYY-MM-DDTHH:MM:SSZ` in 2020 through 2099, validated with td-calendar. The
 requested instant is applied at commitment, not interpreted as local time.
 The review says that automatic synchronization, if enabled, can adjust it.
 

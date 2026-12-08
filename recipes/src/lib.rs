@@ -58,6 +58,8 @@ pub mod flathub_app {
 // The deployment contract, loaded ONCE for the whole lib. Two recipes name it —
 // the installer check and the system image — and a `#[path]` include in each
 // would load the same file twice, giving them distinct types for one contract.
+#[path = "../../td-calendar/src/gregorian.rs"]
+mod gregorian;
 #[path = "../../td-boot/src/protocol.rs"]
 #[allow(dead_code)]
 pub mod td_boot_protocol;

@@ -336,6 +336,10 @@ const TARGET_INCLUDED_ENGINE_SOURCES: &[(&str, &str)] = &[
         "td-builder source extraction, raw inflate consumers, image decoders and UI picture fitting",
     ),
     (
+        "td-calendar/src/gregorian.rs",
+        "td-engine deployment dates in td-builder and td-net, and Gregorian date consumers including td-boot and td-update",
+    ),
+    (
         "td-inflate/src/gzip.rs",
         "td-builder source extraction, the bounded OSTree importer, target-static td-util's gunzip and zcat, and td-png's image data (raw DEFLATE)",
     ),
@@ -803,7 +807,10 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
-    if matches!(p, "td-inflate/src/gzip.rs" | "td-alloc/src/lib.rs") {
+    if matches!(
+        p,
+        "td-inflate/src/gzip.rs" | "td-alloc/src/lib.rs" | "td-calendar/src/gregorian.rs"
+    ) {
         sel.add_preflight("cargo-test");
         sel.add_preflight("net-test");
         // engine/ is staged into the td-net seed, but that is re-derived LIVE
@@ -1691,6 +1698,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         "td-alloc/",
         "td-alloc-std/",
         "td-charset/",
+        "td-calendar/",
         "td-civil/",
         "td-coverage/",
         "td-desktop-protocol/",
@@ -2589,6 +2597,8 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_target!("td-inflate/src/gzip.rs", "check-engine");
     assert_target!("td-inflate/src/gzip.rs", "check");
     assert_preflight!("td-inflate/src/gzip.rs", "net-test");
+    assert_preflight!("td-calendar/src/gregorian.rs", "net-test");
+    assert_target!("td-calendar/src/gregorian.rs", "check-engine");
     assert_contains!("td-inflate/src/gzip.rs", "source extraction");
     assert_target!("td-inflate/src/gzip.rs", "recipe-checks");
     assert_contains!("td-inflate/src/gzip.rs", "target-static td-util");
@@ -2706,6 +2716,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
         "engine/src/flathub_app.rs",
         "engine/src/crc32.rs",
         "td-alloc/src/lib.rs",
+        "td-calendar/src/gregorian.rs",
         "td-inflate/src/gzip.rs",
         "engine/src/gzip_file.rs",
         "engine/src/gpt.rs",
@@ -6127,6 +6138,9 @@ fn crate_reader_graph(root: &Path, roster: &[GateCrate]) -> Result<CrateReaderGr
         if may_read_evaluator(&text) || manifest_code().any(may_read_evaluator) {
             evaluator_readers.push(reader.name.clone());
         }
+        // A roster crate can source-mount boot_info without naming the
+        // calendar file that boot_info itself mounts from outside engine.
+        let reads_boot_dates = text.contains("engine/src/boot_info.rs");
         each_crate_dir_named(&text, roster, |read| {
             if read.name != reader.name {
                 if let Some((_, readers)) = out.iter_mut().find(|(n, _)| *n == read.name) {
@@ -6139,6 +6153,7 @@ fn crate_reader_graph(root: &Path, roster: &[GateCrate]) -> Result<CrateReaderGr
                 continue;
             }
             if manifest_names(&manifest, &read.name)
+                || (reads_boot_dates && read.name == "td-calendar")
                 || (reader.native_compositor_tests && read.name == "td-compositor")
                 // The isolated mail gate builds this client for PostgreSQL fixtures.
                 || (reader.name == "td-mta" && read.name == "td-mail")
@@ -6222,6 +6237,7 @@ const WORKSPACE_EXEMPT: &[(&str, &[&str])] = &[(
     "td-mta",
     &[
         "td-alloc",
+        "td-calendar",
         "td-civil",
         "td-crypto",
         "td-fs",
@@ -12041,6 +12057,7 @@ mod tests {
         for name in [
             "td-mta",
             "td-alloc",
+            "td-calendar",
             "td-civil",
             "td-crypto",
             "td-fs",
@@ -13825,7 +13842,7 @@ mod tests {
         let admitted = include_str!("../../td-mta/Cargo.toml");
         let (paths, dev_paths) = manifest_path_dependencies("td-mta", admitted).unwrap();
         assert!(paths.iter().all(|name| name.starts_with("td-")));
-        assert!(dev_paths.is_empty());
+        assert_eq!(dev_paths, ["td-calendar"]);
         assert!(paths.iter().any(|name| name == "td-postgres"));
         for line in [
             "tokio-postgres = { version = \"=0.7.18\", default-features = false }",
@@ -14281,6 +14298,24 @@ mod tests {
             output.contains("recipe-checks scope: td-std/src/lib.rs "),
             "{output}"
         );
+    }
+
+    #[test]
+    fn engine_date_source_selects_its_indirect_cargo_readers() {
+        let root = repo_root();
+        if !root.join("td-calendar/Cargo.toml").is_file() {
+            return;
+        }
+        let path = "td-calendar/src/gregorian.rs";
+        let commands = cargo_test_cmds(&root, &[path.to_string()]).unwrap();
+        for name in ["td-boot", "td-secret", "td-update"] {
+            assert!(
+                commands
+                    .iter()
+                    .any(|cmd| cmd_manifest_crate(cmd) == Some(name)),
+                "{name}"
+            );
+        }
     }
 
     #[test]

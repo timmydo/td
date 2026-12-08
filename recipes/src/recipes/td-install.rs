@@ -198,7 +198,7 @@ pub fn recipe() -> Recipe {
             path: "{src}/td-time/src".into(),
         },
         Step::MkDir {
-            path: "{src}/td-civil/src".into(),
+            path: "{src}/td-calendar/src".into(),
         },
         Step::WriteFile {
             path: "{src}/td-time/src/request.rs".into(),
@@ -214,8 +214,8 @@ pub fn recipe() -> Recipe {
             exec: false,
         },
         Step::WriteFile {
-            path: "{src}/td-civil/src/tzif.rs".into(),
-            content: include_str!("../../../td-civil/src/tzif.rs").into(),
+            path: "{src}/td-calendar/src/gregorian.rs".into(),
+            content: include_str!("../../../td-calendar/src/gregorian.rs").into(),
             exec: false,
         },
         Step::MkDir {

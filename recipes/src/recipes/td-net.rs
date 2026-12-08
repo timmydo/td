@@ -6,7 +6,7 @@ use crate::types::Recipe;
 /// target's one network client (APPLICATIONS.md §B.6): among others the
 /// `td-fetchd` applet the jailed applications reach over a socket, Git's HTTP(S)
 /// helpers and `td-curl`. `net/` is the crate; `engine/` is its path
-/// dependency. The engine also shares td-civil calendar conversion and
+/// dependency. The engine also shares td-calendar date conversion and
 /// td-fs helpers, td-inflate decodes gzip and zlib (its heap types through
 /// td-std), td-primitives is its TLS and signature cryptography, and
 /// td-tls-provider puts that behind rustls; all are staged beside it and the
@@ -24,7 +24,7 @@ pub fn recipe() -> Recipe {
             "td-inflate",
             "td-std",
             "td-fs",
-            "td-civil",
+            "td-calendar",
             "td-primitives",
             "td-tls-provider",
         ])
@@ -53,7 +53,7 @@ mod tests {
                 "td-inflate".to_string(),
                 "td-std".to_string(),
                 "td-fs".to_string(),
-                "td-civil".to_string(),
+                "td-calendar".to_string(),
                 "td-primitives".to_string(),
                 "td-tls-provider".to_string()
             ])

@@ -7,6 +7,7 @@ use std::path::Path;
 
 pub(crate) const LOCAL_SOURCES: &[&str] = &[
     "td-alloc",
+    "td-calendar",
     "td-civil",
     "td-crypto",
     "td-encoding",
@@ -38,16 +39,17 @@ pub(crate) fn admitted(name: &str) -> bool {
 pub(crate) fn manifest_pin(name: &str, text: &str) -> Result<(), String> {
     let expected = match name {
         "td-alloc" => "c648e55769cba00f7ca1fb07dad9151bdbedb442c926c5746005b8303aef0655",
-        "td-civil" => "434e8c6ab3f8d304ce8c090478324e4e1398e39561395b0c7a59bf4cdc20b1ca",
+        "td-calendar" => "d75011a07b97702152ab8f50afc8300156919f652936753f10d51a73e1797e38",
+        "td-civil" => "231adafc5208757d71d820bf4e02e48cc43f591bd44a10d0036ba7ad87edf9ac",
         "td-crypto" => "720198b066801724a9d45a0cdc85d9c61f20033a6610795bb7cd897fe165b443",
-        "td-mta" => "51d52bcdf8503bc6dbcd3eb8c56a4e150271690da8d6979b4096c9dc08d6e9ac",
+        "td-mta" => "764a90e01faf4a0206b63903d9e9893bf19149ae605d9af683b45c651665108c",
         "td-encoding" => "44f43ec5207660dd139fcb76e6f7f24884a4c336fdf8a10ba093412bd656cc41",
         "td-fs" => "cabc6f5579b582907e83c200991f733a561363594f703aa3cb0a2e03f6694f42",
         "td-header" => "4e8dd9a6be096e9ffa65cbb26e71a8f3ec8a9c32c9d83211a1c490a43508aac9",
         "td-html" => "d892e3371345b68f8a95602c76bc80098b3933648bdf0c17e82619be6ace9063",
         "td-json" => "fe4375787cdad48840095c4ca776fc3d761170e5115a339d4dc6379129f0e120",
         "td-nfc" => "39d752d381e239345e4ba213ea2ce2fb4efb723a4ea9f16f1d8aa1f1173359cf",
-        "td-mime" => "3f14e32d7ee4f4b11e57845153df490fc4d0480f282477ecebf2349d5347b1d4",
+        "td-mime" => "93ced28a4c657224853d3a757b6a34311909a3715f1f3ef261be26ef539623f7",
         "td-postgres" => "8a328fc8505ddebeda0abca7654013cf3e40228117d91c2abd919333a0a5d0dd",
         "td-primitives" => "803de9564a91ba439aefccb475a453a6cc3bce979401e044cbf0799d4ad41260",
         "td-source-scan" => "a380afb246633ec088b69078cd005c4d86fbccc442fac738bce8aa2519abd3c1",
@@ -65,16 +67,17 @@ pub(crate) fn manifest_pin(name: &str, text: &str) -> Result<(), String> {
 pub(crate) fn lock_pin(name: &str, text: &str) -> Result<(), String> {
     let expected = match name {
         "td-alloc" => "57ca82966628b4967d2feda6313331020e1e33a3ec0726ba7d5f16277bf2320d",
-        "td-civil" => "d05684e2af245c0a796e154148ced1bc85ea08d9f31799d65a4fe1a62b7fc66a",
+        "td-calendar" => "2ff3499968dbcd6f344b770b95966f79ed4e049ec312fe3285bcc72365f85293",
+        "td-civil" => "be73d5743822d6921c69bd3e830f1499d731a080459fdcd9d148552bc4c772a7",
         "td-crypto" => "63993ee6fdf15482e7a8493c2509e078aade1fe064bc65f46245999b368f66f2",
-        "td-mta" => "bcff9d5c2e16403e033ed3da9d4973259dcf06214280f17df79c2fc64f01fd4a",
+        "td-mta" => "41146102432fa24c92c283942a5dddbc921ccfcdbf7cb005463d9c26b164c94b",
         "td-encoding" => "c8a152611eca5fd8f6aac1acb250bf70eca19effefd9f928f76a04942ba5312f",
         "td-fs" => "d907e7d97198344c058b8403d2a07c08174081bcd8af0f4d9e276c0131766fe2",
         "td-header" => "2862fd9186d5cdef3d645af0b43dee9f77ba51beee5d98219e5aae30db11eabc",
         "td-html" => "6b7524012354ff41ee5c6df66a33f0ac359dc93ec87b29cfe75c3658cc36a081",
         "td-json" => "6ac5a50e09d493979e6b7c43a4553489537e428e001be5b44e99942425a0a9d2",
         "td-nfc" => "6b447fb42d5b4e2aa2a02da0817647db6f178d445f8dc3861c7c9a011cce4695",
-        "td-mime" => "86628e28f86c6d721703426fcd15074b73352d3cf0aeb0bdabad785b37ce2875",
+        "td-mime" => "ae1b2170f032283494c5db772ff95a2c51cc1a64df59cb8db017e0990c8f84e1",
         "td-postgres" => "4485436a46a06afc1645dfdc2dda40a75551cd80fa6ef36eed4ecbd38b818c41",
         "td-primitives" => "388616b0ea8bc440730c90424f57a66dd8921b6c6b08ab2518d51d6da561fd13",
         "td-source-scan" => "1b14eed16717e72e43ad4e8bbc33976a11fc3039bff763852ca1cb1a23010542",
@@ -210,6 +213,7 @@ pub(crate) fn active_graph(root: &Path, name: &str, output: &str) -> Result<(), 
     if name == "td-mta" {
         local.extend([
             "td-alloc",
+            "td-calendar",
             "td-civil",
             "td-encoding",
             "td-fs",
@@ -364,6 +368,7 @@ mod tests {
         let root = root();
         for name in [
             "td-alloc",
+            "td-calendar",
             "td-civil",
             "td-encoding",
             "td-fs",
@@ -573,6 +578,7 @@ mod tests {
             assert!(active_graph(&root, "td-crypto", &bad).is_err());
         }
         let mail = root.join("td-mta").canonicalize().unwrap();
+        let calendar = root.join("td-calendar").canonicalize().unwrap();
         let civil = root.join("td-civil").canonicalize().unwrap();
         let json = root.join("td-json").canonicalize().unwrap();
         let header = root.join("td-header").canonicalize().unwrap();
@@ -585,8 +591,9 @@ mod tests {
         let postgres = root.join("td-postgres").canonicalize().unwrap();
         let std_facade = root.join("td-std").canonicalize().unwrap();
         let mailgraph = format!(
-            "{graph}td-alloc v0.1.0 ({})|\ntd-civil v0.1.0 ({})|\ntd-mta v0.1.0 ({})|\ntd-json v0.1.0 ({})|\ntd-header v0.1.0 ({})|\ntd-html v0.1.0 ({})|\ntd-nfc v0.1.0 ({})|\ntd-mime v0.1.0 ({})|\ntd-fs v0.1.0 ({})|\ntd-encoding v0.1.0 ({})|\ntd-postgres v0.1.0 ({})|\ntd-std v0.1.0 ({})|\n",
+            "{graph}td-alloc v0.1.0 ({})|\ntd-calendar v0.1.0 ({})|\ntd-civil v0.1.0 ({})|\ntd-mta v0.1.0 ({})|\ntd-json v0.1.0 ({})|\ntd-header v0.1.0 ({})|\ntd-html v0.1.0 ({})|\ntd-nfc v0.1.0 ({})|\ntd-mime v0.1.0 ({})|\ntd-fs v0.1.0 ({})|\ntd-encoding v0.1.0 ({})|\ntd-postgres v0.1.0 ({})|\ntd-std v0.1.0 ({})|\n",
             alloc.display(),
+            calendar.display(),
             civil.display(),
             mail.display(),
             json.display(),

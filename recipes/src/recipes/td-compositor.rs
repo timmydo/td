@@ -164,6 +164,10 @@ const MODULES: &[(&str, &str)] = &[
     ("sys", include_str!("../../../td-compositor/src/sys.rs")),
     ("temp_dir", include_str!("../../../td-fs/src/temp_dir.rs")),
     ("text", include_str!("../../../td-compositor/src/text.rs")),
+    (
+        "gregorian",
+        include_str!("../../../td-calendar/src/gregorian.rs"),
+    ),
     ("timezone", include_str!("../../../td-civil/src/tzif.rs")),
     ("ui", include_str!("../../../td-compositor/src/ui.rs")),
     (
@@ -189,8 +193,8 @@ const STAGED_FILES: &[(&str, &str)] = &[
         include_str!("../../../td-time/src/request.rs"),
     ),
     (
-        "td-civil/src/tzif.rs",
-        include_str!("../../../td-civil/src/tzif.rs"),
+        "td-calendar/src/gregorian.rs",
+        include_str!("../../../td-calendar/src/gregorian.rs"),
     ),
     (
         "td-disks/src/setting.rs",
@@ -315,7 +319,7 @@ pub fn recipe() -> Recipe {
         "{src}/tests",
         "{src}/td-authd/src",
         "{src}/td-time/src",
-        "{src}/td-civil/src",
+        "{src}/td-calendar/src",
         "{src}/td-disks/src",
         "{src}/td-pulse/src",
         "{src}/td-std/src",

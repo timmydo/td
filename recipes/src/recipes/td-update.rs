@@ -16,7 +16,7 @@ const PRIVATE_DIR_RS: &str = include_str!("../../../td-fs/src/private_dir.rs");
 const BOOT_INFO_RS: &str = include_str!("../../../engine/src/boot_info.rs");
 const BOOT_INFO_SOURCE_RS: &str = include_str!("../../../engine/src/boot_info_source.rs");
 const CPIO_RS: &str = include_str!("../../../engine/src/cpio.rs");
-const CALENDAR_RS: &str = include_str!("../../../td-civil/src/tzif.rs");
+const CALENDAR_RS: &str = include_str!("../../../td-calendar/src/gregorian.rs");
 const MAIN_RS: &str = include_str!("../../../td-update/src/main.rs");
 
 pub fn recipe() -> Recipe {
@@ -77,7 +77,7 @@ pub fn recipe() -> Recipe {
             exec: false,
         },
         Step::WriteFile {
-            path: "{src}/td-civil/src/tzif.rs".into(),
+            path: "{src}/td-calendar/src/gregorian.rs".into(),
             content: CALENDAR_RS.into(),
             exec: false,
         },

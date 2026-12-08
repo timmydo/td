@@ -2,18 +2,16 @@
 name = "td-civil"
 version = "0.1.0"
 edition = "2021"
-description = "td's dependency-free civil date and time: Gregorian conversion, feed and mail date parsing, and the TZif-backed local zone"
+description = "td's civil date and time: Gregorian conversion, feed and mail date parsing, and the TZif-backed local zone"
 license = "MIT"
 
-# Own workspace root, so cargo behaves the same from the main checkout as from
-# a worktree nested under it (see the root Cargo.toml). A consumer names this
-# crate as `td-civil = { path = "../td-civil" }`, the one sibling-dependency
-# spelling the lock guard admits (AGENTS.md 'Rust code'); this crate itself
-# depends on nothing but `std`.
 [workspace]
 
 [package.metadata.td-gate]
 clippy-all-targets = true
+
+[dependencies]
+td-calendar = { path = "../td-calendar" }
 
 [lints.clippy]
 unwrap_used = "deny"

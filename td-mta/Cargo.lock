@@ -114,8 +114,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-calendar"
+version = "0.1.0"
+
+[[package]]
 name = "td-civil"
 version = "0.1.0"
+dependencies = [
+ "td-calendar",
+]
 
 [[package]]
 name = "td-crypto"
@@ -162,6 +169,7 @@ dependencies = [
 name = "td-mime"
 version = "0.1.0"
 dependencies = [
+ "td-calendar",
  "td-header",
  "td-json",
  "td-nfc",
@@ -172,6 +180,7 @@ name = "td-mta"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-calendar",
  "td-civil",
  "td-crypto",
  "td-fs",

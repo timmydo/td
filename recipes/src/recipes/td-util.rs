@@ -153,8 +153,15 @@ const ENGINE: &[(&str, &str, &str)] = &[
     ),
 ];
 
-// A local std-only library, built separately so Cargo and the static recipe
-// both consume td-civil through the same crate boundary.
+// Build calendar and civil as distinct rlibs, matching their Cargo boundary.
+const CALENDAR: &[(&str, &str)] = &[
+    ("lib.rs", include_str!("../../../td-calendar/src/lib.rs")),
+    (
+        "gregorian.rs",
+        include_str!("../../../td-calendar/src/gregorian.rs"),
+    ),
+];
+
 const CIVIL: &[(&str, &str)] = &[
     ("lib.rs", include_str!("../../../td-civil/src/lib.rs")),
     ("tzif.rs", include_str!("../../../td-civil/src/tzif.rs")),
@@ -216,6 +223,13 @@ pub fn build(name: &str, rust: &str) -> Recipe {
     }
     for (krate, files, name, library, source) in [
         (
+            "calendar",
+            CALENDAR,
+            "td_calendar",
+            "{src}/libtd_calendar.rlib",
+            "{src}/td-calendar/src/lib.rs",
+        ),
+        (
             "civil",
             CIVIL,
             "td_civil",
@@ -244,6 +258,8 @@ pub fn build(name: &str, rust: &str) -> Recipe {
                 exec: false,
             });
         }
+        // td-civil names the calendar crate explicitly. Both rlibs live in
+        // this build's source directory, including at the final static link.
         steps.push(
             target_rustc(
                 "{src}",
@@ -253,6 +269,8 @@ pub fn build(name: &str, rust: &str) -> Recipe {
                     "2021",
                     "--crate-name",
                     name,
+                    "-L",
+                    "crate={src}",
                     "--crate-type",
                     "rlib",
                     "--target",
@@ -297,6 +315,8 @@ pub fn build(name: &str, rust: &str) -> Recipe {
                 "{out}/bin/td-util",
                 "--extern",
                 "td_civil={src}/libtd_civil.rlib",
+                "-L",
+                "dependency={src}",
                 "--extern",
                 "td_fs={src}/libtd_fs.rlib",
                 "--extern",
@@ -323,13 +343,13 @@ pub fn build(name: &str, rust: &str) -> Recipe {
 
 #[cfg(test)]
 mod tests {
-    use super::{CIVIL, ENGINE, FS, MAIN_RS, MODULES, STD};
+    use super::{CALENDAR, CIVIL, ENGINE, FS, MAIN_RS, MODULES, STD};
 
     #[test]
     fn embedded_sources_do_not_contain_recipe_template_tokens() {
         let sources = std::iter::once(("main", MAIN_RS))
             .chain(MODULES.iter().copied())
-            .chain(CIVIL.iter().chain(FS).chain(STD).copied())
+            .chain(CALENDAR.iter().chain(CIVIL).chain(FS).chain(STD).copied())
             .chain(ENGINE.iter().map(|(name, _, source)| (*name, *source)));
         const TOKENS: &[&str] = &[
             "{root}",
@@ -442,17 +462,18 @@ mod tests {
                  tests read the file, the build ships these bytes"
             );
         }
-        let civil = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../td-civil/src");
-        for (file, source) in CIVIL {
-            let on_disk = std::fs::read_to_string(civil.join(file)).unwrap();
-            assert_eq!(*source, on_disk, "the embedded td-civil {file} must match");
-        }
-        let facade = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../td-std/src");
-        for (file, source) in STD {
-            let on_disk = std::fs::read_to_string(facade.join(file)).unwrap();
-            assert_eq!(*source, on_disk, "the embedded td-std {file} must match");
-        }
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for (name, files) in [
+            ("td-calendar", CALENDAR),
+            ("td-civil", CIVIL),
+            ("td-std", STD),
+        ] {
+            let dir = repo.join(name).join("src");
+            for (file, source) in files {
+                let on_disk = std::fs::read_to_string(dir.join(file)).unwrap();
+                assert_eq!(*source, on_disk, "the embedded {name} {file} must match");
+            }
+        }
         for (name, path, source) in ENGINE {
             let tree = if *name == "gzip" {
                 "td-inflate"

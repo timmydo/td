@@ -1112,6 +1112,8 @@ root Cargo configuration and active features are pinned in
 `td-json`, `td-mime`, `td-nfc`, `td-fs` and `td-postgres`, its
 synchronous PostgreSQL client (std-only, over `td-alloc`, `td-encoding`,
 `td-fs` and `td-primitives`); it has no external dependency of its own.
+Civil time and MIME share td-calendar. The mail allocation probe uses
+the same calendar for its source-mounted date parser.
 PostgreSQL is the sole mail backend described in `td-mta/POSTGRES.md`. Its
 exact manifest, lock and active features are pinned in the same policy.
 The std-only `td-fs` owns bounded private socket dialing and test scratch.
@@ -1120,16 +1122,16 @@ on rustls 0.23.46 with no built-in backend and on local `td-primitives`;
 its exact manifest, lock and active features are pinned in the same
 policy. `td-crypto` depends on rustls with no built-in backend and on
 local `td-tls-provider` and `td-primitives`, which supply all its
-cryptography. All sixteen local manifests and locks are pinned,
+cryptography. All seventeen local manifests and locks are pinned,
 `td-primitives` and `td-std`, td-html's, td-json's and td-encoding's
 heap facade,
 among them, and
 `td-source-scan`, which the portable builds stage only so Cargo can
 compile td-primitives' tests, is one of them. No roster
 crate outside the admission may depend on `td-crypto`, `td-mta` or
-`td-tls-provider`, directly or transitively; `td-header`, `td-civil`,
+`td-tls-provider`, directly or transitively. `td-calendar`, `td-header`, `td-civil`,
 `td-html`, `td-json`, `td-mime`, `td-nfc`, `td-postgres`, `td-encoding`,
-`td-primitives` and `td-std` remain ordinary std-only shared crates.
+`td-primitives` and `td-std` remain ordinary shared crates without external dependencies.
 `td-crypto/DESIGN.md` owns offline
 preparation and crypto confinement; `td-mta/STORAGE.md` owns local scratch
 and the storage boundary. Any new external dependency needs

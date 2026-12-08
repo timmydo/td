@@ -260,7 +260,7 @@ pub fn recipe() -> Recipe {
         "{src}/td-fido/src",
         "{src}/td-fido/tests",
         "{src}/td-fs/src",
-        "{src}/td-civil/src",
+        "{src}/td-calendar/src",
         "{root}/test-deps",
     ] {
         steps.push(Step::MkDir {
@@ -429,8 +429,8 @@ pub fn recipe() -> Recipe {
             include_str!("../../../engine/src/cpio.rs"),
         ),
         (
-            "{src}/td-civil/src/tzif.rs",
-            include_str!("../../../td-civil/src/tzif.rs"),
+            "{src}/td-calendar/src/gregorian.rs",
+            include_str!("../../../td-calendar/src/gregorian.rs"),
         ),
         (
             "{src}/td-fs/src/temp_dir.rs",

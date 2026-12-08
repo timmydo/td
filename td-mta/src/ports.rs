@@ -590,7 +590,10 @@ mod crypto_boundary_tests {
                 test_dependencies.push(line);
             }
         }
-        assert!(test_dependencies.is_empty());
+        assert_eq!(
+            test_dependencies,
+            [r#"td-calendar = { path = "../td-calendar" }"#]
+        );
         assert_eq!(
             dependencies,
             [

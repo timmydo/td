@@ -7,7 +7,7 @@ use crate::types::Recipe;
 /// td-ui mounts the compositor's font reader, its pinned Unifont face and
 /// its Wayland wire codec by relative `#[path]` and embeds the licence
 /// notices under `td-compositor/assets`, so those trees and `engine` are
-/// staged beside it. Its lock lists only itself, td-civil, td-fs and
+/// staged beside it. Its lock lists only itself, td-calendar, td-civil, td-fs and
 /// td-ui with td-ui's td-alloc, td-coverage, td-font, td-math and td-std,
 /// so the closure is std
 /// and the vendor set is empty; the binary is
@@ -19,6 +19,7 @@ pub fn recipe() -> Recipe {
     Recipe::rust("td-software", "0.1.0")
         .local_source("td-software")
         .local_source_trees(&[
+            "td-calendar",
             "td-civil",
             "td-fs",
             "td-alloc",
@@ -51,6 +52,7 @@ mod tests {
             r.local_source_trees,
             Some(
                 [
+                    "td-calendar",
                     "td-civil",
                     "td-fs",
                     "td-alloc",

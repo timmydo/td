@@ -63,7 +63,7 @@ palette; the `export` verb and the window's `export` action are in,
 `delete-rejected` with them, and the export view with its settings and
 the picks' export close the export increment, AVIF included. The crate
 is packaged: the `td-photo` target recipe builds it static over the
-staged td-av1, td-civil, td-jpeg, td-ui and td-compositor trees, the image
+staged td-av1, td-calendar, td-civil, td-jpeg, td-ui and td-compositor trees, the image
 copies its output and links `/bin/td-photo`, and `td-photo-test` runs
 the built binary's verbs over a synthetic frame (Packaging below).
 
@@ -3119,14 +3119,14 @@ all-target Clippy.
 
 The target recipe `td-photo` (`recipes/src/recipes/td-photo.rs`) builds
 the crate with cargo on td's Rust toolchain, staging the `td-alloc`,
-`td-av1`, `td-civil`, `td-fs`, `td-jpeg`, `td-std`, `td-ui`, `td-font`,
+`td-av1`, `td-calendar`, `td-civil`, `td-fs`, `td-jpeg`, `td-std`, `td-ui`, `td-font`,
 `td-coverage`, `td-math`,
 `td-compositor` and `td-test-compositor` trees beside it so the calendar
 and the decoder resolve, the toolkit's `#[path]` mounts and embedded
 notices resolve as the sources name them, and the tests'
 dev-dependencies resolve, links the binary fully static and splits its
 debug companion: the td-editor and td-taskmgr shape, with a lock that
-lists only td-photo, td-alloc, td-av1, td-civil, td-jpeg, td-std, td-ui,
+lists only td-photo, td-alloc, td-av1, td-calendar, td-civil, td-jpeg, td-std, td-ui,
 td-font (td-ui's reader), td-coverage and td-math (its rasterizer and
 arithmetic) and the dev-only td-fs and td-test-compositor.
 The system image

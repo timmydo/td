@@ -11479,7 +11479,7 @@ webpki-roots, plus td-inflate for content decoding. So:
 
 1. `td-fetchd`, an applet of the td-net multicall, built as a target
    recipe through the Cargo runner from the checkout's `net/`, `engine/`,
-   `td-fs/`, `td-civil/` and `td-primitives/` trees and the committed
+   `td-fs/`, `td-calendar/` and `td-primitives/` trees and the committed
    lock's vendor closure: the
    first target-built control-plane program, and the one target network
    client. The human `[fetchd]` remains at `/run/user/1000/td-fetch/socket`.

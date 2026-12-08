@@ -196,7 +196,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     }
     let time_setting = include_str!("../../td-time/src/request.rs");
     assert_eq!(time_setting.matches("unsafe").count(), 0);
-    assert!(time_setting.contains("#[path = \"../../td-civil/src/tzif.rs\"]"));
+    assert!(time_setting.contains("#[path = \"../../td-calendar/src/gregorian.rs\"]"));
     // The volume codec is std-only and declares no further shared source.
     let volume_setting = include_str!("../../td-disks/src/setting.rs");
     assert_eq!(volume_setting.matches("unsafe").count(), 0);

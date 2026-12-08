@@ -1,6 +1,6 @@
 //! Bounded time settings shared with the secure-attention description.
-#[path = "../../td-civil/src/tzif.rs"]
-#[allow(dead_code, reason = "shared calendar and timezone validation")]
+#[path = "../../td-calendar/src/gregorian.rs"]
+#[allow(dead_code, reason = "shared Gregorian date conversion")]
 mod calendar;
 
 pub const MIN_EPOCH: u64 = 1_577_836_800;

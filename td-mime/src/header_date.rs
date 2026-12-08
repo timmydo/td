@@ -259,7 +259,7 @@ impl<'a> Cursor<'a> {
         match (self.phase, token) {
             (Phase::Start, Token::Word { prefix, len: 3 }) => {
                 let Some(day) = [
-                    *b"mon", *b"tue", *b"wed", *b"thu", *b"fri", *b"sat", *b"sun",
+                    *b"sun", *b"mon", *b"tue", *b"wed", *b"thu", *b"fri", *b"sat",
                 ]
                 .iter()
                 .position(|name| *name == prefix) else {
@@ -384,14 +384,10 @@ impl<'a> Cursor<'a> {
         if day > month_days(year, month) {
             return false;
         }
-        let prior = u32::from(year) - 1;
-        let mut days = 365 * prior + prior / 4 - prior / 100 + prior / 400;
-        for earlier in 1..month {
-            days += u32::from(month_days(year, earlier));
-        }
-        days += u32::from(day) - 1;
-        self.weekday
-            .is_none_or(|weekday| u32::from(weekday) == days % 7)
+        self.weekday.is_none_or(|weekday| {
+            let days = td_calendar::days_from_civil(i64::from(year), month, day);
+            weekday == td_calendar::weekday_from_days(days)
+        })
     }
 }
 fn clock(number: Number, max: u32, destination: &mut u8) -> bool {
@@ -402,15 +398,7 @@ fn clock(number: Number, max: u32, destination: &mut u8) -> bool {
     true
 }
 fn month_days(year: u16, month: u8) -> u8 {
-    match month {
-        2 if year.is_multiple_of(400) || (year.is_multiple_of(4) && !year.is_multiple_of(100)) => {
-            29
-        }
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        _ => 0,
-    }
+    td_calendar::month_days(i64::from(year), month).unwrap_or(0)
 }
 fn obsolete_zone(prefix: [u8; 3], len: u8) -> Option<Offset> {
     let known = match (len, &prefix) {

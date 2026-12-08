@@ -53,36 +53,15 @@ fn number(text: &str) -> io::Result<u64> {
     text.parse()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
-fn month_days(year: u32, month: u32) -> u64 {
-    match month {
-        2 if year.is_multiple_of(400) || (year.is_multiple_of(4) && !year.is_multiple_of(100)) => {
-            29
-        }
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
+fn calendar(ntp_days: u64) -> io::Result<(u32, u32, u32)> {
+    let days = i128::from(ntp_days) + td_calendar::days_from_civil(1900, 1, 1);
+    let days =
+        i64::try_from(days).map_err(|_| invalid("leap timestamp exceeds four-digit year range"))?;
+    let (year, month, day) = td_calendar::civil_from_days(days);
+    if !(1900..=9999).contains(&year) {
+        return Err(invalid("leap timestamp exceeds four-digit year range"));
     }
-}
-// Cold conversion, bounded to the admitted Gregorian year range.
-fn calendar(mut days: u64) -> io::Result<(u32, u32, u32)> {
-    for year in 1900..=9999 {
-        let length = if month_days(year, 2) == 29 { 366 } else { 365 };
-        if days >= length {
-            days -= length;
-            continue;
-        }
-        for month in 1..=12 {
-            let length = month_days(year, month);
-            if days >= length {
-                days -= length;
-                continue;
-            }
-            let day = u32::try_from(days + 1).map_err(io::Error::other)?;
-            return Ok((year, month, day));
-        }
-        return Err(invalid("invalid leap calendar state"));
-    }
-    Err(invalid("leap timestamp exceeds four-digit year range"))
+    Ok((year as u32, u32::from(month), u32::from(day)))
 }
 #[derive(Debug)]
 struct Table {

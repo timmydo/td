@@ -10,6 +10,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-calendar"
+version = "0.1.0"
+
+[[package]]
 name = "td-header"
 version = "0.1.0"
 
@@ -25,6 +29,7 @@ dependencies = [
 name = "td-mime"
 version = "0.1.0"
 dependencies = [
+ "td-calendar",
  "td-header",
  "td-json",
  "td-nfc",

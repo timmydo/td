@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+extern crate td_calendar as gregorian;
 pub mod tzif;
 
 use std::fmt;

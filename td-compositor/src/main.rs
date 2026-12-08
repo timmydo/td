@@ -120,6 +120,11 @@ mod scene;
 mod screenshot;
 mod secret_client;
 // td-secret's memory rules for a process holding a PIN (secret_client.rs).
+#[cfg_attr(
+    not(feature = "target-recipe"),
+    path = "../../td-calendar/src/gregorian.rs"
+)]
+mod gregorian;
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-secret/src/memory.rs")]
 mod secret_memory;
 mod server;
@@ -1284,6 +1289,7 @@ mod confinement {
         "deflate.rs",
         "face.rs",
         "face_file.rs",
+        "gregorian.rs",
         "gzip.rs",
         "math.rs",
         "png_encode.rs",
@@ -1332,6 +1338,10 @@ mod confinement {
         ("font.rs", include_str!("font.rs")),
         ("font_data.rs", include_str!("font_data.rs")),
         ("framebuffer.rs", include_str!("framebuffer.rs")),
+        (
+            "gregorian.rs",
+            include_str!("../../td-calendar/src/gregorian.rs"),
+        ),
         ("gzip.rs", include_str!("../../td-inflate/src/gzip.rs")),
         ("allocation.rs", include_str!("../../td-alloc/src/lib.rs")),
         ("headless.rs", include_str!("headless.rs")),

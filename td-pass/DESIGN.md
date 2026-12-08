@@ -536,7 +536,7 @@ the named files name in turn, and pins the staged trees to exactly the
 trees reached; a name built with `concat!` is not walked.
 That source closure includes test-only mounts: td-secret's shared
 temporary-directory guard reaches td-fs, and its deployment-assembly
-regression reaches td-civil through engine's build-info date reader.
+regression reaches td-calendar through engine's build-info date reader.
 Both trees are staged without adding a production Cargo dependency.
 
 On a host, `./install-apps` builds td-pass with the host's cargo, as it

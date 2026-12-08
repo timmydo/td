@@ -12,6 +12,7 @@ pub fn recipe() -> Recipe {
     Recipe::rust("td-news", "0.1.0")
         .local_source("td-news")
         .local_source_trees(&[
+            "td-calendar",
             "td-civil",
             "td-fetch-client",
             "td-fs",
@@ -48,6 +49,7 @@ mod tests {
         assert_eq!(
             recipe.local_source_trees,
             Some(vec![
+                "td-calendar".into(),
                 "td-civil".into(),
                 "td-fetch-client".into(),
                 "td-fs".into(),
@@ -88,6 +90,7 @@ mod tests {
             names,
             [
                 "td-alloc",
+                "td-calendar",
                 "td-civil",
                 "td-coverage",
                 "td-fetch-client",

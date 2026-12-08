@@ -3,7 +3,7 @@
 use super::cpio;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
-#[path = "../../td-civil/src/tzif.rs"]
+#[path = "../../td-calendar/src/gregorian.rs"]
 #[allow(dead_code, reason = "shared Gregorian conversion for deployment dates")]
 mod calendar;
 

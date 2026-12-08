@@ -32,11 +32,11 @@ The target dependency graph is:
 ```text
 td-mta (library and packaging executable)
   -> td-alloc (fallible storage with shared request budgets)
-  -> td-civil (std-only civil time and timestamp parsing)
+  -> td-civil (civil time and timestamp parsing over td-calendar)
   -> td-header (no_std bounded header lexical cursors over core)
   -> td-html (no_std bounded HTML text extraction over td-std)
   -> td-json (no_std bounded JSON framing and td-alloc owned parser backing)
-  -> td-mime (no_std MIME/header/charset/Unicode implementation)
+  -> td-mime (no_std MIME/header/charset/Unicode implementation over td-calendar)
   -> td-nfc (no_std bounded canonical composition over core)
   -> td-postgres (std-only synchronous PostgreSQL client)
   -> td-crypto (td-owned API and private backend)
@@ -77,14 +77,13 @@ checkout's root `.cargo/config.toml` is required. Ancestor
 `.cargo/config.toml` files are accepted only when each matches that same
 compiled pin, allowing nested worktrees to use their own runner. Legacy
 `.cargo/config` files remain refused at every level. Automatic build.rs
-files are refused for all sixteen local source packages
-(`crypto_policy::LOCAL_SOURCES`): td-alloc, td-civil, td-crypto,
+files are refused for all seventeen local source packages
+(`crypto_policy::LOCAL_SOURCES`): td-alloc, td-calendar, td-civil, td-crypto,
 td-encoding, td-fs, td-header, td-html, td-json, td-mime, td-mta, td-nfc,
 td-postgres, td-primitives, td-source-scan, td-std and td-tls-provider.
-Their exact manifests and locks are pinned; td-alloc, td-civil,
+Their exact manifests and locks are pinned; td-alloc, td-calendar, td-civil,
 td-encoding, td-fs, td-header, td-html, td-json, td-mime, td-nfc,
-td-postgres, td-primitives, td-source-scan and td-std remain std-only
-roster crates. td-source-scan is td-primitives' dev-dependency: it is pinned
+td-postgres, td-primitives, td-source-scan and td-std use only td and toolchain crates. td-source-scan is td-primitives' dev-dependency: it is pinned
 because the portable builds compile td-primitives' test executables
 (PORTABLE.md), for which Cargo compiles it, and it is in no admitted
 crate's selected graph and linked into no published executable.

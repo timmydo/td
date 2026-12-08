@@ -186,6 +186,7 @@ fn the_manifest_names_the_calendar_the_json_writer_and_the_toolkit() {
         names,
         [
             "td-alloc",
+            "td-calendar",
             "td-civil",
             "td-coverage",
             "td-dua",

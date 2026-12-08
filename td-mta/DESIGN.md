@@ -100,7 +100,8 @@ file-configuration check or file-backed device command. The separate
 PRODUCTION.md describes. There is no separate runtime package or td-net
 helper executable.
 
-The direct dependencies are the local `td-alloc`, `td-civil`, `td-crypto`,
+The allocation probe also links td-calendar to compile the shared mail
+date parser in its measured process. The direct production dependencies are the local `td-alloc`, `td-civil`, `td-crypto`,
 `td-header`, `td-html`, `td-json`, `td-mime`, `td-nfc`, `td-postgres` and
 `td-fs` crates; td-mta has no direct external dependency. `td-postgres` is
 the synchronous PostgreSQL client (td-postgres/DESIGN.md). Std-only `td-fs` owns

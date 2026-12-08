@@ -19,7 +19,7 @@ Clippy).
 
 Implemented artifact: `recipes/src/recipes/td-dua.rs` builds it with
 td's Rust toolchain from the checkout's own trees, td-dua
-staged with td-civil, td-json, td-std (the heap facade of td-json and of
+staged with td-calendar, td-civil, td-json, td-std (the heap facade of td-json and of
 td-font), td-ui, td-font (td-ui's reader), td-coverage and td-math
 (td-ui's rasterizer and its arithmetic) and td-compositor (td-ui's
 mounts and notices), as td-photo is, with td-json added; the binary is

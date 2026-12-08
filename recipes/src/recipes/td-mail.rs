@@ -17,6 +17,7 @@ pub fn recipe() -> Recipe {
         .local_source("td-mail")
         .local_source_trees(&[
             "td-charset",
+            "td-calendar",
             "td-civil",
             "td-css",
             "td-dom",
@@ -73,6 +74,7 @@ mod tests {
             recipe.local_source_trees,
             Some(vec![
                 "td-charset".into(),
+                "td-calendar".into(),
                 "td-civil".into(),
                 "td-css".into(),
                 "td-dom".into(),
@@ -134,6 +136,7 @@ mod tests {
                 "td-alloc",
                 "td-av1",
                 "td-avif",
+                "td-calendar",
                 "td-charset",
                 "td-civil",
                 "td-coverage",

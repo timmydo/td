@@ -17,7 +17,7 @@ use crate::types::{Recipe, Step};
 // same engine SHA-256 by `#[path]`.
 const BOOT_INFO_RS: &str = include_str!("../../../engine/src/boot_info.rs");
 const MENU_RS: &str = include_str!("../../../td-boot/src/menu.rs");
-const CALENDAR_RS: &str = include_str!("../../../td-civil/src/tzif.rs");
+const CALENDAR_RS: &str = include_str!("../../../td-calendar/src/gregorian.rs");
 const MAIN_RS: &str = include_str!("../../../td-boot/src/main.rs");
 const ADMISSION_RS: &str = include_str!("../../../td-boot/src/admission.rs");
 const ADMIT_RS: &str = include_str!("../../../td-boot/src/admit.rs");
@@ -324,7 +324,7 @@ pub fn recipe() -> Recipe {
             exec: false,
         },
         Step::WriteFile {
-            path: "{src}/td-civil/src/tzif.rs".into(),
+            path: "{src}/td-calendar/src/gregorian.rs".into(),
             content: CALENDAR_RS.into(),
             exec: false,
         },

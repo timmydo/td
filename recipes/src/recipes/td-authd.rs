@@ -308,7 +308,7 @@ pub fn recipe() -> Recipe {
         "{src}/engine/src",
         "{src}/td-install/src",
         "{src}/td-secret/src",
-        "{src}/td-civil/src",
+        "{src}/td-calendar/src",
         "{src}/td-busd/src",
         "{src}/td-alloc/src",
         "{src}/td-alloc-std/src",
@@ -432,8 +432,8 @@ pub fn recipe() -> Recipe {
             include_str!("../../../engine/src/cpio.rs"),
         ),
         (
-            "{src}/td-civil/src/tzif.rs",
-            include_str!("../../../td-civil/src/tzif.rs"),
+            "{src}/td-calendar/src/gregorian.rs",
+            include_str!("../../../td-calendar/src/gregorian.rs"),
         ),
         (
             "{src}/engine/src/principals.rs",

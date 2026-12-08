@@ -8386,8 +8386,8 @@ mod tests {
             [].as_slice(),
         ),
         (
-            "tzif.rs",
-            include_str!("../../td-civil/src/tzif.rs"),
+            "gregorian.rs",
+            include_str!("../../td-calendar/src/gregorian.rs"),
             [].as_slice(),
         ),
         (
@@ -8497,7 +8497,7 @@ mod tests {
                             (label, path),
                             ("consent.rs", "../../td-time/src/request.rs")
                                 | ("consent.rs", "../../td-disks/src/setting.rs")
-                                | ("request.rs", "../../td-civil/src/tzif.rs")
+                                | ("request.rs", "../../td-calendar/src/gregorian.rs")
                         ),
                         "unreviewed nested source path: {label}: {path}"
                     );

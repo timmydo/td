@@ -580,6 +580,12 @@ mod tests {
             assert_eq!(proven.get(flag_at).map(String::as_str), Some("--extern"));
             proven.drain(flag_at..=at);
         }
+        let search = proven
+            .iter()
+            .position(|arg| arg == "dependency={src}")
+            .unwrap();
+        assert_eq!(proven.get(search - 1).map(String::as_str), Some("-L"));
+        proven.drain(search - 1..=search);
         let normalize = |argv: Vec<String>| -> Vec<String> {
             argv.into_iter()
                 .map(|arg| {

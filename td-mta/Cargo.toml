@@ -24,6 +24,9 @@ td-nfc = { path = "../td-nfc" }
 td-postgres = { path = "../td-postgres" }
 td-fs = { path = "../td-fs" }
 
+[dev-dependencies]
+td-calendar = { path = "../td-calendar" }
+
 [[test]]
 name = "rust_alloc_probe"
 harness = false

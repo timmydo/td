@@ -42,7 +42,7 @@ pub fn recipe() -> Recipe {
             "td-test-compositor",
             // The source-closure proof includes td-secret's test-only mounts.
             "td-fs",
-            "td-civil",
+            "td-calendar",
             "td-time",
             "td-disks",
         ])
@@ -83,7 +83,7 @@ mod tests {
                     "td-fido",
                     "td-test-compositor",
                     "td-fs",
-                    "td-civil",
+                    "td-calendar",
                     "td-time",
                     "td-disks"
                 ]
