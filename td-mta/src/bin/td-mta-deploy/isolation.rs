@@ -1,13 +1,14 @@
 //! Production service accounts, private roots and systemd identity cutover.
-use crate::common::{child, fmt, require, Host};
+use crate::common::{child_in, require, Host};
 use crate::service_database::Passwords;
 use crate::R;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{chown, DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
+use td_alloc::{format_into, Alloc};
 
 #[path = "isolation_files.rs"]
 pub(crate) mod files;
@@ -27,6 +28,9 @@ struct Role {
     name: &'static str,
     user: &'static str,
     unit: &'static str,
+    home: &'static str,
+    database_user: &'static str,
+    maintenance: &'static str,
     connection: &'static str,
     runtime: &'static str,
     legacy_runtime: &'static str,
@@ -39,6 +43,9 @@ macro_rules! role {
             name: $name,
             user: concat!("td-mta-", $name),
             unit: concat!("td-mta-", $unit, ".service"),
+            home: concat!("/var/lib/td-mta-services/", $name),
+            database_user: concat!("td_mta_", $name),
+            maintenance: concat!("td-mta-maint-mail-", $name, ".service"),
             connection: concat!("/var/lib/td-mta-services/", $name, "/runtime-connection"),
             runtime: concat!("/var/lib/td-mta-services/", $name, "/", $name, "/runtime"),
             legacy_runtime: concat!("/var/lib/td-mta/mail/", $name, "/runtime"),
@@ -58,7 +65,7 @@ fn role(name: &str) -> R<&'static Role> {
     ROLES
         .iter()
         .find(|r| r.name == name)
-        .ok_or("unknown service role".into())
+        .ok_or_else(|| "unknown service role".into())
 }
 
 pub(crate) fn role_user(name: &str) -> R<&'static str> {
@@ -119,7 +126,7 @@ fn accounts(host: &Host, create: bool) -> R<Vec<(&'static Role, Account)>> {
     let legacy = host.out(host.cmd("getent").args(["passwd", LEGACY]))?;
     let (name, trusted, _, _) = passwd_ids(&legacy)?;
     require(name == LEGACY, "missing maintenance identity")?;
-    let mut accounts = Vec::new();
+    let mut accounts = td_alloc::with_capacity_in(host.admission(), ROLES.len())?;
     for role in ROLES {
         let result = host.exec(
             host.cmd("getent").args(["passwd", role.user]),
@@ -158,10 +165,11 @@ fn accounts(host: &Host, create: bool) -> R<Vec<(&'static Role, Account)>> {
                 }),
             "invalid service identity",
         )?;
-        let group = host.out(
-            host.cmd("getent")
-                .args(["group", &fmt(format_args!("{}", account.gid))?]),
-        )?;
+        let mut group_id = [0; 10];
+        let group = host.out(host.cmd("getent").args([
+            "group",
+            format_into(&mut group_id, format_args!("{}", account.gid))?,
+        ]))?;
         let mut fields = group.split(':');
         require(
             fields.next() == Some(name)
@@ -196,7 +204,7 @@ fn accounts(host: &Host, create: bool) -> R<Vec<(&'static Role, Account)>> {
             fields.next() == Some(name) && fields.next() == Some("L"),
             "service login is unlocked",
         )?;
-        td_alloc::push(&mut accounts, (role, account))?;
+        td_alloc::push_in(host.admission(), &mut accounts, (role, account))?;
     }
     Ok(accounts)
 }
@@ -252,22 +260,26 @@ pub(crate) fn transfer_clocks(host: &Host, to_isolated: bool) -> R<()> {
     Ok(())
 }
 
-fn read_legacy(host: &Host, name: &str, limit: usize) -> R<Vec<u8>> {
-    let file = child(Path::new(MAIL), name)?;
-    let maximum = fmt(format_args!("{}", limit + 1))?;
+fn legacy_connection(host: &Host) -> R<Vec<u8>> {
+    const LIMIT: usize = 16384;
+    let mut count = [0; 20];
+    let maximum = format_into(&mut count, format_args!("{}", LIMIT + 1))?;
     let out = host.exec(
-        as_user(host, LEGACY, "head")
-            .args(["-c", &maximum])
-            .arg(file),
+        as_user(host, LEGACY, "head").args([
+            "-c",
+            maximum,
+            "/var/lib/td-mta/mail/runtime-connection",
+        ]),
         &[],
         Duration::from_secs(10),
         true,
     )?;
-    require(out.stdout.len() <= limit, "oversized deployment input")?;
+    require(out.stdout.len() <= LIMIT, "oversized deployment input")?;
     Ok(out.stdout)
 }
 
 pub(crate) const DB_GROUP: &str = "td-mta-db";
+const URI_BYTES: usize = 256;
 const SOCKET_QUERY: &str = "@:35432/td_mta?host=%2Fvar%2Flib%2Ftd-mta-postgres";
 
 // A password the URI carries verbatim: RFC 3986 unreserved characters only,
@@ -279,9 +291,12 @@ fn uri_password(s: &str) -> bool {
 }
 
 /// The one private-socket connection URI the controller writes for `user`.
-pub(crate) fn socket_uri(user: &str, password: &str) -> R<String> {
+pub(crate) fn socket_uri<'a>(storage: &'a mut [u8], user: &str, password: &str) -> R<&'a str> {
     require(uri_password(password), "invalid database password")?;
-    fmt(format_args!("postgresql://{user}:{password}{SOCKET_QUERY}"))
+    Ok(format_into(
+        storage,
+        format_args!("postgresql://{user}:{password}{SOCKET_QUERY}"),
+    )?)
 }
 
 /// The password of an exact private-socket connection URI for `user`.
@@ -354,25 +369,34 @@ fn private_file(path: &Path, contents: &[u8], account: Account) -> R<()> {
 
 // Construct and chown the new tree behind an unopened root-only directory.
 // Once published, only the service user descends into it.
-fn prepare(base: &Path, role: &Role, account: Account, uri: &[u8]) -> R<()> {
-    let home = child(base, role.name)?;
+fn prepare(admission: &Alloc, base: &Path, role: &Role, account: Account, uri: &[u8]) -> R<()> {
+    let home = child_in(admission, base, role.name)?;
     if matches!(fs::symlink_metadata(&home), Err(e) if e.kind() == ErrorKind::NotFound) {
         let private = td_fs::TempDir::new_in(base, ".identity")?;
-        let stage = child(private.path(), role.name)?;
-        let profile = child(&stage, role.name)?;
-        let runtime = child(&profile, "runtime")?;
-        let scratch = child(&profile, "scratch")?;
+        let stage = child_in(admission, private.path(), role.name)?;
+        let children = if role.name == "acme" {
+            None
+        } else {
+            let profile = child_in(admission, &stage, role.name)?;
+            let runtime = child_in(admission, &profile, "runtime")?;
+            let scratch = child_in(admission, &profile, "scratch")?;
+            Some([profile, runtime, scratch])
+        };
         make_directory(&stage, 0o700)?;
-        if role.name != "acme" {
-            for dir in [&profile, &runtime, &scratch] {
-                make_directory(dir, 0o700)?;
-            }
+        for dir in children.iter().flatten() {
+            make_directory(dir, 0o700)?;
         }
-        private_file(&child(&stage, "runtime-connection")?, uri, account)?;
-        for dir in [&scratch, &runtime, &profile, &stage] {
-            if role.name == "acme" && dir != &stage {
-                continue;
-            }
+        private_file(
+            &child_in(admission, &stage, "runtime-connection")?,
+            uri,
+            account,
+        )?;
+        for dir in children
+            .iter()
+            .flatten()
+            .rev()
+            .chain(std::iter::once(&stage))
+        {
             chown(dir, Some(account.uid), Some(account.gid))?;
             File::open(dir)?.sync_all()?;
         }
@@ -409,19 +433,20 @@ pub(crate) fn provision(host: &Host, passwords: &Passwords) -> R<()> {
         "invalid shared service root",
     )?;
     let accounts = accounts(host, true)?;
-    let legacy = read_legacy(host, "runtime-connection", 16384)?;
+    let legacy = legacy_connection(host)?;
     let legacy = std::str::from_utf8(&legacy)?;
     socket_password(
         legacy.strip_suffix('\n').unwrap_or(legacy),
         "td_mta_runtime",
     )?;
     prepare_notifications(host)?;
+    let mut storage = [0; URI_BYTES];
     for (role, account) in accounts {
         let pass = passwords
             .get(role.name)
             .ok_or("missing isolated password")?;
-        let uri = socket_uri(&fmt(format_args!("td_mta_{}", role.name))?, pass)?;
-        prepare(base, role, account, uri.as_bytes())?;
+        let uri = socket_uri(&mut storage, role.database_user, pass)?;
+        prepare(host.admission(), base, role, account, uri.as_bytes())?;
         host.exec(
             as_user(host, role.user, "cmp").args(["-s", role.connection, "-"]),
             uri.as_bytes(),
@@ -459,12 +484,41 @@ fn status_field<'a>(status: &'a str, field: &str) -> R<&'a str> {
         .lines()
         .filter_map(|line| line.split_once(':'))
         .find_map(|(name, value)| (name == field).then(|| value.trim()))
-        .ok_or("missing process credential field".into())
+        .ok_or_else(|| "missing process credential field".into())
+}
+
+// Room for Linux's 65536 supplementary groups even at ten decimal digits each.
+const STATUS_BYTES: usize = 1024 * 1024;
+
+fn process_status<'a>(
+    admission: &Alloc,
+    bytes: &'a mut Vec<u8>,
+    mut input: impl Read,
+) -> R<&'a str> {
+    bytes.clear();
+    let mut chunk = [0; 4096];
+    loop {
+        let count = match input.read(&mut chunk) {
+            Ok(0) => return Ok(std::str::from_utf8(bytes)?),
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        require(
+            count <= STATUS_BYTES - bytes.len(),
+            "oversized process status",
+        )?;
+        td_alloc::extend_from_slice_in(
+            admission,
+            bytes,
+            chunk.get(..count).ok_or("invalid process status read")?,
+        )?;
+    }
 }
 
 // `db` is the id of the group through which the services reach
 // PostgreSQL's shared socket.
-fn verify_live(host: &Host, role: &Role, account: Account, db: u32) -> R<()> {
+fn verify_live(host: &Host, role: &Role, account: Account, db: u32, bytes: &mut Vec<u8>) -> R<()> {
     let pid: u32 = host
         .out(
             host.cmd("systemctl")
@@ -472,10 +526,14 @@ fn verify_live(host: &Host, role: &Role, account: Account, db: u32) -> R<()> {
         )?
         .parse()?;
     require(pid > 1, "missing running service")?;
-    let proc = PathBuf::from(fmt(format_args!("/proc/{pid}"))?);
-    let status = fs::read_to_string(child(&proc, "status")?)?;
+    let mut path = [0; 64];
+    let status = process_status(
+        host.admission(),
+        bytes,
+        File::open(format_into(&mut path, format_args!("/proc/{pid}/status"))?)?,
+    )?;
     for (field, id) in [("Uid", account.uid), ("Gid", account.gid)] {
-        let fields = status_field(&status, field)?;
+        let fields = status_field(status, field)?;
         require(
             fields.split_whitespace().count() == 4
                 && fields
@@ -485,22 +543,25 @@ fn verify_live(host: &Host, role: &Role, account: Account, db: u32) -> R<()> {
         )?;
     }
     require(
-        live_groups(status_field(&status, "Groups")?, account.gid, db)?,
+        live_groups(status_field(status, "Groups")?, account.gid, db)?,
         "unexpected live supplementary groups",
     )?;
     require(
-        status_field(&status, "NoNewPrivs")? == "1",
+        status_field(status, "NoNewPrivs")? == "1",
         "live service allows new privileges",
     )?;
     let allowed = if role.low_port { 1 << 10 } else { 0 };
     for key in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"] {
         require(
-            u64::from_str_radix(status_field(&status, key)?, 16)? & !allowed == 0,
+            u64::from_str_radix(status_field(status, key)?, 16)? & !allowed == 0,
             "unexpected live capabilities",
         )?;
     }
-    let mounted = fs::metadata(child(&proc, "root/var/lib/td-mta/mail")?)?;
-    let source = fs::metadata(child(Path::new(BASE), role.name)?)?;
+    let mounted = fs::metadata(format_into(
+        &mut path,
+        format_args!("/proc/{pid}/root{MAIL}"),
+    )?)?;
+    let source = fs::metadata(role.home)?;
     require(
         mounted.ino() == source.ino() && mounted.dev() == source.dev(),
         "private service mount mismatch",
@@ -524,20 +585,16 @@ fn live_groups(groups: &str, own: u32, db: u32) -> R<bool> {
 }
 
 pub(crate) fn verify(host: &Host, live: bool) -> R<()> {
-    crate::common::require_in(
-        host.admission(),
+    require(
         installed(host.admission())?,
         "isolated unit settings missing",
     )?;
     let db = db_group(host)?;
+    let mut status = Vec::new();
     for (role, account) in accounts(host, false)? {
         verify_unit(host, role.unit, role.user)?;
         if role.name != "acme" {
-            verify_unit(
-                host,
-                &fmt(format_args!("td-mta-maint-mail-{}.service", role.name))?,
-                role.user,
-            )?;
+            verify_unit(host, role.maintenance, role.user)?;
             for performance in [false, true] {
                 let mut check = as_user(host, LEGACY, "/usr/bin/sudo");
                 check.args(["-n", "-l", "-u", role.user, "--", BIN]);
@@ -549,7 +606,7 @@ pub(crate) fn verify(host: &Host, live: bool) -> R<()> {
         }
         run_helper(host, role.user, &["check-dac", role.name], &[])?;
         if live {
-            verify_live(host, role, account, db)?;
+            verify_live(host, role, account, db, &mut status)?;
         }
     }
     Ok(())

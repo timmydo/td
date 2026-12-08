@@ -1,6 +1,6 @@
 //! The systemd journal's size bound on the production host: one journald
 //! drop-in td-mta owns, beside the distribution's own journald.conf.
-use crate::common::{fmt, owned, require, Host};
+use crate::common::{require, Host};
 use crate::isolation::files::{self, Held, Setting};
 use crate::R;
 use std::{
@@ -9,6 +9,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
+use td_alloc::{format_in, string_in, Alloc};
 
 pub(crate) const DROPIN: &str = "/etc/systemd/journald.conf.d/td-mta.conf";
 const DIRECTORY: &str = "/etc/systemd/journald.conf.d";
@@ -41,10 +42,10 @@ impl Cap {
     }
 }
 
-pub(crate) fn setting() -> R<Setting> {
+pub(crate) fn setting(admission: &Alloc) -> R<Setting> {
     Ok(Setting {
-        path: PathBuf::from(DROPIN),
-        text: owned(TEXT)?,
+        path: PathBuf::from(string_in(admission, DROPIN)?),
+        text: string_in(admission, TEXT)?,
         mode: 0o644,
     })
 }
@@ -53,15 +54,17 @@ pub(crate) fn setting() -> R<Setting> {
 /// An existing file is adopted only when it is exactly that file; any other
 /// refuses, naming it.
 pub(crate) fn ensure(host: &Host) -> R<Cap> {
-    directory().map_err(|e| fmt(format_args!("{DIRECTORY}: {e}")).map_or(e, Into::into))?;
-    let setting = setting()?;
+    let setting = setting(host.admission())?;
+    directory().map_err(|e| {
+        format_in(host.admission(), format_args!("{DIRECTORY}: {e}")).map_or(e, Into::into)
+    })?;
     match files::held(&setting)? {
         Held::This => {
             check(host)?;
             let written = fs::symlink_metadata(DROPIN)?.mtime();
             // A start time systemd cannot print as Unix seconds is not
             // known to follow the file: restart rather than refuse.
-            if started(host).is_ok_and(|started| started >= written) {
+            if current(started(host), written)? {
                 return Ok(Cap::Unchanged);
             }
             restart(host)?;
@@ -69,36 +72,64 @@ pub(crate) fn ensure(host: &Host) -> R<Cap> {
         }
         Held::Other => Err(FOREIGN.into()),
         Held::Absent => {
-            files::install(host, std::slice::from_ref(&setting))?;
             // Neither a later journald file overriding it nor journald
             // failing under it leaves the file behind.
+            let mut installed = false;
             let mut restarted = false;
-            let result = check(host).and_then(|()| {
+            let result = files::install_tracking(host, std::slice::from_ref(&setting), |_| {
+                installed = true;
+                Ok(())
+            })
+            .and_then(|()| check(host))
+            .and_then(|()| {
                 restarted = true;
                 restart(host)
             });
             if let Err(error) = result {
-                let recovery = Host::default();
-                recovery.recover();
-                let undone =
-                    match files::rollback(recovery.admission(), std::slice::from_ref(&setting)) {
-                        Err(e) => Some(fmt(format_args!("removing {DROPIN} again failed: {e}"))?),
+                if !installed {
+                    return Err(error);
+                }
+                host.begin_compensation();
+                return Err(
+                    match files::rollback(host.admission(), std::slice::from_ref(&setting)) {
+                        Err(cause) => recovery_error(
+                            host.admission(),
+                            error,
+                            format_args!("removing {DROPIN} again failed: {cause}"),
+                        ),
                         // journald can have read the file only if it restarted.
-                        Ok(()) if restarted => match restart(&recovery) {
-                            Err(e) => Some(fmt(format_args!(
-                                "restarting journald without {DROPIN} failed: {e}"
-                            ))?),
-                            Ok(()) => None,
+                        Ok(()) if restarted => match restart(host) {
+                            Err(cause) => recovery_error(
+                                host.admission(),
+                                error,
+                                format_args!(
+                                    "restarting journald without {DROPIN} failed: {cause}"
+                                ),
+                            ),
+                            Ok(()) => error,
                         },
-                        Ok(()) => None,
-                    };
-                return Err(match undone {
-                    None => error,
-                    Some(cleanup) => fmt(format_args!("{error}; and {cleanup}"))?.into(),
-                });
+                        Ok(()) => error,
+                    },
+                );
             }
             Ok(Cap::Installed)
         }
+    }
+}
+
+fn recovery_error(
+    admission: &Alloc,
+    error: crate::DeployError,
+    detail: std::fmt::Arguments<'_>,
+) -> crate::DeployError {
+    format_in(admission, format_args!("{error}; and {detail}")).map_or(error, Into::into)
+}
+
+fn current(started: R<i64>, written: i64) -> R<bool> {
+    match started {
+        Ok(started) => Ok(started >= written),
+        Err(error) if crate::common::allocation_error(&*error) => Err(error),
+        Err(_) => Ok(false),
     }
 }
 
@@ -157,6 +188,7 @@ pub(crate) fn unix_time(text: &str) -> R<i64> {
 
 fn check(host: &Host) -> R<()> {
     effective(
+        host.admission(),
         &host.out(
             host.cmd("systemd-analyze")
                 .args(["cat-config", "systemd/journald.conf"]),
@@ -203,21 +235,18 @@ fn last<'a>(text: &'a str, key: &str) -> Option<(&'a str, &'a str)> {
 
 /// Whether the drop-in's settings are journald's last word in `text`, the
 /// output of `systemd-analyze cat-config systemd/journald.conf`.
-pub(crate) fn effective(text: &str) -> R<()> {
+pub(crate) fn effective(admission: &Alloc, text: &str) -> R<()> {
     for (key, wanted) in KEYS {
         match last(text, key) {
             Some((value, _)) if value == *wanted => (),
             Some((_, file)) => {
-                return Err(fmt(format_args!(
+                return Err(format_in(admission, format_args!(
                     "{file} sets journald's {key}= after {DROPIN}: inspect sudo systemd-analyze cat-config systemd/journald.conf"
                 ))?
                 .into())
             }
             None => {
-                return Err(fmt(format_args!(
-                    "journald does not read {DROPIN}: inspect sudo systemd-analyze cat-config systemd/journald.conf"
-                ))?
-                .into())
+                return Err("journald does not read /etc/systemd/journald.conf.d/td-mta.conf: inspect sudo systemd-analyze cat-config systemd/journald.conf".into())
             }
         }
     }

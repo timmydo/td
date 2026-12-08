@@ -1894,7 +1894,9 @@ fn a_job_outcome_names_what_follows_from_its_end() {
         "",
         "# /etc/systemd/journald.conf.d/td-mta.conf\n[Journal]\nSystemMaxUse=1G\n",
     ] {
-        let error = crate::journald::effective(text).unwrap_err().to_string();
+        let error = crate::journald::effective(&UNLIMITED, text)
+            .unwrap_err()
+            .to_string();
         assert!(super::named(&error).is_none(), "{error}");
     }
     // A short filesystem is the operator's to free: no command follows,

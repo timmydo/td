@@ -497,7 +497,7 @@ fn private_files_across_real_unix_uids() {
         let uid = 61501 + i as u32;
         let account = Account { uid, gid: uid };
         for _ in 0..2 {
-            prepare(&base, r, account, r.name.as_bytes()).unwrap();
+            prepare(&UNLIMITED, &base, r, account, r.name.as_bytes()).unwrap();
         }
     }
     worker("", 61500, "legacy-dac");
@@ -530,6 +530,7 @@ fn private_files_across_real_unix_uids() {
     fs::remove_file(&uri).unwrap();
     symlink(&secret, &uri).unwrap();
     prepare(
+        &UNLIMITED,
         &base,
         r,
         Account {
@@ -540,6 +541,69 @@ fn private_files_across_real_unix_uids() {
     )
     .unwrap();
     assert_eq!(fs::read(secret).unwrap(), b"owner fixture");
+}
+
+#[test]
+fn refusing_an_identity_path_reclaims_its_private_stage() {
+    let base = TempDir::new("refused-service-identity").unwrap();
+    let owner = fs::metadata(base.path()).unwrap();
+    let account = Account {
+        uid: owner.uid(),
+        gid: owner.gid(),
+    };
+    for name in ["relay", "acme"] {
+        let role = role(name).unwrap();
+        crate::tests::admitted(|admission| {
+            prepare(admission, base.path(), role, account, b"test").inspect_err(|_| {
+                assert!(!base.join(name).exists());
+                assert!(!fs::read_dir(base.path()).unwrap().any(|file| {
+                    file.unwrap()
+                        .file_name()
+                        .as_encoded_bytes()
+                        .starts_with(b".identity")
+                }));
+            })
+        });
+        assert_eq!(
+            fs::read(base.join(name).join("runtime-connection")).unwrap(),
+            b"test"
+        );
+        assert_eq!(base.join(name).join(name).is_dir(), name != "acme");
+    }
+    let mut output = [0; URI_BYTES];
+    let uri = socket_uri(&mut output, "td_mta_relay", "test").unwrap();
+    assert_eq!(socket_password(uri, "td_mta_relay").unwrap(), "test");
+    assert_eq!(
+        socket_uri(&mut [], "td_mta_relay", ":")
+            .unwrap_err()
+            .to_string(),
+        "invalid database password"
+    );
+}
+
+#[test]
+fn live_status_reads_only_bounded_admitted_bytes() {
+    let full = vec![b'x'; STATUS_BYTES];
+    let mut bytes = crate::tests::admitted(|admission| {
+        let mut bytes = Vec::new();
+        assert_eq!(
+            process_status(admission, &mut bytes, full.as_slice())?.as_bytes(),
+            full
+        );
+        Ok(bytes)
+    });
+    assert_eq!(
+        process_status(&Alloc::new(0), &mut bytes, &b"next"[..]).unwrap(),
+        "next"
+    );
+    let oversized = full.as_slice().chain(&b"x"[..]);
+    assert_eq!(
+        process_status(&UNLIMITED, &mut bytes, oversized)
+            .unwrap_err()
+            .to_string(),
+        "oversized process status"
+    );
+    assert!(process_status(&UNLIMITED, &mut bytes, &[0xff][..]).is_err());
 }
 
 #[test]
@@ -555,21 +619,29 @@ fn live_groups_are_exactly_the_account_and_socket_group() {
 
 #[test]
 fn service_connections_use_only_the_private_socket() {
+    let mut output = [0; URI_BYTES];
+    let longest = "x".repeat(128);
+    for role in ROLES {
+        let uri = socket_uri(&mut output, role.database_user, &longest).unwrap();
+        assert_eq!(socket_password(uri, role.database_user).unwrap(), longest);
+        let size = uri.len();
+        assert!(socket_uri(&mut output[..size - 1], role.database_user, &longest).is_err());
+    }
     let pass = "ab".repeat(32);
-    let uri = socket_uri("td_mta_relay", &pass).unwrap();
+    let uri = socket_uri(&mut output, "td_mta_relay", &pass).unwrap();
     assert_eq!(
         uri,
         format!(
             "postgresql://td_mta_relay:{pass}@:35432/td_mta?host=%2Fvar%2Flib%2Ftd-mta-postgres"
         )
     );
-    assert_eq!(socket_password(&uri, "td_mta_relay").unwrap(), pass);
-    assert!(socket_password(&uri, "td_mta_receive").is_err());
+    assert_eq!(socket_password(uri, "td_mta_relay").unwrap(), pass);
+    assert!(socket_password(uri, "td_mta_receive").is_err());
     assert!(socket_password(&format!("{uri}&sslmode=disable"), "td_mta_relay").is_err());
     // Any password the URI carries verbatim, not only provisioned hex.
     let unreserved = "Mixed-Case_1.~";
-    let uri = socket_uri("td_mta_owner", unreserved).unwrap();
-    assert_eq!(socket_password(&uri, "td_mta_owner").unwrap(), unreserved);
+    let uri = socket_uri(&mut output, "td_mta_owner", unreserved).unwrap();
+    assert_eq!(socket_password(uri, "td_mta_owner").unwrap(), unreserved);
     for refused in [
         "",
         "a b",
@@ -580,6 +652,9 @@ fn service_connections_use_only_the_private_socket() {
         "a?b",
         &"x".repeat(129),
     ] {
-        assert!(socket_uri("td_mta_relay", refused).is_err(), "{refused}");
+        assert!(
+            socket_uri(&mut output, "td_mta_relay", refused).is_err(),
+            "{refused}"
+        );
     }
 }
