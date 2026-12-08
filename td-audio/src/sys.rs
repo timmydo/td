@@ -15,7 +15,7 @@
 //! the one kind of error the roster cannot absorb — it is the roster.
 //!
 //! The surface is THREE syscalls. `ioctl(2)` carries the eleven PCM requests
-//! `APPLICATIONS.md` §K.4 pins and the four control requests below; `poll(2)`
+//! `APPLICATIONS.md` §K.4 pins and the five control requests below; `poll(2)`
 //! is how the writer waits for the device to make room without spinning; and
 //! `getsockopt(2)`, restricted to the one `SOL_SOCKET`/`SO_PEERCRED` pair, is
 //! how §K.5's daemon learns who
@@ -32,18 +32,18 @@
 //! `mmap(2)` here, and the absence is a design decision rather than an omission
 //! — the confinement tests refuse the `SYNC_PTR` request by name.
 //!
-//! # The control device, and the four requests it is opened for
+//! # The control device, and the five requests it is opened for
 //!
 //! Output volume is multiplication in the mixer, but a codec boots with its
 //! own output amplifiers muted and its master gain at the bottom, and the
 //! kernel leaves turning them on to userspace (§K.4, "The card's mixer"). So
 //! the active output's card control node, `controlC<card>`, and for the
 //! microphone mute each offered card's with a capture device, is opened for
-//! exactly four requests: `ELEM_LIST`, `ELEM_INFO`, `ELEM_WRITE` and
-//! `TLV_READ`. Adding, replacing, removing or locking an element, writing a
-//! TLV, its event stream and the power requests stay outside: the
-//! confinement tests refuse them by name, and the call-site pins keep any
-//! other request from being composed.
+//! exactly five requests: `ELEM_LIST`, `ELEM_INFO`, `ELEM_READ` (the
+//! headphone jack), `ELEM_WRITE` and `TLV_READ`. Adding, replacing,
+//! removing or locking an element, writing a TLV, its event stream and the
+//! power requests stay outside: the confinement tests refuse them by name,
+//! and the call-site pins keep any other request from being composed.
 //!
 //! # The request numbers are COMPOSED from the pinned lengths
 //!
@@ -205,6 +205,8 @@ pub const ELEM_PAGE: usize = 32;
 const ELEM_LIST: usize = ctl_ioc(IOC_READ | IOC_WRITE, 0x10, ELEM_LIST_LEN);
 /// `SNDRV_CTL_IOCTL_ELEM_INFO` = `0xC1105511`.
 const ELEM_INFO: usize = ctl_ioc(IOC_READ | IOC_WRITE, 0x11, ELEM_INFO_LEN);
+/// `SNDRV_CTL_IOCTL_ELEM_READ` = `0xC4C85512`.
+const ELEM_READ: usize = ctl_ioc(IOC_READ | IOC_WRITE, 0x12, ELEM_VALUE_LEN);
 /// `SNDRV_CTL_IOCTL_ELEM_WRITE` = `0xC4C85513`.
 const ELEM_WRITE: usize = ctl_ioc(IOC_READ | IOC_WRITE, 0x13, ELEM_VALUE_LEN);
 /// `SNDRV_CTL_IOCTL_TLV_READ` = `0xC008551A`.
@@ -571,6 +573,16 @@ pub fn elem_info(fd: RawFd, info: &mut ElemInfo) -> io::Result<()> {
         fd as usize,
         ELEM_INFO,
         info.0.as_mut_ptr() as usize,
+    ))
+}
+
+/// `ioctl(fd, SNDRV_CTL_IOCTL_ELEM_READ, &mut snd_ctl_elem_value)`.
+pub fn elem_read(fd: RawFd, value: &mut ElemValue) -> io::Result<()> {
+    check(syscall3(
+        SYS_IOCTL,
+        fd as usize,
+        ELEM_READ,
+        value.0.as_mut_ptr() as usize,
     ))
 }
 
@@ -1005,6 +1017,7 @@ mod tests {
         assert_eq!(WRITEI_FRAMES, 0x4018_4150);
         assert_eq!(ELEM_LIST, 0xc050_5510);
         assert_eq!(ELEM_INFO, 0xc110_5511);
+        assert_eq!(ELEM_READ, 0xc4c8_5512);
         assert_eq!(ELEM_WRITE, 0xc4c8_5513);
         assert_eq!(TLV_READ, 0xc008_551a);
     }
@@ -1116,6 +1129,10 @@ mod tests {
             Some(25)
         );
         let mut value = ElemValue::zeroed();
+        assert_eq!(
+            elem_read(fd, &mut value).unwrap_err().raw_os_error(),
+            Some(25)
+        );
         assert_eq!(
             elem_write(fd, &mut value).unwrap_err().raw_os_error(),
             Some(25)

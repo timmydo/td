@@ -47,6 +47,9 @@ pub struct Entry {
     /// level, so unmuting restores what was set.
     pub volume: u32,
     pub muted: bool,
+    /// Its ports as its card's jacks last said, while it plays (§K.4,
+    /// "Ports"); not kept across restarts.
+    pub ports: Option<crate::sink::Ports>,
 }
 
 impl Entry {
@@ -114,6 +117,7 @@ impl Default for OutputSet {
                 playback: None,
                 volume: VOLUME_NORM,
                 muted: false,
+                ports: None,
             },
             discovered: Vec::new(),
             active: 0,
@@ -164,6 +168,7 @@ impl OutputSet {
                     playback: Some(output.playback),
                     volume: VOLUME_NORM,
                     muted: false,
+                    ports: None,
                 },
             )
             .map_err(refused)?;
@@ -276,6 +281,7 @@ impl OutputSet {
                     playback: Some(output.playback),
                     volume: level.0,
                     muted: level.1,
+                    ports: None,
                 },
             )?;
             next_index = next;
@@ -631,6 +637,17 @@ impl OutputSet {
         if changed {
             self.generation = self.generation.wrapping_add(1);
         }
+        changed
+    }
+
+    /// Record the ports the output at `position` reported; whether that
+    /// changed them. Not a change to what is kept.
+    pub fn set_ports(&mut self, position: usize, ports: Option<crate::sink::Ports>) -> bool {
+        let Some(entry) = self.entries_mut().get_mut(position) else {
+            return false;
+        };
+        let changed = entry.ports != ports;
+        entry.ports = ports;
         changed
     }
 }

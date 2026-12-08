@@ -165,13 +165,20 @@ pub fn read<T: Transport>(
         }
         if snapshot.outputs.len() < MAX_OUTPUTS {
             let name = sink.name.unwrap_or_default();
-            let label = label(
-                admission,
-                sink.description
-                    .as_deref()
-                    .filter(|text| text.chars().any(shown))
-                    .unwrap_or(&name),
-            )?;
+            let described = sink
+                .description
+                .as_deref()
+                .filter(|text| text.chars().any(shown))
+                .unwrap_or(&name);
+            // Where it plays, when its card's jack says: `Built-in Audio:
+            // Headphones` (APPLICATIONS.md §K.4, "Ports").
+            let label = match sink.port.as_deref() {
+                Some(port) => label(
+                    admission,
+                    &td_alloc::format_in(admission, format_args!("{described}: {port}"))?,
+                )?,
+                None => label(admission, described)?,
+            };
             td_alloc::push_in(
                 admission,
                 &mut snapshot.outputs,

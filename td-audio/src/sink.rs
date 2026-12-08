@@ -146,6 +146,23 @@ pub trait AudioSink {
     fn follow_mute(&mut self, _muted: bool) -> io::Result<()> {
         Ok(())
     }
+
+    /// Where the device plays, as its card's headphone jack says (§K.4,
+    /// "Ports"); `None` for a sink with no such jack, or one whose card is
+    /// not open yet.
+    fn ports(&mut self) -> Option<Ports> {
+        None
+    }
+}
+
+/// The ports an output has and which one plays: its card's internal
+/// speakers, if it has them, and its headphone socket, plugged or not.
+/// The kernel's auto-mute already moves the sound between them; this is
+/// only what a controller is told of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ports {
+    pub speakers: bool,
+    pub headphones: bool,
 }
 
 /// Whether an error is an ALSA underrun.
@@ -204,6 +221,8 @@ pub struct MemorySink {
     follows: usize,
     /// Each follow from here on fails, as a card that will not open does.
     pub follow_fails: bool,
+    /// What `ports` reports, as a card's jacks would.
+    pub reported_ports: Option<Ports>,
 }
 
 #[cfg(test)]
@@ -226,6 +245,7 @@ impl MemorySink {
             followed: [false; 8],
             follows: 0,
             follow_fails: false,
+            reported_ports: None,
         }
     }
 
@@ -402,6 +422,10 @@ impl AudioSink for MemorySink {
     }
     fn period_frames(&self) -> u64 {
         self.period_frames
+    }
+
+    fn ports(&mut self) -> Option<Ports> {
+        self.reported_ports
     }
 
     fn follow_mute(&mut self, muted: bool) -> io::Result<()> {

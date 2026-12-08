@@ -420,6 +420,9 @@ fn execute<'a>(
             writeln!(out, "output {}", Token(name)).map_err(output)?;
             writeln!(out, "volume {}%", percent(level(&sink.volume))).map_err(output)?;
             writeln!(out, "mute {}", on_off(sink.muted)).map_err(output)?;
+            if let Some(port) = sink.port.as_deref() {
+                writeln!(out, "port {}", Token(port)).map_err(output)?;
+            }
             writeln!(out, "streams {}", streams.iter().count()).map_err(output)?;
         }
         Command::Outputs => {
@@ -1057,6 +1060,26 @@ mod tests {
         let (code, _, err) = cli(socket, "play", &["60000"]);
         assert_eq!(code, 1, "{err}");
         assert!(err.starts_with("td-audio: connect "), "{err}");
+    }
+
+    /// A playing output whose card's jack says headphones: `status` names
+    /// the port, which crossed the daemon's sink info and td-pulse's parser
+    /// as the active port's description.
+    #[test]
+    fn status_names_the_port_the_jack_chose() {
+        use crate::sink::Ports;
+        let daemon = daemon("cli-port", |server, _| {
+            server.sink_mut().reported_ports = Some(Ports {
+                speakers: true,
+                headphones: true,
+            });
+        });
+        let socket = daemon.path.clone();
+        let status = ok(&socket, "status", &[]);
+        assert_eq!(
+            status,
+            "output td-audio\nvolume 100%\nmute off\nport Headphones\nstreams 0\n"
+        );
     }
 
     /// Lines in an order-free form: a session's streams are not ordered.

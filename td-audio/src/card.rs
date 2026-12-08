@@ -22,6 +22,7 @@
 //! list is kept beyond `MAX_ELEMENTS`, and a card listing more than
 //! `MAX_LISTED` elements is read no further.
 
+use crate::sink::Ports;
 use crate::sys::{self, ElemIds, ElemInfo, ElemValue, Tlv};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
@@ -63,18 +64,26 @@ const CAPTURE_SWITCH: &[u8] = b"Capture Switch";
 const CAPTURE_SUFFIX: &[u8] = b" Capture Switch";
 
 /// Elements kept per card, for one purpose. An HD-audio laptop has five or
-/// six output elements and one or two capture switches.
+/// six output elements, one or two capture switches and a headphone jack.
 const MAX_ELEMENTS: usize = 32;
 /// Elements a card's list is read through. A card lists a few dozen.
 const MAX_LISTED: u32 = 4096;
 
 /// `SNDRV_CTL_ELEM_IFACE_MIXER`.
 const IFACE_MIXER: i32 = 2;
+/// `SNDRV_CTL_ELEM_IFACE_CARD`, where HD-audio puts its jacks.
+const IFACE_CARD: i32 = 0;
+/// The jack HD-audio names for a headphone (or headset) socket.
+const HEADPHONE_JACK: &[u8] = b"Headphone Jack";
+/// The switch whose presence says the card has internal speakers.
+const SPEAKER_SWITCH: &[u8] = b"Speaker Playback Switch";
 /// `SNDRV_CTL_ELEM_TYPE_BOOLEAN` and `SNDRV_CTL_ELEM_TYPE_INTEGER`.
 const TYPE_BOOLEAN: i32 = 1;
 const TYPE_INTEGER: i32 = 2;
 /// `SNDRV_CTL_ELEM_ACCESS_READ | SNDRV_CTL_ELEM_ACCESS_WRITE`.
 const ACCESS_READWRITE: u32 = 0b11;
+/// `SNDRV_CTL_ELEM_ACCESS_READ`, all a jack offers.
+const ACCESS_READ: u32 = 0b1;
 /// `SNDRV_CTL_ELEM_ACCESS_TLV_READ`.
 const ACCESS_TLV_READ: u32 = 1 << 4;
 /// The values `struct snd_ctl_elem_value` holds.
@@ -109,6 +118,8 @@ enum Role {
     Volume,
     /// A capture switch, which the microphone mute writes.
     Capture,
+    /// A headphone jack: read-only, whether something is plugged in.
+    HeadphoneJack,
 }
 
 /// One element kept, as found.
@@ -145,10 +156,12 @@ impl Purpose {
 pub struct Card {
     file: File,
     elements: [Option<Element>; MAX_ELEMENTS],
+    /// Whether the card has internal speakers: a `Speaker Playback Switch`.
+    speakers: bool,
 }
 
 impl Card {
-    /// Open card `card`'s control node and find its output elements.
+    /// Open card `card`'s control node and find its output elements and its headphone jack.
     pub fn open(card: u32) -> io::Result<Self> {
         Self::open_for(card, Purpose::Output)
     }
@@ -169,6 +182,7 @@ impl Card {
         let mut card = Self {
             file,
             elements: [None; MAX_ELEMENTS],
+            speakers: false,
         };
         card.discover(purpose)?;
         Ok(card)
@@ -199,6 +213,9 @@ impl Card {
                 // An element that will not describe, removed since the
                 // list was read, say, is passed over; only a card none of
                 // whose kept elements describe is refused.
+                if role == Role::Switch && id_name(id) == Some(SPEAKER_SWITCH) {
+                    self.speakers = true;
+                }
                 let element = match self.describe(id, role) {
                     Ok(Some(element)) => element,
                     Ok(None) => continue,
@@ -224,7 +241,8 @@ impl Card {
     }
 
     /// An output element's type, channels and range, and for a gain its
-    /// unity; `None` for one that is not a read-write boolean or integer.
+    /// unity; `None` for one that is not a read-write boolean or integer, or
+    /// for a jack a readable boolean.
     fn describe(&self, id: &[u8], role: Role) -> io::Result<Option<Element>> {
         let mut info = ElemInfo::zeroed();
         let Some(head) = info.0.get_mut(..sys::ELEM_ID_LEN) else {
@@ -237,14 +255,14 @@ impl Card {
         let access = read_u32(&info.0, INFO_ACCESS)?;
         let count = usize::try_from(read_u32(&info.0, INFO_COUNT)?).unwrap_or(0);
         let wanted = match role {
-            Role::Switch | Role::Capture => TYPE_BOOLEAN,
+            Role::Switch | Role::Capture | Role::HeadphoneJack => TYPE_BOOLEAN,
             Role::Volume => TYPE_INTEGER,
         };
-        if kind != wanted
-            || access & ACCESS_READWRITE != ACCESS_READWRITE
-            || count == 0
-            || count > MAX_VALUES
-        {
+        let needed = match role {
+            Role::HeadphoneJack => ACCESS_READ,
+            _ => ACCESS_READWRITE,
+        };
+        if kind != wanted || access & needed != needed || count == 0 || count > MAX_VALUES {
             return Ok(None);
         }
         let unity = if role == Role::Volume && access & ACCESS_TLV_READ != 0 {
@@ -284,6 +302,27 @@ impl Card {
     /// is tried; the first failure is the answer.
     pub fn set_muted(&mut self, muted: bool) -> io::Result<()> {
         self.set_switches(Role::Switch, muted)
+    }
+
+    /// Where the card plays, as its headphone jack says (§K.4, "Ports"):
+    /// `None` for a card with no headphone jack, which has nothing to say.
+    /// A jack that will not read is the error.
+    pub fn ports(&self) -> io::Result<Option<Ports>> {
+        let mut plugged = None;
+        for element in self.elements.into_iter().flatten() {
+            if element.role != Role::HeadphoneJack {
+                continue;
+            }
+            let mut buffer = ElemValue::zeroed();
+            fill(&mut buffer, element.numid, 0, 0)?;
+            sys::elem_read(self.fd(), &mut buffer)?;
+            let value = read_i64(&buffer.0, VALUE_AT)?;
+            plugged = Some(plugged.unwrap_or(false) || value != 0);
+        }
+        Ok(plugged.map(|headphones| Ports {
+            speakers: self.speakers,
+            headphones,
+        }))
     }
 
     /// Turn every capture switch off for the microphone mute, on otherwise.
@@ -352,14 +391,24 @@ fn node_path(card: u32, out: &mut [u8]) -> io::Result<usize> {
     Ok(length)
 }
 
+/// An element id's name, up to its terminator.
+fn id_name(id: &[u8]) -> Option<&[u8]> {
+    id.get(ID_NAME..ID_NAME + ID_NAME_LEN)?
+        .split(|byte| *byte == 0)
+        .next()
+}
+
 /// What an element id names, if it is an output stage's switch or gain or a
-/// capture switch on the mixer interface.
+/// capture switch on the mixer interface, or the card's headphone jack.
 fn element_role(id: &[u8]) -> Option<Role> {
-    if read_i32(id, ID_IFACE).ok()? != IFACE_MIXER {
+    let iface = read_i32(id, ID_IFACE).ok()?;
+    let name = id_name(id)?;
+    if iface == IFACE_CARD {
+        return (name == HEADPHONE_JACK).then_some(Role::HeadphoneJack);
+    }
+    if iface != IFACE_MIXER {
         return None;
     }
-    let field = id.get(ID_NAME..ID_NAME + ID_NAME_LEN)?;
-    let name = field.split(|byte| *byte == 0).next()?;
     if name == CAPTURE_SWITCH || name.ends_with(CAPTURE_SUFFIX) {
         return Some(Role::Capture);
     }
@@ -601,8 +650,16 @@ mod tests {
         ] {
             assert_eq!(element_role(&id(IFACE_MIXER, name)), None, "{name}");
         }
-        // A jack or anything else off the mixer interface is not one either.
+        // Off the mixer interface, only the card's headphone jack is read.
         assert_eq!(element_role(&id(0, "Master Playback Switch")), None);
+        assert_eq!(
+            element_role(&id(IFACE_CARD, "Headphone Jack")),
+            Some(Role::HeadphoneJack)
+        );
+        for jack in ["Mic Jack", "Speaker Phantom Jack", "HDMI/DP,pcm=3 Jack"] {
+            assert_eq!(element_role(&id(IFACE_CARD, jack)), None, "{jack}");
+        }
+        assert_eq!(element_role(&id(IFACE_MIXER, "Headphone Jack")), None);
         // A name filling the whole field, with no terminator, still reads.
         let full = "Headphone+LO Playback Switch".to_string() + &"x".repeat(16);
         assert_eq!(full.len(), ID_NAME_LEN);

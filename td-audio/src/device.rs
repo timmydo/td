@@ -408,7 +408,7 @@ fn is_test_loopback(playback: &Playback) -> bool {
 
 /// An HDMI or DisplayPort output: HD-audio names every such PCM `HDMI <n>`,
 /// whatever the link, on Intel, AMD and NVIDIA alike.
-fn is_display_link(playback: &Playback) -> bool {
+pub(crate) fn is_display_link(playback: &Playback) -> bool {
     playback.id.starts_with("HDMI")
 }
 

@@ -2285,6 +2285,8 @@ struct Shown<'a> {
     state: u32,
     volume: u32,
     muted: bool,
+    /// Its ports, to a connection that sees outputs (§K.4, "Ports").
+    ports: Option<crate::sink::Ports>,
 }
 
 impl<'a> Shown<'a> {
@@ -2303,6 +2305,7 @@ impl<'a> Shown<'a> {
             },
             volume: entry.volume,
             muted: entry.muted,
+            ports: entry.ports,
         }
     }
 
@@ -2316,6 +2319,7 @@ impl<'a> Shown<'a> {
             state: sink_state(mixer),
             volume: VOLUME_NORM,
             muted: false,
+            ports: None,
         }
     }
 }
@@ -2330,6 +2334,7 @@ fn write_sink_info(writer: &mut tag::Writer, spec: SampleSpec, version: u32, sho
         state,
         volume,
         muted,
+        ports,
     } = *shown;
     writer
         .u32(index)
@@ -2367,13 +2372,72 @@ fn write_sink_info(writer: &mut tag::Writer, spec: SampleSpec, version: u32, sho
             .u32(tag::INVALID_INDEX);
     }
     if version >= 16 {
-        // No ports. A sink with no ports is a sink whose output cannot be
-        // switched, which is exactly true here.
-        writer.u32(0).null_string();
+        // No ports but the card's own, which its headphone jack chooses
+        // between and no write switches (§K.4, "Ports").
+        write_ports(writer, version, ports);
     }
     if version >= 21 {
         writer.u8(1).format_info(format::ENCODING_PCM, &[]);
     }
+}
+
+/// `PA_PORT_AVAILABLE_UNKNOWN`, `_NO` and `_YES`. A speaker has no jack to
+/// say it is there, so its availability is unknown, as Pulse leaves it.
+const PORT_UNKNOWN: u32 = 0;
+const PORT_UNAVAILABLE: u32 = 1;
+const PORT_AVAILABLE: u32 = 2;
+/// `PA_DEVICE_PORT_TYPE_SPEAKER` and `_HEADPHONES`.
+const PORT_TYPE_SPEAKER: u32 = 2;
+const PORT_TYPE_HEADPHONES: u32 = 3;
+/// The ports' names, Pulse's for an analog card's, and what a panel shows.
+pub const PORT_SPEAKERS: &str = "analog-output-speaker";
+pub const PORT_HEADPHONES: &str = "analog-output-headphones";
+
+/// A sink's ports and its active one: the internal speakers if the card
+/// has them, availability unknown, then the headphone socket, available as
+/// its jack says; the active one being where the kernel's auto-mute, on by
+/// default, sends the sound. None when the card has no headphone jack, or
+/// for a player.
+fn write_ports(writer: &mut tag::Writer, version: u32, ports: Option<crate::sink::Ports>) {
+    let Some(ports) = ports else {
+        writer.u32(0).null_string();
+        return;
+    };
+    let port = |writer: &mut tag::Writer, name, description, kind, available: u32| {
+        writer.string(name).string(description).u32(0);
+        if version >= 24 {
+            writer.u32(available);
+        }
+        if version >= 34 {
+            writer.null_string().u32(kind);
+        }
+    };
+    writer.u32(1 + u32::from(ports.speakers));
+    if ports.speakers {
+        port(
+            writer,
+            PORT_SPEAKERS,
+            "Speakers",
+            PORT_TYPE_SPEAKER,
+            PORT_UNKNOWN,
+        );
+    }
+    port(
+        writer,
+        PORT_HEADPHONES,
+        "Headphones",
+        PORT_TYPE_HEADPHONES,
+        if ports.headphones {
+            PORT_AVAILABLE
+        } else {
+            PORT_UNAVAILABLE
+        },
+    );
+    writer.string(if ports.headphones || !ports.speakers {
+        PORT_HEADPHONES
+    } else {
+        PORT_SPEAKERS
+    });
 }
 
 /// The microphone mute's source, `source_fill_tagstruct`'s shape: a sink's
@@ -3739,6 +3803,75 @@ f53729572f29b951922476138e139f679b8032523865ed4192343b4402926780fab24837";
         );
         assert_eq!(reader.u32().unwrap(), 7);
         reader.finish().expect("and the list is empty");
+    }
+
+    /// Ports as each protocol version carries them: the speakers unknown,
+    /// the headphones as the jack says, the active one the headphones when
+    /// plugged or when there are no speakers; no availability below 24 and
+    /// no group or type below 34; none at all with no jack.
+    #[test]
+    fn ports_are_written_as_the_version_carries_them() {
+        use crate::sink::Ports;
+        let written = |version, ports| {
+            let mut writer = tag::Writer::new();
+            write_ports(&mut writer, version, ports);
+            writer.as_bytes().to_vec()
+        };
+        let both = Ports {
+            speakers: true,
+            headphones: true,
+        };
+        let bytes = written(35, Some(both));
+        let mut reader = tag::Reader::new(&bytes);
+        assert_eq!(reader.u32().unwrap(), 2);
+        for (name, available, kind) in [
+            (PORT_SPEAKERS, PORT_UNKNOWN, PORT_TYPE_SPEAKER),
+            (PORT_HEADPHONES, PORT_AVAILABLE, PORT_TYPE_HEADPHONES),
+        ] {
+            assert_eq!(reader.string().unwrap().as_deref(), Some(name));
+            reader.string().unwrap();
+            assert_eq!(reader.u32().unwrap(), 0, "priority");
+            assert_eq!(reader.u32().unwrap(), available, "{name}");
+            assert_eq!(reader.string().unwrap(), None);
+            assert_eq!(reader.u32().unwrap(), kind);
+        }
+        assert_eq!(reader.string().unwrap().as_deref(), Some(PORT_HEADPHONES));
+        reader.finish().unwrap();
+
+        let pulled = Ports {
+            speakers: true,
+            headphones: false,
+        };
+        let bytes = written(23, Some(pulled));
+        let mut reader = tag::Reader::new(&bytes);
+        assert_eq!(reader.u32().unwrap(), 2);
+        for _ in 0..2 {
+            reader.string().unwrap();
+            reader.string().unwrap();
+            reader.u32().unwrap();
+        }
+        assert_eq!(reader.string().unwrap().as_deref(), Some(PORT_SPEAKERS));
+        reader.finish().unwrap();
+
+        let socket_only = Ports {
+            speakers: false,
+            headphones: false,
+        };
+        let bytes = written(24, Some(socket_only));
+        let mut reader = tag::Reader::new(&bytes);
+        assert_eq!(reader.u32().unwrap(), 1);
+        assert_eq!(reader.string().unwrap().as_deref(), Some(PORT_HEADPHONES));
+        reader.string().unwrap();
+        reader.u32().unwrap();
+        assert_eq!(reader.u32().unwrap(), PORT_UNAVAILABLE);
+        assert_eq!(reader.string().unwrap().as_deref(), Some(PORT_HEADPHONES));
+        reader.finish().unwrap();
+
+        let bytes = written(35, None);
+        let mut reader = tag::Reader::new(&bytes);
+        assert_eq!(reader.u32().unwrap(), 0);
+        assert_eq!(reader.string().unwrap(), None);
+        reader.finish().unwrap();
     }
 
     /// A controller or the compositor is shown the microphone mute's one

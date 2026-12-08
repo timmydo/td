@@ -507,6 +507,8 @@ pub struct Server<S: AudioSink> {
     hardware_muted: Option<bool>,
     /// When telling it last failed, while it still has not followed.
     hardware_failed: Option<Instant>,
+    /// When the playing device's ports were last read (§K.4, "Ports").
+    ports_read: Option<Instant>,
     /// Writes the microphone mute to one card's capture switches; `None`
     /// for a daemon with none to write.
     input: Option<InputSwitch>,
@@ -569,6 +571,7 @@ impl<S: AudioSink> Server<S> {
             resume_held: None,
             hardware_muted: None,
             hardware_failed: None,
+            ports_read: None,
             input: None,
             input_applied: None,
             input_failed: None,
@@ -585,6 +588,12 @@ impl<S: AudioSink> Server<S> {
 
     pub fn admission(&self) -> &crate::allocation::Alloc {
         &self.admission
+    }
+
+    /// The device, for another module's test to set what it reports.
+    #[cfg(test)]
+    pub(crate) fn sink_mut(&mut self) -> &mut S {
+        &mut self.sink
     }
 
     /// Write the microphone mute to each offered card with a capture device
@@ -737,6 +746,7 @@ impl<S: AudioSink> Server<S> {
         } else {
             self.follow_hardware();
             self.follow_input();
+            self.follow_ports();
         }
         self.keep_state();
         Ok(gone)
@@ -775,6 +785,32 @@ impl<S: AudioSink> Server<S> {
                 }
                 self.hardware_failed = Some(Instant::now());
             }
+        }
+    }
+
+    /// Read the playing device's ports once a rescan period (§K.4,
+    /// "Ports"), and when they changed, record them on its output and say
+    /// so as a sink change to whoever hears one: a headphone plugged in or
+    /// pulled out reaches the panel and the CLI's `status`.
+    fn follow_ports(&mut self) {
+        if self
+            .ports_read
+            .is_some_and(|read| read.elapsed() < RESCAN_PERIOD)
+        {
+            return;
+        }
+        self.ports_read = Some(Instant::now());
+        let ports = self.sink.ports();
+        let active = self.mixer.outputs().active_position();
+        if !self.mixer.outputs_mut().set_ports(active, ports) {
+            return;
+        }
+        if let Some(index) = self.mixer.outputs().entries().get(active).map(|e| e.index) {
+            self.notify_others(
+                None,
+                subscription::EVENT_SINK | subscription::EVENT_CHANGE,
+                index,
+            );
         }
     }
 
@@ -1556,6 +1592,10 @@ impl<S: AudioSink> Server<S> {
         // The new device's card has been told nothing yet.
         self.hardware_muted = None;
         self.hardware_failed = None;
+        // The output left no longer plays: its ports say nothing now.
+        let left = self.mixer.outputs().active_position();
+        self.mixer.outputs_mut().set_ports(left, None);
+        self.ports_read = None;
         self.mixer.outputs_mut().set_active(position);
         Ok(())
     }
@@ -5361,6 +5401,42 @@ pub(crate) mod tests {
         assert_eq!(tries(), 3, "a changed mute is tried at once");
         assert!(server.input_failed.is_none());
         assert_eq!(server.input_applied, Some(true));
+        server.shutdown();
+        assert!(!path.exists());
+    }
+
+    /// The playing device's ports are read on the first pass and once a
+    /// rescan period after, recorded on its output, and a change is a sink
+    /// change; an output switched away from keeps none.
+    #[test]
+    fn the_playing_outputs_ports_follow_its_jack() {
+        use crate::sink::Ports;
+        let (mut server, path) = server_with_outputs(
+            "ports",
+            &[(0, "pch-0", "ALC257 Analog"), (13, "device-0", "USB Audio")],
+        );
+        let plugged = Ports {
+            speakers: true,
+            headphones: true,
+        };
+        server.sink.reported_ports = Some(plugged);
+        passes(&mut server, 1);
+        assert_eq!(server.mixer.outputs().active().ports, Some(plugged));
+        server.sink.reported_ports = None;
+        passes(&mut server, 1);
+        assert_eq!(
+            server.mixer.outputs().active().ports,
+            Some(plugged),
+            "not read again before a rescan period"
+        );
+        server.ports_read = Instant::now().checked_sub(RESCAN_PERIOD);
+        passes(&mut server, 1);
+        assert_eq!(server.mixer.outputs().active().ports, None);
+        server.sink.reported_ports = Some(plugged);
+        server.ports_read = None;
+        passes(&mut server, 1);
+        server.switch_to(1).unwrap();
+        assert_eq!(server.mixer.outputs().entries()[0].ports, None);
         server.shutdown();
         assert!(!path.exists());
     }

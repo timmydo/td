@@ -208,7 +208,7 @@ one.
 | 10 | `td-busd` | `recvmsg(2)`, `sendmsg(2)`, `getsockopt(2)` with two value-pinned options; plus a SECOND scoped allow for descriptor adoption — see [§10](#10-td-busd--the-session-bus-broker) |
 | 11 | `td-profiler` | `close(2)`, `mmap(2)`, `munmap(2)`, `ioctl(2)` with four pinned requests, `setgroups(2)`, `setgid(2)`, `setuid(2)`, `clock_gettime(2)`, `perf_event_open(2)`, `socket(2)`, `bind(2)`, `recvfrom(2)` for fixed kernel CPU notifications |
 | 12 | `td-portal` | `recvmsg(2)`, `sendmsg(2)`, `close(2)` for the shared credential-descriptor module (also compiled by td-secret, §15, and td-open, §23); one scoped received-descriptor adoption. The Wayland dialog's descriptor passing moved to td-ui (§19) |
-| 13 | `td-audio` | `ioctl(2)` with eleven value-pinned PCM requests and four card-mixer control requests, `poll(2)`, `getsockopt(2)` pinned to `SOL_SOCKET`/`SO_PEERCRED` |
+| 13 | `td-audio` | `ioctl(2)` with eleven value-pinned PCM requests and five card-mixer control requests, `poll(2)`, `getsockopt(2)` pinned to `SOL_SOCKET`/`SO_PEERCRED` |
 | 14 | `td-editor` | `flistxattr(2)` pinned to a size-only query, `renameat2(2)` pinned to two borrowed parents and `RENAME_NOREPLACE`; no descriptor adoption. The clipboard destination's `fcntl(2)` status commands moved to td-ui (§19) |
 | 15 | `td-secret` | shared `recvmsg(2)`, `sendmsg(2)`, `close(2)` transport and scoped adoption for bounded credential replies and the portable vault's logind sleep-delay inhibitor; the named credential intake module of §16; plus the manual PIN terminal's two-request `ioctl(2)`, single-descriptor `poll(2)`, and fixed dumpability `prctl(2)` below |
 | 16 | `td-authd` | `recvmsg(2)`, `setsockopt(2)` with fixed `SO_PASSCRED`/`SO_PASSPIDFD`, `getsockopt(2)` with fixed `SO_PEERCRED`, and `poll(2)` on the peer pidfd or the workspace client stream; one scoped descriptor adoption; a separate mount instruction/adoption for `unshare(2)`, `open_tree(2)`, `mount_setattr(2)`, and `move_mount(2)` with the fixed file-grant values below; plus the separate named credential intake module below |
@@ -2661,7 +2661,7 @@ this section. A surface number that names a different crate is the one
 error this roster cannot absorb, because the roster is the number.
 
 **Three syscalls.** `ioctl(2)`, carrying exactly the eleven PCM requests
-§K.4 pins and the four control requests of the card's mixer; `poll(2)`, which is how a writer waits for the device to make
+§K.4 pins and the five control requests of the card's mixer; `poll(2)`, which is how a writer waits for the device to make
 room and how the daemon waits on its clients and its device together; and
 `getsockopt(2)`, pinned to `SOL_SOCKET`/`SO_PEERCRED` with a 12-byte
 `struct ucred`, which is how §K.5 authorizes a peer. Everything else rides
@@ -2740,20 +2740,21 @@ request is an amendment here. `ioctl(2)` is one syscall onto an unbounded
 space of operations, so the number in `rax` is not the surface — the
 request in `rsi` is.
 
-**The card's mixer, four control requests, each pinned by value.** A codec
+**The card's mixer, five control requests, each pinned by value.** A codec
 boots with its output amplifiers muted and its master gain at the bottom,
 and the kernel leaves them to userspace, so the active output's card,
 and for the microphone mute each offered card with a capture device
 (§K.4, "The microphone mute"), has its control node,
 `/dev/snd/controlC<card>`, opened read-write and
 `O_NONBLOCK` by `card.rs` alone (§K.4, "The card's mixer"), for
-`ELEM_LIST` (`0xC0505510`), `ELEM_INFO` (`0xC1105511`), `ELEM_WRITE`
+`ELEM_LIST` (`0xC0505510`), `ELEM_INFO` (`0xC1105511`), `ELEM_READ`
+(`0xC4C85512`, the headphone jack's state, §K.4 "Ports"), `ELEM_WRITE`
 (`0xC4C85513`) and `TLV_READ` (`0xC008551A`). They are composed through a
 second composer over the same shared one, naming the control type byte
-`'U'` as the PCM composer names `'A'`. `ELEM_READ`, adding, replacing,
-removing or locking an element, writing a TLV, `SUBSCRIBE_EVENTS`, the
-card, hwdep, PCM, rawmidi and UMP enumeration requests and the power
-requests are refused by name; a fifth control request is an
+`'U'` as the PCM composer names `'A'`. Adding, replacing, removing or
+locking an element, writing a TLV, `SUBSCRIBE_EVENTS`, the card, hwdep,
+PCM, rawmidi and UMP enumeration requests and the power requests are
+refused by name; a sixth control request is an
 amendment here. `ELEM_LIST` is the one that carries a pointer: its wrapper
 builds the 80-byte `snd_ctl_elem_list` itself, names the page's own
 capacity as `space`, and refuses a `used` the kernel reports beyond it.
@@ -2823,7 +2824,7 @@ the kernel at `connect(2)` and cannot be forged by the peer, which is why
 parsed at its exact 256-byte length and then ignored.
 
 Confinement tests inventory every source file, pin all three syscall numbers
-by value, pin the socket level and option by value, pin all fifteen request
+by value, pin the socket level and option by value, pin all sixteen request
 compositions, pin the single inline-assembly block whole and every call site
 whole, hold the raw entry point private and unnamed outside its definition
 and calls, pin the per-file count of the keyword itself, count unsafe regions
@@ -2832,8 +2833,8 @@ the recipe's scan against the steps it stages, refuse the inner attribute form
 of the allowance, refuse a conditionally written attribute, a block comment, an
 include-by-path, a subdirectory, and a module declared outside the crate root,
 and refuse the mmap family, the capture transfers, the control requests
-outside the four, and the control-node path literal outside `card.rs`. A
-fourth syscall, a twelfth PCM or fifth control request, a second socket
+outside the five, and the control-node path literal outside `card.rs`. A
+fourth syscall, a twelfth PCM or sixth control request, a second socket
 option, a second scoped allowance, or any descriptor adoption is an
 amendment here and in `APPLICATIONS.md` §K in the same landing.
 

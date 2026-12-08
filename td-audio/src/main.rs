@@ -1421,19 +1421,20 @@ mod tests {
         ("WRITEI_FRAMES", "IOC_WRITE", "0x50", "XFERI_LEN"),
     ];
 
-    /// The control device's four (§K.4, "The card's mixer"), through the
+    /// The control device's five (§K.4, "The card's mixer"), through the
     /// control composer.
     const CONTROL_COMPOSE: &str = concat!("ctl_i", "oc(");
 
     const CONTROL_REQUESTS: &[(&str, &str, &str, &str)] = &[
         ("ELEM_LIST", "IOC_READ|IOC_WRITE", "0x10", "ELEM_LIST_LEN"),
         ("ELEM_INFO", "IOC_READ|IOC_WRITE", "0x11", "ELEM_INFO_LEN"),
+        ("ELEM_READ", "IOC_READ|IOC_WRITE", "0x12", "ELEM_VALUE_LEN"),
         ("ELEM_WRITE", "IOC_READ|IOC_WRITE", "0x13", "ELEM_VALUE_LEN"),
         ("TLV_READ", "IOC_READ|IOC_WRITE", "0x1a", "TLV_HEAD_LEN"),
     ];
 
     #[test]
-    fn the_ioctl_requests_are_exactly_fifteen_and_composed_from_a_length() {
+    fn the_ioctl_requests_are_exactly_sixteen_and_composed_from_a_length() {
         let sys = squeeze(source("sys.rs"));
         for (name, direction, number, length) in REQUESTS {
             let composition = format!("const{name}:usize={COMPOSE}{direction},{number},{length});");
@@ -1484,7 +1485,7 @@ mod tests {
         assert_eq!(
             sys.matches(&format!("={CONTROL_COMPOSE}")).count(),
             CONTROL_REQUESTS.len(),
-            "a control request is composed outside the pinned four"
+            "a control request is composed outside the pinned five"
         );
         assert_eq!(
             sys.matches(&format!("={COMPOSE}")).count(),
@@ -1561,11 +1562,10 @@ mod tests {
     /// needs no mapped ring, and taking one would add shared-control-page
     /// correctness as a dependency to save under 200 KiB/s of copying.
     /// `READI_FRAMES` is capture, which §K.5 does not ship in v1. The control
-    /// device is opened for its four requests alone: reading a value back,
-    /// adding, replacing, removing or locking an element, writing a TLV, its
-    /// event stream and its power requests are all outside.
+    /// device is opened for its five requests alone: adding, replacing,
+    /// removing or locking an element, writing a TLV, its event stream and
+    /// its power requests are all outside.
     const REFUSED: &[&str] = &[
-        "ELEM_READ",
         "ELEM_ADD",
         "ELEM_REPLACE",
         "ELEM_REMOVE",
@@ -1722,10 +1722,10 @@ mod tests {
                 "the selector must be '{selector}' itself, not an expression built from it"
             );
         }
-        // One per typed wrapper that goes through the forwarder: fifteen
+        // One per typed wrapper that goes through the forwarder: sixteen
         // ioctls and the two polls (the single-descriptor wait and the
         // daemon's set).
-        assert_eq!(sites, 17, "expected one call site per typed wrapper");
+        assert_eq!(sites, 18, "expected one call site per typed wrapper");
         assert_eq!(
             mentions,
             sites + 1,
@@ -1763,6 +1763,7 @@ mod tests {
             "(SYS_IOCTL,fdasusize,WRITEI_FRAMES,xferi.as_mut_ptr()asusize,)",
             "(SYS_IOCTL,fdasusize,ELEM_LIST,list.as_mut_ptr()asusize,)",
             "(SYS_IOCTL,fdasusize,ELEM_INFO,info.0.as_mut_ptr()asusize,)",
+            "(SYS_IOCTL,fdasusize,ELEM_READ,value.0.as_mut_ptr()asusize,)",
             "(SYS_IOCTL,fdasusize,ELEM_WRITE,value.0.as_mut_ptr()asusize,)",
             "(SYS_IOCTL,fdasusize,TLV_READ,tlv.0.as_mut_ptr()asusize,)",
             "(SYS_POLL,pollfd.as_mut_ptr()asusize,1,timeout_msasusize,)",

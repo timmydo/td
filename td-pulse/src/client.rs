@@ -160,6 +160,9 @@ pub struct Sink {
     pub description: Option<String>,
     pub volume: Vec<u32>,
     pub muted: bool,
+    /// The active port's description, `Headphones` say, when the sink has
+    /// ports.
+    pub port: Option<String>,
 }
 
 /// One source: on td-audio, the microphone mute alone.
@@ -924,16 +927,27 @@ fn parse_sink(reader: &mut Reader<'_>) -> tag::Result<Sink> {
     // Version 16: ports, each a name, a description and a priority, then
     // its availability (24) and availability group and type (34); then the
     // active port. Each port consumes bytes, so the count bounds nothing.
+    // The first few ports' names and descriptions are kept, so the active
+    // one's description can be told once its name arrives.
     let ports = reader.u32()?;
-    for _ in 0..ports {
-        reader.string()?;
-        reader.string()?;
+    let mut kept: [(Option<String>, Option<String>); KEPT_PORTS] = Default::default();
+    for at in 0..ports {
+        let port_name = reader.string()?;
+        let port_description = reader.string()?;
         reader.u32()?;
         reader.u32()?;
         reader.string()?;
         reader.u32()?;
+        if let Some(slot) = usize::try_from(at).ok().and_then(|at| kept.get_mut(at)) {
+            *slot = (port_name, port_description);
+        }
     }
-    reader.string()?;
+    let active = reader.string()?;
+    let port = active.and_then(|active| {
+        kept.iter_mut()
+            .find(|(name, _)| name.as_deref() == Some(active.as_str()))
+            .and_then(|(_, description)| description.take())
+    });
     // Version 21: formats.
     let formats = reader.u8()?;
     for _ in 0..formats {
@@ -945,8 +959,12 @@ fn parse_sink(reader: &mut Reader<'_>) -> tag::Result<Sink> {
         description,
         volume,
         muted,
+        port,
     })
 }
+
+/// Ports a sink entry's active one is looked up among; td-audio offers two.
+const KEPT_PORTS: usize = 4;
 
 /// A version-35 source entry, `source_fill_tagstruct`'s shape: a sink's,
 /// with the monitored sink where a sink names its monitor source, and its
@@ -1052,6 +1070,72 @@ mod tests {
     use crate::proto::tests::{captured, captured_17, unhex};
     use crate::proto::{error, subscription};
     use crate::tag::tests::captured as captured_session;
+
+    /// A version-35 sink entry with `ports` named `p0`, `p1`... described
+    /// `Port 0`..., and `active` the active one's name.
+    fn sink_with_ports(ports: u32, active: Option<&str>) -> Vec<u8> {
+        let mut writer = tag::Writer::new();
+        writer
+            .u32(1)
+            .string("s")
+            .string("S")
+            .sample_spec(tag::SampleSpec {
+                format: tag::SAMPLE_S16LE,
+                channels: 2,
+                rate: 48_000,
+            })
+            .channel_map(&[1, 2])
+            .u32(tag::INVALID_INDEX)
+            .cvolume(&[VOLUME_NORM, VOLUME_NORM])
+            .boolean(false)
+            .u32(tag::INVALID_INDEX)
+            .null_string()
+            .usec(0)
+            .string("td-audio")
+            .u32(0)
+            .proplist(&[])
+            .usec(0)
+            .volume(VOLUME_NORM)
+            .u32(0)
+            .u32(VOLUME_NORM + 1)
+            .u32(tag::INVALID_INDEX)
+            .u32(ports);
+        for at in 0..ports {
+            writer
+                .string(&format!("p{at}"))
+                .string(&format!("Port {at}"))
+                .u32(0)
+                .u32(2)
+                .null_string()
+                .u32(3);
+        }
+        match active {
+            Some(name) => writer.string(name),
+            None => writer.null_string(),
+        };
+        writer.u8(1).format_info(1, &[]);
+        writer.as_bytes().to_vec()
+    }
+
+    /// The active port's description is found among the ports kept; a
+    /// sink with no ports, or one whose active port lies past those kept,
+    /// has none, and every port is read through all the same.
+    #[test]
+    fn a_sink_names_its_active_ports_description() {
+        let parsed = |bytes: Vec<u8>| {
+            let mut reader = Reader::new(&bytes);
+            let sink = parse_sink(&mut reader).unwrap();
+            reader.finish().unwrap();
+            sink.port
+        };
+        assert_eq!(
+            parsed(sink_with_ports(2, Some("p1"))).as_deref(),
+            Some("Port 1")
+        );
+        assert_eq!(parsed(sink_with_ports(0, None)), None);
+        assert_eq!(parsed(sink_with_ports(6, Some("p5"))), None);
+        assert_eq!(parsed(sink_with_ports(2, Some("elsewhere"))), None);
+    }
 
     /// A server that answers from a script and records what it was sent.
     struct Scripted {

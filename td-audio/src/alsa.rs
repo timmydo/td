@@ -84,6 +84,10 @@ pub struct AlsaSink {
     card: u32,
     /// That mixer, once opened and set to unity.
     mixer: Option<Card>,
+    /// The node is a display link's, whose card's jack is not its own.
+    display: bool,
+    /// The ports last read, kept when a read fails.
+    ports: Option<crate::sink::Ports>,
 }
 
 impl AlsaSink {
@@ -158,6 +162,8 @@ impl AlsaSink {
             frame_bytes: chosen.frame_bytes,
             card: playback.card,
             mixer: None,
+            display: crate::device::is_display_link(playback),
+            ports: None,
         })
     }
 
@@ -635,6 +641,20 @@ impl AudioSink for AlsaSink {
             None => Ok(()),
         };
         primed.and(switched)
+    }
+
+    /// The open card's jacks, for an output that is not a display link: an
+    /// HDMI PCM on a card that also holds the analog codec does not play on
+    /// its jack. A read that fails keeps the last ports, so a passing
+    /// failure is no change.
+    fn ports(&mut self) -> Option<crate::sink::Ports> {
+        if self.display {
+            return None;
+        }
+        if let Ok(read) = self.mixer.as_ref()?.ports() {
+            self.ports = read;
+        }
+        self.ports
     }
 
     /// The PCM's own descriptor, so the daemon can wait on the device and its

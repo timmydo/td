@@ -8730,8 +8730,8 @@ nothing turning it on, every frame the daemon wrote reached a muted
 amplifier. So the daemon opens the active output's card control node,
 and for the microphone mute (below) each offered card with a capture
 device, `/dev/snd/controlC<card>`, which td-seatd assigns to `audio` beside the
-playback nodes (§K.5), for four requests and no others: `ELEM_LIST`,
-`ELEM_INFO`, `ELEM_WRITE` and `TLV_READ`, value-pinned in `UNSAFE.md`
+playback nodes (§K.5), for five requests and no others: `ELEM_LIST`,
+`ELEM_INFO`, `ELEM_READ`, `ELEM_WRITE` and `TLV_READ`, value-pinned in `UNSAFE.md`
 §13. Its output elements are the mixer-interface elements named `<stage>
 Playback Switch` or `<stage> Playback Volume` for a fixed list of output
 stages (`Master`, `PCM`, `Speaker`, `Bass Speaker`, `Headphone`,
@@ -8764,6 +8764,28 @@ it still cannot open a capture node. The kernel's own
 headphone auto-mute, which turns the speaker pin off while a headphone
 is plugged in, is left to the kernel.
 
+**Ports.** What the auto-mute chose is the human's to see. The playing
+output's card keeps its `Headphone Jack` (a read-only boolean on the
+card interface) beside its output elements, and the daemon reads it with
+`ELEM_READ` on the first pass and once a rescan period after, on the
+audio thread; a read that fails keeps the ports last read. An output
+whose card has the jack, other than a display link, whose HDMI PCM may
+share an Intel card with the analog codec without playing on its jack,
+has ports, shown to a controller or the compositor in its sink info:
+`analog-output-speaker` ("Speakers", when the card has a `Speaker
+Playback Switch`, availability unknown, as Pulse leaves a port with no
+jack) and `analog-output-headphones` ("Headphones", available as the
+jack says), and the active port the headphones when plugged or when
+there are no speakers, the speakers otherwise. That is where the sound
+goes while the codec's `Auto-Mute Mode` is on, the kernel's default; a
+human who turns it off hears both, which the ports do not say. A
+change is a sink CHANGE event; no write switches a port, since the
+kernel already moves the sound, and `SET_SINK_PORT` stays a command the
+daemon does not have. A player's sink has no ports, and an output that
+is not playing has none read. A jack named otherwise (`Front Headphone
+Jack`, say) is not read. `td-audio status` prints `port Headphones`,
+and `td-mixer` names the port beside the output's description.
+
 **The microphone mute.** A laptop's mic-mute key and LED (the
 ThinkPad's `platform::micmute`, under `audio-micmute`) are the capture
 side's twin: the LED shows the codec's `Capture Switch`, which boots
@@ -8777,7 +8799,7 @@ when it comes, must decide this afresh. The daemon writes the mute to
 every capture switch, `Capture Switch` and `<input> Capture Switch` on
 the mixer interface, of each offered output's card that has a capture
 device, once per card: at start, on each change, and when an output
-appears, through the same four control requests, opening the card for
+appears, through the same control requests, opening the card for
 its capture switches alone, with no gain described. A card that will not
 take it, a control node left root's say, is tried again after a rescan
 period that doubles with each failure up to 64 seconds, or at once when
