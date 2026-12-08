@@ -1,7 +1,7 @@
 //! A trigram index's vacuum (DESIGN.md §14).
 //!
-//! A merge rewrites only a list's last block, so the numbers of rows
-//! deleted after their merge stay in full blocks. A vacuum pass walks
+//! A merge keeps every number a list holds, so a deleted row's numbers
+//! stay in postings until a vacuum pass drops them. A pass walks
 //! the postings tree from its start to its end, a block a unit, from a
 //! cursor kept under the counts tree's key `[0]`: it drops each number
 //! no longer mapped, and a block left under half full takes the blocks

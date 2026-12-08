@@ -349,7 +349,7 @@ pub(crate) struct Scr {
     /// trigram index of the schema reads.
     pub tset: BudgetVec<u8>,
     /// Posting blocks' numbers, [`SLOT`] a block: a search's lists and
-    /// candidates, or a merge's old, kept and rewritten block; none for
+    /// candidates, or a merge's old and rewritten block; none for
     /// a schema without a trigram index.
     pub blocks: BudgetVec<u32>,
 }

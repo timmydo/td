@@ -5,9 +5,10 @@
 //! those the ones counted stale. A merge moves a slice of
 //! pending rows, the oldest of the first scope in key order, into
 //! postings in list order over as many steps as its bounds need: each
-//! step rewrites the last block of each list it reaches once, dropping
-//! numbers no longer mapped, and when every list is done deletes the
-//! slice's pending parts. Its progress is a row under the counts tree's
+//! step rewrites the last block of each list it reaches once, keeping
+//! every number it held and appending the slice's, and when every list
+//! is done deletes the slice's pending parts. A deleted row's numbers
+//! are vacuum's to drop. Its progress is a row under the counts tree's
 //! empty key, so a step decides only from the group's state.
 
 use super::access::{Access, TxAccess};
@@ -34,7 +35,7 @@ pub const MERGE_SLICE: u32 = 256;
 /// The list overflow rows are merged into: past every trigram.
 pub const OVERFLOW_LIST: u32 = 1 << 24;
 /// A slice's progress once every list is merged.
-const LISTS_DONE: u32 = u32::MAX;
+pub(crate) const LISTS_DONE: u32 = u32::MAX;
 /// A trigram index's scope, encoded, at most.
 pub(crate) const SCOPE_MAX: usize = 128;
 /// The pending part an overflow row holds instead of its trigrams.
@@ -42,10 +43,10 @@ pub(crate) const OVERFLOW_PART: u8 = 0xFF;
 /// A posting block's or count's key: the scope, the list, a number.
 pub(crate) const LIST_KEY: u64 = SCOPE_MAX as u64 + 8;
 
-/// One list's rewrite at most: the last block found (a visit), each of
-/// its numbers' mappings (a get each), the count (a get); the old
-/// block's key deleted, two blocks and the count put.
-const LIST_VISITS: u64 = 2 + BLOCK as u64;
+/// One list's rewrite at most: the last block found (a visit) and the
+/// count (a get); the old block's key deleted, two blocks and the count
+/// put.
+const LIST_VISITS: u64 = 2;
 const LIST_OPS: u64 = 4;
 const LIST_LOG: u64 = (DELETE_LOG + LIST_KEY)
     + 2 * (PUT_LOG + LIST_KEY + 4 * BLOCK as u64)
@@ -78,8 +79,8 @@ pub(crate) const COUNTER: u64 = 16;
 
 /// The counter's value: the next number, the rows pending, the numbers
 /// the index's posting blocks hold, and how many of those are counted
-/// stale: a row deleted after its merge adds its lists, a rewrite that
-/// drops numbers takes them off (DESIGN.md §14).
+/// stale: a row deleted adds the lists a merge put it in, a vacuum
+/// takes off what it drops (DESIGN.md §14).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Counter {
     pub next: u32,
@@ -142,6 +143,25 @@ pub(crate) fn read_counter<A: Access>(
         Some(16) => buf.get(..16).and_then(Counter::decode).ok_or(SHAPE),
         Some(_) => Err(SHAPE),
     }
+}
+
+/// The next list of the slice under way in the index whose counts tree
+/// is `counts`, read into `buf`, if row `num` of `scope` is one of its
+/// rows: every list below it holds the row's number, and at
+/// [`LISTS_DONE`] every list does. `None` when no slice holds the row.
+pub(crate) fn slice_next<A: Access>(
+    a: &mut A,
+    counts: u32,
+    scope: &[u8],
+    num: u32,
+    buf: &mut [u8],
+) -> Result<Option<u32>, Fail> {
+    let Some(n) = a.get(counts, &[], buf)? else {
+        return Ok(None);
+    };
+    let s = buf.get(..n).and_then(Slice::decode).ok_or(STATE)?;
+    let rows = s.rows.get(..s.n).ok_or(STATE)?;
+    Ok((s.scope() == scope && rows.iter().any(|r| r.0 == num)).then_some(s.t))
 }
 
 /// A trigram index's pending rows, the numbers its postings hold and
@@ -421,7 +441,7 @@ impl<'s> Executor<'s> {
         if s.t == LISTS_DONE {
             finished = self.finish(a, &ix, &mut s, slice, &mut sp)?;
         }
-        if finished > 0 || sp.added > 0 || sp.dropped > 0 {
+        if finished > 0 || sp.added > 0 {
             let back = ix.tree.saturating_add(1);
             let c = read_counter(a, back, &mut self.scr.evalue)?;
             let less = Counter {
@@ -429,7 +449,7 @@ impl<'s> Executor<'s> {
                     .pending
                     .checked_sub(finished)
                     .ok_or(Fail::Invalid("a trigram counter short of its rows"))?,
-                ..c.rewritten(sp.added, sp.dropped)?
+                ..c.rewritten(sp.added, 0)?
             };
             let n = less.encode(&mut self.scr.evalue)?;
             let v = self.scr.evalue.get(..n).ok_or_else(bad)?;
@@ -662,8 +682,9 @@ impl<'s> Executor<'s> {
     }
 
     /// Rewrite list `list` of the slice's scope with the numbers of the
-    /// rows in `rows`: its last block's numbers still mapped, then the
-    /// new ones, in one block or, past [`BLOCK`], two; and its count.
+    /// rows in `rows`: its last block's numbers, a deleted row's among
+    /// them, then the new ones, in one block or, past [`BLOCK`], two;
+    /// and its count.
     fn merge_list<A: Access>(
         &mut self,
         a: &mut A,
@@ -673,7 +694,6 @@ impl<'s> Executor<'s> {
         rows: u64,
         sp: &mut Spend,
     ) -> Result<(), Fail> {
-        let map = ix.tree;
         let postings = ix.tree.saturating_add(3);
         let counts = ix.tree.saturating_add(4);
         let mut prefix = [0u8; KEY_MAX];
@@ -692,11 +712,9 @@ impl<'s> Executor<'s> {
             a.close(cur);
             r?
         };
-        let (old, live, merged) = {
+        let (old, merged) = {
             let (old, rest) = self.scr.blocks.split_at_mut_checked(SLOT).ok_or_else(bad)?;
-            let (live, rest) = rest.split_at_mut_checked(SLOT).ok_or_else(bad)?;
-            let merged = rest.get_mut(..SLOT).ok_or_else(bad)?;
-            (old, live, merged)
+            (old, rest.get_mut(..SLOT).ok_or_else(bad)?)
         };
         let mut old_key = [0u8; KEY_MAX];
         let (old_len, old_first) = match found {
@@ -712,17 +730,6 @@ impl<'s> Executor<'s> {
             }
             None => (0, None),
         };
-        // Its numbers still mapped stay; a deleted row's go.
-        let mut nlive = 0usize;
-        let mut mk = [0u8; KEY_MAX];
-        for &x in old.get(..old_len).ok_or_else(bad)? {
-            let ml = cat(&mut mk, &[s.scope(), &x.to_be_bytes()])?;
-            let key = mk.get(..ml).ok_or_else(bad)?;
-            if a.get(map, key, &mut self.scr.rbuf)?.is_some() {
-                *live.get_mut(nlive).ok_or_else(bad)? = x;
-                nlive += 1;
-            }
-        }
         // The slice's numbers come after every number merged before in
         // this scope; a union keeps the block sorted and distinct.
         let mut news = [0u32; MERGE_ROWS];
@@ -734,7 +741,7 @@ impl<'s> Executor<'s> {
             }
         }
         let total = union(
-            live.get(..nlive).ok_or_else(bad)?,
+            old.get(..old_len).ok_or_else(bad)?,
             news.get(..nn).ok_or_else(bad)?,
             merged,
         )
@@ -742,7 +749,6 @@ impl<'s> Executor<'s> {
         let merged = merged.get(..total).ok_or_else(bad)?;
         let first = *merged.first().ok_or_else(bad)?;
         sp.added += nn as u64;
-        sp.dropped += (old_len - nlive) as u64;
         // The old key goes when its block's first number changed.
         if let Some(kl) = old_first {
             let mut nk = [0u8; KEY_MAX];
@@ -772,7 +778,7 @@ impl<'s> Executor<'s> {
             sp.log += PUT_LOG + (bl + vl) as u64;
         }
         // The count: the numbers its blocks hold, stale ones included
-        // until a rewrite drops them.
+        // until a vacuum drops them.
         let key = prefix.get(..pl).ok_or_else(bad)?;
         let had = match a.get(counts, key, &mut self.scr.evalue)? {
             None => 0,
@@ -1002,13 +1008,18 @@ mod tests {
     }
 
     #[test]
-    fn a_lists_worst_case_fits_the_engines_bounds() {
-        // The visits bound a step's lists; the log holds at least as
-        // many, and a full slice of parts.
-        let lists = (VISITS - TAIL_VISITS) / LIST_VISITS;
-        assert!(lists >= 64, "{lists}");
-        assert!(lists * LIST_LOG + TAIL_LOG <= PAYLOAD);
-        assert!(u64::from(MERGE_SLICE) * (LIST_OPS + 1) + TAIL_OPS <= OPS);
-        assert!(u64::from(MERGE_SLICE) * PART_LOG + TAIL_LOG <= PAYLOAD);
+    fn a_whole_slice_fits_the_engines_bounds() {
+        // A rewrite reads no number's mapping: a full slice of lists'
+        // worst cases, or of parts', is within every bound, so only
+        // the slice and the storage reads end a step.
+        // Before its units the room check counts the visits already
+        // spent: the progress, the counter and each row's parts and end
+        // (`READ_VISITS`), a new slice's cursor a row, and the cursor
+        // end of each row finishing finds deleted.
+        let units = u64::from(MERGE_SLICE);
+        let before = READ_VISITS + 2 * MERGE_ROWS as u64;
+        assert!(before + units * LIST_VISITS.max(PART_VISITS) + TAIL_VISITS <= VISITS);
+        assert!(units * (LIST_OPS + 1) + TAIL_OPS <= OPS);
+        assert!(units * LIST_LOG.max(PART_LOG) + TAIL_LOG <= PAYLOAD);
     }
 }

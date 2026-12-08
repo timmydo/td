@@ -1,9 +1,11 @@
 //! Trigram index oracles (DESIGN.md §14, §19): the counter, the cap
 //! and the merge threshold; merges in slices with inserts and deletes
-//! between them, postings held to the reference's sets; searches over
-//! every mix of pending, merged, overflow and deleted rows, whole and
-//! paged, held to the reference's candidates; the bounds of a merge
-//! step and a search; allocation; a seeded random workload.
+//! between them, postings held to the reference's sets, a merge keeping
+//! every number and the stale count exactly the deleted rows' numbers
+//! until a vacuum drops them; searches over every mix of pending,
+//! merged, overflow and deleted rows, whole and paged, held to the
+//! reference's candidates; the bounds of a merge step and a search;
+//! allocation; a seeded random workload.
 
 use super::model::{Ever, Model, O};
 use super::*;
@@ -29,7 +31,7 @@ pub(super) fn trigram_indexes(s: &Schema<'_>) -> Vec<usize> {
 /// Index `ii`'s number tree: its mappings exact; the counter's next
 /// number exact, its pending exact or, while a slice is under way,
 /// short by at most the slice's live rows; its total the numbers the
-/// postings hold, and its stale at most those whose row is gone.
+/// postings hold, and its stale exactly those whose row is gone.
 pub(super) fn check_back(
     e: &Eng<'_>,
     m: &Model<'_>,
@@ -58,8 +60,7 @@ pub(super) fn check_back(
             let (p, most) = (be32(&g[4..8]), be32(&v[4..]));
             assert!(p <= most && p + in_slice >= most, "pending {p} of {most}");
             assert_eq!(be32(&g[8..12]), nums.len() as u32, "postings' total");
-            let stale = be32(&g[12..]);
-            assert!(stale <= gone, "{stale} counted stale of {gone}");
+            assert_eq!(be32(&g[12..]), gone, "counted stale");
         } else {
             assert_eq!(got.get(k), Some(v));
         }
@@ -230,8 +231,8 @@ pub(super) fn before(e: &Eng<'_>, base: u32) -> Before {
 }
 
 /// Bring the reference along a merge step the store committed: a slice
-/// begun, ended or both; and no block it rewrote keeps a number whose
-/// row is gone.
+/// begun, ended or both; and every list keeps each number it held, a
+/// deleted row's included, adding only numbers past them.
 pub(super) fn after(e: &Eng<'_>, m: &mut Model<'_>, base: u32, ii: usize, b: &Before) {
     let merging = dump(e, base + COUNTS).contains_key(&vec![]);
     if !b.merging && m.pending(ii) > 0 && m.st.slice[ii].is_none() {
@@ -240,14 +241,19 @@ pub(super) fn after(e: &Eng<'_>, m: &mut Model<'_>, base: u32, ii: usize, b: &Be
     if !merging {
         m.merge_end(ii);
     }
-    let live: BTreeSet<u32> = m.st.docs[ii].values().map(|d| d.num).collect();
-    for (k, v) in dump(e, base + POSTINGS) {
-        if b.post.get(&k) == Some(&v) {
-            continue;
+    let lists = |post: &BTreeMap<Vec<u8>, Vec<u8>>| {
+        let mut l: BTreeMap<Vec<u8>, Vec<u32>> = BTreeMap::new();
+        for (k, v) in post {
+            l.entry(k[..k.len() - 4].to_vec())
+                .or_default()
+                .extend(v.chunks(4).map(be32));
         }
-        for n in v.chunks(4).map(be32) {
-            assert!(live.contains(&n), "{n}, deleted, in a rewritten block");
-        }
+        l
+    };
+    let now = lists(&dump(e, base + POSTINGS));
+    for (prefix, held) in lists(&b.post) {
+        let got = now.get(&prefix).map(Vec::as_slice).unwrap_or_default();
+        assert!(got.starts_with(&held), "a merge dropped a number");
     }
 }
 
@@ -568,7 +574,7 @@ fn merges_in_slices_with_writes_between() {
         assert!(w.m.st.docs[DOC].values().all(|d| d.merged));
         search_all(e, ex, w, &[1, 2, 3]);
         // Deletes after the merge leave stale numbers, which a search
-        // skips, until a merge rewrites their blocks.
+        // skips and later merges keep, until a vacuum.
         for id in (0..next).step_by(4) {
             w.both(e, ex, "r", &[("del", vec![u(1 + id % 3), u(id)])], &[])
                 .unwrap();
@@ -728,39 +734,44 @@ fn changed(a: &BTreeMap<Vec<u8>, Vec<u8>>, b: &BTreeMap<Vec<u8>, Vec<u8>>) -> us
 }
 
 #[test]
-fn a_step_stops_short_of_the_engines_bounds() {
+fn a_step_reaches_its_whole_slice() {
     tri_world(|_, e, ex, w| {
-        // Some 90 distinct trigrams a row, every row alike: a step's
-        // visits hold fewer lists than that, so it stops short and the
-        // next goes on.
-        let line: String = (0..102u8).map(|i| char::from(b'!' + i % 90)).collect();
+        // Some 290 distinct trigrams a row, every row alike, so lists'
+        // last blocks fill. A rewrite reads no number's mapping, so the
+        // visits never hold a step short: each slice is a step of 256
+        // lists, then one of the rest and the slice's parts.
+        let mut rng = Rng(11);
+        let line: String = (0..300)
+            .map(|_| char::from(b'!' + rng.below(94) as u8))
+            .collect();
         let distinct = model::trigrams(line.as_bytes()).unwrap().len();
-        assert!(distinct >= 80, "{distinct}");
+        let rest = distinct - MERGE_SLICE as usize;
+        assert!(rest > 0 && rest + 64 <= MERGE_SLICE as usize, "{distinct}");
         let base = w.cat.indexes()[DOC];
-        let mut short = 0;
-        for round in 0..3u64 {
-            let rows: Rows = (0..900u64)
-                .map(|i| row(1, round * 1000 + i, &line))
-                .collect();
-            put_rows(e, ex, w, &rows);
-            loop {
-                let s = state(e, ex, DOC);
-                if s.pending == 0 && !s.merging {
-                    break;
-                }
-                // Its rows fill the log: the writer checkpoints between.
-                e.checkpoint().unwrap();
-                let before = dump(e, base + COUNTS);
-                let o = merge(e, ex, w, DOC, MERGE_SLICE);
-                assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
-                let after = dump(e, base + COUNTS);
-                let n = changed(&before, &after);
-                if n > 0 && n < distinct && after.contains_key(&vec![]) {
-                    short += 1;
-                }
+        let rows: Rows = (0..900u64).map(|i| row(1, i, &line)).collect();
+        put_rows(e, ex, w, &rows);
+        let mut steps = 0;
+        loop {
+            let s = state(e, ex, DOC);
+            if s.pending == 0 && !s.merging {
+                break;
             }
+            // Its rows fill the log: the writer checkpoints between.
+            e.checkpoint().unwrap();
+            let before = dump(e, base + COUNTS);
+            let o = merge(e, ex, w, DOC, MERGE_SLICE);
+            assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+            let after = dump(e, base + COUNTS);
+            let n = changed(&before, &after);
+            let want = if after.contains_key(&vec![]) {
+                MERGE_SLICE as usize
+            } else {
+                rest
+            };
+            assert_eq!(n, want, "step {steps}");
+            steps += 1;
         }
-        assert!(short > 0);
+        assert_eq!(steps, 2 * 900usize.div_ceil(64));
         search(e, ex, w, "find", &[u(1), t(&line[10..30])]);
     });
 }
@@ -865,7 +876,7 @@ fn a_seeded_random_workload_of_writes_merges_and_searches() {
             let mut next = 0u64;
             let ts = terms();
             for _ in 0..260 {
-                match rng.below(12) {
+                match rng.below(13) {
                     0..=3 => {
                         let n = 1 + rng.below(40);
                         let rows: Rows = (0..n)
@@ -912,16 +923,27 @@ fn a_seeded_random_workload_of_writes_merges_and_searches() {
                     }
                     8 | 9 => {
                         // Maintenance as the writer runs it, merges
-                        // first, and some it would not yet.
+                        // first, and some it would not yet: a merge
+                        // with none due, a vacuum mid-slice.
                         let ii = if rng.below(3) == 0 { BD } else { DOC };
                         let slice = 1 + rng.below(u64::from(MERGE_SLICE)) as u32;
                         let s = state(e, ex, ii);
-                        let o = if s.needs_merge() || rng.below(3) == 0 {
+                        let first = s.needs_merge() && !(s.merging && rng.below(4) == 0);
+                        let o = if first || rng.below(3) == 0 {
                             merge(e, ex, w, ii, slice)
                         } else {
                             vacuum(e, ex, w, ii, slice)
                         };
                         assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+                    }
+                    12 => {
+                        // A row of a slice under way deleted.
+                        let ii = if rng.below(3) == 0 { BD } else { DOC };
+                        if let Some((a, id)) = slice_row(w, ii, &mut rng) {
+                            let del = if ii == BD { "del_bd" } else { "del" };
+                            w.both(e, ex, "r", &[(del, vec![u(a), u(id)])], &[])
+                                .unwrap();
+                        }
                     }
                     _ => {
                         let term = rng.pick(&ts).clone();
@@ -942,6 +964,21 @@ fn a_seeded_random_workload_of_writes_merges_and_searches() {
             search_all(e, ex, w, &[1, 2, 3]);
         });
     }
+}
+
+/// The key `(a, id)` of a live row in index `ii`'s slice under way.
+fn slice_row(w: &World<'_>, ii: usize, rng: &mut Rng) -> Option<(u64, u64)> {
+    let slice = w.m.st.slice[ii].as_ref()?;
+    let t = w.m.table_of(ii as u32) as usize;
+    let rows: Vec<(u64, u64)> = w.m.st.docs[ii]
+        .iter()
+        .filter(|(_, d)| slice.contains(&d.num))
+        .map(|(pk, _)| match &w.m.st.tables[t][pk][..2] {
+            [O::Uint(a), O::Uint(id)] => (*a, *id),
+            r => panic!("{r:?}"),
+        })
+        .collect();
+    (!rows.is_empty()).then(|| *rng.pick(&rows))
 }
 
 /// Run one vacuum step of index `ii` with `slice`: its outcome. No
@@ -1060,26 +1097,176 @@ fn delete_most(e: &mut Eng<'_>, ex: &mut Executor<'_>, w: &mut World<'_>, rows: 
     }
 }
 
+/// Index `ii`'s posting numbers whose row is gone, sorted, a number
+/// once a list.
+fn dead(e: &Eng<'_>, w: &World<'_>, ii: usize) -> Vec<u32> {
+    let live: BTreeSet<u32> = w.m.st.docs[ii].values().map(|d| d.num).collect();
+    let mut v: Vec<u32> = dump(e, w.cat.indexes()[ii] + POSTINGS)
+        .values()
+        .flat_map(|v| v.chunks(4).map(be32).collect::<Vec<_>>())
+        .filter(|n| !live.contains(n))
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+/// A pending row of 65,536 trigrams, 69 parts, deleted mid-slice, the
+/// merge's progress read: the delete spends its plan's visits exactly,
+/// and one fewer aborts `Budget`.
+#[test]
+fn a_widest_pending_delete_spends_its_planned_visits() {
+    tri_world(|db, e, ex, w| {
+        let set: Vec<u32> = (0..65_536u32).map(|i| i * 7 + 3).collect();
+        put_set(db, e, ex, w, (1, 1), b"the widest row", Some(set));
+        let parts = dump(e, w.cat.indexes()[BD] + PENDING).len();
+        assert_eq!(parts, 69);
+        merge(e, ex, w, BD, 1);
+        assert!(state(e, ex, BD).merging);
+        let st = w.st("del_bd");
+        let plan = ex.p.statement(st).unwrap().bounds;
+        let a = vec![u(1), u(1)];
+        ex.st.squeeze = Some(td_db_plan::Bounds {
+            visits: plan.visits - 1,
+            ..plan
+        });
+        let (o, _) = command(e, ex, "r", &[(st, &a, &[])]);
+        assert_eq!(o, Outcome::Aborted(Abort::Budget { call: 0 }));
+        ex.st.squeeze = None;
+        w.both(e, ex, "r", &[("del_bd", a)], &[]).unwrap();
+        assert_eq!(ex.st.seen.0, plan.visits);
+        // The one list merged holds its number.
+        assert_eq!(state(e, ex, BD).stale, 1);
+    });
+}
+
+/// A pending part of another shape refuses its row's delete, as it
+/// would a merge: bytes past whole trigrams, more than 960 trigrams,
+/// or an overflow part holding any.
+#[test]
+fn a_delete_refuses_a_pending_part_of_another_shape() {
+    tri_world(|db, e, ex, w| {
+        put_rows(e, ex, w, &[row(1, 1, "alpha"), row(1, 2, "bravo")]);
+        put_blob(db, e, ex, w, (1, 3), b"an overflow body", true);
+        let doc = w.cat.indexes()[DOC] + PENDING;
+        let bd = w.cat.indexes()[BD] + PENDING;
+        let dk: Vec<Vec<u8>> = dump(e, doc).into_keys().collect();
+        let bk: Vec<Vec<u8>> = dump(e, bd).into_keys().collect();
+        assert_eq!((dk.len(), bk.len()), (2, 1));
+        assert_eq!(bk[0].last(), Some(&0xFF));
+        let cases = [
+            (doc, &dk[0], vec![0u8; 5], "del", 1),
+            (doc, &dk[1], vec![0u8; 4 * 961], "del", 2),
+            (bd, &bk[0], vec![0u8; 4], "del_bd", 3),
+        ];
+        for (tree, key, value, del, id) in cases {
+            let ops = [Op::Put {
+                tree,
+                key,
+                value: &value,
+            }];
+            let planted = Ops {
+                ops: &ops,
+                blobs: &[],
+                result: &[],
+            };
+            let r = req(e, &planted);
+            let o = e.run_group(&[Request::Txn(r)]).unwrap().results()[0];
+            assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+            let a = [u(1), u(id)];
+            let (o, _) = command(e, ex, "r", &[(w.st(del), &a, &[])]);
+            let shape = td_db::error::Error::Invalid("a pending part of another shape");
+            assert_eq!(o, Outcome::Rejected(shape), "{del} {id}");
+            assert!(!e.failed());
+        }
+    });
+}
+
+#[test]
+fn a_merge_keeps_deleted_numbers_for_vacuum() {
+    tri_world(|_, e, ex, w| {
+        let mut rng = Rng(23);
+        let rows: Rows = (0..300u64).map(|i| (1, i, text(&mut rng))).collect();
+        put_rows(e, ex, w, &rows);
+        merge_all(e, ex, w, DOC, MERGE_SLICE);
+        let gone: Vec<(&str, Vec<MArg>)> = (0..300u64)
+            .step_by(3)
+            .map(|id| ("del", vec![u(1), u(id)]))
+            .collect();
+        for c in gone.chunks(64) {
+            w.both(e, ex, "r", c, &[]).unwrap();
+        }
+        let dead0 = dead(e, w, DOC);
+        assert!(!dead0.is_empty());
+        assert_eq!(state(e, ex, DOC).stale, dead0.len() as u32);
+        // More rows into the same lists: every rewrite keeps the
+        // deleted rows' numbers, counted stale still.
+        let more: Rows = (300..500u64).map(|i| (1, i, text(&mut rng))).collect();
+        put_rows(e, ex, w, &more);
+        merge_all(e, ex, w, DOC, 7);
+        assert_eq!(dead(e, w, DOC), dead0);
+        assert_eq!(state(e, ex, DOC).stale, dead0.len() as u32);
+        search_all(e, ex, w, &[1]);
+        // A slice under way, its first lists merged, " al" the least of
+        // them; rows of it deleted then: what the slice put in lists
+        // is counted stale, and no later list takes them.
+        let late: Rows = (500..564u64)
+            .map(|i| (1, i, format!("x alpha {}", WORDS[i as usize % 18])))
+            .collect();
+        put_rows(e, ex, w, &late);
+        merge(e, ex, w, DOC, 3);
+        merge(e, ex, w, DOC, 3);
+        assert!(state(e, ex, DOC).merging);
+        for id in [500u64, 531, 563] {
+            w.both(e, ex, "r", &[("del", vec![u(1), u(id)])], &[])
+                .unwrap();
+        }
+        let mid = dead(e, w, DOC);
+        assert!(
+            mid.len() >= dead0.len() + 3,
+            "{} of {}",
+            mid.len(),
+            dead0.len()
+        );
+        assert_eq!(state(e, ex, DOC).stale, mid.len() as u32);
+        search_all(e, ex, w, &[1]);
+        merge_all(e, ex, w, DOC, 5);
+        assert_eq!(dead(e, w, DOC), mid);
+        assert_eq!(state(e, ex, DOC).stale, mid.len() as u32);
+        search_all(e, ex, w, &[1]);
+        // A vacuum pass drops them all and their count with them.
+        vacuum_pass(e, ex, w, DOC, VACUUM_SLICE);
+        check_vacuumed(e, w, DOC);
+        assert!(dead(e, w, DOC).is_empty());
+        assert_eq!(state(e, ex, DOC).stale, 0);
+        search_all(e, ex, w, &[1]);
+    });
+}
+
 #[test]
 fn a_vacuum_drops_deleted_numbers_and_joins_blocks() {
     tri_world(|_, e, ex, w| {
         let rows = long_lists(e, ex, w);
         let base = w.cat.indexes()[DOC];
-        let before = dump(e, base + POSTINGS).len();
         let s = state(e, ex, DOC);
         assert!(!s.needs_vacuum() && s.stale == 0, "{s:?}");
         delete_most(e, ex, w, &rows, 5);
-        // Each merged row deleted counts its lists stale, exactly when
-        // none was deleted in a slice.
+        // Each merged row deleted counts its lists stale.
         let s = state(e, ex, DOC);
-        let live: BTreeSet<u32> = w.m.st.docs[DOC].values().map(|d| d.num).collect();
-        let gone = dump(e, base + POSTINGS)
-            .values()
-            .flat_map(|v| v.chunks(4).map(be32).collect::<Vec<_>>())
-            .filter(|n| !live.contains(n))
-            .count() as u32;
-        assert_eq!(s.stale, gone);
+        let gone = dead(e, w, DOC);
+        assert_eq!(s.stale, gone.len() as u32);
         assert!(s.needs_vacuum() && !s.needs_merge(), "{s:?}");
+        // Rows merged into the same lists after: their rewrites keep
+        // every stale number, so the vacuum stays due.
+        let more: Rows = (0..300u64)
+            .map(|i| (1, 5_000 + i, format!("common text {}", i % 97)))
+            .collect();
+        put_rows(e, ex, w, &more);
+        merge_all(e, ex, w, DOC, MERGE_SLICE);
+        let s = state(e, ex, DOC);
+        assert_eq!(dead(e, w, DOC), gone);
+        assert_eq!(s.stale, gone.len() as u32);
+        assert!(s.needs_vacuum() && !s.needs_merge(), "{s:?}");
+        let before = dump(e, base + POSTINGS).len();
         // Searches skip the stale numbers before the vacuum and after.
         for term in ["common", "text 5", "mon t", "alpha", "n text 16 al"] {
             search(e, ex, w, "find", &[u(1), t(term)]);

@@ -1474,7 +1474,7 @@ next call. Each call of a transaction with a deadline reads the clock
 for it; one without (`u64::MAX`: the writer's merge, vacuum and build
 steps, the admin's requests, a discarded group's members run again)
 reads it at none, since on some clock sources a read is a system call
-and a merge step makes some 65,000 calls.
+and a vacuum step makes some 65,000 calls.
 
 ### Outcomes
 
@@ -2067,7 +2067,7 @@ to refuse an N+1th, each child's delete counted the same way. A cascade
 that comes back to its own table, or nests past 4 deep, is refused. An
 update cannot `set` a column of the index it reads by, whose cursor
 would meet the moved rows again. A trigram index's row put is 72 tree
-operations and a get, its delete 72 and 72 visits; a `contains`
+operations and a get, its delete 72 and 73 visits; a `contains`
 search's visits its term's counts, its `scan` and its candidates'
 rows (section 14). Log
 bytes are a put's 11 and a delete's 7 beside key and value; a blob
@@ -2312,7 +2312,7 @@ progress and under the key `00` a vacuum pass's cursor.
   3 bytes, is one empty part 0. The threshold is a count, and every set
   below it encodes in bounded parts. A row written is at most 72 tree
   operations, the counter, the number mapped both ways and 69 pending
-  parts, and a get, the counter's; a row deleted 72 and 72 visits, which
+  parts, and a get, the counter's; a row deleted 72 and 73 visits, which
   planning counts (section 13).
 - An upload's set: while the active schema has a trigram index on a blob
   column, `BlobBegin` takes a buffer of the server's (section 10) and each
@@ -2346,15 +2346,22 @@ progress and under the key `00` a vacuum pass's cursor.
   inside the batch may still hold lower lists in the next. A part before a
   row's last holds 960 lists, more than a batch, so a row reads at most
   three parts and its cursor's end, four visits; a fourth part is an error.
-  It rewrites each list's last block once: its numbers still mapped (a get
-  each; a deleted row's are dropped), then the new ones, split in two past
-  960, the old key deleted if its first number changed, and the count put. A
-  list's worst case is 962 visits, 4 tree operations and 8,264 log bytes, so
-  a step stops at `slice` lists or at the first whose worst case the
-  engine's bounds no longer hold (65,536 visits less the catalog head's
-  get and 258 for reading the slice, four a row and its progress and
-  counter; 32,768 operations; 4 MiB less 64 KiB), and the next step goes
-  on. Once every list is done, steps
+  It rewrites each list's last block once: every number it holds, a deleted
+  row's included, then the new ones, split in two past 960, the old key
+  deleted if its first number changed, and the count put. It reads no
+  number's mapping: deleted rows' numbers are vacuum's to drop. A list's
+  worst case is 2 visits (its last block and its count), 4 tree operations
+  and 8,264 log bytes, so a whole step of 256 lists is some 770 visits
+  (64 more on a slice's first step, whose rows are found a cursor each,
+  and one a row finishing finds deleted), 1,026 operations and 2.0 MiB
+  of log, within the engine's bounds (65,536 visits less the catalog
+  head's get and 258 for reading the slice, four a row and its progress
+  and counter; 32,768 operations; 4 MiB less 64 KiB);
+  a step stops at `slice` lists, or short of the first whose worst case
+  those bounds no longer hold, which a full slice never meets, and the
+  next step goes on. What can stop it is the 256 storage reads: each list
+  descends the postings and counts trees, two leaves a list on a cold
+  cache. Once every list is done, steps
   delete the slice's pending parts, a part a unit, and take each row whose
   last part goes off the counter's pending. The progress (scope, the slice's
   bound, next list, rows finished, and each row's number and the part its
@@ -2362,22 +2369,32 @@ progress and under the key `00` a vacuum pass's cursor.
   alone (section 12). A step that aborts `Budget` on its 256 storage reads
   is run again smaller, the pages it read then cached. An overflow row
   merges into the overflow list, so it leaves pending like any other. Each
-  rewrite adds its new numbers to the counter's total and takes off what it
-  drops, from the stale count too.
+  rewrite adds its new numbers to the counter's total and drops none.
 - Counts: a list's count is the numbers its blocks hold, a deleted row's
-  included until a rewrite drops them, so it ranks a list by what reading it
+  included until a vacuum drops them, so it ranks a list by what reading it
   costs.
 - Delete removes the number mapping both ways and the row's pending parts,
-  taking it off pending if it had parts; if it had none a merge took it, and
-  the lists it was put in, kept beside its number, are added to the stale
-  count. Its posting numbers stay until a merge or vacuum rewrites their
-  block, and a candidate whose number no longer maps is skipped. A row
-  deleted in a slice under way is dropped by its lists' later rewrites and
-  has no parts left to finish; the lists already rewritten keep it
-  uncounted, so the stale count is at most the numbers whose row is gone,
-  and exact when no row was deleted mid-slice. Drops take off saturating.
-- Vacuum: a merge rewrites only a list's last block, so under deletes full
-  blocks would keep dead numbers for ever. When at least 960 numbers, and
+  taking it off pending if it had parts. Its posting numbers stay until a
+  vacuum drops them, and a candidate whose number no longer maps is
+  skipped. The stale count is exactly the posting numbers whose row is
+  gone: a delete adds each of its numbers postings hold, a vacuum takes off
+  each it drops, and a merge adds none, since a slice row still has its
+  parts and so is live. A row with no parts left was merged into all its
+  lists, as many as its mapping records beside its number (one, the
+  overflow list, for an overflow row; none for an empty set). A row with
+  parts left may be one of the slice under way: at its first part the
+  delete reads the merge's progress (a get). Until the slice's lists are
+  done the row's parts are all there, and it is in each of their lists
+  below the progress's next; once they are done it is in all its lists,
+  though finishing may have deleted some of its parts. A list the slice
+  reaches after the delete never takes the row, since a merge reads a
+  row's lists from the parts the delete removed. So the count is never
+  more than a whole pass drops, which leaves it at zero, and never less
+  but in a store written while merges dropped deleted numbers, which left
+  mid-slice deletes uncounted; its first whole pass with no write between
+  corrects it. Drops take off saturating.
+- Vacuum: a merge keeps every number, so only vacuum drops a deleted row's
+  numbers. When at least 960 numbers, and
   more than a quarter of the total, are counted stale, or a pass is under
   way (`TrigramState::needs_vacuum`), and no merge is needed, which goes
   first, the writer runs vacuum steps between client groups, each the
@@ -2400,7 +2417,13 @@ progress and under the key `00` a vacuum pass's cursor.
   no longer hold, some 67 blocks. A pass ends at the tree's end; it is due
   again only by the stale count. After a whole pass with no write between,
   no block holds a deleted row's number and no two blocks of a list side by
-  side are both under half full.
+  side are both under half full. Until then a search reads deleted rows'
+  numbers in every block, a list's last included: across the index they
+  are at most a quarter of what lists hold, or 959, before a pass is due,
+  but one scope's lists, a scope whose rows were mostly deleted, can hold
+  more. A dead number another list rules out costs its place in a block
+  read; one every list read holds is a candidate, a unit of `scan` and a
+  get that finds no mapping, and is never returned.
 - Query: a count is read for each distinct trigram of the term, at most 64
   spread evenly over its sorted set (a subset's rarest still give every row
   holding the term, so a long term stays within a query's storage reads),
@@ -4451,8 +4474,9 @@ answer.
   trigram postings are held to the model's sets (each document
   pending or merged, every number a slice took): blocks ascending, at
   most 960, keyed by their first, apart; each count its blocks'
-  numbers; each merged live row in each of its lists; no block a step
-  rewrote holds a deleted row's number; while a slice is under way its
+  numbers; each merged live row in each of its lists; a merge step
+  keeps every number each list held, a deleted row's included, adding
+  only past them; while a slice is under way its
   rows' parts go first to last and pending stays between; a search's
   rows, every page's, are candidates the model admits in ascending
   number, and its true matches (a text's bytes, a blob's set, an
@@ -4462,13 +4486,22 @@ answer.
   256 pending need no merge and 257 do; lists of three blocks sought
   through by a rare term; searches paged at a scan of 40 over
   postings, pending, overflow and deleted rows, mid-slice too; a step
-  stops short of the engine's visits; a search at its measured visits
+  over lists of full blocks rewrites its whole slice of 256 lists, so
+  a slice of rows of some 290 trigrams takes two; a search at its
+  measured visits
   answers and one under fails; rows of two and three parts, a run
   ending inside a batch older rows overflow, merged whole at slices
   1, 2, 7 and 256; a 6,000-byte term of some 5,000 distinct trigrams
   answers within its reads; the counter's total is the postings'
-  numbers and its stale at most those of deleted rows, exactly them
-  after deleting four rows in five; vacuuming then until none is due
+  numbers and its stale exactly those of deleted rows, after every
+  write and step, a slice's rows deleted mid-slice included; a
+  pending row of 69 parts deleted mid-slice spends its plan's visits
+  exactly and aborts `Budget` one under; a pending part of another
+  shape refuses its row's delete; merges
+  after deletes keep every deleted number and its count, a vacuum pass
+  then drops them all and the count to zero, and searches give the
+  model's rows before and after; after deleting four rows in five, and
+  merging more rows into the same lists, vacuuming until none is due
   leaves no deleted number and no two neighbours under half full,
   fewer blocks, and searches the model's; a vacuum step takes at most
   its slice of lists and stops short of the engine's visits; chains
@@ -4476,7 +4509,8 @@ answer.
   deleted, join at a whole slice of 256 with no step past its
   visits; four
   seeds of a random workload with merges and vacuums between writes,
-  ended by a whole pass;
+  vacuums mid-slice and deletes of a slice's rows among them, ended by
+  a whole pass;
   a call at its measured spending passes and one under any bound
   aborts `Budget`, a statement one byte
   under its measured arena cannot run, a `contains` with a residual
@@ -5227,7 +5261,11 @@ other `mta` medians were within 5% of the fourth run's. The recovery
 rows are the first of three runs of that group alone, 2026-12-07, on
 base `baabf5055` with replay grouping entries (section 7), on the same
 host and clock source, the file system 92% full; each printed 3 met, 0
-missed, and their full-ring figures agree within 7%.
+missed, and their full-ring figures agree within 7%. The load, merge
+step and receive rows are a sixth run, of the `mta` group alone,
+2026-12-07, on base `b34e2cd97` with merges leaving deleted rows'
+numbers to vacuum (section 14), on the same host and clock source, the
+file system 92% full; it printed 4 met, 0 missed.
 
 | Case | n | median | p99 | note |
 |---|---|---|---|---|
@@ -5249,9 +5287,9 @@ missed, and their full-ring figures agree within 7%.
 | recovery, scattered rows, 8 MiB | 1 | 325 ms | | 24.8 MiB/s; 3.80 s for 128 MiB, under 10 s: met |
 | recovery, clustered rows, 32 MiB | 1 | 540 ms | | 59.3 MiB/s; 1.94 s for 128 MiB, under 10 s: met |
 | recovery, large values, 32 MiB | 1 | 274 ms | | 118 MiB/s; 889 ms for 128 MiB, under 10 s: met |
-| mta: load, a transaction of 64 indexed rows | 516 | 1.12 s | 1.42 s | mean 1.01 s; 33,000 rows in 524 s, 15.9 ms a row (63/s); 15,340 `Busy` retries |
-| mta: trigram merge step | | 38.5 ms mean | | 431 steps in the settle after the load |
-| mta: receive a 75 KiB message | 300 | 46.5 ms | 65.5 ms | its Txn 35.8 ms, behind merge steps; the body's set indexed |
+| mta: load, a transaction of 64 indexed rows | 516 | 403 ms | 540 ms | mean 396 ms; 33,000 rows in 204 s, 6.20 ms a row (161/s); 9,907 `Busy` retries |
+| mta: trigram merge step | | 19.9 ms mean | | 275 steps in the settle after the load |
+| mta: receive a 75 KiB message | 300 | 20.4 ms | 51.8 ms | its Txn 10.3 ms (p99 41.6 ms), merge steps between; the body's set indexed |
 | mta: cached point query | 20000 | 25.8 µs | 35.9 µs | p99.9 57.2 µs |
 | mta: 128-row keyset page | 2000 | 106 µs | 159 µs | p99.9 196 µs |
 | mta: body read, 8 × 64 KiB | 500 | 815 µs | 1.02 ms | 614 MiB/s |
@@ -5341,32 +5379,49 @@ again.
 - Trigram merges bound indexed writes. An insert finding 1,024 rows
   pending is answered `Busy` (section 14's cap), and rows leave pending
   only as a slice of 64 finishes, so the load runs at the merges' rate:
-  33,000 rows of 48 random words (about 310 bytes) in 524 s, 63 a
-  second, a transaction of 64 taking 1.12 s at the median, nearly all
-  of it `Busy` retries, about one a merge step. A slice of such rows
-  holds some 4,750 distinct trigrams, about 30 steps; once lists' last
-  blocks fill, the 65,536 visits hold a step to about 140 lists at a
-  get per number each last block holds, some 60,000 gets. Measured
-  through the executor and engine without the socket, a step of the
-  load averaged 31.7 ms: 9.4 ms of device sync, 17.4 ms of those gets,
-  5 ms the rest, and 3 clock reads. A receive's transaction waits
-  behind a step: 36 ms instead of about 9 ms.
-- Clock: on `hpet` a read is a 1.35 µs system call. A merge step that
-  read it at each call would read it some 63,000 times, 87 ms on top of
-  its 31.7 ms, and load 17 rows a second, as a step of 135 ms once did;
-  a transaction without a deadline reads none (section 12). A client
-  transaction still reads it at each call: 644 reads, 0.9 ms, in a
-  64-row load transaction of 13.5 ms, fewer in a receive; with commits
-  bound by the sync that does not justify a later `Deadline` than its
-  next call.
-- What would load faster is a change to sections 14 and 16, not a
-  constant. Over the same probe's 12,288 rows, from 8,192 on: 67
-  rows a second as built; 156 with a merge that drops no deleted row's
-  number (leaving them to vacuum), whose steps then reach 256 lists;
-  93 with eight steps a group, one sync among them; 277 with both, the
-  writer then held 70 ms a group. Larger slices would carry more than
-  the 3.4 numbers a list's rewrite now adds, each rewrite logging its
-  whole last block.
+  33,000 rows of 48 random words (about 310 bytes) in 204 s, 161 a
+  second, a transaction of 64 taking 403 ms at the median, most of it
+  `Busy` retries, about one a merge step. A slice of such rows holds
+  some 4,750 distinct trigrams. A rewrite reads only its list's last
+  block and count, so every step reaches its whole slice of 256 lists,
+  some 19 steps a slice, each logging about 2 MiB of rewritten blocks.
+  Measured through the executor and engine without the socket, by a
+  probe loading 12,288 such rows with a step after each client
+  transaction (from 8,192 on, two runs), a step averaged 18.2 to 21.1
+  ms: 9.6 to 10.2 ms of device sync and 8.6 to 10.8 ms the rest, with
+  no storage read, the index cached. A rewrite that also read the
+  mapping of each number in its list's last block, to drop deleted
+  rows', averaged 29.9 to 31.3 ms there (9.4 ms of sync, 20 to 22 ms
+  the rest, some 60,000 gets) and loaded 65 to 68 rows a second against
+  128 to 153; in the bench, run the same day on the same host, 62 a
+  second, its steps 40.7 ms. A receive's transaction may wait behind a
+  step: 10.3 ms at the median and 41.6 ms at p99, against 36.2 and 56.4
+  ms there.
+- Vacuum under deletes. Deleting four rows in five of the probe's
+  12,288, 64 a transaction with a maintenance step after each, takes
+  120 vacuum steps of 27.7 to 31.4 ms each (9.1 to 9.8 ms of sync, the
+  rest some 64,000 mapping gets over 67 blocks), dropping 2.8 million
+  of the 3.5 million numbers postings held. The stale count matched a
+  census of postings exactly, 198,595 when the deletes ended and 59,179
+  after the pass: numbers in blocks the pass had read before their rows
+  went, under a quarter of the 767,568 left, so not yet due.
+- Clock: on `hpet` a read is a 1.35 µs system call. A vacuum step that
+  read it at each call would read it some 65,000 times, 88 ms beside
+  its 28 to 31 ms, as a merge step reading it 63,000 times once took
+  135 ms and loaded 17 rows a second; a transaction without a deadline
+  reads none (section 12). A client transaction still reads it at each
+  call: 644 reads, 0.9 ms, in a 64-row load transaction of 13.5 ms,
+  fewer in a receive; with commits bound by the sync that does not
+  justify a later `Deadline` than its next call.
+- What would load faster now is a change to section 16, not a
+  constant. Merges leaving deleted rows' numbers to vacuum are built
+  (section 14), at the cost of searches reading those numbers until a
+  pass. Each step is still its own group, so half its time is a device
+  sync: over the probe's rows, eight steps a group, one sync among
+  them, measured 93 rows a second with rewrites that read mappings and
+  277 with rewrites that do not, the writer then held 70 ms a group.
+  Larger slices would carry more than the 3.4 numbers a list's rewrite
+  now adds, each rewrite logging its whole last block.
 - 256 readers saturate the 16 executors. A query finding none free was
   answered `Busy` at once: in the fourth run 229,000 answered a second
   at a median of 0.81 ms (p99 2.5 ms) and 984,000 refused, 30%, the

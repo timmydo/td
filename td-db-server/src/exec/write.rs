@@ -5,7 +5,7 @@
 
 use super::access::Access;
 use super::lookup::{encode_key, sort_u32, trigram};
-use super::merge::{read_counter, Counter, OVERFLOW_PART};
+use super::merge::{read_counter, slice_next, Counter, LISTS_DONE, OVERFLOW_LIST, OVERFLOW_PART};
 use super::value::V;
 use super::BUSY_TRIGRAM;
 use super::{
@@ -1245,9 +1245,10 @@ impl Executor<'_> {
 
     /// Unindex the row image's document: its number's mappings, its
     /// pending parts and, if it had any, its place in the pending
-    /// count; if it had none, a merge took it, and its lists' numbers
-    /// are counted stale, for a merge or vacuum to drop (DESIGN.md
-    /// §14).
+    /// count. Every number of it postings hold is counted stale, for a
+    /// vacuum to drop (DESIGN.md §14): with no parts a merge took it
+    /// into all its lists; with parts, a slice under way may have put
+    /// it in some.
     pub(super) fn trigram_delete<A: Access>(
         &mut self,
         a: &mut A,
@@ -1300,19 +1301,55 @@ impl Executor<'_> {
             };
             a.open(pending, Direction::Forward, Start::Included(lo), hi)?
         };
+        let counts = ix.tree.saturating_add(4);
         let mut found = false;
+        // The numbers a slice under way has put in lists: every one once
+        // its lists are done, else its trigrams below the next list,
+        // whose parts are all still here. A later list never takes the
+        // row: a merge reads its lists from the parts this deletes.
+        let mut merged = 0u64;
+        let mut below: Option<u32> = None;
         let r = (|| loop {
             let got = a.next(&mut cur, &mut self.scr.ekey, &mut self.scr.part)?;
-            let Some((kl, _)) = got else {
+            let Some((kl, vl)) = got else {
                 return Ok(());
             };
-            found = true;
+            if !found {
+                found = true;
+                let scope = skey.get(..slen).ok_or_else(bad)?;
+                let n = u32::from_be_bytes(num);
+                match slice_next(a, counts, scope, n, &mut self.scr.evalue)? {
+                    Some(LISTS_DONE) => merged = u64::from(lists),
+                    t => below = t,
+                }
+            }
+            // Each part's shape as a merge reads it.
+            let part = *self.scr.ekey.get(kl.wrapping_sub(1)).ok_or_else(bad)?;
+            let v = self.scr.part.get(..vl).ok_or_else(bad)?;
+            let (c, rest) = v.as_chunks::<4>();
+            let over = part == OVERFLOW_PART;
+            let shaped = if over {
+                v.is_empty()
+            } else {
+                rest.is_empty() && c.len() <= PART_TRIGRAMS
+            };
+            if !shaped {
+                return Err(Fail::Invalid("a pending part of another shape"));
+            }
+            if let Some(t) = below {
+                let n = if over {
+                    usize::from(OVERFLOW_LIST < t)
+                } else {
+                    c.iter().filter(|x| u32::from_be_bytes(**x) < t).count()
+                };
+                merged += n as u64;
+            }
             self.put_entry(a, pending, kl, None)?;
         })();
         a.close(cur);
         r?;
-        // Still pending: one row fewer. Merged: its lists' numbers go
-        // stale, for a rewrite to drop.
+        // Still pending: one row fewer, and what a slice merged of it
+        // stale. Merged: its lists' numbers stale. Vacuum drops them.
         let c = read_counter(a, back, &mut self.scr.evalue)?;
         let less = if found {
             Counter {
@@ -1320,6 +1357,9 @@ impl Executor<'_> {
                     .pending
                     .checked_sub(1)
                     .ok_or(Fail::Invalid("a trigram counter short of its rows"))?,
+                stale: c
+                    .stale
+                    .saturating_add(u32::try_from(merged).unwrap_or(u32::MAX)),
                 ..c
             }
         } else {
