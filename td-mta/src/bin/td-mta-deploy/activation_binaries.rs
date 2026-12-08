@@ -7,6 +7,7 @@
 //! The server switched from stays for rollback; the Debian tree until
 //! `--retire-rollback` removes it after its window.
 use super::*;
+use crate::common::{child_in, fmt_in, owned_in, set_in};
 use crate::{
     common::{banner_minor, postgres_minor, store_basename, DEBIAN_LIBRARIES, DEBIAN_TOOLS},
     isolation::files::{self, Held, Setting},
@@ -140,13 +141,13 @@ pub(super) struct Closure {
     pub(super) live: u32,
 }
 
-fn entry(json: &Json) -> R<Entry> {
+fn entry(admission: &td_alloc::Alloc, json: &Json) -> R<Entry> {
     let basename = field(json, "basename")?;
     let hash = field(json, "nar_sha256")?;
     require(lower_hex(hash, 64), "invalid NAR digest")?;
     Ok(Entry {
-        basename: owned(basename)?,
-        nar_sha256: owned(hash)?,
+        basename: owned_in(admission, basename)?,
+        nar_sha256: owned_in(admission, hash)?,
     })
 }
 
@@ -170,7 +171,7 @@ impl Source {
             return Ok(Self::Debian);
         }
         let postgres = host.tool("postgres")?;
-        let admission = &host.admission;
+        let admission = host.admission();
         let bin = PathBuf::from(td_alloc::string_in(
             admission,
             parent(&postgres)?.to_str().ok_or("store path")?,
@@ -200,11 +201,8 @@ impl Source {
             admission,
             format_args!("{STORE}/{name}/bin"),
         )?);
-        let interpreter = loader::interpreter(
-            admission,
-            &crate::common::child_in(admission, &bin, "postgres")?,
-        )?
-        .ok_or("the td-built server names no loader")?;
+        let interpreter = loader::interpreter(admission, &child_in(admission, &bin, "postgres")?)?
+            .ok_or("the td-built server names no loader")?;
         let glibc = loader::store_name(&interpreter, "glibc-x86-64")?;
         Ok(Self::Td {
             bin,
@@ -215,18 +213,19 @@ impl Source {
         })
     }
 
-    pub(super) fn postgres(&self) -> R<PathBuf> {
+    pub(super) fn postgres(&self, admission: &td_alloc::Alloc) -> R<PathBuf> {
         match self {
-            Self::Debian => child(Path::new(DEBIAN_TOOLS), "postgres"),
-            Self::Td { bin, .. } => child(bin, "postgres"),
+            Self::Debian => child_in(admission, Path::new(DEBIAN_TOOLS), "postgres"),
+            Self::Td { bin, .. } => child_in(admission, bin, "postgres"),
         }
     }
 
     /// The tools the controller runs while this server serves.
-    fn tools(&self) -> R<Option<PathBuf>> {
+    fn tools(&self, admission: &td_alloc::Alloc) -> R<Option<PathBuf>> {
         match self {
             Self::Debian => Ok(None),
-            Self::Td { bin, .. } => Ok(Some(PathBuf::from(owned(
+            Self::Td { bin, .. } => Ok(Some(PathBuf::from(owned_in(
+                admission,
                 bin.to_str().ok_or("store path")?,
             )?))),
         }
@@ -245,23 +244,25 @@ impl Source {
 
     /// The drop-ins that select this server, which a switch away removes
     /// and its rollback puts back; none for the Debian server.
-    fn settings(&self, args: &[&str]) -> R<Vec<Setting>> {
+    fn settings(&self, admission: &td_alloc::Alloc, args: &[&str]) -> R<Vec<Setting>> {
         let mut settings = Vec::new();
         if let Self::Td { bin, .. } = self {
-            let postgres = child(bin, "postgres")?;
-            td_alloc::push(
+            let postgres = child_in(admission, bin, "postgres")?;
+            td_alloc::push_in(
+                admission,
                 &mut settings,
                 Setting {
-                    path: PathBuf::from(BINARIES_DROPIN),
-                    text: dropin_text(postgres.to_str().ok_or("store path")?, args)?,
+                    path: PathBuf::from(owned_in(admission, BINARIES_DROPIN)?),
+                    text: dropin_text(admission, postgres.to_str().ok_or("store path")?, args)?,
                     mode: 0o644,
                 },
             )?;
-            td_alloc::push(
+            td_alloc::push_in(
+                admission,
                 &mut settings,
                 Setting {
-                    path: PathBuf::from(BACKUP_DROPIN),
-                    text: backup_dropin_text(bin.to_str().ok_or("store path")?)?,
+                    path: PathBuf::from(owned_in(admission, BACKUP_DROPIN)?),
+                    text: backup_dropin_text(admission, bin.to_str().ok_or("store path")?)?,
                     mode: 0o644,
                 },
             )?;
@@ -294,11 +295,11 @@ pub(super) const COLLATION_VERSIONS: &str = "SELECT count(*) FROM pg_database \
      WHERE datcollversion IS DISTINCT FROM pg_database_collation_actual_version(oid)";
 
 impl Closure {
-    pub(super) fn from_job(job: &Json) -> R<Self> {
+    pub(super) fn from_job(admission: &td_alloc::Alloc, job: &Json) -> R<Self> {
         let Some([postgres, glibc]) = job.get("closure").and_then(Json::as_arr) else {
             return Err("the job must name the PostgreSQL output and td glibc".into());
         };
-        let (postgres, glibc) = (entry(postgres)?, entry(glibc)?);
+        let (postgres, glibc) = (entry(admission, postgres)?, entry(admission, glibc)?);
         let minor = postgres_minor(store_basename(&postgres.basename, "postgresql-x86-64")?)?;
         store_basename(&glibc.basename, "glibc-x86-64")?;
         let live = postgres_minor(field(job, "postgres_launcher_minor")?)?;
@@ -363,7 +364,11 @@ fn plain(arg: &str) -> bool {
 
 /// The arguments after argv[0] of the one command systemd runs for
 /// PostgreSQL, which must be `program` itself.
-pub(super) fn server_arguments<'a>(property: &'a Json, program: &str) -> R<Vec<&'a str>> {
+pub(super) fn server_arguments<'a>(
+    admission: &td_alloc::Alloc,
+    property: &'a Json,
+    program: &str,
+) -> R<Vec<&'a str>> {
     let Some([row]) = property.get("data").and_then(Json::as_arr) else {
         return Err("PostgreSQL must run exactly one command".into());
     };
@@ -389,34 +394,34 @@ pub(super) fn server_arguments<'a>(property: &'a Json, program: &str) -> R<Vec<&
     for arg in rest {
         let arg = arg.as_str().ok_or("unexpected ExecStartEx argument")?;
         require(plain(arg), "unexpected PostgreSQL argument")?;
-        td_alloc::push(&mut args, arg)?;
+        td_alloc::push_in(admission, &mut args, arg)?;
     }
     Ok(args)
 }
 
 /// The drop-in that runs `program` with `args` in place of the unit's own
 /// command, without the loader variables.
-pub(crate) fn dropin_text(program: &str, args: &[&str]) -> R<String> {
-    let mut text = owned(DROPIN_HEAD)?;
-    td_alloc::push_str(&mut text, program)?;
+pub(crate) fn dropin_text(admission: &td_alloc::Alloc, program: &str, args: &[&str]) -> R<String> {
+    let mut text = owned_in(admission, DROPIN_HEAD)?;
+    td_alloc::push_str_in(admission, &mut text, program)?;
     for arg in args {
         require(plain(arg), "unexpected PostgreSQL argument")?;
-        td_alloc::push_str(&mut text, " ")?;
-        td_alloc::push_str(&mut text, arg)?;
+        td_alloc::push_str_in(admission, &mut text, " ")?;
+        td_alloc::push_str_in(admission, &mut text, arg)?;
     }
-    td_alloc::push_str(&mut text, "\n")?;
-    td_alloc::push_str(&mut text, UNSET)?;
+    td_alloc::push_str_in(admission, &mut text, "\n")?;
+    td_alloc::push_str_in(admission, &mut text, UNSET)?;
     Ok(text)
 }
 
 /// The backup job's drop-in: td's tools first and alone on `PATH`, and no
 /// library path of the Debian tree overriding their run path.
-pub(super) fn backup_dropin_text(bin: &str) -> R<String> {
+pub(super) fn backup_dropin_text(admission: &td_alloc::Alloc, bin: &str) -> R<String> {
     require(plain(bin), "unexpected PostgreSQL tools directory")?;
-    let mut text = owned("[Service]\nEnvironment=PATH=")?;
-    td_alloc::push_str(&mut text, bin)?;
-    td_alloc::push_str(&mut text, "\n")?;
-    td_alloc::push_str(&mut text, UNSET)?;
+    let mut text = owned_in(admission, "[Service]\nEnvironment=PATH=")?;
+    td_alloc::push_str_in(admission, &mut text, bin)?;
+    td_alloc::push_str_in(admission, &mut text, "\n")?;
+    td_alloc::push_str_in(admission, &mut text, UNSET)?;
     Ok(text)
 }
 
@@ -539,12 +544,12 @@ pub(super) fn database_gates(row: &str, trial: bool) -> R<()> {
 
 /// The lz4-compressed columns `LZ4_SCAN` names; none if it printed
 /// `scanned`.
-pub(super) fn lz4_values(output: &str) -> R<Vec<&str>> {
+pub(super) fn lz4_values<'a>(admission: &td_alloc::Alloc, output: &'a str) -> R<Vec<&'a str>> {
     let mut found = Vec::new();
     if output != "scanned" {
         for line in output.lines() {
             require(line.contains('.'), "gate 2: unexpected lz4 scan output")?;
-            td_alloc::push(&mut found, line)?;
+            td_alloc::push_in(admission, &mut found, line)?;
         }
         require(!found.is_empty(), "gate 2: unexpected lz4 scan output")?;
     }
@@ -591,14 +596,19 @@ const LIVE_CHANGED: &str = "the live PostgreSQL is not the server and release th
 const LIVE_CHANGED_BACK: &str = "the live PostgreSQL is not the server and release the launcher read: run td-mta/deploy --postgres-binaries --to-debian again";
 
 /// A minor-release note's count, which must be zero.
-pub(super) fn concerned(release: u32, note: &Note, count: &str) -> R<()> {
+pub(super) fn concerned(
+    admission: &td_alloc::Alloc,
+    release: u32,
+    note: &Note,
+    count: &str,
+) -> R<()> {
     if count == "0" {
         return Ok(());
     }
     count
         .parse::<u64>()
         .map_err(|_| "unexpected minor-release check result")?;
-    Err(fmt(format_args!(
+    Err(fmt_in(admission, format_args!(
         "PostgreSQL 17.{release} note {}: the cluster holds what it concerns, which the switch does not repair; stay on the live server",
         note.id
     ))?
@@ -617,21 +627,27 @@ pub(super) fn last_count(output: &str) -> R<u64> {
 
 /// What the receipt records of each minor-release note: `verified`,
 /// `exempt` with its reason, or the GIN rebuild.
-fn note_record(release: u32, note: &Note) -> R<Json> {
+fn note_record(admission: &td_alloc::Alloc, release: u32, note: &Note) -> R<Json> {
     let mut row = Json::Obj(Vec::new());
-    set(
+    set_in(
+        admission,
         &mut row,
         "release",
-        Json::Str(fmt(format_args!("17.{release}"))?),
+        Json::Str(fmt_in(admission, format_args!("17.{release}"))?),
     )?;
-    set(&mut row, "id", Json::Str(owned(note.id)?))?;
+    set_in(
+        admission,
+        &mut row,
+        "id",
+        Json::Str(owned_in(admission, note.id)?),
+    )?;
     let result = match note.check {
-        Check::Database(_) | Check::Cluster(_) => owned("verified")?,
+        Check::Database(_) | Check::Cluster(_) => owned_in(admission, "verified")?,
         // Production's rebuild is the event "rebuilt GIN indexes".
-        Check::ReindexGin => owned("GIN rebuild rehearsed")?,
-        Check::Exempt(reason) => fmt(format_args!("exempt: {reason}"))?,
+        Check::ReindexGin => owned_in(admission, "GIN rebuild rehearsed")?,
+        Check::Exempt(reason) => fmt_in(admission, format_args!("exempt: {reason}"))?,
     };
-    set(&mut row, "result", Json::Str(result))?;
+    set_in(admission, &mut row, "result", Json::Str(result))?;
     Ok(row)
 }
 
@@ -685,7 +701,7 @@ pub(super) fn foreign_code<'a>(maps: &'a str, basenames: &[&str]) -> Option<&'a 
 /// The store paths of the selected td-built tools, the PostgreSQL output
 /// and the td glibc its server loads, for the bootstrap archive.
 pub(crate) fn selected_store(host: &Host) -> R<[PathBuf; 2]> {
-    let admission = &host.admission;
+    let admission = host.admission();
     let postgres = host.tool("postgres")?;
     let output = parent(parent(&postgres)?)?;
     let server = loader::store_root(
@@ -808,6 +824,7 @@ const DROPINS: &[&str] = &[BINARIES_DROPIN, BACKUP_DROPIN];
 
 impl Deployment<'_> {
     pub(super) fn postgres_binaries(&mut self) -> R<()> {
+        let admission = self.host.admission();
         require(
             !Path::new(FENCE).try_exists()?,
             "unfinished deployment fence: run td-mta/deploy --recover",
@@ -816,12 +833,12 @@ impl Deployment<'_> {
             self.previous == self.candidate && fs::canonicalize(ACTIVE)? == self.previous,
             "the PostgreSQL binary switch keeps the live release",
         )?;
-        let closure = Closure::from_job(&self.record)?;
+        let closure = Closure::from_job(admission, &self.record)?;
         self.check_source()?;
         self.socket_preflight()?;
         self.host_settings()?;
         if !self.host.debian_tools()
-            && self.host.tool("postgres")? == closure.postgres(&self.host.admission)?
+            && self.host.tool("postgres")? == closure.postgres(admission)?
         {
             loader::check_loading(self.host, &closure)?;
             self.td_process(self.pid(PG)?, &closure)?;
@@ -839,11 +856,12 @@ impl Deployment<'_> {
             self.journal_identity()?;
             self.config(&self.previous, &[], self.isolated)?;
             self.healthy(&self.previous)?;
-            self.probes.probe("smtp")?;
-            self.probes.probe("jmap")?;
+            self.probes.probe(self.host.admission(), "smtp")?;
+            self.probes.probe(self.host.admission(), "jmap")?;
             // A host switched before the time was recorded starts its
             // Debian tree's window now.
             super::retire::start_window(
+                admission,
                 Path::new(super::retire::SWITCHED),
                 Path::new(crate::common::DEBIAN_POSTGRES),
                 super::retire::now_secs()?,
@@ -870,7 +888,7 @@ impl Deployment<'_> {
         } else {
             0
         };
-        let unpack = store::unpacked(&self.work, &closure)?;
+        let unpack = store::unpacked(admission, &self.work, &closure)?;
         self.free_space(
             space::Job::Switch,
             space::Sizes {
@@ -890,8 +908,12 @@ impl Deployment<'_> {
 
     // Gate 6: the live server is the one selected, and its release.
     fn live_server(&mut self, source: &Source) -> R<u32> {
-        let program = source.postgres()?;
-        let exe = fs::canonicalize(fmt(format_args!("/proc/{}/exe", self.pid(PG)?))?)?;
+        let admission = self.host.admission();
+        let program = source.postgres(admission)?;
+        let exe = fs::canonicalize(fmt_in(
+            admission,
+            format_args!("/proc/{}/exe", self.pid(PG)?),
+        )?)?;
         require(
             program.try_exists()? && exe == fs::canonicalize(&program)?,
             "the live server is not the selected PostgreSQL",
@@ -901,16 +923,13 @@ impl Deployment<'_> {
             self.td_code(self.pid(PG)?, &[server, glibc])?;
         }
         let minor = banner_minor(&self.host.out(self.host.cmd(&program).arg("--version"))?)?;
-        set(
-            &mut self.record,
-            "postgres_source",
-            Json::Str(owned(source.name())?),
-        )?;
-        set(
-            &mut self.record,
-            "postgres_source_minor",
-            Json::from(u64::from(minor)),
-        )?;
+        self.retain([
+            (
+                "postgres_source",
+                Json::Str(owned_in(admission, source.name())?),
+            ),
+            ("postgres_source_minor", integer(admission, minor)?),
+        ])?;
         Ok(minor)
     }
 
@@ -919,16 +938,17 @@ impl Deployment<'_> {
     /// A switch made before the backup followed the server has none for
     /// the backup job.
     fn source_settings(&self, source: &Source) -> R<Vec<Setting>> {
+        let admission = self.host.admission();
         let property = crate::readiness::exec_start(self.host, PG_BUS)?;
-        let program = source.postgres()?;
-        let args = server_arguments(&property, program.to_str().ok_or("server path")?)?;
+        let program = source.postgres(admission)?;
+        let args = server_arguments(admission, &property, program.to_str().ok_or("server path")?)?;
         let mut settings = Vec::new();
-        for setting in source.settings(&args)? {
+        for setting in source.settings(admission, &args)? {
             match files::held(&setting)? {
-                Held::This => td_alloc::push(&mut settings, setting)?,
+                Held::This => td_alloc::push_in(admission, &mut settings, setting)?,
                 Held::Absent if setting.path == Path::new(BACKUP_DROPIN) => (),
                 _ => {
-                    return Err(fmt(format_args!(
+                    return Err(fmt_in(admission, format_args!(
                         "{} is not what this controller writes for the live td-built server: inspect it",
                         setting.path.display()
                     ))?
@@ -940,6 +960,7 @@ impl Deployment<'_> {
     }
 
     fn binaries_cutover(&mut self, closure: &Closure, switch: &mut Switch) -> R<()> {
+        let admission = self.host.admission();
         let setting = self.binaries_dropin(closure, &switch.source)?;
         let backup = self.backup_dropin(
             closure,
@@ -947,22 +968,17 @@ impl Deployment<'_> {
         )?;
         self.event("installing the td-built PostgreSQL closure")?;
         let placed = store::install(self.host, &self.work, closure)?;
-        set(&mut self.record, "postgres_store", placed)?;
-        let bin = closure.bin(&self.host.admission)?;
+        set_in(admission, &mut self.record, "postgres_store", placed)?;
+        let bin = closure.bin(admission)?;
         for program in PROGRAMS {
-            files::trusted_binary(
-                &self.host.admission,
-                &crate::common::child_in(&self.host.admission, &bin, program)?,
-            )?;
+            files::trusted_binary(admission, &child_in(admission, &bin, program)?)?;
         }
         loader::check_loading(self.host, closure)?;
         // From here the controller's own PostgreSQL clients are td's.
         self.host.select_tools(Some(bin));
-        let banner = self.host.out(
-            self.host
-                .cmd(closure.postgres(&self.host.admission)?)
-                .arg("--version"),
-        )?;
+        let banner = self
+            .host
+            .out(self.host.cmd(closure.postgres(admission)?).arg("--version"))?;
         require(
             banner_minor(&banner)? == closure.minor,
             "the td-built server reports another release",
@@ -1014,7 +1030,7 @@ impl Deployment<'_> {
         // Each path holds the source's setting or the new one, never none.
         for new in switch.dropin.iter().chain(&switch.backup) {
             match switch.previous_at(&new.path) {
-                Some(previous) => files::replace(&self.host.admission, previous, new)?,
+                Some(previous) => files::replace(admission, previous, new)?,
                 None => files::install(self.host, std::slice::from_ref(new))?,
             }
         }
@@ -1027,7 +1043,7 @@ impl Deployment<'_> {
         self.host
             .run(self.host.cmd("systemctl").args(["start", PG]))?;
         self.wait(25, "td-built PostgreSQL startup", || self.ready_db(&[]))?;
-        check_socket(Path::new(SOCKET_DIR), uid, gid, 0)?;
+        check_socket(admission, Path::new(SOCKET_DIR), uid, gid, 0)?;
         self.check_source()?;
         self.td_process(self.pid(PG)?, closure)?;
         require(
@@ -1059,6 +1075,7 @@ impl Deployment<'_> {
         require(self.active_timers()? == self.timers, "timer set changed")?;
         // This verified closure starts the Debian tree's window.
         super::retire::start_window(
+            admission,
             Path::new(super::retire::SWITCHED),
             Path::new(crate::common::DEBIAN_POSTGRES),
             super::retire::now_secs()?,
@@ -1072,6 +1089,7 @@ impl Deployment<'_> {
     /// fenced like the switch. Minor releases of 17 share the data format,
     /// so the Debian release may be older; the table must list it.
     pub(super) fn postgres_to_debian(&mut self) -> R<()> {
+        let admission = self.host.admission();
         require(
             !Path::new(FENCE).try_exists()?,
             "unfinished deployment fence: run td-mta/deploy --recover",
@@ -1080,18 +1098,18 @@ impl Deployment<'_> {
             self.previous == self.candidate && fs::canonicalize(ACTIVE)? == self.previous,
             "the return to the Debian PostgreSQL keeps the live release",
         )?;
-        let debian = child(Path::new(DEBIAN_TOOLS), "postgres")?;
+        let debian = child_in(admission, Path::new(DEBIAN_TOOLS), "postgres")?;
         require(
             debian.try_exists()?,
             "the retained Debian PostgreSQL tree is gone: the server can only move between td closures",
         )?;
         let (target, live, launcher) = to_debian_job(&self.record)?;
-        let launcher = owned(launcher)?;
+        let launcher = owned_in(admission, launcher)?;
         // What the scheduled backup and the controller run from the tree.
         for program in PROGRAMS {
             files::trusted_binary(
-                &self.host.admission,
-                &crate::common::child_in(&self.host.admission, Path::new(DEBIAN_TOOLS), program)?,
+                admission,
+                &child_in(admission, Path::new(DEBIAN_TOOLS), program)?,
             )?;
         }
         let banner = self.host.out(
@@ -1143,6 +1161,7 @@ impl Deployment<'_> {
     }
 
     fn debian_cutover(&mut self, target: u32, switch: &mut Switch) -> R<()> {
+        let admission = self.host.admission();
         let uid = fs::metadata(PGDATA)?.uid();
         let gid = isolation::db_group(self.host)?;
         self.prepare_fence(true, false)?;
@@ -1156,7 +1175,7 @@ impl Deployment<'_> {
             self.control_state(Path::new(PGDATA))? == "shut down",
             "clean PostgreSQL shutdown",
         )?;
-        files::rollback(&self.host.admission, &switch.previous)?;
+        files::rollback(admission, &switch.previous)?;
         require(
             !Path::new(BINARIES_DROPIN).try_exists()? && !Path::new(BACKUP_DROPIN).try_exists()?,
             "PostgreSQL binaries drop-in remains",
@@ -1168,9 +1187,9 @@ impl Deployment<'_> {
         self.host
             .run(self.host.cmd("systemctl").arg("daemon-reload"))?;
         // The unit's own command and the backup job's own tools again.
-        let debian = child(Path::new(DEBIAN_TOOLS), "postgres")?;
+        let debian = child_in(admission, Path::new(DEBIAN_TOOLS), "postgres")?;
         let property = crate::readiness::exec_start(self.host, PG_BUS)?;
-        server_arguments(&property, debian.to_str().ok_or("Debian path")?)?;
+        server_arguments(admission, &property, debian.to_str().ok_or("Debian path")?)?;
         require(
             !self.show_backup("Environment")?.contains(STORE),
             "the scheduled backup still names td's PostgreSQL tools",
@@ -1179,11 +1198,13 @@ impl Deployment<'_> {
         self.host
             .run(self.host.cmd("systemctl").args(["start", PG]))?;
         self.wait(25, "Debian PostgreSQL startup", || self.ready_db(&[]))?;
-        check_socket(Path::new(SOCKET_DIR), uid, gid, 0)?;
+        check_socket(admission, Path::new(SOCKET_DIR), uid, gid, 0)?;
         self.check_source()?;
         require(
-            fs::canonicalize(fmt(format_args!("/proc/{}/exe", self.pid(PG)?))?)?
-                == fs::canonicalize(&debian)?,
+            fs::canonicalize(fmt_in(
+                admission,
+                format_args!("/proc/{}/exe", self.pid(PG)?),
+            )?)? == fs::canonicalize(&debian)?,
             "PostgreSQL does not run the Debian server",
         )?;
         require(
@@ -1203,7 +1224,11 @@ impl Deployment<'_> {
         )?;
         for role in ["owner", "marker"] {
             database_gates(&self.sql(role, DATABASE_GATES, &[], false)?, true).map_err(|e| {
-                fmt(format_args!("on the returned Debian server: {e}")).map_or(e, Into::into)
+                fmt_in(
+                    admission,
+                    format_args!("on the returned Debian server: {e}"),
+                )
+                .map_or(e, Into::into)
             })?;
         }
         trigram(&self.sql("owner", TRIGRAM, &[], true)?)?;
@@ -1228,7 +1253,12 @@ impl Deployment<'_> {
         // The minor-release notes about the cluster as a whole.
         for (release, note) in closure.notes()? {
             if let Check::Cluster(count) = note.check {
-                concerned(release, note, &self.sql("owner", count, &[], false)?)?;
+                concerned(
+                    self.host.admission(),
+                    release,
+                    note,
+                    &self.sql("owner", count, &[], false)?,
+                )?;
             }
         }
         Ok(())
@@ -1249,7 +1279,7 @@ impl Deployment<'_> {
                 true,
             )
             .map_err(|e| {
-                fmt(format_args!(
+                fmt_in(self.host.admission(), format_args!(
                     "the GIN rebuild failed (its limit: {GIN_LIMIT} seconds or the writer window): {e}"
                 ))
                 .map_or_else(|_| e, Into::into)
@@ -1262,18 +1292,19 @@ impl Deployment<'_> {
     /// superuser repeats the data gates on every database and scans every
     /// stored value for lz4.
     fn rehearse_binaries(&mut self, closure: &Closure) -> R<()> {
+        let admission = self.host.admission();
         let (conf, _) = read_file(
-            &self.host.admission,
-            &crate::common::child_in(&self.host.admission, Path::new(MAIL), "postgresql.conf")?,
+            admission,
+            &child_in(admission, Path::new(MAIL), "postgresql.conf")?,
             CONF_LIMIT,
         )?;
-        let (hba, _) = read_file(&self.host.admission, &self.hba_file()?, CONF_LIMIT)?;
-        let mut trial_hba = owned(TRIAL_ADMIN)?;
-        td_alloc::push_str(&mut trial_hba, std::str::from_utf8(&hba)?)?;
-        let postgres = closure.postgres(&self.host.admission)?;
+        let (hba, _) = read_file(admission, &self.hba_file()?, CONF_LIMIT)?;
+        let mut trial_hba = owned_in(admission, TRIAL_ADMIN)?;
+        td_alloc::push_str_in(admission, &mut trial_hba, std::str::from_utf8(&hba)?)?;
+        let postgres = closure.postgres(admission)?;
         self.rehearsal(|d, copy| {
             require(
-                d.control_field(&child(&copy.work, "base")?, "Database system identifier")?
+                d.control_field(&child_in(admission, &copy.work, "base")?, "Database system identifier")?
                     == SYSTEM,
                 "td's pg_controldata on the copy",
             )?;
@@ -1302,7 +1333,7 @@ impl Deployment<'_> {
                 database_gates(&copy.superuser(host, name, DATABASE_GATES, short)?, true)?;
                 for (release, note) in closure.notes()? {
                     if let Check::Database(count) = note.check {
-                        concerned(release, note, &copy.superuser(host, name, count, short)?)?;
+                        concerned(admission, release, note, &copy.superuser(host, name, count, short)?)?;
                     }
                 }
                 if gin && name == "td_mta" {
@@ -1317,45 +1348,41 @@ impl Deployment<'_> {
                     )?;
                 }
                 let scan = copy.superuser(host, name, LZ4_SCAN, Duration::from_secs(3600))?;
-                let found = lz4_values(&scan)?;
+                let found = lz4_values(admission, &scan)?;
                 if !found.is_empty() {
                     let mut values = Vec::new();
                     let mut message =
-                        fmt(format_args!("gate 2: lz4-compressed values in {name}:"))?;
+                        fmt_in(admission, format_args!("gate 2: lz4-compressed values in {name}:"))?;
                     for column in &found {
-                        td_alloc::push(&mut values, Json::Str(owned(column)?))?;
-                        td_alloc::push_str(&mut message, " ")?;
-                        td_alloc::push_str(&mut message, column)?;
+                        td_alloc::push_in(admission, &mut values, Json::Str(owned_in(admission, column)?))?;
+                        td_alloc::push_str_in(admission, &mut message, " ")?;
+                        td_alloc::push_str_in(admission, &mut message, column)?;
                     }
                     let mut row = Json::Obj(Vec::new());
-                    set(&mut row, "database", Json::Str(owned(name)?))?;
-                    set(&mut row, "columns", Json::Arr(values))?;
-                    set(&mut d.record, "postgres_lz4_values", row)?;
+                    set_in(admission, &mut row, "database", Json::Str(owned_in(admission, name)?))?;
+                    set_in(admission, &mut row, "columns", Json::Arr(values))?;
+                    set_in(admission, &mut d.record, "postgres_lz4_values", row)?;
                     return Err(message.into());
                 }
             }
             let mut notes = Vec::new();
             for (release, note) in closure.notes()? {
-                td_alloc::push(&mut notes, note_record(release, note)?)?;
+                td_alloc::push_in(admission, &mut notes, note_record(admission, release, note)?)?;
             }
-            set(&mut d.record, "postgres_minor_notes", Json::Arr(notes))?;
+            let notes = ("postgres_minor_notes", Json::Arr(notes));
             if let Some((count, seconds)) = rebuilt {
-                set(&mut d.record, "postgres_gin_indexes", Json::from(count))?;
-                set(
-                    &mut d.record,
-                    "postgres_gin_rebuild_trial_ms",
-                    Json::from((seconds * 1000.0).round()),
-                )?;
+                d.retain([notes, ("postgres_gin_indexes", integer(admission,count)?), ("postgres_gin_rebuild_trial_ms",timestamp(admission,(seconds * 1000.0).round())?)])?;
                 // The production rebuild runs inside the writer window.
                 let (needed, suggested) = gin_window(seconds);
                 if d.budget.as_secs() < needed {
-                    return Err(fmt(format_args!(
+                    return Err(fmt_in(admission, format_args!(
                         "the GIN rebuild needs a longer writer window: run td-mta/deploy --postgres-binaries --window-seconds {suggested}"
                     ))?
                     .into());
                 }
             } else {
                 require(!gin, "the mail database was not rehearsed")?;
+                d.retain([notes])?;
             }
             trigram(&d.sql("owner", TRIGRAM, &ns, true)?)?;
             d.dump_schema(&ns)
@@ -1382,9 +1409,10 @@ impl Deployment<'_> {
     /// The PostgreSQL server `pid` is td's, maps code only from the closure
     /// and runs without loader variables.
     fn td_process(&self, pid: u32, closure: &Closure) -> R<()> {
+        let admission = self.host.admission();
         require(
-            fs::canonicalize(fmt(format_args!("/proc/{pid}/exe"))?)?
-                == fs::canonicalize(closure.postgres(&self.host.admission)?)?,
+            fs::canonicalize(fmt_in(admission, format_args!("/proc/{pid}/exe"))?)?
+                == fs::canonicalize(closure.postgres(admission)?)?,
             "PostgreSQL does not run the td-built server",
         )?;
         self.td_code(pid, &closure.basenames())
@@ -1393,13 +1421,22 @@ impl Deployment<'_> {
     /// The process `pid` maps code only from `basenames` and runs without
     /// loader variables.
     fn td_code(&self, pid: u32, basenames: &[&str]) -> R<()> {
-        let maps =
-            td_fs::read_bounded(Path::new(&fmt(format_args!("/proc/{pid}/maps"))?), 1 << 22)?;
+        let admission = self.host.admission();
+        let maps = read_bytes(
+            admission,
+            File::open(fmt_in(admission, format_args!("/proc/{pid}/maps"))?)?,
+            1 << 22,
+        )?;
         if let Some(path) = foreign_code(std::str::from_utf8(&maps)?, basenames) {
-            return Err(fmt(format_args!("td-built PostgreSQL maps code from {path}"))?.into());
+            return Err(fmt_in(
+                admission,
+                format_args!("td-built PostgreSQL maps code from {path}"),
+            )?
+            .into());
         }
-        let environ = td_fs::read_bounded(
-            Path::new(&fmt(format_args!("/proc/{pid}/environ"))?),
+        let environ = read_bytes(
+            admission,
+            File::open(fmt_in(admission, format_args!("/proc/{pid}/environ"))?)?,
             1 << 20,
         )?;
         require(
@@ -1413,6 +1450,7 @@ impl Deployment<'_> {
     /// The drop-in that runs the td-built server with the arguments the unit
     /// gives the source.
     fn binaries_dropin(&self, closure: &Closure, source: &Source) -> R<Setting> {
+        let admission = self.host.admission();
         let mut show = self.host.cmd("systemctl");
         show.args(["show", PG]);
         for property in UNIT_PROPERTIES {
@@ -1420,12 +1458,12 @@ impl Deployment<'_> {
         }
         unit_state(&self.host.out(&mut show)?)?;
         let property = crate::readiness::exec_start(self.host, PG_BUS)?;
-        let source = source.postgres()?;
-        let args = server_arguments(&property, source.to_str().ok_or("server path")?)?;
-        let program = closure.postgres(&self.host.admission)?;
+        let source = source.postgres(admission)?;
+        let args = server_arguments(admission, &property, source.to_str().ok_or("server path")?)?;
+        let program = closure.postgres(admission)?;
         Ok(Setting {
-            path: PathBuf::from(BINARIES_DROPIN),
-            text: dropin_text(program.to_str().ok_or("store path")?, &args)?,
+            path: PathBuf::from(owned_in(admission, BINARIES_DROPIN)?),
+            text: dropin_text(admission, program.to_str().ok_or("store path")?, &args)?,
             mode: 0o644,
         })
     }
@@ -1433,6 +1471,7 @@ impl Deployment<'_> {
     /// The backup job's drop-in; the job must exist. Where the source has
     /// none, one an interrupted run left is adopted when it says the same.
     fn backup_dropin(&self, closure: &Closure, adopt: bool) -> R<Setting> {
+        let admission = self.host.admission();
         let state = self.host.out(self.host.cmd("systemctl").args([
             "show",
             BACKUP,
@@ -1445,10 +1484,10 @@ impl Deployment<'_> {
             "the scheduled backup job td-mta-maint-backup.service is not installed",
         )?;
         self.no_environment_file()?;
-        let bin = closure.bin(&self.host.admission)?;
+        let bin = closure.bin(admission)?;
         let setting = Setting {
-            path: PathBuf::from(BACKUP_DROPIN),
-            text: backup_dropin_text(bin.to_str().ok_or("store path")?)?,
+            path: PathBuf::from(owned_in(admission, BACKUP_DROPIN)?),
+            text: backup_dropin_text(admission, bin.to_str().ok_or("store path")?)?,
             mode: 0o644,
         };
         if adopt {
@@ -1461,7 +1500,7 @@ impl Deployment<'_> {
     fn backup_adoptable(&self, setting: &Setting) -> R<()> {
         match files::present(setting) {
             Ok(_) => Ok(()),
-            Err(e) => Err(fmt(format_args!(
+            Err(e) => Err(fmt_in(self.host.admission(), format_args!(
                 "td-mta-maint-backup.service.d/91-td-mta-binaries.conf is not what this switch writes: {e}"
             ))?
             .into()),
@@ -1510,7 +1549,7 @@ impl Deployment<'_> {
     fn check_backup(&self, closure: &Closure) -> R<()> {
         let show = |property| self.show_backup(property);
         self.no_environment_file()?;
-        let bin = closure.bin(&self.host.admission)?;
+        let bin = closure.bin(self.host.admission())?;
         backup_environment(
             &show("Environment")?,
             &show("UnsetEnvironment")?,
@@ -1520,11 +1559,16 @@ impl Deployment<'_> {
 
     // systemd's reloaded unit runs exactly what the drop-in says.
     fn check_unit(&self, closure: &Closure, text: &str) -> R<()> {
+        let admission = self.host.admission();
         let property = crate::readiness::exec_start(self.host, PG_BUS)?;
-        let program = closure.postgres(&self.host.admission)?;
+        let program = closure.postgres(admission)?;
         let program = program.to_str().ok_or("store path")?;
         require(
-            dropin_text(program, &server_arguments(&property, program)?)? == text,
+            dropin_text(
+                admission,
+                program,
+                &server_arguments(admission, &property, program)?,
+            )? == text,
             "systemd does not run the td-built server as installed",
         )?;
         let unset = self.host.out(self.host.cmd("systemctl").args([
@@ -1545,46 +1589,56 @@ impl Deployment<'_> {
     /// What `--recover` needs of a switch before it fences: the source's
     /// drop-in paths and the Debian tree's window it recorded.
     fn note_switch(&mut self, switch: &Switch) -> R<()> {
+        let admission = self.host.admission();
         let mut paths = Vec::new();
         for setting in &switch.previous {
             let path = setting.path.to_str().ok_or("drop-in path")?;
-            td_alloc::push(&mut paths, Json::Str(owned(path)?))?;
+            td_alloc::push_in(admission, &mut paths, Json::Str(owned_in(admission, path)?))?;
         }
-        set(
-            &mut self.record,
-            "postgres_source_dropins",
-            Json::Arr(paths),
-        )?;
         let window = super::retire::switched_at(Path::new(super::retire::SWITCHED));
-        set(
-            &mut self.record,
-            "postgres_window",
-            window.map_or(Json::Null, Json::from),
-        )
+        self.retain([
+            ("postgres_source_dropins", Json::Arr(paths)),
+            (
+                "postgres_window",
+                window
+                    .map(|n| integer(admission, n))
+                    .transpose()?
+                    .unwrap_or(Json::Null),
+            ),
+        ])
     }
 
     /// `--recover` of a switch whose controller stopped inside its fence
     /// before writer admission, from its receipt: the source server back,
     /// path by path from what each drop-in holds, as its rollback does.
     pub(super) fn recover_switch(&mut self, receipt: &Json) -> R<()> {
-        let source = Source::named(&self.host.admission, field(receipt, "postgres_source")?)?;
+        let admission = self.host.admission();
+        let source = Source::named(admission, field(receipt, "postgres_source")?)?;
         // The unit's arguments, whichever server systemd has loaded.
         let property = crate::readiness::exec_start(self.host, PG_BUS)?;
         let mut args = None;
         let mut programs = Vec::new();
-        td_alloc::push(&mut programs, source.postgres()?)?;
-        td_alloc::push(&mut programs, child(Path::new(DEBIAN_TOOLS), "postgres")?)?;
+        td_alloc::push_in(admission, &mut programs, source.postgres(admission)?)?;
+        td_alloc::push_in(
+            admission,
+            &mut programs,
+            child_in(admission, Path::new(DEBIAN_TOOLS), "postgres")?,
+        )?;
         let closure = match field(receipt, "mode")? {
             "postgres-binaries" => {
-                let closure = Closure::from_job(receipt)?;
-                td_alloc::push(&mut programs, closure.postgres(&self.host.admission)?)?;
+                let closure = Closure::from_job(admission, receipt)?;
+                td_alloc::push_in(admission, &mut programs, closure.postgres(admission)?)?;
                 Some(closure)
             }
             "postgres-to-debian" => None,
             _ => return Err("not a PostgreSQL switch job".into()),
         };
         for program in &programs {
-            if let Ok(found) = server_arguments(&property, program.to_str().ok_or("server path")?) {
+            if let Some(found) = crate::common::optional(server_arguments(
+                admission,
+                &property,
+                program.to_str().ok_or("server path")?,
+            ))? {
                 args = Some(found);
                 break;
             }
@@ -1595,25 +1649,25 @@ impl Deployment<'_> {
             .and_then(Json::as_arr)
             .ok_or("the switch recorded no source drop-ins")?;
         let mut previous = Vec::new();
-        for setting in source.settings(&args)? {
+        for setting in source.settings(admission, &args)? {
             let path = setting.path.to_str().ok_or("drop-in path")?;
             if held.iter().any(|p| p.as_str() == Some(path)) {
-                td_alloc::push(&mut previous, setting)?;
+                td_alloc::push_in(admission, &mut previous, setting)?;
             }
         }
         let mut switch = Switch::from(source, previous);
         switch.window = receipt.get("postgres_window").and_then(Json::as_u64);
         if let Some(closure) = closure {
-            let program = closure.postgres(&self.host.admission)?;
-            let bin = closure.bin(&self.host.admission)?;
+            let program = closure.postgres(admission)?;
+            let bin = closure.bin(admission)?;
             switch.dropin = Some(Setting {
-                path: PathBuf::from(BINARIES_DROPIN),
-                text: dropin_text(program.to_str().ok_or("store path")?, &args)?,
+                path: PathBuf::from(owned_in(admission, BINARIES_DROPIN)?),
+                text: dropin_text(admission, program.to_str().ok_or("store path")?, &args)?,
                 mode: 0o644,
             });
             switch.backup = Some(Setting {
-                path: PathBuf::from(BACKUP_DROPIN),
-                text: backup_dropin_text(bin.to_str().ok_or("store path")?)?,
+                path: PathBuf::from(owned_in(admission, BACKUP_DROPIN)?),
+                text: backup_dropin_text(admission, bin.to_str().ok_or("store path")?)?,
                 mode: 0o644,
             });
         }
@@ -1624,8 +1678,9 @@ impl Deployment<'_> {
     // Before writer admission: the source server on the same data directory.
     // The verified store paths stay; nothing runs them.
     fn restore_source(&mut self, switch: &mut Switch) -> R<()> {
+        let admission = self.host.admission();
         if !self.fence_owned || self.admitting {
-            self.host.select_tools(switch.source.tools()?);
+            self.host.select_tools(switch.source.tools(admission)?);
             return Ok(());
         }
         self.event("restoring the source PostgreSQL before writer admission")?;
@@ -1640,9 +1695,10 @@ impl Deployment<'_> {
             // td's pg_controldata read it.
             let state = match self.control_state(Path::new(PGDATA)) {
                 Ok(state) => state,
-                Err(e) => fmt(format_args!("unreadable: {e}"))?,
+                Err(e) => fmt_in(admission, format_args!("unreadable: {e}"))?,
             };
-            set(
+            set_in(
+                admission,
                 &mut self.record,
                 "postgres_td_control_state",
                 Json::Str(state),
@@ -1665,11 +1721,9 @@ impl Deployment<'_> {
                     None => None,
                 };
                 match (restore_step(held, before)?, new, previous) {
-                    (Restore::Remove, Some(new), _) => {
-                        files::rollback(&self.host.admission, [new])?
-                    }
+                    (Restore::Remove, Some(new), _) => files::rollback(admission, [new])?,
                     (Restore::Replace, Some(new), Some(previous)) => {
-                        files::replace(&self.host.admission, new, previous)?
+                        files::replace(admission, new, previous)?
                     }
                     (Restore::PutBack, _, Some(previous)) => {
                         files::install(self.host, std::slice::from_ref(previous))?
@@ -1686,7 +1740,7 @@ impl Deployment<'_> {
                 files::installed(&switch.previous)?,
                 "the source's PostgreSQL drop-ins are not back in place",
             )?;
-            self.host.select_tools(switch.source.tools()?);
+            self.host.select_tools(switch.source.tools(admission)?);
             self.host
                 .run(self.host.cmd("systemctl").arg("daemon-reload"))?;
             self.host
@@ -1694,12 +1748,14 @@ impl Deployment<'_> {
             self.wait(25, "source PostgreSQL restart", || self.ready_db(&[]))?;
             self.check_source()?;
             require(
-                fs::canonicalize(fmt(format_args!("/proc/{}/exe", self.pid(PG)?))?)?
-                    == fs::canonicalize(switch.source.postgres()?)?,
+                fs::canonicalize(fmt_in(
+                    admission,
+                    format_args!("/proc/{}/exe", self.pid(PG)?),
+                )?)? == fs::canonicalize(switch.source.postgres(admission)?)?,
                 "the restored server is not the source PostgreSQL",
             )?;
         }
-        self.host.select_tools(switch.source.tools()?);
+        self.host.select_tools(switch.source.tools(admission)?);
         if self.socket_fence {
             open_socket(&mut LiveSocket(self.host))?;
             self.socket_fence = false;
@@ -1713,25 +1769,28 @@ impl Deployment<'_> {
         self.admit()?;
         self.wait(240, "restored ACME lease", || self.acme_online())?;
         self.healthy(&self.previous)?;
-        set(
-            &mut self.record,
+        self.retain([(
             "rollback",
-            Json::Str(fmt(format_args!(
-                "source PostgreSQL restored: {}",
-                switch.source.name()
-            ))?),
-        )?;
+            Json::Str(fmt_in(
+                admission,
+                format_args!("source PostgreSQL restored: {}", switch.source.name()),
+            )?),
+        )])?;
         // The restored td closure was verified when its switch recorded
         // this. Absence is the safe state, which a verified rerun rewrites.
         let note = match super::retire::put_back(
+            admission,
             Path::new(super::retire::SWITCHED),
             Path::new(crate::common::DEBIAN_POSTGRES),
             matches!(switch.source, Source::Td { .. }),
             switch.window,
         ) {
-            Ok(true) => owned("Debian tree window restored")?,
-            Ok(false) => owned("no Debian tree window to restore")?,
-            Err(e) => fmt(format_args!("Debian tree window not restored: {e}"))?,
+            Ok(true) => owned_in(admission, "Debian tree window restored")?,
+            Ok(false) => owned_in(admission, "no Debian tree window to restore")?,
+            Err(e) => fmt_in(
+                admission,
+                format_args!("Debian tree window not restored: {e}"),
+            )?,
         };
         self.event(&note)?;
         Ok(())

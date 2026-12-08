@@ -15,6 +15,8 @@ struct Fake {
     select: Vec<&'static str>,
     inspect: &'static str,
     verify: Vec<bool>,
+    fail_restore_event: bool,
+    refuse_selected_receipt: bool,
     check: Option<&'static str>,
 }
 
@@ -52,6 +54,7 @@ impl Fake {
         match kind {
             "recorded" => Selection::Recorded(generation),
             "refused" => Selection::Refused("refused".into()),
+            "allocation" => Selection::Uncertain(td_alloc::Error.into()),
             _ => Selection::Uncertain("uncertain".into()),
         }
     }
@@ -112,12 +115,25 @@ impl Steps for Fake {
         self.log.push("restart failed".to_owned());
         self.retain("config_restarted_units", Json::Arr(Vec::new()))
     }
-    fn retain(&mut self, key: &str, value: Json) -> R<()> {
-        self.log.push(format!("retain {key}"));
-        self.receipt.push((key.to_owned(), format!("{value}")));
+    fn retain_fields<const N: usize>(&mut self, fields: [(&str, Json); N]) -> R<()> {
+        if self.refuse_selected_receipt
+            && fields
+                .iter()
+                .any(|(k, v)| *k == "config_selected" && v.as_str() == Some(NEW))
+        {
+            self.refuse_selected_receipt = false;
+            return Err(td_alloc::Error.into());
+        }
+        for (key, value) in fields {
+            self.log.push(format!("retain {key}"));
+            self.receipt.push((key.to_owned(), format!("{value}")));
+        }
         Ok(())
     }
-    fn event(&mut self, _: &str) -> R<()> {
+    fn event(&mut self, message: &str) -> R<()> {
+        if self.fail_restore_event && message == "restoring previous configuration" {
+            return Err("restore announcement failed".into());
+        }
         Ok(())
     }
 }
@@ -132,7 +148,7 @@ fn position(fake: &Fake, entry: &str) -> usize {
 #[test]
 fn identifiers_are_retained_before_their_publications_and_success_converges() {
     let mut fake = Fake::changed();
-    converge(&mut fake, false, Some(DIGEST)).unwrap();
+    converge(&Host::default(), &mut fake, false, Some(DIGEST)).unwrap();
     assert_eq!(fake.get("converge_result"), Some("\"converged\""));
     assert!(position(&fake, "retain config_version") < position(&fake, &format!("converge {NEW}")));
     assert!(
@@ -156,12 +172,12 @@ fn identifiers_are_retained_before_their_publications_and_success_converges() {
 #[test]
 fn nothing_to_change_or_a_plan_publishes_nothing() {
     let mut unchanged = Fake::default();
-    converge(&mut unchanged, false, None).unwrap();
+    converge(&Host::default(), &mut unchanged, false, None).unwrap();
     assert_eq!(unchanged.get("converge_result"), Some("\"unchanged\""));
     assert_eq!(unchanged.get("config_version"), None);
     assert!(unchanged.log.contains(&"serving 7".to_owned()));
     let mut plan = Fake::changed();
-    converge(&mut plan, true, None).unwrap();
+    converge(&Host::default(), &mut plan, true, None).unwrap();
     assert_eq!(plan.get("converge_result"), Some("\"planned\""));
     assert_eq!(plan.get("config_version"), None);
     assert_eq!(
@@ -173,7 +189,7 @@ fn nothing_to_change_or_a_plan_publishes_nothing() {
     );
     // An apply bound to a different reviewed plan stops before publishing.
     let mut stale = Fake::changed();
-    assert!(converge(&mut stale, false, Some(&"b".repeat(64))).is_err());
+    assert!(converge(&Host::default(), &mut stale, false, Some(&"b".repeat(64))).is_err());
     assert_eq!(stale.get("converge_result"), Some("\"failed\""));
     assert_eq!(stale.get("config_version"), None);
 }
@@ -182,7 +198,7 @@ fn nothing_to_change_or_a_plan_publishes_nothing() {
 fn an_uncertain_publication_is_settled_under_the_same_id() {
     let mut fake = Fake::changed();
     fake.publish = vec!["indeterminate", "ok"];
-    converge(&mut fake, false, None).unwrap();
+    converge(&Host::default(), &mut fake, false, None).unwrap();
     let publishes = fake
         .log
         .iter()
@@ -191,7 +207,7 @@ fn an_uncertain_publication_is_settled_under_the_same_id() {
     assert_eq!(publishes, 2);
     let mut refused = Fake::changed();
     refused.publish = vec!["refused"];
-    assert!(converge(&mut refused, false, None).is_err());
+    assert!(converge(&Host::default(), &mut refused, false, None).is_err());
     assert_eq!(refused.get("converge_result"), Some("\"failed\""));
     assert_eq!(
         refused.get("config_selected"),
@@ -199,7 +215,7 @@ fn an_uncertain_publication_is_settled_under_the_same_id() {
     );
     let mut differs = Fake::changed();
     differs.check = Some("bb");
-    assert!(converge(&mut differs, false, None).is_err());
+    assert!(converge(&Host::default(), &mut differs, false, None).is_err());
     assert!(!differs.log.iter().any(|l| l.starts_with("prepare")));
 }
 
@@ -207,7 +223,7 @@ fn an_uncertain_publication_is_settled_under_the_same_id() {
 fn a_refused_selection_changes_nothing_and_an_uncertain_one_is_inspected_once() {
     let mut refused = Fake::changed();
     refused.select = vec!["refused"];
-    assert!(converge(&mut refused, false, None).is_err());
+    assert!(converge(&Host::default(), &mut refused, false, None).is_err());
     assert_eq!(refused.get("converge_result"), Some("\"failed\""));
     assert_eq!(
         refused.get("config_selected"),
@@ -222,12 +238,12 @@ fn a_refused_selection_changes_nothing_and_an_uncertain_one_is_inspected_once() 
     let mut settled = Fake::changed();
     settled.select = vec!["uncertain", "recorded"];
     settled.inspect = "recorded";
-    converge(&mut settled, false, None).unwrap();
+    converge(&Host::default(), &mut settled, false, None).unwrap();
     assert_eq!(settled.get("converge_result"), Some("\"converged\""));
 
     let mut unknown = Fake::changed();
     unknown.select = vec!["uncertain"];
-    assert!(converge(&mut unknown, false, None).is_err());
+    assert!(converge(&Host::default(), &mut unknown, false, None).is_err());
     assert_eq!(unknown.get("converge_result"), Some("\"uncertain\""));
     assert_eq!(unknown.get("config_selected"), Some("null"));
     assert_eq!(
@@ -245,7 +261,7 @@ fn a_refused_selection_changes_nothing_and_an_uncertain_one_is_inspected_once() 
 fn a_failed_verification_restores_the_previous_version_at_the_new_generation() {
     let mut fake = Fake::changed();
     fake.verify = vec![false, true];
-    let error = converge(&mut fake, false, None).unwrap_err();
+    let error = converge(&Host::default(), &mut fake, false, None).unwrap_err();
     assert_eq!(error.to_string(), "probe");
     assert_eq!(fake.get("converge_result"), Some("\"restored\""));
     assert_eq!(fake.get("config_verify_error"), Some("\"probe\""));
@@ -264,7 +280,7 @@ fn a_failed_verification_restores_the_previous_version_at_the_new_generation() {
     // selected and both failures are reported.
     let mut unverified = Fake::changed();
     unverified.verify = vec![false, false];
-    let error = converge(&mut unverified, false, None).unwrap_err();
+    let error = converge(&Host::default(), &mut unverified, false, None).unwrap_err();
     assert!(error.to_string().contains("restored selection unverified"));
     assert_eq!(unverified.get("converge_result"), Some("\"failed\""));
     assert_eq!(
@@ -276,7 +292,7 @@ fn a_failed_verification_restores_the_previous_version_at_the_new_generation() {
     let mut stuck = Fake::changed();
     stuck.verify = vec![false];
     stuck.select = vec!["recorded", "refused"];
-    assert!(converge(&mut stuck, false, None).is_err());
+    assert!(converge(&Host::default(), &mut stuck, false, None).is_err());
     assert_eq!(stuck.get("converge_result"), Some("\"failed\""));
     assert_eq!(
         stuck.get("config_selected"),
@@ -286,7 +302,7 @@ fn a_failed_verification_restores_the_previous_version_at_the_new_generation() {
     let mut lost = Fake::changed();
     lost.verify = vec![false];
     lost.select = vec!["recorded", "uncertain"];
-    assert!(converge(&mut lost, false, None).is_err());
+    assert!(converge(&Host::default(), &mut lost, false, None).is_err());
     assert_eq!(lost.get("converge_result"), Some("\"uncertain\""));
     assert_eq!(lost.get("config_selected"), Some("null"));
 }
@@ -345,7 +361,7 @@ fn only_a_definite_select_refusal_means_nothing_was_applied() {
 fn failed_units_are_restarted_before_a_restore_is_verified_and_after_a_failure() {
     let mut restored = Fake::changed();
     restored.verify = vec![false, true];
-    assert!(converge(&mut restored, false, None).is_err());
+    assert!(converge(&Host::default(), &mut restored, false, None).is_err());
     assert!(
         position(&restored, "restart failed") < position(&restored, &format!("verify {OLD} 9"))
     );
@@ -353,18 +369,18 @@ fn failed_units_are_restarted_before_a_restore_is_verified_and_after_a_failure()
     let mut stuck = Fake::changed();
     stuck.verify = vec![false];
     stuck.select = vec!["recorded", "refused"];
-    assert!(converge(&mut stuck, false, None).is_err());
+    assert!(converge(&Host::default(), &mut stuck, false, None).is_err());
     assert!(position(&stuck, "restart failed") < position(&stuck, "retain converge_result"));
     // Nothing selected changed nothing to restart.
     let mut plan = Fake::changed();
-    converge(&mut plan, true, None).unwrap();
+    converge(&Host::default(), &mut plan, true, None).unwrap();
     assert!(!plan.log.contains(&"restart failed".to_owned()));
     let mut stale = Fake::changed();
-    assert!(converge(&mut stale, false, Some(&"b".repeat(64))).is_err());
+    assert!(converge(&Host::default(), &mut stale, false, Some(&"b".repeat(64))).is_err());
     assert!(!stale.log.contains(&"restart failed".to_owned()));
     let mut refused = Fake::changed();
     refused.select = vec!["refused"];
-    assert!(converge(&mut refused, false, None).is_err());
+    assert!(converge(&Host::default(), &mut refused, false, None).is_err());
     assert!(!refused.log.contains(&"restart failed".to_owned()));
 }
 
@@ -376,4 +392,65 @@ td-mta-frontend.service loaded failed failed td-mta frontend\n\n";
     let units: Vec<_> = failed_serving_units(listed).collect();
     assert_eq!(units, ["td-mta-receive.service", "td-mta-frontend.service"]);
     assert_eq!(failed_serving_units("").count(), 0);
+}
+
+#[test]
+fn a_spent_forward_allowance_restores_the_published_selection() {
+    let mut restored = false;
+    for attempts in 0..80 {
+        let host = Host::new(td_alloc::Alloc::new(attempts));
+        let mut fake = Fake::changed();
+        let result = converge(&host, &mut fake, false, None);
+        if fake.get("converge_result") == Some("\"restored\"") {
+            assert!(result.is_err_and(|e| crate::common::allocation_error(&*e)));
+            assert!(fake.log.contains(&format!("verify {OLD} 9")));
+            restored = true;
+            break;
+        }
+    }
+    assert!(restored);
+}
+
+#[test]
+fn committed_selection_is_restored_after_its_reply_exhausts_forward_admission() {
+    let host = Host::default();
+    let mut fake = Fake::changed();
+    fake.select = vec!["allocation", "recorded"];
+    fake.inspect = "recorded";
+    let error = converge(&host, &mut fake, false, None).unwrap_err();
+    assert!(crate::common::allocation_error(&*error));
+    assert_eq!(fake.get("converge_result"), Some("\"restored\""));
+    assert!(fake.log.contains(&format!("verify {OLD} 9")));
+    assert!(!fake.log.contains(&format!("verify {NEW} 8")));
+}
+
+#[test]
+fn successful_inspection_and_success_receipts_stay_on_the_forward_allowance() {
+    let host = Host::default();
+    let forward = host.admission();
+    let mut fake = Fake::changed();
+    fake.select = vec!["unknown"];
+    fake.inspect = "recorded";
+    converge(&host, &mut fake, false, None).unwrap();
+    assert!(std::ptr::eq(forward, host.admission()));
+    assert_eq!(fake.get("converge_result"), Some("\"converged\""));
+}
+
+#[test]
+fn early_restore_failure_retains_the_last_confirmed_version_and_generation() {
+    for selection in ["allocation", "recorded"] {
+        let mut fake = Fake::changed();
+        fake.select = vec![selection];
+        fake.inspect = "recorded";
+        fake.refuse_selected_receipt = selection == "recorded";
+        fake.fail_restore_event = true;
+        let error = converge(&Host::default(), &mut fake, false, None).unwrap_err();
+        assert!(error.to_string().contains("restore announcement"));
+        assert_eq!(fake.get("converge_result"), Some("\"failed\""));
+        assert_eq!(
+            fake.get("config_selected"),
+            Some(format!("\"{NEW}\"").as_str())
+        );
+        assert_eq!(fake.get("config_generation"), Some("8"));
+    }
 }

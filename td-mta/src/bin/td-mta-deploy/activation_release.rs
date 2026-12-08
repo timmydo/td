@@ -1,5 +1,6 @@
 use super::*;
-use crate::{common::free_bytes, physical::GIB};
+use crate::common::{child_in, digest_in, fmt_in, free_bytes_in, owned_in, set_in};
+use crate::physical::GIB;
 use std::{
     io::{Read, Seek, SeekFrom},
     os::unix::process::CommandExt,
@@ -26,7 +27,7 @@ impl Builder {
         let home = PathBuf::from(td_alloc::string_in(admission, &config.build_home)?);
         Ok(Self {
             account: td_alloc::string_in(admission, &config.build_account)?,
-            root: crate::common::child_in(admission, &home, ".local/state/td-mta-candidates")?,
+            root: child_in(admission, &home, ".local/state/td-mta-candidates")?,
             mirror: config.mirror(admission)?,
             home_env: td_alloc::format_in(admission, format_args!("HOME={}", config.build_home))?,
             path_env: td_alloc::format_in(
@@ -58,19 +59,29 @@ impl Deployment<'_> {
     }
 
     pub(super) fn build(&mut self) -> R<()> {
+        let admission = self.host.admission();
         let revision = field(&self.record, "revision")?;
         let tree = field(&self.record, "tree")?;
         let dest = parent(&self.candidate)?;
         if dest.try_exists()? {
-            let stamp = read_json(&child(dest, "deployment-inputs.json")?, 1024 * 1024)?;
-            let hash = digest(&self.candidate)?;
+            let stamp = read_json(
+                admission,
+                &child_in(admission, dest, "deployment-inputs.json")?,
+                1024 * 1024,
+            )?;
+            let hash = digest_in(admission, &self.candidate)?;
             require(
                 field(&stamp, "revision")? == revision
                     && field(&stamp, "tree")? == tree
                     && field(&stamp, "binary_sha256")? == hash,
                 "retained release provenance",
             )?;
-            return set(&mut self.record, "binary_sha256", Json::Str(hash));
+            return set_in(
+                admission,
+                &mut self.record,
+                "binary_sha256",
+                Json::Str(hash),
+            );
         }
         let b = &self.builder;
         let uid = self
@@ -89,18 +100,18 @@ impl Deployment<'_> {
                 && fs::canonicalize(&b.root).is_ok_and(|p| p == b.root),
             "build_home must be an unprivileged build_account's directory, with no symbolic link to its candidate directory",
         )?;
-        let prefix = PathBuf::from(
-            self.host.out(
-                self.build_command()
-                    .args(["mktemp", "-d"])
-                    .arg(child(&b.root, "deploy-XXXXXXXX")?),
-            )?,
-        );
+        let prefix = PathBuf::from(self.host.out(
+            self.build_command().args(["mktemp", "-d"]).arg(child_in(
+                admission,
+                &b.root,
+                "deploy-XXXXXXXX",
+            )?),
+        )?);
         require(
             prefix.parent() == Some(b.root.as_path()) && numbered_name(name(&prefix)?, "deploy-"),
             "unrecognized build directory",
         )?;
-        let source = child(&prefix, "src")?;
+        let source = child_in(admission, &prefix, "src")?;
         let checkout = self.host.run(
             self.build_command()
                 .args(["git", "-C"])
@@ -113,16 +124,14 @@ impl Deployment<'_> {
         let result = if checkout.is_ok() {
             let result = self.build_in(&source, &prefix, tree, revision);
             // Release the worktree as its owner even when a build is interrupted.
-            let cleanup = Host::default();
-            cleanup.recover();
-            clean = cleanup
-                .exec(
+            clean = self
+                .host
+                .cleanup_exec(
                     self.build_command()
                         .args(["git", "-C"])
                         .arg(&b.mirror)
                         .args(["worktree", "remove", "--force"])
                         .arg(&source),
-                    &[],
                     Duration::from_secs(120),
                     true,
                 )
@@ -131,21 +140,24 @@ impl Deployment<'_> {
         } else {
             checkout.and(Err("checkout failed".into()))
         };
-        let cleanup = Host::default();
-        cleanup.recover();
-        let remove = cleanup.exec(
+        let remove = self.host.cleanup_exec(
             self.build_command().args(["rm", "-rf", "--"]).arg(&prefix),
-            &[],
             Duration::from_secs(120),
             true,
         );
         let hash = result?;
         clean?;
         remove?;
-        set(&mut self.record, "binary_sha256", Json::Str(hash))
+        set_in(
+            admission,
+            &mut self.record,
+            "binary_sha256",
+            Json::Str(hash),
+        )
     }
 
     fn build_in(&self, source: &Path, prefix: &Path, tree: &str, revision: &str) -> R<String> {
+        let admission = self.host.admission();
         require(
             self.host.out(
                 self.build_command()
@@ -155,11 +167,11 @@ impl Deployment<'_> {
             )? == tree,
             "remote checkout tree mismatch",
         )?;
-        let log = create_file(&child(&self.work, "build.log")?, 0o600)?;
-        let installed = child(prefix, "installed")?;
+        let log = create_file(&child_in(admission, &self.work, "build.log")?, 0o600)?;
+        let installed = child_in(admission, prefix, "installed")?;
         self.host.run_to(
             self.build_command()
-                .arg(child(source, "install-td-mta")?)
+                .arg(child_in(admission, source, "install-td-mta")?)
                 .arg("--prefix")
                 .arg(&installed)
                 .current_dir(source),
@@ -167,15 +179,15 @@ impl Deployment<'_> {
             &log,
             Some(&log),
         )?;
-        let binary = PathBuf::from(
-            self.host.out(
-                self.build_command()
-                    .args(["readlink", "-e"])
-                    .arg(child(&installed, "bin/td-mta")?),
-            )?,
-        );
+        let binary = PathBuf::from(self.host.out(
+            self.build_command().args(["readlink", "-e"]).arg(child_in(
+                admission,
+                &installed,
+                "bin/td-mta",
+            )?),
+        )?);
         require(
-            binary.starts_with(child(&installed, "lib/td-mta/releases")?)
+            binary.starts_with(child_in(admission, &installed, "lib/td-mta/releases")?)
                 && name(&binary)? == "td-mta",
             "build release path",
         )?;
@@ -190,9 +202,9 @@ impl Deployment<'_> {
         let stage = td_fs::TempDir::new_in(Path::new(RELEASES), "stage")?;
         self.import_files(parent(&binary)?, stage.path())?;
         require(
-            child(stage.path(), "BUILD-INPUTS")?.is_file()
-                && child(stage.path(), "notices")?.is_dir()
-                && digest(&child(stage.path(), "td-mta")?)? == expected,
+            child_in(admission, stage.path(), "BUILD-INPUTS")?.is_file()
+                && child_in(admission, stage.path(), "notices")?.is_dir()
+                && digest_in(admission, &child_in(admission, stage.path(), "td-mta")?)? == expected,
             "release inputs or hash",
         )?;
         let mut stamp = Json::Obj(Vec::new());
@@ -201,24 +213,30 @@ impl Deployment<'_> {
             ("tree", tree),
             ("binary_sha256", expected),
         ] {
-            set(&mut stamp, key, Json::Str(owned(value)?))?;
+            set_in(
+                admission,
+                &mut stamp,
+                key,
+                Json::Str(owned_in(admission, value)?),
+            )?;
         }
         durable(
-            &self.host.admission,
-            &crate::common::child_in(&self.host.admission, stage.path(), "deployment-inputs.json")?,
+            admission,
+            &child_in(admission, stage.path(), "deployment-inputs.json")?,
             &stamp,
         )?;
         fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o755))?;
         fs::rename(stage.path(), parent(&self.candidate)?)?;
         self.host
             .run(self.host.cmd("sync").arg("-f").arg(Path::new(RELEASES)))?;
-        owned(expected)
+        owned_in(admission, expected)
     }
 
     // The build account enumerates and reads its own tree. Only regular files
     // and directories enter root's private stage. Never give an unprivileged
     // process a writable descriptor to an inode that will become executable.
     fn import_files(&self, source: &Path, stage: &Path) -> R<()> {
+        let admission = self.host.admission();
         let limit = Instant::now() + Duration::from_secs(120);
         let manifest = self.host.exec(
             self.build_command()
@@ -236,12 +254,12 @@ impl Deployment<'_> {
         require(data.next() == Some("d"), "release inventory root")?;
         let mut remaining = COPY_LIMIT;
         let scratch = td_fs::TempDir::new_in(&self.work, "import")?;
-        let temp = child(scratch.path(), "bytes")?;
+        let temp = child_in(admission, scratch.path(), "bytes")?;
         for entry in data {
             self.host.remaining()?;
             require(Instant::now() < limit, "release import timeout")?;
             let (kind, relative) = release_member(entry)?;
-            let target = child(stage, relative)?;
+            let target = child_in(admission, stage, relative)?;
             if kind == b'd' {
                 fs::create_dir(&target)?;
                 fs::set_permissions(target, fs::Permissions::from_mode(0o755))?;
@@ -260,9 +278,9 @@ impl Deployment<'_> {
             self.host.run_to(
                 self.build_command()
                     .arg("prlimit")
-                    .arg(fmt(format_args!("--fsize={remaining}"))?)
+                    .arg(fmt_in(admission, format_args!("--fsize={remaining}"))?)
                     .args(["--", "dd", "status=none", "iflag=nofollow,nonblock"])
-                    .arg(fmt(format_args!("if={relative}"))?)
+                    .arg(fmt_in(admission, format_args!("if={relative}"))?)
                     .current_dir(source),
                 budget,
                 &input,
@@ -282,6 +300,7 @@ impl Deployment<'_> {
     }
 
     pub(super) fn copy_cold(&self, warm: bool) -> R<()> {
+        let admission = self.host.admission();
         require(
             fs::metadata(PGDATA)?.dev() == fs::metadata(&self.work)?.dev(),
             "primary rollback device",
@@ -306,8 +325,8 @@ impl Deployment<'_> {
             .host
             .cmd("rsync")
             .args(["-ax", "--numeric-ids", "--delete", "--checksum", "--fsync"])
-            .arg(fmt(format_args!("{PGDATA}/"))?)
-            .arg(fmt(format_args!("{}/", self.cold.display()))?)
+            .arg(fmt_in(admission, format_args!("{PGDATA}/"))?)
+            .arg(fmt_in(admission, format_args!("{}/", self.cold.display()))?)
             .env("PATH", SAFE_PATH)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -325,7 +344,7 @@ impl Deployment<'_> {
                 }
                 self.host.remaining()?;
                 require(
-                    free_bytes(Path::new(PGDATA))? > 2 * GIB,
+                    free_bytes_in(self.host, Path::new(PGDATA))? > 2 * GIB,
                     "primary disk reserve",
                 )?;
                 require(start.elapsed() < timeout, "primary copy timeout")?;
@@ -352,10 +371,11 @@ impl Deployment<'_> {
             .filter_map(|line| line.split_once(':'))
             .find_map(|(name, value)| (name == key).then_some(value))
             .ok_or("missing pg_controldata field")?;
-        owned(value.trim())
+        owned_in(self.host.admission(), value.trim())
     }
 
     pub(super) fn migrate(&mut self, copy: &mut Recovery) -> R<()> {
+        let admission = self.host.admission();
         copy.seal(self)?;
         self.event("exact recovery point verified")?;
         self.pg_stopped = true;
@@ -369,26 +389,32 @@ impl Deployment<'_> {
         crate::physical::check_no_links(&self.cold)?;
         require(
             self.control_state(&self.cold)? == "shut down"
-                && !child(&self.cold, "postmaster.pid")?.try_exists()?,
+                && !child_in(admission, &self.cold, "postmaster.pid")?.try_exists()?,
             "candidate data copy consistency",
         )?;
         if self.isolation_change {
-            service_database::add_hba(&child(&self.cold, "pg_hba.conf")?)?;
+            service_database::add_hba(&child_in(admission, &self.cold, "pg_hba.conf")?)?;
         }
-        let unit = fmt(format_args!("td-mta-{}-candidate-db", name(&self.work)?))?;
-        let holder = fmt(format_args!(
-            "td-mta-{}-candidate-holder",
-            name(&self.work)?
-        ))?;
-        let socket = child(&copy.runtime, "socket")?;
+        let unit = fmt_in(
+            admission,
+            format_args!("td-mta-{}-candidate-db", name(&self.work)?),
+        )?;
+        let holder = fmt_in(
+            admission,
+            format_args!("td-mta-{}-candidate-holder", name(&self.work)?),
+        )?;
+        let socket = child_in(admission, &copy.runtime, "socket")?;
         let trial = (|| -> R<()> {
-            let job = fmt(format_args!("td-mta-{}.service", name(&self.work)?))?;
+            let job = fmt_in(
+                admission,
+                format_args!("td-mta-{}.service", name(&self.work)?),
+            )?;
             let mut cmd = self.host.cmd("systemd-run");
             cmd.args(["--quiet", "--collect"])
-                .arg(fmt(format_args!("--unit={unit}"))?)
+                .arg(fmt_in(admission, format_args!("--unit={unit}"))?)
                 .arg("--property=Type=exec")
-                .arg(fmt(format_args!("--property=BindsTo={job}"))?)
-                .arg(fmt(format_args!("--property=After={job}"))?)
+                .arg(fmt_in(admission, format_args!("--property=BindsTo={job}"))?)
+                .arg(fmt_in(admission, format_args!("--property=After={job}"))?)
                 .args([
                     "--property=User=td-mta",
                     "--property=Group=td-mta",
@@ -399,51 +425,57 @@ impl Deployment<'_> {
                     "--property=NoNewPrivileges=yes",
                     "--property=KillSignal=SIGINT",
                 ])
-                .arg(fmt(format_args!(
-                    "--property=SupplementaryGroups={}",
-                    isolation::DB_GROUP
-                ))?)
-                .arg(fmt(format_args!(
-                    "--property=BindPaths={}:{PGDATA}",
-                    self.cold.display()
-                ))?)
-                .arg(fmt(format_args!("--property=ReadWritePaths={PGDATA}"))?)
-                .arg(fmt(format_args!(
-                    "--property=ReadWritePaths={}",
-                    socket.display()
-                ))?);
+                .arg(fmt_in(
+                    admission,
+                    format_args!("--property=SupplementaryGroups={}", isolation::DB_GROUP),
+                )?)
+                .arg(fmt_in(
+                    admission,
+                    format_args!("--property=BindPaths={}:{PGDATA}", self.cold.display()),
+                )?)
+                .arg(fmt_in(
+                    admission,
+                    format_args!("--property=ReadWritePaths={PGDATA}"),
+                )?)
+                .arg(fmt_in(
+                    admission,
+                    format_args!("--property=ReadWritePaths={}", socket.display()),
+                )?);
             // Command-line settings override the production file and its
             // fence include: the candidate serves only its own trial socket.
             cmd.arg(self.host.tool("postgres")?)
                 .args(["-D", PGDATA, "-c"])
-                .arg(fmt(format_args!("config_file={MAIL}/postgresql.conf"))?)
+                .arg(fmt_in(
+                    admission,
+                    format_args!("config_file={MAIL}/postgresql.conf"),
+                )?)
                 .arg("-c")
-                .arg(fmt(format_args!("data_directory={PGDATA}"))?)
+                .arg(fmt_in(admission, format_args!("data_directory={PGDATA}"))?)
                 .args(["-c", "archive_mode=off", "-c", "primary_conninfo="])
                 .args(["-c", "listen_addresses=", "-c", "ssl=off"])
                 .arg("-c")
-                .arg(fmt(format_args!(
-                    "unix_socket_directories={}",
-                    socket.display()
-                ))?)
+                .arg(fmt_in(
+                    admission,
+                    format_args!("unix_socket_directories={}", socket.display()),
+                )?)
                 .arg("-c")
-                .arg(fmt(format_args!(
-                    "unix_socket_group={}",
-                    isolation::DB_GROUP
-                ))?)
+                .arg(fmt_in(
+                    admission,
+                    format_args!("unix_socket_group={}", isolation::DB_GROUP),
+                )?)
                 .args(["-c", "unix_socket_permissions=0660"]);
             if self.has_service_grants() {
                 for (setting, file) in [("hba_file", "admin-hba"), ("ident_file", "admin-ident")] {
-                    cmd.arg("-c").arg(fmt(format_args!(
-                        "{setting}={}/{file}",
-                        copy.runtime.display()
-                    ))?);
+                    cmd.arg("-c").arg(fmt_in(
+                        admission,
+                        format_args!("{setting}={}/{file}", copy.runtime.display()),
+                    )?);
                 }
             }
             self.host.run(&mut cmd)?;
             let pid = self.pid(&unit)?;
             require(
-                fs::metadata(fmt(format_args!("/proc/{pid}/ns/net"))?)?.ino()
+                fs::metadata(fmt_in(admission, format_args!("/proc/{pid}/ns/net"))?)?.ino()
                     != fs::metadata("/proc/self/ns/net")?.ino(),
                 "candidate database namespace",
             )?;
@@ -454,12 +486,9 @@ impl Deployment<'_> {
             self.event("migrating fenced candidate database")?;
             self.upgrade(&ns, copy)
         })();
-        let cleanup = Host::default();
-        cleanup.recover();
-        let stop_holder = crate::physical::stop_unit(&cleanup, &holder);
-        let stop = cleanup.exec(
-            cleanup.cmd("systemctl").args(["stop", &unit]),
-            &[],
+        let stop_holder = crate::physical::stop_unit(self.host, &holder);
+        let stop = self.host.cleanup_exec(
+            self.host.cmd("systemctl").args(["stop", &unit]),
             Duration::from_secs(120),
             false,
         );

@@ -92,11 +92,11 @@ fn an_activation_stopped_the_primary_only_after_the_sealed_point() {
 #[test]
 fn messages_and_the_last_step_skip_the_failure() {
     let record = receipt(1.0, &["fencing", OPENING, FAILED]);
-    let events = messages(&record).unwrap();
+    let events = messages(&crate::tests::UNLIMITED, &record).unwrap();
     assert_eq!(events, ["fencing", OPENING, FAILED]);
     assert_eq!(last_step(&events), Some(OPENING));
     assert_eq!(last_step(&[FAILED]), None);
-    assert!(messages(&Json::Obj(Vec::new())).is_err());
+    assert!(messages(&crate::tests::UNLIMITED, &Json::Obj(Vec::new())).is_err());
 }
 
 #[test]
@@ -106,8 +106,14 @@ fn the_fence_names_its_job_or_the_latest_that_fenced() {
     let me = op.join("deploy-recover0");
     fs::create_dir(&me).unwrap();
     // Nothing fenced: neither an empty nor a torn fence has an owner.
-    assert!(owner("", op, &me).is_err());
-    assert!(owner("/var/lib/elsewhere/deploy-abcdefgh\n", op, &me).is_err());
+    assert!(owner(&crate::tests::UNLIMITED, "", op, &me).is_err());
+    assert!(owner(
+        &crate::tests::UNLIMITED,
+        "/var/lib/elsewhere/deploy-abcdefgh\n",
+        op,
+        &me
+    )
+    .is_err());
     // A finished job never owns an unnamed fence, even as the latest.
     let mut done = receipt(11.0, &["fencing", "fenced", OPENING, "verified deployment"]);
     set(&mut done, "listeners_up_utc", Json::from(11.0)).unwrap();
@@ -116,7 +122,10 @@ fn the_fence_names_its_job_or_the_latest_that_fenced() {
     set(&mut rolled, "rollback", Json::from("verified")).unwrap();
     job(op, "deploy-rolled00", "receipt.json", &rolled);
     for shape in ["", "x", "/var/lib/elsewhere/deploy-abcdefgh\n"] {
-        assert!(owner(shape, op, &me).is_err(), "{shape}");
+        assert!(
+            owner(&crate::tests::UNLIMITED, shape, op, &me).is_err(),
+            "{shape}"
+        );
     }
     job(
         op,
@@ -151,7 +160,10 @@ fn the_fence_names_its_job_or_the_latest_that_fenced() {
         &receipt(0.5, &["fencing"]),
     );
     let text = format!("{}\n", named.display());
-    assert_eq!(owner(&text, op, &me).unwrap(), (named.clone(), false));
+    assert_eq!(
+        owner(&crate::tests::UNLIMITED, &text, op, &me).unwrap(),
+        (named.clone(), false)
+    );
     // Empty, torn, elsewhere or missing: the latest job that fenced.
     for torn in [
         String::new(),
@@ -160,7 +172,7 @@ fn the_fence_names_its_job_or_the_latest_that_fenced() {
         format!("{}/deploy-gone0000\n", op.display()),
     ] {
         assert_eq!(
-            owner(&torn, op, &me).unwrap(),
+            owner(&crate::tests::UNLIMITED, &torn, op, &me).unwrap(),
             (fencing.clone(), true),
             "{torn}"
         );
@@ -178,10 +190,13 @@ fn the_fence_names_its_job_or_the_latest_that_fenced() {
         &receipt(7.0, &["fencing"]),
     )
     .unwrap();
-    assert_eq!(owner("", op, &me).unwrap(), (shared, true));
+    assert_eq!(
+        owner(&crate::tests::UNLIMITED, "", op, &me).unwrap(),
+        (shared, true)
+    );
     // An unreadable record stops the inference.
     fs::write(op.join("deploy-later000/receipt.json"), "{").unwrap();
-    assert!(owner("", op, &me).is_err());
+    assert!(owner(&crate::tests::UNLIMITED, "", op, &me).is_err());
 }
 
 #[test]
@@ -204,14 +219,17 @@ fn a_recovery_that_chose_rollback_never_goes_forward() {
 #[test]
 fn only_an_admission_without_its_end_is_unfinished() {
     let record = receipt(1.0, &["fencing", OPENING, FAILED]);
-    assert!(unfinished_admission(&record).unwrap());
+    assert!(unfinished_admission(&crate::tests::UNLIMITED, &record).unwrap());
     for end in ["rollback", "recovery_status", "listeners_up_utc"] {
         let mut ended = receipt(1.0, &["fencing", OPENING]);
         set(&mut ended, end, Json::from(1.0)).unwrap();
-        assert!(!unfinished_admission(&ended).unwrap(), "{end}");
+        assert!(
+            !unfinished_admission(&crate::tests::UNLIMITED, &ended).unwrap(),
+            "{end}"
+        );
     }
     let verified = receipt(1.0, &["fencing", OPENING, "verified deployment"]);
-    assert!(!unfinished_admission(&verified).unwrap());
+    assert!(!unfinished_admission(&crate::tests::UNLIMITED, &verified).unwrap());
 }
 
 #[test]
@@ -260,14 +278,14 @@ fn the_original_primary_goes_back_from_any_point_of_either_swap() {
 #[test]
 fn recorded_timers_are_required() {
     let mut record = receipt(1.0, &["fencing"]);
-    assert!(timers(&record).is_err());
+    assert!(timers(&crate::tests::UNLIMITED, &record).is_err());
     let list = vec![
         Json::Str("td-mta-health.timer".to_string()),
         Json::Str("td-mta-maint-backup.timer".to_string()),
     ];
     set(&mut record, "timers", Json::Arr(list)).unwrap();
     assert_eq!(
-        timers(&record).unwrap(),
+        timers(&crate::tests::UNLIMITED, &record).unwrap(),
         ["td-mta-health.timer", "td-mta-maint-backup.timer"]
     );
 }
@@ -305,7 +323,16 @@ fn a_rollback_reactivates_what_the_live_release_replaced() {
     };
     let parse = |text: String| td_json::parse(&text).unwrap();
     let spec_text = format!("{job_spec}");
-    let refused = || rollback_job(parse(spec_text.clone()), &op, &me, &releases).is_err();
+    let refused = || {
+        rollback_job(
+            &crate::tests::UNLIMITED,
+            parse(spec_text.clone()),
+            &op,
+            &me,
+            &releases,
+        )
+        .is_err()
+    };
     assert!(refused());
     let verified = activation(1.0, &["fencing", OPENING, VERIFIED], 40, 40);
     let done = job(&op, "deploy-verified", "receipt.json", &verified);
@@ -333,7 +360,14 @@ fn a_rollback_reactivates_what_the_live_release_replaced() {
     )
     .unwrap();
     job(&op, "deploy-converge", "receipt.json", &converged);
-    let rolled = rollback_job(parse(spec_text.clone()), &op, &me, &releases).unwrap();
+    let rolled = rollback_job(
+        &crate::tests::UNLIMITED,
+        parse(spec_text.clone()),
+        &op,
+        &me,
+        &releases,
+    )
+    .unwrap();
     assert_eq!(field(&rolled, "revision").unwrap(), old);
     assert_eq!(field(&rolled, "tree").unwrap(), tree);
     assert_eq!(field(&rolled, "previous").unwrap(), live);
@@ -344,7 +378,7 @@ fn a_rollback_reactivates_what_the_live_release_replaced() {
     // The live release must be the one it installed.
     let mut elsewhere = parse(spec_text.clone());
     set(&mut elsewhere, "previous", Json::Str("d".repeat(40))).unwrap();
-    assert!(rollback_job(elsewhere, &op, &me, &releases).is_err());
+    assert!(rollback_job(&crate::tests::UNLIMITED, elsewhere, &op, &me, &releases).is_err());
     // Nothing migrated, no identity change.
     let mut migrated = activation(4.0, &[VERIFIED], 40, 41);
     job(&op, "deploy-migrate0", "receipt.json", &migrated);
@@ -398,7 +432,15 @@ fn a_rollback_follows_a_release_kept_after_admission_and_sees_past_restores() {
     )
     .unwrap();
     let spec = format!(r#"{{"previous":"{live}","revision":"{live}","mode":"rollback"}}"#);
-    let attempt = || rollback_job(td_json::parse(&spec).unwrap(), &op, &me, &releases);
+    let attempt = || {
+        rollback_job(
+            &crate::tests::UNLIMITED,
+            td_json::parse(&spec).unwrap(),
+            &op,
+            &me,
+            &releases,
+        )
+    };
     let activation = |started: f64, events: &[&str]| {
         let mut record = receipt(started, events);
         set(&mut record, "revision", Json::Str(live.clone())).unwrap();
@@ -463,7 +505,14 @@ fn a_restore_returns_only_from_the_live_identity_cutover_once() {
     let (old, live) = ("a".repeat(40), "b".repeat(40));
     let spec =
         format!(r#"{{"previous":"{live}","revision":"{live}","mode":"restore-shared-services"}}"#);
-    let attempt = || restore_job(td_json::parse(&spec).unwrap(), &op, &me);
+    let attempt = || {
+        restore_job(
+            &crate::tests::UNLIMITED,
+            td_json::parse(&spec).unwrap(),
+            &op,
+            &me,
+        )
+    };
     let activation = |started: f64, isolating: bool| {
         let mut record = receipt(started, &["fencing", OPENING, VERIFIED]);
         set(&mut record, "revision", Json::Str(live.clone())).unwrap();
@@ -559,4 +608,133 @@ fn a_restore_returns_only_from_the_live_identity_cutover_once() {
         .unwrap_err()
         .to_string()
         .contains("did not isolate"));
+}
+
+#[test]
+fn tolerant_job_scans_propagate_refusal_and_select_the_same_receipt_on_retry() {
+    let tmp = td_fs::TempDir::new("deploy-recovery-admission").unwrap();
+    let record = receipt(5.0, &[FENCING, "fenced"]);
+    let target = job(tmp.path(), "deploy-00000001", "receipt.json", &record);
+    let selected = crate::tests::admitted(|admission| {
+        latest(
+            admission,
+            tmp.path(),
+            &tmp.path().join("self"),
+            false,
+            |record| holds_fence(admission, record),
+        )?
+        .ok_or("no recoverable deployment".into())
+    });
+    assert_eq!(selected.0, target);
+    assert_eq!(selected.1, record);
+}
+
+#[test]
+fn recovery_errors_preserve_the_fenced_job_or_clean_its_resources_after_admission() -> R<()> {
+    let temp = td_fs::TempDir::new("deploy-finish-recovery")?;
+    let fence = temp.path().join("fence");
+    let decided = temp.path().join("decided");
+    let dropin = temp.path().join("boot.conf");
+    fs::write(&fence, b"job")?;
+    fs::write(&decided, b"")?;
+    fs::write(&dropin, b"condition")?;
+    let host = Host::new(td_alloc::Alloc::new(0));
+    let clear = || remove_file(&dropin);
+    let error = finish_recovery(
+        &host,
+        &fence,
+        &decided,
+        Err("recovery failed".into()),
+        clear,
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "recovery failed");
+    assert!(decided.exists() && dropin.exists());
+    fs::remove_file(&fence)?;
+    let error =
+        finish_recovery(&host, &fence, &decided, Err(td_alloc::Error.into()), clear).unwrap_err();
+    assert!(crate::common::allocation_error(&*error));
+    assert!(!decided.exists() && !dropin.exists());
+    fs::write(&decided, b"")?;
+    fs::write(&dropin, b"condition")?;
+    let host = Host::new(td_alloc::Alloc::new(0));
+    let error = finish_recovery(&host, &fence, &decided, Ok(()), || {
+        let _ = owned_in(host.admission(), "cleanup path")?;
+        clear()
+    })
+    .unwrap_err();
+    assert!(crate::common::allocation_error(&*error));
+    assert!(!decided.exists() && !dropin.exists());
+    Ok(())
+}
+
+#[test]
+fn chained_recovery_cleans_the_original_jobs_files_and_rejects_a_cycle() -> R<()> {
+    let temp = td_fs::TempDir::new("deploy-cleanup-owner")?;
+    let op = temp.path();
+    let work = op.join("deploy-running1");
+    let mut original = receipt(1., &[FENCING]);
+    set(&mut original, "recovery", Json::Str("original copy".into()))?;
+    let first = job(op, "deploy-original", "receipt.json", &original);
+    let mut adopted = receipt(2., &[OPENING]);
+    set(
+        &mut adopted,
+        "recovered_job",
+        Json::Str(first.to_str().unwrap().into()),
+    )?;
+    let second = job(op, "deploy-recover1", "receipt.json", &adopted);
+    let mut latest = receipt(3., &[OPENING]);
+    set(
+        &mut latest,
+        "recovered_job",
+        Json::Str(second.to_str().unwrap().into()),
+    )?;
+    let last = job(op, "deploy-recover2", "receipt.json", &latest);
+    let admission = &crate::tests::UNLIMITED;
+    assert_eq!(
+        cleanup_owner(admission, op, &work, last.clone(), latest.clone())?,
+        (first.clone(), original.clone())
+    );
+    for invalid in [&last, &work, &op.join("../deploy-external")] {
+        set(
+            &mut original,
+            "recovered_job",
+            Json::Str(invalid.to_str().unwrap().into()),
+        )?;
+        durable(admission, &first.join("receipt.json"), &original)?;
+        assert_eq!(
+            cleanup_owner(admission, op, &work, last.clone(), latest.clone())
+                .unwrap_err()
+                .to_string(),
+            "invalid recovered job"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cleanup_reloads_after_a_previous_pass_unlinked_its_last_condition() -> R<()> {
+    let temp = td_fs::TempDir::new("deploy-condition-retry")?;
+    let units = temp.path();
+    let dir = units.join("td-mta-test.service.d");
+    fs::create_dir(&dir)?;
+    let fence = dir.join("98-td-mta-deploy-fence.conf");
+    for attempts in 0..16 {
+        fs::write(&fence, b"condition")?;
+        let mut reloaded = false;
+        let result = clear_conditions(&td_alloc::Alloc::new(attempts), units, || {
+            reloaded = true;
+            Ok(())
+        });
+        if result.is_err() && !fence.exists() {
+            assert!(!reloaded);
+            clear_conditions(&crate::tests::UNLIMITED, units, || {
+                reloaded = true;
+                Ok(())
+            })?;
+            assert!(reloaded);
+            return Ok(());
+        }
+    }
+    Err("did not reach refusal after removing the fence condition".into())
 }

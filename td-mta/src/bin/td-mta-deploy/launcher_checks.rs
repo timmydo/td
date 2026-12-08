@@ -72,7 +72,7 @@ impl Local<'_> {
         revision: &str,
         run: impl FnOnce(&Path) -> R<()>,
     ) -> R<()> {
-        let checkout = child_in(&self.host.admission, scratch, "mail-source")?;
+        let checkout = child_in(self.host.admission(), scratch, "mail-source")?;
         self.host.run(
             self.git()
                 .args([
@@ -88,11 +88,10 @@ impl Local<'_> {
                 .arg(revision),
         )?;
         let result = run(&checkout);
-        let cleanup = self.host.exec(
+        let cleanup = self.host.cleanup_exec(
             self.git()
                 .args(["worktree", "remove", "--force", "--"])
                 .arg(&checkout),
-            &[],
             std::time::Duration::from_secs(300),
             true,
         );
@@ -100,14 +99,14 @@ impl Local<'_> {
     }
 
     pub(super) fn mail_checks(&self, checkout: &Path) -> R<()> {
-        let builder = child_in(&self.host.admission, checkout, "target/release/td-builder")?;
+        let builder = child_in(self.host.admission(), checkout, "target/release/td-builder")?;
         let eval = child_in(
-            &self.host.admission,
+            self.host.admission(),
             checkout,
             "target/release/td-recipe-eval",
         )?;
         check(
-            &self.host.admission,
+            self.host.admission(),
             self.cargo(checkout)?.args([
                 "build",
                 "--frozen",
@@ -125,7 +124,7 @@ impl Local<'_> {
             "building the candidate's mail test tools",
         )?;
         check(
-            &self.host.admission,
+            self.host.admission(),
             self.cargo(checkout)?.args([
                 "test",
                 "--frozen",
@@ -138,7 +137,7 @@ impl Local<'_> {
         // The real-server suite also prepares the locked mail sources for the unit tests.
         for action in ["postgres-integration", "test"] {
             check(
-                &self.host.admission,
+                self.host.admission(),
                 // Independent cases can contend for the process-wide configuration
                 // owner ticket. Each case still exercises its own concurrency.
                 Command::new(&builder).env("RUST_TEST_THREADS", "1").args([
@@ -153,13 +152,13 @@ impl Local<'_> {
             )?;
         }
         check(
-            &self.host.admission,
+            self.host.admission(),
             Command::new(&eval).args(["warm", "postgresql-x86-64-test"]),
             checkout,
             "preparing the PostgreSQL package check",
         )?;
         check(
-            &self.host.admission,
+            self.host.admission(),
             Command::new(eval)
                 .args(["check-run", "postgresql-x86-64-test", "1"])
                 .env("TD_CHECK_FULL", "1"),

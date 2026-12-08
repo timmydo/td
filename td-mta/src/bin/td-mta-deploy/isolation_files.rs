@@ -270,7 +270,7 @@ pub(crate) fn install_tracking<'a>(
         }
         safe_parents(&file.path)?;
         let temp = td_fs::TempDir::new_in(parent, ".td-mta-identity")?;
-        let staged = child_in(&host.admission, temp.path(), "setting")?;
+        let staged = child_in(host.admission(), temp.path(), "setting")?;
         let mut out = OpenOptions::new()
             .write(true)
             .create_new(true)

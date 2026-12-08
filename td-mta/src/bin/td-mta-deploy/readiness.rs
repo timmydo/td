@@ -128,7 +128,7 @@ fn check_commands(
 }
 
 fn command_property(host: &Host, unit: &str, path: &str) -> R<Json> {
-    let admission = &host.admission;
+    let admission = host.admission();
     let props = host.out(host.cmd("systemctl").args([
         "show",
         "-p",
@@ -159,7 +159,7 @@ pub(crate) fn exec_start(host: &Host, path: &str) -> R<Json> {
         "org.freedesktop.systemd1.Service",
         "ExecStartEx",
     ]))?;
-    Ok(td_json::parse(&reply)?)
+    crate::parse_json(host.admission(), reply.as_bytes())
 }
 
 fn check_job(admission: &Alloc, property: &Json, role: &str) -> R<()> {
@@ -174,7 +174,7 @@ fn check_job(admission: &Alloc, property: &Json, role: &str) -> R<()> {
 }
 
 fn qualify(host: &Host) -> R<()> {
-    let admission = &host.admission;
+    let admission = host.admission();
     check_commands(
         admission,
         &command_property(host, HEALTH, BUS_PATH)?,
@@ -214,7 +214,7 @@ fn qualify(host: &Host) -> R<()> {
 }
 
 pub(crate) fn prepare(host: &Host) -> R<()> {
-    let admission = &host.admission;
+    let admission = host.admission();
     let mut missing = Vec::new();
     for file in settings(admission, Path::new(UNIT_DIR))? {
         if !files::present(&file)? {
@@ -238,10 +238,21 @@ pub(crate) fn prepare(host: &Host) -> R<()> {
     .and_then(|()| host.run(host.cmd("systemctl").arg("daemon-reload")))
     .and_then(|()| qualify(host));
     if result.is_err() {
-        let recovery = Host::default();
-        recovery.recover();
-        files::rollback(&recovery.admission, created)?;
-        recovery.run(recovery.cmd("systemctl").arg("daemon-reload"))?;
+        host.begin_compensation();
+        let restored = files::rollback(host.admission(), created);
+        let reload = host.run(host.cmd("systemctl").arg("daemon-reload"));
+        let cleanup = crate::activate::after_recovery(
+            host.admission(),
+            restored,
+            reload,
+            "readiness daemon-reload",
+        );
+        return crate::activate::after_recovery(
+            host.admission(),
+            result,
+            cleanup,
+            "readiness rollback",
+        );
     }
     result
 }

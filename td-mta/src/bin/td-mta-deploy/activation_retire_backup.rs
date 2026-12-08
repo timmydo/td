@@ -7,6 +7,7 @@
 //! copy); the health checks also run that job itself before any removal.
 use super::*;
 use crate::activate::NO_BACKUP;
+use crate::common::{child_in, fmt_in, owned_in, set_in};
 
 /// The scheduled backup's status job, and the backup's own timer and
 /// job, as systemd's bus names them.
@@ -40,15 +41,34 @@ pub(super) struct Backup {
 }
 
 impl Backup {
-    pub(super) fn json(&self) -> R<Json> {
+    pub(super) fn json(&self, admission: &td_alloc::Alloc) -> R<Json> {
         let mut object = Json::Obj(Vec::new());
-        let text =
-            |path: &Path| -> R<Json> { Ok(Json::Str(owned(path.to_str().ok_or("backup path")?)?)) };
-        set(&mut object, "destination", text(&self.destination)?)?;
-        set(&mut object, "status", Json::Str(owned(self.status)?))?;
+        let text = |path: &Path| -> R<Json> {
+            Ok(Json::Str(owned_in(
+                admission,
+                path.to_str().ok_or("backup path")?,
+            )?))
+        };
+        set_in(
+            admission,
+            &mut object,
+            "destination",
+            text(&self.destination)?,
+        )?;
+        set_in(
+            admission,
+            &mut object,
+            "status",
+            Json::Str(owned_in(admission, self.status)?),
+        )?;
         if let Some((archive, created)) = &self.newest {
-            set(&mut object, "archive", text(archive)?)?;
-            set(&mut object, "created_unix_seconds", Json::from(*created))?;
+            set_in(admission, &mut object, "archive", text(archive)?)?;
+            set_in(
+                admission,
+                &mut object,
+                "created_unix_seconds",
+                integer(admission, *created)?,
+            )?;
         }
         Ok(object)
     }
@@ -85,7 +105,7 @@ fn plain_directory(path: &str) -> bool {
 }
 
 /// The destination and maximum age of the status job's command.
-fn status_command(property: &Json) -> R<(PathBuf, u64)> {
+fn status_command(admission: &td_alloc::Alloc, property: &Json) -> R<(PathBuf, u64)> {
     let rest = one_command(property).ok_or(UNEXPECTED)?;
     let mut words = rest.iter().map(Json::as_str);
     require(
@@ -111,7 +131,7 @@ fn status_command(property: &Json) -> R<(PathBuf, u64)> {
         plain_directory(destination) && (1..=AGE_BOUND).contains(&age),
         UNEXPECTED,
     )?;
-    Ok((PathBuf::from(owned(destination)?), age))
+    Ok((PathBuf::from(owned_in(admission, destination)?), age))
 }
 
 /// The one directory the backup job's command names with `--destination`.
@@ -157,7 +177,12 @@ fn freshness(created: u64, now: u64, maximum_age: u64, last_error: bool) -> &'st
 /// The scheduled backup in `destination` at `now`: the newest archive,
 /// whose receipt must match it, judged as its status job judges it.
 /// What the status job refuses to read is an error here too.
-fn scheduled(destination: &Path, maximum_age: u64, now: u64) -> R<Backup> {
+fn scheduled(
+    admission: &td_alloc::Alloc,
+    destination: &Path,
+    maximum_age: u64,
+    now: u64,
+) -> R<Backup> {
     let named = destination.to_str().ok_or("backup path")?;
     let meta = fs::symlink_metadata(destination)?;
     require(
@@ -185,24 +210,25 @@ fn scheduled(destination: &Path, maximum_age: u64, now: u64) -> R<Backup> {
             .as_ref()
             .is_none_or(|(s, n, _)| (stamp, name) > (*s, n.as_str()))
         {
-            newest = Some((stamp, owned(name)?, meta.len()));
+            newest = Some((stamp, owned_in(admission, name)?, meta.len()));
         }
     }
     let Some((_, name, bytes)) = newest else {
         return Ok(Backup {
-            destination: PathBuf::from(owned(named)?),
+            destination: PathBuf::from(owned_in(admission, named)?),
             newest: None,
             status: "missing",
         });
     };
-    let archive = child(destination, &name)?;
+    let archive = child_in(admission, destination, &name)?;
     let stem = name.strip_suffix(".dump").ok_or("archive name")?;
-    let receipt = child(destination, &fmt(format_args!("{stem}.json"))?)?;
-    let receipt = td_json::parse_slice(&td_fs::read_bounded_real_file(
-        &receipt,
-        "backup receipt",
-        65536,
-    )?)?;
+    let receipt = child_in(
+        admission,
+        destination,
+        &fmt_in(admission, format_args!("{stem}.json"))?,
+    )?;
+    let (file, _) = td_fs::open_real_file(&receipt, "backup receipt")?;
+    let receipt = crate::parse_json_mut(admission, &mut read_bytes(admission, file, 65536)?)?;
     require(
         receipt.get("schema").and_then(Json::as_u64) == Some(1)
             && bytes != 0
@@ -214,13 +240,13 @@ fn scheduled(destination: &Path, maximum_age: u64, now: u64) -> R<Backup> {
         .get("created_unix_seconds")
         .and_then(Json::as_u64)
         .ok_or("its newest archive's receipt has no creation time")?;
-    let last_error = match fs::symlink_metadata(child(destination, "last-error")?) {
+    let last_error = match fs::symlink_metadata(child_in(admission, destination, "last-error")?) {
         Ok(_) => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(e.into()),
     };
     Ok(Backup {
-        destination: PathBuf::from(owned(named)?),
+        destination: PathBuf::from(owned_in(admission, named)?),
         newest: Some((archive, created)),
         status: freshness(created, now, maximum_age, last_error),
     })
@@ -228,10 +254,10 @@ fn scheduled(destination: &Path, maximum_age: u64, now: u64) -> R<Backup> {
 
 /// Early retirement may go on: the backup is ready and, once the
 /// material is known, newer than its newest last write.
-fn guard(backup: &Backup, newest: Option<u64>) -> R<()> {
+fn guard(admission: &td_alloc::Alloc, backup: &Backup, newest: Option<u64>) -> R<()> {
     let destination = backup.destination.to_str().ok_or("backup path")?;
     if backup.status != "ready" {
-        return Err(fmt(format_args!(
+        return Err(fmt_in(admission, format_args!(
             "{NO_BACKUP} the rollback material: the scheduled backup in {destination} is {}; {RETRY}",
             backup.status
         ))?
@@ -240,12 +266,12 @@ fn guard(backup: &Backup, newest: Option<u64>) -> R<()> {
     match (newest, &backup.newest) {
         (None, _) => Ok(()),
         (Some(newest), Some((_, created))) if *created > newest => Ok(()),
-        (Some(newest), Some((archive, created))) => Err(fmt(format_args!(
+        (Some(newest), Some((archive, created))) => Err(fmt_in(admission, format_args!(
             "{NO_BACKUP} {newest}, the newest rollback material's last write: the newest scheduled backup, {}, was created at {created}; {RETRY}",
             archive.to_str().ok_or("backup path")?
         ))?
         .into()),
-        (Some(_), None) => Err(fmt(format_args!(
+        (Some(_), None) => Err(fmt_in(admission, format_args!(
             "{NO_BACKUP} the rollback material: {destination} holds no archive; {RETRY}"
         ))?
         .into()),
@@ -256,6 +282,7 @@ fn guard(backup: &Backup, newest: Option<u64>) -> R<()> {
 /// piece once `backup` (which `all` requires) passes the guard; else
 /// what `due` finds past the window, reading no backup.
 pub(super) fn retiring<'a>(
+    admission: &td_alloc::Alloc,
     material: &'a [Material],
     now: u64,
     all: bool,
@@ -263,9 +290,13 @@ pub(super) fn retiring<'a>(
 ) -> R<(Vec<&'a Path>, Option<u64>)> {
     if all {
         let backup = backup.ok_or("early retirement without a judged scheduled backup")?;
-        guard(backup, material.iter().map(|item| item.since).max())?;
+        guard(
+            admission,
+            backup,
+            material.iter().map(|item| item.since).max(),
+        )?;
     }
-    due(material, now, all)
+    due(admission, material, now, all)
 }
 
 /// When a backup the timer starts at `start` (microseconds) has ended,
@@ -278,40 +309,67 @@ fn finished_by(start: u64, timeout: u64) -> Option<u64> {
 }
 
 /// The value of busctl's `--json=short` reply for an unsigned property.
-fn unsigned(reply: &str) -> Option<u64> {
-    td_json::parse(reply).ok()?.get("data")?.as_u64()
+fn unsigned(admission: &td_alloc::Alloc, reply: &str) -> R<Option<u64>> {
+    Ok(
+        crate::common::optional(crate::parse_json(admission, reply.as_bytes()))?
+            .and_then(|v| v.get("data").and_then(Json::as_u64)),
+    )
 }
 
-fn property(host: &Host, path: &str, interface: &str, name: &str) -> Option<u64> {
-    let reply = host
-        .out(host.cmd("busctl").args([
-            "--json=short",
-            "get-property",
-            "org.freedesktop.systemd1",
-            path,
-            interface,
-            name,
-        ]))
-        .ok()?;
-    unsigned(&reply)
+fn property(host: &Host, path: &str, interface: &str, name: &str) -> R<Option<u64>> {
+    let Some(reply) = crate::common::optional(host.out(host.cmd("busctl").args([
+        "--json=short",
+        "get-property",
+        "org.freedesktop.systemd1",
+        path,
+        interface,
+        name,
+    ])))?
+    else {
+        return Ok(None);
+    };
+    unsigned(host.admission(), &reply)
+}
+
+/// The retry hint is optional. Its lookup or receipt growth can fail
+/// independently of the guard whose refusal the launcher classifies.
+fn record_retry<T>(
+    admission: &td_alloc::Alloc,
+    record: &mut Json,
+    result: R<T>,
+    schedule: impl FnOnce() -> R<Option<u64>>,
+) -> R<T> {
+    result.inspect_err(|error| {
+        if crate::common::allocation_error(&**error) {
+            return;
+        }
+        let time = schedule().and_then(|time| time.map(|v| integer(admission, v)).transpose());
+        if let Ok(Some(time)) = time {
+            let _ = set_in(admission, record, "rollback_retire_not_before", time);
+        }
+    })
 }
 
 impl Deployment<'_> {
     /// The scheduled backup now: the directory its status job reads,
     /// which its backup job writes, judged as that status job judges it.
     pub(super) fn scheduled_backup(&self) -> R<Backup> {
-        let (destination, age) =
-            status_command(&crate::readiness::exec_start(self.host, STATUS_JOB)?)?;
+        let admission = self.host.admission();
+        let (destination, age) = status_command(
+            admission,
+            &crate::readiness::exec_start(self.host, STATUS_JOB)?,
+        )?;
         let job = crate::readiness::exec_start(self.host, BACKUP_JOB)?;
         require(
             Path::new(backup_destination(&job)?) == destination,
             "td-mta-maint-backup.service writes another directory than td-mta-maint-backup-status.service reads",
         )?;
         let named = destination.to_str().ok_or("backup path")?;
-        scheduled(&destination, age, now_secs()?).map_err(|e| {
-            match fmt(format_args!(
-                "cannot judge the scheduled backup in {named}: {e}"
-            )) {
+        scheduled(admission, &destination, age, now_secs()?).map_err(|e| {
+            match fmt_in(
+                admission,
+                format_args!("cannot judge the scheduled backup in {named}: {e}"),
+            ) {
                 Ok(text) => text.into(),
                 Err(error) => error,
             }
@@ -321,36 +379,31 @@ impl Deployment<'_> {
     /// Early retirement before the material is known: the backup must
     /// already be ready.
     pub(super) fn backup_ready(&mut self, backup: &Backup) -> R<()> {
-        let result = guard(backup, None);
+        let result = guard(self.host.admission(), backup, None);
         self.awaiting_backup(result)
     }
 
     /// `result`; on a refusal, first records when the next scheduled
     /// backup will have ended, if systemd can say.
     pub(super) fn awaiting_backup<T>(&mut self, result: R<T>) -> R<T> {
-        if result.is_ok() {
-            return result;
+        if result.is_err() {
+            self.host.begin_compensation();
         }
-        let start = property(
-            self.host,
-            BACKUP_TIMER,
-            "org.freedesktop.systemd1.Timer",
-            "NextElapseUSecRealtime",
-        );
-        let timeout = property(
-            self.host,
-            BACKUP_JOB,
-            "org.freedesktop.systemd1.Service",
-            "TimeoutStartUSec",
-        );
-        if let Some(time) = start.zip(timeout).and_then(|(s, t)| finished_by(s, t)) {
-            set(
-                &mut self.record,
-                "rollback_retire_not_before",
-                Json::from(time),
+        record_retry(self.host.admission(), &mut self.record, result, || {
+            let start = property(
+                self.host,
+                BACKUP_TIMER,
+                "org.freedesktop.systemd1.Timer",
+                "NextElapseUSecRealtime",
             )?;
-        }
-        result
+            let timeout = property(
+                self.host,
+                BACKUP_JOB,
+                "org.freedesktop.systemd1.Service",
+                "TimeoutStartUSec",
+            )?;
+            Ok(start.zip(timeout).and_then(|(s, t)| finished_by(s, t)))
+        })
     }
 }
 

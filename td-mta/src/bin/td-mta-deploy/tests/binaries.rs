@@ -24,19 +24,22 @@ fn entries(first: &str, second: &str) -> String {
 
 #[test]
 fn the_job_names_postgresql_then_glibc_and_an_older_live_minor() {
-    let closure = Closure::from_job(&job(&entries(PG, GLIBC), "17.6")).unwrap();
+    let closure =
+        Closure::from_job(&crate::tests::UNLIMITED, &job(&entries(PG, GLIBC), "17.6")).unwrap();
     assert_eq!((closure.minor, closure.live), (12, 6));
     assert!(closure.rebuilds_gin().unwrap());
-    assert!(!Closure::from_job(&job(&entries(PG, GLIBC), "17.12"))
-        .unwrap()
-        .rebuilds_gin()
-        .unwrap());
+    assert!(
+        !Closure::from_job(&crate::tests::UNLIMITED, &job(&entries(PG, GLIBC), "17.12"))
+            .unwrap()
+            .rebuilds_gin()
+            .unwrap()
+    );
     assert_eq!(closure.basenames(), [PG, GLIBC]);
     assert_eq!(
         closure.postgres(&UNLIMITED).unwrap(),
         Path::new(&format!("/td/store/{PG}/bin/postgres"))
     );
-    Closure::from_job(&job(&entries(PG, GLIBC), "17.12")).unwrap();
+    Closure::from_job(&crate::tests::UNLIMITED, &job(&entries(PG, GLIBC), "17.12")).unwrap();
     for refused in [
         job(&entries(GLIBC, PG), "17.6"),
         job(&entries(PG, PG), "17.6"),
@@ -55,7 +58,10 @@ fn the_job_names_postgresql_then_glibc_and_an_older_live_minor() {
         ),
         td_json::parse(&format!(r#"{{"closure":{}}}"#, entries(PG, GLIBC))).unwrap(),
     ] {
-        assert!(Closure::from_job(&refused).is_err(), "{refused}");
+        assert!(
+            Closure::from_job(&crate::tests::UNLIMITED, &refused).is_err(),
+            "{refused}"
+        );
     }
 }
 
@@ -105,9 +111,9 @@ fn the_td_command_keeps_the_debian_arguments_exactly() {
     ];
     for flags in [&[][..], &["no-env-expand"][..]] {
         let current = property(debian, &argv, flags);
-        let args = server_arguments(&current, debian).unwrap();
+        let args = server_arguments(&crate::tests::UNLIMITED, &current, debian).unwrap();
         assert_eq!(args, argv[1..]);
-        let text = dropin_text(&td, &args).unwrap();
+        let text = dropin_text(&crate::tests::UNLIMITED, &td, &args).unwrap();
         assert_eq!(
             text,
             format!(
@@ -120,20 +126,45 @@ fn the_td_command_keeps_the_debian_arguments_exactly() {
         switched[0] = &td;
         let reloaded = property(&td, &switched, &["no-env-expand"]);
         assert_eq!(
-            dropin_text(&td, &server_arguments(&reloaded, &td).unwrap()).unwrap(),
+            dropin_text(
+                &crate::tests::UNLIMITED,
+                &td,
+                &server_arguments(&crate::tests::UNLIMITED, &reloaded, &td).unwrap()
+            )
+            .unwrap(),
             text
         );
     }
     let mut wrapper = argv;
     wrapper[0] = "/opt/td-mta/postgresql/usr/bin/pg_ctlcluster";
-    assert!(server_arguments(&property(wrapper[0], &wrapper, &[]), debian).is_err());
-    assert!(server_arguments(&property(debian, &argv, &["ignore-failure"]), debian).is_err());
-    assert!(server_arguments(&property("/bin/sh", &argv, &[]), debian).is_err());
+    assert!(server_arguments(
+        &crate::tests::UNLIMITED,
+        &property(wrapper[0], &wrapper, &[]),
+        debian
+    )
+    .is_err());
+    assert!(server_arguments(
+        &crate::tests::UNLIMITED,
+        &property(debian, &argv, &["ignore-failure"]),
+        debian
+    )
+    .is_err());
+    assert!(server_arguments(
+        &crate::tests::UNLIMITED,
+        &property("/bin/sh", &argv, &[]),
+        debian
+    )
+    .is_err());
     for argument in ["$PGDATA", "%h/data", "a b", "'x'", "x;y", ""] {
         let mut bad = argv;
         bad[2] = argument;
         assert!(
-            server_arguments(&property(debian, &bad, &[]), debian).is_err(),
+            server_arguments(
+                &crate::tests::UNLIMITED,
+                &property(debian, &bad, &[]),
+                debian
+            )
+            .is_err(),
             "{argument}"
         );
     }
@@ -154,13 +185,13 @@ fn the_td_command_keeps_the_debian_arguments_exactly() {
                 .clone(),
         ]),
     )]);
-    assert!(server_arguments(&two, debian).is_err());
+    assert!(server_arguments(&crate::tests::UNLIMITED, &two, debian).is_err());
 }
 
 #[test]
 fn only_a_drop_in_this_controller_writes_selects_store_tools() {
     let td = format!("/td/store/{PG}/bin/postgres");
-    let text = dropin_text(&td, &["-D", "/data"]).unwrap();
+    let text = dropin_text(&crate::tests::UNLIMITED, &td, &["-D", "/data"]).unwrap();
     assert_eq!(dropin_program(&text).unwrap(), td);
     for refused in [
         text.replace("UnsetEnvironment", "Environment"),
@@ -177,7 +208,7 @@ fn only_a_drop_in_this_controller_writes_selects_store_tools() {
     ] {
         assert!(dropin_program(&refused).is_err(), "{refused}");
     }
-    assert!(dropin_text(&td, &["$X"]).is_err());
+    assert!(dropin_text(&crate::tests::UNLIMITED, &td, &["$X"]).is_err());
 }
 
 #[test]
@@ -220,13 +251,22 @@ fn gate_rows_refuse_icu_lz4_and_newer_compression() {
 
 #[test]
 fn the_lz4_scan_names_every_offending_column() {
-    assert!(lz4_values("scanned").unwrap().is_empty());
+    assert!(lz4_values(&crate::tests::UNLIMITED, "scanned")
+        .unwrap()
+        .is_empty());
     assert_eq!(
-        lz4_values("td_mta.blobs.body\n\"odd\".x.\"two words\"").unwrap(),
+        lz4_values(
+            &crate::tests::UNLIMITED,
+            "td_mta.blobs.body\n\"odd\".x.\"two words\""
+        )
+        .unwrap(),
         ["td_mta.blobs.body", "\"odd\".x.\"two words\""]
     );
     for refused in ["", "scanned\nscanned", "ERROR", "td_mta.t.c\n\n"] {
-        assert!(lz4_values(refused).is_err(), "{refused:?}");
+        assert!(
+            lz4_values(&crate::tests::UNLIMITED, refused).is_err(),
+            "{refused:?}"
+        );
     }
     // Every table and populated materialized view, and the result as rows.
     assert!(LZ4_SCAN.contains("c.relkind IN ('r', 'm') AND c.relispopulated"));
@@ -521,14 +561,20 @@ fn store_trees_refuse_writable_set_id_and_special_entries() {
 
 #[test]
 fn nar_hash_output_is_one_lowercase_sha256() {
-    assert_eq!(nar_hash_line(&format!("sha256:{HASH}")).unwrap(), HASH);
+    assert_eq!(
+        nar_hash_line(&crate::tests::UNLIMITED, &format!("sha256:{HASH}")).unwrap(),
+        HASH
+    );
     for refused in [
         HASH.to_owned(),
         format!("sha256:{}", HASH.to_uppercase()),
         format!("sha256:{HASH}0"),
         format!("md5:{HASH}"),
     ] {
-        assert!(nar_hash_line(&refused).is_err(), "{refused}");
+        assert!(
+            nar_hash_line(&crate::tests::UNLIMITED, &refused).is_err(),
+            "{refused}"
+        );
     }
 }
 
@@ -601,7 +647,7 @@ fn store_entries_are_verified_before_and_after_unpacking_and_never_replaced() {
 
     let mut store = Fake::new();
     assert_eq!(
-        place(&mut store, &entry, partial).unwrap(),
+        place(&crate::tests::UNLIMITED, &mut store, &entry, partial).unwrap(),
         Placed::Installed
     );
     assert_eq!(
@@ -623,7 +669,10 @@ fn store_entries_are_verified_before_and_after_unpacking_and_never_replaced() {
         exists: true,
         ..Fake::new()
     };
-    assert_eq!(place(&mut store, &entry, partial).unwrap(), Placed::Present);
+    assert_eq!(
+        place(&crate::tests::UNLIMITED, &mut store, &entry, partial).unwrap(),
+        Placed::Present
+    );
     assert_eq!(
         store.steps,
         [format!("exists {target}"), format!("nar-hash {target}")]
@@ -633,7 +682,7 @@ fn store_entries_are_verified_before_and_after_unpacking_and_never_replaced() {
         tree_hash: "differs",
         ..Fake::new()
     };
-    assert!(place(&mut store, &entry, partial).is_err());
+    assert!(place(&crate::tests::UNLIMITED, &mut store, &entry, partial).is_err());
     assert_eq!(store.steps.len(), 2);
 
     // A NAR that is not the one built is never unpacked.
@@ -641,7 +690,7 @@ fn store_entries_are_verified_before_and_after_unpacking_and_never_replaced() {
         nar_digest: "differs",
         ..Fake::new()
     };
-    assert!(place(&mut store, &entry, partial).is_err());
+    assert!(place(&crate::tests::UNLIMITED, &mut store, &entry, partial).is_err());
     assert_eq!(store.steps.len(), 2);
 
     // Any later failure removes the partial tree and publishes nothing.
@@ -650,7 +699,10 @@ fn store_entries_are_verified_before_and_after_unpacking_and_never_replaced() {
             fail: Some(fail),
             ..Fake::new()
         };
-        assert!(place(&mut store, &entry, partial).is_err(), "{fail}");
+        assert!(
+            place(&crate::tests::UNLIMITED, &mut store, &entry, partial).is_err(),
+            "{fail}"
+        );
         assert_eq!(
             store.steps.last().unwrap(),
             &format!("discard {}", partial.display())
@@ -661,7 +713,7 @@ fn store_entries_are_verified_before_and_after_unpacking_and_never_replaced() {
         tree_hash: "differs",
         ..Fake::new()
     };
-    assert!(place(&mut store, &entry, partial).is_err());
+    assert!(place(&crate::tests::UNLIMITED, &mut store, &entry, partial).is_err());
     assert!(!store.steps.iter().any(|s| s.starts_with("publish")));
     assert!(store.steps.last().unwrap().starts_with("discard"));
 }
@@ -669,13 +721,15 @@ fn store_entries_are_verified_before_and_after_unpacking_and_never_replaced() {
 #[test]
 fn minor_release_notes_refuse_what_they_concern_and_size_the_window() {
     let (release, note) = postgres_minors::span(5, 6).unwrap().next().unwrap();
-    concerned(release, note, "0").unwrap();
-    let refused = concerned(release, note, "2").unwrap_err().to_string();
+    concerned(&crate::tests::UNLIMITED, release, note, "0").unwrap();
+    let refused = concerned(&crate::tests::UNLIMITED, release, note, "2")
+        .unwrap_err()
+        .to_string();
     assert!(
         refused.contains("17.6") && refused.contains(note.id),
         "{refused}"
     );
-    assert!(concerned(release, note, "x").is_err());
+    assert!(concerned(&crate::tests::UNLIMITED, release, note, "x").is_err());
     assert_eq!(last_count("\n3\n").unwrap(), 3);
     assert!(last_count("").is_err());
     assert_eq!(gin_window(0.2), (31, 60));
@@ -683,7 +737,11 @@ fn minor_release_notes_refuse_what_they_concern_and_size_the_window() {
     assert_eq!(gin_window(1e9), (1230, 1560));
     let rows = postgres_minors::span(10, 12)
         .unwrap()
-        .map(|(r, n)| note_record(r, n).unwrap().to_string())
+        .map(|(r, n)| {
+            note_record(&crate::tests::UNLIMITED, r, n)
+                .unwrap()
+                .to_string()
+        })
         .collect::<Vec<_>>();
     assert!(rows.iter().any(|r| r.contains("GIN rebuild rehearsed")));
     assert!(rows.iter().any(|r| r.contains("exempt: ")));
@@ -693,20 +751,20 @@ fn minor_release_notes_refuse_what_they_concern_and_size_the_window() {
     // A td release the table does not list cannot be switched to.
     let unlisted = PG.replace("17.12", "17.13");
     let job = job(&entries(&unlisted, GLIBC), "17.6");
-    assert!(Closure::from_job(&job).is_err());
+    assert!(Closure::from_job(&crate::tests::UNLIMITED, &job).is_err());
 }
 
 #[test]
 fn the_scheduled_backup_follows_the_server_to_tds_tools() {
     let bin = format!("/td/store/{PG}/bin");
-    let text = backup_dropin_text(&bin).unwrap();
+    let text = backup_dropin_text(&crate::tests::UNLIMITED, &bin).unwrap();
     assert_eq!(
         text,
         format!(
             "[Service]\nEnvironment=PATH={bin}\nUnsetEnvironment=LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT\n"
         )
     );
-    assert!(backup_dropin_text("/td/store/x y/bin").is_err());
+    assert!(backup_dropin_text(&crate::tests::UNLIMITED, "/td/store/x y/bin").is_err());
     let unset = "LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT";
     backup_environment(&format!("PATH={bin} TZ=UTC"), unset, &bin).unwrap();
     let repeated = format!("PATH={bin} PATH={bin}");
@@ -741,31 +799,49 @@ fn a_switch_names_its_source_and_puts_back_exactly_its_drop_ins() {
     };
     assert_eq!(launcher_source(&with("debian")).unwrap(), "debian");
     assert_eq!(launcher_source(&with(OLD)).unwrap(), OLD);
-    Closure::from_job(&with(OLD)).unwrap();
+    Closure::from_job(&crate::tests::UNLIMITED, &with(OLD)).unwrap();
     let nested = format!("{OLD}/bin");
     for refused in ["", "Debian", "../x", GLIBC, nested.as_str()] {
-        assert!(Closure::from_job(&with(refused)).is_err(), "{refused}");
+        assert!(
+            Closure::from_job(&crate::tests::UNLIMITED, &with(refused)).is_err(),
+            "{refused}"
+        );
     }
     let unnamed = td_json::parse(&format!(
         r#"{{"closure":{},"postgres_launcher_minor":"17.6"}}"#,
         entries(PG, GLIBC)
     ))
     .unwrap();
-    assert!(Closure::from_job(&unnamed).is_err());
+    assert!(Closure::from_job(&crate::tests::UNLIMITED, &unnamed).is_err());
 
     assert_eq!(Source::Debian.name(), "debian");
-    assert!(Source::Debian.settings(&["-D", "/x"]).unwrap().is_empty());
-    assert!(Source::Debian.tools().unwrap().is_none());
+    assert!(Source::Debian
+        .settings(&crate::tests::UNLIMITED, &["-D", "/x"])
+        .unwrap()
+        .is_empty());
+    assert!(Source::Debian
+        .tools(&crate::tests::UNLIMITED)
+        .unwrap()
+        .is_none());
     let bin = PathBuf::from(format!("/td/store/{OLD}/bin"));
     let td = Source::Td {
         bin: bin.clone(),
         basenames: [OLD.into(), GLIBC.into()],
     };
     assert_eq!(td.name(), OLD);
-    assert_eq!(td.postgres().unwrap(), bin.join("postgres"));
-    assert_eq!(td.tools().unwrap(), Some(bin.clone()));
+    assert_eq!(
+        td.postgres(&crate::tests::UNLIMITED).unwrap(),
+        bin.join("postgres")
+    );
+    assert_eq!(
+        td.tools(&crate::tests::UNLIMITED).unwrap(),
+        Some(bin.clone())
+    );
     let settings = td
-        .settings(&["-D", "/var/lib/td-mta/mail/postgres"])
+        .settings(
+            &crate::tests::UNLIMITED,
+            &["-D", "/var/lib/td-mta/mail/postgres"],
+        )
         .unwrap();
     assert_eq!(settings.len(), 2);
     assert_eq!(settings[0].path, Path::new(BINARIES_DROPIN));
@@ -776,7 +852,7 @@ fn a_switch_names_its_source_and_puts_back_exactly_its_drop_ins() {
     assert_eq!(settings[1].path, Path::new(BACKUP_DROPIN));
     assert_eq!(
         settings[1].text,
-        backup_dropin_text(bin.to_str().unwrap()).unwrap()
+        backup_dropin_text(&crate::tests::UNLIMITED, bin.to_str().unwrap()).unwrap()
     );
 }
 
@@ -826,7 +902,8 @@ fn a_return_to_debian_names_both_releases_and_the_td_server() {
 
 #[test]
 fn closure_paths_and_diagnostics_follow_the_host_allowance() {
-    let closure = Closure::from_job(&job(&entries(PG, GLIBC), "17.6")).unwrap();
+    let closure =
+        Closure::from_job(&crate::tests::UNLIMITED, &job(&entries(PG, GLIBC), "17.6")).unwrap();
     let host = Host::new(td_alloc::Alloc::new(4));
     let dir = td_fs::TempDir::new("td-mta-invalid-interpreter").unwrap();
     let path = dir.path().join("program");
@@ -885,4 +962,16 @@ fn closure_paths_and_diagnostics_follow_the_host_allowance() {
             .to_string()
             .contains("is not an x86-64 ELF file"));
     });
+}
+
+#[test]
+fn migration_gate_results_and_dropins_use_only_the_supplied_allowance() {
+    let lines = "td_mta.blobs.body\nmeta.index.key";
+    assert_eq!(
+        crate::tests::admitted(|admission| lz4_values(admission, lines)),
+        ["td_mta.blobs.body", "meta.index.key"]
+    );
+    let text =
+        crate::tests::admitted(|admission| backup_dropin_text(admission, "/opt/postgres/bin"));
+    assert!(text.contains("/opt/postgres/bin"));
 }

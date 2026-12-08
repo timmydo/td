@@ -49,24 +49,35 @@ fn load_job(admission: &Alloc, work: &Path, owner: u32) -> R<td_json::Json> {
         file.read(&mut [0])? == 0,
         "job changed while reading",
     )?;
+    parse_json_mut(admission, bytes)
+}
+
+fn parse_json(admission: &Alloc, bytes: &[u8]) -> R<td_json::Json> {
+    let mut input = Vec::new();
+    td_alloc::extend_from_slice_in(admission, &mut input, bytes)?;
+    parse_json_mut(admission, &mut input)
+}
+
+fn parse_json_mut(admission: &Alloc, bytes: &mut [u8]) -> R<td_json::Json> {
     let capacity = 1 + bytes
         .iter()
         .filter(|b| matches!(b, b'[' | b'{' | b':' | b','))
         .count();
     let mut tokens = td_alloc::filled_vec(admission, capacity, td_json::arena::Token::EMPTY)?;
+    let max_bytes = bytes.len();
     let doc = td_json::arena::parse(
         bytes,
         &mut tokens,
         td_json::arena::ParseLimits {
-            max_bytes: 4096,
+            max_bytes,
             max_tokens: capacity,
             max_depth: td_json::MAX_DEPTH,
         },
     )?;
-    owned_job_value(admission, doc.root())
+    owned_value(admission, doc.root())
 }
 
-fn owned_job_value(admission: &Alloc, value: td_json::arena::Value<'_>) -> R<td_json::Json> {
+fn owned_value(admission: &Alloc, value: td_json::arena::Value<'_>) -> R<td_json::Json> {
     use td_json::Json;
     Ok(if let Some(fields) = value.as_object() {
         // The arena indexes object keys in sorted order; receipts retain wire order.
@@ -82,7 +93,7 @@ fn owned_job_value(admission: &Alloc, value: td_json::arena::Value<'_>) -> R<td_
                 &mut pairs,
                 (
                     td_alloc::string_in(admission, key)?,
-                    owned_job_value(admission, child)?,
+                    owned_value(admission, child)?,
                 ),
             )?;
         }
@@ -90,7 +101,7 @@ fn owned_job_value(admission: &Alloc, value: td_json::arena::Value<'_>) -> R<td_
     } else if let Some(items) = value.as_array() {
         let mut array = td_alloc::with_capacity_in(admission, items.len())?;
         for child in items {
-            td_alloc::push_in(admission, &mut array, owned_job_value(admission, child)?)?;
+            td_alloc::push_in(admission, &mut array, owned_value(admission, child)?)?;
         }
         Json::Arr(array)
     } else if let Some(s) = value.as_str() {
@@ -127,7 +138,7 @@ fn check_mode(admission: &Alloc, job: &td_json::Json, mode: &str) -> R<()> {
     )
 }
 fn supervise(host: &Host, mode: &str) -> R<()> {
-    let admission = &host.admission;
+    let admission = host.admission();
     let work = std::env::current_dir()?;
     let operator = Path::new("/var/lib/td-mta-operator");
     let meta = fs::symlink_metadata(&work)?;
@@ -141,6 +152,8 @@ fn supervise(host: &Host, mode: &str) -> R<()> {
     )?;
     let result = operate(host, &work, operator, mode);
     if let Err(error) = &result {
+        host.begin_compensation();
+        let admission = host.admission();
         // The refusal matters more than a failure to record it.
         if let Err(e) = td_alloc::format_in(admission, format_args!("{error}"))
             .map_err(Into::into)
@@ -177,14 +190,14 @@ const REFUSAL: &str = "refusal.json";
 /// Another job holds the host; the launcher reports it as busy.
 pub(crate) const LOCKED: &str = "another production operation owns the activation lock";
 fn operate(host: &Host, work: &Path, operator: &Path, mode: &str) -> R<()> {
-    let job = load_job(&host.admission, work, 0)?;
-    check_mode(&host.admission, &job, mode)?;
+    let job = load_job(host.admission(), work, 0)?;
+    check_mode(host.admission(), &job, mode)?;
     let lock = OpenOptions::new()
         .write(true)
         .truncate(false)
         .create(true)
         .mode(0o600)
-        .open(child_in(&host.admission, operator, "activation.lock")?)?;
+        .open(child_in(host.admission(), operator, "activation.lock")?)?;
     File::try_lock(&lock).map_err(|_| LOCKED)?;
     common::block_signals()?;
     let result = activate::run(host, work, job, mode);
@@ -200,10 +213,10 @@ fn run() -> R<()> {
     let host = common::Host::default();
     let mut args = Vec::new();
     for a in std::env::args().skip(1) {
-        td_alloc::push_in(&host.admission, &mut args, a)?;
+        td_alloc::push_in(host.admission(), &mut args, a)?;
     }
     match args.as_slice() {
-        [s, rest @ ..] if s == "__isolation" => isolation::helper(&host.admission, rest),
+        [s, rest @ ..] if s == "__isolation" => isolation::helper(host.admission(), rest),
         [s] if s == "--activate" => supervise(&host, "activate"),
         [s] if s == "--postgres-binaries" => supervise(&host, "postgres-binaries"),
         [s] if s == "--postgres-to-debian" => supervise(&host, "postgres-to-debian"),

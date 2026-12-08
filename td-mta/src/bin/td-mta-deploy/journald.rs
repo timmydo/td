@@ -81,7 +81,7 @@ pub(crate) fn ensure(host: &Host) -> R<Cap> {
                 let recovery = Host::default();
                 recovery.recover();
                 let undone =
-                    match files::rollback(&recovery.admission, std::slice::from_ref(&setting)) {
+                    match files::rollback(recovery.admission(), std::slice::from_ref(&setting)) {
                         Err(e) => Some(fmt(format_args!("removing {DROPIN} again failed: {e}"))?),
                         // journald can have read the file only if it restarted.
                         Ok(()) if restarted => match restart(&recovery) {

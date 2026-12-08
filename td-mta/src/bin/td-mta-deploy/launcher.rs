@@ -1,12 +1,15 @@
 //! Select a tested main revision and submit a pinned, standalone operator job.
+#[cfg(test)]
+use crate::common::set;
+use crate::common::{child_in, digest_in, digest_reader_in, fmt_in, owned_in, require_in, set_in};
 use crate::{
     activate::{
         binaries::{dropin_program, BINARIES_DROPIN, DEBIAN_SOURCE},
-        FENCE,
+        integer, timestamp, FENCE,
     },
     common::{
-        banner_minor, child, digest, fmt, owned, postgres_minor, require, set, store_basename,
-        Host, DEBIAN_LIBRARIES, DEBIAN_TOOLS,
+        allocation_error, banner_minor, optional, postgres_minor, require, store_basename, Host,
+        DEBIAN_LIBRARIES, DEBIAN_TOOLS,
     },
     probes::now,
     target::{HostConfig, Target, HOST_CONFIG},
@@ -137,7 +140,7 @@ fn parse<'a>(admission: &td_alloc::Alloc, args: &'a [String]) -> R<Options<'a>> 
             "--window-seconds" => {
                 out.budget = it.next().ok_or("missing window")?.parse()?;
                 out.window = true;
-                crate::common::require_in(
+                require_in(
                     admission,
                     (1..=3600).contains(&out.budget),
                     "window must be 1..3600 seconds",
@@ -158,7 +161,7 @@ fn parse<'a>(admission: &td_alloc::Alloc, args: &'a [String]) -> R<Options<'a>> 
             "--plan" => out.plan = true,
             "--expect-digest" => {
                 let digest = it.next().ok_or("missing expected digest")?;
-                crate::common::require_in(
+                require_in(
                     admission,
                     digest.len() == 64
                         && digest
@@ -170,7 +173,7 @@ fn parse<'a>(admission: &td_alloc::Alloc, args: &'a [String]) -> R<Options<'a>> 
             }
             "--schema-target" => {
                 let target = it.next().ok_or("missing schema target")?;
-                crate::common::require_in(
+                require_in(
                     admission,
                     !target.is_empty() && target.bytes().all(|b| b.is_ascii_digit()),
                     "invalid schema target",
@@ -179,7 +182,7 @@ fn parse<'a>(admission: &td_alloc::Alloc, args: &'a [String]) -> R<Options<'a>> 
             }
             "--revision" => {
                 let revision = it.next().ok_or("missing revision")?;
-                crate::common::require_in(
+                require_in(
                     admission,
                     revision.len() == 40
                         && revision
@@ -198,33 +201,33 @@ fn parse<'a>(admission: &td_alloc::Alloc, args: &'a [String]) -> R<Options<'a>> 
             }
         }
     }
-    crate::common::require_in(
+    require_in(
         admission,
         !(out.binaries && out.skip),
         "a PostgreSQL operation keeps the live release and selects no revision",
     )?;
-    crate::common::require_in(
+    require_in(
         admission,
         out.binaries || !out.to_debian,
         "--to-debian belongs to --postgres-binaries",
     )?;
-    crate::common::require_in(
+    require_in(
         admission,
         out.retire || !out.all,
         "--all belongs to --retire-rollback",
     )?;
-    crate::common::require_in(
+    require_in(
         admission,
         !(out.retire && (out.binaries || out.skip || out.window)),
         "retiring rollback material is its own job and has no writer window",
     )?;
-    crate::common::require_in(
+    require_in(
         admission,
         !(out.recover
             && (out.binaries || out.skip || out.window || out.retire || out.irreversible)),
         "recovery is its own job: it takes no other operation",
     )?;
-    crate::common::require_in(
+    require_in(
         admission,
         !(out.rollback
             && (out.binaries || out.skip || out.retire || out.recover || out.irreversible)),
@@ -237,27 +240,27 @@ fn parse<'a>(admission: &td_alloc::Alloc, args: &'a [String]) -> R<Options<'a>> 
         || out.rollback
         || out.irreversible
         || out.converge;
-    crate::common::require_in(
+    require_in(
         admission,
         !(out.restore && (others || out.refresh)),
         "restoring the shared service identities is its own job",
     )?;
-    crate::common::require_in(
+    require_in(
         admission,
         !(out.refresh && (others || out.window || out.account.is_some())),
         "refreshing notifications is its own job and touches no service",
     )?;
-    crate::common::require_in(
+    require_in(
         admission,
         out.irreversible || !out.retire,
         "retiring rollback material cannot be undone: pass --irreversible",
     )?;
-    crate::common::require_in(
+    require_in(
         admission,
         !(out.irreversible && out.binaries),
         "--irreversible applies to a deployment or --retire-rollback",
     )?;
-    crate::common::require_in(
+    require_in(
         admission,
         !(out.converge
             && (out.skip
@@ -269,23 +272,23 @@ fn parse<'a>(admission: &td_alloc::Alloc, args: &'a [String]) -> R<Options<'a>> 
                 || out.window)),
         "configuration convergence keeps the live release, is its own job and has no writer window",
     )?;
-    crate::common::require_in(
+    require_in(
         admission,
         out.converge || out.expect.is_none(),
         "--expect-digest applies to --converge-config",
     )?;
-    crate::common::require_in(
+    require_in(
         admission,
         out.converge || !out.plan,
         "--plan applies to --converge-config",
     )?;
-    crate::common::require_in(
+    require_in(
         admission,
         !(out.plan && out.expect.is_some()),
         "--expect-digest binds an apply to a plan",
     )?;
     let deploying = out.irreversible && !out.retire;
-    crate::common::require_in(
+    require_in(
         admission,
         deploying == out.revision.is_some() && deploying == out.schema_target.is_some(),
         UNNAMED,
@@ -294,9 +297,9 @@ fn parse<'a>(admission: &td_alloc::Alloc, args: &'a [String]) -> R<Options<'a>> 
 }
 /// A file's text as the remote command printed it, which loses its final
 /// newline.
-fn remote_text(output: &str) -> R<String> {
-    let mut text = owned(output.trim_end_matches('\n'))?;
-    td_alloc::push_str(&mut text, "\n")?;
+fn remote_text(admission: &td_alloc::Alloc, output: &str) -> R<String> {
+    let mut text = owned_in(admission, output.trim_end_matches('\n'))?;
+    td_alloc::push_str_in(admission, &mut text, "\n")?;
     Ok(text)
 }
 fn revision(value: &str) -> Result<&str, &'static str> {
@@ -388,14 +391,14 @@ impl Local<'_> {
         .arg("-i")
         .arg(&self.key)
         .arg(&self.destination)
-        .arg(words(&self.host.admission, args)?);
+        .arg(words(self.host.admission(), args)?);
         Ok(c)
     }
     fn remote(&self, args: &[&str]) -> R<String> {
         self.host.out(&mut self.ssh(args)?)
     }
     fn sudo(&self, args: &[&str]) -> R<String> {
-        let admission = &self.host.admission;
+        let admission = self.host.admission();
         let count = args.len().checked_add(2).ok_or(td_alloc::Error)?;
         let mut command = td_alloc::with_capacity_in(admission, count)?;
         td_alloc::extend_from_slice_in(admission, &mut command, &["sudo", "-n"])?;
@@ -420,6 +423,7 @@ impl Local<'_> {
         }
     }
     fn origin_revisions(&self) -> R<(String, String)> {
+        let admission = self.host.admission();
         let ad = self.host.out(self.git().args([
             "ls-remote",
             "--exit-code",
@@ -427,7 +431,7 @@ impl Local<'_> {
             "origin",
             "refs/heads/main",
         ]))?;
-        let tip = td_alloc::string_in(&self.host.admission, advertised(&ad)?)?;
+        let tip = td_alloc::string_in(admission, advertised(&ad)?)?;
         self.host.run(self.git().args([
             "fetch",
             "--no-write-fetch-head",
@@ -456,27 +460,36 @@ impl Local<'_> {
             "--format=%(refname)",
             "refs/remotes/origin/",
         ]))?;
-        crate::common::require_in(
-            &self.host.admission,
+        require_in(
+            admission,
             !submitted.is_empty() || self.is_ancestor(&controller, &tip)?,
             "controller revision has not been submitted",
         )?;
         Ok((tip, controller))
     }
     fn select<'r>(&self, tip: &'r str, live: &'r str, forward: bool) -> R<&'r str> {
-        crate::common::require_in(
-            &self.host.admission,
+        require_in(
+            self.host.admission(),
             self.is_ancestor(live, tip)?,
             "live release is not an ancestor of advertised main",
         )?;
         Ok(if forward { tip } else { live })
     }
+    fn read_record(&self, path: &str) -> R<Option<Json>> {
+        optional(
+            self.sudo(&["cat", path])
+                .and_then(|text| crate::parse_json(self.host.admission(), text.as_bytes())),
+        )
+    }
     fn save(&self, path: &str, value: &Json) -> R<()> {
-        self.save_bytes(path, fmt(format_args!("{value}"))?.as_bytes())
+        self.save_bytes(
+            path,
+            fmt_in(self.host.admission(), format_args!("{value}"))?.as_bytes(),
+        )
     }
     /// Replace `path` on the host with a root-owned mode-0600 file.
     fn save_bytes(&self, path: &str, bytes: &[u8]) -> R<()> {
-        let tmp = fmt(format_args!("{path}.pending"))?;
+        let tmp = fmt_in(self.host.admission(), format_args!("{path}.pending"))?;
         self.host.exec(
             &mut self.ssh(&["sudo", "-n", "install", "-m", "0600", "/dev/stdin", &tmp])?,
             bytes,
@@ -502,7 +515,10 @@ impl Local<'_> {
     }
     // Into the root-only job directory, checked there.
     fn send_nar(&self, built: &closure::Built, job: &str) -> R<()> {
-        let dst = fmt(format_args!("{job}/{}.nar", built.basename))?;
+        let dst = fmt_in(
+            self.host.admission(),
+            format_args!("{job}/{}.nar", built.basename),
+        )?;
         self.upload(&built.nar, &dst, "0600")?;
         require(
             self.sudo(&["sha256sum", "--", &dst])?
@@ -516,6 +532,7 @@ impl Local<'_> {
     // `debian` or the td closure's PostgreSQL output, and its release,
     // which the minor-release table must list.
     fn live_release(&self) -> R<(String, u32)> {
+        let admission = self.host.admission();
         // Found whether or not its directory exists.
         let found = self.sudo(&[
             "find",
@@ -528,9 +545,9 @@ impl Local<'_> {
             "f",
         ])?;
         if found.trim().is_empty() {
-            return Ok((owned(DEBIAN_SOURCE)?, self.debian_release()?));
+            return Ok((owned_in(admission, DEBIAN_SOURCE)?, self.debian_release()?));
         }
-        let text = remote_text(&self.sudo(&["cat", "--", BINARIES_DROPIN])?)?;
+        let text = remote_text(admission, &self.sudo(&["cat", "--", BINARIES_DROPIN])?)?;
         let program = dropin_program(&text)?;
         let banner = self.sudo(&["env", "-i", program, "--version"])?;
         let minor = banner_minor(&banner)?;
@@ -540,12 +557,16 @@ impl Local<'_> {
             .and_then(|rest| rest.split_once('/'))
             .map(|(name, _)| name)
             .ok_or("the PostgreSQL binaries drop-in names no td-built server")?;
-        Ok((owned(basename)?, minor))
+        Ok((owned_in(admission, basename)?, minor))
     }
     // The retained Debian release, which the minor-release table must list.
     fn debian_release(&self) -> R<u32> {
-        let library = fmt(format_args!("LD_LIBRARY_PATH={DEBIAN_LIBRARIES}"))?;
-        let server = child(Path::new(DEBIAN_TOOLS), "postgres")?;
+        let admission = self.host.admission();
+        let library = fmt_in(
+            admission,
+            format_args!("LD_LIBRARY_PATH={DEBIAN_LIBRARIES}"),
+        )?;
+        let server = child_in(admission, Path::new(DEBIAN_TOOLS), "postgres")?;
         let banner = self.sudo(&[
             "env",
             "-i",
@@ -561,7 +582,7 @@ impl Local<'_> {
     /// SSH, refusing when one is short.
     fn free_space(&self, job: crate::space::Job, sizes: crate::space::Sizes) -> R<()> {
         use crate::space;
-        let admission = &self.host.admission;
+        let admission = self.host.admission();
         let run = |args: &[&str]| -> R<(Option<i32>, String)> {
             let mut command = Vec::new();
             td_alloc::extend_from_slice_in(
@@ -602,7 +623,7 @@ impl Local<'_> {
                 .checked_add(size)
                 .ok_or("closure size overflow")?;
             let path = td_alloc::format_in(
-                &self.host.admission,
+                self.host.admission(),
                 format_args!("/td/store/{}", item.basename),
             )?;
             if self.remote_status(&["sudo", "-n", "test", "-e", &path])? != Some(0) {
@@ -626,8 +647,8 @@ impl Local<'_> {
             let path = Path::new(&runtime);
             if path.is_absolute() && path.is_file() {
                 let mut directory = fs::canonicalize(path)?;
-                crate::common::require_in(
-                    &self.host.admission,
+                require_in(
+                    self.host.admission(),
                     directory.pop(),
                     "compiler runtime directory",
                 )?;
@@ -642,7 +663,8 @@ impl Local<'_> {
         Ok(build)
     }
     fn artifact(&self, temp: &Path, controller: &str) -> R<PathBuf> {
-        let checkout = child(temp, "source")?;
+        let admission = self.host.admission();
+        let checkout = child_in(admission, temp, "source")?;
         self.host.exec(
             self.git()
                 .args(["clone", "--quiet", "--shared", "--no-checkout", "--"])
@@ -661,16 +683,20 @@ impl Local<'_> {
             Duration::from_secs(150),
             true,
         )?;
-        let target = child(temp, "target")?;
+        let target = child_in(admission, temp, "target")?;
         let mut build = self.cargo(&checkout)?;
         build
             .args(["build","--frozen","--release","--target","x86_64-unknown-linux-musl","--bin","td-mta-deploy","--manifest-path","td-mta/Cargo.toml","--target-dir"]).arg(&target)
-            .env("CARGO_ENCODED_RUSTFLAGS",fmt(format_args!("-Clinker=rust-lld\x1f-Ctarget-feature=+crt-static\x1f--remap-path-prefix={}=/td-deploy-source",checkout.display()))?);
+            .env("CARGO_ENCODED_RUSTFLAGS",fmt_in(admission, format_args!("-Clinker=rust-lld\x1f-Ctarget-feature=+crt-static\x1f--remap-path-prefix={}=/td-deploy-source",checkout.display()))?);
         require(
             build.status()?.success(),
             "building pinned static controller failed",
         )?;
-        let bin = child(&target, "x86_64-unknown-linux-musl/release/td-mta-deploy")?;
+        let bin = child_in(
+            admission,
+            &target,
+            "x86_64-unknown-linux-musl/release/td-mta-deploy",
+        )?;
         let report = self.host.out(
             Command::new("readelf")
                 .env("LC_ALL", "C")
@@ -686,12 +712,13 @@ impl Local<'_> {
         Ok(bin)
     }
     fn install(&self, bin: &Path, controller: &str, job: &str) -> R<(String, String)> {
-        let hash = digest(bin)?;
-        let dir = fmt(format_args!("{OPERATORS}/{controller}/{hash}"))?;
-        let installed = fmt(format_args!("{dir}/td-mta-deploy"))?;
+        let admission = self.host.admission();
+        let hash = digest_in(admission, bin)?;
+        let dir = fmt_in(admission, format_args!("{OPERATORS}/{controller}/{hash}"))?;
+        let installed = fmt_in(admission, format_args!("{dir}/td-mta-deploy"))?;
         self.sudo(&["install", "-d", "-m", "0755", &dir])?;
         let jobname = job.rsplit('/').next().ok_or("job name")?;
-        let stage = fmt(format_args!("{dir}/.{jobname}"))?;
+        let stage = fmt_in(admission, format_args!("{dir}/.{jobname}"))?;
         self.upload(bin, &stage, "0755")?;
         require(
             self.sudo(&["sha256sum", "--", &stage])?
@@ -728,23 +755,37 @@ impl Local<'_> {
             "-s",
             "--",
             &installed,
-            &fmt(format_args!("{job}/td-mta-deploy"))?,
+            &fmt_in(admission, format_args!("{job}/td-mta-deploy"))?,
         ])?;
         Ok((installed, hash))
     }
     fn qualify_jmap(&self, account: &str, url: &str) -> R<f64> {
-        fn request(command: &str, account: Option<&str>) -> R<Json> {
+        fn request(admission: &td_alloc::Alloc, command: &str, account: Option<&str>) -> R<Json> {
             let mut j = Json::Obj(Vec::new());
-            set(&mut j, "command", Json::Str(owned(command)?))?;
+            set_in(
+                admission,
+                &mut j,
+                "command",
+                Json::Str(owned_in(admission, command)?),
+            )?;
             if let Some(a) = account {
-                set(&mut j, "account", Json::Str(owned(a)?))?;
+                set_in(
+                    admission,
+                    &mut j,
+                    "account",
+                    Json::Str(owned_in(admission, a)?),
+                )?;
             }
             Ok(j)
         }
         let invoke = |requests: &[Json]| -> R<Vec<Json>> {
             let mut input = String::new();
             for j in requests {
-                td_alloc::push_str(&mut input, &fmt(format_args!("{j}\n"))?)?;
+                td_alloc::push_str_in(
+                    self.host.admission(),
+                    &mut input,
+                    &fmt_in(self.host.admission(), format_args!("{j}\n"))?,
+                )?;
             }
             let p = self.host.exec(
                 Command::new("td-mail").current_dir(&self.root).arg("--cli"),
@@ -757,17 +798,17 @@ impl Local<'_> {
                 .lines()
                 .filter(|s| s.starts_with('{'))
             {
-                let row = td_json::parse(line)?;
+                let row = crate::parse_json(self.host.admission(), line.as_bytes())?;
                 require(
                     row.get("ok").and_then(Json::as_bool) == Some(true),
                     "public JMAP check failed",
                 )?;
-                td_alloc::push(&mut rows, row)?;
+                td_alloc::push_in(self.host.admission(), &mut rows, row)?;
             }
             require(rows.len() == requests.len(), "missing JMAP response")?;
             Ok(rows)
         };
-        let first = invoke(&[request("list_accounts", None)?])?;
+        let first = invoke(&[request(self.host.admission(), "list_accounts", None)?])?;
         let accounts = first
             .first()
             .and_then(|r| r.get("accounts").and_then(Json::as_arr))
@@ -780,8 +821,8 @@ impl Local<'_> {
             "production discovery URL required",
         )?;
         let rows = invoke(&[
-            request("connect", Some(account))?,
-            request("list_mailboxes", None)?,
+            request(self.host.admission(), "connect", Some(account))?,
+            request(self.host.admission(), "list_mailboxes", None)?,
         ])?;
         require(
             rows.last()
@@ -794,26 +835,22 @@ impl Local<'_> {
 }
 /// Load the selected target configuration and connect using the enrolled host key.
 fn session<'a>(host: &'a Host, config: Option<&str>) -> R<(Local<'a>, Target)> {
+    let admission = host.admission();
     let root = PathBuf::from(host.out(
         clear_git_location(&mut Command::new("git")).args(["rev-parse", "--show-toplevel"]),
     )?);
-    let home = operator_home(&host.admission)?;
+    let home = operator_home(admission)?;
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-    let path = crate::target::target_path(
-        &host.admission,
-        config.map(Path::new),
-        &home,
-        xdg.as_deref(),
-    )?;
-    let target = Target::load(&host.admission, &path, &home)?;
-    let ssh_options = host_key::ssh_options(&host.admission, &path)?;
+    let path = crate::target::target_path(admission, config.map(Path::new), &home, xdg.as_deref())?;
+    let target = Target::load(admission, &path, &home)?;
+    let ssh_options = host_key::ssh_options(admission, &path)?;
     let local = Local {
         ssh_options,
         host,
         root,
-        destination: td_alloc::string_in(&host.admission, &target.destination)?,
+        destination: td_alloc::string_in(admission, &target.destination)?,
         key: PathBuf::from(td_alloc::string_in(
-            &host.admission,
+            admission,
             target
                 .identity
                 .to_str()
@@ -824,7 +861,7 @@ fn session<'a>(host: &'a Host, config: Option<&str>) -> R<(Local<'a>, Target)> {
 }
 fn operator_home(admission: &td_alloc::Alloc) -> R<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("operator home")?);
-    crate::common::require_in(
+    require_in(
         admission,
         home.is_absolute(),
         "operator home must be absolute",
@@ -834,7 +871,7 @@ fn operator_home(admission: &td_alloc::Alloc) -> R<PathBuf> {
 /// A command saved by the decision or assembled from borrowed arguments.
 enum Words<'a> {
     Parts(&'a [&'a str], &'a [&'a str]),
-    Converge(&'a [&'a str], &'a [String]),
+    Carried(&'a [&'a str], &'a [String]),
     Saved(&'a [String]),
 }
 struct Next<'a> {
@@ -876,7 +913,7 @@ impl std::fmt::Display for Next<'_> {
             Words::Parts(prefix, carried) => {
                 write_words(out, prefix.iter().chain(carried).copied())?
             }
-            Words::Converge(prefix, args) => {
+            Words::Carried(prefix, args) => {
                 write_words(out, prefix.iter().copied().chain(converge::carried(args)))?
             }
             Words::Saved(words) => write_words(out, words.iter().map(String::as_str))?,
@@ -938,10 +975,6 @@ fn outcome_line(admission: &td_alloc::Alloc, outcome: &Outcome<'_>) -> R<String>
     )?)
 }
 
-fn outcome(admission: &td_alloc::Alloc, outcome: &Outcome<'_>) -> R<()> {
-    write_outcome(admission, &mut std::io::stdout().lock(), outcome)
-}
-
 fn write_outcome(
     admission: &td_alloc::Alloc,
     out: &mut impl std::io::Write,
@@ -952,7 +985,6 @@ fn write_outcome(
     Ok(())
 }
 pub(super) fn run(host: &Host, args: &[String]) -> R<()> {
-    let admission = &host.admission;
     if matches!(args,[s] if s=="--help"||s=="-h") {
         println!("{HELP}");
         return Ok(());
@@ -964,41 +996,88 @@ pub(super) fn run(host: &Host, args: &[String]) -> R<()> {
         }
         _ => (),
     }
-    let mut session = converge::Session {
-        again: again(admission, args, &[])?,
-        ..converge::Session::default()
-    };
-    let result =
-        parse(admission, args).and_then(|opts| match deploy(host, &opts, args, &mut session)? {
-            Some(job) => Ok(Some((ended(admission, &opts, args, &job)?, job))),
-            None => Ok(None),
-        });
-    let (end, job) = match result {
-        // A convergence reports its own outcome.
-        Ok(None) => return Ok(()),
-        Ok(Some(done)) => done,
-        Err(error) => {
-            if session.reported {
-                return Err(error);
-            }
-            let mut out = std::io::stdout().lock();
-            let message = td_alloc::format_in(admission, format_args!("{error}"))?;
-            // A convergence reports its own refusal.
-            if args.iter().any(|arg| arg == "--converge-config") {
-                converge::unreported(admission, &mut out, &mut session, &message)?;
-                return Err(error);
-            }
-            let next = refused_next(admission, &message, args)?;
-            let end = refused_end(admission, message, next);
-            write_ended(admission, &mut out, &end, None)?;
-            return Err(end.error.unwrap_or_default().into());
+    run_job(host, args, &mut std::io::stdout())
+}
+
+fn run_job(host: &Host, args: &[String], out: &mut impl std::io::Write) -> R<()> {
+    let admission = host.admission();
+    let mut session = converge::Session::default();
+    let result = (|| -> R<Option<(R<Ended>, Job)>> {
+        let opts = parse(admission, args)?;
+        if opts.converge {
+            session.again = again(admission, args, &[])?;
         }
+        match deploy(host, &opts, args, &mut session)? {
+            Some(job) => Ok(Some((
+                finish_with(host, |a| ended(a, &opts, args, &job)),
+                job,
+            ))),
+            None => Ok(None),
+        }
+    })();
+    let (error, read_receipt) = match result {
+        Ok(None) => return Ok(()),
+        Ok(Some((Ok(end), job))) => {
+            finish_with(host, |a| write_ended(a, out, &end, Some(&job)))?;
+            return end.error.map_or(Ok(()), |e| Err(e.into()));
+        }
+        Ok(Some((Err(error), job))) => (error, job.record.is_some().then_some(job.receipt)),
+        Err(error) if session.reported => return Err(error),
+        Err(error) => (error, None),
     };
-    write_ended(admission, &mut std::io::stdout().lock(), &end, Some(&job))?;
-    match end.error {
-        None => Ok(()),
-        Some(error) => Err(error.into()),
+    host.begin_compensation();
+    let admission = host.admission();
+    let message = td_alloc::format_in(admission, format_args!("{error}"))?;
+    if args.iter().any(|arg| arg == "--converge-config") {
+        converge::unreported(admission, out, &mut session, &message)?;
+    } else if session.launched.is_some() {
+        write_unknown(admission, out, read_receipt.as_deref(), &message, args)?;
+    } else {
+        let next = refused_next(admission, &message, args)?;
+        let end = refused_end(admission, message, next);
+        write_ended(admission, out, &end, None)?;
     }
+    Err(error)
+}
+
+// Preparing the terminal report may exhaust the forward allowance before any output.
+fn finish_with<T>(host: &Host, mut finish: impl FnMut(&td_alloc::Alloc) -> R<T>) -> R<T> {
+    let admission = host.admission();
+    match finish(admission) {
+        Err(error) if allocation_error(&*error) => {
+            host.begin_compensation();
+            let cleanup = host.admission();
+            if std::ptr::eq(admission, cleanup) {
+                Err(error)
+            } else {
+                finish(cleanup)
+            }
+        }
+        result => result,
+    }
+}
+
+fn write_unknown(
+    admission: &td_alloc::Alloc,
+    out: &mut impl std::io::Write,
+    receipt: Option<&str>,
+    error: &str,
+    args: &[String],
+) -> R<()> {
+    write_outcome(
+        admission,
+        out,
+        &Outcome {
+            result: "unknown",
+            host_key: None,
+            error: Some(error),
+            details: &[("receipt", receipt.map(Detail::Text))],
+            next: Some(Next {
+                argv: Words::Carried(&["td-mta/deploy", "--recover"], args),
+                needs: &[],
+            }),
+        },
+    )
 }
 
 /// A job's outcome line: the shared fields, with the job's last status,
@@ -1060,14 +1139,15 @@ fn deploy(
     args: &[String],
     state: &mut converge::Session,
 ) -> R<Option<Job>> {
+    let admission = host.admission();
     let (local, target) = session(host, opts.config)?;
     let account = opts.account.unwrap_or(&target.jmap_account);
     local.login()?;
     // The host's own description names its build mirror and identity.
     let site = local.sudo(&["cat", "--", HOST_CONFIG]).map_err(|error| crate::common::command_error(error, "cannot read /var/lib/td-mta-operator/host.json over SSH and sudo: provision it with td-mta/deploy --provision-host (td-mta/PRODUCTION.md, \"Deploy target configuration\")"))?;
-    let site = HostConfig::parse(&host.admission, site.as_bytes())?;
-    crate::common::require_in(
-        &host.admission,
+    let site = HostConfig::parse(admission, site.as_bytes())?;
+    require_in(
+        admission,
         site.host_name == target.host_name,
         "the host's host.json names another host than target.json's host_name",
     )?;
@@ -1077,14 +1157,14 @@ fn deploy(
     let selected = local.select(&tip, live, activation(opts))?;
     // An authorisation covers the revision it was given for, never one
     // main moved to since.
-    crate::common::require_in(
-        &host.admission,
+    require_in(
+        admission,
         opts.revision.is_none_or(|r| r == selected),
         MOVED,
     )?;
     let tree = local.host.out(local.git().args([
         "rev-parse",
-        &td_alloc::format_in(&host.admission, format_args!("{selected}^{{tree}}"))?,
+        &td_alloc::format_in(admission, format_args!("{selected}^{{tree}}"))?,
     ]))?;
     revision(&tree)?;
     if opts.rollback {
@@ -1102,7 +1182,7 @@ fn deploy(
     };
     let debian_minor = if opts.to_debian {
         Some(local.debian_release().map_err(|e| {
-            fmt(format_args!(
+            fmt_in(admission, format_args!(
                 "the retained Debian PostgreSQL did not report its release ({e}); once its tree is gone the server moves only between td closures"
             ))
             .map_or(e, Into::into)
@@ -1111,7 +1191,7 @@ fn deploy(
         None
     };
     let policy = if opts.converge {
-        Some(converge::policy(&local, live)?)
+        Some(converge::policy(admission, &local, live)?)
     } else {
         None
     };
@@ -1124,12 +1204,12 @@ fn deploy(
             local.free_space(crate::space::Job::Switch, crate::space::Sizes::default())?;
         }
     }
-    let cache = crate::common::child_in(&host.admission, &local.root, ".td-build-cache")?;
+    let cache = child_in(admission, &local.root, ".td-build-cache")?;
     fs::create_dir_all(&cache)?;
     let scratch = td_fs::TempDir::new_in(&cache, "mta-deploy")?;
     let verdict = if selected != live && !opts.skip {
         Some(checks::verified(
-            &host.admission,
+            admission,
             &cache,
             scratch.path(),
             selected,
@@ -1166,21 +1246,24 @@ fn deploy(
     let before = if opts.recover || opts.refresh {
         None
     } else if opts.rollback || opts.restore {
-        local.qualify_jmap(account, &target.jmap_url).ok()
+        crate::common::optional(local.qualify_jmap(account, &target.jmap_url))?
     } else {
         Some(local.qualify_jmap(account, &target.jmap_url)?)
     };
     if selected != live {
         let key = local.key.to_str().ok_or("invalid SSH key path")?;
-        let mirror = site.mirror(&host.admission)?;
-        let remote = fmt(format_args!(
-            "{}:{}",
-            local.destination,
-            mirror.to_str().ok_or("invalid source mirror")?
-        ))?;
+        let mirror = site.mirror(admission)?;
+        let remote = fmt_in(
+            admission,
+            format_args!(
+                "{}:{}",
+                local.destination,
+                mirror.to_str().ok_or("invalid source mirror")?
+            ),
+        )?;
         let mut parts = Vec::new();
         td_alloc::extend_from_slice_in(
-            &local.host.admission,
+            local.host.admission(),
             &mut parts,
             &[
                 "ssh",
@@ -1192,16 +1275,19 @@ fn deploy(
             ],
         )?;
         for option in &local.ssh_options {
-            td_alloc::push_in(&local.host.admission, &mut parts, option.as_str())?;
+            td_alloc::push_in(local.host.admission(), &mut parts, option.as_str())?;
         }
-        td_alloc::extend_from_slice_in(&local.host.admission, &mut parts, &["-i", key])?;
-        let ssh = words(&local.host.admission, &parts)?;
+        td_alloc::extend_from_slice_in(local.host.admission(), &mut parts, &["-i", key])?;
+        let ssh = words(local.host.admission(), &parts)?;
         local.host.exec(
             local.git().env("GIT_SSH_COMMAND", ssh).args([
                 "push",
                 "--no-follow-tags",
                 &remote,
-                &fmt(format_args!("{selected}:refs/td-mta-deploy/{selected}"))?,
+                &fmt_in(
+                    admission,
+                    format_args!("{selected}:refs/td-mta-deploy/{selected}"),
+                )?,
             ]),
             &[],
             Duration::from_secs(300),
@@ -1224,8 +1310,8 @@ fn deploy(
     }
     let policy_sha256 = match &policy {
         Some(policy) => {
-            let hash = crate::common::digest_reader(&mut policy.as_slice())?;
-            let destination = fmt(format_args!("{job}/overrides.conf"))?;
+            let hash = digest_reader_in(admission, &mut policy.as_slice())?;
+            let destination = fmt_in(admission, format_args!("{job}/overrides.conf"))?;
             local.save_bytes(&destination, policy)?;
             require(
                 local
@@ -1248,92 +1334,163 @@ fn deploy(
         ("main", tip.as_str()),
         ("controller_sha256", &hash),
     ] {
-        set(&mut spec, k, Json::Str(owned(v)?))?;
+        set_in(admission, &mut spec, k, Json::Str(owned_in(admission, v)?))?;
     }
-    set(&mut spec, "skip_tests", Json::Bool(opts.skip))?;
+    set_in(admission, &mut spec, "skip_tests", Json::Bool(opts.skip))?;
     if opts.retire {
-        set(&mut spec, "mode", Json::Str(owned("retire-rollback")?))?;
-        set(&mut spec, crate::activate::RETIRE_ALL, Json::Bool(opts.all))?;
-    }
-    if opts.recover {
-        set(&mut spec, "mode", Json::Str(owned("recover")?))?;
-    }
-    if opts.rollback {
-        set(&mut spec, "mode", Json::Str(owned("rollback")?))?;
-    }
-    if opts.restore {
-        set(
+        set_in(
+            admission,
             &mut spec,
             "mode",
-            Json::Str(owned("restore-shared-services")?),
+            Json::Str(owned_in(admission, "retire-rollback")?),
+        )?;
+        set_in(
+            admission,
+            &mut spec,
+            crate::activate::RETIRE_ALL,
+            Json::Bool(opts.all),
+        )?;
+    }
+    if opts.recover {
+        set_in(
+            admission,
+            &mut spec,
+            "mode",
+            Json::Str(owned_in(admission, "recover")?),
+        )?;
+    }
+    if opts.rollback {
+        set_in(
+            admission,
+            &mut spec,
+            "mode",
+            Json::Str(owned_in(admission, "rollback")?),
+        )?;
+    }
+    if opts.restore {
+        set_in(
+            admission,
+            &mut spec,
+            "mode",
+            Json::Str(owned_in(admission, "restore-shared-services")?),
         )?;
     }
     if opts.refresh {
-        set(
+        set_in(
+            admission,
             &mut spec,
             "mode",
-            Json::Str(owned("refresh-notifications")?),
+            Json::Str(owned_in(admission, "refresh-notifications")?),
         )?;
     }
-    set(&mut spec, "irreversible", Json::Bool(opts.irreversible))?;
+    set_in(
+        admission,
+        &mut spec,
+        "irreversible",
+        Json::Bool(opts.irreversible),
+    )?;
     if let Some(target) = opts.schema_target {
-        set(&mut spec, "schema_target", Json::from(target))?;
+        set_in(
+            admission,
+            &mut spec,
+            "schema_target",
+            integer(admission, target)?,
+        )?;
     }
     if let Some(revision) = opts.revision {
-        set(
+        set_in(
+            admission,
             &mut spec,
             "authorised_revision",
-            Json::Str(owned(revision)?),
+            Json::Str(owned_in(admission, revision)?),
         )?;
     }
     if let Some((source, live_minor)) = &live_server {
         // What the launcher read; the controller requires the same.
-        set(
+        set_in(
+            admission,
             &mut spec,
             "postgres_launcher_minor",
-            Json::Str(fmt(format_args!("17.{live_minor}"))?),
+            Json::Str(fmt_in(admission, format_args!("17.{live_minor}"))?),
         )?;
-        set(
+        set_in(
+            admission,
             &mut spec,
             "postgres_launcher_source",
-            Json::Str(owned(source)?),
+            Json::Str(owned_in(admission, source)?),
         )?;
     }
     if let Some(minor) = debian_minor {
-        set(&mut spec, "mode", Json::Str(owned("postgres-to-debian")?))?;
-        set(
+        set_in(
+            admission,
+            &mut spec,
+            "mode",
+            Json::Str(owned_in(admission, "postgres-to-debian")?),
+        )?;
+        set_in(
+            admission,
             &mut spec,
             "postgres_target_minor",
-            Json::Str(fmt(format_args!("17.{minor}"))?),
+            Json::Str(fmt_in(admission, format_args!("17.{minor}"))?),
         )?;
     }
     if let Some(hash) = policy_sha256 {
-        set(&mut spec, "mode", Json::Str(owned("converge-config")?))?;
-        set(&mut spec, "policy_sha256", Json::Str(hash))?;
-        set(&mut spec, "plan_only", Json::Bool(opts.plan))?;
+        set_in(
+            admission,
+            &mut spec,
+            "mode",
+            Json::Str(owned_in(admission, "converge-config")?),
+        )?;
+        set_in(admission, &mut spec, "policy_sha256", Json::Str(hash))?;
+        set_in(admission, &mut spec, "plan_only", Json::Bool(opts.plan))?;
         let expect = match opts.expect {
-            Some(digest) => Json::Str(owned(digest)?),
+            Some(digest) => Json::Str(owned_in(admission, digest)?),
             None => Json::Null,
         };
-        set(&mut spec, "expect_digest", expect)?;
+        set_in(admission, &mut spec, "expect_digest", expect)?;
     }
     if let Some(built) = &closure {
-        set(&mut spec, "mode", Json::Str(owned("postgres-binaries")?))?;
+        set_in(
+            admission,
+            &mut spec,
+            "mode",
+            Json::Str(owned_in(admission, "postgres-binaries")?),
+        )?;
         let mut entries = Vec::new();
         for item in built {
             let mut entry = Json::Obj(Vec::new());
-            set(&mut entry, "basename", Json::Str(owned(&item.basename)?))?;
-            set(&mut entry, "nar_sha256", Json::Str(owned(&item.sha256)?))?;
-            td_alloc::push(&mut entries, entry)?;
+            set_in(
+                admission,
+                &mut entry,
+                "basename",
+                Json::Str(owned_in(admission, &item.basename)?),
+            )?;
+            set_in(
+                admission,
+                &mut entry,
+                "nar_sha256",
+                Json::Str(owned_in(admission, &item.sha256)?),
+            )?;
+            td_alloc::push_in(admission, &mut entries, entry)?;
         }
-        set(&mut spec, "closure", Json::Arr(entries))?;
+        set_in(admission, &mut spec, "closure", Json::Arr(entries))?;
     }
-    set(&mut spec, "budget", Json::from(opts.budget))?;
-    set(&mut spec, "verdict", verdict.map_or(Json::Null, Json::Str))?;
-    local.save(&fmt(format_args!("{job}/job.json"))?, &spec)?;
-    let receipt = fmt(format_args!("{job}/receipt.json"))?;
+    set_in(
+        admission,
+        &mut spec,
+        "budget",
+        integer(admission, opts.budget)?,
+    )?;
+    set_in(
+        admission,
+        &mut spec,
+        "verdict",
+        verdict.map_or(Json::Null, Json::Str),
+    )?;
+    local.save(&fmt_in(admission, format_args!("{job}/job.json"))?, &spec)?;
+    let receipt = fmt_in(admission, format_args!("{job}/receipt.json"))?;
     println!("Production receipt: {receipt}");
-    let probe_path = fmt(format_args!("{job}/public-jmap.json"))?;
+    let probe_path = fmt_in(admission, format_args!("{job}/public-jmap.json"))?;
     let mut probe = Json::Obj(Vec::new());
     for (k, v) in [
         ("check", "authenticated public JMAP Mailbox/get"),
@@ -1341,19 +1498,25 @@ fn deploy(
         ("job", "pending"),
         ("after_result", "pending"),
     ] {
-        set(&mut probe, k, Json::Str(owned(v)?))?;
+        set_in(admission, &mut probe, k, Json::Str(owned_in(admission, v)?))?;
     }
-    set(&mut probe, "before", before.map_or(Json::Null, Json::from))?;
+    set_in(
+        admission,
+        &mut probe,
+        "before",
+        before
+            .map(|time| timestamp(admission, time))
+            .transpose()?
+            .unwrap_or(Json::Null),
+    )?;
     local.save(&probe_path, &probe)?;
-    let unit = fmt(format_args!("--unit=td-mta-deploy-{token}"))?;
-    if opts.converge {
-        state.launched = Some(converge::Launch {
-            receipt: owned(&receipt)?,
-            unit: fmt(format_args!("td-mta-deploy-{token}"))?,
-        });
-    }
-    let working = fmt(format_args!("--property=WorkingDirectory={job}"))?;
-    let status = local
+    let unit = fmt_in(admission, format_args!("--unit=td-mta-deploy-{token}"))?;
+    let launch = converge::Launch {
+        receipt: owned_in(admission, &receipt)?,
+        unit: fmt_in(admission, format_args!("td-mta-deploy-{token}"))?,
+    };
+    let working = fmt_in(admission, format_args!("--property=WorkingDirectory={job}"))?;
+    let mut child = local
         .ssh(&[
             "sudo",
             "-n",
@@ -1388,55 +1551,89 @@ fn deploy(
             },
         ])?
         .stdin(Stdio::null())
-        .status()?;
-    if opts.converge {
-        set(
+        .spawn()?;
+    state.launched = Some(launch);
+    let status = child.wait()?;
+    let exit = status.code();
+    let post = if opts.refresh {
+        None
+    } else {
+        match local.qualify_jmap(account, &target.jmap_url) {
+            Err(error) if allocation_error(&*error) => return Err(error),
+            result => Some(result),
+        }
+    };
+    let passed = post.as_ref().map(Result::is_ok);
+    let saved = (|| -> R<()> {
+        let job = match exit {
+            Some(255) | None => "unknown",
+            Some(0) => "succeeded",
+            Some(_) => "failed",
+        };
+        set_in(
+            admission,
             &mut probe,
             "job",
-            Json::Str(owned(if status.code() == Some(255) {
-                "unknown"
-            } else if status.success() {
-                "succeeded"
-            } else {
-                "failed"
-            })?),
+            Json::Str(owned_in(admission, job)?),
         )?;
-        let post = local.qualify_jmap(account, &target.jmap_url);
-        set(&mut probe, "after", Json::from(now()?))?;
-        set(
-            &mut probe,
-            "after_result",
-            Json::Str(owned(if post.is_ok() { "passed" } else { "failed" })?),
-        )?;
-        local.save(&probe_path, &probe)?;
-        let printed = local.sudo(&["cat", &receipt]);
-        if let Ok(printed) = &printed {
+        if let Some(post) = passed {
+            set_in(
+                admission,
+                &mut probe,
+                "after",
+                timestamp(admission, now()?)?,
+            )?;
+            let after = if post { "passed" } else { "failed" };
+            set_in(
+                admission,
+                &mut probe,
+                "after_result",
+                Json::Str(owned_in(admission, after)?),
+            )?;
+        }
+        local.save(&probe_path, &probe)
+    })();
+    let save_error = match saved {
+        Err(error) if allocation_error(&*error) && opts.converge => {
+            host.begin_compensation();
+            Some(error)
+        }
+        Err(error) if allocation_error(&*error) => return Err(error),
+        Err(error) => {
+            eprintln!("td-mta-deploy: the public check record was not saved: {error}");
+            None
+        }
+        Ok(()) => None,
+    };
+    let admission = host.admission();
+    if opts.converge {
+        let printed = optional(local.sudo(&["cat", &receipt]))?;
+        if let Some(printed) = &printed {
             println!("{printed}");
         }
         // Absent, as opposed to unreadable, when `test -e` says so.
-        let missing = printed.is_err()
-            && local
-                .ssh(&["sudo", "-n", "test", "-e", &receipt])?
-                .stdin(Stdio::null())
-                .status()?
-                .code()
+        let missing = printed.is_none()
+            && optional(local.remote_status(&["sudo", "-n", "test", "-e", &receipt]))?.flatten()
                 == Some(1);
         // A job refused before its receipt records why beside it.
         let refusal = if missing {
-            fmt(format_args!("{job}/refusal.json"))
-                .ok()
-                .and_then(|path| local.sudo(&["cat", &path]).ok())
-                .and_then(|text| td_json::parse(&text).ok())
-                .and_then(|record| record.get("error").and_then(Json::as_str).map(owned))
+            local
+                .read_record(&fmt_in(admission, format_args!("{job}/refusal.json"))?)?
+                .and_then(|record| {
+                    record
+                        .get("error")
+                        .and_then(Json::as_str)
+                        .map(|s| owned_in(admission, s))
+                })
                 .transpose()?
         } else {
             None
         };
         let receipt = match (&printed, &refusal) {
-            (Ok(text), _) => converge::Receipt::Text(text),
-            (Err(_), Some(error)) => converge::Receipt::Refused(error),
-            (Err(_), None) if missing => converge::Receipt::Missing,
-            (Err(_), None) => converge::Receipt::Unreadable,
+            (Some(text), _) => converge::Receipt::Text(text),
+            (None, Some(error)) => converge::Receipt::Refused(error),
+            (None, None) if missing => converge::Receipt::Missing,
+            (None, None) => converge::Receipt::Unreadable,
         };
         // A signal or a lost connection: the detached job may still run.
         let job = if matches!(status.code(), Some(255) | None) {
@@ -1447,72 +1644,46 @@ fn deploy(
             converge::Job::Failed
         };
         return converge::finish(
-            &host.admission,
+            admission,
             &mut std::io::stdout().lock(),
             state,
             receipt,
             job,
-            post,
+            converge::PublicCheck {
+                checked: post.ok_or("a convergence requires its public check")?,
+                save_error,
+            },
             args,
         )
         .map(|()| None);
     }
     // The job ran: nothing from here may end the command without its
     // outcome, so what cannot be read is reported as not known.
-    let exit = status.code();
-    let post = if opts.refresh {
-        // Touching no service, a notification refresh makes no check after.
-        None
-    } else {
-        Some(local.qualify_jmap(account, &target.jmap_url).is_ok())
+    let fence = match optional(local.remote_status(&["sudo", "-n", "test", "-e", FENCE]))?.flatten()
+    {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
     };
-    let saved = (|| -> R<()> {
-        let job = match exit {
-            Some(255) | None => "unknown",
-            Some(0) => "succeeded",
-            Some(_) => "failed",
-        };
-        set(&mut probe, "job", Json::Str(owned(job)?))?;
-        if let Some(post) = post {
-            set(&mut probe, "after", Json::from(now()?))?;
-            let after = if post { "passed" } else { "failed" };
-            set(&mut probe, "after_result", Json::Str(owned(after)?))?;
-        }
-        local.save(&probe_path, &probe)
-    })();
-    if let Err(e) = saved {
-        eprintln!("td-mta-deploy: the public check record was not saved: {e}");
-    }
-    let read = |path: &str| {
-        local
-            .sudo(&["cat", path])
-            .ok()
-            .and_then(|text| td_json::parse(&text).ok())
-    };
-    let mut record = read(&receipt);
+    let mut record = local.read_record(&receipt)?;
     let mut receipt = receipt;
     if record.is_none() {
-        if let Ok(refusal) = fmt(format_args!("{job}/refusal.json")) {
-            record = read(&refusal);
-            if record.is_some() {
-                receipt = refusal;
-            }
+        let refusal = fmt_in(admission, format_args!("{job}/refusal.json"))?;
+        record = local.read_record(&refusal)?;
+        if record.is_some() {
+            receipt = refusal;
         }
     }
     if let Some(record) = &record {
         println!("{record}");
     }
-    let fence = match local.remote_status(&["sudo", "-n", "test", "-e", FENCE]) {
-        Ok(Some(0)) => Some(true),
-        Ok(Some(1)) => Some(false),
-        _ => None,
-    };
+
     Ok(Some(Job {
         receipt,
         record,
         exit,
         fence,
-        post,
+        post: passed,
     }))
 }
 

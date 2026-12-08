@@ -3,8 +3,9 @@
 //! before unpacking and again once sealed, and is published whole under its
 //! final name. Nothing here overwrites or deletes a store path.
 use super::{lower_hex, sync_dir, Closure, Entry, STORE};
+use crate::common::{child_in, digest_reader_in, fmt_in, owned_in, random_hex_in, set_in};
 use crate::{
-    common::{child, digest_reader, fmt, owned, random_hex, require, set, Host},
+    common::{require, Host},
     isolation::files,
     R,
 };
@@ -42,8 +43,13 @@ pub(super) trait Store {
     fn discard(&mut self, partial: &Path) -> R<()>;
 }
 
-pub(super) fn place(store: &mut impl Store, entry: &Entry, partial: &Path) -> R<Placed> {
-    let target = child(Path::new(STORE), &entry.basename)?;
+pub(super) fn place(
+    admission: &td_alloc::Alloc,
+    store: &mut impl Store,
+    entry: &Entry,
+    partial: &Path,
+) -> R<Placed> {
+    let target = child_in(admission, Path::new(STORE), &entry.basename)?;
     if store.exists(&target)? {
         require(
             store.nar_hash(&target)? == entry.nar_sha256,
@@ -72,27 +78,31 @@ pub(super) fn place(store: &mut impl Store, entry: &Entry, partial: &Path) -> R<
 }
 
 /// `sha256:HEX` as `nar-hash` prints it.
-pub(super) fn nar_hash_line(line: &str) -> R<String> {
+pub(super) fn nar_hash_line(admission: &td_alloc::Alloc, line: &str) -> R<String> {
     let hex = line
         .strip_prefix("sha256:")
         .filter(|hex| lower_hex(hex, 64))
         .ok_or("unexpected nar-hash output")?;
-    owned(hex)
+    owned_in(admission, hex)
 }
 
-fn nar_file(work: &Path, basename: &str) -> R<PathBuf> {
-    child(work, &fmt(format_args!("{basename}.nar"))?)
+fn nar_file(admission: &td_alloc::Alloc, work: &Path, basename: &str) -> R<PathBuf> {
+    child_in(
+        admission,
+        work,
+        &fmt_in(admission, format_args!("{basename}.nar"))?,
+    )
 }
 
 /// The bytes of the uploaded NARs of closure paths not yet in the store,
 /// the measure of what unpacking them takes there.
-pub(super) fn unpacked(work: &Path, closure: &Closure) -> R<u64> {
+pub(super) fn unpacked(admission: &td_alloc::Alloc, work: &Path, closure: &Closure) -> R<u64> {
     let mut total = 0u64;
     for entry in [&closure.glibc, &closure.postgres] {
-        if child(Path::new(STORE), &entry.basename)?.try_exists()? {
+        if child_in(admission, Path::new(STORE), &entry.basename)?.try_exists()? {
             continue;
         }
-        let size = match fs::symlink_metadata(nar_file(work, &entry.basename)?) {
+        let size = match fs::symlink_metadata(nar_file(admission, work, &entry.basename)?) {
             Ok(meta) => meta.len(),
             // Placing it refuses without its NAR.
             Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
@@ -238,22 +248,26 @@ impl Store for HostStore<'_> {
             Duration::from_secs(600),
             true,
         )?;
-        nar_hash_line(std::str::from_utf8(&out.stdout)?.trim())
+        nar_hash_line(
+            self.host.admission(),
+            std::str::from_utf8(&out.stdout)?.trim(),
+        )
     }
     fn nar_digest(&mut self, basename: &str) -> R<String> {
-        let path = nar_file(self.work, basename)?;
+        let admission = self.host.admission();
+        let path = nar_file(admission, self.work, basename)?;
         let (mut file, meta) = td_fs::open_real_file(&path, "uploaded NAR")?;
         require(
             meta.uid() == 0 && meta.mode() & 0o7777 == 0o600 && meta.nlink() == 1,
             "uploaded NAR ownership or mode",
         )?;
-        digest_reader(&mut file)
+        digest_reader_in(admission, &mut file)
     }
     fn restore(&mut self, basename: &str, partial: &Path) -> R<()> {
         self.host.exec(
             operator(self.host)
                 .arg("nar-restore")
-                .arg(nar_file(self.work, basename)?)
+                .arg(nar_file(self.host.admission(), self.work, basename)?)
                 .arg(partial),
             &[],
             Duration::from_secs(600),
@@ -284,18 +298,26 @@ impl Store for HostStore<'_> {
 // The retained operator must have both verbs. td-builder exits 2 for a verb
 // it lacks and 1 when nar-restore refuses an empty archive.
 fn check_operator(host: &Host, work: &Path) -> R<()> {
-    files::trusted_binary(&host.admission, Path::new(OPERATOR))?;
+    let admission = host.admission();
+    files::trusted_binary(admission, Path::new(OPERATOR))?;
     let out = host.exec(
-        operator(host).arg("nar-hash").arg(child(work, "job.json")?),
+        operator(host)
+            .arg("nar-hash")
+            .arg(child_in(admission, work, "job.json")?),
         &[],
         Duration::from_secs(40),
         false,
     )?;
     require(
-        out.status.success() && nar_hash_line(std::str::from_utf8(&out.stdout)?.trim()).is_ok(),
+        out.status.success()
+            && crate::common::optional(nar_hash_line(
+                admission,
+                std::str::from_utf8(&out.stdout)?.trim(),
+            ))?
+            .is_some(),
         "the retained td-mta-operator has no nar-hash: install a current one",
     )?;
-    let probe = child(work, "nar-restore-probe")?;
+    let probe = child_in(admission, work, "nar-restore-probe")?;
     let out = host.exec(
         operator(host)
             .arg("nar-restore")
@@ -312,7 +334,7 @@ fn check_operator(host: &Host, work: &Path) -> R<()> {
 }
 
 // /td and /td/store, root:root 0755, created if absent.
-fn store_directories() -> R<()> {
+fn store_directories(admission: &td_alloc::Alloc) -> R<()> {
     for dir in ["/td", STORE] {
         let path = Path::new(dir);
         match fs::DirBuilder::new().mode(0o755).create(path) {
@@ -329,44 +351,63 @@ fn store_directories() -> R<()> {
             "/td/store ownership or mode",
         )?;
     }
-    files::safe_parents(&child(Path::new(STORE), "entry")?)
+    files::safe_parents(&child_in(admission, Path::new(STORE), "entry")?)
 }
 
 /// Place td glibc and then the PostgreSQL output, each after removing its
 /// own partial trees an interrupted run left; the receipt's record of each.
 /// An uploaded NAR is removed once its path is in place.
 pub(super) fn install(host: &Host, work: &Path, closure: &Closure) -> R<Json> {
+    let admission = host.admission();
     check_operator(host, work)?;
-    store_directories()?;
+    store_directories(admission)?;
     let mut store = HostStore { host, work };
     let mut record = Vec::new();
     for entry in [&closure.glibc, &closure.postgres] {
         let stale = remove_partials(&entry.basename)?;
-        let partial = child(
+        let partial = child_in(
+            admission,
             Path::new(STORE),
-            &fmt(format_args!(
-                ".{}.partial-{}",
-                entry.basename,
-                random_hex(8)?
-            ))?,
+            &fmt_in(
+                admission,
+                format_args!(
+                    ".{}.partial-{}",
+                    entry.basename,
+                    random_hex_in(admission, 8)?
+                ),
+            )?,
         )?;
-        let placed = place(&mut store, entry, &partial)?;
-        match fs::remove_file(nar_file(work, &entry.basename)?) {
+        let placed = place(admission, &mut store, entry, &partial)?;
+        match fs::remove_file(nar_file(admission, work, &entry.basename)?) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
             _ => (),
         }
         let mut row = Json::Obj(Vec::new());
-        set(&mut row, "basename", Json::Str(owned(&entry.basename)?))?;
-        set(
+        set_in(
+            admission,
+            &mut row,
+            "basename",
+            Json::Str(owned_in(admission, &entry.basename)?),
+        )?;
+        set_in(
+            admission,
             &mut row,
             "placed",
-            Json::Str(owned(match placed {
-                Placed::Present => "present",
-                Placed::Installed => "installed",
-            })?),
+            Json::Str(owned_in(
+                admission,
+                match placed {
+                    Placed::Present => "present",
+                    Placed::Installed => "installed",
+                },
+            )?),
         )?;
-        set(&mut row, "stale_partials_removed", Json::from(stale))?;
-        td_alloc::push(&mut record, row)?;
+        set_in(
+            admission,
+            &mut row,
+            "stale_partials_removed",
+            crate::activate::integer(admission, stale)?,
+        )?;
+        td_alloc::push_in(admission, &mut record, row)?;
     }
     Ok(Json::Arr(record))
 }

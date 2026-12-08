@@ -171,7 +171,7 @@ pub(super) fn store_root(admission: &td_alloc::Alloc, path: &str, stem: &str) ->
 /// PROGRAMS and every shared object of the PostgreSQL output, and every path
 /// it opens lies inside the closure, symbolic links followed.
 pub(super) fn check_loading(host: &Host, closure: &Closure) -> R<()> {
-    let admission = &host.admission;
+    let admission = host.admission();
     let names = closure.basenames();
     let loader = interpreter(admission, &closure.postgres(admission)?)?
         .ok_or("the td-built server names no loader")?;

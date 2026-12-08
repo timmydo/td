@@ -1,7 +1,8 @@
 use super::*;
+use crate::common::{child_in, fmt_in, owned_in, set_in};
 use std::os::unix::fs::FileTypeExt;
 
-fn unit_names(list: &str, suffix: &str) -> R<Vec<String>> {
+fn unit_names(admission: &td_alloc::Alloc, list: &str, suffix: &str) -> R<Vec<String>> {
     let mut names = Vec::new();
     for line in list.lines() {
         let unit = line
@@ -16,31 +17,46 @@ fn unit_names(list: &str, suffix: &str) -> R<Vec<String>> {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'@')),
             "unexpected maintenance unit",
         )?;
-        td_alloc::push(&mut names, owned(unit)?)?;
+        td_alloc::push_in(admission, &mut names, owned_in(admission, unit)?)?;
     }
     names.sort_unstable();
     names.dedup();
     Ok(names)
 }
 
-fn timer_service(timer: &str) -> R<String> {
-    fmt(format_args!(
-        "{}.service",
-        timer.strip_suffix(".timer").ok_or("invalid timer unit")?
-    ))
+fn timer_service(admission: &td_alloc::Alloc, timer: &str) -> R<String> {
+    fmt_in(
+        admission,
+        format_args!(
+            "{}.service",
+            timer.strip_suffix(".timer").ok_or("invalid timer unit")?
+        ),
+    )
 }
 
-fn install_condition(directory: &Path, filename: &str, content: &str) -> R<PathBuf> {
+fn install_condition(
+    admission: &td_alloc::Alloc,
+    drops: &mut Vec<PathBuf>,
+    directory: &Path,
+    filename: &str,
+    content: &str,
+) -> R<()> {
+    td_alloc::reserve_vec(admission, drops, 1)?;
+    let path = child_in(admission, directory, filename)?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o755)
         .create(directory)?;
-    let path = child(directory, filename)?;
     match create_file(&path, 0o644) {
         Ok(mut file) => {
-            file.write_all(content.as_bytes())?;
-            file.set_permissions(fs::Permissions::from_mode(0o644))?;
-            file.sync_all()?;
+            let written = file
+                .write_all(content.as_bytes())
+                .and_then(|()| file.set_permissions(fs::Permissions::from_mode(0o644)))
+                .and_then(|()| file.sync_all());
+            if let Err(error) = written {
+                let _ = fs::remove_file(&path);
+                return Err(error.into());
+            }
         }
         Err(error)
             if error
@@ -48,7 +64,7 @@ fn install_condition(directory: &Path, filename: &str, content: &str) -> R<PathB
                 .is_some_and(|e| e.kind() == io::ErrorKind::AlreadyExists) =>
         {
             require(
-                td_fs::read_bounded(&path, 4096)? == content.as_bytes(),
+                crate::common::file_matches(File::open(&path)?, content.as_bytes(), 4096)?,
                 "conflicting service fence",
             )?;
             // The previous process may have died after writing, before fsync.
@@ -56,16 +72,19 @@ fn install_condition(directory: &Path, filename: &str, content: &str) -> R<PathB
         }
         Err(error) => return Err(error),
     }
-    sync_dir(directory)?;
-    Ok(path)
+    td_alloc::push_in(admission, drops, path)?;
+    sync_dir(directory)
 }
 
 /// The drop-in a fence gives each writer and scheduled service.
 pub(super) const FENCE_DROPIN: &str = "98-td-mta-deploy-fence.conf";
 
 /// What `FENCE_DROPIN` holds.
-pub(super) fn fence_condition() -> R<String> {
-    fmt(format_args!("[Unit]\nConditionPathExists=!{FENCE}\n"))
+pub(super) fn fence_condition(admission: &td_alloc::Alloc) -> R<String> {
+    fmt_in(
+        admission,
+        format_args!("[Unit]\nConditionPathExists=!{FENCE}\n"),
+    )
 }
 
 /// The active `timers` include those the fence's health depends on.
@@ -152,7 +171,7 @@ impl SocketFence for LiveSocket<'_> {
                     "conflicting PostgreSQL fence",
                 )?;
                 require(
-                    td_fs::read_bounded(path, 4096)? == FENCE_SETTING.as_bytes(),
+                    crate::common::file_matches(file.try_clone()?, FENCE_SETTING.as_bytes(), 4096)?,
                     "conflicting PostgreSQL fence",
                 )?;
                 // The previous process may have died after writing, before fsync.
@@ -185,7 +204,7 @@ impl SocketFence for LiveSocket<'_> {
         host.run(
             host.cmd("runuser")
                 .args(["-u", "td-mta", "--", "chmod"])
-                .arg(fmt(format_args!("{mode:04o}"))?)
+                .arg(fmt_in(self.0.admission(), format_args!("{mode:04o}"))?)
                 .args(["--", SOCKET]),
         )?;
         let meta = fs::symlink_metadata(SOCKET)?;
@@ -261,9 +280,10 @@ impl Deployment<'_> {
             "--no-legend",
             "td-mta-*",
         ]))?;
-        unit_names(&units, ".timer")
+        unit_names(self.host.admission(), &units, ".timer")
     }
     pub(super) fn prepare_fence(&mut self, require_ready: bool, recovery: bool) -> R<()> {
+        let admission = self.host.admission();
         if recovery {
             self.socket_preflight()?;
         }
@@ -271,9 +291,13 @@ impl Deployment<'_> {
         required_timers(&self.timers)?;
         let mut recorded = Vec::new();
         for timer in &self.timers {
-            td_alloc::push(&mut recorded, Json::Str(owned(timer)?))?;
+            td_alloc::push_in(
+                admission,
+                &mut recorded,
+                Json::Str(owned_in(admission, timer)?),
+            )?;
         }
-        set(&mut self.record, "timers", Json::Arr(recorded))?;
+        set_in(admission, &mut self.record, "timers", Json::Arr(recorded))?;
         let all = self.host.out(self.host.cmd("systemctl").args([
             "list-unit-files",
             "--type=timer",
@@ -282,18 +306,25 @@ impl Deployment<'_> {
         ]))?;
         let mut writers = Vec::new();
         for u in UNITS {
-            td_alloc::push(&mut writers, owned(u)?)?;
+            td_alloc::push_in(admission, &mut writers, owned_in(admission, u)?)?;
         }
-        for t in unit_names(&all, ".timer")? {
-            td_alloc::push(&mut writers, timer_service(&t)?)?;
+        for t in unit_names(admission, &all, ".timer")? {
+            td_alloc::push_in(admission, &mut writers, timer_service(admission, &t)?)?;
         }
         writers.sort_unstable();
         writers.dedup();
         for unit in writers {
-            let dir = child(Path::new(UNIT_DIR), &fmt(format_args!("{unit}.d"))?)?;
-            td_alloc::push(
+            let dir = child_in(
+                admission,
+                Path::new(UNIT_DIR),
+                &fmt_in(admission, format_args!("{unit}.d"))?,
+            )?;
+            install_condition(
+                admission,
                 &mut self.drops,
-                install_condition(&dir, FENCE_DROPIN, &fence_condition()?)?,
+                &dir,
+                FENCE_DROPIN,
+                &fence_condition(admission)?,
             )?;
         }
         if recovery {
@@ -304,13 +335,23 @@ impl Deployment<'_> {
                 .mode(0o600)
                 .open(PERMIT)?
                 .sync_all()?;
-            let dir = child(Path::new(UNIT_DIR), &fmt(format_args!("{PG}.d"))?)?;
-            let content = fmt(format_args!(
-                "[Service]\nExecCondition=+/usr/bin/test ! -e {FENCE} -o -e {PERMIT}\n"
-            ))?;
-            td_alloc::push(
+            let dir = child_in(
+                admission,
+                Path::new(UNIT_DIR),
+                &fmt_in(admission, format_args!("{PG}.d"))?,
+            )?;
+            let content = fmt_in(
+                admission,
+                format_args!(
+                    "[Service]\nExecCondition=+/usr/bin/test ! -e {FENCE} -o -e {PERMIT}\n"
+                ),
+            )?;
+            install_condition(
+                admission,
                 &mut self.drops,
-                install_condition(&dir, "98-td-mta-deploy-boot.conf", &content)?,
+                &dir,
+                "98-td-mta-deploy-boot.conf",
+                &content,
             )?;
         }
         // A new .service.d directory must survive a crash with its condition.
@@ -319,10 +360,11 @@ impl Deployment<'_> {
         self.host
             .run(self.host.cmd("systemctl").arg("daemon-reload"))?;
         self.record_listeners = true;
-        self.probes.start(require_ready)
+        self.probes.start(self.host.admission(), require_ready)
     }
 
     pub(super) fn fence(&mut self, shared_rollback: bool, recovery: bool) -> R<()> {
+        let admission = self.host.admission();
         self.event("fencing")?;
         let mut fence = create_file(Path::new(FENCE), 0o600)?;
         self.fence_owned = true;
@@ -332,7 +374,7 @@ impl Deployment<'_> {
         self.host
             .run(self.host.cmd("systemctl").arg("stop").args(&self.timers))?;
         for timer in &self.timers {
-            let service = timer_service(timer)?;
+            let service = timer_service(admission, timer)?;
             self.wait(30, "maintenance sessions", || {
                 let s = self.host.out(self.host.cmd("systemctl").args([
                     "show",
@@ -344,7 +386,12 @@ impl Deployment<'_> {
                 Ok(matches!(s.as_str(), "inactive" | "failed"))
             })?;
         }
-        set(&mut self.record, "window_started_utc", now()?.into())?;
+        set_in(
+            admission,
+            &mut self.record,
+            "window_started_utc",
+            timestamp(admission, now()?)?,
+        )?;
         let start = Instant::now();
         self.window = Some(start);
         self.host.deadline(Some(start + self.budget));
@@ -374,8 +421,13 @@ impl Deployment<'_> {
     }
 
     pub(super) fn switch(&self, bin: &Path) -> R<()> {
+        let admission = self.host.admission();
         let dir = parent(Path::new(ACTIVE))?;
-        let link = child(dir, &fmt(format_args!(".{}", name(&self.work)?))?)?;
+        let link = child_in(
+            admission,
+            dir,
+            &fmt_in(admission, format_args!(".{}", name(&self.work)?))?,
+        )?;
         std::os::unix::fs::symlink(bin, &link)?;
         fs::rename(link, ACTIVE)?;
         sync_dir(dir)
@@ -390,7 +442,7 @@ impl Deployment<'_> {
             Path::new(FENCE),
             || open_socket(&mut LiveSocket(host)),
             || {
-                host.recover();
+                host.begin_compensation();
                 Ok(Path::new(PG_FENCE).try_exists()?)
             },
         )?;
@@ -407,37 +459,58 @@ impl Deployment<'_> {
                     .is_some_and(|(t, ok)| *ok && *t >= operation)
             }))
         })?;
-        set(&mut self.record, "listeners_up_utc", now()?.into())?;
-        for (key, samples) in self.probes.samples()?.iter() {
-            if let Some((first, last)) = failure_range(samples) {
-                if let (Some(before), Some(after)) = (
-                    first.checked_sub(1).and_then(|i| samples.get(i)),
-                    samples.get(last + 1),
-                ) {
-                    let mut bounds = Vec::new();
-                    td_alloc::push(
-                        &mut bounds,
-                        Json::from(millis(
-                            samples.get(last).ok_or("sample")?.0
-                                - samples.get(first).ok_or("sample")?.0,
-                        )),
-                    )?;
-                    td_alloc::push(&mut bounds, Json::from(millis(after.0 - before.0)))?;
-                    set(
-                        &mut self.record,
-                        &fmt(format_args!("{key}_interruption_bounds_seconds"))?,
-                        Json::Arr(bounds),
-                    )?;
+        let admission = self.host.admission();
+        update_receipt(admission, &self.receipt, &mut self.record, |staged| {
+            set_in(
+                admission,
+                staged,
+                "listeners_up_utc",
+                timestamp(admission, now()?)?,
+            )?;
+            for (key, samples) in self.probes.samples()?.iter() {
+                if let Some((first, last)) = failure_range(samples) {
+                    if let (Some(before), Some(after)) = (
+                        first.checked_sub(1).and_then(|i| samples.get(i)),
+                        samples.get(last + 1),
+                    ) {
+                        let mut bounds = Vec::new();
+                        td_alloc::push_in(
+                            admission,
+                            &mut bounds,
+                            timestamp(
+                                admission,
+                                millis(
+                                    samples.get(last).ok_or("sample")?.0
+                                        - samples.get(first).ok_or("sample")?.0,
+                                ),
+                            )?,
+                        )?;
+                        td_alloc::push_in(
+                            admission,
+                            &mut bounds,
+                            timestamp(admission, millis(after.0 - before.0))?,
+                        )?;
+                        set_in(
+                            admission,
+                            staged,
+                            &fmt_in(admission, format_args!("{key}_interruption_bounds_seconds"))?,
+                            Json::Arr(bounds),
+                        )?;
+                    }
                 }
             }
-        }
-        set(
-            &mut self.record,
-            "window_seconds",
-            self.window
-                .take()
-                .map_or(Json::Null, |t| millis(t.elapsed().as_secs_f64()).into()),
-        )?;
+            set_in(
+                admission,
+                staged,
+                "window_seconds",
+                match self.window {
+                    Some(start) => timestamp(admission, millis(start.elapsed().as_secs_f64()))?,
+                    None => Json::Null,
+                },
+            )?;
+            Ok(())
+        })?;
+        self.window = None;
         self.host.deadline(None);
         Ok(())
     }
@@ -462,7 +535,12 @@ impl Deployment<'_> {
         self.socket_fence = false;
         if Path::new(FENCE).try_exists()? {
             require(
-                std::str::from_utf8(&td_fs::read_bounded(Path::new(FENCE), 4096)?)?.trim()
+                std::str::from_utf8(&read_bytes(
+                    self.host.admission(),
+                    File::open(FENCE)?,
+                    4096,
+                )?)?
+                .trim()
                     == self
                         .fence_owner
                         .as_deref()
@@ -485,14 +563,17 @@ impl Deployment<'_> {
         })?;
         self.healthy(&fs::canonicalize(ACTIVE)?)?;
         require(self.active_timers()? == self.timers, "timer recovery")?;
-        set(
-            &mut self.record,
+        self.retain([(
             "recovery_status",
-            "selected release healthy after interrupted admission".into(),
-        )
+            Json::Str(owned_in(
+                self.host.admission(),
+                "selected release healthy after interrupted admission",
+            )?),
+        )])
     }
 
     pub(super) fn rollback(&mut self) -> R<()> {
+        let admission = self.host.admission();
         if !self.fence_owned || self.admitting {
             return Ok(());
         }
@@ -506,7 +587,10 @@ impl Deployment<'_> {
             )?;
             if self.original.try_exists()? {
                 if Path::new(PGDATA).try_exists()? {
-                    fs::rename(PGDATA, child(&self.work, "unreleased-pgdata")?)?;
+                    fs::rename(
+                        PGDATA,
+                        child_in(admission, &self.work, "unreleased-pgdata")?,
+                    )?;
                 }
                 fs::rename(&self.original, PGDATA)?;
                 self.host.run(self.host.cmd("sync").args(["-f", PGDATA]))?;
@@ -516,7 +600,12 @@ impl Deployment<'_> {
             self.wait(25, "original primary restart", || self.ready_db(&[]))?;
             // The next step opens the socket anyway; keep rolling back.
             if self.fenced_start().is_err() {
-                set(&mut self.record, "rollback_socket_open", true.into())?;
+                set_in(
+                    admission,
+                    &mut self.record,
+                    "rollback_socket_open",
+                    true.into(),
+                )?;
             }
         }
         if self.socket_fence {
@@ -531,45 +620,56 @@ impl Deployment<'_> {
         self.admit()?;
         self.wait(240, "restored ACME lease", || self.acme_online())?;
         self.healthy(&self.previous)?;
-        set(
-            &mut self.record,
+        self.retain([(
             "rollback",
-            "original release and database verified".into(),
-        )
+            Json::Str(owned_in(
+                self.host.admission(),
+                "original release and database verified",
+            )?),
+        )])
     }
 
     pub(super) fn finish_probes(&mut self, filename: &str) -> R<()> {
+        let admission = self.host.admission();
         if self.record_listeners {
-            self.probes.finish(
-                &self.host.admission,
-                &crate::common::child_in(&self.host.admission, &self.work, filename)?,
-            )?;
+            self.probes
+                .finish(admission, &child_in(admission, &self.work, filename)?)?;
             self.record_listeners = false;
         }
         if self.record.get("window_started_utc").is_some() {
-            set(&mut self.record, "recovery_finished_utc", now()?.into())?;
-            for (key, samples) in self.probes.samples()?.iter() {
-                if let Some((first, last)) = failure_range(samples) {
-                    let mut detail = Json::Obj(Vec::new());
-                    for (label, i) in [
-                        ("first_failure", Some(first)),
-                        ("last_failure", Some(last)),
-                        ("last_success_before", first.checked_sub(1)),
-                        ("first_success_after", last.checked_add(1)),
-                    ] {
-                        let val = i
-                            .and_then(|idx| samples.get(idx))
-                            .map_or(Json::Null, |row| row.0.into());
-                        set(&mut detail, label, val)?;
+            update_receipt(admission, &self.receipt, &mut self.record, |staged| {
+                set_in(
+                    admission,
+                    staged,
+                    "recovery_finished_utc",
+                    timestamp(admission, now()?)?,
+                )?;
+                for (key, samples) in self.probes.samples()?.iter() {
+                    if let Some((first, last)) = failure_range(samples) {
+                        let mut detail = Json::Obj(Vec::new());
+                        for (label, i) in [
+                            ("first_failure", Some(first)),
+                            ("last_failure", Some(last)),
+                            ("last_success_before", first.checked_sub(1)),
+                            ("first_success_after", last.checked_add(1)),
+                        ] {
+                            let val = i
+                                .and_then(|idx| samples.get(idx))
+                                .map(|row| timestamp(admission, row.0))
+                                .transpose()?
+                                .unwrap_or(Json::Null);
+                            set_in(admission, &mut detail, label, val)?;
+                        }
+                        set_in(
+                            admission,
+                            staged,
+                            &fmt_in(admission, format_args!("{key}_outage"))?,
+                            detail,
+                        )?;
                     }
-                    set(
-                        &mut self.record,
-                        &fmt(format_args!("{key}_outage"))?,
-                        detail,
-                    )?;
                 }
-            }
-            durable(&self.host.admission, &self.receipt, &self.record)?;
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -589,6 +689,37 @@ fn failure_range(samples: &[(f64, bool)]) -> Option<(usize, usize)> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn refused_fence_tracking_never_installs_an_unowned_dropin() -> R<()> {
+        let tmp = td_fs::TempDir::new("deploy-condition-admission")?;
+        let dir = tmp.path().join("writer.service.d");
+        let path = dir.join(FENCE_DROPIN);
+        let mut drops = Vec::new();
+        crate::tests::admitted(|admission| {
+            install_condition(admission, &mut drops, &dir, FENCE_DROPIN, "condition").inspect_err(
+                |_| {
+                    assert!(drops.is_empty());
+                    assert!(!path.exists());
+                },
+            )
+        });
+        assert_eq!(drops.as_slice(), [path.as_path()]);
+        assert_eq!(fs::read(&path)?, b"condition");
+        fs::write(&path, b"operator")?;
+        let mut other = Vec::new();
+        assert!(install_condition(
+            &crate::tests::UNLIMITED,
+            &mut other,
+            &dir,
+            FENCE_DROPIN,
+            "condition"
+        )
+        .is_err());
+        assert!(other.is_empty());
+        assert_eq!(fs::read(&path)?, b"operator");
+        Ok(())
+    }
 
     #[derive(Default)]
     struct Recorded {

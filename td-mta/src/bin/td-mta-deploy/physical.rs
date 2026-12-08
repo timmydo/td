@@ -338,8 +338,8 @@ impl Recovery {
         })?;
         set(&mut self.receipt, "intermediate_lsn", lsn.into())?;
         durable(
-            &h.host.admission,
-            &crate::common::child_in(&h.host.admission, &self.work, "receipt.json")?,
+            h.host.admission(),
+            &crate::common::child_in(h.host.admission(), &self.work, "receipt.json")?,
             &self.receipt,
         )
     }
@@ -444,7 +444,7 @@ impl Recovery {
             }
         }
         if h.isolated {
-            for path in isolation::backup_files(&h.host.admission)? {
+            for path in isolation::backup_files(h.host.admission())? {
                 include(&path)?;
             }
         }
@@ -831,7 +831,7 @@ impl Recovery {
         set(&mut self.receipt, "lsn", Json::Str(owned(&lsn)?))?;
         set(&mut self.receipt, "segment", Json::Str(owned(&segment)?))?;
         let receipt = child(&self.work, "receipt.json")?;
-        durable(&h.host.admission, &receipt, &self.receipt)?;
+        durable(h.host.admission(), &receipt, &self.receipt)?;
         self.feed(h.host, &segment)?;
         let condition = fmt(format_args!(
             "SELECT pg_is_in_recovery() AND pg_get_wal_replay_pause_state()='paused'
@@ -880,7 +880,7 @@ impl Recovery {
         ] {
             set(&mut self.receipt, k, v)?;
         }
-        durable(&h.host.admission, &receipt, &self.receipt)?;
+        durable(h.host.admission(), &receipt, &self.receipt)?;
         h.host.run(h.host.cmd("sync").arg("-f").arg(&self.work))
     }
 

@@ -81,8 +81,7 @@ impl Samples<'_> {
         Ok(())
     }
 }
-pub struct Probes<'a> {
-    admission: &'a Alloc,
+pub struct Probes {
     name: String,
     records: BudgetShared<Records>,
     threads: [Option<JoinHandle<()>>; PROBES.len()],
@@ -261,8 +260,8 @@ impl Listener {
     }
 }
 
-impl<'a> Probes<'a> {
-    pub fn new(admission: &'a Alloc, budget: &Budget, name: &str) -> R<Self> {
+impl Probes {
+    pub fn new(admission: &Alloc, budget: &Budget, name: &str) -> R<Self> {
         let records = BudgetShared::new(
             budget,
             Records {
@@ -271,24 +270,24 @@ impl<'a> Probes<'a> {
             },
         )?;
         Ok(Self {
-            admission,
             name: td_alloc::string_in(admission, name)?,
             records,
             threads: [const { None }; PROBES.len()],
             spare: [const { None }; PROBES.len()],
         })
     }
-    pub fn probe(&self, name: &str) -> R<()> {
-        Listener::production(self.admission, name, &self.name)?.probe(Duration::from_secs(1))
+    pub fn probe(&self, admission: &Alloc, name: &str) -> R<()> {
+        Listener::production(admission, name, &self.name)?.probe(Duration::from_secs(1))
     }
-    pub fn start(&mut self, require_ready: bool) -> R<()> {
-        self.start_with(require_ready, |admission, name, public| {
+    pub fn start(&mut self, admission: &Alloc, require_ready: bool) -> R<()> {
+        self.start_with(admission, require_ready, |admission, name, public| {
             let listener = Listener::production(admission, name, public)?;
             Ok(move |timeout| listener.probe(timeout))
         })
     }
     fn start_with<P: Fn(Duration) -> R<()> + Send + 'static>(
         &mut self,
+        admission: &Alloc,
         require_ready: bool,
         mut prepare: impl FnMut(&Alloc, &str, &str) -> R<P>,
     ) -> R<()> {
@@ -298,7 +297,7 @@ impl<'a> Probes<'a> {
         )?;
         let mut listeners = [const { None }; PROBES.len()];
         for (listener, &(name, _)) in listeners.iter_mut().zip(PROBES) {
-            let prepared = prepare(self.admission, name, &self.name)?;
+            let prepared = prepare(admission, name, &self.name)?;
             if require_ready {
                 prepared(Duration::from_secs(1))?;
             }
@@ -377,7 +376,7 @@ impl<'a> Probes<'a> {
         write_durable(admission, path, |file| self.samples()?.write_json(file))
     }
 }
-impl Drop for Probes<'_> {
+impl Drop for Probes {
     fn drop(&mut self) {
         self.stop();
     }

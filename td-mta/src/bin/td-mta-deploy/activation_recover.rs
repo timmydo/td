@@ -7,6 +7,7 @@
 //! whole beside the candidate) and previous release; a shared-service
 //! restore, which changes no data, it completes.
 use super::*;
+use crate::common::{child_in, fmt_in, owned_in, set_in};
 use fence::{open_socket, LiveSocket, PG_FENCE};
 
 pub(super) const OPENING: &str = "opening writers";
@@ -37,7 +38,7 @@ pub(super) enum Interrupted {
 }
 
 /// The messages of a receipt's `events`, in order.
-pub(super) fn messages(receipt: &Json) -> R<Vec<&str>> {
+pub(super) fn messages<'a>(admission: &td_alloc::Alloc, receipt: &'a Json) -> R<Vec<&'a str>> {
     let mut out = Vec::new();
     for event in receipt
         .get("events")
@@ -49,7 +50,7 @@ pub(super) fn messages(receipt: &Json) -> R<Vec<&str>> {
             .and_then(|row| row.get(1))
             .and_then(Json::as_str)
             .ok_or("receipt event")?;
-        td_alloc::push(&mut out, message)?;
+        td_alloc::push_in(admission, &mut out, message)?;
     }
     Ok(out)
 }
@@ -88,21 +89,59 @@ pub(super) fn classify(
 
 /// A job directory's record: a shared-service restore's when there is
 /// one, since it can run only after its deployment ended; else the job's.
-fn record_of(dir: &Path) -> R<Option<(Json, bool)>> {
-    let shared = child(dir, SHARED)?;
+fn record_of(admission: &td_alloc::Alloc, dir: &Path) -> R<Option<(Json, bool)>> {
+    let shared = child_in(admission, dir, SHARED)?;
     if shared.try_exists()? {
-        return Ok(Some((read_json(&shared, RECEIPT_BOUND)?, true)));
+        return Ok(Some((read_json(admission, &shared, RECEIPT_BOUND)?, true)));
     }
-    let receipt = child(dir, "receipt.json")?;
+    let receipt = child_in(admission, dir, "receipt.json")?;
     if !receipt.try_exists()? {
         return Ok(None);
     }
-    Ok(Some((read_json(&receipt, RECEIPT_BOUND)?, false)))
+    Ok(Some((
+        read_json(admission, &receipt, RECEIPT_BOUND)?,
+        false,
+    )))
+}
+
+/// A recovery records the job it adopted. Follow older recoveries to the
+/// original owner of the decision, candidate directory and recovery copy.
+fn cleanup_owner(
+    admission: &td_alloc::Alloc,
+    op: &Path,
+    work: &Path,
+    mut job: PathBuf,
+    mut receipt: Json,
+) -> R<(PathBuf, Json)> {
+    let mut visited = Vec::new();
+    while let Some(owner) = receipt.get("recovered_job") {
+        let path = Path::new(owner.as_str().ok_or("invalid recovered job")?);
+        require(
+            path.parent() == Some(op)
+                && name(path).is_ok_and(|n| numbered_name(n, "deploy-"))
+                && path != work
+                && path != job
+                && !visited.iter().any(|previous: &PathBuf| previous == path),
+            "invalid recovered job",
+        )?;
+        require(
+            fs::symlink_metadata(path)?.is_dir(),
+            "invalid recovered job",
+        )?;
+        let owner = PathBuf::from(owned_in(admission, path.to_str().ok_or("job path")?)?);
+        let (record, _) =
+            record_of(admission, &owner)?.ok_or("the recovered job has no receipt")?;
+        td_alloc::push_in(admission, &mut visited, job)?;
+        job = owner;
+        receipt = record;
+    }
+    Ok((job, receipt))
 }
 
 /// The most recently started job, other than `exclude`, whose record
 /// `want` accepts; unless `strict`, unreadable records are passed over.
 fn latest(
+    admission: &td_alloc::Alloc,
     op: &Path,
     exclude: &Path,
     strict: bool,
@@ -114,10 +153,10 @@ fn latest(
         if dir == exclude || !name(&dir).is_ok_and(|n| numbered_name(n, "deploy-")) {
             continue;
         }
-        let record = match record_of(&dir) {
+        let record = match record_of(admission, &dir) {
             Ok(Some(record)) => record,
             Ok(None) => continue,
-            Err(e) if strict => return Err(e),
+            Err(e) if strict || crate::common::allocation_error(&*e) => return Err(e),
             Err(_) => continue,
         };
         let (record, shared) = record;
@@ -127,7 +166,7 @@ fn latest(
         };
         let wanted = match want(&record) {
             Ok(wanted) => wanted,
-            Err(e) if strict => return Err(e),
+            Err(e) if strict || crate::common::allocation_error(&*e) => return Err(e),
             Err(_) => false,
         };
         if wanted && found.as_ref().is_none_or(|f| started > f.3) {
@@ -141,9 +180,15 @@ fn latest(
 /// of the release replaced by the latest activation or rollback in `op`
 /// that installed the live one, verified or kept once writers returned,
 /// which must have migrated nothing.
-pub(super) fn rollback_job(mut job: Json, op: &Path, work: &Path, releases: &Path) -> R<Json> {
-    let live = owned(field(&job, "previous")?)?;
-    let (dir, last) = installed(op, work, &live)?
+pub(super) fn rollback_job(
+    admission: &td_alloc::Alloc,
+    mut job: Json,
+    op: &Path,
+    work: &Path,
+    releases: &Path,
+) -> R<Json> {
+    let live = owned_in(admission, field(&job, "previous")?)?;
+    let (dir, last) = installed(admission, op, work, &live)?
         .ok_or("no retained activation installed the live release: nothing to roll back")?;
     require(
         last.get("isolation_change").and_then(Json::as_bool) != Some(true),
@@ -153,28 +198,33 @@ pub(super) fn rollback_job(mut job: Json, op: &Path, work: &Path, releases: &Pat
         last.get("recovery").is_none() && uint(&last, "schema_before")? == uint(&last, "schema_after")?,
         "the latest activation migrated the database, which a binary rollback cannot undo: deploy a forward fix",
     )?;
-    let target = owned(field(&last, "previous")?)?;
+    let target = owned_in(admission, field(&last, "previous")?)?;
     require(lower_hex(&target, 40), "invalid recorded previous release")?;
-    let stamp = child(
+    let stamp = child_in(
+        admission,
         releases,
-        &fmt(format_args!("git-{target}/deployment-inputs.json"))?,
+        &fmt_in(
+            admission,
+            format_args!("git-{target}/deployment-inputs.json"),
+        )?,
     )?;
     require(
         stamp.try_exists()?,
         "the release rolled back to is no longer retained",
     )?;
-    let stamp = read_json(&stamp, RECEIPT_BOUND)?;
+    let stamp = read_json(admission, &stamp, RECEIPT_BOUND)?;
     require(
         field(&stamp, "revision")? == target,
         "retained release provenance",
     )?;
-    let tree = owned(field(&stamp, "tree")?)?;
-    set(&mut job, "revision", Json::Str(target))?;
-    set(&mut job, "tree", Json::Str(tree))?;
-    set(
+    let tree = owned_in(admission, field(&stamp, "tree")?)?;
+    set_in(admission, &mut job, "revision", Json::Str(target))?;
+    set_in(admission, &mut job, "tree", Json::Str(tree))?;
+    set_in(
+        admission,
         &mut job,
         "rollback_of",
-        Json::Str(owned(dir.to_str().ok_or("job path")?)?),
+        Json::Str(owned_in(admission, dir.to_str().ok_or("job path")?)?),
     )?;
     Ok(job)
 }
@@ -184,28 +234,34 @@ pub(super) fn rollback_job(mut job: Json, op: &Path, work: &Path, releases: &Pat
 /// that installed the live release, which must be the one that isolated
 /// the identities and one no restore has returned from yet. Its
 /// receipt's `previous` becomes the job's, as `restore_of` names it.
-pub(super) fn restore_job(mut job: Json, op: &Path, work: &Path) -> R<Json> {
-    let live = owned(field(&job, "revision")?)?;
-    let (dir, last) = installed(op, work, &live)?
+pub(super) fn restore_job(
+    admission: &td_alloc::Alloc,
+    mut job: Json,
+    op: &Path,
+    work: &Path,
+) -> R<Json> {
+    let live = owned_in(admission, field(&job, "revision")?)?;
+    let (dir, last) = installed(admission, op, work, &live)?
         .ok_or("no retained activation installed the live release: nothing to restore")?;
     require(
         last.get("isolation_change").and_then(Json::as_bool) == Some(true),
         "the activation that installed the live release did not isolate the service identities: the shared identities return only from the identity cutover while its release is live",
     )?;
     require(
-        !restored(op, work, &dir)?,
+        !restored(admission, op, work, &dir)?,
         "a restore already returned from this identity cutover",
     )?;
-    let previous = owned(field(&last, "previous")?)?;
+    let previous = owned_in(admission, field(&last, "previous")?)?;
     require(
         lower_hex(&previous, 40),
         "invalid recorded previous release",
     )?;
-    set(&mut job, "previous", Json::Str(previous))?;
-    set(
+    set_in(admission, &mut job, "previous", Json::Str(previous))?;
+    set_in(
+        admission,
         &mut job,
         "restore_of",
-        Json::Str(owned(dir.to_str().ok_or("job path")?)?),
+        Json::Str(owned_in(admission, dir.to_str().ok_or("job path")?)?),
     )?;
     Ok(job)
 }
@@ -213,14 +269,15 @@ pub(super) fn restore_job(mut job: Json, op: &Path, work: &Path) -> R<Json> {
 /// Whether a restore verified the shared identities from `cutover`: a
 /// restore run by hand in its directory, or a restore or recovery job
 /// naming it.
-fn restored(op: &Path, exclude: &Path, cutover: &Path) -> R<bool> {
-    let verified = |record: &Json| -> R<bool> { Ok(messages(record)?.contains(&SHARED_RESTORED)) };
-    let beside = child(cutover, SHARED)?;
-    if beside.try_exists()? && verified(&read_json(&beside, RECEIPT_BOUND)?)? {
+fn restored(admission: &td_alloc::Alloc, op: &Path, exclude: &Path, cutover: &Path) -> R<bool> {
+    let verified =
+        |record: &Json| -> R<bool> { Ok(messages(admission, record)?.contains(&SHARED_RESTORED)) };
+    let beside = child_in(admission, cutover, SHARED)?;
+    if beside.try_exists()? && verified(&read_json(admission, &beside, RECEIPT_BOUND)?)? {
         return Ok(true);
     }
     let named = cutover.to_str().ok_or("job path")?;
-    Ok(latest(op, exclude, false, |record| {
+    Ok(latest(admission, op, exclude, false, |record| {
         Ok(record.get("restore_of").and_then(Json::as_str) == Some(named) && verified(record)?)
     })?
     .is_some())
@@ -229,22 +286,28 @@ fn restored(op: &Path, exclude: &Path, cutover: &Path) -> R<bool> {
 /// The latest activation or rollback whose `revision` is `live` and that
 /// left it selected: verified, or kept once its writers returned. Its
 /// deployment's own receipt, not a later shared-service restore's record.
-fn installed(op: &Path, exclude: &Path, live: &str) -> R<Option<(PathBuf, Json)>> {
+fn installed(
+    admission: &td_alloc::Alloc,
+    op: &Path,
+    exclude: &Path,
+    live: &str,
+) -> R<Option<(PathBuf, Json)>> {
     let mut found: Option<(PathBuf, Json, f64)> = None;
     for entry in fs::read_dir(op)? {
         let dir = entry?.path();
         if dir == exclude || !name(&dir).is_ok_and(|n| numbered_name(n, "deploy-")) {
             continue;
         }
-        let path = child(&dir, "receipt.json")?;
+        let path = child_in(admission, &dir, "receipt.json")?;
         // Unreadable or legacy records install nothing this can verify.
-        let Ok(record) = read_json(&path, RECEIPT_BOUND) else {
+        let Some(record) = crate::common::optional(read_json(admission, &path, RECEIPT_BOUND))?
+        else {
             continue;
         };
         let Some(started) = record.get("started").and_then(Json::as_f64) else {
             continue;
         };
-        let Ok(events) = messages(&record) else {
+        let Some(events) = crate::common::optional(messages(admission, &record))? else {
             continue;
         };
         let kept = events.contains(&VERIFIED)
@@ -264,8 +327,8 @@ fn installed(op: &Path, exclude: &Path, live: &str) -> R<Option<(PathBuf, Json)>
 
 /// Whether a record could still hold the deployment fence: it recorded
 /// `fencing` and, since, neither began admission nor recorded an end.
-pub(super) fn holds_fence(record: &Json) -> R<bool> {
-    let events = messages(record)?;
+pub(super) fn holds_fence(admission: &td_alloc::Alloc, record: &Json) -> R<bool> {
+    let events = messages(admission, record)?;
     let Some(fenced) = events.iter().rposition(|e| *e == FENCING) else {
         return Ok(false);
     };
@@ -281,10 +344,15 @@ pub(super) fn holds_fence(record: &Json) -> R<bool> {
 /// while writing it) belongs to the most recent job that still holds a
 /// fence; a job that began admission wrote its fence long before. None
 /// such: no controller left this fence, and recovery stops.
-pub(super) fn owner(fence: &str, op: &Path, exclude: &Path) -> R<(PathBuf, bool)> {
+pub(super) fn owner(
+    admission: &td_alloc::Alloc,
+    fence: &str,
+    op: &Path,
+    exclude: &Path,
+) -> R<(PathBuf, bool)> {
     let named = fence.trim();
     if !named.is_empty() {
-        let path = PathBuf::from(owned(named)?);
+        let path = PathBuf::from(owned_in(admission, named)?);
         if path.parent() == Some(op)
             && name(&path).is_ok_and(|n| numbered_name(n, "deploy-"))
             && path.is_dir()
@@ -292,18 +360,20 @@ pub(super) fn owner(fence: &str, op: &Path, exclude: &Path) -> R<(PathBuf, bool)
             return Ok((path, false));
         }
     }
-    latest(op, exclude, true, holds_fence)?
-        .map(|(dir, _, _)| (dir, true))
-        .ok_or_else(|| "the deployment fence names no job, and no job still holds one".into())
+    latest(admission, op, exclude, true, |record| {
+        holds_fence(admission, record)
+    })?
+    .map(|(dir, _, _)| (dir, true))
+    .ok_or_else(|| "the deployment fence names no job, and no job still holds one".into())
 }
 
 /// Whether a record's last step left an admission unfinished: a finished
 /// rollback, admission recovery or admission records its end.
-pub(super) fn unfinished_admission(record: &Json) -> R<bool> {
+pub(super) fn unfinished_admission(admission: &td_alloc::Alloc, record: &Json) -> R<bool> {
     let ended = ["rollback", "recovery_status", "listeners_up_utc"]
         .iter()
         .any(|key| record.get(key).is_some());
-    Ok(!ended && last_step(&messages(record)?) == Some(OPENING))
+    Ok(!ended && last_step(&messages(admission, record)?) == Some(OPENING))
 }
 
 /// The original primary back in place of a migrated or half-swapped one,
@@ -327,31 +397,99 @@ pub(super) fn swap_back(pgdata: &Path, original: &Path, unreleased: &Path) -> R<
 }
 
 /// A job's recorded timer set.
-fn timers(record: &Json) -> R<Vec<String>> {
+fn timers(admission: &td_alloc::Alloc, record: &Json) -> R<Vec<String>> {
     let mut out = Vec::new();
     for timer in record
         .get("timers")
         .and_then(Json::as_arr)
         .ok_or("the fenced job recorded no timers")?
     {
-        td_alloc::push(&mut out, owned(timer.as_str().ok_or("timer")?)?)?;
+        td_alloc::push_in(
+            admission,
+            &mut out,
+            owned_in(admission, timer.as_str().ok_or("timer")?)?,
+        )?;
     }
     Ok(out)
 }
 
+// An existing fence keeps the decision for the next rollback. Once writers are
+// open, an earlier failure must still release the original job's resources.
+fn finish_recovery(
+    host: &Host,
+    fence: &Path,
+    decided: &Path,
+    primary: R<()>,
+    mut clear: impl FnMut() -> R<()>,
+) -> R<()> {
+    let mut clean = || -> R<()> {
+        if fence.try_exists()? {
+            return Ok(());
+        }
+        clear()?;
+        remove_file(decided)
+    };
+    if primary.is_err() {
+        host.begin_compensation();
+    }
+    let admission = host.admission();
+    let mut cleanup = clean();
+    if cleanup
+        .as_ref()
+        .is_err_and(|e| crate::common::allocation_error(&**e))
+    {
+        host.begin_compensation();
+        if !std::ptr::eq(admission, host.admission()) {
+            cleanup = after_recovery(
+                host.admission(),
+                cleanup,
+                clean(),
+                "retrying recovery cleanup",
+            );
+        }
+    }
+    after_recovery(
+        host.admission(),
+        primary,
+        cleanup,
+        "clearing recovery artifacts",
+    )
+}
+
+fn clear_conditions(
+    admission: &td_alloc::Alloc,
+    units: &Path,
+    reload: impl FnOnce() -> R<()>,
+) -> R<()> {
+    for entry in fs::read_dir(units)? {
+        let dir = entry?.path();
+        if !name(&dir).is_ok_and(|n| n.starts_with("td-mta-") && n.ends_with(".d")) {
+            continue;
+        }
+        for file in ["98-td-mta-deploy-fence.conf", "98-td-mta-deploy-boot.conf"] {
+            let path = child_in(admission, &dir, file)?;
+            remove_file(&path)?;
+        }
+    }
+
+    // An interrupted cleanup may already have removed the last drop-in.
+    reload()
+}
+
 impl Deployment<'_> {
     pub(super) fn recover(&mut self) -> R<()> {
-        let fence = match td_fs::read_bounded(Path::new(FENCE), 4096) {
+        let admission = self.host.admission();
+        let fence = match File::open(FENCE) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            other => Some(String::from_utf8(other?)?),
+            other => Some(String::from_utf8(read_bytes(admission, other?, 4096)?)?),
         };
         let Some(fence) = fence else {
             return self.recover_unfenced();
         };
-        let (job, inferred) = owner(&fence, Path::new(OP), &self.work)?;
+        let (job, inferred) = owner(admission, &fence, Path::new(OP), &self.work)?;
         if inferred {
             // Named, so that admission checks the fence as its own.
-            let staged = child(Path::new(OP), ".deployment-fence.recover")?;
+            let staged = child_in(admission, Path::new(OP), ".deployment-fence.recover")?;
             remove_file(&staged)?;
             let mut file = create_file(&staged, 0o600)?;
             writeln!(file, "{}", job.to_str().ok_or("job path")?)?;
@@ -359,7 +497,8 @@ impl Deployment<'_> {
             fs::rename(&staged, FENCE)?;
             sync_dir(Path::new(OP))?;
         }
-        let (receipt, shared) = record_of(&job)?.ok_or("the fenced job has no receipt")?;
+        let (receipt, shared) =
+            record_of(admission, &job)?.ok_or("the fenced job has no receipt")?;
         let mode = if shared {
             "restore-shared-services"
         } else {
@@ -368,7 +507,7 @@ impl Deployment<'_> {
                 .and_then(Json::as_str)
                 .unwrap_or("activate")
         };
-        let events = messages(&receipt)?;
+        let events = messages(admission, &receipt)?;
         // Every migration and switch closes the socket; nothing else does.
         let socket_fence = match mode {
             "restore-shared-services" => false,
@@ -376,23 +515,24 @@ impl Deployment<'_> {
             _ => true,
         };
         let pg_fence = Path::new(PG_FENCE).try_exists()?;
-        let decided = child(&job, DECIDED)?;
+        let decided = child_in(admission, &job, DECIDED)?;
         let state = classify(mode, &events, socket_fence, pg_fence, decided.try_exists()?)?;
         self.adopt(&job, &receipt)?;
         if state != Interrupted::Admitting && !decided.try_exists()? {
             create_file(&decided, 0o600)?.sync_all()?;
             sync_dir(&job)?;
         }
-        self.event(&fmt(format_args!(
-            "recovering {} {mode}: {state:?}",
-            job.display()
-        ))?)?;
+        self.event(&fmt_in(
+            admission,
+            format_args!("recovering {} {mode}: {state:?}", job.display()),
+        )?)?;
         self.socket_fence = pg_fence;
         self.fence_owned = true;
         // A primary may start inside the fence only with the permit.
-        let boot = child(
+        let boot = child_in(
+            admission,
             Path::new(UNIT_DIR),
-            &fmt(format_args!("{PG}.d/98-td-mta-deploy-boot.conf"))?,
+            &fmt_in(admission, format_args!("{PG}.d/98-td-mta-deploy-boot.conf"))?,
         )?;
         if boot.try_exists()? {
             OpenOptions::new()
@@ -428,17 +568,34 @@ impl Deployment<'_> {
                 .and_then(|()| self.recover_shared(&job, &receipt)),
         };
         // A failure before admission leaves the fence for the next run.
+        if result.is_err() {
+            self.host.begin_compensation();
+        }
         let result = if result.is_err() && self.admitting && !forward {
-            self.host.recover();
-            self.finish_admission().and(result)
+            let recovered = self.finish_admission();
+            after_recovery(
+                self.host.admission(),
+                result,
+                recovered,
+                "writer admission recovery",
+            )
         } else {
             result
         };
         self.host.deadline(None);
         let logs = self.finish_probes("listener-samples.json");
-        result.and(logs)?;
-        self.clear_leftovers(&job, &receipt)?;
-        remove_file(&decided)?;
+        if logs.is_err() {
+            self.host.begin_compensation();
+        }
+        let result = after_recovery(
+            self.host.admission(),
+            result,
+            logs,
+            "recording listener samples",
+        );
+        finish_recovery(self.host, Path::new(FENCE), &decided, result, || {
+            self.clear_leftovers(&job, &receipt)
+        })?;
         self.event("recovered")?;
         Ok(())
     }
@@ -447,19 +604,25 @@ impl Deployment<'_> {
     /// its controller stopped inside admission, which removes that fence
     /// before it starts the services.
     fn recover_unfenced(&mut self) -> R<()> {
-        let fenced = latest(Path::new(OP), &self.work, false, |r| {
-            let events = messages(r)?;
+        let admission = self.host.admission();
+        let fenced = latest(admission, Path::new(OP), &self.work, false, |r| {
+            let events = messages(admission, r)?;
             Ok(events.contains(&FENCING) || events.contains(&OPENING))
         })?;
         if let Some((job, receipt, _)) = fenced {
-            if unfinished_admission(&receipt)? {
+            if unfinished_admission(admission, &receipt)? {
+                let (job, receipt) =
+                    cleanup_owner(admission, Path::new(OP), &self.work, job, receipt)?;
                 self.adopt(&job, &receipt)?;
-                self.event(&fmt(format_args!(
-                    "recovering {}: its admission",
-                    job.display()
-                ))?)?;
-                self.recover_admission()?;
-                self.clear_leftovers(&job, &receipt)?;
+                self.event(&fmt_in(
+                    admission,
+                    format_args!("recovering {}: its admission", job.display()),
+                )?)?;
+                let decided = child_in(admission, &job, DECIDED)?;
+                let result = self.recover_admission();
+                finish_recovery(self.host, Path::new(FENCE), &decided, result, || {
+                    self.clear_leftovers(&job, &receipt)
+                })?;
                 self.event("recovered")?;
                 return Ok(());
             }
@@ -477,13 +640,25 @@ impl Deployment<'_> {
         for entry in fs::read_dir(OP)? {
             let dir = entry?.path();
             if name(&dir).is_ok_and(|n| numbered_name(n, "deploy-")) {
-                let cold = child(&dir, "candidate-pgdata")?;
+                let decided = child_in(admission, &dir, DECIDED)?;
+                if decided.try_exists()? {
+                    let (receipt, _) = record_of(admission, &dir)?
+                        .ok_or("the recovery decision has no job receipt")?;
+                    finish_recovery(self.host, Path::new(FENCE), &decided, Ok(()), || {
+                        self.clear_leftovers(&dir, &receipt)
+                    })?;
+                    continue;
+                }
+                let cold = child_in(admission, &dir, "candidate-pgdata")?;
                 if cold.try_exists()? {
                     fs::remove_dir_all(&cold)?;
                 }
             }
         }
-        if let Some((job, receipt, _)) = latest(Path::new(OP), &self.work, false, |_| Ok(true))? {
+        if let Some((job, receipt, _)) =
+            latest(admission, Path::new(OP), &self.work, false, |_| Ok(true))?
+        {
+            let (job, receipt) = cleanup_owner(admission, Path::new(OP), &self.work, job, receipt)?;
             self.clear_leftovers(&job, &receipt)?;
         }
         self.event("nothing to recover")?;
@@ -492,23 +667,32 @@ impl Deployment<'_> {
 
     /// The fenced job's timers and fence become this job's.
     fn adopt(&mut self, job: &Path, receipt: &Json) -> R<()> {
-        self.timers = timers(receipt)?;
+        let admission = self.host.admission();
+        self.timers = timers(admission, receipt)?;
         let mut recorded = Vec::new();
         for timer in &self.timers {
-            td_alloc::push(&mut recorded, Json::Str(owned(timer)?))?;
+            td_alloc::push_in(
+                admission,
+                &mut recorded,
+                Json::Str(owned_in(admission, timer)?),
+            )?;
         }
-        set(&mut self.record, "timers", Json::Arr(recorded))?;
-        set(
+        set_in(admission, &mut self.record, "timers", Json::Arr(recorded))?;
+        set_in(
+            admission,
             &mut self.record,
             "recovered_job",
-            Json::Str(owned(job.to_str().ok_or("job path")?)?),
+            Json::Str(owned_in(admission, job.to_str().ok_or("job path")?)?),
         )?;
-        self.fence_owner = Some(PathBuf::from(owned(job.to_str().ok_or("job path")?)?));
+        self.fence_owner = Some(PathBuf::from(owned_in(
+            admission,
+            job.to_str().ok_or("job path")?,
+        )?));
         Ok(())
     }
 
     fn listen(&mut self) -> R<()> {
-        self.probes.start(false)?;
+        self.probes.start(self.host.admission(), false)?;
         self.record_listeners = true;
         Ok(())
     }
@@ -525,9 +709,14 @@ impl Deployment<'_> {
     /// migration had stopped it, the identity settings this job installed
     /// removed, and the previous release selected and admitted.
     fn recover_activation(&mut self, job: &Path, receipt: &Json, stopped: bool) -> R<()> {
-        self.previous = child(
+        let admission = self.host.admission();
+        self.previous = child_in(
+            admission,
             Path::new(RELEASES),
-            &fmt(format_args!("git-{}/td-mta", field(receipt, "previous")?))?,
+            &fmt_in(
+                admission,
+                format_args!("git-{}/td-mta", field(receipt, "previous")?),
+            )?,
         )?;
         if stopped {
             self.host.exec(
@@ -536,7 +725,7 @@ impl Deployment<'_> {
                 Duration::from_secs(120),
                 true,
             )?;
-            let original = child(job, "original-pgdata")?;
+            let original = child_in(admission, job, "original-pgdata")?;
             if original.try_exists()? {
                 // Never a damaged directory over the migrated one.
                 require(
@@ -548,7 +737,7 @@ impl Deployment<'_> {
             if swap_back(
                 Path::new(PGDATA),
                 &original,
-                &child(job, "unreleased-pgdata")?,
+                &child_in(admission, job, "unreleased-pgdata")?,
             )? {
                 self.event("original primary data directory restored")?;
             }
@@ -580,19 +769,26 @@ impl Deployment<'_> {
         self.wait(240, "restored ACME lease", || self.acme_online())?;
         self.healthy(&self.previous)?;
         require(self.active_timers()? == self.timers, "timer set changed")?;
-        set(
-            &mut self.record,
+        self.retain([(
             "rollback",
-            "original release and database verified".into(),
-        )
+            Json::Str(owned_in(
+                admission,
+                "original release and database verified",
+            )?),
+        )])
     }
 
     /// A shared-service restore fenced its writers only to change the
     /// identity settings over the same primary: it is completed.
     fn recover_shared(&mut self, job: &Path, receipt: &Json) -> R<()> {
-        self.previous = child(
+        let admission = self.host.admission();
+        self.previous = child_in(
+            admission,
             Path::new(RELEASES),
-            &fmt(format_args!("git-{}/td-mta", field(receipt, "previous")?))?,
+            &fmt_in(
+                admission,
+                format_args!("git-{}/td-mta", field(receipt, "previous")?),
+            )?,
         )?;
         // The cutover's receipt holds the epoch; the restore's does not. A
         // restore job names it; a restore run by hand wrote its record in it.
@@ -600,12 +796,17 @@ impl Deployment<'_> {
             .get("restore_of")
             .and_then(Json::as_str)
             .map_or(job, Path::new);
-        let deployment = read_json(&child(cutover, "receipt.json")?, RECEIPT_BOUND)?;
+        let deployment = read_json(
+            admission,
+            &child_in(admission, cutover, "receipt.json")?,
+            RECEIPT_BOUND,
+        )?;
         // A restore this finishes is one restore_job sees.
-        set(
+        set_in(
+            admission,
             &mut self.record,
             "restore_of",
-            Json::Str(owned(cutover.to_str().ok_or("job path")?)?),
+            Json::Str(owned_in(admission, cutover.to_str().ok_or("job path")?)?),
         )?;
         self.journal_identity()?;
         require(
@@ -629,32 +830,19 @@ impl Deployment<'_> {
     /// its candidate copy, the start permit, the fence conditions, and the
     /// working parts of a recovery copy.
     fn clear_leftovers(&mut self, job: &Path, receipt: &Json) -> R<()> {
+        let admission = self.host.admission();
         if Path::new(FENCE).try_exists()? {
             return Ok(());
         }
-        let cold = child(job, "candidate-pgdata")?;
+        let cold = child_in(admission, job, "candidate-pgdata")?;
         if cold.try_exists()? {
             fs::remove_dir_all(&cold)?;
         }
-        remove_file(Path::new(PERMIT))?;
-        let mut removed = false;
-        for entry in fs::read_dir(UNIT_DIR)? {
-            let dir = entry?.path();
-            if !name(&dir).is_ok_and(|n| n.starts_with("td-mta-") && n.ends_with(".d")) {
-                continue;
-            }
-            for file in ["98-td-mta-deploy-fence.conf", "98-td-mta-deploy-boot.conf"] {
-                let path = child(&dir, file)?;
-                if fs::symlink_metadata(&path).is_ok() {
-                    remove_file(&path)?;
-                    removed = true;
-                }
-            }
-        }
-        if removed {
+        clear_conditions(admission, Path::new(UNIT_DIR), || {
             self.host
-                .run(self.host.cmd("systemctl").arg("daemon-reload"))?;
-        }
+                .run(self.host.cmd("systemctl").arg("daemon-reload"))
+        })?;
+        remove_file(Path::new(PERMIT))?;
         let copy = receipt
             .get("recovery")
             .and_then(Json::as_str)

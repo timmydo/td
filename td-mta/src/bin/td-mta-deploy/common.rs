@@ -24,11 +24,11 @@ use std::{
 use td_crypto::{Crypto, Digest, Provider};
 use td_json::Json;
 
-pub fn require(condition: bool, message: &str) -> R<()> {
+pub fn require(condition: bool, message: &'static str) -> R<()> {
     if condition {
         Ok(())
     } else {
-        Err(owned(message)?.into())
+        Err(message.into())
     }
 }
 pub(crate) fn require_in(admission: &td_alloc::Alloc, condition: bool, message: &str) -> R<()> {
@@ -39,16 +39,33 @@ pub(crate) fn require_in(admission: &td_alloc::Alloc, condition: bool, message: 
     }
 }
 
-pub(crate) fn allocation_error(error: &(dyn std::error::Error + 'static)) -> bool {
-    error.is::<td_alloc::Error>()
-        || matches!(
-            error.downcast_ref(),
-            Some(td_alloc::BudgetError::Allocation | td_alloc::BudgetError::Limit)
-        )
-        || matches!(
-            error.downcast_ref(),
-            Some(td_alloc::FormatError::Allocation)
-        )
+pub(crate) fn allocation_error(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if error.is::<td_alloc::Error>()
+            || matches!(
+                error.downcast_ref(),
+                Some(td_alloc::BudgetError::Allocation | td_alloc::BudgetError::Limit)
+            )
+            || matches!(
+                error.downcast_ref(),
+                Some(td_alloc::FormatError::Allocation)
+            )
+        {
+            return true;
+        }
+        match error.source() {
+            Some(cause) => error = cause,
+            None => return false,
+        }
+    }
+}
+
+pub(crate) fn optional<T>(result: R<T>) -> R<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if allocation_error(&*error) => Err(error),
+        Err(_) => Ok(None),
+    }
 }
 
 pub(crate) fn command_error(
@@ -63,10 +80,16 @@ pub(crate) fn command_error(
 }
 
 pub fn owned(s: &str) -> R<String> {
-    Ok(td_alloc::string(s)?)
+    owned_in(&td_alloc::ScopedReservations, s)
+}
+pub fn owned_in(admission: &impl td_alloc::Reservations, s: &str) -> R<String> {
+    Ok(td_alloc::string_in(admission, s)?)
 }
 pub fn fmt(args: std::fmt::Arguments<'_>) -> R<String> {
-    Ok(td_alloc::format(args)?)
+    fmt_in(&td_alloc::ScopedReservations, args)
+}
+pub fn fmt_in(admission: &impl td_alloc::Reservations, args: std::fmt::Arguments<'_>) -> R<String> {
+    Ok(td_alloc::format_in(admission, args)?)
 }
 pub fn child(parent: &Path, name: &str) -> R<PathBuf> {
     child_in(&td_alloc::ScopedReservations, parent, name)
@@ -106,9 +129,34 @@ pub(crate) fn child_with_suffix(
     td_alloc::extend_from_slice_in(admission, &mut bytes, suffix.as_bytes())?;
     Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
-/// A copy of `value` through its text, so growth stays fallible.
-pub fn copy_json(value: &Json) -> R<Json> {
-    Ok(td_json::parse(&fmt(format_args!("{value}"))?)?)
+pub fn copy_json_in(admission: &impl td_alloc::Reservations, value: &Json) -> R<Json> {
+    Ok(match value {
+        Json::Null => Json::Null,
+        Json::Bool(b) => Json::Bool(*b),
+        Json::Str(s) => Json::Str(td_alloc::string_in(admission, s)?),
+        Json::Num(n) => Json::Num(td_alloc::string_in(admission, n)?),
+        Json::Arr(items) => {
+            let mut copy = td_alloc::with_capacity_in(admission, items.len())?;
+            for item in items {
+                td_alloc::push_in(admission, &mut copy, copy_json_in(admission, item)?)?;
+            }
+            Json::Arr(copy)
+        }
+        Json::Obj(pairs) => {
+            let mut copy = td_alloc::with_capacity_in(admission, pairs.len())?;
+            for (key, item) in pairs {
+                td_alloc::push_in(
+                    admission,
+                    &mut copy,
+                    (
+                        td_alloc::string_in(admission, key)?,
+                        copy_json_in(admission, item)?,
+                    ),
+                )?;
+            }
+            Json::Obj(copy)
+        }
+    })
 }
 pub fn set(obj: &mut Json, key: &str, value: Json) -> R<()> {
     set_in(&td_alloc::ScopedReservations, obj, key, value)
@@ -155,14 +203,18 @@ pub(crate) fn file_matches(mut file: File, wanted: &[u8], limit: usize) -> io::R
 }
 
 pub fn random_hex(n: usize) -> R<String> {
-    let mut bytes = td_alloc::filled(n, 0u8)?;
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    hex(&bytes)
+    random_hex_in(&td_alloc::ScopedReservations, n)
 }
-fn hex(bytes: &[u8]) -> R<String> {
+pub fn random_hex_in(admission: &impl td_alloc::Reservations, n: usize) -> R<String> {
+    let mut bytes = td_alloc::filled_vec(admission, n, 0u8)?;
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    hex(admission, &bytes)
+}
+fn hex(admission: &impl td_alloc::Reservations, bytes: &[u8]) -> R<String> {
     use std::fmt::Write as _;
     let mut output = String::new();
-    td_alloc::reserve_string(
+    td_alloc::reserve_string_in(
+        admission,
         &mut output,
         bytes.len().checked_mul(2).ok_or("hex capacity")?,
     )?;
@@ -172,11 +224,17 @@ fn hex(bytes: &[u8]) -> R<String> {
     Ok(output)
 }
 pub fn digest(path: &Path) -> R<String> {
-    digest_reader(&mut File::open(path)?)
+    digest_in(&td_alloc::ScopedReservations, path)
+}
+pub fn digest_in(admission: &impl td_alloc::Reservations, path: &Path) -> R<String> {
+    digest_reader_in(admission, &mut File::open(path)?)
 }
 /// SHA-256 of what `input` yields from its current position.
-pub fn digest_reader(input: &mut impl Read) -> R<String> {
-    hex(&digest_bytes(input)?)
+pub fn digest_reader_in(
+    admission: &impl td_alloc::Reservations,
+    input: &mut impl Read,
+) -> R<String> {
+    hex(admission, &digest_bytes(input)?)
 }
 pub fn digest_bytes(input: &mut impl Read) -> R<[u8; 32]> {
     let mut hash = Provider.sha256()?;
@@ -191,7 +249,17 @@ pub fn digest_bytes(input: &mut impl Read) -> R<[u8; 32]> {
     Ok(hash.finish()?)
 }
 pub fn private_dir(parent: &Path, prefix: &str) -> R<PathBuf> {
-    let path = child(parent, &fmt(format_args!("{prefix}{}", random_hex(12)?))?)?;
+    private_dir_in(&td_alloc::ScopedReservations, parent, prefix)
+}
+pub fn private_dir_in(
+    admission: &impl td_alloc::Reservations,
+    parent: &Path,
+    prefix: &str,
+) -> R<PathBuf> {
+    let mut nonce = [0; 12];
+    File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+    let suffix = hex(admission, &nonce)?;
+    let path = child_with_suffix(admission, parent, prefix, &suffix)?;
     fs::DirBuilder::new().mode(0o700).create(&path)?;
     Ok(path)
 }
@@ -250,7 +318,9 @@ pub(crate) fn write_durable_state(
     result
 }
 pub fn free_bytes(path: &Path) -> R<u64> {
-    let host = Host::default();
+    free_bytes_in(&Host::default(), path)
+}
+pub fn free_bytes_in(host: &Host, path: &Path) -> R<u64> {
     let output = host.out(
         host.cmd("df")
             .args(["-B1", "--output=avail", "--"])
@@ -309,7 +379,9 @@ pub fn banner_minor(banner: &str) -> R<u32> {
 }
 
 pub struct Host {
-    pub admission: td_alloc::Alloc,
+    admission: td_alloc::Alloc,
+    cleanup: td_alloc::Alloc,
+    compensating: AtomicBool,
     until: Mutex<Option<Instant>>,
     recovering: AtomicBool,
     // The td-built tools' directory once selected; the Debian tree otherwise.
@@ -354,10 +426,37 @@ fn check_status(
     .into())
 }
 
+#[derive(Clone, Copy)]
+enum CommandScope<'a> {
+    Operation(&'a Host),
+    Cleanup(&'a td_alloc::Alloc),
+}
+
+impl<'a> CommandScope<'a> {
+    fn admission(self) -> &'a td_alloc::Alloc {
+        match self {
+            Self::Operation(host) => host.admission(),
+            Self::Cleanup(admission) => admission,
+        }
+    }
+
+    fn remaining(self) -> R<Duration> {
+        match self {
+            Self::Operation(host) => host.remaining(),
+            Self::Cleanup(_) => Ok(Duration::MAX),
+        }
+    }
+}
+
 impl Host {
     pub fn new(admission: td_alloc::Alloc) -> Self {
+        Self::with_allowances(admission, td_alloc::Alloc::UNLIMITED)
+    }
+    fn with_allowances(admission: td_alloc::Alloc, cleanup: td_alloc::Alloc) -> Self {
         Self {
             admission,
+            cleanup,
+            compensating: AtomicBool::new(false),
             until: Mutex::new(None),
             recovering: AtomicBool::new(false),
             tools: Mutex::new(None),
@@ -387,7 +486,7 @@ impl Host {
     pub fn tool(&self, name: &str) -> R<PathBuf> {
         let tools = self.tools.lock().unwrap_or_else(|e| e.into_inner());
         child_in(
-            &self.admission,
+            self.admission(),
             tools.as_deref().unwrap_or(Path::new(DEBIAN_TOOLS)),
             name,
         )
@@ -403,6 +502,17 @@ impl Host {
     }
     pub fn deadline(&self, until: Option<Instant>) {
         *self.until.lock().unwrap_or_else(|e| e.into_inner()) = until;
+    }
+    pub fn admission(&self) -> &td_alloc::Alloc {
+        if self.compensating.load(Ordering::Acquire) {
+            &self.cleanup
+        } else {
+            &self.admission
+        }
+    }
+    pub fn begin_compensation(&self) {
+        self.compensating.store(true, Ordering::Release);
+        self.recover();
     }
     pub fn recover(&self) {
         self.recovering.store(true, Ordering::SeqCst);
@@ -431,12 +541,35 @@ impl Host {
     pub fn out(&self, cmd: &mut Command) -> R<String> {
         let p = self.exec(cmd, &[], Duration::from_secs(40), true)?;
         Ok(td_alloc::string_in(
-            &self.admission,
+            self.admission(),
             std::str::from_utf8(&p.stdout)?.trim(),
         )?)
     }
     pub fn exec(
         &self,
+        cmd: &mut Command,
+        input: &[u8],
+        timeout: Duration,
+        check: bool,
+    ) -> R<Output> {
+        Self::exec_with(CommandScope::Operation(self), cmd, input, timeout, check)
+    }
+    pub(crate) fn cleanup_exec(
+        &self,
+        cmd: &mut Command,
+        timeout: Duration,
+        check: bool,
+    ) -> R<Output> {
+        Self::exec_with(
+            CommandScope::Cleanup(&self.cleanup),
+            cmd,
+            &[],
+            timeout,
+            check,
+        )
+    }
+    fn exec_with(
+        scope: CommandScope<'_>,
         cmd: &mut Command,
         input: &[u8],
         timeout: Duration,
@@ -451,7 +584,7 @@ impl Host {
             .stderr(Stdio::null())
             .process_group(0);
         let end = Instant::now()
-            .checked_add(timeout.min(self.remaining()?))
+            .checked_add(timeout.min(scope.remaining()?))
             .ok_or("command timeout")?;
         let mut child = cmd.spawn()?;
         // Release the parent's copies of the child ends, including on reusable Commands.
@@ -463,7 +596,7 @@ impl Host {
         let mut buf = [0u8; 16384];
         let result = (|| -> R<_> {
             loop {
-                self.remaining()?;
+                scope.remaining()?;
                 if Instant::now() >= end {
                     return Err("command timed out".into());
                 }
@@ -489,7 +622,7 @@ impl Host {
                                 return Err("command output too large".into());
                             }
                             td_alloc::extend_from_slice_in(
-                                &self.admission,
+                                scope.admission(),
                                 &mut out,
                                 buf.get(..n).ok_or("read count")?,
                             )?;
@@ -517,7 +650,7 @@ impl Host {
             }
         };
         if check {
-            check_status(&self.admission, cmd, status)?;
+            check_status(scope.admission(), cmd, status)?;
         }
         if check && !pending.is_empty() {
             return Err("command closed its input early".into());
@@ -548,7 +681,7 @@ impl Host {
         let mut process = cmd.spawn()?;
         loop {
             if let Some(s) = process.try_wait()? {
-                return check_status(&self.admission, cmd, s);
+                return check_status(self.admission(), cmd, s);
             }
             if self.remaining().is_err() || Instant::now() >= end {
                 stop_group(&mut process);
@@ -602,7 +735,7 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         let status = std::process::ExitStatus::from_raw(1 << 8);
         assert!(
-            matches!(check_status(&host.admission, &command, status), Err(e) if e.to_string() == "psql exited exit status: 1")
+            matches!(check_status(host.admission(), &command, status), Err(e) if e.to_string() == "psql exited exit status: 1")
         );
     }
 
@@ -629,6 +762,44 @@ mod tests {
     }
 
     #[test]
+    fn scoped_cleanup_uses_its_own_deadline_and_reservations_without_changing_forward_work() -> R<()>
+    {
+        let host = Host::with_allowances(td_alloc::Alloc::new(0), td_alloc::Alloc::new(1));
+        host.deadline(Some(Instant::now()));
+        let timeout = Duration::from_secs(5);
+        assert_eq!(
+            host.cleanup_exec(Command::new("printf").arg("cleanup"), timeout, true)?
+                .stdout,
+            b"cleanup"
+        );
+        assert!(host.remaining().is_err());
+        assert!(host
+            .cleanup_exec(Command::new("printf").arg("again"), timeout, true)
+            .is_err_and(|e| allocation_error(&*e)));
+        assert!(host.tool("postgres").is_err_and(|e| allocation_error(&*e)));
+        Ok(())
+    }
+
+    #[test]
+    fn exhausted_forward_work_retains_tools_and_an_independent_recovery_allowance() -> R<()> {
+        let host = Host::with_allowances(td_alloc::Alloc::new(0), td_alloc::Alloc::new(1));
+        host.select_tools(Some("/candidate/postgres/bin".into()));
+        host.deadline(Some(Instant::now()));
+        assert!(host.tool("postgres").is_err());
+        host.recover();
+        assert!(host.tool("postgres").is_err());
+        host.begin_compensation();
+        assert_eq!(host.remaining()?, Duration::MAX);
+        assert_eq!(
+            host.tool("postgres")?,
+            Path::new("/candidate/postgres/bin/postgres")
+        );
+        host.begin_compensation();
+        assert!(host.tool("postgres").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn host_output_and_record_fields_obey_the_host_allowance() -> R<()> {
         td_alloc::with_reservation_limit(0, || -> R<()> {
             let host = Host::new(td_alloc::Alloc::new(0));
@@ -642,8 +813,8 @@ mod tests {
             let pid: u32 = fs::read_to_string(pid_file)?.trim().parse()?;
             assert!(!Path::new("/proc").join(pid.to_string()).exists());
             let mut record = Json::Obj(vec![("old".into(), Json::Null)]);
-            set_in(&host.admission, &mut record, "old", Json::Bool(true))?;
-            assert!(set_in(&host.admission, &mut record, "new", Json::Bool(false)).is_err());
+            set_in(host.admission(), &mut record, "old", Json::Bool(true))?;
+            assert!(set_in(host.admission(), &mut record, "new", Json::Bool(false)).is_err());
             assert_eq!(record.get("old"), Some(&Json::Bool(true)));
             assert!(record.get("new").is_none());
             let host = Host::default();

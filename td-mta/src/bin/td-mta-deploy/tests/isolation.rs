@@ -338,8 +338,8 @@ fn unit_install_and_rollback_recover_partial_install_and_preserve_operator_files
         let tmp = TempDir::new_in(Path::new("/run"), "isolation-settings").unwrap();
         let host = Host::default();
         let list =
-            files::settings(&host.admission, tmp.path(), &tmp.path().join("sudoers")).unwrap();
-        let readiness = crate::readiness::settings(&host.admission, tmp.path()).unwrap();
+            files::settings(host.admission(), tmp.path(), &tmp.path().join("sudoers")).unwrap();
+        let readiness = crate::readiness::settings(host.admission(), tmp.path()).unwrap();
         // Adopt an existing installation with just the three original jobs.
         files::install(&host, &readiness[..3]).unwrap();
         let existing = fs::metadata(&readiness[0].path).unwrap().ino();
@@ -352,7 +352,7 @@ fn unit_install_and_rollback_recover_partial_install_and_preserve_operator_files
         assert_eq!(added.len(), 2);
         assert!(files::rollback(&td_alloc::Alloc::new(0), added.iter().copied()).is_err());
         assert!(files::installed(&readiness).unwrap());
-        files::rollback(&host.admission, added).unwrap();
+        files::rollback(host.admission(), added).unwrap();
         assert!(readiness[..3]
             .iter()
             .all(|file| files::present(file).unwrap()));
@@ -389,10 +389,10 @@ fn unit_install_and_rollback_recover_partial_install_and_preserve_operator_files
         fs::write(&foreign, b"[Service]\nPrivateTmp=yes\n").unwrap();
         fs::write(&unit.path, "drift").unwrap();
         assert!(install().is_err());
-        assert!(files::rollback(&host.admission, &list).is_err());
+        assert!(files::rollback(host.admission(), &list).is_err());
         fs::write(&unit.path, &unit.text).unwrap();
-        files::rollback(&host.admission, &list).unwrap();
-        files::rollback(&host.admission, &list).unwrap();
+        files::rollback(host.admission(), &list).unwrap();
+        files::rollback(host.admission(), &list).unwrap();
         assert!(!files::installed(&list).unwrap());
         assert!(files::installed(&readiness).unwrap());
         symlink(&foreign, &unit.path).unwrap();

@@ -221,7 +221,7 @@ impl Enrollment {
                 .stdout)
         };
         Self::plan_with(
-            &local.admission,
+            local.admission(),
             host,
             expected,
             target,

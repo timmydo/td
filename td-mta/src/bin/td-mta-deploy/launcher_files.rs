@@ -85,22 +85,30 @@ pub(super) fn values<'a>(
 
 /// Run a file command, ending with its outcome line whether it wrote,
 /// found nothing to do or refused.
-fn reported(admission: &td_alloc::Alloc, command: impl FnOnce() -> R<&'static str>) -> R<()> {
-    match command() {
-        Ok(result) => outcome(
-            admission,
-            &Outcome {
+pub(super) fn reported(
+    host: &Host,
+    out: &mut impl Write,
+    result: R<&'static str>,
+    host_key: Option<&str>,
+    next: Option<Next<'_>>,
+) -> R<()> {
+    match result {
+        Ok(result) => {
+            let outcome = Outcome {
                 result,
-                host_key: None,
+                host_key,
                 error: None,
                 details: &[],
-                next: None,
-            },
-        ),
+                next,
+            };
+            finish_with(host, |a| write_outcome(a, out, &outcome))
+        }
         Err(error) => {
-            let message = td_alloc::format_in(admission, format_args!("{error}"))?;
-            outcome(
-                admission,
+            host.begin_compensation();
+            let message = td_alloc::format_in(host.admission(), format_args!("{error}"))?;
+            write_outcome(
+                host.admission(),
+                out,
                 &Outcome {
                     result: if message == DIFFERS || message == host_key::KEY_DIFFERS {
                         "refused-differs"
@@ -120,7 +128,7 @@ fn reported(admission: &td_alloc::Alloc, command: impl FnOnce() -> R<&'static st
 
 /// `--write-target`: target.json from its six values.
 pub(super) fn write_target(host: &Host, args: &[String]) -> R<()> {
-    let admission = &host.admission;
+    let admission = host.admission();
     let mut config = None;
     let mut enrolled = None;
     let result = (|| -> R<&'static str> {
@@ -169,19 +177,13 @@ pub(super) fn write_target(host: &Host, args: &[String]) -> R<()> {
         ),
         needs: &["--build-account", "--build-home", "--public-name"],
     };
-    match result {
-        Ok(result) => outcome(
-            admission,
-            &Outcome {
-                result,
-                host_key: enrolled,
-                error: None,
-                details: &[],
-                next: Some(next),
-            },
-        ),
-        Err(_) => reported(admission, || result),
-    }
+    reported(
+        host,
+        &mut std::io::stdout().lock(),
+        result,
+        enrolled,
+        Some(next),
+    )
 }
 
 /// ssh reads only a private key file, and `-i` names a file.
@@ -307,59 +309,59 @@ pub(super) fn publish(
 /// `--provision-host`: the build account's directories and the host's
 /// host.json, from three values and target.json's host_name.
 pub(super) fn provision_host(host: &Host, args: &[String]) -> R<()> {
-    reported(&host.admission, || {
+    let result = (|| -> R<&'static str> {
         let v = values(
-            &host.admission,
+            host.admission(),
             args,
             HOST_FLAGS,
             "--provision-host needs --build-account, --build-home and --public-name",
         )?;
         require_in(
-            &host.admission,
+            host.admission(),
             v.host_key.is_none(),
             "--host-key-sha256 belongs to --write-target",
         )?;
         let (local, target) = session(host, v.config)?;
         let mut fields = v.fields;
         td_alloc::push_in(
-            &host.admission,
+            host.admission(),
             &mut fields,
             ("host_name", target.host_name.as_str()),
         )?;
-        let (text, config) = HostConfig::render(&host.admission, &fields)?;
-        require_in(&host.admission,
+        let (text, config) = HostConfig::render(host.admission(), &fields)?;
+        require_in(host.admission(),
             target.account() == Some(config.build_account.as_str()),
             "--build-account must be target.json's account: the launcher pushes into the build account's mirror",
         )?;
         local.login()?;
         // Everything that can refuse, before anything changes.
         require_in(
-            &host.admission,
+            host.admission(),
             local.remote_status(&["sudo", "-n", "true"])? == Some(0),
             NO_SUDO,
         )?;
         require_in(
-            &host.admission,
+            host.admission(),
             local.remote(&["cat", "/proc/sys/kernel/hostname"])? == config.host_name,
             "the host's kernel host name is not target.json's host_name",
         )?;
         let entry = local.remote(&["getent", "passwd", "--", &config.build_account])?;
-        passwd_home(&host.admission, &entry, &config.build_home)?;
+        passwd_home(host.admission(), &entry, &config.build_home)?;
         let home = Path::new(&config.build_home);
-        let cargo = crate::common::child_in(&host.admission, home, ".cargo/bin/cargo")?;
+        let cargo = crate::common::child_in(host.admission(), home, ".cargo/bin/cargo")?;
         require_in(
-            &host.admission,
+            host.admission(),
             local.remote_status(&["test", "-x", cargo.to_str().ok_or("build home")?])? == Some(0),
             "the build account has no Cargo in .cargo/bin under its home",
         )?;
-        let candidates = crate::common::child_in(&host.admission, home, CANDIDATES)?;
+        let candidates = crate::common::child_in(host.admission(), home, CANDIDATES)?;
         let candidates = candidates.to_str().ok_or("candidate directory")?;
         require_in(
-            &host.admission,
+            host.admission(),
             local.remote(&["readlink", "-m", "--", candidates])? == candidates,
             "the build account's candidate directory path has a symbolic link",
         )?;
-        let mirror = config.mirror(&host.admission)?;
+        let mirror = config.mirror(host.admission())?;
         let mirror = mirror.to_str().ok_or("source mirror")?;
         let mirror_exists =
             exit_flag(local.remote_status(&["test", "-e", mirror, "-o", "-L", mirror])?)?;
@@ -378,7 +380,7 @@ pub(super) fn provision_host(host: &Host, args: &[String]) -> R<()> {
         ])?)?;
         if operator_exists {
             require_in(
-                &host.admission,
+                host.admission(),
                 local.sudo(&["stat", "-c", "%u:%F", "--", OPERATOR_DIR])? == "0:directory",
                 "/var/lib/td-mta-operator must be a root-owned directory",
             )?;
@@ -406,11 +408,11 @@ pub(super) fn provision_host(host: &Host, args: &[String]) -> R<()> {
         } else {
             None
         };
-        let result = host_decision(&host.admission, existing.as_ref(), v.replace)?;
+        let result = host_decision(host.admission(), existing.as_ref(), v.replace)?;
 
         local.remote(&["install", "-d", "-m", "0700", "--", candidates])?;
         require_in(
-            &host.admission,
+            host.admission(),
             local.remote(&["readlink", "-e", "--", candidates])? == candidates,
             "the build account's candidate directory path has a symbolic link",
         )?;
@@ -435,14 +437,15 @@ pub(super) fn provision_host(host: &Host, args: &[String]) -> R<()> {
             local.publish_host_config(&text, existing.is_some())?;
         }
         require_in(
-            &host.admission,
+            host.admission(),
             config.matches(local.sudo(&["cat", "--", HOST_CONFIG])?.as_bytes())?
                 && local.sudo(&["stat", "-c", "%u:%a:%F", "--", HOST_CONFIG])?
                     == "0:600:regular file",
             "host.json does not read back as written",
         )?;
         Ok(result)
-    })
+    })();
+    reported(host, &mut std::io::stdout().lock(), result, None, None)
 }
 
 /// What a `test -e` exit status says, once sudo is known to work.
@@ -509,7 +512,7 @@ impl Local<'_> {
     /// The SSH login works: the host key is known, the key is authorized
     /// and the host answers.
     pub(super) fn login(&self) -> R<()> {
-        require_in(&self.host.admission,
+        require_in(self.host.admission(),
             self.remote_status(&["true"])? == Some(0),
             "cannot log in over SSH as target.json's account with its key: the host must be reachable, its key enrolled (--write-target --host-key-sha256) and the identity key authorized",
         )
@@ -524,7 +527,7 @@ impl Local<'_> {
             false,
         )?;
         require_in(
-            &self.host.admission,
+            self.host.admission(),
             top.status.success() && std::str::from_utf8(&top.stdout)?.trim() == mirror,
             "src/td under the build home exists and is not its own Git repository",
         )
@@ -534,7 +537,7 @@ impl Local<'_> {
     /// is unless `replace`.
     fn publish_host_config(&self, text: &str, replace: bool) -> R<()> {
         let staged = td_alloc::format_in(
-            &self.host.admission,
+            self.host.admission(),
             format_args!("{HOST_CONFIG}.{:016x}", nonce()?),
         )?;
         let action = if replace { "mv" } else { "ln" };
@@ -543,13 +546,17 @@ impl Local<'_> {
         let mut publish = self.ssh(&["sudo", "-n", action, "-T", "--", &staged, HOST_CONFIG])?;
         let mut cleanup = self.ssh(&["sudo", "-n", "rm", "-f", "--", &staged])?;
         let mut sync = self.ssh(&["sudo", "-n", "sync", "-f", HOST_CONFIG])?;
-        self.host
-            .exec(&mut install, text.as_bytes(), Duration::from_secs(30), true)?;
-        let published = self
-            .host
-            .exec(&mut publish, &[], Duration::from_secs(40), false);
+        let installed =
+            self.host
+                .exec(&mut install, text.as_bytes(), Duration::from_secs(30), true);
+        let published = installed.and_then(|_| {
+            self.host
+                .exec(&mut publish, &[], Duration::from_secs(40), false)
+        });
         let cleaned = if !replace || !published.as_ref().is_ok_and(|out| out.status.success()) {
-            self.host.run(&mut cleanup)
+            self.host
+                .cleanup_exec(&mut cleanup, Duration::from_secs(40), true)
+                .map(|_| ())
         } else {
             Ok(())
         };

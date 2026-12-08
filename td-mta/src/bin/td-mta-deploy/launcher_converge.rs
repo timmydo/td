@@ -1,6 +1,7 @@
 //! `--converge-config`: the live revision's reviewed override policy for the
 //! job, and the outcome line that ends the command, whatever happened.
 use super::*;
+use crate::common::fmt_in;
 use std::io::Write;
 use td_mta::config::converge::MAX_POLICY_BYTES;
 
@@ -10,8 +11,8 @@ pub(super) const POLICY_PATH: &str = "td-mta/production-overrides.conf";
 
 /// The policy as the live release's revision has it, so the defaults it
 /// differs from and the policy were reviewed together.
-pub(super) fn policy(local: &Local<'_>, live: &str) -> R<Vec<u8>> {
-    let spec = fmt(format_args!("{live}:{POLICY_PATH}"))?;
+pub(super) fn policy(admission: &td_alloc::Alloc, local: &Local<'_>, live: &str) -> R<Vec<u8>> {
+    let spec = fmt_in(admission, format_args!("{live}:{POLICY_PATH}"))?;
     let out = local.host.exec(
         local.git().args(["cat-file", "blob", &spec]),
         &[],
@@ -99,6 +100,26 @@ pub(super) enum Receipt<'a> {
     Unreadable,
 }
 
+pub(super) struct PublicCheck {
+    pub checked: R<f64>,
+    pub save_error: Option<crate::DeployError>,
+}
+
+#[derive(Debug)]
+struct ProbeSave(crate::DeployError);
+
+impl std::fmt::Display for ProbeSave {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "saving public-jmap.json: {}", self.0)
+    }
+}
+
+impl std::error::Error for ProbeSave {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.0)
+    }
+}
+
 /// The job's last word: the receipt's settled result, the error if the job
 /// or the public check after it failed, and the command that follows. A
 /// supervisor that exits records `converge_result`, so a receipt without
@@ -109,11 +130,11 @@ pub(super) fn finish(
     session: &mut Session,
     receipt: Receipt<'_>,
     job: Job,
-    public: R<f64>,
+    public: PublicCheck,
     args: &[String],
 ) -> R<()> {
     let record = match receipt {
-        Receipt::Text(text) => td_json::parse(text).ok(),
+        Receipt::Text(text) => optional(crate::parse_json(admission, text.as_bytes()))?,
         Receipt::Missing | Receipt::Refused(_) | Receipt::Unreadable => None,
     };
     let settled = record
@@ -154,14 +175,22 @@ pub(super) fn finish(
             Some(recorded.unwrap_or("the host job ended without settling its result")),
         ),
     };
-    let error = match (error, public) {
-        (Some(error), _) => Some(td_alloc::string_in(admission, error)?),
-        (None, Err(public)) => Some(td_alloc::format_in(
-            admission,
-            format_args!("public JMAP check after the job: {public}"),
-        )?),
-        (None, Ok(_)) => None,
+    let failure: Option<crate::DeployError> = match (error, public.checked, public.save_error) {
+        (Some(error), _, _) => Some(td_alloc::string_in(admission, error)?.into()),
+        (None, Err(public), _) => Some(
+            td_alloc::format_in(
+                admission,
+                format_args!("public JMAP check after the job: {public}"),
+            )?
+            .into(),
+        ),
+        (None, Ok(_), Some(save)) => Some(ProbeSave(save).into()),
+        (None, Ok(_), None) => None,
     };
+    let error = failure
+        .as_ref()
+        .map(|failure| td_alloc::format_in(admission, format_args!("{failure}")))
+        .transpose()?;
     write(
         admission,
         out,
@@ -172,10 +201,7 @@ pub(super) fn finish(
         args,
     )?;
     session.reported = true;
-    match error {
-        Some(error) => Err(error.into()),
-        None => Ok(()),
-    }
+    failure.map_or(Ok(()), Err)
 }
 
 /// The shared outcome line (`super::Outcome`) for a convergence: the
@@ -233,7 +259,7 @@ fn write(
                 "--expect-digest",
                 digest,
             ];
-            Some(Words::Converge(&prefix, args))
+            Some(Words::Carried(&prefix, args))
         }
         ("busy", _, _) if !session.again.is_empty() => Some(Words::Saved(&session.again)),
         _ => None,

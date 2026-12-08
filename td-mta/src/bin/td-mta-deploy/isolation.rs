@@ -89,12 +89,12 @@ pub(crate) fn partial(admission: &td_alloc::Alloc) -> R<bool> {
 }
 
 pub(crate) fn install(host: &Host) -> R<()> {
-    files::install(host, &files::production(&host.admission)?)?;
+    files::install(host, &files::production(host.admission())?)?;
     host.run(host.cmd("systemctl").arg("daemon-reload"))
 }
 
 pub(crate) fn rollback(host: &Host) -> R<()> {
-    files::rollback(&host.admission, &files::production(&host.admission)?)?;
+    files::rollback(host.admission(), &files::production(host.admission())?)?;
     host.run(host.cmd("systemctl").arg("daemon-reload"))
 }
 
@@ -209,7 +209,7 @@ fn as_user(host: &Host, user: &str, program: impl AsRef<std::ffi::OsStr>) -> Com
 
 fn run_helper(host: &Host, user: &str, args: &[&str], input: &[u8]) -> R<Output> {
     let executable = std::env::current_exe()?;
-    files::trusted_binary(&host.admission, &executable)?;
+    files::trusted_binary(host.admission(), &executable)?;
     host.exec(
         as_user(host, user, executable)
             .arg("__isolation")
@@ -391,7 +391,7 @@ fn prepare(base: &Path, role: &Role, account: Account, uri: &[u8]) -> R<()> {
 
 pub(crate) fn provision(host: &Host, passwords: &Passwords) -> R<()> {
     for binary in [BIN, "/opt/td-mta/bin/td-mta-operator"] {
-        files::trusted_binary(&host.admission, Path::new(binary))?;
+        files::trusted_binary(host.admission(), Path::new(binary))?;
     }
     let base = Path::new(BASE);
     files::safe_parents(base)?;
@@ -525,8 +525,8 @@ fn live_groups(groups: &str, own: u32, db: u32) -> R<bool> {
 
 pub(crate) fn verify(host: &Host, live: bool) -> R<()> {
     crate::common::require_in(
-        &host.admission,
-        installed(&host.admission)?,
+        host.admission(),
+        installed(host.admission())?,
         "isolated unit settings missing",
     )?;
     let db = db_group(host)?;

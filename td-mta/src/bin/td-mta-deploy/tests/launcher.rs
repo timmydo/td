@@ -148,6 +148,15 @@ fn forward_and_maintenance_select_their_release_and_both_require_live_ancestry()
     .unwrap_err();
     assert_eq!(error.to_string(), "qualifying mail failed");
     assert_eq!(worktrees(), initial);
+    let host = build(1);
+    let error = fixture_local(&host, root)
+        .with_mail_source(scratch.path(), &tip, |_| {
+            host.deadline(Some(std::time::Instant::now()));
+            Err(td_alloc::Error.into())
+        })
+        .unwrap_err();
+    assert!(crate::common::allocation_error(&*error));
+    assert_eq!(worktrees(), initial);
     // Even if the qualification removed the checkout, keep its original failure.
     let host = build(1);
     let error = fixture_local(&host, root)
@@ -1316,16 +1325,20 @@ fn only_a_private_key_file_at_a_literal_path_pins_ssh() {
 fn the_live_drop_in_reads_back_as_the_controller_wrote_it() {
     const OLD: &str = "a1f6m76fp7k1scqd064a892wz5d4aqcq-postgresql-x86-64-17.6";
     let program = format!("/td/store/{OLD}/bin/postgres");
-    let written =
-        crate::activate::binaries::dropin_text(&program, &["-D", "/var/lib/td-mta/mail"]).unwrap();
+    let written = crate::activate::binaries::dropin_text(
+        &crate::tests::UNLIMITED,
+        &program,
+        &["-D", "/var/lib/td-mta/mail"],
+    )
+    .unwrap();
     // What the SSH command printed, trimmed, reads back as written.
-    let printed = remote_text(written.trim()).unwrap();
+    let printed = remote_text(&crate::tests::UNLIMITED, written.trim()).unwrap();
     assert_eq!(printed, written);
     assert_eq!(
         crate::activate::binaries::dropin_program(&printed).unwrap(),
         program
     );
-    assert_eq!(remote_text("").unwrap(), "\n");
+    assert_eq!(remote_text(&crate::tests::UNLIMITED, "").unwrap(), "\n");
 }
 
 /// A run's arguments and what they parse to.
@@ -1398,15 +1411,17 @@ fn a_refusal_names_the_command_it_asks_for() {
     // The controller's refusal reads back, whatever migrates.
     let rev = "ab".repeat(20);
     for (before, target, identities) in [(3, 4, false), (4, 4, true), (4, 4, false)] {
-        let refusal = crate::activate::migrates(before, target, identities, &rev).unwrap();
+        let refusal =
+            crate::activate::migrates(&crate::tests::UNLIMITED, before, target, identities, &rev)
+                .unwrap();
         assert!(refusal.starts_with(crate::activate::MIGRATES));
         assert_eq!(named(&refusal), None);
         let target = target.to_string();
         assert_eq!(migration(&refusal), Some((target.as_str(), rev.as_str())));
     }
-    let unchanged = crate::activate::migrates(4, 4, false, &rev).unwrap();
+    let unchanged = crate::activate::migrates(&crate::tests::UNLIMITED, 4, 4, false, &rev).unwrap();
     assert!(unchanged.contains("schema 4 unchanged; grants change"));
-    let identity = crate::activate::migrates(4, 4, true, &rev).unwrap();
+    let identity = crate::activate::migrates(&crate::tests::UNLIMITED, 4, 4, true, &rev).unwrap();
     assert!(identity.contains("schema 4 unchanged, isolating the service identities"));
     // Main moved past the authorised revision: rerun without it.
     let moved: Vec<String> = [
@@ -1658,7 +1673,7 @@ fn a_job_outcome_names_what_follows_from_its_end() {
     // keeps the run's own options and authorises exactly that migration,
     // replacing one the run authorised that the release does not make.
     let rev = "c".repeat(40);
-    let message = crate::activate::migrates(3, 4, false, &rev).unwrap();
+    let message = crate::activate::migrates(&crate::tests::UNLIMITED, 3, 4, false, &rev).unwrap();
     let migrates = format!(r#"{{"error":"{message}"}}"#);
     let refused = at_deploy(&job(Some(1), &migrates, Some(false), Some(true)));
     assert_eq!(refused.result, "refused-irreversible");
@@ -1967,4 +1982,107 @@ fn an_upload_refused_by_the_launcher_never_starts_ssh() -> R<()> {
         );
     });
     Ok(())
+}
+
+#[test]
+fn refused_launcher_emits_one_outcome_and_preserves_the_allocation_error() {
+    for flags in [
+        vec!["--invalid".into()],
+        vec!["--converge-config".into(), "--invalid".into()],
+    ] {
+        let host = Host::new(td_alloc::Alloc::new(0));
+        let mut out = Vec::new();
+        let error = run_job(&host, &flags, &mut out).unwrap_err();
+        assert!(crate::common::allocation_error(&*error));
+        let line = std::str::from_utf8(&out).unwrap();
+        assert_eq!(line.lines().count(), 1);
+        let value = td_json::parse(line.strip_prefix("td-mta-deploy-outcome ").unwrap()).unwrap();
+        assert_eq!(value.get("result").and_then(Json::as_str), Some("refused"));
+        assert_eq!(
+            value.get("error").and_then(Json::as_str),
+            Some(error.to_string().as_str())
+        );
+    }
+}
+
+#[test]
+fn file_outcomes_survive_an_exhausted_forward_allowance() {
+    for result in [Ok("host-provisioned"), Err(td_alloc::Error.into())] {
+        let refused = result.is_err();
+        let host = Host::new(td_alloc::Alloc::new(0));
+        let mut out = Vec::new();
+        let result = files::reported(&host, &mut out, result, None, None);
+        if refused {
+            assert!(crate::common::allocation_error(&*result.unwrap_err()));
+        } else {
+            result.unwrap();
+        }
+        let line = std::str::from_utf8(&out).unwrap();
+        assert_eq!(line.lines().count(), 1);
+        let json = td_json::parse(line.strip_prefix("td-mta-deploy-outcome ").unwrap()).unwrap();
+        assert_eq!(
+            json.get("result").and_then(Json::as_str),
+            Some(if refused {
+                "refused"
+            } else {
+                "host-provisioned"
+            })
+        );
+    }
+}
+
+#[test]
+fn settled_and_unknown_job_outcomes_retain_their_recovery_advice() {
+    let host = Host::new(td_alloc::Alloc::new(0));
+    let end = Ended {
+        result: "succeeded",
+        error: None,
+        next: None,
+        approve: None,
+        not_before: None,
+    };
+    let mut out = Vec::new();
+    finish_with(&host, |a| write_ended(a, &mut out, &end, None)).unwrap();
+    let decode = |data: &[u8]| {
+        td_json::parse(
+            std::str::from_utf8(data)
+                .unwrap()
+                .strip_prefix("td-mta-deploy-outcome ")
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        decode(&out).get("result").and_then(Json::as_str),
+        Some("succeeded")
+    );
+    let args = [
+        "--skip-tests",
+        "--config",
+        "/target.json",
+        "--irreversible",
+        "--jmap-account",
+        "test",
+    ]
+    .map(String::from);
+    out.clear();
+    write_unknown(host.admission(), &mut out, None, "read failed", &args).unwrap();
+    let result = decode(&out);
+    assert_eq!(result.get("result").and_then(Json::as_str), Some("unknown"));
+    assert!(result.get("receipt").is_none());
+    assert!(result.get("unit").is_none());
+    assert_eq!(result.get("next"), Some(&td_json::parse(r#"{"argv":["td-mta/deploy","--recover","--config","/target.json","--jmap-account","test"],"needs":[]}"#).unwrap()));
+    out.clear();
+    write_unknown(
+        host.admission(),
+        &mut out,
+        Some("/job/refusal.json"),
+        "classification failed",
+        &args,
+    )
+    .unwrap();
+    assert_eq!(
+        decode(&out).get("receipt").and_then(Json::as_str),
+        Some("/job/refusal.json")
+    );
 }

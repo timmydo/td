@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::{child_in, fmt_in, owned_in};
 
 pub(super) const OWNER_SERVICE: &str = "/var/lib/td-mta/backup-control/service.conf";
 pub(super) const CONTROL_SERVICE: &str = "/var/lib/td-mta-operator/physical-backup/service.conf";
@@ -41,7 +42,10 @@ impl Deployment<'_> {
             let result =
                 self.host
                     .exec(&mut cmd, query.as_bytes(), Duration::from_secs(40), true)?;
-            owned(std::str::from_utf8(&result.stdout)?.trim())
+            owned_in(
+                self.host.admission(),
+                std::str::from_utf8(&result.stdout)?.trim(),
+            )
         } else {
             self.host.out(cmd.args(["-c", query]))
         }
@@ -92,7 +96,10 @@ impl Deployment<'_> {
     pub(crate) fn check_source(&self) -> R<()> {
         let pid = self.pid(PG)?;
         require(
-            fs::canonicalize(fmt(format_args!("/proc/{pid}/cwd"))?)? == Path::new(PGDATA),
+            fs::canonicalize(fmt_in(
+                self.host.admission(),
+                format_args!("/proc/{pid}/cwd"),
+            )?)? == Path::new(PGDATA),
             "unexpected primary data directory",
         )?;
         let control = self
@@ -117,7 +124,10 @@ impl Deployment<'_> {
                 .args(["-u", "td-mta", "--"])
                 .arg(self.host.tool("postgres")?)
                 .args(["-D", PGDATA, "-c"])
-                .arg(fmt(format_args!("config_file={MAIL}/postgresql.conf"))?)
+                .arg(fmt_in(
+                    self.host.admission(),
+                    format_args!("config_file={MAIL}/postgresql.conf"),
+                )?)
                 .args(["-C", setting]),
         )
     }
@@ -127,7 +137,7 @@ impl Deployment<'_> {
     pub(super) fn hba_file(&self) -> R<PathBuf> {
         let hba = PathBuf::from(self.production_setting("hba_file")?);
         require(
-            hba == child(Path::new(PGDATA), "pg_hba.conf")?,
+            hba == child_in(self.host.admission(), Path::new(PGDATA), "pg_hba.conf")?,
             "unexpected production HBA path",
         )?;
         Ok(hba)
@@ -141,15 +151,17 @@ impl Deployment<'_> {
         ns: &[String],
         login: Login<'_>,
     ) -> R<Json> {
-        let json = td_json::parse(
-            &self
-                .host
-                .out(&mut self.native_command(bin, op, extra, ns, login)?)?,
-        )?;
-        require(
-            field(&json, "status")? == "ok",
-            &fmt(format_args!("candidate {op} qualification"))?,
-        )?;
+        let report = self
+            .host
+            .out(&mut self.native_command(bin, op, extra, ns, login)?)?;
+        let json = crate::parse_json(self.host.admission(), report.as_bytes())?;
+        if field(&json, "status")? != "ok" {
+            return Err(td_alloc::format_in(
+                self.host.admission(),
+                format_args!("candidate {op} qualification"),
+            )?
+            .into());
+        }
         Ok(json)
     }
 
@@ -218,18 +230,22 @@ impl Deployment<'_> {
             && self
                 .host
                 .out(self.host.cmd("ss").args(["-H", "-ltnp", "sport = :80"]))?
-                .contains(&fmt(format_args!("pid={pid},"))?))
+                .contains(&fmt_in(self.host.admission(), format_args!("pid={pid},"))?))
     }
 
     /// The account a profile serves as and its runtime directory.
     pub(super) fn profile_runtime(&self, role: &str) -> R<(&'static str, String)> {
+        let admission = self.host.admission();
         Ok(if self.isolated {
             (
                 isolation::role_user(role)?,
-                owned(isolation::runtime(role)?)?,
+                owned_in(admission, isolation::runtime(role)?)?,
             )
         } else {
-            ("td-mta", fmt(format_args!("{MAIL}/{role}/runtime"))?)
+            (
+                "td-mta",
+                fmt_in(admission, format_args!("{MAIL}/{role}/runtime"))?,
+            )
         })
     }
 
@@ -243,7 +259,10 @@ impl Deployment<'_> {
             if unit != PG {
                 let pid = self.pid(unit)?;
                 require(
-                    fs::canonicalize(fmt(format_args!("/proc/{pid}/exe"))?)? == bin,
+                    fs::canonicalize(fmt_in(
+                        self.host.admission(),
+                        format_args!("/proc/{pid}/exe"),
+                    )?)? == bin,
                     "wrong running release",
                 )?;
             }
@@ -329,7 +348,7 @@ impl Deployment<'_> {
             Duration::from_secs(40),
             false,
         )?;
-        let plan = parse_output(&out)?;
+        let plan = parse_output(self.host.admission(), &out)?;
         if out.status.code() == Some(2)
             && plan.get("error").and_then(Json::as_str) == Some("invalid-arguments")
         {
@@ -380,7 +399,8 @@ impl Deployment<'_> {
                 return Ok(false);
             }
             require(
-                field(&parse_output(&out)?, "error")? == "incorrect-data-privileges",
+                field(&parse_output(self.host.admission(), &out)?, "error")?
+                    == "incorrect-data-privileges",
                 "runtime candidate preflight",
             )?;
             Ok(true)
@@ -409,7 +429,12 @@ impl Deployment<'_> {
                 && uint(&receipt, "schema_version")? == uint(plan, "target")?,
             "upgrade receipt",
         )?;
-        self.sql("owner", &primary_grants(plan)?, ns, true)?;
+        self.sql(
+            "owner",
+            &primary_grants(self.host.admission(), plan)?,
+            ns,
+            true,
+        )?;
         if self.has_service_grants() {
             require(!ns.is_empty(), "isolated database rehearsal required")?;
             if self.isolation_change {
@@ -441,7 +466,7 @@ impl Deployment<'_> {
     }
 }
 
-fn primary_grants(plan: &Json) -> R<String> {
+fn primary_grants(admission: &td_alloc::Alloc, plan: &Json) -> R<String> {
     require(
         field(plan, "schema_usage")? == "td_mta",
         "schema grant namespace",
@@ -450,7 +475,7 @@ fn primary_grants(plan: &Json) -> R<String> {
         .get("primary_grants")
         .and_then(Json::as_obj)
         .ok_or("missing primary grants")?;
-    let mut sql = owned("BEGIN;\n")?;
+    let mut sql = owned_in(admission, "BEGIN;\n")?;
     for (table, value) in grants {
         let grant = value.as_str().ok_or("invalid primary grant")?;
         require(
@@ -467,14 +492,16 @@ fn primary_grants(plan: &Json) -> R<String> {
                 ),
             "unsupported grant",
         )?;
-        td_alloc::push_str(
+        td_alloc::push_str_in(
+            admission,
             &mut sql,
-            &fmt(format_args!(
-                "GRANT {grant} ON TABLE td_mta.{table} TO td_mta_runtime;\n"
-            ))?,
+            &fmt_in(
+                admission,
+                format_args!("GRANT {grant} ON TABLE td_mta.{table} TO td_mta_runtime;\n"),
+            )?,
         )?;
     }
-    td_alloc::push_str(&mut sql, "COMMIT;\n")?;
+    td_alloc::push_str_in(admission, &mut sql, "COMMIT;\n")?;
     Ok(sql)
 }
 
@@ -488,14 +515,16 @@ mod tests {
             r#"{"schema_usage":"td_mta","primary_grants":{"account_2":"SELECT, INSERT, DELETE"}}"#,
         )
         .unwrap();
-        assert_eq!(primary_grants(&valid).unwrap(), "BEGIN;\nGRANT SELECT, INSERT, DELETE ON TABLE td_mta.account_2 TO td_mta_runtime;\nCOMMIT;\n");
+        assert_eq!(primary_grants(&crate::tests::UNLIMITED, &valid).unwrap(), "BEGIN;\nGRANT SELECT, INSERT, DELETE ON TABLE td_mta.account_2 TO td_mta_runtime;\nCOMMIT;\n");
         for plan in [
             r#"{"schema_usage":"public","primary_grants":{}}"#,
             r#"{"schema_usage":"td_mta","primary_grants":{"a.b":"SELECT"}}"#,
             r#"{"schema_usage":"td_mta","primary_grants":{"account":"ALL PRIVILEGES"}}"#,
             r#"{"schema_usage":"td_mta","primary_grants":{"1table":"SELECT"}}"#,
         ] {
-            assert!(primary_grants(&td_json::parse(plan).unwrap()).is_err());
+            assert!(
+                primary_grants(&crate::tests::UNLIMITED, &td_json::parse(plan).unwrap()).is_err()
+            );
         }
     }
 }

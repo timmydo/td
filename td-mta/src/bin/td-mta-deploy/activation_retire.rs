@@ -7,6 +7,7 @@
 //! newer than all of it.
 use super::*;
 use crate::common::DEBIAN_POSTGRES;
+use crate::common::{child_in, fmt_in, owned_in, set_in};
 use fence::PG_FENCE;
 
 #[path = "activation_retire_backup.rs"]
@@ -29,17 +30,37 @@ pub(super) fn now_secs() -> R<u64> {
 /// which only a verified switch, a verified rerun on td's server or a
 /// rollback to a verified td closure rewrites. Until then the tree stays.
 pub(super) fn switched_at(path: &Path) -> Option<u64> {
-    td_fs::read_bounded(path, 64)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .and_then(|text| text.trim().parse().ok())
+    use std::io::Read;
+    let mut file = File::open(path).ok()?;
+    let mut bounded = [0; 65];
+    let mut used = 0;
+    loop {
+        let rest = bounded.get_mut(used..).filter(|s| !s.is_empty())?;
+        match file.read(rest) {
+            Ok(0) => {
+                return std::str::from_utf8(bounded.get(..used)?)
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok()
+            }
+            Ok(n) => used += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
 }
 
 /// Records `now` in `path` atomically: always with `restart` (a verified
 /// switch, a rollback's put-back), else only where nothing valid is
 /// recorded (a verified rerun). Its staged name is fixed: the activation
 /// lock admits one writer.
-pub(super) fn record_switch(path: &Path, now: u64, restart: bool) -> R<()> {
+pub(super) fn record_switch(
+    admission: &td_alloc::Alloc,
+    path: &Path,
+    now: u64,
+    restart: bool,
+) -> R<()> {
     if !restart && switched_at(path).is_some() {
         return Ok(());
     }
@@ -48,11 +69,15 @@ pub(super) fn record_switch(path: &Path, now: u64, restart: bool) -> R<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or("record name")?;
-    let staged = child(directory, &fmt(format_args!(".{name}.new"))?)?;
+    let staged = child_in(
+        admission,
+        directory,
+        &fmt_in(admission, format_args!(".{name}.new"))?,
+    )?;
     remove_file(&staged)?;
     let result = (|| -> R<()> {
         let mut file = create_file(&staged, 0o600)?;
-        file.write_all(fmt(format_args!("{now}\n"))?.as_bytes())?;
+        file.write_all(fmt_in(admission, format_args!("{now}\n"))?.as_bytes())?;
         file.sync_all()?;
         fs::rename(&staged, path)?;
         sync_dir(directory)
@@ -74,19 +99,31 @@ pub(super) fn take_switch(path: &Path) -> R<Option<u64>> {
 
 /// A verified td closure starts the window at `now` (`restart`), or a
 /// verified rerun where none is recorded; nothing once the tree is gone.
-pub(super) fn start_window(path: &Path, tree: &Path, now: u64, restart: bool) -> R<()> {
+pub(super) fn start_window(
+    admission: &td_alloc::Alloc,
+    path: &Path,
+    tree: &Path,
+    now: u64,
+    restart: bool,
+) -> R<()> {
     if !tree.try_exists()? {
         return Ok(());
     }
-    record_switch(path, now, restart)
+    record_switch(admission, path, now, restart)
 }
 
 /// After a rollback to a td source: the time that closure's own verified
 /// switch recorded, if any and while the tree exists. Whether it did.
-pub(super) fn put_back(path: &Path, tree: &Path, td_source: bool, window: Option<u64>) -> R<bool> {
+pub(super) fn put_back(
+    admission: &td_alloc::Alloc,
+    path: &Path,
+    tree: &Path,
+    td_source: bool,
+    window: Option<u64>,
+) -> R<bool> {
     match window {
         Some(window) if td_source && tree.try_exists()? => {
-            record_switch(path, window, true)?;
+            record_switch(admission, path, window, true)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -102,11 +139,12 @@ pub(super) fn clear_switch(path: &Path) -> R<()> {
 /// The Debian tree as material: while td's server is selected and a
 /// verified switch recorded when it left it.
 pub(super) fn debian_material(
+    admission: &td_alloc::Alloc,
     tree: &Path,
     record: &Path,
     td_selected: bool,
 ) -> R<(Option<Material>, Option<PathBuf>)> {
-    let dead = tombstone(tree)?;
+    let dead = tombstone(admission, tree)?;
     let dead = if fs::symlink_metadata(&dead).is_ok() {
         Some(dead)
     } else {
@@ -120,7 +158,7 @@ pub(super) fn debian_material(
     };
     Ok((
         Some(Material {
-            path: PathBuf::from(owned(tree.to_str().ok_or("tree path")?)?),
+            path: PathBuf::from(owned_in(admission, tree.to_str().ok_or("tree path")?)?),
             since,
         }),
         dead,
@@ -136,13 +174,18 @@ pub(super) struct Material {
 /// What retiring at `now` does with `material`: the paths past the window,
 /// or every path with `all`, and the earliest time one still inside it
 /// may go.
-pub(super) fn due(material: &[Material], now: u64, all: bool) -> R<(Vec<&Path>, Option<u64>)> {
+pub(super) fn due<'a>(
+    admission: &td_alloc::Alloc,
+    material: &'a [Material],
+    now: u64,
+    all: bool,
+) -> R<(Vec<&'a Path>, Option<u64>)> {
     let mut past = Vec::new();
     let mut next: Option<u64> = None;
     for item in material {
         let until = item.since.saturating_add(WINDOW);
         if all || until <= now {
-            td_alloc::push(&mut past, item.path.as_path())?;
+            td_alloc::push_in(admission, &mut past, item.path.as_path())?;
         } else {
             next = Some(next.map_or(until, |n| n.min(until)));
         }
@@ -167,7 +210,11 @@ fn modified(path: &Path) -> R<u64> {
 /// The material in `dir` but `current`, each from its last write: the
 /// later of the directory's and its receipt's. Tombstones are returned
 /// apart.
-pub(super) fn material_in(dir: &Path, current: &Path) -> R<(Vec<Material>, Vec<PathBuf>)> {
+pub(super) fn material_in(
+    admission: &td_alloc::Alloc,
+    dir: &Path,
+    current: &Path,
+) -> R<(Vec<Material>, Vec<PathBuf>)> {
     let mut material = Vec::new();
     let mut tombstones = Vec::new();
     let entries = match fs::read_dir(dir) {
@@ -178,31 +225,37 @@ pub(super) fn material_in(dir: &Path, current: &Path) -> R<(Vec<Material>, Vec<P
         let path = entry?.path();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if name.strip_prefix(TOMBSTONE).is_some_and(material_name) {
-            td_alloc::push(&mut tombstones, path)?;
+            td_alloc::push_in(admission, &mut tombstones, path)?;
             continue;
         }
         if !material_name(name) || path == current {
             continue;
         }
-        let receipt = child(&path, "receipt.json")?;
+        let receipt = child_in(admission, &path, "receipt.json")?;
         let mut since = modified(&path)?;
         // Anything but a directory is refused before removal.
         if fs::symlink_metadata(&path)?.is_dir() && receipt.try_exists()? {
             since = since.max(modified(&receipt)?);
         }
-        td_alloc::push(&mut material, Material { path, since })?;
+        td_alloc::push_in(admission, &mut material, Material { path, since })?;
     }
     Ok((material, tombstones))
 }
 
 /// A root-owned real directory with nothing mounted inside it.
-pub(super) fn removable(path: &Path, mountinfo: &str, owner: u32) -> R<()> {
+pub(super) fn removable(
+    admission: &td_alloc::Alloc,
+    path: &Path,
+    mountinfo: &str,
+    owner: u32,
+) -> R<()> {
     let meta = fs::symlink_metadata(path)?;
     let prefix = path.to_str().ok_or("material path")?;
     if !(meta.is_dir() && meta.uid() == owner) {
-        return Err(fmt(format_args!(
-            "rollback material {prefix} is not a root-owned directory: inspect it"
-        ))?
+        return Err(fmt_in(
+            admission,
+            format_args!("rollback material {prefix} is not a root-owned directory: inspect it"),
+        )?
         .into());
     }
     for line in mountinfo.lines() {
@@ -211,9 +264,12 @@ pub(super) fn removable(path: &Path, mountinfo: &str, owner: u32) -> R<()> {
             .strip_prefix(prefix)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
         {
-            return Err(fmt(format_args!(
-                "something is mounted at or inside rollback material {prefix}: unmount it"
-            ))?
+            return Err(fmt_in(
+                admission,
+                format_args!(
+                    "something is mounted at or inside rollback material {prefix}: unmount it"
+                ),
+            )?
             .into());
         }
     }
@@ -221,29 +277,67 @@ pub(super) fn removable(path: &Path, mountinfo: &str, owner: u32) -> R<()> {
 }
 
 /// The tombstone `path` is removed under, beside it.
-pub(super) fn tombstone(path: &Path) -> R<PathBuf> {
+pub(super) fn tombstone(admission: &td_alloc::Alloc, path: &Path) -> R<PathBuf> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or("material name")?;
     if name.starts_with(TOMBSTONE) {
-        child(parent(path)?, name)
+        child_in(admission, parent(path)?, name)
     } else {
-        child(parent(path)?, &fmt(format_args!("{TOMBSTONE}{name}"))?)
+        child_in(
+            admission,
+            parent(path)?,
+            &fmt_in(admission, format_args!("{TOMBSTONE}{name}"))?,
+        )
     }
 }
 
-/// Removes `path` under its tombstone, after `announce`; a tombstone
-/// itself is removed in place.
-pub(super) fn remove(path: &Path, announce: impl FnOnce(&Path) -> R<()>) -> R<()> {
-    let doomed = tombstone(path)?;
-    announce(path)?;
-    if doomed != path {
-        fs::rename(path, &doomed)?;
-        sync_dir(parent(path)?)?;
+/// Announce each removal, then stage its completed receipt before unlinking.
+fn retire_paths(
+    admission: &td_alloc::Alloc,
+    receipt: &Path,
+    record: &mut Json,
+    paths: &[&Path],
+    debian: &Path,
+    switched: &Path,
+) -> R<()> {
+    set_in(admission, record, "rollback_retired", Json::Arr(Vec::new()))?;
+    for &path in paths {
+        let directory = parent(path)?;
+        let doomed = tombstone(admission, path)?;
+        let named = path.to_str().ok_or("material path")?;
+        let label = Json::Str(owned_in(admission, named)?);
+        let message = fmt_in(admission, format_args!("retiring {named}"))?;
+        record_event(admission, receipt, record, now()?, &message)?;
+        writeln!(io::stdout().lock(), "{message}")?;
+        let Some(Json::Arr(retired)) = record.get_mut("rollback_retired") else {
+            return Err("retirement receipt missing".into());
+        };
+        td_alloc::push_in(admission, retired, label)?;
+        let mut removed = false;
+        let result = crate::common::write_durable(admission, receipt, |file| {
+            writeln!(file, "{record}")?;
+            file.sync_all()?;
+            if doomed != path {
+                fs::rename(path, &doomed)?;
+                if path == debian {
+                    clear_switch(switched)?;
+                }
+                sync_dir(directory)?;
+            }
+            fs::remove_dir_all(&doomed)?;
+            removed = true;
+            sync_dir(directory)
+        });
+        if !removed {
+            if let Some(Json::Arr(retired)) = record.get_mut("rollback_retired") {
+                retired.pop();
+            }
+        }
+        result?;
     }
-    fs::remove_dir_all(&doomed)?;
-    sync_dir(parent(path)?)
+    Ok(())
 }
 
 /// What retirement requires before it reads the host's health, in this
@@ -272,6 +366,7 @@ pub(super) fn preflight(
 /// not what runs (`in_use`), or no verified switch to it recorded the
 /// window's start (`recorded`). On the Debian server it is in use.
 pub(super) fn tree_kept(
+    admission: &td_alloc::Alloc,
     td_server: bool,
     in_use: &R<()>,
     recorded: bool,
@@ -282,15 +377,16 @@ pub(super) fn tree_kept(
     if let Err(e) = in_use {
         return Ok((
             false,
-            Some(fmt(format_args!(
-                "{e}: run td-mta/deploy --postgres-binaries"
-            ))?),
+            Some(fmt_in(
+                admission,
+                format_args!("{e}: run td-mta/deploy --postgres-binaries"),
+            )?),
         ));
     }
     if !recorded {
         return Ok((
             true,
-            Some(owned(
+            Some(owned_in(admission,
                 "no verified switch to the running td PostgreSQL recorded: run td-mta/deploy --postgres-binaries",
             )?),
         ));
@@ -300,6 +396,7 @@ pub(super) fn tree_kept(
 
 impl Deployment<'_> {
     pub(super) fn retire_rollback(&mut self) -> R<()> {
+        let admission = self.host.admission();
         preflight(
             &self.record,
             || Ok(Path::new(FENCE).try_exists()? || Path::new(PG_FENCE).try_exists()?),
@@ -307,11 +404,21 @@ impl Deployment<'_> {
         )?;
         let all = self.record.get(RETIRE_ALL).and_then(Json::as_bool) == Some(true);
         let mode = if all { "all" } else { "window" };
-        set(&mut self.record, RETIRE_MODE, Json::Str(owned(mode)?))?;
+        set_in(
+            admission,
+            &mut self.record,
+            RETIRE_MODE,
+            Json::Str(owned_in(admission, mode)?),
+        )?;
         // Early, a backup that is not ready refuses before anything else.
         let backup = if all {
             let backup = self.scheduled_backup()?;
-            set(&mut self.record, "rollback_retire_backup", backup.json()?)?;
+            set_in(
+                admission,
+                &mut self.record,
+                "rollback_retire_backup",
+                backup.json(admission)?,
+            )?;
             self.backup_ready(&backup)?;
             Some(backup)
         } else {
@@ -333,42 +440,53 @@ impl Deployment<'_> {
         // A cancelled run stops here, whatever the check said.
         self.host.remaining()?;
         let recorded = switched_at(Path::new(SWITCHED)).is_some();
-        let (td_selected, kept) = tree_kept(td_server, &in_use, recorded)?;
-        let (tree, dead) =
-            debian_material(Path::new(DEBIAN_POSTGRES), Path::new(SWITCHED), td_selected)?;
+        let (td_selected, kept) = tree_kept(admission, td_server, &in_use, recorded)?;
+        let (tree, dead) = debian_material(
+            admission,
+            Path::new(DEBIAN_POSTGRES),
+            Path::new(SWITCHED),
+            td_selected,
+        )?;
         if let (true, Some(reason)) = (present, kept) {
-            self.event(&fmt(format_args!(
-                "keeping the Debian PostgreSQL tree: {reason}"
-            ))?)?;
-            set(&mut self.record, "debian_tree_kept", Json::Str(reason))?;
+            self.event(&fmt_in(
+                admission,
+                format_args!("keeping the Debian PostgreSQL tree: {reason}"),
+            )?)?;
+            set_in(
+                admission,
+                &mut self.record,
+                "debian_tree_kept",
+                Json::Str(reason),
+            )?;
         }
         // Gone already: a tree restored later must not inherit the window.
         if !Path::new(DEBIAN_POSTGRES).try_exists()? {
             clear_switch(Path::new(SWITCHED))?;
         }
         if let Some(tree) = tree {
-            td_alloc::push(&mut material, tree)?;
+            td_alloc::push_in(admission, &mut material, tree)?;
         }
         if let Some(dead) = dead {
-            td_alloc::push(&mut tombstones, dead)?;
+            td_alloc::push_in(admission, &mut tombstones, dead)?;
         }
         for dir in MATERIAL {
-            let (found, dead) = material_in(Path::new(dir), &self.work)?;
+            let (found, dead) = material_in(admission, Path::new(dir), &self.work)?;
             for item in found {
-                td_alloc::push(&mut material, item)?;
+                td_alloc::push_in(admission, &mut material, item)?;
             }
             for item in dead {
-                td_alloc::push(&mut tombstones, item)?;
+                td_alloc::push_in(admission, &mut tombstones, item)?;
             }
         }
         // Early, nothing goes unless the backup is newer than all of it.
-        let planned = backup::retiring(&material, now_secs()?, all, backup.as_ref());
+        let planned = backup::retiring(admission, &material, now_secs()?, all, backup.as_ref());
         let (past, next) = self.awaiting_backup(planned)?;
         if let Some(next) = next {
-            set(
+            set_in(
+                admission,
                 &mut self.record,
                 "rollback_retire_not_before",
-                Json::from(next),
+                integer(admission, next)?,
             )?;
         }
         require(
@@ -377,29 +495,24 @@ impl Deployment<'_> {
         )?;
         // Every check before the first removal.
         let bound = 1024 * 1024;
-        let mountinfo = String::from_utf8(td_fs::read_bounded(
-            Path::new("/proc/self/mountinfo"),
+        let mountinfo = String::from_utf8(read_bytes(
+            admission,
+            File::open("/proc/self/mountinfo")?,
             bound,
         )?)?;
         let mut paths = Vec::new();
         for path in tombstones.iter().map(PathBuf::as_path).chain(past) {
-            removable(path, &mountinfo, 0)?;
-            td_alloc::push(&mut paths, path)?;
+            removable(admission, path, &mountinfo, 0)?;
+            td_alloc::push_in(admission, &mut paths, path)?;
         }
-        let mut retired = Vec::new();
-        for path in paths {
-            let named = path.to_str().ok_or("material path")?;
-            // Named in the receipt before it goes.
-            remove(path, |_| {
-                self.event(&fmt(format_args!("retiring {named}"))?)
-                    .map(|_| ())
-            })?;
-            td_alloc::push(&mut retired, Json::Str(owned(named)?))?;
-        }
-        set(&mut self.record, "rollback_retired", Json::Arr(retired))?;
-        if !Path::new(DEBIAN_POSTGRES).try_exists()? {
-            clear_switch(Path::new(SWITCHED))?;
-        }
+        retire_paths(
+            admission,
+            &self.receipt,
+            &mut self.record,
+            &paths,
+            Path::new(DEBIAN_POSTGRES),
+            Path::new(SWITCHED),
+        )?;
         self.event("rollback material retired")?;
         Ok(())
     }

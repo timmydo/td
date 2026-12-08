@@ -425,7 +425,7 @@ impl Local<'_> {
     /// and run path stays inside them and that everything the PostgreSQL
     /// output loads resolves there, and dump each as a NAR in `temp`.
     pub(super) fn closure(&self, temp: &Path) -> R<Vec<Built>> {
-        let admission = &self.host.admission;
+        let admission = self.host.admission();
         let checkout = child_in(admission, temp, "source")?;
         for args in [
             &["--manifest-path", "builder/Cargo.toml"][..],

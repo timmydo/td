@@ -207,7 +207,7 @@ fn finite_setup_refuses_before_starting_a_partial_listener_set() -> R<()> {
         let budget = Budget::new(SAMPLE_BYTES)?;
         let admission = Alloc::new(attempts);
         let result = Probes::new(&admission, &budget, NAME).and_then(|mut probes| {
-            let result = probes.start_with(false, staged_probe);
+            let result = probes.start_with(&admission, false, staged_probe);
             assert!(probes.threads.iter().all(Option::is_none));
             assert_eq!(probes.samples()?.iter().count(), 0);
             result
@@ -229,21 +229,23 @@ fn held_sample_bytes_refuse_before_workers_start_and_release_on_drop() -> R<()> 
             Ok(move |_: Duration| -> R<()> { require(smtp, "needs readiness") })
         };
         assert!(probes
-            .start_with(true, &mut ready)
+            .start_with(&admission, true, &mut ready)
             .is_err_and(|e| e.to_string() == "needs readiness"));
         assert_eq!(budget.used(), control);
         let held =
             budget.charge(budget.limit() - control - SAMPLE_LIMIT * size_of::<(f64, bool)>())?;
         let pressure = budget.used();
-        let err = probes.start_with(false, staged_probe).unwrap_err();
+        let err = probes
+            .start_with(&admission, false, staged_probe)
+            .unwrap_err();
         assert_eq!(err.downcast_ref(), Some(&td_alloc::BudgetError::Limit));
         assert_eq!(budget.used(), pressure);
         assert!(probes.samples()?.iter().next().is_none());
         assert!(probes.threads.iter().all(Option::is_none));
         drop(held);
-        probes.start_with(false, staged_probe)?;
+        probes.start_with(&admission, false, staged_probe)?;
         assert_eq!(probes.samples()?.iter().count(), PROBES.len());
-        assert!(probes.start_with(false, staged_probe).is_err());
+        assert!(probes.start_with(&admission, false, staged_probe).is_err());
         drop(probes);
         assert_eq!(budget.used(), Budget::metadata_bytes());
         Ok(())
@@ -260,7 +262,7 @@ fn finite_probe_allocations_preserve_receipts_and_record_order() -> R<()> {
             let budget = Budget::with_reservation_limit(SAMPLE_BYTES, attempts)?;
             let admission = Alloc::new(64);
             let result = Probes::new(&admission, &budget, NAME)
-                .and_then(|mut probes| probes.start_with(false, staged_probe));
+                .and_then(|mut probes| probes.start_with(&admission, false, staged_probe));
             assert_eq!(
                 result.unwrap_err().downcast_ref(),
                 Some(&td_alloc::BudgetError::Allocation)
@@ -270,7 +272,7 @@ fn finite_probe_allocations_preserve_receipts_and_record_order() -> R<()> {
         let budget = Budget::with_reservation_limit(SAMPLE_BYTES, 3)?;
         let admission = Alloc::new(64);
         let mut probes = Probes::new(&admission, &budget, NAME)?;
-        probes.start_with(false, staged_probe)?;
+        probes.start_with(&admission, false, staged_probe)?;
         probes.stop();
         for (i, row) in probes.records.data.lock().unwrap().iter_mut().enumerate() {
             let row = row.as_mut().unwrap();

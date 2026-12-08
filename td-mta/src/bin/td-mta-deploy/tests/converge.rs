@@ -52,7 +52,10 @@ fn finished(receipt: Option<&str>, job: Job, public: R<f64>) -> (Json, bool) {
         &mut session,
         receipt,
         job,
-        public,
+        PublicCheck {
+            checked: public,
+            save_error: None,
+        },
         &carried,
     )
     .is_err();
@@ -87,7 +90,10 @@ fn a_convergence_spends_its_allowance_before_reporting() {
                         &mut session,
                         Receipt::Refused("refusal"),
                         Job::Failed,
-                        Ok(1.0),
+                        PublicCheck {
+                            checked: Ok(1.0),
+                            save_error: None,
+                        },
                         &[],
                     ),
                     _ => finish(
@@ -96,7 +102,10 @@ fn a_convergence_spends_its_allowance_before_reporting() {
                         &mut session,
                         Receipt::Text(r#"{"converge_result":"planned"}"#),
                         Job::Succeeded,
-                        Err("offline".into()),
+                        PublicCheck {
+                            checked: Err("offline".into()),
+                            save_error: None,
+                        },
                         &[],
                     ),
                 };
@@ -322,7 +331,10 @@ fn a_launcher_error_reports_once_refused_before_the_job_and_unknown_after() {
         &mut session,
         Receipt::Missing,
         Job::Failed,
-        Ok(1.0),
+        PublicCheck {
+            checked: Ok(1.0),
+            save_error: None,
+        },
         &[],
     );
     unreported(&UNLIMITED, &mut out, &mut session, "later").unwrap();
@@ -372,15 +384,18 @@ fn the_policy_comes_from_the_live_revision_or_the_command_refuses() {
         destination: "alice@192.0.2.10".into(),
         key: PathBuf::new(),
     };
-    assert_eq!(policy(&local, &live).unwrap(), b"# none\n");
-    assert!(policy(&local, &older)
+    assert_eq!(
+        policy(&crate::tests::UNLIMITED, &local, &live).unwrap(),
+        b"# none\n"
+    );
+    assert!(policy(&crate::tests::UNLIMITED, &local, &older)
         .unwrap_err()
         .to_string()
         .contains("deploy a release that has it first"));
     fs::write(root.join(POLICY_PATH), vec![b'#'; MAX_POLICY_BYTES + 1]).unwrap();
     run(&["commit", "-qam", "too large"]);
     let large = run(&["rev-parse", "HEAD"]);
-    assert!(policy(&local, &large).is_err());
+    assert!(policy(&crate::tests::UNLIMITED, &local, &large).is_err());
 }
 
 #[test]
@@ -501,5 +516,103 @@ fn a_convergence_next_never_takes_a_decision() {
             assert!(!argv.contains(decision), "{argv}");
         }
         assert!(line.get("approve").is_none());
+    }
+}
+
+#[test]
+fn receipt_allocation_refusal_leaves_the_launched_result_unknown() {
+    let host = Host::new(td_alloc::Alloc::new(0));
+    let mut session = launched();
+    let mut out = Vec::new();
+    let error = finish(
+        host.admission(),
+        &mut out,
+        &mut session,
+        Receipt::Text(r#"{"converge_result":"applied"}"#),
+        Job::Succeeded,
+        PublicCheck {
+            checked: Ok(1.0),
+            save_error: None,
+        },
+        &[],
+    )
+    .unwrap_err();
+    assert!(crate::common::allocation_error(&*error));
+    assert!(!session.reported && out.is_empty());
+    host.begin_compensation();
+    unreported(host.admission(), &mut out, &mut session, &error.to_string()).unwrap();
+    assert_eq!(
+        outcome(std::str::from_utf8(&out).unwrap())
+            .get("result")
+            .and_then(Json::as_str),
+        Some("unknown")
+    );
+}
+
+#[test]
+fn refused_probe_record_reports_one_failed_plan_without_offering_to_apply() {
+    let mut session = launched();
+    let mut out = Vec::new();
+    let error = finish(
+        &UNLIMITED,
+        &mut out,
+        &mut session,
+        Receipt::Text(r#"{"converge_result":"planned","config_digest":"abc"}"#),
+        Job::Succeeded,
+        PublicCheck {
+            checked: Ok(1.0),
+            save_error: Some(td_alloc::Error.into()),
+        },
+        &[],
+    )
+    .unwrap_err();
+    assert!(crate::common::allocation_error(&*error));
+    assert!(session.reported);
+    let text = std::str::from_utf8(&out).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    let line = outcome(text);
+    assert_eq!(result(&line), "planned");
+    assert!(line
+        .get("error")
+        .and_then(Json::as_str)
+        .unwrap()
+        .contains("saving public-jmap.json"));
+    assert_eq!(line.get("next"), Some(&Json::Null));
+}
+
+#[test]
+fn primary_job_and_probe_errors_match_the_reported_outcome_despite_a_save_refusal() {
+    for (job, checked, expected) in [
+        (Job::Failed, Ok(1.0), "the host job failed"),
+        (
+            Job::Succeeded,
+            Err("probe unavailable".into()),
+            "public JMAP check after the job: probe unavailable",
+        ),
+        (
+            Job::Succeeded,
+            Ok(1.0),
+            "saving public-jmap.json: buffer allocation refused",
+        ),
+    ] {
+        let mut session = launched();
+        let mut out = Vec::new();
+        let error = finish(
+            &UNLIMITED,
+            &mut out,
+            &mut session,
+            Receipt::Text(r#"{"converge_result":"planned","config_digest":"abc"}"#),
+            job,
+            PublicCheck {
+                checked,
+                save_error: Some(td_alloc::Error.into()),
+            },
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        let line = outcome(std::str::from_utf8(&out).unwrap());
+        assert_eq!(line.get("error").and_then(Json::as_str), Some(expected));
+        assert_eq!(line.get("next"), Some(&Json::Null));
     }
 }

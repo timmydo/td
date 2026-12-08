@@ -1,6 +1,7 @@
 //! The database transport every operation expects: PostgreSQL listening
 //! only on its group-shared private Unix socket, reached by SCRAM.
 use super::*;
+use crate::common::{child_in, fmt_in, owned_in};
 use crate::{
     isolation::files::{self, Setting},
     physical::{PG_DROPIN, SOCKET_DIR},
@@ -29,13 +30,19 @@ pub(super) fn role_name(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-pub(super) fn check_socket(directory: &Path, uid: u32, gid: u32, mode: u32) -> R<()> {
+pub(super) fn check_socket(
+    admission: &td_alloc::Alloc,
+    directory: &Path,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+) -> R<()> {
     let dir = fs::symlink_metadata(directory)?;
     require(
         dir.is_dir() && dir.uid() == uid && dir.gid() == gid && dir.mode() & 0o7777 == 0o750,
         "PostgreSQL socket directory ownership or mode",
     )?;
-    let socket = fs::symlink_metadata(child(directory, ".s.PGSQL.35432")?)?;
+    let socket = fs::symlink_metadata(child_in(admission, directory, ".s.PGSQL.35432")?)?;
     require(
         socket.file_type().is_socket()
             && socket.uid() == uid
@@ -71,7 +78,10 @@ impl Deployment<'_> {
             cmd.args(["-u", "td-mta", "--"])
                 .arg(self.host.tool("postgres")?)
                 .args(["-D", PGDATA, "-c"])
-                .arg(fmt(format_args!("config_file={MAIL}/postgresql.conf"))?)
+                .arg(fmt_in(
+                    self.host.admission(),
+                    format_args!("config_file={MAIL}/postgresql.conf"),
+                )?)
                 .args(["-C", setting]);
             require(
                 self.host.out(&mut cmd)? == expected,
@@ -83,11 +93,12 @@ impl Deployment<'_> {
 
     /// The private socket state every activation expects.
     pub(super) fn socket_preflight(&self) -> R<()> {
+        let admission = self.host.admission();
         let gid = isolation::db_group(self.host)?;
         let uid = fs::metadata(PGDATA)?.uid();
         let dropin = Setting {
-            path: PathBuf::from(PG_DROPIN),
-            text: owned(PG_DROPIN_TEXT)?,
+            path: PathBuf::from(owned_in(admission, PG_DROPIN)?),
+            text: owned_in(admission, PG_DROPIN_TEXT)?,
             mode: 0o644,
         };
         require(
@@ -101,7 +112,7 @@ impl Deployment<'_> {
         fence::fence_directory(false)?;
         self.socket_settings()?;
         files::safe_parents(Path::new(SOCKET_DIR))?;
-        check_socket(Path::new(SOCKET_DIR), uid, gid, 0o660)
+        check_socket(admission, Path::new(SOCKET_DIR), uid, gid, 0o660)
     }
 }
 
