@@ -78,7 +78,14 @@ fn pure_source_files_that_open_nothing() {
     assert_eq!(names("src"), expected);
     assert_eq!(
         names("src/tests"),
-        set(&["colour.rs", "content.rs", "image.rs", "mod.rs", "text.rs"])
+        set(&[
+            "cff_fonts.rs",
+            "colour.rs",
+            "content.rs",
+            "image.rs",
+            "mod.rs",
+            "text.rs"
+        ])
     );
     let header = "#![cfg_attr(not(test), no_std)]\n#![forbid(unsafe_code)]\n";
     let lib = read("src/lib.rs");

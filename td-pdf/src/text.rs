@@ -10,6 +10,7 @@ use crate::device::{GlyphSource, Matrix};
 use crate::function::{lenient, Context};
 use crate::store::{Dict, Object, Value};
 use crate::{Decoded, Effort, Error};
+use td_font::cff::{self, BuiltIn, Cff};
 use td_font::sfnt;
 
 /// A code's text: at most sixteen bytes of UTF-8.
@@ -54,6 +55,8 @@ impl Text {
 /// glyph, text and width.
 pub(crate) struct Font<'a> {
     pub(crate) program: Option<Decoded<'a>>,
+    /// What kind the program is, which `glyphs` index.
+    pub(crate) kind: Kind,
     pub(crate) face: Face,
     pub(crate) glyphs: [u16; 256],
     pub(crate) texts: [Text; 256],
@@ -65,6 +68,103 @@ pub(crate) struct Font<'a> {
     /// it does not read (drawn by the face), or an encoding it does not
     /// have. Its text is shown, and reported `Missing::TEXT`.
     pub(crate) approximate: bool,
+}
+
+/// What kind an embedded program is, as this reader draws it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Kind {
+    TrueType,
+    /// A bare CFF program (`FontFile3` `/Type1C` or `/CIDFontType0C`).
+    Cff,
+    /// An OpenType program of CFF outlines, drawn by its `CFF ` table.
+    OpenTypeCff,
+}
+
+/// The bare CFF a program of `kind` holds; none for TrueType.
+pub(crate) fn cff_bytes(kind: Kind, bytes: &[u8]) -> Option<&[u8]> {
+    match kind {
+        Kind::TrueType => None,
+        Kind::Cff => Some(bytes),
+        Kind::OpenTypeCff => Cff::open_type_table(bytes).ok(),
+    }
+}
+
+/// The source a program of `kind` draws `glyph` by.
+pub(crate) fn program_source(kind: Kind, bytes: &[u8], glyph: u16) -> GlyphSource<'_> {
+    match cff_bytes(kind, bytes) {
+        Some(program) => GlyphSource::Cff { program, glyph },
+        None => GlyphSource::TrueType {
+            program: bytes,
+            glyph,
+        },
+    }
+}
+
+/// The program a font descriptor embeds that this reader draws, decoded
+/// within the context's limit, its kind, and whether the descriptor named
+/// a program of a kind it reads at all (`FontFile2`, or `FontFile3` of a
+/// subtype `file3_kind` takes for a simple font or, `cid`, a CID font),
+/// so that one which does not decode leaves the font approximate.
+pub(crate) fn program_of<'a>(
+    cx: &mut Context<'_, 'a>,
+    descriptor: Option<Dict>,
+    cid: bool,
+    effort: &mut Effort,
+) -> Result<(Option<Decoded<'a>>, Kind, bool), Error> {
+    let Some(d) = descriptor else {
+        return Ok((None, Kind::TrueType, false));
+    };
+    let file2 = cx.doc.get(d, b"FontFile2", effort)?;
+    if file2 != Value::NULL {
+        let program = lenient(cx.doc.stream(file2, cx.limit, cx.budget, effort))?
+            .filter(|p| p.image.is_none());
+        return Ok((program, Kind::TrueType, true));
+    }
+    let file3 = cx.doc.get(d, b"FontFile3", effort)?;
+    if file3 == Value::NULL {
+        return Ok((None, Kind::TrueType, false));
+    }
+    let subtype = match cx.doc.dict(file3, effort)? {
+        Some(s) => cx.doc.get(s, b"Subtype", effort)?,
+        None => Value::NULL,
+    };
+    // The subtype by value, so the stream can be read after.
+    let mut name = [0u8; 16];
+    let len = match cx.doc.object(subtype) {
+        Object::Name(n) if n.len() <= name.len() => {
+            if let Some(slot) = name.get_mut(..n.len()) {
+                slot.copy_from_slice(n);
+            }
+            n.len()
+        }
+        _ => 0,
+    };
+    let name = name.get(..len).unwrap_or(&[]);
+    if !matches!(name, b"Type1C" | b"CIDFontType0C" | b"OpenType") {
+        return Ok((None, Kind::TrueType, true));
+    }
+    let program =
+        lenient(cx.doc.stream(file3, cx.limit, cx.budget, effort))?.filter(|p| p.image.is_none());
+    let kind = program
+        .as_ref()
+        .and_then(|p| file3_kind(name, p.bytes(), cid));
+    Ok(match kind {
+        Some(kind) => (program, kind, true),
+        None => (None, Kind::TrueType, true),
+    })
+}
+
+/// The kind a `FontFile3` program is by its `/Subtype` and its bytes:
+/// CFF, bare or in OpenType, or an OpenType program of TrueType
+/// outlines; none for another subtype.
+pub(crate) fn file3_kind(subtype: &[u8], bytes: &[u8], cid: bool) -> Option<Kind> {
+    match subtype {
+        b"Type1C" if !cid => Some(Kind::Cff),
+        b"CIDFontType0C" if cid => Some(Kind::Cff),
+        b"OpenType" if bytes.starts_with(b"OTTO") => Some(Kind::OpenTypeCff),
+        b"OpenType" => Some(Kind::TrueType),
+        _ => None,
+    }
 }
 
 /// Why a font cannot be shown at all.
@@ -129,10 +229,11 @@ impl Loaded<'_> {
                 Next {
                     len: 1,
                     source: match &font.program {
-                        Some(program) => GlyphSource::TrueType {
-                            program: program.bytes(),
-                            glyph: font.glyphs.get(c).copied().unwrap_or(0),
-                        },
+                        Some(program) => program_source(
+                            font.kind,
+                            program.bytes(),
+                            font.glyphs.get(c).copied().unwrap_or(0),
+                        ),
                         None => GlyphSource::Face {
                             face: font.face,
                             scalar: font.scalars.get(c).copied().flatten(),
@@ -169,7 +270,7 @@ impl Loaded<'_> {
                 };
                 Next {
                     len: usize::from(read.code.len).max(1),
-                    source: font.source(&read, &text),
+                    source: font.source(&read, &text, effort)?,
                     text,
                     width,
                     vertical,
@@ -214,29 +315,33 @@ pub(crate) fn load<'a>(
         _ => face_for(b"", flags),
     };
     let mut approximate = false;
-    // The program: a TrueType one is read, once; any other kind is drawn
-    // by the face.
-    let mut program = None;
+    // The program: a TrueType one (`FontFile2`, or an OpenType
+    // `FontFile3` of TrueType outlines) or a CFF one (`FontFile3`
+    // `/Type1C`, or OpenType of CFF outlines) is read, once; a Type 1
+    // one (`FontFile`) is drawn by the face.
+    let (program, kind, named) = program_of(cx, descriptor, false, effort)?;
+    approximate |= named;
     if let Some(d) = descriptor {
-        let file2 = cx.doc.get(d, b"FontFile2", effort)?;
-        if file2 != Value::NULL {
-            program = lenient(cx.doc.stream(file2, cx.limit, cx.budget, effort))?
-                .filter(|p| p.image.is_none());
+        if cx.doc.get(d, b"FontFile", effort)? != Value::NULL {
             approximate = true;
-        } else {
-            for key in [&b"FontFile"[..], b"FontFile3"] {
-                if cx.doc.get(d, key, effort)? != Value::NULL {
-                    approximate = true;
-                }
-            }
         }
     }
     let parsed = program
         .as_ref()
+        .filter(|_| kind == Kind::TrueType)
         .and_then(|p| sfnt::Font::parse_program(p.bytes()).ok());
-    let drawn = parsed.is_some();
+    // A CFF program a simple font draws is name-keyed, and its charset
+    // names its glyphs: under the Expert ones, whose names td-font does not
+    // carry, it is drawn by the face, approximately.
+    let cff = program
+        .as_ref()
+        .and_then(|p| cff_bytes(kind, p.bytes()))
+        .and_then(|bytes| Cff::parse(bytes).ok())
+        .filter(|c| c.names_glyphs());
+    let drawn = parsed.is_some() || cff.is_some();
     // A program drawn is exact.
     approximate = approximate && !drawn;
+    let built_in = cff.as_ref().and_then(|c| c.built_in_encoding());
     // The encoding: a base and its differences, each code's glyph name.
     let encoding = cx.doc.get(dict, b"Encoding", effort)?;
     let mut base_table = None;
@@ -245,7 +350,7 @@ pub(crate) fn load<'a>(
     // leaves the codes their defaults, approximately, save in a symbolic
     // font drawn by its program, which ignores the encoding (§9.6.5.4),
     // the encoding then naming only the codes' text.
-    let ignored = drawn && symbolic;
+    let ignored = parsed.is_some() && symbolic;
     // Whether a base encoding is named, known or not.
     let mut base_named = false;
     match cx.doc.object(encoding) {
@@ -271,7 +376,24 @@ pub(crate) fn load<'a>(
     // A TrueType program maps a symbolic font's codes, and those of a font
     // with neither an encoding nor the Nonsymbolic flag, itself, by code;
     // any other's by the codes' names (ISO 32000-2 §9.6.5.4).
-    let direct = drawn && (symbolic || (encoding == Value::NULL && flags & NONSYMBOLIC == 0));
+    let direct =
+        parsed.is_some() && (symbolic || (encoding == Value::NULL && flags & NONSYMBOLIC == 0));
+    // A CFF font with no base encoding named maps by its own. Where no
+    // encoding this reader has maps its codes (its own Expert or one that
+    // does not read, or a named base this reader does not have) and no
+    // /Differences names them, StandardEncoding's names would find almost
+    // none of its glyphs: the face draws it instead. With /Differences,
+    // it is drawn, the codes they leave by StandardEncoding's names;
+    // either way approximately.
+    let unmapped = match base_named {
+        true => base_table.is_none(),
+        false => matches!(built_in, Some(BuiltIn::Expert | BuiltIn::Unreadable)),
+    };
+    if unmapped && cff.is_some() {
+        approximate = true;
+    }
+    let cff = cff.filter(|_| !(unmapped && differences.is_none()));
+    let drawn = parsed.is_some() || cff.is_some();
     // A symbolic font's built-in encoding is its program's, which this
     // reader reads only of a TrueType one: its codes are read as
     // StandardEncoding's, approximately.
@@ -301,6 +423,7 @@ pub(crate) fn load<'a>(
     }
     let mut font = Font {
         program: None,
+        kind,
         face,
         glyphs: [0; 256],
         texts: [Text::EMPTY; 256],
@@ -316,6 +439,12 @@ pub(crate) fn load<'a>(
     // length bounds.
     if drawn {
         effort.charge_len(length)?;
+    }
+    // Each code's glyph in a CFF program takes up to four walks of its
+    // charset (an encoding's supplement, the name sought, the glyph's
+    // own name), charged a step a glyph each, after the program's parse.
+    if let Some(c) = &cff {
+        effort.charge_len(cff::READ_WORK as usize + 4 * 256 * usize::from(c.glyph_count()))?;
     }
     let maps = parsed.as_ref().map(|p| Maps {
         program: p,
@@ -344,6 +473,18 @@ pub(crate) fn load<'a>(
                 })
                 .map(|n| n.as_bytes()),
         };
+        // A code no /Encoding names, in a CFF program with a custom
+        // encoding of its own, is that encoding's (ISO 32000-2 §9.6.5.2):
+        // its glyph, or .notdef where the encoding leaves it out, and the
+        // glyph's own name, which gives its text.
+        let custom = cff
+            .as_ref()
+            .filter(|c| c.built_in_encoding() == Some(BuiltIn::Custom) && !named && !base_named)
+            .map(|c| u8::try_from(code).ok().and_then(|k| c.encoded_glyph(k)));
+        let name = match (custom, &cff) {
+            (Some(glyph), Some(c)) => glyph.filter(|&g| g != 0).and_then(|g| c.glyph_name(g)),
+            _ => name,
+        };
         // A code `/Differences` does not name takes a built-in encoding's
         // character.
         let scalar = match builtin {
@@ -365,6 +506,13 @@ pub(crate) fn load<'a>(
         if let (Some(maps), Some(slot)) = (&maps, font.glyphs.get_mut(code)) {
             *slot = truetype_glyph(maps, code as u8, name, scalar, direct, effort)?;
         }
+        if let (Some(cff), Some(slot)) = (&cff, font.glyphs.get_mut(code)) {
+            // A code the program's own custom encoding governs found its
+            // glyph above; any other is found by its name.
+            *slot = custom
+                .unwrap_or_else(|| name.and_then(|n| cff.glyph_by_name(n)))
+                .unwrap_or(0);
+        }
     }
     // /ToUnicode, where it is, says each code's text first; it is text
     // for find and copy, not what a face draws.
@@ -376,7 +524,8 @@ pub(crate) fn load<'a>(
         }
     }
     // Widths: /Widths from /FirstChar to /LastChar, /MissingWidth beside
-    // them; with none, the program's advances, else the face's.
+    // them; with none, a TrueType program's advances, else the face's (a
+    // CFF program's charstring widths are not read).
     let first = cx.doc.get_int(dict, b"FirstChar", effort)?.unwrap_or(0);
     let last = cx.doc.get_int(dict, b"LastChar", effort)?;
     let widths = cx.doc.get(dict, b"Widths", effort)?;

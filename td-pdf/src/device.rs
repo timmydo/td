@@ -251,6 +251,12 @@ pub enum GlyphSource<'a> {
     /// other program of the page at their place is the same bytes
     /// (DESIGN.md §6.4).
     TrueType { program: &'a [u8], glyph: u16 },
+    /// An embedded CFF program, bare (`FontFile3` `/Type1C` or
+    /// `/CIDFontType0C`) or the `CFF ` table of an OpenType one, and the
+    /// glyph's index in it; its outline is in glyph space, which the
+    /// program's `FontMatrix` (td-font's `Cff::glyph_matrix`) maps to the
+    /// em. Its bytes stay where they are as a TrueType program's do.
+    Cff { program: &'a [u8], glyph: u16 },
     /// A substitute face and the character to find in it; none where the
     /// code has no Unicode, which draws nothing.
     Face { face: Face, scalar: Option<char> },

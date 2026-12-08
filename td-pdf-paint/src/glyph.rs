@@ -5,6 +5,7 @@
 
 use td_alloc::{Budget, BudgetError, BudgetVec};
 use td_coverage::coverage::Segment;
+use td_font::cff::Sink;
 use td_font::sfnt::{Font, Grow, Outline, Point};
 use td_pdf::{Face, Matrix};
 
@@ -151,4 +152,41 @@ pub(crate) fn path(
         path.try_push(Segment::Close)?;
     }
     Ok(())
+}
+
+/// A CFF glyph's contours appended to a path as td-font hands them over,
+/// each point mapped from glyph space by `map` (the program's
+/// `FontMatrix`, then the glyph's em square into user space). A refused
+/// push refuses the outline.
+pub(crate) struct Cubic<'p> {
+    pub(crate) path: &'p mut BudgetVec<Segment>,
+    pub(crate) map: Matrix,
+}
+
+impl Cubic<'_> {
+    fn place(&self, x: f32, y: f32) -> (f32, f32) {
+        let (x, y) = self.map.apply(f64::from(x), f64::from(y));
+        (x as f32, y as f32)
+    }
+}
+
+impl Sink for Cubic<'_> {
+    fn move_to(&mut self, x: f32, y: f32) -> bool {
+        let at = self.place(x, y);
+        self.path.try_push(Segment::Move(at)).is_ok()
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) -> bool {
+        let at = self.place(x, y);
+        self.path.try_push(Segment::Line(at)).is_ok()
+    }
+
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) -> bool {
+        let (c1, c2, at) = (self.place(x1, y1), self.place(x2, y2), self.place(x, y));
+        self.path.try_push(Segment::Cubic(c1, c2, at)).is_ok()
+    }
+
+    fn close(&mut self) -> bool {
+        self.path.try_push(Segment::Close).is_ok()
+    }
 }

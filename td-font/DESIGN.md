@@ -123,7 +123,12 @@ and its first font's Top DICT, which gives its CharStrings, charset,
 `FontMatrix` and either a Private DICT and its local subroutines, or,
 CID-keyed (`ROS`), an FDArray of Font DICTs and an FDSelect of format 0
 or 3. Every INDEX's offsets are read within the bytes, its first 1 and
-its last past it; an item whose offsets run backwards reads as none. A
+its last past it; an item whose offsets run backwards reads as none.
+Each Top, Font and Private DICT is held to `MAX_DICT_BYTES` (1024;
+real ones hold a few hundred), and FDSelect's ranges are found by
+halves, so a parse and a glyph's matrix and subroutines are read in
+at most `READ_WORK` steps beside its charstring, which a caller that
+parses a program a glyph charges a glyph. A
 DICT's operands are held to the 48 a stack takes, and its reals are
 read by nibbles without float library calls, leading zeros holding no
 digits and a minus only first. A CharstringType other than 2 is
@@ -152,8 +157,9 @@ charset comparing each glyph's name, so an own copy of a standard name
 (as a subsetter may write) is found too, and the walk is one however
 many own strings spell the name. A CID-keyed font names nothing, and
 under a predefined Expert or ExpertSubset charset no glyph but
-`.notdef` is named either way. Where a charset gives one entry to two
-glyphs, `glyph_for_cid`'s first try (the entry as its own glyph) may
+`.notdef` is named either way, which `names_glyphs` says. Where a
+charset gives one entry to two glyphs, `glyph_for_cid`'s first try (the
+entry as its own glyph) may
 give the later. Its built-in encoding (`built_in_encoding`) is
 `Standard` or `Expert`, which a caller maps code to name to glyph by
 its own tables, `Custom`, or `Unreadable`, a custom one whose format
@@ -195,7 +201,10 @@ sloppily subset glyph is refused, not guessed at. Calls nest, so a
 glyph's bytes do not bound its run: it is held to `MAX_OPERATIONS`
 (2¹⁶) operators and operands, `MAX_SEGMENTS` (8192) segments,
 `MAX_STEMS` (96) stems and `MAX_STACK` (48) operands. A glyph refused
-leaves what it had handed over to the caller to discard. `cff.rs` is
+leaves what it had handed over to the caller to discard.
+`outline_counted` is `outline` adding to a caller's count the operators
+and operands its run took, subroutines' included, whether it read or
+not: the work a caller charges for it. `cff.rs` is
 no mounter's: only `lib.rs` names it.
 
 ## 2. How it is consumed
@@ -251,8 +260,9 @@ and two bytes skipped (holding a byte that would end the glyph), a
 mask first carrying a width, `dotsection` passed over, local and
 global subroutines by their bias (107, and 1131 from 1240) and one
 that ends the glyph, a call past the depth, calls fanned out past the
-operations, a stack past 48, a CID-keyed font drawing each glyph under
-its Font DICT's subroutines by FDSelect ranges and by a byte a glyph,
+operations, a stack past 48, a Top DICT past its bound, a CID-keyed
+font drawing each glyph under its Font DICT's subroutines by FDSelect
+ranges (twenty, found by halves) and by a byte a glyph,
 its Font DICT's matrix alone and after the Top DICT's, CIDs through
 charsets of format 0, 1 and 2 (a range past the glyphs naming none past
 them) and through none (each CID its glyph), a name-keyed font's own
@@ -275,6 +285,6 @@ What td-pdf needs, each its own increment with its contract stated
 here when it lands (td-pdf/DESIGN.md §8.2):
 
 - CFF: built (§1, "CFF programs"), bare and in OpenType, named and
-  encoded; td-pdf hands its programs over in its own increment, and
+  encoded, and td-pdf draws its programs (td-pdf/DESIGN.md §6.4); td-pdf
   has no table of the Expert encoding, so a font encoded by it maps
   no code until td-pdf carries one.

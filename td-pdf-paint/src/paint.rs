@@ -8,6 +8,7 @@ use td_alloc::{Budget, BudgetVec, Charge};
 use td_coverage::coverage::DEFAULT_FILL_WORK;
 use td_coverage::coverage::{Affine, FillError, Rasterizer, Region, Rule, Segment, Spans, Work};
 use td_coverage::stroke::{Cap, Join, Stroke};
+use td_font::cff::Cff;
 use td_font::sfnt::Font;
 use td_pdf::{
     Area, Device, Error, Face, FillRule, Glyph, GlyphSource, Image, Line, LineCap, LineJoin,
@@ -451,6 +452,22 @@ impl<'p, 'f> Painter<'p, 'f> {
                 Ok(font) => outline(&font, id, &mut self.outline),
                 Err(_) => Read::Skipped,
             },
+            GlyphSource::Cff { program, glyph: id } => {
+                // Parsing the program and reading the glyph's DICTs, at
+                // their bound.
+                self.canvas.spend(u64::from(td_font::cff::READ_WORK))?;
+                let mut operations = 0;
+                let read = cff_path(program, id, &glyph.em, &mut self.path, &mut operations);
+                // Its charstring's run and the segments it pushed are paid
+                // for, whether it read or not.
+                self.canvas
+                    .spend(u64::from(operations) + self.path.len() as u64)?;
+                if matches!(read, Read::Skipped) {
+                    // What a glyph refused partway handed over goes.
+                    self.path.clear();
+                }
+                read
+            }
             GlyphSource::Face {
                 face,
                 scalar: Some(scalar),
@@ -476,7 +493,39 @@ impl<'p, 'f> Painter<'p, 'f> {
                 self.canvas.spend(self.path.len() as u64)?;
                 Ok(!self.path.is_empty())
             }
+            Read::Path => {
+                // A segment twice, with the push paid above, as a
+                // TrueType outline's point and segment are.
+                self.canvas.spend(self.path.len() as u64)?;
+                Ok(!self.path.is_empty())
+            }
         }
+    }
+}
+
+/// A CFF glyph's outline into `path`, mapped by its `FontMatrix` and then
+/// `em`, its run's operations added to `operations`.
+fn cff_path(
+    program: &[u8],
+    id: u16,
+    em: &Matrix,
+    path: &mut BudgetVec<Segment>,
+    operations: &mut u32,
+) -> Read {
+    let Ok(font) = Cff::parse(program) else {
+        return Read::Skipped;
+    };
+    let Ok([a, b, c, d, e, f]) = font.glyph_matrix(id) else {
+        return Read::Skipped;
+    };
+    let map = Matrix { a, b, c, d, e, f }.then(em);
+    if !map.is_finite() {
+        return Read::Skipped;
+    }
+    match font.outline_counted(id, &mut glyph::Cubic { path, map }, operations) {
+        Ok(()) => Read::Path,
+        Err(td_font::sfnt::Error::Refused(_)) => Read::Refused,
+        Err(_) => Read::Skipped,
     }
 }
 
@@ -484,6 +533,8 @@ impl<'p, 'f> Painter<'p, 'f> {
 enum Read {
     /// Read, at so many units to the em.
     Units(u16),
+    /// Read straight into the path (a CFF glyph's).
+    Path,
     /// Its storage refused: the tile's budget.
     Refused,
     /// The program or the glyph does not read.

@@ -8,8 +8,9 @@ use crate::cmap::{self, Code, Codespace, Entry, Ranges, Units};
 use crate::device::{Face, GlyphSource};
 use crate::function::{lenient, Context};
 use crate::store::{Array, Object, Value};
-use crate::text::{face_for, text_of, Text, Unusable};
+use crate::text::{cff_bytes, face_for, program_of, text_of, Kind, Text, Unusable};
 use crate::{Decoded, Effort, Error};
+use td_font::cff::{self, Cff};
 use td_font::sfnt;
 
 /// A CID as a range key: every CID is one length.
@@ -33,6 +34,8 @@ pub(crate) struct Composite<'a> {
     cids: Ranges<u32>,
     pub(crate) vertical: bool,
     pub(crate) program: Option<Decoded<'a>>,
+    /// What kind the program is.
+    kind: Kind,
     /// `/CIDToGIDMap` as a stream; none is the identity.
     gids: Option<Decoded<'a>>,
     widths: Ranges<f64>,
@@ -71,18 +74,45 @@ impl<'a> Composite<'a> {
         Ok(Read { code, held, cid })
     }
 
-    /// The glyph a CID is drawn by.
-    pub(crate) fn source(&self, read: &Read, text: &Text) -> GlyphSource<'_> {
-        match &self.program {
-            Some(program) => GlyphSource::TrueType {
-                program: program.bytes(),
-                glyph: self.gid(read.cid),
-            },
-            None => GlyphSource::Face {
+    /// The glyph a CID is drawn by: a TrueType program's by
+    /// `/CIDToGIDMap`; a CID-keyed CFF program's through its charset, a
+    /// walk charged a step a glyph; a name-keyed CFF program's at the CID
+    /// itself; else the face's.
+    pub(crate) fn source(
+        &self,
+        read: &Read,
+        text: &Text,
+        effort: &mut Effort,
+    ) -> Result<GlyphSource<'_>, Error> {
+        let Some(program) = &self.program else {
+            return Ok(GlyphSource::Face {
                 face: self.face,
                 scalar: text.first(),
-            },
-        }
+            });
+        };
+        let Some(bytes) = cff_bytes(self.kind, program.bytes()) else {
+            return Ok(GlyphSource::TrueType {
+                program: program.bytes(),
+                glyph: self.gid(read.cid),
+            });
+        };
+        let cid = u16::try_from(read.cid).ok();
+        // Parsing the program, at its bound, then for a CID-keyed one the
+        // charset's two walks a step a glyph each.
+        effort.charge_len(cff::READ_WORK as usize)?;
+        let glyph = match Cff::parse(bytes) {
+            Ok(font) if font.is_cid() => {
+                effort.charge_len(2 * usize::from(font.glyph_count()))?;
+                cid.and_then(|cid| font.glyph_for_cid(cid))
+            }
+            // A CID past the glyphs is .notdef, as a CID-keyed one's is.
+            Ok(font) => cid.filter(|&cid| cid < font.glyph_count()),
+            Err(_) => None,
+        };
+        Ok(GlyphSource::Cff {
+            program: bytes,
+            glyph: glyph.unwrap_or(0),
+        })
     }
 
     /// `/CIDToGIDMap`: the identity, or two bytes a CID; a CID past the
@@ -152,6 +182,7 @@ pub(crate) fn load<'a>(
         cids: Ranges::new(budget)?,
         vertical: false,
         program: None,
+        kind: Kind::TrueType,
         gids: None,
         widths: Ranges::new(budget)?,
         default_width: 1000.0,
@@ -237,19 +268,21 @@ pub(crate) fn load<'a>(
         Object::Name(name) => face_for(name, flags).0,
         _ => face_for(b"", flags).0,
     };
-    // The program: a CIDFontType2's TrueType one is read; any other, or
-    // none, is drawn by the face, approximately, its CIDs having no
-    // characters this reader knows but `/ToUnicode`'s.
-    if let (Some(d), true) = (descriptor, truetype) {
-        let file2 = cx.doc.get(d, b"FontFile2", effort)?;
-        if file2 != Value::NULL {
-            font.program = lenient(cx.doc.stream(file2, cx.limit, cx.budget, effort))?
-                .filter(|p| p.image.is_none())
-                .filter(|p| sfnt::Font::parse_program(p.bytes()).is_ok());
-        }
-    }
+    // The program: a CIDFontType2's TrueType one, or a CIDFontType0's CFF
+    // one (`FontFile3` `/CIDFontType0C`, or OpenType of CFF outlines), is
+    // read; any other, or none, is drawn by the face, approximately, its
+    // CIDs having no characters this reader knows but `/ToUnicode`'s.
+    let (program, kind, _) = program_of(cx, descriptor, true, effort)?;
+    let reads = |p: &Decoded<'_>| match cff_bytes(kind, p.bytes()) {
+        Some(bytes) => Cff::parse(bytes).is_ok(),
+        None => sfnt::Font::parse_program(p.bytes()).is_ok(),
+    };
+    font.program = program
+        .filter(|_| truetype == (kind == Kind::TrueType))
+        .filter(reads);
+    font.kind = kind;
     font.approximate |= font.program.is_none();
-    if font.program.is_some() {
+    if font.program.is_some() && kind == Kind::TrueType {
         let map = cx.doc.get(cid_dict, b"CIDToGIDMap", effort)?;
         // The identity, absent or by name; a stream; anything else, or a
         // stream that cannot be read, leaves the program's glyphs unknown:

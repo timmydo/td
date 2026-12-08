@@ -52,6 +52,7 @@ struct Pen {
 #[derive(Clone, Copy)]
 enum Source {
     TrueType { program: Span, glyph: u16 },
+    Cff { program: Span, glyph: u16 },
     Face { face: Face, scalar: Option<char> },
     Played,
 }
@@ -212,6 +213,10 @@ impl List {
                 } => device.glyph(&Glyph {
                     source: match source {
                         Source::TrueType { program, glyph } => GlyphSource::TrueType {
+                            program: program.of(&self.bytes),
+                            glyph,
+                        },
+                        Source::Cff { program, glyph } => GlyphSource::Cff {
                             program: program.of(&self.bytes),
                             glyph,
                         },
@@ -434,6 +439,10 @@ impl Device for Recorder<'_, '_> {
     fn glyph(&mut self, glyph: &Glyph<'_>) -> Result<(), td_pdf::Error> {
         let source = match glyph.source {
             GlyphSource::TrueType { program, glyph } => Source::TrueType {
+                program: self.program(program)?,
+                glyph,
+            },
+            GlyphSource::Cff { program, glyph } => Source::Cff {
                 program: self.program(program)?,
                 glyph,
             },

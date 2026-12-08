@@ -65,6 +65,7 @@ pub(super) struct Shown {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Source {
     TrueType(u16),
+    Cff(u16),
     Face(Face, Option<char>),
     Played,
 }
@@ -74,6 +75,7 @@ impl Shown {
         Shown {
             source: match glyph.source {
                 GlyphSource::TrueType { glyph, .. } => Source::TrueType(glyph),
+                GlyphSource::Cff { glyph, .. } => Source::Cff(glyph),
                 GlyphSource::Face { face, scalar } => Source::Face(face, scalar),
                 GlyphSource::Played => Source::Played,
             },

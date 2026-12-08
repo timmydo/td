@@ -373,7 +373,7 @@ fn ids(shown: &[Shown]) -> Vec<u16> {
     shown
         .iter()
         .map(|s| match s.source {
-            Source::TrueType(id) => id,
+            Source::TrueType(id) | Source::Cff(id) => id,
             Source::Face(..) | Source::Played => panic!("{s:?} not drawn by a program"),
         })
         .collect()

@@ -105,6 +105,21 @@ within, as a refused clip path does, rather than clip all away. A Type
 program or glyph that does not read, or a character with no face or no
 glyph in it, is skipped.
 
+An embedded CFF program (`GlyphSource::Cff`) is read with td-font's
+`Cff::parse` for each glyph, as a TrueType one is, and its glyph's
+charstring run straight into the tile's path through a `cff::Sink`:
+each move, line, cubic curve and close mapped from glyph space by the
+glyph's `FontMatrix` (its Font DICT's then its Top DICT's, td-font's
+`glyph_matrix`) and then the em matrix, so it holds no outline storage
+of its own. A push the tile's budget refuses is `Error::Resources`; a
+glyph refused partway is skipped, what it had handed over cleared. It
+pays the 64 units a glyph read does and td-font's `READ_WORK` for
+parsing the program and reading the glyph's DICTs, then a unit an
+operator and
+operand its charstring ran (td-font's `outline_counted`, subroutines
+included, up to td-font's `MAX_OPERATIONS`) and a unit a segment it
+pushed, read or not, and a unit more a segment of a glyph that reads.
+
 **Faces.** `Faces::new(sans, serif, mono)` reads each face's bytes,
 which the caller keeps, with td-font's `Font::parse`; on td they are
 td-ui's pinned Noto Sans, Noto Serif and JetBrains Mono regular styles
@@ -239,7 +254,9 @@ transform skipped, an axial shading within a clip, a radial one's
 rings, a shading pattern
 filling and stroking; an embedded TrueType square filled, stroked, and
 clipping what follows as clipping text, quadratic contours all off the
-curve and with an apex off it, a program that does not read skipped,
+curve and with an apex off it, a CFF square filled through its cubic
+outline, the same pixels under a FontMatrix of half the default at
+twice the size, a program that does not read skipped,
 glyphs drawn and advanced by a substitute face standing in for Sans and
 for Serif, and a face that does not read; a tile outside the bounds
 refused, and a buffer not its size; on a page of every primitive,

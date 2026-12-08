@@ -1128,3 +1128,129 @@ fn a_recording_cancelled_stops() {
         Err(Error::Pdf(td_pdf::Error::Cancelled))
     ));
 }
+
+/// A CFF INDEX, its offsets four bytes each.
+fn cff_index(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = (items.len() as u16).to_be_bytes().to_vec();
+    if items.is_empty() {
+        return out;
+    }
+    out.push(4);
+    let mut offset = 1u32;
+    out.extend_from_slice(&offset.to_be_bytes());
+    for item in items {
+        offset += item.len() as u32;
+        out.extend_from_slice(&offset.to_be_bytes());
+    }
+    for item in items {
+        out.extend_from_slice(item);
+    }
+    out
+}
+
+/// A DICT integer, five bytes.
+fn cff_int(v: usize) -> Vec<u8> {
+    let mut out = vec![29];
+    out.extend_from_slice(&(v as i32).to_be_bytes());
+    out
+}
+
+/// A name-keyed CFF program whose glyph 1, "A", is a square a thousand
+/// units to the side from the origin, under `matrix` (a DICT
+/// `FontMatrix`'s operands) or the default.
+fn cff_square(matrix: Option<&[u8]>) -> Vec<u8> {
+    let mut square = Vec::new();
+    for v in [0i16, 0] {
+        square.push(28);
+        square.extend_from_slice(&v.to_be_bytes());
+    }
+    square.push(21);
+    for (dx, dy) in [(1000i16, 0i16), (0, 1000), (-1000, 0)] {
+        for v in [dx, dy] {
+            square.push(28);
+            square.extend_from_slice(&v.to_be_bytes());
+        }
+        square.push(5);
+    }
+    square.push(14);
+    let mut at = [0usize; 3];
+    let mut out = Vec::new();
+    for _ in 0..2 {
+        let mut top = matrix.map(|m| [m, &[12, 7]].concat()).unwrap_or_default();
+        top.extend(cff_int(at[0]));
+        top.push(17);
+        top.extend(cff_int(0));
+        top.extend(cff_int(at[1]));
+        top.push(18);
+        top.extend(cff_int(at[2]));
+        top.push(15);
+        out = vec![1, 0, 4, 4];
+        out.extend(cff_index(&[b"F".to_vec()]));
+        out.extend(cff_index(&[top]));
+        out.extend(cff_index(&[]));
+        out.extend(cff_index(&[]));
+        at[0] = out.len();
+        out.extend(cff_index(&[vec![14], square.clone()]));
+        at[2] = out.len();
+        out.extend_from_slice(&[0, 0, 34]);
+        at[1] = out.len();
+    }
+    out
+}
+
+/// `content` in a simple font of `program`, a `FontFile3` `/Type1C`.
+fn cff_text(content: &[u8], program: &[u8]) -> Vec<u8> {
+    doc(
+        "",
+        content,
+        "/Font << /F1 5 0 R >>",
+        &[
+            (
+                5,
+                "<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+Square /FirstChar 65 \
+                 /LastChar 65 /Widths [1000] /Encoding /WinAnsiEncoding \
+                 /FontDescriptor 6 0 R >>",
+                None,
+            ),
+            (
+                6,
+                "<< /Type /FontDescriptor /Flags 32 /FontFile3 7 0 R >>",
+                None,
+            ),
+            (7, "/Subtype /Type1C", Some(program)),
+        ],
+    )
+}
+
+#[test]
+fn a_cff_glyph_is_filled_by_its_cubic_outline_through_its_matrix() {
+    // The square at 50 to the em from (10, 10): pixels 10..60 across,
+    // rows 40..90 down.
+    let default = paint(&cff_text(
+        b"BT /F1 50 Tf 10 10 Td (A) Tj ET",
+        &cff_square(None),
+    ));
+    assert_eq!(default.at(35, 65), BLACK);
+    assert_eq!(default.at(65, 65), WHITE);
+    assert_eq!(default.at(35, 35), WHITE);
+    assert_eq!(default.at(5, 65), WHITE);
+    assert_eq!(default.drawn.skipped, 0);
+    // A FontMatrix of 0.0005 makes the thousand units half an em: at 100
+    // to the em, the same square.
+    let half = [vec![30, 0x0a, 0x00, 0x05, 0xff], cff_int(0), cff_int(0)].concat();
+    let half = [
+        half,
+        vec![30, 0x0a, 0x00, 0x05, 0xff],
+        cff_int(0),
+        cff_int(0),
+    ]
+    .concat();
+    let scaled = paint(&cff_text(
+        b"BT /F1 100 Tf 10 10 Td (A) Tj ET",
+        &cff_square(Some(&half)),
+    ));
+    assert!(scaled.out == default.out, "the same pixels");
+    // A program that does not read is skipped.
+    let broken = paint(&cff_text(b"BT /F1 50 Tf 10 10 Td (A) Tj ET", b"not a font"));
+    assert_eq!(broken.at(35, 65), WHITE);
+}

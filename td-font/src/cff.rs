@@ -18,6 +18,15 @@ pub const MAX_STEMS: usize = 96;
 pub const MAX_OPERATIONS: u32 = 1 << 16;
 /// Moves, lines and curves one glyph hands its sink at most.
 pub const MAX_SEGMENTS: u32 = 8192;
+/// A Top, Font or Private DICT's bytes at most: real ones hold a few
+/// hundred, and a glyph's reading scans its Font and Private DICTs again.
+pub const MAX_DICT_BYTES: usize = 1024;
+/// What reading a program and one glyph's matrix and subroutines takes
+/// at most beside its charstring's run: the Top and Private DICTs a
+/// parse scans, a CID-keyed glyph's Font DICT (twice: its matrix and
+/// its outline) and Private DICT, and FDSelect's ranges by halves. A
+/// caller that parses a program a glyph charges this a glyph.
+pub const READ_WORK: u32 = 5 * MAX_DICT_BYTES as u32 + 64;
 
 /// Where a glyph's outline goes, in font units, y up: each contour a
 /// move, then lines and cubic curves, then a close. A method returning
@@ -118,6 +127,9 @@ fn dict(
     item: &'static str,
     mut each: impl FnMut(u16, &[f64]) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    if bytes.len() > MAX_DICT_BYTES {
+        return Err(Error::Limit(item));
+    }
     let mut stack = [0.0f64; MAX_STACK];
     let mut len = 0;
     let mut at = 0;
@@ -749,6 +761,12 @@ impl<'a> Cff<'a> {
     /// `parse` reads a bare one. A program of TrueType outlines is
     /// `Unsupported` here, for `sfnt` to read.
     pub fn parse_open_type(bytes: &'a [u8]) -> Result<Cff<'a>, Error> {
+        Cff::parse(Cff::open_type_table(bytes)?)
+    }
+
+    /// The bytes of an OpenType program's `CFF ` table, its directory
+    /// read as `sfnt` reads one: a bare CFF program for `parse`.
+    pub fn open_type_table(bytes: &'a [u8]) -> Result<&'a [u8], Error> {
         const DIRECTORY: &str = "table directory";
         if bytes.len() > MAX_FONT_BYTES {
             return Err(Error::Limit("font bytes"));
@@ -785,7 +803,7 @@ impl<'a> Cff<'a> {
                 found = Some(table);
             }
         }
-        Cff::parse(found.ok_or(Error::Missing("CFF table"))?)
+        found.ok_or(Error::Missing("CFF table"))
     }
 
     /// The Font DICT index `glyph` is drawn under, by `FDSelect`.
@@ -796,18 +814,25 @@ impl<'a> Cff<'a> {
                 .get(select + 1 + usize::from(glyph))
                 .map(|&fd| usize::from(fd)),
             _ => {
+                // Ranges in order of their first glyph (TN 5176 §19):
+                // the last whose first is at or before the glyph, found by
+                // halves, holds it if the next begins after it.
                 let ranges = usize::from(u16_at(self.bytes, select + 1)?);
-                let mut found = None;
-                for r in 0..ranges {
-                    let at = select + 3 + r * 3;
-                    let first = u16_at(self.bytes, at)?;
-                    let next = u16_at(self.bytes, at + 3)?;
-                    if (first..next).contains(&glyph) {
-                        found = Some(usize::from(*self.bytes.get(at + 2)?));
-                        break;
+                let first = |r: usize| u16_at(self.bytes, select + 3 + r * 3);
+                let (mut lo, mut hi) = (0, ranges);
+                while lo + 1 < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if first(mid)? <= glyph {
+                        lo = mid;
+                    } else {
+                        hi = mid;
                     }
                 }
-                found
+                let at = select + 3 + lo * 3;
+                let next = first(lo + 1)?;
+                (first(lo)? <= glyph && glyph < next)
+                    .then(|| self.bytes.get(at + 2).map(|&fd| usize::from(fd)))
+                    .flatten()
             }
         }
     }
@@ -816,6 +841,18 @@ impl<'a> Cff<'a> {
     /// read stops with its error, what it handed the sink before then
     /// left to the caller to discard.
     pub fn outline(&self, glyph: u16, sink: &mut impl Sink) -> Result<(), Error> {
+        self.outline_counted(glyph, sink, &mut 0)
+    }
+
+    /// `outline`, adding to `operations` the operators and operands the
+    /// glyph's run took, its subroutines' among them, whether it reads or
+    /// not: what a caller charges as the glyph's work.
+    pub fn outline_counted(
+        &self,
+        glyph: u16,
+        sink: &mut impl Sink,
+        operations: &mut u32,
+    ) -> Result<(), Error> {
         let code = self
             .charstrings
             .get(usize::from(glyph))
@@ -845,11 +882,20 @@ impl<'a> Cff<'a> {
             local,
             sink,
         };
-        run.exec(code, 0)?;
+        let ran = run.exec(code, 0);
+        *operations = operations.saturating_add(run.operations);
+        ran?;
         if !run.ended {
             return Err(Error::Malformed("charstring end"));
         }
         Ok(())
+    }
+
+    /// Whether the charset names glyphs: false under the predefined
+    /// Expert and ExpertSubset charsets, whose names this crate does not
+    /// carry, and in a CID-keyed font.
+    pub fn names_glyphs(&self) -> bool {
+        !self.is_cid() && !matches!(self.charset, Charset::Predefined(1..))
     }
 }
 

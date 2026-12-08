@@ -12,6 +12,7 @@ use super::*;
 use core::sync::atomic::AtomicBool;
 use td_alloc::Budget;
 
+mod cff_fonts;
 mod colour;
 mod content;
 mod image;

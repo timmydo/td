@@ -1271,3 +1271,68 @@ fn names_and_encodings_past_the_simple_cases() {
     let bytes = f.build();
     assert!(Cff::parse(&bytes).is_ok());
 }
+
+#[test]
+fn a_run_reports_its_operations_read_or_not() {
+    let bytes = font(&[
+        "endchar",
+        "0 0 rmoveto 5 hlineto endchar",
+        "1 2 3 and endchar",
+    ])
+    .build();
+    let cff = Cff::parse(&bytes).unwrap();
+    let mut operations = 0;
+    cff.outline_counted(1, &mut Record::default(), &mut operations)
+        .unwrap();
+    // Two operands and rmoveto, one and hlineto, endchar.
+    assert_eq!(operations, 6);
+    // A glyph refused partway reports what it ran, added on.
+    assert!(cff
+        .outline_counted(2, &mut Record::default(), &mut operations)
+        .is_err());
+    assert_eq!(operations, 6 + 4);
+    // Whether the charset names glyphs.
+    assert!(cff.names_glyphs());
+    for id in [1, 2] {
+        let mut f = font(&["endchar"]);
+        f.charset_id = Some(id);
+        assert!(!Cff::parse(&f.build()).unwrap().names_glyphs());
+    }
+}
+
+#[test]
+fn dicts_are_held_to_their_bound_and_ranges_found_by_halves() {
+    // A Top DICT past MAX_DICT_BYTES, of operands an operator would take.
+    let mut f = font(&["endchar"]);
+    f.matrix = Some([vec![139; 1100], vec![12, 7]].concat());
+    assert_eq!(Cff::parse(&f.build()).err(), Some(Error::Limit("top dict")));
+    // Forty glyphs, their Font DICTs alternating by twos: twenty
+    // FDSelect ranges, each glyph under its own.
+    let mut select = vec![0u8];
+    let mut glyphs = vec![cs("endchar")];
+    for g in 1..40u8 {
+        select.push((g / 2) % 2);
+        glyphs.push(cs("0 0 rmoveto -107 callsubr endchar"));
+    }
+    let f = Font {
+        glyphs,
+        cid: Some((
+            vec![
+                vec![cs("10 0 rlineto return")],
+                vec![cs("0 20 rlineto return")],
+            ],
+            select.clone(),
+            (1..40).collect(),
+        )),
+        ..Font::default()
+    };
+    let bytes = f.build();
+    for g in 1..40u16 {
+        let line = if select[usize::from(g)] == 0 {
+            Seg::Line(10.0, 0.0)
+        } else {
+            Seg::Line(0.0, 20.0)
+        };
+        assert_eq!(outline(&bytes, g).unwrap()[1], line, "glyph {g}");
+    }
+}

@@ -694,7 +694,7 @@ code, else the `post` table's names (an empty name is none); a program
 with neither (3,1) nor (1,0) through (3,0) as by code, as readers do.
 A code found nowhere is glyph 0,
 `.notdef`, never another code's glyph. A program that does not read,
-and one of another kind (`FontFile`, `FontFile3`, which §8.7 brings),
+and one of another kind (`FontFile`, Type 1, which §8.7 brings),
 is drawn by the face, and the font is approximate. td-font's parse
 allocates one table list of at most 64 entries (td-font's
 `MAX_TABLES`) outside the page's budget and frees it before
@@ -758,12 +758,45 @@ bytes is long (the shortest such; one with none), never past the
 string. A code held but unmapped is CID 0 too. Only a held code has
 text, and word spacing follows only a held one-byte code 32.
 
+An embedded `FontFile3` of `/Subtype` `Type1C`, or `OpenType` whose
+bytes begin `OTTO`, is a CFF program, read through td-font
+(td-font/DESIGN.md §1, "CFF programs") and handed over as
+`GlyphSource::Cff`, the bare program or the OpenType program's `CFF `
+table; an `OpenType` one of TrueType outlines is read as a `FontFile2`
+is. A simple font's CFF program must be name-keyed, and its charset
+must name its glyphs: under the predefined Expert charsets, whose
+names td-font does not carry, the font is drawn by the face,
+approximately. Each code's glyph is found once (ISO 32000-2 §9.6.5.2):
+a code `/Differences` names, or one a named base encoding names, by
+that name through the program's charset; any other by the program's
+own encoding as the base: a custom one gives the code's glyph and,
+with it, the glyph's own name for its text (a code it leaves out is
+`.notdef`, with none), and StandardEncoding by its names. Where no
+encoding this reader has maps the codes (the program's own Expert or
+one that does not read, with no base named, or a named base this
+reader does not have), StandardEncoding's names would find almost none
+of its glyphs: with no `/Differences` the font is drawn by the face,
+and with them by the program, the codes they leave by
+StandardEncoding's names; either way approximately. A code found
+nowhere is `.notdef`. Loading charges td-font's `READ_WORK` and four
+walks of the charset a code, a step a glyph each. A CFF program's
+charstring widths are not read: with no `/Widths`, the face's advances
+stand in. A CFF program of another subtype (`CIDFontType0C` in a
+simple font, a CID-keyed program in one) is drawn by the face,
+approximately.
+
 The CID font's `CIDFontType2` `FontFile2` is read through td-font,
 each CID drawn by glyph `/CIDToGIDMap` names (the identity by default
 or `/Identity`, else a stream of two bytes a CID, a CID past it glyph
 0; any other value, or a stream that cannot be read, leaves the font
-drawn by the face, approximately). Any other CID font
-(`CIDFontType0`, with CFF §8.7 brings, or none embedded) is drawn by
+drawn by the face, approximately). A `CIDFontType0`'s `FontFile3` of
+`/Subtype` `CIDFontType0C`, or `OpenType` of CFF outlines, is read
+through td-font, each CID drawn through a CID-keyed program's
+charset (the program's parse charged td-font's `READ_WORK` and the
+walk two steps a glyph, a CID it does not name
+`.notdef`), or at the CID itself in a name-keyed one (one past its
+glyphs `.notdef`). Any other CID font
+(one of another kind, or none embedded) is drawn by
 the face its name and flags choose, by its `/ToUnicode` text's first
 character, approximately. A
 CID is placed by `/W` (`c [w ...]`, or `c_first c_last w`), else `/DW`
@@ -961,12 +994,11 @@ it reads into storage charged to its tile's budget
 
 **Fonts.**
 
-- `FontFile3` programs (`/Subtype` `Type1C`, `CIDFontType0C` or
-  `OpenType`, the last carrying either `glyf` or a `CFF ` table) with
-  CFF, and `FontFile` Type 1 later (§8.7), each handed over by kind
-  with the glyph's id, mapped through its own charset and encoding.
-- MacExpertEncoding beside the three Latin ones, and ZapfDingbats'
-  glyph names (`a1` on) in `/Differences`.
+- `FontFile3` programs (built: §6.4), and `FontFile` Type 1 later
+  (§8.7).
+- MacExpertEncoding beside the three Latin ones, CFF's Expert encoding
+  for a program built on it, and ZapfDingbats' glyph names (`a1` on)
+  in `/Differences`.
 
 **Fonts a document does not embed** (§7). The faces are td-ui's pinned
 ones: JetBrains Mono, Noto Serif and Noto Sans for §6.4's Mono, Serif
@@ -1010,7 +1042,8 @@ follows is their roadmap. Its contract with this crate:
   through td-font (§8.2): TrueType as embedded subsets are (glyphs by id
   with no Unicode cmap, the (3,0) and (1,0) cmaps of formats 0, 4 and 6,
   `post` glyph names, no `hhea` or `hmtx`, whose widths the document
-  gives), and CFF alone or in an OpenType program. Type 1 comes later.
+  gives), and CFF alone or in an OpenType program (built, cubic
+  outlines through td-font's `cff::Sink`). Type 1 comes later.
 - A window reads one document (whether one process serves one window or
   several is §8.5's choice on td). Its render thread owns the document's
   bytes, read into storage charged to the document's budget, and the
@@ -1189,7 +1222,8 @@ Each a reviewed commit that passes on its own:
    and was built for bare metal by hand, and the program
    (td-pdf-view/DESIGN.md), which paints a page's tiles from its
    display list: the step is built.
-4. CFF fonts.
+4. CFF fonts: built (§6.4; td-font/DESIGN.md §1, "CFF programs";
+   td-pdf-paint/DESIGN.md §2).
 5. The host route (§8.5): the companion install, `TD_PDF_VIEWER`, the
    session's runtime directory, and td-mail and td-web opening PDFs.
 6. The route on td, from its own design (§8.5).
@@ -1434,6 +1468,21 @@ by name, and every 101st for composite fonts and 97th for Type 3; and
 a thousand
 mutated programs and CMaps, as many embedded and `/ToUnicode` CMaps,
 and as many Type 3 procedures, every clip balanced.
+`src/tests/cff_fonts.rs` builds CFF programs byte by byte: a simple
+font's `Type1C` glyphs found by `/Differences`, a named base and
+StandardEncoding names, standard and own, and a code found nowhere
+`.notdef`; with no `/Encoding`, by the program's own custom encoding,
+a code `/Differences` names by that name instead, and the default
+StandardEncoding by its names; an OpenType program's `CFF ` table
+drawn; a CID-keyed program in a simple font, a `CIDFontType0C` in
+one, another subtype and bytes that do not read each drawn by the
+face, approximately; and a CID font's `CIDFontType0C` drawing each CID
+through its charset, one it does not name `.notdef`; a custom-encoded
+code's text its glyph's name, a code its encoding leaves out `.notdef`
+with none; programs under the Expert charsets drawn by the face; a
+font no encoding here maps drawn by the face, or by its program with
+`/Differences`, approximately; and a name-keyed program in a CID font
+drawing each CID at its glyph, one past them `.notdef`.
 `tests/confinement.rs` holds the sources to `no_std` and no `unsafe`,
 the manifest to its six siblings, and the bounds to this document's
 table.
