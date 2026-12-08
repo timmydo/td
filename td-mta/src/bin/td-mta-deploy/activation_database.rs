@@ -454,7 +454,7 @@ impl Deployment<'_> {
             )?;
             self.sql(
                 "owner",
-                &service_database::grant_sql(self.service_grants()?)?,
+                &service_database::grant_sql(self.host.admission(), self.service_grants()?)?,
                 ns,
                 true,
             )?;

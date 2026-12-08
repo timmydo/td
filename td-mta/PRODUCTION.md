@@ -1368,9 +1368,10 @@ The ordinary `cutover_marker` profile uses `td_mta_cutover_marker`,
 `host=/var/lib/td-mta-postgres` and `port=35432`, and their passfile
 entries name that directory as the host. The controller passes each
 service file to `psql` explicitly through `PGSERVICEFILE`.
-The same operator directory supplies `compare-selected.sql`, a bounded
-read-only transaction producing deterministic rows for schema, epoch,
-selected configuration, sampled emails, recipients and body chunks.
+The same operator directory supplies `compare-selected.sql`, a
+read-only transaction of at most 16 MiB. It produces deterministic rows
+for schema, epoch, selected configuration, sampled emails, recipients
+and body chunks.
 The backup volume directory is `/data/td-mta-physical-recovery`, root:root
 0700 on the separate data disk. The owner login uses the scheduled backup
 libpq profile in `/var/lib/td-mta/backup-control/service.conf`.

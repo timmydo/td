@@ -1,7 +1,7 @@
 //! Exercise the production provisioning commands, HBA overlay and scoped SQL on PostgreSQL 17.
 use super::{add_hba, create_logins, grant_sql, hba_rules, private_hba, Passwords, ROLES};
 use crate::{
-    common::{random_hex, Host},
+    common::{random_hex_in, Host},
     postgres_fixture::{checked, run, wait, PgTools},
     R,
 };
@@ -19,6 +19,24 @@ const PLAN: &str = r#"{
     "migadu":{"mail":"SELECT (id)"},
     "acme":{"certificates":"SELECT, INSERT, UPDATE (der)"}
 }"#;
+
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+#[test]
+fn a_partial_grant_transaction_never_escapes_a_refused_reservation() -> R<()> {
+    let plan = td_json::parse(PLAN)?;
+    let expected = grant_sql(&UNLIMITED, &plan)?;
+    for attempts in 0..64 {
+        match grant_sql(&td_alloc::Alloc::new(attempts), &plan) {
+            Ok(sql) => {
+                assert!(attempts > 0 && sql.starts_with("BEGIN;") && sql.ends_with("COMMIT;\n"));
+                assert_eq!(sql, expected);
+                return Ok(());
+            }
+            Err(error) => assert!(crate::common::allocation_error(&*error)),
+        }
+    }
+    Err("grant transaction never fit".into())
+}
 
 const PORT: &str = "35432";
 
@@ -80,15 +98,31 @@ fn candidate_hba_preserves_metadata_and_other_rules_on_reapplication() -> R<()> 
     fs::write(&path, original)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o640))?;
     let before = fs::metadata(&path)?;
-    add_hba(&path)?;
+    let mut published = false;
+    for attempts in 0..64 {
+        match add_hba(&td_alloc::Alloc::new(attempts), &path) {
+            Err(error) => {
+                assert!(crate::common::allocation_error(&*error), "{error}");
+                assert_eq!(fs::read_to_string(&path)?, original);
+                assert_eq!(fs::metadata(&path)?.ino(), before.ino());
+                assert_eq!(fs::read_dir(root.path())?.count(), 1);
+            }
+            Ok(()) => {
+                assert!(attempts > 1);
+                published = true;
+                break;
+            }
+        }
+    }
+    assert!(published);
     let installed = fs::metadata(&path)?;
     assert_eq!(
         (installed.mode(), installed.uid(), installed.gid()),
         (before.mode(), before.uid(), before.gid())
     );
-    let expected = format!("{}{original}", hba_rules()?);
+    let expected = format!("{}{original}", hba_rules(&UNLIMITED)?);
     assert_eq!(fs::read_to_string(&path)?, expected);
-    add_hba(&path)?;
+    add_hba(&UNLIMITED, &path)?;
     assert_eq!(fs::metadata(&path)?.ino(), installed.ino());
     assert_eq!(fs::read_to_string(&path)?, expected);
     Ok(())
@@ -123,7 +157,7 @@ fn real_postgres_provisions_five_scram_roles_and_atomically_replaces_grants() ->
     let fixture = Fixture {
         tools,
         socket: root.join("s"),
-        admin: random_hex(32)?,
+        admin: random_hex_in(&crate::tests::UNLIMITED, 32)?,
     };
     fs::create_dir(&fixture.socket)?;
     fs::set_permissions(&fixture.socket, fs::Permissions::from_mode(0o750))?;
@@ -144,9 +178,9 @@ fn real_postgres_provisions_five_scram_roles_and_atomically_replaces_grants() ->
         &persistent,
         "local all fixture_owner scram-sha-256\nhost all all 127.0.0.1/32 reject\n",
     )?;
-    add_hba(&persistent)?;
+    add_hba(&UNLIMITED, &persistent)?;
     let overlay = root.join("candidate-hba");
-    fs::write(&overlay, private_hba(&persistent)?)?;
+    fs::write(&overlay, private_hba(&UNLIMITED, &persistent)?)?;
     let _server = run(
         fixture.tools.cmd("postgres").arg("-D").arg(&data).args([
             "-p",
@@ -199,7 +233,7 @@ fn real_postgres_provisions_five_scram_roles_and_atomically_replaces_grants() ->
         conninfo_path(&fixture.socket)?,
         conninfo_path(&passfile)?
     );
-    let values = Passwords::new()?;
+    let values = Passwords::new(&UNLIMITED)?;
     let args = [
         "-Xwq",
         "-v",
@@ -237,7 +271,7 @@ fn real_postgres_provisions_five_scram_roles_and_atomically_replaces_grants() ->
         AND rolcanlogin AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolinherit OR rolreplication OR rolbypassrls)
         AND rolpassword LIKE 'SCRAM-SHA-256$%'"))?, "5");
     let plan = td_json::parse(PLAN)?;
-    checked(&mut fixture.owner(&grant_sql(&plan)?))?;
+    checked(&mut fixture.owner(&grant_sql(&UNLIMITED, &plan)?))?;
     for (role, neighbor) in ROLES.iter().zip(ROLES.iter().cycle().skip(1)) {
         let login = format!("td_mta_{role}");
         assert_eq!(
@@ -309,7 +343,10 @@ fn real_postgres_provisions_five_scram_roles_and_atomically_replaces_grants() ->
             .replace("SELECT, UPDATE (label)", "DELETE")
             .replace("certificates", "missing_table"),
     )?;
-    denied(fixture.owner(&grant_sql(&bad)?).output()?, "does not exist");
+    denied(
+        fixture.owner(&grant_sql(&UNLIMITED, &bad)?).output()?,
+        "does not exist",
+    );
     checked(&mut fixture.service(&values, "frontend", "UPDATE td_mta.mail SET label='c'")?)?;
     denied(
         fixture
@@ -318,7 +355,7 @@ fn real_postgres_provisions_five_scram_roles_and_atomically_replaces_grants() ->
         "permission denied",
     );
     checked(&mut fixture.owner("GRANT UPDATE (body) ON td_mta.mail TO td_mta_frontend"))?;
-    checked(&mut fixture.owner(&grant_sql(&plan)?))?;
+    checked(&mut fixture.owner(&grant_sql(&UNLIMITED, &plan)?))?;
     denied(
         fixture
             .service(

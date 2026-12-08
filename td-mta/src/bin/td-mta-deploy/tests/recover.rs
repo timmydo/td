@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
+use crate::tests::UNLIMITED;
 
 fn receipt(started: f64, events: &[&str]) -> Json {
     let mut rows = Vec::new();
@@ -10,14 +11,15 @@ fn receipt(started: f64, events: &[&str]) -> Json {
         ]));
     }
     let mut record = Json::Obj(Vec::new());
-    set(&mut record, "started", Json::from(started)).unwrap();
-    set(
+    set_in(&UNLIMITED, &mut record, "started", Json::from(started)).unwrap();
+    set_in(
+        &UNLIMITED,
         &mut record,
         "status",
         Json::Str(events.last().unwrap_or(&"preflight").to_string()),
     )
     .unwrap();
-    set(&mut record, "events", Json::Arr(rows)).unwrap();
+    set_in(&UNLIMITED, &mut record, "events", Json::Arr(rows)).unwrap();
     record
 }
 
@@ -116,10 +118,10 @@ fn the_fence_names_its_job_or_the_latest_that_fenced() {
     .is_err());
     // A finished job never owns an unnamed fence, even as the latest.
     let mut done = receipt(11.0, &["fencing", "fenced", OPENING, "verified deployment"]);
-    set(&mut done, "listeners_up_utc", Json::from(11.0)).unwrap();
+    set_in(&UNLIMITED, &mut done, "listeners_up_utc", Json::from(11.0)).unwrap();
     job(op, "deploy-done0000", "receipt.json", &done);
     let mut rolled = receipt(12.0, &["fencing", FAILED]);
-    set(&mut rolled, "rollback", Json::from("verified")).unwrap();
+    set_in(&UNLIMITED, &mut rolled, "rollback", Json::from("verified")).unwrap();
     job(op, "deploy-rolled00", "receipt.json", &rolled);
     for shape in ["", "x", "/var/lib/elsewhere/deploy-abcdefgh\n"] {
         assert!(
@@ -222,7 +224,7 @@ fn only_an_admission_without_its_end_is_unfinished() {
     assert!(unfinished_admission(&crate::tests::UNLIMITED, &record).unwrap());
     for end in ["rollback", "recovery_status", "listeners_up_utc"] {
         let mut ended = receipt(1.0, &["fencing", OPENING]);
-        set(&mut ended, end, Json::from(1.0)).unwrap();
+        set_in(&UNLIMITED, &mut ended, end, Json::from(1.0)).unwrap();
         assert!(
             !unfinished_admission(&crate::tests::UNLIMITED, &ended).unwrap(),
             "{end}"
@@ -283,7 +285,7 @@ fn recorded_timers_are_required() {
         Json::Str("td-mta-health.timer".to_string()),
         Json::Str("td-mta-maint-backup.timer".to_string()),
     ];
-    set(&mut record, "timers", Json::Arr(list)).unwrap();
+    set_in(&UNLIMITED, &mut record, "timers", Json::Arr(list)).unwrap();
     assert_eq!(
         timers(&crate::tests::UNLIMITED, &record).unwrap(),
         ["td-mta-health.timer", "td-mta-maint-backup.timer"]
@@ -301,8 +303,8 @@ fn a_rollback_reactivates_what_the_live_release_replaced() {
     let release = releases.join(format!("git-{old}"));
     fs::create_dir_all(&release).unwrap();
     let mut stamp = Json::Obj(Vec::new());
-    set(&mut stamp, "revision", Json::Str(old.clone())).unwrap();
-    set(&mut stamp, "tree", Json::Str(tree.clone())).unwrap();
+    set_in(&UNLIMITED, &mut stamp, "revision", Json::Str(old.clone())).unwrap();
+    set_in(&UNLIMITED, &mut stamp, "tree", Json::Str(tree.clone())).unwrap();
     durable(
         &crate::tests::UNLIMITED,
         &release.join("deployment-inputs.json"),
@@ -310,15 +312,33 @@ fn a_rollback_reactivates_what_the_live_release_replaced() {
     )
     .unwrap();
     let mut job_spec = Json::Obj(Vec::new());
-    set(&mut job_spec, "previous", Json::Str(live.clone())).unwrap();
-    set(&mut job_spec, "revision", Json::Str(live.clone())).unwrap();
-    set(&mut job_spec, "mode", Json::Str("rollback".to_string())).unwrap();
+    set_in(
+        &UNLIMITED,
+        &mut job_spec,
+        "previous",
+        Json::Str(live.clone()),
+    )
+    .unwrap();
+    set_in(
+        &UNLIMITED,
+        &mut job_spec,
+        "revision",
+        Json::Str(live.clone()),
+    )
+    .unwrap();
+    set_in(
+        &UNLIMITED,
+        &mut job_spec,
+        "mode",
+        Json::Str("rollback".to_string()),
+    )
+    .unwrap();
     let activation = |started: f64, events: &[&str], before: u64, after: u64| {
         let mut record = receipt(started, events);
-        set(&mut record, "revision", Json::Str(live.clone())).unwrap();
-        set(&mut record, "previous", Json::Str(old.clone())).unwrap();
-        set(&mut record, "schema_before", Json::from(before)).unwrap();
-        set(&mut record, "schema_after", Json::from(after)).unwrap();
+        set_in(&UNLIMITED, &mut record, "revision", Json::Str(live.clone())).unwrap();
+        set_in(&UNLIMITED, &mut record, "previous", Json::Str(old.clone())).unwrap();
+        set_in(&UNLIMITED, &mut record, "schema_before", Json::from(before)).unwrap();
+        set_in(&UNLIMITED, &mut record, "schema_after", Json::from(after)).unwrap();
         record
     };
     let parse = |text: String| td_json::parse(&text).unwrap();
@@ -344,7 +364,8 @@ fn a_rollback_reactivates_what_the_live_release_replaced() {
         &activation(2.0, &[FAILED], 40, 40),
     );
     let mut socket = activation(3.0, &[VERIFIED], 40, 40);
-    set(
+    set_in(
+        &UNLIMITED,
         &mut socket,
         "mode",
         Json::Str("postgres-socket".to_string()),
@@ -353,7 +374,8 @@ fn a_rollback_reactivates_what_the_live_release_replaced() {
     job(&op, "deploy-socket00", "receipt.json", &socket);
     // Nor does a configuration convergence under the live release.
     let mut converged = activation(3.5, &[VERIFIED], 40, 40);
-    set(
+    set_in(
+        &UNLIMITED,
         &mut converged,
         "mode",
         Json::Str("converge-config".to_string()),
@@ -377,14 +399,26 @@ fn a_rollback_reactivates_what_the_live_release_replaced() {
     );
     // The live release must be the one it installed.
     let mut elsewhere = parse(spec_text.clone());
-    set(&mut elsewhere, "previous", Json::Str("d".repeat(40))).unwrap();
+    set_in(
+        &UNLIMITED,
+        &mut elsewhere,
+        "previous",
+        Json::Str("d".repeat(40)),
+    )
+    .unwrap();
     assert!(rollback_job(&crate::tests::UNLIMITED, elsewhere, &op, &me, &releases).is_err());
     // Nothing migrated, no identity change.
     let mut migrated = activation(4.0, &[VERIFIED], 40, 41);
     job(&op, "deploy-migrate0", "receipt.json", &migrated);
     assert!(refused());
-    set(&mut migrated, "schema_after", Json::from(40u64)).unwrap();
-    set(&mut migrated, "recovery", Json::Str("/data/x".to_string())).unwrap();
+    set_in(&UNLIMITED, &mut migrated, "schema_after", Json::from(40u64)).unwrap();
+    set_in(
+        &UNLIMITED,
+        &mut migrated,
+        "recovery",
+        Json::Str("/data/x".to_string()),
+    )
+    .unwrap();
     durable(
         &crate::tests::UNLIMITED,
         &op.join("deploy-migrate0/receipt.json"),
@@ -393,16 +427,34 @@ fn a_rollback_reactivates_what_the_live_release_replaced() {
     .unwrap();
     assert!(refused());
     let mut isolating = activation(5.0, &[VERIFIED], 40, 40);
-    set(&mut isolating, "isolation_change", Json::Bool(true)).unwrap();
+    set_in(
+        &UNLIMITED,
+        &mut isolating,
+        "isolation_change",
+        Json::Bool(true),
+    )
+    .unwrap();
     job(&op, "deploy-isolate0", "receipt.json", &isolating);
     assert!(refused());
     // A verified rollback counts as an activation.
     let mut plain = activation(6.0, &[VERIFIED], 40, 40);
-    set(&mut plain, "mode", Json::Str("rollback".to_string())).unwrap();
+    set_in(
+        &UNLIMITED,
+        &mut plain,
+        "mode",
+        Json::Str("rollback".to_string()),
+    )
+    .unwrap();
     job(&op, "deploy-plain000", "receipt.json", &plain);
     assert!(!refused());
     // A retained release whose stamp names another revision.
-    set(&mut stamp, "revision", Json::Str("e".repeat(40))).unwrap();
+    set_in(
+        &UNLIMITED,
+        &mut stamp,
+        "revision",
+        Json::Str("e".repeat(40)),
+    )
+    .unwrap();
     durable(
         &crate::tests::UNLIMITED,
         &release.join("deployment-inputs.json"),
@@ -423,8 +475,8 @@ fn a_rollback_follows_a_release_kept_after_admission_and_sees_past_restores() {
     let release = releases.join(format!("git-{old}"));
     fs::create_dir_all(&release).unwrap();
     let mut stamp = Json::Obj(Vec::new());
-    set(&mut stamp, "revision", Json::Str(old.clone())).unwrap();
-    set(&mut stamp, "tree", Json::Str("c".repeat(40))).unwrap();
+    set_in(&UNLIMITED, &mut stamp, "revision", Json::Str(old.clone())).unwrap();
+    set_in(&UNLIMITED, &mut stamp, "tree", Json::Str("c".repeat(40))).unwrap();
     durable(
         &crate::tests::UNLIMITED,
         &release.join("deployment-inputs.json"),
@@ -443,15 +495,15 @@ fn a_rollback_follows_a_release_kept_after_admission_and_sees_past_restores() {
     };
     let activation = |started: f64, events: &[&str]| {
         let mut record = receipt(started, events);
-        set(&mut record, "revision", Json::Str(live.clone())).unwrap();
-        set(&mut record, "previous", Json::Str(old.clone())).unwrap();
-        set(&mut record, "schema_before", Json::from(40u64)).unwrap();
-        set(&mut record, "schema_after", Json::from(40u64)).unwrap();
+        set_in(&UNLIMITED, &mut record, "revision", Json::Str(live.clone())).unwrap();
+        set_in(&UNLIMITED, &mut record, "previous", Json::Str(old.clone())).unwrap();
+        set_in(&UNLIMITED, &mut record, "schema_before", Json::from(40u64)).unwrap();
+        set_in(&UNLIMITED, &mut record, "schema_after", Json::from(40u64)).unwrap();
         record
     };
     // Failed and rolled back: the live release is not its.
     let mut rolled = activation(1.0, &["fencing", OPENING, FAILED]);
-    set(&mut rolled, "rollback", Json::from("verified")).unwrap();
+    set_in(&UNLIMITED, &mut rolled, "rollback", Json::from("verified")).unwrap();
     job(&op, "deploy-rolled00", "receipt.json", &rolled);
     assert!(attempt().is_err());
     // Failed after writers returned: kept, so it installed the live one.
@@ -470,7 +522,13 @@ fn a_rollback_follows_a_release_kept_after_admission_and_sees_past_restores() {
     // A shared-service restore's record does not hide the isolating
     // activation from the refusal that names it.
     let mut isolating = activation(3.0, &["fencing", OPENING, VERIFIED]);
-    set(&mut isolating, "isolation_change", Json::Bool(true)).unwrap();
+    set_in(
+        &UNLIMITED,
+        &mut isolating,
+        "isolation_change",
+        Json::Bool(true),
+    )
+    .unwrap();
     let restored = job(&op, "deploy-isolate0", "receipt.json", &isolating);
     durable(
         &crate::tests::UNLIMITED,
@@ -515,9 +573,15 @@ fn a_restore_returns_only_from_the_live_identity_cutover_once() {
     };
     let activation = |started: f64, isolating: bool| {
         let mut record = receipt(started, &["fencing", OPENING, VERIFIED]);
-        set(&mut record, "revision", Json::Str(live.clone())).unwrap();
-        set(&mut record, "previous", Json::Str(old.clone())).unwrap();
-        set(&mut record, "isolation_change", Json::Bool(isolating)).unwrap();
+        set_in(&UNLIMITED, &mut record, "revision", Json::Str(live.clone())).unwrap();
+        set_in(&UNLIMITED, &mut record, "previous", Json::Str(old.clone())).unwrap();
+        set_in(
+            &UNLIMITED,
+            &mut record,
+            "isolation_change",
+            Json::Bool(isolating),
+        )
+        .unwrap();
         record
     };
     assert!(attempt()
@@ -540,13 +604,15 @@ fn a_restore_returns_only_from_the_live_identity_cutover_once() {
     // A failed restore leaves it to return from; a verified one does not,
     // whether a restore job or the first controllers' record says so.
     let mut failed = receipt(2.0, &["fencing", FAILED]);
-    set(
+    set_in(
+        &UNLIMITED,
         &mut failed,
         "restore_of",
         Json::Str(cutover.to_str().unwrap().to_string()),
     )
     .unwrap();
-    set(
+    set_in(
+        &UNLIMITED,
         &mut failed,
         "mode",
         Json::Str("restore-shared-services".to_string()),
@@ -555,7 +621,8 @@ fn a_restore_returns_only_from_the_live_identity_cutover_once() {
     let earlier = job(&op, "deploy-restore1", "receipt.json", &failed);
     assert!(attempt().is_ok());
     let mut verified = failed.clone();
-    set(
+    set_in(
+        &UNLIMITED,
         &mut verified,
         "events",
         receipt(2.0, &["fencing", SHARED_RESTORED])
@@ -577,7 +644,13 @@ fn a_restore_returns_only_from_the_live_identity_cutover_once() {
     fs::remove_dir_all(&earlier).unwrap();
     assert!(attempt().is_ok());
     // A recovery that finished an interrupted restore names it too.
-    set(&mut verified, "mode", Json::Str("recover".to_string())).unwrap();
+    set_in(
+        &UNLIMITED,
+        &mut verified,
+        "mode",
+        Json::Str("recover".to_string()),
+    )
+    .unwrap();
     let recovery = job(&op, "deploy-recover0", "receipt.json", &verified);
     assert!(attempt()
         .unwrap_err()
@@ -670,33 +743,41 @@ fn recovery_errors_preserve_the_fenced_job_or_clean_its_resources_after_admissio
 
 #[test]
 fn chained_recovery_cleans_the_original_jobs_files_and_rejects_a_cycle() -> R<()> {
+    let admission = &UNLIMITED;
     let temp = td_fs::TempDir::new("deploy-cleanup-owner")?;
     let op = temp.path();
     let work = op.join("deploy-running1");
     let mut original = receipt(1., &[FENCING]);
-    set(&mut original, "recovery", Json::Str("original copy".into()))?;
+    set_in(
+        admission,
+        &mut original,
+        "recovery",
+        Json::Str("original copy".into()),
+    )?;
     let first = job(op, "deploy-original", "receipt.json", &original);
     let mut adopted = receipt(2., &[OPENING]);
-    set(
+    set_in(
+        admission,
         &mut adopted,
         "recovered_job",
         Json::Str(first.to_str().unwrap().into()),
     )?;
     let second = job(op, "deploy-recover1", "receipt.json", &adopted);
     let mut latest = receipt(3., &[OPENING]);
-    set(
+    set_in(
+        admission,
         &mut latest,
         "recovered_job",
         Json::Str(second.to_str().unwrap().into()),
     )?;
     let last = job(op, "deploy-recover2", "receipt.json", &latest);
-    let admission = &crate::tests::UNLIMITED;
     assert_eq!(
         cleanup_owner(admission, op, &work, last.clone(), latest.clone())?,
         (first.clone(), original.clone())
     );
     for invalid in [&last, &work, &op.join("../deploy-external")] {
-        set(
+        set_in(
+            admission,
             &mut original,
             "recovered_job",
             Json::Str(invalid.to_str().unwrap().into()),

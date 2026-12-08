@@ -393,7 +393,7 @@ impl Deployment<'_> {
             "candidate data copy consistency",
         )?;
         if self.isolation_change {
-            service_database::add_hba(&child_in(admission, &self.cold, "pg_hba.conf")?)?;
+            service_database::add_hba(admission, &child_in(admission, &self.cold, "pg_hba.conf")?)?;
         }
         let unit = fmt_in(
             admission,

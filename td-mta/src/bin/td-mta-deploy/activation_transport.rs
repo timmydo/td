@@ -52,7 +52,7 @@ pub(super) fn check_socket(
     )
 }
 
-pub(super) fn read_file(
+pub(crate) fn read_file(
     admission: &td_alloc::Alloc,
     path: &Path,
     limit: u64,

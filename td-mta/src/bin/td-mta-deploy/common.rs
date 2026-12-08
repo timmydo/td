@@ -79,20 +79,11 @@ pub(crate) fn command_error(
     }
 }
 
-pub fn owned(s: &str) -> R<String> {
-    owned_in(&td_alloc::ScopedReservations, s)
-}
 pub fn owned_in(admission: &impl td_alloc::Reservations, s: &str) -> R<String> {
     Ok(td_alloc::string_in(admission, s)?)
 }
-pub fn fmt(args: std::fmt::Arguments<'_>) -> R<String> {
-    fmt_in(&td_alloc::ScopedReservations, args)
-}
 pub fn fmt_in(admission: &impl td_alloc::Reservations, args: std::fmt::Arguments<'_>) -> R<String> {
     Ok(td_alloc::format_in(admission, args)?)
-}
-pub fn child(parent: &Path, name: &str) -> R<PathBuf> {
-    child_in(&td_alloc::ScopedReservations, parent, name)
 }
 pub(crate) fn child_in(
     admission: &impl td_alloc::Reservations,
@@ -158,9 +149,6 @@ pub fn copy_json_in(admission: &impl td_alloc::Reservations, value: &Json) -> R<
         }
     })
 }
-pub fn set(obj: &mut Json, key: &str, value: Json) -> R<()> {
-    set_in(&td_alloc::ScopedReservations, obj, key, value)
-}
 pub fn set_in(
     admission: &impl td_alloc::Reservations,
     obj: &mut Json,
@@ -202,9 +190,6 @@ pub(crate) fn file_matches(mut file: File, wanted: &[u8], limit: usize) -> io::R
     }
 }
 
-pub fn random_hex(n: usize) -> R<String> {
-    random_hex_in(&td_alloc::ScopedReservations, n)
-}
 pub fn random_hex_in(admission: &impl td_alloc::Reservations, n: usize) -> R<String> {
     let mut bytes = td_alloc::filled_vec(admission, n, 0u8)?;
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
@@ -222,9 +207,6 @@ fn hex(admission: &impl td_alloc::Reservations, bytes: &[u8]) -> R<String> {
         write!(&mut output, "{b:02x}")?;
     }
     Ok(output)
-}
-pub fn digest(path: &Path) -> R<String> {
-    digest_in(&td_alloc::ScopedReservations, path)
 }
 pub fn digest_in(admission: &impl td_alloc::Reservations, path: &Path) -> R<String> {
     digest_reader_in(admission, &mut File::open(path)?)
@@ -247,9 +229,6 @@ pub fn digest_bytes(input: &mut impl Read) -> R<[u8; 32]> {
         hash.update(buffer.get(..n).ok_or("digest length")?)?;
     }
     Ok(hash.finish()?)
-}
-pub fn private_dir(parent: &Path, prefix: &str) -> R<PathBuf> {
-    private_dir_in(&td_alloc::ScopedReservations, parent, prefix)
 }
 pub fn private_dir_in(
     admission: &impl td_alloc::Reservations,
@@ -317,21 +296,44 @@ pub(crate) fn write_durable_state(
     }
     result
 }
-pub fn free_bytes(path: &Path) -> R<u64> {
-    free_bytes_in(&Host::default(), path)
-}
 pub fn free_bytes_in(host: &Host, path: &Path) -> R<u64> {
-    let output = host.out(
+    space_query(
+        host,
         host.cmd("df")
             .args(["-B1", "--output=avail", "--"])
             .arg(path),
+    )
+}
+
+fn space_query(host: &Host, command: &mut Command) -> R<u64> {
+    // One ASCII header and one u64 byte count, even across partial writes.
+    let mut storage = [0; 128];
+    let mut used = 0;
+    let status = Host::capture(
+        CommandScope::Operation(host),
+        command,
+        &[],
+        Duration::from_secs(40),
+        false,
+        |bytes| {
+            let end = used + bytes.len();
+            storage
+                .get_mut(used..end)
+                .ok_or("oversized filesystem space response")?
+                .copy_from_slice(bytes);
+            used = end;
+            Ok(())
+        },
     )?;
-    Ok(output
-        .lines()
-        .nth(1)
-        .ok_or("filesystem space")?
-        .trim()
-        .parse()?)
+    require(status.success(), "filesystem space query failed")?;
+    Ok(
+        std::str::from_utf8(storage.get(..used).ok_or("filesystem space")?)?
+            .lines()
+            .nth(1)
+            .ok_or("filesystem space")?
+            .trim()
+            .parse()?,
+    )
 }
 /// The extracted Debian PostgreSQL production ran first and keeps for rollback.
 pub const DEBIAN_POSTGRES: &str = "/opt/td-mta/postgresql";
@@ -575,6 +577,31 @@ impl Host {
         timeout: Duration,
         check: bool,
     ) -> R<Output> {
+        let mut stdout = Vec::new();
+        let status = Self::capture(scope, cmd, input, timeout, check, |chunk| {
+            if stdout.len().saturating_add(chunk.len()) > 16 * 1024 * 1024 {
+                return Err("command output too large".into());
+            }
+            Ok(td_alloc::extend_from_slice_in(
+                scope.admission(),
+                &mut stdout,
+                chunk,
+            )?)
+        })?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr: Vec::new(),
+        })
+    }
+    fn capture(
+        scope: CommandScope<'_>,
+        cmd: &mut Command,
+        input: &[u8],
+        timeout: Duration,
+        check: bool,
+        mut append: impl FnMut(&[u8]) -> R<()>,
+    ) -> R<std::process::ExitStatus> {
         let (mut input_socket, child_in) = UnixStream::pair()?;
         let (mut output_socket, child_out) = UnixStream::pair()?;
         input_socket.set_nonblocking(true)?;
@@ -589,7 +616,6 @@ impl Host {
         let mut child = cmd.spawn()?;
         // Release the parent's copies of the child ends, including on reusable Commands.
         cmd.stdin(Stdio::null()).stdout(Stdio::null());
-        let mut out = Vec::new();
         let mut pending = input;
         let mut writing = true;
         let mut eof = false;
@@ -618,14 +644,7 @@ impl Host {
                     match output_socket.read(&mut buf) {
                         Ok(0) => eof = true,
                         Ok(n) => {
-                            if out.len().saturating_add(n) > 16 * 1024 * 1024 {
-                                return Err("command output too large".into());
-                            }
-                            td_alloc::extend_from_slice_in(
-                                scope.admission(),
-                                &mut out,
-                                buf.get(..n).ok_or("read count")?,
-                            )?;
+                            append(buf.get(..n).ok_or("read count")?)?;
                             continue;
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
@@ -655,11 +674,7 @@ impl Host {
         if check && !pending.is_empty() {
             return Err("command closed its input early".into());
         }
-        Ok(Output {
-            status,
-            stdout: out,
-            stderr: Vec::new(),
-        })
+        Ok(status)
     }
     pub fn run_to(
         &self,
@@ -707,6 +722,18 @@ pub(crate) fn stop_group(process: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wal_space_probes_need_no_reservations_on_repeated_polls() -> R<()> {
+        let host = Host::new(td_alloc::Alloc::new(0));
+        let mut command = Command::new("printf");
+        command.args(["Available\\n%u\\n", "98123"]);
+        for _ in 0..3 {
+            assert_eq!(space_query(&host, &mut command)?, 98123);
+        }
+        assert!(space_query(&host, Command::new("printf").arg("%140d")).is_err());
+        Ok(())
+    }
 
     #[test]
     fn file_matching_checks_late_chunks_and_the_exact_limit() -> R<()> {

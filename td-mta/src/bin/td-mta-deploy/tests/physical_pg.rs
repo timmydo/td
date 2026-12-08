@@ -100,7 +100,14 @@ fn real_postgres_backup_replays_to_exact_marker_without_later_mail() -> R<()> {
             .args(["-p", "35432", "-U", "fixture"]),
     )?;
     checked(tools.cmd("pg_verifybackup").arg(&base))?;
-    let (_, first) = read_manifest(&base.join("backup_manifest"), &identity, timeline)?;
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let (_, first) = read_manifest(
+        &admission,
+        &base.join("backup_manifest"),
+        &identity,
+        timeline,
+        &td_json::Json::Obj(Vec::new()),
+    )?;
     query(&socket, "INSERT INTO received VALUES(2)")?;
     let lsn = query(&socket, "SELECT pg_create_restore_point('td_cut_fixture')")?;
     parse_lsn(&lsn)?;
@@ -114,7 +121,7 @@ fn real_postgres_backup_replays_to_exact_marker_without_later_mail() -> R<()> {
         "SELECT pg_size_bytes(current_setting('wal_segment_size'))",
     )?
     .parse::<u64>()?;
-    check_continuity(&wal, timeline, first, &segment, size)?;
+    check_continuity(&admission, &wal, timeline, first, &segment, size)?;
     fs::write(base.join("standby.signal"), b"")?;
     let restore = format!("restore_command=cp -- {}/%f %p", wal.display());
     let _trial = run(

@@ -237,7 +237,8 @@ fn refresh_publishes_changes_reuses_current_config_and_refuses_symlink() {
         })
     });
     assert_eq!(fs::metadata(&isolated).unwrap().ino(), initial.ino());
-    crate::common::set(
+    crate::common::set_in(
+        &UNLIMITED,
         &mut config,
         "recipient",
         Json::Str("new@example.test".into()),

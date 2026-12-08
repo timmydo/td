@@ -1881,7 +1881,8 @@ fn a_job_outcome_names_what_follows_from_its_end() {
     // A journal drop-in someone else wrote is theirs to settle: no command
     // follows its refusal.
     let mut record = Json::Obj(Vec::new());
-    set(
+    set_in(
+        &UNLIMITED,
         &mut record,
         "error",
         Json::Str(crate::journald::FOREIGN.into()),
@@ -1927,8 +1928,9 @@ fn a_job_outcome_names_what_follows_from_its_end() {
     .unwrap()
     .unwrap();
     let mut record = Json::Obj(Vec::new());
-    set(&mut record, "error", Json::Str(message.clone())).unwrap();
-    set(
+    set_in(&UNLIMITED, &mut record, "error", Json::Str(message.clone())).unwrap();
+    set_in(
+        &UNLIMITED,
         &mut record,
         "free_space",
         crate::space::json(&td_alloc::Alloc::new(usize::MAX), &verdicts).unwrap(),

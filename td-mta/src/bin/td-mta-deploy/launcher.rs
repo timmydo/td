@@ -1,6 +1,4 @@
 //! Select a tested main revision and submit a pinned, standalone operator job.
-#[cfg(test)]
-use crate::common::set;
 use crate::common::{child_in, digest_in, digest_reader_in, fmt_in, owned_in, require_in, set_in};
 use crate::{
     activate::{

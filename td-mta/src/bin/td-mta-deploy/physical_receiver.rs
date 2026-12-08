@@ -1,6 +1,6 @@
 //! Own the WAL receiver until it flushes or a recovery budget is exhausted.
 use super::{CONTROL, GIB};
-use crate::common::{child, fmt, free_bytes, require, Host};
+use crate::common::{child_in, free_bytes_in, require, Host};
 use crate::R;
 use std::fs::{self, File};
 use std::io;
@@ -19,10 +19,14 @@ impl Receiving {
         }
         // This is our unreaped child; its PID cannot be recycled underneath
         // the signal. SIGINT makes pg_receivewal flush its current segment.
+        let mut pid = [0; 10];
         let signal = host
             .cmd("kill")
             .arg("-INT")
-            .arg(fmt(format_args!("{}", self.0.id()))?)
+            .arg(td_alloc::format_into(
+                &mut pid,
+                format_args!("{}", self.0.id()),
+            )?)
             .status()?;
         let end = Instant::now() + Duration::from_secs(10);
         loop {
@@ -74,22 +78,25 @@ pub(super) struct Receiver {
 
 impl Receiver {
     pub(super) fn start(host: &Host, work: &Path) -> R<Self> {
-        let wal = child(work, "wal")?;
-        let output = File::create(child(work, "receiver.log")?)?;
+        let wal = child_in(host.admission(), work, "wal")?;
+        let output_path = child_in(host.admission(), work, "receiver.log")?;
+        let service = child_in(host.admission(), Path::new(CONTROL), "service.conf")?;
         let mut child_process = host.cmd(host.tool("pg_receivewal")?);
+        let output = File::create(output_path)?;
         child_process
             .args(["-wn", "--verbose", "--synchronous", "-D"])
             .arg(&wal)
             .args(["-d", "service=cutover_repl application_name=td_cutover_wal"])
-            .env("PGSERVICEFILE", child(Path::new(CONTROL), "service.conf")?)
+            .env("PGSERVICEFILE", service)
             .stdin(Stdio::null())
             .stderr(output.try_clone()?)
             .stdout(output);
+        // The guard polls with fixed storage and its own preparation deadline.
+        let host = Host::new(td_alloc::Alloc::new(0));
         let mut process = Receiving(child_process.spawn()?);
         let start = Instant::now();
         let (stop, requested) = mpsc::channel();
         let (healthy, health) = mpsc::channel::<()>();
-        let host = Host::default();
         let monitor = thread::Builder::new().spawn(move || -> R<()> {
             let check = (|| -> R<()> {
                 while matches!(
@@ -101,7 +108,7 @@ impl Receiver {
                         "physical backup preparation timeout",
                     )?;
                     require(
-                        free_bytes(&wal)? > crate::space::RECEIVER_FREE,
+                        free_bytes_in(&host, &wal)? > crate::space::RECEIVER_FREE,
                         "physical recovery disk reserve",
                     )?;
                     require(spool_size(&wal)? <= GIB, "WAL spool budget")?;

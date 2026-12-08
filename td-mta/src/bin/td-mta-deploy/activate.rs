@@ -1,7 +1,5 @@
 //! Production cutover. A positively closed writer fence is required to rewind
 //! the database. Once writers might have been admitted, recover forward.
-#[cfg(test)]
-use crate::common::set;
 use crate::common::{child_in, fmt_in, owned_in, require_in, set_in};
 use crate::{
     common::{durable, require, Host},
@@ -40,6 +38,7 @@ mod release;
 mod retire;
 #[path = "activation_transport.rs"]
 mod transport;
+pub(super) use transport::read_file;
 
 pub(crate) use binaries::{discard_nars, selected_store, BACKUP_DROPIN, BINARIES_DROPIN};
 pub(crate) use config::RESULTS as CONVERGE_RESULTS;
@@ -644,8 +643,9 @@ impl<'host> Deployment<'host> {
             Json::Str(owned_in(self.host.admission(), &self.epoch)?),
         )?;
         if scoped {
-            service_database::grant_sql(self.service_grants()?)?;
-            let passwords = service_database::passwords(self.isolation_change)?;
+            service_database::grant_sql(self.host.admission(), self.service_grants()?)?;
+            let passwords =
+                service_database::passwords(self.host.admission(), self.isolation_change)?;
             isolation::provision(self.host, &passwords)?;
             self.passwords = Some(passwords);
             self.hba_file()?;
@@ -826,16 +826,9 @@ impl<'host> Deployment<'host> {
     /// A fresh verified base backup on the recovery volume for `trial`,
     /// removed afterwards whatever happens.
     fn rehearsal(&mut self, trial: impl FnOnce(&mut Self, &mut Recovery) -> R<()>) -> R<()> {
-        let admission = self.host.admission();
-        let mut copy = Recovery::new(self)?;
+        let mut copy = Recovery::new(self.host, &mut self.record)?;
         let result = (|| -> R<()> {
-            self.retain([(
-                "recovery",
-                Json::Str(owned_in(
-                    admission,
-                    copy.work.to_str().ok_or("recovery path")?,
-                )?),
-            )])?;
+            durable(self.host.admission(), &self.receipt, &self.record)?;
             copy.base_backup(self)?;
             trial(self, &mut copy)
         })();
@@ -848,13 +841,7 @@ impl<'host> Deployment<'host> {
         }
         // Unlike an activation's, a rehearsal's base backup is evidence of
         // nothing later.
-        let base = child_in(self.host.admission(), &copy.work, "base").and_then(|base| {
-            if base.try_exists()? {
-                fs::remove_dir_all(base)?;
-            }
-            Ok(())
-        });
-        result.and(close).and(base)
+        result.and(close).and(copy.discard_rehearsal_base())
     }
 
     /// Root, replication, marker and every login of the live release reach
@@ -878,16 +865,9 @@ impl<'host> Deployment<'host> {
     }
 
     fn cutover(&mut self, migration: bool, recovery: &mut Option<Recovery>) -> R<()> {
-        let admission = self.host.admission();
         if migration {
-            *recovery = Some(Recovery::new(self)?);
-            let path = recovery
-                .as_ref()
-                .ok_or("missing recovery")?
-                .work
-                .to_str()
-                .ok_or("recovery path")?;
-            self.retain([("recovery", Json::Str(owned_in(admission, path)?))])?;
+            let copy = Recovery::new(self.host, &mut self.record)?;
+            *recovery = Some(copy);
             self.event("online backup and migration rehearsal")?;
             recovery.as_mut().ok_or("missing recovery")?.prepare(self)?;
             self.copy_cold(true)?;
