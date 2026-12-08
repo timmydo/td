@@ -1,4 +1,4 @@
-//! Bounded render handoff. Eight reusable request/result slots, one for
+//! Bounded render handoff. Twelve reusable request/result slots, one for
 //! each navigation's and each subresource's fetch thread, are admitted
 //! once at startup. Payloads own nested storage separately. Thread creation
 //! remains std/OS machinery; ordinary handoffs allocate no backing storage.
@@ -10,7 +10,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use td_alloc::{Budget, BudgetShared};
 
-pub(crate) const QUEUED: usize = 8;
+pub(crate) const QUEUED: usize = 12;
 /// Items the lane holds; a post past them is refused, never waited for.
 pub(crate) const LANE: usize = 4;
 

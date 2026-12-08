@@ -18,11 +18,11 @@ use td_page::gather::{self, Refused};
 use td_url::Url;
 
 /// The most subresource fetches out at once, across the window's pages.
-pub const MAX_SUBRESOURCES: usize = 4;
+pub const MAX_SUBRESOURCES: usize = 8;
 /// The counted requests td-web's fetch service serves at once: its
 /// `[web-fetch]` unit's `--workers` and td-launch's `WEB_FETCH_WORKERS` on a
 /// host, which a recipe test holds equal to this.
-pub const SERVICE_WORKERS: usize = 8;
+pub const SERVICE_WORKERS: usize = 12;
 // Every navigation and subresource out, stopped ones included, has a
 // service worker of its own, so a navigation never waits behind a sheet.
 const _: () = assert!(crate::app::MAX_WORKERS + MAX_SUBRESOURCES <= SERVICE_WORKERS);

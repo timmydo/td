@@ -388,7 +388,7 @@ impl Jar {
 /// The most fetches holding a `cookie` header at once: the window's
 /// navigations and saves, `app::MAX_WORKERS` of them, and its
 /// subresources, `subresource::MAX_SUBRESOURCES`.
-pub const FETCHES: usize = 8;
+pub const FETCHES: usize = 12;
 /// The term their headers are reserved from: one header's most for each,
 /// past the term's own control block.
 pub const HEADERS: usize = FETCHES * MAX_HEADER + Budget::metadata_bytes();

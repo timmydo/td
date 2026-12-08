@@ -69,7 +69,7 @@ fn relays(name: &str) -> bool {
 /// The counted requests td-web's fetch service serves at once, as its
 /// `[web-fetch]` unit's `--workers` has it: its navigations and its
 /// subresource fetches each a worker (td-web/DESIGN.md §10, "Slots").
-const WEB_FETCH_WORKERS: &str = "8";
+const WEB_FETCH_WORKERS: &str = "12";
 
 /// How many counted requests `name`'s fetch service serves at once, when
 /// not the service's own four.
@@ -792,7 +792,7 @@ mod tests {
     /// td-web's service serves its navigations and subresources at once
     /// on a host as under td-svc; the others take the service's four.
     #[test]
-    fn td_webs_service_serves_eight_at_once() {
+    fn td_webs_service_serves_twelve_at_once() {
         let at = Path::new("/run/s");
         let args = |name: &str, applet: &str| {
             let options = LaunchOptions {
@@ -813,7 +813,7 @@ mod tests {
             "/run/s",
         ];
         let mut web = base.to_vec();
-        web.extend(["--workers", "8"]);
+        web.extend(["--workers", "12"]);
         assert_eq!(args("td-web", FETCHD.applet), web);
         for name in ["td-mail", "td-news", "td-agent"] {
             assert_eq!(args(name, FETCHD.applet), base, "{name}");

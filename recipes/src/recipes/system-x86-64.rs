@@ -2319,7 +2319,7 @@ fn build_desktop_td_svc_conf() -> String {
          [web-fetch]\n\
          type=daemon\n\
          cgroup=session\n\
-         exec=/bin/td-login exec-service-as tda{web_uid} -- /bin/td-fetchd run --socket /run/user/{web_uid}/td-fetch/socket --workers 8\n\
+         exec=/bin/td-login exec-service-as tda{web_uid} -- /bin/td-fetchd run --socket /run/user/{web_uid}/td-fetch/socket --workers 12\n\
          after=td-firstboot,netup\n\
          requires=td-firstboot\n\
          ready=/bin/td-login exec-service-as tda{web_uid} -- /bin/td-fetchd probe /run/user/{web_uid}/td-fetch/socket\n\
@@ -9151,7 +9151,7 @@ mod tests {
         for (name, uid, workers) in [
             ("mail", MAIL_UID, ""),
             ("news", NEWS_UID, ""),
-            ("web", WEB_UID, " --workers 8"),
+            ("web", WEB_UID, " --workers 12"),
         ] {
             let fetch = format!("{name}-fetch");
             for (key, value) in [
@@ -9182,7 +9182,7 @@ mod tests {
             // with no socket behind it.
             assert_eq!(unit_key(&fetch, "unless-exists"), None);
         }
-        // The unit's eight are td-web's and td-launch's on a host.
+        // The unit's twelve are td-web's and td-launch's on a host.
         let bound = |text: &str, prefix: &str| {
             text.lines()
                 .find_map(|line| line.trim_start().strip_prefix(prefix))
@@ -9194,7 +9194,7 @@ mod tests {
                 "pub const SERVICE_WORKERS: usize ="
             )
             .as_deref(),
-            Some("8")
+            Some("12")
         );
         assert_eq!(
             bound(
@@ -9202,7 +9202,7 @@ mod tests {
                 "const WEB_FETCH_WORKERS: &str ="
             )
             .as_deref(),
-            Some("\"8\"")
+            Some("\"12\"")
         );
         let exec = unit_key("placement-evidence", "exec").unwrap_or_default();
         assert!(exec.contains(AUTOTEST_CMDLINE_TOKEN), "{exec}");

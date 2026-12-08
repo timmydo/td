@@ -9773,8 +9773,9 @@ mod tests {
         assert_eq!(app.status_text(), "stopped");
         assert_eq!(page_text(&app), "home");
         idle(&app);
-        // The fifth was never asked; the four stopped hold their slots.
-        assert!(!started(&gate).iter().any(|url| url.ends_with("a4.css")));
+        // The one past the slots was never asked; those stopped hold them.
+        let past = format!("a{}.css", subresource::MAX_SUBRESOURCES);
+        assert!(!started(&gate).iter().any(|url| url.ends_with(&past)));
         assert_eq!(app.slots.out(), subresource::MAX_SUBRESOURCES);
         // So the next page's sheet waits for a slot, past STYLE_WAIT.
         app.style_wait = std::time::Duration::from_millis(200);
@@ -12771,11 +12772,16 @@ mod tests {
     /// is asked as a slot frees, in tree order, every one with one slot.
     #[test]
     fn a_drawing_is_painted_while_images_wait_on_slots() {
-        let slow = [
-            "https://example.org/a.png",
-            "https://example.org/b.png",
-            "https://example.org/c.png",
-        ];
+        // One more than the slots, named in tree order as they sort.
+        let names: Vec<String> = (0..=pictures::PICTURE_SLOTS)
+            .map(|n| format!("https://example.org/{n}.png"))
+            .collect();
+        let slow: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut markup = String::from("<body style=margin:0>");
+        for url in &slow {
+            markup.push_str(&format!("<img src={url}>"));
+        }
+        markup.push_str("<svg width=4 height=4><rect width=4 height=4 /></svg>");
         let images = |gate: &Gate| {
             started(gate)
                 .into_iter()
@@ -12783,13 +12789,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         for slots in [1, pictures::PICTURE_SLOTS] {
-            let mut table = Table::default().page(
-                "https://example.org/s",
-                "text/html",
-                "<body style=margin:0><img src=a.png><img src=b.png><img src=c.png>\
-                 <svg width=4 height=4><rect width=4 height=4 /></svg>",
-            );
-            for url in slow {
+            let mut table = Table::default().page("https://example.org/s", "text/html", &markup);
+            for &url in &slow {
                 table = table.picture(url, &png(2, 2, [255, 0, 0]));
             }
             let (gate, release) = gate(table, &slow);
@@ -12797,7 +12798,7 @@ mod tests {
             app.picture_slots = slots;
             typed(&mut app, "example.org/s");
             until(&mut app, "the drawing was not painted", |app| {
-                shown(app).shown_pixels(3).is_some()
+                shown(app).shown_pixels(slow.len()).is_some()
             });
             until(&mut app, "the first wave was not asked", |_| {
                 images(&gate).len() == slots
@@ -12805,7 +12806,7 @@ mod tests {
             let mut first = images(&gate);
             first.sort_unstable();
             assert_eq!(first, slow[..slots], "{slots} slots");
-            for _ in slow {
+            for _ in &slow {
                 release.send(()).unwrap();
             }
             pictured(&mut app);
@@ -15208,6 +15209,8 @@ mod tests {
         let i = "https://example.org/i.png";
         let (gate, release, apart) = gate_apart(table, &[h, next], &[i]);
         let mut app = app_over(gate.clone());
+        // Two picture slots, which h and i fill.
+        app.picture_slots = 2;
         typed(&mut app, "example.org/e");
         asked(&mut app, &gate, h);
         asked(&mut app, &gate, i);
@@ -15285,7 +15288,9 @@ mod tests {
     fn a_page_of_tarpit_pictures_holds_back_no_navigation_or_sheet() {
         let mut markup = String::new();
         let mut tarpit = Vec::new();
-        for n in 0..6 {
+        // More than every slot, so only the picture bound keeps the
+        // sheets' slots free.
+        for n in 0..subresource::MAX_SUBRESOURCES + 2 {
             markup.push_str(&format!("<img src=/t{n}.png>"));
             tarpit.push(format!("https://example.org/t{n}.png"));
         }

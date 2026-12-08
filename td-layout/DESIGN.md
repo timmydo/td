@@ -57,8 +57,8 @@ The target is approximately 300 MB for a page's DOM, retained styles and
 layout, including a working allowance, whatever its input within the
 input limit (2 MiB of markup by default, at most 4 MiB): MAX_PAGE_BYTES,
 not the input, bounds what is charged. It is td-web's page term
-(td-web/DESIGN.md §10, "Memory"), within its 640 MiB memory-high and
-768 MiB memory-max jail. A consumer must release or account for a
+(td-web/DESIGN.md §10, "Memory"), within its 672 MiB memory-high and
+800 MiB memory-max jail. A consumer must release or account for a
 page's old representation before admitting a replacement.
 
 MAX_PAGE_BYTES is 224 MiB of charged retained storage. Admission includes

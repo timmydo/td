@@ -35,7 +35,7 @@ pub const PICTURE_WAIT: Duration = Duration::from_secs(30);
 /// The most of the window's `MAX_SUBRESOURCES` slots pictures take at
 /// once: the rest stay free for the next page's sheets, which hold it
 /// back from being shown.
-pub const PICTURE_SLOTS: usize = 2;
+pub const PICTURE_SLOTS: usize = 6;
 /// The most overlap steps one layout's fitted copies take
 /// (`Fitted::fit_exact_cost`): a copy past them keeps its placeholder,
 /// so a layout's fitting is bounded whatever its pictures and boxes.

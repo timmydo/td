@@ -116,8 +116,8 @@ sockets=wayland;fetch
 org.td.web.*=own
 
 [Resources]
-memory-high=671088640
-memory-max=805306368
+memory-high=704643072
+memory-max=838860800
 pids-max=32
 cpu-max=100000 100000
 ```
@@ -167,7 +167,7 @@ holds 23 MB resident at 1920x1200, 34 MB at 2880x1800 and 47 MB at
 3840x2160, the largest output td supports, beside its window's
 shared-memory buffers, 9, 20 or 32 MB each, of which td-ui keeps up to
 three: 50, 95 or 144 MB in all, §10's window term. `memory-high` is
-640 MiB (671 MB) and `memory-max` 768 MiB (805 MB); a test
+672 MiB (704 MB) and `memory-max` 800 MiB (839 MB); a test
 (`the_page_budgets_fit_the_jail`) holds §10's sum at least 20 MB under
 `memory-high`. Measured in-process over the pinned faces
 (`app::tests::measure_window`, one frame buffer and no fetch client,
@@ -191,7 +191,7 @@ both count while both live; cancellation returns credit only when the
 worker actually drops its work or result. Shared page references use
 fallible BudgetShared ownership. The blank page needs no allocation.
 
-The renderer's typed handoff has eight reusable request/result slots,
+The renderer's typed handoff has twelve reusable request/result slots,
 one for each fetch thread that hands it work, `MAX_WORKERS`
 navigations' and `MAX_SUBRESOURCES` inline pictures' (§10, "Slots"),
 in one BudgetShared mailbox admitted at startup.
@@ -305,8 +305,8 @@ recipe's `-C panic`), and a render thread found gone is started again.
 `memory-high` throttles before `memory-max` ends the jail. The tasks
 hold the window's thread, td-ui's, the render thread, `MAX_WORKERS`
 fetches and `MAX_SUBRESOURCES` subresource fetches (§10,
-"Subresources"), 11, and the link intake's thread with its passing
-connect thread (§7), 13, with room, since td-svc does not restart a
+"Subresources"), 15, and the link intake's thread with its passing
+connect thread (§7), 17, with room, since td-svc does not restart a
 program that exits on the cap. One CPU, twice news's, since a page is
 made and laid out again on the render thread while the window's paints
 (§10).
@@ -334,13 +334,13 @@ socket only from its own runtime directory, owned by its own UID
 (td-jail `sockets=fetch`). td-web therefore has its own `td-fetchd`,
 td-svc's `[web-fetch]`, run as `tda65540` with its socket at
 `/run/user/65540/td-fetch/socket`, as mail and news each have their own
-under 65537 and 65538; `[web]` requires it. It serves eight counted
-requests at once (`td-fetchd run --workers 8`), td-web's `MAX_WORKERS`
-navigations and `MAX_SUBRESOURCES` sheet fetches, stopped ones
+under 65537 and 65538; `[web]` requires it. It serves twelve counted
+requests at once (`td-fetchd run --workers 12`), td-web's `MAX_WORKERS`
+navigations and `MAX_SUBRESOURCES` subresource fetches, stopped ones
 included, so neither waits behind the other there (§10, "Slots");
 `subresource.rs` asserts the sum at compile time against
 `SERVICE_WORKERS`, and a recipe test holds the unit's line, that
-constant and td-launch's `WEB_FETCH_WORKERS` equal, the eight td-launch
+constant and td-launch's `WEB_FETCH_WORKERS` equal, the twelve td-launch
 gives td-web's own service on a host (`./install-apps`). It runs on
 every boot,
 not on demand: a unit skipped by `unless-exists=` settles ready, which
@@ -1434,11 +1434,11 @@ relayout does not fit beside it and lets the old layout go first.
 - the navigations' bodies, 67 MB (`MAX_WORKERS` of `MAX_DOCUMENT`, a
   save's among them, §5), a page's decoded text standing in its body's
   place (§3);
-- the subresources' bodies, 16 MiB (`MAX_SUBRESOURCES` of
+- the subresources' bodies, 32 MiB (`MAX_SUBRESOURCES` of
   `MAX_SUBRESOURCE`, below, "Subresources"), a sheet's at most 1 MiB
   and a picture's 4 MiB (`MAX_PICTURE_BODY`), each held by its fetch
   thread, and so by its slot, until the render thread has decoded it;
-- the cookie jar, 2.2 MB: its 2 MiB `TERM` and its headers' 64 KiB
+- the cookie jar, 2.2 MB: its 2 MiB `TERM` and its headers' 96 KiB
   `HEADERS` (§6, "Cookies");
 - `WORKING`, td-layout's `WORKING_BYTES` (64 MiB): a cascade's
   candidate, wrapping scratch and the allocator's overhead, for the one
@@ -1450,8 +1450,8 @@ relayout does not fit beside it and lets the old layout go first.
   GitHub's sheets.
 
 With the root's `PAGES` (not td-ui's `prose::PAGES`) that is 145 +
-13.5 + 67.1 + 16.8 + 2.2 + 67.1 + 335.5 = 647.2 MB, 24 MB under
-`memory-high` (671 MB), with `memory-max` 768 MiB, §3's keyfile. A
+13.5 + 67.1 + 33.6 + 2.2 + 67.1 + 335.5 = 664.0 MB, 40 MB under
+`memory-high` (704 MB), with `memory-max` 800 MiB, §3's keyfile. A
 test,
 `the_page_budgets_fit_the_jail`, holds that sum at least 20 MB under
 `memory-high`, the term ceilings summing to `PAGES` and the root's
@@ -1786,7 +1786,7 @@ decoded bytes the same, and each hop the `deadline` of what is left of
 its `PICTURE_WAIT` (30 s from its ask).
 
 **Slots.** Subresources have a count of their own, `MAX_SUBRESOURCES`
-(4) fetches out across the window, stopped ones included until the
+(8) fetches out across the window, stopped ones included until the
 service answers, as navigations have `MAX_WORKERS`; so a stopped page's
 fetches never take a navigation's slot, and the next page's sheets wait
 for one of these, within their `STYLE_WAIT`. Each is a thread of its
@@ -1811,7 +1811,7 @@ page on a LAN device, whose sheets the service refuses at once, as
 and those left as it goes, so their slots free at once.
 
 The service's workers are counted the same way: `[web-fetch]` serves
-`SERVICE_WORKERS` (8), `MAX_WORKERS` and `MAX_SUBRESOURCES` together
+`SERVICE_WORKERS` (12), `MAX_WORKERS` and `MAX_SUBRESOURCES` together
 (§3), as does the service td-launch starts for td-web on a host, and
 td-web never has more requests out than that, so a navigation is served
 at once whatever a page's sheets do. A sheet's fetch asks
@@ -1820,7 +1820,7 @@ each hop with what is left of its page's `STYLE_WAIT` as the request's
 holds its exchange with the origin to; and before each hop it looks
 whether its page has gone on without it, stopped, styled or past its
 wait, and asks no further hop if so. So the worst a hostile page can do
-is hold all four slots, and so four of the service's workers, until
+is hold all eight slots, and so eight of the service's workers, until
 its own `STYLE_WAIT` has passed, 3 s after its reply, plus whatever a
 name lookup takes, which no deadline bounds (the service's recorded
 gap), the resolver's own timeouts aside. A sheet's fetch waits that out
@@ -1831,20 +1831,23 @@ navigation could wait. The sheets of pages after it wait for a slot
 that long at most,
 and come too late for their own wait if it runs out first. Its
 navigations are never held: measured with a model of the service's
-eight workers and a page of six sheets whose origins never answer
+workers (`SERVICE_WORKERS`) and a page of two more sheets than
+slots, whose origins never answer
 (`a_page_of_tarpit_sheets_never_holds_a_navigation_back`), the next
 navigation is served at once and its page shown within the test's
 1 s, the slots free at the tarpit's wait; at the four workers the
 service had before, the same navigation waited 1.5 s, the whole of that
 test's wait. A sheet slower than `STYLE_WAIT` is never applied, since
 its fetch is given up there; a reload asks again. The cost is the
-service's: four more of its threads at most, outside td-web's jail
-(§3), each counted request's memory bounded as the service bounds it
-and a sheet's decoded body by td-web's 1 MiB limit.
+service's: eight threads more than its default four, outside td-web's
+jail (§3), each counted request's memory bounded as the service bounds
+it (APPLICATIONS.md §W.8, which records the worst case and that the
+unit has no cap of its own yet) and a sheet's decoded body by td-web's
+1 MiB limit.
 
-Pictures take at most `PICTURE_SLOTS` (2) of the four slots at once,
+Pictures take at most `PICTURE_SLOTS` (6) of the eight slots at once,
 counting sheets' among them: a picture is asked only while fewer than
-two slots are out, so a page's pictures leave the next page's sheets
+six slots are out, so a page's pictures leave the next page's sheets
 two however long they take, and its navigation, served by its own
 workers, none to wait for. While no slot is free nothing is joined or
 copied for the next picture.
@@ -1853,21 +1856,25 @@ its body, or it was refused, and it ends: its thread hands the body to
 the render thread in one of the handoff's slots (§3), which has one for
 each fetch thread, navigations' and pictures', so a handoff never waits
 behind another's. Its worst case: a page whose pictures' origin never
-answers holds two slots, and two of the service's workers, for
+answers holds six slots, and six of the service's workers, for
 `PICTURE_WAIT` (30 s) after each ask, plus a name lookup, and asks
 no other once it is left: shown, a page of `MAX_PICTURES` such
-pictures holds them two at a time for up to 32 minutes. The next
+pictures holds them six at a time for up to 11 minutes. The next
 page's sheets are fetched two at a time meanwhile
 (`a_page_of_tarpit_pictures_holds_back_no_navigation_or_sheet`, its
 pictures waiting 20 s, the next page styled within 10 s and no picture
-past the two asked). `PICTURE_WAIT` gives a 4 MiB picture a little more than
+past the six asked). `PICTURE_WAIT` gives a 4 MiB picture a little more than
 1 Mbit/s. Measured by replaying the corpus's captured answers at their
 captured times (below), the Guardian's 108 pictures are all laid 9.1 s
 after its page is shown at two slots, 6.3 s at three, 4.9 s at four and
 17.7 s at one, Wikipedia's World War II and United States articles' 62
-and 64 in 4.4 s at two and 3.1 s at three; two keep half the slots for
-sheets, the bound the paragraphs above give them, at the cost of a
-picture-heavy page's last pictures, which come last in tree order.
+and 64 in 4.4 s at two and 3.1 s at three. As the person decided
+(2026-12-08), the subresource slots went from four to eight and the
+pictures' from two to six, the service's workers from eight to twelve
+and the jail's `memory-high` from 640 MiB to 672 MiB, for the four
+more 4 MiB bodies out: pictures come about as fast as at four slots
+or better (six is not measured yet), and sheets keep the two the
+bound above gives them.
 
 **Waiting.** A page waits for its sheets, as browsers hold rendering
 for them, rather than being shown and restyled. The render thread
@@ -3539,8 +3546,9 @@ order; each is its own design amendment when it starts:
   cookies; subresources of the page's own site sending them, another
   site's none; and `Ctrl+Shift+Delete` forgetting them all. Later, a
   pinned public suffix list letting a parent domain's cookie reach its
-  hosts, and clearing one site's cookies. Then forms; more concurrent
-  fetches.
+  hosts, and clearing one site's cookies. Then forms, and more
+  concurrent fetches (eight subresources out, six of them pictures;
+  §10, "Slots"), both built.
 - **Forms**, as the user decided (2026-12-06): GET and POST submission
   both; text fields edited inline in the page, as browsers edit them;
   a reload or history step that would send a POST again asks first; a

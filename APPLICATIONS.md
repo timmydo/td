@@ -11384,10 +11384,10 @@ webpki-roots, plus td-inflate for content decoding. So:
    session cgroup; the jail's resource cap does not count its fetch daemon.
    They share no credentials or connections with the human service, the
    portal, each other or `web`'s `[web-fetch]` (td-web/DESIGN.md §3),
-   which serves eight counted requests at once (`--workers 8`, item 3):
-   td-web's four navigations and four subresource fetches, stopped ones
+   which serves twelve counted requests at once (`--workers 12`, item 3):
+   td-web's four navigations and eight subresource fetches, stopped ones
    included, so a navigation never waits behind a page's sheets or
-   pictures; a page's pictures take at most two of the four subresource
+   pictures; a page's pictures take at most six of the eight subresource
    fetches, sheets' included in the count, so the next page's sheets
    keep two (td-web/DESIGN.md §10, "Slots").
 2. The grant is `sockets=fetch`, beside `sockets=wayland`. §C's mount
@@ -11601,11 +11601,17 @@ webpki-roots, plus td-inflate for content decoding. So:
    client slow to read holds the process back rather than growing the
    service. In all, the service holds at most its workers' count of
    counted requests, four unless its unit names more. `[web-fetch]`
-   names eight, so it holds at most eight, four navigations and four
-   sheet fetches, each able to hold what any counted request may below,
-   a compressed body up to the response cap included; only a decoded or
-   identity body is held to td-web's own limit, 16 MiB for a navigation
-   and 1 MiB for a sheet.
+   names twelve, so it holds at most twelve, four navigations and eight
+   subresource fetches, each able to hold what any counted request may
+   below, a compressed body up to the response cap included; only a
+   decoded or identity body is held to td-web's own limit, 16 MiB for a
+   navigation, 1 MiB for a sheet and 4 MiB for a picture. The service
+   runs outside td-web's jail with no memory cap of its own, so a
+   hostile page's eight subresources (twice the four before td-web's
+   slots were raised, 2026-12-08) can each hold the three 64 MiB
+   buffers below while decoding, 1.5 GiB at most, and a compromised
+   td-web asking its own limits twelve such, 2.25 GiB; a cap on the
+   unit is to come.
    While decoding, each can hold a compressed body, decoded aggregate and
    one gzip member, each bounded at 64 MiB, plus allocation capacity and
    decoder tables. It also holds eight streams' request bodies
@@ -12932,7 +12938,7 @@ becomes the application, by exec, with that directory as its
 application keeps the launch's pid, terminal and exit status, so a
 shell's Ctrl-C and wait reach it as they reach any program. td-net's
 `fetchd` applet is started at `td-fetch/socket` there with
-`--exit-with-parent PID`, the launch's pid, td-web's with `--workers 8`
+`--exit-with-parent PID`, the launch's pid, td-web's with `--workers 12`
 as its `[web-fetch]` unit is (§W.8), in a process group of its
 own, so a terminal's signals pass it by: once its parent is no longer
 that pid, the application having ended however it ended, it removes the

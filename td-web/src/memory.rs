@@ -26,7 +26,7 @@ mod tests {
         // The window at 3840x2160, §3's measured 144 MB rounded up, and the
         // jail's memory-high: both copied by hand and reviewed.
         const WINDOW: usize = 145_000_000;
-        const MEMORY_HIGH: usize = 640 << 20;
+        const MEMORY_HIGH: usize = 672 << 20;
         // The subresource bodies in flight, before the render thread
         // decodes them: a sheet's at most 1 MiB, a picture's (increment
         // 9) at most MAX_SUBRESOURCE, held in reserve before it exists.
