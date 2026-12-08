@@ -17,8 +17,13 @@ dependencies = [
  "td-fs",
  "td-pty",
  "td-source-scan",
+ "td-std",
 ]
 
 [[package]]
 name = "td-source-scan"
+version = "0.1.0"
+
+[[package]]
+name = "td-std"
 version = "0.1.0"

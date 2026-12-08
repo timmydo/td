@@ -109,14 +109,16 @@ pub fn recipe() -> Recipe {
     let rustc = "{in:rust-toolchain}/bin/rustc";
 
     let mut steps = Vec::new();
-    steps.push(Step::MkDir {
-        path: "{out}/bin".into(),
-    });
-    steps.push(Step::WriteFile {
-        path: "{src}/td-sh/src/main.rs".into(),
-        content: MAIN_RS.into(),
-        exec: false,
-    });
+    steps.extend(crate::shared::direct_td_std(rustc).into_iter().chain([
+        Step::MkDir {
+            path: "{out}/bin".into(),
+        },
+        Step::WriteFile {
+            path: "{src}/td-sh/src/main.rs".into(),
+            content: MAIN_RS.into(),
+            exec: false,
+        },
+    ]));
     // Every module `main.rs` declares must sit beside it so `rustc src/main.rs`
     // can resolve `mod NAME;` from the filesystem.
     for (name, source) in MODULES {
@@ -139,6 +141,8 @@ pub fn recipe() -> Recipe {
             &[
                 "--edition",
                 "2021",
+                "--extern",
+                "td_std={root}/libtd_std.rlib",
                 "-C",
                 "opt-level=s",
                 "--target",

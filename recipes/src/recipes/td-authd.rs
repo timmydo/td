@@ -258,7 +258,11 @@ const SOURCES: &[(&str, &str)] = &[
 pub fn recipe() -> Recipe {
     let rustc = "{in:rust-toolchain}/bin/rustc";
 
+    let [directory, facade, compile_facade] = crate::shared::direct_td_std(rustc);
     let mut steps = vec![
+        directory,
+        facade,
+        compile_facade,
         Step::MkDir {
             path: "{src}/td-time/src".into(),
         },
@@ -327,6 +331,11 @@ pub fn recipe() -> Recipe {
         (
             "{src}/td-alloc-std/src/hash_map.rs",
             include_str!("../../../td-alloc-std/src/hash_map.rs"),
+        ),
+        // The login-reader source-closure test follows the facade's test imports.
+        (
+            "{src}/td-std/Cargo.toml",
+            include_str!("../../../td-std/Cargo.toml"),
         ),
         // td-alloc's fallible growth, mounted by path.
         (
@@ -454,6 +463,8 @@ pub fn recipe() -> Recipe {
             &[
                 "--edition",
                 "2021",
+                "--extern",
+                "td_std={root}/libtd_std.rlib",
                 "-C",
                 "opt-level=s",
                 "--target",
@@ -485,6 +496,8 @@ pub fn recipe() -> Recipe {
             &[
                 "--edition",
                 "2021",
+                "--extern",
+                "td_std={root}/libtd_std.rlib",
                 "--test",
                 "--crate-name",
                 "td_authd_tests",

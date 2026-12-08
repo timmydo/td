@@ -1,5 +1,9 @@
+#![no_std]
 #![deny(unsafe_code)]
 //! Fallible allocation and explicitly owned, hierarchical storage budgets.
+
+#[cfg(test)]
+extern crate std;
 
 #[path = "lib.rs"]
 mod helpers;

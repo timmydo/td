@@ -744,7 +744,7 @@ recipes/src/recipes/td-setup-test.rs	allocation-macro	4
 recipes/src/recipes/td-sh-test.rs	allocation-macro	5
 recipes/src/recipes/td-sh-test.rs	unchecked-growth-or-clone	7
 recipes/src/recipes/td-sh.rs	allocation-macro	2
-recipes/src/recipes/td-sh.rs	unchecked-growth-or-clone	7
+recipes/src/recipes/td-sh.rs	unchecked-growth-or-clone	6
 recipes/src/recipes/td-software-test.rs	allocation-macro	4
 recipes/src/recipes/td-ssh-test.rs	allocation-macro	4
 recipes/src/recipes/td-svc-test.rs	allocation-macro	19

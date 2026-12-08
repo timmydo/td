@@ -5,7 +5,14 @@ use crate::types::Recipe;
 pub fn recipe() -> Recipe {
     Recipe::rust("td-sandbox", "0.1.0")
         .local_source("td-sandbox")
-        .local_source_trees(&["td-fs", "td-alloc", "td-alloc-std", "td-pty", "engine"])
+        .local_source_trees(&[
+            "td-fs",
+            "td-alloc",
+            "td-std",
+            "td-alloc-std",
+            "td-pty",
+            "engine",
+        ])
         .build_root()
         .native_inputs(&["rust-toolchain", "td-link", "glibc-x86-64"])
         .cargo_subdir("td-sandbox")

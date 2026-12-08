@@ -37,7 +37,7 @@ pub(crate) fn admitted(name: &str) -> bool {
 
 pub(crate) fn manifest_pin(name: &str, text: &str) -> Result<(), String> {
     let expected = match name {
-        "td-alloc" => "d15b89abe6163d8be121046fcf6049fc710078be722137405d84ee2b7cfb8239",
+        "td-alloc" => "c648e55769cba00f7ca1fb07dad9151bdbedb442c926c5746005b8303aef0655",
         "td-civil" => "434e8c6ab3f8d304ce8c090478324e4e1398e39561395b0c7a59bf4cdc20b1ca",
         "td-crypto" => "720198b066801724a9d45a0cdc85d9c61f20033a6610795bb7cd897fe165b443",
         "td-mta" => "51d52bcdf8503bc6dbcd3eb8c56a4e150271690da8d6979b4096c9dc08d6e9ac",
@@ -64,18 +64,18 @@ pub(crate) fn manifest_pin(name: &str, text: &str) -> Result<(), String> {
 
 pub(crate) fn lock_pin(name: &str, text: &str) -> Result<(), String> {
     let expected = match name {
-        "td-alloc" => "6e733ef9f5e41869811c445314731457bb3766722c67b72ef251deb67db18e95",
+        "td-alloc" => "57ca82966628b4967d2feda6313331020e1e33a3ec0726ba7d5f16277bf2320d",
         "td-civil" => "d05684e2af245c0a796e154148ced1bc85ea08d9f31799d65a4fe1a62b7fc66a",
         "td-crypto" => "63993ee6fdf15482e7a8493c2509e078aade1fe064bc65f46245999b368f66f2",
-        "td-mta" => "fbc432312e84bc7e26a5901a9722bf77a664a646941a2a2fac5560ea17927610",
+        "td-mta" => "bcff9d5c2e16403e033ed3da9d4973259dcf06214280f17df79c2fc64f01fd4a",
         "td-encoding" => "c8a152611eca5fd8f6aac1acb250bf70eca19effefd9f928f76a04942ba5312f",
         "td-fs" => "d907e7d97198344c058b8403d2a07c08174081bcd8af0f4d9e276c0131766fe2",
         "td-header" => "2862fd9186d5cdef3d645af0b43dee9f77ba51beee5d98219e5aae30db11eabc",
-        "td-html" => "28ad4a0d14809ebee3ab62c69cec66ea1c2bce15bd88f2f56d7897de85c2fbb1",
-        "td-json" => "a5d1b9fe30d685173d16cf351bea2897b7b6b551c6890b1b51f2ee50e0273e04",
+        "td-html" => "6b7524012354ff41ee5c6df66a33f0ac359dc93ec87b29cfe75c3658cc36a081",
+        "td-json" => "6ac5a50e09d493979e6b7c43a4553489537e428e001be5b44e99942425a0a9d2",
         "td-nfc" => "6b447fb42d5b4e2aa2a02da0817647db6f178d445f8dc3861c7c9a011cce4695",
-        "td-mime" => "ab5fff49ac98aff4542d6ba2ce8ac6139bc6abfe96584a06e9cf6edb2cb532d4",
-        "td-postgres" => "10c6326ea89e07778ca4bcea1be45de2ca4c6cc408fd1118c86f3a291fc5f2b1",
+        "td-mime" => "86628e28f86c6d721703426fcd15074b73352d3cf0aeb0bdabad785b37ce2875",
+        "td-postgres" => "4485436a46a06afc1645dfdc2dda40a75551cd80fa6ef36eed4ecbd38b818c41",
         "td-primitives" => "388616b0ea8bc440730c90424f57a66dd8921b6c6b08ab2518d51d6da561fd13",
         "td-source-scan" => "1b14eed16717e72e43ad4e8bbc33976a11fc3039bff763852ca1cb1a23010542",
         "td-std" => "dcbb42c1e823d334a50812344127347b8cd6e4aef4aee86fc61347a497c984e7",

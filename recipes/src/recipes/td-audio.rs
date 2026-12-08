@@ -126,7 +126,11 @@ fn staged_files() -> Vec<(String, String)> {
 pub fn recipe() -> Recipe {
     let rustc = "{in:rust-toolchain}/bin/rustc";
 
+    let [directory, facade, compile_facade] = crate::shared::direct_td_std(rustc);
     let mut steps = vec![
+        directory,
+        facade,
+        compile_facade,
         Step::MkDir {
             path: "{out}/bin".into(),
         },
@@ -176,6 +180,8 @@ pub fn recipe() -> Recipe {
             &[
                 "--extern",
                 "td_pulse={src}/libtd_pulse.rlib",
+                "--extern",
+                "td_std={root}/libtd_std.rlib",
                 "--edition",
                 "2021",
                 "-C",
@@ -240,7 +246,9 @@ mod tests {
         assert_eq!(pulse_written.len(), 6);
 
         let mut staged: Vec<String> = staged_files().into_iter().map(|(name, _)| name).collect();
-        let mut expected: Vec<String> = std::iter::once("td-audio/src/main.rs".to_string())
+        let mut expected: Vec<String> = ["td-audio/src/main.rs", "td-std/src/lib.rs"]
+            .into_iter()
+            .map(String::from)
             .chain(
                 MODULES
                     .iter()
@@ -408,6 +416,10 @@ mod tests {
                 "td-audio/src/sys.rs" => KEYWORD_USES_IN_SYS,
                 "td-pulse/src/lib.rs" => KEYWORD_USES_IN_PULSE_ROOT,
                 "td-alloc/src/lib.rs" => KEYWORD_USES_IN_ALLOCATION,
+                "td-std/src/lib.rs" => {
+                    assert!(text.contains(concat!("#![forbid(un", "safe_code)]")));
+                    1
+                }
                 _ => 0,
             };
             assert_eq!(

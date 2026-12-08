@@ -1,11 +1,15 @@
 use crate::{raw, Budget, BudgetError, Charge};
-use std::borrow::Borrow;
-use std::fmt;
-use std::hash::{Hash, Hasher};
-use std::ops::{Deref, DerefMut};
+use core::borrow::Borrow;
+use core::fmt;
+use core::hash::{Hash, Hasher};
+use core::ops::{Deref, DerefMut};
+use td_std::{
+    string::String,
+    vec::{IntoIter, Vec},
+};
 
 fn growth_capacity<T>(budget: &Budget, current: usize, needed: usize) -> usize {
-    let minimum = match std::mem::size_of::<T>() {
+    let minimum = match core::mem::size_of::<T>() {
         1 => 8,
         2..=1024 => 4,
         _ => 1,
@@ -14,7 +18,7 @@ fn growth_capacity<T>(budget: &Budget, current: usize, needed: usize) -> usize {
     let available = budget
         .remaining()
         .min(isize::MAX as usize)
-        .checked_div(std::mem::size_of::<T>())
+        .checked_div(core::mem::size_of::<T>())
         .unwrap_or(usize::MAX);
     // Take usable spare capacity together instead of repeatedly reallocating
     // one element near a stable cap. This hint never replaces admission, and
@@ -34,7 +38,8 @@ impl<T> BudgetVec<T> {
         Self::with_capacity(budget, 0)
     }
     pub fn with_capacity(budget: &Budget, capacity: usize) -> Result<Self, BudgetError> {
-        let layout = std::alloc::Layout::array::<T>(capacity).map_err(|_| BudgetError::Overflow)?;
+        let layout =
+            core::alloc::Layout::array::<T>(capacity).map_err(|_| BudgetError::Overflow)?;
         let charge = budget.charge(layout.size())?;
         let values = raw::vector(budget, capacity)?;
         Ok(Self { values, charge })
@@ -58,7 +63,8 @@ impl<T> BudgetVec<T> {
         }
         // Conservatively admit the full replacement even when realloc can
         // extend in place. On refusal the old allocation and charge survive.
-        let layout = std::alloc::Layout::array::<T>(capacity).map_err(|_| BudgetError::Overflow)?;
+        let layout =
+            core::alloc::Layout::array::<T>(capacity).map_err(|_| BudgetError::Overflow)?;
         self.charge.replace_layout(layout.size(), |budget| {
             raw::grow_vector(budget, &mut self.values, capacity)
         })
@@ -164,14 +170,14 @@ impl<T: PartialEq> PartialEq for BudgetVec<T> {
 impl<T: Eq> Eq for BudgetVec<T> {}
 impl<'a, T> IntoIterator for &'a BudgetVec<T> {
     type Item = &'a T;
-    type IntoIter = std::slice::Iter<'a, T>;
+    type IntoIter = core::slice::Iter<'a, T>;
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
 }
 impl<'a, T> IntoIterator for &'a mut BudgetVec<T> {
     type Item = &'a mut T;
-    type IntoIter = std::slice::IterMut<'a, T>;
+    type IntoIter = core::slice::IterMut<'a, T>;
     fn into_iter(self) -> Self::IntoIter {
         self.iter_mut()
     }
@@ -179,7 +185,7 @@ impl<'a, T> IntoIterator for &'a mut BudgetVec<T> {
 
 /// Consuming iteration retains the backing allocation's charge until drop.
 pub struct BudgetIntoIter<T> {
-    values: std::vec::IntoIter<T>,
+    values: IntoIter<T>,
     _charge: Charge,
 }
 impl<T> IntoIterator for BudgetVec<T> {
@@ -212,7 +218,7 @@ impl<T> DoubleEndedIterator for BudgetIntoIter<T> {
     }
 }
 impl<T> ExactSizeIterator for BudgetIntoIter<T> {}
-impl<T> std::iter::FusedIterator for BudgetIntoIter<T> {}
+impl<T> core::iter::FusedIterator for BudgetIntoIter<T> {}
 impl<T: Hash> Hash for BudgetVec<T> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.values.hash(state);
@@ -299,7 +305,7 @@ impl<K: Ord, V> BudgetMap<K, V> {
         match self.locate(&key) {
             Ok(index) => {
                 let (_, stored) = self.entries.get_mut(index).ok_or(BudgetError::Overflow)?;
-                Ok(Some(std::mem::replace(stored, value)))
+                Ok(Some(core::mem::replace(stored, value)))
             }
             Err(index) => {
                 self.entries.try_push((key, value))?;
@@ -356,7 +362,8 @@ impl<K, V> IntoIterator for BudgetMap<K, V> {
 }
 impl<'a, K, V> IntoIterator for &'a BudgetMap<K, V> {
     type Item = (&'a K, &'a V);
-    type IntoIter = std::iter::Map<std::slice::Iter<'a, (K, V)>, fn(&'a (K, V)) -> (&'a K, &'a V)>;
+    type IntoIter =
+        core::iter::Map<core::slice::Iter<'a, (K, V)>, fn(&'a (K, V)) -> (&'a K, &'a V)>;
     fn into_iter(self) -> Self::IntoIter {
         self.entries.iter().map(|(k, v)| (k, v))
     }
@@ -524,12 +531,12 @@ impl PartialEq<&str> for BudgetString {
 }
 impl Eq for BudgetString {}
 impl PartialOrd for BudgetString {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 impl Ord for BudgetString {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         self.as_str().cmp(other.as_str())
     }
 }
@@ -553,7 +560,7 @@ struct SharedValue<T> {
 }
 impl<T> BudgetShared<T> {
     pub fn ptr_eq(left: &Self, right: &Self) -> bool {
-        std::ptr::eq(left.deref(), right.deref())
+        core::ptr::eq(left.deref(), right.deref())
     }
 
     pub fn new(budget: &Budget, value: T) -> Result<Self, BudgetError> {
@@ -593,12 +600,12 @@ impl<T> AsRef<T> for BudgetShared<T> {
     }
 }
 impl<T: Ord> PartialOrd for BudgetShared<T> {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 impl<T: Ord> Ord for BudgetShared<T> {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         self.deref().cmp(other.deref())
     }
 }

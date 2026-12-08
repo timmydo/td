@@ -112,7 +112,11 @@ pub(crate) const NATIVE_LIBGCC: &str = "{in:gcc-runtime}/lib/libgcc_s.so.1";
 pub fn recipe() -> Recipe {
     let rustc = "{in:rust-toolchain}/bin/rustc";
 
+    let [directory, facade, compile_facade] = crate::shared::direct_td_std(rustc);
     let mut steps = vec![
+        directory,
+        facade,
+        compile_facade,
         Step::MkDir {
             path: "{out}/bin".into(),
         },
@@ -136,6 +140,8 @@ pub fn recipe() -> Recipe {
             &[
                 "--edition",
                 "2021",
+                "--extern",
+                "td_std={root}/libtd_std.rlib",
                 "--cfg",
                 "feature=\"target-recipe\"",
                 "-C",

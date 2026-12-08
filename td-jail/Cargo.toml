@@ -16,6 +16,9 @@ clippy-all-targets = true
 td-fs = { path = "../td-fs" }
 td-source-scan = { path = "../td-source-scan" }
 
+[dependencies]
+td-std = { path = "../td-std" }
+
 [workspace]
 
 [[bin]]

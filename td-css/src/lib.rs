@@ -100,9 +100,11 @@ mod confinement {
         // unescaped quote in a source file for a file it names.
         assert!(manifest.contains("td-alloc = { path = \"../td-alloc\" }"));
         assert!(!manifest.contains("[dev-dependencies]"));
-        assert_eq!(
-            include_str!("../Cargo.lock").matches("[[package]]").count(),
-            2
-        );
+        let path_dependencies = manifest.lines().filter(|line| line.contains(" = {"));
+        assert_eq!(path_dependencies.count(), 1);
+        let packages = include_str!("../Cargo.lock")
+            .lines()
+            .filter_map(|line| line.strip_prefix("name = "));
+        assert!(packages.eq(["\"td-alloc\"", "\"td-css\"", "\"td-std\""]));
     }
 }

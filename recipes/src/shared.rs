@@ -11,14 +11,9 @@
 use crate::types::{Recipe, Step};
 
 pub use crate::td_boot_protocol::{EFI_BOOT_FILE, EFI_INITRD_PATH};
-/// Shared allocation library source for direct-rustc JSON consumers.
-/// td-alloc's sources and td-std's one file, the heap facade td-json takes
-/// (td-std/DESIGN.md), for the recipes that build them by direct rustc.
-pub fn allocation_sources() -> Vec<Step> {
-    let mut steps = vec![
-        Step::MkDir {
-            path: "{src}/td-alloc/src".into(),
-        },
+
+fn td_std_sources() -> [Step; 2] {
+    [
         Step::MkDir {
             path: "{src}/td-std/src".into(),
         },
@@ -27,6 +22,52 @@ pub fn allocation_sources() -> Vec<Step> {
             content: include_str!("../../td-std/src/lib.rs").into(),
             exec: false,
         },
+    ]
+}
+
+/// Build the heap facade for mounted modules in both target binaries
+/// and unwinding test harnesses.
+pub fn direct_td_std(rustc: &str) -> [Step; 3] {
+    let [directory, source] = td_std_sources();
+    [
+        directory,
+        source,
+        target_rustc(
+            "{src}",
+            rustc,
+            &[
+                "--edition",
+                "2021",
+                "--crate-type",
+                "rlib",
+                "--crate-name",
+                "td_std",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "-C",
+                "opt-level=s",
+                "-C",
+                "target-feature=+crt-static",
+                "-C",
+                "relocation-model=static",
+                "-o",
+                "{root}/libtd_std.rlib",
+                "{src}/td-std/src/lib.rs",
+            ],
+        )
+        .env("SOURCE_DATE_EPOCH", "1"),
+    ]
+}
+
+/// The owned allocation library and its heap facade for direct-rustc consumers.
+pub fn allocation_sources() -> Vec<Step> {
+    let [directory, facade] = td_std_sources();
+    let mut steps = vec![
+        Step::MkDir {
+            path: "{src}/td-alloc/src".into(),
+        },
+        directory,
+        facade,
     ];
     for (name, content) in [
         ("owned.rs", include_str!("../../td-alloc/src/owned.rs")),

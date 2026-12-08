@@ -4074,7 +4074,7 @@ allowance amends this section and `td-ssh/DESIGN.md` in the same landing.
 
 ## 28. `td-alloc` — fallible heap ownership
 
-The Cargo library root `src/owned.rs` denies unsafe code. `src/raw.rs` has
+The `no_std` library root `src/owned.rs` denies unsafe code. `src/raw.rs` has
 nine narrowly scoped allowances: seven functions (`vector`, `grow_vector`,
 `grow_string`, `Shared::new`, `Shared::inner`, `Shared::drop`,
 `SmallText::as_str`) and the Send/Sync implementations for
@@ -4083,8 +4083,10 @@ nine narrowly scoped allowances: seven functions (`vector`, `grow_vector`,
 and direct-rustc helper consumers retain their existing safe-only contract.
 
 `vector` validates Layout::array, skips zero-sized layouts, admits the owning
-budget's allocation attempt, calls std's global `alloc`, refuses null and transfers the exact
-pointer/layout once to Vec::from_raw_parts with zero initialized elements.
+budget's allocation attempt, calls the global `alloc::alloc::alloc`, refuses
+null and transfers the exact pointer/layout once to Vec::from_raw_parts
+with zero initialized elements. Layout comes from `core::alloc`. The raw
+module also uses the matching `alloc::alloc::{realloc, dealloc}`.
 Safe Vec operations and destruction then own initialization, moves and free.
 Budgeted growth never exposes the inner Vec and reserves before an operation
 could grow it. Both old and new layouts stay charged during replacement.

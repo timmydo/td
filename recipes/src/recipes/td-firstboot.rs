@@ -164,7 +164,9 @@ pub fn recipe() -> Recipe {
     let rustc = "{in:rust-toolchain}/bin/rustc";
 
     let mut steps = Vec::new();
+    steps.extend(crate::shared::direct_td_std(rustc));
     for directory in [
+        "{out}/bin",
         "{src}/td-firstboot/src",
         "{src}/td-busd/src",
         "{src}/td-secret/src",
@@ -173,15 +175,11 @@ pub fn recipe() -> Recipe {
         "{src}/td-tpm/src",
         "{src}/td-fido/src",
         "{src}/td-alloc/src",
-        "{src}/td-std/src",
     ] {
         steps.push(Step::MkDir {
             path: directory.into(),
         });
     }
-    steps.push(Step::MkDir {
-        path: "{out}/bin".into(),
-    });
     steps.push(Step::WriteFile {
         path: "{src}/td-firstboot/src/main.rs".into(),
         content: MAIN_RS.into(),
@@ -306,11 +304,6 @@ pub fn recipe() -> Recipe {
             "{src}/td-tpm/src/session.rs",
             include_str!("../../../td-tpm/src/session.rs"),
         ),
-        // The heap facade the mounted td-encoding names.
-        (
-            "{src}/td-std/src/lib.rs",
-            include_str!("../../../td-std/src/lib.rs"),
-        ),
     ] {
         steps.push(Step::WriteFile {
             path: path.into(),
@@ -320,7 +313,6 @@ pub fn recipe() -> Recipe {
     }
     for (name, externs, source) in [
         ("td_fido", &[][..], "{src}/td-fido/src/lib.rs"),
-        ("td_std", &[][..], "{src}/td-std/src/lib.rs"),
         (
             "td_tpm",
             &["--extern", "td_fido={root}/libtd_fido.rlib"][..],
@@ -421,6 +413,8 @@ pub fn recipe() -> Recipe {
                 "--test",
                 "--crate-name",
                 "td_principals_tests",
+                "--extern",
+                "td_std={root}/libtd_std.rlib",
                 "--target",
                 "x86_64-unknown-linux-gnu",
                 "-C",

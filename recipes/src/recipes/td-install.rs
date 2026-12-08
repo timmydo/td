@@ -578,8 +578,12 @@ pub fn recipe() -> Recipe {
             "{src}/td-tpm/src/lib.rs",
             &["--extern", "td_fido={root}/libtd_fido.rlib"],
         ),
-        ("td_alloc", "{src}/td-alloc/src/owned.rs", &[]),
         ("td_std", "{src}/td-std/src/lib.rs", &[]),
+        (
+            "td_alloc",
+            "{src}/td-alloc/src/owned.rs",
+            &["--extern", "td_std={root}/libtd_std.rlib"],
+        ),
         (
             "td_json",
             "{src}/td-json/src/lib.rs",

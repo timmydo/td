@@ -15,6 +15,9 @@ name = "terminal-launch-vm"
 path = "tests/launch_vm.rs"
 test = true
 
+[dependencies]
+td-std = { path = "../td-std" }
+
 [workspace]
 
 [lints.clippy]

@@ -18,6 +18,7 @@ path = "src/main.rs"
 
 [dependencies]
 td-pulse = { path = "../td-pulse" }
+td-std = { path = "../td-std" }
 
 [dev-dependencies]
 td-fs = { path = "../td-fs" }

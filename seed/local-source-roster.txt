@@ -12,7 +12,7 @@
 # an ordinary edit inside a staged tree does not move a row.
 td-agent-source td-agent td-civil,td-editor,td-encoding,td-fetch-client,td-fs,td-html,td-jpeg,td-json,td-markdown,td-std,td-png,td-pty,td-remote,td-sandbox,td-toml,td-alloc,td-alloc-std,td-ui,td-font,td-url,td-util,td-compositor,engine,td-inflate,td-test-compositor
 td-cloud-fixture-source td-cloud-fixture
-td-desktop-peer-source td-desktop-peer td-alloc,td-fs
+td-desktop-peer-source td-desktop-peer td-alloc,td-std,td-fs
 td-desktop-source td-desktop td-alloc,td-desktop-protocol,td-fs,td-remote,td-ui,td-font,td-std,td-compositor
 td-disks-source td-disks td-btrfs,td-fs
 td-dua-source td-dua td-civil,td-json,td-std,td-alloc,td-ui,td-font,td-compositor
@@ -27,7 +27,7 @@ td-pass-source td-pass td-secret,td-alloc,td-ui,td-font,td-std,td-compositor,td-
 td-photo-source td-photo td-av1,td-civil,td-fs,td-jpeg,td-std,td-alloc,td-ui,td-font,td-compositor,td-test-compositor
 td-portal-source td-portal td-secret,td-busd,td-compositor,engine,td-alloc,td-ui,td-font,td-std,td-tpm,td-fido,td-test-compositor
 td-review-source td-review td-fs,td-alloc,td-alloc-std,td-ui,td-font,td-std,td-compositor
-td-sandbox-source td-sandbox td-fs,td-alloc,td-alloc-std,td-pty,engine
+td-sandbox-source td-sandbox td-fs,td-alloc,td-std,td-alloc-std,td-pty,engine
 td-setup-source td-setup td-install,td-alloc,td-ui,td-font,td-compositor,td-protector,td-luks,td-encoding,td-tpm,td-fido,td-json,td-std,td-fat,engine,td-test-compositor
 td-software-source td-software td-civil,td-fs,td-alloc,td-ui,td-font,td-std,td-compositor,engine
 td-ssh-interop-source td-ssh-interop td-firstboot

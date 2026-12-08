@@ -1,12 +1,19 @@
 # td-alloc
 
-td-alloc owns fallible growth and budgeted storage. It depends only on std.
-Cargo consumers use `src/owned.rs`, whose private raw allocation boundary is
-recorded in UNSAFE.md section 28. The control plane and consumers needing
-only reservation helpers mount the safe helpers in `src/lib.rs`.
-Direct-rustc consumers of td-json compile the owned crate root, just as
-Cargo does. Callers pass the same reservation context through operations
-that share an allowance.
+td-alloc owns fallible growth and budgeted storage. Its library root,
+`src/owned.rs`, is `no_std`. It uses `core` and takes heap collection
+types from td-std. Only `src/raw.rs` calls the global allocation
+functions in Rust's `alloc` crate under UNSAFE.md section 28. The normal
+Cargo test pass compiles `examples/no_std.rs` with its own panic handler.
+Linking std through the library would supply a second handler and fail.
+
+Cargo and direct-rustc consumers of the full library compile the owned
+root. Consumers needing only reservation helpers mount `src/lib.rs`,
+which forbids unsafe code and uses `td_std::collections::VecDeque`,
+`td_std::string::String` and `td_std::vec::Vec`. The control plane
+provides these names through its `alloc as td_std` alias. The same
+`no_std` example compiles the mount with just these three types. Both
+surfaces take the caller's reservation context through the same operations.
 
 ## Allocation contract
 
@@ -49,7 +56,7 @@ propagated, or handled with a pre-existing/static fallback. Retrying the
 same request without releasing resources or changing admission is not a
 recovery policy.
 
-The helpers retain std collection types for interoperability. Returning a
+The helpers accept and return the same collection types that std re-exports. Returning a
 Vec is not an assurance about later calls on it: unchecked growth, cloning,
 collecting, formatting, boxing or conversion to reference-counted storage
 must still be reviewed and guarded. There is no global allocator override,
@@ -120,7 +127,7 @@ or share the allowance of the operation that owns their result.
 Tests step the allowance from zero until a representative operation
 succeeds, require each earlier refusal to return the domain's resource
 error, and verify that a later unrestricted operation still succeeds.
-Actual capacity overflow is tested separately through std's fallible API.
+Actual capacity overflow is tested separately through the collections' fallible API.
 These tests complement source review; they cannot find an allocation that
 bypasses these helpers.
 
@@ -230,7 +237,7 @@ and fallback paths along with its main allocations. Shared ownership that
 requires a newly allocated Arc/Box cannot be made fallible by a Vec helper;
 use `BudgetShared` for immutable shared ownership, transfer ownership or
 reserve reusable storage. Other owning surfaces need their own audit under
-UNSAFE.md. The stable std allocator API does not
+UNSAFE.md. The stable global allocator API does not
 currently provide a safe fallible replacement for every collection.
 
 

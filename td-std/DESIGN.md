@@ -12,33 +12,23 @@ the environment, spawn a process, sleep or read a clock behind its
 caller's back: its inputs and effects are what its signature says. That
 is what td wants of parsers, codecs, layout and other pure computation.
 
-The compiler enforces it only for a crate that keeps three conditions,
-which review checks and no gate does yet:
+Review checks three conditions that let the compiler enforce this boundary:
 
 - its crate root carries `#![forbid(unsafe_code)]` (unsafe reaches the
   system through `asm!` or `extern "C"`), and no production module of
   it declares `extern crate std`;
 - its dependencies are other crates that keep these conditions, td-std,
   td-math (core arithmetic with the instruction boundary in UNSAFE.md
-  §31), or td-alloc, which is std-linked but exports only allocation; a
-  dependency on any other std crate (td-fs, say) gives it what that
-  crate exports;
+  §31), or td-alloc (fallible allocation with the heap ownership
+  boundary in UNSAFE.md §28);
 - it takes what it needs of the system (a clock, a reader, an admission
   callback) from its caller as a parameter or trait.
 
-A crate over `core` alone, or `core` and td-std, also builds where std
-does not exist, such as a boot stage; one that depends on td-alloc does
-not until td-alloc is converted.
-
-A crate that uses a std-linked dependency, td-alloc, can still call
-std's inherent float methods, such as `f64::floor` and `f32::round`,
-which `core` does not yet stabilize: once the dependency is loaded the
-compiler resolves them without the crate naming `std`. They compute and
-reach nothing, so the conditions' confinement holds; std's only other
-such methods are on `io::Error`, which a `no_std` crate reaches only
-through `core::io` or `alloc::io`, both unstable as of Rust 1.99. Each
-such call needs a `core` or own replacement before its crate builds
-without std. td-layout and td-svg use td-math for these operations.
+td-std and td-alloc build without std. Both use `core` and `alloc`, and
+td-alloc uses pointer-width atomic compare-and-exchange for shared
+budgets. A binary that uses the heap needs a global allocator. Float
+operations that `core` lacks can come from td-math, as in td-layout and
+td-svg.
 
 The rule is "where possible". A binary, or a crate whose job is I/O,
 threads, time or the filesystem, stays on std. A new library crate
@@ -66,8 +56,10 @@ A crate that allocates nothing needs no td-std dependency: `no_std` over
 Cargo features are not available to switch std on and off (DEVELOPMENT.md,
 "Crate manifests and locks"), so a crate is `no_std` outside tests or it
 is not. A consumer compiled by `#[path]` into another crate, or by
-direct `rustc` without Cargo, needs td-std passed to that build too;
-td-alloc's mounted helpers are such a case and convert separately.
+direct `rustc` without Cargo, must resolve its heap imports in that
+build too. The safe helpers in `td-alloc/src/lib.rs` use only
+`collections::VecDeque`, `string::String` and `vec::Vec` from td-std.
+The engine provides those names with its `alloc as td_std` alias.
 
 A mounted file cannot carry `#![no_std]`, which only a crate root
 may, so a library other crates mount keeps its code in a file its

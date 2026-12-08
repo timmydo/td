@@ -5,6 +5,9 @@ version = 4
 [[package]]
 name = "td-alloc"
 version = "0.1.0"
+dependencies = [
+ "td-std",
+]
 
 [[package]]
 name = "td-alloc-std"
@@ -30,3 +33,7 @@ dependencies = [
  "td-fs",
  "td-pty",
 ]
+
+[[package]]
+name = "td-std"
+version = "0.1.0"

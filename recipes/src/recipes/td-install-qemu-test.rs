@@ -69,16 +69,16 @@ pub fn recipe() -> Recipe {
             {
                 for (name, source, output, externs) in [
                     (
-                        "td_alloc",
-                        "{src}/td-alloc/src/owned.rs",
-                        "{root}/libtd_alloc.rlib",
-                        &[][..],
-                    ),
-                    (
                         "td_std",
                         "{src}/td-std/src/lib.rs",
                         "{root}/libtd_std.rlib",
                         &[][..],
+                    ),
+                    (
+                        "td_alloc",
+                        "{src}/td-alloc/src/owned.rs",
+                        "{root}/libtd_alloc.rlib",
+                        &["--extern", "td_std={root}/libtd_std.rlib"][..],
                     ),
                     (
                         "td_json",

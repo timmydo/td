@@ -1,7 +1,7 @@
 use crate::raw::Shared;
 use crate::{Alloc, Reservations};
-use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use core::fmt;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BudgetError {
@@ -23,7 +23,7 @@ impl fmt::Display for BudgetError {
         })
     }
 }
-impl std::error::Error for BudgetError {}
+impl core::error::Error for BudgetError {}
 
 /// Shared budget identity. Every child and allocation keeps its ancestors alive.
 /// Counters charge requested layouts, including budget metadata, not RSS.
@@ -121,7 +121,7 @@ impl Budget {
     }
     /// Whether both handles name the same live budget, without allocating.
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.0.get(), other.0.get())
+        core::ptr::eq(self.0.get(), other.0.get())
     }
     pub fn limit(&self) -> usize {
         self.0.get().limit

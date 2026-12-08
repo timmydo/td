@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
-//! Fallible growth of std collections, with allocation-free errors.
+//! Fallible growth of heap collections, with allocation-free errors.
 //! Callers retain their own size/work limits. These helpers do not make
 //! allocations inside user callbacks, element destructors or Display fallible.
 
-use std::fmt;
+use core::fmt;
+use td_std::{collections::VecDeque, string::String, vec::Vec};
 
 /// Capacity overflow, allocator refusal, or caller reservation refusal.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -14,7 +15,7 @@ impl fmt::Display for Error {
         f.write_str("buffer allocation refused")
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// An operation's allowance of capacity-growing allocation attempts.
 pub struct Alloc(core::sync::atomic::AtomicUsize);
@@ -157,7 +158,7 @@ pub fn resize_in<T: Copy>(
 /// Append to the queue, consulting the caller only when it needs to grow.
 pub fn push_back<T>(
     admission: &(impl Reservations + ?Sized),
-    out: &mut std::collections::VecDeque<T>,
+    out: &mut VecDeque<T>,
     value: T,
 ) -> Result<(), Error> {
     if out.len() == out.capacity() {
@@ -209,7 +210,7 @@ impl fmt::Display for FormatError {
         })
     }
 }
-impl std::error::Error for FormatError {}
+impl core::error::Error for FormatError {}
 
 /// Format directly into a caller's UTF-8 scratch space. On failure the buffer
 /// can contain a prefix. Only a successful call returns usable text.
@@ -312,6 +313,7 @@ pub fn write_fmt_in(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+    use std::{format, vec};
 
     #[test]
     fn fixed_formatting_requires_a_complete_result_and_no_reservations() {

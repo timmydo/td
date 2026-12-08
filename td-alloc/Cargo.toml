@@ -7,8 +7,16 @@ description = "Fallible allocation helpers and caller-owned reservation allowanc
 
 [workspace]
 
+[dependencies]
+td-std = { path = "../td-std" }
+
 [lib]
 path = "src/owned.rs"
+
+[[example]]
+name = "no_std"
+path = "examples/no_std.rs"
+crate-type = ["rlib"]
 
 [package.metadata.td-gate]
 clippy-all-targets = true

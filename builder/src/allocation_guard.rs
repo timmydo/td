@@ -6,9 +6,7 @@ use std::path::Path;
 type Inventory = BTreeMap<(String, String), usize>;
 pub(crate) const INVENTORY: &str = "builder/allocation-debt.tsv";
 
-fn operations(source: &str) -> BTreeMap<String, usize> {
-    let code =
-        td_engine::embed_scan::blank_literals(&td_engine::embed_scan::production_code(source));
+fn tokens(code: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut word = String::new();
     for c in code.chars() {
@@ -26,6 +24,13 @@ fn operations(source: &str) -> BTreeMap<String, usize> {
     if !word.is_empty() {
         tokens.push(word);
     }
+    tokens
+}
+
+fn operations(source: &str) -> BTreeMap<String, usize> {
+    let code =
+        td_engine::embed_scan::blank_literals(&td_engine::embed_scan::production_code(source));
+    let tokens = tokens(&code);
     let mut counts = BTreeMap::new();
     for (i, token) in tokens.iter().enumerate() {
         let before = i
@@ -517,16 +522,37 @@ fn owned_source(name: &str, source: &str) -> Result<(), String> {
     let code =
         td_engine::embed_scan::blank_literals(&td_engine::embed_scan::production_code(source));
     let compact: String = code.split_whitespace().collect();
-    let unsafe_words = code
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .filter(|word| *word == "unsafe")
-        .count();
+    let tokens = tokens(&code);
+    let count = |word: &str| tokens.iter().filter(|token| *token == word).count();
+    // production_code strips test modules; the owned root also has one
+    // test-only extern item for those modules.
+    const TEST_STD: &[&str] = &[
+        "#", "[", "cfg", "(", "test", ")", "]", "extern", "crate", "std", ";",
+    ];
+    let test_std =
+        usize::from(name == "owned.rs" && tokens.windows(TEST_STD.len()).any(|w| w == TEST_STD));
+    let raw_alloc = usize::from(
+        name == "raw.rs"
+            && tokens
+                .split(|t| matches!(t.as_str(), ";" | "{" | "}" | "]"))
+                .any(|item| item == ["extern", "crate", "alloc"]),
+    );
+    if name == "lib.rs"
+        && !compact
+            .split_inclusive(']')
+            .take_while(|attr| attr.starts_with("#!["))
+            .any(|attr| attr == "#![forbid(unsafe_code)]")
+    {
+        return Err("td-alloc: mounted helpers must forbid unsafe code".into());
+    }
     let (words, blocks, allows) = if name == "raw.rs" {
         (9, 7, 9)
     } else {
         (0, 0, 0)
     };
-    if unsafe_words != words
+    if count("std") != test_std
+        || count("extern") != raw_alloc + test_std
+        || count("unsafe") != words
         || compact.matches("unsafe{").count() != blocks
         || compact.matches("allow(unsafe_code)").count() != allows
         || compact.contains("include!")
@@ -585,11 +611,26 @@ mod tests {
             "unsafe fn added() {}",
             "include!(\"other.rs\");",
             "#[allow(unsafe_code)] fn added() {}",
+            "#[cfg(windows)] extern crate std as platform;",
+            "extern crate alloc as heap;",
             "#[path=\"other.rs\"] mod x;",
             "#[global_allocator] static A: A = A;",
         ] {
             assert!(owned_source("budget.rs", source).is_err());
         }
+        assert!(owned_source("lib.rs", "#![deny(unsafe_code)]").is_err());
+        assert!(owned_source("lib.rs", "mod nested { #![forbid(unsafe_code)] }").is_err());
+        let root = include_str!("../../td-alloc/src/owned.rs");
+        owned_source("owned.rs", root).unwrap();
+        assert!(
+            owned_source("owned.rs", &root.replace("#[cfg(test)]", "#[cfg(windows)]")).is_err()
+        );
+        let raw = include_str!("../../td-alloc/src/raw.rs");
+        assert!(owned_source(
+            "raw.rs",
+            &raw.replace("extern crate alloc;", "pub(crate) extern crate alloc;")
+        )
+        .is_err());
         assert_eq!(
             operations("std::alloc::alloc(layout); alloc_zeroed(layout); realloc(p, l, n);")
                 .get("raw-allocator"),

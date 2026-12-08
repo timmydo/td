@@ -62,10 +62,11 @@ pub mod ipc_namespace;
 pub mod rust_dist;
 pub mod tar;
 pub mod tar_write;
-// `debian_root` parses recipes/src/debian-root.lock: td-recipe-eval lists
-// its pins, td-builder assembles and admits the root against it.
+
 #[path = "../../td-alloc/src/lib.rs"]
 pub mod allocation;
+// `debian_root` parses recipes/src/debian-root.lock: td-recipe-eval lists
+// its pins, td-builder assembles and admits the root against it.
 pub mod debian_root;
 pub mod dynamic_application;
 pub mod elf;
@@ -78,10 +79,9 @@ pub mod exit;
 pub mod fat;
 pub mod flathub_app;
 pub mod gpt;
-// td-inflate's gzip.rs names its heap types through td-std, whose `format`,
-// `string` and `vec` are alloc's own; this workspace takes no crate beyond
-// its own, so alloc stands in under that name. td-inflate's tests hold the
-// file to those three.
+// The mounted gzip decoder and allocation helpers use td-std's re-exports
+// of alloc's format, string, vec and collections::VecDeque. This workspace
+// supplies those names directly from alloc.
 extern crate alloc as td_std;
 #[path = "../../td-inflate/src/gzip.rs"]
 pub mod gzip;

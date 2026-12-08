@@ -377,7 +377,9 @@ const DQUOTE: u8 = 0x22;
 /// tree, so an entry cannot be quietly omitted.
 const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("td-audio/src", "recipes/src/recipes/td-audio.rs"),
+    ("td-std/src", "recipes/src/recipes/td-audio.rs"),
     ("td-authd/src", "recipes/src/recipes/td-authd.rs"),
+    ("td-std/src", "recipes/src/recipes/td-authd.rs"),
     ("td-boot/src", "recipes/src/recipes/td-boot.rs"),
     ("td-btrfs/src", "recipes/src/recipes/td-btrfs.rs"),
     ("td-busd/src", "recipes/src/recipes/td-busd.rs"),
@@ -396,6 +398,7 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
         "recipes/src/recipes/td-install-qemu-test.rs",
     ),
     ("td-jail/src", "recipes/src/recipes/td-jail.rs"),
+    ("td-std/src", "recipes/src/recipes/td-jail.rs"),
     ("td-kexec/src", "recipes/src/recipes/td-kexec.rs"),
     ("td-link/src", "recipes/src/recipes/td-link.rs"),
     ("td-login/src", "recipes/src/recipes/td-login.rs"),
@@ -437,6 +440,7 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("td-vm-guest/src", "recipes/src/recipes/td-vm-guest.rs"),
     ("td-update/src", "recipes/src/recipes/td-update.rs"),
     ("td-sh/src", "recipes/src/recipes/td-sh.rs"),
+    ("td-std/src", "recipes/src/recipes/td-sh.rs"),
     ("td-svc/src", "recipes/src/recipes/td-svc.rs"),
     ("td-txt/src", "recipes/src/recipes/td-txt.rs"),
     ("td-regex/src", "recipes/src/recipes/td-txt.rs"),
@@ -1682,6 +1686,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // td-test-compositor, the native harness, is a dev-dependency only, but
     // cargo reads it to resolve the lock, so the same recipes stage it.
     const SHARED_LIBRARIES: &[&str] = &[
+        "td-alloc/",
         "td-alloc-std/",
         "td-charset/",
         "td-civil/",
@@ -1695,12 +1700,20 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         "td-kv/",
         "td-regex/",
         "td-remote/",
+        "td-std/",
         "td-test-compositor/",
         "td-toml/",
         "td-url/",
     ];
     if SHARED_LIBRARIES.iter().any(|dir| p.starts_with(dir)) && !p.contains("..") {
         sel.add_preflight("cargo-test");
+        // td-net builds td-alloc and td-std through td-inflate using net/Cargo.lock.
+        if pattern_matches(
+            "td-alloc/src/*|td-alloc/Cargo.toml|td-alloc/build.rs|td-std/src/*|td-std/Cargo.toml|td-std/build.rs",
+            p,
+        ) {
+            sel.add_preflight("net-test");
+        }
         sel.add_target("check");
         sel.add_target("recipe-checks");
         return;
@@ -14141,16 +14154,28 @@ mod tests {
     /// `include_str!`. The include is a compile-time read of this repository
     /// and can be spelled over several lines, through `concat!`, or by a
     /// helper; the staged destination is the thing the scan goes on to look
-    /// for, so keying on it is what makes the two agree by construction.
+    /// for. A recipe can also stage the heap facade through shared helpers.
     #[test]
     fn every_recipe_that_stages_rust_sources_is_in_the_roster() {
-        let dir = repo_root().join("recipes/src/recipes");
+        let root = repo_root();
+        let dir = root.join("recipes/src/recipes");
         let mut recipes = Vec::new();
         collect_rs_recursive(&dir, &mut recipes);
+        recipes.sort_unstable();
         assert!(!recipes.is_empty(), "no recipes to scan");
         let mut checked = 0usize;
         for path in &recipes {
-            let text = strip_line_comments(&std::fs::read_to_string(path).unwrap());
+            let text =
+                td_engine::embed_scan::production_code(&std::fs::read_to_string(path).unwrap());
+            let rel = repo_relative(&root, path).unwrap();
+            let stages_facade = ["td-std/src/lib.rs", "direct_td_std(", "allocation_sources("]
+                .iter()
+                .any(|marker| text.contains(marker));
+            assert_eq!(
+                TARGET_STATIC_RECIPES.contains(&("td-std/src", rel.as_str())),
+                stages_facade,
+                "{rel}: the staged heap facade and its source-scan row must agree"
+            );
             let stages_rust = text.lines().any(|line| {
                 line.split("\"{src}/").skip(1).any(|rest| {
                     rest.split(DQUOTE as char)
@@ -14158,14 +14183,9 @@ mod tests {
                         .is_some_and(|p| p.ends_with(".rs"))
                 })
             });
-            if !stages_rust {
+            if !stages_rust && !stages_facade {
                 continue;
             }
-            let rel = path
-                .strip_prefix(repo_root())
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
             assert!(
                 TARGET_STATIC_RECIPES.iter().any(|(_, r)| *r == rel),
                 "{rel} stages Rust sources but is not in TARGET_STATIC_RECIPES, \
@@ -14184,6 +14204,61 @@ mod tests {
             distinct.len(),
             "the roster and the recipes that stage Rust sources are different sizes"
         );
+    }
+
+    #[test]
+    fn heap_facade_edits_reach_the_mounted_helpers_and_recipe_checks() {
+        let root = repo_root();
+        if discover_gate_crates(&root).is_err() {
+            eprintln!("SKIP: no roster crates (builder-only sandbox)");
+            return;
+        }
+        let output = path_output(&root, "td-std/src/lib.rs");
+        for dependent in ["td-audio", "td-authd", "td-jail", "td-sh"] {
+            assert!(
+                output.contains(&format!("--manifest-path {dependent}/Cargo.toml")),
+                "{output}"
+            );
+        }
+        assert!(
+            output.contains("recipe-checks scope: td-std/src/lib.rs "),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn net_preflight_follows_its_heap_dependencies() {
+        let root = repo_root();
+        for (path, required) in [
+            ("td-alloc/src/raw.rs", true),
+            ("td-std/src/lib.rs", true),
+            ("td-alloc/Cargo.toml", true),
+            ("td-std/Cargo.toml", true),
+            ("td-alloc/Cargo.lock", false),
+            ("td-alloc/examples/no_std.rs", false),
+            ("td-alloc/tests/budgets.rs", false),
+            ("td-std/Cargo.lock", false),
+            ("td-alloc-std/src/hash_map.rs", false),
+        ] {
+            let output = path_output(&root, path);
+            let goals = output
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("td-builder check "))
+                .unwrap();
+            assert!(
+                goals
+                    .split_ascii_whitespace()
+                    .any(|goal| goal == "recipe-checks"),
+                "{path}: {output}"
+            );
+            assert_eq!(
+                output.contains("gate-crates net-test"),
+                required,
+                "{path}: {output}"
+            );
+        }
+        let outside = path_output(&root, "td-alloc/src/../../unmapped.txt");
+        assert!(!outside.contains("gate-crates net-test"), "{outside}");
     }
 
     // DURABLE renderer guard (replaces the now-deleted shell differential — the

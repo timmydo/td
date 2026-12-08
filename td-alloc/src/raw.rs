@@ -1,8 +1,12 @@
 //! The allocation boundary recorded in UNSAFE.md. No public raw pointers.
+extern crate alloc;
+
+use self::alloc::alloc::{alloc, dealloc, realloc};
 use crate::{BudgetError, Reservations};
-use std::alloc::{alloc, dealloc, realloc, Layout};
-use std::ptr::NonNull;
-use std::sync::atomic::{fence, AtomicUsize, Ordering};
+use core::alloc::Layout;
+use core::ptr::NonNull;
+use core::sync::atomic::{fence, AtomicUsize, Ordering};
+use td_std::{string::String, vec::Vec};
 
 /// Exact requested layout, with zero initialized elements. Vec owns destruction.
 #[allow(unsafe_code)]
@@ -52,7 +56,7 @@ pub(super) fn grow_vector<T>(
         let pointer =
             NonNull::new(realloc(values.as_mut_ptr().cast(), old, next.size()).cast::<T>())
                 .ok_or(BudgetError::Allocation)?;
-        std::ptr::write(values, Vec::from_raw_parts(pointer.as_ptr(), len, capacity));
+        core::ptr::write(values, Vec::from_raw_parts(pointer.as_ptr(), len, capacity));
     }
     Ok(())
 }
@@ -99,7 +103,7 @@ impl<const N: usize> SmallText<N> {
         // ASCII folding preserves UTF-8, and Copy preserves the representation.
         // No mutable bytes or unchecked constructor escape. The view borrows
         // self, excluding mutation for its entire lifetime.
-        unsafe { std::str::from_utf8_unchecked(self.as_bytes()) }
+        unsafe { core::str::from_utf8_unchecked(self.as_bytes()) }
     }
     #[inline]
     pub fn try_push_str(&mut self, value: &str) -> Result<(), BudgetError> {
@@ -141,7 +145,7 @@ unsafe impl<T: Send + Sync> Sync for Shared<T> {}
 
 impl<T> Shared<T> {
     pub(super) const fn bytes() -> usize {
-        std::mem::size_of::<Inner<T>>()
+        core::mem::size_of::<Inner<T>>()
     }
 
     #[allow(unsafe_code)]
@@ -210,7 +214,7 @@ impl<T> Drop for Shared<T> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    thread_local! {
+    std::thread_local! {
         pub(super) static DEALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
