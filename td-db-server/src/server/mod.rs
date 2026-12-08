@@ -1107,13 +1107,13 @@ mod tests {
     fn slot_tables_share_the_connections_reservation_budget() {
         let cfg = Config::parse("connections 2\nrole app group 1\n").unwrap();
         let b = Budget::with_reservation_limit(16 << 20, usize::MAX).unwrap();
-        td_alloc::with_reservation_limit(0, || {
+        {
             let (conns, mail, obs) = hub_parts(&cfg, &b).unwrap();
             assert_eq!(
                 (conns.len(), mail.len(), obs.len()),
                 (cfg.slots(), cfg.slots(), cfg.slots())
             );
-        });
+        }
         assert_eq!(b.used(), Budget::metadata_bytes());
         // Three tables, four buffers per connection and a source per admin.
         let needed = 3 + 4 * cfg.slots() + ADMIN_SLOTS as usize;
@@ -1127,14 +1127,12 @@ mod tests {
     #[test]
     fn queue_and_socket_handoffs_spend_one_attempt_per_backing() {
         let b = Budget::with_reservation_limit(16 << 20, 2).unwrap();
-        td_alloc::with_reservation_limit(0, || {
-            Queue::new(&b, 8).unwrap();
-            Handoff::new(&b, 8).unwrap();
-            assert!(Handoff::new(&b, 2).is_err());
-            assert!(Queue::new(&b, 8).is_err());
-            Queue::new(&b, 0).unwrap();
-            Handoff::new(&b, 0).unwrap();
-        });
+        Queue::new(&b, 8).unwrap();
+        Handoff::new(&b, 8).unwrap();
+        assert!(Handoff::new(&b, 2).is_err());
+        assert!(Queue::new(&b, 8).is_err());
+        Queue::new(&b, 0).unwrap();
+        Handoff::new(&b, 0).unwrap();
     }
 
     /// `h` as a gate's `held`, the roles past it none.

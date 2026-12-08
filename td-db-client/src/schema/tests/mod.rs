@@ -1174,10 +1174,10 @@ fn seeded_mutations_never_panic_and_work_is_linear() {
         let input = mutate(&mut rng, MTA.as_bytes());
         let admitted = rng.below(40);
         let b = limited_budget(admitted);
-        let alloc = td_alloc::with_reservation_limit(0, || {
+        let alloc = {
             probe_in(&input, &b);
             Schema::parse(&input, &b).err().map(|e| e.kind)
-        });
+        };
         assert_eq!(b.used(), Budget::metadata_bytes());
         refused_alloc += usize::from(alloc == Some(ErrorKind::Alloc));
     }
@@ -1211,7 +1211,7 @@ fn parsing_allocates_only_at_setup() {
         let mut admitted = 0;
         loop {
             let b = limited_budget(admitted);
-            match td_alloc::with_reservation_limit(0, || Schema::parse(src.as_bytes(), &b)) {
+            match Schema::parse(src.as_bytes(), &b) {
                 Ok(_) => break,
                 Err(e) => {
                     assert_eq!(e.kind, ErrorKind::Alloc);
@@ -1230,9 +1230,7 @@ fn parsing_allocates_only_at_setup() {
             td_alloc::Reservations::admit_allocation(&b),
             Err(td_alloc::Error)
         );
-        let (r, _) = td_alloc::with_reservation_limit(0, || {
-            parse_into(src.as_bytes(), &mut a, &mut pending)
-        });
+        let (r, _) = parse_into(src.as_bytes(), &mut a, &mut pending);
         assert!(r.is_ok());
         drop((a, pending));
         assert_eq!(b.used(), Budget::metadata_bytes());

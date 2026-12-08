@@ -119,17 +119,15 @@ fn session_allocation_covers_greeting_and_accepted_envelope() {
             assert_eq!(session.envelope().unwrap().recipients.len(), 2);
             Ok(())
         };
-        td_alloc::with_reservation_limit(0, || {
-            for limit in 0..7 {
-                assert_eq!(
-                    exchange(&td_alloc::Alloc::new(limit)),
-                    Err(Error::Capacity),
-                    "{limit}"
-                );
-            }
-            exchange(&td_alloc::Alloc::new(7)).unwrap();
-            exchange(&ALLOCATION).unwrap();
-        });
+        for limit in 0..7 {
+            assert_eq!(
+                exchange(&td_alloc::Alloc::new(limit)),
+                Err(Error::Capacity),
+                "{limit}"
+            );
+        }
+        exchange(&td_alloc::Alloc::new(7)).unwrap();
+        exchange(&ALLOCATION).unwrap();
     });
 }
 

@@ -1674,7 +1674,7 @@ mod tests {
             for _ in 0..2 {
                 client.stream.input.extend_from_slice(&large);
                 client.stream.input.extend(notify("relay", ""));
-                let got = td_alloc::with_reservation_limit(0, || client.wait(later()));
+                let got = client.wait(later());
                 if attempts == 0 {
                     assert_eq!(got, Err(Error::Allocation));
                     assert!(client.is_broken());
@@ -1731,16 +1731,11 @@ mod tests {
         for allowed in 0..32 {
             // The provided buffer fits login and the short retry; the
             // parameter and retained rows require fresh reservations.
-            let mut client = td_alloc::with_reservation_limit(0, || {
-                connect_with(handshake(), options(vec![0xaa; 256], allowed))
-            })
-            .unwrap();
+            let mut client = connect_with(handshake(), options(vec![0xaa; 256], allowed)).unwrap();
             client.set_limits(limits()).unwrap();
             client.stream.input.extend(answer.concat());
             client.stream.written.clear();
-            let got = td_alloc::with_reservation_limit(0, || {
-                client.query("SELECT $1", &[&parameter], later())
-            });
+            let got = client.query("SELECT $1", &[&parameter], later());
             match got {
                 Ok(rows) => {
                     assert_eq!(rows.len(), 1);
@@ -1756,10 +1751,7 @@ mod tests {
             // Refused before writing: usable and silent. After: broken.
             assert_eq!(client.is_broken(), !client.stream.written.is_empty());
             if !client.is_broken() {
-                assert_eq!(
-                    td_alloc::with_reservation_limit(0, || client.execute("SELECT", &[], later())),
-                    Ok(1)
-                );
+                assert_eq!(client.execute("SELECT", &[], later()), Ok(1));
             }
         }
         panic!("no allowance completed the query");
@@ -1845,10 +1837,7 @@ mod tests {
             client.stream.input.extend(notify("idle", "two"));
             client.stream.stall = true;
             let until = Instant::now() + Duration::from_millis(20);
-            assert_eq!(
-                td_alloc::with_reservation_limit(0, || client.wait(until)),
-                Ok(())
-            );
+            assert_eq!(client.wait(until), Ok(()));
             let idle = client.take_notification();
             assert_eq!(
                 idle.as_ref().map(Notification::payload),

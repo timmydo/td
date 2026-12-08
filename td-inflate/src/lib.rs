@@ -135,7 +135,7 @@ mod streaming {
         let wrapping = wrapping();
         let (whole, _) =
             decompress_raw_prefix(&allocation::Alloc::UNLIMITED, &wrapping, 1 << 20).unwrap();
-        allocation::with_reservation_limit(0, || {
+        (|| {
             let mut refused = 0;
             for attempts in 0..64 {
                 let mut window = vec![0u8; WINDOW_BYTES];
@@ -161,7 +161,7 @@ mod streaming {
                 }
             }
             panic!("the stream was never admitted");
-        });
+        })();
     }
 
     /// A sink's refusal in the middle of a copy stops the stream with it,

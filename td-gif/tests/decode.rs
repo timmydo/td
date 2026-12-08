@@ -11,16 +11,14 @@ fn decode(bytes: &[u8]) -> Result<Rgba8, Error> {
 fn canvas_uses_one_caller_reservation() {
     let bytes = include_bytes!("fixtures/transparent.gif");
     let expected = decode(bytes).unwrap();
-    td_alloc::with_reservation_limit(0, || {
-        assert_eq!(
-            td_gif::decode(&td_alloc::Alloc::new(0), bytes),
-            Err(Error::Allocation)
-        );
-        assert_eq!(
-            td_gif::decode(&td_alloc::Alloc::new(1), bytes).unwrap(),
-            expected
-        );
-    });
+    assert_eq!(
+        td_gif::decode(&td_alloc::Alloc::new(0), bytes),
+        Err(Error::Allocation)
+    );
+    assert_eq!(
+        td_gif::decode(&td_alloc::Alloc::new(1), bytes).unwrap(),
+        expected
+    );
 }
 
 fn screen(w: u16, h: u16) -> Vec<u8> {

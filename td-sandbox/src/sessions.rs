@@ -183,7 +183,7 @@ mod tests {
         let first = open()?;
         let second = open()?;
         let a = Session::register(&first)?;
-        let b = td_alloc::with_reservation_limit(0, || Session::register(&second))?;
+        let b = Session::register(&second)?;
         let admission = td_alloc::Alloc::UNLIMITED;
         let a_id = format!("{:016x}", a.id);
         let b_id = format!("{:016x}", b.id);
@@ -211,14 +211,11 @@ mod tests {
         assert_eq!(b.marker.metadata()?.nlink(), 1);
         assert!(removal(&UNLIMITED, &profiles, "tools").is_err());
         assert!(Profile::open(&profiles, "tools", Access::Change).is_err());
-        td_alloc::with_reservation_limit(0, || registry.stop(&admission, "tools", Some(&a_id)))?;
+        registry.stop(&admission, "tools", Some(&a_id))?;
         assert_eq!(a.marker.metadata()?.nlink(), 0);
         assert_eq!(b.marker.metadata()?.nlink(), 1);
         assert!(registry.stop(&admission, "tools", Some(&a_id)).is_err());
-        assert_eq!(
-            td_alloc::with_reservation_limit(0, || registry.active(&admission))?,
-            [b.id]
-        );
+        assert_eq!(registry.active(&admission)?, [b.id]);
         drop(registry);
         drop(a);
         drop(first);
@@ -238,7 +235,7 @@ mod tests {
         let c = Session::register(&second)?;
         assert!(!stale.exists());
         let id = c.id;
-        td_alloc::with_reservation_limit(0, || drop(c));
+        drop(c);
         assert!(!dir.join(format!("session-{id:016x}")).exists());
         drop(second);
         removal(&UNLIMITED, &profiles, "tools")?

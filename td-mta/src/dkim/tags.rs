@@ -426,10 +426,7 @@ mod tests {
         .join(".");
         for (local, expected) in [(64, Ok(true)), (65, Err(Error::Invalid))] {
             let identity = format!("{}=40{host}", "x".repeat(local));
-            assert_eq!(
-                td_alloc::with_reservation_limit(0, || identity_exact(Some(&identity), &host)),
-                expected
-            );
+            assert_eq!(identity_exact(Some(&identity), &host), expected);
         }
         let too_long = format!("{}@x.test", "x".repeat(65));
         assert_eq!(

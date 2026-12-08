@@ -324,7 +324,7 @@ pub(crate) mod tests {
                 act: |_| Answer(103),
                 gate: None,
             };
-            let pending = td_alloc::with_reservation_limit(0, || ask_on(&worker, probe, Job::Test));
+            let pending = ask_on(&worker, probe, Job::Test);
             assert_eq!(pending.is_some(), attempts == 2);
             if let Some(pending) = pending {
                 pending.wait_ready();

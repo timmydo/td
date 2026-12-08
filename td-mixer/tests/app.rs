@@ -114,7 +114,7 @@ fn a_refused_step_still_paints_the_current_level_and_status() {
     let mut app = App::with_admission(td_alloc::Alloc::new(0), surface());
     answer(&mut app, snapshot(45, 30), 0);
     key(&mut app, "Right");
-    td_alloc::with_reservation_limit(0, || {
+    {
         let shown = text(&app);
         assert!(
             shown.contains("45%") && shown.contains("out of memory"),
@@ -125,7 +125,7 @@ fn a_refused_step_still_paints_the_current_level_and_status() {
             "{shown}"
         );
         assert!(app.key_list().is_empty());
-    });
+    }
     assert!(!app.pending());
 }
 
@@ -194,64 +194,62 @@ fn a_muted_step_and_its_worker_acknowledgements_survive_refusal() {
             Ok(())
         }
     }
-    td_alloc::with_reservation_limit(0, || {
-        for attempts in 0..=3 {
-            let mut app = App::with_admission(Gate(std::cell::Cell::new(1)), surface());
-            let mut original = snapshot(45, 30);
-            original.apps[0].level.muted = true;
-            app.reply(Reply::Snapshot {
-                snapshot: original.clone(),
-                answered: 0,
-            });
-            app.input(Input::Key {
-                chord: "End",
-                repeat: false,
-            });
-            assert_eq!(app.focus(), &Key::App("Firefox".into()));
-            app.admission().0.set(attempts);
-            app.input(Input::Key {
-                chord: "Right",
-                repeat: false,
-            });
-            if attempts < 3 {
-                assert_eq!(app.snapshot(), &original);
-                assert!(!app.pending());
-                assert_eq!(app.message(), "out of memory");
-                continue;
-            }
-            assert_eq!(app.snapshot().apps[0].level, level(35, false));
-            let mut sent = Vec::new();
-            app.admission().0.set(2);
-            app.flush(|job| {
-                sent.push(job);
-                Ok::<_, ()>(None)
-            })
-            .unwrap();
-            assert_eq!(sent, [Job::Level(Target::App("Firefox".into()), 35)]);
-            original.apps[0].level.percent = 35;
-            app.reply(Reply::Snapshot {
-                snapshot: original.clone(),
-                answered: 1,
-            });
-            assert_eq!(app.snapshot().apps[0].level, level(35, false));
-            assert!(app.pending());
-            app.admission().0.set(1);
-            app.flush(|job| Ok::<_, ()>(Some(job))).unwrap();
-            app.admission().0.set(1);
-            app.flush(|job| {
-                sent.push(job);
-                Ok::<_, ()>(None)
-            })
-            .unwrap();
-            assert_eq!(sent[1], Job::Mute(Target::App("Firefox".into()), false));
-            original.apps[0].level.muted = false;
-            app.reply(Reply::Snapshot {
-                snapshot: original,
-                answered: 1,
-            });
+    for attempts in 0..=3 {
+        let mut app = App::with_admission(Gate(std::cell::Cell::new(1)), surface());
+        let mut original = snapshot(45, 30);
+        original.apps[0].level.muted = true;
+        app.reply(Reply::Snapshot {
+            snapshot: original.clone(),
+            answered: 0,
+        });
+        app.input(Input::Key {
+            chord: "End",
+            repeat: false,
+        });
+        assert_eq!(app.focus(), &Key::App("Firefox".into()));
+        app.admission().0.set(attempts);
+        app.input(Input::Key {
+            chord: "Right",
+            repeat: false,
+        });
+        if attempts < 3 {
+            assert_eq!(app.snapshot(), &original);
             assert!(!app.pending());
+            assert_eq!(app.message(), "out of memory");
+            continue;
         }
-    });
+        assert_eq!(app.snapshot().apps[0].level, level(35, false));
+        let mut sent = Vec::new();
+        app.admission().0.set(2);
+        app.flush(|job| {
+            sent.push(job);
+            Ok::<_, ()>(None)
+        })
+        .unwrap();
+        assert_eq!(sent, [Job::Level(Target::App("Firefox".into()), 35)]);
+        original.apps[0].level.percent = 35;
+        app.reply(Reply::Snapshot {
+            snapshot: original.clone(),
+            answered: 1,
+        });
+        assert_eq!(app.snapshot().apps[0].level, level(35, false));
+        assert!(app.pending());
+        app.admission().0.set(1);
+        app.flush(|job| Ok::<_, ()>(Some(job))).unwrap();
+        app.admission().0.set(1);
+        app.flush(|job| {
+            sent.push(job);
+            Ok::<_, ()>(None)
+        })
+        .unwrap();
+        assert_eq!(sent[1], Job::Mute(Target::App("Firefox".into()), false));
+        original.apps[0].level.muted = false;
+        app.reply(Reply::Snapshot {
+            snapshot: original,
+            answered: 1,
+        });
+        assert!(!app.pending());
+    }
 }
 
 #[test]
@@ -438,11 +436,9 @@ fn an_older_answer_does_not_undo_a_newer_action() {
 #[test]
 fn a_refusal_and_an_absent_daemon_are_said_and_cleared() {
     let mut app = live(45, 30);
-    td_alloc::with_reservation_limit(0, || {
-        app.reply(Reply::Refused(
-            String::from("Refused switching output: that output would not open").into(),
-        ));
-    });
+    app.reply(Reply::Refused(
+        String::from("Refused switching output: that output would not open").into(),
+    ));
     assert!(text(&app).contains("would not open"));
     answer(&mut app, snapshot(45, 30), 0);
     assert!(

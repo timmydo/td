@@ -2964,7 +2964,7 @@ pub(crate) mod tests {
         let renderer = Renderer::start(None).unwrap();
         let fixture = renderer.budget();
         let slots = Slots::new(fixture).unwrap();
-        for (attempts, ambient, name) in [(1, 0, Some("td-web picture")), (0, usize::MAX, None)] {
+        for (attempts, name) in [(1, Some("td-web picture")), (0, None)] {
             let inbox = BudgetShared::new(fixture, empty_inbox()).unwrap();
             let asked = Asked {
                 owed: Owed {
@@ -2982,9 +2982,7 @@ pub(crate) mod tests {
                 renderer: renderer.try_clone().unwrap(),
             };
             let worker = fetch::tests::observe_worker(404, |fetcher| {
-                td_alloc::with_reservation_limit(ambient, || {
-                    spawn(fetcher, asked, slots.take_within(1).unwrap()).unwrap();
-                });
+                spawn(fetcher, asked, slots.take_within(1).unwrap()).unwrap();
             });
             assert_eq!(worker.name(), name);
             assert_eq!(slots.out(), 0);

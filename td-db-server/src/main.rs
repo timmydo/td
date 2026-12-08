@@ -1002,11 +1002,8 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         for attempts in 0..=2 {
             std::thread::scope(|scope| {
-                let client = scope.spawn(|| {
-                    td_alloc::with_reservation_limit(0, || {
-                        admin(&td_alloc::Alloc::new(attempts), "prepare", &flags)
-                    })
-                });
+                let client =
+                    scope.spawn(|| admin(&td_alloc::Alloc::new(attempts), "prepare", &flags));
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
                 let connected = loop {
                     match listener.accept() {
@@ -1115,10 +1112,7 @@ mod tests {
                 replies: Cursor::new(replies),
                 wire: Vec::new(),
             };
-            let reply = td_alloc::with_reservation_limit(0, || {
-                prepare(&mut peer, &source, &mut buf, &mut |_| {})
-            })
-            .unwrap();
+            let reply = prepare(&mut peer, &source, &mut buf, &mut |_| {}).unwrap();
             assert_eq!(reply, Reply::Status(status.len()));
             assert_eq!(&buf[..status.len()], status);
             let mut wire = peer.wire.as_slice();

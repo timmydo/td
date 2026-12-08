@@ -19,7 +19,7 @@ mod tests {
         let none: &dyn Reservations = &Alloc::new(0);
         assert_eq!(reserve(none, &mut map, 0), Ok(()));
         assert_eq!(insert(none, &mut map, 0, 0), Err(Error));
-        td_alloc::with_reservation_limit(0, || insert(&one, &mut map, 0, 1)).unwrap();
+        insert(&one, &mut map, 0, 1).unwrap();
         assert_eq!(insert(none, &mut map, 0, 2), Ok(Some(1)));
         for key in 1..map.capacity() {
             assert_eq!(insert(none, &mut map, key, 1), Ok(None));

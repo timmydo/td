@@ -330,7 +330,7 @@ mod tests {
                 "/gnu/store/package-postgresql-17/share",
             ),
         ] {
-            let dirs = allocation::with_reservation_limit(0, || {
+            let dirs = {
                 for attempts in 0..2 {
                     assert_eq!(
                         package_dirs(&allocation::Alloc::new(attempts), Path::new(bin))
@@ -339,7 +339,7 @@ mod tests {
                     );
                 }
                 package_dirs(&allocation::Alloc::new(2), Path::new(bin)).unwrap()
-            });
+            };
             assert_eq!(
                 (dirs.0.as_path(), dirs.1.as_path()),
                 (Path::new(lib), Path::new(share))

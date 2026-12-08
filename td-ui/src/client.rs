@@ -2328,9 +2328,7 @@ mod tests {
         let error = write_pixels(&file, &[0; 32], 0, "write Wayland frame").unwrap_err();
         let mut storage = [0; 256];
         let mut sink = std::io::Cursor::new(storage.as_mut_slice());
-        td_alloc::with_reservation_limit(0, || {
-            write!(sink, "{}", error.describe(std::path::Path::new("/frames"))).unwrap()
-        });
+        write!(sink, "{}", error.describe(std::path::Path::new("/frames"))).unwrap();
         let len = sink.position() as usize;
         let text = std::str::from_utf8(&storage[..len]).unwrap();
         assert!(text.contains("write Wayland frame (32 bytes) in /frames"));
@@ -2340,15 +2338,13 @@ mod tests {
     #[test]
     fn pool_error_text_spends_only_the_callers_allowance() {
         let directory = std::path::Path::new("/dev/null");
-        let expected =
-            td_alloc::with_reservation_limit(0, || backing_file(directory, 16)).unwrap_err();
+        let expected = backing_file(directory, 16).unwrap_err();
         let (stream, _peer) = UnixStream::pair().unwrap();
         let mut ordinary = Client::<Never>::new(stream, directory.to_owned()).unwrap();
         ordinary.xrgb = true;
         ordinary.configured = true;
         assert_eq!(
-            td_alloc::with_reservation_limit(0, || ordinary.present(2, 2, &mut |_| Ok(())))
-                .unwrap_err(),
+            ordinary.present(2, 2, &mut |_| Ok(())).unwrap_err(),
             expected
         );
         assert!(expected.contains("create Wayland pool (16 bytes) in /dev/null"));
@@ -2363,13 +2359,10 @@ mod tests {
             .unwrap();
             client.xrgb = true;
             client.configured = true;
-            let message =
-                td_alloc::with_reservation_limit(0, || client.present(2, 2, &mut |_| Ok(())))
-                    .unwrap_err();
-            let direct = td_alloc::with_reservation_limit(0, || {
+            let message = client.present(2, 2, &mut |_| Ok(())).unwrap_err();
+            let direct =
                 crate::wayland::backing_file_in(&td_alloc::Alloc::new(attempts), directory, 16)
-            })
-            .unwrap_err();
+                    .unwrap_err();
             assert_eq!(direct, message);
             assert!(client.buffers.is_empty());
             assert!(client.presented.is_none());
@@ -2402,7 +2395,7 @@ mod tests {
             client.pointer = Some(client.allocate_kind(Kind::Pointer).unwrap());
             client.enter = Some(1);
             client.argb = true;
-            td_alloc::with_reservation_limit(0, || {
+            {
                 let cursor = client.show_cursor().unwrap_err();
                 assert_eq!(cursor.contains("create Wayland pool"), attempts > 0);
                 let buffer = &mut client.buffers[0];
@@ -2427,7 +2420,7 @@ mod tests {
                 client.close();
                 assert!(client.buffers[0].scrub);
                 assert!(td_alloc::Reservations::admit_allocation(&client.pool_diagnostics).is_ok());
-            });
+            }
         }
     }
 
@@ -2436,7 +2429,7 @@ mod tests {
         let path = std::path::Path::new("/dev/null");
         for attempts in [0, 32] {
             let admission = td_alloc::Alloc::new(attempts);
-            td_alloc::with_reservation_limit(0, || {
+            {
                 let unlink = PoolError::Unlink(
                     path.to_owned(),
                     File::open(path).unwrap(),
@@ -2453,7 +2446,7 @@ mod tests {
                         "counter exhausted"
                     }
                 );
-            });
+            }
         }
     }
 
@@ -2481,12 +2474,12 @@ mod tests {
             .unwrap();
         let file = std::mem::replace(&mut client.buffers[0].file, full);
         client.pool_diagnostics = td_alloc::Alloc::new(1);
-        assert!(!td_alloc::with_reservation_limit(0, || {
+        assert!(!{
             client.present(2, 2, &mut |p| {
                 p.fill(2);
                 Ok(())
             })
-        })
+        }
         .unwrap());
         assert!(td_alloc::Reservations::admit_allocation(&client.pool_diagnostics).is_ok());
         assert_eq!(client.presented(), original);

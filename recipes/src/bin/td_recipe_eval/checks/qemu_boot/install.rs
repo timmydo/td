@@ -2749,7 +2749,7 @@ mod tests {
 
     #[test]
     fn selector_archive_uses_only_its_supplied_storage() {
-        use td_engine::allocation::{with_reservation_limit, Alloc};
+        use td_engine::allocation::Alloc;
         let common = [("bin/td-init".into(), 0o755, vec![10, 11])];
         let extra = [("etc/share/env".into(), 0o644, vec![12])];
         let files = [("etc/share/key".into(), 0o600, vec![13])];
@@ -2780,22 +2780,20 @@ mod tests {
             ]);
             let mut expected = b"abc\0".to_vec();
             expected.extend(td_engine::cpio::build(&entries).unwrap());
-            with_reservation_limit(0, || {
-                for attempts in 0..=3 {
-                    let result = initramfs(
-                        &Alloc::new(attempts),
-                        b"abc",
-                        &common,
-                        phase,
-                        extra.iter().chain(&files),
-                    );
-                    if attempts == 3 {
-                        assert_eq!(result.unwrap(), expected);
-                    } else {
-                        assert_eq!(result, Err(String::new()));
-                    }
+            for attempts in 0..=3 {
+                let result = initramfs(
+                    &Alloc::new(attempts),
+                    b"abc",
+                    &common,
+                    phase,
+                    extra.iter().chain(&files),
+                );
+                if attempts == 3 {
+                    assert_eq!(result.unwrap(), expected);
+                } else {
+                    assert_eq!(result, Err(String::new()));
                 }
-            });
+            }
         }
     }
 

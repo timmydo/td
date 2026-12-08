@@ -710,11 +710,24 @@ impl<S: Storage> Cache<S> {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::layout::{Header, BLOCK64};
     use crate::sim::{Rng, SimStorage};
     use std::collections::HashMap;
+
+    pub(crate) fn setup_budget() -> td_alloc::Budget {
+        td_alloc::Budget::with_reservation_limit(usize::MAX, 2048).unwrap()
+    }
+
+    pub(crate) fn exhaust_setup(memory: &td_alloc::Budget) {
+        for _ in 0..2048 {
+            if td_alloc::Reservations::admit_allocation(memory).is_err() {
+                return;
+            }
+        }
+        assert!(td_alloc::Reservations::admit_allocation(memory).is_err());
+    }
 
     fn storage(blocks: u64) -> SimStorage {
         SimStorage::new(blocks * BLOCK64, blocks * BLOCK64, 9).unwrap()
@@ -744,7 +757,7 @@ mod tests {
             blob_max: 1 << 20,
             ..DbConfig::default()
         };
-        let admitted = td_alloc::with_reservation_limit(0, || {
+        let admitted = (|| {
             for attempts in 0..256 {
                 let budget =
                     td_alloc::Budget::with_reservation_limit(usize::MAX, attempts).unwrap();
@@ -766,7 +779,7 @@ mod tests {
                 reached[phase] = true;
             }
             false
-        });
+        })();
         assert!(admitted, "startup never admitted");
         let budget = td_alloc::Budget::with_reservation_limit(usize::MAX, 256).unwrap();
         let cache = Cache::with_frames(&budget, &disk, 4).unwrap();

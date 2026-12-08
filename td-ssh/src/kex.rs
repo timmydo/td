@@ -940,17 +940,15 @@ mod tests {
         let mut kex = Kex::new(Role::Client, "client", "server", vec![]);
         let reversed = [HYBRID, HOST_KEY_ALGORITHM];
         let zero = td_alloc::Alloc::new(0);
-        td_alloc::with_reservation_limit(0, || {
-            kex.set_host_algorithms(&zero, ALGORITHMS).unwrap();
-            kex.set_host_algorithms(&zero, &[ED448]).unwrap();
-            assert!(
-                matches!(kex.set_host_algorithms(&zero, &reversed), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory)
-            );
-            assert_eq!(kex.host_algorithms.as_ref(), &[ED448]);
-            kex.set_host_algorithms(&td_alloc::Alloc::new(1), &reversed)
-                .unwrap();
-            assert_eq!(kex.host_algorithms.as_ref(), reversed);
-        });
+        kex.set_host_algorithms(&zero, ALGORITHMS).unwrap();
+        kex.set_host_algorithms(&zero, &[ED448]).unwrap();
+        assert!(
+            matches!(kex.set_host_algorithms(&zero, &reversed), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory)
+        );
+        assert_eq!(kex.host_algorithms.as_ref(), &[ED448]);
+        kex.set_host_algorithms(&td_alloc::Alloc::new(1), &reversed)
+            .unwrap();
+        assert_eq!(kex.host_algorithms.as_ref(), reversed);
     }
 
     struct TestEnv {
@@ -1164,47 +1162,43 @@ mod tests {
     #[test]
     fn sntrup_ephemeral_charges_both_buffers_to_the_exchange() {
         let mut env = TestEnv::new();
-        td_alloc::with_reservation_limit(0, || {
-            for limit in 0..2 {
-                env.admission = td_alloc::Alloc::new(limit);
-                assert!(
-                    matches!(make_ephemeral(KEX_SNTRUP, &mut env), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory)
-                );
-            }
-            env.admission = td_alloc::Alloc::new(2);
-            assert!(matches!(
-                make_ephemeral(KEX_SNTRUP, &mut env).unwrap(),
-                Ephemeral::Hybrid { .. }
-            ));
-        });
+        for limit in 0..2 {
+            env.admission = td_alloc::Alloc::new(limit);
+            assert!(
+                matches!(make_ephemeral(KEX_SNTRUP, &mut env), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory)
+            );
+        }
+        env.admission = td_alloc::Alloc::new(2);
+        assert!(matches!(
+            make_ephemeral(KEX_SNTRUP, &mut env).unwrap(),
+            Ephemeral::Hybrid { .. }
+        ));
     }
 
     #[test]
     fn hybrid_agreement_uses_the_exchange_allowance_on_both_sides() {
-        td_alloc::with_reservation_limit(0, || {
-            for (algorithm, needed) in [(KEX_SNTRUP, 2), (KEX_MLKEM, 1)] {
-                let mut env = TestEnv::new();
-                let ephemeral = make_ephemeral(algorithm, &mut env).unwrap();
-                let public: &[u8] = match &ephemeral {
-                    Ephemeral::Hybrid { public, .. } => public,
-                    Ephemeral::Curve { public, .. } => public,
-                };
-                for limit in 0..needed {
-                    env.admission = td_alloc::Alloc::new(limit);
-                    assert!(
-                        matches!(server_agree(algorithm, public, &mut env), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory)
-                    );
-                }
-                env.admission = td_alloc::Alloc::new(needed);
-                let (reply, shared) = server_agree(algorithm, public, &mut env).unwrap();
+        for (algorithm, needed) in [(KEX_SNTRUP, 2), (KEX_MLKEM, 1)] {
+            let mut env = TestEnv::new();
+            let ephemeral = make_ephemeral(algorithm, &mut env).unwrap();
+            let public: &[u8] = match &ephemeral {
+                Ephemeral::Hybrid { public, .. } => public,
+                Ephemeral::Curve { public, .. } => public,
+            };
+            for limit in 0..needed {
+                env.admission = td_alloc::Alloc::new(limit);
                 assert!(
-                    matches!(client_agree(&td_alloc::Alloc::new(0), algorithm, &ephemeral, &reply), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory)
+                    matches!(server_agree(algorithm, public, &mut env), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory)
                 );
-                let recovered =
-                    client_agree(&td_alloc::Alloc::new(1), algorithm, &ephemeral, &reply).unwrap();
-                assert_eq!(recovered.encoded, shared.encoded);
             }
-        });
+            env.admission = td_alloc::Alloc::new(needed);
+            let (reply, shared) = server_agree(algorithm, public, &mut env).unwrap();
+            assert!(
+                matches!(client_agree(&td_alloc::Alloc::new(0), algorithm, &ephemeral, &reply), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory)
+            );
+            let recovered =
+                client_agree(&td_alloc::Alloc::new(1), algorithm, &ephemeral, &reply).unwrap();
+            assert_eq!(recovered.encoded, shared.encoded);
+        }
     }
 
     /// A server that holds the identity as its host key and signs with the

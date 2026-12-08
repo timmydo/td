@@ -1266,12 +1266,10 @@ mod tests {
     fn release_queue_is_bounded() {
         let mut f = FreeSet::new(&UNLIMITED, RELEASE_RUNS as u64 + 100, 10).unwrap();
         let slots = (f.releases.as_ptr(), f.releases.capacity());
-        td_alloc::with_reservation_limit(0, || {
-            for _ in 0..RELEASE_RUNS {
-                let b = f.alloc_low().unwrap();
-                f.release(b, 1, 1, 1).unwrap();
-            }
-        });
+        for _ in 0..RELEASE_RUNS {
+            let b = f.alloc_low().unwrap();
+            f.release(b, 1, 1, 1).unwrap();
+        }
         assert_eq!((f.releases.as_ptr(), f.releases.capacity()), slots);
         let b = f.alloc_low().unwrap();
         assert_eq!(
@@ -1279,10 +1277,8 @@ mod tests {
             Err(Error::Busy("release queue full"))
         );
         assert!(f.is_live(b));
-        td_alloc::with_reservation_limit(0, || {
-            assert_eq!(f.reclaim(1, 1, u64::MAX), RELEASE_RUNS as u64);
-            f.release(b, 1, 2, 2).unwrap();
-        });
+        assert_eq!(f.reclaim(1, 1, u64::MAX), RELEASE_RUNS as u64);
+        f.release(b, 1, 2, 2).unwrap();
         assert_eq!((f.releases.as_ptr(), f.releases.capacity()), slots);
     }
 
@@ -1405,16 +1401,12 @@ mod tests {
         for attempts in 0..8 {
             let mut free = FreeSet::detached().unwrap();
             assert_eq!(
-                td_alloc::with_reservation_limit(0, || free
-                    .grow(&td_alloc::Alloc::new(attempts), 128)),
+                free.grow(&td_alloc::Alloc::new(attempts), 128),
                 Err(Error::Alloc)
             );
             assert_eq!(free.blocks(), 0);
             assert!(free.pages.is_empty() && free.live.words().is_empty());
-            td_alloc::with_reservation_limit(0, || {
-                free.grow(&td_alloc::Alloc::new(8 - attempts), 128)
-            })
-            .unwrap();
+            free.grow(&td_alloc::Alloc::new(8 - attempts), 128).unwrap();
             assert_eq!(free.blocks(), 128);
         }
     }
@@ -1426,11 +1418,9 @@ mod tests {
         let mut f = FreeSet::new(&UNLIMITED, blocks, 10).unwrap();
         f.persist(&s, 1, 1).unwrap();
         let larger = 2 * BITS_PER_PAGE + 5;
-        td_alloc::with_reservation_limit(0, || {
-            assert_eq!(f.grow(&td_alloc::Alloc::new(3), larger), Err(Error::Alloc));
-            assert_eq!(f.blocks(), blocks);
-            f.grow(&td_alloc::Alloc::new(3), larger).unwrap();
-        });
+        assert_eq!(f.grow(&td_alloc::Alloc::new(3), larger), Err(Error::Alloc));
+        assert_eq!(f.blocks(), blocks);
+        f.grow(&td_alloc::Alloc::new(3), larger).unwrap();
         let root = f.persist(&s, 2, 2).unwrap();
         let g = FreeSet::load(&UNLIMITED, &s, root, 2 * BITS_PER_PAGE + 5, 10).unwrap();
         assert!(g.live_equals(&f.live));

@@ -94,18 +94,16 @@ mod tests {
     #[test]
     fn request_buffers_use_the_pools_reservations_on_the_worker() {
         let resources = Limits::default().plan().unwrap();
-        let pool = td_alloc::with_reservation_limit(0, || RequestMemory::new(&resources)).unwrap();
-        drop(td_alloc::with_reservation_limit(0, || pool.allocate(&resources)).unwrap());
+        let pool = RequestMemory::new(&resources).unwrap();
+        drop(pool.allocate(&resources).unwrap());
         let pool = RequestMemory::with_reservation_limit(&resources, 4).unwrap();
         let (bytes, tokens) = pool.allocate(&resources).unwrap();
         std::thread::scope(|scope| {
             scope
                 .spawn(|| {
-                    td_alloc::with_reservation_limit(0, || {
-                        let method = Buffer::filled(bytes.budget(), 32, 0u8).unwrap();
-                        assert!(Buffer::filled(tokens.budget(), 1, 0u8).is_err());
-                        drop(method);
-                    })
+                    let method = Buffer::filled(bytes.budget(), 32, 0u8).unwrap();
+                    assert!(Buffer::filled(tokens.budget(), 1, 0u8).is_err());
+                    drop(method);
                 })
                 .join()
                 .unwrap();

@@ -665,11 +665,8 @@ mod tests {
     ) {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let (links, window) = mpsc::sync_channel(WAITING);
-        let worker = thread::spawn(move || {
-            td_alloc::with_reservation_limit(0, || {
-                run(td_alloc::Alloc::UNLIMITED, theirs, 1000, 42, &links)
-            })
-        });
+        let worker =
+            thread::spawn(move || run(td_alloc::Alloc::UNLIMITED, theirs, 1000, 42, &links));
         let broker = Broker {
             stream: ours,
             serial: 0,
@@ -789,9 +786,7 @@ mod tests {
             broker.reply_to(3, Some(PORTAL_UNIQUE));
             broker.stream.shutdown(std::net::Shutdown::Write).unwrap();
             let (links, window) = mpsc::sync_channel(WAITING);
-            let result = td_alloc::with_reservation_limit(0, || {
-                run(td_alloc::Alloc::new(attempts), stream, 1000, 42, &links)
-            });
+            let result = run(td_alloc::Alloc::new(attempts), stream, 1000, 42, &links);
             if let Ok(link) = window.try_recv() {
                 assert!(attempts > 0);
                 assert_eq!(link, url);
@@ -955,11 +950,11 @@ mod tests {
     #[test]
     fn the_intake_is_off_unless_asked() {
         for attempts in 0..2 {
-            assert!(td_alloc::with_reservation_limit(0, || start(
+            assert!(start(
                 td_alloc::Alloc::new(attempts),
                 Some(OsStr::new(FROM_PORTAL)),
                 Some("unix:path=/nonexistent/bus")
-            ))
+            )
             .is_none());
         }
         assert!(start(

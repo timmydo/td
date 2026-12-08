@@ -3451,20 +3451,18 @@ checked=never\nrefused=none\nprogress=none\n";
         let mut storage = [0; 4 + u8::MAX as usize + GRANT_PATH_BYTES];
         let mut change = grant_request(GrantVerb::Revoke, &"a".repeat(GRANT_PATH_BYTES));
         change.name = "n".repeat(255);
-        crate::allocation::with_reservation_limit(0, || {
-            let frame = grant_frame(&mut storage, &change, 0).unwrap();
-            assert_eq!(&frame[..4], &[0x2c, 3, 0, 255]);
-            assert_eq!(&frame[4..259], change.name.as_bytes());
-            assert_eq!(&frame[259..], change.path.as_bytes());
-            assert!(grant_frame(&mut storage[1..], &change, 0).is_err());
-            change.name.push('n');
-            assert!(grant_frame(&mut storage, &change, 0).is_err());
-            for verb in [GrantVerb::List, GrantVerb::Network(GrantNetwork::Host)] {
-                assert!(grant_frame(&mut storage, &sandbox_request(verb, "extra"), 9).is_err());
-            }
-            let page = grant_frame(&mut storage, &sandbox_request(GrantVerb::List, ""), 9).unwrap();
-            assert_eq!(page, b"\x2c\x00\x01\x07default\x09");
-        });
+        let frame = grant_frame(&mut storage, &change, 0).unwrap();
+        assert_eq!(&frame[..4], &[0x2c, 3, 0, 255]);
+        assert_eq!(&frame[4..259], change.name.as_bytes());
+        assert_eq!(&frame[259..], change.path.as_bytes());
+        assert!(grant_frame(&mut storage[1..], &change, 0).is_err());
+        change.name.push('n');
+        assert!(grant_frame(&mut storage, &change, 0).is_err());
+        for verb in [GrantVerb::List, GrantVerb::Network(GrantNetwork::Host)] {
+            assert!(grant_frame(&mut storage, &sandbox_request(verb, "extra"), 9).is_err());
+        }
+        let page = grant_frame(&mut storage, &sandbox_request(GrantVerb::List, ""), 9).unwrap();
+        assert_eq!(page, b"\x2c\x00\x01\x07default\x09");
     }
 
     #[test]
@@ -3496,7 +3494,7 @@ checked=never\nrefused=none\nprogress=none\n";
         )
         .unwrap();
         let pairs = [[0, 0], [0, 1]];
-        crate::allocation::with_reservation_limit(0, || {
+        {
             for limit in 0..3 {
                 assert!(
                     sandbox_names(&crate::allocation::Alloc::new(limit), &ledger, &pairs).is_none()
@@ -3504,7 +3502,7 @@ checked=never\nrefused=none\nprogress=none\n";
             }
             let names = sandbox_names(&crate::allocation::Alloc::new(3), &ledger, &pairs).unwrap();
             assert_eq!(names, [(1, "alpha".to_string()), (0, "zeta".to_string())]);
-        });
+        }
         assert!(
             sandbox_names(&crate::allocation::Alloc::new(0), &ledger, &[])
                 .unwrap()
@@ -3519,8 +3517,7 @@ checked=never\nrefused=none\nprogress=none\n";
         let host = sandbox_request(GrantVerb::Network(GrantNetwork::Host), "");
         let mut script = wire(vec![vec![0x8a, 1]]);
         assert_eq!(
-            crate::allocation::with_reservation_limit(0, || grants(&mut script, &host, later()))
-                .unwrap(),
+            grants(&mut script, &host, later()).unwrap(),
             GrantAnswer::Done(GrantOutcome::Changed)
         );
         assert_eq!(script.requests, [b"\x2c\x04\x01\x07default\x01".to_vec()]);

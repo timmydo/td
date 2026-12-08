@@ -7791,10 +7791,7 @@ mod tests {
         let runtime = Arc::new(Mutex::new(runtime));
         for limit in 0..2 {
             runtime.lock().unwrap().admission = crate::allocation::Alloc::new(limit);
-            let error = crate::allocation::with_reservation_limit(0, || {
-                crate::audio::start(&runtime, std::path::Path::new("/audio"))
-            })
-            .unwrap_err();
+            let error = crate::audio::start(&runtime, std::path::Path::new("/audio")).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory);
             assert!(runtime.lock().unwrap().audio.is_none());
         }
@@ -7802,24 +7799,22 @@ mod tests {
 
     #[test]
     fn pointer_failures_retain_a_prefix_and_reserve_once_per_join() {
-        crate::allocation::with_reservation_limit(0, || {
-            let mut failures = PointerFailures::default();
-            let primary = String::with_capacity(8) + "first";
-            let denied = crate::allocation::Alloc::new(0);
-            failures.record(&denied, primary);
-            failures.record(&denied, "lengthy second failure".into());
-            failures.record(&denied, "x".into());
-            assert_eq!(failures.first.as_deref(), Some("first"));
+        let mut failures = PointerFailures::default();
+        let primary = String::with_capacity(8) + "first";
+        let denied = crate::allocation::Alloc::new(0);
+        failures.record(&denied, primary);
+        failures.record(&denied, "lengthy second failure".into());
+        failures.record(&denied, "x".into());
+        assert_eq!(failures.first.as_deref(), Some("first"));
 
-            let allowed = crate::allocation::Alloc::new(1);
-            let mut failures = PointerFailures::default();
-            failures.record(&allowed, "first".into());
-            failures.record(&allowed, "lengthy second failure".into());
-            assert_eq!(
-                failures.first.as_deref(),
-                Some("first; lengthy second failure")
-            );
-        });
+        let allowed = crate::allocation::Alloc::new(1);
+        let mut failures = PointerFailures::default();
+        failures.record(&allowed, "first".into());
+        failures.record(&allowed, "lengthy second failure".into());
+        assert_eq!(
+            failures.first.as_deref(),
+            Some("first; lengthy second failure")
+        );
     }
 
     /// Without the audio threads a volume key says so, and nothing puts a
@@ -7836,7 +7831,7 @@ mod tests {
         assert_eq!(runtime.scene.notice(), None);
         assert_eq!(runtime.notice_until, None);
         runtime.admission = crate::allocation::Alloc::new(1);
-        crate::allocation::with_reservation_limit(0, || runtime.volume(Key::Up)).unwrap();
+        runtime.volume(Key::Up).unwrap();
         runtime.admission = crate::allocation::Alloc::UNLIMITED;
         assert_eq!(runtime.scene.notice(), Some("NO AUDIO"));
         runtime.audio_reading(Reading::Unavailable);
@@ -7876,7 +7871,7 @@ mod tests {
         assert_eq!(runtime.notice_until, deadline);
         assert_eq!(runtime.audio_shown(), Some(level));
         runtime.admission = crate::allocation::Alloc::new(1);
-        crate::allocation::with_reservation_limit(0, || runtime.audio_notice(level)).unwrap();
+        runtime.audio_notice(level).unwrap();
         runtime.admission = crate::allocation::Alloc::UNLIMITED;
         assert_eq!(runtime.scene.notice(), Some("VOLUME 45%"));
         // A key that failed says so, and leaves the field to the watcher.
@@ -9008,11 +9003,11 @@ mod tests {
         runtime.attention(&origin, true).unwrap();
         let request = unlock_request();
         runtime.admission = crate::allocation::Alloc::new(0);
-        assert!(crate::allocation::with_reservation_limit(0, || runtime
-            .begin_attention_presentation(&origin, request.clone(), None))
-        .err()
-        .unwrap()
-        .is_empty());
+        assert!(runtime
+            .begin_attention_presentation(&origin, request.clone(), None)
+            .err()
+            .unwrap()
+            .is_empty());
         assert!(runtime.scene.attention_request().is_none());
         assert!(runtime
             .begin_attention_presentation(&origin, request, None)
@@ -18630,26 +18625,23 @@ mod tests {
             .unwrap();
         let keys = rt.desktop.remote_keys;
         let revision = rt.vm_revision;
-        assert!(
-            crate::allocation::with_reservation_limit(0, || rt.desktop_input(
+        assert!(rt
+            .desktop_input(
                 &crate::allocation::Alloc::new(0),
                 crate::desktop_wire::Request::Key {
                     code: 66,
                     down: true
                 }
-            ))
-            .is_err()
-        );
+            )
+            .is_err());
         assert_eq!(rt.desktop.remote_keys, keys);
         assert_eq!(rt.desktop.buttons, 1);
         assert_eq!(rt.desktop.menu_buttons, 0);
         assert!(rt.desktop.launcher.is_none());
         assert_eq!(rt.vm_revision, revision);
 
-        crate::allocation::with_reservation_limit(0, || {
-            rt.open_desktop_menu(&crate::allocation::Alloc::new(1))
-        })
-        .unwrap();
+        rt.open_desktop_menu(&crate::allocation::Alloc::new(1))
+            .unwrap();
         assert!(rt.desktop.launcher.is_some());
         assert_eq!(rt.desktop.remote_keys, [0; 4]);
         assert_eq!(rt.desktop.buttons, 0);
@@ -18753,7 +18745,7 @@ mod tests {
             height: 419,
         };
         let before = frames.lock().unwrap().len();
-        crate::allocation::with_reservation_limit(0, || {
+        {
             let zero = crate::allocation::Alloc::new(0);
             assert!(rt
                 .desktop_frame(&zero, &mut Vec::new(), Request::ReleaseAll)
@@ -18766,12 +18758,11 @@ mod tests {
                 assert_eq!(rt.desktop_image().unwrap().unwrap().output, native.output);
                 assert_eq!(frames.lock().unwrap().len(), before);
             }
-        });
-        let resized = crate::allocation::with_reservation_limit(0, || {
-            rt.desktop_frame(&crate::allocation::Alloc::new(2), &mut Vec::new(), small)
-                .unwrap()
-                .unwrap()
-        });
+        }
+        let resized = rt
+            .desktop_frame(&crate::allocation::Alloc::new(2), &mut Vec::new(), small)
+            .unwrap()
+            .unwrap();
         assert_eq!((resized.width, resized.height), (631, 419));
         assert_eq!(rt.width(), 800);
         assert_eq!(rt.height(), 600);
@@ -19083,14 +19074,12 @@ mod tests {
         std::thread::scope(|threads| {
             let worker = threads.spawn(|| {
                 let admission = crate::allocation::Alloc::new(3);
-                crate::allocation::with_reservation_limit(0, || {
-                    crate::desktop::session(
-                        &admission,
-                        server,
-                        &rt,
-                        &mut [0; crate::desktop_wire::MAX_REQUEST],
-                    )
-                })
+                crate::desktop::session(
+                    &admission,
+                    server,
+                    &rt,
+                    &mut [0; crate::desktop_wire::MAX_REQUEST],
+                )
             });
             let small = Request::SizedFrame {
                 width: 64,
@@ -19171,14 +19160,12 @@ mod tests {
                 .unwrap();
             threads.spawn(|| {
                 let admission = crate::allocation::Alloc::new(4);
-                crate::allocation::with_reservation_limit(0, || {
-                    let _ = crate::desktop::session(
-                        &admission,
-                        server,
-                        &rt,
-                        &mut [0; crate::desktop_wire::MAX_REQUEST],
-                    );
-                });
+                let _ = crate::desktop::session(
+                    &admission,
+                    server,
+                    &rt,
+                    &mut [0; crate::desktop_wire::MAX_REQUEST],
+                );
             });
             let mut exchange = |request: Request<'_>| {
                 let encoded = request.with_bytes(|fields| fields.concat()).unwrap();
@@ -19244,17 +19231,15 @@ mod tests {
             {
                 let mut rt = rt.lock().unwrap();
                 let revision = rt.desktop_snapshot().unwrap();
-                crate::allocation::with_reservation_limit(0, || {
-                    assert!(rt
-                        .desktop_input(
-                            &crate::allocation::Alloc::new(0),
-                            Request::WriteText {
-                                revision,
-                                text: "replacement"
-                            }
-                        )
-                        .is_err());
-                });
+                assert!(rt
+                    .desktop_input(
+                        &crate::allocation::Alloc::new(0),
+                        Request::WriteText {
+                            revision,
+                            text: "replacement"
+                        }
+                    )
+                    .is_err());
                 assert_eq!(rt.desktop_snapshot(), Some(revision));
             }
             assert_eq!(

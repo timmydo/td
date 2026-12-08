@@ -1071,7 +1071,7 @@ mod tests {
         let dir = td_fs::TempDir::new("td-ssh-configuration-allowance").unwrap();
         let path = dir.path().join("config");
         write_mode(&path, "KexAlgorithms +curve25519-sha256\n", 0o600);
-        td_alloc::with_reservation_limit(0, || {
+        {
             let zero = td_alloc::Alloc::new(0);
             let mut options = Options::default();
             assert!(
@@ -1099,7 +1099,7 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("Ciphers"));
-        });
+        }
     }
 
     #[test]

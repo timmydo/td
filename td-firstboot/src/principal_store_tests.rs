@@ -1387,7 +1387,7 @@ fn a_launch_prepares_an_existing_sandbox_row_and_adds_none() {
         uid
     );
     assert_eq!(again, [uid]);
-    crate::allocation::with_reservation_limit(0, || {
+    {
         let mut admitted = false;
         for attempts in 0..16 {
             let policy = crate::allocation::Alloc::new(attempts);
@@ -1404,7 +1404,7 @@ fn a_launch_prepares_an_existing_sandbox_row_and_adds_none() {
             }
         }
         assert!(admitted);
-    });
+    }
     for (kind, name) in [
         (Kind::Sandbox, "tools"),
         (Kind::Workspace, "default"),
@@ -1507,32 +1507,30 @@ fn a_sandbox_allocation_avoids_rows_ids_and_left_homes() {
 fn only_a_sessions_sandbox_or_workspace_is_allocatable_as_a_workload() {
     let registry = Registry::parse(SESSION).unwrap();
     let (_root, dir) = allocation_fixture(&registry, None);
-    crate::allocation::with_reservation_limit(0, || {
-        for attempts in [0, 1] {
-            let policy = || crate::allocation::Alloc::new(attempts);
-            let ledger = dir
-                .prepare_account(&policy(), Kind::Sandbox, "missing", |_| {
-                    panic!("prepared absent account")
-                })
-                .unwrap_err();
-            let session = workload_allocatable(&policy(), &registry, 1001, Kind::Sandbox, "build")
-                .unwrap_err();
-            let slot = workload_allocatable(&policy(), &registry, 1000, Kind::Workspace, "unknown")
-                .unwrap_err();
-            for (error, prefix) in [
-                (ledger, "the workload account ledger is absent"),
-                (session, "workload allocation names another session"),
-                (slot, "a workspace's account is one of td-agent's slots"),
-            ] {
-                if attempts == 0 {
-                    assert!(error.is_empty());
-                } else {
-                    assert!(error.starts_with(prefix), "{error}");
-                }
+    for attempts in [0, 1] {
+        let policy = || crate::allocation::Alloc::new(attempts);
+        let ledger = dir
+            .prepare_account(&policy(), Kind::Sandbox, "missing", |_| {
+                panic!("prepared absent account")
+            })
+            .unwrap_err();
+        let session =
+            workload_allocatable(&policy(), &registry, 1001, Kind::Sandbox, "build").unwrap_err();
+        let slot = workload_allocatable(&policy(), &registry, 1000, Kind::Workspace, "unknown")
+            .unwrap_err();
+        for (error, prefix) in [
+            (ledger, "the workload account ledger is absent"),
+            (session, "workload allocation names another session"),
+            (slot, "a workspace's account is one of td-agent's slots"),
+        ] {
+            if attempts == 0 {
+                assert!(error.is_empty());
+            } else {
+                assert!(error.starts_with(prefix), "{error}");
             }
         }
-    });
-    crate::allocation::with_reservation_limit(0, || {
+    }
+    {
         let mut admitted = false;
         for attempts in 0..16 {
             let policy = crate::allocation::Alloc::new(attempts);
@@ -1546,7 +1544,7 @@ fn only_a_sessions_sandbox_or_workspace_is_allocatable_as_a_workload() {
             }
         }
         assert!(admitted);
-    });
+    }
     workload_allocatable(
         &crate::allocation::Alloc::UNLIMITED,
         &registry,

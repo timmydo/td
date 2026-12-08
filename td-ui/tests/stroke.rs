@@ -227,7 +227,7 @@ fn square_dot_scratch_uses_the_stroke_callers_allowance() {
         let draw = |raster: &mut Rasterizer, admission: &td_alloc::Alloc| {
             let mut canvas = Canvas::new(area);
             let mut work = Work::new(DEFAULT_FILL_WORK);
-            td_alloc::with_reservation_limit(0, || {
+            {
                 raster.stroke(
                     admission,
                     path,
@@ -237,7 +237,7 @@ fn square_dot_scratch_uses_the_stroke_callers_allowance() {
                     &mut work,
                     &mut canvas,
                 )
-            })?;
+            }?;
             Ok::<_, FillError>(canvas.alpha)
         };
         match draw(&mut raster, &td_alloc::Alloc::new(attempts)) {

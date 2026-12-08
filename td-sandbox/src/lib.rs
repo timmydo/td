@@ -986,7 +986,7 @@ mod tests {
         let mut layout = sandbox_layout::Layout::default();
         layout.add_in(&UNLIMITED, "books", "/var/home/alice")?;
         let admission = td_alloc::Alloc::UNLIMITED;
-        td_alloc::with_reservation_limit(0, || {
+        {
             let conflict = |personal| {
                 validate_mounts(&admission, None, &layout, &grants, human, personal)
                     .err()
@@ -1000,7 +1000,7 @@ mod tests {
                 conflict(false).as_deref(),
                 Some("sandbox mount destination /var/home/alice overlaps another mount")
             );
-        });
+        }
         assert!(sandbox_layout::destination("/oldroot/nested").is_err());
         assert!(sandbox_layout::destination(&"a".repeat(256)).is_err());
         assert!(sandbox_layout::destination("~/~/double").is_err());
@@ -1021,7 +1021,7 @@ mod tests {
         let mut calls = 0;
         for attempts in 0..128 {
             let admission = td_alloc::Alloc::new(attempts);
-            let result = td_alloc::with_reservation_limit(0, || {
+            let result = (|| {
                 profile.change_mount(
                     &admission,
                     "src/td",
@@ -1037,7 +1037,7 @@ mod tests {
                         Ok(())
                     },
                 )
-            });
+            })();
             match result {
                 Err(e) => {
                     assert_eq!(e.kind(), io::ErrorKind::OutOfMemory);
@@ -1116,9 +1116,7 @@ mod tests {
             let _wake = Wake(&socket);
             let sweep = |action: &dyn Fn(&td_alloc::Alloc) -> io::Result<()>| {
                 for attempts in 0..64 {
-                    match td_alloc::with_reservation_limit(0, || {
-                        action(&td_alloc::Alloc::new(attempts))
-                    }) {
+                    match action(&td_alloc::Alloc::new(attempts)) {
                         Err(e) if e.kind() == io::ErrorKind::OutOfMemory => {
                             assert!(record.exists())
                         }
@@ -1128,7 +1126,7 @@ mod tests {
                 Err(io::Error::other("mutation never admitted"))
             };
             sweep(&|policy| set_network(policy, &profiles, "dev", true, &root, &mut Vec::new()))?;
-            td_alloc::with_reservation_limit(0, || -> io::Result<()> {
+            (|| -> io::Result<()> {
                 let network =
                     || set_network(&UNLIMITED, &profiles, "dev", false, &root, &mut Vec::new());
                 network()?;
@@ -1144,7 +1142,7 @@ mod tests {
                 sweep(&|policy| delete(policy, &profiles, "dev", &root, &mut Vec::new()))?;
                 assert!(!profiles.join("dev").exists());
                 delete(&UNLIMITED, &profiles, "dev", &root, &mut Vec::new())
-            })?;
+            })()?;
             server
                 .join()
                 .map_err(|_| io::Error::other("mutation server panicked"))?
@@ -1172,9 +1170,7 @@ mod tests {
             target: Some("/work"),
         };
         let run = |admission: &td_alloc::Alloc, edit| {
-            td_alloc::with_reservation_limit(0, || {
-                change_grant(admission, &root, &profile, "dev", &home, "code", edit)
-            })
+            change_grant(admission, &root, &profile, "dev", &home, "code", edit)
         };
 
         std::thread::scope(|scope| -> io::Result<()> {
@@ -1323,9 +1319,7 @@ mod tests {
         for attempts in 0..128 {
             let policy = td_alloc::Alloc::new(attempts);
             let mut answer = Vec::new();
-            match td_alloc::with_reservation_limit(0, || {
-                launcher_ids(&policy, &dir, ledger, &mut answer)
-            }) {
+            match launcher_ids(&policy, &dir, ledger, &mut answer) {
                 Ok(()) => {
                     assert_eq!(answer, [0, 8, 0, 4]);
                     return Ok(());
@@ -1357,7 +1351,7 @@ mod tests {
             let mut attempts = 0;
             loop {
                 let budget = td_alloc::Alloc::new(attempts);
-                let result = td_alloc::with_reservation_limit(0, || {
+                let result = (|| {
                     if runtime {
                         set_runtime(&budget, &profiles, "dev", "native-glibc".into())
                     } else {
@@ -1369,7 +1363,7 @@ mod tests {
                         )?
                         .set_kvm(&budget, true)
                     }
-                });
+                })();
                 let record = state::Profile::read(&profiles, "dev")?;
                 assert_eq!(record.old_home.as_ref(), Some(&imported));
                 assert_eq!(
@@ -1409,8 +1403,8 @@ mod tests {
         let listing = String::from_utf8(output).map_err(error)?;
         assert!(listing.contains("native\ttd (no download)\n"));
         assert!(listing.contains("\nnative-glibc\ttd, with td's glibc at /lib and /lib64"));
-        assert!(state::runtime(&td_alloc::ScopedReservations, "native-glibc").is_ok());
-        assert!(state::runtime(&td_alloc::ScopedReservations, "native").is_err());
+        assert!(state::runtime(&UNLIMITED, "native-glibc").is_ok());
+        assert!(state::runtime(&UNLIMITED, "native").is_err());
         for runtime in flathub_app::FLATHUB_RUNTIMES {
             assert!(listing.contains(&format!("{}\t{}\n", runtime.name, runtime.exact_ref)));
         }
@@ -1469,13 +1463,13 @@ mod tests {
             };
             for attempts in 0..64 {
                 let admission = td_alloc::Alloc::new(attempts);
-                let result = td_alloc::with_reservation_limit(0, || {
+                let result = {
                     if held {
                         adopt(&admission, &profiles, name, &fake)
                     } else {
                         create(&admission, &profiles, name, &fake).map(|(_, uid)| uid)
                     }
-                });
+                };
                 match result {
                     Ok(uid) => {
                         assert_eq!(uid, 98304);
@@ -1507,8 +1501,8 @@ mod tests {
             |action: &dyn Fn(&td_alloc::Alloc) -> Option<io::Error>, kind| -> io::Result<()> {
                 for attempts in 0..32 {
                     let policy = td_alloc::Alloc::new(attempts);
-                    let error = td_alloc::with_reservation_limit(0, || action(&policy))
-                        .ok_or_else(|| io::Error::other("unexpected success"))?;
+                    let error =
+                        action(&policy).ok_or_else(|| io::Error::other("unexpected success"))?;
                     if error.kind() != io::ErrorKind::OutOfMemory {
                         assert_eq!(error.kind(), kind);
                         assert!(error.get_ref().is_none(), "{error:?}");
@@ -1540,8 +1534,7 @@ mod tests {
             fs::write(base.join(import::MARKER), "done\n")?;
             let budget = td_alloc::Alloc::new(attempts);
             let root = Fake::default();
-            let result =
-                td_alloc::with_reservation_limit(0, || init_default(&budget, &home, &root));
+            let result = init_default(&budget, &home, &root);
             if let Err(e) = result {
                 assert_eq!(e.kind(), io::ErrorKind::OutOfMemory);
                 assert!(!base.join(".profiles/default").exists());
@@ -1557,7 +1550,7 @@ mod tests {
                     held: seeded,
                     ..Fake::default()
                 };
-                td_alloc::with_reservation_limit(0, || init_default(&UNLIMITED, &home, &retry))?;
+                init_default(&UNLIMITED, &home, &retry)?;
                 if seeded {
                     assert_eq!(*retry.asked.borrow(), ["create default\n"]);
                 }
@@ -1589,8 +1582,7 @@ mod tests {
         let fake = Fake::default();
         for attempts in 0..64 {
             let policy = td_alloc::Alloc::new(attempts);
-            let result =
-                td_alloc::with_reservation_limit(0, || init_default(&policy, &home, &fake));
+            let result = init_default(&policy, &home, &fake);
             assert_eq!(
                 state::Profile::read(&profiles, "default")?
                     .old_home
@@ -1808,9 +1800,7 @@ mod tests {
                 Ok(())
             });
             // One growth each for the name vector and the reply.
-            let result = td_alloc::with_reservation_limit(0, || {
-                list(&td_alloc::Alloc::new(2), &profiles, &root, &mut out)
-            });
+            let result = list(&td_alloc::Alloc::new(2), &profiles, &root, &mut out);
             drop(UnixStream::connect(&socket)?);
             server
                 .join()
@@ -1841,16 +1831,14 @@ mod tests {
         let mut output = Vec::new();
         let human = Path::new("/var/home/alice");
         for attempts in 0..3 {
-            let result = td_alloc::with_reservation_limit(0, || {
-                inspect(
-                    &td_alloc::Alloc::new(attempts),
-                    &profile,
-                    &layout,
-                    &grants,
-                    human,
-                    &mut output,
-                )
-            });
+            let result = inspect(
+                &td_alloc::Alloc::new(attempts),
+                &profile,
+                &layout,
+                &grants,
+                human,
+                &mut output,
+            );
             assert_eq!(
                 result.err().map(|e| e.kind()),
                 Some(io::ErrorKind::OutOfMemory)
@@ -1858,9 +1846,7 @@ mod tests {
             assert!(output.is_empty());
         }
         let admission = td_alloc::Alloc::new(3);
-        td_alloc::with_reservation_limit(0, || {
-            inspect(&admission, &profile, &layout, &grants, human, &mut output)
-        })?;
+        inspect(&admission, &profile, &layout, &grants, human, &mut output)?;
         assert_eq!(
             output,
             b"Account: tdw98304\nHome: /var/lib/td/workloads/98304\nNetwork: off\n\

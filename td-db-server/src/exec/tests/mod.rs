@@ -54,10 +54,14 @@ fn setup_budget() -> td_alloc::Budget {
     td_alloc::Budget::with_reservation_limit(64 << 20, 1024).unwrap()
 }
 
-fn exhaust_setup(memory: &td_alloc::Budget) {
+fn exhaust_setup(memory: &td_alloc::Budget, db: &SDb<'_>) -> usize {
     for _ in 0..=1024 {
         if td_alloc::Reservations::admit_allocation(memory).is_err() {
-            return;
+            assert!(matches!(
+                td_db::btree::Writer::new(db.cache(), 1),
+                Err(td_db::error::Error::Alloc)
+            ));
+            return memory.used();
         }
     }
     panic!("expected a finite setup allowance");
@@ -108,16 +112,24 @@ impl Drop for Slot {
 
 /// A fresh store.
 fn with_store<R>(f: impl FnOnce(&SDb<'_>, &mut Eng<'_>) -> R) -> R {
-    with_store_clock(|db, e, _| f(db, e))
+    with_store_in(&budget(), f)
+}
+
+fn with_store_in<R>(memory: &td_alloc::Budget, f: impl FnOnce(&SDb<'_>, &mut Eng<'_>) -> R) -> R {
+    with_store_clock(memory, |db, e, _| f(db, e))
 }
 
 /// [`with_store`], with the clock it reads.
-fn with_store_clock<R>(f: impl FnOnce(&SDb<'_>, &mut Eng<'_>, &SimClock) -> R) -> R {
+fn with_store_clock<R>(
+    memory: &td_alloc::Budget,
+    f: impl FnOnce(&SDb<'_>, &mut Eng<'_>, &SimClock) -> R,
+) -> R {
     let _slot = Slot::take();
-    let s = SimStorage::new(0, 36 << 20, 1).unwrap();
+    // Creating the store grows the simulator's seven backing buffers once.
+    let s = SimStorage::with_admission(0, 36 << 20, 1, td_alloc::Alloc::new(7)).unwrap();
     let clock = SimClock::new(NOW);
     let db = Db::new(
-        Cache::new(&td_alloc::Budget::new(usize::MAX).unwrap(), &s, FRAMES).unwrap(),
+        Cache::new(memory, &s, FRAMES).unwrap(),
         &clock,
         &DbConfig::default(),
     )
@@ -1152,7 +1164,7 @@ fn small_world_in<R>(
 ) -> R {
     let s = schema(SMALL);
     let p = plans(&s);
-    with_store(|db, e| {
+    with_store_in(memory, |db, e| {
         let cat = bootstrap(e, &s);
         let mut ex = Executor::new(&s, &p, &cat, &key(), memory).unwrap();
         let mut w = World {
@@ -1712,7 +1724,7 @@ query find(a u32, term text(200)) for r {
 fn a_page_reads_the_clock_once() {
     let s = schema(CLOCKED);
     let p = plans(&s);
-    with_store_clock(|_, e, clock| {
+    with_store_clock(&budget(), |_, e, clock| {
         let cat = bootstrap(e, &s);
         let mut ex = Executor::new(&s, &p, &cat, &key(), &budget()).unwrap();
         let st = |n: &str| s.statement(n).unwrap();
@@ -1754,11 +1766,11 @@ fn a_page_reads_the_clock_once() {
 #[test]
 fn statements_allocate_nothing() {
     let memory = setup_budget();
-    small_world_in(&memory, |_, e, ex, w| {
-        exhaust_setup(&memory);
+    small_world_in(&memory, |db, e, ex, w| {
+        let used = exhaust_setup(&memory, db);
         let r = "r";
         let st = w.st("cs");
-        td_alloc::with_reservation_limit(0, || {
+        {
             w.both(e, ex, r, &[("put_p", vec![u(1), u(1), t("x")])], &[])
                 .unwrap();
             let ks = MArg::A((0..40u64).map(O::Uint).collect());
@@ -1776,7 +1788,8 @@ fn statements_allocate_nothing() {
                 .unwrap();
             pages(e, ex, st, &[u(1), u(3)]);
             pages(e, ex, w.st("find"), &[u(1), t("words")]);
-        });
+        }
+        assert_eq!(memory.used(), used);
         // The executor's own memory is reserved once, at setup.
         let s = w.s;
         let p = plans(s);

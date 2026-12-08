@@ -1117,31 +1117,29 @@ mod tests {
             read: vec!["/read".into()],
             ..Default::default()
         };
-        td_alloc::with_reservation_limit(0, || {
-            for attempts in 0..32 {
-                match host_arguments(&td_alloc::Alloc::new(attempts), &policy, true) {
-                    Ok(words) => {
-                        assert!(attempts > 0);
-                        assert_eq!(
-                            words,
-                            [
-                                "tool-host",
-                                "--txt",
-                                "/opt/workspace/bin/td-txt",
-                                "--proxy",
-                                "--directory",
-                                "/src",
-                                "--root",
-                                "/read"
-                            ]
-                        );
-                        return Ok(());
-                    }
-                    Err(error) => assert_eq!(error.kind(), io::ErrorKind::OutOfMemory),
+        for attempts in 0..32 {
+            match host_arguments(&td_alloc::Alloc::new(attempts), &policy, true) {
+                Ok(words) => {
+                    assert!(attempts > 0);
+                    assert_eq!(
+                        words,
+                        [
+                            "tool-host",
+                            "--txt",
+                            "/opt/workspace/bin/td-txt",
+                            "--proxy",
+                            "--directory",
+                            "/src",
+                            "--root",
+                            "/read"
+                        ]
+                    );
+                    return Ok(());
                 }
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::OutOfMemory),
             }
-            Err(io::Error::other("host arguments did not fit"))
-        })
+        }
+        Err(io::Error::other("host arguments did not fit"))
     }
 
     #[test]
@@ -1155,7 +1153,7 @@ mod tests {
             checkout: "/work".into(),
             bases: Vec::new(),
         };
-        td_alloc::with_reservation_limit(0, || {
+        {
             let mut read = |_: &mut UnixStream, _: Instant| -> Result<Vec<u8>, String> {
                 Err("unexpected connection".into())
             };
@@ -1179,7 +1177,7 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(invalid, "invalid maintenance deadline");
-        });
+        }
     }
 
     #[test]

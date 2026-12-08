@@ -634,7 +634,7 @@ mod tests {
             budget.try_clone().unwrap(),
             td_ui::raster::Surface::new(560, 420, Default::default()).unwrap(),
         );
-        td_alloc::with_reservation_limit(0, || {
+        {
             assert!(!app.key_list().is_empty());
             let mut connection = Some(connected(&snapshot_replies(2, 45, 30)));
             let mut replies = Vec::new();
@@ -656,7 +656,7 @@ mod tests {
                     why: Some(Cow::Borrowed(_))
                 }]
             ));
-        });
+        }
     }
 
     #[test]
@@ -709,7 +709,7 @@ mod tests {
                 command::GET_SINK_INFO_LIST
             ]
         );
-        td_alloc::with_reservation_limit(0, || {
+        (|| {
             assert!(run(
                 &crate::UNLIMITED,
                 &mut connection,
@@ -739,7 +739,7 @@ mod tests {
                 }
             }
             panic!("the caller could not admit a complete snapshot");
-        });
+        })();
     }
 
     #[test]
@@ -798,10 +798,7 @@ mod tests {
         ));
         let mut client = connection.unwrap();
         assert_eq!(commands(&mut client), [command::GET_SINK_INPUT_INFO_LIST]);
-        td_alloc::with_reservation_limit(0, || {
-            model::apply(&td_alloc::Alloc::new(1), &mut client, &job)
-        })
-        .unwrap();
+        model::apply(&td_alloc::Alloc::new(1), &mut client, &job).unwrap();
         assert_eq!(
             commands(&mut client),
             [
@@ -1127,22 +1124,20 @@ mod tests {
         script.extend(snapshot_replies(4, 45, 30));
         let mut connection = Some(connected(&script));
         let mut replies = Vec::new();
-        td_alloc::with_reservation_limit(0, || {
-            run(
-                &crate::UNLIMITED,
-                &mut connection,
-                || None,
-                |_| {},
-                &[
-                    Some(Job::Choose("gone".into())),
-                    Some(Job::Choose("audio-0".into())),
-                ],
-                &mut |reply| {
-                    replies.push(reply);
-                    true
-                },
-            )
-        });
+        run(
+            &crate::UNLIMITED,
+            &mut connection,
+            || None,
+            |_| {},
+            &[
+                Some(Job::Choose("gone".into())),
+                Some(Job::Choose("audio-0".into())),
+            ],
+            &mut |reply| {
+                replies.push(reply);
+                true
+            },
+        );
         assert_eq!(
             replies,
             [

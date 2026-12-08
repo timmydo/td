@@ -1,7 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::non_canonical_clone_impl)]
-use td_alloc::{
-    with_reservation_limit, Arena, Budget, BudgetError, BudgetString, BudgetVec, Buffer,
-};
+use td_alloc::{Arena, Budget, BudgetError, BudgetString, BudgetVec, Buffer};
 
 #[test]
 fn shrinking_returns_only_excess_to_all_ancestors_without_allocating() {
@@ -10,12 +8,10 @@ fn shrinking_returns_only_excess_to_all_ancestors_without_allocating() {
     let child = root.child(2 * meta + 100).unwrap();
     let leaf = child.child(meta + 100).unwrap();
     let mut charge = leaf.charge(100).unwrap();
-    with_reservation_limit(0, || {
-        charge.shrink_to(40).unwrap();
-        charge.shrink_to(40).unwrap();
-        assert_eq!(charge.shrink_to(41), Err(BudgetError::Limit));
-        assert_eq!(charge.shrink_to(usize::MAX), Err(BudgetError::Limit));
-    });
+    charge.shrink_to(40).unwrap();
+    charge.shrink_to(40).unwrap();
+    assert_eq!(charge.shrink_to(41), Err(BudgetError::Limit));
+    assert_eq!(charge.shrink_to(usize::MAX), Err(BudgetError::Limit));
     assert_eq!(charge.bytes(), 40);
     assert_eq!(root.used(), 3 * meta + 40);
     assert_eq!(child.used(), 2 * meta + 40);
@@ -279,11 +275,9 @@ fn tight_budget_vector_growth_uses_one_allocation_instead_of_exact_steps() {
             .child(meta + if ancestor_limited { 8000 } else { 5000 })
             .unwrap();
         let mut values = BudgetVec::filled(&child, 2048, 7u8).unwrap();
-        with_reservation_limit(0, || {
-            for _ in 2048..2500 {
-                values.try_push(7).unwrap();
-            }
-        });
+        for _ in 2048..2500 {
+            values.try_push(7).unwrap();
+        }
         assert_eq!(values.len(), 2500);
         assert!(values.iter().all(|&value| value == 7));
         assert_eq!(root.used(), 2 * meta + values.capacity());
@@ -299,14 +293,9 @@ fn tight_budget_string_growth_uses_one_allocation_instead_of_exact_steps() {
     let meta = Budget::metadata_bytes();
     let root = Budget::with_reservation_limit(meta + 5000, 2).unwrap();
     let mut text = BudgetString::with_capacity(&root, 2048).unwrap();
-    for _ in 0..2048 {
+    for _ in 0..2500 {
         text.try_push_str("x").unwrap();
     }
-    with_reservation_limit(0, || {
-        for _ in 2048..2500 {
-            text.try_push_str("x").unwrap();
-        }
-    });
     assert_eq!(text.as_str().len(), 2500);
     assert!(text.as_str().bytes().all(|byte| byte == b'x'));
     assert!(root.used() <= root.limit());
@@ -318,14 +307,9 @@ fn tight_budget_string_growth_uses_one_allocation_instead_of_exact_steps() {
 fn tight_budget_arena_growth_uses_one_allocation_instead_of_exact_steps() {
     let root = Budget::with_reservation_limit(Budget::metadata_bytes() + 5000, 2).unwrap();
     let mut arena = Arena::with_capacity(&root, 2048).unwrap();
-    for index in 0..2048 {
+    for index in 0..2500 {
         assert_eq!(arena.try_insert(7u8).unwrap(), index);
     }
-    with_reservation_limit(0, || {
-        for index in 2048..2500 {
-            assert_eq!(arena.try_insert(7).unwrap(), index);
-        }
-    });
     assert_eq!(arena.get(0), Some(&7));
     assert_eq!(arena.get(2499), Some(&7));
     drop(arena);
@@ -340,7 +324,7 @@ fn shared_values_charge_once_and_release_nested_storage_after_the_last_owner() {
     let value = BudgetShared::new(&root, nested).unwrap();
     let charged = root.used();
     assert!(charged > Budget::metadata_bytes() + 128);
-    let other = with_reservation_limit(0, || value.try_clone()).unwrap();
+    let other = value.try_clone().unwrap();
     assert_eq!(root.used(), charged);
     drop(value);
     assert_eq!(&**other, &[9; 128]);
@@ -441,10 +425,10 @@ fn reserved_push_returns_unstored_values_without_allocation_or_early_drop() {
         }
     }
     let drops = std::cell::Cell::new(0);
-    let budget = Budget::new(4096).unwrap();
+    let budget = Budget::with_reservation_limit(4096, 1).unwrap();
     let mut values = BudgetVec::with_capacity(&budget, 1).unwrap();
     let charged = budget.used();
-    with_reservation_limit(0, || {
+    {
         values.push_within_capacity(Item(&drops)).unwrap();
         let refused = values.push_within_capacity(Item(&drops)).unwrap_err();
         assert_eq!(drops.get(), 0);
@@ -452,12 +436,12 @@ fn reserved_push_returns_unstored_values_without_allocation_or_early_drop() {
         assert_eq!(budget.used(), charged);
         drop(refused);
         assert_eq!(drops.get(), 1);
-    });
+    }
     drop(values);
     assert_eq!(drops.get(), 2);
     assert_eq!(budget.used(), Budget::metadata_bytes());
     let mut zero = BudgetVec::<()>::new(&budget).unwrap();
-    with_reservation_limit(0, || zero.push_within_capacity(())).unwrap();
+    zero.push_within_capacity(()).unwrap();
     assert_eq!(zero.len(), 1);
 }
 
@@ -513,7 +497,7 @@ fn consuming_iterator_keeps_backing_charge_and_drops_unconsumed_values() {
             values.try_push(Item(&drops)).unwrap();
         }
         let charged = root.used();
-        let mut iter = with_reservation_limit(0, || values.into_iter());
+        let mut iter = values.into_iter();
         drop(iter.next());
         drop(iter.next_back());
         assert_eq!(iter.len(), 2);
@@ -534,7 +518,7 @@ fn consuming_iterator_keeps_backing_charge_and_drops_unconsumed_values() {
 #[test]
 fn fixed_text_keeps_utf8_and_never_allocates_or_partially_appends() {
     use td_alloc::SmallText;
-    with_reservation_limit(0, || {
+    {
         for value in ["", "é語🌍", "ABCDEFGHIJKLMN", "a\0b", "ééééééé"] {
             let mut text = SmallText::<14>::copy(value).unwrap();
             assert_eq!(text.as_str(), value);
@@ -555,71 +539,65 @@ fn fixed_text_keeps_utf8_and_never_allocates_or_partially_appends() {
         let text = "x".repeat(255);
         assert_eq!(SmallText::<256>::copy(&text).unwrap().as_str(), text);
         assert!(SmallText::<256>::copy(&"x".repeat(256)).is_none());
-    });
+    }
 }
 
 #[test]
 fn string_append_inside_capacity_never_reserves_and_refuses_atomically() {
-    let budget = Budget::new(4096).unwrap();
+    let budget = Budget::with_reservation_limit(4096, 1).unwrap();
     let mut text = BudgetString::with_capacity(&budget, 5).unwrap();
     let held = budget.used();
-    td_alloc::with_reservation_limit(0, || {
-        text.push_str_within_capacity("é").unwrap();
-        assert_eq!(
-            text.push_str_within_capacity("abcd"),
-            Err(BudgetError::Limit)
-        );
-        assert_eq!(text.as_str(), "é");
-        text.push_str_within_capacity("界").unwrap();
-        assert_eq!(text.as_str(), "é界");
-        text.push_str_within_capacity("").unwrap();
-    });
+    text.push_str_within_capacity("é").unwrap();
+    assert_eq!(
+        text.push_str_within_capacity("abcd"),
+        Err(BudgetError::Limit)
+    );
+    assert_eq!(text.as_str(), "é");
+    text.push_str_within_capacity("界").unwrap();
+    assert_eq!(text.as_str(), "é界");
+    text.push_str_within_capacity("").unwrap();
     assert_eq!(budget.used(), held);
 }
 
 #[test]
 fn owned_storage_uses_one_explicit_allowance_for_allocations_and_replacements() {
-    with_reservation_limit(0, || {
-        let root = Budget::with_reservation_limit(8192, 4).unwrap();
-        let baseline = root.used();
-        let mut v = BudgetVec::with_capacity(&root, 1).unwrap();
-        v.try_push(1u8).unwrap();
-        v.try_push(2).unwrap(); // one replacement allocation
-        let mut text = BudgetString::new(&root).unwrap();
-        text.try_push_str("abc").unwrap();
-        let shared = td_alloc::BudgetShared::new(&root, 42).unwrap();
-        assert_eq!(v.try_reserve_exact(128), Err(BudgetError::Allocation));
-        assert_eq!(
-            text.try_push_str("an append that must grow"),
-            Err(BudgetError::Allocation)
-        );
-        assert_eq!(v.as_slice(), &[1, 2]);
-        assert_eq!(text.as_str(), "abc");
-        assert_eq!(*shared, 42);
-        drop((shared, text, v));
-        assert_eq!(root.used(), baseline);
-        assert!(matches!(root.child(4096), Err(BudgetError::Allocation)));
-        assert_eq!(root.used(), baseline);
-    });
+    let root = Budget::with_reservation_limit(8192, 4).unwrap();
+    let baseline = root.used();
+    let mut v = BudgetVec::with_capacity(&root, 1).unwrap();
+    v.try_push(1u8).unwrap();
+    v.try_push(2).unwrap(); // one replacement allocation
+    let mut text = BudgetString::new(&root).unwrap();
+    text.try_push_str("abc").unwrap();
+    let shared = td_alloc::BudgetShared::new(&root, 42).unwrap();
+    assert_eq!(v.try_reserve_exact(128), Err(BudgetError::Allocation));
+    assert_eq!(
+        text.try_push_str("an append that must grow"),
+        Err(BudgetError::Allocation)
+    );
+    assert_eq!(v.as_slice(), &[1, 2]);
+    assert_eq!(text.as_str(), "abc");
+    assert_eq!(*shared, 42);
+    drop((shared, text, v));
+    assert_eq!(root.used(), baseline);
+    assert!(matches!(root.child(4096), Err(BudgetError::Allocation)));
+    assert_eq!(root.used(), baseline);
 }
 
 #[test]
 fn default_budget_owns_its_policy_from_metadata_through_worker_growth() {
-    with_reservation_limit(0, || {
-        let root = Budget::new(65536).unwrap();
-        let child = root.child(32768).unwrap();
-        let values = std::thread::scope(|scope| {
-            scope
-                .spawn(|| with_reservation_limit(0, || BudgetVec::filled(&child, 8, 1u8)))
-                .join()
-                .unwrap()
-        })
-        .unwrap();
-        assert_eq!(&*values, &[1; 8]);
-        assert_eq!(root.used(), 2 * Budget::metadata_bytes() + 8);
-        drop((values, child));
-        assert_eq!(root.used(), Budget::metadata_bytes());
-    });
+    let root = Budget::new(65536).unwrap();
+    let child = root.child(32768).unwrap();
+    let values = std::thread::scope(|scope| {
+        scope
+            .spawn(|| BudgetVec::filled(&child, 8, 1u8))
+            .join()
+            .unwrap()
+    })
+    .unwrap();
+    assert_eq!(&*values, &[1; 8]);
+    assert_eq!(root.used(), 2 * Budget::metadata_bytes() + 8);
+    drop((values, child));
+    assert_eq!(root.used(), Budget::metadata_bytes());
 }
 
 #[test]

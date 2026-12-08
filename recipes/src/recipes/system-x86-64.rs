@@ -7387,53 +7387,51 @@ mod tests {
                 .to_json()
                 .to_canonical()
         };
-        allocation::with_reservation_limit(0, || {
-            for sys in [&SYSTEM, &SERVER] {
-                let expected = snapshot(real_root_steps(&TEST_ALLOC, sys).unwrap());
-                let first = (0..usize::BITS as usize).find(|count| {
-                    match real_root_steps(&allocation::Alloc::new(*count), sys) {
-                        Err(reason) => {
-                            assert!(reason.is_empty(), "{reason}");
-                            false
-                        }
-                        Ok(steps) => {
-                            assert_eq!(snapshot(steps), expected);
+        for sys in [&SYSTEM, &SERVER] {
+            let expected = snapshot(real_root_steps(&TEST_ALLOC, sys).unwrap());
+            let first = (0..usize::BITS as usize).find(|count| {
+                match real_root_steps(&allocation::Alloc::new(*count), sys) {
+                    Err(reason) => {
+                        assert!(reason.is_empty(), "{reason}");
+                        false
+                    }
+                    Ok(steps) => {
+                        assert_eq!(snapshot(steps), expected);
+                        true
+                    }
+                }
+            });
+            assert!(first.is_some_and(|count| count > 0));
+            assert_eq!(
+                snapshot(real_root_steps(&TEST_ALLOC, sys).unwrap()),
+                expected
+            );
+            let expected = try_system_recipe(&TEST_ALLOC, sys)
+                .unwrap()
+                .to_json()
+                .to_canonical();
+            let completed = (0..=128)
+                .find(
+                    |count| match try_system_recipe(&allocation::Alloc::new(*count), sys) {
+                        Err(RootError::Storage) => false,
+                        Err(RootError::Policy(reason)) => panic!("{reason}"),
+                        Ok(recipe) => {
+                            assert_eq!(recipe.to_json().to_canonical(), expected);
                             true
                         }
-                    }
-                });
-                assert!(first.is_some_and(|count| count > 0));
-                assert_eq!(
-                    snapshot(real_root_steps(&TEST_ALLOC, sys).unwrap()),
-                    expected
-                );
-                let expected = try_system_recipe(&TEST_ALLOC, sys)
-                    .unwrap()
-                    .to_json()
-                    .to_canonical();
-                let completed = (0..=128)
-                    .find(
-                        |count| match try_system_recipe(&allocation::Alloc::new(*count), sys) {
-                            Err(RootError::Storage) => false,
-                            Err(RootError::Policy(reason)) => panic!("{reason}"),
-                            Ok(recipe) => {
-                                assert_eq!(recipe.to_json().to_canonical(), expected);
-                                true
-                            }
-                        },
-                    )
-                    .expect("complete profile must fit its allowance");
-                assert!(completed > first.unwrap());
-                let refusal = system_recipe(&allocation::Alloc::new(completed - 1), sys);
-                assert!(
-                    matches!(refusal.steps.as_deref(), Some([Step::Require { paths, .. }]) if paths == &["{out}/system-root-step-storage-refused"])
-                );
-                assert_eq!(
-                    system_recipe(&TEST_ALLOC, sys).to_json().to_canonical(),
-                    expected
-                );
-            }
-        });
+                    },
+                )
+                .expect("complete profile must fit its allowance");
+            assert!(completed > first.unwrap());
+            let refusal = system_recipe(&allocation::Alloc::new(completed - 1), sys);
+            assert!(
+                matches!(refusal.steps.as_deref(), Some([Step::Require { paths, .. }]) if paths == &["{out}/system-root-step-storage-refused"])
+            );
+            assert_eq!(
+                system_recipe(&TEST_ALLOC, sys).to_json().to_canonical(),
+                expected
+            );
+        }
     }
 
     /// Every unit whose leader is td-login declares `cgroup=session`, and no

@@ -508,9 +508,7 @@ mod tests {
             let capacity = bytes.len() - extra;
             let end = Instant::now() + Duration::from_secs(1);
             let log = bytes.get_mut(..capacity).unwrap();
-            let result = allocation::with_reservation_limit(0, || {
-                await_feed(&Alloc::new(0), &mut reader, log, end)
-            });
+            let result = await_feed(&Alloc::new(0), &mut reader, log, end);
             assert_eq!(result.is_ok(), extra == 0);
             if extra == 0 {
                 assert_eq!(reader.read_timeout().unwrap(), None);
@@ -536,10 +534,7 @@ mod tests {
             drop(writer);
             let mut log = [0; 256];
             let end = Instant::now() + Duration::from_secs(1);
-            let report = allocation::with_reservation_limit(0, || {
-                await_feed(&Alloc::new(attempts), &mut reader, &mut log, end)
-            })
-            .unwrap_err();
+            let report = await_feed(&Alloc::new(attempts), &mut reader, &mut log, end).unwrap_err();
             if attempts == 0 {
                 assert!(report.is_empty());
             } else {

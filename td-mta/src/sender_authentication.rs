@@ -339,14 +339,12 @@ mod tests {
                 aligned: None,
             },
         };
-        let results = td_alloc::with_reservation_limit(0, || {
-            Results::new(
-                &td_alloc::Alloc::new(1),
-                observed,
-                "helo.test",
-                "a@Mail.Example.test",
-            )
-        })
+        let results = Results::new(
+            &td_alloc::Alloc::new(1),
+            observed,
+            "helo.test",
+            "a@Mail.Example.test",
+        )
         .unwrap();
         assert_eq!(results.spf_domain.as_deref(), Some("Mail.Example.test"));
         let null = Results::new(

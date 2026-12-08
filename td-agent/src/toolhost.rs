@@ -900,7 +900,7 @@ mod tests {
         write_sandbox_roots(&mut bytes, roots.iter().map(PathBuf::as_path)).unwrap();
         assert!(bytes.len() > 8192);
         bytes.extend_from_slice(b"next tool frame");
-        td_alloc::with_reservation_limit(0, || {
+        {
             let mut succeeded = false;
             for limit in 0..80 {
                 let mut input = bytes.as_slice();
@@ -926,7 +926,7 @@ mod tests {
             assert_eq!(input, &bytes[4..]);
             let unlimited = td_alloc::Alloc::UNLIMITED;
             assert!(sandbox_config(&unlimited, &mut bytes.as_slice()).is_ok());
-        });
+        }
     }
 
     #[test]

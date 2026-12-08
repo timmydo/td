@@ -1066,7 +1066,7 @@ mod tests {
                 &answers,
             );
             backend.admission = td_alloc::Alloc::new(attempts);
-            td_alloc::with_reservation_limit(0, || {
+            {
                 let result = backend.exchange(Frame(vec![3]), 4, &pass::Cancel::new(), &replies);
                 assert_eq!(backend.broken, attempts == 0);
                 let failure = result.err().unwrap();
@@ -1092,14 +1092,14 @@ mod tests {
                         &[0]
                     );
                 }
-            });
+            };
         }
     }
 
     #[test]
     fn answers_name_their_prompt_and_a_decline_names_none() {
         let number = [1, 2, 3, 4, 5, 6, 7, 8];
-        td_alloc::with_reservation_limit(0, || {
+        {
             let pin = [b'3'; crate::protocol::PIN_BYTES];
             with_answer(number, Answer::Pin(Bytes::copy(&pin)), |frame| {
                 assert_eq!(frame.get(14..), Some(pin.as_slice()));
@@ -1108,7 +1108,7 @@ mod tests {
             .unwrap();
             let too_long = [b'3'; crate::protocol::PIN_BYTES + 1];
             assert!(with_answer(number, Answer::Pin(Bytes::copy(&too_long)), |_| Ok(())).is_err());
-        });
+        }
         assert_eq!(
             answer(number, Answer::Proceed).unwrap().0,
             [0x7c, 1, 2, 3, 4, 5, 6, 7, 8, 0]

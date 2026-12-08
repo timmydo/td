@@ -1490,7 +1490,7 @@ pub(crate) mod tests {
         let load = |root: &Budget| {
             let url = base();
             let bytes = b"caf\xe9".to_vec();
-            td_alloc::with_reservation_limit(0, || {
+            {
                 Document::from_reply_in(
                     url,
                     200,
@@ -1502,7 +1502,7 @@ pub(crate) mod tests {
                     root,
                 )
                 .unwrap()
-            })
+            }
         };
         let tight = Budget::with_reservation_limit(memory::PAGES, 1).unwrap();
         assert!(resources(&load(&tight)));
@@ -2011,7 +2011,7 @@ pub(crate) mod tests {
             .unwrap();
             assert!(matches!(doc.body, Body::Picture(_)));
             let pixels = root.used();
-            let fitted = td_alloc::with_reservation_limit(0, || doc.fit_picture(4, 4));
+            let fitted = doc.fit_picture(4, 4);
             if attempts == 2 {
                 assert!(fitted.is_none());
                 assert_eq!(root.used(), pixels);
@@ -2223,15 +2223,15 @@ pub(crate) mod tests {
         for attempts in 0..32 {
             let url = base();
             let body = picture::tests::GIF.to_vec();
-            let root = td_alloc::with_reservation_limit(0, || memory::root(attempts)).unwrap();
-            let made = td_alloc::with_reservation_limit(0, || {
+            let root = memory::root(attempts).unwrap();
+            let made = (|| {
                 let renderer = Renderer::with_budget(&root, None).ok()?;
                 Some(
                     renderer
                         .document(url, 200, Some("image/gif"), body, WANT, &going)
                         .unwrap(),
                 )
-            });
+            })();
             let success = match made {
                 None => {
                     refused_start = true;
@@ -2251,12 +2251,10 @@ pub(crate) mod tests {
                 assert!(refused_start && refused_render);
                 let url = base();
                 let body = picture::tests::GIF.to_vec();
-                let recovered = td_alloc::with_reservation_limit(0, || {
-                    Renderer::start(None)
-                        .unwrap()
-                        .document(url, 200, Some("image/gif"), body, WANT, &going)
-                        .unwrap()
-                });
+                let recovered = Renderer::start(None)
+                    .unwrap()
+                    .document(url, 200, Some("image/gif"), body, WANT, &going)
+                    .unwrap();
                 assert!(picture(&recovered).is_some());
                 return;
             }

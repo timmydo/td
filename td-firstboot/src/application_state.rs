@@ -975,7 +975,7 @@ mod tests {
             admission: &empty,
             ..homes.place()
         };
-        crate::allocation::with_reservation_limit(0, || {
+        {
             workload(&place, WORKLOAD, true).unwrap();
             let marker = homes.scratch_tree().join("tmp/preserved");
             fs::write(&marker, b"keep").unwrap();
@@ -984,7 +984,7 @@ mod tests {
             let refused = workload(&place, WORKLOAD, true).unwrap_err();
             assert!(refused.is_empty());
             assert_eq!(fs::read(&marker).unwrap(), b"keep");
-        });
+        }
     }
 
     #[test]
@@ -992,31 +992,29 @@ mod tests {
         use crate::workload_accounts::Kind;
         let homes = Homes::new();
         let mut former = homes.human.clone();
-        crate::allocation::with_reservation_limit(0, || {
-            for attempts in [0, 1] {
-                let policy = || crate::allocation::Alloc::new(attempts);
-                former.gid = 0;
-                let gid_error = prepare(&policy(), &former, "photo", ACCOUNT.0).unwrap_err();
-                former.gid = HUMAN.1;
-                former.uid = 0;
-                let owner_error = prepare(&policy(), &former, "photo", ACCOUNT.0).unwrap_err();
-                former.uid = HUMAN.0;
-                let app_error = create(&policy(), "/", ACCOUNT.0, true).unwrap_err();
-                let workload_error =
-                    create_workload(&policy(), Kind::Application, WORKLOAD.0, false).unwrap_err();
-                for (actual, reason) in [
-                    (
-                        gid_error,
-                        "application migration requires a nonzero, non-sentinel human gid",
-                    ),
-                    (owner_error, "invalid application state identity"),
-                    (app_error, "invalid application state identity"),
-                    (workload_error, "invalid workload account uid"),
-                ] {
-                    assert_eq!(actual, if attempts == 0 { "" } else { reason });
-                }
+        for attempts in [0, 1] {
+            let policy = || crate::allocation::Alloc::new(attempts);
+            former.gid = 0;
+            let gid_error = prepare(&policy(), &former, "photo", ACCOUNT.0).unwrap_err();
+            former.gid = HUMAN.1;
+            former.uid = 0;
+            let owner_error = prepare(&policy(), &former, "photo", ACCOUNT.0).unwrap_err();
+            former.uid = HUMAN.0;
+            let app_error = create(&policy(), "/", ACCOUNT.0, true).unwrap_err();
+            let workload_error =
+                create_workload(&policy(), Kind::Application, WORKLOAD.0, false).unwrap_err();
+            for (actual, reason) in [
+                (
+                    gid_error,
+                    "application migration requires a nonzero, non-sentinel human gid",
+                ),
+                (owner_error, "invalid application state identity"),
+                (app_error, "invalid application state identity"),
+                (workload_error, "invalid workload account uid"),
+            ] {
+                assert_eq!(actual, if attempts == 0 { "" } else { reason });
             }
-        });
+        }
     }
 
     #[test]
@@ -1024,46 +1022,44 @@ mod tests {
         let homes = Homes::new();
         homes.create(true).unwrap();
         homes.workload(true).unwrap();
-        crate::allocation::with_reservation_limit(0, || {
-            for (phase, prefix) in [
-                "prepare workload account 98304 home:",
-                "prepare workload account 98304 scratch tree:",
-                "prepare application photo state:",
-            ]
-            .iter()
-            .enumerate()
-            {
-                let mut admitted = false;
-                for attempts in 0..32 {
-                    let policy = crate::allocation::Alloc::new(attempts);
-                    let place = Place {
-                        admission: &policy,
-                        ..homes.place()
-                    };
-                    let result = match phase {
-                        0 => home(&place, Purpose::Workload, WORKLOAD, true),
-                        1 => scratch(&place, WORKLOAD, true),
-                        _ => home(
-                            &place,
-                            Purpose::Application {
-                                application: "photo",
-                                former: None,
-                            },
-                            homes.account,
-                            true,
-                        ),
-                    };
-                    let error = result.unwrap_err();
-                    if !error.is_empty() {
-                        assert!(error.starts_with(prefix), "{error}");
-                        assert!(attempts > 0);
-                        admitted = true;
-                        break;
-                    }
+        for (phase, prefix) in [
+            "prepare workload account 98304 home:",
+            "prepare workload account 98304 scratch tree:",
+            "prepare application photo state:",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut admitted = false;
+            for attempts in 0..32 {
+                let policy = crate::allocation::Alloc::new(attempts);
+                let place = Place {
+                    admission: &policy,
+                    ..homes.place()
+                };
+                let result = match phase {
+                    0 => home(&place, Purpose::Workload, WORKLOAD, true),
+                    1 => scratch(&place, WORKLOAD, true),
+                    _ => home(
+                        &place,
+                        Purpose::Application {
+                            application: "photo",
+                            former: None,
+                        },
+                        homes.account,
+                        true,
+                    ),
+                };
+                let error = result.unwrap_err();
+                if !error.is_empty() {
+                    assert!(error.starts_with(prefix), "{error}");
+                    assert!(attempts > 0);
+                    admitted = true;
+                    break;
                 }
-                assert!(admitted, "{prefix}");
             }
-        });
+            assert!(admitted, "{prefix}");
+        }
     }
 
     impl Homes {

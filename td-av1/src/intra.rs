@@ -4849,19 +4849,17 @@ mod tests {
         }
         let expected = encode(&UNLIMITED).unwrap();
         let mut succeeded = false;
-        td_alloc::with_reservation_limit(0, || {
-            for n in 0..512 {
-                match encode(&td_alloc::Alloc::new(n)) {
-                    Err(error) => assert_eq!(error, Error::Allocation),
-                    Ok(frame) => {
-                        assert!(n > 0);
-                        assert_eq!(frame, expected);
-                        succeeded = true;
-                        break;
-                    }
+        for n in 0..512 {
+            match encode(&td_alloc::Alloc::new(n)) {
+                Err(error) => assert_eq!(error, Error::Allocation),
+                Ok(frame) => {
+                    assert!(n > 0);
+                    assert_eq!(frame, expected);
+                    succeeded = true;
+                    break;
                 }
             }
-        });
+        }
         assert!(succeeded);
         assert_eq!(encode(&UNLIMITED).unwrap(), expected);
     }

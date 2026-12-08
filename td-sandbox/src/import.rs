@@ -773,9 +773,7 @@ mod tests {
             )?;
             let creation = Raced(Fake::default(), &raced_base);
             let budget = td_alloc::Alloc::new(attempts);
-            let result = td_alloc::with_reservation_limit(0, || {
-                once(&budget, &raced_base, &raced, &creation)
-            });
+            let result = once(&budget, &raced_base, &raced, &creation);
             let profiles = state::profiles(&UNLIMITED, &raced_base)?;
             if let Err(error) = &result {
                 assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
@@ -794,9 +792,7 @@ mod tests {
                     held: vec!["default"],
                     ..Fake::default()
                 };
-                td_alloc::with_reservation_limit(0, || {
-                    once(&UNLIMITED, &raced_base, &raced, &held)
-                })?;
+                once(&UNLIMITED, &raced_base, &raced, &held)?;
                 assert!(held
                     .asked
                     .borrow()
@@ -835,7 +831,7 @@ mod tests {
                 Err(e) if e.kind() == io::ErrorKind::OutOfMemory => continue,
                 Err(e) => return Err(e),
             };
-            let result = td_alloc::with_reservation_limit(0, || report.add("one".into()));
+            let result = report.add("one".into());
             if let Err(error) = result {
                 assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
                 assert!(report.seen.is_empty() && report.lines.is_empty());
@@ -867,7 +863,7 @@ mod tests {
         for attempts in 0..64 {
             fs::write(&path, &original)?;
             let policy = td_alloc::Alloc::new(attempts);
-            let result = td_alloc::with_reservation_limit(0, || -> io::Result<()> {
+            let result = (|| -> io::Result<()> {
                 let mut report = Report::open(&policy, dir.path())?;
                 for line in ["one", "two", "three", "four"] {
                     if let Err(error) = report.record(format_args!("{line}")) {
@@ -877,7 +873,7 @@ mod tests {
                     assert!(report.seen.contains_key(line));
                 }
                 Ok(())
-            });
+            })();
             let disk = fs::read_to_string(&path)?;
             if let Err(error) = result {
                 assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
@@ -1020,8 +1016,7 @@ mod tests {
             old(&base, "dev", &policy)?;
             let first = Fake::default();
             let budget = td_alloc::Alloc::new(attempts);
-            let result =
-                td_alloc::with_reservation_limit(0, || once(&budget, &base, &home, &first));
+            let result = once(&budget, &base, &home, &first);
             if let Err(error) = &result {
                 assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
                 assert!(!base.join(MARKER).exists());
@@ -1034,7 +1029,7 @@ mod tests {
                 {
                     resume.held.push("dev");
                 }
-                td_alloc::with_reservation_limit(0, || once(&UNLIMITED, &base, &home, &resume))?;
+                once(&UNLIMITED, &base, &home, &resume)?;
                 assert!(resume
                     .asked
                     .borrow()

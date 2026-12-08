@@ -85,9 +85,7 @@ mod tests {
         assert_eq!(read_input(&Alloc::new(2), &b"xy"[..], 1, 8).unwrap(), b"xy");
         let mut tail = &b"cdef"[..];
         let growing = (&b"ab"[..]).chain(&mut tail);
-        let error =
-            allocation::with_reservation_limit(0, || read_input(&Alloc::new(1), growing, 0, 2))
-                .unwrap_err();
+        let error = read_input(&Alloc::new(1), growing, 0, 2).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::FileTooLarge);
         assert_eq!(tail, b"def");
     }

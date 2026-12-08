@@ -1588,20 +1588,53 @@ pub(crate) mod tests {
 
     #[test]
     fn a_picture_term_follows_the_attachment_to_the_worker_and_back() {
+        use td_alloc::Reservations;
+
+        const ATTEMPTS: usize = 64;
         let message = email(vec![part("b1", "image/png", None, None)]);
         let bytes = png(32, 16);
-        let term = Budget::with_reservation_limit(TERM, usize::MAX).unwrap();
-        let fitted = Budget::with_reservation_limit(FITTED, usize::MAX).unwrap();
-        td_alloc::with_reservation_limit(0, || {
-            let mut pictures = Pictures::of(&message, None, term, fitted).unwrap();
+        let decoded = || {
+            let term = Budget::with_reservation_limit(TERM, ATTEMPTS).unwrap();
+            let fitted = Budget::with_reservation_limit(FITTED, 0).unwrap();
+            let mut pictures =
+                Pictures::of(&message, None, term.try_clone().unwrap(), fitted).unwrap();
             assert!(
                 matches!(pictures.next_fetch(), Some(crate::backend::BackendCommand::FetchPicture {
                 email_id, blob_id, content_type, limit: MAX_ATTACHMENT_BODY,
             }) if email_id == "e1" && blob_id == "b1" && content_type == "image/png")
             );
-            assert_eq!(answer(&mut pictures, "b1", Some(&bytes)), Some(true));
-            assert_eq!(pictures.come().unwrap().count(), 1);
-        });
+            let before = term.used();
+            assert_eq!(
+                pictures.answered("b1", Some(bytes.clone()), 1.0),
+                Answered::Decoding
+            );
+            pictures.wait_decoded();
+            assert!(term.used() >= before + 32 * 16 * 4);
+            (pictures, term, before)
+        };
+        let exhaust = |term: &Budget| {
+            assert!((0..=ATTEMPTS).any(|_| term.admit_allocation().is_err()));
+        };
+
+        let (mut denied, denied_term, before) = decoded();
+        exhaust(&denied_term);
+        assert_eq!(denied.poll(), Some(false));
+        assert_eq!(denied.count(), 0);
+        assert_eq!(denied_term.used(), before);
+
+        let (mut pictures, owner, _) = decoded();
+        assert_eq!(pictures.poll(), Some(true));
+        let come = pictures.come().unwrap();
+        assert_eq!(come.count(), 1);
+        exhaust(&owner);
+        assert!(pictures.come().is_none());
+        drop(pictures);
+        let inline = come.attached("td-attachment:0").unwrap();
+        assert!(owner.ptr_eq(inline.budget()));
+        assert_eq!(inline.picture().bgra.len(), 32 * 16 * 4);
+        assert!(owner.used() >= Budget::metadata_bytes() + inline.picture().bgra.len());
+        drop(come);
+        assert_eq!(owner.used(), Budget::metadata_bytes());
     }
 
     #[test]

@@ -566,19 +566,17 @@ mod tests {
             let resolve = |admission: &td_alloc::Alloc| {
                 default_directory(admission, xdg, Some(root.as_os_str()))
             };
-            td_alloc::with_reservation_limit(0, || {
-                for limit in 0..joins {
-                    assert_eq!(
-                        resolve(&td_alloc::Alloc::new(limit)).unwrap_err().kind(),
-                        io::ErrorKind::OutOfMemory
-                    );
-                }
+            for limit in 0..joins {
                 assert_eq!(
-                    resolve(&td_alloc::Alloc::new(joins)).unwrap(),
-                    root.join(suffix)
+                    resolve(&td_alloc::Alloc::new(limit)).unwrap_err().kind(),
+                    io::ErrorKind::OutOfMemory
                 );
-                assert_eq!(resolve(&unbounded).unwrap(), root.join(suffix));
-            });
+            }
+            assert_eq!(
+                resolve(&td_alloc::Alloc::new(joins)).unwrap(),
+                root.join(suffix)
+            );
+            assert_eq!(resolve(&unbounded).unwrap(), root.join(suffix));
             assert!(!root.join(suffix).exists());
         }
     }
@@ -600,7 +598,7 @@ mod tests {
         };
         td_fs::private_dir(options.repository.as_ref().unwrap()).unwrap();
 
-        td_alloc::with_reservation_limit(0, || {
+        {
             let create = |a: &td_alloc::Alloc| {
                 Journal::create_for_image(a, &options, "model\nname", &key, &image)
             };
@@ -652,7 +650,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(error.kind(), io::ErrorKind::NotFound);
             }
-        });
+        };
     }
 
     #[test]

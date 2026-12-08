@@ -187,14 +187,12 @@ impl Material {
         source: &str,
     ) -> Result<PreparedGeneration<TlsPolicies>, Error> {
         let configuration = resolved(source);
-        td_alloc::with_reservation_limit(0, || {
-            TlsPolicies::prepare(
-                set.reserve()?,
-                &configuration,
-                self.clock.clone(),
-                |request| self.open(request),
-            )
-        })
+        TlsPolicies::prepare(
+            set.reserve()?,
+            &configuration,
+            self.clock.clone(),
+            |request| self.open(request),
+        )
     }
     fn published(&self, source: &str) -> GenerationLease<TlsPolicies> {
         let mut set = GenerationSet::at_startup();
@@ -368,11 +366,7 @@ fn certificate_rotation_reuses_capacity_after_old_sessions_close() {
         }
     }
     let replacement = Material::new();
-    let renew = || {
-        td_alloc::with_reservation_limit(0, || {
-            policies.prepare_certificates(&profile, |r| replacement.open(r))
-        })
-    };
+    let renew = || policies.prepare_certificates(&profile, |r| replacement.open(r));
     policies.publish_certificates(renew().unwrap()).unwrap();
     let current = {
         let _publishing = policies.published_certificates.write().unwrap();
@@ -1092,13 +1086,11 @@ mod receiving_startup {
                     std::thread::scope(|scope| {
                         let (ready, rx) = mpsc::channel();
                         let server = scope.spawn(|| {
-                            td_alloc::with_reservation_limit(0, || {
-                                receiving.run_with_resolvers(
-                                    &control,
-                                    move || ready.send(()).map_err(|_| Error::Conflict),
-                                    &["127.0.0.1:53".parse().unwrap()],
-                                )
-                            })
+                            receiving.run_with_resolvers(
+                                &control,
+                                move || ready.send(()).map_err(|_| Error::Conflict),
+                                &["127.0.0.1:53".parse().unwrap()],
+                            )
                         });
                         let stop = Stop(&control);
                         let announced = rx.recv_timeout(Duration::from_secs(5));

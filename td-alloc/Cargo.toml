@@ -3,7 +3,7 @@ name = "td-alloc"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Fallible allocation helpers and scoped reservation admission"
+description = "Fallible allocation helpers and caller-owned reservation allowances"
 
 [workspace]
 

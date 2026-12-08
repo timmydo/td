@@ -255,7 +255,6 @@ mod tests {
         assert_eq!(last_line(b""), None);
     }
 
-    /// A panic's message may quote what the program held; it is not kept.
     #[test]
     fn refused_stderr_keeps_the_original_validator_error() {
         let (mut tail, child) = Tail::pair().unwrap();
@@ -269,6 +268,7 @@ mod tests {
         assert_eq!(primary, "refused, saying \"final ???\"");
     }
 
+    /// A panic's message may quote what the program held; it is not kept.
     #[test]
     fn a_panic_says_only_that_it_panicked() {
         let panic = b"thread 'main' panicked at src/app.rs:9:5:\n\

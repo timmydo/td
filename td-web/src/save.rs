@@ -722,7 +722,7 @@ mod tests {
 
     fn named(disposition: Option<&str>, at: &str) -> String {
         let url = url(at);
-        td_alloc::with_reservation_limit(0, || name(&UNLIMITED, disposition, &url)).unwrap()
+        name(&UNLIMITED, disposition, &url).unwrap()
     }
 
     #[test]
@@ -896,12 +896,7 @@ mod tests {
         }
         let dir = directory(&temp);
         assert!(matches!(
-            td_alloc::with_reservation_limit(0, || store(
-                &td_alloc::Alloc::new(16),
-                &dir,
-                "n.txt",
-                b"mine"
-            )),
+            store(&td_alloc::Alloc::new(16), &dir, "n.txt", b"mine"),
             Err(Refusal::Taken)
         ));
         temp.cleanup().unwrap();
@@ -1140,14 +1135,15 @@ mod tests {
             mountinfo(&td_alloc::Alloc::new(0)),
             Err(Refusal::Memory)
         ));
-        let mounted = td_alloc::with_reservation_limit(0, || mountinfo(&UNLIMITED)).unwrap();
+        let mounted = mountinfo(&UNLIMITED).unwrap();
         if grant(&mounted, b"/home/td/Downloads") == Grant::None {
             let refused = downloads(&UNLIMITED, Some(Path::new(JAIL_HOME)));
             assert!(matches!(refused, Err(Refusal::NoGrant)), "{refused:?}");
-            let said = td_alloc::format(format_args!("{}", Refusal::NoGrant)).unwrap();
+            let said =
+                td_alloc::format_in(&UNLIMITED, format_args!("{}", Refusal::NoGrant)).unwrap();
             assert!(said.contains(GRANT), "{said}");
         }
-        let said = td_alloc::format(format_args!("{}", Refusal::ReadOnly)).unwrap();
+        let said = td_alloc::format_in(&UNLIMITED, format_args!("{}", Refusal::ReadOnly)).unwrap();
         assert!(said.contains("read-only") && said.contains(GRANT), "{said}");
     }
 }

@@ -775,7 +775,7 @@ mod tests {
             PrivateKey::composite_ed448_in(&UNLIMITED, &[5; 32], EdSeed([6; 57]), "").unwrap(),
         ] {
             let blob = key.public().blob_in(&UNLIMITED).unwrap();
-            td_alloc::with_reservation_limit(0, || {
+            {
                 let zero = td_alloc::Alloc::new(0);
                 assert!(
                     matches!(Material::parse_in(&zero,&blob),Err(Error::Io(e)) if e.kind()==std::io::ErrorKind::OutOfMemory)
@@ -787,7 +787,7 @@ mod tests {
                 let material = Material::parse_in(&policy, &blob).unwrap();
                 let signature = key.sign_blob_in(&policy, b"data").unwrap();
                 material.verify(b"data", &signature).unwrap();
-            });
+            }
         }
     }
 
@@ -951,10 +951,9 @@ mod tests {
     #[test]
     fn unencrypted_files_round_trip() {
         let key = PrivateKey::from_seed_in(&UNLIMITED, &[5; 32], "alice@host").unwrap();
-        let file = td_alloc::with_reservation_limit(0, || {
-            key.to_file_in(&td_alloc::Alloc::new(2), 0x1234_5678)
-        })
-        .unwrap();
+        let file = key
+            .to_file_in(&td_alloc::Alloc::new(2), 0x1234_5678)
+            .unwrap();
         let parsed = PrivateKeyFile::parse(&UNLIMITED, &file).unwrap();
         assert!(!parsed.is_encrypted());
         assert_eq!(parsed.public(), &key.public.key);
@@ -972,10 +971,10 @@ mod tests {
             writer.write_all(ENCRYPTED_FIXTURE.as_bytes()).unwrap();
             drop(writer);
             let mut file = std::fs::File::from(OwnedFd::from(reader));
-            let result = td_alloc::with_reservation_limit(0, || {
+            let result = (|| {
                 let key = PrivateKeyFile::read_file(&admission, &mut file)?;
                 key.decrypt(&admission, Some(b"hunter2"))
-            });
+            })();
             if limit < 7 {
                 assert!(
                     matches!(result, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory),
@@ -998,12 +997,12 @@ mod tests {
             .position(|s| s == b"example")
             .unwrap();
         parsed.secret_section.0[offset..offset + 7].copy_from_slice(b"x\x80\x81z\xe2\x82\x81");
-        td_alloc::with_reservation_limit(0, || {
+        {
             assert!(matches!(parsed.decrypt(&td_alloc::Alloc::new(0),None),
                 Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory));
             let fresh = parsed.decrypt(&td_alloc::Alloc::new(1), None).unwrap();
             assert_eq!(fresh.public.comment, "x\u{fffd}\u{fffd}z\u{2081}");
-        });
+        }
     }
 
     #[test]
@@ -1031,9 +1030,8 @@ mod tests {
             let mut accepted = false;
             for limit in 0..=12 {
                 let admission = td_alloc::Alloc::new(limit);
-                let result = td_alloc::with_reservation_limit(0, || {
-                    PrivateKeyFile::parse(&admission, &text)?.decrypt(&admission, None)
-                });
+                let result =
+                    (|| PrivateKeyFile::parse(&admission, &text)?.decrypt(&admission, None))();
                 match result {
                     Err(error) => assert!(
                         matches!(error, Error::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory),

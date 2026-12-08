@@ -308,7 +308,7 @@ fn an_originally_nonblocking_destination_keeps_its_flags() {
 
 #[test]
 fn owned_text_refuses_each_allocation_and_retains_credit_until_the_last_send() {
-    use td_alloc::{with_reservation_limit, Budget, BudgetError};
+    use td_alloc::{Budget, BudgetError};
     use td_ui::clipboard::{OwnedText, TextError};
     let root = Budget::new(4 * MAX_BYTES).unwrap();
     let empty = root.used();
@@ -331,15 +331,13 @@ fn owned_text_refuses_each_allocation_and_retains_credit_until_the_last_send() {
             let text = result.unwrap();
             assert_eq!(text.as_str(), expected);
             let held = root.used();
-            let second = with_reservation_limit(0, || text.try_clone()).unwrap();
+            let second = text.try_clone().unwrap();
             assert_eq!(root.used(), held);
             let (mut reader, writer) = UnixStream::pair().unwrap();
-            let mut send =
-                with_reservation_limit(0, || Outgoing::begin_owned(writer.into(), second, 0))
-                    .unwrap();
+            let mut send = Outgoing::begin_owned(writer.into(), second, 0).unwrap();
             drop(text);
             assert_eq!(root.used(), held);
-            assert!(with_reservation_limit(0, || send.step(1)).unwrap());
+            assert!(send.step(1).unwrap());
             let mut received = String::new();
             reader.read_to_string(&mut received).unwrap();
             assert_eq!(received, expected);
@@ -351,7 +349,7 @@ fn owned_text_refuses_each_allocation_and_retains_credit_until_the_last_send() {
     let spent = Budget::with_reservation_limit(root.limit(), 0).unwrap();
     let large = "x".repeat(MAX_BYTES + 1);
     assert!(matches!(
-        with_reservation_limit(0, || OwnedText::copy(&spent, &large)),
+        OwnedText::copy(&spent, &large),
         Err(TextError::TooLong)
     ));
     let pressure = root.charge(root.limit() - root.used()).unwrap();
@@ -366,7 +364,7 @@ fn owned_text_refuses_each_allocation_and_retains_credit_until_the_last_send() {
 
 #[test]
 fn owned_send_timeout_broken_peer_and_cancel_release_their_credit() {
-    use td_alloc::{with_reservation_limit, Budget};
+    use td_alloc::Budget;
     use td_ui::clipboard::OwnedText;
     let root = Budget::new(4 * MAX_BYTES).unwrap();
     let empty = root.used();
@@ -375,14 +373,14 @@ fn owned_send_timeout_broken_peer_and_cancel_release_their_credit() {
         let (reader, writer) = UnixStream::pair().unwrap();
         let mut send = Outgoing::begin_owned(writer.into(), text, 0).unwrap();
         if mode == 0 {
-            assert!(with_reservation_limit(0, || send.step(5000)).is_err());
+            assert!(send.step(5000).is_err());
             drop(send);
         } else if mode == 1 {
             drop(reader);
-            assert!(with_reservation_limit(0, || send.step(1)).is_err());
+            assert!(send.step(1).is_err());
             drop(send);
         } else {
-            with_reservation_limit(0, || send.cancel()).unwrap();
+            send.cancel().unwrap();
         }
         assert_eq!(root.used(), empty);
     }
@@ -458,13 +456,13 @@ fn owned_send_benchmark() {
 
 #[test]
 fn inline_text_needs_no_allocation_and_long_replacements_keep_both_charges() {
-    use td_alloc::{with_reservation_limit, Budget};
+    use td_alloc::Budget;
     use td_ui::clipboard::{OwnedText, TextError};
     let root = Budget::new(3 * MAX_BYTES).unwrap();
     let empty = root.used();
     let spent = Budget::with_reservation_limit(root.limit(), 0).unwrap();
-    let short = with_reservation_limit(0, || OwnedText::copy(&spent, "é hello")).unwrap();
-    let clone = with_reservation_limit(0, || short.try_clone()).unwrap();
+    let short = OwnedText::copy(&spent, "é hello").unwrap();
+    let clone = short.try_clone().unwrap();
     assert_eq!(clone.as_str(), "é hello");
     assert_eq!(spent.used(), empty, "inline values allocate no backing");
     let payload = "x".repeat(MAX_BYTES);

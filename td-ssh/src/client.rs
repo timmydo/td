@@ -2672,38 +2672,36 @@ mod tests {
     #[test]
     fn command_line_and_config_share_the_algorithm_allowance() {
         let args = strings(&["-o", "HostKeyAlgorithms=ssh-ed25519", "h"]);
-        td_alloc::with_reservation_limit(0, || {
-            for attempts in 0..=2 {
-                let admission = td_alloc::Alloc::new(attempts);
-                let parsed = parse_args(&admission, &args);
-                if attempts == 0 {
-                    assert!(
-                        matches!(parsed, Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory)
-                    );
-                    continue;
-                }
-                let Parsed::Run(mut invocation) = parsed.unwrap() else {
-                    panic!("expected an invocation");
-                };
-                let options = &mut invocation.options;
-                let result = options.read_text(
-                    &admission,
-                    "PubkeyAcceptedAlgorithms ssh-ed25519",
-                    "h",
-                    "config",
+        for attempts in 0..=2 {
+            let admission = td_alloc::Alloc::new(attempts);
+            let parsed = parse_args(&admission, &args);
+            if attempts == 0 {
+                assert!(
+                    matches!(parsed, Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory)
                 );
-                if attempts == 1 {
-                    assert!(
-                        matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory)
-                    );
-                    assert!(options.pubkey_algorithms.is_none());
-                } else {
-                    result.unwrap();
-                    assert_eq!(options.host_algorithms, options.pubkey_algorithms);
-                    options.validate().unwrap();
-                }
+                continue;
             }
-        });
+            let Parsed::Run(mut invocation) = parsed.unwrap() else {
+                panic!("expected an invocation");
+            };
+            let options = &mut invocation.options;
+            let result = options.read_text(
+                &admission,
+                "PubkeyAcceptedAlgorithms ssh-ed25519",
+                "h",
+                "config",
+            );
+            if attempts == 1 {
+                assert!(
+                    matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory)
+                );
+                assert!(options.pubkey_algorithms.is_none());
+            } else {
+                result.unwrap();
+                assert_eq!(options.host_algorithms, options.pubkey_algorithms);
+                options.validate().unwrap();
+            }
+        }
     }
 
     #[test]
@@ -3065,7 +3063,7 @@ mod tests {
         let key = PrivateKeyFile::parse(&UNLIMITED, include_str!("../tests/fixtures/mldsa87-p384"))
             .unwrap();
         let blob = key.public().blob_in(&UNLIMITED).unwrap();
-        td_alloc::with_reservation_limit(0, || {
+        {
             let mut env = client_env();
             let zero = td_alloc::Alloc::new(0);
             let one = td_alloc::Alloc::new(1);
@@ -3079,7 +3077,7 @@ mod tests {
             env.check_host_key(&blob).unwrap();
             let other = kex::ed25519_public_blob(&[2; 32]);
             assert!(env.check_host_key(&other).is_err());
-        });
+        }
     }
 
     #[test]
@@ -3113,9 +3111,10 @@ mod tests {
             Some(&[7; 20]),
         );
         fs::write(&path, &line).unwrap();
-        assert!(td_alloc::with_reservation_limit(
-            0,
-            || known_hosts::has_pin(line.as_bytes(), "h", crate::signature::HYBRID)
+        assert!(known_hosts::has_pin(
+            line.as_bytes(),
+            "h",
+            crate::signature::HYBRID
         ));
         assert_eq!(
             check
@@ -3226,41 +3225,36 @@ mod tests {
         };
         let explicit = vec!["one".into(), "none".into(), "two".into()];
         let options = Options::default();
-        td_alloc::with_reservation_limit(0, || {
-            for files in [Some(&explicit), None] {
-                let defaults = ["one", "two"];
-                let before = calls.get();
-                let refused = known_hosts_files(&td_alloc::Alloc::new(0), files, &defaults, expand);
-                assert!(
-                    matches!(refused, Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory)
+        for files in [Some(&explicit), None] {
+            let defaults = ["one", "two"];
+            let before = calls.get();
+            let refused = known_hosts_files(&td_alloc::Alloc::new(0), files, &defaults, expand);
+            assert!(matches!(refused, Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory));
+            assert_eq!(calls.get(), before);
+            for ad in [&td_alloc::Alloc::new(1), &UNLIMITED] {
+                assert_eq!(
+                    known_hosts_files(ad, files, &defaults, expand).unwrap(),
+                    [Path::new("one"), Path::new("two")]
                 );
-                assert_eq!(calls.get(), before);
-                for ad in [&td_alloc::Alloc::new(1), &UNLIMITED] {
-                    assert_eq!(
-                        known_hosts_files(ad, files, &defaults, expand).unwrap(),
-                        [Path::new("one"), Path::new("two")]
-                    );
-                }
             }
-            for args in [explicit.as_slice(), &[]] {
-                let before = calls.get();
-                assert!(identity_paths(&td_alloc::Alloc::new(0), args, &options, expand).is_err());
-                assert_eq!(calls.get(), before);
-                let paths =
-                    identity_paths(&td_alloc::Alloc::new(1), args, &options, expand).unwrap();
-                if args.is_empty() {
-                    assert_eq!(
-                        paths,
-                        [
-                            Path::new("~/.ssh/id_ed25519"),
-                            Path::new("~/.ssh/id_mldsa87_p384")
-                        ]
-                    );
-                } else {
-                    assert_eq!(paths, [Path::new("one"), Path::new("two")]);
-                }
+        }
+        for args in [explicit.as_slice(), &[]] {
+            let before = calls.get();
+            assert!(identity_paths(&td_alloc::Alloc::new(0), args, &options, expand).is_err());
+            assert_eq!(calls.get(), before);
+            let paths = identity_paths(&td_alloc::Alloc::new(1), args, &options, expand).unwrap();
+            if args.is_empty() {
+                assert_eq!(
+                    paths,
+                    [
+                        Path::new("~/.ssh/id_ed25519"),
+                        Path::new("~/.ssh/id_mldsa87_p384")
+                    ]
+                );
+            } else {
+                assert_eq!(paths, [Path::new("one"), Path::new("two")]);
             }
-        });
+        }
     }
 
     #[test]
@@ -3432,11 +3426,9 @@ mod tests {
         let mut accepted = false;
         for limit in 0..=12 {
             let mut asked = 0;
-            let result = td_alloc::with_reservation_limit(0, || {
-                decrypt_identity(&td_alloc::Alloc::new(limit), &identity, 3, |_| {
-                    asked += 1;
-                    Ok(b"hunter2".to_vec())
-                })
+            let result = decrypt_identity(&td_alloc::Alloc::new(limit), &identity, 3, |_| {
+                asked += 1;
+                Ok(b"hunter2".to_vec())
             });
             assert!(asked <= 1);
             match result {

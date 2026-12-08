@@ -413,7 +413,7 @@ mod tests {
     #[test]
     fn overlay_matches_a_map() {
         let mut rng = crate::sim::Rng::new(3);
-        let mut o = Overlay::new(&td_alloc::Alloc::UNLIMITED, 512, 1 << 16, 8).unwrap();
+        let mut o = Overlay::new(&td_alloc::Alloc::new(7), 512, 1 << 16, 8).unwrap();
         for round in 0..20 {
             o.clear();
             let mut m = Model::new();
@@ -489,7 +489,7 @@ mod tests {
 
     #[test]
     fn id_table_maps_and_clears() {
-        let mut t = IdTable::new(&td_alloc::Alloc::UNLIMITED, 100).unwrap();
+        let mut t = IdTable::new(&td_alloc::Alloc::new(3), 100).unwrap();
         for id in 0..100u32 {
             t.set(id * 7919, id).unwrap();
         }
@@ -509,7 +509,7 @@ mod tests {
 
     #[test]
     fn a_full_overlay_refuses_with_budget() {
-        let mut o = Overlay::new(&td_alloc::Alloc::UNLIMITED, 2, 7, 1).unwrap();
+        let mut o = Overlay::new(&td_alloc::Alloc::new(7), 2, 7, 1).unwrap();
         o.write(16, b"a", Some(b"12")).unwrap();
         // A replaced value takes new arena bytes; the key does not.
         o.write(16, b"a", Some(b"34")).unwrap();

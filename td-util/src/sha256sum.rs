@@ -819,14 +819,12 @@ mod tests {
         let argv = args(&["-c", list.to_str().unwrap(), list.to_str().unwrap()]);
         for attempts in 0..=1 {
             let (mut out, mut err) = (Vec::new(), Vec::new());
-            let status = crate::allocation::with_reservation_limit(0, || {
-                run_in(
-                    &crate::allocation::Alloc::new(attempts),
-                    &argv,
-                    &mut out,
-                    &mut err,
-                )
-            });
+            let status = run_in(
+                &crate::allocation::Alloc::new(attempts),
+                &argv,
+                &mut out,
+                &mut err,
+            );
             if attempts == 0 {
                 assert_eq!(status, 1);
                 assert_eq!(err, b"sha256sum: out of memory\n");
@@ -838,10 +836,7 @@ mod tests {
             }
         }
         let quiet = args(&["-c", "--quiet", list.to_str().unwrap()]);
-        assert_eq!(
-            crate::allocation::with_reservation_limit(0, || run(&quiet)),
-            Ok(0)
-        );
+        assert_eq!(run(&quiet), Ok(0));
         for (option, code, message) in [
             ("--help", 0, USAGE),
             ("--version", 0, VERSION),

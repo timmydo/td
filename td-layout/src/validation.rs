@@ -360,7 +360,7 @@ mod tests {
 
     #[test]
     fn every_style_and_layout_allocation_refusal_returns_its_charge() {
-        use td_alloc::{with_reservation_limit, Budget};
+        use td_alloc::Budget;
         let html = "<body><div style='color:red'>alpha <b>beta gamma</b><img width=8 height=9><img width=7 height=6><i>tail</i></div><p>delta epsilon";
         let doc = td_html::document::parse(html).unwrap();
         let css = sheets("body{--space:2px}div{padding:var(--space)}");
@@ -371,9 +371,8 @@ mod tests {
             let term = memory
                 .child_with_reservation_limit(memory.limit(), allowed)
                 .unwrap();
-            let result = with_reservation_limit(0, || {
-                StyledDocument::with_budget(&doc, &css, html.len(), Limits::default(), &term)
-            });
+            let result =
+                StyledDocument::with_budget(&doc, &css, html.len(), Limits::default(), &term);
             if let Err(error) = &result {
                 use td_alloc::BudgetError::Allocation;
                 assert!(
@@ -406,14 +405,12 @@ mod tests {
                 let term = memory
                     .child_with_reservation_limit(memory.limit(), allowed)
                     .unwrap();
-                let result = with_reservation_limit(0, || {
-                    crate::block::layout_with_budget(
-                        &styled,
-                        &mut Metrics,
-                        &Request::new(width, 100.0),
-                        &term,
-                    )
-                });
+                let result = crate::block::layout_with_budget(
+                    &styled,
+                    &mut Metrics,
+                    &Request::new(width, 100.0),
+                    &term,
+                );
                 if let Err(error) = &result {
                     assert_eq!(*error, Error::Memory(td_alloc::BudgetError::Allocation));
                 }
@@ -430,11 +427,11 @@ mod tests {
         }
         drop(styled);
         assert_eq!(memory.used(), base);
-        with_reservation_limit(0, || {
+        {
             let standalone =
                 StyledDocument::new(&doc, &css, html.len(), Limits::default()).unwrap();
             layout(&standalone, &mut Metrics, &Request::new(40.0, 100.0)).unwrap();
-        });
+        }
     }
 
     #[test]
@@ -446,7 +443,7 @@ mod tests {
         let css = sheets("pre{white-space:pre-wrap}");
         let memory = Budget::with_reservation_limit(8 << 20, 4096).unwrap();
         let output = Budget::with_reservation_limit(8 << 20, 128).unwrap();
-        td_alloc::with_reservation_limit(0, || {
+        {
             let styled =
                 StyledDocument::with_budget(&doc, &css, html.len(), Limits::default(), &memory)
                     .unwrap();
@@ -481,7 +478,7 @@ mod tests {
             );
             assert_eq!(memory.used(), retained);
             assert_eq!(output.used(), Budget::metadata_bytes());
-        });
+        }
         assert_eq!(memory.used(), Budget::metadata_bytes());
     }
 

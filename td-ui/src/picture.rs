@@ -415,22 +415,20 @@ mod tests {
     #[test]
     fn exact_resampling_uses_two_caller_reservations_in_either_pass_order() {
         let original = Picture::new(2, 4, vec![255; 32]).unwrap().into_fitted();
-        td_alloc::with_reservation_limit(0, || {
-            for (width, height) in [(4, 1), (1, 4)] {
-                let expected = original.fit_exact(&UNLIMITED, width, height).unwrap();
-                for attempts in 0..2 {
-                    assert!(original
-                        .fit_exact(&td_alloc::Alloc::new(attempts), width, height)
-                        .is_none());
-                }
-                assert_eq!(
-                    original.fit_exact(&td_alloc::Alloc::new(2), width, height),
-                    Some(expected)
-                );
+        for (width, height) in [(4, 1), (1, 4)] {
+            let expected = original.fit_exact(&UNLIMITED, width, height).unwrap();
+            for attempts in 0..2 {
+                assert!(original
+                    .fit_exact(&td_alloc::Alloc::new(attempts), width, height)
+                    .is_none());
             }
-            assert!(Fitted::transparent(&td_alloc::Alloc::new(0), 1, 1).is_none());
-            assert!(Fitted::transparent(&td_alloc::Alloc::new(1), 1, 1).is_some());
-        });
+            assert_eq!(
+                original.fit_exact(&td_alloc::Alloc::new(2), width, height),
+                Some(expected)
+            );
+        }
+        assert!(Fitted::transparent(&td_alloc::Alloc::new(0), 1, 1).is_none());
+        assert!(Fitted::transparent(&td_alloc::Alloc::new(1), 1, 1).is_some());
     }
 
     #[test]
@@ -439,7 +437,8 @@ mod tests {
         let refused = image.fit(&td_alloc::Alloc::new(0), 1, 1);
         assert!(refused.is_none());
         assert_eq!(
-            td_alloc::with_reservation_limit(0, || image.fit(&td_alloc::Alloc::new(1), 1, 1))
+            image
+                .fit(&td_alloc::Alloc::new(1), 1, 1)
                 .unwrap()
                 .pixel(0, 0),
             Some([30, 20, 10, 255])

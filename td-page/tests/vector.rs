@@ -2850,7 +2850,7 @@ fn transparent_canvas_uses_the_paint_term() {
     for attempts in 0..64 {
         let term = Budget::with_reservation_limit(64 << 20, attempts).unwrap();
         let mut work = WORK;
-        let success = td_alloc::with_reservation_limit(0, || {
+        let success = {
             let paint = td_page::vector::paint_onto(
                 &drawing,
                 (1, 1),
@@ -2868,7 +2868,7 @@ fn transparent_canvas_uses_the_paint_term() {
                 }
                 Err(other) => panic!("unexpected paint refusal: {other:?}"),
             }
-        });
+        };
         assert_eq!(term.used(), Budget::metadata_bytes());
         if success {
             return;
@@ -2898,7 +2898,7 @@ fn clipped_fills_strokes_and_masks_spend_the_paint_term() {
     for attempts in 0..128 {
         let term = Budget::with_reservation_limit(64 << 20, attempts).unwrap();
         let mut work = WORK;
-        let finished = td_alloc::with_reservation_limit(0, || {
+        let finished = {
             match paint(&drawing, 24, 24, &term, &mut work, &AtomicBool::new(false)) {
                 Ok(image) => {
                     assert_eq!(image.bgra.as_slice(), expected.bgra.as_slice());
@@ -2907,7 +2907,7 @@ fn clipped_fills_strokes_and_masks_spend_the_paint_term() {
                 Err(Error::Memory) => false,
                 Err(other) => panic!("unexpected paint refusal: {other:?}"),
             }
-        });
+        };
         assert_eq!(term.used(), Budget::metadata_bytes());
         if finished {
             assert!(attempts > 1);

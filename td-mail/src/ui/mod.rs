@@ -4688,7 +4688,7 @@ mod frame_tests {
             assert!(shown.contains("no other browser"), "{shown}");
             assert!(!shown.contains("opened"), "{shown}");
         }
-        td_alloc::with_reservation_limit(0, || {
+        {
             session.admission = td_alloc::Alloc::new(0);
             assert_eq!(
                 session.open_in_other(None).as_deref(),
@@ -4701,7 +4701,7 @@ mod frame_tests {
             );
             let slot = session.stack.top().unwrap();
             assert_eq!(session.scene(slot).status, "https://e.example/there");
-        });
+        }
         session.admission = td_alloc::Alloc::UNLIMITED;
         session.setup.other_browser = None;
         session.note("cleared");

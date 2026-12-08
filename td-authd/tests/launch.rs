@@ -702,7 +702,7 @@ fn the_sound_panel_has_fixed_unprivileged_exec_and_display_only() {
 /// draw unless its frames can live on a memory filesystem.
 #[test]
 fn the_notebook_helper_adds_only_the_display_and_the_runtime_directory() {
-    let command = crate::allocation::with_reservation_limit(0, || notebook_command(1000)).unwrap();
+    let command = notebook_command(1000).unwrap();
     assert_eq!(command.get_program(), "/bin/td-pass");
     assert_eq!(command.get_args().collect::<Vec<_>>(), ["--trusted"]);
     assert_eq!(
@@ -1582,25 +1582,23 @@ fn force_quit_rejects_a_stale_inode_or_an_invalid_record() {
 #[test]
 fn reply_frame_reuse_and_writer_failure() {
     let mut frame = [0xa5; crate::channel::MAX_MESSAGE];
-    crate::allocation::with_reservation_limit(0, || {
-        assert_eq!(
-            encode_reply(&mut frame, |out| out.write_all(b"abcdef")),
-            b"abcdef"
-        );
-        assert_eq!(encode_reply(&mut frame, |out| out.write_all(b"a")), b"a");
-        assert_eq!(
-            encode_reply(&mut frame, |out| {
-                out.write_all(b"a")?;
-                Err(std::io::ErrorKind::InvalidData.into())
-            }),
-            [0xff, 2]
-        );
-        assert_eq!(
-            encode_reply(&mut frame, |out| {
-                out.write_all(&[0; crate::channel::MAX_MESSAGE])?;
-                out.write_all(b"!")
-            }),
-            [0xff, 2]
-        );
-    });
+    assert_eq!(
+        encode_reply(&mut frame, |out| out.write_all(b"abcdef")),
+        b"abcdef"
+    );
+    assert_eq!(encode_reply(&mut frame, |out| out.write_all(b"a")), b"a");
+    assert_eq!(
+        encode_reply(&mut frame, |out| {
+            out.write_all(b"a")?;
+            Err(std::io::ErrorKind::InvalidData.into())
+        }),
+        [0xff, 2]
+    );
+    assert_eq!(
+        encode_reply(&mut frame, |out| {
+            out.write_all(&[0; crate::channel::MAX_MESSAGE])?;
+            out.write_all(b"!")
+        }),
+        [0xff, 2]
+    );
 }

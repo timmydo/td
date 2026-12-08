@@ -2195,7 +2195,7 @@ mod tests {
             ),
         ] {
             let args: Vec<_> = words.iter().map(|s| String::from(*s)).collect();
-            allocation::with_reservation_limit(0, || {
+            {
                 for n in 0..copies {
                     assert!(
                         matches!(parse_in(&allocation::Alloc::new(n), &args), Err(Failure::Failed(s)) if s.is_empty())
@@ -2216,7 +2216,7 @@ mod tests {
                 assert!(
                     matches!(parse_in(&prepared.0, &prepared.1), Err(Failure::Failed(s)) if s.is_empty())
                 );
-            });
+            }
         }
     }
 
@@ -2464,8 +2464,7 @@ mod tests {
         }
         let mut storage = [0; 32];
         let mut sink = std::io::Cursor::new(storage.as_mut_slice());
-        allocation::with_reservation_limit(0, || write!(sink, "{}", GrantReply::Cleared(3)))
-            .unwrap();
+        write!(sink, "{}", GrantReply::Cleared(3)).unwrap();
         let written = sink.position() as usize;
         assert_eq!(&storage[..written], b"TD-GRANT-CLEARED\t3\n");
         let listing = GrantReply::List {
@@ -2475,7 +2474,7 @@ mod tests {
         let expected = b"TD-GRANTS\t2\thost\nro\tMy Pictures\nrw\tDownloads\n";
         let mut storage = [0; 64];
         let mut sink = std::io::Cursor::new(storage.as_mut_slice());
-        allocation::with_reservation_limit(0, || write!(sink, "{listing}")).unwrap();
+        write!(sink, "{listing}").unwrap();
         let written = sink.position() as usize;
         assert_eq!(&storage[..written], expected);
         let mut partial = [0; 24];

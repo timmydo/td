@@ -221,7 +221,7 @@ fn finite_setup_refuses_before_starting_a_partial_listener_set() -> R<()> {
 fn held_sample_bytes_refuse_before_workers_start_and_release_on_drop() -> R<()> {
     let budget = Budget::with_reservation_limit(SAMPLE_BYTES, SAMPLE_ALLOCATIONS)?;
     let admission = Alloc::new(64);
-    td_alloc::with_reservation_limit(0, || -> R<()> {
+    (|| -> R<()> {
         let mut probes = Probes::new(&admission, &budget, NAME)?;
         let control = budget.used();
         let mut ready = |_: &Alloc, name: &str, _: &str| {
@@ -249,7 +249,7 @@ fn held_sample_bytes_refuse_before_workers_start_and_release_on_drop() -> R<()> 
         drop(probes);
         assert_eq!(budget.used(), Budget::metadata_bytes());
         Ok(())
-    })
+    })()
 }
 
 #[test]
@@ -257,7 +257,7 @@ fn finite_probe_allocations_preserve_receipts_and_record_order() -> R<()> {
     let tmp = td_fs::TempDir::new("probe-receipt-allowance")?;
     let path = tmp.path().join("samples");
     std::fs::write(&path, "prior")?;
-    td_alloc::with_reservation_limit(0, || -> R<()> {
+    (|| -> R<()> {
         for attempts in 0..3 {
             let budget = Budget::with_reservation_limit(SAMPLE_BYTES, attempts)?;
             let admission = Alloc::new(64);
@@ -292,5 +292,5 @@ fn finite_probe_allocations_preserve_receipts_and_record_order() -> R<()> {
             "{\"smtp\":[[0.0,true],[1.25,false],[null,false]],\"jmap\":[[1.0,true],[1.25,false],[null,false]]}\n"
         );
         Ok(())
-    })
+    })()
 }

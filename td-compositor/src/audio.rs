@@ -412,20 +412,18 @@ mod tests {
 
     #[test]
     fn worker_names_are_admitted_before_publishing_the_queue() {
-        crate::allocation::with_reservation_limit(0, || {
-            for limit in 0..2 {
-                assert_eq!(
-                    thread_names(&crate::allocation::Alloc::new(limit))
-                        .unwrap_err()
-                        .kind(),
-                    io::ErrorKind::OutOfMemory
-                );
-            }
+        for limit in 0..2 {
             assert_eq!(
-                thread_names(&crate::allocation::Alloc::new(2)).unwrap(),
-                ["td-audio-control", "td-audio-watch"]
+                thread_names(&crate::allocation::Alloc::new(limit))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::OutOfMemory
             );
-        });
+        }
+        assert_eq!(
+            thread_names(&crate::allocation::Alloc::new(2)).unwrap(),
+            ["td-audio-control", "td-audio-watch"]
+        );
     }
 
     #[test]
@@ -459,28 +457,22 @@ mod tests {
             percent: 45,
             muted: true,
         };
-        let text = |shown: &dyn fmt::Display| crate::allocation::format(format_args!("{shown}"));
-        assert_eq!(text(&level.field()).unwrap(), "VOL 45%");
-        assert_eq!(text(&muted.field()).unwrap(), "MUTE");
-        assert_eq!(text(&Reading::Unavailable.field()).unwrap(), "NO AUDIO");
-        assert_eq!(text(&level.notice()).unwrap(), "VOLUME 45%");
-        assert_eq!(text(&muted.notice()).unwrap(), "MUTED");
-        assert_eq!(text(&Reading::Unavailable.notice()).unwrap(), "NO AUDIO");
-        assert_eq!(text(&Marker(level)).unwrap(), "TD-VOLUME level=45 muted=no");
-        assert_eq!(
-            text(&Marker(muted)).unwrap(),
-            "TD-VOLUME level=45 muted=yes"
-        );
-        assert_eq!(
-            text(&Marker(Reading::Unavailable)).unwrap(),
-            "TD-VOLUME unavailable"
-        );
+        let text = |shown: &dyn fmt::Display| shown.to_string();
+        assert_eq!(text(&level.field()), "VOL 45%");
+        assert_eq!(text(&muted.field()), "MUTE");
+        assert_eq!(text(&Reading::Unavailable.field()), "NO AUDIO");
+        assert_eq!(text(&level.notice()), "VOLUME 45%");
+        assert_eq!(text(&muted.notice()), "MUTED");
+        assert_eq!(text(&Reading::Unavailable.notice()), "NO AUDIO");
+        assert_eq!(text(&Marker(level)), "TD-VOLUME level=45 muted=no");
+        assert_eq!(text(&Marker(muted)), "TD-VOLUME level=45 muted=yes");
+        assert_eq!(text(&Marker(Reading::Unavailable)), "TD-VOLUME unavailable");
         // The longest marker fits the one write `report` makes.
         let longest = Marker(Reading::Level {
             percent: MAX_PERCENT,
             muted: true,
         });
-        assert!(text(&longest).unwrap().len() + 2 <= 64);
+        assert!(text(&longest).len() + 2 <= 64);
     }
 
     #[test]

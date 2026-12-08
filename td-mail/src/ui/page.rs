@@ -2684,18 +2684,30 @@ mod tests {
     #[test]
     fn the_window_admits_a_page_before_sending_it_to_the_worker() {
         let mut held = Held::default();
-        td_alloc::with_reservation_limit(0, || {
-            held.show_html(
-                "m",
-                "Subject: Hi",
-                "<p>hello",
-                BODY,
-                Scale::default(),
-                None,
-                None,
-            );
-            held.settle();
-        });
+        held.show_within(
+            "refused",
+            "Subject: Hi",
+            Content::Html("<p>hello"),
+            BODY,
+            Scale::default(),
+            None,
+            || None,
+            None,
+            false,
+        );
+        assert!(!held.working());
+        assert!(held.get().is_none());
+        held.show_html(
+            "m",
+            "Subject: Hi",
+            "<p>hello",
+            BODY,
+            Scale::default(),
+            None,
+            None,
+        );
+        assert!(held.working());
+        held.settle();
         assert!(held.get().is_some_and(|page| page.refused.is_none()));
     }
 
@@ -2755,20 +2767,16 @@ mod tests {
         assert!(tight.get().is_none());
         let root = supply(8192).unwrap();
         let mut held = Held::default();
-        td_alloc::with_reservation_limit(0, || {
-            show(&mut held, &pictures, &|| root.try_clone().ok());
-            held.settle();
-        });
+        show(&mut held, &pictures, &|| root.try_clone().ok());
+        held.settle();
         assert!(held.get().unwrap().band_laid().is_some());
         let no_new_root = || panic!("the displayed frame already owns a budget");
         show(&mut held, &pictures, &no_new_root);
         assert!(!held.working());
         let blob = pictures.next_ask().unwrap().blob_id.clone();
         assert_eq!(answer(&mut pictures, &blob, Some(&png(32, 16))), Some(true));
-        td_alloc::with_reservation_limit(0, || {
-            show(&mut held, &pictures, &no_new_root);
-            held.settle();
-        });
+        show(&mut held, &pictures, &no_new_root);
+        held.settle();
         let shown = held.get().unwrap();
         assert!(root.ptr_eq(&shown.budget));
         assert_eq!(shown.pictures_come(), 1);
@@ -3265,7 +3273,7 @@ mod tests {
     fn naming_a_page_link_uses_its_page_allowance() {
         let root = Budget::with_reservation_limit(BUDGET, 4096).unwrap();
         let mut held = Held::default();
-        td_alloc::with_reservation_limit(0, || {
+        {
             held.show_within(
                 "m",
                 "Subject: preview",
@@ -3300,7 +3308,7 @@ mod tests {
             );
             page.cut = true;
             assert!(page.note().unwrap().contains("HTML cut"));
-        });
+        }
     }
 
     /// l and L step the focus through the page's links in order and round,

@@ -8336,19 +8336,17 @@ fn exercise_read(
             let result = read::with_snapshot(request, deadline(), binding, password, |view| {
                 let admission = td_alloc::Alloc::new(attempts);
                 let mut response = Vec::new();
-                assert!(td_alloc::with_reservation_limit(0, || {
-                    td_mta::email_response::write_stored(
-                        &admission,
-                        view,
-                        id,
-                        projection,
-                        &mut [],
-                        |part| {
-                            response.extend_from_slice(part);
-                            Ok(())
-                        },
-                    )
-                })?);
+                assert!(td_mta::email_response::write_stored(
+                    &admission,
+                    view,
+                    id,
+                    projection,
+                    &mut [],
+                    |part| {
+                        response.extend_from_slice(part);
+                        Ok(())
+                    },
+                )?);
                 let response = std::str::from_utf8(&response).unwrap();
                 assert!(response.contains("example.test"));
                 assert_eq!(response.contains("\"s1\""), required == 6);
@@ -13403,7 +13401,7 @@ fn exercise_smtp_storage(fixture: &Fixture, binding: &td_mta::postgres_runtime_p
     for n in 8..64 {
         let mut input = fresh_begin(&sibling_session);
         input.admission = td_alloc::Alloc::new(n);
-        let completed = td_alloc::with_reservation_limit(0, || {
+        let completed = (|| {
             let mut next = storage.begin(input, &mut random)?;
             next.write(
                 b"Message-ID: <limited@example.test>\r\nSubject: limited delivery\r\n\r\nbody\r\n",
@@ -13417,7 +13415,7 @@ fn exercise_smtp_storage(fixture: &Fixture, binding: &td_mta::postgres_runtime_p
                 },
             )?;
             next.commit()
-        });
+        })();
         match completed {
             Err(Failure::Refused(Error::Capacity)) => {
                 assert_eq!(sql(fixture, "SELECT count(*) FROM td_mta.emails"), before)

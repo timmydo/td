@@ -3288,10 +3288,7 @@ mod tests {
 
     #[test]
     fn sandbox_templates_persist_and_do_not_inherit_agent_grants() {
-        let configured = td_alloc::with_reservation_limit(0, || {
-            parse("[[template]]\nname = \"tools\"\nsandbox = \"default\"\n")
-        })
-        .unwrap();
+        let configured = parse("[[template]]\nname = \"tools\"\nsandbox = \"default\"\n").unwrap();
         let template = configured.templates.first().unwrap();
         assert_eq!(template.sandbox.as_deref(), Some("default"));
         let stored = templates_json(std::slice::from_ref(template));
@@ -3300,21 +3297,18 @@ mod tests {
             std::slice::from_ref(template)
         );
         for limit in 0..=1 {
-            td_alloc::with_reservation_limit(0, || {
-                let item = stored.as_arr().unwrap().first().unwrap();
-                let selected = template_from_json_in(&td_alloc::Alloc::new(limit), item);
-                if limit == 0 {
-                    assert_eq!(selected.unwrap_err(), "");
-                } else {
-                    assert_eq!(selected.unwrap(), *template);
-                }
-                assert!(template.check_sandbox().is_ok());
-                let mut invalid = item.clone();
-                invalid.insert("sandbox", true);
-                let bad =
-                    template_from_json_in(&td_alloc::Alloc::new(limit), &invalid).unwrap_err();
-                assert_eq!(bad, if limit == 0 { "" } else { "sandbox is a name" });
-            });
+            let item = stored.as_arr().unwrap().first().unwrap();
+            let selected = template_from_json_in(&td_alloc::Alloc::new(limit), item);
+            if limit == 0 {
+                assert_eq!(selected.unwrap_err(), "");
+            } else {
+                assert_eq!(selected.unwrap(), *template);
+            }
+            assert!(template.check_sandbox().is_ok());
+            let mut invalid = item.clone();
+            invalid.insert("sandbox", true);
+            let bad = template_from_json_in(&td_alloc::Alloc::new(limit), &invalid).unwrap_err();
+            assert_eq!(bad, if limit == 0 { "" } else { "sandbox is a name" });
         }
         let mut client = Client::default();
         client.shared.push(Shared {

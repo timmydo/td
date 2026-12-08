@@ -501,18 +501,16 @@ fn the_registry_is_read_exactly_as_the_builder_writes_it() {
         .unwrap()
         .is_empty());
     let text = "mail\t/a\nfirefox\t/b\n";
-    allocation::with_reservation_limit(0, || {
-        for n in 0..3 {
-            assert_eq!(
-                registry_names(&allocation::Alloc::new(n), text).unwrap_err(),
-                ""
-            );
-        }
+    for n in 0..3 {
         assert_eq!(
-            registry_names(&allocation::Alloc::new(3), text).unwrap(),
-            ["mail", "firefox"]
+            registry_names(&allocation::Alloc::new(n), text).unwrap_err(),
+            ""
         );
-    });
+    }
+    assert_eq!(
+        registry_names(&allocation::Alloc::new(3), text).unwrap(),
+        ["mail", "firefox"]
+    );
     // The builder's wider identity grammar: kept out, as no request can
     // name it, while its line still counts.
     assert_eq!(
@@ -582,24 +580,22 @@ fn registry_reads_enforce_the_file_and_session_limits() {
         registry_names(&policy, "mail\t/a\nmail\t/b\nfreedesktop-sdk-25-08\t/c\n").unwrap_err(),
         "the application registry is malformed"
     );
-    allocation::with_reservation_limit(0, || {
-        for attempts in 0..=3 {
-            let mut requests = Requests::with(
-                allocation::Alloc::new(attempts),
-                fixture,
-                |admission| read_registry(admission, b"mail\t/a\n".as_slice()),
-                |_| false,
-            );
-            if attempts < 3 {
-                assert_eq!(requests.installed(1000), [0xff, 2]);
-                assert!(requests.registry.is_none());
-                assert!(requests.entries.is_empty());
-            } else {
-                assert_eq!(requests.installed(1000), [0x88, 0]);
-                assert_eq!(requests.registry().unwrap(), ["mail"]);
-            }
+    for attempts in 0..=3 {
+        let mut requests = Requests::with(
+            allocation::Alloc::new(attempts),
+            fixture,
+            |admission| read_registry(admission, b"mail\t/a\n".as_slice()),
+            |_| false,
+        );
+        if attempts < 3 {
+            assert_eq!(requests.installed(1000), [0xff, 2]);
+            assert!(requests.registry.is_none());
+            assert!(requests.entries.is_empty());
+        } else {
+            assert_eq!(requests.installed(1000), [0x88, 0]);
+            assert_eq!(requests.registry().unwrap(), ["mail"]);
         }
-    });
+    }
 }
 
 /// An installed record: `current` holds a generation.
@@ -845,11 +841,7 @@ fn runtime_requests_use_the_fixed_runtime_operation_and_typed_status() {
     assert!(requests.entries.is_empty());
     let text = format!("{name}\t/td/store/app\n");
     assert_eq!(
-        crate::allocation::with_reservation_limit(0, || registry_names(
-            &allocation::Alloc::UNLIMITED,
-            &text
-        ))
-        .unwrap_err(),
+        registry_names(&allocation::Alloc::UNLIMITED, &text).unwrap_err(),
         "an application name conflicts with a runtime"
     );
     assert!(flathub_app::FLATHUB_SOURCES.len() + flathub_app::FLATHUB_RUNTIMES.len() <= NAMES / 2);
@@ -859,17 +851,15 @@ fn runtime_requests_use_the_fixed_runtime_operation_and_typed_status() {
 fn runtime_and_application_mutations_exclude_each_other_but_status_does_not() {
     let runtime = "freedesktop-platform-25-08";
     for (first, second) in [("firefox", runtime), (runtime, "firefox")] {
-        let mut requests = Requests::with_starter(fixture);
+        let mut requests = Requests::with(allocation::Alloc::new(0), fixture, registry, declared);
         fresh(&mut requests, first);
         fresh(&mut requests, second);
         assert_eq!(requests.answer(1000, install(first)), [0x86]);
         let request = install(second);
-        crate::allocation::with_reservation_limit(0, || {
-            assert_eq!(
-                requests.answer_into(1000, request, &mut [0xa5; FRAME_BYTES]),
-                [0xff, 1]
-            );
-        });
+        assert_eq!(
+            requests.answer_into(1000, request, &mut [0xa5; FRAME_BYTES]),
+            [0xff, 1]
+        );
         assert_eq!(requests.answer(1000, status(second))[0], 0x87);
         // The SDK has another store, so it need not wait on Firefox.
         fresh(&mut requests, "freedesktop-sdk-25-08");
@@ -883,15 +873,13 @@ fn runtime_and_application_mutations_exclude_each_other_but_status_does_not() {
 
 #[test]
 fn runtime_refusal_survives_exhausted_reservations() {
-    let mut requests = Requests::with_starter(fixture);
+    let mut requests = Requests::with(allocation::Alloc::new(0), fixture, registry, declared);
     let request = Request {
         name: "freedesktop-sdk-25-08".into(),
         verb: Verb::DeleteData,
     };
-    crate::allocation::with_reservation_limit(0, || {
-        assert_eq!(
-            requests.answer_into(1000, request, &mut [0xa5; FRAME_BYTES]),
-            [0xff, 3]
-        );
-    });
+    assert_eq!(
+        requests.answer_into(1000, request, &mut [0xa5; FRAME_BYTES]),
+        [0xff, 3]
+    );
 }

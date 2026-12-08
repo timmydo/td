@@ -574,48 +574,46 @@ mod tests {
         thread::scope(|scope| {
             scope.spawn(|| serve(&socket, &done));
             let _stop = Stop(&done, &[]);
-            td_alloc::with_reservation_limit(0, || {
-                with_worker(
-                    &td_alloc::Alloc::new(1 + 2 * WORKERS),
-                    1,
-                    &servers,
-                    &wake,
-                    |service| {
-                        let service = service.unwrap();
-                        for limit in 0..=5 {
-                            let ticket = service.start(
-                                td_alloc::Alloc::new(limit),
-                                0,
-                                peer,
-                                "mx.test",
-                                "a@finite.test",
-                            );
-                            if limit < 2 {
-                                assert!(ticket.is_none());
-                                continue;
-                            }
-                            let ticket = ticket.unwrap();
-                            let deadline = Instant::now() + Duration::from_secs(5);
-                            loop {
-                                if let Some(result) = service.poll(0, Some(&ticket)) {
-                                    assert_eq!(
-                                        result,
-                                        if limit == 5 {
-                                            Outcome::Pass
-                                        } else {
-                                            Outcome::Temperror
-                                        },
-                                        "limit {limit}"
-                                    );
-                                    break;
-                                }
-                                assert!(Instant::now() < deadline);
-                                thread::sleep(Duration::from_millis(1));
-                            }
+            with_worker(
+                &td_alloc::Alloc::new(1 + 2 * WORKERS),
+                1,
+                &servers,
+                &wake,
+                |service| {
+                    let service = service.unwrap();
+                    for limit in 0..=5 {
+                        let ticket = service.start(
+                            td_alloc::Alloc::new(limit),
+                            0,
+                            peer,
+                            "mx.test",
+                            "a@finite.test",
+                        );
+                        if limit < 2 {
+                            assert!(ticket.is_none());
+                            continue;
                         }
-                    },
-                )
-            });
+                        let ticket = ticket.unwrap();
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        loop {
+                            if let Some(result) = service.poll(0, Some(&ticket)) {
+                                assert_eq!(
+                                    result,
+                                    if limit == 5 {
+                                        Outcome::Pass
+                                    } else {
+                                        Outcome::Temperror
+                                    },
+                                    "limit {limit}"
+                                );
+                                break;
+                            }
+                            assert!(Instant::now() < deadline);
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                },
+            );
         });
     }
 

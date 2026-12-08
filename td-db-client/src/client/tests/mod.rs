@@ -827,7 +827,7 @@ fn steady_state_calls_allocate_nothing() {
     let ids = [Value::Uint(1)];
     let args = [Arg::Value(Value::Uint(5)), Arg::Value(Value::Text("x"))];
     let mut rows = 0;
-    td_alloc::with_reservation_limit(0, || {
+    {
         c.hello(&DIGEST, "t").unwrap();
         let mut cont = Continuation::new();
         loop {
@@ -856,7 +856,7 @@ fn steady_state_calls_allocate_nothing() {
         );
         assert_eq!(c.now(), Err(Error::Refused(Refusal::Busy)));
         assert_eq!(c.message(), "full");
-    });
+    }
     assert_eq!(rows, 1);
     assert_eq!(b.used(), used);
 }

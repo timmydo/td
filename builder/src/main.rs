@@ -12194,7 +12194,7 @@ mod tests {
     #[test]
     fn nar_cleanup_preserves_the_original_until_the_diagnostic_fits() {
         use std::io::{Error, ErrorKind};
-        td_engine::allocation::with_reservation_limit(0, || {
+        (|| {
             for limit in 0..32 {
                 let err = nar_cleanup_error(
                     &td_engine::allocation::Alloc::new(limit),
@@ -12210,7 +12210,7 @@ mod tests {
                 return;
             }
             panic!("cleanup diagnostic never fit");
-        });
+        })();
     }
 
     #[test]

@@ -7058,47 +7058,45 @@ mod tests {
     static TEST_ADMISSION: allocation::Alloc = allocation::Alloc::UNLIMITED;
 
     #[test]
-    fn native_usage_survives_an_empty_ambient_allowance() {
-        allocation::with_reservation_limit(0, || {
-            for (command, args, expected) in [
-                (
-                    "native-boot-system",
-                    &[][..],
-                    "usage: native-boot-system TD-VMM",
-                ),
-                (
-                    "qemu-install-system",
-                    &["invalid".into()][..],
-                    "usage: qemu-install-system [system-x86-64]",
-                ),
-                (
-                    "native-remote-desktop",
-                    &[][..],
-                    "usage: native-remote-desktop TD-VMM",
-                ),
-                (
-                    "unknown",
-                    &["td-vmm".into()][..],
-                    "unknown native integration fixture",
-                ),
-                (
-                    "qemu-remote-desktop",
-                    &["relative".into()][..],
-                    "usage: qemu-remote-desktop [/absolute/path/to/td-desktop]",
-                ),
-            ] {
-                let run = |admission: &allocation::Alloc| {
-                    if command == "qemu-remote-desktop" {
-                        qemu_remote_desktop_cli(admission, args).unwrap_err()
-                    } else {
-                        native_boot_cli(admission, command, args).unwrap_err()
-                    }
-                };
-                assert!(run(&allocation::Alloc::new(0)).is_empty());
-                assert_eq!(run(&allocation::Alloc::new(1)), expected);
-                assert_eq!(run(&allocation::Alloc::UNLIMITED), expected);
-            }
-        });
+    fn native_usage_errors_spend_the_command_allowance() {
+        for (command, args, expected) in [
+            (
+                "native-boot-system",
+                &[][..],
+                "usage: native-boot-system TD-VMM",
+            ),
+            (
+                "qemu-install-system",
+                &["invalid".into()][..],
+                "usage: qemu-install-system [system-x86-64]",
+            ),
+            (
+                "native-remote-desktop",
+                &[][..],
+                "usage: native-remote-desktop TD-VMM",
+            ),
+            (
+                "unknown",
+                &["td-vmm".into()][..],
+                "unknown native integration fixture",
+            ),
+            (
+                "qemu-remote-desktop",
+                &["relative".into()][..],
+                "usage: qemu-remote-desktop [/absolute/path/to/td-desktop]",
+            ),
+        ] {
+            let run = |admission: &allocation::Alloc| {
+                if command == "qemu-remote-desktop" {
+                    qemu_remote_desktop_cli(admission, args).unwrap_err()
+                } else {
+                    native_boot_cli(admission, command, args).unwrap_err()
+                }
+            };
+            assert!(run(&allocation::Alloc::new(0)).is_empty());
+            assert_eq!(run(&allocation::Alloc::new(1)), expected);
+            assert_eq!(run(&allocation::Alloc::UNLIMITED), expected);
+        }
     }
     /// `--out` is how an operator sends a multi-hundred-MiB bundle somewhere
     /// other than the default, so a swallowed or duplicated one writes a large

@@ -376,7 +376,7 @@ fn standalone_parsers_and_caller_budgets_select_their_own_policies() {
     let env = conditions::Environment::default();
     let refusal = Some(crate::Error::Memory(BudgetError::Allocation));
     let sheet = "p {color:red}";
-    td_alloc::with_reservation_limit(0, || {
+    {
         assert!(tokenize(sheet).is_ok());
         assert!(parse_components(sheet).is_ok());
         assert!(parse_declarations("color:red").is_ok());
@@ -408,7 +408,7 @@ fn standalone_parsers_and_caller_budgets_select_their_own_policies() {
         let rules = parse_stylesheet_with_budget(sheet, &owner).unwrap();
         while owner.admit_allocation().is_ok() {}
         assert_eq!(rules.value().first().unwrap().declarations().err(), refusal);
-    });
+    }
     assert_eq!(owner.used(), Budget::metadata_bytes());
 }
 
@@ -432,7 +432,7 @@ fn inline_and_shared_text_keep_utf8_order_and_hash_across_the_boundary() {
         assert_eq!(text.as_str(), value);
         while td_alloc::Reservations::admit_allocation(&text_memory).is_ok() {}
         let retained = text_memory.used();
-        let copy = td_alloc::with_reservation_limit(0, || text.try_clone()).unwrap();
+        let copy = text.try_clone().unwrap();
         assert_eq!(text_memory.used(), retained);
         assert_eq!(copy, text);
         let heap = td_alloc::BudgetString::copy(&memory, value).unwrap();
@@ -468,7 +468,7 @@ fn inline_and_shared_text_keep_utf8_order_and_hash_across_the_boundary() {
         assert_eq!(text.as_str(), value);
         while td_alloc::Reservations::admit_allocation(&text_memory).is_ok() {}
         let retained = text_memory.used();
-        let copy = td_alloc::with_reservation_limit(0, || text.try_clone()).unwrap();
+        let copy = text.try_clone().unwrap();
         assert_eq!(text_memory.used(), retained);
         assert_eq!(text, copy);
     }

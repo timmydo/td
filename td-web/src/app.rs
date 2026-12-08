@@ -4760,7 +4760,7 @@ mod tests {
         assert_eq!(worker.name(), None);
         let worker = fetch::tests::observe_worker(204, |fetcher| {
             let mut app = app_over(fetcher.clone());
-            td_alloc::with_reservation_limit(0, || app.open("https://example.org/a#here"));
+            app.open("https://example.org/a#here");
             settle(&mut app);
             assert_eq!(app.current.fragment.as_deref(), Some("here"));
         });
@@ -4808,14 +4808,12 @@ mod tests {
         pictured(&mut app);
         idle(&app);
         let image = laid(&app).tree().pictures()[0];
-        td_alloc::with_reservation_limit(0, || {
-            app.follow_src(image);
-            assert!(app.status_text().starts_with("the picture is not opened: "));
-            app.follow_link(0);
-            assert!(app.status_text().starts_with("the link is not followed: "));
-            app.follow_link(1);
-            assert_eq!(app.status_text(), "td-web does not open mailto addresses");
-        });
+        app.follow_src(image);
+        assert!(app.status_text().starts_with("the picture is not opened: "));
+        app.follow_link(0);
+        assert!(app.status_text().starts_with("the link is not followed: "));
+        app.follow_link(1);
+        assert_eq!(app.status_text(), "td-web does not open mailto addresses");
         while td_alloc::Reservations::admit_allocation(&root).is_ok() {}
         app.follow_src(image);
         assert!(matches!(
@@ -4846,8 +4844,7 @@ mod tests {
 
     #[test]
     fn browser_diagnostic_for_a_control_socket_keeps_its_path_and_cause() {
-        let error =
-            td_alloc::with_reservation_limit(0, || run(None, Some("relative".into()))).unwrap_err();
+        let error = run(None, Some("relative".into())).unwrap_err();
         assert!(error
             .to_string()
             .starts_with("control socket relative: control socket needs an absolute"));
@@ -4928,7 +4925,7 @@ mod tests {
         let mut app = app_over(table.clone());
         app.home = Some(temp.to_path_buf());
         typed(&mut app, "example.org/report");
-        td_alloc::with_reservation_limit(0, || key(&mut app, "C-s"));
+        key(&mut app, "C-s");
         assert_eq!(app.status_text(), "saving in Downloads");
         assert_eq!(
             save_done(&mut app),
@@ -4939,7 +4936,7 @@ mod tests {
         assert_eq!(table.reach().len(), 1, "the body kept, not fetched again");
         // Given up once: the next save fetches it again, as a reload
         // would, and takes the next free name.
-        td_alloc::with_reservation_limit(0, || key(&mut app, "C-s"));
+        key(&mut app, "C-s");
         assert_eq!(
             save_done(&mut app),
             "saved 13 bytes of example.org/report in Downloads as Q3 report (2).pdf"
@@ -4973,10 +4970,7 @@ mod tests {
                 phase: AtomicU8::new(FETCHING),
                 admission: td_alloc::Alloc::new(attempts),
             };
-            let message = td_alloc::with_reservation_limit(0, || {
-                saved(&table, &jar, &dir, url, None, &state)
-            })
-            .unwrap();
+            let message = saved(&table, &jar, &dir, url, None, &state).unwrap();
             let path = temp.join("Downloads/notes.txt");
             if path.exists() {
                 assert_eq!(std::fs::read(&path).unwrap(), b"some notes");
@@ -5023,7 +5017,7 @@ mod tests {
         let mut refused_on_worker = false;
         let mut saved_without_detail = false;
         for attempts in 0..64 {
-            td_alloc::with_reservation_limit(0, || app.save(td_alloc::Alloc::new(attempts)));
+            app.save(td_alloc::Alloc::new(attempts));
             let started = app.saving.is_some();
             let message = save_done(&mut app);
             idle(&app);
@@ -5327,7 +5321,7 @@ mod tests {
         // From the page.
         typed(&mut app, "example.org/");
         assert_eq!(app.focus, Focus::Page);
-        td_alloc::with_reservation_limit(0, || key(&mut app, "C-S-Delete"));
+        key(&mut app, "C-S-Delete");
         assert_eq!(app.status_text(), "forgot 2 cookies");
         typed(&mut app, "example.org/next");
         assert_eq!(table.sent().last().unwrap().1, "");
@@ -8005,9 +7999,7 @@ mod tests {
         entry.set_text(&text).unwrap();
         entry.act(Action::SelectAll).unwrap();
         let mut board = Board::default();
-        td_alloc::with_reservation_limit(0, || {
-            App::edit(&mut entry, "C-x", &mut board, &refused, &mut notice)
-        });
+        App::edit(&mut entry, "C-x", &mut board, &refused, &mut notice);
         assert_eq!(entry.text(), text);
         assert_eq!(notice.as_deref(), Some("not copied: memory limit"));
         App::edit(

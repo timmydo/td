@@ -243,20 +243,18 @@ mod tests {
                 declared_bytes: None,
             };
             let run = |limit| {
-                td_alloc::with_reservation_limit(0, || {
-                    evaluate_message(
-                        &td_alloc::Alloc::new(limit),
-                        Message {
-                            raw: b"From: Sender <owner@author.example>\r\n\r\nbody\r\n",
-                            header_limit: 4096,
-                            envelope: &envelope,
-                            spf: None,
-                        },
-                        &mut Policy,
-                        0,
-                        &|| true,
-                    )
-                })
+                evaluate_message(
+                    &td_alloc::Alloc::new(limit),
+                    Message {
+                        raw: b"From: Sender <owner@author.example>\r\n\r\nbody\r\n",
+                        header_limit: 4096,
+                        envelope: &envelope,
+                        spf: None,
+                    },
+                    &mut Policy,
+                    0,
+                    &|| true,
+                )
             };
             let mut completed = false;
             for limit in 0..=10 {

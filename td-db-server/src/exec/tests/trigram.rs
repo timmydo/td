@@ -342,7 +342,7 @@ fn tri_world_in<R>(
 ) -> R {
     let s = schema(TRI);
     let p = plans(&s);
-    with_store(|db, e| {
+    with_store_in(memory, |db, e| {
         let cat = bootstrap(e, &s);
         let mut ex = Executor::new(&s, &p, &cat, &key(), memory).unwrap();
         let mut w = World {
@@ -818,13 +818,13 @@ fn a_step_and_a_search_are_held_to_their_bounds() {
 fn merging_searching_and_vacuuming_allocate_nothing() {
     let memory = setup_budget();
     tri_world_in(&memory, |db, e, ex, w| {
-        exhaust_setup(&memory);
+        let used = exhaust_setup(&memory, db);
         let mut rng = Rng(9);
         let rows: Rows = (0..300u64).map(|i| (1, i, text(&mut rng))).collect();
         put_rows(e, ex, w, &rows);
         put_blob(db, e, ex, w, (1, 1), b"an overflow body", true);
         let base = w.cat.indexes()[DOC];
-        td_alloc::with_reservation_limit(0, || {
+        {
             for slice in [1u32, 5, MERGE_SLICE] {
                 let b = before(e, base);
                 let prog = ex.trigram_merge(DOC as u32, slice);
@@ -840,22 +840,20 @@ fn merging_searching_and_vacuuming_allocate_nothing() {
             pages(e, ex, w.st("find_bd"), &[u(1), t("body")]);
             let snap = e.snapshot().unwrap();
             ex.trigram_state(&snap, DOC as u32).unwrap();
-        });
+        }
         // A vacuum after deletes of merged rows.
         merge_all(e, ex, w, DOC, MERGE_SLICE);
         delete_most(e, ex, w, &rows, 2);
         let b = dump(e, base + POSTINGS);
-        td_alloc::with_reservation_limit(0, || {
-            for slice in [1u32, 3, VACUUM_SLICE] {
-                let prog = ex.trigram_vacuum(DOC as u32, slice);
-                let r = req(e, &prog);
-                let o = e.run_group(&[Request::Txn(r)]).unwrap().results()[0];
-                assert!(matches!(o, Outcome::Committed(_)));
-            }
-        });
+        for slice in [1u32, 3, VACUUM_SLICE] {
+            let prog = ex.trigram_vacuum(DOC as u32, slice);
+            let r = req(e, &prog);
+            let o = e.run_group(&[Request::Txn(r)]).unwrap().results()[0];
+            assert!(matches!(o, Outcome::Committed(_)));
+        }
         assert_ne!(b, dump(e, base + POSTINGS));
         check_state(e, &w.m, w.cat);
-        check_state(e, &w.m, w.cat);
+        assert_eq!(memory.used(), used);
     });
 }
 

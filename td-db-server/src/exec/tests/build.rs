@@ -907,8 +907,8 @@ fn build_steps_and_maintenance_allocate_nothing() {
     let (s1, s2) = (schema(B1), schema(&src2));
     let (p1, p2) = (plans(&s1), plans(&s2));
     let mut rng = Rng(5);
-    with_store(|_, e| {
-        let memory = setup_budget();
+    let memory = setup_budget();
+    with_store_in(&memory, |db, e| {
         let c1 = bootstrap(e, &s1);
         let mut ex1 = Executor::new(&s1, &p1, &c1, &key(), &memory).unwrap();
         let mut w1 = World {
@@ -921,15 +921,14 @@ fn build_steps_and_maintenance_allocate_nothing() {
         assert!(matches!(begin(e, &n2, &s2), Outcome::Committed(_)));
         let mut b = Builder::new(&s2, &p2, &n2, &key(), &memory).unwrap();
         let tw = index_named(&s2, "tw") as u32;
-        exhaust_setup(&memory);
-        td_alloc::with_reservation_limit(0, || {
-            while settle(e, &mut b) == Work::Build {
-                run(e, &b.build_step(30), &[]);
-                churn(&mut rng, &mut w1, e, &mut ex1, &mut b);
-                run(e, &b.merge(tw, MERGE_SLICE), &[]);
-            }
-        });
+        let used = exhaust_setup(&memory, db);
+        while settle(e, &mut b) == Work::Build {
+            run(e, &b.build_step(30), &[]);
+            churn(&mut rng, &mut w1, e, &mut ex1, &mut b);
+            run(e, &b.merge(tw, MERGE_SLICE), &[]);
+        }
         assert_eq!(work(e, &b), Work::Ready);
+        assert_eq!(memory.used(), used);
     });
 }
 

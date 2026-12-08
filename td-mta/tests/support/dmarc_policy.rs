@@ -189,18 +189,16 @@ fn finite_attempts_cover_inherited_policy_and_relaxed_alignment() {
     for limit in 0..=24 {
         let mut zone = Zone::default();
         zone.publish("example.test", &["v=DMARC1; p=reject"]);
-        let report = td_alloc::with_reservation_limit(0, || {
-            super::evaluate(
-                &td_alloc::Alloc::new(limit),
-                "a.mail.example.test".into(),
-                Some("b.mail.example.test"),
-                Some(spf::Outcome::Pass),
-                &dkim::Report::default(),
-                &mut zone,
-                &|| true,
-            )
-            .finish(spf::Outcome::Pass)
-        });
+        let report = super::evaluate(
+            &td_alloc::Alloc::new(limit),
+            "a.mail.example.test".into(),
+            Some("b.mail.example.test"),
+            Some(spf::Outcome::Pass),
+            &dkim::Report::default(),
+            &mut zone,
+            &|| true,
+        )
+        .finish(spf::Outcome::Pass);
         assert_eq!(report.author.as_deref(), Some("a.mail.example.test"));
         if report.outcome == Outcome::Temperror {
             assert!(!completed);

@@ -2637,8 +2637,7 @@ fn every_drawing_reservation_belongs_to_the_caller() {
         let term = parent
             .child_with_reservation_limit(parent.limit(), attempts)
             .unwrap();
-        let parsed =
-            td_alloc::with_reservation_limit(0, || parse(&markup, &term, Options::default()));
+        let parsed = parse(&markup, &term, Options::default());
         let success = match parsed {
             Ok(drawing) => {
                 assert!(attempts > 0);

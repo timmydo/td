@@ -104,7 +104,7 @@ mod tests {
     fn captured_socket_peer_reaches_the_wire_with_its_original_identity() {
         let (stream, _other) = UnixStream::pair().unwrap();
         let mut frame = [0; REQUEST_BYTES];
-        let bytes = allocation::with_reservation_limit(0, || {
+        let bytes = {
             let target = Target::from_peer(&stream, Some("demo"))
                 .unwrap()
                 .duplicate()
@@ -113,7 +113,7 @@ mod tests {
             assert!(target.request(&mut short).is_none());
             assert_eq!(short, [0xff; 16]);
             target.request(&mut frame).unwrap()
-        });
+        };
         let inode = File::open("/proc/self").unwrap().metadata().unwrap().ino();
         assert_eq!(
             bytes,

@@ -94,10 +94,6 @@ fn operations(source: &str) -> BTreeMap<String, usize> {
         {
             Some("direct-reservation")
         } else if before == Some(":")
-            && !i
-                .checked_sub(3)
-                .and_then(|n| tokens.get(n))
-                .is_some_and(|owner| ["td_alloc", "allocation"].contains(&owner.as_str()))
             && !(i
                 .checked_sub(6)
                 .and_then(|n| tokens.get(n))
@@ -647,6 +643,8 @@ mod tests {
         assert_eq!(counts.get("heap-owner"), Some(&1));
         assert_eq!(counts.get("allocating-conversion"), Some(&1));
         assert_eq!(counts.len(), 4);
+        let counts = operations("fn f() { allocation::from_iter(xs); td_alloc::with_capacity(4); td_alloc::BudgetVec::with_capacity(b, 4); }");
+        assert_eq!(counts.get("allocating-constructor"), Some(&2));
     }
 
     #[test]

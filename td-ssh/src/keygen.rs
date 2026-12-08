@@ -776,10 +776,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     fn signer_allowed(allowed: &str, identity: &str, key: &Material) -> bool {
-        td_alloc::with_reservation_limit(0, || {
-            super::signer_allowed(&UNLIMITED, allowed, identity, key)
-        })
-        .unwrap()
+        super::signer_allowed(&UNLIMITED, allowed, identity, key).unwrap()
     }
     use td_encoding::base64;
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
@@ -881,9 +878,7 @@ mod tests {
         };
         let mut signed = false;
         for limit in 0..64 {
-            let result = td_alloc::with_reservation_limit(0, || {
-                sign_command(&td_alloc::Alloc::new(limit), &args)
-            });
+            let result = sign_command(&td_alloc::Alloc::new(limit), &args);
             if result.is_ok() {
                 signed = true;
                 break;
@@ -900,9 +895,7 @@ mod tests {
         };
         let mut verified = false;
         for limit in 0..32 {
-            let result = td_alloc::with_reservation_limit(0, || {
-                verify_command(&td_alloc::Alloc::new(limit), &args, content.as_slice())
-            });
+            let result = verify_command(&td_alloc::Alloc::new(limit), &args, content.as_slice());
             if result.is_ok() {
                 assert!(limit > 0);
                 verified = true;
@@ -916,9 +909,7 @@ mod tests {
     #[test]
     fn signatures_verify_and_bind_namespace_message_and_key() {
         let key = PrivateKey::from_seed_in(&UNLIMITED, &[11; 32], "").unwrap();
-        let armored =
-            td_alloc::with_reservation_limit(0, || sign_message(&UNLIMITED, &key, "git", b"hello"))
-                .unwrap();
+        let armored = sign_message(&UNLIMITED, &key, "git", b"hello").unwrap();
         assert_eq!(
             verify_signature(&UNLIMITED, &armored, "git", b"hello").unwrap(),
             key.public().key
@@ -934,7 +925,7 @@ mod tests {
         let mut signed = false;
         let mut verified = false;
         for limit in 0..=8 {
-            td_alloc::with_reservation_limit(0, || {
+            {
                 match sign_message(&td_alloc::Alloc::new(limit), &key, "git", b"hello") {
                     Ok(text) => {
                         assert_eq!(text, armored);
@@ -957,7 +948,7 @@ mod tests {
                         "{error}"
                     ),
                 }
-            });
+            };
             if limit == 0 {
                 assert!(!signed && !verified);
             }
@@ -1134,8 +1125,7 @@ mod tests {
         assert!(
             matches!(fingerprint_line(&td_alloc::Alloc::new(0), &hostile), Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory)
         );
-        let line =
-            td_alloc::with_reservation_limit(0, || fingerprint_line(&UNLIMITED, &hostile)).unwrap();
+        let line = fingerprint_line(&UNLIMITED, &hostile).unwrap();
         assert!(!line.contains('\x1b'), "{line:?}");
         assert!(line.contains("a?[2Jb"), "{line:?}");
         use std::os::unix::fs::MetadataExt;
@@ -1161,9 +1151,7 @@ mod tests {
             args.comment = Some("admission test".into());
             let mut complete = false;
             for attempts in 0..32 {
-                let result = td_alloc::with_reservation_limit(0, || {
-                    generate(&td_alloc::Alloc::new(attempts), &args)
-                });
+                let result = generate(&td_alloc::Alloc::new(attempts), &args);
                 match result {
                     Ok(0) => {
                         assert!(attempts > 0);

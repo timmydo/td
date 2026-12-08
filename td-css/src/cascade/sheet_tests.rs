@@ -742,7 +742,7 @@ fn media_conditions_keep_cascade_order_and_cannot_be_escaped() {
 
 #[test]
 fn media_conditions_release_storage_on_every_refusal() {
-    use td_alloc::{with_reservation_limit, BudgetError};
+    use td_alloc::BudgetError;
     let deep = format!(
         ".x{{color:red}}{}p{{}}{}",
         "@media all{".repeat(MAX_GROUP_DEPTH + 1),
@@ -756,9 +756,7 @@ fn media_conditions_release_storage_on_every_refusal() {
     let mut complete = false;
     for allowed in 0..1024 {
         let memory = Budget::with_reservation_limit(16 << 20, allowed).unwrap();
-        let result = with_reservation_limit(0, || {
-            StyleSet::from_sheets(&sheets, &Environment::default(), &memory)
-        });
+        let result = StyleSet::from_sheets(&sheets, &Environment::default(), &memory);
         match result {
             Ok((set, refused)) => {
                 assert_eq!(refused.len(), 1);
@@ -768,10 +766,9 @@ fn media_conditions_release_storage_on_every_refusal() {
                     nodes: &nodes,
                     index: 3,
                 };
-                let style = with_reservation_limit(0, || {
-                    set.compute_with_budget(&element, None, 16.0, "", &output)
-                })
-                .unwrap();
+                let style = set
+                    .compute_with_budget(&element, None, 16.0, "", &output)
+                    .unwrap();
                 assert_eq!(style.get(Property::Color), Some(&red()));
                 complete = true;
             }

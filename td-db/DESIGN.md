@@ -1106,7 +1106,10 @@ and plans, so a migration (section 15) builds the new beside the
 active one; at open the server reads the stored source and parses and
 plans it there again (plans are not stored). An
 exhausted arena is a typed error (`Busy`, `Budget`, `TooLarge`), never
-growth.
+growth. Steady-state tests share one finite setup allowance between the
+cache and execution machinery. They exhaust its remaining attempts before
+running the workload. Simulated storage has seven setup attempts for the
+two images, write order and four bitmaps.
 
 | Region | Size |
 | --- | --- |
@@ -4323,12 +4326,12 @@ answer.
   A alone fails the cases that damage copy A, and reading B alone the
   one that damages B.
 - **Bounds**: no statement exceeds its compiled bounds; allocation
-  counters do not move after open (`td_alloc::with_reservation_limit(0)`
-  around request paths, snapshots and cursors held across groups and
+  counters do not move after open. Request paths reuse the storage reserved
+  at open, including snapshots and cursors held across groups and
   checkpoints, receipted transactions, resends, `Resolve` and
   maintenance steps included; uploads, links, blob reads, unlinks and
   their checkpoints too; programs with cursors, writes, trees, results,
-  aborts and bounds, in groups discarded and re-applied).
+  aborts and bounds, in groups discarded and re-applied.
 - **Programs**: a transaction reads its own writes (a put replacing, a
   second put the first, a delete hiding a row, a tree dropped and
   created again), and cursors merge the overlay with the tree both ways
@@ -4401,8 +4404,8 @@ answer.
   Seeded mutations of both sources (truncations, byte flips, inserted
   and repeated fragments, deep nesting, huge numbers, long names) and
   arbitrary bytes never panic, under reservation limits too, and work
-  stays within 512 units a source byte. Parsing after setup runs under
-  `td_alloc::with_reservation_limit(0)`, and setup stepped from zero
+  stays within 512 units a source byte. Parsing uses the storage reserved
+  at setup. Setup stepped from zero
   refuses with a located `Alloc` until it succeeds.
 - **Planner**: every statement of both fixtures plans, with paths,
   probes, ranges, residuals and bounds asserted for representative
@@ -4416,8 +4419,7 @@ answer.
   frame, a command result past 16 KiB, let rows and working memory, a
   cascade cycle and depth, an update moving rows along the index it
   reads by); compiled `case` and `coalesce` programs run to their
-  values; planning after setup runs under
-  `td_alloc::with_reservation_limit(0)`; seeded mutations of both
+  values; planning uses storage reserved at setup; seeded mutations of both
   sources that still validate plan or refuse, located, never panic.
 - **Executor**: a reference model evaluates the statement trees
   directly, by full scans in path order, and gives every tree's expected
@@ -4533,8 +4535,7 @@ answer.
   otherwise is the store's error. A dropped index's activation reads
   far fewer blocks than it held. Each catalog and executor
   constructor stepped from an empty budget refuses `Alloc` leaving it as
-  it was, and the activation runs under
-  `td_alloc::with_reservation_limit(0)`.
+  it was. Activation uses storage reserved by the catalog and executor.
 - **Builds and programs**: classification counts each build (a new
   plain, unique and trigram index, a changed index, a new check and
   foreign key) leaving it unmatched, refuses a trigram build over a

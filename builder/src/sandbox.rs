@@ -2493,7 +2493,7 @@ mod tests {
             "nodev\tproc\nnodev\ttmpfs\n\text4\n",
         )
         .unwrap();
-        td_engine::allocation::with_reservation_limit(0, || isolate_ipc(&root)).unwrap();
+        isolate_ipc(&root).unwrap();
         let mut exact = Vec::from(&b"nodev proc\n"[..]);
         exact.resize(65535, b' ');
         exact.push(b'x');
@@ -2527,21 +2527,18 @@ mod tests {
 
     #[test]
     fn proc_fd_name_fits_the_largest_descriptor() {
-        td_engine::allocation::with_reservation_limit(0, || {
-            assert_eq!(
-                proc_fd_name(&mut [0; 32], i32::MAX).unwrap(),
-                "/proc/self/fd/2147483647"
-            );
-        });
+        assert_eq!(
+            proc_fd_name(&mut [0; 32], i32::MAX).unwrap(),
+            "/proc/self/fd/2147483647"
+        );
     }
 
     #[test]
     fn an_overlong_proc_entry_refuses_before_unshare() {
         let root = "x".repeat(4096 - b"/self/ns/ipc".len());
-        let error = td_engine::allocation::with_reservation_limit(0, || {
+        let error =
             td_engine::ipc_namespace::isolate(Path::new(&root), || panic!("unexpected unshare"))
-        })
-        .unwrap_err();
+                .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(36));
     }
 
@@ -2555,12 +2552,12 @@ mod tests {
         use td_engine::ipc_namespace::isolate;
         assert!(isolate(root.path(), || Err(io::ErrorKind::PermissionDenied.into())).is_err());
         assert!(isolate(root.path(), || Ok(())).is_err());
-        td_engine::allocation::with_reservation_limit(0, || {
+        (|| {
             isolate(root.path(), || {
                 fs::remove_file(&ipc)?;
                 std::os::unix::fs::symlink("ipc:[2]", &ipc)
             })
-        })
+        })()
         .unwrap();
     }
 

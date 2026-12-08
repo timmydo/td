@@ -4646,20 +4646,18 @@ pub(crate) mod tests {
     #[test]
     fn diagnostic_formatting_spends_only_the_daemons_allowance() {
         let mut lines = Vec::new();
-        crate::allocation::with_reservation_limit(0, || {
-            diagnostic(
-                &crate::allocation::Alloc::new(1),
-                &mut lines,
-                format_args!("first"),
-            );
-            assert!(lines.is_empty());
-            diagnostic(
-                &crate::allocation::Alloc::new(1),
-                &mut lines,
-                format_args!("second"),
-            );
-            assert_eq!(lines, ["second"]);
-        });
+        diagnostic(
+            &crate::allocation::Alloc::new(1),
+            &mut lines,
+            format_args!("first"),
+        );
+        assert!(lines.is_empty());
+        diagnostic(
+            &crate::allocation::Alloc::new(1),
+            &mut lines,
+            format_args!("second"),
+        );
+        assert_eq!(lines, ["second"]);
     }
 
     /// Losing the device tells every client its streams are gone rather than
@@ -5475,7 +5473,7 @@ pub(crate) mod tests {
         controller.write_all(&auth_packet()).unwrap();
         passes(&mut server, 2);
         drain_socket(&mut controller);
-        crate::allocation::with_reservation_limit(0, || {
+        {
             server.admission = crate::allocation::Alloc::new(0);
             controller
                 .write_all(&set_default(4, Some("device-0")))
@@ -5491,7 +5489,7 @@ pub(crate) mod tests {
             passes(&mut server, 2);
             assert!(reply_packet(&drain_socket(&mut controller), 5).is_some());
             assert_eq!(server.mixer.outputs().active_position(), 1);
-        });
+        }
         server.shutdown();
     }
 
@@ -5632,7 +5630,7 @@ pub(crate) mod tests {
         let mut registered = false;
         for attempts in 0..96 {
             server.admission = crate::allocation::Alloc::new(attempts);
-            assert!(!crate::allocation::with_reservation_limit(0, || server.rescan_outputs()));
+            assert!(!server.rescan_outputs());
             let outputs = server.mixer.outputs();
             assert_eq!(outputs.active().name, "intel-0");
             if outputs.entries().len() == 2 {
@@ -5660,7 +5658,7 @@ pub(crate) mod tests {
         server.rescan.as_mut().unwrap().retry = Some(0);
         for attempts in 0..96 {
             server.admission = crate::allocation::Alloc::new(attempts);
-            assert!(!crate::allocation::with_reservation_limit(0, || server.rescan_outputs()));
+            assert!(!server.rescan_outputs());
             let active = server.mixer.outputs().active();
             if active.index == 1 {
                 assert_eq!(active.playback.as_ref().unwrap().card, 1);
@@ -5926,7 +5924,7 @@ pub(crate) mod tests {
         let mut server = server.keeping_state(saver);
         server.mixer.outputs_mut().set_volume(0, 7);
         server.admission = crate::allocation::Alloc::new(0);
-        crate::allocation::with_reservation_limit(0, || server.shutdown());
+        server.shutdown();
         assert_eq!(std::fs::read_to_string(path).unwrap(), previous);
     }
 

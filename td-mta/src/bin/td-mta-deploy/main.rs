@@ -253,15 +253,13 @@ mod tests {
 
     #[allow(clippy::panic)]
     pub(crate) fn admitted<T>(mut operation: impl FnMut(&td_alloc::Alloc) -> R<T>) -> T {
-        td_alloc::with_reservation_limit(0, || {
-            for limit in 0..256 {
-                match operation(&td_alloc::Alloc::new(limit)) {
-                    Ok(value) => return value,
-                    Err(error) => assert!(common::allocation_error(&*error), "{error}"),
-                }
+        for limit in 0..256 {
+            match operation(&td_alloc::Alloc::new(limit)) {
+                Ok(value) => return value,
+                Err(error) => assert!(common::allocation_error(&*error), "{error}"),
             }
-            panic!("operation never admitted")
-        })
+        }
+        panic!("operation never admitted")
     }
 
     #[test]
@@ -304,13 +302,13 @@ mod tests {
             job.get("mode").and_then(td_json::Json::as_str),
             Some("recover")
         );
-        td_alloc::with_reservation_limit(0, || -> R<()> {
+        (|| -> R<()> {
             let zero = Alloc::new(0);
             check_mode(&zero, &job, "recover")?;
             assert!(check_mode(&zero, &job, "rollback")
                 .is_err_and(|error| common::allocation_error(&*error)));
             Ok(())
-        })?;
+        })()?;
         use std::io::Seek;
         file.set_len(0)?;
         file.rewind()?;

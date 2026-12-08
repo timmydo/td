@@ -826,7 +826,8 @@ fn budget_refusals_leave_nothing_charged() {
     let src1 = format!("{MTA}{MTA_SEED}");
     let (s1, s2) = (schema(&src1), schema(&src2));
     let p1 = plans(&s1);
-    with_store(|_, e| {
+    let memory = setup_budget();
+    with_store_in(&memory, |db, e| {
         let first = stepped(CatalogError::Alloc, |b| Prepared::first(&s1, b));
         let a = act(&first, &s1);
         assert!(matches!(activate(e, &a, [0; 16]), Outcome::Committed(_)));
@@ -844,10 +845,11 @@ fn budget_refusals_leave_nothing_charged() {
         stepped(alloc, |b| {
             Executor::new(&s1, &p1, &c1, &key(), b).map(|_| ())
         });
-        // The activation itself allocates nothing.
         let a = act(&next, &s2);
-        let o = td_alloc::with_reservation_limit(0, || activate(e, &a, [0; 16]));
+        let used = exhaust_setup(&memory, db);
+        let o = activate(e, &a, [0; 16]);
         assert!(matches!(o, Outcome::Committed(_)));
+        assert_eq!(memory.used(), used);
     });
 }
 

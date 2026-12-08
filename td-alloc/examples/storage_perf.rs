@@ -5,6 +5,7 @@ use std::time::Instant;
 use td_alloc::{Arena, Budget, Buffer};
 
 fn sample(budgeted: bool, bytes: usize, iterations: usize, root: &Budget) -> u128 {
+    let admission = td_alloc::Alloc::UNLIMITED;
     let start = Instant::now();
     for _ in 0..iterations {
         if budgeted {
@@ -13,8 +14,10 @@ fn sample(budgeted: bool, bytes: usize, iterations: usize, root: &Budget) -> u12
             let tokens = Buffer::filled(&request, 32768, [0u32; 6]).unwrap();
             black_box((&*bytes, &*tokens));
         } else {
-            let bytes = td_alloc::filled(bytes, 0u8).unwrap().into_boxed_slice();
-            let tokens = td_alloc::filled(32768, [0u32; 6])
+            let bytes = td_alloc::filled_vec(&admission, bytes, 0u8)
+                .unwrap()
+                .into_boxed_slice();
+            let tokens = td_alloc::filled_vec(&admission, 32768, [0u32; 6])
                 .unwrap()
                 .into_boxed_slice();
             black_box((&*bytes, &*tokens));

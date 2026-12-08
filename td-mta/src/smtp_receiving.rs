@@ -1572,11 +1572,9 @@ mod tests {
 
     #[test]
     fn starttls_wire_storage_uses_the_receivers_allowance() {
-        td_alloc::with_reservation_limit(0, || {
-            let allocation = td_alloc::Alloc::new(1);
-            assert!(buffer(&allocation).is_ok());
-            assert!(matches!(buffer(&allocation), Err(Error::Capacity)));
-        });
+        let allocation = td_alloc::Alloc::new(1);
+        assert!(buffer(&allocation).is_ok());
+        assert!(matches!(buffer(&allocation), Err(Error::Capacity)));
     }
 
     #[test]

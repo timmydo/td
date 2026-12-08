@@ -94,16 +94,14 @@ fn primary_item_extent_methods_and_properties() {
         );
         assert_eq!(item.av1_config, [0x81, 0, 0x0c, 0]);
         assert_eq!(item.data, b"ABC");
-        let passed = (0..64).find(|&n| {
-            match td_alloc::with_reservation_limit(0, || primary_image(&Alloc::new(n), &data)) {
-                Ok(primary) => {
-                    assert_eq!(primary.data, item.data);
-                    true
-                }
-                Err(error) => {
-                    assert_eq!(error, Error::Allocation, "reservation {n}");
-                    false
-                }
+        let passed = (0..64).find(|&n| match primary_image(&Alloc::new(n), &data) {
+            Ok(primary) => {
+                assert_eq!(primary.data, item.data);
+                true
+            }
+            Err(error) => {
+                assert_eq!(error, Error::Allocation, "reservation {n}");
+                false
             }
         });
         assert!(passed.is_some_and(|n| n > 0));
@@ -183,7 +181,7 @@ fn admitted_avif_decodes_opaque_rgba_and_refuses_metadata_disagreement() {
     );
     assert_eq!(image.write_rgba(&mut storage), Err(Error::OutputLength));
     assert_eq!(storage, [17; 98]);
-    td_alloc::with_reservation_limit(0, || image.write_rgba(&mut storage[1..97])).unwrap();
+    image.write_rgba(&mut storage[1..97]).unwrap();
     assert_eq!(&storage[1..97], [232, 134, 109, 255].repeat(24));
     assert_eq!((storage[0], storage[97]), (17, 17));
     assert!(is_avif(bytes));

@@ -2716,7 +2716,7 @@ mod tests {
         assert_eq!(view.status_message, None);
         let mut bare = parts_view(None, Some("<p>no link here"));
         assert!(held(&mut bare));
-        td_alloc::with_reservation_limit(0, || {
+        {
             let admission = td_alloc::Alloc::new(0);
             bare.handle_key_in(&admission, Key::Char('L'), 10);
             assert_eq!(bare.status_message.as_deref(), Some("No link on this page"));
@@ -2725,7 +2725,7 @@ mod tests {
                 bare.status_message.as_deref(),
                 Some("No pictures among the attachments")
             );
-        });
+        }
     }
 
     /// A message with a plain part is shown as it, and `h` shows its

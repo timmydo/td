@@ -749,21 +749,20 @@ fn grants_and_an_activation_answer_over_the_wire() {
 #[test]
 fn steady_state_over_the_wire_reserves_nothing() {
     let memory = setup_budget();
-    small_world_in(&memory, |_, e, ex, w| {
+    small_world_in(&memory, |db, e, ex, w| {
         let (s, cat) = (ex.s, ex.c);
         let st = |n: &str| s.statement(n).unwrap();
         let epoch = e.superblock().store_epoch;
         let mut srv = Server::new(e, ex, "r");
         let b = memory.try_clone().unwrap();
         let mut c = Client::new(srv.connect(), s, &b).unwrap();
-        exhaust_setup(&memory);
-        let used = b.used();
+        let used = exhaust_setup(&memory, db);
         let ks: Vec<O> = (0..12u64).map(O::Uint).collect();
         let fill = vec![u(1), MArg::A(ks)];
         let cs = vec![u(1), u(0)];
         let mut pages = 0;
         let mut rows = vec![];
-        td_alloc::with_reservation_limit(0, || {
+        {
             c.hello(&digest(s), "t").unwrap();
             both_wire(&mut c, w, epoch, 1, &[("put_p", vec![u(1), u(1), null()])]);
             both_wire(&mut c, w, epoch, 2, &[("fill", fill.clone())]);
@@ -787,7 +786,7 @@ fn steady_state_over_the_wire_reserves_nothing() {
                 expires_ms: head_of(epoch, 2).expires_ms,
             };
             assert!(matches!(c.resolve(&r), Resolved::Committed { .. }));
-        });
+        }
         assert!(pages > 2);
         assert_eq!(rows, w.m.query(st("cs"), &cs, "r"));
         assert_eq!(b.used(), used);

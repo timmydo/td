@@ -568,9 +568,7 @@ mod tests {
             }
             true
         };
-        td_alloc::with_reservation_limit(0, || {
-            assert!((0..1024).any(|n| attempt(&td_alloc::Alloc::new(n))));
-        });
+        assert!((0..1024).any(|n| attempt(&td_alloc::Alloc::new(n))));
         let unrestricted = td_alloc::Alloc::UNLIMITED;
         assert!(attempt(&unrestricted));
         assert!(refused.iter().all(|v| *v));

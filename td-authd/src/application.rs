@@ -630,9 +630,7 @@ mod tests {
         assert_eq!(service_uid(&UNLIMITED, "98303"), Ok(98303));
         for text in ["65535", "98304", "131071", "2147483647"] {
             assert!(
-                !allocation::with_reservation_limit(0, || service_uid(&UNLIMITED, text))
-                    .unwrap_err()
-                    .is_empty(),
+                !service_uid(&UNLIMITED, text).unwrap_err().is_empty(),
                 "{text}"
             );
         }
@@ -651,27 +649,32 @@ mod tests {
         assert_eq!(allocated_uid(&zero, "!").unwrap_err(), "");
         assert_eq!(reply_uid(&zero, &LAUNCH, "invalid").unwrap_err(), "");
         use std::io::Write;
-        for bytes in [
-            b"TD-LAUNCH-APPLICATION-CHECK-OK\t65537\n".to_vec(),
-            vec![b'x'; 97],
-            b"TD-LAUNCH-APPLICATION-CHECK-OK\t65537\nextra".to_vec(),
+        for (bytes, attempts) in [
+            (b"TD-LAUNCH-APPLICATION-CHECK-OK\t65537\n".as_slice(), 0),
+            (&[b'x'; 97], 0),
+            (&[b'x'; 97], 1),
+            (&[b'x'; 97], 2),
+            (b"TD-LAUNCH-APPLICATION-CHECK-OK\t65537\nextra", 0),
         ] {
             let (reader, mut writer) = UnixStream::pair().unwrap();
-            writer.write_all(&bytes).unwrap();
+            writer.write_all(bytes).unwrap();
             drop(writer);
             let mut storage = [0; 97];
-            let result = allocation::with_reservation_limit(0, || {
-                read_reply(
-                    &zero,
-                    &mut storage,
-                    reader,
-                    Instant::now() + Duration::from_secs(1),
-                    &mut said(),
-                    "application",
-                )
-            });
+            let result = read_reply(
+                &allocation::Alloc::new(attempts),
+                &mut storage,
+                reader,
+                Instant::now() + Duration::from_secs(1),
+                &mut said(),
+                "application",
+            );
             if bytes.len() > 96 {
-                assert!(result.unwrap_err().is_empty());
+                let error = result.unwrap_err();
+                if attempts < 2 {
+                    assert!(error.is_empty());
+                } else {
+                    assert_eq!(error, "application admission response exceeded 96 bytes");
+                }
             } else {
                 let result = result.unwrap();
                 assert_eq!(
@@ -955,47 +958,43 @@ mod tests {
         let tmp = crate::test_temp::TempDir::new("td-process-record").unwrap();
         let path = tmp.path().join("record");
         let zero = allocation::Alloc::new(0);
-        allocation::with_reservation_limit(0, || {
-            assert_eq!(workload_uid_in(&zero, "98304").unwrap(), 98304);
-            assert!(workload_uid_in(&zero, "098304").unwrap_err().is_empty());
-            let mut storage = [0; 8193];
-            assert!(process_record(&zero, &path, &mut storage)
-                .unwrap_err()
-                .is_empty());
-            for n in [0, 8192, 8193] {
-                std::fs::write(&path, vec![b'x'; n]).unwrap();
-                let result = process_record(&zero, &path, &mut storage);
-                if n == 8193 {
-                    assert!(result.unwrap_err().is_empty());
-                    assert_eq!(
-                        process_record(&UNLIMITED, &path, &mut storage).unwrap_err(),
-                        "application process record exceeds its bound"
-                    );
-                } else {
-                    assert_eq!(result.unwrap().len(), n);
-                }
+        assert_eq!(workload_uid_in(&zero, "98304").unwrap(), 98304);
+        assert!(workload_uid_in(&zero, "098304").unwrap_err().is_empty());
+        let mut storage = [0; 8193];
+        assert!(process_record(&zero, &path, &mut storage)
+            .unwrap_err()
+            .is_empty());
+        for n in [0, 8192, 8193] {
+            std::fs::write(&path, vec![b'x'; n]).unwrap();
+            let result = process_record(&zero, &path, &mut storage);
+            if n == 8193 {
+                assert!(result.unwrap_err().is_empty());
+                assert_eq!(
+                    process_record(&UNLIMITED, &path, &mut storage).unwrap_err(),
+                    "application process record exceeds its bound"
+                );
+            } else {
+                assert_eq!(result.unwrap().len(), n);
             }
-            std::fs::write(&path, [0xff]).unwrap();
-            assert!(process_record(&zero, &path, &mut storage)
-                .unwrap_err()
-                .is_empty());
-            assert!(require_process(&zero, 98304, "", "")
-                .unwrap_err()
-                .is_empty());
-        });
+        }
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(process_record(&zero, &path, &mut storage)
+            .unwrap_err()
+            .is_empty());
+        assert!(require_process(&zero, 98304, "", "")
+            .unwrap_err()
+            .is_empty());
     }
     /// A sandbox's account runs its jail from its own workload leaf.
     #[test]
     fn a_workload_process_is_in_its_own_delegation() {
         let status = "Uid: 98304 98304 98304 98304\nGid: 98304 98304 98304 98304\nGroups: 98304\nCapInh: 0000000000000000\nCapPrm: 0000000000000000\nCapEff: 0000000000000000\nCapAmb: 0000000000000000\n";
-        allocation::with_reservation_limit(0, || {
-            require_process(
-                &allocation::Alloc::new(0),
-                98304,
-                status,
-                "0::/td-workload-98304/session\n",
-            )
-        })
+        require_process(
+            &allocation::Alloc::new(0),
+            98304,
+            status,
+            "0::/td-workload-98304/session\n",
+        )
         .unwrap();
         for membership in [
             "0::/td-app-98304/session\n",

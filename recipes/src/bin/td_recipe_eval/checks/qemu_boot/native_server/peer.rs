@@ -478,8 +478,8 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     fn fixture_path_keeps_valid_bytes_and_refuses_without_storage() {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
-        use td_engine::allocation::{with_reservation_limit, Alloc};
-        with_reservation_limit(0, || {
+        use td_engine::allocation::Alloc;
+        {
             let parent = Path::new("/oracle/work");
             let one = Alloc::new(1);
             assert_eq!(
@@ -500,18 +500,18 @@ mod tests {
                 super::child(&Alloc::new(1), Path::new(""), "peer").unwrap(),
                 Path::new("peer")
             );
-        });
+        }
     }
     #[test]
     fn the_transfer_crosses_the_rekey_limit_and_shows_a_moved_block() {
-        use td_engine::allocation::{with_reservation_limit, Alloc};
+        use td_engine::allocation::Alloc;
         let admission = Alloc::new(1);
-        let bytes = with_reservation_limit(0, || {
+        let bytes = {
             assert_eq!(super::payload(&Alloc::new(0)), Err(String::new()));
             let bytes = super::payload(&admission).unwrap();
             assert_eq!(super::payload(&admission), Err(String::new()));
             bytes
-        });
+        };
         assert_eq!(bytes.len(), 2 * 1024 * 1024);
         assert_ne!(bytes.get(..4096), bytes.get(4096..8192));
     }
@@ -520,15 +520,13 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     fn published_peer_refuses_before_building_or_creating_its_fixture() {
         use crate::checks::qemu_boot::release_delivery::fixture_temp::TempDir;
-        use td_engine::allocation::{with_reservation_limit, Alloc};
+        use td_engine::allocation::Alloc;
         let root = TempDir::new("peer-storage-refusal").unwrap();
         for attempts in 0..=1 {
             let denied = Alloc::new(attempts);
             let mut runner = crate::check_runner::shared_test_runner(root.path());
             runner.admission = &denied;
-            let result = with_reservation_limit(0, || {
-                super::Peer::published(&runner, root.path(), "td", None)
-            });
+            let result = super::Peer::published(&runner, root.path(), "td", None);
             assert_eq!(result.err(), Some(String::new()));
             assert_eq!(root.path().read_dir().unwrap().count(), 0);
         }

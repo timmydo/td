@@ -10409,31 +10409,29 @@ mod tests {
 
     #[test]
     fn gate_commands_reserve_once_and_quote_the_whole_executable() {
-        allocation::with_reservation_limit(0, || {
-            let path = Path::new("/tools/td builder");
-            let cases = [(false, "'/tools/td builder' gate-crates fmt --all"), (true, "'/tools/td builder' gate-crates fmt --all && '/tools/td builder' gate-crates net-test")];
-            for (net, expected) in cases {
-                assert!(render_gate_command(&allocation::Alloc::new(0), path, net)
-                    .unwrap_err()
-                    .is_empty());
-                assert_eq!(
-                    render_gate_command(&allocation::Alloc::new(1), path, net).unwrap(),
-                    expected
-                );
-            }
-            use std::os::unix::ffi::OsStrExt;
-            for path in [
-                Path::new("/invalid/it's"),
-                Path::new(std::ffi::OsStr::from_bytes(b"/\xff")),
-            ] {
-                assert!(render_gate_command(&allocation::Alloc::new(0), path, true)
-                    .unwrap_err()
-                    .is_empty());
-                assert!(render_gate_command(&allocation::Alloc::new(1), path, true)
-                    .unwrap_err()
-                    .contains("shell-quoted"));
-            }
-        });
+        let path = Path::new("/tools/td builder");
+        let cases = [(false, "'/tools/td builder' gate-crates fmt --all"), (true, "'/tools/td builder' gate-crates fmt --all && '/tools/td builder' gate-crates net-test")];
+        for (net, expected) in cases {
+            assert!(render_gate_command(&allocation::Alloc::new(0), path, net)
+                .unwrap_err()
+                .is_empty());
+            assert_eq!(
+                render_gate_command(&allocation::Alloc::new(1), path, net).unwrap(),
+                expected
+            );
+        }
+        use std::os::unix::ffi::OsStrExt;
+        for path in [
+            Path::new("/invalid/it's"),
+            Path::new(std::ffi::OsStr::from_bytes(b"/\xff")),
+        ] {
+            assert!(render_gate_command(&allocation::Alloc::new(0), path, true)
+                .unwrap_err()
+                .is_empty());
+            assert!(render_gate_command(&allocation::Alloc::new(1), path, true)
+                .unwrap_err()
+                .contains("shell-quoted"));
+        }
     }
 
     /// Both preflights start with format. Gate 325's toolchain may lack rustfmt.

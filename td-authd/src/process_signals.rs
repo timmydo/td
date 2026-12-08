@@ -389,16 +389,14 @@ mod tests {
         };
         let body = format!("SIGTERM subtree 20 {child} {selected_member}");
         for limit in 0..=2 {
-            let plan = allocation::with_reservation_limit(0, || {
-                Plan::prepare_in(
-                    &allocation::Alloc::new(limit),
-                    body.as_bytes(),
-                    &server,
-                    100,
-                    tree.path().to_str().unwrap(),
-                    || accounts::Ledger::parse("td-accounts-v1\nsandbox\tdemo\t98304\n"),
-                )
-            });
+            let plan = Plan::prepare_in(
+                &allocation::Alloc::new(limit),
+                body.as_bytes(),
+                &server,
+                100,
+                tree.path().to_str().unwrap(),
+                || accounts::Ledger::parse("td-accounts-v1\nsandbox\tdemo\t98304\n"),
+            );
             if limit < 2 {
                 assert_eq!(plan.err().as_deref(), Some(""));
             } else {
@@ -408,12 +406,9 @@ mod tests {
                 );
             }
         }
-        let mut plan = crate::allocation::with_reservation_limit(0, || {
-            prepare("SIGTERM", "subtree", format!("{child} {selected_member}"))
-        })
-        .unwrap();
+        let mut plan = prepare("SIGTERM", "subtree", format!("{child} {selected_member}")).unwrap();
         assert_eq!(plan.summary(), "SIGTERM sandbox demo 20 subtree 2 100");
-        let cmd = allocation::with_reservation_limit(0, || plan.command()).unwrap();
+        let cmd = plan.command().unwrap();
         let args = cmd
             .get_args()
             .map(|a| a.to_str().unwrap())

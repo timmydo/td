@@ -24,11 +24,9 @@ fn decode(bytes: &[u8]) -> Result<Rgba8, Error> {
 
 /// The fewest reservations `run` decodes `bytes` within.
 fn fewest(bytes: &[u8], run: impl Fn(&td_alloc::Alloc, &[u8]) -> bool) -> usize {
-    td_alloc::with_reservation_limit(0, || {
-        (0..512)
-            .find(|&attempts| run(&td_alloc::Alloc::new(attempts), bytes))
-            .unwrap()
-    })
+    (0..512)
+        .find(|&attempts| run(&td_alloc::Alloc::new(attempts), bytes))
+        .unwrap()
 }
 
 /// Image data split over many IDATs is gathered into storage reserved
@@ -110,7 +108,7 @@ fn reservations_distinguish_image_and_inflater_storage() {
     for file in ["suite/p4-i.png", "shapes.png"] {
         let bytes = fixture(file);
         let expected = decode(&bytes).unwrap();
-        td_alloc::with_reservation_limit(0, || {
+        (|| {
             let mut image_refused = false;
             let mut inflater_refused = false;
             for attempts in 0..512 {
@@ -128,7 +126,7 @@ fn reservations_distinguish_image_and_inflater_storage() {
                 }
             }
             panic!("PNG did not decode within the reservation sweep");
-        });
+        })();
         assert_eq!(decode(&bytes).unwrap(), expected);
     }
 }
@@ -1019,7 +1017,7 @@ fn a_reduced_decode_takes_its_storage_from_the_caller() {
     let bytes = fixture("suite/p4.png");
     let expected = td_png::decode_reduced(&UNLIMITED, &bytes, 3).unwrap();
     let interlaced = fixture("suite/p4-i.png");
-    td_alloc::with_reservation_limit(0, || {
+    (|| {
         let none = td_alloc::Alloc::new(0);
         assert_eq!(
             td_png::decode_reduced(&none, &interlaced, 2),
@@ -1044,5 +1042,5 @@ fn a_reduced_decode_takes_its_storage_from_the_caller() {
             }
         }
         panic!("the reduced decode was never admitted");
-    });
+    })();
 }

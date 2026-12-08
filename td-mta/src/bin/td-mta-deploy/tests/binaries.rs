@@ -456,7 +456,7 @@ fn the_interpreter_comes_from_pt_interp() {
     let dir = td_fs::TempDir::new("td-mta-interp").unwrap();
     let program = dir.path().join("program");
     std::fs::write(&program, &image).unwrap();
-    td_alloc::with_reservation_limit(0, || {
+    {
         for attempts in 0..2 {
             assert!(interpreter(&td_alloc::Alloc::new(attempts), &program)
                 .unwrap_err()
@@ -469,7 +469,7 @@ fn the_interpreter_comes_from_pt_interp() {
         assert!(listed(&admission, &report)
             .unwrap_err()
             .is::<td_alloc::Error>());
-    });
+    }
     assert_eq!(
         interpreter(&UNLIMITED, &program).unwrap().as_deref(),
         Some("/td/store/x/lib/ld-linux-x86-64.so.2")
@@ -908,7 +908,7 @@ fn closure_paths_and_diagnostics_follow_the_host_allowance() {
     let dir = td_fs::TempDir::new("td-mta-invalid-interpreter").unwrap();
     let path = dir.path().join("program");
     std::fs::write(&path, b"text").unwrap();
-    td_alloc::with_reservation_limit(0, || {
+    {
         let zero = td_alloc::Alloc::new(0);
         assert!(matches!(Source::of(&host), Ok(Source::Debian)));
         assert!(matches!(
@@ -961,7 +961,7 @@ fn closure_paths_and_diagnostics_follow_the_host_allowance() {
             .unwrap_err()
             .to_string()
             .contains("is not an x86-64 ELF file"));
-    });
+    }
 }
 
 #[test]

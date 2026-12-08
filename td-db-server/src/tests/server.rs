@@ -325,11 +325,7 @@ fn the_recovered_store_admits_its_generations_on_the_service_root() {
         (engine_attempts + sets_attempts + hub_attempts, "generation"),
     ] {
         let result = std::thread::scope(|scope| {
-            let server = scope.spawn(|| {
-                td_alloc::with_reservation_limit(0, || {
-                    crate::server::serve_with_budget(&opts, root(attempts))
-                })
-            });
+            let server = scope.spawn(|| crate::server::serve_with_budget(&opts, root(attempts)));
             stop_quietly(&run, || server.is_finished());
             server.join().unwrap()
         });
@@ -344,7 +340,7 @@ fn the_recovered_store_admits_its_generations_on_the_service_root() {
     let budget = root(8192);
     let (exit, ()) = serving_using(
         &opts,
-        || td_alloc::with_reservation_limit(0, || crate::server::serve_with_budget(&opts, budget)),
+        || crate::server::serve_with_budget(&opts, budget),
         || {
             assert!(put_soon(&run, 71));
             call(&mut admin(&run), Admin::Checkpoint, &[adm::STOP]).unwrap();
@@ -370,7 +366,7 @@ fn offline_growth_retries_after_a_caller_refusal() {
     )
     .unwrap();
     let disk = FileStorage::new(file::open(&path).unwrap()).unwrap();
-    td_alloc::with_reservation_limit(0, || {
+    {
         let denied = Budget::with_reservation_limit(usize::MAX, 0).unwrap();
         assert!(matches!(
             file::grow_storage(&denied, &disk, next),
@@ -384,7 +380,7 @@ fn offline_growth_retries_after_a_caller_refusal() {
             store.superblock().block_count * td_db::layout::BLOCK64,
             next
         );
-    });
+    }
 }
 
 /// A failed assertion while served stops the server and comes out as

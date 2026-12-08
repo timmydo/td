@@ -401,7 +401,7 @@ mod tests {
         let mut header = Writer::new();
         header.str(kex::KEX_SNTRUP);
 
-        td_alloc::with_reservation_limit(0, || {
+        {
             let read = |policy: &td_alloc::Alloc, scratch: &mut Wiped| {
                 read_sign_hash(
                     policy,
@@ -441,7 +441,7 @@ mod tests {
             );
             let frame = frame_writer(&td_alloc::Alloc::new(1)).unwrap();
             assert!(frame.capacity() >= MAX_FRAME);
-        });
+        }
     }
 
     #[test]
@@ -450,15 +450,13 @@ mod tests {
         let read = read_frame(&td_alloc::Alloc::new(0), &mut input);
         assert!(matches!(read, Err(Error::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory));
         assert_eq!(input.position(), 4);
-        td_alloc::with_reservation_limit(0, || {
-            input.set_position(0);
-            assert_eq!(
-                &*read_frame(&td_alloc::Alloc::new(1), &mut input).unwrap(),
-                &[7, 8]
-            );
-            input.set_position(0);
-            assert_eq!(&*read_frame(&UNLIMITED, &mut input).unwrap(), &[7, 8]);
-        });
+        input.set_position(0);
+        assert_eq!(
+            &*read_frame(&td_alloc::Alloc::new(1), &mut input).unwrap(),
+            &[7, 8]
+        );
+        input.set_position(0);
+        assert_eq!(&*read_frame(&UNLIMITED, &mut input).unwrap(), &[7, 8]);
     }
 
     /// One byte per step would have taken the full frame's worth of timeouts
@@ -514,9 +512,7 @@ mod tests {
             }
             expected.string(b"").string(b"abc");
             let mut frame = Vec::new();
-            td_alloc::with_reservation_limit(0, || {
-                write_strings(&mut frame, tag, &[b"", b"abc"]).unwrap()
-            });
+            write_strings(&mut frame, tag, &[b"", b"abc"]).unwrap();
             assert_eq!(
                 &*read_frame(&td_alloc::Alloc::new(1), &mut frame.as_slice()).unwrap(),
                 expected.as_slice()
@@ -588,7 +584,7 @@ mod tests {
             grant
         );
         assert!(reader.finish().is_ok());
-        td_alloc::with_reservation_limit(0, || {
+        {
             let zero = td_alloc::Alloc::new(0);
             assert!(
                 matches!(TransportState::decode(&zero,&mut Reader::new(&bytes)), Err(Error::Io(e)) if e.kind()==io::ErrorKind::OutOfMemory)
@@ -617,7 +613,7 @@ mod tests {
                 );
                 grant.force_command = None;
             }
-        });
+        };
         // Truncation at every length fails without panicking.
         for cut in 0..bytes.len() {
             let mut reader = Reader::new(bytes.get(..cut).unwrap());

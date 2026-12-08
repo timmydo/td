@@ -3122,15 +3122,13 @@ mod tests {
     fn an_array_literal_refuses_cleanly_when_storage_is_refused() {
         let mut limit = 0;
         loop {
-            let lexed = crate::allocation::with_reservation_limit(0, || {
-                tokenize(
-                    &ShellAllowance(Some(std::sync::Arc::new(crate::allocation::Alloc::new(
-                        limit,
-                    )))),
-                    "a=(x y z)",
-                    1,
-                )
-            });
+            let lexed = tokenize(
+                &ShellAllowance(Some(std::sync::Arc::new(crate::allocation::Alloc::new(
+                    limit,
+                )))),
+                "a=(x y z)",
+                1,
+            );
             match lexed {
                 Ok(_) => break,
                 Err(e) => assert_eq!(e.text(), "out of memory", "allowance {limit}"),

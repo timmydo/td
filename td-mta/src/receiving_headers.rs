@@ -703,16 +703,14 @@ mod authentication_tests {
                 "",
             )
         };
-        td_alloc::with_reservation_limit(0, || {
-            assert!(matches!(observe(0), Err(Error::Capacity)));
-            assert!(observe(1).is_ok());
-        });
+        assert!(matches!(observe(0), Err(Error::Capacity)));
+        assert!(observe(1).is_ok());
     }
 
     #[test]
     fn authentication_results_sits_between_return_path_and_received() {
         let none = results(Outcome::None, unsigned(), dmarc::Report::unavailable(), "");
-        let trace = td_alloc::with_reservation_limit(0, || {
+        let trace = {
             let empty = td_alloc::Alloc::new(0);
             assert_eq!(
                 render_in(&empty, HOST, "", Some("gateway"), Some(&none)),
@@ -723,7 +721,7 @@ mod authentication_tests {
                 Err(Error::Capacity)
             );
             render(HOST, "", None, Some(&none)).unwrap()
-        });
+        };
         assert!(trace.starts_with(
             "Return-Path: <>\r\nAuthentication-Results: mx.example.test;\r\n\tspf=none smtp.helo=sender.test;\r\n\tdkim=none;\r\n\tdmarc=temperror\r\nReceived: from sender.test ([IPv6:"
         ), "{trace}");

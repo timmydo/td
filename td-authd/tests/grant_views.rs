@@ -232,13 +232,9 @@ fn an_executable_view_skips_a_source_on_a_noexec_mount() {
         .unwrap_err()
         .is_empty());
     assert!(
-        !crate::allocation::with_reservation_limit(0, || executable_source(
-            &crate::allocation::Alloc::UNLIMITED,
-            &mounts,
-            26
-        ))
-        .unwrap_err()
-        .is_empty()
+        !executable_source(&crate::allocation::Alloc::UNLIMITED, &mounts, 26)
+            .unwrap_err()
+            .is_empty()
     );
     assert!(executable_source(&zero, &mounts, 26)
         .unwrap_err()

@@ -104,9 +104,7 @@ fn the_registry_lists_flathub_first_by_display_name() {
     let mut built = false;
     for attempts in 0..32 {
         let admission = td_alloc::Alloc::new(attempts);
-        let actual = td_alloc::with_reservation_limit(0, || {
-            registry::applications(&admission, REGISTRY, Some(LAUNCHER))
-        });
+        let actual = registry::applications(&admission, REGISTRY, Some(LAUNCHER));
         if let Ok(catalog) = actual {
             assert!(attempts > 0);
             assert_eq!(catalog, list);
@@ -1322,7 +1320,7 @@ fn entry_details_return_whole_or_empty_under_the_window_allowance() {
             );
             assert!(app.select_name(name));
             status(&mut app, name, &state);
-            td_alloc::with_reservation_limit(0, || app.details())
+            app.details()
         };
         let expected = details(td_alloc::Alloc::UNLIMITED);
         assert!(expected
@@ -1354,9 +1352,7 @@ fn runtime_catalog_growth_is_atomic_when_reservation_is_refused() {
         catalog.shrink_to_fit();
         assert_eq!(catalog.capacity(), catalog.len());
         let before = catalog.clone();
-        let result = td_alloc::with_reservation_limit(0, || {
-            registry::append_runtimes(&td_alloc::Alloc::new(allowance), &mut catalog)
-        });
+        let result = registry::append_runtimes(&td_alloc::Alloc::new(allowance), &mut catalog);
         if result.is_ok() {
             assert_eq!(
                 catalog.len(),
@@ -1385,7 +1381,7 @@ fn runtime_catalog_growth_is_atomic_when_reservation_is_refused() {
             name,
             &answer("none", "none", "current", &runtime_record(name, true, None)),
         );
-        td_alloc::with_reservation_limit(0, || key(&mut app, "x"));
+        key(&mut app, "x");
         assert_eq!(app.selected(), Some(name));
         assert!(app.take_jobs().is_empty());
         if app.dialog_open() {

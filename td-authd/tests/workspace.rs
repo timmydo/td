@@ -15,18 +15,16 @@ static UNLIMITED: allocation::Alloc = allocation::Alloc::UNLIMITED;
 fn sweep_table_allowance<T>(
     mut operation: impl FnMut(&allocation::Alloc) -> Result<T, Cow<'static, str>>,
 ) -> T {
-    allocation::with_reservation_limit(0, || {
-        for attempts in 0..32 {
-            match operation(&allocation::Alloc::new(attempts)) {
-                Ok(value) => {
-                    assert!(attempts > 0);
-                    return value;
-                }
-                Err(why) => assert_eq!(why, "out of memory"),
+    for attempts in 0..32 {
+        match operation(&allocation::Alloc::new(attempts)) {
+            Ok(value) => {
+                assert!(attempts > 0);
+                return value;
             }
+            Err(why) => assert_eq!(why, "out of memory"),
         }
-        panic!("workspace table operation never admitted")
-    })
+    }
+    panic!("workspace table operation never admitted")
 }
 
 #[test]
@@ -61,12 +59,10 @@ fn denied_workspace_tables_publish_no_claim_or_plan() {
             assert!(active.busy().changes.is_empty());
             active.claim(policy, Kind::Sandbox, "one", &verb)
         });
-        let conflict = allocation::with_reservation_limit(0, || {
-            active
-                .claim(&UNLIMITED, Kind::Sandbox, "one", &Verb::Create)
-                .err()
-                .unwrap()
-        });
+        let conflict = active
+            .claim(&UNLIMITED, Kind::Sandbox, "one", &Verb::Create)
+            .err()
+            .unwrap();
         assert!(conflict.contains("one"));
         drop(claim);
     }
@@ -472,8 +468,7 @@ fn request_refusal_is_framed_even_after_the_allowance_is_spent() {
             peer.write_all(request).unwrap();
             peer.write_all(b"NEXT").unwrap();
             let term = allocation::Alloc::new(limit);
-            let operation =
-                allocation::with_reservation_limit(0, || read_request(&term, &mut stream));
+            let operation = read_request(&term, &mut stream);
             match operation {
                 Ok(request) => {
                     match request.verb {
@@ -494,7 +489,7 @@ fn request_refusal_is_framed_even_after_the_allowance_is_spent() {
                 }
                 Err(why) => {
                     assert_eq!(why, "out of memory", "limit {limit}");
-                    allocation::with_reservation_limit(0, || refuse(&mut stream, &why));
+                    refuse(&mut stream, &why);
                     let mut frame = [0; b"refused out of memory\n".len()];
                     peer.read_exact(&mut frame).unwrap();
                     assert_eq!(&frame, b"refused out of memory\n");
@@ -510,11 +505,9 @@ fn exhausted_requests_keep_syntax_and_final_plan_refusals() {
     let read = |text: &[u8], limit| {
         let (mut stream, mut peer) = UnixStream::pair().unwrap();
         peer.write_all(text).unwrap();
-        allocation::with_reservation_limit(0, || {
-            read_request(&allocation::Alloc::new(limit), &mut stream)
-        })
-        .err()
-        .unwrap()
+        read_request(&allocation::Alloc::new(limit), &mut stream)
+            .err()
+            .unwrap()
     };
     assert_ne!(read(b"start tools\n", 1), "out of memory");
     let invalid = b"workspace launch agent-1 development native x6c73\nwrite .ssh\nend\n";
@@ -619,23 +612,23 @@ fn a_launch_needs_the_sandboxs_own_ledger_row() {
 fn the_sandbox_spec_and_mount_rows_share_the_preparation_allowance() {
     let mut layout = crate::sandbox_layout::Layout::default();
     layout.add_in(&UNLIMITED, "docs", "/books").unwrap();
-    for attempts in 0..16 {
+    let prepare = |attempts| {
         let admission = allocation::Alloc::new(attempts);
-        let result = allocation::with_reservation_limit(0, || {
-            let mut spec = spec_text(
-                &admission,
-                Network::Off,
-                Some("native-glibc"),
-                Path::new("/bin/td-sandbox"),
-                Path::new("/sandbox"),
-                true,
-            )?;
-            layout
-                .encode_into(&admission, "mount=", &mut spec)
-                .map_err(|e| request_io(&admission, e))?;
-            Ok::<_, String>(spec)
-        });
-        match result {
+        let mut spec = spec_text(
+            &admission,
+            Network::Off,
+            Some("native-glibc"),
+            Path::new("/bin/td-sandbox"),
+            Path::new("/sandbox"),
+            true,
+        )?;
+        layout
+            .encode_into(&admission, "mount=", &mut spec)
+            .map_err(|e| request_io(&admission, e))?;
+        Ok::<_, String>(spec)
+    };
+    for attempts in 0..16 {
+        match prepare(attempts) {
             Ok(spec) => {
                 assert!(attempts > 0);
                 assert_eq!(spec, "format=1\nprofile=development-offline\nruntime=native-glibc\nentry=/bin/td-sandbox\nhome=/sandbox\nhome-location=personal\nmount=docs\t/books\n");
@@ -893,21 +886,19 @@ fn a_named_runtime_must_be_installed_before_the_answer() {
     fs::create_dir(store.join("freedesktop-sdk-25-08")).unwrap();
     std::os::unix::fs::symlink("generations/1", store.join("freedesktop-sdk-25-08/current"))
         .unwrap();
-    allocation::with_reservation_limit(0, || {
-        assert!(require_runtime(
-            &allocation::Alloc::new(0),
-            store,
-            Some("freedesktop-sdk-25-08")
-        )
-        .unwrap_err()
-        .is_empty());
-        require_runtime(
-            &allocation::Alloc::new(1),
-            store,
-            Some("freedesktop-sdk-25-08"),
-        )
-        .unwrap();
-    });
+    assert!(require_runtime(
+        &allocation::Alloc::new(0),
+        store,
+        Some("freedesktop-sdk-25-08")
+    )
+    .unwrap_err()
+    .is_empty());
+    require_runtime(
+        &allocation::Alloc::new(1),
+        store,
+        Some("freedesktop-sdk-25-08"),
+    )
+    .unwrap();
     temp.cleanup().unwrap();
 }
 
@@ -935,7 +926,7 @@ fn the_spec_tree_is_the_owners_and_each_spec_is_new() {
         assert_eq!(metadata.uid(), owner);
         assert_eq!(metadata.mode() & 0o7777, 0o755, "{}", path.display());
     }
-    let spec = allocation::with_reservation_limit(0, || {
+    let spec = {
         assert!(tree
             .write(&allocation::Alloc::new(0), group, 3, "format=1\n")
             .unwrap_err()
@@ -943,7 +934,7 @@ fn the_spec_tree_is_the_owners_and_each_spec_is_new() {
         assert!(!root.join(group.to_string()).exists());
         tree.write(&allocation::Alloc::new(1), group, 3, "format=1\n")
             .unwrap()
-    });
+    };
     assert_eq!(spec, root.join(group.to_string()).join("3"));
     let directory = fs::metadata(root.join(group.to_string())).unwrap();
     assert_eq!((directory.uid(), directory.gid()), (owner, group));
@@ -1208,16 +1199,14 @@ fn every_other_verb_is_answered_once() {
     let active = Active::default();
     let req = Request::parse(&UNLIMITED, b"create default\n").unwrap();
     let probe = Fake::default();
-    allocation::with_reservation_limit(0, || {
-        assert!(answer(&allocation::Alloc::new(0), &req, &probe)
-            .unwrap_err()
-            .is_empty());
-        assert!(probe.asked.borrow().is_empty());
-        assert_eq!(
-            answer(&allocation::Alloc::new(1), &req, &probe).unwrap(),
-            "ok 98304\n"
-        );
-    });
+    assert!(answer(&allocation::Alloc::new(0), &req, &probe)
+        .unwrap_err()
+        .is_empty());
+    assert!(probe.asked.borrow().is_empty());
+    assert_eq!(
+        answer(&allocation::Alloc::new(1), &req, &probe).unwrap(),
+        "ok 98304\n"
+    );
     let fake = Fake::default();
     assert_eq!(exchange(b"create default\n", &active, &fake), b"ok 98304\n");
     assert_eq!(exchange(b"delete default\n", &active, &fake), b"ok\n");
@@ -1245,7 +1234,7 @@ fn every_other_verb_is_answered_once() {
     let mut roomy = String::with_capacity(100);
     roomy.push_str("ro\tMy Pictures\nrw\tsrc/td\n");
     let pointer = roomy.as_ptr();
-    allocation::with_reservation_limit(0, || {
+    {
         let granted = |rows| Written::Listed {
             network: Some(Network::Host),
             total: 2,
@@ -1264,7 +1253,7 @@ fn every_other_verb_is_answered_once() {
         );
         let busy = failure(&checked, Failed::Refused(workload_grants::BUSY.into()));
         assert_eq!(busy, workload_grants::BUSY);
-    });
+    }
     let fake = listed(Ok(Written::Listed {
         network: Some(Network::Host),
         total: 2,
@@ -1682,47 +1671,45 @@ fn a_creation_never_goes_over_a_held_sandbox() {
 #[test]
 fn root_reads_a_home_by_its_listing_and_its_mark() {
     let policy = allocation::Alloc::new(0);
-    allocation::with_reservation_limit(0, || {
-        let temp = crate::test_temp::TempDir::new("td-workspace-mark").unwrap();
-        let base = fs::canonicalize(temp.path()).unwrap();
-        let me = fs::metadata(&base).unwrap().uid();
-        let home = base.join("home");
-        fs::create_dir(&home).unwrap();
-        // The test's own uid stands for root as the mark's owner.
-        let other = me.wrapping_add(1);
-        assert!(!marked(&policy, &home, me, me).unwrap());
-        assert!(!holds_files(&policy, &home, me, me).unwrap());
-        mark_deleted(&policy, &home, me, me).unwrap();
-        mark_deleted(&policy, &home, me, me).unwrap();
-        assert!(marked(&policy, &home, me, me).unwrap());
-        assert!(!holds_files(&policy, &home, me, me).unwrap());
-        // A mark that is not root's is a file the sandbox holds.
-        assert!(!marked(&policy, &home, me, other).unwrap());
-        assert!(holds_files(&policy, &home, me, other).unwrap());
-        unmark(&policy, &home, me, me).unwrap();
-        assert!(!home.join(DELETED_MARK).exists());
-        unmark(&policy, &home, me, me).unwrap();
-        // A link in the mark's place is never followed, nor taken for it.
-        let elsewhere = base.join("elsewhere");
-        std::os::unix::fs::symlink(&elsewhere, home.join(DELETED_MARK)).unwrap();
-        assert!(mark_deleted(&policy, &home, me, me).is_err());
-        assert!(!elsewhere.exists());
-        assert!(!marked(&policy, &home, me, me).unwrap());
-        assert!(holds_files(&policy, &home, me, me).unwrap());
-        unmark(&policy, &home, me, me).unwrap();
-        assert!(fs::symlink_metadata(home.join(DELETED_MARK)).is_ok());
-        fs::remove_file(home.join(DELETED_MARK)).unwrap();
-        fs::write(home.join("file"), "x").unwrap();
-        assert!(holds_files(&policy, &home, me, me).unwrap());
-        // Another account's home, or a link in the home's place, is refused.
-        assert!(holds_files(&policy, &home, other, me).is_err());
-        assert!(mark_deleted(&policy, &home, other, me).is_err());
-        let linked = base.join("linked");
-        std::os::unix::fs::symlink(&home, &linked).unwrap();
-        assert!(holds_files(&policy, &linked, me, me).is_err());
-        assert!(marked(&policy, &linked, me, me).is_err());
-        temp.cleanup().unwrap();
-    });
+    let temp = crate::test_temp::TempDir::new("td-workspace-mark").unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let me = fs::metadata(&base).unwrap().uid();
+    let home = base.join("home");
+    fs::create_dir(&home).unwrap();
+    // The test's own uid stands for root as the mark's owner.
+    let other = me.wrapping_add(1);
+    assert!(!marked(&policy, &home, me, me).unwrap());
+    assert!(!holds_files(&policy, &home, me, me).unwrap());
+    mark_deleted(&policy, &home, me, me).unwrap();
+    mark_deleted(&policy, &home, me, me).unwrap();
+    assert!(marked(&policy, &home, me, me).unwrap());
+    assert!(!holds_files(&policy, &home, me, me).unwrap());
+    // A mark that is not root's is a file the sandbox holds.
+    assert!(!marked(&policy, &home, me, other).unwrap());
+    assert!(holds_files(&policy, &home, me, other).unwrap());
+    unmark(&policy, &home, me, me).unwrap();
+    assert!(!home.join(DELETED_MARK).exists());
+    unmark(&policy, &home, me, me).unwrap();
+    // A link in the mark's place is never followed, nor taken for it.
+    let elsewhere = base.join("elsewhere");
+    std::os::unix::fs::symlink(&elsewhere, home.join(DELETED_MARK)).unwrap();
+    assert!(mark_deleted(&policy, &home, me, me).is_err());
+    assert!(!elsewhere.exists());
+    assert!(!marked(&policy, &home, me, me).unwrap());
+    assert!(holds_files(&policy, &home, me, me).unwrap());
+    unmark(&policy, &home, me, me).unwrap();
+    assert!(fs::symlink_metadata(home.join(DELETED_MARK)).is_ok());
+    fs::remove_file(home.join(DELETED_MARK)).unwrap();
+    fs::write(home.join("file"), "x").unwrap();
+    assert!(holds_files(&policy, &home, me, me).unwrap());
+    // Another account's home, or a link in the home's place, is refused.
+    assert!(holds_files(&policy, &home, other, me).is_err());
+    assert!(mark_deleted(&policy, &home, other, me).is_err());
+    let linked = base.join("linked");
+    std::os::unix::fs::symlink(&home, &linked).unwrap();
+    assert!(holds_files(&policy, &linked, me, me).is_err());
+    assert!(marked(&policy, &linked, me, me).is_err());
+    temp.cleanup().unwrap();
 }
 
 /// `status` answers whether the ledger holds the sandbox and whether it
@@ -1833,12 +1820,10 @@ fn emptying_a_home_removes_everything_below_it_and_follows_no_link() {
     fs::write(home.join(OsStr::from_bytes(&[0xff; 255])), b"native").unwrap();
     fs::create_dir(home.join(OsStr::from_bytes(&[0xfe; 255]))).unwrap();
     fs::set_permissions(&home, fs::Permissions::from_mode(0o750)).unwrap();
-    allocation::with_reservation_limit(0, || {
-        assert!(empty_home(&allocation::Alloc::new(0), &home, me, None).is_err());
-        assert!(home.join("top").exists());
-        assert_eq!(fs::metadata(&home).unwrap().mode() & 0o7777, 0o750);
-        empty_home(&allocation::Alloc::new(1), &home, me, None).unwrap();
-    });
+    assert!(empty_home(&allocation::Alloc::new(0), &home, me, None).is_err());
+    assert!(home.join("top").exists());
+    assert_eq!(fs::metadata(&home).unwrap().mode() & 0o7777, 0o750);
+    empty_home(&allocation::Alloc::new(1), &home, me, None).unwrap();
     assert!(home.is_dir());
     assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
     assert_eq!(fs::read_to_string(outside.join("kept")).unwrap(), "kept");
@@ -1901,7 +1886,7 @@ fn emptying_a_scratch_tree_empties_each_directory_and_keeps_it() {
         fs::set_permissions(directory.join("job"), fs::Permissions::from_mode(0o000)).unwrap();
     }
     fs::write(home.join("untouched"), "home").unwrap();
-    allocation::with_reservation_limit(0, || {
+    {
         for attempts in 0..2 {
             assert!(
                 empty_account(&allocation::Alloc::new(attempts), &home, &base, me)
@@ -1916,7 +1901,7 @@ fn emptying_a_scratch_tree_empties_each_directory_and_keeps_it() {
             }
         }
         empty_account(&allocation::Alloc::new(2), &home, &base, me).unwrap();
-    });
+    }
     for name in accounts::SCRATCH_NAMES {
         let directory = tree.join(name);
         assert!(directory.is_dir(), "{name}");
@@ -2320,7 +2305,8 @@ fn instance_plans_hold_views_while_any_running_instance_names_them() {
         path: path.into(),
     };
     let union = |instances: &Instances| -> Vec<(Access, String)> {
-        allocation::with_reservation_limit(0, || instances.union(&UNLIMITED, 98305))
+        instances
+            .union(&UNLIMITED, 98305)
             .unwrap()
             .into_iter()
             .map(|directory| (directory.access, directory.path))
@@ -2338,21 +2324,19 @@ fn instance_plans_hold_views_while_any_running_instance_names_them() {
     instances
         .hold(&UNLIMITED, 98305, 2, &[entry(Role::Worktree, "src")])
         .unwrap();
-    allocation::with_reservation_limit(0, || {
-        for limit in 0..3 {
-            assert!(instances
-                .union(&allocation::Alloc::new(limit), 98305)
-                .unwrap_err()
-                .is_empty());
-        }
-        assert_eq!(
-            instances
-                .union(&allocation::Alloc::new(3), 98305)
-                .unwrap()
-                .len(),
-            2
-        );
-    });
+    for limit in 0..3 {
+        assert!(instances
+            .union(&allocation::Alloc::new(limit), 98305)
+            .unwrap_err()
+            .is_empty());
+    }
+    assert_eq!(
+        instances
+            .union(&allocation::Alloc::new(3), 98305)
+            .unwrap()
+            .len(),
+        2
+    );
     // Another account's are its own.
     instances
         .hold(&UNLIMITED, 98306, 1, &[entry(Role::Write, "doc")])

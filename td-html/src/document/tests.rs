@@ -661,9 +661,7 @@ fn allocation_refusals_reclaim_the_whole_shared_parse_budget() {
         let child = root
             .child_with_reservation_limit(1 << 20, allowance)
             .unwrap();
-        let result = td_alloc::with_reservation_limit(0, || {
-            parse_with_budget(input, ParseLimits::default(), &child)
-        });
+        let result = parse_with_budget(input, ParseLimits::default(), &child);
         match result {
             Err(ParseError::Allocation) => {}
             Ok(document) => {
@@ -682,7 +680,7 @@ fn allocation_refusals_reclaim_the_whole_shared_parse_budget() {
         }
     }
     assert!(completed);
-    let document = td_alloc::with_reservation_limit(0, || parse(input)).unwrap();
+    let document = parse(input).unwrap();
     invariants(&document);
     drop(document);
     assert_eq!(root.used(), baseline);

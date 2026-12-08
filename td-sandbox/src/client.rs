@@ -301,7 +301,7 @@ mod tests {
         wire::send(&mut theirs, wire::OUTPUT, b"\0reply")?;
         wire::send(&mut theirs, wire::OUTPUT, b"next")?;
         wire::send(&mut theirs, wire::EXIT, &[0])?;
-        td_alloc::with_reservation_limit(0, || -> io::Result<()> {
+        (|| -> io::Result<()> {
             let mut bytes = [0; 3];
             for expected in [&b"\0re"[..], b"ply", b"nex", b"t"] {
                 let count = output.read(&mut bytes)?;
@@ -310,7 +310,7 @@ mod tests {
             assert_eq!(output.read(&mut bytes)?, 0);
             assert_eq!(output.read(&mut bytes)?, 0);
             Ok(())
-        })?;
+        })()?;
         assert_eq!(output.buffers.stderr, b"diagnostic");
         Ok(())
     }
@@ -326,7 +326,8 @@ mod tests {
             wire::send(&mut theirs, frame.0, &frame.1)?;
             drop(theirs);
             let mut output = Output::new(ours, RelayBuffers::new(&UNLIMITED)?);
-            let error = td_alloc::with_reservation_limit(0, || output.read_to_end(&mut Vec::new()))
+            let error = output
+                .read_to_end(&mut Vec::new())
                 .err()
                 .ok_or_else(|| io::Error::other("invalid frame or failed exit was accepted"))?;
             assert!(error.to_string().contains(&"x".repeat(STDERR_LIMIT)));
@@ -354,7 +355,8 @@ mod tests {
         theirs.write_all(&[wire::OUTPUT, 2, 0, 0, 0, 99])?;
         drop(theirs);
         let mut byte = [0; 1];
-        let err = td_alloc::with_reservation_limit(0, || output.read(&mut byte))
+        let err = output
+            .read(&mut byte)
             .err()
             .ok_or_else(|| io::Error::other("accepted partial stdout"))?;
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
@@ -367,20 +369,18 @@ mod tests {
 
     #[test]
     fn relay_preparation_admits_both_buffers_before_io() -> io::Result<()> {
-        td_alloc::with_reservation_limit(0, || -> io::Result<()> {
-            for attempts in 0..2 {
-                assert_eq!(
-                    RelayBuffers::new(&td_alloc::Alloc::new(attempts))
-                        .err()
-                        .map(|e| e.kind()),
-                    Some(io::ErrorKind::OutOfMemory)
-                );
-            }
-            let buffers = RelayBuffers::new(&td_alloc::Alloc::new(2))?;
-            assert_eq!(buffers.frame.len(), wire::LIMIT);
-            assert!(buffers.stderr.capacity() >= STDERR_LIMIT);
-            Ok(())
-        })
+        for attempts in 0..2 {
+            assert_eq!(
+                RelayBuffers::new(&td_alloc::Alloc::new(attempts))
+                    .err()
+                    .map(|e| e.kind()),
+                Some(io::ErrorKind::OutOfMemory)
+            );
+        }
+        let buffers = RelayBuffers::new(&td_alloc::Alloc::new(2))?;
+        assert_eq!(buffers.frame.len(), wire::LIMIT);
+        assert!(buffers.stderr.capacity() >= STDERR_LIMIT);
+        Ok(())
     }
 
     #[test]
@@ -415,9 +415,7 @@ mod tests {
                 }
                 Ok(())
             });
-            let result = td_alloc::with_reservation_limit(0, || {
-                Sandbox::load_from(admission, human, "dev", &root)
-            });
+            let result = Sandbox::load_from(admission, human, "dev", &root);
             // A profile reservation can fail before discovery connects.
             drop(UnixStream::connect(&socket)?);
             server

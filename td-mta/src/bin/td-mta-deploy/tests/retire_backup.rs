@@ -414,10 +414,8 @@ fn optional_schedule_budget_preserves_the_backup_guard_result() {
     let mut saw_refusal = false;
     for limit in 0..8 {
         let mut record = Json::Obj(Vec::new());
-        let result = td_alloc::with_reservation_limit(0, || {
-            record_retry(&td_alloc::Alloc::new(limit), &mut record, refused(), || {
-                Ok(Some(17))
-            })
+        let result = record_retry(&td_alloc::Alloc::new(limit), &mut record, refused(), || {
+            Ok(Some(17))
         });
         assert_eq!(result.unwrap_err().to_string(), expected);
         if let Some(next) = record.get("rollback_retire_not_before") {

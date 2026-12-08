@@ -69,74 +69,72 @@ fn result(line: &Json) -> &str {
 
 #[test]
 fn a_convergence_spends_its_allowance_before_reporting() {
-    td_alloc::with_reservation_limit(0, || {
-        let args = ["--config".into(), "/config".into()];
-        assert!(carried(&args).eq(["--config", "/config"]));
-        for form in 0..4 {
-            let mut completed = false;
-            for limit in 0..32 {
-                let policy = td_alloc::Alloc::new(limit);
-                let mut out = Vec::new();
-                let mut session = if form == 0 {
-                    Session::default()
-                } else {
-                    launched()
-                };
-                let response = match form {
-                    0 | 1 => unreported(&policy, &mut out, &mut session, "missing"),
-                    2 => finish(
-                        &policy,
-                        &mut out,
-                        &mut session,
-                        Receipt::Refused("refusal"),
-                        Job::Failed,
-                        PublicCheck {
-                            checked: Ok(1.0),
-                            save_error: None,
-                        },
-                        &[],
-                    ),
-                    _ => finish(
-                        &policy,
-                        &mut out,
-                        &mut session,
-                        Receipt::Text(r#"{"converge_result":"planned"}"#),
-                        Job::Succeeded,
-                        PublicCheck {
-                            checked: Err("offline".into()),
-                            save_error: None,
-                        },
-                        &[],
-                    ),
-                };
-                if !session.reported {
-                    let error = response.unwrap_err();
-                    assert!(
-                        error.is::<td_alloc::Error>()
-                            || matches!(
-                                error.downcast_ref(),
-                                Some(td_alloc::FormatError::Allocation)
-                            )
-                    );
-                    assert!(out.is_empty());
-                    continue;
-                }
-                assert_ne!(limit, 0);
-                assert_eq!(response.is_err(), form >= 2);
-                let line = outcome(std::str::from_utf8(&out).unwrap());
-                assert_eq!(
-                    result(&line),
-                    ["refused", "unknown", "refused", "planned"][form]
+    let args = ["--config".into(), "/config".into()];
+    assert!(carried(&args).eq(["--config", "/config"]));
+    for form in 0..4 {
+        let mut completed = false;
+        for limit in 0..32 {
+            let policy = td_alloc::Alloc::new(limit);
+            let mut out = Vec::new();
+            let mut session = if form == 0 {
+                Session::default()
+            } else {
+                launched()
+            };
+            let response = match form {
+                0 | 1 => unreported(&policy, &mut out, &mut session, "missing"),
+                2 => finish(
+                    &policy,
+                    &mut out,
+                    &mut session,
+                    Receipt::Refused("refusal"),
+                    Job::Failed,
+                    PublicCheck {
+                        checked: Ok(1.0),
+                        save_error: None,
+                    },
+                    &[],
+                ),
+                _ => finish(
+                    &policy,
+                    &mut out,
+                    &mut session,
+                    Receipt::Text(r#"{"converge_result":"planned"}"#),
+                    Job::Succeeded,
+                    PublicCheck {
+                        checked: Err("offline".into()),
+                        save_error: None,
+                    },
+                    &[],
+                ),
+            };
+            if !session.reported {
+                let error = response.unwrap_err();
+                assert!(
+                    error.is::<td_alloc::Error>()
+                        || matches!(
+                            error.downcast_ref(),
+                            Some(td_alloc::FormatError::Allocation)
+                        )
                 );
-                let before = out.len();
-                unreported(&td_alloc::Alloc::new(0), &mut out, &mut session, "later").unwrap();
-                assert_eq!(out.len(), before);
-                completed = true;
-                break;
+                assert!(out.is_empty());
+                continue;
             }
-            assert!(completed);
+            assert_ne!(limit, 0);
+            assert_eq!(response.is_err(), form >= 2);
+            let line = outcome(std::str::from_utf8(&out).unwrap());
+            assert_eq!(
+                result(&line),
+                ["refused", "unknown", "refused", "planned"][form]
+            );
+            let before = out.len();
+            unreported(&td_alloc::Alloc::new(0), &mut out, &mut session, "later").unwrap();
+            assert_eq!(out.len(), before);
+            completed = true;
+            break;
         }
-    });
+        assert!(completed);
+    }
 }
 
 #[test]

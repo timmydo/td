@@ -409,12 +409,12 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
-    use td_engine::allocation::{with_reservation_limit, Alloc};
+    use td_engine::allocation::Alloc;
 
     #[test]
     fn native_builder_status_keeps_the_exit_class_under_pressure() {
         use td_engine::exit::{EXIT_PROVENANCE_REJECTED, EXIT_UNPROVISIONED};
-        with_reservation_limit(0, || {
+        (|| {
             let status = |code| std::process::ExitStatus::from_raw(code << 8);
             assert_eq!(checkout_status(&Alloc::new(0), status(0)), Ok(()));
             for (code, expected) in [
@@ -453,6 +453,6 @@ mod tests {
                 }
             }
             panic!("builder spawn error missing");
-        });
+        })();
     }
 }

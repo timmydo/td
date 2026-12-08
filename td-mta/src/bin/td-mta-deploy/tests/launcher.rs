@@ -11,20 +11,18 @@ fn accepts_only_exact_release_and_origin_fields() {
     assert!(advertised(&format!("{rev} refs/heads/main extra")).is_err());
     assert_eq!(live_path(&format!("{RELEASES}{rev}/td-mta")).unwrap(), rev);
     assert!(live_path(&format!("{RELEASES}{rev}/another")).is_err());
-    assert!(
-        td_alloc::with_reservation_limit(0, || words(&td_alloc::Alloc::new(0), &["x"])).is_err()
-    );
+    assert!(words(&td_alloc::Alloc::new(0), &["x"]).is_err());
     assert_eq!(
         words(&td_alloc::Alloc::new(usize::MAX), &["hello world", "a'b"]).unwrap(),
         "'hello world' 'a'\\''b'"
     );
     let unknown = ["--skip".into()];
-    td_alloc::with_reservation_limit(0, || {
+    {
         let error = parse(&td_alloc::Alloc::new(0), &unknown).err().unwrap();
         assert!(crate::common::allocation_error(&*error));
         let error = parse(&UNLIMITED, &unknown).err().unwrap();
         assert!(error.to_string().contains("unknown option --skip"));
-    });
+    }
     assert!(parse(&UNLIMITED, &["--s".into()]).is_err());
     assert!(parse(&UNLIMITED, &["--skip-tests".into()]).unwrap().skip);
     assert!(parse(&UNLIMITED, &["--window-seconds".into(), "0".into()]).is_err());
@@ -89,7 +87,7 @@ fn forward_and_maintenance_select_their_release_and_both_require_live_ancestry()
     let build = |limit| Host::new(td_alloc::Alloc::new(limit));
     let host = build(0);
     let local = fixture_local(&host, root);
-    td_alloc::with_reservation_limit(0, || {
+    {
         assert_eq!(local.select(&tip, &live, true).unwrap(), tip);
         assert_eq!(local.select(&tip, &live, false).unwrap(), live);
         for forward in [false, true] {
@@ -105,7 +103,7 @@ fn forward_and_maintenance_select_their_release_and_both_require_live_ancestry()
                 "live release is not an ancestor of advertised main"
             );
         }
-    });
+    };
     let command = local.git();
     for name in [
         "GIT_DIR",
@@ -127,25 +125,24 @@ fn forward_and_maintenance_select_their_release_and_both_require_live_ancestry()
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(hook, fs::Permissions::from_mode(0o755)).unwrap();
     git(root, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
-    td_alloc::with_reservation_limit(0, || {
+    {
         let error = local
             .with_mail_source(scratch.path(), &tip, |_| Err("unexpected checkout".into()))
             .unwrap_err();
         assert!(crate::common::allocation_error(&*error));
-    });
+    }
     assert_eq!(worktrees(), initial);
     let host = build(1);
     let local = fixture_local(&host, root);
-    let error = td_alloc::with_reservation_limit(0, || {
-        local.with_mail_source(scratch.path(), &tip, |candidate| {
+    let error = local
+        .with_mail_source(scratch.path(), &tip, |candidate| {
             assert_eq!(git(candidate, &["rev-parse", "HEAD"]), tip);
             assert!(candidate.join(".git").is_file());
             assert!(!candidate.join("hook-modified-source").exists());
             fs::write(candidate.join("build-output"), "owned fixture").unwrap();
             Err("qualifying mail failed".into())
         })
-    })
-    .unwrap_err();
+        .unwrap_err();
     assert_eq!(error.to_string(), "qualifying mail failed");
     assert_eq!(worktrees(), initial);
     let host = build(1);
@@ -242,7 +239,7 @@ fn fetches_only_advertised_main_and_requires_an_already_submitted_controller() {
     let client = root.join("client");
     let tip = commit(&origin, "tip");
     let origin_revisions = || {
-        td_alloc::with_reservation_limit(0, || {
+        (|| {
             for limit in 0..32 {
                 let host = Host::new(td_alloc::Alloc::new(limit));
                 let result = fixture_local(&host, &client).origin_revisions();
@@ -254,7 +251,7 @@ fn fetches_only_advertised_main_and_requires_an_already_submitted_controller() {
                 }
             }
             Err("origin revisions did not finish".into())
-        })
+        })()
     };
     assert_eq!(origin_revisions().unwrap(), (tip.clone(), live));
     // A fetch by object ID leaves the local origin/main tracking ref unchanged.
@@ -420,7 +417,7 @@ fn build_run_reports_one_path_per_output() {
         "TD_RECIPE_RUN_WORK /w\nTD_RECIPE_RUN_OUT postgresql-x86-64 /s/tdstore/{PG}\n\
          TD_RECIPE_RUN_OUT glibc-x86-64 /s/tdstore/{GLIBC}\n"
     );
-    let paths = td_alloc::with_reservation_limit(0, || closure::run_outputs(&report)).unwrap();
+    let paths = closure::run_outputs(&report).unwrap();
     assert_eq!(
         paths,
         [
@@ -470,10 +467,10 @@ fn loaded_references_must_stay_inside_the_closure() {
         "(RUNPATH)            Library runpath",
         "(RPATH) Library rpath",
     );
-    let elf = td_alloc::with_reservation_limit(0, || {
+    let elf = {
         assert!(closure::parse(&td_alloc::Alloc::new(0), &rpath).is_err());
         closure::parse(&td_alloc::Alloc::new(8), &rpath)
-    })
+    }
     .unwrap();
     assert_eq!(elf.references().copied().collect::<Vec<_>>(), found);
     assert_eq!(elf.run_paths(), &found[1..]);
@@ -630,7 +627,7 @@ fn every_library_the_postgresql_output_loads_resolves_inside_the_closure() {
     };
     let good = files(&["libpq.so.5", "libm.so.6", "libc.so.6"], &[&g]);
     let finite = |files: &[(String, String)]| -> R<()> {
-        td_alloc::with_reservation_limit(0, || {
+        (|| {
             for limit in 0..256 {
                 match check_in(&td_alloc::Alloc::new(limit), files) {
                     Err(error)
@@ -647,7 +644,7 @@ fn every_library_the_postgresql_output_loads_resolves_inside_the_closure() {
                 }
             }
             Err("closure check never admitted".into())
-        })
+        })()
     };
     finite(&good).unwrap();
 
@@ -780,21 +777,19 @@ fn write_target_creates_keeps_and_replaces_only_on_request() {
     assert!(
         files::store_target(&UNLIMITED, &explicit, &text, &target, &home, false, false).is_err()
     );
-    td_alloc::with_reservation_limit(0, || {
-        assert!(files::store_target(
-            &td_alloc::Alloc::new(0),
-            &path,
-            &text,
-            &target,
-            &home,
-            false,
-            true
-        )
-        .is_err());
-        assert!(!home.exists());
-    });
+    assert!(files::store_target(
+        &td_alloc::Alloc::new(0),
+        &path,
+        &text,
+        &target,
+        &home,
+        false,
+        true
+    )
+    .is_err());
+    assert!(!home.exists());
     assert_eq!(
-        td_alloc::with_reservation_limit(0, || files::store_target(
+        files::store_target(
             &td_alloc::Alloc::new(1),
             &path,
             &text,
@@ -802,7 +797,7 @@ fn write_target_creates_keeps_and_replaces_only_on_request() {
             &home,
             false,
             true
-        ))
+        )
         .unwrap(),
         "target-written"
     );
@@ -1010,9 +1005,7 @@ fn a_refused_outcome_leaves_the_sink_untouched() {
     let mut complete = false;
     for limit in 0..32 {
         let mut written = Vec::new();
-        let result = td_alloc::with_reservation_limit(0, || {
-            write_outcome(&td_alloc::Alloc::new(limit), &mut written, &outcome)
-        });
+        let result = write_outcome(&td_alloc::Alloc::new(limit), &mut written, &outcome);
         if let Err(error) = result {
             assert!(matches!(
                 error.downcast_ref(),
@@ -1549,9 +1542,7 @@ fn a_job_outcome_names_what_follows_from_its_end() {
         fence,
         post,
     };
-    let at_deploy = |j: &Job| {
-        td_alloc::with_reservation_limit(0, || ended(&UNLIMITED, &deploy, deploy_args, j)).unwrap()
-    };
+    let at_deploy = |j: &Job| ended(&UNLIMITED, &deploy, deploy_args, j).unwrap();
     let argv = |end: &Ended| end.next.clone().unwrap_or_default().join(" ");
     // A command that takes a decision is offered only as `approve`.
     let approval = |end: &Ended| {
@@ -1569,10 +1560,7 @@ fn a_job_outcome_names_what_follows_from_its_end() {
     assert_eq!(done.result, "succeeded");
     assert!(done.next.is_none() && done.error.is_none());
     let mut written = Vec::new();
-    td_alloc::with_reservation_limit(0, || {
-        write_ended(&UNLIMITED, &mut written, &done, Some(&verified))
-    })
-    .unwrap();
+    write_ended(&UNLIMITED, &mut written, &done, Some(&verified)).unwrap();
     let line = String::from_utf8(written).unwrap();
     let json = line
         .trim()
@@ -1687,9 +1675,7 @@ fn a_job_outcome_names_what_follows_from_its_end() {
     let mut suppressed = false;
     let mut exhausted = false;
     for limit in 0..=24 {
-        let result = td_alloc::with_reservation_limit(0, || {
-            ended(&td_alloc::Alloc::new(limit), &deploy, deploy_args, &receipt)
-        });
+        let result = ended(&td_alloc::Alloc::new(limit), &deploy, deploy_args, &receipt);
         match result {
             Err(error) => {
                 assert!(error.is::<td_alloc::Error>(), "{error}");
@@ -1762,9 +1748,7 @@ fn a_job_outcome_names_what_follows_from_its_end() {
         r#"{{"error":"{}","rollback_retire_not_before":1700000000}}"#,
         crate::activate::INSIDE_WINDOW
     );
-    let at_retire = |j: &Job| {
-        td_alloc::with_reservation_limit(0, || ended(&UNLIMITED, &retire, retire_args, j)).unwrap()
-    };
+    let at_retire = |j: &Job| ended(&UNLIMITED, &retire, retire_args, j).unwrap();
     let deferred = at_retire(&job(Some(1), &window, Some(false), Some(true)));
     assert_eq!(deferred.result, "deferred");
     assert_eq!(deferred.not_before, Some(1_700_000_000));
@@ -1792,9 +1776,7 @@ fn a_job_outcome_names_what_follows_from_its_end() {
         "/t.json",
     ]);
     let early = early.unwrap();
-    let at_early = |j: &Job| {
-        td_alloc::with_reservation_limit(0, || ended(&UNLIMITED, &early, early_args, j)).unwrap()
-    };
+    let at_early = |j: &Job| ended(&UNLIMITED, &early, early_args, j).unwrap();
     let early_again = (
         "td-mta/deploy --retire-rollback --irreversible --all --config /t.json".to_string(),
         vec!["irreversible-approval", "early-retire-approval"],
@@ -1862,9 +1844,7 @@ fn a_job_outcome_names_what_follows_from_its_end() {
     let options = options.unwrap();
     let receipt = job(Some(1), slow, Some(false), Some(true));
     for limit in 0..=14 {
-        let end = td_alloc::with_reservation_limit(0, || {
-            ended(&td_alloc::Alloc::new(limit), &options, args, &receipt)
-        });
+        let end = ended(&td_alloc::Alloc::new(limit), &options, args, &receipt);
         // One copy of the error, one argv vector and eight argument strings.
         if limit < 10 {
             assert!(end.err().unwrap().is::<td_alloc::Error>());
@@ -1977,14 +1957,12 @@ fn an_upload_refused_by_the_launcher_never_starts_ssh() -> R<()> {
         nar,
         sha256: String::new(),
     };
-    td_alloc::with_reservation_limit(0, || {
-        assert!(
-            matches!(local.upload_space(&[built]), Err(e) if matches!(e.downcast_ref::<td_alloc::FormatError>(), Some(td_alloc::FormatError::Allocation)))
-        );
-        assert!(
-            matches!(local.free_space(crate::space::Job::Upload, Default::default()), Err(e) if e.is::<td_alloc::Error>())
-        );
-    });
+    assert!(
+        matches!(local.upload_space(&[built]), Err(e) if matches!(e.downcast_ref::<td_alloc::FormatError>(), Some(td_alloc::FormatError::Allocation)))
+    );
+    assert!(
+        matches!(local.free_space(crate::space::Job::Upload, Default::default()), Err(e) if e.is::<td_alloc::Error>())
+    );
     Ok(())
 }
 

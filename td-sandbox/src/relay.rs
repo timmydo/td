@@ -633,11 +633,9 @@ mod tests {
             td_alloc::Budget::with_reservation_limit(usize::MAX, 1).map_err(crate::refused)?;
         let producer = budget.try_clone().map_err(crate::refused)?;
         let (tx, rx) = mpsc::sync_channel(2);
-        std::thread::spawn(move || {
-            td_alloc::with_reservation_limit(0, || pipe_input(&producer, &b"hello"[..], tx))
-        })
-        .join()
-        .unwrap()?;
+        std::thread::spawn(move || pipe_input(&producer, &b"hello"[..], tx))
+            .join()
+            .unwrap()?;
         assert_eq!(rx.recv().unwrap(), (wire::INPUT, b"hello".to_vec()));
         assert_eq!(rx.recv().unwrap(), (wire::EOF, Vec::new()));
         let mut frame = &[wire::INPUT, 1, 0, 0, 0, 7][..];
@@ -678,10 +676,7 @@ mod tests {
             (false, "dumb"),
         ] {
             let mut env = Vec::new();
-            td_alloc::with_reservation_limit(0, || {
-                add_td_term_environment(&UNLIMITED, &mut env, pty, term.as_ref())
-            })
-            .unwrap();
+            add_td_term_environment(&UNLIMITED, &mut env, pty, term.as_ref()).unwrap();
             if pty && term == "td-term" {
                 assert_eq!(
                     env,

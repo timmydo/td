@@ -486,7 +486,7 @@ mod tests {
     #[test]
     fn scratch_reclaims_partial_cleanup_and_dangling_registration() {
         let tmp = crate::test_temp::TempDir::new("restore-abandoned").unwrap();
-        let first = allocation::with_reservation_limit(0, || {
+        let first = {
             (0..32)
                 .find_map(
                     |n| match prepare_job(&allocation::Alloc::new(n), tmp.path()) {
@@ -504,7 +504,7 @@ mod tests {
                     },
                 )
                 .unwrap()
-        });
+        };
         let stale = first.path.clone();
         fs::create_dir(stale.join("pgdata")).unwrap();
         fs::write(stale.join("pgdata/leftover"), b"data").unwrap();
@@ -521,7 +521,7 @@ mod tests {
 
     #[test]
     fn binds_and_abandoned_scratch_respect_the_operation_allowance() {
-        allocation::with_reservation_limit(0, || {
+        (|| {
             let mut binds = Vec::new();
             for limit in 0..=3 {
                 let result = add_bind(
@@ -566,7 +566,7 @@ mod tests {
                 }
             }
             panic!("no allowance reclaimed the abandoned job");
-        });
+        })();
     }
 
     #[test]

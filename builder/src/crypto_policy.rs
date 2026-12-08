@@ -37,7 +37,7 @@ pub(crate) fn admitted(name: &str) -> bool {
 
 pub(crate) fn manifest_pin(name: &str, text: &str) -> Result<(), String> {
     let expected = match name {
-        "td-alloc" => "07b5c782ce2647c93f6b40d95ef7f65fe9850f87091f9be8738e8f9e965ec5f1",
+        "td-alloc" => "d15b89abe6163d8be121046fcf6049fc710078be722137405d84ee2b7cfb8239",
         "td-civil" => "434e8c6ab3f8d304ce8c090478324e4e1398e39561395b0c7a59bf4cdc20b1ca",
         "td-crypto" => "720198b066801724a9d45a0cdc85d9c61f20033a6610795bb7cd897fe165b443",
         "td-mta" => "51d52bcdf8503bc6dbcd3eb8c56a4e150271690da8d6979b4096c9dc08d6e9ac",

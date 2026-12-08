@@ -3256,7 +3256,7 @@ mod tests {
                 let admission = Alloc::new(attempts);
                 let mut out = Vec::new();
                 let mut opened = 0;
-                let result = allocation::with_reservation_limit(0, || {
+                let result = (|| {
                     let parsed = parse(&admission, &args, None)
                         .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
                     page_files(
@@ -3275,7 +3275,7 @@ mod tests {
                         },
                         parsed.options,
                     )
-                });
+                })();
                 assert!(opened <= 1, "refusal opened the next operand");
                 match result {
                     Ok(0) => {
@@ -3297,23 +3297,21 @@ mod tests {
 
     #[test]
     fn refusing_spool_growth_leaves_the_next_pipe_bytes_for_retry() {
-        allocation::with_reservation_limit(0, || {
-            let mut text = vec![b'x'; SPOOL_READ + 4];
-            text[..4].copy_from_slice(b"head");
-            text[SPOOL_READ..].copy_from_slice(b"tail");
-            let mut store = spool(&text);
-            let mut read = [0; 4];
-            let spent = Alloc::new(0);
-            let err = store.read_at(&spent, 0, &mut read).unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
-            assert_eq!(store.read_at(&Alloc::new(1), 0, &mut read).unwrap(), 4);
-            assert_eq!(&read, b"head");
-            let next = SPOOL_READ as u64;
-            let err = store.read_at(&spent, next, &mut read).unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
-            assert_eq!(store.read_at(&Alloc::new(1), next, &mut read).unwrap(), 4);
-            assert_eq!(&read, b"tail");
-        });
+        let mut text = vec![b'x'; SPOOL_READ + 4];
+        text[..4].copy_from_slice(b"head");
+        text[SPOOL_READ..].copy_from_slice(b"tail");
+        let mut store = spool(&text);
+        let mut read = [0; 4];
+        let spent = Alloc::new(0);
+        let err = store.read_at(&spent, 0, &mut read).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!(store.read_at(&Alloc::new(1), 0, &mut read).unwrap(), 4);
+        assert_eq!(&read, b"head");
+        let next = SPOOL_READ as u64;
+        let err = store.read_at(&spent, next, &mut read).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!(store.read_at(&Alloc::new(1), next, &mut read).unwrap(), 4);
+        assert_eq!(&read, b"tail");
     }
 
     #[test]

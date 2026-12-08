@@ -445,15 +445,13 @@ mod tests {
         for limit in 0..32 {
             let tmp = TempDir::new("backup-receiver-allowance").unwrap();
             let dir = tmp.path();
-            let result = allocation::with_reservation_limit(0, || {
-                receive(
-                    &allocation::Alloc::new(limit),
-                    dir,
-                    100,
-                    data.as_slice(),
-                    || Ok(()),
-                )
-            });
+            let result = receive(
+                &allocation::Alloc::new(limit),
+                dir,
+                100,
+                data.as_slice(),
+                || Ok(()),
+            );
             if let Err(error) = result {
                 assert!(error.is_empty());
                 assert!(!dir.join(super::super::RECEIVER_MARKER).exists());

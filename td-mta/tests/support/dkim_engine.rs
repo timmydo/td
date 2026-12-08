@@ -41,7 +41,7 @@ fn check(raw: &[u8]) -> Report {
 }
 #[test]
 fn rfc8463_appendix_both_signatures_verify_and_report_key_bits() {
-    let result = td_alloc::with_reservation_limit(0, || check(vectors::MESSAGE));
+    let result = check(vectors::MESSAGE);
     assert!(!result.incomplete);
     assert_eq!(result.signatures.len(), 2);
     for (record, (selector, bits)) in result
@@ -301,16 +301,14 @@ fn local_incompletion_retains_partial_rows_and_distinguishes_remote_dns_errors()
     assert_eq!(late.signatures[1].outcome, Outcome::Temperror);
     let mut completed = false;
     for limit in 0..64 {
-        let report = td_alloc::with_reservation_limit(0, || {
-            super::evaluate(
-                &td_alloc::Alloc::new(limit),
-                vectors::MESSAGE,
-                256 * 1024,
-                &mut Zone(dns),
-                2_000_000_000,
-                &|| true,
-            )
-        });
+        let report = super::evaluate(
+            &td_alloc::Alloc::new(limit),
+            vectors::MESSAGE,
+            256 * 1024,
+            &mut Zone(dns),
+            2_000_000_000,
+            &|| true,
+        );
         if report.signatures.len() != 2
             || report.signatures.iter().any(|s| s.outcome != Outcome::Pass)
         {

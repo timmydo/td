@@ -461,7 +461,7 @@ mod tests {
 
     #[test]
     fn invalid_runtime_requests_and_owner_conflicts_use_the_operation_allowance() {
-        crate::allocation::with_reservation_limit(0, || {
+        (|| {
             for attempts in 0..16 {
                 let policy = || crate::allocation::Alloc::new(attempts);
                 let wrong_uid = prepare(&policy(), 0).unwrap_err();
@@ -490,7 +490,7 @@ mod tests {
                 }
             }
             panic!("runtime diagnostics never admitted");
-        });
+        })();
     }
 
     /// Boot prepares only applications; an allocation prepares an

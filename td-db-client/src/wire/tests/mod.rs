@@ -204,32 +204,30 @@ fn every_value_type_round_trips_with_its_edges() {
         expires_ms: u64::MAX,
         deadline_ms: TXN_DEADLINE_MAX_MS,
     };
-    td_alloc::with_reservation_limit(0, || {
-        for args in &cases {
-            let mut buf = vec![0u8; BUF];
-            let calls = [CallIn {
-                statement: put,
-                args,
-            }];
-            let n = encode_txn(&mut buf, &s, &head, &calls).unwrap();
-            let f = &buf[..n];
-            request_round_trip(&s, f);
-            let Request::Txn { head: h, calls: c } = request(&s, f).unwrap() else {
-                panic!()
-            };
-            assert_eq!(h, head);
-            assert_eq!(c.len(), 1);
-            let call = c.get(0).unwrap();
-            assert_eq!(call.statement, put);
-            let got: Vec<ArgRef<'_>> = call.args.iter().collect();
-            assert_eq!(got.len(), args.len());
-            for (g, a) in got.iter().zip(args.iter()) {
-                let Arg::Value(v) = a else { panic!() };
-                assert_eq!(*g, ArgRef::Value(*v));
-            }
-            assert!(c.get(1).is_none());
+    for args in &cases {
+        let mut buf = vec![0u8; BUF];
+        let calls = [CallIn {
+            statement: put,
+            args,
+        }];
+        let n = encode_txn(&mut buf, &s, &head, &calls).unwrap();
+        let f = &buf[..n];
+        request_round_trip(&s, f);
+        let Request::Txn { head: h, calls: c } = request(&s, f).unwrap() else {
+            panic!()
+        };
+        assert_eq!(h, head);
+        assert_eq!(c.len(), 1);
+        let call = c.get(0).unwrap();
+        assert_eq!(call.statement, put);
+        let got: Vec<ArgRef<'_>> = call.args.iter().collect();
+        assert_eq!(got.len(), args.len());
+        for (g, a) in got.iter().zip(args.iter()) {
+            let Arg::Value(v) = a else { panic!() };
+            assert_eq!(*g, ArgRef::Value(*v));
         }
-    });
+        assert!(c.get(1).is_none());
+    }
 }
 
 #[test]
@@ -276,24 +274,22 @@ fn arrays_round_trip_at_one_and_at_their_bound() {
             empties.clone(),
         ],
     ];
-    td_alloc::with_reservation_limit(0, || {
-        for set in &sets {
-            let args: Vec<Arg<'_>> = set.iter().map(|v| Arg::Array(v)).collect();
-            let mut buf = vec![0u8; BUF];
-            let n = encode_args(&mut buf, params(&s, st), &args).unwrap();
-            let a = Args::parse(params(&s, st), &buf[..n]).unwrap();
-            assert_eq!(a.bytes(), &buf[..n]);
-            for (i, want) in set.iter().enumerate() {
-                let Some(ArgRef::Array(arr)) = a.get(i) else {
-                    panic!("{i}")
-                };
-                assert_eq!(arr.len(), want.len());
-                assert_eq!(arr.iter().collect::<Vec<_>>(), *want, "{i}");
-                assert_eq!(arr.get(want.len()), None);
-            }
-            assert_eq!(a.get(set.len()), None);
+    for set in &sets {
+        let args: Vec<Arg<'_>> = set.iter().map(|v| Arg::Array(v)).collect();
+        let mut buf = vec![0u8; BUF];
+        let n = encode_args(&mut buf, params(&s, st), &args).unwrap();
+        let a = Args::parse(params(&s, st), &buf[..n]).unwrap();
+        assert_eq!(a.bytes(), &buf[..n]);
+        for (i, want) in set.iter().enumerate() {
+            let Some(ArgRef::Array(arr)) = a.get(i) else {
+                panic!("{i}")
+            };
+            assert_eq!(arr.len(), want.len());
+            assert_eq!(arr.iter().collect::<Vec<_>>(), *want, "{i}");
+            assert_eq!(arr.get(want.len()), None);
         }
-    });
+        assert_eq!(a.get(set.len()), None);
+    }
     // A text array at its bound of 255-byte texts is past a frame.
     let long: Vec<String> = (0..1024).map(|_| "x".repeat(255)).collect();
     let lv: Vec<Value<'_>> = long.iter().map(|t| Value::Text(t)).collect();
@@ -321,7 +317,7 @@ fn every_frame_round_trips() {
     let name = "n".repeat(NAME_MAX);
     let data = [3u8; BLOB_DATA_MAX];
     let body = [9u8; BODY_MAX];
-    td_alloc::with_reservation_limit(0, || {
+    {
         let mut frames: Vec<Vec<u8>> = vec![];
         let mut req = |f: Vec<u8>| {
             request_round_trip(&s, &f);
@@ -552,7 +548,7 @@ fn every_frame_round_trips() {
             panic!()
         };
         assert_eq!(c.iter().collect::<Vec<_>>(), [1, 2, 3]);
-    });
+    }
 }
 
 #[test]
@@ -615,7 +611,7 @@ fn rows_and_results_round_trip_by_their_items() {
     nulls[9] = Value::Text("");
     let mut body = row(&every, &full);
     body.extend(row(&every, &nulls));
-    td_alloc::with_reservation_limit(0, || {
+    {
         let rows = Rows::new(&every, &body).unwrap();
         assert_eq!(rows.total(), 2);
         let got: Vec<Vec<Value<'_>>> = rows.map(|r| r.iter().collect()).collect();
@@ -623,7 +619,7 @@ fn rows_and_results_round_trip_by_their_items() {
         let first = Rows::new(&every, &body).unwrap().next().unwrap();
         assert_eq!(first.bytes(), &body[..first.bytes().len()]);
         assert_eq!(first.get(13), None);
-    });
+    }
     let count = Shape::query(&s, s.statement("counted").unwrap()).unwrap();
     assert!(count.is_count());
     let c = row(&count, &[Value::Uint(7)]);
@@ -651,12 +647,10 @@ fn rows_and_results_round_trip_by_their_items() {
     result.extend(row(&counting, &[Value::Uint(3)]));
     let calls = [st("one"), st("nothing"), st("bump"), st("counting")];
     let mut seen = vec![];
-    td_alloc::with_reservation_limit(0, || {
-        results(&s, &calls, &result, &mut |c, r| {
-            seen.push((c, r.get(0).map(owned), r.get(1).map(owned)))
-        })
-        .unwrap();
-    });
+    results(&s, &calls, &result, &mut |c, r| {
+        seen.push((c, r.get(0).map(owned), r.get(1).map(owned)))
+    })
+    .unwrap();
     let o = |v: Value<'_>| Some(owned(v));
     assert_eq!(
         seen,
@@ -1413,47 +1407,45 @@ fn seeded_bytes_and_mutations_never_panic() {
     }
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut accepted = 0;
-    td_alloc::with_reservation_limit(0, || {
-        // Arbitrary bytes, some with a plausible head.
-        for _ in 0..20_000 {
-            let n = rng.below(96) as usize;
-            let mut b: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
-            if b.len() >= 8 && rng.below(2) == 0 {
-                b[..4].copy_from_slice(&((n - 4) as u32).to_le_bytes());
-                b[4] = KINDS[rng.below(KINDS.len() as u64) as usize] as u8;
-                b[5] = rng.below(2) as u8;
-                b[6] = 0;
-                b[7] = 0;
-            }
-            accepted += usize::from(decode_all(&s, &shapes, &b));
+    // Arbitrary bytes, some with a plausible head.
+    for _ in 0..20_000 {
+        let n = rng.below(96) as usize;
+        let mut b: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
+        if b.len() >= 8 && rng.below(2) == 0 {
+            b[..4].copy_from_slice(&((n - 4) as u32).to_le_bytes());
+            b[4] = KINDS[rng.below(KINDS.len() as u64) as usize] as u8;
+            b[5] = rng.below(2) as u8;
+            b[6] = 0;
+            b[7] = 0;
         }
-        // Single-byte mutations of valid frames, truncations and
-        // extensions.
-        for _ in 0..40_000 {
-            let mut f = corpus[rng.below(corpus.len() as u64) as usize].clone();
-            match rng.below(4) {
-                0 => {
-                    let i = rng.below(f.len() as u64) as usize;
-                    f[i] ^= 1 << rng.below(8);
-                }
-                1 => {
-                    let i = rng.below(f.len() as u64) as usize;
-                    f[i] = rng.next() as u8;
-                }
-                2 => {
-                    f.truncate(rng.below(f.len() as u64) as usize);
-                }
-                _ => {
-                    f.push(rng.next() as u8);
-                    let n = f.len() as u32 - 4;
-                    if rng.below(2) == 0 {
-                        f[..4].copy_from_slice(&n.to_le_bytes());
-                    }
+        accepted += usize::from(decode_all(&s, &shapes, &b));
+    }
+    // Single-byte mutations of valid frames, truncations and
+    // extensions.
+    for _ in 0..40_000 {
+        let mut f = corpus[rng.below(corpus.len() as u64) as usize].clone();
+        match rng.below(4) {
+            0 => {
+                let i = rng.below(f.len() as u64) as usize;
+                f[i] ^= 1 << rng.below(8);
+            }
+            1 => {
+                let i = rng.below(f.len() as u64) as usize;
+                f[i] = rng.next() as u8;
+            }
+            2 => {
+                f.truncate(rng.below(f.len() as u64) as usize);
+            }
+            _ => {
+                f.push(rng.next() as u8);
+                let n = f.len() as u32 - 4;
+                if rng.below(2) == 0 {
+                    f[..4].copy_from_slice(&n.to_le_bytes());
                 }
             }
-            accepted += usize::from(decode_all(&s, &shapes, &f));
         }
-    });
+        accepted += usize::from(decode_all(&s, &shapes, &f));
+    }
     // Some mutations are other valid frames (a value's byte changed).
     assert!(accepted > 1_000, "{accepted}");
 }

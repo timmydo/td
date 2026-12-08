@@ -610,18 +610,14 @@ mod tests {
         for attempts in 0..3 {
             let dir = seed()?;
             assert_eq!(
-                allocation::with_reservation_limit(0, || stage(
-                    &allocation::Alloc::new(attempts),
-                    keys.path(),
-                    dir.path()
-                )),
+                stage(&allocation::Alloc::new(attempts), keys.path(), dir.path()),
                 Err(String::new())
             );
             assert!(!dir.path().join("@var").exists());
         }
         for budget in [allocation::Alloc::new(3), allocation::Alloc::UNLIMITED] {
             let dir = seed()?;
-            allocation::with_reservation_limit(0, || stage(&budget, keys.path(), dir.path()))?;
+            stage(&budget, keys.path(), dir.path())?;
             let root = dir.path();
             for (path, bytes) in [
                 ("@var/lib/td/login/1000", &[1, 255][..]),

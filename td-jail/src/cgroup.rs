@@ -1341,10 +1341,7 @@ mod tests {
             let mut scratch = [0; COMPONENT_BYTES];
             let delegation = Delegation::for_uid(uid, &mut scratch).unwrap();
             let membership = membership_for_instance(instance, uid).unwrap();
-            let (parsed, leaf) = crate::allocation::with_reservation_limit(0, || {
-                Delegation::parse_membership(&membership)
-            })
-            .unwrap();
+            let (parsed, leaf) = Delegation::parse_membership(&membership).unwrap();
             assert_eq!(parsed.uid, uid);
             assert_eq!(leaf, instance);
             assert_eq!(parsed.root(), delegation.root());

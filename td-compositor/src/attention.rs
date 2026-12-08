@@ -952,7 +952,7 @@ mod tests {
     }
 
     #[test]
-    fn signal_prompt_renders_when_ambient_reservations_are_denied() {
+    fn signal_prompt_renders_with_one_reservation() {
         let make = || {
             Request::new(
                 [3; 32],
@@ -964,7 +964,7 @@ mod tests {
             )
             .unwrap()
         };
-        let chosen = crate::allocation::with_reservation_limit(0, || {
+        let chosen = {
             let render = |limit| {
                 Prepared::with_time(
                     &crate::allocation::Alloc::new(limit),
@@ -977,7 +977,7 @@ mod tests {
             };
             assert!(render(0).unwrap_err().is_empty());
             render(1).unwrap()
-        });
+        };
         let ordinary = Prepared::with_time(&UNLIMITED, make(), 800, 600, 3200, Some(90)).unwrap();
         assert_eq!(ordinary.pixels, chosen.pixels);
     }
@@ -2604,7 +2604,7 @@ mod tests {
         let width = 1024;
         let height = 768;
         let ceiling = request.login_ceiling().unwrap().as_secs();
-        let chosen = crate::allocation::with_reservation_limit(0, || {
+        let chosen = {
             let render = |limit| {
                 Prepared::with_time(
                     &crate::allocation::Alloc::new(limit),
@@ -2619,7 +2619,7 @@ mod tests {
                 assert!(render(limit).unwrap_err().is_empty());
             }
             render(3).unwrap()
-        });
+        };
         assert_eq!(chosen.scale, 1);
         let ordinary = pin_prompt(&request, width, height).unwrap();
         assert_eq!(chosen.pixels, ordinary.pixels);

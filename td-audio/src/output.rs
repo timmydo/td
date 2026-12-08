@@ -683,7 +683,7 @@ mod tests {
     fn output_discovery_choices_and_replug_spend_the_callers_allowance() {
         let pch = || output(0, 0, "PCH:0", "pch-0", "Analog");
         let usb = || output(1, 0, "Device:0", "device-0", "USB");
-        crate::allocation::with_reservation_limit(0, || {
+        {
             for attempts in 0..5 {
                 let result = OutputSet::discovered(
                     &crate::allocation::Alloc::new(attempts),
@@ -719,12 +719,12 @@ mod tests {
             let entry = &set.entries()[1];
             assert_eq!((entry.volume, entry.muted), (123, true));
             assert_eq!(set.preferred(0), Some(1));
-        });
+        }
     }
 
     #[test]
     fn failed_rescan_preserves_departures_names_and_indices_until_retry() {
-        crate::allocation::with_reservation_limit(0, || {
+        (|| {
             for attempts in 0..32 {
                 let mut set = pair();
                 let before = levels(&set)
@@ -756,7 +756,7 @@ mod tests {
                 }
             }
             panic!("no rescan succeeded");
-        });
+        })();
     }
 
     #[test]
@@ -770,9 +770,7 @@ mod tests {
                 muted: true,
             }],
         };
-        crate::allocation::with_reservation_limit(0, || {
-            set.restore(&crate::allocation::Alloc::new(0), saved)
-        });
+        set.restore(&crate::allocation::Alloc::new(0), saved);
         assert_eq!(set.preference, ["Away:0"]);
         assert_eq!(
             (

@@ -124,31 +124,30 @@ mod tests {
 
     #[test]
     fn device_path_buffers_cover_the_type_limits_without_a_reservation() -> io::Result<()> {
-        crate::allocation::with_reservation_limit(0, || {
-            for index in 0..=u8::MAX {
-                let mut storage = [0; 14];
-                let (path, name) = hidraw_node(&mut storage, index)?;
-                assert_eq!(name, format!("hidraw{index}"));
-                assert_eq!(path, format!("/dev/hidraw{index}"));
-            }
-            assert_eq!(
-                sysfs_device(&mut [0; 64], u64::MAX, u64::MAX)?,
-                "/sys/dev/char/18446744073709551615:18446744073709551615"
-            );
-            assert_eq!(
-                report_descriptor(&mut [0; 64], i32::MIN)?,
-                "/proc/self/fd/-2147483648/device/report_descriptor"
-            );
-            assert!(text(&mut [], format_args!("x"))
-                .is_err_and(|e| e.kind() == io::ErrorKind::InvalidData));
-            // Only exercise the absent-device path, including on hardware-equipped hosts.
-            if fs::symlink_metadata("/dev/hidraw255")
-                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-            {
-                assert!(open(u8::MAX)?.is_none());
-            }
-            Ok(())
-        })
+        for index in 0..=u8::MAX {
+            let mut storage = [0; 14];
+            let (path, name) = hidraw_node(&mut storage, index)?;
+            assert_eq!(name, format!("hidraw{index}"));
+            assert_eq!(path, format!("/dev/hidraw{index}"));
+        }
+        assert_eq!(
+            sysfs_device(&mut [0; 64], u64::MAX, u64::MAX)?,
+            "/sys/dev/char/18446744073709551615:18446744073709551615"
+        );
+        assert_eq!(
+            report_descriptor(&mut [0; 64], i32::MIN)?,
+            "/proc/self/fd/-2147483648/device/report_descriptor"
+        );
+        assert!(
+            text(&mut [], format_args!("x")).is_err_and(|e| e.kind() == io::ErrorKind::InvalidData)
+        );
+        // Only exercise the absent-device path, including on hardware-equipped hosts.
+        if fs::symlink_metadata("/dev/hidraw255")
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            assert!(open(u8::MAX)?.is_none());
+        }
+        Ok(())
     }
 
     #[test]

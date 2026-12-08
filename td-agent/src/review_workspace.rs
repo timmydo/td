@@ -898,7 +898,7 @@ mod tests {
                         workspace.policy(admission)
                     }
                 };
-                td_alloc::with_reservation_limit(0, || {
+                {
                     assert_eq!(
                         build(&td_alloc::Alloc::new(0)).unwrap_err().kind(),
                         io::ErrorKind::OutOfMemory
@@ -949,7 +949,7 @@ mod tests {
                                 && policy.objects.is_empty()
                         );
                     }
-                });
+                };
             }
         }
     }

@@ -559,31 +559,29 @@ mod tests {
             let next = Checkpoint::of(store.superblock());
             let blocks = free.blocks();
             let stats = disk.stats().unwrap();
-            td_alloc::with_reservation_limit(0, || {
-                assert_eq!(
-                    store.grow(
-                        &td_alloc::Alloc::new(attempts),
-                        &mut free,
-                        SIZE * 2,
-                        &next,
-                        Pins::NONE
-                    ),
-                    Err(Error::Alloc)
-                );
-                assert_eq!(free.blocks(), blocks);
-                assert_eq!(disk.size().unwrap(), SIZE);
-                assert_eq!(store.superblock().block_count, blocks);
-                assert_eq!(disk.stats().unwrap(), stats);
-                store
-                    .grow(
-                        &td_alloc::Alloc::new(6 - attempts),
-                        &mut free,
-                        SIZE * 2,
-                        &next,
-                        Pins::NONE,
-                    )
-                    .unwrap();
-            });
+            assert_eq!(
+                store.grow(
+                    &td_alloc::Alloc::new(attempts),
+                    &mut free,
+                    SIZE * 2,
+                    &next,
+                    Pins::NONE
+                ),
+                Err(Error::Alloc)
+            );
+            assert_eq!(free.blocks(), blocks);
+            assert_eq!(disk.size().unwrap(), SIZE);
+            assert_eq!(store.superblock().block_count, blocks);
+            assert_eq!(disk.stats().unwrap(), stats);
+            store
+                .grow(
+                    &td_alloc::Alloc::new(6 - attempts),
+                    &mut free,
+                    SIZE * 2,
+                    &next,
+                    Pins::NONE,
+                )
+                .unwrap();
             assert_eq!(disk.size().unwrap(), SIZE * 2);
             assert_eq!(
                 Store::open(&UNLIMITED, &disk).unwrap().1.blocks(),

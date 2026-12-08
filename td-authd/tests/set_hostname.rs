@@ -922,9 +922,7 @@ fn a_signal_frame_requires_a_pinned_review_and_one_trusted_consent() {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let (stream, _) = intake.listener.accept().unwrap();
-        let pending = crate::allocation::with_reservation_limit(0, || {
-            Pending::new(crate::allocation::Alloc::new(limit), stream, intake.owner)
-        });
+        let pending = Pending::new(crate::allocation::Alloc::new(limit), stream, intake.owner);
         if limit == 0 {
             assert_eq!(pending.err().unwrap().kind(), io::ErrorKind::OutOfMemory);
             assert_eq!(intake.state(), [0x9f, 0, 0]);
@@ -955,7 +953,7 @@ fn a_signal_frame_requires_a_pinned_review_and_one_trusted_consent() {
                     },
                 )
             };
-        crate::allocation::with_reservation_limit(0, || intake.tick_with(prepare));
+        intake.tick_with(prepare);
         if limit == 1 {
             assert!(intake.pending.is_none());
             assert_eq!(intake.state(), [0x9f, 0, 0]);
@@ -964,7 +962,7 @@ fn a_signal_frame_requires_a_pinned_review_and_one_trusted_consent() {
         assert!(intake.pending.as_ref().unwrap().name.is_none());
         client.write_all(&body.as_bytes()[8..]).unwrap();
         for _ in 0..8 {
-            crate::allocation::with_reservation_limit(0, || intake.tick_with(prepare));
+            intake.tick_with(prepare);
         }
         if limit < 5 {
             assert!(intake.pending.is_none());
@@ -975,7 +973,7 @@ fn a_signal_frame_requires_a_pinned_review_and_one_trusted_consent() {
         client.read_exact(&mut reply).unwrap();
         assert_eq!(reply, [ADMITTED]);
         set_consent_requester(&mut intake, PRIMARY_UID);
-        let ready = crate::allocation::with_reservation_limit(0, || intake.select());
+        let ready = intake.select();
         if limit == 5 {
             assert_eq!(ready.err().as_deref(), Some(""));
             assert!(!intake.in_flight);
@@ -986,9 +984,7 @@ fn a_signal_frame_requires_a_pinned_review_and_one_trusted_consent() {
         }
         let ready = ready.unwrap();
         assert_eq!(ready.operation(), elevation::Operation::SignalProcesses);
-        let mut change =
-            crate::allocation::with_reservation_limit(0, || intake.describe(PRIMARY_UID, ready))
-                .unwrap();
+        let mut change = intake.describe(PRIMARY_UID, ready).unwrap();
         let request = change.request().clone();
         assert!(change.commit(&request).is_err());
         assert!(matches!(change.poll().unwrap(), Event::Present(_)));
@@ -1023,33 +1019,30 @@ fn hostname_frames_spend_the_request_allowance_before_admission() {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let (stream, _) = intake.listener.accept().unwrap();
-        crate::allocation::with_reservation_limit(0, || {
-            intake.pending = Some(
-                Pending::new(crate::allocation::Alloc::new(limit), stream, intake.owner).unwrap(),
-            );
+        intake.pending =
+            Some(Pending::new(crate::allocation::Alloc::new(limit), stream, intake.owner).unwrap());
+        intake.tick();
+        let mut hello = [0; 8];
+        client.read_exact(&mut hello).unwrap();
+        assert_eq!(&hello, GREETING);
+        client.write_all(&frame("notebook")).unwrap();
+        for _ in 0..8 {
             intake.tick();
-            let mut hello = [0; 8];
-            client.read_exact(&mut hello).unwrap();
-            assert_eq!(&hello, GREETING);
-            client.write_all(&frame("notebook")).unwrap();
-            for _ in 0..8 {
-                intake.tick();
-            }
-            if limit == 1 {
-                assert!(intake.pending.is_none());
-                assert_eq!(intake.state(), [0x9f, 0, 0]);
+        }
+        if limit == 1 {
+            assert!(intake.pending.is_none());
+            assert_eq!(intake.state(), [0x9f, 0, 0]);
+        } else {
+            let mut reply = [0];
+            client.read_exact(&mut reply).unwrap();
+            assert_eq!(reply, [ADMITTED]);
+            let selection = intake.select();
+            if limit == 2 {
+                assert_eq!(selection.err().as_deref(), Some(""));
+                assert!(!intake.in_flight);
             } else {
-                let mut reply = [0];
-                client.read_exact(&mut reply).unwrap();
-                assert_eq!(reply, [ADMITTED]);
-                let selection = intake.select();
-                if limit == 2 {
-                    assert_eq!(selection.err().as_deref(), Some(""));
-                    assert!(!intake.in_flight);
-                } else {
-                    assert_eq!(selection.unwrap().name.name(), "notebook");
-                }
+                assert_eq!(selection.unwrap().name.name(), "notebook");
             }
-        });
+        }
     }
 }

@@ -3145,17 +3145,15 @@ fn each_picture_row_draws_its_slice_of_one_placement() {
         assert_eq!((placed.width, placed.height), (64, 40));
         // The list hands the picture fitted to that size.
         let mut seen = None;
-        td_alloc::with_reservation_limit(0, || {
-            list.picture(&td_alloc::Alloc::new(0), id, &mut |_| {
-                panic!("no cached fit yet")
-            });
-            list.picture(&td_alloc::Alloc::new(1), id, &mut |fitted| {
-                seen = Some((fitted.width, fitted.height));
-            });
-            assert_eq!(seen.take(), Some((64, 40)));
-            list.picture(&td_alloc::Alloc::new(0), id, &mut |fitted| {
-                seen = Some((fitted.width, fitted.height));
-            });
+        list.picture(&td_alloc::Alloc::new(0), id, &mut |_| {
+            panic!("no cached fit yet")
+        });
+        list.picture(&td_alloc::Alloc::new(1), id, &mut |fitted| {
+            seen = Some((fitted.width, fitted.height));
+        });
+        assert_eq!(seen.take(), Some((64, 40)));
+        list.picture(&td_alloc::Alloc::new(0), id, &mut |fitted| {
+            seen = Some((fitted.width, fitted.height));
         });
         assert_eq!(seen, Some((64, 40)));
         list.picture(&UNLIMITED, id + 1, &mut |_| panic!("no such picture"));

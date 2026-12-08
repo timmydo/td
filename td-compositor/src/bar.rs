@@ -1298,32 +1298,30 @@ Local:
         let before = bytes.as_ptr();
         for attempts in 0..=3 {
             let admission = Alloc::new(attempts);
-            crate::allocation::with_reservation_limit(0, || {
-                let readings = Readings::sample(
-                    &admission,
-                    &mut bytes,
-                    &fixture.proc_root,
-                    &fixture.sys_root,
-                    &fixture.netd_status,
-                    &fixture.proc_root,
-                    Some(0),
-                );
-                assert_eq!(readings.load_centi, Some(42));
-                assert_eq!(readings.link.name.is_some(), attempts >= 1);
-                assert_eq!(
-                    matches!(readings.link.address, Address::Known(_)),
-                    attempts >= 2
-                );
-                let line = super::line(&admission, &Clock::Utc, &readings);
-                if attempts < 3 {
-                    assert!(matches!(line, Err(allocation::FormatError::Allocation)));
-                } else {
-                    assert!(line
-                        .unwrap()
-                        .text
-                        .starts_with("NET eth0 10.18.11.8  LOAD 0.42"));
-                }
-            });
+            let readings = Readings::sample(
+                &admission,
+                &mut bytes,
+                &fixture.proc_root,
+                &fixture.sys_root,
+                &fixture.netd_status,
+                &fixture.proc_root,
+                Some(0),
+            );
+            assert_eq!(readings.load_centi, Some(42));
+            assert_eq!(readings.link.name.is_some(), attempts >= 1);
+            assert_eq!(
+                matches!(readings.link.address, Address::Known(_)),
+                attempts >= 2
+            );
+            let line = super::line(&admission, &Clock::Utc, &readings);
+            if attempts < 3 {
+                assert!(matches!(line, Err(allocation::FormatError::Allocation)));
+            } else {
+                assert!(line
+                    .unwrap()
+                    .text
+                    .starts_with("NET eth0 10.18.11.8  LOAD 0.42"));
+            }
         }
         assert_eq!(bytes.as_ptr(), before);
         let mut reported = Reported::default();
@@ -1352,42 +1350,40 @@ Local:
             fixture.sys_root.join("class/net").join(name),
         )
         .unwrap();
-        crate::allocation::with_reservation_limit(0, || {
-            for limit in 0..=2 {
-                let readings = Readings::sample(
-                    &Alloc::new(limit),
-                    &mut bytes,
-                    &fixture.proc_root,
-                    &fixture.sys_root,
-                    &fixture.netd_status,
-                    &fixture.proc_root,
-                    Some(0),
-                );
-                assert_eq!(
-                    readings.link.name.as_deref(),
-                    (limit >= 1).then_some("e\u{fffd}\u{fffd}")
-                );
-                assert_eq!(
-                    matches!(readings.link.address, Address::Known(_)),
-                    limit == 2
-                );
-                assert_eq!(bytes.as_ptr(), buffer);
-            }
-            let mut reported = Reported {
-                last: None,
-                since_good: MAX_REPORTS - 1,
-            };
-            assert!(reported
-                .note(&Alloc::new(0), Some(String::from("paint")))
-                .is_none());
-            assert_eq!(
-                reported
-                    .note(&Alloc::new(1), Some(String::from("paint")))
-                    .as_deref(),
-                Some("paint (silent until a paint succeeds)")
+        for limit in 0..=2 {
+            let readings = Readings::sample(
+                &Alloc::new(limit),
+                &mut bytes,
+                &fixture.proc_root,
+                &fixture.sys_root,
+                &fixture.netd_status,
+                &fixture.proc_root,
+                Some(0),
             );
-            assert!(reported.last.is_none());
-        });
+            assert_eq!(
+                readings.link.name.as_deref(),
+                (limit >= 1).then_some("e\u{fffd}\u{fffd}")
+            );
+            assert_eq!(
+                matches!(readings.link.address, Address::Known(_)),
+                limit == 2
+            );
+            assert_eq!(bytes.as_ptr(), buffer);
+        }
+        let mut reported = Reported {
+            last: None,
+            since_good: MAX_REPORTS - 1,
+        };
+        assert!(reported
+            .note(&Alloc::new(0), Some(String::from("paint")))
+            .is_none());
+        assert_eq!(
+            reported
+                .note(&Alloc::new(1), Some(String::from("paint")))
+                .as_deref(),
+            Some("paint (silent until a paint succeeds)")
+        );
+        assert!(reported.last.is_none());
     }
 
     #[test]
@@ -1409,11 +1405,7 @@ Local:
             std::fs::write(&next, format!("{name}: connected, address {ip} netmask 255.255.255.0 gateway 10.18.11.4 dns [10.18.11.4]\n")).unwrap();
             std::fs::rename(next, &fixture.netd_status).unwrap();
         };
-        let sample = || {
-            crate::allocation::with_reservation_limit(0, || {
-                line(&Clock::Utc, &fixture.sample(Some(0)))
-            })
-        };
+        let sample = || line(&Clock::Utc, &fixture.sample(Some(0)));
         status("eth0", "10.18.11.8");
         assert!(sample().starts_with("NET eth0 10.18.11.8  LOAD"));
         std::fs::write(&fixture.netd_status,

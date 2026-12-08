@@ -1717,7 +1717,6 @@ fn curved_glyph() -> (Outline, f32) {
 
 #[test]
 fn refused_scratch_refuses_the_cover_untouched_and_a_retry_covers_alike() {
-    use td_alloc::with_reservation_limit;
     let (glyph, scale) = curved_glyph();
     let expected = cover(&glyph, scale);
     let garbage = Mask {
@@ -1731,9 +1730,7 @@ fn refused_scratch_refuses_the_cover_untouched_and_a_retry_covers_alike() {
     for limit in 0..16 {
         let mut rasterizer = Rasterizer::new();
         let mut mask = garbage.clone();
-        match with_reservation_limit(0, || {
-            rasterizer.rasterize(&td_alloc::Alloc::new(limit), &glyph, scale, &mut mask)
-        }) {
+        match rasterizer.rasterize(&td_alloc::Alloc::new(limit), &glyph, scale, &mut mask) {
             Ok(()) => {
                 assert_eq!(mask, expected);
                 break;
@@ -1759,17 +1756,15 @@ fn refused_scratch_refuses_the_cover_untouched_and_a_retry_covers_alike() {
         let mut rasterizer = Rasterizer::new();
         let mut canvas = Canvas::new(area);
         let mut work = Work::new(DEFAULT_FILL_WORK);
-        let filled = with_reservation_limit(0, || {
-            rasterizer.fill(
-                &td_alloc::Alloc::new(limit),
-                path.iter().copied(),
-                &Affine::IDENTITY,
-                Rule::NonZero,
-                area,
-                &mut work,
-                &mut canvas,
-            )
-        });
+        let filled = rasterizer.fill(
+            &td_alloc::Alloc::new(limit),
+            path.iter().copied(),
+            &Affine::IDENTITY,
+            Rule::NonZero,
+            area,
+            &mut work,
+            &mut canvas,
+        );
         match filled {
             Ok(()) => {
                 assert_eq!(canvas.alpha, reference.alpha);

@@ -629,15 +629,14 @@ mod native_vendor_tests {
         )
         .unwrap();
 
-        let output = td_engine::allocation::with_reservation_limit(0, || {
+        let output =
             crate::affected::net_test_cargo(&td_engine::allocation::Alloc::UNLIMITED, &root, true)
-        })
-        .unwrap()
-        .env("CARGO_HOME", root.join("cargo-home"))
-        .env("CARGO_TARGET_DIR", root.join("target"))
-        .env("TD_TEST_TRUSTED_ROOT", "overridden")
-        .output()
-        .unwrap();
+                .unwrap()
+                .env("CARGO_HOME", root.join("cargo-home"))
+                .env("CARGO_TARGET_DIR", root.join("target"))
+                .env("TD_TEST_TRUSTED_ROOT", "overridden")
+                .output()
+                .unwrap();
         assert!(
             output.status.success(),
             "{}",
@@ -667,8 +666,8 @@ mod native_vendor_tests {
 
     #[test]
     fn refused_vendor_quoting_leaves_the_command_untouched() {
-        use td_engine::allocation::{self, Alloc};
-        allocation::with_reservation_limit(0, || {
+        use td_engine::allocation::Alloc;
+        {
             let path = Path::new("/cache/a' \"quoted\"\\dir\t\u{e}/é");
             use std::os::unix::ffi::OsStrExt;
             let mut cmd = Command::new("cargo");
@@ -695,7 +694,7 @@ mod native_vendor_tests {
                     r#"source.td-vendor.directory="/cache/a' \"quoted\"\\dir\t\u000e/é""#,
                 ]
             );
-        });
+        }
     }
 
     #[test]

@@ -330,9 +330,7 @@ mod tests {
         );
         let transcode = |policy: &td_alloc::Alloc| decode(policy, vec![0x80], None, Rules::Text, 8);
         assert!(transcode(&none).is_err());
-        td_alloc::with_reservation_limit(0, || {
-            assert_eq!(transcode(&td_alloc::Alloc::new(1)).unwrap().text, "€");
-        });
+        assert_eq!(transcode(&td_alloc::Alloc::new(1)).unwrap().text, "€");
     }
 
     fn text(body: &[u8], declared: Option<&str>, rules: Rules) -> (String, &'static str) {

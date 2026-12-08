@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use td_alloc::Reservations;
 #[cfg(test)]
-use td_alloc::ScopedReservations;
+static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
 /// A record's first line.
 const RECORD_FORMAT: &str = "td-sandbox-profile-v1";
@@ -307,13 +307,13 @@ impl Profile {
 
     #[cfg(test)]
     pub fn open(profiles: &Path, name_: &str, access: Access) -> io::Result<Self> {
-        Self::load(&ScopedReservations, profiles, name_, Some(access))
+        Self::load(&UNLIMITED, profiles, name_, Some(access))
     }
 
     /// The record of `name`, unlocked, to show.
     #[cfg(test)]
     pub fn read(profiles: &Path, name_: &str) -> io::Result<Self> {
-        Self::load(&ScopedReservations, profiles, name_, None)
+        Self::load(&UNLIMITED, profiles, name_, None)
     }
 
     pub(super) fn load(
@@ -562,8 +562,6 @@ fn parse(
 mod tests {
     use super::*;
 
-    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
-
     #[test]
     fn kvm_is_opt_in_and_updates_for_the_next_session() -> io::Result<()> {
         let base = td_fs::TempDir::new("sandbox-kvm-setting")?;
@@ -574,7 +572,7 @@ mod tests {
         assert!(Profile::read(&profiles, "tools")?.kvm(&UNLIMITED)?);
         created.set_kvm(&UNLIMITED, false)?;
         assert!(!Profile::read(&profiles, "tools")?.kvm(&UNLIMITED)?);
-        fs::write(created.layout_file(&ScopedReservations, "kvm")?, b"yes\n")?;
+        fs::write(created.layout_file(&UNLIMITED, "kvm")?, b"yes\n")?;
         assert!(created.kvm(&UNLIMITED).is_err());
         Ok(())
     }
@@ -592,7 +590,7 @@ mod tests {
             (profile.runtime.as_deref(), profile.old_home.as_deref()),
             (None, None)
         );
-        profile.runtime = Some(runtime(&ScopedReservations, "freedesktop-sdk-25-08")?.to_string());
+        profile.runtime = Some(runtime(&UNLIMITED, "freedesktop-sdk-25-08")?.to_string());
         profile.save(&UNLIMITED)?;
         drop(profile);
         assert_eq!(
@@ -625,9 +623,7 @@ mod tests {
         let before = fs::read(&record)?;
         let mut attempts = 0;
         loop {
-            let result = td_alloc::with_reservation_limit(0, || {
-                profile.save(&td_alloc::Alloc::new(attempts))
-            });
+            let result = profile.save(&td_alloc::Alloc::new(attempts));
             match result {
                 Ok(()) => break,
                 Err(e) if e.kind() == io::ErrorKind::OutOfMemory && attempts < 32 => {
@@ -644,11 +640,11 @@ mod tests {
         profile.save(&UNLIMITED)?;
         assert!(!Profile::read(&profiles, "default")?.personal_home_path);
         drop(profile);
-        assert_eq!(list(&ScopedReservations, &profiles)?, ["default", "tools"]);
+        assert_eq!(list(&UNLIMITED, &profiles)?, ["default", "tools"]);
         let again = Profile::create(&UNLIMITED, &profiles, "default", None, None).err();
         assert!(again.is_some_and(|e| e.to_string().contains("already exists")));
         Profile::open(&profiles, "tools", Access::Change)?.remove()?;
-        assert_eq!(list(&ScopedReservations, &profiles)?, ["default"]);
+        assert_eq!(list(&UNLIMITED, &profiles)?, ["default"]);
         assert!(!entry_exists(&profiles.join("tools"))?);
         assert!(Profile::read(&profiles, "tools").is_err());
         Ok(())
@@ -727,7 +723,7 @@ mod tests {
             b"td-sandbox-profile-v1\nruntime=freedesktop-platform-24-08\n",
             0o600,
         )?;
-        assert!(runtime(&ScopedReservations, "freedesktop-platform-24-08").is_err());
+        assert!(runtime(&UNLIMITED, "freedesktop-platform-24-08").is_err());
         let mut profile = Profile::open(&profiles, "tools", Access::Change)?;
         assert_eq!(
             profile.runtime.as_deref(),
@@ -753,7 +749,7 @@ mod tests {
             "td-sandbox-profile-v1\nold-home=/a\nold-home=/b\n",
             "td-sandbox-profile-v1\nwrite=/w\n",
         ] {
-            assert!(parse(&ScopedReservations, bad).is_err(), "{bad:?}");
+            assert!(parse(&UNLIMITED, bad).is_err(), "{bad:?}");
         }
         for good in ["tools", "a", "my.box_1-2", &"a".repeat(64)] {
             assert!(name(good).is_ok(), "{good}");
@@ -845,7 +841,7 @@ mod tests {
         )?;
         drop(profile);
         for attempts in 0..128 {
-            let result = td_alloc::with_reservation_limit(0, || -> io::Result<()> {
+            let result = (|| -> io::Result<()> {
                 let admission = td_alloc::Alloc::new(attempts);
                 let profile = Profile::load(&admission, &profiles, "tools", Some(Access::Session))?;
                 assert_eq!(profile.runtime.as_deref(), Some("native-glibc"));
@@ -856,7 +852,7 @@ mod tests {
                 assert_eq!(layout.get("notes"), Some("/readme"));
                 assert!(profile.kvm(&admission)?);
                 Ok(())
-            });
+            })();
             // Check disk before the next registration gets a chance to reap.
             for entry in fs::read_dir(profiles.join("tools"))? {
                 assert!(!entry?.file_name().as_bytes().starts_with(b"session-"));

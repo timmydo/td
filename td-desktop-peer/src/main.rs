@@ -555,15 +555,12 @@ mod tests {
             let work = fixture.path();
             fs::write(work.join("host.pub"), b"test host key\n").unwrap();
             let term = Alloc::new(attempts);
-            let login = allocation::with_reservation_limit(0, || Login::prepare(&term, work));
+            let login = Login::prepare(&term, work);
             if let Err(message) = login {
                 assert_eq!(message, "");
                 assert_eq!(fs::read_dir(work).unwrap().count(), 1);
                 let retry = Alloc::UNLIMITED;
-                assert!(allocation::with_reservation_limit(0, || Login::prepare(
-                    &retry, work
-                )
-                .is_ok()));
+                assert!(Login::prepare(&retry, work).is_ok());
                 continue;
             }
             assert!(attempts > 0);
@@ -598,8 +595,7 @@ mod tests {
         let expected = std::ffi::OsStr::from_bytes(b"/work/\xff/frame");
         for attempts in 0..=2 {
             let term = Alloc::new(attempts);
-            let path =
-                allocation::with_reservation_limit(0, || child(&term, Path::new(raw), "frame"));
+            let path = child(&term, Path::new(raw), "frame");
             if attempts == 0 {
                 assert_eq!(path.unwrap_err(), "");
                 continue;
@@ -608,8 +604,7 @@ mod tests {
             let (stream, mut peer) = UnixStream::pair().unwrap();
             peer.write_all(b"ok\npixels").unwrap();
             peer.shutdown(std::net::Shutdown::Write).unwrap();
-            let reply =
-                allocation::with_reservation_limit(0, || exchange(&term, stream, "capture"));
+            let reply = exchange(&term, stream, "capture");
             let mut command = String::new();
             peer.read_to_string(&mut command).unwrap();
             assert_eq!(command, "capture\n");

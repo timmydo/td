@@ -531,7 +531,7 @@ mod tests {
         let pcm = dir.path().join("pcm");
         let expected = outputs(&UNLIMITED, &pcm, None).unwrap();
         let mut finished = false;
-        crate::allocation::with_reservation_limit(0, || {
+        {
             for attempts in 0..128 {
                 match rescan(&allocation::Alloc::new(attempts), &pcm, None) {
                     Err(e) => assert_eq!(e.kind(), io::ErrorKind::OutOfMemory),
@@ -558,7 +558,7 @@ mod tests {
                 card_id(&none, path.to_str().unwrap(), u32::MAX, true, &mut scratch).unwrap(),
                 "card4294967295"
             );
-        });
+        }
         assert!(finished);
     }
 

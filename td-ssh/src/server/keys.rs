@@ -85,12 +85,7 @@ mod tests {
                 Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory)
             );
         }
-        assert!(td_alloc::with_reservation_limit(0, || load_host_key(
-            &td_alloc::Alloc::new(4),
-            &path,
-            Some(&single(uid))
-        ))
-        .is_ok());
+        assert!(load_host_key(&td_alloc::Alloc::new(4), &path, Some(&single(uid))).is_ok());
         let refused = |path: &Path, owner| match load_host_key(
             &td_alloc::Alloc::UNLIMITED,
             path,

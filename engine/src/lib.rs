@@ -207,10 +207,8 @@ mod gzip_file_reader {
         let path = dir.join("archive.gz");
         fs::write(&path, gzip(b"hello")).unwrap();
         let mut refused_decode = false;
-        let decoded = (0..16).any(|attempts| {
-            match crate::allocation::with_reservation_limit(0, || {
-                decompress_file(&Alloc::new(attempts), &path)
-            }) {
+        let decoded = (0..16).any(
+            |attempts| match decompress_file(&Alloc::new(attempts), &path) {
                 Ok(bytes) => {
                     assert!(refused_decode);
                     assert_eq!(bytes, b"hello");
@@ -231,8 +229,8 @@ mod gzip_file_reader {
                     refused_decode = true;
                     false
                 }
-            }
-        });
+            },
+        );
         assert!(decoded);
     }
 

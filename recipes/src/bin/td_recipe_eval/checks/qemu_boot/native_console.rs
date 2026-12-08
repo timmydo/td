@@ -340,17 +340,15 @@ mod tests {
             let (mut reader, mut writer) = UnixStream::pair().unwrap();
             writer.write_all(b"DONE\nX").unwrap();
             let mut bytes = Vec::with_capacity(count);
-            let result = allocation::with_reservation_limit(0, || {
-                capture(
-                    &Alloc::new(0),
-                    &mut reader,
-                    &mut bytes,
-                    count,
-                    "DONE",
-                    Instant::now(),
-                    Duration::from_secs(1),
-                )
-            });
+            let result = capture(
+                &Alloc::new(0),
+                &mut reader,
+                &mut bytes,
+                count,
+                "DONE",
+                Instant::now(),
+                Duration::from_secs(1),
+            );
             assert_eq!(result.is_ok(), count == 5);
             assert_eq!(bytes, b"DONE\n".get(..count).unwrap());
             let mut tail = [0];
@@ -418,34 +416,32 @@ mod tests {
                 }
                 Ok(())
             });
-            allocation::with_reservation_limit(0, || {
+            {
                 screen(&one, &path, end, &mut buffer).unwrap();
                 assert_eq!(buffer.last(), Some(&3));
                 let first = buffer.as_ptr();
                 screen(&denied, &path, end, &mut buffer).unwrap();
                 assert_eq!(buffer.last(), Some(&7));
                 assert_eq!(buffer.as_ptr(), first);
-            });
+            }
             server.join().unwrap().unwrap();
         });
     }
 
     #[test]
     fn lossy_console_growth_preserves_existing_text_on_refusal() {
-        allocation::with_reservation_limit(0, || {
-            let mut text = String::from("boot");
-            let bytes = b"guest\xff failed";
-            let len = "\nguest� failed".len();
-            text.shrink_to_fit();
-            assert_eq!(
-                append_console(&Alloc::new(0), &mut text, "\n", bytes, "�"),
-                Err(String::new())
-            );
-            assert_eq!(text, "boot");
-            assert!(append_console(&Alloc::new(1), &mut text, "\n", bytes, "�").is_ok());
-            assert_eq!(text.len(), 4 + len);
-            assert_eq!(text, "boot\nguest� failed");
-        });
+        let mut text = String::from("boot");
+        let bytes = b"guest\xff failed";
+        let len = "\nguest� failed".len();
+        text.shrink_to_fit();
+        assert_eq!(
+            append_console(&Alloc::new(0), &mut text, "\n", bytes, "�"),
+            Err(String::new())
+        );
+        assert_eq!(text, "boot");
+        assert!(append_console(&Alloc::new(1), &mut text, "\n", bytes, "�").is_ok());
+        assert_eq!(text.len(), 4 + len);
+        assert_eq!(text, "boot\nguest� failed");
     }
 
     #[test]
@@ -468,30 +464,29 @@ mod tests {
     #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
     fn endpoint_grant_names_the_pinned_directory_without_reservations() {
         use std::os::unix::fs::MetadataExt;
-        allocation::with_reservation_limit(0, || {
-            let endpoints = Endpoints::new(&Alloc::UNLIMITED, "td-endpoint-grant").unwrap();
-            let mut storage = [0; FD_PATH_BYTES];
-            let path = endpoints.sockets(&mut storage).unwrap();
-            let info = std::fs::metadata(path).unwrap();
-            let len = path.as_os_str().len();
-            assert!(endpoints
-                .sockets(&mut storage[..len - 1])
-                .unwrap_err()
-                .is_empty());
-            assert!(endpoints.sockets(&mut storage[..len]).is_ok());
-            let mut command = Command::new("td-vmm");
-            endpoints.grant(&Alloc::UNLIMITED, &mut command).unwrap();
-            let args: Vec<_> = command.get_args().collect();
-            assert_eq!(
-                args,
-                [
-                    std::ffi::OsStr::new("--endpoint-dir"),
-                    endpoints.files().as_os_str(),
-                    std::ffi::OsStr::new(&info.dev().to_string()),
-                    std::ffi::OsStr::new(&info.ino().to_string())
-                ]
-            );
-        });
+        let admission = Alloc::new(0);
+        let endpoints = Endpoints::new(&admission, "td-endpoint-grant").unwrap();
+        let mut storage = [0; FD_PATH_BYTES];
+        let path = endpoints.sockets(&mut storage).unwrap();
+        let info = std::fs::metadata(path).unwrap();
+        let len = path.as_os_str().len();
+        assert!(endpoints
+            .sockets(&mut storage[..len - 1])
+            .unwrap_err()
+            .is_empty());
+        assert!(endpoints.sockets(&mut storage[..len]).is_ok());
+        let mut command = Command::new("td-vmm");
+        endpoints.grant(&admission, &mut command).unwrap();
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                std::ffi::OsStr::new("--endpoint-dir"),
+                endpoints.files().as_os_str(),
+                std::ffi::OsStr::new(&info.dev().to_string()),
+                std::ffi::OsStr::new(&info.ino().to_string())
+            ]
+        );
     }
 
     #[test]

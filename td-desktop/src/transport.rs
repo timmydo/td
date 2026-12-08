@@ -150,9 +150,7 @@ mod tests {
             peer.write_all(b"\0\0\0\x02ok").unwrap();
             let result = std::thread::scope(|scope| {
                 scope
-                    .spawn(|| {
-                        td_alloc::with_reservation_limit(0, || local_reply(&socket, CONTROL, b"x"))
-                    })
+                    .spawn(|| local_reply(&socket, CONTROL, b"x"))
                     .join()
                     .unwrap()
             });
@@ -177,8 +175,7 @@ mod tests {
             encode(&td_alloc::Alloc::new(0), request),
             Err(String::new())
         );
-        let payload =
-            td_alloc::with_reservation_limit(0, || encode(&td_alloc::Alloc::new(1), request));
+        let payload = encode(&td_alloc::Alloc::new(1), request);
         assert_eq!(payload.as_deref(), Ok(&b"\x08\0\0\0\0\0\0\0\x2ahello"[..]));
     }
 }

@@ -970,7 +970,7 @@ fn planning_allocates_only_at_setup() {
         let mut admitted = 0;
         loop {
             let b = limited_budget(admitted);
-            match td_alloc::with_reservation_limit(0, || Plans::new(&s, &b)) {
+            match Plans::new(&s, &b) {
                 Ok(_) => break,
                 Err(e) => {
                     assert_eq!(e.kind, ErrorKind::Alloc);
@@ -988,10 +988,8 @@ fn planning_allocates_only_at_setup() {
             td_alloc::Reservations::admit_allocation(&b),
             Err(td_alloc::Error)
         );
-        td_alloc::with_reservation_limit(0, || {
-            p.plan(&s).unwrap();
-            p.plan(&s).unwrap();
-        });
+        p.plan(&s).unwrap();
+        p.plan(&s).unwrap();
         drop(p);
         assert_eq!(b.used(), Budget::metadata_bytes());
         assert!(Plans::new(&s, &budget()).is_ok());
@@ -1155,7 +1153,7 @@ fn seeded_mutations_of_valid_schemas_never_panic() {
     let mut refused_alloc = 0;
     for admitted in 0..40 {
         let b = limited_budget(admitted);
-        let r = td_alloc::with_reservation_limit(0, || Plans::new(&s, &b)).err();
+        let r = Plans::new(&s, &b).err();
         assert_eq!(b.used(), Budget::metadata_bytes());
         if let Some(e) = r {
             assert_eq!(e.kind, ErrorKind::Alloc);
@@ -1392,9 +1390,7 @@ fn plans_past_4_mib_are_refused_before_reserving() {
     }
     let s = schema(&src);
     let b = limited_budget(0);
-    let e = td_alloc::with_reservation_limit(0, || Plans::allocate(&s, &b))
-        .err()
-        .unwrap();
+    let e = Plans::allocate(&s, &b).err().unwrap();
     assert_eq!(b.used(), Budget::metadata_bytes());
     assert_eq!(
         (e.kind, e.message),

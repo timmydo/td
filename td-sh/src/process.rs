@@ -2776,9 +2776,7 @@ mod tests {
                 sh.allowance = exec::ShellAllowance(Some(std::sync::Arc::new(
                     crate::allocation::Alloc::new(attempts),
                 )));
-                let result = crate::allocation::with_reservation_limit(0, || {
-                    super::capture_stdout(&mut sh, body, 1, false)
-                });
+                let result = super::capture_stdout(&mut sh, body, 1, false);
                 match result {
                     Ok(value) => {
                         assert_eq!(value, "predone", "{body} with allowance {attempts}");
@@ -2827,9 +2825,7 @@ mod tests {
                 shell.allowance = exec::ShellAllowance(Some(std::sync::Arc::new(
                     crate::allocation::Alloc::new(attempts),
                 )));
-                let status = crate::allocation::with_reservation_limit(0, || {
-                    exec::run_program(&mut shell, script)
-                });
+                let status = exec::run_program(&mut shell, script);
                 let value = shell.get_var("value");
                 if status == 0 {
                     assert_eq!(
@@ -2861,9 +2857,7 @@ mod tests {
             shell.allowance = exec::ShellAllowance(Some(std::sync::Arc::new(
                 crate::allocation::Alloc::new(attempts),
             )));
-            let status = crate::allocation::with_reservation_limit(0, || {
-                exec::run_program(&mut shell, script)
-            });
+            let status = exec::run_program(&mut shell, script);
             if shell.get_var("result").as_deref() == Some("word") {
                 assert_eq!(status, 0);
                 assert!(attempts > 0);

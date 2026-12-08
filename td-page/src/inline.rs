@@ -587,10 +587,10 @@ pub(crate) mod tests {
         for attempts in 0..=2 {
             let term = Budget::with_reservation_limit(4096, attempts).unwrap();
             let mut work = u64::MAX;
-            td_alloc::with_reservation_limit(0, || {
+            {
                 let fit = inline.fit(3, 3, &term, &mut work, &AtomicBool::new(false));
                 assert_eq!(fit.is_some(), attempts == 2);
-            });
+            }
             assert_eq!(term.used(), Budget::metadata_bytes());
         }
     }

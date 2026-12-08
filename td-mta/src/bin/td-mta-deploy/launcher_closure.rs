@@ -567,52 +567,50 @@ mod tests {
         fs::write(root.join("README"), b"ordinary")?;
         let report = temp.join("report");
         fs::write(&report, b"")?;
-        td_alloc::with_reservation_limit(0, || -> R<()> {
-            let zero = Alloc::new(0);
-            assert!(read_report(&zero, &report, 0)?.is_empty());
-            fs::write(&report, b"abc")?;
-            let error = read_report(&zero, &report, 2).unwrap_err();
-            assert_eq!(error.to_string(), "build report exceeds its limit");
-            assert!(read_report(&zero, &report, 3)
+        let zero = Alloc::new(0);
+        assert!(read_report(&zero, &report, 0)?.is_empty());
+        fs::write(&report, b"abc")?;
+        let error = read_report(&zero, &report, 2).unwrap_err();
+        assert_eq!(error.to_string(), "build report exceeds its limit");
+        assert!(read_report(&zero, &report, 3)
+            .unwrap_err()
+            .is::<td_alloc::Error>());
+        assert_eq!(read_report(&Alloc::new(1), &report, 3)?, b"abc");
+        let mut files = Vec::new();
+        assert!(elf_files(&zero, &debug, &root, &mut files)
+            .unwrap_err()
+            .is::<td_alloc::Error>());
+        elf_files(&Alloc::new(1), &debug, &root, &mut files)?;
+        assert_eq!(files, [root.join("lib/one")]);
+        let mut staged = Staged {
+            outputs: &[&root],
+            names: &["pg"],
+            real: &[root.canonicalize()?],
+            probe: String::new(),
+        };
+        let mut found = String::new();
+        let path = "/td/store/pg//lib/one";
+        assert!(staged
+            .find(&zero, path, &mut found)
+            .unwrap_err()
+            .is::<td_alloc::Error>());
+        assert!(staged.find(&Alloc::new(2), path, &mut found)?);
+        assert_eq!(found, "/td/store/pg/lib/one");
+        assert!(staged.find(&zero, path, &mut found)?);
+        assert!(!staged.find(&zero, "/td/store/pg/no", &mut found)?);
+        let data = temp.join("nar");
+        fs::write(&data, b"abc")?;
+        let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        fs::write(&report, format!("sha256:{sha}\n"))?;
+        let mut line = [0; 4096];
+        assert_eq!(verify_report(&report, &mut line, &data)?, sha);
+        fs::write(&data, b"different")?;
+        assert_eq!(
+            verify_report(&report, &mut line, &data)
                 .unwrap_err()
-                .is::<td_alloc::Error>());
-            assert_eq!(read_report(&Alloc::new(1), &report, 3)?, b"abc");
-            let mut files = Vec::new();
-            assert!(elf_files(&zero, &debug, &root, &mut files)
-                .unwrap_err()
-                .is::<td_alloc::Error>());
-            elf_files(&Alloc::new(1), &debug, &root, &mut files)?;
-            assert_eq!(files, [root.join("lib/one")]);
-            let mut staged = Staged {
-                outputs: &[&root],
-                names: &["pg"],
-                real: &[root.canonicalize()?],
-                probe: String::new(),
-            };
-            let mut found = String::new();
-            let path = "/td/store/pg//lib/one";
-            assert!(staged
-                .find(&zero, path, &mut found)
-                .unwrap_err()
-                .is::<td_alloc::Error>());
-            assert!(staged.find(&Alloc::new(2), path, &mut found)?);
-            assert_eq!(found, "/td/store/pg/lib/one");
-            assert!(staged.find(&zero, path, &mut found)?);
-            assert!(!staged.find(&zero, "/td/store/pg/no", &mut found)?);
-            let data = temp.join("nar");
-            fs::write(&data, b"abc")?;
-            let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-            fs::write(&report, format!("sha256:{sha}\n"))?;
-            let mut line = [0; 4096];
-            assert_eq!(verify_report(&report, &mut line, &data)?, sha);
-            fs::write(&data, b"different")?;
-            assert_eq!(
-                verify_report(&report, &mut line, &data)
-                    .unwrap_err()
-                    .to_string(),
-                "NAR digest"
-            );
-            Ok(())
-        })
+                .to_string(),
+            "NAR digest"
+        );
+        Ok(())
     }
 }

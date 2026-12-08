@@ -1907,8 +1907,7 @@ mod authority_entry_tests {
         let none = crate::allocation::Alloc::new(0);
         assert!(Launcher::remote(&none).is_err());
         let one = crate::allocation::Alloc::new(1);
-        let mut card =
-            crate::allocation::with_reservation_limit(0, || Launcher::remote(&one)).unwrap();
+        let mut card = Launcher::remote(&one).unwrap();
         assert_eq!(
             card.matched_labels(),
             [
@@ -2173,55 +2172,53 @@ mod authority_entry_tests {
         let listing = crate::authority::SandboxListing::default();
         listing.set(Some(names)).unwrap();
         launcher.sandbox_listing = Some(listing);
-        crate::allocation::with_reservation_limit(0, || {
-            assert!(launcher.refresh_sandboxes());
-            let labels = launcher.matched_labels();
-            for index in [0, 63, 64, 1023] {
-                assert_eq!(labels[index], format!("sandbox-{index:04}"));
-            }
-            launcher.apply(LauncherAction::Insert('9'));
-            let expected: Vec<_> = (0..crate::workload_accounts::WORKLOAD_KIND_ROWS)
-                .filter(|i| i.to_string().contains('9'))
-                .collect();
+        assert!(launcher.refresh_sandboxes());
+        let labels = launcher.matched_labels();
+        for index in [0, 63, 64, 1023] {
+            assert_eq!(labels[index], format!("sandbox-{index:04}"));
+        }
+        launcher.apply(LauncherAction::Insert('9'));
+        let expected: Vec<_> = (0..crate::workload_accounts::WORKLOAD_KIND_ROWS)
+            .filter(|i| i.to_string().contains('9'))
+            .collect();
+        assert_eq!(
+            launcher.matched_labels(),
+            expected
+                .iter()
+                .map(|i| format!("sandbox-{i:04}"))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(launcher.matches_from(6).next(), Some(Item::Sandbox(69)));
+        launcher.apply(LauncherAction::Insert('9'));
+        // A sparse query crosses entire empty bitmap words.
+        let sparse: Vec<_> = (0..crate::workload_accounts::WORKLOAD_KIND_ROWS)
+            .filter(|i| i.to_string().contains("99"))
+            .collect();
+        for (rank, index) in sparse.iter().enumerate() {
             assert_eq!(
-                launcher.matched_labels(),
-                expected
-                    .iter()
-                    .map(|i| format!("sandbox-{i:04}"))
-                    .collect::<Vec<_>>()
+                launcher.matches_from(rank).next(),
+                Some(Item::Sandbox(*index))
             );
-            assert_eq!(launcher.matches_from(6).next(), Some(Item::Sandbox(69)));
-            launcher.apply(LauncherAction::Insert('9'));
-            // A sparse query crosses entire empty bitmap words.
-            let sparse: Vec<_> = (0..crate::workload_accounts::WORKLOAD_KIND_ROWS)
-                .filter(|i| i.to_string().contains("99"))
-                .collect();
-            for (rank, index) in sparse.iter().enumerate() {
-                assert_eq!(
-                    launcher.matches_from(rank).next(),
-                    Some(Item::Sandbox(*index))
-                );
-            }
-            launcher.apply(LauncherAction::Previous);
-            let (width, height) = (600, 600);
-            let row = launcher.selected() - launcher.first_shown(card(width, height));
-            let (x, y) = row_centre(width, height, row);
-            let mut painted = vec![0; width * height * 4];
-            launcher.paint(&mut painted, width, height, width * 4, &Text::default());
-            assert!(painted.iter().any(|byte| *byte != 0));
-            let choose = launcher.press_at(x, y, width, height).unwrap();
-            let mut copy = launcher.clone();
-            assert_eq!(copy.apply(choose), Some(LaunchRequest::SandboxProfile(999)));
-            launcher.set_installed(|_| None);
-            assert_eq!(launcher.selected(), sparse.len() - 1);
-            launcher.apply(LauncherAction::Backspace);
-            launcher.apply(LauncherAction::Backspace);
-            launcher.apply(LauncherAction::Previous);
-            assert_eq!(
-                launcher.apply(LauncherAction::Activate),
-                Some(LaunchRequest::SandboxProfile(1023))
-            );
-        });
+        }
+        launcher.apply(LauncherAction::Previous);
+        let (width, height) = (600, 600);
+        let row = launcher.selected() - launcher.first_shown(card(width, height));
+        let (x, y) = row_centre(width, height, row);
+        let mut painted = vec![0; width * height * 4];
+        launcher.paint(&mut painted, width, height, width * 4, &Text::default());
+        assert!(painted.iter().any(|byte| *byte != 0));
+        let choose = launcher.press_at(x, y, width, height).unwrap();
+        let mut copy = launcher.clone();
+        assert_eq!(copy.apply(choose), Some(LaunchRequest::SandboxProfile(999)));
+        launcher.set_installed(|_| None);
+        assert_eq!(launcher.selected(), sparse.len() - 1);
+        launcher.apply(LauncherAction::Backspace);
+        launcher.apply(LauncherAction::Backspace);
+        launcher.apply(LauncherAction::Previous);
+        assert_eq!(
+            launcher.apply(LauncherAction::Activate),
+            Some(LaunchRequest::SandboxProfile(1023))
+        );
     }
 
     #[test]

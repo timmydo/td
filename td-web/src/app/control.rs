@@ -629,14 +629,12 @@ mod tests {
     }
 
     #[test]
-    fn text_request_uses_the_windows_reservation_allowance() {
+    fn text_request_reports_the_page_in_the_current_window() {
         let mut app = app(site());
         open(&mut app, "https://example.org/a");
         let request = "1\t2\ttext";
-        let expected = ask(&mut app, request);
-        assert!(body(&expected).contains(&control::hex(b"page a")));
-        let reply = td_alloc::with_reservation_limit(0, || ask(&mut app, request));
-        assert_eq!(reply, expected);
+        let reply = ask(&mut app, request);
+        assert!(body(&reply).contains(&control::hex(b"page a")));
     }
 
     #[test]
@@ -786,7 +784,7 @@ mod tests {
     }
 
     #[test]
-    fn state_serializes_the_complete_status_with_ambient_reservations_refused() {
+    fn state_serializes_the_complete_status() {
         let mut app = app(site());
         open(&mut app, "example.org");
         app.current.doc.status = 503;
@@ -794,29 +792,24 @@ mod tests {
         app.current.cut = true;
         app.message = None;
         let request = "1\t41\tstate";
-        let expected = ask(&mut app, request);
-        assert!(body(&expected)
+        let reply = ask(&mut app, request);
+        assert!(body(&reply)
             .ends_with("line=status 503 · café 東京 雪  · the page was painted in part"));
-        let reply = td_alloc::with_reservation_limit(0, || ask(&mut app, request));
-        assert_eq!(reply, expected);
     }
 
     #[test]
-    fn state_shows_focused_addresses_and_their_fragments_with_ambient_growth_refused() {
+    fn state_shows_focused_addresses_and_their_fragments() {
         let mut app = app(Table::default().page(
             "https://example.org/p",
             "text/html",
             "<a href='/a#x\u{2028}y'>fetch</a><a href='mailto:x\u{85}y'>mail</a>",
         ));
         app.open("https://example.org/p");
-        assert!(has(
-            &td_alloc::with_reservation_limit(0, || state(&mut app)),
-            "line=loading https://example.org/p"
-        ));
+        assert!(has(&state(&mut app), "line=loading https://example.org/p"));
         settle(&mut app);
         for expected in ["https://example.org/a#x%E2%80%A8y", "mailto:x%C2%85y"] {
             ask(&mut app, "1\t7\taction\tnext-link");
-            let fields = td_alloc::with_reservation_limit(0, || state(&mut app));
+            let fields = state(&mut app);
             assert!(has(&fields, &format!("link={expected}")), "{fields:?}");
             assert!(has(&fields, &format!("line={expected}")), "{fields:?}");
         }
@@ -886,7 +879,7 @@ mod tests {
                 continue;
             };
             prepare(&mut app);
-            let reply = td_alloc::with_reservation_limit(0, || ask(&mut app, request));
+            let reply = ask(&mut app, request);
             if reply == expected {
                 assert!(startup_refused && refused);
                 return;

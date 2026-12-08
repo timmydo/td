@@ -3,10 +3,9 @@
 //! Callers retain their own size/work limits. These helpers do not make
 //! allocations inside user callbacks, element destructors or Display fallible.
 
-use std::cell::Cell;
 use std::fmt;
 
-/// Capacity overflow, allocator refusal, or scoped reservation refusal.
+/// Capacity overflow, allocator refusal, or caller reservation refusal.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Error;
 
@@ -16,56 +15,6 @@ impl fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
-
-#[derive(Clone, Copy)]
-struct Admission {
-    left: usize,
-    used: usize,
-}
-thread_local! {
-    static ADMISSION: Cell<Option<Admission>> = const { Cell::new(None) };
-}
-
-/// Run with at most `limit` new reservation attempts on this thread.
-/// Existing capacity costs nothing. Nested scopes cannot replenish an outer
-/// allowance; unwinding restores it with successful admissions charged.
-/// This is an operation budget and failure-injection seam, not a heap limit:
-/// it counts only requests through this instance's scoped reservation policy.
-pub fn with_reservation_limit<T>(limit: usize, run: impl FnOnce() -> T) -> T {
-    struct Restore(Option<Admission>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            ADMISSION.with(|cell| {
-                let used = cell.get().map_or(0, |a| a.used);
-                cell.set(self.0.map(|a| Admission {
-                    left: a.left.saturating_sub(used),
-                    used: a.used.saturating_add(used),
-                }));
-            });
-        }
-    }
-    let previous = ADMISSION.with(|cell| {
-        let previous = cell.get();
-        cell.set(Some(Admission {
-            left: previous.map_or(limit, |a| a.left.min(limit)),
-            used: 0,
-        }));
-        previous
-    });
-    let _restore = Restore(previous);
-    run()
-}
-
-pub(crate) fn admit() -> Result<(), Error> {
-    ADMISSION.with(|cell| {
-        if let Some(mut a) = cell.get() {
-            a.left = a.left.checked_sub(1).ok_or(Error)?;
-            a.used = a.used.saturating_add(1);
-            cell.set(Some(a));
-        }
-        Ok(())
-    })
-}
 
 /// An operation's allowance of capacity-growing allocation attempts.
 pub struct Alloc(core::sync::atomic::AtomicUsize);
@@ -136,28 +85,6 @@ impl Reservations for Alloc {
     }
 }
 
-/// Admission for callers that still own a thread-scoped reservation limit.
-pub struct ScopedReservations;
-
-impl Reservations for ScopedReservations {
-    fn admit_allocation(&self) -> Result<(), Error> {
-        admit()
-    }
-}
-
-/// Reserve using amortized growth. Existing contents survive refusal.
-pub fn reserve<T>(out: &mut Vec<T>, additional: usize) -> Result<(), Error> {
-    reserve_vec(&ScopedReservations, out, additional)
-}
-
-pub fn reserve_exact<T>(out: &mut Vec<T>, additional: usize) -> Result<(), Error> {
-    reserve_vec_exact(&ScopedReservations, out, additional)
-}
-
-pub fn with_capacity<T>(capacity: usize) -> Result<Vec<T>, Error> {
-    with_capacity_in(&ScopedReservations, capacity)
-}
-
 pub fn with_capacity_in<T>(
     admission: &(impl Reservations + ?Sized),
     capacity: usize,
@@ -168,10 +95,6 @@ pub fn with_capacity_in<T>(
 }
 
 /// Copies values directly; never invokes a user-defined Clone implementation.
-pub fn filled<T: Copy>(len: usize, value: T) -> Result<Vec<T>, Error> {
-    filled_vec(&ScopedReservations, len, value)
-}
-
 pub fn filled_vec<T: Copy>(
     admission: &(impl Reservations + ?Sized),
     len: usize,
@@ -181,10 +104,6 @@ pub fn filled_vec<T: Copy>(
     reserve_vec_exact(admission, &mut out, len)?;
     out.resize_with(len, || value);
     Ok(out)
-}
-
-pub fn copy<T: Copy>(source: &[T]) -> Result<Vec<T>, Error> {
-    copy_vec(&ScopedReservations, source)
 }
 
 pub fn copy_vec<T: Copy>(
@@ -201,10 +120,6 @@ pub fn copy_vec<T: Copy>(
 
 /// The supplied element is dropped on refusal; its destructor is the
 /// caller's responsibility, just as constructing the element is.
-pub fn push<T>(out: &mut Vec<T>, value: T) -> Result<(), Error> {
-    push_in(&ScopedReservations, out, value)
-}
-
 pub fn push_in<T>(
     admission: &(impl Reservations + ?Sized),
     out: &mut Vec<T>,
@@ -213,10 +128,6 @@ pub fn push_in<T>(
     reserve_vec(admission, out, 1)?;
     out.push(value);
     Ok(())
-}
-
-pub fn extend_from_slice<T: Copy>(out: &mut Vec<T>, source: &[T]) -> Result<(), Error> {
-    extend_from_slice_in(&ScopedReservations, out, source)
 }
 
 pub fn extend_from_slice_in<T: Copy>(
@@ -257,10 +168,6 @@ pub fn push_back<T>(
     Ok(())
 }
 
-pub fn reserve_string(out: &mut String, additional: usize) -> Result<(), Error> {
-    reserve_string_in(&ScopedReservations, out, additional)
-}
-
 pub fn reserve_string_in(
     admission: &(impl Reservations + ?Sized),
     out: &mut String,
@@ -273,10 +180,6 @@ pub fn reserve_string_in(
     Ok(())
 }
 
-pub fn push_str(out: &mut String, value: &str) -> Result<(), Error> {
-    push_str_in(&ScopedReservations, out, value)
-}
-
 pub fn push_str_in(
     admission: &(impl Reservations + ?Sized),
     out: &mut String,
@@ -285,10 +188,6 @@ pub fn push_str_in(
     reserve_string_in(admission, out, value.len())?;
     out.push_str(value);
     Ok(())
-}
-
-pub fn string(value: &str) -> Result<String, Error> {
-    string_in(&ScopedReservations, value)
 }
 
 pub fn string_in(admission: &(impl Reservations + ?Sized), value: &str) -> Result<String, Error> {
@@ -356,10 +255,6 @@ pub fn format_into<'a>(
 
 /// Formats into fallibly grown storage. Display implementations must themselves
 /// be allocation-free (as primitive values and td's small error enums are).
-pub fn format(args: fmt::Arguments<'_>) -> Result<String, FormatError> {
-    format_in(&ScopedReservations, args)
-}
-
 pub fn format_in(
     admission: &(impl Reservations + ?Sized),
     args: fmt::Arguments<'_>,
@@ -435,7 +330,7 @@ mod tests {
                 Err(fmt::Error)
             }
         }
-        with_reservation_limit(0, || {
+        {
             let mut bytes = [0xff; 3];
             assert_eq!(format_into(&mut bytes, format_args!("a")), Ok("a"));
             assert_eq!(format_into(&mut bytes, format_args!("é{}", 2)), Ok("é2"));
@@ -443,20 +338,20 @@ mod tests {
             assert!(format_into(&mut bytes, format_args!("{}", Reject)).is_err());
             assert_eq!(format_into(&mut [], format_args!("")), Ok(""));
             assert!(format_into(&mut [], format_args!("x")).is_err());
-        });
+        }
     }
 
     #[test]
     fn an_empty_vector_spends_one_attempt_only_for_backing_storage() {
         let one = Alloc::new(1);
         let admission: &dyn Reservations = &one;
-        with_reservation_limit(0, || {
+        {
             assert!(with_capacity_in::<()>(admission, usize::MAX).is_ok());
             assert!(with_capacity_in::<u8>(admission, 0).is_ok());
             let v = with_capacity_in::<u8>(admission, 4).unwrap();
             assert!(v.is_empty() && v.capacity() >= 4);
             assert_eq!(with_capacity_in::<u8>(admission, 1), Err(Error));
-        });
+        }
         let one = Alloc::new(1);
         assert_eq!(with_capacity_in::<u16>(&one, usize::MAX), Err(Error));
         assert_eq!(with_capacity_in::<u8>(&one, 1), Err(Error));
@@ -464,46 +359,42 @@ mod tests {
 
     #[test]
     fn caller_owned_push_and_string_charge_only_growth() {
-        with_reservation_limit(0, || {
-            let none = Alloc::new(0);
-            let one = Alloc::new(1);
-            let mut values = Vec::new();
-            assert_eq!(push_in(&none, &mut values, 1u8), Err(Error));
-            reserve_vec_exact(&one, &mut values, 2).unwrap();
-            push_in(&none, &mut values, 1u8).unwrap();
-            push_in(&none, &mut values, 2u8).unwrap();
-            assert_eq!(values, [1, 2]);
-            assert_eq!(push_in(&none, &mut Vec::new(), ()), Ok(()));
-            assert_eq!(string_in(&none, "").unwrap(), "");
-            assert_eq!(string_in(&none, "é"), Err(Error));
-            assert_eq!(string_in(&Alloc::new(1), "é").unwrap(), "é");
-        });
+        let none = Alloc::new(0);
+        let one = Alloc::new(1);
+        let mut values = Vec::new();
+        assert_eq!(push_in(&none, &mut values, 1u8), Err(Error));
+        reserve_vec_exact(&one, &mut values, 2).unwrap();
+        push_in(&none, &mut values, 1u8).unwrap();
+        push_in(&none, &mut values, 2u8).unwrap();
+        assert_eq!(values, [1, 2]);
+        assert_eq!(push_in(&none, &mut Vec::new(), ()), Ok(()));
+        assert_eq!(string_in(&none, "").unwrap(), "");
+        assert_eq!(string_in(&none, "é"), Err(Error));
+        assert_eq!(string_in(&Alloc::new(1), "é").unwrap(), "é");
     }
 
     #[test]
     fn explicit_string_growth_preserves_text_on_refusal() {
-        with_reservation_limit(0, || {
-            let policy = Alloc::new(1);
-            let mut text = String::new();
-            reserve_string_in(&policy, &mut text, 8).unwrap();
-            push_str_in(&policy, &mut text, "abc").unwrap();
-            let more = text.capacity();
-            assert_eq!(reserve_string_in(&policy, &mut text, more), Err(Error));
-            let overflow = Alloc::new(1);
-            assert_eq!(
-                reserve_string_in(&overflow, &mut text, usize::MAX),
-                Err(Error)
-            );
-            assert_eq!(overflow.admit_allocation(), Err(Error));
-            assert_eq!(text, "abc");
-        });
+        let policy = Alloc::new(1);
+        let mut text = String::new();
+        reserve_string_in(&policy, &mut text, 8).unwrap();
+        push_str_in(&policy, &mut text, "abc").unwrap();
+        let more = text.capacity();
+        assert_eq!(reserve_string_in(&policy, &mut text, more), Err(Error));
+        let overflow = Alloc::new(1);
+        assert_eq!(
+            reserve_string_in(&overflow, &mut text, usize::MAX),
+            Err(Error)
+        );
+        assert_eq!(overflow.admit_allocation(), Err(Error));
+        assert_eq!(text, "abc");
     }
 
     #[test]
-    fn explicit_attempts_are_shared_without_using_the_thread_scope() {
+    fn borrowers_on_different_threads_share_an_attempt_allowance() {
         let policy = Alloc::new(1);
         let mut bytes = Vec::<u8>::new();
-        with_reservation_limit(0, || {
+        {
             std::thread::scope(|scope| {
                 scope
                     .spawn(|| reserve_vec_exact(&policy, &mut bytes, 4))
@@ -520,8 +411,7 @@ mod tests {
             assert_eq!(filled_vec(&copies, 2, 7).unwrap(), [7, 7]);
             assert_eq!(copy_vec(&copies, b"a"), Err(Error));
             assert_eq!(filled_vec(&copies, 1, 7), Err(Error));
-            assert_eq!(filled(1, 0u8), Err(Error));
-        });
+        }
         let overflow = Alloc::new(1);
         assert_eq!(
             reserve_vec(&overflow, &mut Vec::<u64>::new(), usize::MAX),
@@ -532,74 +422,62 @@ mod tests {
 
     #[test]
     fn resizing_uses_the_caller_only_for_new_capacity() {
-        with_reservation_limit(0, || {
-            let one = Alloc::new(1);
-            let policy: &dyn Reservations = &one;
-            let mut bytes = Vec::new();
-            resize_in(policy, &mut bytes, 8, 7u8).unwrap();
-            let too_many = bytes.capacity() + 1;
-            assert_eq!(resize_in(policy, &mut bytes, too_many, 0), Err(Error));
-            assert_eq!(bytes, [7; 8]);
-            resize_in(policy, &mut bytes, 3, 0).unwrap();
-            resize_in(policy, &mut bytes, 5, 1).unwrap();
-            assert_eq!(bytes, [7, 7, 7, 1, 1]);
-            resize_in(policy, &mut Vec::new(), 4, ()).unwrap();
+        let one = Alloc::new(1);
+        let policy: &dyn Reservations = &one;
+        let mut bytes = Vec::new();
+        resize_in(policy, &mut bytes, 8, 7u8).unwrap();
+        let too_many = bytes.capacity() + 1;
+        assert_eq!(resize_in(policy, &mut bytes, too_many, 0), Err(Error));
+        assert_eq!(bytes, [7; 8]);
+        resize_in(policy, &mut bytes, 3, 0).unwrap();
+        resize_in(policy, &mut bytes, 5, 1).unwrap();
+        assert_eq!(bytes, [7, 7, 7, 1, 1]);
+        resize_in(policy, &mut Vec::new(), 4, ()).unwrap();
 
-            let overflow = Alloc::new(1);
-            assert_eq!(resize_in(&overflow, &mut bytes, usize::MAX, 0), Err(Error));
-            assert_eq!(bytes, [7, 7, 7, 1, 1]);
-            assert_eq!(overflow.admit_allocation(), Err(Error));
-        });
+        let overflow = Alloc::new(1);
+        assert_eq!(resize_in(&overflow, &mut bytes, usize::MAX, 0), Err(Error));
+        assert_eq!(bytes, [7, 7, 7, 1, 1]);
+        assert_eq!(overflow.admit_allocation(), Err(Error));
     }
 
     #[test]
     fn capacity_and_admission_failures_preserve_contents() {
-        let mut bytes = copy(b"abc").unwrap();
-        assert_eq!(reserve_exact(&mut bytes, usize::MAX), Err(Error));
+        let none = Alloc::new(0);
+        let mut bytes = copy_vec(&Alloc::new(1), b"abc").unwrap();
+        assert_eq!(
+            reserve_vec_exact(&Alloc::new(1), &mut bytes, usize::MAX),
+            Err(Error)
+        );
         assert_eq!(bytes, b"abc");
-        with_reservation_limit(0, || {
+        {
             let additional = bytes.capacity() + 1;
-            assert_eq!(reserve(&mut bytes, additional), Err(Error));
-            assert_eq!(filled(1, 0u8), Err(Error));
-            assert_eq!(string("hello"), Err(Error));
-            assert_eq!(format(format_args!("{}", 42)), Err(FormatError::Allocation));
-        });
+            assert_eq!(reserve_vec(&none, &mut bytes, additional), Err(Error));
+            assert_eq!(filled_vec(&none, 1, 0u8), Err(Error));
+            assert_eq!(string_in(&none, "hello"), Err(Error));
+            assert_eq!(
+                format_in(&none, format_args!("{}", 42)),
+                Err(FormatError::Allocation)
+            );
+        }
         assert_eq!(bytes, b"abc");
-        push(&mut bytes, b'd').unwrap();
+        push_in(&Alloc::new(1), &mut bytes, b'd').unwrap();
         assert_eq!(bytes, b"abcd");
     }
 
     #[test]
     fn spare_capacity_and_zero_sized_types_do_not_allocate() {
-        let mut bytes = with_capacity(8).unwrap();
-        with_reservation_limit(0, || {
-            push(&mut bytes, 1u8).unwrap();
-            extend_from_slice(&mut bytes, &[2, 3]).unwrap();
+        let none = Alloc::new(0);
+        let mut bytes = with_capacity_in(&Alloc::new(1), 8).unwrap();
+        {
+            push_in(&none, &mut bytes, 1u8).unwrap();
+            extend_from_slice_in(&none, &mut bytes, &[2, 3]).unwrap();
             resize_in(&Alloc::new(0), &mut bytes, 8, 4).unwrap();
             resize_in(&Alloc::new(0), &mut bytes, 1, 0).unwrap();
             let mut zst = Vec::new();
-            push(&mut zst, ()).unwrap();
+            push_in(&none, &mut zst, ()).unwrap();
             assert_eq!(zst.len(), 1);
-        });
+        }
         assert_eq!(bytes, [1]);
-    }
-
-    #[test]
-    fn nested_scopes_charge_the_outer_scope_and_unwinding_restores_it() {
-        with_reservation_limit(2, || {
-            with_reservation_limit(100, || {
-                filled(1, 1u8).unwrap();
-            });
-            let failed = std::panic::catch_unwind(|| {
-                with_reservation_limit(1, || {
-                    filled(1, 1u8).unwrap();
-                    panic!("exercise scope cleanup");
-                })
-            });
-            assert!(failed.is_err());
-            assert_eq!(filled(1, 1u8), Err(Error));
-        });
-        assert_eq!(filled(1, 1u8).unwrap(), [1]);
     }
 
     #[test]
@@ -614,7 +492,7 @@ mod tests {
         }
         let one = Alloc::new(1);
         let policy: &dyn Reservations = &one;
-        with_reservation_limit(0, || {
+        {
             let mut bytes = Vec::new();
             reserve_vec_exact(policy, &mut bytes, 2).unwrap();
             extend_from_slice_in(policy, &mut bytes, &[1, 2]).unwrap();
@@ -626,7 +504,7 @@ mod tests {
                 Err(FormatError::Allocation)
             );
             assert_eq!(format_in(&Alloc::new(1), format_args!("ok")).unwrap(), "ok");
-        });
+        }
     }
 
     #[test]
@@ -665,10 +543,7 @@ mod tests {
         }))
         .is_err());
         assert_eq!(out, "pré");
-        with_reservation_limit(0, || {
-            write_fmt_in(&none, &mut out, format_args!("{}", Pieces("ok")))
-        })
-        .unwrap();
+        write_fmt_in(&none, &mut out, format_args!("{}", Pieces("ok"))).unwrap();
         assert_eq!(out, "préλ");
         assert_eq!(out.capacity(), capacity);
 
@@ -678,16 +553,14 @@ mod tests {
         }
         let prefix = full.clone();
         let one = Alloc::new(1);
-        with_reservation_limit(0, || {
-            assert_eq!(
-                write_fmt_in(&one, &mut full, format_args!("{}", Pieces("error"))),
-                Err(FormatError::Display)
-            );
-            assert_eq!(full, prefix);
-            assert!(full.capacity() >= prefix.len() + "λ".len());
-            assert_eq!(one.admit_allocation(), Err(Error));
-            write_fmt_in(&none, &mut full, format_args!("{}", Pieces("ok"))).unwrap();
-        });
+        assert_eq!(
+            write_fmt_in(&one, &mut full, format_args!("{}", Pieces("error"))),
+            Err(FormatError::Display)
+        );
+        assert_eq!(full, prefix);
+        assert!(full.capacity() >= prefix.len() + "λ".len());
+        assert_eq!(one.admit_allocation(), Err(Error));
+        write_fmt_in(&none, &mut full, format_args!("{}", Pieces("ok"))).unwrap();
         assert_eq!(full, format!("{prefix}λ"));
     }
 
@@ -699,8 +572,14 @@ mod tests {
                 Err(fmt::Error)
             }
         }
-        assert_eq!(format(format_args!("{Bad}")), Err(FormatError::Display));
-        assert_eq!(format(format_args!("{} {}", "λ", 42)).unwrap(), "λ 42");
+        assert_eq!(
+            format_in(&Alloc::new(1), format_args!("{Bad}")),
+            Err(FormatError::Display)
+        );
+        assert_eq!(
+            format_in(&Alloc::new(2), format_args!("{} {}", "λ", 42)).unwrap(),
+            "λ 42"
+        );
     }
 
     #[test]
@@ -713,18 +592,19 @@ mod tests {
                 panic!("Clone must not run")
             }
         }
-        let mut values = filled(2, Value).unwrap();
+        let allowance = Alloc::UNLIMITED;
+        let mut values = filled_vec(&allowance, 2, Value).unwrap();
         resize_in(&Alloc::new(0), &mut values, 3, Value).unwrap();
-        extend_from_slice(&mut values, &[Value]).unwrap();
-        assert_eq!(copy(&values).unwrap().len(), 4);
+        extend_from_slice_in(&allowance, &mut values, &[Value]).unwrap();
+        assert_eq!(copy_vec(&allowance, &values).unwrap().len(), 4);
     }
 
     #[test]
-    fn queues_and_thread_scopes_refuse_independently() {
+    fn queues_charge_only_new_backing_storage() {
         let mut queue = std::collections::VecDeque::new();
         let none = Alloc::new(0);
         let one = Alloc::new(1);
-        with_reservation_limit(0, || {
+        {
             assert_eq!(push_back(&none, &mut queue, 3), Err(Error));
             push_back(&one, &mut queue, 3).unwrap();
             let slots = queue.capacity();
@@ -739,11 +619,6 @@ mod tests {
                 push_back(&none, &mut std::collections::VecDeque::new(), ()),
                 Ok(())
             );
-            assert!(std::thread::spawn(|| filled(1, 4u8))
-                .join()
-                .unwrap()
-                .is_ok());
-            assert_eq!(filled(1, 4u8), Err(Error));
-        });
+        }
     }
 }

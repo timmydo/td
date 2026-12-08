@@ -2946,7 +2946,7 @@ pub(super) mod tests {
         seed_cache(&cache, false);
         let mut app = App::new(&test_config(), &cache, true).unwrap();
         let (send, receive) = mpsc::channel();
-        td_alloc::with_reservation_limit(0, || app.handle_key(Key::Char('u'), "u", &cache, &send));
+        app.handle_key(Key::Char('u'), "u", &cache, &send);
         let BackendCommand::MarkFeedRead { hashes } = receive.try_recv().unwrap() else {
             panic!("expected a mark-read command")
         };
@@ -2969,9 +2969,7 @@ pub(super) mod tests {
                 app.admission = td_alloc::Alloc::new(attempts);
                 app.status = "".into();
                 app.pending_redraw = false;
-                td_alloc::with_reservation_limit(0, || {
-                    app.handle_key(Key::Char('u'), "u", &cache, &send)
-                });
+                app.handle_key(Key::Char('u'), "u", &cache, &send);
                 assert!(app.pending_redraw);
                 if attempts < 2 {
                     assert_eq!(app.status, "Selection too large");

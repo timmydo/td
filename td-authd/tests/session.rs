@@ -2735,7 +2735,7 @@ fn the_session_allows_only_its_own_notebook_frames() {
         let mut session = quiet();
         session.admission = crate::allocation::Alloc::new(limit);
         session.notebook = Some(crate::notebook::tests::due_heartbeat());
-        crate::allocation::with_reservation_limit(0, || session.tick()).unwrap();
+        session.tick().unwrap();
         assert_eq!(session.notebook.is_some(), open);
     }
 }
@@ -2758,14 +2758,12 @@ fn refusing_a_mail_peer_keeps_the_session_and_its_other_peer() {
     session.notebook_mail = Some(intake);
     session.admission = crate::allocation::Alloc::new(0);
     first.send(&frame.0).unwrap();
-    crate::allocation::with_reservation_limit(0, || session.tick()).unwrap();
+    session.tick().unwrap();
     assert!(first.receive(WAIT).is_err());
     second.send(&frame.0).unwrap();
     session.admission = crate::allocation::Alloc::new(1);
-    crate::allocation::with_reservation_limit(0, || {
-        session.tick().unwrap();
-        session.tick().unwrap();
-    });
+    session.tick().unwrap();
+    session.tick().unwrap();
     let reply = second.receive(WAIT).unwrap();
     assert_eq!(reply.0.first(), Some(&1));
     assert!(reply.0.ends_with(b"then retry mail"));

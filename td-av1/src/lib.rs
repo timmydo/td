@@ -29,16 +29,14 @@ mod tests {
             include_str!("intra/decode.rs"),
             include_str!("transform.rs"),
         ] {
+            let production = source.split("\n#[cfg(test)]").next().unwrap_or_default();
+            for token in production.split(|c: char| !c.is_alphanumeric() && c != '_') {
+                assert!(
+                    !matches!(token, "Alloc" | "Budget" | "UNLIMITED"),
+                    "arithmetic constructs its own allocation policy: {token}"
+                );
+            }
             for name in [
-                "ScopedReservations",
-                "td_alloc::reserve(",
-                "td_alloc::reserve_exact(",
-                "td_alloc::with_capacity(",
-                "td_alloc::filled(",
-                "td_alloc::copy(",
-                "td_alloc::push(",
-                "td_alloc::extend_from_slice(",
-                "td_alloc::resize(",
                 "std::fs",
                 "std::env",
                 "std::time",

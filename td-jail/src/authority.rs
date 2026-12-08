@@ -4765,7 +4765,7 @@ mod tests {
         .unwrap();
         let placement = ViewPlacement::Workspace(Kind::Workspace);
         let named = |target: &Path| target == Path::new("/var/home/alice/src");
-        let chosen = crate::allocation::with_reservation_limit(0, || {
+        let chosen = {
             let allow = |n| crate::allocation::Alloc::new(n);
             assert_eq!(
                 wanted_views(&allow(0), &listed, placement, &account, &named)
@@ -4779,7 +4779,7 @@ mod tests {
                     .is_empty()
             );
             wanted_views(&allow(1), &listed, placement, &account, &named).unwrap()
-        });
+        };
         let chosen: Vec<(usize, &Path)> = chosen
             .iter()
             .map(|(entry, target)| (entry.index, target.as_path()))
@@ -5431,12 +5431,10 @@ mod tests {
             1
         );
         for limit in 0..=2 {
-            let result = crate::allocation::with_reservation_limit(0, || {
-                collect_arguments(
-                    &crate::allocation::Alloc::new(limit),
-                    (0..5).map(|_| OsString::from("x")),
-                )
-            });
+            let result = collect_arguments(
+                &crate::allocation::Alloc::new(limit),
+                (0..5).map(|_| OsString::from("x")),
+            );
             if limit < 2 {
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::OutOfMemory);
             } else {

@@ -40,7 +40,7 @@ mod tests {
         // overhead, fits the root.
         assert!(PICTURE_WORK >= td_ui::picture::MAX_PICTURE_PIXELS * 12);
         assert!(PICTURE_WORK <= PAGES);
-        let root = td_alloc::with_reservation_limit(0, || root(usize::MAX)).unwrap();
+        let root = root(usize::MAX).unwrap();
         assert_eq!(root.limit(), PAGES + 16 * Budget::metadata_bytes());
         let bodies = crate::app::MAX_WORKERS * crate::fetch::MAX_DOCUMENT as usize;
         // Every fetch that sends cookies holds a header from their term.

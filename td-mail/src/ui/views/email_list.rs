@@ -1847,11 +1847,9 @@ mod tests {
         view.cursor = 0;
 
         // Refusal leaves the picker closed; only the caller's next allowance opens it.
-        td_alloc::with_reservation_limit(0, || {
-            view.handle_key_in(&td_alloc::Alloc::new(0), Key::Char('m'), 24);
-            assert!(view.move_source.is_none());
-            view.handle_key_in(&td_alloc::Alloc::new(1), Key::Char('m'), 24);
-        });
+        view.handle_key_in(&td_alloc::Alloc::new(0), Key::Char('m'), 24);
+        assert!(view.move_source.is_none());
+        view.handle_key_in(&td_alloc::Alloc::new(1), Key::Char('m'), 24);
         assert!(view.move_source.is_some());
 
         // Select the second mailbox (Archive) and confirm

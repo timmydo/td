@@ -1037,19 +1037,55 @@ pub mod tests {
 
     #[test]
     fn window_cookie_budgets_follow_the_fetch_worker() {
-        let cookies = td_alloc::with_reservation_limit(0, jar);
-        let home = url("https://example.org/");
-        let lines = [("set-cookie".into(), "sid=active".into())];
-        std::thread::spawn(move || {
-            td_alloc::with_reservation_limit(0, || {
-                cookies.keep(&home, &lines);
-                let mut out = cookies.header_buffer().unwrap();
-                cookies.header(&home, Context::SameSite, &mut out);
-                assert_eq!(out.as_str(), "sid=active");
+        use td_alloc::Budget;
+
+        let metadata = Budget::metadata_bytes();
+        // Two reservations at startup leave one for the redirect's cookie.
+        let term = Budget::with_reservation_limit(cookies::TERM, 3).unwrap();
+        let headers = Budget::with_reservation_limit(metadata + cookies::MAX_HEADER, 1).unwrap();
+        let cookies = Cookies::shared(&term, &headers).unwrap();
+        let empty = term.used();
+        let home = "https://example.org/";
+        let next = "https://example.org/next";
+        let watching = Watching {
+            table: Table::default()
+                .reply(
+                    home,
+                    302,
+                    &[("location", "/next"), ("set-cookie", "sid=active")],
+                    b"",
+                )
+                .reply(next, 200, &[("set-cookie", "other=refused")], b""),
+            headers: &headers,
+            used: Mutex::default(),
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                navigate(
+                    &watching,
+                    &cookies,
+                    url(home),
+                    Context::SameSite,
+                    &going,
+                    None,
+                )
+                .unwrap();
             });
-        })
-        .join()
-        .unwrap();
+        });
+        assert_eq!(
+            watching.table.sent(),
+            [(home.into(), "".into()), (next.into(), "sid=active".into())]
+        );
+        assert_eq!(*watching.used.lock().unwrap(), [headers.limit(); 2]);
+        assert_eq!(headers.used(), metadata);
+        assert_eq!(
+            term.used(),
+            empty + "sid".len() + "active".len() + "example.org".len() + "/".len()
+        );
+        assert_eq!(cookies.forget(), 1);
+        assert_eq!(term.used(), empty);
+        drop(cookies);
+        assert_eq!(term.used(), metadata);
     }
 
     #[test]
@@ -1302,13 +1338,13 @@ pub mod tests {
     /// Answers from a table, noting the headers' term each request sees.
     struct Watching<'a> {
         table: Table,
-        jar: &'a Cookies,
+        headers: &'a td_alloc::Budget,
         used: Mutex<Vec<usize>>,
     }
 
     impl Fetcher for Watching<'_> {
         fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
-            self.used.lock().unwrap().push(self.jar.headers_used());
+            self.used.lock().unwrap().push(self.headers.used());
             self.table.get(url, ask, cookie)
         }
     }
@@ -1317,13 +1353,15 @@ pub mod tests {
     /// another site's, or a foreign one, leaves it as it was.
     #[test]
     fn only_a_request_of_the_pages_site_takes_a_header() {
-        let jar = jar();
+        let term = td_alloc::Budget::with_reservation_limit(cookies::TERM, 2).unwrap();
+        let headers = td_alloc::Budget::with_reservation_limit(cookies::HEADERS, 1).unwrap();
+        let jar = Cookies::shared(&term, &headers).unwrap();
         let idle = jar.headers_used();
         let watching = Watching {
             table: Table::default()
                 .sheet("https://example.org/a.css", "p{}")
                 .sheet("https://cdn.example/b.css", "p{}"),
-            jar: &jar,
+            headers: &headers,
             used: Mutex::default(),
         };
         let site = site_of("https://example.org/");

@@ -297,8 +297,8 @@ mod tests {
 
     #[test]
     fn native_kvm_preserves_host_gap_with_one_reservation() {
-        use td_engine::allocation::{with_reservation_limit, Alloc};
-        with_reservation_limit(0, || {
+        use td_engine::allocation::Alloc;
+        {
             assert_eq!(native_kvm(&Alloc::new(0), KvmStatus::Usable), Ok(()));
             for status in [KvmStatus::WrongArch, KvmStatus::NodeUnavailable] {
                 assert_eq!(native_kvm(&Alloc::new(0), status), Err(String::new()));
@@ -306,7 +306,7 @@ mod tests {
                 assert_eq!(native_kvm(&Alloc::new(1), status), Err(expected.clone()));
                 assert_eq!(native_kvm(&Alloc::UNLIMITED, status), Err(expected));
             }
-        });
+        };
     }
 
     #[test]

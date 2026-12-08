@@ -265,9 +265,7 @@ mod tests {
         let small = policy(4095, 1)?;
         let refused = policy(8192, 0)?;
         assert_eq!(
-            td_alloc::with_reservation_limit(0, || load(&code, &vars, &refused))
-                .err()
-                .map(|e| e.kind()),
+            load(&code, &vars, &refused).err().map(|e| e.kind()),
             Some(io::ErrorKind::OutOfMemory)
         );
         assert_eq!(
@@ -277,7 +275,7 @@ mod tests {
         let Image {
             mut rom,
             vars: flash,
-        } = td_alloc::with_reservation_limit(0, || load(&code, &vars, &budget))?;
+        } = load(&code, &vars, &budget)?;
         assert_eq!(flash.bytes.get(..4), Some(b"vars".as_slice()));
         assert_eq!(rom.bytes().get(..4), Some(b"code".as_slice()));
         assert_eq!(

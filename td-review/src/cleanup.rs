@@ -212,9 +212,7 @@ mod tests {
         let mut plan = Plan::default();
         for attempts in 0..16 {
             let admission = td_alloc::Alloc::new(attempts);
-            let result = td_alloc::with_reservation_limit(0, || {
-                plan.warn(&admission, format_args!("Skipped remote {}.", "origin"))
-            });
+            let result = plan.warn(&admission, format_args!("Skipped remote {}.", "origin"));
             match result {
                 Ok(()) => {
                     assert!(attempts > 0);

@@ -1129,15 +1129,13 @@ mod tests {
 
     #[test]
     fn extend_refused_by_the_allocator_changes_nothing() {
-        td_alloc::with_reservation_limit(0, || {
-            SimStorage::new(1024, 4096, 1)
-                .unwrap()
-                .extend_to(4096)
-                .unwrap();
-        });
+        SimStorage::new(1024, 4096, 1)
+            .unwrap()
+            .extend_to(4096)
+            .unwrap();
         // Two images, write order and four bitmaps grow once at each size.
         for attempts in 0..=14 {
-            td_alloc::with_reservation_limit(0, || {
+            (|| {
                 let disk =
                     SimStorage::with_admission(1024, 1 << 20, 1, td_alloc::Alloc::new(attempts));
                 if attempts < 7 {
@@ -1148,10 +1146,7 @@ mod tests {
                 disk.write_at(&[5; 4], 0).unwrap();
                 disk.power_off_after(1).unwrap();
                 let result = std::thread::scope(|scope| {
-                    scope
-                        .spawn(|| td_alloc::with_reservation_limit(0, || disk.extend_to(1 << 20)))
-                        .join()
-                        .unwrap()
+                    scope.spawn(|| disk.extend_to(1 << 20)).join().unwrap()
                 });
                 if attempts == 14 {
                     result.unwrap();
@@ -1165,7 +1160,7 @@ mod tests {
                 }
                 disk.crash_with(|_| Fate::Keep).unwrap();
                 assert_eq!(read(&disk, 0, 4), vec![5; 4]);
-            });
+            })();
         }
     }
 

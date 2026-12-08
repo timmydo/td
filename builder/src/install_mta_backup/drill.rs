@@ -271,18 +271,16 @@ pub(in crate::install_mta) fn restore_drill(
 #[cfg(test)]
 mod tests {
     fn admitted<T>(mut run: impl FnMut(&allocation::Alloc) -> Result<T>) -> T {
-        allocation::with_reservation_limit(0, || {
-            for limit in 0..64 {
-                match run(&allocation::Alloc::new(limit)) {
-                    Ok(value) => {
-                        assert_ne!(limit, 0);
-                        return value;
-                    }
-                    Err(e) => assert!(e.is_empty(), "{e}"),
+        for limit in 0..64 {
+            match run(&allocation::Alloc::new(limit)) {
+                Ok(value) => {
+                    assert_ne!(limit, 0);
+                    return value;
                 }
+                Err(e) => assert!(e.is_empty(), "{e}"),
             }
-            panic!("no finite allowance admitted this operation")
-        })
+        }
+        panic!("no finite allowance admitted this operation")
     }
     use super::*;
     static UNLIMITED: allocation::Alloc = allocation::Alloc::UNLIMITED;

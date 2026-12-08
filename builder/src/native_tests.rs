@@ -446,7 +446,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn checkout_tool_builds_with_ambient_reservations_denied() {
+    fn checkout_tool_reserves_its_scratch_path_before_building() {
         let dir = crate::test_temp::TempDir::new("native-tool-path").unwrap();
         let root = dir.path();
         std::fs::create_dir(root.join("src")).unwrap();
@@ -471,10 +471,8 @@ mod tests {
                 .join(format!("native-test-tool-{}-{attempt}", std::process::id()));
             std::fs::create_dir_all(&occupied).unwrap();
         }
-        let (scratch, binary) = td_engine::allocation::with_reservation_limit(0, || {
-            build_tool(&Alloc::new(1), root, "Cargo.toml", "path-probe")
-        })
-        .unwrap();
+        let (scratch, binary) =
+            build_tool(&Alloc::new(1), root, "Cargo.toml", "path-probe").unwrap();
         assert_eq!(binary, scratch.0.join("debug/path-probe"));
         assert!(binary.is_file());
     }

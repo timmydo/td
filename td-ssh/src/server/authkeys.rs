@@ -342,19 +342,17 @@ mod tests {
             "A".repeat(512)
         );
         let zero = td_alloc::Alloc::new(0);
-        td_alloc::with_reservation_limit(0, || {
-            assert_eq!(
-                super::find(&zero, skipped, &KEY, "127.0.0.1").unwrap(),
-                Some(Grant::default())
-            );
-            assert!(
-                matches!(super::find(&zero, &composite, &KEY, "127.0.0.1"), Err(crate::error::Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory)
-            );
-            assert_eq!(
-                super::find(&td_alloc::Alloc::new(1), &composite, &KEY, "127.0.0.1").unwrap(),
-                None
-            );
-        });
+        assert_eq!(
+            super::find(&zero, skipped, &KEY, "127.0.0.1").unwrap(),
+            Some(Grant::default())
+        );
+        assert!(
+            matches!(super::find(&zero, &composite, &KEY, "127.0.0.1"), Err(crate::error::Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory)
+        );
+        assert_eq!(
+            super::find(&td_alloc::Alloc::new(1), &composite, &KEY, "127.0.0.1").unwrap(),
+            None
+        );
     }
 
     #[test]

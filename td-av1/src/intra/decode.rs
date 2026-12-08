@@ -1356,7 +1356,7 @@ mod tests {
             let expected = decode(&UNLIMITED, bytes).unwrap();
             let mut succeeded = false;
             for after in 0..1024 {
-                match td_alloc::with_reservation_limit(0, || decode(&Alloc::new(after), bytes)) {
+                match decode(&Alloc::new(after), bytes) {
                     Err(DecodeError::Allocation) => {}
                     Err(other) => panic!("reservation {after}: {other}"),
                     Ok(image) => {

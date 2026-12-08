@@ -405,7 +405,7 @@ mod tests {
                 args,
             )
         };
-        td_alloc::with_reservation_limit(0, || -> io::Result<()> {
+        (|| -> io::Result<()> {
             assert_eq!(
                 encode(&td_alloc::Alloc::new(0), &args)
                     .err()
@@ -429,7 +429,7 @@ mod tests {
             .ok_or_else(|| io::Error::other("accepted oversized request"))?;
             assert!(error.to_string().contains("exceeds 64 KiB"));
             Ok(())
-        })?;
+        })()?;
         Ok(())
     }
 
@@ -474,7 +474,7 @@ mod tests {
             .map(|e| e.kind()),
             Some(io::ErrorKind::OutOfMemory)
         );
-        td_alloc::with_reservation_limit(0, || -> io::Result<()> {
+        (|| -> io::Result<()> {
             assert_eq!(
                 root.delete(&td_alloc::Alloc::new(0), slot, &mut Vec::new())
                     .err()
@@ -493,16 +493,14 @@ mod tests {
                 Status::Held(98304)
             );
             root.delete(&allowance, slot, &mut reply)
-        })?;
-        let mut host = td_alloc::with_reservation_limit(0, || {
-            root.launch(
-                &td_alloc::Alloc::new(1),
-                slot,
-                Path::new("/home/test"),
-                &policy(),
-                &["tool-host".into()],
-            )
-        })?;
+        })()?;
+        let mut host = root.launch(
+            &td_alloc::Alloc::new(1),
+            slot,
+            Path::new("/home/test"),
+            &policy(),
+            &["tool-host".into()],
+        )?;
         let mut first = [0; 2];
         host.read_exact(&mut first)?;
         assert_eq!(first, [4, 0]);

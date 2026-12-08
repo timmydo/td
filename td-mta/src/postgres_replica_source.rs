@@ -303,10 +303,7 @@ mod tests {
         }
         let mut storage = [0; GRANT_BYTES];
         let mut out = TextBuffer::new(&mut storage);
-        let sql = td_alloc::with_reservation_limit(0, || {
-            grant_sql(&mut out, "td_mta_runtime", "td_mta_reader")
-        })
-        .unwrap();
+        let sql = grant_sql(&mut out, "td_mta_runtime", "td_mta_reader").unwrap();
         assert!(sql.starts_with(
             "REVOKE ALL ON ALL TABLES IN SCHEMA td_mta FROM \"td_mta_runtime\", \"td_mta_reader\";\n"
         ));

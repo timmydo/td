@@ -828,26 +828,24 @@ mod tests {
 
     #[test]
     fn host_output_and_record_fields_obey_the_host_allowance() -> R<()> {
-        td_alloc::with_reservation_limit(0, || -> R<()> {
-            let host = Host::new(td_alloc::Alloc::new(0));
-            let tmp = td_fs::TempDir::new("mail-command-admission")?;
-            let pid_file = tmp.path().join("pid");
-            let mut cmd = Command::new("sh");
-            cmd.args(["-c", "echo $$ > \"$1\"; echo ready; exec sleep 60", "test"])
-                .arg(&pid_file);
-            let result = host.exec(&mut cmd, &[], Duration::from_secs(5), true);
-            assert!(matches!(result, Err(err) if err.is::<td_alloc::Error>()));
-            let pid: u32 = fs::read_to_string(pid_file)?.trim().parse()?;
-            assert!(!Path::new("/proc").join(pid.to_string()).exists());
-            let mut record = Json::Obj(vec![("old".into(), Json::Null)]);
-            set_in(host.admission(), &mut record, "old", Json::Bool(true))?;
-            assert!(set_in(host.admission(), &mut record, "new", Json::Bool(false)).is_err());
-            assert_eq!(record.get("old"), Some(&Json::Bool(true)));
-            assert!(record.get("new").is_none());
-            let host = Host::default();
-            assert_eq!(host.out(Command::new("printf").arg("ready"))?, "ready");
-            Ok(())
-        })
+        let host = Host::new(td_alloc::Alloc::new(0));
+        let tmp = td_fs::TempDir::new("mail-command-admission")?;
+        let pid_file = tmp.path().join("pid");
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo $$ > \"$1\"; echo ready; exec sleep 60", "test"])
+            .arg(&pid_file);
+        let result = host.exec(&mut cmd, &[], Duration::from_secs(5), true);
+        assert!(matches!(result, Err(err) if err.is::<td_alloc::Error>()));
+        let pid: u32 = fs::read_to_string(pid_file)?.trim().parse()?;
+        assert!(!Path::new("/proc").join(pid.to_string()).exists());
+        let mut record = Json::Obj(vec![("old".into(), Json::Null)]);
+        set_in(host.admission(), &mut record, "old", Json::Bool(true))?;
+        assert!(set_in(host.admission(), &mut record, "new", Json::Bool(false)).is_err());
+        assert_eq!(record.get("old"), Some(&Json::Bool(true)));
+        assert!(record.get("new").is_none());
+        let host = Host::default();
+        assert_eq!(host.out(Command::new("printf").arg("ready"))?, "ready");
+        Ok(())
     }
 
     #[test]

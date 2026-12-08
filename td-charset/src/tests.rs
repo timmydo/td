@@ -412,7 +412,7 @@ fn every_two_byte_input_is_bounded_and_finishes() {
 /// 0x80, the Euro sign, so appends are one and three UTF-8 bytes.
 #[test]
 fn decode_refuses_when_reservation_is_refused() {
-    td_alloc::with_reservation_limit(0, || {
+    {
         let finish = |attempts| decode(&td_alloc::Alloc::new(attempts), Encoding::Utf8, b"\xc3", 3);
         assert_eq!(finish(0), Err(OutputLimit));
         assert_eq!(
@@ -422,7 +422,7 @@ fn decode_refuses_when_reservation_is_refused() {
                 had_errors: true
             }
         );
-    });
+    }
     let bytes: Vec<u8> = (0..300u32)
         .map(|i| {
             if i % 3 == 0 {
@@ -442,14 +442,12 @@ fn decode_refuses_when_reservation_is_refused() {
     let mut refused = 0;
     let mut admitted = None;
     for admissions in 0..64 {
-        let outcome = td_alloc::with_reservation_limit(0, || {
-            decode(
-                &td_alloc::Alloc::new(admissions),
-                Encoding::Windows1252,
-                &bytes,
-                limit,
-            )
-        });
+        let outcome = decode(
+            &td_alloc::Alloc::new(admissions),
+            Encoding::Windows1252,
+            &bytes,
+            limit,
+        );
         match outcome {
             Err(OutputLimit) => refused += 1,
             Ok(text) => {

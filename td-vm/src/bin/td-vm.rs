@@ -2671,7 +2671,7 @@ mod tests {
         fixture.create_native("guest", &raw).unwrap();
         let dir = fixture.instance("guest").unwrap();
         let lifetime = fixture.lock("run-guest").unwrap();
-        td_alloc::with_reservation_limit(0, || {
+        (|| {
             let manager = |n| Manager::existing(limited(n), &root);
             assert!(sweep(|n| manager(n)?.status("guest")).contains("starting"));
             let ctl = UnixDatagram::bind(dir.join("ctl")).unwrap();
@@ -2697,7 +2697,7 @@ mod tests {
                 result
             });
             assert!(!dir.exists());
-        });
+        })();
     }
 
     #[test]
@@ -2706,22 +2706,20 @@ mod tests {
         let fixture = Manager::new(limited(usize::MAX), &root).unwrap();
         let (stage, lease, guard) = fixture.staging("create").unwrap();
         drop(guard);
-        td_alloc::with_reservation_limit(0, || {
-            sweep(|n| {
-                let result = Manager::existing(limited(n), &root).and_then(|m| m.prune());
-                if result.is_err() {
-                    assert!(lease.is_file());
-                }
-                result
-            });
-            assert!(!stage.exists());
-            sweep(|n| run(limited(n), std::iter::once("--help".into())));
-            assert!(status_or_error(Err(String::new())).is_err());
-            assert_eq!(
-                status_or_error(Err("ordinary diagnostic".into())).unwrap(),
-                "ordinary diagnostic"
-            );
+        sweep(|n| {
+            let result = Manager::existing(limited(n), &root).and_then(|m| m.prune());
+            if result.is_err() {
+                assert!(lease.is_file());
+            }
+            result
         });
+        assert!(!stage.exists());
+        sweep(|n| run(limited(n), std::iter::once("--help".into())));
+        assert!(status_or_error(Err(String::new())).is_err());
+        assert_eq!(
+            status_or_error(Err("ordinary diagnostic".into())).unwrap(),
+            "ordinary diagnostic"
+        );
     }
 
     #[test]
@@ -2758,7 +2756,7 @@ mod tests {
         let raw = root.join("input");
         fs::write(&raw, [0xa5; 512]).unwrap();
         let mut created = false;
-        td_alloc::with_reservation_limit(0, || {
+        (|| {
             for attempts in 0..64 {
                 let made = Manager::new(limited(attempts), &root)
                     .and_then(|m| m.create_native("one", &raw));
@@ -2796,7 +2794,7 @@ mod tests {
                 }
             }
             panic!("native instance listing never admitted");
-        });
+        })();
     }
 
     #[test]

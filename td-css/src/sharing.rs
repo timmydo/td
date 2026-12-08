@@ -1374,7 +1374,7 @@ mod tests {
     }
     #[test]
     fn partial_interning_refusal_keeps_all_published_identities_owned() {
-        use td_alloc::{with_reservation_limit, BudgetError};
+        use td_alloc::BudgetError;
         let source = crate::StyleSet::new(&[]).unwrap();
         let nodes = crate::test_tree::tree();
         let element = crate::test_tree::Handle {
@@ -1398,7 +1398,7 @@ mod tests {
                         .unwrap()
                 });
                 let copy = style.try_clone().unwrap();
-                let result = with_reservation_limit(0, || pool.intern(copy));
+                let result = pool.intern(copy);
                 for identity in pool.maps.keys() {
                     assert!(pool
                         .custom
@@ -1441,11 +1441,9 @@ mod tests {
                 }
                 drop(pressure);
                 if byte_pressure {
-                    with_reservation_limit(0, || {
-                        let id = pool.intern(style.try_clone().unwrap()).unwrap();
-                        assert_eq!(pool.get(id).unwrap(), &style);
-                        assert_eq!(pool.intern(style.try_clone().unwrap()).unwrap(), id);
-                    });
+                    let id = pool.intern(style.try_clone().unwrap()).unwrap();
+                    assert_eq!(pool.get(id).unwrap(), &style);
+                    assert_eq!(pool.intern(style.try_clone().unwrap()).unwrap(), id);
                 }
                 drop(pool);
                 assert_eq!(memory.used(), Budget::metadata_bytes());

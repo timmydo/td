@@ -632,11 +632,11 @@ mod tests {
         std::thread::scope(|scope| {
             let served = scope.spawn(move || {
                 let mut decisions = fixture.decisions(deadline);
-                td_alloc::with_reservation_limit(0, || {
+                {
                     let policy = td_alloc::Alloc::new(7);
                     let result = serve_worker(&policy, &mut monitor, &mut decisions, deadline);
                     assert!(matches!(result, Err(Error::Io(e)) if e.kind()==std::io::ErrorKind::UnexpectedEof));
-                });
+                }
                 decisions.authenticated.is_some()
             });
             let mut sign = Writer::message(ipc::WORKER_SIGN);
@@ -675,9 +675,7 @@ mod tests {
             }
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut decisions = fixture.decisions(deadline);
-            let result = td_alloc::with_reservation_limit(0, || {
-                serve_worker(policy, &mut monitor, &mut decisions, deadline)
-            });
+            let result = serve_worker(policy, &mut monitor, &mut decisions, deadline);
             assert!(!decisions.exhausted);
             result
         };

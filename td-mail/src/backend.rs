@@ -4847,12 +4847,10 @@ mod tests {
             "{head}"
         );
         let server = serve(&listener, vec![0; 65]);
-        td_alloc::with_reservation_limit(0, || {
-            assert_eq!(
-                fetch_picture(&client, "blob-2", "image/png", 64),
-                Err(PictureUnavailable)
-            );
-        });
+        assert_eq!(
+            fetch_picture(&client, "blob-2", "image/png", 64),
+            Err(PictureUnavailable)
+        );
         assert!(server.join().unwrap().contains("limit 64\n"));
     }
 
@@ -4938,9 +4936,7 @@ mod tests {
             "//other.invalid/p",
         ] {
             let server = serve(&listener, vec![moved(elsewhere), png.clone()]);
-            let fetched = td_alloc::with_reservation_limit(0, || {
-                fetch_picture(&client, "b1", "image/png", 64)
-            });
+            let fetched = fetch_picture(&client, "b1", "image/png", 64);
             let heads = server.join().unwrap();
             assert_eq!(fetched, Err(PictureUnavailable), "{elsewhere}");
             assert_eq!(heads.len(), 1, "{elsewhere}");
@@ -4949,7 +4945,7 @@ mod tests {
             "https://cdn.invalid/download/{accountId}/{blobId}/{name}?type={type}",
         );
         let server = serve(&listener, vec![png.clone()]);
-        td_alloc::with_reservation_limit(0, || {
+        {
             let error = off.download_picture("b1", "image/png", 64).unwrap_err();
             assert!(matches!(error, JmapError::PictureOrigin));
             assert_eq!(error.to_string(), "picture is outside the account origin");
@@ -4957,7 +4953,7 @@ mod tests {
                 fetch_picture(&off, "b1", "image/png", 64),
                 Err(PictureUnavailable)
             );
-        });
+        }
         assert!(server.join().unwrap().is_empty());
     }
 
@@ -4966,21 +4962,19 @@ mod tests {
     #[test]
     fn an_offline_picture_is_answered_not_available() {
         let (tx, rx) = mpsc::channel();
-        td_alloc::with_reservation_limit(0, || {
-            handle_offline_command(
-                BackendCommand::FetchPicture {
-                    email_id: "e1".into(),
-                    blob_id: "b2".into(),
-                    content_type: "image/png".into(),
-                    limit: 1 << 20,
-                },
-                &tx,
-                &None,
-                &mut Vec::new(),
-                1,
-                Some("offline"),
-            );
-        });
+        handle_offline_command(
+            BackendCommand::FetchPicture {
+                email_id: "e1".into(),
+                blob_id: "b2".into(),
+                content_type: "image/png".into(),
+                limit: 1 << 20,
+            },
+            &tx,
+            &None,
+            &mut Vec::new(),
+            1,
+            Some("offline"),
+        );
         match rx.recv().unwrap() {
             BackendResponse::PictureFetched {
                 email_id,

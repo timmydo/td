@@ -3679,48 +3679,46 @@ pub mod tests {
 
     #[test]
     fn a_sweep_can_retry_each_refused_orphan_rename_and_report_collision() {
-        td_alloc::with_reservation_limit(0, || {
-            for collision in [false, true] {
-                let mut complete = false;
-                for attempts in 0..40 {
-                    let tmp = td_fs::TempDir::new("td-sweep-admission").unwrap();
-                    let state = StateDir::at(tmp.path().to_path_buf());
-                    state.ensure().unwrap();
-                    let id = Id::parse("0123456789abcdef0123456789abcdef").unwrap();
-                    let jail = crate::workspace::jail_dir(&state, &id);
-                    std::fs::create_dir_all(jail.join("child")).unwrap();
-                    let tombstone = jail.with_file_name(format!("{DELETING}{id}"));
-                    if collision {
-                        std::fs::write(&tombstone, b"occupied").unwrap();
-                    }
-                    let mut problems = Vec::new();
-                    let sweep = state.sweep_deleted(&td_alloc::Alloc::new(attempts), &mut problems);
-                    if sweep.is_err() {
-                        assert!(problems.is_empty() || collision);
-                        assert!(jail.join("child").is_dir() || tombstone.join("child").is_dir());
-                        problems.clear();
-                        state.sweep_deleted(&UNLIMITED, &mut problems).unwrap();
-                    } else {
-                        complete = true;
-                        assert_ne!(attempts, 0);
-                    }
-                    assert_eq!(jail.is_dir(), collision);
-                    assert_eq!(problems.len(), usize::from(collision));
-                    if collision {
-                        assert!(problems.first().unwrap().contains(id.as_str()));
-                    }
-                    let deadline = Instant::now() + Duration::from_secs(5);
-                    while tombstone.exists() && Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    assert!(!tombstone.exists());
-                    if complete {
-                        break;
-                    }
+        for collision in [false, true] {
+            let mut complete = false;
+            for attempts in 0..40 {
+                let tmp = td_fs::TempDir::new("td-sweep-admission").unwrap();
+                let state = StateDir::at(tmp.path().to_path_buf());
+                state.ensure().unwrap();
+                let id = Id::parse("0123456789abcdef0123456789abcdef").unwrap();
+                let jail = crate::workspace::jail_dir(&state, &id);
+                std::fs::create_dir_all(jail.join("child")).unwrap();
+                let tombstone = jail.with_file_name(format!("{DELETING}{id}"));
+                if collision {
+                    std::fs::write(&tombstone, b"occupied").unwrap();
                 }
-                assert!(complete);
+                let mut problems = Vec::new();
+                let sweep = state.sweep_deleted(&td_alloc::Alloc::new(attempts), &mut problems);
+                if sweep.is_err() {
+                    assert!(problems.is_empty() || collision);
+                    assert!(jail.join("child").is_dir() || tombstone.join("child").is_dir());
+                    problems.clear();
+                    state.sweep_deleted(&UNLIMITED, &mut problems).unwrap();
+                } else {
+                    complete = true;
+                    assert_ne!(attempts, 0);
+                }
+                assert_eq!(jail.is_dir(), collision);
+                assert_eq!(problems.len(), usize::from(collision));
+                if collision {
+                    assert!(problems.first().unwrap().contains(id.as_str()));
+                }
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while tombstone.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert!(!tombstone.exists());
+                if complete {
+                    break;
+                }
             }
-        });
+            assert!(complete);
+        }
     }
 
     #[test]
@@ -3732,7 +3730,7 @@ pub mod tests {
         std::fs::create_dir(&jail).unwrap();
         std::fs::create_dir(&plain).unwrap();
         std::fs::write(plain.join("occupied"), b"keep").unwrap();
-        td_alloc::with_reservation_limit(0, || {
+        (|| {
             for limit in 0..16 {
                 match StateDir::doom(&td_alloc::Alloc::new(limit), &jail, &id) {
                     Err(e) => {
@@ -3755,7 +3753,7 @@ pub mod tests {
                 }
             }
             panic!("admitted collision was never renamed");
-        });
+        })();
     }
 
     #[test]

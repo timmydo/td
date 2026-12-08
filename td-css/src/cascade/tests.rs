@@ -1262,15 +1262,13 @@ fn inactive_conditional_trees_still_have_global_bounds() {
 
 #[test]
 fn every_compile_and_compute_allocation_refusal_releases_owned_storage() {
-    use td_alloc::{with_reservation_limit, Budget, BudgetError};
+    use td_alloc::{Budget, BudgetError};
     let storage = |attempts| Budget::with_reservation_limit(16 << 20, attempts).unwrap();
     let source = "@media (min-width: 1px) { p.hot[data-x*='BETA' i] { --a-very-long-custom-name: 2px; --b: var(--a-very-long-custom-name); margin: var(--b); color: red; font-family: 'Test Face é語🌍 with a long name that crosses the fixed token storage boundary and spills to a heap string', serif } }";
     let mut complete = false;
     for allowed in 0..2048 {
         let memory = storage(allowed);
-        let result = with_reservation_limit(0, || {
-            StyleSet::new_with_budget(&[(Origin::Author, source)], &memory)
-        });
+        let result = StyleSet::new_with_budget(&[(Origin::Author, source)], &memory);
         match result {
             Ok(value) => {
                 drop(value);
@@ -1296,15 +1294,13 @@ fn every_compile_and_compute_allocation_refusal_releases_owned_storage() {
     complete = false;
     for allowed in 0..2048 {
         let output = storage(allowed);
-        let result = with_reservation_limit(0, || {
-            sheets.compute_with_budget(
-                &element,
-                None,
-                16.0,
-                "padding: calc(1px + 2px); --c: blue",
-                &output,
-            )
-        });
+        let result = sheets.compute_with_budget(
+            &element,
+            None,
+            16.0,
+            "padding: calc(1px + 2px); --c: blue",
+            &output,
+        );
         match result {
             Ok(value) => {
                 drop(value);
@@ -1320,13 +1316,13 @@ fn every_compile_and_compute_allocation_refusal_releases_owned_storage() {
         }
     }
     assert!(complete);
-    with_reservation_limit(0, || {
+    {
         let standalone = StyleSet::new(&[(Origin::Author, source)]).unwrap();
         let computed = standalone.compute(&element, None, 16.0, "").unwrap();
         let mut pool =
             crate::sharing::StylePool::new(crate::sharing::PoolLimits::default()).unwrap();
         pool.intern(computed).unwrap();
-    });
+    }
     let output = storage(usize::MAX);
     let style = sheets
         .compute_with_budget(&element, None, 16.0, "", &output)

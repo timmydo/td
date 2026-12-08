@@ -232,15 +232,13 @@ pub(crate) mod tests {
 
     #[test]
     fn refusal_storage_is_admitted_once() {
-        crate::allocation::with_reservation_limit(0, || {
-            assert!(refused(&crate::allocation::Alloc::new(0), "locked")
-                .err()
-                .unwrap()
-                .is_empty());
-            let reply = refused(&crate::allocation::Alloc::new(1), "locked").unwrap();
-            assert_eq!(reply.0, b"\x01\0\0\0\x06locked");
-            assert_eq!(reply.0.capacity(), reply.0.len());
-        });
+        assert!(refused(&crate::allocation::Alloc::new(0), "locked")
+            .err()
+            .unwrap()
+            .is_empty());
+        let reply = refused(&crate::allocation::Alloc::new(1), "locked").unwrap();
+        assert_eq!(reply.0, b"\x01\0\0\0\x06locked");
+        assert_eq!(reply.0.capacity(), reply.0.len());
     }
 
     #[test]

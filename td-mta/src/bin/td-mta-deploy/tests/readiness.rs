@@ -2,7 +2,7 @@
 use super::*;
 
 fn validator(check: impl Fn(&Alloc) -> R<()>) -> bool {
-    td_alloc::with_reservation_limit(0, || match check(&Alloc::new(0)) {
+    match check(&Alloc::new(0)) {
         Ok(()) => true,
         Err(error) => {
             if crate::common::allocation_error(&*error) {
@@ -11,7 +11,7 @@ fn validator(check: impl Fn(&Alloc) -> R<()>) -> bool {
             }
             false
         }
-    })
+    }
 }
 
 fn command(line: &str) -> Json {

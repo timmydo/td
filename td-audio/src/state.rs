@@ -421,7 +421,7 @@ mod tests {
         let dir = td_fs::TempDir::new("td-state-admission").unwrap();
         let path = dir.join("state");
         let key = "PCH:0";
-        allocation::with_reservation_limit(0, || {
+        {
             let zero = allocation::Alloc::new(0);
             assert!(
                 matches!(Saver::spawn(&zero, path.clone()), Err(e) if e.kind() == io::ErrorKind::OutOfMemory)
@@ -475,7 +475,7 @@ mod tests {
                 }
             }
             assert!(complete);
-        });
+        }
         fs::write(&path, [0xff]).unwrap();
         assert_eq!(
             load(&UNLIMITED, &path).unwrap_err().kind(),

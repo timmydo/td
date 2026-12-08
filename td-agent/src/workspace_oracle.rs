@@ -737,7 +737,7 @@ mod tests {
     #[test]
     fn probe_arguments_share_the_callers_allowance() {
         let args = ["workspace-probe", "fresh", "/own", "/other", "/secret"];
-        td_alloc::with_reservation_limit(0, || {
+        {
             for attempts in 0..=args.len() {
                 assert_eq!(
                     words(&td_alloc::Alloc::new(attempts), &args),
@@ -751,7 +751,7 @@ mod tests {
             let none = td_alloc::Alloc::new(0);
             assert!(words(&none, &[]).unwrap().is_empty());
             assert_eq!(inside(&none, &[]), Err(String::new()));
-        });
+        }
     }
 
     #[test]
@@ -772,11 +772,9 @@ mod tests {
         let path = dir.path().join("input");
         let path = path.to_str().unwrap();
         fs::write(path, b"route").unwrap();
-        td_alloc::with_reservation_limit(0, || {
-            assert_eq!(proc_text(&none, path), Err(String::new()));
-            assert_eq!(proc_text(&td_alloc::Alloc::new(1), path).unwrap(), "route");
-            assert_eq!(proc_text(&UNLIMITED, path).unwrap(), "route");
-        });
+        assert_eq!(proc_text(&none, path), Err(String::new()));
+        assert_eq!(proc_text(&td_alloc::Alloc::new(1), path).unwrap(), "route");
+        assert_eq!(proc_text(&UNLIMITED, path).unwrap(), "route");
         fs::File::create(path)
             .unwrap()
             .set_len(1024 * 1024 + 1)

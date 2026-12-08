@@ -5723,13 +5723,11 @@ mod tests {
         })
         .join()
         .is_err());
-        crate::allocation::with_reservation_limit(0, || {
-            for (limit, expected) in [(0, ""), (1, "runtime lock poisoned")] {
-                runtime.lock().err().unwrap().into_inner().admission =
-                    crate::allocation::Alloc::new(limit);
-                assert_eq!(target.volume(crate::audio::Key::Up).unwrap_err(), expected);
-            }
-        });
+        for (limit, expected) in [(0, ""), (1, "runtime lock poisoned")] {
+            runtime.lock().err().unwrap().into_inner().admission =
+                crate::allocation::Alloc::new(limit);
+            assert_eq!(target.volume(crate::audio::Key::Up).unwrap_err(), expected);
+        }
     }
 
     fn pointer_report(x: u32, y: u32, buttons: u8) -> AutomationPointer {

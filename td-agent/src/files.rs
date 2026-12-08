@@ -1423,76 +1423,74 @@ mod tests {
     fn file_mutations_refuse_before_changing_contents() -> std::io::Result<()> {
         let dir = td_fs::TempDir::new("agent-file-allowance")?;
         let file = dir.path().join("new");
-        td_alloc::with_reservation_limit(0, || {
-            assert!(write(&td_alloc::Alloc::new(0), &file, "one one", None).is_err());
-            assert!(!file.exists());
-            let missing = dir.join("parent/child");
-            assert!(write(&td_alloc::Alloc::new(1), &missing, "x", None).is_err());
-            assert!(!dir.join("parent").exists());
-            let made = write(&UNLIMITED, &file, "one one", None).unwrap();
-            for limit in 0..=2 {
-                let result = write(
-                    &td_alloc::Alloc::new(limit),
-                    &file,
-                    if limit < 2 { "refused" } else { "one one" },
-                    Some(&made.digest),
-                );
-                assert_eq!(result.is_ok(), limit == 2);
-                assert_eq!(fs::read(&file)?, b"one one");
-            }
-            let mut attempts = 0;
-            loop {
-                match edit(
-                    &td_alloc::Alloc::new(attempts),
-                    &file,
-                    "one",
-                    "longer",
-                    true,
-                    Some(&made.digest),
-                ) {
-                    Ok(result) => {
-                        assert!(attempts > 0);
-                        assert_eq!(result.replaced, 2);
-                        assert_eq!(fs::read(&file)?, b"longer longer");
-                        break;
-                    }
-                    Err(error) => {
-                        assert!(error.is_empty(), "{error}");
-                        assert_eq!(fs::read(&file)?, b"one one");
-                    }
+        assert!(write(&td_alloc::Alloc::new(0), &file, "one one", None).is_err());
+        assert!(!file.exists());
+        let missing = dir.join("parent/child");
+        assert!(write(&td_alloc::Alloc::new(1), &missing, "x", None).is_err());
+        assert!(!dir.join("parent").exists());
+        let made = write(&UNLIMITED, &file, "one one", None).unwrap();
+        for limit in 0..=2 {
+            let result = write(
+                &td_alloc::Alloc::new(limit),
+                &file,
+                if limit < 2 { "refused" } else { "one one" },
+                Some(&made.digest),
+            );
+            assert_eq!(result.is_ok(), limit == 2);
+            assert_eq!(fs::read(&file)?, b"one one");
+        }
+        let mut attempts = 0;
+        loop {
+            match edit(
+                &td_alloc::Alloc::new(attempts),
+                &file,
+                "one",
+                "longer",
+                true,
+                Some(&made.digest),
+            ) {
+                Ok(result) => {
+                    assert!(attempts > 0);
+                    assert_eq!(result.replaced, 2);
+                    assert_eq!(fs::read(&file)?, b"longer longer");
+                    break;
                 }
-                attempts += 1;
-                assert!(attempts < 16);
+                Err(error) => {
+                    assert!(error.is_empty(), "{error}");
+                    assert_eq!(fs::read(&file)?, b"one one");
+                }
             }
-            let parsed = crate::patch::parse(
+            attempts += 1;
+            assert!(attempts < 16);
+        }
+        let parsed = crate::patch::parse(
                 "*** Begin Patch\n*** Add File: a\n+x\n*** Update File: new\n-longer longer\n+y\n*** End Patch\n",
             )
             .unwrap();
-            let resolve = |name: &str| Ok(dir.path().join(name));
-            for attempts in 0..96 {
-                let observed = [(String::from("new"), digest(b"longer longer"))];
-                match patch(
-                    &td_alloc::Alloc::new(attempts),
-                    &parsed,
-                    &observed,
-                    &resolve,
-                ) {
-                    Ok(result) => {
-                        assert!(attempts > 0);
-                        assert_eq!(result.said.len(), 2);
-                        assert_eq!(fs::read(dir.path().join("a"))?, b"x\n");
-                        assert_eq!(fs::read(&file)?, b"y");
-                        return Ok(());
-                    }
-                    Err(error) => {
-                        assert!(error.is_empty(), "{error}");
-                        assert!(!dir.path().join("a").exists());
-                        assert_eq!(fs::read(&file)?, b"longer longer");
-                    }
+        let resolve = |name: &str| Ok(dir.path().join(name));
+        for attempts in 0..96 {
+            let observed = [(String::from("new"), digest(b"longer longer"))];
+            match patch(
+                &td_alloc::Alloc::new(attempts),
+                &parsed,
+                &observed,
+                &resolve,
+            ) {
+                Ok(result) => {
+                    assert!(attempts > 0);
+                    assert_eq!(result.said.len(), 2);
+                    assert_eq!(fs::read(dir.path().join("a"))?, b"x\n");
+                    assert_eq!(fs::read(&file)?, b"y");
+                    return Ok(());
+                }
+                Err(error) => {
+                    assert!(error.is_empty(), "{error}");
+                    assert!(!dir.path().join("a").exists());
+                    assert_eq!(fs::read(&file)?, b"longer longer");
                 }
             }
-            panic!("two-file patch never admitted");
-        })
+        }
+        panic!("two-file patch never admitted");
     }
 
     #[test]
@@ -1509,26 +1507,23 @@ mod tests {
         }
         fs::create_dir_all(&base)?;
         let resolve = |name: &str| Ok(base.join(name));
-        td_alloc::with_reservation_limit(0, || {
-            for attempts in 0..96 {
-                let error =
-                    patch(&td_alloc::Alloc::new(attempts), &parsed, &[], &resolve).unwrap_err();
-                if base.join("a").exists() {
-                    assert_eq!(fs::read(base.join("a"))?, b"x\n");
-                    assert!(!base.join("a/child").exists());
-                    assert!(error.contains(base.join("a").to_str().unwrap()), "{error}");
-                    assert!(
-                        error.contains(
-                            "before it the patch added a (1 lines), and no later file was changed"
-                        ),
-                        "{error}"
-                    );
-                    return Ok(());
-                }
-                assert!(error.is_empty(), "{error}");
+        for attempts in 0..96 {
+            let error = patch(&td_alloc::Alloc::new(attempts), &parsed, &[], &resolve).unwrap_err();
+            if base.join("a").exists() {
+                assert_eq!(fs::read(base.join("a"))?, b"x\n");
+                assert!(!base.join("a/child").exists());
+                assert!(error.contains(base.join("a").to_str().unwrap()), "{error}");
+                assert!(
+                    error.contains(
+                        "before it the patch added a (1 lines), and no later file was changed"
+                    ),
+                    "{error}"
+                );
+                return Ok(());
             }
-            panic!("no partial publication observed");
-        })
+            assert!(error.is_empty(), "{error}");
+        }
+        panic!("no partial publication observed");
     }
 
     #[test]
@@ -1537,16 +1532,14 @@ mod tests {
         let path = root.join("file");
         let before = "a".repeat(8192 * 2 + 1);
         fs::write(&path, &before)?;
-        let replaced = td_alloc::with_reservation_limit(0, || {
-            edit(
-                &td_alloc::Alloc::new(8),
-                &path,
-                "a",
-                "bb",
-                true,
-                Some(&digest(before.as_bytes())),
-            )
-        })
+        let replaced = edit(
+            &td_alloc::Alloc::new(8),
+            &path,
+            "a",
+            "bb",
+            true,
+            Some(&digest(before.as_bytes())),
+        )
         .unwrap();
         assert_eq!(replaced.replaced, before.len());
         assert_eq!(fs::read(path)?, vec![b'b'; before.len() * 2]);
@@ -1567,10 +1560,7 @@ mod tests {
             (shared.display().to_string(), digest(b"old\n")),
         ];
         let parsed = crate::patch::parse(&patch_text).unwrap();
-        let err = td_alloc::with_reservation_limit(0, || {
-            patch(&UNLIMITED, &parsed, &expected, &|p| Ok(PathBuf::from(p)))
-        })
-        .unwrap_err();
+        let err = patch(&UNLIMITED, &parsed, &expected, &|p| Ok(PathBuf::from(p))).unwrap_err();
         assert!(err.contains("one link"), "{err}");
         assert_eq!(fs::read(keep)?, b"keep");
         Ok(())

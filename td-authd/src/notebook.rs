@@ -909,12 +909,9 @@ pub(crate) mod tests {
             .is_empty());
         assert!(bridge.waiting.is_none());
         assert!(!bridge.service.wire.sending());
-        assert!(crate::allocation::with_reservation_limit(0, || bridge.mail(
-            &crate::allocation::Alloc::new(1),
-            42,
-            &binding
-        ))
-        .unwrap());
+        assert!(bridge
+            .mail(&crate::allocation::Alloc::new(1), 42, &binding)
+            .unwrap());
         assert!(!bridge.mail(&UNLIMITED, 43, &binding).unwrap());
         bridge.poll(&UNLIMITED, true).unwrap();
         let request = service.receive(Duration::from_secs(1)).unwrap();
@@ -1040,28 +1037,26 @@ pub(crate) mod tests {
         put_binding(&mut sample, &bridge.requests[0]).unwrap();
         assert_eq!(sample.0.as_ptr(), backing);
         assert_eq!(sample.0.len(), expected + 2);
-        crate::allocation::with_reservation_limit(0, || {
-            assert!(bridge
-                .window_request(&crate::allocation::Alloc::new(0), Bytes(vec![15]))
-                .unwrap_err()
-                .is_empty());
-            assert!(!bridge.gui.wire.sending());
-            bridge
-                .window_request(&crate::allocation::Alloc::new(1), Bytes(vec![15]))
-                .unwrap();
-            let list = next(&mut bridge, false, &mut peers.gui);
-            assert_eq!(list.len(), expected + 2);
-            bridge.heartbeat = Instant::now() - Duration::from_secs(11);
-            assert!(bridge
-                .poll(&crate::allocation::Alloc::new(0), false)
-                .unwrap_err()
-                .is_empty());
-            assert!(bridge.waiting.is_none() && !bridge.service.wire.sending());
-            bridge
-                .poll(&crate::allocation::Alloc::new(1), false)
-                .unwrap();
-            assert_eq!(next(&mut bridge, false, &mut peers.service), [13]);
-        });
+        assert!(bridge
+            .window_request(&crate::allocation::Alloc::new(0), Bytes(vec![15]))
+            .unwrap_err()
+            .is_empty());
+        assert!(!bridge.gui.wire.sending());
+        bridge
+            .window_request(&crate::allocation::Alloc::new(1), Bytes(vec![15]))
+            .unwrap();
+        let list = next(&mut bridge, false, &mut peers.gui);
+        assert_eq!(list.len(), expected + 2);
+        bridge.heartbeat = Instant::now() - Duration::from_secs(11);
+        assert!(bridge
+            .poll(&crate::allocation::Alloc::new(0), false)
+            .unwrap_err()
+            .is_empty());
+        assert!(bridge.waiting.is_none() && !bridge.service.wire.sending());
+        bridge
+            .poll(&crate::allocation::Alloc::new(1), false)
+            .unwrap();
+        assert_eq!(next(&mut bridge, false, &mut peers.service), [13]);
     }
 
     #[test]
@@ -1341,10 +1336,9 @@ pub(crate) mod tests {
             .ceremony
             .as_ref()
             .is_some_and(|c| c.token.is_some() && c.asked.is_some()));
-        crate::allocation::with_reservation_limit(0, || {
-            bridge.yield_slot(&crate::allocation::Alloc::new(1))
-        })
-        .unwrap();
+        bridge
+            .yield_slot(&crate::allocation::Alloc::new(1))
+            .unwrap();
         assert!(!bridge.busy());
         assert!(bridge.ceremony.as_ref().is_some_and(|c| c.token.is_none()));
         assert_eq!(

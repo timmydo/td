@@ -224,7 +224,7 @@ mod tests {
     impl Clock {
         fn stamp(&self, epoch: Option<u64>) -> String {
             let mut out = [0; 64];
-            crate::allocation::with_reservation_limit(0, || self.stamp_into(epoch, &mut out)).into()
+            self.stamp_into(epoch, &mut out).into()
         }
     }
     use crate::timezone::fixture;

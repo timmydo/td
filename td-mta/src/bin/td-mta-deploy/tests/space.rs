@@ -310,7 +310,7 @@ fn migration_receipts_and_refusals_share_the_caller_allowance() {
         assert!(message.starts_with(REFUSAL));
         Ok(())
     };
-    td_alloc::with_reservation_limit(0, || {
+    {
         let mut first_success = None;
         for limit in 0..256 {
             match assessment(&td_alloc::Alloc::new(limit)) {
@@ -336,5 +336,5 @@ fn migration_receipts_and_refusals_share_the_caller_allowance() {
             err.downcast_ref::<td_alloc::FormatError>(),
             Some(td_alloc::FormatError::Allocation)
         ));
-    });
+    }
 }

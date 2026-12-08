@@ -63,7 +63,7 @@ pub(super) fn exercise(
         receiving::prepare_fanout(policy, &targets, &message, deadline(), &mut meter, &clock)
     };
     let prepare = || prepare_in(&admission).unwrap();
-    let first = td_alloc::with_reservation_limit(0, || {
+    let first = (|| {
         for attempts in 0..64 {
             match prepare_in(&td_alloc::Alloc::new(attempts)) {
                 Ok(fanout) => {
@@ -78,7 +78,7 @@ pub(super) fn exercise(
             }
         }
         panic!("two-account preparation never admitted");
-    });
+    })();
     assert_eq!(first.count(), 2);
     let left = receiving::publish_fanout(&admission, request, deadline(), &first).unwrap();
     assert_eq!(
@@ -142,9 +142,8 @@ pub(super) fn exercise(
     let partial = prepare();
     let mut limit = 0;
     let outcome = loop {
-        let result = td_alloc::with_reservation_limit(0, || {
-            receiving::publish_fanout(&td_alloc::Alloc::new(limit), request, deadline(), &partial)
-        });
+        let result =
+            receiving::publish_fanout(&td_alloc::Alloc::new(limit), request, deadline(), &partial);
         match result {
             Ok(outcome) => break outcome,
             Err(

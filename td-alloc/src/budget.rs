@@ -266,13 +266,11 @@ mod tests {
         let other = Budget::new(4096).unwrap();
         let child = root.child(4096).unwrap();
         let used = root.used();
-        crate::with_reservation_limit(0, || {
-            assert!(root.ptr_eq(&shared));
-            assert!(shared.ptr_eq(&root));
-            assert!(!root.ptr_eq(&other));
-            assert!(!root.ptr_eq(&child));
-            assert!(child.ptr_eq(&child.try_clone().unwrap()));
-        });
+        assert!(root.ptr_eq(&shared));
+        assert!(shared.ptr_eq(&root));
+        assert!(!root.ptr_eq(&other));
+        assert!(!root.ptr_eq(&child));
+        assert!(child.ptr_eq(&child.try_clone().unwrap()));
         assert_eq!(root.used(), used);
     }
 

@@ -260,14 +260,14 @@ fn allocation_refusal_releases_partial_index() {
     let document = td_html::document::parse("<main><p>one</p><p>two</p></main>").unwrap();
     let parent = document.budget();
     let baseline = parent.used();
-    let index = td_alloc::with_reservation_limit(0, || HtmlTree::new(&document)).unwrap();
+    let index = HtmlTree::new(&document).unwrap();
     assert_eq!(parent.used(), baseline + index.index_bytes());
     drop(index);
     for attempts in 0..=2 {
         let index = parent
             .child_with_reservation_limit(parent.limit(), attempts)
             .unwrap();
-        td_alloc::with_reservation_limit(0, || {
+        {
             let result = HtmlTree::with_budget(&document, &index);
             if attempts < 2 {
                 assert!(matches!(
@@ -278,7 +278,7 @@ fn allocation_refusal_releases_partial_index() {
                 let tree = result.unwrap();
                 assert_eq!(index.used(), Budget::metadata_bytes() + tree.index_bytes());
             }
-        });
+        };
         assert_eq!(index.used(), Budget::metadata_bytes());
         drop(index);
         assert_eq!(parent.used(), baseline);

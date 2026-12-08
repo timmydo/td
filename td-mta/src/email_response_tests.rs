@@ -318,7 +318,7 @@ fn sender_authentication_is_opt_in_and_names_every_recorded_value() {
     assert!(json["senderAuthentication"].is_null());
     assert_eq!(json.as_obj().unwrap().len(), 2);
     source.authentication = Some(full);
-    td_alloc::with_reservation_limit(0, || {
+    {
         let mut project = |n| {
             write_stored(
                 &td_alloc::Alloc::new(n),
@@ -331,7 +331,7 @@ fn sender_authentication_is_opt_in_and_names_every_recorded_value() {
         };
         assert_eq!(project(0), Err(Error::Capacity));
         assert_eq!(project(1), Ok(true));
-    });
+    }
     let json = write(&mut source).unwrap();
     assert_eq!(
         json["senderAuthentication"],
@@ -371,7 +371,9 @@ fn sender_authentication_is_opt_in_and_names_every_recorded_value() {
     // Four signatures with the longest names still fit the fixed chunks.
     source.authentication = Some(|admission| {
         let mut long = full(admission)?;
-        let name = || Some(String::from_utf8(td_alloc::filled(253, b'a').unwrap()).unwrap());
+        let name = || {
+            Some(String::from_utf8(td_alloc::filled_vec(&UNLIMITED, 253, b'a').unwrap()).unwrap())
+        };
         long.spf_domain = name();
         long.dmarc.author = name();
         long.dmarc.policy_domain = name();

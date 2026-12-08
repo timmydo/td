@@ -354,9 +354,7 @@ mod tests {
                 assert_eq!(fs::metadata(&path)?.ino(), meta.ino());
                 assert_eq!(fs::read_dir(tmp.path())?.count(), 2);
             }
-            let read = td_alloc::with_reservation_limit(0, || {
-                passwords_at(&Alloc::new(ROLES.len()), &path, owner, create)
-            })?;
+            let read = passwords_at(&Alloc::new(ROLES.len()), &path, owner, create)?;
             assert!(ROLES.iter().all(|r| generated.get(r) == read.get(r)));
         }
         assert!(

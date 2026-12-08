@@ -2573,7 +2573,7 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
         let me = fs::metadata(&path).unwrap().uid();
         // The caller's own spec serves the human and never a ledger account.
-        crate::allocation::with_reservation_limit(0, || {
+        {
             assert_eq!(
                 read_spec(&crate::allocation::Alloc::new(0), &path, me, Caller::Host)
                     .unwrap_err()
@@ -2602,7 +2602,7 @@ mod tests {
                 assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
             }
             assert!(described);
-        });
+        }
         for kind in [Kind::Sandbox, Kind::Workspace] {
             let refused =
                 read_spec(&MOUNT_ADMISSION, &path, me, Caller::Account(kind)).unwrap_err();
@@ -2626,7 +2626,7 @@ mod tests {
         // Sealed, as root's must be: one link, in a directory of its owner's
         // that no one else may write (this test's uid stands for root).
         assert!(read_spec_of(&MOUNT_ADMISSION, &path, me, true).is_ok());
-        crate::allocation::with_reservation_limit(0, || {
+        {
             let large = "ab".repeat(8193);
             fs::write(&path, &large).unwrap();
             assert_eq!(
@@ -2653,7 +2653,7 @@ mod tests {
                 io::ErrorKind::InvalidInput
             );
             fs::write(&path, "format=1\n").unwrap();
-        });
+        }
         let linked = directory.join("2");
         fs::hard_link(&path, &linked).unwrap();
         assert!(read_spec_of(&MOUNT_ADMISSION, &path, me, true).is_err());
@@ -2724,7 +2724,7 @@ mod tests {
                     source_inode: 2,
                     read_only: true,
                 }];
-                let result = crate::allocation::with_reservation_limit(0, || {
+                let result = (|| {
                     let spec = super::parse_spec(&admission, text)?;
                     sandbox_views(
                         &admission,
@@ -2733,7 +2733,7 @@ mod tests {
                         Path::new("/human"),
                         Path::new("/h"),
                     )
-                });
+                })();
                 match result {
                     Ok(views) => {
                         assert!(attempts > 0);
@@ -2841,30 +2841,28 @@ mod tests {
         let other = parse_spec("format=1\nentry=/td/store/x/bin/td-sandbox\nhome=/var/home/alice/.local/share/td-sandbox/x/home\n",
         )
         .unwrap();
-        crate::allocation::with_reservation_limit(0, || {
-            assert_eq!(
-                require_account_spec(
-                    &crate::allocation::Alloc::new(0),
-                    &other,
-                    Kind::Sandbox,
-                    98304
-                )
-                .unwrap_err()
-                .kind(),
-                io::ErrorKind::OutOfMemory
-            );
-            assert_eq!(
-                require_account_spec(
-                    &crate::allocation::Alloc::new(8),
-                    &other,
-                    Kind::Sandbox,
-                    98304
-                )
-                .unwrap_err()
-                .kind(),
-                io::ErrorKind::InvalidInput
-            );
-        });
+        assert_eq!(
+            require_account_spec(
+                &crate::allocation::Alloc::new(0),
+                &other,
+                Kind::Sandbox,
+                98304
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::OutOfMemory
+        );
+        assert_eq!(
+            require_account_spec(
+                &crate::allocation::Alloc::new(8),
+                &other,
+                Kind::Sandbox,
+                98304
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidInput
+        );
         // A workspace's spec may name directories by role, which only its
         // views can answer (`select_views`), and its own scratch tree,
         // whole and in order; a sandbox's names neither.
@@ -3386,22 +3384,20 @@ mod tests {
             } else {
                 bad.views[0].target = human.join("tree/r/subdir");
             }
-            let error = crate::allocation::with_reservation_limit(0, || {
-                admit(
-                    &crate::allocation::Alloc::new(256),
-                    bad,
-                    &base.join("spec"),
-                    (uid, uid),
-                    &[PathBuf::from("/nonexistent-td-jail-home")],
-                    Vec::new(),
-                    &["/proc"],
-                )
-            })
+            let error = admit(
+                &crate::allocation::Alloc::new(256),
+                bad,
+                &base.join("spec"),
+                (uid, uid),
+                &[PathBuf::from("/nonexistent-td-jail-home")],
+                Vec::new(),
+                &["/proc"],
+            )
             .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
             assert!(error.to_string().contains(diagnostic), "{error}");
         }
-        let plan = crate::allocation::with_reservation_limit(0, || {
+        let plan = (|| {
             for attempts in 0..256 {
                 let result = admit(
                     &crate::allocation::Alloc::new(attempts),
@@ -3421,7 +3417,7 @@ mod tests {
                 }
             }
             panic!("workspace git plan never admitted")
-        });
+        })();
         assert_eq!(plan.working_directory(), human.join("tree/r"));
         let relative = |path: &Path| path.strip_prefix(&base).unwrap().display().to_string();
         let chain: Vec<(String, String)> = plan
@@ -3979,10 +3975,7 @@ mod tests {
     #[test]
     fn a_host_build_has_no_native_abi() {
         if NATIVE_GLIBC_LIB.is_none() || NATIVE_LIBGCC.is_none() {
-            let refused = crate::allocation::with_reservation_limit(0, || {
-                native_abi(&crate::allocation::Alloc::new(8))
-            })
-            .unwrap_err();
+            let refused = native_abi(&crate::allocation::Alloc::new(8)).unwrap_err();
             assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
             assert!(refused.to_string().contains("native-glibc"), "{refused}");
         }
@@ -4058,7 +4051,7 @@ mod tests {
             );
         }
         // The shape, past the store-prefix check.
-        let links = crate::allocation::with_reservation_limit(0, || {
+        let links = (|| {
             for attempts in 0..32 {
                 match native_lib_links_in(&crate::allocation::Alloc::new(attempts), &glibc, &libgcc)
                 {
@@ -4070,7 +4063,7 @@ mod tests {
                 }
             }
             panic!("native library links never admitted")
-        });
+        })();
         let names: Vec<&str> = links.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(
             names,

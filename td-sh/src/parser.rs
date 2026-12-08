@@ -1702,12 +1702,10 @@ mod tests {
         for attempts in 0..64 {
             let policy = || ShellAllowance(Some(Arc::new(crate::allocation::Alloc::new(attempts))));
             let mut reads = 0;
-            let parsed = crate::allocation::with_reservation_limit(0, || {
-                prompt_unit(&policy(), &aliases, 11, &mut || {
-                    let text = *lines.get(reads).expect("read beyond this prompt unit");
-                    reads += 1;
-                    More::Line(text.into())
-                })
+            let parsed = prompt_unit(&policy(), &aliases, 11, &mut || {
+                let text = *lines.get(reads).expect("read beyond this prompt unit");
+                reads += 1;
+                More::Line(text.into())
             });
             match (parse_aliased_at(&policy(), &whole, &aliases, 11), parsed) {
                 (Ok(expected), Ok(actual)) => {
@@ -1780,9 +1778,7 @@ mod tests {
         let mut completed = false;
         for attempts in 0..64 {
             let allowance = ShellAllowance(Some(Arc::new(crate::allocation::Alloc::new(attempts))));
-            match crate::allocation::with_reservation_limit(0, || {
-                parse_aliased_at(&allowance, "q", &aliases, 1)
-            }) {
+            match parse_aliased_at(&allowance, "q", &aliases, 1) {
                 Ok(_) => {
                     completed = true;
                     break;
@@ -1804,14 +1800,12 @@ mod tests {
         let src = "a[$i]+=x b=([2]=y z \"$q\")";
         let mut limit = 0;
         loop {
-            match crate::allocation::with_reservation_limit(0, || {
-                parse_aliased_at(
-                    &ShellAllowance(Some(Arc::new(crate::allocation::Alloc::new(limit)))),
-                    src,
-                    &Aliases::new(),
-                    1,
-                )
-            }) {
+            match parse_aliased_at(
+                &ShellAllowance(Some(Arc::new(crate::allocation::Alloc::new(limit)))),
+                src,
+                &Aliases::new(),
+                1,
+            ) {
                 Ok(_) => break,
                 Err(e) => assert_eq!(e.text(), "out of memory", "allowance {limit}"),
             }

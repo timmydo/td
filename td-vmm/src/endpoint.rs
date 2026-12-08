@@ -112,7 +112,7 @@ mod tests {
         let longest = "a".repeat(SocketPath::MAX_LEN - prefix.len());
         let expected = format!("{prefix}{longest}");
         let over = format!("{longest}b");
-        td_alloc::with_reservation_limit(0, || -> io::Result<()> {
+        (|| -> io::Result<()> {
             let endpoint = Endpoint::new(longest.as_ref(), Some(&pinned))?;
             assert_eq!(endpoint.bind_path()?, Path::new(&expected));
             assert_eq!(
@@ -122,7 +122,7 @@ mod tests {
                 Some(io::ErrorKind::InvalidInput)
             );
             Ok(())
-        })?;
+        })()?;
         let sock = Endpoint::new("keyboard".as_ref(), Some(&pinned))?;
         let _bound = UnixDatagram::bind(sock.bind_path()?)?;
         assert!(moved.join("keyboard").exists());

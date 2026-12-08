@@ -48,13 +48,11 @@ fn worker_rows_share_the_callers_allowance() {
     let expected = encode(1, &count).unwrap();
     let attempts = count.0.load(Ordering::Relaxed);
     assert!(attempts > 1);
-    td_alloc::with_reservation_limit(0, || {
-        assert!(matches!(
-            encode(2, &Alloc::new(attempts - 1)),
-            Err(td_photo::av1::Error::Allocation)
-        ));
-        assert_eq!(encode(2, &Alloc::new(attempts)).unwrap(), expected);
-    });
+    assert!(matches!(
+        encode(2, &Alloc::new(attempts - 1)),
+        Err(td_photo::av1::Error::Allocation)
+    ));
+    assert_eq!(encode(2, &Alloc::new(attempts)).unwrap(), expected);
 
     let mut encoder = Encoder::new(&IMAGE_RESERVATIONS, 8, 64, 50, 1).unwrap();
     assert!(matches!(

@@ -974,15 +974,13 @@ mod tests {
         let address = output.as_ptr();
         let mut frame = [0; FRAME_BYTES];
         let frame_address = frame.as_ptr();
-        crate::allocation::with_reservation_limit(0, || {
-            let written = interpret(&request, output).unwrap();
-            assert!(
-                matches!(&written, Written::Listed { rows, total: 1, .. } if rows.as_ptr() == address && rows == "ro\tsrc\n")
-            );
-            let bytes = page(&request, &written, &mut frame);
-            assert_eq!(bytes.as_ptr(), frame_address);
-            assert_eq!(&bytes[11..], b"\x00\x00\x03src");
-        });
+        let written = interpret(&request, output).unwrap();
+        assert!(
+            matches!(&written, Written::Listed { rows, total: 1, .. } if rows.as_ptr() == address && rows == "ro\tsrc\n")
+        );
+        let bytes = page(&request, &written, &mut frame);
+        assert_eq!(bytes.as_ptr(), frame_address);
+        assert_eq!(&bytes[11..], b"\x00\x00\x03src");
     }
 
     #[test]
@@ -996,10 +994,7 @@ mod tests {
         let two = "ro\tMy Pictures\nrw\tDownloads\n";
         let output = format!("TD-GRANTS\t2\n{two}");
         assert_eq!(
-            crate::allocation::with_reservation_limit(0, || answered(
-                &list(0),
-                ran(true, &output, "")
-            )),
+            answered(&list(0), ran(true, &output, "")),
             [
                 &head(2, two)[..],
                 b"\x00\x00\x0bMy Pictures\x01\x00\x09Downloads"
@@ -1145,7 +1140,7 @@ mod tests {
     /// bound is refused, and each is reaped.
     #[test]
     fn a_writer_is_read_whole_within_its_bounds() {
-        let ran = crate::allocation::with_reservation_limit(0, || {
+        let ran = {
             for attempts in 0..2 {
                 assert!(run(
                     &crate::allocation::Alloc::new(attempts),
@@ -1159,16 +1154,14 @@ mod tests {
                 &crate::allocation::Alloc::new(2),
                 fixture("writer_answer_fixture"),
             )
-        })
+        }
         .unwrap();
         assert_eq!(ran.code, Some(0));
         assert!(ran.output.ends_with(b"TD-GRANT-ADDED\n"));
-        let ran = crate::allocation::with_reservation_limit(0, || {
-            run(
-                &crate::allocation::Alloc::new(2),
-                fixture("writer_refusal_fixture"),
-            )
-        })
+        let ran = run(
+            &crate::allocation::Alloc::new(2),
+            fixture("writer_refusal_fixture"),
+        )
         .unwrap();
         assert_eq!(ran.said.capacity(), stderr_tail::TAIL_BYTES);
         assert_eq!(ran.code, Some(1));

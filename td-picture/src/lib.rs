@@ -1554,19 +1554,13 @@ mod tests {
                 let term = td_alloc::Budget::with_reservation_limit(512 * MIB, after).unwrap();
                 let base = term.used();
                 let result = if inline {
-                    td_alloc::with_reservation_limit(0, || {
-                        decode_inline(format, bytes, &term, LIMITS)
-                    })
-                    .map(|(kept, _)| {
+                    decode_inline(format, bytes, &term, LIMITS).map(|(kept, _)| {
                         assert_eq!(*kept, expected);
                         assert!(kept.budget().ptr_eq(&term));
                         assert_eq!(term.used() - base, kept.bgra.capacity());
                     })
                 } else {
-                    td_alloc::with_reservation_limit(0, || {
-                        decode_with_budget(format, bytes, &term, LIMITS)
-                    })
-                    .map(|kept| {
+                    decode_with_budget(format, bytes, &term, LIMITS).map(|kept| {
                         assert_eq!(
                             kept.fit(&UNLIMITED, kept.width(), kept.height()).as_ref(),
                             Some(&expected)
@@ -2186,7 +2180,7 @@ mod tests {
     fn an_svg_of_a_zero_side_is_painted_empty() {
         for attempts in 0..=1 {
             let term = td_alloc::Budget::with_reservation_limit(4096, attempts).unwrap();
-            td_alloc::with_reservation_limit(0, || match empty(&term) {
+            match empty(&term) {
                 Ok(image) => {
                     assert_eq!(attempts, 1);
                     assert_eq!(image.bgra, [0; 4]);
@@ -2195,7 +2189,7 @@ mod tests {
                     assert_eq!(attempts, 0);
                     assert!(matches!(error, Error::Resources));
                 }
-            });
+            };
             assert_eq!(term.used(), td_alloc::Budget::metadata_bytes());
         }
         for (root, natural) in [

@@ -921,32 +921,30 @@ mod tests {
         };
         let mut bytes = Vec::new();
         let deadline = Instant::now() + wire::TIMEOUT;
-        crate::allocation::with_reservation_limit(0, || {
-            assert!(read_text(
-                &crate::allocation::Alloc::new(0),
-                &fixture.runtime,
-                revision,
-                deadline,
-                false,
-                &mut bytes
-            )
-            .is_err());
-            let admission = crate::allocation::Alloc::new(1);
-            for _ in 0..3 {
-                assert_eq!(
-                    read_text(
-                        &admission,
-                        &fixture.runtime,
-                        revision,
-                        deadline,
-                        false,
-                        &mut bytes
-                    )
-                    .unwrap(),
-                    "selection"
-                );
-            }
-        });
+        assert!(read_text(
+            &crate::allocation::Alloc::new(0),
+            &fixture.runtime,
+            revision,
+            deadline,
+            false,
+            &mut bytes
+        )
+        .is_err());
+        let admission = crate::allocation::Alloc::new(1);
+        for _ in 0..3 {
+            assert_eq!(
+                read_text(
+                    &admission,
+                    &fixture.runtime,
+                    revision,
+                    deadline,
+                    false,
+                    &mut bytes
+                )
+                .unwrap(),
+                "selection"
+            );
+        }
     }
 
     #[test]
@@ -1017,15 +1015,13 @@ mod tests {
             .set_selection(1, Some(source.clone()))
             .unwrap();
         let revision = f.runtime.lock().unwrap().vm_snapshot().unwrap();
-        crate::allocation::with_reservation_limit(0, || {
-            assert!(read_selection(
-                &crate::allocation::Alloc::new(0),
-                &f.runtime,
-                revision,
-                Instant::now() + wire::TIMEOUT
-            )
-            .is_err());
-        });
+        assert!(read_selection(
+            &crate::allocation::Alloc::new(0),
+            &f.runtime,
+            revision,
+            Instant::now() + wire::TIMEOUT
+        )
+        .is_err());
         assert!(matches!(
             receiver.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Empty)

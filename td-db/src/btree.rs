@@ -1759,58 +1759,62 @@ mod tests {
     #[test]
     fn request_paths_do_not_allocate() {
         let blocks = 800;
-        let s = storage(blocks);
-        let cache = Cache::small(&s, 48).unwrap();
-        let mut free = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
+        let bytes = blocks * BLOCK64;
+        let s = SimStorage::with_admission(bytes, bytes, 11, td_alloc::Alloc::new(7)).unwrap();
+        let memory = crate::cache::tests::setup_budget();
+        let cache = Cache::with_frames(&memory, &s, 48).unwrap();
+        let mut free = FreeSet::new(&memory, blocks, GRID).unwrap();
         let mut w = Writer::new(&cache, 1).unwrap();
         let mut root = Root::EMPTY;
-        td_alloc::with_reservation_limit(0, || {
-            for group in 1..=30u64 {
-                w.begin(&mut free, group).unwrap();
-                for i in 0..20u64 {
-                    let k = (i * 31 + group * 7).wrapping_mul(0x9e37).to_be_bytes();
-                    root = w.put(&mut free, root, &k, &[3; 150]).unwrap();
-                    if i % 3 == 0 {
-                        root = w.delete(&mut free, root, &k).unwrap().0;
-                    }
-                    w.get(root, &k, |v| v.len()).unwrap();
+        crate::cache::tests::exhaust_setup(&memory);
+        let held = memory.used();
+        assert!(matches!(Writer::new(&cache, 1), Err(Error::Alloc)));
+        for group in 1..=30u64 {
+            w.begin(&mut free, group).unwrap();
+            for i in 0..20u64 {
+                let k = (i * 31 + group * 7).wrapping_mul(0x9e37).to_be_bytes();
+                root = w.put(&mut free, root, &k, &[3; 150]).unwrap();
+                if i % 3 == 0 {
+                    root = w.delete(&mut free, root, &k).unwrap().0;
                 }
-                root = seal(&mut w, &mut free, root);
-                cache.flush_dirty().unwrap();
-                free.reclaim(group, 0, u64::MAX);
+                w.get(root, &k, |v| v.len()).unwrap();
             }
+            root = seal(&mut w, &mut free, root);
             cache.flush_dirty().unwrap();
-            let mut c = Cursor::new(root, Direction::Reverse, Start::Edge).unwrap();
-            let mut rows = 0;
-            loop {
-                let mut budget = Budget { rows: 7, pages: 3 };
-                let step = c
-                    .next(&cache, &mut budget, |_, _| {
-                        rows += 1;
-                        true
-                    })
-                    .unwrap();
-                if step == Step::Done {
-                    break;
-                }
+            free.reclaim(group, 0, u64::MAX);
+        }
+        cache.flush_dirty().unwrap();
+        let mut c = Cursor::new(root, Direction::Reverse, Start::Edge).unwrap();
+        let mut rows = 0;
+        loop {
+            let mut budget = Budget { rows: 7, pages: 3 };
+            let step = c
+                .next(&cache, &mut budget, |_, _| {
+                    rows += 1;
+                    true
+                })
+                .unwrap();
+            if step == Step::Done {
+                break;
             }
-            assert!(rows > 100);
-            get(&cache, root, &[0; 8], |v| v.len()).unwrap();
-            // A failed group and its discard allocate nothing either.
-            w.begin(&mut free, 31).unwrap();
-            root = w.put(&mut free, root, b"kept?", &[1; 100]).unwrap();
-            w.fail_at(2);
-            let mut failed = false;
-            for i in 0..50u64 {
-                if w.put(&mut free, root, &i.to_be_bytes(), &[2; 900]).is_err() {
-                    failed = true;
-                    break;
-                }
+        }
+        assert!(rows > 100);
+        get(&cache, root, &[0; 8], |v| v.len()).unwrap();
+        // A failed group and its discard allocate nothing either.
+        w.begin(&mut free, 31).unwrap();
+        root = w.put(&mut free, root, b"kept?", &[1; 100]).unwrap();
+        w.fail_at(2);
+        let mut failed = false;
+        for i in 0..50u64 {
+            if w.put(&mut free, root, &i.to_be_bytes(), &[2; 900]).is_err() {
+                failed = true;
+                break;
             }
-            assert!(failed && w.must_discard());
-            w.discard_group(&mut free).unwrap();
-            assert_eq!(cache.unsealed(), 0);
-        });
+        }
+        assert!(failed && w.must_discard());
+        w.discard_group(&mut free).unwrap();
+        assert_eq!(cache.unsealed(), 0);
+        assert_eq!(memory.used(), held);
     }
 
     /// A tree of 2,000 rows written through a large cache and flushed.

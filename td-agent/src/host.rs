@@ -1380,18 +1380,16 @@ mod tests {
 
     #[test]
     fn launch_log_preserves_the_reason_when_growth_is_denied() {
-        td_alloc::with_reservation_limit(0, || {
-            let reason = "connection closed";
-            let full = format!("{reason}; root's launch log: {}", crate::intake::LOG);
-            assert_eq!(
-                with_root_log(&td_alloc::Alloc::new(0), reason.into()),
-                reason
-            );
-            assert_eq!(with_root_log(&td_alloc::Alloc::new(1), reason.into()), full);
-            let mut spare = String::with_capacity(full.len());
-            spare.push_str(reason);
-            assert_eq!(with_root_log(&td_alloc::Alloc::new(0), spare), full);
-        });
+        let reason = "connection closed";
+        let full = format!("{reason}; root's launch log: {}", crate::intake::LOG);
+        assert_eq!(
+            with_root_log(&td_alloc::Alloc::new(0), reason.into()),
+            reason
+        );
+        assert_eq!(with_root_log(&td_alloc::Alloc::new(1), reason.into()), full);
+        let mut spare = String::with_capacity(full.len());
+        spare.push_str(reason);
+        assert_eq!(with_root_log(&td_alloc::Alloc::new(0), spare), full);
     }
 
     /// Every link frame crosses whole, each in its direction, a link's

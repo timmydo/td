@@ -5928,67 +5928,65 @@ mod tests {
             format!("{full}\n")
         );
         let grant = Request::parse("grant application firefox ro My Pictures").unwrap();
-        crate::allocation::with_reservation_limit(0, || {
-            for limit in 0..2 {
-                assert!(grant
-                    .grant_request_in(&crate::allocation::Alloc::new(limit))
-                    .is_err());
-            }
-            let owned = grant
-                .grant_request_in(&crate::allocation::Alloc::new(2))
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                (owned.name.as_str(), owned.path.as_str()),
-                ("firefox", "My Pictures")
-            );
-            let policy = crate::allocation::Alloc::new(0);
-            assert_eq!(Request::parse_in(&policy, "layout extra").unwrap_err(), "");
-            assert_eq!(
-                Request::parse_in(&crate::allocation::Alloc::new(1), "layout extra").unwrap_err(),
-                "'layout' takes no argument 'extra'"
-            );
-            assert_eq!(
-                decode_grant_answer_in(
-                    &crate::allocation::Alloc::new(1),
-                    b"ok\nro\tPictures\r\n".to_vec(),
-                    GrantKind::Application,
-                    GrantVerb::List
-                )
-                .unwrap(),
-                "ro\tPictures?\n"
-            );
-            let listing = "ok\nro\tMy\u{202e} Pictures\r\n";
-            assert_eq!(
-                decode_grant_answer_in(
-                    &policy,
-                    listing.as_bytes().to_vec(),
-                    GrantKind::Application,
-                    GrantVerb::List
-                ),
-                Err(ControlFailure::OutOfMemory)
-            );
-            assert_eq!(
-                decode_grant_answer_in(
-                    &crate::allocation::Alloc::new(1),
-                    listing.as_bytes().to_vec(),
-                    GrantKind::Application,
-                    GrantVerb::List
-                )
-                .unwrap(),
-                "ro\tMy? Pictures?\n"
-            );
-            assert_eq!(
-                decode_grant_answer_in(
-                    &policy,
-                    b"ok\nrevoked\n".to_vec(),
-                    GrantKind::Sandbox,
-                    GrantVerb::Revoke
-                )
-                .unwrap(),
-                "revoked\n"
-            );
-        });
+        for limit in 0..2 {
+            assert!(grant
+                .grant_request_in(&crate::allocation::Alloc::new(limit))
+                .is_err());
+        }
+        let owned = grant
+            .grant_request_in(&crate::allocation::Alloc::new(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (owned.name.as_str(), owned.path.as_str()),
+            ("firefox", "My Pictures")
+        );
+        let policy = crate::allocation::Alloc::new(0);
+        assert_eq!(Request::parse_in(&policy, "layout extra").unwrap_err(), "");
+        assert_eq!(
+            Request::parse_in(&crate::allocation::Alloc::new(1), "layout extra").unwrap_err(),
+            "'layout' takes no argument 'extra'"
+        );
+        assert_eq!(
+            decode_grant_answer_in(
+                &crate::allocation::Alloc::new(1),
+                b"ok\nro\tPictures\r\n".to_vec(),
+                GrantKind::Application,
+                GrantVerb::List
+            )
+            .unwrap(),
+            "ro\tPictures?\n"
+        );
+        let listing = "ok\nro\tMy\u{202e} Pictures\r\n";
+        assert_eq!(
+            decode_grant_answer_in(
+                &policy,
+                listing.as_bytes().to_vec(),
+                GrantKind::Application,
+                GrantVerb::List
+            ),
+            Err(ControlFailure::OutOfMemory)
+        );
+        assert_eq!(
+            decode_grant_answer_in(
+                &crate::allocation::Alloc::new(1),
+                listing.as_bytes().to_vec(),
+                GrantKind::Application,
+                GrantVerb::List
+            )
+            .unwrap(),
+            "ro\tMy? Pictures?\n"
+        );
+        assert_eq!(
+            decode_grant_answer_in(
+                &policy,
+                b"ok\nrevoked\n".to_vec(),
+                GrantKind::Sandbox,
+                GrantVerb::Revoke
+            )
+            .unwrap(),
+            "revoked\n"
+        );
     }
 
     /// A grant names the application or sandbox kind, its name, the
@@ -5997,11 +5995,9 @@ mod tests {
     /// bound is refused here.
     #[test]
     fn grant_requests_parse_whole_and_refuse_other_kinds() {
-        let wire = crate::allocation::with_reservation_limit(0, || {
-            Request::parse("network sandbox default host")
-                .unwrap()
-                .render()
-        });
+        let wire = Request::parse("network sandbox default host")
+            .unwrap()
+            .render();
         assert_eq!(wire, "network sandbox default host");
         let parsed = Request::parse("grant application firefox ro My Pictures/2026").unwrap();
         let Request::Grant {

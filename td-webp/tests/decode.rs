@@ -111,21 +111,19 @@ fn lossy_alpha_matches_libwebp() {
 }
 
 fn check_reservations(bytes: &[u8], expected: &td_webp::Rgba8) {
-    td_alloc::with_reservation_limit(0, || {
-        let mut admitted = false;
-        for attempts in 0..512 {
-            match td_webp::decode(&td_alloc::Alloc::new(attempts), bytes) {
-                Err(error) => assert_eq!(error, td_webp::Error::Allocation),
-                Ok(image) => {
-                    assert!(attempts > 0);
-                    assert_eq!(&image, expected);
-                    admitted = true;
-                    break;
-                }
+    let mut admitted = false;
+    for attempts in 0..512 {
+        match td_webp::decode(&td_alloc::Alloc::new(attempts), bytes) {
+            Err(error) => assert_eq!(error, td_webp::Error::Allocation),
+            Ok(image) => {
+                assert!(attempts > 0);
+                assert_eq!(&image, expected);
+                admitted = true;
+                break;
             }
         }
-        assert!(admitted, "WebP did not decode within the reservation sweep");
-    });
+    }
+    assert!(admitted, "WebP did not decode within the reservation sweep");
 }
 
 #[test]

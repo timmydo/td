@@ -2366,7 +2366,7 @@ fn a_window_given_prose_faces_draws_prose_glyphs_through_them() {
 
 #[test]
 fn owned_clipboard_lifetime_survives_cancel_and_releases_on_delivery_or_withdrawal() {
-    use td_alloc::{with_reservation_limit, Budget};
+    use td_alloc::Budget;
     use td_ui::clipboard::OwnedText;
     for withdraw in [false, true] {
         let root = Budget::new(4 * MAX_BYTES).unwrap();
@@ -2378,13 +2378,13 @@ fn owned_clipboard_lifetime_survives_cancel_and_releases_on_delivery_or_withdraw
         let (mut w, peer, keyboard, _, _) = clipboard_fixture(&mut handler);
         focus_with_map(&mut w, &peer, keyboard);
         drain(&peer);
-        with_reservation_limit(0, || press(&mut w, keyboard, 12, 30));
+        press(&mut w, keyboard, 12, 30);
         assert_eq!(w.handler().outcomes, [Ok(())]);
         assert_eq!(root.used(), held);
         let (requests, _) = drain(&peer);
         let source = Cursor::new(&requests[0].payload).u32().unwrap();
         let (mut reader, writer) = endpoint();
-        with_reservation_limit(0, || send_right(&mut w, &peer, source, UTF8, &writer));
+        send_right(&mut w, &peer, source, UTF8, &writer);
         drop(writer);
         // Source cancellation drops the board owner; a queued send retains it.
         w.event(message(source, 2, &[])).unwrap();

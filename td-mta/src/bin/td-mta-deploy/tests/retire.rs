@@ -165,16 +165,14 @@ fn retirement_records_every_removed_directory_under_finite_admission() -> R<()> 
         }
         let mut record = td_json::parse(r#"{"status":"preflight","events":[]}"#).unwrap();
         fs::write(&receipt, record.to_string()).unwrap();
-        let result = td_alloc::with_reservation_limit(0, || {
-            retire_paths(
-                &td_alloc::Alloc::new(limit),
-                &receipt,
-                &mut record,
-                &paths,
-                &tree,
-                &switch,
-            )
-        });
+        let result = retire_paths(
+            &td_alloc::Alloc::new(limit),
+            &receipt,
+            &mut record,
+            &paths,
+            &tree,
+            &switch,
+        );
         let disk = td_json::parse(&fs::read_to_string(&receipt).unwrap()).unwrap();
         let gone = paths.iter().take_while(|p| !p.exists()).count();
         assert_eq!(switch.exists(), tree.exists(), "{limit}");

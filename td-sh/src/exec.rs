@@ -3242,11 +3242,11 @@ mod tests {
             sh.allowance = super::ShellAllowance(Some(std::sync::Arc::new(
                 crate::allocation::Alloc::new(limit),
             )));
-            let r = crate::allocation::with_reservation_limit(0, || {
+            let r = (|| {
                 super::store_compound(&mut sh, "a", false, items())?;
                 super::store_compound(&mut sh, "a", true, vec![(None, "w".to_string())])?;
                 sh.set_element("b", 3, "e".to_string())
-            });
+            })();
             match r {
                 Ok(()) => break sh,
                 Err(sig) => assert!(matches!(sig, super::Sig::Allocation), "allowance {limit}"),

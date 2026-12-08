@@ -462,20 +462,18 @@ fn td_mtas_store_gains_a_column_and_a_statement() {
     let mut c = vec![0; new.columns().len()];
     let mut k = vec![0; new.checks().len()];
     let mut f = vec![0; new.foreign_keys().len()];
-    let r = td_alloc::with_reservation_limit(0, || {
-        classify(
-            &old,
-            &since,
-            &new,
-            Map {
-                tables: &mut t,
-                indexes: &mut i,
-                columns: &mut c,
-                checks: &mut k,
-                foreign: &mut f,
-            },
-        )
-    })
+    let r = classify(
+        &old,
+        &since,
+        &new,
+        Map {
+            tables: &mut t,
+            indexes: &mut i,
+            columns: &mut c,
+            checks: &mut k,
+            foreign: &mut f,
+        },
+    )
     .unwrap();
     assert_eq!(
         r,

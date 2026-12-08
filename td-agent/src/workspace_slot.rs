@@ -605,28 +605,26 @@ mod tests {
         let claim_path = pool.join("agent-960");
         let receipt = pool.join("ready-agent-960");
         td_fs::replace(&claim_path, owner.as_os_str().as_bytes(), 0o600)?;
-        td_alloc::with_reservation_limit(0, || -> io::Result<()> {
-            let name = acquire(&td_alloc::Alloc::new(16), &pool, owner, &service)?;
-            assert_eq!(name, "agent-960");
-            initialize(&td_alloc::Alloc::new(24), &pool, owner, &name, &service)?;
-            service.deleted.borrow_mut().clear();
-            for attempts in 0..24 {
-                match release(&td_alloc::Alloc::new(attempts), &pool, owner, &service) {
-                    Ok(()) => {
-                        assert_eq!(*service.deleted.borrow(), ["agent-960"]);
-                        assert!(!receipt.exists() && !claim_path.exists());
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        assert_eq!(e.kind(), io::ErrorKind::OutOfMemory);
-                        assert!(service.deleted.borrow().is_empty());
-                        assert_eq!(claim(&claim_path, owner)?, Some(true));
-                        assert_eq!(claim(&receipt, owner)?, Some(true));
-                    }
+        let name = acquire(&td_alloc::Alloc::new(16), &pool, owner, &service)?;
+        assert_eq!(name, "agent-960");
+        initialize(&td_alloc::Alloc::new(24), &pool, owner, &name, &service)?;
+        service.deleted.borrow_mut().clear();
+        for attempts in 0..24 {
+            match release(&td_alloc::Alloc::new(attempts), &pool, owner, &service) {
+                Ok(()) => {
+                    assert_eq!(*service.deleted.borrow(), ["agent-960"]);
+                    assert!(!receipt.exists() && !claim_path.exists());
+                    return Ok(());
+                }
+                Err(e) => {
+                    assert_eq!(e.kind(), io::ErrorKind::OutOfMemory);
+                    assert!(service.deleted.borrow().is_empty());
+                    assert_eq!(claim(&claim_path, owner)?, Some(true));
+                    assert_eq!(claim(&receipt, owner)?, Some(true));
                 }
             }
-            Err(io::Error::other("release never admitted"))
-        })
+        }
+        Err(io::Error::other("release never admitted"))
     }
 
     #[test]
@@ -635,40 +633,38 @@ mod tests {
         let pool = dir.join("pool");
         let owner = Path::new("/state/conversations/new");
         let service = Fake::default();
-        td_alloc::with_reservation_limit(0, || -> io::Result<()> {
-            service.fail.set(true);
-            let claim_path = pool.join("agent-1");
-            for attempts in 0..32 {
-                match acquire(&td_alloc::Alloc::new(attempts), &pool, owner, &service) {
-                    Err(e) if e.kind() == io::ErrorKind::OutOfMemory => {
-                        assert!(!claim_path.exists());
-                        assert!(service.held.borrow().is_empty());
-                    }
-                    Err(e) => {
-                        assert_eq!(e.to_string(), "root unavailable");
-                        assert_eq!(claim(&claim_path, owner)?, Some(true));
-                        break;
-                    }
-                    Ok(_) => return Err(io::Error::other("accepted refused creation")),
+        service.fail.set(true);
+        let claim_path = pool.join("agent-1");
+        for attempts in 0..32 {
+            match acquire(&td_alloc::Alloc::new(attempts), &pool, owner, &service) {
+                Err(e) if e.kind() == io::ErrorKind::OutOfMemory => {
+                    assert!(!claim_path.exists());
+                    assert!(service.held.borrow().is_empty());
                 }
-            }
-            assert_eq!(claim(&claim_path, owner)?, Some(true));
-            service.fail.set(false);
-            let name = acquire(&td_alloc::Alloc::new(16), &pool, owner, &service)?;
-            assert_eq!(name, "agent-1");
-            assert_eq!(*service.held.borrow(), ["agent-1"]);
-            for attempts in 0..64 {
-                match review_in(&td_alloc::Alloc::new(attempts), &dir, &service, []) {
-                    Ok((root, _lock, name)) => {
-                        assert_eq!(name, "review-1");
-                        assert!(root.is_dir());
-                        return Ok(());
-                    }
-                    Err(e) => assert_eq!(e.kind(), io::ErrorKind::OutOfMemory),
+                Err(e) => {
+                    assert_eq!(e.to_string(), "root unavailable");
+                    assert_eq!(claim(&claim_path, owner)?, Some(true));
+                    break;
                 }
+                Ok(_) => return Err(io::Error::other("accepted refused creation")),
             }
-            Err(io::Error::other("review slot never admitted"))
-        })
+        }
+        assert_eq!(claim(&claim_path, owner)?, Some(true));
+        service.fail.set(false);
+        let name = acquire(&td_alloc::Alloc::new(16), &pool, owner, &service)?;
+        assert_eq!(name, "agent-1");
+        assert_eq!(*service.held.borrow(), ["agent-1"]);
+        for attempts in 0..64 {
+            match review_in(&td_alloc::Alloc::new(attempts), &dir, &service, []) {
+                Ok((root, _lock, name)) => {
+                    assert_eq!(name, "review-1");
+                    assert!(root.is_dir());
+                    return Ok(());
+                }
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::OutOfMemory),
+            }
+        }
+        Err(io::Error::other("review slot never admitted"))
     }
 
     #[test]

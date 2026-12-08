@@ -402,7 +402,7 @@ mod tests {
         let url = Url::parse("https://example.org/a.css").unwrap();
         let fixture = Budget::with_reservation_limit(1 << 20, usize::MAX).unwrap();
         let slots = Slots::new(&fixture).unwrap();
-        for (attempts, ambient, name) in [(2, 0, Some("td-web sheet")), (1, usize::MAX, None)] {
+        for (attempts, name) in [(2, Some("td-web sheet")), (1, None)] {
             // Copying the request URL spends the first root reservation.
             let root = Budget::with_reservation_limit(1 << 20, attempts).unwrap();
             let mailbox = BudgetShared::new(&fixture, mailbox()).unwrap();
@@ -417,9 +417,7 @@ mod tests {
                 mailbox: mailbox.try_clone().unwrap(),
             };
             let worker = fetch::tests::observe_worker(200, |fetcher| {
-                td_alloc::with_reservation_limit(ambient, || {
-                    spawn(fetcher, asked, slots.take().unwrap()).unwrap();
-                });
+                spawn(fetcher, asked, slots.take().unwrap()).unwrap();
             });
             assert_eq!(worker.name(), name);
             assert_eq!(slots.out(), 1, "the sheet answer holds its slot");

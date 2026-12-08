@@ -119,12 +119,7 @@ fn include_redirect_and_macros_keep_original_identity_including_null_sender() {
         })
     });
     assert_eq!(
-        td_alloc::with_reservation_limit(0, || evaluate(
-            &mut dns,
-            peer,
-            "mx.test",
-            "strong-bad@sender.test"
-        )),
+        evaluate(&mut dns, peer, "mx.test", "strong-bad@sender.test"),
         Outcome::Pass
     );
     assert_eq!(
@@ -188,15 +183,13 @@ fn family_specific_address_mx_and_ptr_use_validated_names() {
         })
     });
     for (limit, expected) in [(0, Outcome::Temperror), (1, Outcome::Pass)] {
-        let outcome = td_alloc::with_reservation_limit(0, || {
-            super::evaluate(
-                &td_alloc::Alloc::new(limit),
-                &mut dns,
-                peer,
-                "hello.test",
-                "a@example.test",
-            )
-        });
+        let outcome = super::evaluate(
+            &td_alloc::Alloc::new(limit),
+            &mut dns,
+            peer,
+            "hello.test",
+            "a@example.test",
+        );
         assert_eq!(outcome, expected);
     }
     assert_eq!(ptr_calls, 2);

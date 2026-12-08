@@ -235,16 +235,14 @@ mod tests {
         let object = lib.join("server.so");
         fs::write(&object, header)?;
         fs::write(debug.join("server.so"), header)?;
-        td_alloc::with_reservation_limit(0, || -> R<()> {
-            let mut out = Vec::new();
-            assert!(
-                shared_objects(&td_alloc::Alloc::new(0), dir.path(), &debug, &mut out)
-                    .is_err_and(|e| e.is::<td_alloc::Error>())
-            );
-            assert!(out.is_empty());
-            shared_objects(&td_alloc::Alloc::new(1), dir.path(), &debug, &mut out)?;
-            assert_eq!(out, [object]);
-            Ok(())
-        })
+        let mut out = Vec::new();
+        assert!(
+            shared_objects(&td_alloc::Alloc::new(0), dir.path(), &debug, &mut out)
+                .is_err_and(|e| e.is::<td_alloc::Error>())
+        );
+        assert!(out.is_empty());
+        shared_objects(&td_alloc::Alloc::new(1), dir.path(), &debug, &mut out)?;
+        assert_eq!(out, [object]);
+        Ok(())
     }
 }

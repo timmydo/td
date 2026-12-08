@@ -562,16 +562,12 @@ mod tests {
         }
         let root = Budget::with_reservation_limit(1 << 20, 2).unwrap();
         let baseline = root.used();
-        let worker =
-            td_alloc::with_reservation_limit(0, || start(&root, |x: u8, _: &Budget| x)).unwrap();
+        let worker = start(&root, |x: u8, _: &Budget| x).unwrap();
         let idle = root.used();
         let blocker = root.charge(root.limit() - root.used()).unwrap();
         for n in 0..100 {
-            let ticket = td_alloc::with_reservation_limit(0, || worker.submit(n)).unwrap();
-            assert_eq!(
-                td_alloc::with_reservation_limit(0, || ticket.wait()),
-                Some(n)
-            );
+            let ticket = worker.submit(n).unwrap();
+            assert_eq!(ticket.wait(), Some(n));
         }
         drop(blocker);
         assert_eq!(root.used(), idle);

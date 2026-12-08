@@ -409,7 +409,7 @@ mod tests {
         });
         let once = td_alloc::Alloc::new(1);
         let mut storage = Vec::new();
-        td_alloc::with_reservation_limit(0, || -> io::Result<()> {
+        (|| -> io::Result<()> {
             let Answer::Ok(rest) = root.ask_into(&once, "x\n", &mut storage)? else {
                 return Err(amiss());
             };
@@ -425,7 +425,7 @@ mod tests {
             );
             assert_eq!(root.ask_into(&once, "x\n", &mut storage)?, Answer::Ok(""));
             Ok(())
-        })?;
+        })()?;
         server
             .join()
             .map_err(|_| io::Error::other("query server panicked"))?
@@ -476,7 +476,7 @@ mod tests {
             .err()
             .ok_or_else(|| io::Error::other("accepted refusal"))?;
         assert_eq!(refused.to_string(), "bad plan");
-        td_alloc::with_reservation_limit(0, || -> io::Result<()> {
+        (|| -> io::Result<()> {
             let zero = td_alloc::Alloc::new(0);
             let full = root
                 .launch(&td_alloc::Alloc::new(1), "x\n")
@@ -499,7 +499,7 @@ mod tests {
             root.launch(&zero, "x\n")?.read_exact(&mut first)?;
             assert_eq!(first, *b"A");
             Ok(())
-        })?;
+        })()?;
         server
             .join()
             .map_err(|_| io::Error::other("server panicked"))??;

@@ -367,45 +367,43 @@ mod tests {
         let mut layout = crate::sandbox_layout::Layout::default();
         layout.row_in(&UNLIMITED, "src\t/work")?;
         let encode = |a: &td_alloc::Alloc| run(a, "tools", None, false, "dumb", &args, false);
-        td_alloc::with_reservation_limit(0, || -> io::Result<()> {
-            let zero = td_alloc::Alloc::new(0);
-            assert_eq!(
-                encode(&zero).err().map(|e| e.kind()),
-                Some(io::ErrorKind::OutOfMemory)
-            );
-            let line = encode(&td_alloc::Alloc::new(1))?;
-            let original = line.as_ptr();
-            let plain = launch_request(&zero, line, &Default::default(), false)?;
-            assert_eq!(plain.as_ptr(), original);
-            let expected = "mounts 1\nsrc\t/work\nkvm run tools native pipes dumb xcebb20780a x\n";
-            let one = td_alloc::Alloc::new(1);
-            assert_eq!(
-                encode(&one)
-                    .and_then(|line| launch_request(&one, line, &layout, true))
-                    .err()
-                    .map(|e| e.kind()),
-                Some(io::ErrorKind::OutOfMemory)
-            );
-            let two = td_alloc::Alloc::new(2);
-            assert_eq!(
-                launch_request(&two, encode(&two)?, &layout, true)?,
-                expected
-            );
-            let mut prior = String::from("prefix");
-            assert!(layout.encode_into(&zero, "mount=", &mut prior).is_err());
-            assert_eq!(prior, "prefix");
-            assert!(start(&zero, "tools", None, "dumb", false).is_err());
-            assert_eq!(
-                start(&td_alloc::Alloc::new(1), "tools", None, "dumb", false)?,
-                "start tools native dumb\n"
-            );
-            let limit = "x".repeat(MAX_REQUEST + 1 - "start tools native \n".len());
-            let error = start(&zero, "tools", None, &limit, false)
+        let zero = td_alloc::Alloc::new(0);
+        assert_eq!(
+            encode(&zero).err().map(|e| e.kind()),
+            Some(io::ErrorKind::OutOfMemory)
+        );
+        let line = encode(&td_alloc::Alloc::new(1))?;
+        let original = line.as_ptr();
+        let plain = launch_request(&zero, line, &Default::default(), false)?;
+        assert_eq!(plain.as_ptr(), original);
+        let expected = "mounts 1\nsrc\t/work\nkvm run tools native pipes dumb xcebb20780a x\n";
+        let one = td_alloc::Alloc::new(1);
+        assert_eq!(
+            encode(&one)
+                .and_then(|line| launch_request(&one, line, &layout, true))
                 .err()
-                .ok_or_else(|| io::Error::other("accepted oversized shell line"))?;
-            assert!(error.to_string().contains("too long"));
-            Ok(())
-        })
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::OutOfMemory)
+        );
+        let two = td_alloc::Alloc::new(2);
+        assert_eq!(
+            launch_request(&two, encode(&two)?, &layout, true)?,
+            expected
+        );
+        let mut prior = String::from("prefix");
+        assert!(layout.encode_into(&zero, "mount=", &mut prior).is_err());
+        assert_eq!(prior, "prefix");
+        assert!(start(&zero, "tools", None, "dumb", false).is_err());
+        assert_eq!(
+            start(&td_alloc::Alloc::new(1), "tools", None, "dumb", false)?,
+            "start tools native dumb\n"
+        );
+        let limit = "x".repeat(MAX_REQUEST + 1 - "start tools native \n".len());
+        let error = start(&zero, "tools", None, &limit, false)
+            .err()
+            .ok_or_else(|| io::Error::other("accepted oversized shell line"))?;
+        assert!(error.to_string().contains("too long"));
+        Ok(())
     }
 
     #[test]
@@ -583,9 +581,7 @@ mod tests {
             }
             Ok(seen)
         });
-        let mut relay = td_alloc::with_reservation_limit(0, || {
-            root.launch(&td_alloc::Alloc::new(0), "start default native xterm\n")
-        })?;
+        let mut relay = root.launch(&td_alloc::Alloc::new(0), "start default native xterm\n")?;
         let mut first = [0u8; 1];
         relay.read_exact(&mut first)?;
         assert_eq!(first, [4]);

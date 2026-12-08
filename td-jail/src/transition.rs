@@ -8765,12 +8765,12 @@ mod tests {
             symlink("/td/store/git/bin/git", host.join("git"))?;
             let base = root.to_str().unwrap();
             let allowance = crate::allocation::Alloc::new(attempts);
-            let result = crate::allocation::with_reservation_limit(0, || {
+            let result = (|| {
                 home_mountpoint(&allowance, &root, Path::new("src/td"))?;
                 install_workspace_bin_links(&allowance, &host, &bin)?;
                 install_native_lib(&allowance, base, &links)?;
                 require_native_lib(&allowance, base, &links)
-            });
+            })();
             match result {
                 Ok(()) => {
                     assert!(attempts > 0);
@@ -8912,7 +8912,7 @@ mod tests {
         use std::os::fd::AsRawFd;
         for attempts in 0..=2 {
             let mut peers = Vec::new();
-            let keys = crate::allocation::with_reservation_limit(0, || {
+            let keys = (|| {
                 SecurityKey::available(&crate::allocation::Alloc::new(attempts), |index| {
                     if !(17..22).contains(&index) {
                         return Ok(None);
@@ -8928,7 +8928,7 @@ mod tests {
                         syspath: PathBuf::new(),
                     }))
                 })
-            });
+            })();
             if attempts < 2 {
                 assert_eq!(keys.err().unwrap().kind(), io::ErrorKind::OutOfMemory);
             } else {
@@ -9103,7 +9103,7 @@ mod tests {
         });
         let mut accepted = false;
         for limit in 0..=32 {
-            let result = crate::allocation::with_reservation_limit(0, || {
+            let result = (|| {
                 let admission = crate::allocation::Alloc::new(limit);
                 let wire = super::stage2_workspace_arguments(
                     &admission,
@@ -9116,7 +9116,7 @@ mod tests {
                 )?;
                 let mut words = wire.iter().skip(7).map(OsStr::to_os_string);
                 super::parse_stage2_workspace(&admission, &mut words)
-            });
+            })();
             match result {
                 Ok(parsed) => {
                     assert!(limit > 0);
@@ -9873,12 +9873,10 @@ mod tests {
             }
         );
         for limit in 0..=1 {
-            let result = crate::allocation::with_reservation_limit(0, || {
-                super::parse_mode(
-                    &crate::allocation::Alloc::new(limit),
-                    args(&[APPLICATION_SESSION_ARG, "42", "/bin/app", "--one"]),
-                )
-            });
+            let result = super::parse_mode(
+                &crate::allocation::Alloc::new(limit),
+                args(&[APPLICATION_SESSION_ARG, "42", "/bin/app", "--one"]),
+            );
             if limit == 0 {
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::OutOfMemory);
             } else {
@@ -10558,7 +10556,7 @@ mod tests {
         };
         let mut accepted = false;
         for limit in 0..128 {
-            let result = crate::allocation::with_reservation_limit(0, || {
+            let result = (|| {
                 let admission = crate::allocation::Alloc::new(limit);
                 let words = emit_in(
                     &admission,
@@ -10568,7 +10566,7 @@ mod tests {
                     authority::ApplicationFilter::Standard,
                 )?;
                 super::parse_mode(&admission, words.iter().map(OsStr::to_os_string))
-            });
+            })();
             match result {
                 Ok(Mode::Stage2 {
                     action: Stage2Action::Launch(launch),
@@ -10614,9 +10612,9 @@ mod tests {
                     .iter()
                     .flat_map(|index| [OsString::from("--security-key"), (*index).into()]),
             );
-            crate::allocation::with_reservation_limit(0, || {
+            {
                 super::parse_mode(&crate::allocation::Alloc::new(limit), wire.into_iter())
-            })
+            }
         };
         assert!(
             matches!(with_keys(usize::MAX, "/app/bin/firefox", &["0", "17", "255"]), Ok(Mode::Stage2 {

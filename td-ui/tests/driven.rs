@@ -607,8 +607,7 @@ fn text_readback_refuses_each_buffer_and_preserves_unicode_and_blank_rows() {
             Err(td_ui::raster::Error::Limit)
         );
     }
-    let read =
-        td_alloc::with_reservation_limit(0, || driven::text_in(&td_alloc::Alloc::new(4), &scene));
+    let read = driven::text_in(&td_alloc::Alloc::new(4), &scene);
     assert_eq!(read, Ok(expected));
 }
 

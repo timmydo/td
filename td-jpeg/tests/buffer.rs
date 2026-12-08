@@ -10,13 +10,11 @@ use td_jpeg::{Rgb8, MAX_AXIS};
 
 #[test]
 fn buffers_are_bounded_and_checked() {
-    td_alloc::with_reservation_limit(0, || {
-        assert!(Rgb8::new(&td_alloc::Alloc::new(0), 2, 2).is_none());
-        assert_eq!(
-            Rgb8::new(&td_alloc::Alloc::new(1), 2, 2).unwrap().data,
-            [0; 12]
-        );
-    });
+    assert!(Rgb8::new(&td_alloc::Alloc::new(0), 2, 2).is_none());
+    assert_eq!(
+        Rgb8::new(&td_alloc::Alloc::new(1), 2, 2).unwrap().data,
+        [0; 12]
+    );
     assert!(Rgb8::new(&UNLIMITED, 0, 1).is_none());
     assert!(Rgb8::new(&UNLIMITED, 1, 0).is_none());
     assert!(Rgb8::new(&UNLIMITED, MAX_AXIS + 1, 1).is_none());

@@ -91,9 +91,8 @@ opt into HTML scanning merely because it contains a tag-like string.
 ## Consumer and build boundaries
 
 This library is independently consumable by td-web, td-mail and td-news.
-td-web is its one consumer: the td-web recipe stages it beside td-alloc,
-the one td-alloc instance td-web already shares (`td-alloc/DESIGN.md`),
-and td-web decodes pages and text with the streaming decoder and `sniff`
+td-web stages it alongside td-alloc. Its page decoder uses `sniff` and
+the streaming decoder, reserving decoded text with the page allowance
 (td-web/DESIGN.md §5). td-mail and td-news do not use it.
 
 The tables compiled into a consumer are WHATWG data under BSD-3-Clause
@@ -106,10 +105,10 @@ copies it to `files/share/licenses/td-charset/LICENSE-WHATWG`. A build
 from the checkout, such as `./install-apps`, distributes nothing and
 has the file in the tree.
 
-Adoption must stage this crate, td-std and td-alloc in the consumer's
-recipe, td-alloc as the one instance the consumer already shares, so that
-one reservation scope covers both, and respect that consumer's deadlines,
-work budgets and charset policy. In particular `td-mime`'s strict
+The consumer's recipe stages this crate, td-std and the same td-alloc
+crate used by the caller so their allocation types agree. The consumer
+supplies the allocation context for owned output and enforces its own
+deadlines, work budgets and charset policy. In particular `td-mime`'s strict
 ASCII/Latin-1 semantics and admitted labels cannot be replaced by WHATWG
 aliases without an explicit policy change. The existing `td-encoding` crate
 continues to own hex/base64 byte encodings.

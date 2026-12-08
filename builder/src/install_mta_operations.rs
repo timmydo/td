@@ -1224,7 +1224,7 @@ mod tests {
         assert!(options(&UNLIMITED, &input, "/home/a").is_err());
         input.extend(args(&["--backup-drill-scratch-directory", "/scratch"]));
         let opts = options(&UNLIMITED, &input, "/home/a").unwrap();
-        let jobs_default = allocation::with_reservation_limit(0, || {
+        let jobs_default = {
             (0..128)
                 .find_map(|n| {
                     let policy = allocation::Alloc::new(n);
@@ -1241,7 +1241,7 @@ mod tests {
                     }
                 })
                 .unwrap()
-        });
+        };
         assert_eq!(jobs_default.len(), 3);
         let pull = jobs_default.first().unwrap();
         assert_eq!(pull.name, "td-mta-maint-backup-pull");

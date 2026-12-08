@@ -2463,7 +2463,7 @@ mod tests {
 
     #[test]
     fn branch_check_inputs_and_worker_results_spend_one_session_allowance() {
-        td_alloc::with_reservation_limit(0, || {
+        (|| {
             for n in 0..32 {
                 let mut app = listed_app(1);
                 app.readiness.clear();
@@ -2495,7 +2495,7 @@ mod tests {
                 }
             }
             panic!("branch checks never admitted");
-        });
+        })();
     }
 
     #[test]
@@ -2536,7 +2536,7 @@ mod tests {
             ],
         );
         let mut app = app_on(&work);
-        td_alloc::with_reservation_limit(0, || {
+        (|| {
             for attempts in 0..64 {
                 app.git = Git::with_admission(
                     work.clone(),
@@ -2556,7 +2556,7 @@ mod tests {
                 }
             }
             panic!("preview never admitted");
-        });
+        })();
     }
 
     fn complete_checks(app: &mut App) {
@@ -2591,9 +2591,7 @@ mod tests {
                 Git::with_admission(work.to_path_buf(), budget),
                 "main".into(),
             );
-            let result = td_alloc::with_reservation_limit(0, || {
-                trial.handle(Key::Char('C'), &mut FakeUi::new())
-            });
+            let result = trial.handle(Key::Char('C'), &mut FakeUi::new());
             assert_eq!(git_in(&remote, &["rev-parse", "refs/heads/old"]), old);
             match result {
                 Err(error) => {

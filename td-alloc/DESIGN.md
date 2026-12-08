@@ -2,23 +2,23 @@
 
 td-alloc owns fallible growth and budgeted storage. It depends only on std.
 Cargo consumers use `src/owned.rs`, whose private raw allocation boundary is
-recorded in UNSAFE.md section 28. The control plane and consumers needing only reservation helpers
-mount the safe-only helpers in `src/lib.rs`. Direct-rustc consumers of
-td-json compile the owned crate root, just as Cargo does. A program uses one instance for code sharing a
-reservation scope.
+recorded in UNSAFE.md section 28. The control plane and consumers needing
+only reservation helpers mount the safe helpers in `src/lib.rs`.
+Direct-rustc consumers of td-json compile the owned crate root, just as
+Cargo does. Callers pass the same reservation context through operations
+that share an allowance.
 
 ## Allocation contract
 
-`reserve` and `reserve_exact` take additional elements relative to the
-vector's length. They check existing capacity before reserving. `push`,
-`extend_from_slice`, `resize_in`, `filled`, `copy`, and `with_capacity` reserve
-before any operation that can grow storage. With a caller's allowance,
-`with_capacity_in` reserves an empty vector's backing once. A zero capacity
-or zero-sized element costs no attempt. A failed reservation preserves
-the vector's existing elements. `push` consumes its argument even on
-failure; constructing it and running its destructor remain the caller's
-responsibility. Copy and repeated-fill operations require `Copy`, so an
-element's `Clone` implementation cannot allocate behind the helper.
+`reserve_vec` and `reserve_vec_exact` take additional elements relative to
+the vector's length. Both check existing capacity before reserving.
+`push_in`, `extend_from_slice_in`, `resize_in`, `filled_vec`, `copy_vec`
+and `with_capacity_in` take the caller's reservation policy and reserve
+before growing storage. Zero capacity and zero-sized elements cost no
+attempt. Refusal preserves the vector's existing elements. `push_in`
+consumes the supplied element on refusal. Its construction and destruction
+remain the caller's responsibility. Copy and repeated-fill operations
+require `Copy`.
 
 The std-only sibling `td-alloc-std` supplies `hash_map::reserve` and
 `hash_map::insert` for standard hash maps. Each takes the caller's
@@ -29,8 +29,8 @@ Direct-rustc programs mount the same adapter beside the safe helpers mounted as 
 module named `allocation`. The deque helper `push_back` takes the caller's
 reservation policy. Reusing a slot after a pop costs no admission.
 
-`string`, `push_str`, and `reserve_string` similarly preserve valid UTF-8
-and existing contents on refusal. `format(format_args!(...))` writes into
+`string_in`, `push_str_in`, and `reserve_string_in` similarly preserve valid UTF-8
+and existing contents on refusal. `format_in(admission, format_args!(...))` writes into
 fallibly grown storage and distinguishes a storage failure from a Display
 failure. `write_fmt_in` appends into a caller's String under its reservation
 allowance. A storage failure, Display failure or unwind restores the original text and
@@ -82,7 +82,7 @@ operation boundaries under "Adoption and enforcement", each operation
 cut over completely with its callers (AGENTS.md principle 4); the
 allocation guard's ratchet still records what remains.
 
-## Scoped admission and failure tests
+## Reservation admission and failure tests
 
 An operation may pass an `Alloc` by reference through its whole call
 stack. Its atomic allowance is shared by every borrower, including on
@@ -110,23 +110,13 @@ after construction. All descendants share their ancestors' policy. The
 `filled_vec` and `copy_vec` helpers take the caller's reservation policy
 before allocating their single exact-capacity backing store.
 
-For operations that still use a thread-scoped limit, `ScopedReservations`
-selects that policy explicitly when entering a converted helper.
 The vector reserve helpers, `resize_in`, `push_in`, `extend_from_slice_in`,
 `string_in`, `reserve_string_in`, `push_str_in`, `format_in` and `write_fmt_in`
-consult the caller's policy when capacity must grow. A formatter that returns an error after a refused write keeps
-the allocation error.
+consult the caller's policy when capacity must grow. A formatter that returns
+an error after a refused write keeps the allocation error.
 
-`with_reservation_limit(n, f)` admits at most n capacity-growing reservation
-attempts through this instance's scoped policy on the current thread during f.
-It needs no heap allocation. Existing capacity and zero-sized element
-storage cost no reservation. Nested scopes cannot increase an outer
-allowance; consumed admissions remain charged when the nested scope exits,
-including during unwinding. Threads have independent scopes. A reservation
-that reaches std and fails still consumes an admitted attempt.
-
-This is an operation count, not a byte limit or a live-memory measurement.
-It does not intercept std allocations or follow newly spawned workers.
+Existing capacity and zero-sized elements spend no attempts. Workers borrow
+or share the allowance of the operation that owns their result.
 Tests step the allowance from zero until a representative operation
 succeeds, require each earlier refusal to return the domain's resource
 error, and verify that a later unrestricted operation still succeeds.

@@ -462,39 +462,35 @@ mod tests {
     #[test]
     fn a_worker_uses_the_discovery_allowance_and_reuses_storage_after_reconnect() {
         let result = |attempts| {
-            let source = td_alloc::with_reservation_limit(0, || {
-                Source::new(
-                    td_alloc::Alloc::new(attempts),
-                    ORIGIN,
-                    ORIGIN,
-                    TEMPLATE,
-                    String::new(),
-                    "a1",
-                )
-            })?;
+            let source = Source::new(
+                td_alloc::Alloc::new(attempts),
+                ORIGIN,
+                ORIGIN,
+                TEMPLATE,
+                String::new(),
+                "a1",
+            )?;
             Some(
                 std::thread::spawn(move || {
-                    td_alloc::with_reservation_limit(0, || {
-                        let mut events = Events::default();
-                        let mut hints = 0;
-                        let full =
-                            match events.consume(&source.admission, CHANGE, "a1", || hints += 1) {
-                                Ok(fits) => {
-                                    assert!(fits, "valid event fits");
-                                    true
-                                }
-                                Err(td_alloc::Error) => false,
-                            };
-                        assert_eq!(hints, usize::from(full));
-                        if full {
-                            events.reset();
-                            assert!(events
-                                .consume(&td_alloc::Alloc::new(0), CHANGE, "a1", || hints += 1)
-                                .unwrap());
-                            assert_eq!(hints, 2);
+                    let mut events = Events::default();
+                    let mut hints = 0;
+                    let full = match events.consume(&source.admission, CHANGE, "a1", || hints += 1)
+                    {
+                        Ok(fits) => {
+                            assert!(fits, "valid event fits");
+                            true
                         }
-                        full
-                    })
+                        Err(td_alloc::Error) => false,
+                    };
+                    assert_eq!(hints, usize::from(full));
+                    if full {
+                        events.reset();
+                        assert!(events
+                            .consume(&td_alloc::Alloc::new(0), CHANGE, "a1", || hints += 1)
+                            .unwrap());
+                        assert_eq!(hints, 2);
+                    }
+                    full
                 })
                 .join()
                 .unwrap(),
@@ -585,19 +581,17 @@ mod tests {
                     "username":"u", "apiUrl":"https://example.test/api",
                     "eventSourceUrl":TEMPLATE, "accounts":{"a1":{"name":"Inbox"}}
                 });
-                td_alloc::with_reservation_limit(0, || {
-                    for limit in [0, 1] {
-                        let parsed = super::super::types::JmapSession::from_json(
-                            &td_alloc::Alloc::new(limit),
-                            &session,
-                        )
-                        .unwrap();
-                        assert_eq!(
-                            parsed.event_source_url.as_deref(),
-                            (limit == 1).then_some(TEMPLATE)
-                        );
-                    }
-                });
+                for limit in [0, 1] {
+                    let parsed = super::super::types::JmapSession::from_json(
+                        &td_alloc::Alloc::new(limit),
+                        &session,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        parsed.event_source_url.as_deref(),
+                        (limit == 1).then_some(TEMPLATE)
+                    );
+                }
                 let session = session.to_string();
                 write!(
                     socket,

@@ -30,7 +30,7 @@ fn header_and_pixels_use_the_callers_reservations() {
     with_table.prefix = segment(0xc4, &dht_payload(0, 1, &dc_table()));
     let bytes = with_table.encode();
     let header = jpeg::header(&UNLIMITED, &bytes).unwrap();
-    td_alloc::with_reservation_limit(0, || {
+    {
         assert_eq!(
             jpeg::header(&td_alloc::Alloc::new(0), &bytes),
             Err(Error::Allocation)
@@ -61,7 +61,7 @@ fn header_and_pixels_use_the_callers_reservations() {
             }
             assert!(admitted);
         }
-    });
+    };
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {

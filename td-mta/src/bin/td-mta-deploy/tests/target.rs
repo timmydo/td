@@ -13,10 +13,7 @@ fn home() -> &'static Path {
 
 #[test]
 fn the_launcher_target_names_every_value_and_nothing_else() {
-    let target = td_alloc::with_reservation_limit(0, || {
-        Target::parse(&UNLIMITED, LAUNCHER.as_bytes(), home())
-    })
-    .unwrap();
+    let target = Target::parse(&UNLIMITED, LAUNCHER.as_bytes(), home()).unwrap();
     assert_eq!(
         target,
         Target {
@@ -208,17 +205,11 @@ fn rendered_files_read_back_as_the_parsers_read_them() {
         ("jmap_url", "https://mx.example.org/.well-known/jmap"),
     ];
     for limit in 0..6 {
-        assert!(td_alloc::with_reservation_limit(0, || Target::render(
-            &Alloc::new(limit),
-            &target,
-            home()
-        ))
-        .unwrap_err()
-        .is::<td_alloc::Error>());
+        assert!(Target::render(&Alloc::new(limit), &target, home())
+            .unwrap_err()
+            .is::<td_alloc::Error>());
     }
-    let (text, parsed) =
-        td_alloc::with_reservation_limit(0, || Target::render(&Alloc::new(6), &target, home()))
-            .unwrap();
+    let (text, parsed) = Target::render(&Alloc::new(6), &target, home()).unwrap();
     assert_eq!(text, format!("{LAUNCHER}\n"));
     assert_eq!(
         parsed,
@@ -231,15 +222,11 @@ fn rendered_files_read_back_as_the_parsers_read_them() {
         ("build_account", "alice"),
     ];
     for limit in 0..5 {
-        assert!(td_alloc::with_reservation_limit(0, || HostConfig::render(
-            &Alloc::new(limit),
-            &host
-        ))
-        .unwrap_err()
-        .is::<td_alloc::Error>());
+        assert!(HostConfig::render(&Alloc::new(limit), &host)
+            .unwrap_err()
+            .is::<td_alloc::Error>());
     }
-    let (text, parsed) =
-        td_alloc::with_reservation_limit(0, || HostConfig::render(&Alloc::new(5), &host)).unwrap();
+    let (text, parsed) = HostConfig::render(&Alloc::new(5), &host).unwrap();
     // The file's order, whatever order the values came in.
     assert_eq!(text, format!("{HOST}\n"));
     assert_eq!(

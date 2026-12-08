@@ -910,31 +910,29 @@ mod tests {
     fn play_admits_one_chunk_before_creating_the_stream() {
         let daemon = playing_daemon("cli-alloc", 1024, |_, _| {});
         let args = arguments(&daemon.path, &["40"]);
-        crate::allocation::with_reservation_limit(0, || {
-            for attempts in 0..2 {
-                let (mut out, mut err) = (Vec::new(), Vec::new());
-                let code = run(
-                    &crate::allocation::Alloc::new(attempts),
-                    "play",
-                    &args,
-                    &mut out,
-                    &mut err,
-                    DEADLINE,
-                    &mut || {},
-                );
-                if attempts == 0 {
-                    assert_eq!(code, FAILED);
-                    assert!(out.is_empty());
-                    assert_eq!(err, b"td-audio: out of memory\n");
-                } else {
-                    assert_eq!(code, SUCCESS);
-                    assert!(err.is_empty());
-                    let out = std::str::from_utf8(&out).unwrap();
-                    assert!(out.starts_with("stream 0\n"), "{out}");
-                    assert!(out.contains("frames 1920"));
-                }
+        for attempts in 0..2 {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run(
+                &crate::allocation::Alloc::new(attempts),
+                "play",
+                &args,
+                &mut out,
+                &mut err,
+                DEADLINE,
+                &mut || {},
+            );
+            if attempts == 0 {
+                assert_eq!(code, FAILED);
+                assert!(out.is_empty());
+                assert_eq!(err, b"td-audio: out of memory\n");
+            } else {
+                assert_eq!(code, SUCCESS);
+                assert!(err.is_empty());
+                let out = std::str::from_utf8(&out).unwrap();
+                assert!(out.starts_with("stream 0\n"), "{out}");
+                assert!(out.contains("frames 1920"));
             }
-        });
+        }
         let expected = (0..1920)
             .map(|frame| Generator::sample_at(Spec::fixed(), Tone::fixture(), frame))
             .filter(|v| *v != 0)

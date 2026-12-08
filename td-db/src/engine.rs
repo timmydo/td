@@ -4229,8 +4229,18 @@ mod tests {
     const FRAMES: usize = 256;
 
     fn new_db<S: Storage>(s: S, frames: usize, clock: &SimClock) -> Db<S, &SimClock> {
+        let memory = td_alloc::Budget::new(usize::MAX).unwrap();
+        new_db_in(&memory, s, frames, clock)
+    }
+
+    fn new_db_in<'a, S: Storage>(
+        memory: &td_alloc::Budget,
+        s: S,
+        frames: usize,
+        clock: &'a SimClock,
+    ) -> Db<S, &'a SimClock> {
         Db::new(
-            Cache::small(s, frames).unwrap(),
+            Cache::with_frames(memory, s, frames).unwrap(),
             clock,
             &DbConfig::default(),
         )
@@ -5697,9 +5707,10 @@ mod tests {
 
     #[test]
     fn request_paths_do_not_allocate() {
-        let s = sim(12);
+        let s = SimStorage::with_admission(0, 16 << 20, 12, td_alloc::Alloc::new(7)).unwrap();
         let clock = SimClock::new(1);
-        let db = new_db(&s, FRAMES, &clock);
+        let memory = crate::cache::tests::setup_budget();
+        let db = new_db_in(&memory, &s, FRAMES, &clock);
         Engine::create(&db, &options(4 << 20)).unwrap();
         let (mut e, _) = Engine::open(&db).unwrap();
         let mut rng = Rng::new(3);
@@ -5712,7 +5723,6 @@ mod tests {
                 g
             })
             .collect();
-        // Build the records outside the limited scope.
         let ops: Vec<Vec<Vec<Op<'_>>>> = groups
             .iter()
             .map(|g| g.iter().map(|t| tree_ops(&t.ops)).collect())
@@ -5799,32 +5809,33 @@ mod tests {
                 reqs
             })
             .collect();
-        td_alloc::with_reservation_limit(0, || {
-            for (i, g) in recs.iter().enumerate() {
-                // A snapshot and its cursor, held across a group and a
-                // checkpoint, allocate nothing either.
-                let snap = e.snapshot().unwrap();
-                let mut cursor = snap.cursor(17, Direction::Reverse, Start::Edge).ok();
-                let o = e.run_group(g).unwrap();
-                // The resend is answered from its receipt; the first
-                // Resolve fences, later ones find the fence.
-                assert_eq!(o.committed as usize, g.len() - 2 + usize::from(i == 0));
-                assert_eq!(e.answer_result(g.len() - 2), Some(&b"ok"[..]));
-                e.get(16, b"ka", <[u8]>::len).ok();
-                e.maintain(&[5]).unwrap();
-                let _ = e.needs_maintenance();
-                if i % 6 == 5 {
-                    e.checkpoint().unwrap();
-                }
-                let _ = e.needs_checkpoint();
-                snap.get(16, b"ka", <[u8]>::len).ok();
-                snap.tree_info(17).unwrap();
-                if let Some(c) = cursor.as_mut() {
-                    let mut b = Budget { rows: 10, pages: 4 };
-                    c.next(&mut b, |_, _| true).unwrap();
-                }
+        crate::cache::tests::exhaust_setup(&memory);
+        let held = memory.used();
+        for (i, g) in recs.iter().enumerate() {
+            // A snapshot and its cursor, held across a group and a
+            // checkpoint, allocate nothing either.
+            let snap = e.snapshot().unwrap();
+            let mut cursor = snap.cursor(17, Direction::Reverse, Start::Edge).ok();
+            let o = e.run_group(g).unwrap();
+            // The resend is answered from its receipt; the first
+            // Resolve fences, later ones find the fence.
+            assert_eq!(o.committed as usize, g.len() - 2 + usize::from(i == 0));
+            assert_eq!(e.answer_result(g.len() - 2), Some(&b"ok"[..]));
+            e.get(16, b"ka", <[u8]>::len).ok();
+            e.maintain(&[5]).unwrap();
+            let _ = e.needs_maintenance();
+            if i % 6 == 5 {
+                e.checkpoint().unwrap();
             }
-        });
+            let _ = e.needs_checkpoint();
+            snap.get(16, b"ka", <[u8]>::len).ok();
+            snap.tree_info(17).unwrap();
+            if let Some(c) = cursor.as_mut() {
+                let mut b = Budget { rows: 10, pages: 4 };
+                c.next(&mut b, |_, _| true).unwrap();
+            }
+        }
+        assert_eq!(memory.used(), held);
         assert_eq!(user_trees(dump(&e)), model);
     }
 
@@ -5901,7 +5912,7 @@ mod tests {
             for attempts in 0..512 {
                 let budget =
                     td_alloc::Budget::with_reservation_limit(usize::MAX, attempts).unwrap();
-                let result = td_alloc::with_reservation_limit(0, || -> Result<(), Error> {
+                let result = (|| -> Result<(), Error> {
                     let cache = Cache::with_frames(&budget, &disk, MIN_ENGINE_FRAMES)?;
                     let config = DbConfig {
                         readers: 4,
@@ -5934,7 +5945,7 @@ mod tests {
                         assert!(engine.commit_seq() > 0);
                     }
                     Ok(())
-                });
+                })();
                 if result.is_ok() {
                     finished = true;
                     break;
@@ -7494,9 +7505,10 @@ mod tests {
     #[test]
     fn maintenance_deletes_in_expiry_order() {
         const N: u32 = 1600;
-        let s = sim(52);
+        let s = SimStorage::with_admission(0, 16 << 20, 52, td_alloc::Alloc::new(7)).unwrap();
         let clock = SimClock::new(1);
-        let db = new_db(&s, FRAMES, &clock);
+        let memory = crate::cache::tests::setup_budget();
+        let db = new_db_in(&memory, &s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
         let mut rng = Rng::new(5);
         let start = e.store_now();
@@ -7526,12 +7538,10 @@ mod tests {
         assert!(e.needs_maintenance().unwrap());
         let mut horizon = 0;
         let mut steps = 0;
+        crate::cache::tests::exhaust_setup(&memory);
+        let held = memory.used();
         loop {
-            let m = if steps == 0 {
-                td_alloc::with_reservation_limit(0, || e.maintain(&[])).unwrap()
-            } else {
-                e.maintain(&[]).unwrap()
-            };
+            let m = e.maintain(&[]).unwrap();
             assert!(m.deleted as usize <= MAINTENANCE_RECEIPTS);
             assert!(m.horizon >= horizon);
             assert_eq!(m.horizon, e.receipt_horizon().unwrap());
@@ -7558,6 +7568,7 @@ mod tests {
                 break;
             }
         }
+        assert_eq!(memory.used(), held);
         assert!(steps >= 2);
         assert!(!e.needs_maintenance().unwrap());
         let left: Vec<u32> = receipts_of(&e)
@@ -9923,9 +9934,10 @@ mod tests {
     /// allocate nothing after open.
     #[test]
     fn blob_paths_do_not_allocate() {
-        let s = sim(68);
+        let s = SimStorage::with_admission(0, 16 << 20, 68, td_alloc::Alloc::new(7)).unwrap();
         let clock = SimClock::new(1);
-        let db = new_db(&s, FRAMES, &clock);
+        let memory = crate::cache::tests::setup_budget();
+        let db = new_db_in(&memory, &s, FRAMES, &clock);
         let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
         let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
@@ -9937,43 +9949,44 @@ mod tests {
         let removes: Vec<[BlobChange; 1]> =
             ids.iter().map(|id| [BlobChange::Remove(*id)]).collect();
         let base = plain(&e);
-        td_alloc::with_reservation_limit(0, || {
-            for (i, d) in datas.iter().enumerate() {
-                let mut u = db.begin_upload(d.len() as u64, &ids[i], 60_000).unwrap();
-                for f in d.chunks(crate::blob::MAX_FRAME) {
-                    u.write(f).unwrap();
-                }
-                let ticket = u.end().unwrap();
-                let add = [BlobChange::Add(ticket.add())];
+        crate::cache::tests::exhaust_setup(&memory);
+        let held = memory.used();
+        for (i, d) in datas.iter().enumerate() {
+            let mut u = db.begin_upload(d.len() as u64, &ids[i], 60_000).unwrap();
+            for f in d.chunks(crate::blob::MAX_FRAME) {
+                u.write(f).unwrap();
+            }
+            let ticket = u.end().unwrap();
+            let add = [BlobChange::Add(ticket.add())];
+            let t = TxnRequest {
+                program: &Ops {
+                    ops: &[],
+                    blobs: &add,
+                    result: &[],
+                },
+                ..base
+            };
+            let o = e.run_group(&[Request::Txn(t)]).unwrap();
+            assert_eq!(o.committed, 1);
+            let snap = e.snapshot().unwrap();
+            let b = snap.blob(&ids[i]).unwrap().unwrap();
+            assert_eq!(b.read(1000, &mut buf).unwrap(), d.len() - 1000);
+            drop(snap);
+            if i % 2 == 1 {
                 let t = TxnRequest {
                     program: &Ops {
                         ops: &[],
-                        blobs: &add,
+                        blobs: &removes[i - 1],
                         result: &[],
                     },
                     ..base
                 };
-                let o = e.run_group(&[Request::Txn(t)]).unwrap();
-                assert_eq!(o.committed, 1);
-                let snap = e.snapshot().unwrap();
-                let b = snap.blob(&ids[i]).unwrap().unwrap();
-                assert_eq!(b.read(1000, &mut buf).unwrap(), d.len() - 1000);
-                drop(snap);
-                if i % 2 == 1 {
-                    let t = TxnRequest {
-                        program: &Ops {
-                            ops: &[],
-                            blobs: &removes[i - 1],
-                            result: &[],
-                        },
-                        ..base
-                    };
-                    assert_eq!(e.run_group(&[Request::Txn(t)]).unwrap().committed, 1);
-                    e.checkpoint().unwrap();
-                }
-                let _ = e.needs_checkpoint();
+                assert_eq!(e.run_group(&[Request::Txn(t)]).unwrap().committed, 1);
+                e.checkpoint().unwrap();
             }
-        });
+            let _ = e.needs_checkpoint();
+        }
+        assert_eq!(memory.used(), held);
         check_structure(&e);
     }
 
@@ -12318,9 +12331,10 @@ mod tests {
     /// group discarded and re-applied, its programs run again.
     #[test]
     fn programs_allocate_nothing() {
-        let s = sim(91);
+        let s = SimStorage::with_admission(0, 16 << 20, 91, td_alloc::Alloc::new(7)).unwrap();
         let clock = SimClock::new(1);
-        let db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
+        let memory = crate::cache::tests::setup_budget();
+        let db = new_db_in(&memory, &s, MIN_ENGINE_FRAMES, &clock);
         let mut e = Engine::create(&db, &options(16 << 20)).unwrap();
         let mut model = new_model();
         commit_one(&mut e, &mut model, vec![O::New(16, 0), O::New(17, 0)]);
@@ -12373,20 +12387,21 @@ mod tests {
             Request::Txn(with(&e, &h)),
         ];
         let discards = e.discards;
-        td_alloc::with_reservation_limit(0, || {
-            for _ in 0..3 {
-                let o = e.run_group(&reqs).unwrap();
-                let r = o.results();
-                assert!(matches!(r[0], Outcome::Committed(_)), "{r:?}");
-                assert_eq!(
-                    r[1],
-                    Outcome::Aborted(Abort::Constraint { call: 0, code: 1 })
-                );
-                assert_eq!(r[2], Outcome::Aborted(Abort::Budget { call: 0 }));
-                assert_eq!(r[3], Outcome::Rejected(Error::Busy(BUSY_TXN_CACHE)));
-            }
-        });
+        crate::cache::tests::exhaust_setup(&memory);
+        let held = memory.used();
+        for _ in 0..3 {
+            let o = e.run_group(&reqs).unwrap();
+            let r = o.results();
+            assert!(matches!(r[0], Outcome::Committed(_)), "{r:?}");
+            assert_eq!(
+                r[1],
+                Outcome::Aborted(Abort::Constraint { call: 0, code: 1 })
+            );
+            assert_eq!(r[2], Outcome::Aborted(Abort::Budget { call: 0 }));
+            assert_eq!(r[3], Outcome::Rejected(Error::Busy(BUSY_TXN_CACHE)));
+        }
         assert_eq!(e.discards, discards + 3);
+        assert_eq!(memory.used(), held);
         check_structure(&e);
     }
 
