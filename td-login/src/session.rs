@@ -69,6 +69,9 @@ pub struct Session {
     /// Always set: a login session's home (or `/`), and `/` for `exec-*`, so
     /// no session keeps the caller's directory.
     pub cwd: String,
+    /// Started by `exec-service-as`: a service account with no delegation
+    /// stays in its supervisor's cgroup, and its having none is not said.
+    pub service: bool,
 }
 
 /// The environment a session starts with. `SHELL` is always the account's own
@@ -158,7 +161,9 @@ pub fn login_arg0(shell: &str) -> String {
 /// — that is the whole ordering contract of THREAT-MODEL.md §2 expressed as
 /// control flow.
 pub fn enter(session: &Session) -> Result<u8, String> {
-    if let Err(error) = cgroup::join(session.creds.target_uid()) {
+    let uid = session.creds.target_uid();
+    let joined = cgroup::join(session.creds.target_uid());
+    if let Some(error) = placement_warning(session.service, uid, joined) {
         let _ = writeln!(
             io::stderr(),
             "td-login: cannot enter the application session cgroup: {error}"
@@ -181,10 +186,40 @@ pub fn enter(session: &Session) -> Result<u8, String> {
     ))
 }
 
+/// What `enter` says of its session-cgroup join: every failure, except
+/// that a service account with no delegation (audio, the broker, the
+/// compositor) has nothing to join. Its supervisor placed it in its unit's
+/// leaf and there it stays, so its having no delegation is not a failure.
+/// A human or application account is said whatever failed, an undelegated
+/// non-primary human included.
+fn placement_warning(service: bool, uid: u32, joined: Result<(), String>) -> Option<String> {
+    match joined {
+        Ok(()) => None,
+        Err(_) if service && cgroup::undelegated(uid) => None,
+        Err(error) => Some(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    /// A service account with no delegation (audio is 994) is not told it
+    /// has none; anyone else is told every failure, an undelegated human
+    /// (1001) and a delegated service account's own failure included.
+    #[test]
+    fn only_an_undelegated_service_account_joins_nothing_silently() {
+        let none = || Err("no delegated session cgroup".to_string());
+        assert_eq!(placement_warning(true, 994, none()), None);
+        assert_eq!(placement_warning(true, 993, none()), None);
+        assert!(placement_warning(false, 994, none()).is_some());
+        assert!(placement_warning(false, 1001, none()).is_some());
+        let failed = || Err("cannot join".to_string());
+        assert!(placement_warning(true, 65536, failed()).is_some());
+        assert!(placement_warning(true, 1000, failed()).is_some());
+        assert_eq!(placement_warning(false, 1000, Ok(())), None);
+    }
 
     fn account() -> Account {
         Account {

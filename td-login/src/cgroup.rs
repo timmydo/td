@@ -40,6 +40,12 @@ pub(crate) fn join(uid: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `uid` is a non-root account with no delegation, which therefore
+/// has no session cgroup to join.
+pub(crate) fn undelegated(uid: u32) -> bool {
+    uid != 0 && delegation(uid).is_err()
+}
+
 fn current_membership() -> Result<String, String> {
     read_bounded(Path::new("/proc/self/cgroup"))
 }

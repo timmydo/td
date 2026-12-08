@@ -201,7 +201,10 @@ The human UID 1000 selects `td-user-1000/session`; the Flathub runtime
 account, UID 998, selects `td-runtimes/session`; the ledger's application
 UIDs, 65536 through 98303, select `td-app-UID/session`, and its sandbox
 and workspace UIDs, 98304 through 131071, `td-workload-UID/session`. Every
-other non-root UID reports that no delegation is configured. Firstboot
+other non-root UID has no delegation and joins nothing. Started through
+`exec-service-as`, such an account is a system service's, `audio` say,
+which stays in the td-svc leaf its unit placed it in, so its having none
+is not said; through any other path it is still diagnosed. Firstboot
 prepares only the installed, durably reserved application accounts'
 cgroups and, on the desktop, the runtime account's at sysinit, and a
 sandbox or workspace account's when root allocates or prepares it,
@@ -364,7 +367,9 @@ for uid 1000 it writes its own pid to the fixed
 sessions do nothing; application UIDs select their canonical
 `td-app-UID/session` path, sandbox and workspace UIDs
 `td-workload-UID/session`, and the runtime account `td-runtimes/session`.
-Other nonroot UIDs have no configured delegation.
+Other nonroot UIDs have no configured delegation and do nothing here
+either; the diagnostic is withheld only for a service account's
+`exec-service-as`.
 No argv or account-database path field selects the path. This uses safe
 filesystem I/O
 and does not widen the unsafe surface. It must precede `creds::apply`; after the

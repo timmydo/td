@@ -97,6 +97,7 @@ fn session_for(
         // `/`, not the caller's. A daemon holding the supervisor's directory
         // pins that mount for as long as it runs.
         cwd: session::ROOTDIR.to_string(),
+        service: false,
     }
 }
 
@@ -123,7 +124,8 @@ pub fn run_service(args: &[String]) -> Result<u8, String> {
         parse(args).map_err(|e| format!("{e}\nusage: exec-service-as USER -- PROGRAM [ARG…]"))?;
     let account = login::authorize_service(&opts.user)?;
     let groups = db::supplementary(&opts.user)?;
-    let session = session_for(&account, &groups, opts, &session::inherited());
+    let mut session = session_for(&account, &groups, opts, &session::inherited());
+    session.service = true;
     session::enter(&session)
 }
 

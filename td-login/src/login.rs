@@ -323,6 +323,7 @@ fn commit(account: &Account, mode: Env, status: &Status) -> Result<u8, String> {
         args: Vec::new(),
         env: session::environment(account, mode, &session::inherited()),
         cwd,
+        service: false,
     };
     session::enter(&session)
 }
