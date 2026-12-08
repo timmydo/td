@@ -3,7 +3,7 @@
 //! The default table lists every process; legacy all-process flags remain
 //! accepted. `-p` selects positive PIDs and repeatable `-o` chooses columns.
 //! `stat` reports the kernel state letter. `lstart` uses English names and
-//! td-civil's system/TZ zone (UTC fallback), independent of locale.
+//! the system/TZ zone (UTC fallback), independent of locale.
 
 /// procfs reports CPU time in USER_HZ, which Linux fixes at 100 for /proc
 /// regardless of the kernel's internal CONFIG_HZ.
@@ -108,7 +108,12 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         return Ok(0);
     }
     let options = options(args)?;
-    let (out, code) = render("/proc", &options, &td_civil::Zone::local())?;
+    let admission = crate::allocation::Alloc::UNLIMITED;
+    let zone = td_civil_std::local_zone(
+        &mut crate::allocation::filled_vec(&admission, td_civil::tzif::MAX_BYTES, 0)
+            .unwrap_or_default(),
+    );
+    let (out, code) = render("/proc", &options, &zone)?;
     crate::emit(&out)?;
     Ok(code)
 }

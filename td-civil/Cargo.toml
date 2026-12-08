@@ -2,7 +2,7 @@
 name = "td-civil"
 version = "0.1.0"
 edition = "2021"
-description = "td's civil date and time: Gregorian conversion, feed and mail date parsing, and the TZif-backed local zone"
+description = "td's civil date and time: Gregorian conversion, feed and mail date parsing, and TZif rules"
 license = "MIT"
 
 [workspace]
@@ -12,6 +12,7 @@ clippy-all-targets = true
 
 [dependencies]
 td-calendar = { path = "../td-calendar" }
+td-std = { path = "../td-std" }
 
 [lints.clippy]
 unwrap_used = "deny"

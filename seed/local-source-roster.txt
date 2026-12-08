@@ -10,7 +10,7 @@
 # local-source-roster > seed/local-source-roster.txt` when a recipe adds,
 # removes, or renames a `local_source'/`local_source_trees' declaration —
 # an ordinary edit inside a staged tree does not move a row.
-td-agent-source td-agent td-calendar,td-civil,td-editor,td-encoding,td-fetch-client,td-fs,td-html,td-jpeg,td-json,td-markdown,td-std,td-png,td-pty,td-remote,td-sandbox,td-toml,td-alloc,td-alloc-std,td-ui,td-font,td-coverage,td-math,td-url,td-util,td-compositor,engine,td-inflate,td-test-compositor
+td-agent-source td-agent td-calendar,td-civil,td-civil-std,td-editor,td-encoding,td-fetch-client,td-fs,td-html,td-jpeg,td-json,td-markdown,td-std,td-png,td-pty,td-remote,td-sandbox,td-toml,td-alloc,td-alloc-std,td-ui,td-font,td-coverage,td-math,td-url,td-util,td-compositor,engine,td-inflate,td-test-compositor
 td-cloud-fixture-source td-cloud-fixture
 td-desktop-peer-source td-desktop-peer td-alloc,td-std,td-fs
 td-desktop-source td-desktop td-alloc,td-desktop-protocol,td-fs,td-remote,td-ui,td-font,td-coverage,td-math,td-std,td-compositor
@@ -18,10 +18,10 @@ td-disks-source td-disks td-btrfs,td-fs
 td-dua-source td-dua td-calendar,td-civil,td-json,td-std,td-alloc,td-ui,td-font,td-coverage,td-math,td-compositor
 td-editor-source td-editor td-calendar,td-civil,td-remote,td-alloc,td-ui,td-font,td-coverage,td-math,td-std,td-compositor,td-fs,td-test-compositor
 td-install-qemu-test-source td-install-qemu-test
-td-mail-source td-mail td-charset,td-calendar,td-civil,td-css,td-dom,td-encoding,td-fetch-client,td-fs,td-html,td-json,td-kv,td-layout,td-math,td-page,td-picture,td-svg,td-av1,td-avif,td-gif,td-jpeg,td-png,td-webp,engine,td-inflate,td-util,td-regex,td-toml,td-std,td-alloc,td-ui,td-font,td-coverage,td-url,td-compositor,td-test-compositor
+td-mail-source td-mail td-charset,td-calendar,td-civil,td-civil-std,td-css,td-dom,td-encoding,td-fetch-client,td-fs,td-html,td-json,td-kv,td-layout,td-math,td-page,td-picture,td-svg,td-av1,td-avif,td-gif,td-jpeg,td-png,td-webp,engine,td-inflate,td-util,td-regex,td-toml,td-std,td-alloc,td-ui,td-font,td-coverage,td-url,td-compositor,td-test-compositor
 td-mixer-source td-mixer td-alloc,td-pulse,td-ui,td-font,td-coverage,td-math,td-std,td-compositor
 td-net-source net engine,td-alloc,td-inflate,td-std,td-fs,td-calendar,td-primitives,td-tls-provider
-td-news-source td-news td-calendar,td-civil,td-fetch-client,td-fs,td-html,td-json,td-kv,td-toml,td-std,td-alloc,td-ui,td-font,td-coverage,td-math,td-compositor
+td-news-source td-news td-calendar,td-civil,td-civil-std,td-fetch-client,td-fs,td-html,td-json,td-kv,td-toml,td-std,td-alloc,td-ui,td-font,td-coverage,td-math,td-compositor
 td-open-source td-open td-busd,td-secret
 td-pass-source td-pass td-secret,td-alloc,td-ui,td-font,td-coverage,td-math,td-std,td-compositor,td-authd,td-busd,td-firstboot,engine,td-tpm,td-fido,td-test-compositor,td-fs,td-calendar,td-time,td-disks
 td-photo-source td-photo td-av1,td-calendar,td-civil,td-fs,td-jpeg,td-std,td-alloc,td-ui,td-font,td-coverage,td-math,td-compositor,td-test-compositor
@@ -34,5 +34,5 @@ td-ssh-interop-source td-ssh-interop td-firstboot
 td-ssh-source td-ssh td-alloc,td-primitives,td-encoding,td-std,td-login,td-fs,td-source-scan,engine
 td-taskmgr-source td-taskmgr td-alloc,td-ui,td-font,td-coverage,td-math,td-std,td-compositor,td-fs,td-test-compositor
 td-term-source td-term td-fs,td-alloc,td-pty,td-ui,td-font,td-coverage,td-math,td-std,td-compositor
-td-time-source td-time td-calendar,td-civil,td-fs,engine
+td-time-source td-time td-calendar,td-civil,td-fs,td-std,engine
 td-web-source td-web td-av1,td-avif,td-busd,td-charset,td-calendar,td-civil,td-css,td-dom,td-fetch-client,td-fs,td-gif,td-html,td-jpeg,td-layout,td-math,td-page,td-picture,td-png,td-std,td-svg,td-alloc,td-ui,td-font,td-coverage,td-url,td-webp,td-util,td-compositor,engine,td-inflate,td-test-compositor

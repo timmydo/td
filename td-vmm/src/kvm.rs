@@ -790,7 +790,7 @@ fn run_cpu(
                                     .as_ref()
                                     .and_then(|(p, _)| p.memory_cmos(clock_select))
                                     .unwrap_or_else(|| {
-                                        clock_register(clock_select, td_civil::now_unix())
+                                        clock_register(clock_select, td_civil_std::now_unix())
                                     });
                             }
                             0x64 if direction == 1 && *value == 0xfe => return console.flush(),

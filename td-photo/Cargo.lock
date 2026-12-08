@@ -26,6 +26,7 @@ name = "td-civil"
 version = "0.1.0"
 dependencies = [
  "td-calendar",
+ "td-std",
 ]
 
 [[package]]

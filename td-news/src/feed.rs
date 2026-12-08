@@ -393,7 +393,12 @@ pub fn article_hash(title: &str, link: &str) -> String {
 /// parse it a thousand times.
 pub fn local_zone() -> &'static Zone {
     static ZONE: OnceLock<Zone> = OnceLock::new();
-    ZONE.get_or_init(Zone::local)
+    ZONE.get_or_init(|| {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut scratch =
+            td_alloc::filled_vec(&admission, td_civil::tzif::MAX_BYTES, 0).unwrap_or_default();
+        td_civil_std::local_zone(&mut scratch)
+    })
 }
 
 /// An instant as local wall-clock text: the `%Y-%m-%d %H:%M:%S` the cache
@@ -404,7 +409,7 @@ pub fn format_local(unix: i64) -> String {
 }
 
 pub fn now_local_datetime_string() -> String {
-    format_local(td_civil::now_unix())
+    format_local(td_civil_std::now_unix())
 }
 
 pub fn normalize_datetime_to_local(input: &str) -> Option<String> {

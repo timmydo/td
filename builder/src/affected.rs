@@ -451,6 +451,7 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("td-regex/src", "recipes/src/recipes/td-txt.rs"),
     ("td-std/src", "recipes/src/recipes/td-txt.rs"),
     ("td-util/src", "recipes/src/recipes/td-util.rs"),
+    ("td-civil-std/src", "recipes/src/recipes/td-util.rs"),
     ("td-std/src", "recipes/src/recipes/td-util.rs"),
     ("td-std/src", "recipes/src/recipes/td-compositor.rs"),
 ];
@@ -1701,6 +1702,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         "td-charset/",
         "td-calendar/",
         "td-civil/",
+        "td-civil-std/",
         "td-coverage/",
         "td-desktop-protocol/",
         "td-encoding/",
@@ -3012,6 +3014,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
         "td-alloc-std/src/hash_map.rs",
         "td-charset/src/lib.rs",
         "td-civil/src/lib.rs",
+        "td-civil-std/src/lib.rs",
         "td-coverage/src/coverage.rs",
         "td-encoding/src/lib.rs",
         "td-fetch-client/src/lib.rs",

@@ -85,6 +85,13 @@ nothing of td-std but `vec`, as td-font's test pins. td-coverage is a
 sixth, the same way: the compositor and the evaluator mount its
 `coverage.rs`, which names only td-std's `vec`, as its test pins.
 
+`td-civil` accepts TZif bytes from its caller. The compositor and time
+service mount its `tzif.rs` with td-std linked, and the recipe library
+provides `alloc` as `td_std` for its `vec::Vec` import. `td-civil-std`
+reads the system clock and loads the local timezone into a byte buffer
+supplied by the host application. If the file exceeds the buffer or the
+TZif limit, the adapter returns UTC.
+
 ## Exports
 
 - `borrow`, `boxed`, `rc`, `string`, `sync`, `vec`: `alloc`'s modules,

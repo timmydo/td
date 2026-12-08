@@ -60,6 +60,7 @@ pub mod flathub_app {
 // would load the same file twice, giving them distinct types for one contract.
 #[path = "../../td-calendar/src/gregorian.rs"]
 mod gregorian;
+extern crate alloc as td_std;
 #[path = "../../td-boot/src/protocol.rs"]
 #[allow(dead_code)]
 pub mod td_boot_protocol;

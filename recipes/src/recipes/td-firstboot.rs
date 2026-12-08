@@ -572,6 +572,7 @@ mod tests {
         let mut proven = proven;
         for library in [
             "td_civil={src}/libtd_civil.rlib",
+            "td_civil_std={src}/libtd_civil_std.rlib",
             "td_fs={src}/libtd_fs.rlib",
             "td_std={src}/libtd_std.rlib",
         ] {

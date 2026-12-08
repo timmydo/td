@@ -31,7 +31,7 @@ use std::sync::OnceLock;
 use std::time::SystemTime;
 use td_civil::Zone;
 
-/// The system zone, read once. `Zone::local` opens and parses `/etc/localtime`,
+/// The system zone, read once. `td_civil_std::local_zone` opens and parses `/etc/localtime`,
 /// and this is called from a render path.
 static ZONE: OnceLock<Zone> = OnceLock::new();
 
@@ -40,7 +40,14 @@ fn local_civil(time: SystemTime) -> td_civil::Civil {
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
     let secs = i64::try_from(duration.as_secs()).unwrap_or(i64::MAX);
-    ZONE.get_or_init(Zone::local).to_local(secs).0
+    ZONE.get_or_init(|| {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut scratch =
+            td_alloc::filled_vec(&admission, td_civil::tzif::MAX_BYTES, 0).unwrap_or_default();
+        td_civil_std::local_zone(&mut scratch)
+    })
+    .to_local(secs)
+    .0
 }
 
 pub fn format_system_time(time: SystemTime) -> String {

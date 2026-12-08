@@ -1,22 +1,15 @@
-//! Civil (proleptic Gregorian) date and time, feed date parsing, and a
-//! TZif-backed local time zone.
-//!
-//! Only what a feed reader needs: seconds resolution, no calendar
-//! arithmetic, no zone database beyond the one file the system points at.
-//! Date/time conversion follows Howard Hinnant's `days_from_civil` /
-//! `civil_from_days`; the zone reads `/etc/localtime` through [`tzif`],
-//! the strict RFC 9636 TZif v2/v3 reader td-compositor's clock shares,
-//! including the POSIX TZ footer, which modern "slim" files rely on for
-//! every instant after their last recorded transition. It is one crate
-//! td's applications depend on by path (AGENTS.md principle 2).
+//! Civil time, feed date parsing and local time conversion from caller-supplied
+//! TZif v2/v3 data. The POSIX TZ footer supplies offsets after a zone's last
+//! recorded transition.
 
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 extern crate td_calendar as gregorian;
 pub mod tzif;
 
-use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
+use core::fmt;
+use td_std::{format, string::String, vec::Vec};
 
 /// Seconds in a day.
 pub const SECS_PER_DAY: i64 = 86_400;
@@ -79,16 +72,6 @@ impl fmt::Display for Civil {
             self.minute,
             self.second
         )
-    }
-}
-
-/// Seconds since the Unix epoch, from the system clock.
-pub fn now_unix() -> i64 {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
-        Err(e) => i64::try_from(e.duration().as_secs())
-            .map(|s| -s)
-            .unwrap_or(i64::MIN),
     }
 }
 
@@ -501,19 +484,6 @@ impl Zone {
         Zone { rules: None }
     }
 
-    /// The system zone, or UTC if it cannot be read or parsed.
-    pub fn local() -> Zone {
-        let tz = std::env::var("TZ").ok();
-        Zone::from_file(&tz_file_path(tz.as_deref()))
-    }
-
-    /// The zone a file holds, or UTC if it cannot be read or parsed.
-    fn from_file(path: &str) -> Zone {
-        read_zone_file(path)
-            .and_then(|data| Zone::from_tzif(&data))
-            .unwrap_or_else(Zone::utc)
-    }
-
     /// A TZif v2 or v3 file (RFC 9636), held to [`tzif::Zone::parse`]'s
     /// bounds and checks.
     pub fn from_tzif(data: &[u8]) -> Option<Zone> {
@@ -582,31 +552,6 @@ impl Zone {
     pub fn from_local_earliest(&self, c: &Civil) -> Option<i64> {
         self.local_candidates(c).first().copied()
     }
-}
-
-/// A regular file's bytes, at most one past [`tzif::MAX_BYTES`] so an
-/// oversized file still refuses in the parser.
-fn read_zone_file(path: &str) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let limit = u64::try_from(tzif::MAX_BYTES).ok()?.checked_add(1)?;
-    let mut data = Vec::new();
-    file.take(limit).read_to_end(&mut data).ok()?;
-    Some(data)
-}
-
-/// `$TZ` is honoured only when it names a file (`:/path` or `/path`).
-fn tz_file_path(tz: Option<&str>) -> String {
-    if let Some(value) = tz {
-        let path = value.strip_prefix(':').unwrap_or(value);
-        if path.starts_with('/') {
-            return path.to_string();
-        }
-    }
-    "/etc/localtime".to_string()
 }
 
 #[cfg(test)]
@@ -747,17 +692,6 @@ mod tests {
             civil(2024, 1, 2, 3, 4, 5).to_string(),
             "2024-01-02 03:04:05"
         );
-    }
-
-    #[test]
-    fn now_is_in_a_plausible_range() {
-        let now = now_unix();
-        assert!(
-            now > unix(2020, 1, 1, 0, 0, 0),
-            "clock before 2020: {}",
-            now
-        );
-        assert!(now < unix(2200, 1, 1, 0, 0, 0), "clock after 2200: {}", now);
     }
 
     #[test]
@@ -1057,51 +991,5 @@ mod tests {
             z.from_local_single(&civil(2024, 1, 1, 0, 0, 0)),
             Some(1_704_067_200)
         );
-    }
-
-    #[test]
-    fn local_zone_loads_without_panicking() {
-        let z = Zone::local();
-        let (c, off) = z.to_local(1_704_067_200);
-        assert!(c.is_valid());
-        assert!((-93_599..=93_599).contains(&off));
-    }
-
-    #[test]
-    fn a_zone_file_is_read_whole_and_bounded() {
-        assert_eq!(read_zone_file("/nonexistent/zone"), None);
-        assert_eq!(read_zone_file("/"), None);
-        assert_eq!(read_zone_file("/dev/null"), None);
-        let dir = std::env::temp_dir().join(format!("td-civil-zone-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
-        let valid = fixture(&[], &[(19_800, false, "IST")], "IST-5:30");
-        std::fs::write(path("valid"), &valid).unwrap();
-        std::fs::write(path("malformed"), b"TZif3 not really").unwrap();
-        std::fs::write(path("oversized"), vec![b'x'; tzif::MAX_BYTES + 10]).unwrap();
-        assert_eq!(read_zone_file(&path("valid")), Some(valid));
-        assert_eq!(
-            read_zone_file(&path("oversized")).map(|data| data.len()),
-            Some(tzif::MAX_BYTES + 1)
-        );
-        // `local`'s path: a readable zone is used, anything else is UTC.
-        assert_eq!(Zone::from_file(&path("valid")).offset_at(0), 19_800);
-        for name in ["malformed", "oversized", "missing"] {
-            assert_eq!(Zone::from_file(&path(name)).offset_at(0), 0, "{name}");
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn tz_env_is_honoured_only_as_a_path() {
-        assert_eq!(
-            tz_file_path(Some(":/usr/share/zoneinfo/UTC")),
-            "/usr/share/zoneinfo/UTC"
-        );
-        assert_eq!(tz_file_path(Some("/etc/foo")), "/etc/foo");
-        assert_eq!(tz_file_path(Some("Europe/Paris")), "/etc/localtime");
-        assert_eq!(tz_file_path(Some(":Europe/Paris")), "/etc/localtime");
-        assert_eq!(tz_file_path(Some("EST5EDT")), "/etc/localtime");
-        assert_eq!(tz_file_path(None), "/etc/localtime");
     }
 }

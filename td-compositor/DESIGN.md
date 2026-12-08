@@ -522,8 +522,8 @@ the zone tree; this is not a filesystem confinement boundary for an
 adversary replacing trusted root-owned paths.
 
 The Rust reader is td-civil's `tzif.rs`, compiled in as the `timezone`
-module with td-calendar supplying Gregorian arithmetic; td-civil's `Zone`, through which td-mail and td-news read
-`/etc/localtime`, is built on it, as is the tzdata recipe check. It
+module with td-calendar supplying Gregorian arithmetic. Mail and News read
+`/etc/localtime` through td-civil-std and pass its bytes to td-civil. The tzdata recipe check uses the same parser. It
 implements the deployment's leap-free TZif v2/v3 files under
 [RFC 9636](https://www.rfc-editor.org/rfc/rfc9636.html). It skips the
 32-bit block, bounds the 64-bit arrays before allocating, checks ordered

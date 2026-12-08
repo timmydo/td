@@ -1,0 +1,26 @@
+[package]
+name = "td-civil-std"
+version = "0.1.0"
+edition = "2021"
+description = "Host clock and local timezone access for td-civil callers"
+license = "MIT"
+
+[workspace]
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[dependencies]
+td-civil = { path = "../td-civil" }
+
+[dev-dependencies]
+td-fs = { path = "../td-fs" }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"

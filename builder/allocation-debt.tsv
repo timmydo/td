@@ -1379,7 +1379,7 @@ td-charset/tools/generate.rs	allocation-macro	2
 td-charset/tools/generate.rs	heap-owner	1
 td-charset/tools/generate.rs	unchecked-growth-or-clone	8
 td-civil/src/lib.rs	allocating-constructor	1
-td-civil/src/lib.rs	allocating-conversion	3
+td-civil/src/lib.rs	allocating-conversion	1
 td-civil/src/lib.rs	allocation-macro	6
 td-civil/src/lib.rs	unchecked-growth-or-clone	6
 td-civil/src/tzif.rs	allocating-constructor	3

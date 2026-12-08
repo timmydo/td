@@ -7,8 +7,13 @@ name = "td-fs"
 version = "0.1.0"
 
 [[package]]
+name = "td-std"
+version = "0.1.0"
+
+[[package]]
 name = "td-time"
 version = "0.1.0"
 dependencies = [
  "td-fs",
+ "td-std",
 ]

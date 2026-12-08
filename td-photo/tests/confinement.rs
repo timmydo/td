@@ -188,8 +188,7 @@ fn pure_modules_reach_no_file_environment_clock_network_or_process() {
         ] {
             assert!(!text.contains(forbidden), "{name} names {forbidden}");
         }
-        // td-civil also reads the clock and the zone file: a pure module
-        // names only its pure month length, by full path.
+        // The photo calendar uses only the month length from td-civil.
         for hidden in ["use td_civil", "td_civil::{", "td_civil as"] {
             assert!(!text.contains(hidden), "{name}: {hidden}");
         }

@@ -135,8 +135,7 @@ fn only_the_deletion_module_removes() {
     assert!(production("delete.rs").contains("/proc/self/mountinfo"));
 }
 
-/// td-civil also reads the clock and the zone file, so a pure file may name
-/// only the calendar's pure functions it uses, each by full path.
+/// Pure files call the UTC date conversion and formatter by full path.
 #[test]
 fn pure_files_take_only_the_calendar_from_td_civil() {
     for &name in PURE {

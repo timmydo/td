@@ -11,7 +11,7 @@ use td_json::ObjectBuilder;
 /// Now as JMAP's `UTCDate`, so what the mock makes is inside the window
 /// a client asks about.
 fn now_rfc3339() -> String {
-    td_civil::format_rfc3339_utc(td_civil::now_unix())
+    td_civil::format_rfc3339_utc(td_civil_std::now_unix())
 }
 
 #[derive(Clone)]
@@ -957,7 +957,7 @@ impl MockJmapServer {
             let mut copy = template.clone();
             copy.id = format!("filing-history-{n}");
             copy.message_id = Some(format!("<filing-history-{n}@example.com>"));
-            copy.received_at = td_civil::format_rfc3339_utc(td_civil::now_unix() + 1);
+            copy.received_at = td_civil::format_rfc3339_utc(td_civil_std::now_unix() + 1);
             guard.emails.insert(copy.id.clone(), copy);
         }
         let mut draft = template;

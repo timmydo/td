@@ -899,7 +899,7 @@ impl Window {
         let (typeface, title) = (far.typeface, format!("td-agent: {}", far.host.as_str()));
         match App::new(self.app.surface(), None, crate::config::Mode::default()) {
             Ok(mut fresh) => {
-                fresh.set_zone(td_civil::Zone::local());
+                fresh.set_zone(crate::schedule::local_zone());
                 fresh.set_icons(typeface);
                 fresh.take_over_from(&mut self.app);
                 self.app = fresh;
@@ -1066,7 +1066,7 @@ pub fn run(broker: Broker, control: Option<PathBuf>) -> Result<(), String> {
     let surface = Surface::new(1280, 800, Scale::default()).map_err(|e| e.to_string())?;
     let mut app = App::new(surface, None, crate::config::Mode::default())?;
     // Its times are shown in this machine's zone.
-    app.set_zone(td_civil::Zone::local());
+    app.set_zone(crate::schedule::local_zone());
     // Four styles: a reply's bold and italic Markdown draws in its own.
     let typeface = td_ui::pinned_face::load_styled_or_note(
         "td-agent",

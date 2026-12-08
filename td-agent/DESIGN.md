@@ -73,7 +73,7 @@ reimplements none of them and inherits none of their compatibility claims.
 
 td-agent is its own crate, `td-agent/`, and its own static binary, built by
 td's pinned Rust toolchain. Its manifest declares
-dependencies, all td crates by path: `td-alloc`, `td-sandbox`, `td-civil`, `td-editor`, `td-encoding`,
+dependencies, all td crates by path: `td-alloc`, `td-sandbox`, `td-civil`, `td-civil-std`, `td-editor`, `td-encoding`,
 `td-fetch-client`, `td-fs`, `td-html`, `td-jpeg`, `td-json`,
 `td-markdown`, `td-png`, `td-remote`, for its frames, `td-toml`,
 `td-ui` and `td-url`, whose strict URLs `web_fetch` judges a
@@ -1445,7 +1445,7 @@ repository workspace's worktrees go with either as §7 says.
   focused, its header is the selected row's, with no rule. A `td-agent` notice or message elsewhere in this
   document is such a divider. Each reply and bubble shows its event's
   time beside or in its header, `HH:MM` in the
-  machine's zone (td-civil's `Zone::local`, read once as the window
+  machine's zone (`td_civil_std::local_zone`, read once as the window
   starts; UTC before it, and in the tests), its tooltip the whole date and
   time; a streamed reply has none until its logged reply settles it, which
   gives the logged event's.

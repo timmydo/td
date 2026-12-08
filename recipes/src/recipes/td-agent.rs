@@ -17,6 +17,7 @@ pub fn recipe() -> Recipe {
         .local_source_trees(&[
             "td-calendar",
             "td-civil",
+            "td-civil-std",
             "td-editor",
             "td-encoding",
             "td-fetch-client",
@@ -66,6 +67,7 @@ mod tests {
             Some(vec![
                 "td-calendar".into(),
                 "td-civil".into(),
+                "td-civil-std".into(),
                 "td-editor".into(),
                 "td-encoding".into(),
                 "td-fetch-client".into(),

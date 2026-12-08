@@ -14,6 +14,7 @@ pub fn recipe() -> Recipe {
         .local_source_trees(&[
             "td-calendar",
             "td-civil",
+            "td-civil-std",
             "td-fetch-client",
             "td-fs",
             "td-html",
@@ -51,6 +52,7 @@ mod tests {
             Some(vec![
                 "td-calendar".into(),
                 "td-civil".into(),
+                "td-civil-std".into(),
                 "td-fetch-client".into(),
                 "td-fs".into(),
                 "td-html".into(),
@@ -92,6 +94,7 @@ mod tests {
                 "td-alloc",
                 "td-calendar",
                 "td-civil",
+                "td-civil-std",
                 "td-coverage",
                 "td-fetch-client",
                 "td-font",
@@ -110,6 +113,7 @@ mod tests {
         let manifest = include_str!("../../../td-news/Cargo.toml");
         for sibling in [
             "td-civil",
+            "td-civil-std",
             "td-fetch-client",
             "td-fs",
             "td-html",

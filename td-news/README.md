@@ -10,7 +10,7 @@ td-ui's lists, and an article in td-ui's editor pane, read-only.
 td-ui, td's dependency-free UI toolkit, whose editor pane shows an article,
 and td's shared library crates, all by path: td-json and td-toml for JSON
 and TOML, td-html for HTML rendering, td-kv for the cache, td-civil for
-dates and td-fetch-client for the fetch service. With the Rust standard
+dates, td-civil-std for the clock and local timezone, and td-fetch-client for the fetch service. With the Rust standard
 library and the XML reader under `src/`, that is the whole closure, and
 the window is td-ui's widget window. Fetching
 is not done here at all — `td-news` asks td's fetch service over the

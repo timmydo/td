@@ -3361,7 +3361,7 @@ fn send_draft(client: &JmapClient, path: &Path) -> Result<SentDraft, String> {
     }
 
     let message_id = submit::new_message_id(&outgoing.from);
-    let now = td_civil::now_unix();
+    let now = td_civil_std::now_unix();
     let email = submit::email_json(&outgoing, identity, &blob_ids, now, &message_id);
     let attempt = LostSend {
         message_id,

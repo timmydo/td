@@ -40,7 +40,7 @@ pub(crate) fn manifest_pin(name: &str, text: &str) -> Result<(), String> {
     let expected = match name {
         "td-alloc" => "c648e55769cba00f7ca1fb07dad9151bdbedb442c926c5746005b8303aef0655",
         "td-calendar" => "d75011a07b97702152ab8f50afc8300156919f652936753f10d51a73e1797e38",
-        "td-civil" => "231adafc5208757d71d820bf4e02e48cc43f591bd44a10d0036ba7ad87edf9ac",
+        "td-civil" => "61ca8f5e5908a5d51e2f909d3047891c569955bcb376cff900f8d24f649f5581",
         "td-crypto" => "720198b066801724a9d45a0cdc85d9c61f20033a6610795bb7cd897fe165b443",
         "td-mta" => "764a90e01faf4a0206b63903d9e9893bf19149ae605d9af683b45c651665108c",
         "td-encoding" => "44f43ec5207660dd139fcb76e6f7f24884a4c336fdf8a10ba093412bd656cc41",
@@ -68,9 +68,9 @@ pub(crate) fn lock_pin(name: &str, text: &str) -> Result<(), String> {
     let expected = match name {
         "td-alloc" => "57ca82966628b4967d2feda6313331020e1e33a3ec0726ba7d5f16277bf2320d",
         "td-calendar" => "2ff3499968dbcd6f344b770b95966f79ed4e049ec312fe3285bcc72365f85293",
-        "td-civil" => "be73d5743822d6921c69bd3e830f1499d731a080459fdcd9d148552bc4c772a7",
+        "td-civil" => "ec02ec2070400317abe5992803e9497f5cefe3e8337ccd566b04ad4fb6a6fae4",
         "td-crypto" => "63993ee6fdf15482e7a8493c2509e078aade1fe064bc65f46245999b368f66f2",
-        "td-mta" => "41146102432fa24c92c283942a5dddbc921ccfcdbf7cb005463d9c26b164c94b",
+        "td-mta" => "8900217fc3f44f8a84f0350d7d84e23080a87eb4e72da5311501e021e9dd0611",
         "td-encoding" => "c8a152611eca5fd8f6aac1acb250bf70eca19effefd9f928f76a04942ba5312f",
         "td-fs" => "d907e7d97198344c058b8403d2a07c08174081bcd8af0f4d9e276c0131766fe2",
         "td-header" => "2862fd9186d5cdef3d645af0b43dee9f77ba51beee5d98219e5aae30db11eabc",

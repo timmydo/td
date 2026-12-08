@@ -1108,7 +1108,7 @@ carries no `paths`, `[patch]`, `[source]` or `include` key, and a declared
 exception is `td-crypto`'s private Rustls closure: exact manifests, locks,
 root Cargo configuration and active features are pinned in
 `builder/src/crypto_policy.rs`. `td-mta` depends directly on local
-`td-crypto` and std-only `td-civil`, `td-header` plus `td-html`,
+`td-crypto` and no_std `td-civil`, `td-header` plus `td-html`,
 `td-json`, `td-mime`, `td-nfc`, `td-fs` and `td-postgres`, its
 synchronous PostgreSQL client (std-only, over `td-alloc`, `td-encoding`,
 `td-fs` and `td-primitives`); it has no external dependency of its own.

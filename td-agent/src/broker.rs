@@ -3246,7 +3246,8 @@ pub fn run(
         }
     };
     let ledger = Ledger::load(Some(state.root()), client.limits.day, store::now());
-    let (schedules, problem) = crate::schedule::Schedules::load(&state, td_civil::Zone::local());
+    let (schedules, problem) =
+        crate::schedule::Schedules::load(&state, crate::schedule::local_zone());
     if let Some(problem) = problem {
         logged!("td-agent: the schedules: {problem}");
         view.note(format!("the schedules: {problem}"));

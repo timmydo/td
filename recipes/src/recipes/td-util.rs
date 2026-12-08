@@ -162,6 +162,8 @@ const CALENDAR: &[(&str, &str)] = &[
     ),
 ];
 
+const CIVIL_STD: &[(&str, &str)] = &[("lib.rs", include_str!("../../../td-civil-std/src/lib.rs"))];
+
 const CIVIL: &[(&str, &str)] = &[
     ("lib.rs", include_str!("../../../td-civil/src/lib.rs")),
     ("tzif.rs", include_str!("../../../td-civil/src/tzif.rs")),
@@ -230,6 +232,13 @@ pub fn build(name: &str, rust: &str) -> Recipe {
             "{src}/td-calendar/src/lib.rs",
         ),
         (
+            "std",
+            STD,
+            "td_std",
+            "{src}/libtd_std.rlib",
+            "{src}/td-std/src/lib.rs",
+        ),
+        (
             "civil",
             CIVIL,
             "td_civil",
@@ -237,18 +246,18 @@ pub fn build(name: &str, rust: &str) -> Recipe {
             "{src}/td-civil/src/lib.rs",
         ),
         (
+            "civil-std",
+            CIVIL_STD,
+            "td_civil_std",
+            "{src}/libtd_civil_std.rlib",
+            "{src}/td-civil-std/src/lib.rs",
+        ),
+        (
             "fs",
             FS,
             "td_fs",
             "{src}/libtd_fs.rlib",
             "{src}/td-fs/src/publication.rs",
-        ),
-        (
-            "std",
-            STD,
-            "td_std",
-            "{src}/libtd_std.rlib",
-            "{src}/td-std/src/lib.rs",
         ),
     ] {
         for (file, source) in files {
@@ -258,38 +267,38 @@ pub fn build(name: &str, rust: &str) -> Recipe {
                 exec: false,
             });
         }
-        // td-civil names the calendar crate explicitly. Both rlibs live in
-        // this build's source directory, including at the final static link.
-        steps.push(
-            target_rustc(
-                "{src}",
-                rustc,
-                &[
-                    "--edition",
-                    "2021",
-                    "--crate-name",
-                    name,
-                    "-L",
-                    "crate={src}",
-                    "--crate-type",
-                    "rlib",
-                    "--target",
-                    "x86_64-unknown-linux-gnu",
-                    "-C",
-                    "opt-level=s",
-                    "-C",
-                    "target-feature=+crt-static",
-                    "-C",
-                    "relocation-model=static",
-                    "-C",
-                    "panic=abort",
-                    "-o",
-                    library,
-                    source,
-                ],
-            )
-            .env("SOURCE_DATE_EPOCH", "1"),
-        );
+        let dependency = match name {
+            "td_civil" => "--extern=td_std={src}/libtd_std.rlib",
+            "td_civil_std" => "--extern=td_civil={src}/libtd_civil.rlib",
+            _ => "",
+        };
+        let args = [
+            dependency,
+            "--edition",
+            "2021",
+            "--crate-name",
+            name,
+            "-L",
+            "{src}",
+            "--crate-type",
+            "rlib",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "-C",
+            "opt-level=s",
+            "-C",
+            "target-feature=+crt-static",
+            "-C",
+            "relocation-model=static",
+            "-C",
+            "panic=abort",
+            "-o",
+            library,
+            source,
+        ];
+        let [_, common @ ..] = &args;
+        let args: &[&str] = if dependency.is_empty() { common } else { &args };
+        steps.push(target_rustc("{src}", rustc, args).env("SOURCE_DATE_EPOCH", "1"));
     }
     steps.push(
         target_rustc(
@@ -315,6 +324,8 @@ pub fn build(name: &str, rust: &str) -> Recipe {
                 "{out}/bin/td-util",
                 "--extern",
                 "td_civil={src}/libtd_civil.rlib",
+                "--extern",
+                "td_civil_std={src}/libtd_civil_std.rlib",
                 "-L",
                 "dependency={src}",
                 "--extern",
@@ -343,13 +354,21 @@ pub fn build(name: &str, rust: &str) -> Recipe {
 
 #[cfg(test)]
 mod tests {
-    use super::{CALENDAR, CIVIL, ENGINE, FS, MAIN_RS, MODULES, STD};
+    use super::{CALENDAR, CIVIL, CIVIL_STD, ENGINE, FS, MAIN_RS, MODULES, STD};
 
     #[test]
     fn embedded_sources_do_not_contain_recipe_template_tokens() {
         let sources = std::iter::once(("main", MAIN_RS))
             .chain(MODULES.iter().copied())
-            .chain(CALENDAR.iter().chain(CIVIL).chain(FS).chain(STD).copied())
+            .chain(
+                CALENDAR
+                    .iter()
+                    .chain(CIVIL)
+                    .chain(CIVIL_STD)
+                    .chain(FS)
+                    .chain(STD)
+                    .copied(),
+            )
             .chain(ENGINE.iter().map(|(name, _, source)| (*name, *source)));
         const TOKENS: &[&str] = &[
             "{root}",
@@ -466,6 +485,7 @@ mod tests {
         for (name, files) in [
             ("td-calendar", CALENDAR),
             ("td-civil", CIVIL),
+            ("td-civil-std", CIVIL_STD),
             ("td-std", STD),
         ] {
             let dir = repo.join(name).join("src");

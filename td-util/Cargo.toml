@@ -17,6 +17,7 @@ path = "src/main.rs"
 # `--test`, so the shipped binary never sees it.
 [dependencies]
 td-civil = { path = "../td-civil" }
+td-civil-std = { path = "../td-civil-std" }
 td-fs = { path = "../td-fs" }
 # The heap facade deflate.rs and td-inflate's mounted gzip.rs name their
 # types through.

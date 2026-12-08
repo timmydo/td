@@ -19,6 +19,7 @@ pub fn recipe() -> Recipe {
             "td-charset",
             "td-calendar",
             "td-civil",
+            "td-civil-std",
             "td-css",
             "td-dom",
             "td-encoding",
@@ -76,6 +77,7 @@ mod tests {
                 "td-charset".into(),
                 "td-calendar".into(),
                 "td-civil".into(),
+                "td-civil-std".into(),
                 "td-css".into(),
                 "td-dom".into(),
                 "td-encoding".into(),
@@ -139,6 +141,7 @@ mod tests {
                 "td-calendar",
                 "td-charset",
                 "td-civil",
+                "td-civil-std",
                 "td-coverage",
                 "td-css",
                 "td-dom",
@@ -171,6 +174,7 @@ mod tests {
         let manifest = include_str!("../../../td-mail/Cargo.toml");
         for sibling in [
             "td-civil",
+            "td-civil-std",
             "td-encoding",
             "td-fetch-client",
             "td-fs",

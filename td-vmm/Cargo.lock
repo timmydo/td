@@ -18,6 +18,14 @@ name = "td-civil"
 version = "0.1.0"
 dependencies = [
  "td-calendar",
+ "td-std",
+]
+
+[[package]]
+name = "td-civil-std"
+version = "0.1.0"
+dependencies = [
+ "td-civil",
 ]
 
 [[package]]
@@ -34,5 +42,6 @@ version = "0.1.0"
 dependencies = [
  "td-alloc",
  "td-civil",
+ "td-civil-std",
  "td-fs",
 ]

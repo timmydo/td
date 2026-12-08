@@ -683,6 +683,7 @@ mod tests {
                 "td-calendar",
                 "td-charset",
                 "td-civil",
+                "td-civil-std",
                 "td-compositor",
                 "td-coverage",
                 "td-css",

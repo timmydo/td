@@ -10,6 +10,9 @@ description = "Clock status and bounded time synchronization for td"
 [package.metadata.td-gate]
 clippy-all-targets = true
 
+[dependencies]
+td-std = { path = "../td-std" }
+
 [dev-dependencies]
 td-fs = { path = "../td-fs" }
 

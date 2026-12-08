@@ -6,6 +6,13 @@
 
 use td_civil::{Civil, Zone};
 
+pub(crate) fn local_zone() -> Zone {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let mut scratch =
+        td_alloc::filled_vec(&admission, td_civil::tzif::MAX_BYTES, 0).unwrap_or_default();
+    td_civil_std::local_zone(&mut scratch)
+}
+
 /// How far ahead the next firing of a cron expression is looked for: the
 /// Gregorian calendar's whole cycle, 400 years and a whole number of
 /// weeks, so a date the expression allows is found if one ever comes and
