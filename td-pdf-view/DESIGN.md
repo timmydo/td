@@ -1,0 +1,183 @@
+# td-pdf-view
+
+td's PDF viewer: td-pdf's pages (td-pdf/DESIGN.md) painted through
+td-ui's coverage rasterizer. This document states what is built: the
+painter, a library that paints one tile of one page into pixels the
+caller holds. The window that asks for tiles, its render thread and its
+page cache are the roadmap's (td-pdf/DESIGN.md §8.4 and §8.7) until they
+land and state themselves here.
+
+## 1. Scope
+
+The painter is `no_std` outside its tests and opens no file, starts
+no thread, reads no clock and reads
+nothing of the environment: its caller brings an open `td_pdf::Document`,
+a page of it, the faces that stand in for fonts the document does not
+embed, and its bounds (§3). `tests/confinement.rs` holds the sources to
+that, naming no `std` and of td-ui only its rasterizer, stroker and
+font reader, and the manifest to td-alloc, td-pdf and td-ui.
+
+## 2. The painter
+
+`draw_tile(doc, request, effort, out)` paints `request.tile` of
+`request.page` at `request.scale` pixels per point into `out`: premultiplied
+blue, green, red and alpha bytes, rows from the top and no padding, which
+is td-ui's `picture::Fitted` layout, so a window draws the tile as a
+picture. The tile starts as the page's paper, opaque white, and the page
+is played over it through `Document::draw_page`.
+
+**The page's pixels.** `extent(page, scale)` is the page's size in pixels
+as it is shown: its crop box at `/UserUnit` points to the unit, turned by
+`/Rotate` (a quarter turn swaps its sides). `page_matrix(page, scale)`
+maps default user space onto those pixels, y down from the top left of
+the page as shown, the crop box's corner at the origin; a tile is the
+part from its `left` and `top`, `width` by `height`.
+
+**Coverage.** Each fill, stroke and clip is a path td-pdf hands over in
+user space with its transform, mapped onto the tile and covered by
+td-ui's `Rasterizer` (`fill` by the path's rule; `stroke` by td-ui's pen,
+whose width, joins, caps, miter limit and dashes are the PDF line's in
+user space). A line width of zero is a pen one pixel wide under the
+map's mean stretch; a dash with a negative length, or one not finite
+in f32 as td-ui takes it, is a solid line. Each covered cell is painted
+source-over in premultiplied eight-bit arithmetic at its coverage times
+the clip's, a channel never past its alpha.
+
+**Clips.** A clip is a mask of a byte a pixel over the tile: the path's
+coverage within the clip it is pushed inside, back to the innermost
+open group (below), so the top mask is always the whole intersection
+there. Masks popped are kept for the next push, so a page's clips cost
+the masks of its deepest nesting. A clip path td-ui refuses (below) is
+pushed as the clip it is within and counted skipped.
+
+**Groups.** A transparency group is a layer of the tile's pixels,
+transparent when it opens. What the group draws goes there within the
+clips pushed inside it alone; the clips it was opened within are
+applied once, when `end_group` composites the layer over the layer or
+tile below at the group's alpha times their coverage, so a clip's
+antialiased edge covers the group's result once and not each primitive
+in it. Layers are kept for reuse as masks are; td-pdf opens at most
+`MAX_GROUPS` at once. The group's box is not read: the form's box clip,
+which td-pdf pushes inside the group, bounds it. A tile stopped (cancel)
+drops a group open unpainted.
+
+**Images.** An image covers the unit square under its transform, so its
+edges are antialiased as a fill's are; each covered pixel takes the image
+pixel nearest its centre, mapped back through the transform's inverse
+(the image's top row along y = 1). Sampling is nearest-neighbour at every
+scale, so an image shown much smaller than its pixels aliases. An image
+whose transform has no inverse, or whose pixels are not width by height,
+is skipped.
+
+**Shadings.** An axial or radial shading covers its area (the clip, or a
+path filled or stroked with it) and each covered pixel takes the colour
+at its centre mapped back into shading space: along the axis, or on the
+largest circle through it whose radius is not negative (ISO 32000-2
+§8.7.4.5.3 and §8.7.4.5.4), between the two of td-pdf's evenly sampled
+stops it falls between, and nothing before the start or past the end
+that does not extend, nor where the axis or the position along it is
+not finite. The circle is solved without subtracting near numbers, and
+whether its cone's sides are parallel (the equation linear) is judged
+relative to the shading's own size, so a shading reads alike at any
+scale.
+
+**Glyphs.** A glyph's outline is read through td-font (td-ui re-exports
+it as `sfnt`) into an `Outline` over `BudgetVec`s charged to the tile's
+budget (td-font/DESIGN.md §1's `Grow`), so a refused charge is
+`Error::Resources`. An embedded TrueType program (`GlyphSource::TrueType`)
+is read with `Font::parse_program` and its glyph by id; a substitute
+(`GlyphSource::Face`) by its character in the face standing for Sans,
+Serif or Mono. Each contour becomes lines and quadratics, its implied
+on-curve points made as TrueType has them, mapped from font units
+through the glyph's em matrix into user space; it is then filled nonzero,
+stroked and joined to the text clip as its render mode says. Clipping
+text keeps its glyphs' outlines in the tile's pixels until
+`push_text_clip` pushes them as one nonzero clip; where it read none
+because its glyphs were skipped, not drawn, it pushes the clip it is
+within, as a refused clip path does, rather than clip all away. A Type
+3 glyph is played by td-pdf and only its text reaches the painter. A
+program or glyph that does not read, or a character with no face or no
+glyph in it, is skipped.
+
+**Faces.** `Faces::new(sans, serif, mono)` reads each face's bytes,
+which the caller keeps, with td-font's `Font::parse`; on td they are
+td-ui's pinned Noto Sans, Noto Serif and JetBrains Mono regular styles
+(td-pdf/DESIGN.md §7). A face not given or not read stands in by Sans, and
+with no Sans its glyphs are skipped. `Device::advance` is the face's
+advance in ems, or half an em where there is none.
+
+## 3. Bounds the caller owns
+
+`Request` carries them:
+
+- `budget`: everything the tile holds besides `out`, which the caller
+  owns: td-pdf's interpreter storage and each content stream, decoded
+  within `stream_limit` (td-pdf/DESIGN.md §2 and §6.1); the rasterizer's
+  scratch, charged whole at its bound for the tile's width under
+  `MAX_EDGES` (`Rasterizer::scratch_bound`) before anything is drawn; a
+  mask of `width * height` bytes for each level of clip nesting reached;
+  a layer of `width * height * 4` bytes for each group open at once; and
+  a glyph's outline, its path and the text clip's outlines;
+- `work`: the painter's units. Each fill, stroke or clip spends what
+  td-ui charges it (its segments, flattened lines, rows and cells), at
+  most td-ui's `DEFAULT_FILL_WORK` for one, and besides that each cell
+  td-ui reports, whatever the clip: one painted in a colour or written
+  into a mask, two sampled from an image, four worked out in a
+  shading. Pushing a clip pays a unit a pixel of the tile for clearing
+  its mask, and opening a group two, for clearing its layer and for
+  compositing it, so closing it cannot fail. td-ui and the cells are
+  each allowed all the tile has left, so one primitive spends at most
+  twice that; their sum past it, or the cells' allowance running out,
+  stops the tile, `Error::Pdf(td_pdf::Error::Work)`. A glyph read pays
+  64 units before its outline (the program's directory read again and
+  the glyph found), drawn or not, then a unit a point and a segment. A
+  primitive past td-ui's own allowance with the tile's left is skipped;
+- `cancel`: read before every primitive, as td-pdf's `Effort` reads it,
+  stopping the tile with `Error::Pdf(td_pdf::Error::Cancelled)`;
+- the tile itself: neither side zero nor past `MAX_TILE_AXIS` (2048),
+  `out` four bytes a pixel of it, and a scale finite, positive and at
+  most `MAX_SCALE` (16 pixels a point), else `Error::Tile` before
+  anything is read.
+
+A fill, stroke or clip td-ui refuses for its edges past `MAX_EDGES`
+(2¹⁷), its own work, or a point past its range is skipped, counted in
+`Drawn::skipped`, never the page; td-ui may have reported part of a
+refused fill or stroke, which stays painted. Scratch the allocator
+refuses is `Error::Resources`. `Drawn::missing` is td-pdf's own
+account of what the page met and did not draw.
+
+What the painter does not charge: td-font's table directory, which
+`Font::parse_program` reads again for each embedded glyph into a vector
+of its own (td-font's recorded allocation debt), and the stack.
+
+## 4. Tests
+
+`tests/paint.rs` writes its documents byte by byte and holds each
+primitive to its pixels: a rectangle's place from the top left, a
+partial edge's coverage, the four turns of `/Rotate`, a tile equal to its
+part of the whole page under a turn and a scale, a crop box off the
+origin at two points a unit under each turn, a stroke, a hairline
+and a dash, nested and even-odd clips unwound by `Q`, a clip td-ui
+refuses keeping the clip it is within, a group composited
+at its alpha and a group within a clip whose edge it meets once, a
+translucent fill, an image's four quadrants and one under a flat
+transform skipped, an axial shading within a clip, a radial one's
+rings, a shading pattern
+filling and stroking; an embedded TrueType square filled, stroked, and
+clipping what follows as clipping text, quadratic contours all off the
+curve and with an apex off it, a program that does not read skipped,
+glyphs drawn and advanced by a substitute face standing in for Sans and
+for Serif, and a face that does not read; a tile outside the bounds
+refused, and a buffer not its size; on a page of every primitive,
+budgets stepped up from 256
+bytes short of it refused as `Resources`, through the rasterizer's
+scratch and then every 64 bytes through the page's own charges, and
+allowances of work stepped up from none as `Work`; every cell of a
+shading, a clip's mask and a group's layer paid for; cancel; and three
+hundred mutations painted or refused without a panic. `src/shade.rs`
+holds the axial and radial colour functions to values worked by hand,
+alike at a scale of 10⁻⁷, one and 10⁶, a cone whose sides are parallel
+among them, the point where tangent circles touch taking the end, and
+an axis or a circle past binary64 painting nothing. Clipping text
+whose glyphs were skipped clips nothing away, and every glyph read is
+paid for, drawn or not.

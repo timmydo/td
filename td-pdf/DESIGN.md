@@ -945,9 +945,9 @@ td-ui's scaled glyph masks, which take one scale and no larger than
 512 pixels. Both sides read programs through td-font, the `no_std`
 reader td-ui's TrueType reader moved into (td-font/DESIGN.md), which
 td-ui re-exports and the compositor and the recipe evaluator mount by
-file: this crate for the mapping, the viewer for the outline. Outline
-storage charged to a caller's budget comes with the viewer
-(td-font/DESIGN.md §1, `Outline::with_storage`).
+file: this crate for the mapping, the viewer for the outline, which
+it reads into storage charged to its tile's budget
+(td-pdf-view/DESIGN.md §2).
 
 **Fonts.**
 
@@ -983,10 +983,11 @@ ending the walk, for the viewer's contents pane and its links.
 
 ### 8.4 The viewer: td-pdf-view
 
-td-pdf-view is a td-ui program, its own crate with its own design
-document when it lands. Its contract with this crate:
+td-pdf-view is a td-ui program, its own crate. Its painter is built
+and states itself in td-pdf-view/DESIGN.md; the rest of what follows
+is its roadmap. Its contract with this crate:
 
-- It implements `Device` over td-ui's coverage rasterizer
+- It implements `Device` over td-ui's coverage rasterizer (built)
   (`td_ui::coverage::Rasterizer`, `td_ui::stroke`), not td-page's
   vector painter, whose display list is built only from SVG text and
   holds no images or glyphs. It composites what the rasterizer covers
@@ -1171,7 +1172,8 @@ Each a reviewed commit that passes on its own:
    images (§6.3), simple, composite and Type 3 fonts and clipping text
    (§6.4), annotations' appearances (§6.5), transparency groups (§6.1),
    shadings and tiling patterns (§6.6): the step is built.
-3. td-pdf-view, run on a host as `td-pdf-view FILE`.
+3. td-pdf-view, run on a host as `td-pdf-view FILE`. Built so far:
+   the painter (td-pdf-view/DESIGN.md).
 4. CFF fonts.
 5. The host route (§8.5): the companion install, `TD_PDF_VIEWER`, the
    session's runtime directory, and td-mail and td-web opening PDFs.
@@ -1224,9 +1226,6 @@ the part they concern:
 - **Shared resources.** Fonts and image XObjects shared across pages are
   decoded again per page unless the viewer's cache keys them by object
   number.
-- **Rasterizer bounds.** Tile sides within td-ui's 8192-pixel band, an
-  edge limit counted in the viewer's memory, and a fill refused for its
-  edges or work leaving that primitive `Missing` rather than the page.
 - **Recursion.** Tiling patterns join forms and Type 3 glyphs under
   `MAX_FORM_DEPTH`; td-font bounds composite-glyph depth and CFF
   subroutine depth.

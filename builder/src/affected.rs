@@ -1523,10 +1523,11 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
-    // td-pdf has no recipe and no reader yet (td-pdf/DESIGN.md §9): its
-    // cargo-test preflight is everything that compiles it. The recipe-free
-    // test below fails once either names it, so the arm is revisited then.
-    if p.starts_with("td-pdf/") && !p.contains("..") {
+    // td-pdf and its one reader, td-pdf-view, have no recipe yet
+    // (td-pdf/DESIGN.md §8.7): the cargo-test preflight is everything that
+    // compiles them. The recipe-free test below fails once a recipe names
+    // either or either gains another reader, so the arm is revisited then.
+    if (p.starts_with("td-pdf/") || p.starts_with("td-pdf-view/")) && !p.contains("..") {
         sel.add_preflight("cargo-test");
         return;
     }
@@ -10770,6 +10771,7 @@ mod tests {
                 "td-open",
                 "td-page",
                 "td-pass",
+                "td-pdf-view",
                 "td-photo",
                 "td-picture",
                 "td-pinentry",
@@ -10807,8 +10809,9 @@ mod tests {
         // read td-init's console identity, are readers here.
         // The format check rides with the workspace.
         // td-picture reads td-ui for its pictures: its test and Clippy legs,
-        // as do td-mixer for its panel and td-desktop for its viewer.
-        assert_eq!(comp.len(), 87, "{comp:?}");
+        // as do td-mixer for its panel, td-desktop for its viewer and
+        // td-pdf-view for its painter.
+        assert_eq!(comp.len(), 89, "{comp:?}");
         // Runtime td-vm/ spellings conservatively connect the same reader set.
         assert_eq!(vm, comp);
         assert_eq!(
@@ -10835,6 +10838,7 @@ mod tests {
                 "td-open",
                 "td-page",
                 "td-pass",
+                "td-pdf-view",
                 "td-photo",
                 "td-picture",
                 "td-pinentry",
@@ -10882,6 +10886,7 @@ mod tests {
                 "td-open",
                 "td-page",
                 "td-pass",
+                "td-pdf-view",
                 "td-photo",
                 "td-picture",
                 "td-pinentry",
@@ -12033,10 +12038,12 @@ mod tests {
             })
             .collect();
         // td-header, td-mime and td-nfc share the recipe-free routing arm until packaging gains
-        // a consumer, and td-pdf has its own. Any such admission must revisit that arm too.
-        for name in names
-            .into_iter()
-            .chain(["td-header", "td-mime", "td-nfc", "td-pdf"])
+        // a consumer, and td-pdf and td-pdf-view have their own. Any such admission must
+        // revisit that arm too.
+        for name in
+            names
+                .into_iter()
+                .chain(["td-header", "td-mime", "td-nfc", "td-pdf", "td-pdf-view"])
         {
             for (path, text) in &texts {
                 assert!(
@@ -12088,14 +12095,21 @@ mod tests {
                 "td-mime gained a reader; revisit its affected-check mapping"
             );
             if roster.iter().any(|krate| krate.name == "td-pdf") {
-                let consumers = readers
-                    .iter()
-                    .find(|(name, _)| name == "td-pdf")
-                    .map(|(_, consumers)| consumers.as_slice())
-                    .unwrap_or_default();
+                let readers_of = |krate: &str| {
+                    readers
+                        .iter()
+                        .find(|(name, _)| name == krate)
+                        .map(|(_, consumers)| consumers.as_slice())
+                        .unwrap_or_default()
+                };
+                assert_eq!(
+                    readers_of("td-pdf"),
+                    ["td-pdf-view"],
+                    "td-pdf gained a reader; revisit its affected-check mapping"
+                );
                 assert!(
-                    consumers.is_empty(),
-                    "td-pdf gained a reader {consumers:?}; revisit its affected-check mapping"
+                    readers_of("td-pdf-view").is_empty(),
+                    "td-pdf-view gained a reader; revisit its affected-check mapping"
                 );
             }
         } else {
