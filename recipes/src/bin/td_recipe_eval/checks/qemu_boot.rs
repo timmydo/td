@@ -6364,9 +6364,9 @@ fn attach_system_audio(command: &mut Command, capture: Option<&Path>) {
         "-device",
         if capturing {
             // Linux initializes the emulated codec mixer independently of
-            // the PCM stream. The audio daemon deliberately owns no ALSA
-            // control node, so the deterministic capture bypasses QEMU's
-            // gain/mute emulation while retaining the HDA PCM transport.
+            // the PCM stream. The deterministic capture bypasses QEMU's
+            // gain/mute emulation, so the measured level is the audio
+            // daemon's own, while retaining the HDA PCM transport.
             "hda-output,audiodev=audio0,mixer=off"
         } else {
             "hda-output,audiodev=audio0"

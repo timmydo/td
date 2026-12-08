@@ -21,6 +21,7 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../td-busd/src/app_policy.rs"),
     ),
     ("alsa", include_str!("../../../td-audio/src/alsa.rs")),
+    ("card", include_str!("../../../td-audio/src/card.rs")),
     ("control", include_str!("../../../td-audio/src/control.rs")),
     ("device", include_str!("../../../td-audio/src/device.rs")),
     ("mixer", include_str!("../../../td-audio/src/mixer.rs")),
@@ -232,7 +233,7 @@ mod tests {
         declared.sort_unstable();
         written.sort_unstable();
         assert_eq!(written, declared);
-        assert_eq!(written.len(), 16);
+        assert_eq!(written.len(), 17);
 
         let mut pulse_declared = declared_in(PULSE_LIB_RS);
         let mut pulse_written: Vec<_> = PULSE
@@ -480,10 +481,11 @@ mod tests {
     /// prohibition, and nothing else.
     const KEYWORD_USES_IN_ALLOCATION: usize = 1;
 
-    /// The two §K.4 refusals that would be invisible in a passing build: the
-    /// mmap machinery, and the card control device.
+    /// The two §K.4 bounds that would be invisible in a passing build: no
+    /// mmap machinery, and the card control device named in production code
+    /// by the card's mixer alone ("The card's mixer").
     #[test]
-    fn the_staged_source_refuses_the_mmap_ring_and_the_control_device() {
+    fn the_staged_source_refuses_the_mmap_ring_and_confines_the_control_device() {
         // Every staged file, td-pulse's included: the daemon links the codec,
         // so a refused name there reaches the binary as surely as one in
         // td-audio's own tree.
@@ -491,15 +493,27 @@ mod tests {
         assert!(files
             .iter()
             .any(|(name, _)| name == "td-pulse/src/proto.rs"));
+        const NODE: &str = concat!("/dev/snd/cont", "rolC");
         for (name, source) in &files {
             assert!(
                 !source.contains(concat!("SNDRV_PCM_IOCTL_", "SYNC_PTR")),
                 "the staged {name} reaches for the mapped-ring interface"
             );
-            assert!(
-                !source.contains(concat!("/dev/snd/cont", "rolC")),
-                "the staged {name} names the card control device"
-            );
+            if name == "td-audio/src/card.rs" {
+                // Its production code, comments aside, names the node once.
+                let production = source.split("#[cfg(test)]").next().unwrap_or("");
+                let code: usize = production
+                    .lines()
+                    .map(|line| line.split("//").next().unwrap_or("").matches(NODE).count())
+                    .sum();
+                assert_eq!(code, 1, "the staged card mixer names its node once");
+            } else {
+                assert!(
+                    !source.contains(NODE),
+                    "the staged {name} names the card control device"
+                );
+            }
         }
+        assert!(files.iter().any(|(name, _)| name == "td-audio/src/card.rs"));
     }
 }

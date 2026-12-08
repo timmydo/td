@@ -12,6 +12,7 @@
 //! until the pitch is wrong. A card that quietly gives 44100 where 48000 was
 //! asked plays everything 8.8% sharp and reports success.
 
+use crate::card::Card;
 use crate::device::Playback;
 use crate::pcm::{
     boundary_for, HwParamsExt, Identity, Interval, Mask, PcmInfoExt, Range, SwParamsExt,
@@ -79,6 +80,10 @@ pub struct AlsaSink {
     /// The frame size the DEVICE confirmed, not the one the spec repeats. This
     /// is what bounds every transfer.
     frame_bytes: sys::FrameBytes,
+    /// The card the node is on, whose mixer `follow_mute` opens.
+    card: u32,
+    /// That mixer, once opened and set to unity.
+    mixer: Option<Card>,
 }
 
 impl AlsaSink {
@@ -151,6 +156,8 @@ impl AlsaSink {
             batch: chosen.batch,
             period_offset: 0,
             frame_bytes: chosen.frame_bytes,
+            card: playback.card,
+            mixer: None,
         })
     }
 
@@ -608,6 +615,26 @@ impl AudioSink for AlsaSink {
 
     fn is_running(&self) -> bool {
         self.started
+    }
+
+    /// The card's mixer is opened the first time, and its gains set to unity
+    /// then; a gain that will not take does not keep the switches from
+    /// following. A card that will not open is opened again on the next call.
+    fn follow_mute(&mut self, muted: bool) -> io::Result<()> {
+        let primed = match self.mixer {
+            Some(_) => Ok(()),
+            None => {
+                let mut card = Card::open(self.card)?;
+                let primed = card.unity();
+                self.mixer = Some(card);
+                primed
+            }
+        };
+        let switched = match self.mixer.as_mut() {
+            Some(card) => card.set_muted(muted),
+            None => Ok(()),
+        };
+        primed.and(switched)
     }
 
     /// The PCM's own descriptor, so the daemon can wait on the device and its

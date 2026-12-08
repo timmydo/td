@@ -208,7 +208,7 @@ one.
 | 10 | `td-busd` | `recvmsg(2)`, `sendmsg(2)`, `getsockopt(2)` with two value-pinned options; plus a SECOND scoped allow for descriptor adoption — see [§10](#10-td-busd--the-session-bus-broker) |
 | 11 | `td-profiler` | `close(2)`, `mmap(2)`, `munmap(2)`, `ioctl(2)` with four pinned requests, `setgroups(2)`, `setgid(2)`, `setuid(2)`, `clock_gettime(2)`, `perf_event_open(2)`, `socket(2)`, `bind(2)`, `recvfrom(2)` for fixed kernel CPU notifications |
 | 12 | `td-portal` | `recvmsg(2)`, `sendmsg(2)`, `close(2)` for the shared credential-descriptor module (also compiled by td-secret, §15, and td-open, §23); one scoped received-descriptor adoption. The Wayland dialog's descriptor passing moved to td-ui (§19) |
-| 13 | `td-audio` | `ioctl(2)` with eleven value-pinned PCM requests, `poll(2)`, `getsockopt(2)` pinned to `SOL_SOCKET`/`SO_PEERCRED` |
+| 13 | `td-audio` | `ioctl(2)` with eleven value-pinned PCM requests and four card-mixer control requests, `poll(2)`, `getsockopt(2)` pinned to `SOL_SOCKET`/`SO_PEERCRED` |
 | 14 | `td-editor` | `flistxattr(2)` pinned to a size-only query, `renameat2(2)` pinned to two borrowed parents and `RENAME_NOREPLACE`; no descriptor adoption. The clipboard destination's `fcntl(2)` status commands moved to td-ui (§19) |
 | 15 | `td-secret` | shared `recvmsg(2)`, `sendmsg(2)`, `close(2)` transport and scoped adoption for bounded credential replies and the portable vault's logind sleep-delay inhibitor; the named credential intake module of §16; plus the manual PIN terminal's two-request `ioctl(2)`, single-descriptor `poll(2)`, and fixed dumpability `prctl(2)` below |
 | 16 | `td-authd` | `recvmsg(2)`, `setsockopt(2)` with fixed `SO_PASSCRED`/`SO_PASSPIDFD`, `getsockopt(2)` with fixed `SO_PEERCRED`, and `poll(2)` on the peer pidfd or the workspace client stream; one scoped descriptor adoption; a separate mount instruction/adoption for `unshare(2)`, `open_tree(2)`, `mount_setattr(2)`, and `move_mount(2)` with the fixed file-grant values below; plus the separate named credential intake module below |
@@ -2661,7 +2661,7 @@ this section. A surface number that names a different crate is the one
 error this roster cannot absorb, because the roster is the number.
 
 **Three syscalls.** `ioctl(2)`, carrying exactly the eleven PCM requests
-§K.4 pins; `poll(2)`, which is how a writer waits for the device to make
+§K.4 pins and the four control requests of the card's mixer; `poll(2)`, which is how a writer waits for the device to make
 room and how the daemon waits on its clients and its device together; and
 `getsockopt(2)`, pinned to `SOL_SOCKET`/`SO_PEERCRED` with a 12-byte
 `struct ucred`, which is how §K.5 authorizes a peer. Everything else rides
@@ -2735,10 +2735,32 @@ argument, and a second block would be a second place to get that wrong.
 `INFO` (`0x81204101`), `HW_REFINE` (`0xC2604110`), `HW_PARAMS`
 (`0xC2604111`), `SW_PARAMS` (`0xC0884113`), `DELAY` (`0x80084121`),
 `PREPARE` (`0x00004140`), `START` (`0x00004142`), `DROP` (`0x00004143`),
-`DRAIN` (`0x00004144`), `WRITEI_FRAMES` (`0x40184150`). A twelfth request
-is an amendment here. `ioctl(2)` is one syscall onto an unbounded space of
-operations, so the number in `rax` is not the surface — the request in
-`rsi` is.
+`DRAIN` (`0x00004144`), `WRITEI_FRAMES` (`0x40184150`). A twelfth PCM
+request is an amendment here. `ioctl(2)` is one syscall onto an unbounded
+space of operations, so the number in `rax` is not the surface — the
+request in `rsi` is.
+
+**The card's mixer, four control requests, each pinned by value.** A codec
+boots with its output amplifiers muted and its master gain at the bottom,
+and the kernel leaves them to userspace, so the active output's card
+control node, `/dev/snd/controlC<card>`, is opened read-write and
+`O_NONBLOCK` by `card.rs` alone (§K.4, "The card's mixer"), for
+`ELEM_LIST` (`0xC0505510`), `ELEM_INFO` (`0xC1105511`), `ELEM_WRITE`
+(`0xC4C85513`) and `TLV_READ` (`0xC008551A`). They are composed through a
+second composer over the same shared one, naming the control type byte
+`'U'` as the PCM composer names `'A'`. `ELEM_READ`, adding, replacing,
+removing or locking an element, writing a TLV, `SUBSCRIBE_EVENTS`, the
+card, hwdep, PCM, rawmidi and UMP enumeration requests and the power
+requests are refused by name; a fifth control request is an
+amendment here. `ELEM_LIST` is the one that carries a pointer: its wrapper
+builds the 80-byte `snd_ctl_elem_list` itself, names the page's own
+capacity as `space`, and refuses a `used` the kernel reports beyond it.
+`TLV_READ`'s wrapper writes the head of `snd_ctl_tlv` itself, so the
+`length` the kernel may write past it is the buffer's own room; a longer
+tree is the kernel's `ENOMEM`. `ELEM_INFO` and `ELEM_WRITE` take
+`ElemInfo` (272 bytes) and `ElemValue` (1224 bytes) newtypes. A test
+mirrors each structure from `<sound/asound.h>` with `#[repr(C)]` and has
+the compiler measure every length and offset these use.
 
 **No `mmap(2)`, and that is the design rather than an omission.** §K.4
 refuses the mapped-ring machinery outright: `SNDRV_PCM_ACCESS_RW_INTERLEAVED`
@@ -2748,16 +2770,15 @@ writer. Taking the mapped ring would add a status page, a control page,
 save a copy that is under 200 KiB/s at 48 kHz stereo `S16_LE`. The
 confinement tests refuse `SYNC_PTR` by name.
 
-**No control device.** `/dev/snd`'s `controlC*` nodes and the whole
-`SNDRV_CTL_IOCTL_*` universe are never opened: output volume is
-multiplication in the mixer, not a mixer element on a card. The tests refuse
-the `controlC` path literal anywhere in the crate and refuse a constant
-DECLARED under any of these names; that is a narrower claim than "refuse the
-path crate-wide" and it is the accurate one, because a request number the
-code composed inline would not be caught by a name-based scan. What closes
-that gap is a different test: every call site is pinned WHOLE, and the
-composer is used only where a request constant is declared, so an operation
-outside the roster has nowhere to be written.
+**The control node is named once.** Its path literal appears in
+production code in `card.rs` alone, which the tests hold, and the refused
+control requests are refused as DECLARED constants; that is a narrower
+claim than "refuse the names crate-wide" and it is the accurate one,
+because a request number the code composed inline would not be caught by
+a name-based scan. What closes that gap is a different test: every call
+site is pinned WHOLE, and each composer is used only where a request
+constant is declared, so an operation outside the roster has nowhere to
+be written.
 
 **No capture.** `READI_FRAMES` and `READN_FRAMES` are outside the surface,
 which is what makes §K.5's "no microphone in v1" a property of the code
@@ -2800,7 +2821,7 @@ the kernel at `connect(2)` and cannot be forged by the peer, which is why
 parsed at its exact 256-byte length and then ignored.
 
 Confinement tests inventory every source file, pin all three syscall numbers
-by value, pin the socket level and option by value, pin all eleven request
+by value, pin the socket level and option by value, pin all fifteen request
 compositions, pin the single inline-assembly block whole and every call site
 whole, hold the raw entry point private and unnamed outside its definition
 and calls, pin the per-file count of the keyword itself, count unsafe regions
@@ -2808,9 +2829,9 @@ in every syntactic form, check the scanned list against the files on disk and
 the recipe's scan against the steps it stages, refuse the inner attribute form
 of the allowance, refuse a conditionally written attribute, a block comment, an
 include-by-path, a subdirectory, and a module declared outside the crate root,
-and refuse the mmap family, the capture transfers, the control-device path
-literal and constants declared under the
-`SNDRV_CTL` names. A fourth syscall, a twelfth request, a second socket
+and refuse the mmap family, the capture transfers, the control requests
+outside the four, and the control-node path literal outside `card.rs`. A
+fourth syscall, a twelfth PCM or fifth control request, a second socket
 option, a second scoped allowance, or any descriptor adoption is an
 amendment here and in `APPLICATIONS.md` §K in the same landing.
 

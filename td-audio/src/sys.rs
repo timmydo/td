@@ -15,9 +15,10 @@
 //! the one kind of error the roster cannot absorb — it is the roster.
 //!
 //! The surface is THREE syscalls. `ioctl(2)` carries the eleven PCM requests
-//! `APPLICATIONS.md` §K.4 pins; `poll(2)` is how the writer waits for the
-//! device to make room without spinning; and `getsockopt(2)`, restricted to the
-//! one `SOL_SOCKET`/`SO_PEERCRED` pair, is how §K.5's daemon learns who
+//! `APPLICATIONS.md` §K.4 pins and the four control requests below; `poll(2)`
+//! is how the writer waits for the device to make room without spinning; and
+//! `getsockopt(2)`, restricted to the one `SOL_SOCKET`/`SO_PEERCRED` pair, is
+//! how §K.5's daemon learns who
 //! connected before it reads a byte from them. Nothing else: `read(2)`,
 //! `write(2)`, `open(2)` and `close(2)` all ride `std`, because an ALSA PCM in
 //! `SNDRV_PCM_ACCESS_RW_INTERLEAVED` mode transfers through an ioctl rather
@@ -31,16 +32,17 @@
 //! `mmap(2)` here, and the absence is a design decision rather than an omission
 //! — the confinement tests refuse the `SYNC_PTR` request by name.
 //!
-//! # Why the control device is absent
+//! # The control device, and the four requests it is opened for
 //!
-//! The card control devices under `/dev/snd` — the `controlC*` nodes and the
-//! whole `SNDRV_CTL_IOCTL_*` universe behind them — are never opened (§K.4):
-//! output volume is multiplication in the mixer, not a mixer element on a card.
-//! The confinement tests refuse the `/dev/snd/control` path literal and the
-//! `SNDRV_CTL_IOCTL_*` names — which is narrower than refusing the control
-//! device crate-wide, and it is the accurate claim. What closes the rest is the
-//! call-site pin: every use of the raw entry point is a whole pinned literal,
-//! so a control ioctl cannot be added without one of those pins moving.
+//! Output volume is multiplication in the mixer, but a codec boots with its
+//! own output amplifiers muted and its master gain at the bottom, and the
+//! kernel leaves turning them on to userspace (§K.4, "The card's mixer"). So
+//! the active output's card control node, `controlC<card>`, is opened for
+//! exactly four requests: `ELEM_LIST`, `ELEM_INFO`, `ELEM_WRITE` and
+//! `TLV_READ`. Adding, replacing, removing or locking an element, writing a
+//! TLV, its event stream and the power requests stay outside: the
+//! confinement tests refuse them by name, and the call-site pins keep any
+//! other request from being composed.
 //!
 //! # The request numbers are COMPOSED from the pinned lengths
 //!
@@ -89,7 +91,10 @@ const IOC_READ: u32 = 2;
 /// `'A'`, the ALSA PCM ioctl type byte.
 const IOC_TYPE_A: u32 = 0x41;
 
-/// `_IOC(dir, 'A', nr, size)` in the asm-generic bit layout x86-64 uses.
+/// `'U'`, the ALSA control ioctl type byte.
+const IOC_TYPE_U: u32 = 0x55;
+
+/// `_IOC(dir, kind, nr, size)` in the asm-generic bit layout x86-64 uses.
 ///
 /// `size` is a `usize` rather than a literal precisely so that every call below
 /// can pass a `size_of` — see the module docs. A length that does not fit the
@@ -97,12 +102,22 @@ const IOC_TYPE_A: u32 = 0x41;
 /// here at compile time in the only way a `const fn` can: by arithmetic that
 /// cannot be reached with a bad value (`assert!` in a const context is a
 /// compile error, not a runtime panic, when the argument is a constant).
-const fn ioc(dir: u32, nr: u32, size: usize) -> usize {
+const fn compose(dir: u32, kind: u32, nr: u32, size: usize) -> usize {
     assert!(
         size <= 0x3fff,
         "an ioctl argument does not fit _IOC_SIZEBITS"
     );
-    ((dir << 30) | ((size as u32) << 16) | (IOC_TYPE_A << 8) | nr) as usize
+    ((dir << 30) | ((size as u32) << 16) | (kind << 8) | nr) as usize
+}
+
+/// A PCM request: `_IOC(dir, 'A', nr, size)`.
+const fn ioc(dir: u32, nr: u32, size: usize) -> usize {
+    compose(dir, IOC_TYPE_A, nr, size)
+}
+
+/// A control request: `_IOC(dir, 'U', nr, size)`.
+const fn ctl_ioc(dir: u32, nr: u32, size: usize) -> usize {
+    compose(dir, IOC_TYPE_U, nr, size)
 }
 
 /// `struct snd_pcm_info` — 288 bytes on x86-64.
@@ -164,6 +179,36 @@ const DRAIN: usize = ioc(0, 0x44, 0);
 /// `SNDRV_PCM_IOCTL_WRITEI_FRAMES` = `0x40184150`.
 const WRITEI_FRAMES: usize = ioc(IOC_WRITE, 0x50, XFERI_LEN);
 
+/// `struct snd_ctl_elem_id`: numid, iface, device, subdevice, a 44-byte name
+/// and an index.
+pub const ELEM_ID_LEN: usize = 64;
+/// `struct snd_ctl_elem_list`: four counts, the `pids` pointer at 16, 50
+/// reserved bytes, padded to 80.
+const ELEM_LIST_LEN: usize = 80;
+/// `struct snd_ctl_elem_info`: the id, four ints, a 128-byte value union
+/// and 64 reserved bytes.
+pub const ELEM_INFO_LEN: usize = 272;
+/// `struct snd_ctl_elem_value`: the id, the `indirect` word padded to 8, a
+/// 1024-byte value union and 128 reserved bytes.
+pub const ELEM_VALUE_LEN: usize = 1224;
+/// `struct snd_ctl_tlv`'s fixed head, `{ numid; length; }`: the size the
+/// request encodes. The kernel then writes at most `length` bytes past it.
+const TLV_HEAD_LEN: usize = 8;
+/// The TLV bytes a read may return. A dB scale is 16; a range container of
+/// several is still well under this, and a longer tree is `ENOMEM`.
+pub const TLV_DATA_LEN: usize = 256;
+/// Element ids one list request returns.
+pub const ELEM_PAGE: usize = 32;
+
+/// `SNDRV_CTL_IOCTL_ELEM_LIST` = `0xC0505510`.
+const ELEM_LIST: usize = ctl_ioc(IOC_READ | IOC_WRITE, 0x10, ELEM_LIST_LEN);
+/// `SNDRV_CTL_IOCTL_ELEM_INFO` = `0xC1105511`.
+const ELEM_INFO: usize = ctl_ioc(IOC_READ | IOC_WRITE, 0x11, ELEM_INFO_LEN);
+/// `SNDRV_CTL_IOCTL_ELEM_WRITE` = `0xC4C85513`.
+const ELEM_WRITE: usize = ctl_ioc(IOC_READ | IOC_WRITE, 0x13, ELEM_VALUE_LEN);
+/// `SNDRV_CTL_IOCTL_TLV_READ` = `0xC008551A`.
+const TLV_READ: usize = ctl_ioc(IOC_READ | IOC_WRITE, 0x1a, TLV_HEAD_LEN);
+
 /// `POLLIN` — a client wrote, or the listener has a connection waiting.
 const POLLIN: i16 = 0x0001;
 /// `POLLOUT` — the device has room for at least `avail_min` frames.
@@ -217,6 +262,61 @@ impl SwParams {
     }
 }
 
+/// One page of `struct snd_ctl_elem_id`s, which `ELEM_LIST` writes through
+/// the pointer it is handed. The page's length is the `space` the request
+/// names, so the two cannot disagree.
+pub struct ElemIds(pub [u8; ELEM_ID_LEN * ELEM_PAGE]);
+
+/// `struct snd_ctl_elem_info` as opaque bytes; `crate::card` reads it.
+pub struct ElemInfo(pub [u8; ELEM_INFO_LEN]);
+
+/// `struct snd_ctl_elem_value` as opaque bytes; `crate::card` reads and
+/// writes it.
+pub struct ElemValue(pub [u8; ELEM_VALUE_LEN]);
+
+/// `struct snd_ctl_tlv` with room for `TLV_DATA_LEN` bytes of tree. Its head
+/// is written by `tlv_read` alone, so the length the kernel is told is the
+/// room this buffer has.
+pub struct Tlv([u8; TLV_HEAD_LEN + TLV_DATA_LEN]);
+
+impl ElemIds {
+    pub fn zeroed() -> Self {
+        Self([0u8; ELEM_ID_LEN * ELEM_PAGE])
+    }
+}
+
+impl ElemInfo {
+    pub fn zeroed() -> Self {
+        Self([0u8; ELEM_INFO_LEN])
+    }
+}
+
+impl ElemValue {
+    pub fn zeroed() -> Self {
+        Self([0u8; ELEM_VALUE_LEN])
+    }
+}
+
+impl Tlv {
+    pub fn zeroed() -> Self {
+        Self([0u8; TLV_HEAD_LEN + TLV_DATA_LEN])
+    }
+
+    /// The tree the last read returned, as 32-bit words' bytes.
+    pub fn data(&self) -> &[u8] {
+        self.0.get(TLV_HEAD_LEN..).unwrap_or(&[])
+    }
+}
+
+/// What one `ELEM_LIST` page said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElemPage {
+    /// Ids written into the page, from its start.
+    pub used: usize,
+    /// Every element the card has.
+    pub count: u32,
+}
+
 /// What a `poll(2)` on a playback PCM came back with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ready {
@@ -250,8 +350,9 @@ fn syscall5(n: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> 
     // args are plain integers or a pointer-as-usize whose pointee the caller
     // keeps live and correctly sized across the call. `options(nomem)` is
     // deliberately ABSENT and load-bearing by its absence: INFO, HW_REFINE,
-    // HW_PARAMS, SW_PARAMS, DELAY, WRITEI_FRAMES, poll and getsockopt all have
-    // the kernel WRITE through one of those pointers, and promising the compiler
+    // HW_PARAMS, SW_PARAMS, DELAY, WRITEI_FRAMES, the control requests, poll
+    // and getsockopt all have the kernel WRITE through one of those pointers,
+    // and promising the compiler
     // this asm touches no memory would let it keep a stale buffer across the
     // call.
     unsafe {
@@ -429,6 +530,71 @@ pub fn delay(fd: RawFd) -> io::Result<i64> {
         out.as_mut_ptr() as usize,
     ))?;
     Ok(i64::from_ne_bytes(out))
+}
+
+/// `ioctl(fd, SNDRV_CTL_IOCTL_ELEM_LIST, &mut snd_ctl_elem_list)` — one page
+/// of the card's element ids, from `offset`.
+///
+/// The one control request that carries a pointer. `space` is the page's own
+/// capacity, and the `used` the kernel writes back is refused if it exceeds
+/// it, so a short page can never be read as a long one.
+pub fn elem_list(fd: RawFd, offset: u32, ids: &mut ElemIds) -> io::Result<ElemPage> {
+    let mut list = [0u8; ELEM_LIST_LEN];
+    write_u32(&mut list, 0, offset)?;
+    write_u32(&mut list, 4, ELEM_PAGE as u32)?;
+    write_usize(&mut list, 16, ids.0.as_mut_ptr() as usize)?;
+    check(syscall3(
+        SYS_IOCTL,
+        fd as usize,
+        ELEM_LIST,
+        list.as_mut_ptr() as usize,
+    ))?;
+    let used = usize::try_from(read_u32(&list, 8)?).unwrap_or(usize::MAX);
+    if used > ELEM_PAGE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ELEM_LIST reported more ids than the page holds",
+        ));
+    }
+    Ok(ElemPage {
+        used,
+        count: read_u32(&list, 12)?,
+    })
+}
+
+/// `ioctl(fd, SNDRV_CTL_IOCTL_ELEM_INFO, &mut snd_ctl_elem_info)` — the
+/// element the id in `info` names, described.
+pub fn elem_info(fd: RawFd, info: &mut ElemInfo) -> io::Result<()> {
+    check(syscall3(
+        SYS_IOCTL,
+        fd as usize,
+        ELEM_INFO,
+        info.0.as_mut_ptr() as usize,
+    ))
+}
+
+/// `ioctl(fd, SNDRV_CTL_IOCTL_ELEM_WRITE, &mut snd_ctl_elem_value)`.
+pub fn elem_write(fd: RawFd, value: &mut ElemValue) -> io::Result<()> {
+    check(syscall3(
+        SYS_IOCTL,
+        fd as usize,
+        ELEM_WRITE,
+        value.0.as_mut_ptr() as usize,
+    ))
+}
+
+/// `ioctl(fd, SNDRV_CTL_IOCTL_TLV_READ, &mut snd_ctl_tlv)` — the dB tree of
+/// element `numid`. A tree longer than `TLV_DATA_LEN` is the kernel's
+/// `ENOMEM`, never a write past the buffer.
+pub fn tlv_read(fd: RawFd, numid: u32, tlv: &mut Tlv) -> io::Result<()> {
+    write_u32(&mut tlv.0, 0, numid)?;
+    write_u32(&mut tlv.0, 4, TLV_DATA_LEN as u32)?;
+    check(syscall3(
+        SYS_IOCTL,
+        fd as usize,
+        TLV_READ,
+        tlv.0.as_mut_ptr() as usize,
+    ))
 }
 
 /// The size of one frame, as the KERNEL reported it.
@@ -745,6 +911,14 @@ fn write_usize(bytes: &mut [u8], at: usize, value: usize) -> io::Result<()> {
     Ok(())
 }
 
+fn write_u32(bytes: &mut [u8], at: usize, value: u32) -> io::Result<()> {
+    bytes
+        .get_mut(at..at.saturating_add(4))
+        .ok_or_else(out_of_bounds)?
+        .copy_from_slice(&value.to_ne_bytes());
+    Ok(())
+}
+
 fn write_i32(bytes: &mut [u8], at: usize, value: i32) -> io::Result<()> {
     bytes
         .get_mut(at..at.saturating_add(4))
@@ -828,6 +1002,132 @@ mod tests {
         assert_eq!(DRAIN, 0x0000_4144);
         assert_eq!(DELAY, 0x8008_4121);
         assert_eq!(WRITEI_FRAMES, 0x4018_4150);
+        assert_eq!(ELEM_LIST, 0xc050_5510);
+        assert_eq!(ELEM_INFO, 0xc110_5511);
+        assert_eq!(ELEM_WRITE, 0xc4c8_5513);
+        assert_eq!(TLV_READ, 0xc008_551a);
+    }
+
+    /// The control structs, mirrored field by field from `<sound/asound.h>`
+    /// and measured by the compiler, so each length and offset `crate::card`
+    /// and the requests rely on is derived rather than transcribed.
+    #[test]
+    fn the_control_layouts_are_the_headers() {
+        use std::mem::{offset_of, size_of};
+        #[allow(dead_code)]
+        #[repr(C)]
+        struct Id {
+            numid: u32,
+            iface: i32,
+            device: u32,
+            subdevice: u32,
+            name: [u8; 44],
+            index: u32,
+        }
+        #[allow(dead_code)]
+        #[repr(C)]
+        struct List {
+            offset: u32,
+            space: u32,
+            used: u32,
+            count: u32,
+            pids: *mut Id,
+            reserved: [u8; 50],
+        }
+        #[allow(dead_code)]
+        #[repr(C)]
+        struct Integer {
+            min: i64,
+            max: i64,
+            step: i64,
+        }
+        #[allow(dead_code)]
+        #[repr(C)]
+        struct Enumerated {
+            items: u32,
+            item: u32,
+            name: [u8; 64],
+            names_ptr: u64,
+            names_length: u32,
+        }
+        #[allow(dead_code)]
+        #[repr(C)]
+        union InfoValue {
+            integer: std::mem::ManuallyDrop<Integer>,
+            enumerated: std::mem::ManuallyDrop<Enumerated>,
+            reserved: [u8; 128],
+        }
+        #[allow(dead_code)]
+        #[repr(C)]
+        struct Info {
+            id: Id,
+            kind: i32,
+            access: u32,
+            count: u32,
+            owner: i32,
+            value: InfoValue,
+            reserved: [u8; 64],
+        }
+        #[allow(dead_code)]
+        #[repr(C)]
+        struct Value {
+            id: Id,
+            indirect: u32,
+            value: [i64; 128],
+            reserved: [u8; 128],
+        }
+        assert_eq!(size_of::<Id>(), ELEM_ID_LEN);
+        assert_eq!(offset_of!(Id, name), 16);
+        assert_eq!(offset_of!(Id, index), 60);
+        assert_eq!(size_of::<List>(), ELEM_LIST_LEN);
+        assert_eq!(offset_of!(List, used), 8);
+        assert_eq!(offset_of!(List, count), 12);
+        assert_eq!(offset_of!(List, pids), 16);
+        assert_eq!(size_of::<Info>(), ELEM_INFO_LEN);
+        assert_eq!(offset_of!(Info, kind), 64);
+        assert_eq!(offset_of!(Info, access), 68);
+        assert_eq!(offset_of!(Info, count), 72);
+        assert_eq!(offset_of!(Info, value), 80);
+        assert_eq!(size_of::<Value>(), ELEM_VALUE_LEN);
+        assert_eq!(offset_of!(Value, value), 72);
+        assert_eq!(size_of::<ElemIds>(), ELEM_ID_LEN * ELEM_PAGE);
+        assert_eq!(size_of::<ElemInfo>(), ELEM_INFO_LEN);
+        assert_eq!(size_of::<ElemValue>(), ELEM_VALUE_LEN);
+        assert_eq!(size_of::<Tlv>(), TLV_HEAD_LEN + TLV_DATA_LEN);
+    }
+
+    /// The control requests reach the kernel, which answers a regular file
+    /// `ENOTTY`, and a closed descriptor `EBADF`.
+    #[test]
+    fn the_control_requests_are_issued() {
+        let dir = td_fs::TempDir::new("td-audio-ctl").unwrap();
+        let path = dir.path().join("controlC0");
+        let file = std::fs::File::create(&path).unwrap();
+        let fd = file.as_raw_fd();
+        let mut ids = ElemIds::zeroed();
+        assert_eq!(
+            elem_list(fd, 0, &mut ids).unwrap_err().raw_os_error(),
+            Some(25)
+        );
+        let mut info = ElemInfo::zeroed();
+        assert_eq!(
+            elem_info(fd, &mut info).unwrap_err().raw_os_error(),
+            Some(25)
+        );
+        let mut value = ElemValue::zeroed();
+        assert_eq!(
+            elem_write(fd, &mut value).unwrap_err().raw_os_error(),
+            Some(25)
+        );
+        let mut tlv = Tlv::zeroed();
+        assert_eq!(
+            tlv_read(fd, 1, &mut tlv).unwrap_err().raw_os_error(),
+            Some(25)
+        );
+        assert_eq!(
+            tlv_read(-1, 1, &mut tlv).unwrap_err().raw_os_error(),
+            Some(9)
+        );
     }
 
     /// The struct lengths, pinned on their own.

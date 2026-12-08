@@ -138,6 +138,14 @@ pub trait AudioSink {
     /// device never starts itself; the daemon starts it once the ring has
     /// audio, and needs to know whether it already did.
     fn is_running(&self) -> bool;
+
+    /// Bring the device's own output stage in line with the output's mute
+    /// (APPLICATIONS.md §K.4, "The card's mixer"): its gains to unity the
+    /// first time, its switches off for a mute and on otherwise. A sink with
+    /// no such stage has nothing to do.
+    fn follow_mute(&mut self, _muted: bool) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Whether an error is an ALSA underrun.
@@ -190,6 +198,12 @@ pub struct MemorySink {
     period_offset: u64,
     write_limit: Option<usize>,
     delay_error: Option<i32>,
+    /// Each mute the device's own output stage was told to follow, in
+    /// order, and how many there were.
+    followed: [bool; 8],
+    follows: usize,
+    /// Each follow from here on fails, as a card that will not open does.
+    pub follow_fails: bool,
 }
 
 #[cfg(test)]
@@ -209,12 +223,23 @@ impl MemorySink {
             period_offset: 0,
             write_limit: None,
             delay_error: None,
+            followed: [false; 8],
+            follows: 0,
+            follow_fails: false,
         }
     }
 
     /// A sink at the fixed spec with a quarter-second ring.
     pub fn fixed() -> Self {
         Self::new(Spec::fixed(), 12000, 1024)
+    }
+
+    /// The mutes the device's own output stage was told to follow, in order:
+    /// the first eight, which is all a test asks of it.
+    pub fn followed(&self) -> &[bool] {
+        self.followed
+            .get(..self.follows.min(self.followed.len()))
+            .unwrap_or(&[])
     }
 
     /// Advance the modelled device clock by `frames`.
@@ -377,6 +402,17 @@ impl AudioSink for MemorySink {
     }
     fn period_frames(&self) -> u64 {
         self.period_frames
+    }
+
+    fn follow_mute(&mut self, muted: bool) -> io::Result<()> {
+        if let Some(slot) = self.followed.get_mut(self.follows) {
+            *slot = muted;
+        }
+        self.follows = self.follows.saturating_add(1);
+        if self.follow_fails {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        Ok(())
     }
 }
 

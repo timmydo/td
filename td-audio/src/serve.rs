@@ -478,6 +478,11 @@ pub struct Server<S: AudioSink> {
     state: Option<Keeping>,
     /// A resumption's ring fill, and since when it has not grown.
     resume_held: Option<(u64, Instant)>,
+    /// The mute the device's own output stage was last told to follow;
+    /// `None` until this device has been told one.
+    hardware_muted: Option<bool>,
+    /// When telling it last failed, while it still has not followed.
+    hardware_failed: Option<Instant>,
     policy: Policy,
     spec: Spec,
     poll: PollSet,
@@ -530,6 +535,8 @@ impl<S: AudioSink> Server<S> {
             rescan: None,
             state: None,
             resume_held: None,
+            hardware_muted: None,
+            hardware_failed: None,
             policy,
             spec,
             poll: PollSet::new(),
@@ -685,9 +692,47 @@ impl<S: AudioSink> Server<S> {
         self.write_clients();
         if gone {
             self.finish_device_gone();
+        } else {
+            self.follow_hardware();
         }
         self.keep_state();
         Ok(gone)
+    }
+
+    /// Tell the playing device's own output stage the active output's mute
+    /// when it has not been told it yet (§K.4, "The card's mixer"). A stage
+    /// that will not follow does not stop the audio: it is tried again once
+    /// a rescan period has passed, as a card whose control node td-seatd is
+    /// still handing over will follow a moment later, and its failing is
+    /// said on stderr, as the rescan's own trouble is, once until it follows.
+    fn follow_hardware(&mut self) {
+        let muted = self.mixer.master_muted();
+        if self.hardware_muted == Some(muted) {
+            return;
+        }
+        if self
+            .hardware_failed
+            .is_some_and(|failed| failed.elapsed() < RESCAN_PERIOD)
+        {
+            return;
+        }
+        match self.sink.follow_mute(muted) {
+            Ok(()) => {
+                self.hardware_muted = Some(muted);
+                if self.hardware_failed.take().is_some() {
+                    let _ = writeln!(io::stderr(), "td-audio: the card's output stage follows");
+                }
+            }
+            Err(failure) => {
+                if self.hardware_failed.is_none() {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "td-audio: the card's own output stage would not follow: {failure}"
+                    );
+                }
+                self.hardware_failed = Some(Instant::now());
+            }
+        }
     }
 
     /// Hand the writer the state once the last change is `SAVE_AFTER` old,
@@ -1390,6 +1435,9 @@ impl<S: AudioSink> Server<S> {
         self.mixer.rebase_epoch(was_running);
         // The hold watched the old ring; the new one's fill starts anew.
         self.resume_held = None;
+        // The new device's card has been told nothing yet.
+        self.hardware_muted = None;
+        self.hardware_failed = None;
         self.mixer.outputs_mut().set_active(position);
         Ok(())
     }
@@ -5098,6 +5146,56 @@ pub(crate) mod tests {
             }
             writer.u8(0);
         })
+    }
+
+    /// The playing device's own output stage is told the active output's
+    /// mute on the first pass, again on each change, and never twice over;
+    /// another output's mute is not its business; a device switched to is
+    /// told afresh, its own output's mute.
+    #[test]
+    fn the_devices_output_stage_follows_the_active_outputs_mute() {
+        let (mut server, path) = server_with_outputs(
+            "hardware-mute",
+            &[(0, "pch-0", "ALC257 Analog"), (12, "device-0", "USB Audio")],
+        );
+        passes(&mut server, 2);
+        assert_eq!(server.sink.followed(), [false]);
+        server.mixer.outputs_mut().set_muted(0, true);
+        passes(&mut server, 2);
+        assert_eq!(server.sink.followed(), [false, true]);
+        server.mixer.outputs_mut().set_muted(1, true);
+        server.mixer.outputs_mut().set_muted(0, false);
+        passes(&mut server, 1);
+        assert_eq!(server.sink.followed(), [false, true, false]);
+        server.switch_to(1).unwrap();
+        passes(&mut server, 1);
+        assert_eq!(server.sink.followed(), [true]);
+        server.shutdown();
+        assert!(!path.exists());
+    }
+
+    /// A stage that will not follow, a control node td-seatd is still
+    /// handing over say, is not left behind until the next mute change: it
+    /// is tried again once a rescan period has passed, and not before.
+    #[test]
+    fn a_stage_that_would_not_follow_is_tried_again() {
+        let (mut server, path) = server("hardware-retry");
+        server.sink.follow_fails = true;
+        passes(&mut server, 3);
+        assert_eq!(
+            server.sink.followed(),
+            [false],
+            "tried once, not every pass"
+        );
+        server.sink.follow_fails = false;
+        passes(&mut server, 1);
+        assert_eq!(server.sink.followed(), [false], "not before the period");
+        server.hardware_failed = Instant::now().checked_sub(RESCAN_PERIOD);
+        passes(&mut server, 2);
+        assert_eq!(server.sink.followed(), [false, false]);
+        assert!(server.hardware_failed.is_none());
+        server.shutdown();
+        assert!(!path.exists());
     }
 
     /// Two controllers asking for one output in one pass: one switch, both

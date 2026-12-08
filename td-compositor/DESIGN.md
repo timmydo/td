@@ -6621,7 +6621,12 @@ boot scan's limit of 64 playback nodes; where the boot scan refuses a
 larger directory, the watcher handles the first 64 in read order,
 reporting either cap once per transition. As for input, a cut listing
 prunes nothing, so while it stays cut a reused inode can go unreported.
-Capture, control, timer and sequencer nodes are never touched. A missing
+Each card's control node, `controlC<card>`, is a class of its own beside
+the playback nodes, with its own reported sets and listing state and a
+cap of ALSA's 32 cards: the audio account sets its card's output stage
+through it (`APPLICATIONS.md` §K.4, "The card's mixer"), so it is
+assigned at boot, at each audio start and by the watcher alike.
+Capture, timer and sequencer nodes are never touched. A missing
 `/dev/snd` is a complete, empty listing, not a failure: devtmpfs creates
 it with the first sound card and removes it with the last. The check/use
 window argument above holds for root-owned `/dev/snd` unchanged.

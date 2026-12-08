@@ -31,6 +31,7 @@ mod allocation;
 static UNLIMITED: allocation::Alloc = allocation::Alloc::UNLIMITED;
 
 mod alsa;
+mod card;
 mod control;
 mod device;
 mod mixer;
@@ -967,6 +968,7 @@ mod tests {
                 include_str!("../../td-busd/src/app_policy.rs"),
             ),
             ("alsa.rs", include_str!("alsa.rs")),
+            ("card.rs", include_str!("card.rs")),
             ("control.rs", include_str!("control.rs")),
             ("device.rs", include_str!("device.rs")),
             ("mixer.rs", include_str!("mixer.rs")),
@@ -1416,8 +1418,19 @@ mod tests {
         ("WRITEI_FRAMES", "IOC_WRITE", "0x50", "XFERI_LEN"),
     ];
 
+    /// The control device's four (§K.4, "The card's mixer"), through the
+    /// control composer.
+    const CONTROL_COMPOSE: &str = concat!("ctl_i", "oc(");
+
+    const CONTROL_REQUESTS: &[(&str, &str, &str, &str)] = &[
+        ("ELEM_LIST", "IOC_READ|IOC_WRITE", "0x10", "ELEM_LIST_LEN"),
+        ("ELEM_INFO", "IOC_READ|IOC_WRITE", "0x11", "ELEM_INFO_LEN"),
+        ("ELEM_WRITE", "IOC_READ|IOC_WRITE", "0x13", "ELEM_VALUE_LEN"),
+        ("TLV_READ", "IOC_READ|IOC_WRITE", "0x1a", "TLV_HEAD_LEN"),
+    ];
+
     #[test]
-    fn the_ioctl_requests_are_exactly_eleven_and_composed_from_a_length() {
+    fn the_ioctl_requests_are_exactly_fifteen_and_composed_from_a_length() {
         let sys = squeeze(source("sys.rs"));
         for (name, direction, number, length) in REQUESTS {
             let composition = format!("const{name}:usize={COMPOSE}{direction},{number},{length});");
@@ -1427,13 +1440,53 @@ mod tests {
                 "{name} must be declared exactly once, composed as {composition}"
             );
         }
-        // One composer, defined once, and used only where a request is
-        // declared: composing a request number at a CALL site would put an
-        // operation outside the roster while every name-based scan stayed green.
+        for (name, direction, number, length) in CONTROL_REQUESTS {
+            let composition =
+                format!("const{name}:usize={CONTROL_COMPOSE}{direction},{number},{length});");
+            assert_eq!(
+                sys.matches(&composition).count(),
+                1,
+                "{name} must be declared exactly once, composed as {composition}"
+            );
+        }
+        // Each composer, defined once and naming its type byte, and both
+        // used only where a request is declared: composing a request number
+        // at a CALL site would put an operation outside the roster while
+        // every name-based scan stayed green.
         assert_eq!(
             sys.matches(&format!("constfn{COMPOSE}")).count(),
             1,
-            "one composer, defined once"
+            "one PCM composer, defined once"
+        );
+        assert_eq!(
+            sys.matches(&format!("constfn{CONTROL_COMPOSE}")).count(),
+            1,
+            "one control composer, defined once"
+        );
+        assert_eq!(
+            sys.matches("compose(dir,IOC_TYPE_A,nr,size)").count(),
+            1,
+            "the PCM composer names the PCM type byte"
+        );
+        assert_eq!(
+            sys.matches("compose(dir,IOC_TYPE_U,nr,size)").count(),
+            1,
+            "the control composer names the control type byte"
+        );
+        assert_eq!(
+            sys.matches("compose(").count(),
+            3,
+            "the shared composer is defined once and reached only by the two"
+        );
+        assert_eq!(
+            sys.matches(&format!("={CONTROL_COMPOSE}")).count(),
+            CONTROL_REQUESTS.len(),
+            "a control request is composed outside the pinned four"
+        );
+        assert_eq!(
+            sys.matches(&format!("={COMPOSE}")).count(),
+            REQUESTS.len(),
+            "a PCM request is composed outside the pinned eleven"
         );
         for (file, text) in sources() {
             if file == "sys.rs" {
@@ -1504,10 +1557,29 @@ mod tests {
     /// `SYNC_PTR` and the `MMAP` family are §K.4's central refusal: RW mode
     /// needs no mapped ring, and taking one would add shared-control-page
     /// correctness as a dependency to save under 200 KiB/s of copying.
-    /// `READI_FRAMES` is capture, which §K.5 does not ship in v1.
-    /// `SNDRV_CTL_*` and `controlC` are the control device, which is never
-    /// opened because volume is multiplication in the mixer.
+    /// `READI_FRAMES` is capture, which §K.5 does not ship in v1. The control
+    /// device is opened for its four requests alone: reading a value back,
+    /// adding, replacing, removing or locking an element, writing a TLV, its
+    /// event stream and its power requests are all outside.
     const REFUSED: &[&str] = &[
+        "ELEM_READ",
+        "ELEM_ADD",
+        "ELEM_REPLACE",
+        "ELEM_REMOVE",
+        "ELEM_LOCK",
+        "ELEM_UNLOCK",
+        "TLV_WRITE",
+        "TLV_COMMAND",
+        "CARD_BYTES",
+        "CARD_INFO",
+        "HWDEP_INFO",
+        "HWDEP_NEXT_DEVICE",
+        "PCM_NEXT_DEVICE",
+        "PCM_PREFER_SUBDEVICE",
+        "RAWMIDI_INFO",
+        "UMP_ENDPOINT_INFO",
+        "SUBSCRIBE_EVENTS",
+        "POWER",
         "SYNC_PTR",
         "STATUS_EXT",
         "CHANNEL_INFO",
@@ -1522,8 +1594,6 @@ mod tests {
         "READN_FRAMES",
         "WRITEN_FRAMES",
         "HWSYNC",
-        "SNDRV_CTL",
-        "controlC",
         "SYS_MMAP",
         "SYS_OPENAT",
         "SYS_READ",
@@ -1548,11 +1618,18 @@ mod tests {
                 );
             }
         }
-        // The control device is never named as a path anywhere.
-        assert!(
-            !squeezed().contains(concat!("/dev/snd/cont", "rolC")),
-            "the control device is never opened (§K.4)"
-        );
+        // The control node's path is written once in production code, in the
+        // card's mixer, which opens nothing else.
+        const NODE: &str = concat!("/dev/snd/cont", "rolC");
+        for (file, text) in sources() {
+            let expected = usize::from(file == "card.rs");
+            let production = text.split("#[cfg(test)]").next().unwrap_or("");
+            assert_eq!(
+                squeeze(&code_only(production)).matches(NODE).count(),
+                expected,
+                "{file} names the control node in code"
+            );
+        }
     }
 
     /// The one permitted block is a REGION, and counting tokens inside
@@ -1642,9 +1719,10 @@ mod tests {
                 "the selector must be '{selector}' itself, not an expression built from it"
             );
         }
-        // One per typed wrapper that goes through the forwarder: eleven ioctls
-        // and the two polls (the single-descriptor wait and the daemon's set).
-        assert_eq!(sites, 13, "expected one call site per typed wrapper");
+        // One per typed wrapper that goes through the forwarder: fifteen
+        // ioctls and the two polls (the single-descriptor wait and the
+        // daemon's set).
+        assert_eq!(sites, 17, "expected one call site per typed wrapper");
         assert_eq!(
             mentions,
             sites + 1,
@@ -1680,11 +1758,15 @@ mod tests {
             "(SYS_IOCTL,fdasusize,DRAIN,0)",
             "(SYS_IOCTL,fdasusize,DELAY,out.as_mut_ptr()asusize,)",
             "(SYS_IOCTL,fdasusize,WRITEI_FRAMES,xferi.as_mut_ptr()asusize,)",
+            "(SYS_IOCTL,fdasusize,ELEM_LIST,list.as_mut_ptr()asusize,)",
+            "(SYS_IOCTL,fdasusize,ELEM_INFO,info.0.as_mut_ptr()asusize,)",
+            "(SYS_IOCTL,fdasusize,ELEM_WRITE,value.0.as_mut_ptr()asusize,)",
+            "(SYS_IOCTL,fdasusize,TLV_READ,tlv.0.as_mut_ptr()asusize,)",
             "(SYS_POLL,pollfd.as_mut_ptr()asusize,1,timeout_msasusize,)",
         ];
         assert_eq!(
             ARGUMENTS.len(),
-            REQUESTS.len() + 1,
+            REQUESTS.len() + CONTROL_REQUESTS.len() + 1,
             "one pin per request, plus poll"
         );
         let sys = squeeze(source("sys.rs"));
