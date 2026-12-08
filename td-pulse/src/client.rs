@@ -162,6 +162,15 @@ pub struct Sink {
     pub muted: bool,
 }
 
+/// One source: on td-audio, the microphone mute alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    pub index: u32,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub muted: bool,
+}
+
 /// One playback stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SinkInput {
@@ -409,6 +418,23 @@ impl<T: Transport> Client<T> {
 
     pub fn set_sink_mute(&mut self, index: u32, muted: bool) -> Result<(), T::Error> {
         self.acknowledged(command::SET_SINK_MUTE, |writer| {
+            writer.u32(index).null_string().boolean(muted);
+        })
+    }
+
+    /// Every source the server shows this connection; on td-audio, the
+    /// microphone mute to a controller or the compositor, nothing to a
+    /// player.
+    pub fn sources(&mut self) -> Result<Listing<Source>, T::Error> {
+        let packet = self.call(command::GET_SOURCE_INFO_LIST, |_| {})?;
+        Ok(Listing {
+            packet,
+            parse: parse_source,
+        })
+    }
+
+    pub fn set_source_mute(&mut self, index: u32, muted: bool) -> Result<(), T::Error> {
+        self.acknowledged(command::SET_SOURCE_MUTE, |writer| {
             writer.u32(index).null_string().boolean(muted);
         })
     }
@@ -918,6 +944,56 @@ fn parse_sink(reader: &mut Reader<'_>) -> tag::Result<Sink> {
         name,
         description,
         volume,
+        muted,
+    })
+}
+
+/// A version-35 source entry, `source_fill_tagstruct`'s shape: a sink's,
+/// with the monitored sink where a sink names its monitor source, and its
+/// formats from version 22 where a sink's are from 21.
+fn parse_source(reader: &mut Reader<'_>) -> tag::Result<Source> {
+    let index = reader.u32()?;
+    let name = reader.string()?;
+    let description = reader.string()?;
+    reader.sample_spec()?;
+    reader.channel_map()?;
+    reader.u32()?;
+    reader.cvolume()?;
+    let muted = reader.boolean()?;
+    // Monitored sink's index and name, latency, driver, flags.
+    reader.u32()?;
+    reader.string()?;
+    reader.usec()?;
+    reader.string()?;
+    reader.u32()?;
+    // Version 13: properties and configured latency.
+    reader.proplist()?;
+    reader.usec()?;
+    // Version 15: base volume, state, volume steps, card.
+    reader.volume()?;
+    reader.u32()?;
+    reader.u32()?;
+    reader.u32()?;
+    // Version 16: ports as a sink's, then the active port.
+    let ports = reader.u32()?;
+    for _ in 0..ports {
+        reader.string()?;
+        reader.string()?;
+        reader.u32()?;
+        reader.u32()?;
+        reader.string()?;
+        reader.u32()?;
+    }
+    reader.string()?;
+    // Version 22: formats.
+    let formats = reader.u8()?;
+    for _ in 0..formats {
+        reader.format_info()?;
+    }
+    Ok(Source {
+        index,
+        name,
+        description,
         muted,
     })
 }

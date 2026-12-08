@@ -30,7 +30,7 @@ use td_pulse::tag;
 
 /// The personalities this module answers for.
 pub const PERSONALITIES: &[&str] = &[
-    "status", "outputs", "output", "volume", "mute", "apps", "app", "watch", "play",
+    "status", "outputs", "output", "volume", "mute", "mic", "apps", "app", "watch", "play",
 ];
 
 const SUCCESS: u8 = 0;
@@ -121,6 +121,7 @@ enum Command<'a> {
     Output(&'a str),
     Volume(Option<Level>),
     Mute(Option<Switch>),
+    Mic(Option<Switch>),
     Apps,
     AppVolume(&'a str, Level),
     AppMute(&'a str, Switch),
@@ -152,6 +153,8 @@ fn parse<'a>(personality: &str, words: &'a [OsString]) -> Option<Command<'a>> {
         ("volume", [value]) => Command::Volume(Some(parse_level(text(value)?)?)),
         ("mute", []) => Command::Mute(None),
         ("mute", [value]) => Command::Mute(Some(parse_switch(text(value)?)?)),
+        ("mic", []) => Command::Mic(None),
+        ("mic", [value]) => Command::Mic(Some(parse_switch(text(value)?)?)),
         ("apps", []) => Command::Apps,
         ("app", [name, what, value]) => {
             let name = text(name)?;
@@ -242,6 +245,8 @@ enum Failure<'a> {
     Connect(&'a Path, io::Error),
     Daemon(client::Error<io::Error>),
     NoApp(&'a str),
+    /// The daemon showed this account no microphone mute.
+    NoMic,
     Output(io::Error),
     Memory,
 }
@@ -305,6 +310,7 @@ impl fmt::Display for Failure<'_> {
                 f.write_str("the daemon ended the stream: no output is left to play it")
             }
             Self::NoApp(name) => write!(f, "no stream of app {}", Token(name)),
+            Self::NoMic => f.write_str("td-audio shows this account no microphone mute"),
             Self::Output(error) => write!(f, "write: {error}"),
             Self::Memory => f.write_str("out of memory"),
         }
@@ -465,6 +471,19 @@ fn execute<'a>(
             }
             writeln!(out, "mute {}", on_off(muted)).map_err(output)?;
         }
+        Command::Mic(wanted) => {
+            let sources = client.sources()?;
+            whole(&sources)?;
+            let Some(source) = sources.iter().flatten().next() else {
+                return Err(Failure::NoMic);
+            };
+            let mut muted = source.muted;
+            if let Some(wanted) = wanted {
+                muted = switched(wanted, muted);
+                client.set_source_mute(source.index, muted)?;
+            }
+            writeln!(out, "mic-mute {}", on_off(muted)).map_err(output)?;
+        }
         Command::Apps => {
             let streams = client.sink_inputs()?;
             whole(&streams)?;
@@ -569,7 +588,9 @@ fn execute<'a>(
             writeln!(out, "overflows {}", report.overflows).map_err(output)?;
         }
         Command::Watch => {
-            client.subscribe(subscription::MASK_SINK | subscription::MASK_SINK_INPUT)?;
+            client.subscribe(
+                subscription::MASK_SINK | subscription::MASK_SOURCE | subscription::MASK_SINK_INPUT,
+            )?;
             // Events come when something changes, which may be never.
             client.transport_mut().no_deadline();
             subscribed();
@@ -608,6 +629,7 @@ impl fmt::Display for Facility {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
             subscription::EVENT_SINK => f.write_str("sink"),
+            subscription::EVENT_SOURCE => f.write_str("source"),
             subscription::EVENT_SINK_INPUT => f.write_str("sink-input"),
             other => write!(f, "facility-{other}"),
         }
@@ -1071,6 +1093,10 @@ mod tests {
         assert_eq!(at("mute", &["toggle"]), "mute on\n");
         assert_eq!(at("mute", &[]), "mute on\n");
         assert_eq!(at("mute", &["off"]), "mute off\n");
+        assert_eq!(at("mic", &[]), "mic-mute off\n");
+        assert_eq!(at("mic", &["toggle"]), "mic-mute on\n");
+        assert_eq!(at("mic", &[]), "mic-mute on\n");
+        assert_eq!(at("mic", &["off"]), "mic-mute off\n");
         assert_eq!(
             at("apps", &[]),
             format!(

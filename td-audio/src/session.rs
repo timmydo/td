@@ -32,6 +32,15 @@ pub const SINK_DESCRIPTION: &str = "td audio";
 /// The sink's index. There is one sink, so it is 0 and stays 0.
 pub const SINK_INDEX: u32 = 0;
 
+/// The microphone mute's one source (§K.4, "The microphone mute"), shown to
+/// a controller or the compositor and to no player. It records nothing:
+/// capture is not in v1.
+pub const SOURCE_NAME: &str = "td-audio-input";
+pub const SOURCE_DESCRIPTION: &str = "Microphone";
+pub const SOURCE_INDEX: u32 = 0;
+/// `PA_SOURCE_SUSPENDED`: nothing ever records from it.
+const SOURCE_STATE_SUSPENDED: u32 = 2;
+
 /// The one module index this server reports. `INVALID_INDEX` is honest: td has
 /// no modules, and inventing a number would make `pactl` print a module that
 /// cannot be queried.
@@ -964,7 +973,7 @@ impl Session {
             command::GET_SERVER_INFO => self.server_info(reader, tag, version, mixer),
             command::GET_SINK_INFO => self.sink_info(reader, tag, version, mixer),
             command::GET_SINK_INFO_LIST => self.sink_info_list(reader, tag, version, mixer),
-            command::GET_SOURCE_INFO_LIST => self.source_info_list(reader, tag),
+            command::GET_SOURCE_INFO_LIST => self.source_info_list(reader, tag, version, mixer),
             command::GET_SINK_INPUT_INFO => self.sink_input_info(reader, tag, version, mixer),
             command::SUBSCRIBE => self.subscribe(reader, tag),
             command::CREATE_PLAYBACK_STREAM if self.playback => {
@@ -981,6 +990,7 @@ impl Session {
             command::SET_SINK_INPUT_MUTE => self.set_mute(reader, tag, mixer),
             command::SET_SINK_VOLUME if self.output => self.set_sink_volume(reader, tag, mixer),
             command::SET_SINK_MUTE if self.output => self.set_sink_mute(reader, tag, mixer),
+            command::SET_SOURCE_MUTE if self.output => self.set_source_mute(reader, tag, mixer),
             command::GET_SINK_INPUT_INFO_LIST if self.controller => {
                 reader.finish().map_err(Disconnect::Schema)?;
                 self.route(GlobalRequest::SinkInputList { tag, version });
@@ -1172,12 +1182,63 @@ impl Session {
         Ok(())
     }
 
-    fn source_info_list(&mut self, reader: tag::Reader<'_>, tag: u32) -> Result<(), Disconnect> {
+    fn source_info_list(
+        &mut self,
+        reader: tag::Reader<'_>,
+        tag: u32,
+        version: u32,
+        mixer: &Mixer,
+    ) -> Result<(), Disconnect> {
         reader.finish().map_err(Disconnect::Schema)?;
-        // §K.3 wants "an empty list, not an error, so device pickers see 'no
-        // microphone' rather than a broken server". An empty list is a REPLY
-        // whose payload is nothing at all.
+        // §K.3 wants a player shown "an empty list, not an error, so device
+        // pickers see 'no microphone' rather than a broken server". An empty
+        // list is a REPLY whose payload is nothing at all. A controller or
+        // the compositor is shown the microphone mute's one source (§K.4,
+        // "The microphone mute"), which records nothing.
+        if !self.output {
+            self.reply(tag, |_| {});
+            return Ok(());
+        }
+        let spec = self.sample_spec();
+        let muted = mixer.input_muted();
+        self.reply(tag, |writer| {
+            write_source_info(writer, spec, version, muted)
+        });
+        Ok(())
+    }
+
+    /// `SET_SOURCE_MUTE` from a controller or the compositor: the
+    /// microphone mute's source by index or name, then a boolean.
+    fn set_source_mute(
+        &mut self,
+        mut reader: tag::Reader<'_>,
+        tag: u32,
+        mixer: &mut Mixer,
+    ) -> Result<(), Disconnect> {
+        let index = reader.u32().map_err(Disconnect::Schema)?;
+        let name = reader.string().map_err(Disconnect::Schema)?;
+        let muted = reader.boolean().map_err(Disconnect::Schema)?;
+        reader.finish().map_err(Disconnect::Schema)?;
+        if !one_selector(index, name.as_deref()) {
+            self.error(tag, error::INVALID);
+            return Ok(());
+        }
+        let named = match name.as_deref() {
+            Some(name) => matches!(name, SOURCE_NAME | "@DEFAULT_SOURCE@" | "0"),
+            None => index == SOURCE_INDEX,
+        };
+        if !named {
+            self.error(tag, error::NOENTITY);
+            return Ok(());
+        }
+        let changed = mixer.set_input_muted(muted);
         self.reply(tag, |_| {});
+        if changed {
+            self.announce(
+                subscription::EVENT_SOURCE | subscription::EVENT_CHANGE,
+                SOURCE_INDEX,
+            );
+        }
         Ok(())
     }
 
@@ -2025,6 +2086,8 @@ impl Session {
         let facility = event & subscription::EVENT_FACILITY_MASK;
         let mask = match facility {
             subscription::EVENT_SINK => subscription::MASK_SINK,
+            // A player is shown no source, so it hears of none.
+            subscription::EVENT_SOURCE if self.output => subscription::MASK_SOURCE,
             subscription::EVENT_SINK_INPUT => subscription::MASK_SINK_INPUT,
             subscription::EVENT_SERVER => subscription::MASK_SERVER,
             _ => 0,
@@ -2309,6 +2372,49 @@ fn write_sink_info(writer: &mut tag::Writer, spec: SampleSpec, version: u32, sho
         writer.u32(0).null_string();
     }
     if version >= 21 {
+        writer.u8(1).format_info(format::ENCODING_PCM, &[]);
+    }
+}
+
+/// The microphone mute's source, `source_fill_tagstruct`'s shape: a sink's
+/// with the monitored sink where a sink names its monitor source, and its
+/// formats from version 22. Its level is unity and fixed; only the mute is
+/// its own.
+fn write_source_info(writer: &mut tag::Writer, spec: SampleSpec, version: u32, muted: bool) {
+    writer
+        .u32(SOURCE_INDEX)
+        .string(SOURCE_NAME)
+        .string(SOURCE_DESCRIPTION)
+        .sample_spec(spec)
+        .channel_map(&CHANNEL_MAP)
+        .u32(OWNER_MODULE)
+        .cvolume(&[VOLUME_NORM, VOLUME_NORM])
+        .boolean(muted)
+        // It monitors no sink.
+        .u32(tag::INVALID_INDEX)
+        .null_string()
+        .usec(0)
+        .string(DRIVER)
+        .u32(0);
+    if version >= 13 {
+        writer
+            .proplist(&[
+                tag::text_property("device.description", SOURCE_DESCRIPTION),
+                tag::text_property("device.class", "sound"),
+            ])
+            .usec(0);
+    }
+    if version >= 15 {
+        writer
+            .volume(VOLUME_NORM)
+            .u32(SOURCE_STATE_SUSPENDED)
+            .u32(VOLUME_NORM + 1)
+            .u32(tag::INVALID_INDEX);
+    }
+    if version >= 16 {
+        writer.u32(0).null_string();
+    }
+    if version >= 22 {
         writer.u8(1).format_info(format::ENCODING_PCM, &[]);
     }
 }
@@ -3633,6 +3739,116 @@ f53729572f29b951922476138e139f679b8032523865ed4192343b4402926780fab24837";
         );
         assert_eq!(reader.u32().unwrap(), 7);
         reader.finish().expect("and the list is empty");
+    }
+
+    /// A controller or the compositor is shown the microphone mute's one
+    /// source, every field the client codec reads in its place; a player is
+    /// still shown none (above).
+    #[test]
+    fn output_control_sees_the_microphone_mute_and_a_player_does_not() {
+        let (session, mut mixer) = fixture();
+        let mut session = session.with_output_control(true);
+        session.feed(&auth_packet(35), &mut mixer).unwrap();
+        let _ = session.take_output();
+        mixer.set_input_muted(true);
+        session
+            .feed(&build(command::GET_SOURCE_INFO_LIST, 7, |_| {}), &mut mixer)
+            .unwrap();
+        let replies = packets(&mut session);
+        let mut reader = tag::Reader::new(replies.first().unwrap());
+        assert_eq!(reader.u32().unwrap(), command::REPLY);
+        assert_eq!(reader.u32().unwrap(), 7);
+        assert_eq!(reader.u32().unwrap(), SOURCE_INDEX);
+        assert_eq!(reader.string().unwrap().as_deref(), Some(SOURCE_NAME));
+        assert_eq!(
+            reader.string().unwrap().as_deref(),
+            Some(SOURCE_DESCRIPTION)
+        );
+        reader.sample_spec().unwrap();
+        reader.channel_map().unwrap();
+        reader.u32().unwrap();
+        reader.cvolume().unwrap();
+        assert!(reader.boolean().unwrap(), "muted");
+        reader.u32().unwrap();
+        reader.string().unwrap();
+        reader.usec().unwrap();
+        reader.string().unwrap();
+        reader.u32().unwrap();
+        reader.proplist().unwrap();
+        reader.usec().unwrap();
+        reader.volume().unwrap();
+        assert_eq!(reader.u32().unwrap(), SOURCE_STATE_SUSPENDED);
+        reader.u32().unwrap();
+        reader.u32().unwrap();
+        assert_eq!(reader.u32().unwrap(), 0, "no ports");
+        reader.string().unwrap();
+        assert_eq!(reader.u8().unwrap(), 1, "one format");
+        reader.format_info().unwrap();
+        reader.finish().expect("one source");
+    }
+
+    /// `SET_SOURCE_MUTE` sets the microphone mute by index or name, answers,
+    /// and announces a source change only when it changed; a selector that
+    /// names another source is `NOENTITY`; a player has no such command.
+    #[test]
+    fn the_microphone_mute_is_set_by_output_control_alone() {
+        let set = |tag, index: u32, name: Option<&str>, muted| {
+            build(command::SET_SOURCE_MUTE, tag, |writer| {
+                writer.u32(index);
+                match name {
+                    Some(name) => writer.string(name),
+                    None => writer.null_string(),
+                };
+                writer.boolean(muted);
+            })
+        };
+        let (session, mut mixer) = fixture();
+        let mut session = session.with_output_control(true);
+        session.feed(&auth_packet(35), &mut mixer).unwrap();
+        session
+            .feed(
+                &build(command::SUBSCRIBE, 1, |writer| {
+                    writer.u32(subscription::MASK_ALL);
+                }),
+                &mut mixer,
+            )
+            .unwrap();
+        let _ = session.take_output();
+        session
+            .feed(&set(2, SOURCE_INDEX, None, true), &mut mixer)
+            .unwrap();
+        assert!(mixer.input_muted());
+        assert_eq!(
+            commands(&mut session),
+            vec![command::REPLY, command::SUBSCRIBE_EVENT]
+        );
+        session
+            .feed(
+                &set(3, tag::INVALID_INDEX, Some(SOURCE_NAME), true),
+                &mut mixer,
+            )
+            .unwrap();
+        assert_eq!(commands(&mut session), vec![command::REPLY], "no change");
+        session
+            .feed(
+                &set(4, tag::INVALID_INDEX, Some("@DEFAULT_SOURCE@"), false),
+                &mut mixer,
+            )
+            .unwrap();
+        assert!(!mixer.input_muted());
+        let _ = session.take_output();
+        session.feed(&set(5, 7, None, true), &mut mixer).unwrap();
+        assert_eq!(commands(&mut session), vec![command::ERROR]);
+        assert!(!mixer.input_muted());
+
+        let (mut player, mut mixer) = fixture();
+        player.feed(&auth_packet(35), &mut mixer).unwrap();
+        let _ = player.take_output();
+        player
+            .feed(&set(6, SOURCE_INDEX, None, true), &mut mixer)
+            .unwrap();
+        assert!(!mixer.input_muted(), "a player cannot mute the microphone");
+        assert_eq!(commands(&mut player), vec![command::ERROR]);
     }
 
     /// Both captured forms of `GET_SINK_INFO` find the sink, and a name that is

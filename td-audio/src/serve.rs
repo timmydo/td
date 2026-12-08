@@ -136,7 +136,12 @@ impl Role {
     fn hears(self, event: u32) -> bool {
         match self {
             Self::Controller => true,
-            Self::Output => event & subscription::EVENT_FACILITY_MASK == subscription::EVENT_SINK,
+            // The output's changes and the microphone mute's, which the
+            // compositor's keys set and its notices show.
+            Self::Output => matches!(
+                event & subscription::EVENT_FACILITY_MASK,
+                subscription::EVENT_SINK | subscription::EVENT_SOURCE
+            ),
             Self::Player => false,
         }
     }
@@ -430,8 +435,27 @@ pub enum Stopped {
 /// Opens an output's device, in the fixed shape, for a switch.
 pub type Open<S> = fn(&crate::device::Playback) -> io::Result<S>;
 
+/// Writes the microphone mute to card `card`'s capture switches (§K.4, "The
+/// microphone mute").
+pub type InputSwitch = fn(u32, bool) -> io::Result<()>;
+
 /// How often a running daemon reads its outputs again (§K.4, "Hotplug").
 const RESCAN_PERIOD: Duration = Duration::from_secs(1);
+
+/// The longest the microphone mute waits before telling a card that would
+/// not take it again: each telling opens and lists every capture card on
+/// the audio thread, which a card refusing for good must not repeat each
+/// second.
+const INPUT_RETRY_MAX: Duration = Duration::from_secs(64);
+
+/// A microphone-mute telling that failed: when, how long until the next,
+/// and which mute it was.
+#[derive(Debug, Clone, Copy)]
+struct InputFailed {
+    at: Instant,
+    wait: Duration,
+    muted: bool,
+}
 
 /// Keeping what the human set across restarts (`crate::state`).
 struct Keeping {
@@ -483,6 +507,14 @@ pub struct Server<S: AudioSink> {
     hardware_muted: Option<bool>,
     /// When telling it last failed, while it still has not followed.
     hardware_failed: Option<Instant>,
+    /// Writes the microphone mute to one card's capture switches; `None`
+    /// for a daemon with none to write.
+    input: Option<InputSwitch>,
+    /// The microphone mute the cards were last told; `None` until told,
+    /// and again when a card appears.
+    input_applied: Option<bool>,
+    /// The last failed telling, while they still have not followed.
+    input_failed: Option<InputFailed>,
     policy: Policy,
     spec: Spec,
     poll: PollSet,
@@ -537,6 +569,9 @@ impl<S: AudioSink> Server<S> {
             resume_held: None,
             hardware_muted: None,
             hardware_failed: None,
+            input: None,
+            input_applied: None,
+            input_failed: None,
             policy,
             spec,
             poll: PollSet::new(),
@@ -550,6 +585,13 @@ impl<S: AudioSink> Server<S> {
 
     pub fn admission(&self) -> &crate::allocation::Alloc {
         &self.admission
+    }
+
+    /// Write the microphone mute to each offered card with a capture device
+    /// through `input`.
+    pub fn with_input(mut self, input: InputSwitch) -> Self {
+        self.input = Some(input);
+        self
     }
 
     /// Offer every output in `outputs`, the active one being the device
@@ -694,6 +736,7 @@ impl<S: AudioSink> Server<S> {
             self.finish_device_gone();
         } else {
             self.follow_hardware();
+            self.follow_input();
         }
         self.keep_state();
         Ok(gone)
@@ -731,6 +774,80 @@ impl<S: AudioSink> Server<S> {
                     );
                 }
                 self.hardware_failed = Some(Instant::now());
+            }
+        }
+    }
+
+    /// Tell each offered card that has a capture device the microphone mute
+    /// when they have not been told it yet (§K.4, "The microphone mute"),
+    /// once per card. A card that will not take it, a control node left
+    /// root's say, is tried again, every card, after a rescan period that
+    /// doubles with each failure up to `INPUT_RETRY_MAX`, or at once when
+    /// the mute asked for changes; the failing is said once, naming the
+    /// card, until they all follow.
+    fn follow_input(&mut self) {
+        let Some(input) = self.input else {
+            return;
+        };
+        let muted = self.mixer.input_muted();
+        if self.input_applied == Some(muted) {
+            return;
+        }
+        if self
+            .input_failed
+            .is_some_and(|failed| failed.muted == muted && failed.at.elapsed() < failed.wait)
+        {
+            return;
+        }
+        let entries = self.mixer.outputs().entries();
+        let capture_card = |entry: &crate::output::Entry| {
+            entry
+                .playback
+                .as_ref()
+                .filter(|playback| playback.capture_subdevices > 0)
+                .map(|playback| playback.card)
+        };
+        let mut failure = None;
+        for (at, entry) in entries.iter().enumerate() {
+            let Some(card) = capture_card(entry) else {
+                continue;
+            };
+            let told = entries
+                .iter()
+                .take(at)
+                .any(|earlier| capture_card(earlier) == Some(card));
+            if told {
+                continue;
+            }
+            if let Err(error) = input(card, muted) {
+                failure = Some((card, error));
+            }
+        }
+        match failure {
+            None => {
+                self.input_applied = Some(muted);
+                if self.input_failed.take().is_some() {
+                    let _ = writeln!(io::stderr(), "td-audio: the microphone mute follows");
+                }
+            }
+            Some((card, error)) => {
+                if self.input_failed.is_none() {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "td-audio: card {card} would not take the microphone mute: {error}"
+                    );
+                }
+                let wait = match self.input_failed {
+                    Some(failed) if failed.muted == muted => {
+                        failed.wait.saturating_mul(2).min(INPUT_RETRY_MAX)
+                    }
+                    _ => RESCAN_PERIOD,
+                };
+                self.input_failed = Some(InputFailed {
+                    at: Instant::now(),
+                    wait,
+                    muted,
+                });
             }
         }
     }
@@ -964,11 +1081,12 @@ impl<S: AudioSink> Server<S> {
         }
     }
 
-    /// The one fan-out of another connection's sink-input or sink event, to
-    /// whoever `Role::hears` it: a controller hears both, the compositor the
-    /// output's alone, and a player neither. A player learns of no stream but
-    /// its own, whose events its session already delivered locally, and of
-    /// no change to the output, which in its view never changes.
+    /// The one fan-out of another connection's sink-input, sink or source
+    /// event, to whoever `Role::hears` it: a controller hears all three, the
+    /// compositor the output's and the microphone mute's, and a player none.
+    /// A player learns of no stream but its own, whose events its session
+    /// already delivered locally, of no change to the output, which in its
+    /// view never changes, and of no source, which it is never shown.
     fn notify_others(&mut self, origin: Option<usize>, event: u32, index: u32) {
         for (recipient, client) in self.clients.iter_mut().enumerate() {
             if Some(recipient) != origin && client.role.hears(event) {
@@ -1528,6 +1646,11 @@ impl<S: AudioSink> Server<S> {
         }
         for entry in &change.removed {
             self.announce_output(entry, "went away", subscription::EVENT_REMOVE);
+        }
+        // A card that appeared has not been told the microphone mute.
+        if !change.added.is_empty() {
+            self.input_applied = None;
+            self.input_failed = None;
         }
         for index in &change.added {
             let outputs = self.mixer.outputs();
@@ -5170,6 +5293,134 @@ pub(crate) mod tests {
         server.switch_to(1).unwrap();
         passes(&mut server, 1);
         assert_eq!(server.sink.followed(), [true]);
+        server.shutdown();
+        assert!(!path.exists());
+    }
+
+    /// The microphone mute each card with a capture device was told, in
+    /// order; cards 20 to 22 are this file's microphone test's alone.
+    static INPUT_WRITES: std::sync::Mutex<Vec<(u32, bool)>> = std::sync::Mutex::new(Vec::new());
+
+    /// Card 23 refuses while this is set.
+    static CARD_23_REFUSES: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    fn record_input(card: u32, muted: bool) -> io::Result<()> {
+        INPUT_WRITES.lock().unwrap().push((card, muted));
+        if card == 23 && CARD_23_REFUSES.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        Ok(())
+    }
+
+    /// A card that will not take the microphone mute is tried again after
+    /// a rescan period, then twice that, and not between; a change of the
+    /// mute asked for is tried at once; once it takes, nothing is retried.
+    #[test]
+    fn a_card_refusing_the_microphone_mute_backs_off() {
+        let (server, path) = server("input-retry");
+        let found = vec![crate::device::Output {
+            playback: crate::device::Playback {
+                card: 23,
+                device: 0,
+                id: "C23D0".to_owned(),
+                name: "C23D0".to_owned(),
+                subdevices: 1,
+                capture_subdevices: 1,
+            },
+            key: "C23:0".to_owned(),
+            name: "c23-0".to_owned(),
+        }];
+        let set = OutputSet::discovered(&crate::UNLIMITED, found, 0).unwrap();
+        let mut server = server
+            .with_outputs(set, memory_output)
+            .with_input(record_input);
+        let tries = || {
+            INPUT_WRITES
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(card, _)| *card == 23)
+                .count()
+        };
+        CARD_23_REFUSES.store(true, std::sync::atomic::Ordering::SeqCst);
+        passes(&mut server, 3);
+        assert_eq!(tries(), 1, "once, not each pass");
+        assert_eq!(server.input_failed.unwrap().wait, RESCAN_PERIOD);
+        let elapse = |server: &mut Server<MemorySink>| {
+            let failed = server.input_failed.as_mut().unwrap();
+            failed.at = Instant::now().checked_sub(failed.wait).unwrap_or(failed.at);
+        };
+        elapse(&mut server);
+        passes(&mut server, 2);
+        assert_eq!(tries(), 2);
+        assert_eq!(server.input_failed.unwrap().wait, RESCAN_PERIOD * 2);
+        CARD_23_REFUSES.store(false, std::sync::atomic::Ordering::SeqCst);
+        server.mixer.set_input_muted(true);
+        passes(&mut server, 2);
+        assert_eq!(tries(), 3, "a changed mute is tried at once");
+        assert!(server.input_failed.is_none());
+        assert_eq!(server.input_applied, Some(true));
+        server.shutdown();
+        assert!(!path.exists());
+    }
+
+    /// The compositor hears another connection's output and microphone-mute
+    /// changes and no stream's; a player hears none.
+    #[test]
+    fn the_compositor_hears_the_microphone_mute_and_a_player_does_not() {
+        let change = subscription::EVENT_CHANGE;
+        for (facility, output, player) in [
+            (subscription::EVENT_SINK, true, false),
+            (subscription::EVENT_SOURCE, true, false),
+            (subscription::EVENT_SINK_INPUT, false, false),
+            (subscription::EVENT_SERVER, false, false),
+        ] {
+            assert_eq!(Role::Output.hears(facility | change), output);
+            assert_eq!(Role::Player.hears(facility | change), player);
+            assert!(Role::Controller.hears(facility | change));
+        }
+    }
+
+    /// Each card with a capture device is told the microphone mute once on
+    /// the first pass, however many of its devices are outputs, and a card
+    /// with none is not; again on a change, and not twice over.
+    #[test]
+    fn each_capture_card_follows_the_microphone_mute_once() {
+        let (server, path) = server("input-mute");
+        let found = [(20, 0, 1), (20, 1, 1), (21, 0, 1), (22, 3, 0)]
+            .iter()
+            .map(|(card, device, capture)| crate::device::Output {
+                playback: crate::device::Playback {
+                    card: *card,
+                    device: *device,
+                    id: format!("C{card}D{device}"),
+                    name: format!("C{card}D{device}"),
+                    subdevices: 1,
+                    capture_subdevices: *capture,
+                },
+                key: format!("C{card}:{device}"),
+                name: format!("c{card}-{device}"),
+            })
+            .collect();
+        let set = OutputSet::discovered(&crate::UNLIMITED, found, 0).unwrap();
+        let mut server = server
+            .with_outputs(set, memory_output)
+            .with_input(record_input);
+        let mine = || {
+            INPUT_WRITES
+                .lock()
+                .unwrap()
+                .iter()
+                .copied()
+                .filter(|(card, _)| (20..=22).contains(card))
+                .collect::<Vec<_>>()
+        };
+        passes(&mut server, 2);
+        assert_eq!(mine(), [(20, false), (21, false)]);
+        server.mixer.set_input_muted(true);
+        passes(&mut server, 2);
+        assert_eq!(mine(), [(20, false), (21, false), (20, true), (21, true)]);
         server.shutdown();
         assert!(!path.exists());
     }

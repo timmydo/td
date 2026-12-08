@@ -338,6 +338,10 @@ pub struct Mixer {
     /// are applied to the summed mix, after every stream's own gain and
     /// before saturation.
     outputs: OutputSet,
+    /// The microphone mute (§K.4, "The microphone mute"): the input's one
+    /// setting, which the daemon writes to each card's capture switches.
+    /// Unmuted at start, and not kept across restarts.
+    input_muted: bool,
 }
 
 impl Mixer {
@@ -361,6 +365,7 @@ impl Mixer {
             retired_pending_contribution_end: 0,
             next_id: 0,
             outputs: OutputSet::default(),
+            input_muted: false,
         }
     }
 
@@ -384,6 +389,17 @@ impl Mixer {
 
     pub fn master_muted(&self) -> bool {
         self.outputs.active().muted
+    }
+
+    pub fn input_muted(&self) -> bool {
+        self.input_muted
+    }
+
+    /// Set the microphone mute; whether that changed it.
+    pub fn set_input_muted(&mut self, muted: bool) -> bool {
+        let changed = self.input_muted != muted;
+        self.input_muted = muted;
+        changed
     }
 
     /// Every output, and which plays.

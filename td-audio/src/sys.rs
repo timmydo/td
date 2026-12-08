@@ -37,7 +37,8 @@
 //! Output volume is multiplication in the mixer, but a codec boots with its
 //! own output amplifiers muted and its master gain at the bottom, and the
 //! kernel leaves turning them on to userspace (§K.4, "The card's mixer"). So
-//! the active output's card control node, `controlC<card>`, is opened for
+//! the active output's card control node, `controlC<card>`, and for the
+//! microphone mute each offered card's with a capture device, is opened for
 //! exactly four requests: `ELEM_LIST`, `ELEM_INFO`, `ELEM_WRITE` and
 //! `TLV_READ`. Adding, replacing, removing or locking an element, writing a
 //! TLV, its event stream and the power requests stay outside: the

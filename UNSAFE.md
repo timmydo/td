@@ -2742,8 +2742,10 @@ request in `rsi` is.
 
 **The card's mixer, four control requests, each pinned by value.** A codec
 boots with its output amplifiers muted and its master gain at the bottom,
-and the kernel leaves them to userspace, so the active output's card
-control node, `/dev/snd/controlC<card>`, is opened read-write and
+and the kernel leaves them to userspace, so the active output's card,
+and for the microphone mute each offered card with a capture device
+(§K.4, "The microphone mute"), has its control node,
+`/dev/snd/controlC<card>`, opened read-write and
 `O_NONBLOCK` by `card.rs` alone (§K.4, "The card's mixer"), for
 `ELEM_LIST` (`0xC0505510`), `ELEM_INFO` (`0xC1105511`), `ELEM_WRITE`
 (`0xC4C85513`) and `TLV_READ` (`0xC008551A`). They are composed through a

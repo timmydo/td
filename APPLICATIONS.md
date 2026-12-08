@@ -8506,8 +8506,9 @@ and clear both the SHM and memfd feature bits in the reply.
 
 Playback needs: `AUTH`, `SET_CLIENT_NAME`, `GET_SERVER_INFO`,
 `GET_SINK_INFO`/`GET_SINK_INFO_LIST`,
-`GET_SOURCE_INFO_LIST` (an **empty list**, not an error, so device
-pickers see "no microphone" rather than a broken server), `SUBSCRIBE`,
+`GET_SOURCE_INFO_LIST` (an **empty list** to a player, not an error, so
+device pickers see "no microphone" rather than a broken server; a
+controller or the compositor is shown §K.4's microphone mute), `SUBSCRIBE`,
 `CREATE_PLAYBACK_STREAM`, stream-channel writes, server-initiated
 `REQUEST` byte grants, `CORK`/`FLUSH`/`PREBUF`/`TRIGGER`/`DRAIN`,
 `GET_PLAYBACK_LATENCY`, per-stream volume and mute,
@@ -8727,7 +8728,8 @@ userspace, and a laptop's mute LED (the ThinkPad's `platform::mute`,
 under the kernel's `audio-mute` trigger) shows that switch, lit; with
 nothing turning it on, every frame the daemon wrote reached a muted
 amplifier. So the daemon opens the active output's card control node,
-`/dev/snd/controlC<card>`, which td-seatd assigns to `audio` beside the
+and for the microphone mute (below) each offered card with a capture
+device, `/dev/snd/controlC<card>`, which td-seatd assigns to `audio` beside the
 playback nodes (§K.5), for four requests and no others: `ELEM_LIST`,
 `ELEM_INFO`, `ELEM_WRITE` and `TLV_READ`, value-pinned in `UNSAFE.md`
 §13. Its output elements are the mixer-interface elements named `<stage>
@@ -8735,7 +8737,8 @@ Playback Switch` or `<stage> Playback Volume` for a fixed list of output
 stages (`Master`, `PCM`, `Speaker`, `Bass Speaker`, `Headphone`,
 `Headphone+LO`, `Front`, `Surround`, `Center`, `LFE`, `Side`, `Line
 Out`); the `Mic`, `Line` and `Beep` playback elements, which route an
-input back into the output, and every capture element are left alone.
+input back into the output, and every capture gain are left alone, and
+the capture switches are the microphone mute's alone.
 The first time an output plays, each output gain whose TLV dB scale it
 reads (`DB_SCALE`, `DB_MINMAX`, `DB_MINMAX_MUTE`, or a `DB_RANGE` of
 them) is set to the highest value at or below 0 dB; a gain with another
@@ -8749,7 +8752,8 @@ failed open or write is tried again once a rescan period has passed,
 which covers a control node td-seatd is still handing over, and the
 failing is said on stderr once until it follows. The writes are
 synchronous on the audio thread, on the first pass and after a switch,
-when a runtime-suspended codec may take tens of milliseconds to wake.
+and the microphone mute's on each of its tellings below, when a
+runtime-suspended codec may take tens of milliseconds to wake.
 Unity is a decision, not an accident: the human's level is the daemon's
 (its default 100%), and the card adds no attenuation of its own, so a
 first sound plays as loud as that level says.
@@ -8759,6 +8763,36 @@ any element on it, an input's loopback into the output included, though
 it still cannot open a capture node. The kernel's own
 headphone auto-mute, which turns the speaker pin off while a headphone
 is plugged in, is left to the kernel.
+
+**The microphone mute.** A laptop's mic-mute key and LED (the
+ThinkPad's `platform::micmute`, under `audio-micmute`) are the capture
+side's twin: the LED shows the codec's `Capture Switch`, which boots
+off. v1 records nothing, so the daemon's one input setting is a mute: a
+flag in the mixer, unmuted at every start and not kept (the state file's
+exact shape is a previous deployment's too, and a line it does not know
+would cost it every level). Starting unmuted turns every capture switch
+on where the kernel left it off, and a restart forgets a mute the human
+set; with no capture node reachable that costs nothing, and capture,
+when it comes, must decide this afresh. The daemon writes the mute to
+every capture switch, `Capture Switch` and `<input> Capture Switch` on
+the mixer interface, of each offered output's card that has a capture
+device, once per card: at start, on each change, and when an output
+appears, through the same four control requests, opening the card for
+its capture switches alone, with no gain described. A card that will not
+take it, a control node left root's say, is tried again after a rescan
+period that doubles with each failure up to 64 seconds, or at once when
+the mute asked for changes or an output appears, and is said once,
+named, until every card follows. No capture gain and no capture node is
+touched, and a capture-only card (a USB microphone with no playback, a
+DMIC behind a driver td does not build) is not an offered output and is
+not told. A controller or the compositor is shown it as one source,
+`td-audio-input` ("Microphone"), index 0, at unity, suspended, with no
+ports, and may set its mute with `SET_SOURCE_MUTE` by that index or name
+or `@DEFAULT_SOURCE@`; a change is a `SOURCE` CHANGE event, which a
+controller and the compositor hear from any connection. A player is
+shown no source and hears of none, as above. The compositor's mic-mute
+key, `td-mixer`'s Microphone row and `td-audio mic` set it, and `td-audio
+watch` prints its changes.
 
 **Device discovery reads `/proc/asound/pcm`, not `/proc/asound/cards`.**
 The earlier draft named the wrong file, and the difference is exactly
@@ -8954,7 +8988,7 @@ restricted to `SOL_SOCKET`/`SO_PEERCRED` with a pinned 12-byte
 `[i32; 3]`. The landed multicall provides the server, deterministic ALSA
 and WAV tone paths, WAV verification, device enumeration and a live-socket
 probe, plus the control personalities `status`, `outputs`, `output`,
-`volume`, `mute`, `apps`, `app`, `watch` and `play`. Those are ordinary
+`volume`, `mute`, `mic`, `apps`, `app`, `watch` and `play`. Those are ordinary
 Pulse clients of the daemon's own socket, so policy tooling costs no
 second protocol, and they are controllers only when run as a controller
 uid. They print one `key value` fact per line, with daemon text stripped

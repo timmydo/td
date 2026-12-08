@@ -10,10 +10,12 @@
 //! switches follow that output's mute, which is what the LED follows too.
 //!
 //! An output element is one named `<stage> Playback Switch` or `<stage>
-//! Playback Volume` for a stage in `STAGES`, on the mixer interface. Nothing
-//! else is touched: in particular not the `Mic`, `Line` or `Beep` playback
-//! elements, which route an input back into the output, and not a capture
-//! element.
+//! Playback Volume` for a stage in `STAGES`, on the mixer interface. The
+//! microphone mute (§K.4, "The microphone mute") writes each card's capture
+//! switches, `Capture Switch` and `<input> Capture Switch`, which is what a
+//! ThinkPad's mic-mute LED shows. Nothing else is touched: in particular not
+//! the `Mic`, `Line` or `Beep` playback elements, which route an input back
+//! into the output, and no capture gain.
 //!
 //! The node is the root-owned `/dev/snd/controlC<card>` td-seatd hands to the
 //! audio account beside its playback nodes. Its buffers are fixed: no element
@@ -55,8 +57,13 @@ const STAGES: &[&str] = &[
 
 const SWITCH_SUFFIX: &[u8] = b" Playback Switch";
 const VOLUME_SUFFIX: &[u8] = b" Playback Volume";
+/// HD-audio's ADC switch, which a ThinkPad's mic-mute LED shows, and any
+/// named input's capture switch.
+const CAPTURE_SWITCH: &[u8] = b"Capture Switch";
+const CAPTURE_SUFFIX: &[u8] = b" Capture Switch";
 
-/// Output elements kept per card. An HD-audio laptop has five or six.
+/// Elements kept per card, for one purpose. An HD-audio laptop has five or
+/// six output elements and one or two capture switches.
 const MAX_ELEMENTS: usize = 32;
 /// Elements a card's list is read through. A card lists a few dozen.
 const MAX_LISTED: u32 = 4096;
@@ -94,14 +101,17 @@ const INFO_MAX: usize = 88;
 /// Where `struct snd_ctl_elem_value`'s values begin.
 const VALUE_AT: usize = 72;
 
-/// What an output element does.
+/// What an element does: an output stage's switch or gain, or a capture
+/// switch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     Switch,
     Volume,
+    /// A capture switch, which the microphone mute writes.
+    Capture,
 }
 
-/// One output element, as found.
+/// One element kept, as found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Element {
     numid: u32,
@@ -113,7 +123,25 @@ struct Element {
     unity: Option<i64>,
 }
 
-/// An output card's mixer, open.
+/// What a card's mixer is opened for, and so which elements it keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// The playing output's stage: its switches and gains.
+    Output,
+    /// The microphone mute: its capture switches, with no gain described.
+    Input,
+}
+
+impl Purpose {
+    fn keeps(self, role: Role) -> bool {
+        match self {
+            Self::Output => role != Role::Capture,
+            Self::Input => role == Role::Capture,
+        }
+    }
+}
+
+/// A card's mixer, open for one purpose.
 pub struct Card {
     file: File,
     elements: [Option<Element>; MAX_ELEMENTS],
@@ -122,13 +150,17 @@ pub struct Card {
 impl Card {
     /// Open card `card`'s control node and find its output elements.
     pub fn open(card: u32) -> io::Result<Self> {
+        Self::open_for(card, Purpose::Output)
+    }
+
+    fn open_for(card: u32, purpose: Purpose) -> io::Result<Self> {
         let mut path = [0u8; NODE_PREFIX.len() + 10];
         let length = node_path(card, &mut path)?;
         let node = path.get(..length).ok_or_else(|| invalid("card path"))?;
-        Self::open_path(Path::new(OsStr::from_bytes(node)))
+        Self::open_path(Path::new(OsStr::from_bytes(node)), purpose)
     }
 
-    fn open_path(path: &Path) -> io::Result<Self> {
+    fn open_path(path: &Path, purpose: Purpose) -> io::Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -138,7 +170,7 @@ impl Card {
             file,
             elements: [None; MAX_ELEMENTS],
         };
-        card.discover()?;
+        card.discover(purpose)?;
         Ok(card)
     }
 
@@ -146,9 +178,9 @@ impl Card {
         self.file.as_raw_fd()
     }
 
-    /// Read the card's element list a page at a time and keep its output
-    /// elements, each described.
-    fn discover(&mut self) -> io::Result<()> {
+    /// Read the card's element list a page at a time and keep the elements
+    /// `purpose` keeps, each described.
+    fn discover(&mut self, purpose: Purpose) -> io::Result<()> {
         let mut ids = ElemIds::zeroed();
         let mut offset = 0u32;
         let mut kept = 0usize;
@@ -161,12 +193,12 @@ impl Card {
                 let Some(id) = ids.0.get(start..start.saturating_add(sys::ELEM_ID_LEN)) else {
                     break;
                 };
-                let Some(role) = output_role(id) else {
+                let Some(role) = element_role(id).filter(|role| purpose.keeps(*role)) else {
                     continue;
                 };
                 // An element that will not describe, removed since the
                 // list was read, say, is passed over; only a card none of
-                // whose output elements describe is refused.
+                // whose kept elements describe is refused.
                 let element = match self.describe(id, role) {
                     Ok(Some(element)) => element,
                     Ok(None) => continue,
@@ -205,7 +237,7 @@ impl Card {
         let access = read_u32(&info.0, INFO_ACCESS)?;
         let count = usize::try_from(read_u32(&info.0, INFO_COUNT)?).unwrap_or(0);
         let wanted = match role {
-            Role::Switch => TYPE_BOOLEAN,
+            Role::Switch | Role::Capture => TYPE_BOOLEAN,
             Role::Volume => TYPE_INTEGER,
         };
         if kind != wanted
@@ -251,9 +283,20 @@ impl Card {
     /// Turn every output switch off for a mute, on otherwise. Every element
     /// is tried; the first failure is the answer.
     pub fn set_muted(&mut self, muted: bool) -> io::Result<()> {
+        self.set_switches(Role::Switch, muted)
+    }
+
+    /// Turn every capture switch off for the microphone mute, on otherwise.
+    pub fn set_input_muted(&mut self, muted: bool) -> io::Result<()> {
+        self.set_switches(Role::Capture, muted)
+    }
+
+    /// Every switch in `role`, off for a mute; the first failure is the
+    /// answer, every element tried.
+    fn set_switches(&mut self, role: Role, muted: bool) -> io::Result<()> {
         let mut outcome = Ok(());
         for element in self.elements.into_iter().flatten() {
-            if element.role != Role::Switch {
+            if element.role != role {
                 continue;
             }
             let written = self.write(element, i64::from(!muted));
@@ -268,6 +311,12 @@ impl Card {
         fill(&mut buffer, element.numid, element.count, value)?;
         sys::elem_write(self.fd(), &mut buffer)
     }
+}
+
+/// Open card `card`'s mixer and set its capture switches to the microphone
+/// mute (§K.4, "The microphone mute"): the server's input follower.
+pub fn set_input_muted(card: u32, muted: bool) -> io::Result<()> {
+    Card::open_for(card, Purpose::Input)?.set_input_muted(muted)
 }
 
 /// `/dev/snd/controlC<card>` into `out`; its length.
@@ -303,14 +352,17 @@ fn node_path(card: u32, out: &mut [u8]) -> io::Result<usize> {
     Ok(length)
 }
 
-/// What an element id names, if it is an output stage's switch or gain on
-/// the mixer interface.
-fn output_role(id: &[u8]) -> Option<Role> {
+/// What an element id names, if it is an output stage's switch or gain or a
+/// capture switch on the mixer interface.
+fn element_role(id: &[u8]) -> Option<Role> {
     if read_i32(id, ID_IFACE).ok()? != IFACE_MIXER {
         return None;
     }
     let field = id.get(ID_NAME..ID_NAME + ID_NAME_LEN)?;
     let name = field.split(|byte| *byte == 0).next()?;
+    if name == CAPTURE_SWITCH || name.ends_with(CAPTURE_SUFFIX) {
+        return Some(Role::Capture);
+    }
     let (stage, role) = if let Some(stage) = name.strip_suffix(SWITCH_SUFFIX) {
         (stage, Role::Switch)
     } else {
@@ -530,15 +582,16 @@ mod tests {
             ("Headphone Playback Volume", Role::Volume),
             ("PCM Playback Volume", Role::Volume),
             ("Bass Speaker Playback Switch", Role::Switch),
+            ("Capture Switch", Role::Capture),
+            ("Internal Mic Capture Switch", Role::Capture),
         ] {
-            assert_eq!(output_role(&id(IFACE_MIXER, name)), Some(role), "{name}");
+            assert_eq!(element_role(&id(IFACE_MIXER, name)), Some(role), "{name}");
         }
         for name in [
             "Mic Playback Switch",
             "Mic Playback Volume",
             "Line Playback Switch",
             "Beep Playback Switch",
-            "Capture Switch",
             "Capture Volume",
             "Mic Boost Volume",
             "Auto-Mute Mode",
@@ -546,14 +599,14 @@ mod tests {
             "Master Playback Switc",
             "Speaker Playback Switch Extra",
         ] {
-            assert_eq!(output_role(&id(IFACE_MIXER, name)), None, "{name}");
+            assert_eq!(element_role(&id(IFACE_MIXER, name)), None, "{name}");
         }
         // A jack or anything else off the mixer interface is not one either.
-        assert_eq!(output_role(&id(0, "Master Playback Switch")), None);
+        assert_eq!(element_role(&id(0, "Master Playback Switch")), None);
         // A name filling the whole field, with no terminator, still reads.
         let full = "Headphone+LO Playback Switch".to_string() + &"x".repeat(16);
         assert_eq!(full.len(), ID_NAME_LEN);
-        assert_eq!(output_role(&id(IFACE_MIXER, &full)), None);
+        assert_eq!(element_role(&id(IFACE_MIXER, &full)), None);
     }
 
     /// HD-audio's amp: 87 steps of 0.75 dB from -64.5 dB, 0 dB at the top.
@@ -646,8 +699,8 @@ mod tests {
         let dir = td_fs::TempDir::new("td-audio-card").unwrap();
         let path = dir.path().join("controlC0");
         std::fs::write(&path, b"").unwrap();
-        let error = Card::open_path(&path).err().unwrap();
+        let error = Card::open_path(&path, Purpose::Output).err().unwrap();
         assert_eq!(error.raw_os_error(), Some(25));
-        assert!(Card::open_path(&dir.path().join("absent")).is_err());
+        assert!(Card::open_path(&dir.path().join("absent"), Purpose::Input).is_err());
     }
 }

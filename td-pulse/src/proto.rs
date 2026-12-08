@@ -173,8 +173,9 @@ pub mod command {
     /// Nothing.
     pub const GET_SINK_INFO_LIST: u32 = 22;
 
-    /// Nothing. §K.3 wants an empty list here, "not an error, so device pickers
-    /// see 'no microphone' rather than a broken server".
+    /// Nothing. §K.3 wants a player an empty list here, "not an error, so
+    /// device pickers see 'no microphone' rather than a broken server"; a
+    /// controller or the compositor is shown the microphone mute's source.
     pub const GET_SOURCE_INFO_LIST: u32 = 24;
 
     /// A `u32` client index. Captured from the pinned runtime's libpulse
@@ -205,6 +206,12 @@ pub mod command {
     /// A `u32` index, a string and a boolean, in `SET_SINK_VOLUME`'s two
     /// forms. Captured in both from the same libpulse 17.0.
     pub const SET_SINK_MUTE: u32 = 39;
+
+    /// A `u32` index, a string and a boolean, in `SET_SINK_MUTE`'s two forms:
+    /// `pa_context_set_source_mute_by_index` and `_by_name`. td-audio's one
+    /// source is the microphone mute (APPLICATIONS.md §K.4, "The microphone
+    /// mute"), which only a controller or the compositor is shown.
+    pub const SET_SOURCE_MUTE: u32 = 40;
 
     /// `channel` and a boolean. Captured in both directions.
     pub const CORK_PLAYBACK_STREAM: u32 = 41;
@@ -304,16 +311,20 @@ pub fn error_name(code: u32) -> Option<&'static str> {
 /// Subscription facilities and event types, from the shipped `pulse/def.h`.
 pub mod subscription {
     pub const MASK_SINK: u32 = 0x0001;
+    /// `PA_SUBSCRIPTION_MASK_SOURCE`: the microphone mute's changes, raised
+    /// to a controller or the compositor only.
+    pub const MASK_SOURCE: u32 = 0x0002;
     pub const MASK_SINK_INPUT: u32 = 0x0004;
     /// The server's own facility: `PA_SUBSCRIPTION_MASK_SERVER`, inside the
     /// captured `MASK_ALL`, under which a default-sink change is announced.
     pub const MASK_SERVER: u32 = 0x0080;
     /// Every facility a client can ask about. This server only ever raises the
-    /// two above, but a client subscribing to everything is the ordinary case
+    /// ones above, but a client subscribing to everything is the ordinary case
     /// and the mask it sends has to be understood rather than refused.
     pub const MASK_ALL: u32 = 0x02FF;
 
     pub const EVENT_SINK: u32 = 0x0000;
+    pub const EVENT_SOURCE: u32 = 0x0001;
     pub const EVENT_SINK_INPUT: u32 = 0x0002;
     pub const EVENT_SERVER: u32 = 0x0007;
     pub const EVENT_FACILITY_MASK: u32 = 0x000F;
@@ -365,6 +376,7 @@ pub fn command_name(command: u32) -> Option<&'static str> {
         command::SET_SINK_VOLUME => "SET_SINK_VOLUME",
         command::SET_SINK_INPUT_VOLUME => "SET_SINK_INPUT_VOLUME",
         command::SET_SINK_MUTE => "SET_SINK_MUTE",
+        command::SET_SOURCE_MUTE => "SET_SOURCE_MUTE",
         command::CORK_PLAYBACK_STREAM => "CORK_PLAYBACK_STREAM",
         command::FLUSH_PLAYBACK_STREAM => "FLUSH_PLAYBACK_STREAM",
         command::TRIGGER_PLAYBACK_STREAM => "TRIGGER_PLAYBACK_STREAM",
@@ -830,6 +842,7 @@ pub(crate) mod tests {
             command::SET_SINK_VOLUME,
             command::SET_SINK_INPUT_VOLUME,
             command::SET_SINK_MUTE,
+            command::SET_SOURCE_MUTE,
             command::CORK_PLAYBACK_STREAM,
             command::FLUSH_PLAYBACK_STREAM,
             command::TRIGGER_PLAYBACK_STREAM,
