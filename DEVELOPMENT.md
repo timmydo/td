@@ -1148,6 +1148,22 @@ for the same roster (`td-builder gate-crates`), so one derivation feeds
 both tiers. A crate whose in-sandbox suite differs from the host
 preflight's declares `gate-test-args` beside `test-args`.
 
+## Which libraries build without std
+
+Run `td-builder no-std` to list the roster libraries and check every
+library that declares `no_std` in its production crate root. To check
+one declared library, run for example
+`td-builder no-std --manifest-path td-alloc/Cargo.toml`.
+
+The command runs `cargo check --frozen --lib` in both dev and release
+profiles for the active compiler's native Linux target. Only `core`,
+`alloc` and compiler builtins are available to target code. This catches
+a normal dependency that uses `std` under a Linux or release-only `cfg`.
+Build scripts run with the full host toolchain. Test code is outside
+the production graph. A pass applies to the target and default features
+checked. Each declared library's Cargo group runs the same check in
+branch `ready` and in gate 325.
+
 # Test binaries run under a memory ceiling
 
 Namespace workloads inherit only their configured standard descriptors.

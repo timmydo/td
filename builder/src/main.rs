@@ -9096,6 +9096,7 @@ fn main() -> ExitCode {
         // map the branch diff to a right-sized check set + the waive/escalate
         // decision. Run from the repo root. See builder/src/affected.rs.
         Some("affected-checks") => affected::main(&args[2..]),
+        Some("no-std") => affected::no_std_cli(&admission, args.get(2..).unwrap_or(&[])),
         // run-capped <binary> [args...] — the cargo `runner` .cargo/config.toml
         // points at, so every test binary runs under a memory ceiling and a
         // runaway reds its test instead of taking the box down. Not user-facing:
@@ -12140,6 +12141,7 @@ fn main() -> ExitCode {
             eprintln!("       td-builder gate-run [-j N] [GOAL...]   # the in-sandbox gate scheduler (src/gate_defs/)");
             eprintln!("       td-builder lock <op> ...               # typed lock path extraction/rewrites");
             eprintln!("       td-builder gate-crates <op> ...        # the derived crate roster gate 325 runs");
+            eprintln!("       td-builder no-std [--manifest-path td-CRATE/Cargo.toml]");
             eprintln!("       td-builder engine-fingerprint          # the engine-source digest the evaluator keys its memos on");
             eprintln!("       td-builder files PATH...");
             eprintln!("       td-builder files-name-first PATTERN PATH...");

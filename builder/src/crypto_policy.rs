@@ -53,7 +53,7 @@ pub(crate) fn manifest_pin(name: &str, text: &str) -> Result<(), String> {
         "td-postgres" => "8a328fc8505ddebeda0abca7654013cf3e40228117d91c2abd919333a0a5d0dd",
         "td-primitives" => "803de9564a91ba439aefccb475a453a6cc3bce979401e044cbf0799d4ad41260",
         "td-source-scan" => "a380afb246633ec088b69078cd005c4d86fbccc442fac738bce8aa2519abd3c1",
-        "td-std" => "b5dab99451b41a525a4eb56a5843c266da1a3cc2621e4f0b5c8d891ff970c23d",
+        "td-std" => "5ef0e6428f3d5e6a27cef75a95509a0ec190bec1aae97758e5e3fdc6bf3d4c01",
         "td-tls-provider" => "b6c4742d6c92c053f6d1595dbb29ff11a8396775e23e30e0317bb6ee72f10298",
         _ => {
             return Err(format!(

@@ -1,5 +1,4 @@
-//! The facade a `no_std` td library names for heap types (DESIGN.md). It
-//! links no std; exporting a std item is a reviewed amendment there.
+//! Heap types from `alloc` for td's `no_std` libraries (DESIGN.md).
 #![no_std]
 #![forbid(unsafe_code)]
 

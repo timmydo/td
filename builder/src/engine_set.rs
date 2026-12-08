@@ -92,6 +92,7 @@ pub const HOST_ONLY_VERBS: &[&str] = &[
     "install-td-mta",
     "install-fonts",
     "main-integration",
+    "no-std",
     "ready",
     "worktree-gc",
     "stage0-place-without-guix",

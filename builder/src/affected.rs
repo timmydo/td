@@ -26,6 +26,7 @@
 
 #![allow(clippy::indexing_slicing)] // grandfathered: pre-dates the rust-lint rules (AGENTS.md); remove when cleaned
 
+mod no_std;
 mod source_reads;
 
 use std::path::{Path, PathBuf};
@@ -1895,11 +1896,25 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
 /// arguments.
 const SHELL_SYNTAX: &str = "for f in start build-qcow build-iso build-server-image test-iso publish host-preflight.sh install-fonts install-apps tests/*.sh ci/*.sh; do sh -n \"$f\" || exit 1; done";
 
+fn gate_executable(admission: &allocation::Alloc) -> Result<PathBuf, String> {
+    std::env::current_exe().map_err(|e| {
+        allocation::format_in(admission, format_args!("gate executable: {e}")).unwrap_or_default()
+    })
+}
+
+fn command_path<'a>(admission: &allocation::Alloc, binary: &'a Path) -> Result<&'a str, String> {
+    binary
+        .to_str()
+        .filter(|p| !p.contains('\''))
+        .ok_or_else(|| {
+            allocation::string_in(admission, "gate executable path cannot be shell-quoted")
+                .unwrap_or_default()
+        })
+}
+
 /// Format the repository, then run the native network gate when selected.
 fn gate_command(admission: &allocation::Alloc, net_test: bool) -> Result<String, String> {
-    let binary = std::env::current_exe().map_err(|e| {
-        allocation::format_in(admission, format_args!("gate executable: {e}")).unwrap_or_default()
-    })?;
+    let binary = gate_executable(admission)?;
     render_gate_command(admission, &binary, net_test)
 }
 
@@ -1908,13 +1923,7 @@ fn render_gate_command(
     binary: &Path,
     net_test: bool,
 ) -> Result<String, String> {
-    let path = binary
-        .to_str()
-        .filter(|p| !p.contains('\''))
-        .ok_or_else(|| {
-            allocation::string_in(admission, "gate executable path cannot be shell-quoted")
-                .unwrap_or_default()
-        })?;
+    let path = command_path(admission, binary)?;
     let mut cmd = String::new();
     const FORMAT: &str = "' gate-crates fmt --all";
     const NET: &str = "' gate-crates net-test";
@@ -3462,6 +3471,42 @@ pub(crate) fn git_ok(root: &Path, args: &[&str]) -> bool {
 /// invocation writes resolves it too (see `engine_set`). Re-exported so
 /// `ready` keeps this module as its one import.
 pub(crate) use crate::repo::resolve_root;
+
+pub(crate) fn no_std_cli(admission: &allocation::Alloc, args: &[String]) -> ExitCode {
+    const USAGE: &str = "usage: td-builder no-std [--manifest-path td-CRATE/Cargo.toml]";
+    let selected = match args {
+        [] => None,
+        [help] if help == "--help" || help == "-h" => {
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
+            return match writeln!(out, "{USAGE}").and_then(|()| out.flush()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("td-builder no-std: writing help: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        [flag, manifest] if flag == "--manifest-path" => {
+            let Some(name) = manifest.strip_suffix("/Cargo.toml") else {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            };
+            Some(name)
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match no_std::run(admission, &resolve_root(), selected) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("td-builder no-std: {}", crate::install_mta::error_text(&e));
+            ExitCode::FAILURE
+        }
+    }
+}
 
 /// `gate-crates locks|cargo-cmds|names` — the gate roster, derived.
 ///
@@ -5862,12 +5907,10 @@ fn each_crate_dir_named<'a>(
 
 /// Whether a manifest names crate `name` as a whole word outside a `#`
 /// comment — `td-boot = { path = "../td-boot" }` does, `td-booted` and a
-/// comment about td-boot do not. A cut at the first `#` on a line is the
-/// whole of the TOML this reads; a `#` inside a quoted value would hide the
-/// rest of that line, and no manifest here has one.
+/// comment about td-boot do not.
 fn manifest_names(text: &str, name: &str) -> bool {
     for line in text.lines() {
-        let code = line.split_once('#').map_or(line, |(code, _)| code);
+        let code = manifest_line(line);
         let mut from = 0usize;
         while let Some(at) = code.get(from..).and_then(|rest| rest.find(name)) {
             let start = from.saturating_add(at);
@@ -5887,6 +5930,27 @@ fn is_name_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '-'
 }
 
+/// Keep hashes inside the roster's single-line TOML strings.
+fn manifest_line(line: &str) -> &str {
+    if !line.contains('#') {
+        return line;
+    }
+    let mut quote = None;
+    let mut chars = line.char_indices();
+    while let Some((at, ch)) = chars.next() {
+        match quote {
+            Some('"') if ch == '\\' => {
+                chars.next();
+            }
+            Some(q) if q == ch => quote = None,
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '#' => return line.get(..at).unwrap_or(line),
+            _ => {}
+        }
+    }
+    line
+}
+
 /// The files a manifest declares by a `path` or custom `build` line, outside
 /// `#` comments, as spelled: `[[bin]]`, `[lib]`, `[[test]]` and the rest all
 /// place a target this way. A dependency's `path` on its own line is returned
@@ -5895,29 +5959,21 @@ fn is_name_char(c: char) -> bool {
 fn manifest_target_paths(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines() {
-        let code = line.split_once('#').map_or(line, |(code, _)| code).trim();
-        let Some(rest) = code
-            .strip_prefix("path")
-            .or_else(|| code.strip_prefix("build"))
-        else {
+        let Some((key, value)) = manifest_line(line).split_once('=') else {
             continue;
         };
-        let Some(rest) = rest.trim_start().strip_prefix('=') else {
+        if !matches!(toml_string(key).unwrap_or(key.trim()), "path" | "build") {
+            continue;
+        }
+        let value = value.trim();
+        let Some(quote @ ('"' | '\'')) = value.chars().next() else {
             continue;
         };
-        let Some(inner) = rest
-            .trim()
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .or_else(|| {
-                rest.trim()
-                    .strip_prefix('\'')
-                    .and_then(|v| v.strip_suffix('\''))
-            })
-        else {
-            continue;
-        };
-        if !inner.is_empty() {
+        if let Some(inner) = value
+            .strip_prefix(quote)
+            .and_then(|s| s.strip_suffix(quote))
+            .filter(|s| !s.is_empty())
+        {
             out.push(inner.to_string());
         }
     }
@@ -6127,11 +6183,7 @@ fn crate_reader_graph(root: &Path, roster: &[GateCrate]) -> Result<CrateReaderGr
     let mut evaluator_readers = Vec::new();
     for reader in roster {
         let (text, manifest) = crate_reader_inputs(root, reader)?;
-        let manifest_code = || {
-            manifest
-                .lines()
-                .map(|line| line.split_once('#').map_or(line, |(code, _)| code))
-        };
+        let manifest_code = || manifest.lines().map(manifest_line);
         // These reads sit outside the roster graph and require every crate leg.
         recipe_definitions |=
             may_read_recipe_definitions(&text) || manifest_code().any(may_read_recipe_definitions);
@@ -6370,6 +6422,7 @@ fn mapped_paths(root: &Path, roster: &[GateCrate], changed: &[String]) -> Vec<St
 /// other builder file is the builder's own, and its workspace legs test it.
 const CRATE_LEG_SOURCES: &[&str] = &[
     "builder/src/allocation_guard.rs",
+    "builder/src/affected/no_std.rs",
     "builder/src/affected/source_reads.rs",
     "builder/src/affected.rs",
     "builder/src/check_loop.rs",
@@ -6680,6 +6733,7 @@ fn cargo_test_cmds_all(admission: &allocation::Alloc, root: &Path) -> Result<Vec
         if k.native_compositor_tests {
             out.push(native_compositor_command(k)?);
         }
+        add_no_std_command(admission, root, &k.name, &mut out)?;
     }
     out.extend(clippy_cmds(&crates)?);
     Ok(out)
@@ -6965,6 +7019,7 @@ pub(crate) fn gate_cargo_cmds(root: &Path) -> Result<Vec<String>, String> {
         if k.native_compositor_tests {
             out.push(native_compositor_command(k)?);
         }
+        add_no_std_command(&allocation::Alloc::UNLIMITED, root, &k.name, &mut out)?;
     }
     Ok(out)
 }
@@ -7005,6 +7060,25 @@ fn native_compositor_command(krate: &GateCrate) -> Result<String, String> {
         "{quoted} gate-crates native-compositor --manifest-path {}/Cargo.toml",
         krate.name
     ))
+}
+
+fn add_no_std_command(
+    admission: &allocation::Alloc,
+    root: &Path,
+    name: &str,
+    commands: &mut Vec<String>,
+) -> Result<(), String> {
+    if no_std::declares(admission, root, name)? {
+        let binary = gate_executable(admission)?;
+        let path = command_path(admission, &binary)?;
+        let cmd = allocation::format_in(
+            admission,
+            format_args!("'{path}' no-std --manifest-path {name}/Cargo.toml"),
+        )
+        .map_err(|_| String::new())?;
+        allocation::push_in(admission, commands, cmd).map_err(|_| String::new())?;
+    }
+    Ok(())
 }
 
 /// The crate names gate 325 reports, in roster order.
@@ -8026,10 +8100,18 @@ mod tests {
         assert_eq!(
             manifest_target_paths(
                 "[[bin]]\nname = \"t\"\npath = \"tools/t.rs\" # a tool\n# path = \"no.rs\"\n\
-                 [lib]\npath=\"src/lib.rs\"\ntd-boot = { path = \"../td-boot\" }\n"
+                 [lib]\n'path'='tools/lib#1.rs' # root\ntd-boot = { path = \"../td-boot\" }\n"
             ),
-            ["tools/t.rs", "src/lib.rs"]
+            ["tools/t.rs", "tools/lib#1.rs"]
         );
+        assert!(manifest_names(
+            "'path'='before#/../td-leaf/src/lib.rs' # td-other",
+            "td-leaf"
+        ));
+        assert!(!manifest_names(
+            "'path'='before#/../td-leaf/src/lib.rs' # td-other",
+            "td-other"
+        ));
         let _root_cleanup = crate::test_temp::TempDir::new("td-declared-target").unwrap();
         let root = _root_cleanup.join("fixture");
         let _ = std::fs::remove_dir_all(&root);
@@ -10619,6 +10701,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn no_std_checks_follow_declared_libraries_and_their_dependencies() {
+        let root = crate::test_temp::TempDir::new("td-no-std-reader").unwrap();
+        for (name, deps, source) in [
+            ("td-leaf", "", "#![no_std]\n"),
+            (
+                "td-parent",
+                "[dependencies]\ntd-leaf = { path = \"../td-leaf\" }\n",
+                "#![cfg_attr(not(test), no_std)]\n",
+            ),
+            ("td-other", "", "#![no_std]\n"),
+            ("td-host", "", "pub fn now() {}\n"),
+        ] {
+            let base = root.join(name);
+            std::fs::create_dir_all(base.join("src")).unwrap();
+            std::fs::write(base.join("src/lib.rs"), source).unwrap();
+            std::fs::write(
+                base.join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\n{deps}"),
+            )
+            .unwrap();
+        }
+        let checked = |commands: Vec<String>| -> Vec<String> {
+            commands
+                .iter()
+                .filter(|c| c.contains(" no-std --manifest-path "))
+                .map(|c| cmd_manifest_crate(c).unwrap().to_string())
+                .collect()
+        };
+        let all = ["td-leaf", "td-other", "td-parent"];
+        assert_eq!(checked(cargo_test_cmds_all(&root).unwrap()), all);
+        assert_eq!(checked(gate_cargo_cmds(&root).unwrap()), all);
+        let selected = cargo_test_cmds(&root, &["td-leaf/src/lib.rs".into()]).unwrap();
+        assert_eq!(checked(selected), ["td-leaf", "td-parent"]);
+    }
+
     /// Every roster crate must narrow to commands of both KINDS for itself.
     /// Without this the filter could yield a list without one, and a
     /// preflight over it would exit 0 having tested that crate not at all;
@@ -10843,7 +10961,11 @@ mod tests {
         // td-picture reads td-ui for its pictures: its test and Clippy legs,
         // as do td-mixer for its panel, td-desktop for its viewer and
         // td-pdf-view for its window, with its native window case.
-        assert_eq!(comp.len(), 90, "{comp:?}");
+        let declared = names(&comp)
+            .iter()
+            .filter(|name| no_std::declares(&allocation::Alloc::UNLIMITED, &root, name).unwrap())
+            .count();
+        assert_eq!(comp.len(), 90 + declared, "{comp:?}");
         // Runtime td-vm/ spellings conservatively connect the same reader set.
         assert_eq!(vm, comp);
         assert_eq!(
@@ -12869,12 +12991,19 @@ mod tests {
         assert_eq!(
             cmds.len(),
             2 * (names.len() + 1)
+                + names
+                    .iter()
+                    .filter(
+                        |name| no_std::declares(&allocation::Alloc::UNLIMITED, &root, name)
+                            .unwrap()
+                    )
+                    .count()
                 + discover_gate_crates(&root)
                     .unwrap()
                     .iter()
                     .filter(|k| k.native_compositor_tests)
                     .count(),
-            "clippy/test per crate and workspace, plus declared native tests"
+            "clippy/test per crate and workspace, plus declared no_std checks and native tests"
         );
         // The declared FLAGS, not just the command's presence. Without this,
         // deleting the `--all-targets` branch leaves every test green while

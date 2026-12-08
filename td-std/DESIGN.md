@@ -1,9 +1,8 @@
 # td-std
 
-td-std is the facade a `no_std` td library names for heap types. It is
-itself `#![no_std]` over `core` and `alloc`; it links no std, and its
-std exports, the reviewed items a library may need that `core` and
-`alloc` lack, are today none.
+td-std is the facade a `no_std` td library names for heap types. Its
+production surface is limited to `core` and `alloc`. An operation that
+needs `std` belongs in a caller or a separate adapter crate.
 
 ## Why libraries are no_std
 
@@ -103,12 +102,7 @@ into td-alloc's helpers unchanged.
 The crate's test holds that its production source names no `std` in any
 form (a path, `extern crate`, a rename or a re-export) and that the
 crate is that one file, with no out-of-line module, `path` or
-`cfg_attr` attribute, `include!`, or dependency. A std export is an
-amendment here and to that test, made in the same landing as its first
-consumer, with a reason the item lets its holder reach no more of the
-system than `core` and `alloc` do.
-Filesystem, network, process, environment, thread, time and I/O items
-are never exported: a crate that needs them is not a `no_std` crate.
+`cfg_attr` attribute, `include!`, or dependency.
 
 ## Allocation
 

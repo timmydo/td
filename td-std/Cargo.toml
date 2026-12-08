@@ -3,7 +3,7 @@ name = "td-std"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "The no_std crates' facade over alloc and the few reviewed std items they need"
+description = "Heap types from alloc for td's no_std libraries"
 
 [workspace]
 
