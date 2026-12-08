@@ -13025,7 +13025,11 @@ session does not run: they go in `~/.local/lib/td` beside a host build
 of td-net, and their names in `~/.local/bin` are links to it. td-jail
 and td-txt, the companions `td-net launch --companions` prints, go
 there too, linked nowhere; td-net is built first so the verb can ask
-it both lists. The native desktop viewer installs in `~/.local/bin`.
+it both lists. td-pdf-view, which td-mail opens PDFs in, goes in
+`~/.local/lib/td` beside it: td-mail finds it beside its own file
+(td-ui's `viewer`, td-pdf/DESIGN.md §8.5), not through td-net, which
+names it nowhere; its name in `~/.local/bin` is a link to that file, for
+direct use. The native desktop viewer installs in `~/.local/bin`.
 Run `td-desktop [user@]host` to connect over SSH from the host Wayland
 session (REMOTE-DESKTOP.md). The SSH client `td-ssh` and key tool
 `td-ssh-keygen` install directly in `~/.local/bin` for terminal use.

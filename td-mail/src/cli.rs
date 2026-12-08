@@ -1322,7 +1322,7 @@ fn cmd_download_attachment(state: &mut CliState, input: &Value) -> Value {
     }
 
     match state.recv_resp() {
-        Ok(BackendResponse::AttachmentDownloaded { name, result }) => match result {
+        Ok(BackendResponse::AttachmentDownloaded { name, result, .. }) => match result {
             Ok(path) => ok_response(json!({
                 "name": name,
                 "path": path.to_string_lossy(),

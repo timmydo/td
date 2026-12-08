@@ -119,6 +119,7 @@ fn source_inventory_and_shared_mounts_are_closed() {
                 "replay.rs",
                 "sys.rs",
                 "theme_file.rs",
+                "viewer.rs",
                 "wayland.rs",
                 "window.rs",
                 "xdg.rs",
@@ -502,9 +503,10 @@ fn source_inventory_and_shared_mounts_are_closed() {
                 );
             }
         }
-        // Outside tests the environment is read in four places: the
+        // Outside tests the environment is read in five places: the
         // opener's `BROWSER`, the face search's three directory values
-        // and their list's split, the theme file's two, pinned above, and
+        // and their list's split, the theme file's two, pinned above, the
+        // viewer's descriptor test and program file, and
         // the base-directory lookup's variable and `HOME`.
         let production = text.split("#[cfg(test)]").next().unwrap_or_default();
         assert_eq!(
@@ -514,6 +516,8 @@ fn source_inventory_and_shared_mounts_are_closed() {
                 "face_file.rs" => 4,
                 "theme_file.rs" => 2,
                 "xdg.rs" => 2,
+                // Whether the program is on a descriptor, and its own file.
+                "viewer.rs" => 2,
                 _ => 0,
             },
             "environment access in {name}"
@@ -525,6 +529,17 @@ fn source_inventory_and_shared_mounts_are_closed() {
             assert!(flat.contains("std::env::var_os(\"HOME\")"));
             for absent in ["std::fs", "std::process", "set_var", "remove_var"] {
                 assert!(!flat.contains(absent), "{absent} in xdg.rs");
+            }
+        }
+        if name == "viewer.rs" {
+            // Read only: whether the program is on a descriptor, and its file to
+            // find the viewer beside; no shell, and the program's own
+            // display connection kept from it.
+            assert!(production.contains("std::env::var_os(\"WAYLAND_SOCKET\")"));
+            assert!(production.contains("std::env::current_exe()"));
+            assert!(production.contains(".env_remove(\"WAYLAND_SOCKET\")"));
+            for absent in ["set_var", "remove_var", "\"sh\"", "\"-c\""] {
+                assert!(!production.contains(absent), "{absent} in viewer.rs");
             }
         }
         if name == "open.rs" {

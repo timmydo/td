@@ -49,7 +49,13 @@ attachment, including attachments numbered 10 and above. Enter or Open
 saves the selected attachment to the downloads directory
 (`$XDG_DOWNLOAD_DIR`, else `~/Downloads`) under its name and opens it
 with `$OPENER` (td-open on td, which shows a picture in the photo
-viewer); clicking a row does the same. A file of that name is never
+viewer); a PDF (declared one, and with `%PDF-` in its first 1024
+bytes) opens in td-pdf-view instead where `./install-apps` put that
+beside td-mail (td-ui's `viewer`) and td-mail is not on a
+`WAYLAND_SOCKET` descriptor; should the viewer refuse it (an encrypted
+PDF) or not start, it goes to `$OPENER` after all. Clicking a row does
+the same.
+A file of that name is never
 replaced: one holding the same bytes, as when the same attachment is
 opened again, is opened as it is, and any other refuses the save, the
 status row saying so. Escape, q or Cancel returns to the message.

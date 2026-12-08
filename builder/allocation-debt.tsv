@@ -96,7 +96,7 @@ builder/src/host_bin.rs	allocation-macro	29
 builder/src/host_run.rs	allocating-conversion	5
 builder/src/host_run.rs	allocation-macro	5
 builder/src/host_run.rs	unchecked-growth-or-clone	2
-builder/src/install_apps.rs	allocating-conversion	24
+builder/src/install_apps.rs	allocating-conversion	22
 builder/src/install_apps.rs	allocation-macro	20
 builder/src/install_apps.rs	unchecked-growth-or-clone	11
 builder/src/install_fonts.rs	allocating-conversion	36
@@ -2239,7 +2239,7 @@ td-mail/src/ui/views/email_list.rs	allocating-conversion	31
 td-mail/src/ui/views/email_list.rs	allocation-macro	31
 td-mail/src/ui/views/email_list.rs	heap-owner	11
 td-mail/src/ui/views/email_list.rs	unchecked-growth-or-clone	91
-td-mail/src/ui/views/email_view.rs	allocating-conversion	29
+td-mail/src/ui/views/email_view.rs	allocating-conversion	28
 td-mail/src/ui/views/email_view.rs	allocation-macro	44
 td-mail/src/ui/views/email_view.rs	heap-owner	4
 td-mail/src/ui/views/email_view.rs	unchecked-growth-or-clone	52

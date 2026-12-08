@@ -14,6 +14,9 @@
 //! and td-txt, installed beside them and linked nowhere, which the launch
 //! names to td-agent as its workspace jail and the td-txt its tools run
 //! (APPLICATIONS.md §X.7). td-net is therefore built first and asked.
+//! td-pdf-view, which td-mail finds beside its own file rather
+//! than through td-net (td-ui's `viewer`), goes in `~/.local/lib/td` with
+//! them too, its name in `~/.local/bin` a link to that file.
 //!
 //! A development fixture, not host mode's jail: every program is built before
 //! any is installed, so a failed build leaves the installed set as it was;
@@ -37,6 +40,7 @@ const APPS: &[(&str, &str)] = &[
     ("td-mail", "td-mail"),
     ("td-news", "td-news"),
     ("td-pass", "td-pass"),
+    ("td-pdf-view", "td-pdf-view"),
     ("td-photo", "td-photo"),
     ("td-pinentry", "td-pinentry"),
     ("td-review", "td-review"),
@@ -48,6 +52,11 @@ const APPS: &[(&str, &str)] = &[
 ];
 /// The fetch service and launcher, the checkout's `net` crate.
 const TD_NET: &str = "td-net";
+/// The programs the launched ones find beside their own file, not
+/// through td-net: td-pdf-view, which td-mail opens PDFs in
+/// (td-ui's `viewer`). Each goes in `~/.local/lib/td` with them, and its
+/// name in `~/.local/bin` is a link to that file, for direct use.
+const BESIDE: &[&str] = &["td-pdf-view"];
 /// Where the launched programs and td-net go, under `~/.local`.
 const LIB: &str = "lib/td";
 
@@ -85,9 +94,9 @@ enum Source {
 
 /// One name to place in one directory.
 #[derive(Debug, PartialEq)]
-struct Item {
+struct Item<'a> {
     dir: PathBuf,
-    name: String,
+    name: &'a str,
     source: Source,
 }
 
@@ -98,12 +107,12 @@ struct Item {
 /// other program in `local/bin`. The link's target is
 /// td-net's absolute path, since a relative one would resolve from
 /// wherever a linked `local/bin` really is.
-fn plan(
-    built: &[(&str, PathBuf)],
+fn plan<'a>(
+    built: &[(&'a str, PathBuf)],
     launched: &[String],
     companions: &[String],
     local: &Path,
-) -> Result<Vec<Item>, String> {
+) -> Result<Vec<Item<'a>>, String> {
     let (bin, lib) = (local.join("bin"), local.join(LIB));
     let td_net = lib.join(TD_NET);
     let launches = |name: &str| launched.iter().any(|l| l == name);
@@ -111,24 +120,35 @@ fn plan(
     let mut bin_items = Vec::new();
     for (name, from) in built {
         let file = Source::File(from.clone());
-        if *name == TD_NET || launches(name) || companions.iter().any(|c| c == name) {
+        let beside = BESIDE.contains(name);
+        if beside && (launches(name) || companions.iter().any(|c| c == name)) {
+            return Err("td-net names a program its launched ones find beside them".into());
+        }
+        if *name == TD_NET || launches(name) || beside || companions.iter().any(|c| c == name) {
             lib_items.push(Item {
                 dir: lib.clone(),
-                name: (*name).to_string(),
+                name,
                 source: file,
             });
         } else {
             bin_items.push(Item {
                 dir: bin.clone(),
-                name: (*name).to_string(),
+                name,
                 source: file,
             });
         }
-        if launches(name) {
+        // A launched program's name links to td-net; a program found
+        // beside them, to its own file.
+        let link = match (launches(name), beside) {
+            (true, _) => Some(td_net.clone()),
+            (false, true) => Some(lib.join(name)),
+            (false, false) => None,
+        };
+        if let Some(target) = link {
             bin_items.push(Item {
                 dir: bin.clone(),
-                name: (*name).to_string(),
-                source: Source::Link(td_net.clone()),
+                name,
+                source: Source::Link(target),
             });
         }
     }
@@ -140,7 +160,9 @@ fn plan(
     if !unbuilt.is_empty() {
         return Err(format!("td-net names programs not built here: {unbuilt:?}"));
     }
-    if !lib_items.is_empty() && !built.iter().any(|(name, _)| *name == TD_NET) {
+    // td-net serves what goes in lib/td but the programs found beside them.
+    let launching = lib_items.iter().any(|item| !BESIDE.contains(&item.name));
+    if launching && !built.iter().any(|(name, _)| *name == TD_NET) {
         return Err("a launched program needs td-net beside it".into());
     }
     lib_items.extend(bin_items);
@@ -197,7 +219,7 @@ fn stage_at(source: &Source, staged: &Path) -> Result<(), String> {
 /// told. A staged name an install that was killed left, named for a
 /// process no longer running, is removed first. An error names what was
 /// already placed, since those stay new.
-fn install(items: &[Item], placed: &mut dyn FnMut(&Item)) -> Result<Vec<PathBuf>, String> {
+fn install(items: &[Item<'_>], placed: &mut dyn FnMut(&Item<'_>)) -> Result<Vec<PathBuf>, String> {
     let mut installed: Vec<PathBuf> = Vec::new();
     for item in items {
         let failed = |e: String, installed: &[PathBuf]| {
@@ -209,7 +231,7 @@ fn install(items: &[Item], placed: &mut dyn FnMut(&Item)) -> Result<Vec<PathBuf>
         };
         fs::create_dir_all(&item.dir)
             .map_err(|e| failed(format!("create {}: {e}", item.dir.display()), &installed))?;
-        let to = item.dir.join(&item.name);
+        let to = item.dir.join(item.name);
         let prefix = format!(".{}.install-", item.name);
         crate::install_fonts::sweep(&item.dir, prefix.as_bytes(), Path::new("/proc"));
         let staged = item.dir.join(format!("{prefix}{}", std::process::id()));
@@ -337,13 +359,18 @@ fn install_apps(root: &Path) -> Result<PathBuf, String> {
     built.push((TD_NET, td_net));
     let items = plan(&built, &launched, &companions, &local)?;
     install(&items, &mut |item| {
-        let to = item.dir.join(&item.name);
+        let to = item.dir.join(item.name);
         match &item.source {
             Source::File(_) => eprintln!("install-apps: installed {}", to.display()),
             Source::Link(target) => eprintln!(
-                "install-apps: linked {} -> {} (td-net launch)",
+                "install-apps: linked {} -> {}{}",
                 to.display(),
-                target.display()
+                target.display(),
+                if target.ends_with(TD_NET) {
+                    " (td-net launch)"
+                } else {
+                    ""
+                }
             ),
         }
     })?;
@@ -396,10 +423,10 @@ mod tests {
         names
     }
 
-    fn file(dir: &Path, name: &str, from: &Path) -> Item {
+    fn file<'a>(dir: &Path, name: &'a str, from: &Path) -> Item<'a> {
         Item {
             dir: dir.to_path_buf(),
-            name: name.into(),
+            name,
             source: Source::File(from.to_path_buf()),
         }
     }
@@ -435,10 +462,17 @@ mod tests {
     #[test]
     fn the_launched_programs_live_with_td_net_and_their_names_link_to_it() {
         let local = Path::new("/h/.local");
-        let built: Vec<(&str, PathBuf)> = ["td-editor", "td-jail", "td-mail", "td-net", "td-news"]
-            .iter()
-            .map(|name| (*name, PathBuf::from(format!("/t/{name}"))))
-            .collect();
+        let built: Vec<(&str, PathBuf)> = [
+            "td-editor",
+            "td-jail",
+            "td-mail",
+            "td-net",
+            "td-news",
+            "td-pdf-view",
+        ]
+        .iter()
+        .map(|name| (*name, PathBuf::from(format!("/t/{name}"))))
+        .collect();
         let launched = vec!["td-mail".to_string(), "td-news".to_string()];
         let companions = vec!["td-jail".to_string()];
         let items = plan(&built, &launched, &companions, local).unwrap();
@@ -449,7 +483,11 @@ mod tests {
                     Source::File(from) => from.display().to_string(),
                     Source::Link(to) => format!("-> {}", to.display()),
                 };
-                (item.dir.display().to_string(), item.name.clone(), source)
+                (
+                    item.dir.display().to_string(),
+                    item.name.to_string(),
+                    source,
+                )
             })
             .collect();
         let row = |dir: &str, name: &str, source: &str| {
@@ -462,9 +500,15 @@ mod tests {
                 row("/h/.local/lib/td", "td-mail", "/t/td-mail"),
                 row("/h/.local/lib/td", "td-net", "/t/td-net"),
                 row("/h/.local/lib/td", "td-news", "/t/td-news"),
+                row("/h/.local/lib/td", "td-pdf-view", "/t/td-pdf-view"),
                 row("/h/.local/bin", "td-editor", "/t/td-editor"),
                 row("/h/.local/bin", "td-mail", "-> /h/.local/lib/td/td-net"),
                 row("/h/.local/bin", "td-news", "-> /h/.local/lib/td/td-net"),
+                row(
+                    "/h/.local/bin",
+                    "td-pdf-view",
+                    "-> /h/.local/lib/td/td-pdf-view"
+                ),
             ]
         );
         // td-net launching a program not built here, or a launched program
@@ -480,6 +524,11 @@ mod tests {
             .map(|(name, path)| (*name, path.clone()))
             .collect();
         assert!(plan(&without, &launched, &companions, local).is_err());
+        // A program found beside the launched ones that td-net would
+        // launch or name as a companion is refused.
+        let viewer = vec!["td-pdf-view".to_string()];
+        assert!(plan(&built, &viewer, &companions, local).is_err());
+        assert!(plan(&built, &launched, &viewer, local).is_err());
     }
 
     #[test]
@@ -497,7 +546,7 @@ mod tests {
             file(&bin, "td-a", &built.join("td-a")),
             Item {
                 dir: bin.clone(),
-                name: "td-b".into(),
+                name: "td-b",
                 source: Source::Link(lib.join("td-net")),
             },
         ];
@@ -505,7 +554,7 @@ mod tests {
         fs::write(built.join("td-a"), b"newer a").unwrap();
         let old = fs::File::open(bin.join("td-a")).unwrap();
         let mut told = Vec::new();
-        let installed = install(&items, &mut |item| told.push(item.name.clone())).unwrap();
+        let installed = install(&items, &mut |item| told.push(item.name.to_string())).unwrap();
         assert_eq!(told, ["td-net", "td-a", "td-b"], "told in order as placed");
         assert_eq!(
             installed,
@@ -637,7 +686,7 @@ mod tests {
         let items = [
             Item {
                 dir: dest.clone(),
-                name: "td-link".into(),
+                name: "td-link",
                 source: Source::Link(base.join("built")),
             },
             file(&dest, "td-file", &base.join("built")),
@@ -702,7 +751,7 @@ mod tests {
         // So is a link staged over it.
         let link = Item {
             dir: dest.clone(),
-            name: "td-a".into(),
+            name: "td-a",
             source: Source::Link(base.join("built")),
         };
         assert!(install(&[link], &mut |_| {}).unwrap_err().contains("stage"));

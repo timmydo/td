@@ -113,6 +113,7 @@ pub mod replay;
 #[path = "../../td-compositor/src/reportable.rs"]
 pub mod reportable;
 pub mod rich;
+pub mod viewer;
 // The reader lives in td-font, shared with td-pdf; its path here is
 // unchanged for every consumer and every mounted module that names it.
 pub use td_font::sfnt;

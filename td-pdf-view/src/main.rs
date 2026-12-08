@@ -38,19 +38,19 @@ fn main() -> ExitCode {
         (false, Some(name)) => name.as_ref(),
         (false, None) => shown.as_ref(),
     };
-    match run(&path, named) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(why) => {
-            // A refusal with no room to say itself is memory's.
-            let why = if why.is_empty() {
-                "not enough memory"
-            } else {
-                why.as_str()
-            };
-            eprintln!("td-pdf-view: {shown}: {why}");
-            ExitCode::FAILURE
-        }
-    }
+    let (why, code) = match run(&path, named) {
+        Ok(()) => return ExitCode::SUCCESS,
+        Err(Stop::Refused(why)) => (why, ExitCode::from(td_ui::viewer::REFUSED)),
+        Err(Stop::Failed(why)) => (why, ExitCode::FAILURE),
+    };
+    // A refusal with no room to say itself is memory's.
+    let why = if why.is_empty() {
+        "not enough memory"
+    } else {
+        why.as_str()
+    };
+    eprintln!("td-pdf-view: {shown}: {why}");
+    code
 }
 
 /// Reads `source` whole, at most `limit` bytes, into storage charged to
@@ -89,7 +89,21 @@ fn read(source: &mut dyn Read, budget: &Budget, limit: usize) -> Result<BudgetVe
     }
 }
 
-fn run(path: &std::ffi::OsStr, named: &str) -> Result<(), String> {
+/// Why the program stopped: refusing the document before any window,
+/// which ends with td-ui's `viewer::REFUSED` so a program that started it
+/// can open the file another way; or failing after.
+enum Stop {
+    Refused(String),
+    Failed(String),
+}
+
+impl From<String> for Stop {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+fn run(path: &std::ffi::OsStr, named: &str) -> Result<(), Stop> {
     // The window's budget first: what the program says of a refusal is
     // written under it.
     let window = Budget::new(WINDOW_BYTES).map_err(|_| String::new())?;
@@ -98,14 +112,18 @@ fn run(path: &std::ffi::OsStr, named: &str) -> Result<(), String> {
     };
     let document = Budget::new(render::DOCUMENT_BYTES).map_err(|e| text(&e))?;
     let bytes = if path == "-" {
-        read(&mut std::io::stdin().lock(), &document, td_pdf::MAX_INPUT)?
+        read(&mut std::io::stdin().lock(), &document, td_pdf::MAX_INPUT).map_err(Stop::Refused)?
     } else {
-        let mut file = std::fs::File::open(path).map_err(|e| text(&e))?;
-        read(&mut file, &document, td_pdf::MAX_INPUT)?
+        let mut file = std::fs::File::open(path).map_err(|e| Stop::Refused(text(&e)))?;
+        read(&mut file, &document, td_pdf::MAX_INPUT).map_err(Stop::Refused)?
     };
     let cache = Budget::new(window::CACHE_BYTES).map_err(|e| text(&e))?;
     let (renderer, layout) =
-        render::start(bytes, document, &window, cache).map_err(|e| text(&e))?;
+        render::start(bytes, document, &window, cache).map_err(|e| match e {
+            // The document itself does not open: no window is made.
+            render::Refused::Pdf(_) => Stop::Refused(text(&e)),
+            _ => Stop::Failed(text(&e)),
+        })?;
     let name = BudgetString::copy(&window, named).map_err(|e| text(&e))?;
     // The size td-ui's window starts at, until the compositor says.
     let (width, height) = (td_ui::window::DEFAULT_WIDTH, td_ui::window::DEFAULT_HEIGHT);
@@ -122,7 +140,12 @@ fn run(path: &std::ffi::OsStr, named: &str) -> Result<(), String> {
         "td-pdf-view",
         std::env::var_os(td_ui::pinned_face::SETTING).as_deref(),
     );
-    td_ui::window::run(&mut viewer, stream, std::env::temp_dir(), typeface)
+    Ok(td_ui::window::run(
+        &mut viewer,
+        stream,
+        std::env::temp_dir(),
+        typeface,
+    )?)
 }
 
 #[cfg(test)]

@@ -258,6 +258,9 @@ pub enum BackendResponse {
     },
     AttachmentDownloaded {
         name: String,
+        /// The part's declared media type, as the download was asked for
+        /// it: what opens it as a PDF, with its bytes (td-ui's `viewer`).
+        content_type: String,
         result: Result<std::path::PathBuf, String>,
     },
     PictureFetched {
@@ -1473,9 +1476,12 @@ fn handle_offline_command(
                 result: Err(offline_error("not available", reason)),
             });
         }
-        BackendCommand::DownloadAttachment { name, .. } => {
+        BackendCommand::DownloadAttachment {
+            name, content_type, ..
+        } => {
             let _ = resp_tx.send(BackendResponse::AttachmentDownloaded {
                 name: name.clone(),
+                content_type: std::mem::take(content_type),
                 result: Err(offline_error("not available", reason)),
             });
         }
@@ -2973,7 +2979,11 @@ fn backend_loop(
                     save_download(&dir, &name, &bytes, reopen)
                 })();
 
-                let _ = resp_tx.send(BackendResponse::AttachmentDownloaded { name, result });
+                let _ = resp_tx.send(BackendResponse::AttachmentDownloaded {
+                    name,
+                    content_type,
+                    result,
+                });
             }
             BackendCommand::FetchPicture {
                 email_id,

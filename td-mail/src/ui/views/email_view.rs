@@ -1653,30 +1653,17 @@ impl View for EmailView {
                     false
                 }
             }
-            BackendResponse::AttachmentDownloaded { name, result } => {
+            BackendResponse::AttachmentDownloaded {
+                name,
+                content_type,
+                result,
+            } => {
                 match result {
                     Ok(path) => {
                         self.status_message = Some(format!("Saved: {}", path.display()).into());
-                        // Try to open with xdg-open / open
-                        let opener = std::env::var("OPENER").unwrap_or_else(|_| {
-                            if cfg!(target_os = "macos") {
-                                "open".to_string()
-                            } else {
-                                "xdg-open".to_string()
-                            }
-                        });
-                        match std::process::Command::new(&opener)
-                            .arg(path)
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .spawn()
-                        {
-                            Ok(child) => crate::ui::reap_in_background(child),
-                            Err(e) => {
-                                self.status_message =
-                                    Some(format!("Saved {} (could not open: {})", name, e).into());
-                            }
+                        if let Err(e) = open_saved(content_type, name, path) {
+                            self.status_message =
+                                Some(format!("Saved {} (could not open: {})", name, e).into());
                         }
                     }
                     Err(e) => {
@@ -1723,6 +1710,69 @@ impl View for EmailView {
     fn take_pending_action(&mut self) -> Option<ViewAction> {
         self.pending_compose.take().map(ViewAction::Compose)
     }
+}
+
+/// Opens an attachment this window saved: a PDF (declared one, and
+/// signed so in its first bytes) at an absolute path in td's viewer, when
+/// one is beside this program (td-ui's `viewer`, td-pdf/DESIGN.md §8.5),
+/// the file handed to the opener should the viewer refuse it or not
+/// start; anything
+/// else, or a PDF with no viewer, with the opener.
+fn open_saved(content_type: &str, name: &str, path: &std::path::Path) -> Result<(), String> {
+    if path.is_absolute() && saved_is_pdf(content_type, name, path) {
+        if let Some(viewer) = td_ui::viewer::find() {
+            let again = std::path::PathBuf::from(path);
+            let opened = td_ui::viewer::open_file(&viewer, path, move || {
+                if let Err(e) = open_with_opener(&again) {
+                    crate::log_error!("a PDF td-pdf-view refused did not open: {}", e);
+                }
+            });
+            // A viewer that does not start leaves the file to the opener.
+            return match opened {
+                Ok(()) => Ok(()),
+                Err(_) => open_with_opener(path),
+            };
+        }
+    }
+    open_with_opener(path)
+}
+
+/// Opens `path` with `$OPENER`, else `xdg-open` (`open` on macOS), run
+/// without a shell.
+fn open_with_opener(path: &std::path::Path) -> Result<(), String> {
+    let opener: std::borrow::Cow<'_, str> = match std::env::var("OPENER") {
+        Ok(opener) => opener.into(),
+        Err(_) if cfg!(target_os = "macos") => "open".into(),
+        Err(_) => "xdg-open".into(),
+    };
+    let child = std::process::Command::new(opener.as_ref())
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    crate::ui::reap_in_background(child);
+    Ok(())
+}
+
+/// Whether the attachment saved at `path`, declared `content_type` and
+/// named `name`, is a PDF, by td-ui's rule over its first bytes.
+fn saved_is_pdf(content_type: &str, name: &str, path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; td_ui::viewer::HEAD];
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut len = 0;
+    while let Some(rest) = head.get_mut(len..).filter(|rest| !rest.is_empty()) {
+        match file.read(rest) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => len += n,
+        }
+    }
+    let read = head.get(..len).unwrap_or(&[]);
+    td_ui::viewer::is_pdf(content_type, Some(name), read)
 }
 
 #[cfg(test)]
@@ -3105,6 +3155,31 @@ mod tests {
         assert!(matches!(
             view.handle_key(Key::Char('?'), 10),
             ViewAction::ShowKeys
+        ));
+    }
+}
+
+#[cfg(test)]
+mod saved_tests {
+    use super::saved_is_pdf;
+
+    #[test]
+    fn a_saved_attachment_is_a_pdf_by_its_declared_type_and_its_bytes() {
+        let dir = td_fs::TempDir::new("mail-saved-pdf").unwrap();
+        let pdf = dir.path().join("a.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7\n%...").unwrap();
+        assert!(saved_is_pdf("application/pdf", "a.pdf", &pdf));
+        assert!(saved_is_pdf("application/octet-stream", "a.pdf", &pdf));
+        // Declared otherwise, or not signed so, it is not.
+        assert!(!saved_is_pdf("text/plain", "a.pdf", &pdf));
+        let text = dir.path().join("b.pdf");
+        std::fs::write(&text, b"not one").unwrap();
+        assert!(!saved_is_pdf("application/pdf", "b.pdf", &text));
+        // A file that is not there is none.
+        assert!(!saved_is_pdf(
+            "application/pdf",
+            "c.pdf",
+            &dir.path().join("c.pdf")
         ));
     }
 }

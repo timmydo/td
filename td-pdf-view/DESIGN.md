@@ -3,8 +3,10 @@
 td's PDF viewer: `td-pdf-view FILE`, run on a host, shows a document's
 pages in a td-ui window, each tile painted on a render thread by
 td-pdf-paint (td-pdf-paint/DESIGN.md), the library that holds the
-painter and the view. This document states the program. The routes
-from td-mail and td-web, the program on td, find and links are the
+painter and the view. This document states the program. td-mail opens
+a PDF attachment in it on a host, finding it beside its own file where
+`./install-apps` puts both (td-ui's `viewer`, td-pdf/DESIGN.md §8.5).
+The route from td-web, the program on td, find and links are the
 roadmap's (td-pdf/DESIGN.md §8.4, §8.5 and §8.7) until they land and
 state themselves here.
 
@@ -25,9 +27,11 @@ into storage charged to the document's budget, refusing it past
 td-pdf's `MAX_INPUT`, its room doubled as it fills but never past that;
 hands it to the render thread and waits for it to open: a document
 that does not open is refused on standard error, naming the file,
-before any window. Then it connects to the compositor the environment
-names and runs td-ui's widget window, with its pinned monospace face
-for the window's own text.
+before any window, the program ending with exit status 2 (td-ui's
+`viewer::REFUSED`) so a program that started it can open the file
+another way; any later failure ends it with 1. Then it connects to the
+compositor the environment names and runs td-ui's widget window, with
+its pinned monospace face for the window's own text.
 
 **The render thread** owns the document's bytes and the `Document`
 over them until the program ends. It opens the document and lays out
@@ -132,6 +136,8 @@ not fit is painted from the document and remembered, the last sixteen
 such. The program's read holds a document to its limit and its room to
 it, and says why it refused when it has room to; its key list is made
 under its admission or not at all, and spelled as td-ui checks.
+`tests/refusal.rs` runs the program on a file that is not a PDF and on
+one that is not there: each ends with `REFUSED`.
 `tests/control_process.rs` runs the program under the real headless
 td-compositor (`native-compositor-tests`): its toplevel maps, and its
 captured pixels show the page's two colours where the view lays the

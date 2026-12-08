@@ -1091,40 +1091,39 @@ the person's, does.
 a Wayland session) gives td-mail and td-web the viewer, needing nothing
 of the host desktop's file associations.
 
-- td-pdf-view is a companion `td-net launch` names to td-mail and
-  td-web (APPLICATIONS.md §X.7), installed once in `~/.local/lib/td`;
-  `~/.local/bin/td-pdf-view` is a link to that file for direct use. Today
-  `install-apps` refuses a program that is both a companion and in
-  `~/.local/bin`, and §X.7 says a companion is linked nowhere: the
-  landing that installs it amends both.
-- A launch of td-mail or td-web passes the
-  companion's path in `TD_PDF_VIEWER`, removed from the environment
-  when it is absent, so a variable left in the caller's shell never
-  names another build's; how a launch by path, and td-mail run
-  without the launch, keep that true is open (§8.8).
-- The launch gives an application a private runtime directory that is
-  swept when it ends. The viewer is given the session's own
-  `XDG_RUNTIME_DIR` back, so its opener reaches the session's and a
-  viewer outliving the program that started it keeps working. The launch
-  is meant to pass the session's directory to td-mail and td-web as it does to
-  td-agent (`TD_AGENT_SESSION_RUNTIME`, trusted only from the launcher
-  td-agent verifies), under the same rule and scrubbed when absent;
-  the spawning program hands it to the viewer, and nothing else. A
-  launch by path does not pass td-agent's check today (§8.8).
-- The spawning program removes `WAYLAND_SOCKET` from the viewer's
-  environment, as td-ui's opener does for what it runs: that descriptor
-  is its own connection, and the launch sets no `WAYLAND_DISPLAY` beside
-  it; where the compositor gave only that descriptor, the viewer has no
-  display to name (§8.8).
-- Given `TD_PDF_VIEWER`, td-mail opens a PDF attachment it saved with
-  it, and every other attachment with `$OPENER` or `xdg-open` as now.
-  td-web runs it with `-` and writes the kept body to its standard input
-  from a thread of its own, which holds a shared handle of the body and
-  its charge until it has written it or the viewer has gone, and reaps
-  the viewer; the window never waits on it, and the body is to stay kept for
-  Ctrl+S, which today consumes it (§8.8). Without the variable, both
-  behave as they do today. The
-  viewer runs unjailed as the caller, as every §X.7 program does.
+- `./install-apps` installs td-pdf-view in `~/.local/lib/td` beside
+  the programs td-net launches, with `~/.local/bin/td-pdf-view` a link
+  to that file for direct use (built: APPLICATIONS.md §X.7).
+- td-mail and td-web find it beside their own file (td-ui's `viewer`,
+  built): a launch by name or by path, or a program run with no launch,
+  finds the build it came with, and no variable a shell left behind
+  names another's. It must be owned by the program file's owner and
+  writable by no one else, so no other user who can make files in that
+  directory can plant one. This replaces the `TD_PDF_VIEWER` variable
+  and the launch-trust question an earlier draft left open (§8.8).
+- The viewer inherits the program's environment but its
+  `WAYLAND_SOCKET`, and needs no runtime directory of the session's:
+  it opens nothing but its document and starts no opener (links are
+  §8.7's later step). A program on a `WAYLAND_SOCKET` descriptor is on
+  its own connection, which the viewer cannot share, and any
+  `WAYLAND_DISPLAY` beside it may name no socket or another
+  compositor's: it opens documents as it did before. Any other gives
+  the viewer the display as td-ui finds it, the launch having made it
+  absolute.
+- td-mail (built) opens a PDF attachment it saved at an absolute path
+  in the viewer, the saved-attachment response now carrying the part's
+  declared type, and hands it to `$OPENER` or `xdg-open` should the
+  viewer not start, or refuse it before any window (its exit status
+  td-ui's `viewer::REFUSED`: encrypted, too large, or one that does
+  not open); every other attachment, or a PDF with no viewer, goes to
+  the opener as before.
+- td-web runs the viewer with `-` and writes the kept body to its
+  standard input from a thread of its own, which holds a shared handle
+  of the body and its charge until it has written it or the viewer has
+  gone, and reaps the viewer; the window never waits on it, and the
+  body stays kept for Ctrl+S (§8.8). Without a viewer, it behaves as it
+  does today. The viewer runs unjailed as the caller, as every §X.7
+  program does.
 
 **On td.** td-pdf-view is a static application on td's runtime, the
 fourth after mail, news and web (APPLICATIONS.md, "Per-application
@@ -1224,8 +1223,9 @@ Each a reviewed commit that passes on its own:
    display list: the step is built.
 4. CFF fonts: built (§6.4; td-font/DESIGN.md §1, "CFF programs";
    td-pdf-paint/DESIGN.md §2).
-5. The host route (§8.5): the companion install, `TD_PDF_VIEWER`, the
-   session's runtime directory, and td-mail and td-web opening PDFs.
+5. The host route (§8.5): built so far, the install beside the
+   launched programs, td-ui's `viewer`, and td-mail opening PDFs;
+   td-web's remains.
 6. The route on td, from its own design (§8.5).
 7. Find, selection and copy, with td-web's bounds on a find's scratch
    and a copy's size as the model.
@@ -1238,12 +1238,10 @@ Each a reviewed commit that passes on its own:
 Raised in review of this roadmap and left to the increment that builds
 the part they concern:
 
-- **Host launch trust.** td-agent trusts `TD_AGENT_SESSION_RUNTIME` only
-  from a launcher beside it, which a launch by path is not; how td-mail
-  and td-web, launched by name or by path, come by the session's runtime
-  directory and a `TD_PDF_VIEWER` a shell cannot leave behind; and how
-  the viewer reaches a compositor that gave the launch only
-  `WAYLAND_SOCKET`, with no display name to fall back on.
+- **Host launch trust.** Settled (§8.5, "On a host"): the viewer is
+  found beside the program's own file, not named by a variable, and
+  needs no runtime directory of the session's; a program on a
+  `WAYLAND_SOCKET` descriptor keeps its old opener.
 - **td-web's kept body.** Ctrl+S consumes it today, on a host and on td
   alike; opening a PDF and saving it both need it held as a shared
   owner, and an order for the two.

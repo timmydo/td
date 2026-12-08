@@ -740,6 +740,18 @@ of its own files may name each module.
   caller names (td-term's OSC 8 links), `is_url`, whether `url` takes a
   URL, and `file`, the same on a local file the program wrote; under
   "Following links" below.
+- `viewer`: td's PDF viewer for a program that saves or shows
+  documents (td-pdf/DESIGN.md §8.5): `is_pdf`, whether a document is
+  a PDF by its declared type and name and the signature in its first
+  `HEAD` bytes, never one alone; `find`, td-pdf-view beside the
+  program's own file, when the program is not on a `WAYLAND_SOCKET`
+  descriptor; `beside`, that file's test for a given program file;
+  and `open_file` and `open_stdin`, which start it on a file or on its
+  standard input as the opener starts a browser, with no shell and
+  without the program's `WAYLAND_SOCKET`, `open_file` handing a file
+  the viewer refuses (its exit status `REFUSED`) back to the program;
+  under "Following links"
+  below.
 - `wayland`: `Endpoint` and `endpoint` (from the `WAYLAND_SOCKET`,
   `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR` values a consumer passes),
   `connect`, `Connection` (`new`, `send` with at most one borrowed file,
@@ -1430,7 +1442,10 @@ not frames, and stays its own).
   reads and, on its chord, writes the program's theme file through
   `theme_file`; `open`, which reads `BROWSER`, starts the browser as a
   child process with its streams closed and reaps it on a thread of its
-  own; `face_file`, which reads `HOME`, `XDG_DATA_HOME` and
+  own; `viewer`, which reads whether `WAYLAND_SOCKET` is set and its
+  program's own file's path and starts td-pdf-view as `open` starts a
+  browser;
+  `face_file`, which reads `HOME`, `XDG_DATA_HOME` and
   `XDG_DATA_DIRS` for the places it searches, lists directories within
   its depth and entry bounds to find the outline face, and reads one of
   its files, a regular file within the reader's bound, checked before it
@@ -1442,6 +1457,7 @@ not frames, and stays its own).
   try-locking it and renaming a private (0600) sibling over the file.
   `xdg`'s `from_env` reads one base
   directory's variable and `HOME`. Apart from `open`'s `BROWSER`,
+  `viewer`'s `WAYLAND_SOCKET` and program path,
   `face_file`'s three directory values, `theme_file`'s two and `xdg`'s
   two they read no environment variable, taking the display values,
   the socket path, the face setting and a child's whole environment as
@@ -3445,6 +3461,38 @@ original alone. td's launchers pass `WAYLAND_DISPLAY`. The pins in
 `tests/confinement.rs` hold `BROWSER` as the opener's one environment
 read outside tests (the face and theme files' reads are pinned with
 them), the `WAYLAND_SOCKET` removal and the named `WAYLAND_DISPLAY`.
+
+`viewer` opens PDFs for td-mail on a host (td-pdf/DESIGN.md
+§8.5). A document is a PDF by its declared type (`application/pdf`,
+its type and subtype compared without case and its parameters ignored,
+or `application/octet-stream` with a name ending `.pdf`) and `%PDF-`
+in its first `HEAD` (1024) bytes together: a signature alone, in an
+HTML page or a text file, never makes one. td-pdf-view is found beside
+the program's own file (`std::env::current_exe`), where
+`./install-apps` puts both (APPLICATIONS.md §X.7), so a launch by name
+or by path, or a program run with no launch, finds the build it came
+with, and no variable a shell left behind names another. It must be a
+regular file, not a link (its own entry, so a link planted there cannot
+name another file), its owner may run, owned by the program file's
+owner and writable by no one else, so no other user who can make files
+in that directory (a shared or sticky one) can plant one. A program
+whose own file was replaced while it ran (`./install-apps` again) finds
+none: the new viewer is not the build it came with. A program on a
+`WAYLAND_SOCKET` descriptor is on its own connection, which the viewer
+cannot share, and a `WAYLAND_DISPLAY` left beside it may name no
+socket or another compositor's: it opens documents as it did before.
+Any other reaches the display as td-ui does, by `WAYLAND_DISPLAY` or
+its default. The viewer is started with no shell, its output on
+`/dev/null`, without the program's `WAYLAND_SOCKET`; `open_file` reaps
+it on a thread of its own and, should it end with `REFUSED` (2),
+td-pdf-view's status for a document it refuses before any window
+(encrypted, not opening, or too large), runs the program's fallback
+there, which opens the file as before; a viewer that ends otherwise,
+after its window, has shown the document and hands nothing back.
+`open_stdin` hands the child to the caller, which writes the document
+and reaps it. The confinement test holds `viewer.rs` to two
+environment reads (the descriptor and the program's file), the
+removal, and no shell.
 
 ## Shared tree table
 
