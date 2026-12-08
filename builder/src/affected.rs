@@ -7644,6 +7644,7 @@ mod tests {
                 "td-jail",
                 "td-mail",
                 "td-pass",
+                "td-pdf-view",
                 "td-photo",
                 "td-pinentry",
                 "td-portal",
@@ -10810,8 +10811,8 @@ mod tests {
         // The format check rides with the workspace.
         // td-picture reads td-ui for its pictures: its test and Clippy legs,
         // as do td-mixer for its panel, td-desktop for its viewer and
-        // td-pdf-view for its painter.
-        assert_eq!(comp.len(), 89, "{comp:?}");
+        // td-pdf-view for its painter, with its native window case.
+        assert_eq!(comp.len(), 90, "{comp:?}");
         // Runtime td-vm/ spellings conservatively connect the same reader set.
         assert_eq!(vm, comp);
         assert_eq!(

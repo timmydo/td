@@ -983,9 +983,10 @@ ending the walk, for the viewer's contents pane and its links.
 
 ### 8.4 The viewer: td-pdf-view
 
-td-pdf-view is a td-ui program, its own crate. Its painter is built
-and states itself in td-pdf-view/DESIGN.md; the rest of what follows
-is its roadmap. Its contract with this crate:
+td-pdf-view is a td-ui program, its own crate. Its painter, its view
+and the program on a host are built and state themselves in
+td-pdf-view/DESIGN.md; the rest of what follows is its roadmap. Its
+contract with this crate:
 
 - It implements `Device` over td-ui's coverage rasterizer (built)
   (`td_ui::coverage::Rasterizer`, `td_ui::stroke`), not td-page's
@@ -1172,8 +1173,9 @@ Each a reviewed commit that passes on its own:
    images (§6.3), simple, composite and Type 3 fonts and clipping text
    (§6.4), annotations' appearances (§6.5), transparency groups (§6.1),
    shadings and tiling patterns (§6.6): the step is built.
-3. td-pdf-view, run on a host as `td-pdf-view FILE`. Built so far:
-   the painter (td-pdf-view/DESIGN.md).
+3. td-pdf-view, run on a host as `td-pdf-view FILE`. Built: the
+   painter, the view and the program (td-pdf-view/DESIGN.md); the
+   page cache of display lists remains.
 4. CFF fonts.
 5. The host route (§8.5): the companion install, `TD_PDF_VIEWER`, the
    session's runtime directory, and td-mail and td-web opening PDFs.

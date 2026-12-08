@@ -8,6 +8,7 @@
 mod glyph;
 mod paint;
 mod shade;
+pub mod view;
 
 use core::sync::atomic::AtomicBool;
 
