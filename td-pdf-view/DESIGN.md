@@ -4,11 +4,11 @@ td's PDF viewer: `td-pdf-view FILE`, run on a host, shows a document's
 pages in a td-ui window, each tile painted on a render thread by
 td-pdf-paint (td-pdf-paint/DESIGN.md), the library that holds the
 painter and the view. This document states the program. td-mail opens
-a PDF attachment in it on a host, finding it beside its own file where
-`./install-apps` puts both (td-ui's `viewer`, td-pdf/DESIGN.md §8.5).
-The route from td-web, the program on td, find and links are the
-roadmap's (td-pdf/DESIGN.md §8.4, §8.5 and §8.7) until they land and
-state themselves here.
+a PDF attachment in it, and td-web a PDF it does not show (its
+`Ctrl+O`), on a host, finding it beside their own file where
+`./install-apps` puts them (td-ui's `viewer`, td-pdf/DESIGN.md §8.5).
+The program on td, find and links are the roadmap's (td-pdf/DESIGN.md
+§8.4, §8.5 and §8.7) until they land and state themselves here.
 
 ## 1. Scope
 

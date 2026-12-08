@@ -452,22 +452,30 @@ is text or binary"), text:
   those remain separate migration work.
 - Anything else is not shown: the page names the type and size and
   says that Firefox opens it, and, when the server answered `2xx`, that
-  `Ctrl+S` saves it, its body kept for that (below, "Saving").
+  `Ctrl+S` saves it, its body kept for that (below, "Saving"). A reply
+  that begins `%PDF-`, served with no type or as
+  `application/octet-stream`, is one of these, not text, as the WHATWG
+  sniffing rules know it. One that is a PDF by td-ui's rule
+  (`viewer::is_pdf`: a declared PDF type, or `application/octet-stream`
+  with a name it would be saved under ending `.pdf`, and its signature,
+  together) is offered to td-pdf-view as well, where one is beside
+  td-web (below, "Opening a PDF"); one served with no type is not, by
+  that rule, and `Ctrl+S` saves it.
 
 **Saving.** `Ctrl+S` saves the document shown into the human's
 Downloads; nothing else td-web does writes a file. It saves the body as
 the fetch service hands it, its content coding undone (§4), at most
 `MAX_DOCUMENT` as every body is: a larger reply is refused by the
 service for saving as for showing (§11). A reply td-web does not show,
-answered `2xx`, keeps its body in its document for this, and the first
-save takes it, so it is not fetched twice. A page, text or a picture,
-whose body decoding consumes (§3), and a kept body once given up, are
-fetched again as a reload fetches them, a navigation (§4), and saved
-when that answer is `2xx`. A kept body is given up when its save
-starts: a save that then fails, or whose thread could not start, leaves
-the next to fetch it again rather than restoring it. Only what a server
-answered with success is saved; a page that could not be fetched and
-td-web's own pages are not. The save runs on a worker's thread of its
+answered `2xx`, keeps its body in its document for this, shared: each
+save takes a handle of it, as td-pdf-view's writer does (below), and
+the body stays kept, going with the last handle, so it is never fetched
+again for a save or the viewer, a POST's answer above all; only a
+reload fetches it again. A page, text or a picture, whose body decoding
+consumes (§3), is fetched again as a reload fetches it, a navigation
+(§4), and saved when that answer is `2xx`. Only what a
+server answered with success is saved; a page that could not be fetched
+and td-web's own pages are not. The save runs on a worker's thread of its
 own, counted in `MAX_WORKERS` (§8), one at a time; the status row says
 `saving in Downloads` while it runs and then what it saved, `saved N
 bytes of HOST/PATH in Downloads as NAME`, its URL without the scheme and
@@ -547,6 +555,36 @@ writer to Downloads that puts a file at the name between them loses it,
 a narrow race only an unlink by descriptor would close, which Linux
 lacks. td-web ended during a write, its jail killed or the machine
 stopped, leaves the part written under the final name.
+
+**Opening a PDF.** On a host, where `./install-apps` puts td-pdf-view
+beside td-web (td-ui's `viewer`, td-pdf/DESIGN.md §8.5), a kept reply
+that is a PDF says `Ctrl+O opens it in td-pdf-view` on its page, and
+only that key, the person's, opens it: td-web never opens one itself, a
+held `Ctrl+O` opens one viewer, its repeats ignored, and the control
+seam has no such action and its keys are refused it, since it starts a
+program. `Ctrl+O` runs the viewer with `-`, without td-web's
+`WAYLAND_SOCKET`, and a thread of its own writes the kept body to the
+viewer's standard input, holding a handle of the body (above, "Saving")
+until it has written it or the viewer has gone, closes it, and reaps
+the viewer; the window never waits on it, and the body stays kept for
+`Ctrl+S` and for opening it again, in either order. At most
+`MAX_VIEWERS` (4) viewers run at once, each counted until it ends. One
+that ends with td-ui's `viewer::REFUSED`, a document it refuses before
+any window (encrypted, too large, or one that does not open), is said
+in the status row, which points to `Ctrl+S`; one that ends
+unsuccessfully otherwise, that it ended with an error; neither over a
+prompt the status row holds, which they wait for. For `VIEWER_WATCH_MS`
+(ten seconds) after starting a viewer, when its refusal comes, the
+window looks every `LINKS_WAIT_MS`. A page that is no PDF, a td-web on
+a `WAYLAND_SOCKET` descriptor or with no viewer beside it, four viewers
+already running, a viewer that does not start and a thread that cannot
+be made each say so in the status row and open nothing; td-web has no
+other program to hand the bytes to, and `Ctrl+S` still saves them. A
+viewer that never reads its input would hold the body's handle until
+td-web ends; td-pdf-view reads it whole first. The viewer runs
+unjailed as the caller, as every APPLICATIONS.md §X.7 program does. On
+td no viewer is beside td-web, and the page offers none
+(td-pdf/DESIGN.md §8.5, "On td").
 
 **Encodings.** Markup and text are decoded to UTF-8 on the render thread
 before anything reads them, td-html and the title included, through
@@ -818,6 +856,7 @@ its URL, then ` - td-web`.
 | `Escape` (page) | stop loading, else the page's pictures still to come (§10, "Subresources"), else a save still fetching (§5), else clear the focused link, find's marks and the selection |
 | `Ctrl+C` | copy the address or find row's selection while it has focus, else the page's selection, else the focused link's URL, else the page's |
 | `Ctrl+S` | save the document into Downloads (§5, "Saving") |
+| `Ctrl+O` | open a kept PDF in the td-pdf-view beside td-web (§5, "Opening a PDF") |
 | `Ctrl+Shift+Delete` | forget every cookie (§6, "Cookies") |
 | `F8` | body text in Noto Sans or Noto Serif, for this run |
 | `F9` | the page without its own styles, or with them (§10, "Without the page's styles") |
@@ -1235,8 +1274,11 @@ the new one all of `PAGES` but leave a blank pane when `Escape` stops
 it. A page's charges are held in it and returned when it drops: charges
 follow ownership. The body a reply td-web does not show keeps for a
 save (§5, "Saving"), at most `MAX_DOCUMENT`, is charged to its page's
-budget as that page's tree is, and returned when a save takes it, its
-worker's body then one of the navigations' bodies below.
+budget as that page's tree is, and shared (`Held`): a save or a
+td-pdf-view writer (§5, "Opening a PDF") holds a handle of it, and its
+charge is returned when the last handle drops, which may be after the
+page is gone and on that thread; it stays under the root's `PAGES`
+throughout.
 
 **Owned storage and declared charges.** td-html's document parser holds
 its storage in td-alloc owners. td-web passes a child of the page

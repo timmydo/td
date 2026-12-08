@@ -202,7 +202,12 @@ impl<'a> Remote<'a> {
         let app = self.app.get_mut();
         let was = std::mem::replace(&mut app.redraw, false);
         let keys = app.show_keys;
+        // What the seam delivers is not the person's key: `Ctrl+O`, which
+        // starts a program, refuses it (td-web/DESIGN.md §5, "Opening a
+        // PDF").
+        app.driven = true;
         let flow = app.input(input, &mut NoClipboard);
+        app.driven = false;
         app.show_keys = keys;
         outcome(app, was, flow)
     }

@@ -14,7 +14,7 @@
 //! and td-txt, installed beside them and linked nowhere, which the launch
 //! names to td-agent as its workspace jail and the td-txt its tools run
 //! (APPLICATIONS.md §X.7). td-net is therefore built first and asked.
-//! td-pdf-view, which td-mail finds beside its own file rather
+//! td-pdf-view, which td-mail and td-web find beside their own file rather
 //! than through td-net (td-ui's `viewer`), goes in `~/.local/lib/td` with
 //! them too, its name in `~/.local/bin` a link to that file.
 //!
@@ -53,7 +53,7 @@ const APPS: &[(&str, &str)] = &[
 /// The fetch service and launcher, the checkout's `net` crate.
 const TD_NET: &str = "td-net";
 /// The programs the launched ones find beside their own file, not
-/// through td-net: td-pdf-view, which td-mail opens PDFs in
+/// through td-net: td-pdf-view, which td-mail and td-web open PDFs in
 /// (td-ui's `viewer`). Each goes in `~/.local/lib/td` with them, and its
 /// name in `~/.local/bin` is a link to that file, for direct use.
 const BESIDE: &[&str] = &["td-pdf-view"];

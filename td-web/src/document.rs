@@ -91,10 +91,16 @@ pub struct Document {
     /// again unasked, as a save or a reload would.
     pub posted: Option<crate::fetch::Resent>,
     pub body: Body,
-    /// A reply td-web does not show, kept as it arrived for a save
-    /// (DESIGN.md §5, "Saving"): at most `MAX_DOCUMENT` beside a page of
+    /// A reply td-web does not show, kept as it arrived for a save or for
+    /// td-pdf-view
+    /// (DESIGN.md §5, "Saving"), shared: each takes a handle, and the body
+    /// goes when the last lets go. At most `MAX_DOCUMENT` beside a page of
     /// a few lines.
-    held: Option<Resident<Vec<u8>>>,
+    held: Option<Held>,
+    /// Whether the kept reply is a PDF (td-ui's `viewer::is_pdf`), which
+    /// Ctrl+O opens in td-pdf-view where one is beside td-web
+    /// (td-pdf/DESIGN.md §8.5).
+    pub pdf: bool,
     /// Told the thread the document is dropped on, in tests.
     #[cfg(test)]
     pub recorder: Option<std::sync::mpsc::Sender<std::thread::ThreadId>>,
@@ -136,6 +142,7 @@ impl Document {
             posted: None,
             body,
             held: None,
+            pdf: false,
             #[cfg(test)]
             recorder: None,
         }
@@ -194,6 +201,7 @@ impl Document {
             stopped,
             root,
             None,
+            None,
         )? {
             Ok(doc) => Some(doc),
             Err(gathered) => gathered.styled(faces, stopped),
@@ -238,6 +246,7 @@ impl Document {
         faces: Option<&Faces>,
         stopped: &AtomicBool,
         root: &Budget,
+        name: Option<&str>,
         room: Option<&mut Option<(Url, Vec<u8>)>>,
     ) -> Option<Result<Self, Gathered>> {
         if body.is_empty() && !(200..300).contains(&status) {
@@ -351,10 +360,19 @@ impl Document {
                 // Only what the server answered with success is offered
                 // for saving, and kept for it.
                 let held = ((200..300).contains(&status) && !body.is_empty()).then_some(body);
-                let offer = if held.is_some() {
-                    "Ctrl+S saves it in Downloads.\n\n"
-                } else {
-                    ""
+                // A PDF, by its declared type, the name it would be saved
+                // under and its first bytes (td-ui's `viewer`), is offered
+                // to td-pdf-view where one is beside td-web.
+                let pdf = held.as_ref().is_some_and(|body| {
+                    td_ui::viewer::is_pdf(content_type.unwrap_or(""), name, body)
+                });
+                let viewer = pdf && td_ui::viewer::find().is_some();
+                let offer = match (viewer, held.is_some()) {
+                    (true, _) => {
+                        "Ctrl+O opens it in td-pdf-view; Ctrl+S saves it in Downloads.\n\n"
+                    }
+                    (false, true) => "Ctrl+S saves it in Downloads.\n\n",
+                    (false, false) => "",
                 };
                 let said = format!(
                     "This is {named}, {size} bytes.\n\n{offer}td-web shows HTML, text, PNG, \
@@ -365,7 +383,8 @@ impl Document {
                         let bytes = body.capacity();
                         let owned = memory
                             .charge(bytes)
-                            .and_then(|charge| Resident::new(body, charge, bytes));
+                            .and_then(|charge| Resident::new(body, charge, bytes))
+                            .and_then(|body| BudgetShared::new(&memory, body));
                         match owned {
                             Ok(body) => Some(body),
                             Err(_) => return Some(Ok(Self::resources(Some(url), status))),
@@ -375,6 +394,7 @@ impl Document {
                 };
                 let mut doc = Self::own(Some(url), status, &said, want, faces, &memory);
                 doc.held = held;
+                doc.pdf = pdf;
                 Some(Ok(doc))
             }
         }
@@ -404,10 +424,11 @@ impl Document {
         self.held.is_some()
     }
 
-    /// The body of a reply td-web does not show, given up to be saved;
-    /// a later save fetches it again.
-    pub fn take_held(&mut self) -> Option<Resident<Vec<u8>>> {
-        self.held.take()
+    /// A handle of the body of a reply td-web does not show, for a save
+    /// or td-pdf-view: the body stays kept for the next; none when none
+    /// is kept, or no handle has room.
+    pub fn held(&self) -> Option<Held> {
+        self.held.as_ref()?.try_clone().ok()
     }
 
     pub fn page(&self) -> Option<&Page> {
@@ -456,9 +477,16 @@ struct Reply {
     want: Want,
     faces: SharedFaces,
     stopped: Arc<AtomicBool>,
+    /// The name the reply would be saved under (its `content-disposition`,
+    /// else its URL's last segment), for whether it is a PDF.
+    name: Option<String>,
     /// A picture refused for room hands its reply back, once.
     ask: bool,
 }
+
+/// A kept reply's body, shared by the document and whatever reads it (a
+/// save, td-pdf-view's writer), its charge let go with the last handle.
+pub type Held = BudgetShared<Resident<Vec<u8>>>;
 
 /// A navigated picture the root had no room for, handed back so the
 /// window can let the page shown go first and try it once more.
@@ -724,6 +752,7 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
         want,
         faces,
         stopped,
+        name,
         ask,
     } = reply;
     let mut room = None;
@@ -736,6 +765,7 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
         faces.as_ref().as_ref(),
         &stopped,
         memory,
+        name.as_deref(),
         ask.then_some(&mut room),
     );
     if stopped.load(Ordering::SeqCst) {
@@ -756,6 +786,7 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
             want,
             faces,
             stopped,
+            name,
             ask: false,
         })),
         (None, None) => None,
@@ -1104,6 +1135,7 @@ impl Renderer {
         content_type: Option<&str>,
         body: Vec<u8>,
         want: Want,
+        name: Option<String>,
         stopped: &Arc<AtomicBool>,
     ) -> Option<Result<Made, Retry>> {
         if stopped.load(Ordering::SeqCst) {
@@ -1121,6 +1153,7 @@ impl Renderer {
                 body,
                 want,
                 faces: self.0.faces.try_clone()?,
+                name,
                 stopped: Arc::clone(stopped),
                 ask: true,
             };
@@ -1232,6 +1265,7 @@ impl Renderer {
             content_type,
             body,
             want,
+            None,
             stopped,
         )? {
             Ok(Made::Document(document)) => Some(document),
@@ -1313,6 +1347,10 @@ fn sniff(body: &[u8]) -> Kind {
     let start = start.get(..len).unwrap_or_default();
     if start.starts_with(b"<!doctype html") || start.starts_with(b"<html") {
         Kind::Html
+    } else if body.starts_with(b"%PDF-") {
+        // A PDF, as the WHATWG sniffing rules know one: not text, whatever
+        // its first bytes hold.
+        Kind::Other
     } else if let Some(format) = Format::sniff(body) {
         Kind::Picture(format)
     } else if [b"\xfe\xff".as_slice(), b"\xff\xfe", b"\xef\xbb\xbf"]
@@ -1448,6 +1486,27 @@ pub(crate) mod tests {
             &root,
         )
         .unwrap()
+    }
+
+    /// A reply that would be saved as `name`.
+    fn named_reply(content_type: &str, name: Option<&str>, body: &[u8]) -> Document {
+        let root = memory::root(usize::MAX).unwrap();
+        let made = Document::from_reply(
+            base(),
+            200,
+            Some(content_type),
+            body.to_vec(),
+            WANT,
+            None,
+            &AtomicBool::new(false),
+            &root,
+            name,
+            None,
+        );
+        match made.unwrap() {
+            Ok(doc) => doc,
+            Err(_) => panic!("a reply not shown waits for no sheet"),
+        }
     }
 
     fn html_doc(body: &[u8]) -> Document {
@@ -1813,7 +1872,7 @@ pub(crate) mod tests {
 
     #[test]
     fn another_type_is_named_and_not_shown() {
-        let mut doc = reply(200, Some("application/pdf"), &[1; 10]);
+        let doc = reply(200, Some("application/pdf"), &[1; 10]);
         let text = text_of(&doc);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "This is application/pdf, 10 bytes.");
@@ -1821,11 +1880,14 @@ pub(crate) mod tests {
         assert!(lines[2].contains("Firefox opens the rest"), "{lines:?}");
         assert_eq!(doc.page().unwrap().tree.source(), Source::Own);
         assert_eq!(
-            doc.take_held().as_deref().map(Vec::as_slice),
+            doc.held().as_deref().map(|body| body.as_slice()),
             Some(&[1u8; 10][..]),
             "kept for a save"
         );
-        assert!(doc.take_held().is_none(), "given up once");
+        assert!(
+            doc.held().is_some(),
+            "kept still, for another save or td-pdf-view"
+        );
         // An SVG is a picture an `img` shows, not yet one navigated to.
         let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'/>";
         let doc = reply(200, Some("image/svg+xml"), svg);
@@ -1836,16 +1898,31 @@ pub(crate) mod tests {
         );
         // What the server answered without success is neither offered nor
         // kept; nor is a page td-web shows.
-        let mut doc = reply(404, Some("application/pdf"), &[1; 10]);
+        let doc = reply(404, Some("application/pdf"), &[1; 10]);
         let text = text_of(&doc);
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[1].contains("Firefox opens the rest"), "{lines:?}");
-        assert!(doc.take_held().is_none());
-        let mut doc = reply(200, Some("text/plain"), b"x");
-        assert!(doc.take_held().is_none());
+        assert!(doc.held().is_none());
+        let doc = reply(200, Some("text/plain"), b"x");
+        assert!(doc.held().is_none());
         // A type's name shows its controls encoded.
         let doc = reply(200, Some("application/x\x01y"), &[1]);
         assert!(text_of(&doc).starts_with("This is application/x%01y, 1 bytes."));
+    }
+
+    #[test]
+    fn a_pdf_is_known_by_its_type_name_and_signature_together() {
+        let signed = b"%PDF-1.7\n%...";
+        assert!(named_reply("application/pdf", None, signed).pdf);
+        assert!(named_reply("application/octet-stream", Some("Q3.PDF"), signed).pdf);
+        // A type, a name or a signature alone is not one.
+        assert!(!named_reply("application/octet-stream", Some("a.bin"), signed).pdf);
+        assert!(!named_reply("application/pdf", None, &[1; 10]).pdf);
+        assert!(!named_reply("application/zip", Some("a.pdf"), signed).pdf);
+        // No viewer is beside a test: nothing offers to open it.
+        let doc = named_reply("application/pdf", None, signed);
+        assert!(!text_of(&doc).contains("Ctrl+O"), "{}", text_of(&doc));
+        assert!(doc.held().is_some());
     }
 
     #[test]
@@ -2113,13 +2190,12 @@ pub(crate) mod tests {
         assert_eq!(text_of(&old), "old page");
         drop(old);
         assert_eq!(root.used(), baseline);
-        let mut held = made("application/pdf", &[9; 4096]);
-        let body = held.take_held().unwrap();
+        // A handle of a kept body keeps it, charged, after the document
+        // goes; the last handle let go frees it all.
+        let held = made("application/pdf", &[9; 4096]);
+        let body = held.held().unwrap();
         drop(held);
-        assert_eq!(
-            root.used(),
-            baseline + Budget::metadata_bytes() + body.capacity()
-        );
+        assert!(root.used() >= baseline + body.capacity());
         drop(body);
         assert_eq!(root.used(), baseline);
     }
@@ -2223,6 +2299,7 @@ pub(crate) mod tests {
             Some("text/html"),
             body,
             WANT,
+            None,
             &going,
         );
         let Some(Ok(Made::Styles(styling))) = made else {
@@ -2331,7 +2408,7 @@ pub(crate) mod tests {
                     .child_with_reservation_limit(root.limit(), allowance)
                     .unwrap();
                 let doc = match renderer
-                    .navigated(&handoff, url, 200, Some(kind), body, WANT, &going)
+                    .navigated(&handoff, url, 200, Some(kind), body, WANT, None, &going)
                     .unwrap()
                 {
                     Ok(Made::Document(doc)) => doc,

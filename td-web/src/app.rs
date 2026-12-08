@@ -69,7 +69,8 @@ const CONTROL_PER_TURN: usize = 4;
 const LINKS_PER_TURN: usize = 4;
 /// How often an idle window looks for a link the portal handed td-web: a
 /// quarter second, which a person does not wait on, rather than the
-/// loading pace for the whole life of the shipped program.
+/// loading pace for the whole life of the shipped program; and while a
+/// td-pdf-view `Ctrl+O` started runs, for its refusal of the document.
 const LINKS_WAIT_MS: u64 = 250;
 const IDLE_WAIT_MS: u64 = 1000;
 /// The least viewport, in ems of td-ui's prose size: a narrower pane
@@ -689,6 +690,29 @@ fn notice(surface: Surface, page: Rect, bounds: Rect, sink: &mut dyn FnMut(td_ui
     );
 }
 
+/// The td-pdf-view processes `Ctrl+O` may run at once: each holds a handle
+/// of a kept body while it is written, and a viewer is a process of the
+/// caller's.
+const MAX_VIEWERS: usize = 4;
+/// A viewer that refused its document before any window
+/// (`td_ui::viewer::REFUSED`).
+const VIEWER_REFUSED: u8 = 1;
+/// A viewer that ended unsuccessfully otherwise.
+const VIEWER_FAILED: u8 = 2;
+/// How long after starting a viewer the window looks for its refusal at
+/// `LINKS_WAIT_MS`: it comes before any window, in moments.
+const VIEWER_WATCH_MS: u64 = 10_000;
+
+/// What the viewer writers tell the window: how many viewers run, and
+/// how the last to end unsuccessfully ended.
+#[derive(Default)]
+struct Viewers {
+    running: AtomicUsize,
+    /// 0, or how the last viewer to end unsuccessfully ended:
+    /// `VIEWER_REFUSED` or `VIEWER_FAILED`.
+    ended: std::sync::atomic::AtomicU8,
+}
+
 pub struct App {
     fetcher: fetch::Shared,
     /// The session's cookies (DESIGN.md §6, "Cookies"), which its
@@ -699,6 +723,15 @@ pub struct App {
     window_budget: td_alloc::Budget,
     renderer: Renderer,
     workers: Arc<AtomicUsize>,
+    /// The td-pdf-view processes `Ctrl+O` started that have not ended, and
+    /// whether one refused its document, as their writer threads tell.
+    viewers: BudgetShared<Viewers>,
+    /// Until when the window looks for a viewer's refusal at
+    /// `LINKS_WAIT_MS` (`VIEWER_WATCH_MS` after the last one started).
+    viewer_watch: u64,
+    /// Whether the input being handled came through the control seam, not
+    /// from the person: `Ctrl+O`, which starts a program, refuses it.
+    driven: bool,
     /// The subresource fetches out, every page's.
     slots: Slots,
     /// How long a page waits for its sheets.
@@ -808,6 +841,18 @@ fn arrive(
                 .iter()
                 .position(|(name, _)| name == "content-disposition")
                 .map(|at| loaded.reply.headers.swap_remove(at).1);
+            // The name it would be saved under, for whether a reply served
+            // as `application/octet-stream` is a PDF: no other type needs it.
+            let octets = content_type.as_deref().is_some_and(|kind| {
+                kind.split(';').next().is_some_and(|essence| {
+                    essence
+                        .trim()
+                        .eq_ignore_ascii_case("application/octet-stream")
+                })
+            });
+            let name = octets
+                .then(|| save::name(renderer.budget(), disposition.as_deref(), &loaded.url).ok())
+                .flatten();
             let made = renderer.navigated(
                 renderer.budget(),
                 loaded.url,
@@ -815,6 +860,7 @@ fn arrive(
                 content_type.as_deref(),
                 loaded.reply.body,
                 want,
+                name,
                 stopped,
             )?;
             let mut doc = match made {
@@ -928,7 +974,7 @@ fn saved(
     cookies: &Cookies,
     directory: &File,
     url: Url,
-    held: Option<(td_page::memory::Resident<Vec<u8>>, Option<String>)>,
+    held: Option<(crate::document::Held, Option<String>)>,
     state: &SaveState,
 ) -> Option<Cow<'static, str>> {
     let admission = &state.admission;
@@ -936,7 +982,7 @@ fn saved(
     let (name, body, from) = match &held {
         Some((body, disposition)) => (
             save::name(admission, disposition.as_deref(), &url),
-            &***body,
+            &****body,
             url,
         ),
         // A save fetches by GET alone: a POST's answer is not saved so
@@ -1039,6 +1085,10 @@ impl App {
                 .unwrap_or_default()
         })?;
         let scratch = Scratch::new_empty();
+        let viewers = BudgetShared::new(renderer.budget(), Viewers::default()).map_err(|_| {
+            td_alloc::string_in(renderer.budget(), "no memory for the viewer count")
+                .unwrap_or_default()
+        })?;
         let cookies = Cookies::for_window(usize::MAX, usize::MAX).map_err(|_| {
             td_alloc::string_in(renderer.budget(), "no memory for the cookie jar")
                 .unwrap_or_default()
@@ -1049,6 +1099,9 @@ impl App {
             window_budget: renderer.budget().try_clone().map_err(|_| String::new())?,
             renderer,
             workers: Arc::new(AtomicUsize::new(0)),
+            viewers,
+            viewer_watch: 0,
+            driven: false,
             slots,
             style_wait: subresource::STYLE_WAIT,
             picture_wait: pictures::PICTURE_WAIT,
@@ -1940,6 +1993,95 @@ impl App {
         }
     }
 
+    /// Opens the PDF kept of a reply td-web does not show in the
+    /// td-pdf-view beside td-web (td-pdf/DESIGN.md §8.5).
+    fn open_pdf(&mut self) {
+        self.open_pdf_with(td_ui::viewer::find());
+    }
+
+    /// Opens the kept PDF in `viewer`, run with `-`: a thread of its own
+    /// writes the body to its standard input, holding a handle of the
+    /// body until it has written it or the viewer has gone, closes it, and
+    /// reaps the viewer, so the window never waits; a viewer that refuses
+    /// the document is said in the status row. At most `MAX_VIEWERS` run
+    /// at once. The body stays kept, for Ctrl+S and for opening it again.
+    fn open_pdf_with(&mut self, viewer: Option<std::path::PathBuf>) {
+        use std::io::Write;
+        if self.driven {
+            self.message = Some(Cow::Borrowed(
+                "not opened: Ctrl+O is the person's key, not the control seam's",
+            ));
+            return;
+        }
+        let doc = &self.current.doc;
+        if !doc.pdf {
+            self.message = Some(Cow::Borrowed(
+                "Ctrl+O opens a PDF td-web does not show, where td-pdf-view is beside td-web",
+            ));
+            return;
+        }
+        let Some(viewer) = viewer else {
+            self.message = Some(Cow::Borrowed(
+                "not opened: td-pdf-view is not beside td-web",
+            ));
+            return;
+        };
+        if self.viewers.running.load(Ordering::SeqCst) >= MAX_VIEWERS {
+            self.message = Some(Cow::Borrowed(
+                "not opened: td-pdf-view is open four times already",
+            ));
+            return;
+        }
+        let Some(body) = doc.held() else {
+            self.message = Some(Cow::Borrowed("not opened: no memory"));
+            return;
+        };
+        // The writer's handle of the count, taken before anything starts.
+        let Ok(told) = self.viewers.try_clone() else {
+            self.message = Some(Cow::Borrowed("not opened: no memory"));
+            return;
+        };
+        let mut child = match td_ui::viewer::open_stdin(&viewer) {
+            Ok(child) => child,
+            Err(_) => {
+                self.message = Some(Cow::Borrowed("not opened: td-pdf-view did not start"));
+                return;
+            }
+        };
+        let input = child.stdin.take();
+        self.viewers.running.fetch_add(1, Ordering::SeqCst);
+        // A thread that cannot be made drops the pipe, so the viewer reads
+        // nothing and refuses; it is reaped when td-web ends.
+        let written = std::thread::Builder::new().spawn(move || {
+            if let Some(mut input) = input {
+                // A viewer that has gone ends the write; its status says why.
+                let _ = input.write_all(body.as_slice());
+            }
+            drop(body);
+            let ended = match child.wait() {
+                Ok(status) if status.success() => 0,
+                Ok(status) if status.code() == Some(i32::from(td_ui::viewer::REFUSED)) => {
+                    VIEWER_REFUSED
+                }
+                _ => VIEWER_FAILED,
+            };
+            if ended != 0 {
+                told.ended.store(ended, Ordering::SeqCst);
+            }
+            told.running.fetch_sub(1, Ordering::SeqCst);
+        });
+        if written.is_ok() {
+            self.viewer_watch = self.clock.now().saturating_add(VIEWER_WATCH_MS);
+        }
+        self.message = Some(Cow::Borrowed(match written {
+            Ok(_) => "opened in td-pdf-view",
+            Err(_) => {
+                self.viewers.running.fetch_sub(1, Ordering::SeqCst);
+                "not opened: no thread to hand td-pdf-view the document"
+            }
+        }));
+    }
+
     /// Saves the document shown into Downloads (DESIGN.md §5, "Saving")
     /// on a worker's thread, once Downloads is found writable: the body
     /// kept of a reply td-web does not show, else the document fetched
@@ -1999,10 +2141,28 @@ impl App {
             self.message = Some(Cow::Borrowed("not saved: no memory"));
             return;
         };
-        // A kept body is given up here: a save that then fails, or never
-        // starts, leaves the next one to fetch it again.
-        let doc = &mut self.current.doc;
-        let held = doc.take_held().map(|body| (body, doc.disposition.take()));
+        // A kept body is shared, not given up: it stays kept for the next
+        // save and for td-pdf-view.
+        let doc = &self.current.doc;
+        let held = match doc.held() {
+            Some(body) => match doc.disposition.as_deref() {
+                Some(named) => match td_alloc::string_in(&admission, named) {
+                    Ok(named) => Some((body, Some(named))),
+                    Err(_) => {
+                        self.message = Some(Cow::Borrowed("not saved: no memory"));
+                        return;
+                    }
+                },
+                None => Some((body, None)),
+            },
+            // A kept body is saved as it came, never fetched again: a POST's
+            // answer would send its form again.
+            None if doc.holds() => {
+                self.message = Some(Cow::Borrowed("not saved: no memory"));
+                return;
+            }
+            None => None,
+        };
         // A kept body has nothing to fetch: it is writing from the start.
         let begun = if held.is_some() { WRITING } else { FETCHING };
         let state = Arc::new(SaveState {
@@ -3424,6 +3584,7 @@ impl App {
             "C-f" => return self.open_find(),
             "C-c" => return self.copy(clipboard),
             "C-s" => return self.save(td_alloc::Alloc::UNLIMITED),
+            "C-o" => return self.open_pdf(),
             "C-S-Delete" => return self.forget_cookies(td_alloc::Alloc::UNLIMITED),
             "F8" => return self.toggle_body(),
             "F9" => return self.toggle_styles(),
@@ -3979,6 +4140,7 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
         "copy the selection, else the link's or page's address",
     ),
     ("Ctrl+S", "save the document in Downloads"),
+    ("Ctrl+O", "open a PDF td-web does not show in td-pdf-view"),
     ("Ctrl+Shift+Delete", "forget every cookie"),
     ("F8", "body text in Sans or Serif"),
     ("F9", "the page without its own styles, or with them"),
@@ -4026,6 +4188,11 @@ impl Handler for App {
             // raised a prompt: never its answer, nor anything else while
             // it waits.
             Input::Key { repeat: true, .. } if self.prompted() => {}
+            // A held `Ctrl+O` opens one viewer, not one a repeat.
+            Input::Key {
+                chord: "C-o",
+                repeat: true,
+            } => {}
             Input::Key { chord, .. } => {
                 // A submission waiting on the person is the next key's
                 // only while its prompt is what the person sees: the
@@ -4099,6 +4266,21 @@ impl Handler for App {
             self.redraw = true;
         }
         self.pictures();
+        // How a viewer ended, said once the status row is not a prompt's.
+        let ended = match self.prompted() {
+            true => 0,
+            false => self.viewers.ended.swap(0, Ordering::SeqCst),
+        };
+        if ended != 0 {
+            self.message = Some(Cow::Borrowed(match ended {
+                VIEWER_REFUSED => {
+                    "td-pdf-view could not open it: encrypted, too large, or it does not open; \
+                     Ctrl+S saves it"
+                }
+                _ => "td-pdf-view ended with an error",
+            }));
+            self.redraw = true;
+        }
         if self.saving.is_some() {
             self.settle_save();
             self.redraw = true;
@@ -4116,7 +4298,7 @@ impl Handler for App {
         self.flow()
     }
 
-    fn wait_ms(&self, _now: u64) -> u64 {
+    fn wait_ms(&self, now: u64) -> u64 {
         if self.drag_past().is_some() {
             DRAG_SCROLL_MS
         } else if self.loading.is_some()
@@ -4127,7 +4309,7 @@ impl Handler for App {
             || self.control.is_some()
         {
             LOADING_WAIT_MS
-        } else if self.links.is_some() {
+        } else if self.links.is_some() || now < self.viewer_watch {
             LINKS_WAIT_MS
         } else {
             IDLE_WAIT_MS
@@ -5073,7 +5255,107 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_s_saves_a_reply_not_shown_as_it_came_then_fetches_it_again() {
+    fn ctrl_o_opens_only_a_pdf_and_only_with_a_viewer_beside_td_web() {
+        let table = Arc::new(downloads_site());
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/report");
+        assert!(app.current.doc.pdf);
+        // No td-pdf-view is beside a test's binary.
+        key(&mut app, "C-o");
+        assert_eq!(
+            app.status_text(),
+            "not opened: td-pdf-view is not beside td-web"
+        );
+        typed(&mut app, "example.org/notes.txt");
+        assert!(!app.current.doc.pdf);
+        key(&mut app, "C-o");
+        assert!(
+            app.status_text().starts_with("Ctrl+O opens a PDF"),
+            "{}",
+            app.status_text()
+        );
+        idle(&app);
+    }
+
+    /// Waits for every viewer `Ctrl+O` started to end, then polls.
+    fn viewers_done(app: &mut App) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.viewers.running.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.poll(0);
+    }
+
+    #[test]
+    fn a_pdf_is_written_to_the_viewer_and_a_refusal_said() {
+        // Stand-ins, where the host has them: `cat -` reads the document
+        // and ends well, as a viewer that showed it; `ls -` ends with 2,
+        // td_ui::viewer::REFUSED, as td-pdf-view refusing a document, where
+        // this host's `ls` does (GNU's and uutils' do, busybox's not);
+        // `false` ends with 1, failing otherwise.
+        let (cat, ls, fails) = (
+            std::path::Path::new("/bin/cat"),
+            std::path::Path::new("/bin/ls"),
+            std::path::Path::new("/bin/false"),
+        );
+        let refusing = ls.is_file()
+            && std::process::Command::new(ls)
+                .arg("-")
+                .current_dir("/")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.code() == Some(2));
+        if !cat.is_file() || !fails.is_file() || !refusing {
+            eprintln!("no stand-in viewers on this host: the writer path is not run");
+            return;
+        }
+        let table = Arc::new(downloads_site());
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/report");
+        app.open_pdf_with(Some(cat.to_path_buf()));
+        assert_eq!(app.status_text(), "opened in td-pdf-view");
+        viewers_done(&mut app);
+        assert_eq!(app.viewers.running.load(Ordering::SeqCst), 0);
+        assert_eq!(app.status_text(), "opened in td-pdf-view");
+        app.open_pdf_with(Some(ls.to_path_buf()));
+        viewers_done(&mut app);
+        assert!(
+            app.status_text()
+                .starts_with("td-pdf-view could not open it"),
+            "{}",
+            app.status_text()
+        );
+        // A viewer failing otherwise is said too.
+        app.open_pdf_with(Some(fails.to_path_buf()));
+        viewers_done(&mut app);
+        assert_eq!(app.status_text(), "td-pdf-view ended with an error");
+        // The control seam's key is not the person's.
+        app.driven = true;
+        app.open_pdf_with(Some(cat.to_path_buf()));
+        assert!(
+            app.status_text().contains("control seam"),
+            "{}",
+            app.status_text()
+        );
+        app.driven = false;
+        // The body stays kept, for Ctrl+S, and was never fetched again.
+        assert!(app.current.doc.holds());
+        assert_eq!(table.reach().len(), 1);
+        // No more than MAX_VIEWERS run at once.
+        app.viewers.running.store(MAX_VIEWERS, Ordering::SeqCst);
+        app.open_pdf_with(Some(cat.to_path_buf()));
+        assert_eq!(
+            app.status_text(),
+            "not opened: td-pdf-view is open four times already"
+        );
+        app.viewers.running.store(0, Ordering::SeqCst);
+        idle(&app);
+    }
+
+    #[test]
+    fn ctrl_s_saves_a_reply_not_shown_as_it_came_and_keeps_it() {
         let temp = home();
         let table = Arc::new(downloads_site());
         let mut app = app_over(table.clone());
@@ -5088,20 +5370,14 @@ mod tests {
         let saved = temp.join("Downloads/Q3 report.pdf");
         assert_eq!(std::fs::read(saved).unwrap(), b"%PDF-1.7 body");
         assert_eq!(table.reach().len(), 1, "the body kept, not fetched again");
-        // Given up once: the next save fetches it again, as a reload
-        // would, and takes the next free name.
+        // Kept still, shared with td-pdf-view: the next save writes it
+        // again, not fetched, under the next free name.
         key(&mut app, "C-s");
         assert_eq!(
             save_done(&mut app),
             "saved 13 bytes of example.org/report in Downloads as Q3 report (2).pdf"
         );
-        assert_eq!(
-            table.reach(),
-            [
-                ("https://example.org/report".to_string(), false),
-                ("https://example.org/report".to_string(), false)
-            ]
-        );
+        assert_eq!(table.reach().len(), 1, "still the body kept");
         idle(&app);
         temp.cleanup().unwrap();
     }

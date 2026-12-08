@@ -1117,13 +1117,17 @@ of the host desktop's file associations.
   td-ui's `viewer::REFUSED`: encrypted, too large, or one that does
   not open); every other attachment, or a PDF with no viewer, goes to
   the opener as before.
-- td-web runs the viewer with `-` and writes the kept body to its
-  standard input from a thread of its own, which holds a shared handle
-  of the body and its charge until it has written it or the viewer has
-  gone, and reaps the viewer; the window never waits on it, and the
-  body stays kept for Ctrl+S (§8.8). Without a viewer, it behaves as it
-  does today. The viewer runs unjailed as the caller, as every §X.7
-  program does.
+- td-web (built) offers a kept reply that is a PDF to the viewer on
+  its "not shown" page, and only the person's `Ctrl+O` opens it: the
+  viewer run with `-`, a thread of its own writing the kept body to its
+  standard input while holding a shared handle of the body and its
+  charge, until it has written it or the viewer has gone, and reaping
+  the viewer; the window never waits on it, and the body stays kept for
+  `Ctrl+S` (td-web/DESIGN.md §5, "Opening a PDF"). A reply beginning
+  `%PDF-`, served with no type or as `application/octet-stream`, is no
+  longer shown as text.
+  Without a viewer, td-web behaves as it did. The viewer runs unjailed
+  as the caller, as every §X.7 program does.
 
 **On td.** td-pdf-view is a static application on td's runtime, the
 fourth after mail, news and web (APPLICATIONS.md, "Per-application
@@ -1223,9 +1227,9 @@ Each a reviewed commit that passes on its own:
    display list: the step is built.
 4. CFF fonts: built (§6.4; td-font/DESIGN.md §1, "CFF programs";
    td-pdf-paint/DESIGN.md §2).
-5. The host route (§8.5): built so far, the install beside the
-   launched programs, td-ui's `viewer`, and td-mail opening PDFs;
-   td-web's remains.
+5. The host route (§8.5): built (the install beside the launched
+   programs, td-ui's `viewer`, td-mail's attachments and td-web's
+   `Ctrl+O`).
 6. The route on td, from its own design (§8.5).
 7. Find, selection and copy, with td-web's bounds on a find's scratch
    and a copy's size as the model.
@@ -1242,9 +1246,9 @@ the part they concern:
   found beside the program's own file, not named by a variable, and
   needs no runtime directory of the session's; a program on a
   `WAYLAND_SOCKET` descriptor keeps its old opener.
-- **td-web's kept body.** Ctrl+S consumes it today, on a host and on td
-  alike; opening a PDF and saving it both need it held as a shared
-  owner, and an order for the two.
+- **td-web's kept body.** Settled: the document holds it as a shared
+  owner (`BudgetShared`), each save and each viewer writer taking a
+  handle, so neither consumes it and no order between them is needed.
 - **td-web on td.** A copy in td-web's private `/tmp` is charged to its
   memory cap, already near full, and must be unlinked once the portal
   has copied it; a writer thread and td-open child count against
