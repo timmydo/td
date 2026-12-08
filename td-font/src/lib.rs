@@ -1,11 +1,12 @@
 //! td's font program reader (DESIGN.md): `no_std` over td-std, reading
 //! a font's bytes and opening nothing. The code is `sfnt.rs`, which the
-//! compositor and the recipe evaluator mount by path; this root holds
-//! only what a mounted module cannot carry.
+//! compositor and the recipe evaluator mount by path, and `cff.rs`, which
+//! none mounts; this root holds only what a mounted module cannot carry.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod cff;
 pub mod sfnt;
 
 #[cfg(test)]
@@ -186,7 +187,7 @@ mod tests {
             .collect();
         let mut files = files;
         files.sort();
-        assert_eq!(files, ["lib.rs", "sfnt.rs"]);
+        assert_eq!(files, ["cff.rs", "lib.rs", "sfnt.rs"]);
         // Cargo builds a build.rs it finds, named in the manifest or not.
         let build = concat!(env!("CARGO_MANIFEST_DIR"), "/build.rs");
         assert!(!std::path::Path::new(build).exists(), "no build script");

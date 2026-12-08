@@ -3,7 +3,7 @@ name = "td-font"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Bounded no_std font program reader shared across td: the sfnt tables and TrueType outlines"
+description = "Bounded no_std font program reader shared across td: the sfnt tables, TrueType outlines and CFF charstrings"
 
 [workspace]
 

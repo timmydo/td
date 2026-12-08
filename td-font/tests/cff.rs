@@ -1,0 +1,982 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+//! CFF programs built byte by byte: their INDEXes and DICTs, each Type 2
+//! operator's outline, subroutines and their bounds, CID-keyed fonts,
+//! and the refusals.
+
+use td_font::cff::{Cff, Sink};
+use td_font::sfnt::Error;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Seg {
+    Move(f32, f32),
+    Line(f32, f32),
+    Curve(f32, f32, f32, f32, f32, f32),
+    Close,
+}
+
+#[derive(Default)]
+struct Record {
+    segs: Vec<Seg>,
+    /// Refuse once this many are held.
+    room: Option<usize>,
+}
+
+impl Record {
+    fn put(&mut self, seg: Seg) -> bool {
+        if self.room.is_some_and(|room| self.segs.len() >= room) {
+            return false;
+        }
+        self.segs.push(seg);
+        true
+    }
+}
+
+impl Sink for Record {
+    fn move_to(&mut self, x: f32, y: f32) -> bool {
+        self.put(Seg::Move(x, y))
+    }
+    fn line_to(&mut self, x: f32, y: f32) -> bool {
+        self.put(Seg::Line(x, y))
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) -> bool {
+        self.put(Seg::Curve(x1, y1, x2, y2, x, y))
+    }
+    fn close(&mut self) -> bool {
+        self.put(Seg::Close)
+    }
+}
+
+/// An INDEX of `items`, its offsets four bytes each.
+fn index(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = (items.len() as u16).to_be_bytes().to_vec();
+    if items.is_empty() {
+        return out;
+    }
+    out.push(4);
+    let mut offset = 1u32;
+    out.extend_from_slice(&offset.to_be_bytes());
+    for item in items {
+        offset += item.len() as u32;
+        out.extend_from_slice(&offset.to_be_bytes());
+    }
+    for item in items {
+        out.extend_from_slice(item);
+    }
+    out
+}
+
+/// A DICT integer, always five bytes, so a DICT's size does not depend
+/// on the offsets it holds.
+fn int(v: i32) -> Vec<u8> {
+    let mut out = vec![29];
+    out.extend_from_slice(&v.to_be_bytes());
+    out
+}
+
+/// A DICT real written as text: digits, `.`, `E`, `E-` and a leading `-`.
+fn real(text: &str) -> Vec<u8> {
+    let mut nibbles = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        nibbles.push(match c {
+            '0'..='9' => c as u8 - b'0',
+            '.' => 0xa,
+            '-' => 0xe,
+            'E' if chars.peek() == Some(&'-') => {
+                chars.next();
+                0xc
+            }
+            'E' => 0xb,
+            _ => panic!("{c}"),
+        });
+    }
+    nibbles.push(0xf);
+    if nibbles.len() % 2 == 1 {
+        nibbles.push(0xf);
+    }
+    let mut out = vec![30];
+    for pair in nibbles.chunks(2) {
+        out.push(pair[0] << 4 | pair[1]);
+    }
+    out
+}
+
+/// A charstring operand, as a shortint.
+fn n(v: i16) -> Vec<u8> {
+    let mut out = vec![28];
+    out.extend_from_slice(&v.to_be_bytes());
+    out
+}
+
+/// A charstring: each word an operand (a number, `f:` before a fixed
+/// one, `0x` before a raw byte) or an operator by
+/// name.
+fn cs(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for word in text.split_whitespace() {
+        if let Ok(v) = word.parse::<i16>() {
+            out.extend(n(v));
+            continue;
+        }
+        if let Some(fixed) = word.strip_prefix("f:") {
+            let v: f64 = fixed.parse().unwrap();
+            out.push(255);
+            out.extend_from_slice(&((v * 65536.0) as i32).to_be_bytes());
+            continue;
+        }
+        if let Some(raw) = word.strip_prefix("0x") {
+            out.push(u8::from_str_radix(raw, 16).unwrap());
+            continue;
+        }
+        let op: &[u8] = match word {
+            "hstem" => &[1],
+            "vstem" => &[3],
+            "vmoveto" => &[4],
+            "rlineto" => &[5],
+            "hlineto" => &[6],
+            "vlineto" => &[7],
+            "rrcurveto" => &[8],
+            "callsubr" => &[10],
+            "return" => &[11],
+            "endchar" => &[14],
+            "hstemhm" => &[18],
+            "hintmask" => &[19],
+            "cntrmask" => &[20],
+            "rmoveto" => &[21],
+            "hmoveto" => &[22],
+            "vstemhm" => &[23],
+            "rcurveline" => &[24],
+            "rlinecurve" => &[25],
+            "vvcurveto" => &[26],
+            "hhcurveto" => &[27],
+            "callgsubr" => &[29],
+            "vhcurveto" => &[30],
+            "hvcurveto" => &[31],
+            "hflex" => &[12, 34],
+            "flex" => &[12, 35],
+            "hflex1" => &[12, 36],
+            "flex1" => &[12, 37],
+            "and" => &[12, 3],
+            "dotsection" => &[12, 0],
+            _ => panic!("{word}"),
+        };
+        out.extend_from_slice(op);
+    }
+    out
+}
+
+/// A font to build: its glyphs' charstrings, its subroutines, and
+/// CID-keyed, its Font DICTs' local subroutines, FDSelect and charset.
+/// Each Font DICT's local subroutines, each glyph's FD, and each glyph's
+/// CID but glyph 0's.
+type Cid = (Vec<Vec<Vec<u8>>>, Vec<u8>, Vec<u16>);
+
+#[derive(Default)]
+struct Font {
+    glyphs: Vec<Vec<u8>>,
+    global: Vec<Vec<u8>>,
+    local: Vec<Vec<u8>>,
+    matrix: Option<Vec<u8>>,
+    /// CID-keyed: each Font DICT's local subroutines, each glyph's FD,
+    /// and each glyph's CID (glyph 0's left out, as charsets do).
+    cid: Option<Cid>,
+    /// A charset table written as given, in place of the CIDs' format 0.
+    charset: Option<Vec<u8>>,
+    /// FDSelect as format 0, a byte a glyph, not ranges.
+    select_bytes: bool,
+    /// A `FontMatrix` every Font DICT carries.
+    fd_matrix: Option<Vec<u8>>,
+    /// A CID-keyed Top DICT naming no charset.
+    no_charset: bool,
+}
+
+impl Font {
+    /// Laid out twice: every offset a DICT holds is five bytes, so the
+    /// second pass writes the places the first found.
+    fn build(&self) -> Vec<u8> {
+        self.build_at().0
+    }
+
+    /// The font, and where its parts landed (as `layout` fills them).
+    fn build_at(&self) -> (Vec<u8>, [i32; 5]) {
+        let mut at = [0i32; 5];
+        self.layout(&mut at);
+        let out = self.layout(&mut at);
+        (out, at)
+    }
+
+    /// Writes the font with `at` as its offsets, filling `at` with where
+    /// each part landed: charstrings, private, charset, fd array, fd
+    /// select.
+    fn layout(&self, at: &mut [i32; 5]) -> Vec<u8> {
+        let mut top = Vec::new();
+        if let Some((_, _, _)) = &self.cid {
+            top.extend(int(0));
+            top.extend(int(0));
+            top.extend(int(0));
+            top.extend_from_slice(&[12, 30]);
+        }
+        if let Some(matrix) = &self.matrix {
+            top.extend_from_slice(matrix);
+            top.extend_from_slice(&[12, 7]);
+        }
+        top.extend(int(at[0]));
+        top.push(17);
+        let private = self.private(&self.local);
+        if self.cid.is_some() {
+            if !self.no_charset {
+                top.extend(int(at[2]));
+                top.push(15);
+            }
+            top.extend(int(at[3]));
+            top.extend_from_slice(&[12, 36]);
+            top.extend(int(at[4]));
+            top.extend_from_slice(&[12, 37]);
+        } else {
+            top.extend(int(dict_size(&self.local)));
+            top.extend(int(at[1]));
+            top.push(18);
+            if self.charset.is_some() {
+                top.extend(int(at[2]));
+                top.push(15);
+            }
+        }
+        let mut out = vec![1, 0, 4, 4];
+        out.extend(index(&[b"Test".to_vec()]));
+        out.extend(index(&[top]));
+        out.extend(index(&[]));
+        out.extend(index(&self.global));
+        at[0] = out.len() as i32;
+        out.extend(index(&self.glyphs));
+        match &self.cid {
+            None => {
+                at[1] = out.len() as i32;
+                out.extend(private);
+                if let Some(charset) = &self.charset {
+                    at[2] = out.len() as i32;
+                    out.extend_from_slice(charset);
+                }
+            }
+            Some((fds, select, cids)) => {
+                // Each FD's Private DICT and subroutines, then the FD
+                // array naming them.
+                let mut dicts = Vec::new();
+                for subrs in fds {
+                    let private = self.private(subrs);
+                    let place = out.len() as i32;
+                    out.extend(private.iter());
+                    let mut fd = self.fd_matrix.clone().unwrap_or_default();
+                    if self.fd_matrix.is_some() {
+                        fd.extend_from_slice(&[12, 7]);
+                    }
+                    fd.extend(int(dict_size(subrs)));
+                    fd.extend(int(place));
+                    fd.push(18);
+                    dicts.push(fd);
+                }
+                at[3] = out.len() as i32;
+                out.extend(index(&dicts));
+                at[4] = out.len() as i32;
+                if self.select_bytes {
+                    out.push(0);
+                    out.extend_from_slice(select);
+                } else {
+                    // Format 3: a range per run of one FD.
+                    let mut ranges = Vec::new();
+                    for (g, &fd) in select.iter().enumerate() {
+                        if g == 0 || select[g - 1] != fd {
+                            ranges.push((g as u16, fd));
+                        }
+                    }
+                    out.push(3);
+                    out.extend_from_slice(&(ranges.len() as u16).to_be_bytes());
+                    for (first, fd) in ranges {
+                        out.extend_from_slice(&first.to_be_bytes());
+                        out.push(fd);
+                    }
+                    out.extend_from_slice(&(select.len() as u16).to_be_bytes());
+                }
+                at[2] = out.len() as i32;
+                match &self.charset {
+                    Some(charset) => out.extend_from_slice(charset),
+                    None => {
+                        out.push(0);
+                        for cid in cids {
+                            out.extend_from_slice(&cid.to_be_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// A Private DICT whose subroutines follow it at once.
+    fn private(&self, subrs: &[Vec<u8>]) -> Vec<u8> {
+        if subrs.is_empty() {
+            return Vec::new();
+        }
+        // Subrs is relative to the Private DICT: its own six bytes on.
+        let mut out = int(6);
+        out.push(19);
+        out.extend(index(subrs));
+        out
+    }
+}
+
+/// The Private DICT's own size, its subroutines left out: `Subrs` and
+/// its operand, six bytes, where there are any.
+fn dict_size(subrs: &[Vec<u8>]) -> i32 {
+    if subrs.is_empty() {
+        0
+    } else {
+        6
+    }
+}
+
+fn font(glyphs: &[&str]) -> Font {
+    Font {
+        glyphs: glyphs.iter().map(|g| cs(g)).collect(),
+        ..Font::default()
+    }
+}
+
+fn outline(bytes: &[u8], glyph: u16) -> Result<Vec<Seg>, Error> {
+    let cff = Cff::parse(bytes)?;
+    let mut record = Record::default();
+    cff.outline(glyph, &mut record)?;
+    Ok(record.segs)
+}
+
+fn drawn(glyph: &str) -> Vec<Seg> {
+    outline(&font(&["endchar", glyph]).build(), 1).unwrap()
+}
+
+/// The pen's last place.
+fn end(segs: &[Seg]) -> (f32, f32) {
+    segs.iter()
+        .rev()
+        .find_map(|s| match *s {
+            Seg::Move(x, y) | Seg::Line(x, y) | Seg::Curve(_, _, _, _, x, y) => Some((x, y)),
+            Seg::Close => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_square_is_moved_lined_and_closed() {
+    use Seg::*;
+    assert_eq!(
+        drawn("10 20 rmoveto 100 0 rlineto 0 100 rlineto -100 0 rlineto endchar"),
+        [
+            Move(10.0, 20.0),
+            Line(110.0, 20.0),
+            Line(110.0, 120.0),
+            Line(10.0, 120.0),
+            Close
+        ]
+    );
+    // hlineto and vlineto alternate, each from its own axis.
+    assert_eq!(
+        drawn("0 0 rmoveto 100 50 -100 hlineto endchar"),
+        [
+            Move(0.0, 0.0),
+            Line(100.0, 0.0),
+            Line(100.0, 50.0),
+            Line(0.0, 50.0),
+            Close
+        ]
+    );
+    assert_eq!(
+        drawn("0 0 rmoveto 50 100 vlineto endchar"),
+        [Move(0.0, 0.0), Line(0.0, 50.0), Line(100.0, 50.0), Close]
+    );
+    // A second move closes the first contour.
+    assert_eq!(
+        drawn("10 hmoveto 5 vlineto 20 vmoveto 5 hlineto endchar"),
+        [
+            Move(10.0, 0.0),
+            Line(10.0, 5.0),
+            Close,
+            Move(10.0, 25.0),
+            Line(15.0, 25.0),
+            Close
+        ]
+    );
+}
+
+#[test]
+fn a_width_comes_off_the_first_operator_that_clears() {
+    use Seg::*;
+    let square = [Move(10.0, 20.0), Line(20.0, 20.0), Close];
+    assert_eq!(drawn("500 10 20 rmoveto 10 0 rlineto endchar"), square);
+    assert_eq!(
+        drawn("500 0 50 hstem 10 20 rmoveto 10 0 rlineto endchar"),
+        square
+    );
+    assert_eq!(drawn("500 10 hmoveto endchar"), [Move(10.0, 0.0), Close]);
+    assert_eq!(drawn("500 endchar"), []);
+    // Only the first: an odd stem list after it is malformed.
+    assert_eq!(
+        outline(
+            &font(&["endchar", "0 10 hstem 1 2 3 vstem endchar"]).build(),
+            1
+        ),
+        Err(Error::Malformed("charstring"))
+    );
+}
+
+#[test]
+fn each_curve_operator_lands_where_it_should() {
+    use Seg::*;
+    assert_eq!(
+        drawn("0 0 rmoveto 10 0 20 10 0 20 rrcurveto endchar"),
+        [
+            Move(0.0, 0.0),
+            Curve(10.0, 0.0, 30.0, 10.0, 30.0, 30.0),
+            Close
+        ]
+    );
+    // hhcurveto with a leading dy1.
+    assert_eq!(
+        drawn("0 0 rmoveto 5 10 20 10 30 hhcurveto endchar"),
+        [
+            Move(0.0, 0.0),
+            Curve(10.0, 5.0, 30.0, 15.0, 60.0, 15.0),
+            Close
+        ]
+    );
+    // vvcurveto with a leading dx1.
+    assert_eq!(
+        drawn("0 0 rmoveto 5 10 20 10 30 vvcurveto endchar"),
+        [
+            Move(0.0, 0.0),
+            Curve(5.0, 10.0, 25.0, 20.0, 25.0, 50.0),
+            Close
+        ]
+    );
+    // hvcurveto: horizontal then vertical, the last with its odd delta.
+    assert_eq!(
+        drawn("0 0 rmoveto 10 10 10 10 10 10 10 10 5 hvcurveto endchar"),
+        [
+            Move(0.0, 0.0),
+            Curve(10.0, 0.0, 20.0, 10.0, 20.0, 20.0),
+            Curve(20.0, 30.0, 30.0, 40.0, 40.0, 45.0),
+            Close
+        ]
+    );
+    assert_eq!(
+        drawn("0 0 rmoveto 10 10 10 10 vhcurveto endchar"),
+        [
+            Move(0.0, 0.0),
+            Curve(0.0, 10.0, 10.0, 20.0, 20.0, 20.0),
+            Close
+        ]
+    );
+    // rcurveline: curves then a line; rlinecurve: lines then a curve.
+    let segs = drawn("0 0 rmoveto 1 1 1 1 1 1 5 0 rcurveline endchar");
+    assert_eq!(segs[2], Line(8.0, 3.0));
+    let segs = drawn("0 0 rmoveto 5 0 0 5 1 1 1 1 1 1 rlinecurve endchar");
+    assert_eq!(segs[3], Curve(6.0, 6.0, 7.0, 7.0, 8.0, 8.0));
+    // A fixed-point operand.
+    assert_eq!(
+        drawn("f:0.5 f:1.25 rmoveto endchar"),
+        [Move(0.5, 1.25), Close]
+    );
+}
+
+#[test]
+fn flex_draws_its_two_curves() {
+    assert_eq!(
+        end(&drawn(
+            "0 0 rmoveto 10 0 10 0 10 0 10 0 10 0 10 0 50 flex endchar"
+        )),
+        (60.0, 0.0)
+    );
+    // hflex returns to its starting height.
+    let segs = drawn("0 0 rmoveto 10 10 5 10 10 10 10 hflex endchar");
+    assert_eq!(end(&segs), (60.0, 0.0));
+    assert_eq!(segs.len(), 4);
+    // hflex1 too, whatever its two dy.
+    assert_eq!(
+        end(&drawn("0 0 rmoveto 10 3 10 4 10 10 10 5 10 hflex1 endchar")),
+        (60.0, 0.0)
+    );
+    // flex1 whose run is wider than tall: its last is a dx, the y back.
+    assert_eq!(
+        end(&drawn(
+            "0 0 rmoveto 10 1 10 1 10 1 10 1 10 1 7 flex1 endchar"
+        )),
+        (57.0, 0.0)
+    );
+    // Taller: its last is a dy, the x back.
+    assert_eq!(
+        end(&drawn(
+            "0 0 rmoveto 1 10 1 10 1 10 1 10 1 10 7 flex1 endchar"
+        )),
+        (0.0, 57.0)
+    );
+}
+
+#[test]
+fn a_hint_mask_skips_its_bytes() {
+    use Seg::*;
+    // Three stems: one mask byte, here 0x0e, endchar's own code, which
+    // read as an operator would end the glyph.
+    assert_eq!(
+        drawn("0 10 20 30 hstemhm 0 10 hintmask 0x0e 5 5 rmoveto 5 hlineto endchar"),
+        [Move(5.0, 5.0), Line(10.0, 5.0), Close]
+    );
+    // Nine stems: two bytes.
+    assert_eq!(
+        drawn(
+            "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 hstem 0 1 hintmask 0x0e 0x0e \
+             5 hmoveto endchar"
+        ),
+        [Move(5.0, 0.0), Close]
+    );
+}
+
+#[test]
+fn subroutines_are_called_by_their_bias() {
+    use Seg::*;
+    let mut f = font(&[
+        "endchar",
+        "0 0 rmoveto -107 callsubr -107 callgsubr endchar",
+    ]);
+    f.local = vec![cs("10 0 rlineto return")];
+    f.global = vec![cs("0 10 rlineto return")];
+    assert_eq!(
+        outline(&f.build(), 1).unwrap(),
+        [Move(0.0, 0.0), Line(10.0, 0.0), Line(10.0, 10.0), Close]
+    );
+    // A subroutine may end the glyph.
+    let mut f = font(&["endchar", "0 0 rmoveto -107 callsubr 99 99 rlineto endchar"]);
+    f.local = vec![cs("10 0 rlineto endchar")];
+    assert_eq!(
+        outline(&f.build(), 1).unwrap(),
+        [Move(0.0, 0.0), Line(10.0, 0.0), Close]
+    );
+    // One not there.
+    let mut f = font(&["endchar", "0 0 rmoveto -106 callsubr endchar"]);
+    f.local = vec![cs("return")];
+    assert_eq!(outline(&f.build(), 1), Err(Error::Missing("subroutine")));
+}
+
+#[test]
+fn calls_are_bounded_in_depth_and_in_work() {
+    // Calling itself.
+    let mut f = font(&["endchar", "-107 callsubr endchar"]);
+    f.local = vec![cs("-107 callsubr return")];
+    assert_eq!(
+        outline(&f.build(), 1),
+        Err(Error::Limit("subroutine depth"))
+    );
+    // Each of nine calling the next twenty times: 20⁹ calls, past the
+    // operations allowed long before.
+    let mut local = Vec::new();
+    for i in 0..9i16 {
+        let call = format!("{} callsubr ", i + 1 - 107);
+        local.push(cs(&format!("{}return", call.repeat(20))));
+    }
+    local.push(cs("return"));
+    let mut f = font(&["endchar", "-107 callsubr endchar"]);
+    f.local = local;
+    assert_eq!(
+        outline(&f.build(), 1),
+        Err(Error::Limit("charstring operations"))
+    );
+    // Forty-nine operands.
+    let many = "1 ".repeat(49) + "rlineto endchar";
+    assert_eq!(
+        outline(&font(&["endchar", &many]).build(), 1),
+        Err(Error::Limit("charstring stack"))
+    );
+}
+
+#[test]
+fn a_cid_keyed_font_draws_each_glyph_under_its_font_dict() {
+    use Seg::*;
+    let f = Font {
+        glyphs: vec![
+            cs("endchar"),
+            cs("0 0 rmoveto -107 callsubr endchar"),
+            cs("0 0 rmoveto -107 callsubr endchar"),
+        ],
+        cid: Some((
+            vec![
+                vec![cs("10 0 rlineto return")],
+                vec![cs("0 20 rlineto return")],
+            ],
+            vec![0, 0, 1],
+            vec![500, 7],
+        )),
+        ..Font::default()
+    };
+    let bytes = f.build();
+    let cff = Cff::parse(&bytes).unwrap();
+    assert!(cff.is_cid());
+    assert_eq!(
+        outline(&bytes, 1).unwrap(),
+        [Move(0.0, 0.0), Line(10.0, 0.0), Close]
+    );
+    assert_eq!(
+        outline(&bytes, 2).unwrap(),
+        [Move(0.0, 0.0), Line(0.0, 20.0), Close]
+    );
+    // Its charset maps CIDs to glyphs, whichever order they are in.
+    assert_eq!(cff.charset_entry(1), Some(500));
+    assert_eq!(cff.glyph_for_cid(500), Some(1));
+    assert_eq!(cff.glyph_for_cid(7), Some(2));
+    assert_eq!(cff.glyph_for_cid(0), Some(0));
+    assert_eq!(cff.glyph_for_cid(8), None);
+}
+
+#[test]
+fn a_name_keyed_font_has_its_matrix_and_no_cids() {
+    let mut f = font(&["endchar"]);
+    f.matrix = Some(
+        [
+            real("0.0005"),
+            real("0"),
+            real("0"),
+            real("5E-4"),
+            real("-1.5"),
+            real("0"),
+        ]
+        .concat(),
+    );
+    let bytes = f.build();
+    let cff = Cff::parse(&bytes).unwrap();
+    assert!(!cff.is_cid());
+    assert_eq!(cff.glyph_count(), 1);
+    let m = cff.font_matrix();
+    assert!(
+        (m[0] - 0.0005).abs() < 1e-12 && (m[3] - 0.0005).abs() < 1e-12,
+        "{m:?}"
+    );
+    assert_eq!(m[4], -1.5);
+    assert_eq!(cff.glyph_for_cid(0), None);
+    // ISOAdobe: each glyph its own SID.
+    assert_eq!(cff.charset_entry(0), Some(0));
+    // By default a thousand units to the em.
+    let cff_bytes = font(&["endchar"]).build();
+    assert_eq!(
+        Cff::parse(&cff_bytes).unwrap().font_matrix(),
+        [0.001, 0.0, 0.0, 0.001, 0.0, 0.0]
+    );
+}
+
+#[test]
+fn what_does_not_read_is_refused_by_name() {
+    let good = font(&["endchar"]).build();
+    assert_eq!(
+        Cff::parse(&good[..2]).err(),
+        Some(Error::Truncated("header"))
+    );
+    let mut two = good.clone();
+    two[0] = 2;
+    assert_eq!(
+        Cff::parse(&two).err(),
+        Some(Error::Unsupported("cff version"))
+    );
+    assert_eq!(
+        outline(
+            &font(&["endchar", "0 0 rmoveto 1 2 3 4 endchar"]).build(),
+            1
+        ),
+        Err(Error::Unsupported("seac"))
+    );
+    assert_eq!(
+        outline(&font(&["endchar", "0 0 rmoveto"]).build(), 1),
+        Err(Error::Malformed("charstring end"))
+    );
+    assert_eq!(
+        outline(&font(&["endchar", "1 2 3 and endchar"]).build(), 1),
+        Err(Error::Unsupported("charstring operator"))
+    );
+    assert_eq!(outline(&good, 1), Err(Error::Missing("glyph")));
+    // A sink that refuses.
+    let bytes = font(&["endchar", "0 0 rmoveto 1 0 rlineto endchar"]).build();
+    let cff = Cff::parse(&bytes).unwrap();
+    let mut full = Record {
+        room: Some(1),
+        ..Record::default()
+    };
+    assert_eq!(cff.outline(1, &mut full), Err(Error::Refused("outline")));
+}
+
+#[test]
+fn mutations_read_or_refuse_without_a_panic() {
+    let mut f = font(&[
+        "endchar",
+        "0 0 rmoveto -107 callsubr 10 10 10 10 hvcurveto 0 1 2 3 hstemhm hintmask 0x80 endchar",
+    ]);
+    f.local = vec![cs("10 0 rlineto return")];
+    f.global = vec![cs("0 10 rlineto return")];
+    let good = f.build();
+    let mut seed = 0x2545_f491_u32;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    for _ in 0..2000 {
+        let mut bytes = good.clone();
+        for _ in 0..1 + next() % 4 {
+            let at = next() as usize % bytes.len();
+            bytes[at] = next() as u8;
+        }
+        if let Ok(cff) = Cff::parse(&bytes) {
+            for glyph in 0..cff.glyph_count() {
+                let _ = cff.outline(glyph, &mut Record::default());
+                let _ = cff.glyph_for_cid(glyph);
+            }
+        }
+    }
+}
+
+/// A CID-keyed font of glyph 0 and four more, each drawing a line, its
+/// charset `charset`.
+fn ranged(charset: Vec<u8>) -> Font {
+    Font {
+        glyphs: [
+            vec![cs("endchar")],
+            vec![cs("0 0 rmoveto 1 hlineto endchar"); 4],
+        ]
+        .concat(),
+        cid: Some((vec![vec![]], vec![0; 5], vec![])),
+        charset: Some(charset),
+        ..Font::default()
+    }
+}
+
+#[test]
+fn ranged_charsets_map_cids_in_one_walk() {
+    // Glyphs 1 and 2 are CIDs 100 and 101; 3 and 4, 300 and 301.
+    let format1 = vec![1, 0, 100, 1, 1, 44, 1];
+    let format2 = vec![2, 0, 100, 0, 1, 1, 44, 0, 1];
+    for charset in [format1, format2] {
+        let bytes = ranged(charset).build();
+        let cff = Cff::parse(&bytes).unwrap();
+        assert_eq!(cff.charset_entry(1), Some(100));
+        assert_eq!(cff.charset_entry(3), Some(300));
+        assert_eq!(cff.charset_entry(4), Some(301));
+        assert_eq!(cff.glyph_for_cid(101), Some(2));
+        assert_eq!(cff.glyph_for_cid(301), Some(4));
+        // Neither its own glyph nor in a range.
+        assert_eq!(cff.glyph_for_cid(2), None);
+        assert_eq!(cff.glyph_for_cid(102), None);
+        assert_eq!(cff.glyph_for_cid(302), None);
+    }
+    // A range running past the glyphs names none past them.
+    let bytes = ranged(vec![2, 0, 100, 0, 9]).build();
+    let cff = Cff::parse(&bytes).unwrap();
+    assert_eq!(cff.glyph_for_cid(103), Some(4));
+    assert_eq!(cff.glyph_for_cid(104), None);
+}
+
+#[test]
+fn a_name_keyed_font_may_carry_its_own_charset() {
+    let mut f = font(&["endchar", "endchar", "endchar"]);
+    f.charset = Some(vec![0, 0, 5, 0, 9]);
+    let bytes = f.build();
+    let cff = Cff::parse(&bytes).unwrap();
+    assert_eq!(cff.charset_entry(1), Some(5));
+    assert_eq!(cff.charset_entry(2), Some(9));
+    assert_eq!(cff.charset_entry(3), None);
+    assert_eq!(cff.glyph_for_cid(5), None, "not CID-keyed");
+}
+
+#[test]
+fn a_font_dicts_matrix_is_its_glyphs() {
+    use Seg::*;
+    let thousandth = [
+        real("0.001"),
+        real("0"),
+        real("0"),
+        real("0.001"),
+        real("0"),
+        real("0"),
+    ]
+    .concat();
+    let identity = [int(1), int(0), int(0), int(1), int(0), int(0)].concat();
+    let mut f = Font {
+        glyphs: vec![
+            cs("endchar"),
+            cs("0 0 rmoveto -107 callsubr endchar"),
+            cs("0 0 rmoveto -107 callsubr endchar"),
+        ],
+        cid: Some((
+            vec![
+                vec![cs("10 0 rlineto return")],
+                vec![cs("0 20 rlineto return")],
+            ],
+            vec![0, 0, 1],
+            vec![1, 2],
+        )),
+        select_bytes: true,
+        fd_matrix: Some(thousandth),
+        ..Font::default()
+    };
+    let near = |m: [f64; 6], s: f64| {
+        (m[0] - s).abs() < 1e-12 && (m[3] - s).abs() < 1e-12 && m[1] == 0.0 && m[2] == 0.0
+    };
+    // The Font DICT's alone, the Top DICT giving none.
+    let bytes = f.build();
+    let cff = Cff::parse(&bytes).unwrap();
+    assert!(near(cff.glyph_matrix(1).unwrap(), 0.001));
+    // Then the Top DICT's identity: the same.
+    f.matrix = Some(identity);
+    let bytes = f.build();
+    let cff = Cff::parse(&bytes).unwrap();
+    assert!(near(cff.glyph_matrix(2).unwrap(), 0.001));
+    assert_eq!(cff.font_matrix(), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    // Each glyph under its Font DICT, chosen a byte a glyph (format 0).
+    assert_eq!(
+        outline(&bytes, 2).unwrap(),
+        [Move(0.0, 0.0), Line(0.0, 20.0), Close]
+    );
+    // A name-keyed font's glyphs are drawn by its one matrix.
+    let bytes = font(&["endchar"]).build();
+    let cff = Cff::parse(&bytes).unwrap();
+    assert_eq!(cff.glyph_matrix(0).unwrap(), cff.font_matrix());
+}
+
+#[test]
+fn dotsection_is_read_as_nothing() {
+    use Seg::*;
+    assert_eq!(
+        drawn("0 0 rmoveto dotsection 5 hlineto dotsection endchar"),
+        [Move(0.0, 0.0), Line(5.0, 0.0), Close]
+    );
+}
+
+#[test]
+fn reals_and_offsets_that_do_not_hold_are_refused() {
+    // A second point, and a minus after an exponent.
+    for bad in [vec![30, 0x1a, 0xa2, 0xff], vec![30, 0x1b, 0xe2, 0xff]] {
+        let mut f = font(&["endchar"]);
+        f.matrix = Some([bad.clone(), int(0), int(0), int(1), int(0), int(0)].concat());
+        assert_eq!(
+            Cff::parse(&f.build()).err(),
+            Some(Error::Malformed("top dict"))
+        );
+    }
+    // Leading zeros hold no digits.
+    let mut f = font(&["endchar"]);
+    f.matrix = Some(
+        [
+            real("0.000000000000000000012"),
+            int(0),
+            int(0),
+            int(1),
+            int(0),
+            int(0),
+        ]
+        .concat(),
+    );
+    let m = Cff::parse(&f.build()).unwrap().font_matrix();
+    assert!((m[0] - 1.2e-20).abs() < 1e-33, "{}", m[0]);
+    // CharStrings offsets out of order: each glyph reads as none.
+    let (mut bytes, at) = font(&["endchar", "endchar"]).build_at();
+    let offsets = at[0] as usize + 3;
+    bytes[offsets + 4..offsets + 8].copy_from_slice(&9u32.to_be_bytes());
+    let cff = Cff::parse(&bytes).unwrap();
+    assert_eq!(
+        cff.outline(1, &mut Record::default()),
+        Err(Error::Missing("glyph"))
+    );
+    // A last offset of none ends the INDEX before its data.
+    let (mut bytes, at) = font(&["endchar", "endchar"]).build_at();
+    let offsets = at[0] as usize + 3;
+    bytes[offsets + 8..offsets + 12].copy_from_slice(&0u32.to_be_bytes());
+    assert_eq!(
+        Cff::parse(&bytes).err(),
+        Some(Error::Truncated("charstrings"))
+    );
+}
+
+#[test]
+fn cid_keyed_mutations_read_or_refuse_without_a_panic() {
+    let mut f = ranged(vec![2, 0, 100, 0, 1, 1, 44, 0, 1]);
+    f.cid = Some((
+        vec![
+            vec![cs("1 0 rlineto return")],
+            vec![cs("0 1 rlineto return")],
+        ],
+        vec![0, 0, 1, 1, 0],
+        vec![],
+    ));
+    f.select_bytes = true;
+    let good = f.build();
+    let mut seed = 0x9e37_79b9_u32;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    for _ in 0..2000 {
+        let mut bytes = good.clone();
+        for _ in 0..1 + next() % 4 {
+            let at = next() as usize % bytes.len();
+            bytes[at] = next() as u8;
+        }
+        if let Ok(cff) = Cff::parse(&bytes) {
+            for glyph in 0..cff.glyph_count() {
+                let _ = cff.outline(glyph, &mut Record::default());
+                let _ = cff.glyph_matrix(glyph);
+            }
+            for cid in [0, 100, 101, 300, 301, 9999] {
+                let _ = cff.glyph_for_cid(cid);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cid_keyed_font_naming_no_charset_keeps_cids_at_their_glyphs() {
+    let mut f = ranged(Vec::new());
+    f.charset = None;
+    f.no_charset = true;
+    let bytes = f.build();
+    let cff = Cff::parse(&bytes).unwrap();
+    assert_eq!(cff.charset_entry(3), Some(3));
+    assert_eq!(cff.glyph_for_cid(4), Some(4));
+    assert_eq!(cff.glyph_for_cid(5), None);
+    // And a glyph past the font has no matrix.
+    assert_eq!(cff.glyph_matrix(5), Err(Error::Missing("glyph")));
+    assert!(cff.glyph_matrix(4).is_ok());
+}
+
+#[test]
+fn masks_and_biases_past_the_first() {
+    use Seg::*;
+    // A mask first: its operands a width and one implied vstem, so one
+    // mask byte; a counter mask likewise.
+    assert_eq!(
+        drawn("500 0 10 hintmask 0x0e 5 hmoveto endchar"),
+        [Move(5.0, 0.0), Close]
+    );
+    assert_eq!(
+        drawn("0 10 hstem cntrmask 0x0e 5 hmoveto endchar"),
+        [Move(5.0, 0.0), Close]
+    );
+    // From 1240 subroutines the bias is 1131.
+    let mut f = font(&["endchar", "0 0 rmoveto -1131 callsubr 1 callsubr endchar"]);
+    f.local = vec![cs("return"); 1240];
+    f.local[0] = cs("10 0 rlineto return");
+    f.local[1132] = cs("0 10 rlineto return");
+    assert_eq!(
+        outline(&f.build(), 1).unwrap(),
+        [Move(0.0, 0.0), Line(10.0, 0.0), Line(10.0, 10.0), Close]
+    );
+}

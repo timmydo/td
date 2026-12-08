@@ -2,11 +2,11 @@
 
 td's reader of font programs: a bounded, `no_std` library over td-std
 that takes a font's bytes and gives its metrics, its character maps and
-its glyphs' outlines. It opens no file and reads no environment, clock
-or descriptor: a consumer hands over the bytes. It is shared, so one
-reader serves every consumer: td-ui's faces, the compositor's chrome
-text, the recipe evaluator's screen oracles, and td-pdf (td-pdf/DESIGN.md
-§8.2).
+its glyphs' outlines, TrueType's and CFF's. It opens no file and reads
+no environment, clock or descriptor: a consumer hands over the bytes.
+It is shared, so one reader serves every consumer: td-ui's faces, the
+compositor's chrome text, the recipe evaluator's screen oracles, and
+td-pdf (td-pdf/DESIGN.md §8.2).
 
 ## 1. The sfnt reader
 
@@ -114,6 +114,60 @@ the table directory's, are the allocation debt
 keeps `sfnt.rs` naming nothing but `td_std`, so every mounter (§2)
 compiles it as before.
 
+### CFF programs
+
+`cff::Cff::parse` reads a bare CFF program, as a PDF embeds one
+(`FontFile3` `/Type1C` or `/CIDFontType0C`, Adobe TN 5176): its header
+(major version 1), its Name, Top DICT, String and Global Subr INDEXes,
+and its first font's Top DICT, which gives its CharStrings, charset,
+`FontMatrix` and either a Private DICT and its local subroutines, or,
+CID-keyed (`ROS`), an FDArray of Font DICTs and an FDSelect of format 0
+or 3. Every INDEX's offsets are read within the bytes, its first 1 and
+its last past it; an item whose offsets run backwards reads as none. A
+DICT's operands are held to the 48 a stack takes, and its reals are
+read by nibbles without float library calls, leading zeros holding no
+digits and a minus only first. A CharstringType other than 2 is
+unsupported. Its surface: `glyph_count`; `is_cid`; `font_matrix`, the
+Top DICT's (a thousand units to the em by default); `glyph_matrix`, a
+glyph's own: a CID-keyed font's Font DICT `FontMatrix` then the Top
+DICT's, each where given, else the default; `charset_entry`, a glyph's
+SID (a name-keyed font) or CID (a CID-keyed one), by a charset of
+format 0, 1 or 2, or ISOAdobe's identity to SID 228 where the charset
+is predefined as it, none for the Expert sets, whose tables this crate
+does not carry, and in a CID-keyed font that names no charset (TN 5176
+defines none for one) each glyph its own CID, as tolerant readers
+have it; and `glyph_for_cid`, which tries the CID as its own
+glyph, then walks the charset once, an entry or range a step. Each is
+a walk per call, so a caller that asks for many keeps what it found
+rather than asking again for each glyph it shows. `glyph_matrix` of a
+glyph past the font is `Missing`.
+
+`outline(glyph, sink)` runs the glyph's Type 2 charstring (TN 5177)
+into the caller's `Sink`: a move, lines and cubic curves, and a close
+for each contour, in font units, y up, every point handed over as it
+is reached, so reading a glyph holds no storage beyond fixed stacks.
+It is not an `Outline`: TrueType's points are quadratic, and every
+consumer of `Point` reads them so. It takes every path operator, the
+four flex forms (drawn as their two curves), hints (stems counted,
+hint and counter masks skipped by their bytes), `dotsection` as the
+no-op TN 5177 makes it, and a width on the first operator that clears
+the stack; local and global subroutines by their bias, to
+`MAX_SUBR_DEPTH` (10) calls deep. It refuses by name the arithmetic
+and storage operators; `seac`, an accented glyph built of two
+(`Unsupported`), which Type1C fonts converted from Type 1 may use and
+a later increment may build; and a sink that refuses
+(`Refused("outline")`). It reads operand counts as TN 5177 states
+them, stricter than readers that take a moving operator's last two:
+an odd stem list, a move or `endchar` with operands to spare, and a
+charstring that does not reach `endchar` (an empty one among them, as
+some subsetters leave for glyphs they drop) are `Malformed`, so a
+sloppily subset glyph is refused, not guessed at. Calls nest, so a
+glyph's bytes do not bound its run: it is held to `MAX_OPERATIONS`
+(2¹⁶) operators and operands, `MAX_SEGMENTS` (8192) segments,
+`MAX_STEMS` (96) stems and `MAX_STACK` (48) operands. A glyph refused
+leaves what it had handed over to the caller to discard. `cff.rs` is
+no mounter's: only `lib.rs` names it.
+
 ## 2. How it is consumed
 
 - **td-ui** depends on td-font and re-exports the module as
@@ -159,12 +213,31 @@ standard name among the table's own strings, an own name twice), and
 `post` tables that do not hold together. `tests/storage.rs` decodes a
 glyph into storage the test supplies alike, and refuses each store in
 turn, the refusal named and the outline left empty.
+`tests/cff.rs` builds CFF programs byte by byte, name-keyed and
+CID-keyed: every line and curve operator to the points it reaches, flex
+in its four forms, a width taken off the first operator that clears
+and an odd stem list after it refused, hint masks of one and two bytes
+skipped (holding a byte that would end the glyph), `dotsection` passed
+over, local and global subroutines by their bias and one that ends the
+glyph, a call past the depth, calls fanned out past the operations, a
+stack past 48, a CID-keyed font drawing each glyph under its Font
+DICT's subroutines by FDSelect ranges and by a byte a glyph, its Font
+DICT's matrix alone and after the Top DICT's, CIDs through charsets of
+format 0, 1 and 2 (a range past the glyphs naming none past them) and
+none named (each CID its glyph), masks first carrying a width and
+counter masks, the bias from 1240 subroutines, a
+name-keyed font's own charset, a `FontMatrix` of reals, reals that do
+not hold and one of many leading zeros, CharStrings offsets backwards
+and ending before their data, each refusal by name, a sink that
+refuses, and two thousand mutated programs of each keying read or
+refused without a panic.
 
 ## 4. Roadmap (not normative)
 
 What td-pdf needs, each its own increment with its contract stated
 here when it lands (td-pdf/DESIGN.md §8.2):
 
-- CFF, alone (`FontFile3` `/Type1C`, `/CIDFontType0C`) or in an
-  OpenType program, with its charset, encoding and charstrings, its
-  subroutine depth bounded.
+- CFF: a bare program's glyphs are read (§1, "CFF programs"); its
+  charset's names through the standard strings and its own, its
+  encodings, and a CFF in an OpenType program (`OTTO`, a `CFF ` table)
+  remain.
