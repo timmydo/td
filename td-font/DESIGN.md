@@ -117,13 +117,13 @@ compiles it as before.
 ## 2. How it is consumed
 
 - **td-ui** depends on td-font and re-exports the module as
-  `td_ui::sfnt`, so its consumers and its own modules (`coverage`,
-  `face`, `face_file`) name it as before (td-ui/DESIGN.md, "Reader and
-  coverage").
-- **The compositor** mounts `src/sfnt.rs` by path, beside td-ui's
-  `coverage`, `atlas`, `face` and `face_file`, in its host build and in
-  its direct-rustc target build (td-compositor/DESIGN.md, "Chrome
-  text"); the target build already links td-std's library.
+  `td_ui::sfnt`, so its consumers, its own modules (`face`,
+  `face_file`) and td-coverage's `coverage` name it as before
+  (td-ui/DESIGN.md, "Reader and coverage").
+- **The compositor** mounts `src/sfnt.rs` by path, beside td-coverage's
+  `coverage` and td-ui's `atlas`, `face` and `face_file`, in its host
+  build and in its direct-rustc target build (td-compositor/DESIGN.md,
+  "Chrome text"); the target build already links td-std's library.
 - **td-recipe-eval** mounts it by path too, for its screen oracles; the
   control-plane workspace takes no roster crate, and names `alloc` as
   `td_std` for its mounted files, as it does for td-encoding's (and

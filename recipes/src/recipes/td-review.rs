@@ -13,6 +13,8 @@ pub fn recipe() -> Recipe {
             "td-alloc-std",
             "td-ui",
             "td-font",
+            "td-coverage",
+            "td-math",
             "td-std",
             "td-compositor",
         ])
@@ -40,6 +42,8 @@ mod tests {
                 "td-alloc-std".into(),
                 "td-ui".into(),
                 "td-font".into(),
+                "td-coverage".into(),
+                "td-math".into(),
                 "td-std".into(),
                 "td-compositor".into()
             ])

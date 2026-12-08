@@ -66,7 +66,9 @@ pub mod confirmations;
 pub mod control;
 pub mod control_socket;
 pub mod control_worker;
-pub mod coverage;
+// The rasterizer and stroker live in td-coverage, shared with the PDF
+// painter; their paths here are unchanged for every consumer.
+pub use td_coverage::{coverage, stroke};
 pub mod data;
 pub mod driven;
 pub mod editor;
@@ -115,7 +117,6 @@ pub mod rich;
 // unchanged for every consumer and every mounted module that names it.
 pub use td_font::sfnt;
 pub mod split;
-pub mod stroke;
 mod sys;
 pub mod text;
 pub mod theme;

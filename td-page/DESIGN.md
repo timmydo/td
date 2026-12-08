@@ -287,8 +287,8 @@ while it moves); each layer's 4 bytes
 a pixel of its rectangle while it is open; and a mask's byte a pixel of
 its rectangle while it is kept, with as many again while a second use
 is made. A span whose uses are all rectangles holds no mask. `MAX_EDGES` is 2¹⁶ edges a fill or stroke (2 MiB of edges), a
-caller's limit on td-ui's rasterizer (td-ui/DESIGN.md, "Reader and
-coverage"); the costliest op of the corpus below made 5118. Past it an
+caller's limit on td-coverage's rasterizer (td-coverage/DESIGN.md, §2;
+td-ui re-exports it); the costliest op of the corpus below made 5118. Past it an
 op is `Error::Edges`, which refuses the picture. The rasterizer lets
 room above td-ui's retained 16384 edges go after each cover, so what it
 holds between ops stays within that, whatever `MAX_EDGES` admits. The

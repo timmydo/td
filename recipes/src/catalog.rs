@@ -683,6 +683,7 @@ mod tests {
                 "td-charset",
                 "td-civil",
                 "td-compositor",
+                "td-coverage",
                 "td-css",
                 "td-desktop",
                 "td-desktop-peer",
@@ -1281,8 +1282,8 @@ mod named_dirs_tests {
             "the test modules' own embeds prove the spans: {in_tests}"
         );
         assert_eq!(
-            mounted, 11,
-            "the fingerprinted face, Unifont, server-account and fixture mounts"
+            mounted, 12,
+            "the fingerprinted face, its arithmetic, Unifont, server-account and fixture mounts"
         );
     }
 }

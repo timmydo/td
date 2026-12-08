@@ -1,13 +1,14 @@
 //! Strokes: the shape a pen of a width sweeps along a path, with its
 //! joins, caps and dashes, filled nonzero through `coverage`'s
-//! accumulator on cells `FINE` times finer each way. Only td-ui has this
-//! file: td-compositor and td-recipe-eval mount `coverage` alone, and
-//! reach none of it.
+//! accumulator on cells `FINE` times finer each way. Only td-coverage has
+//! this file: td-compositor and td-recipe-eval mount `coverage` alone,
+//! and reach none of it.
 
 use crate::coverage::{
     Affine, Cells, ClipRect, FillError, Flattener, Rasterizer, Region, Segment, Spans, Work,
     MAX_FINE, MAX_SPLITS, RETAINED_EDGES,
 };
+use td_std::vec::Vec;
 
 /// How a stroke turns at a vertex between two segments.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -114,7 +115,7 @@ fn right(p: P) -> P {
 /// between them, so its square stays finite; `hypot` costs a stroke of
 /// short segments several times more.
 fn norm(p: P) -> f64 {
-    dot(p, p).sqrt()
+    crate::math::sqrt(dot(p, p))
 }
 
 fn unit(p: P) -> Option<P> {
@@ -192,9 +193,10 @@ fn tangents([p0, p1, p2, p3]: [P; 4]) -> Option<(P, P)> {
 /// √(24 m) for m in pixels; rounded up to a power of two, so halving a
 /// curve halves its steps exactly and its points stay where they were.
 fn curve_steps([p0, p1, p2, p3]: [P; 4]) -> u64 {
-    let second = |p: P, q: P, r: P| (p.0 - 2.0 * q.0 + r.0).hypot(p.1 - 2.0 * q.1 + r.1);
+    let second =
+        |p: P, q: P, r: P| crate::math::hypot(p.0 - 2.0 * q.0 + r.0, p.1 - 2.0 * q.1 + r.1);
     let most = second(p0, p1, p2).max(second(p1, p2, p3)) / FINE as f64;
-    let steps = (3.0 * most / (4.0 * TOLERANCE)).sqrt().ceil();
+    let steps = crate::math::ceil(crate::math::sqrt(3.0 * most / (4.0 * TOLERANCE)));
     if steps >= (1u64 << 62) as f64 {
         return 1 << 62;
     }
@@ -229,7 +231,7 @@ impl<S: Spans> Spans for Scaled<'_, S> {
         let mut x = x;
         for chunk in alpha.chunks(buffer.len()) {
             for (out, &a) in buffer.iter_mut().zip(chunk) {
-                *out = (f32::from(a) * self.scale).round() as u8;
+                *out = crate::math::round32(f32::from(a) * self.scale) as u8;
             }
             self.out
                 .span(y, x, buffer.get(..chunk.len()).unwrap_or_default());
@@ -239,7 +241,7 @@ impl<S: Spans> Spans for Scaled<'_, S> {
     }
 
     fn solid(&mut self, y: i32, x: i32, len: u32, alpha: u8) {
-        let alpha = (f32::from(alpha) * self.scale).round() as u8;
+        let alpha = crate::math::round32(f32::from(alpha) * self.scale) as u8;
         if alpha > 0 {
             self.out.solid(y, x, len, alpha);
         }
@@ -299,14 +301,18 @@ impl Rasterizer {
             return Err(FillError::Size);
         }
         // At least the map's greatest stretch, at most √2 times it.
-        let stretch = map.a.hypot(map.b).hypot(map.c.hypot(map.d));
+        let stretch = crate::math::hypot(
+            crate::math::hypot(map.a, map.b),
+            crate::math::hypot(map.c, map.d),
+        );
         let half = stroke.width / 2.0;
         let mut dashes = Dashes::new(stroke.dashes, stroke.dash_offset);
         let mut scale = 1.0f32;
         // The map's greatest stretch itself, its larger singular value: a
         // period's length in pixels along the way it is longest.
-        let greatest =
-            ((map.a + map.d).hypot(map.c - map.b) + (map.a - map.d).hypot(map.b + map.c)) / 2.0;
+        let greatest = (crate::math::hypot(map.a + map.d, map.c - map.b)
+            + crate::math::hypot(map.a - map.d, map.b + map.c))
+            / 2.0;
         if let Some(pattern) = &dashes {
             if pattern.sum * greatest < FINEST_PERIOD {
                 scale = pattern.duty(stroke.cap, stroke.width) as f32;
@@ -323,7 +329,7 @@ impl Rasterizer {
             f: map.f * fine,
         };
         // The rasterizer's held dots, lent to the walker and given back.
-        let mut dots = std::mem::take(&mut self.dots);
+        let mut dots = core::mem::take(&mut self.dots);
         let held = &mut dots;
         let draw = |flat: &mut Flattener<'_>| {
             let pen = Pen {
@@ -347,7 +353,7 @@ impl Rasterizer {
                 pen,
                 dashes,
                 join: stroke.join,
-                margin: (stretch * half * std::f64::consts::SQRT_2 + 1.0) * fine,
+                margin: (stretch * half * core::f64::consts::SQRT_2 + 1.0) * fine,
                 index: 0,
                 left: 0.0,
                 on: true,
@@ -358,13 +364,13 @@ impl Rasterizer {
                 at: (0.0, 0.0),
                 dir: None,
                 tangent: None,
-                dots: std::mem::take(held),
+                dots: core::mem::take(held),
             };
             let draws = half > 0.0 && stretch > 0.0;
             for segment in path {
                 walker.pen.flat.charge(SEGMENT_WORK)?;
                 let points: &[(f32, f32)] = match &segment {
-                    Segment::Move(to) | Segment::Line(to) => std::slice::from_ref(to),
+                    Segment::Move(to) | Segment::Line(to) => core::slice::from_ref(to),
                     Segment::Quad(c, to) => &[*c, *to],
                     Segment::Cubic(c1, c2, to) => &[*c1, *c2, *to],
                     Segment::Close => &[],
@@ -381,7 +387,7 @@ impl Rasterizer {
                 // A path of no length: its square dots along the x axis.
                 walker.place_dots((1.0, 0.0))?;
             }
-            *held = std::mem::take(&mut walker.dots);
+            *held = core::mem::take(&mut walker.dots);
             Ok(())
         };
         let covered = if scale < 1.0 {
@@ -447,7 +453,7 @@ impl<'d> Dashes<'d> {
         if !(dashes.sum > 0.0 && dashes.sum.is_finite()) {
             return None;
         }
-        let offset = offset.rem_euclid(dashes.sum);
+        let offset = crate::math::rem_euclid(offset, dashes.sum);
         let mut reached = 0.0;
         for index in 0..count {
             reached += dashes.entry(index);
@@ -472,7 +478,7 @@ impl<'d> Dashes<'d> {
         let extra = match cap {
             Cap::Butt => 0.0,
             Cap::Square => width,
-            Cap::Round => std::f64::consts::PI * width / 4.0,
+            Cap::Round => core::f64::consts::PI * width / 4.0,
         };
         let on: f64 = (0..self.count)
             .step_by(2)
@@ -748,7 +754,7 @@ impl Pen<'_, '_> {
             )
         };
         let reach = if 1.0 + cosine > 0.0 {
-            self.half * ((1.0 - cosine) / (1.0 + cosine)).sqrt()
+            self.half * crate::math::sqrt((1.0 - cosine) / (1.0 + cosine))
         } else {
             f64::INFINITY
         };
@@ -758,7 +764,7 @@ impl Pen<'_, '_> {
         // The disc about p that holds the overlap. A closed piece's last
         // turn meets only if some other overlap lies clear of it, so no
         // point is in every one.
-        let disc = self.half * (2.0 / (1.0 + cosine)).sqrt();
+        let disc = self.half * crate::math::sqrt(2.0 / (1.0 + cosine));
         let clear = !self.closing || self.apart > disc;
         if back <= behind && back <= ahead && clear {
             let from_start = norm(sub(p, self.start));
@@ -867,7 +873,7 @@ impl Pen<'_, '_> {
         // r (1 - cos(θ/2)), as r sin²(θ/2) / (1 + cos(θ/2)), without the
         // cancellation at small θ; in fine cells, against the tolerance
         // in them.
-        let half_cosine = ((1.0 + cosine) / 2.0).sqrt();
+        let half_cosine = crate::math::sqrt((1.0 + cosine) / 2.0);
         let stray = self.stretch * self.half * dot(chord, chord) / (4.0 * (1.0 + half_cosine));
         if stray <= TOLERANCE * FINE as f64 || depth >= MAX_ARC_DEPTH {
             return self.edge(a, b);

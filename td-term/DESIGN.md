@@ -28,7 +28,8 @@ atomic replace installs the runtime terminfo entry and whose bounded read
 takes `/proc/self/status` and `/etc/passwd`, `td-pty = { path =
 "../td-pty" }`, its pseudo-terminal, and `td-ui = { path = "../td-ui"
 }`, and its lock lists exactly td-term, td-fs, td-pty, td-ui
-and td-ui's transitive td-alloc, td-font and td-std siblings. It is a
+and td-ui's transitive td-alloc, td-coverage, td-font, td-math and
+td-std siblings. It is a
 td-ui client like td-editor or td-portal's chooser: the Wayland wire codec,
 the connection and its SCM_RIGHTS transport, the object table, the seat,
 keymap compilation, key repeat, pointer decoding, the data device, and the

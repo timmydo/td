@@ -18,7 +18,7 @@ const MAIN_RS: &str = include_str!("../../../td-portal/src/main.rs");
 /// trees are staged beside td-portal so cargo compiles exactly what the crate
 /// names. td-portal's dependencies are the roster siblings `td-ui` and
 /// `td-tpm`, so its lock lists only those, td-tpm's td-fido, td-ui's
-/// td-alloc, td-font and td-std, and itself
+/// td-alloc, td-coverage, td-font, td-math and td-std, and itself
 /// (with its test-only compositor harness); the binary is linked
 /// fully static, as every td-owned program on the image, so the system tree's
 /// `/bin/td-portal` needs no loader.
@@ -42,6 +42,8 @@ pub fn recipe() -> Recipe {
             "td-alloc",
             "td-ui",
             "td-font",
+            "td-coverage",
+            "td-math",
             "td-std",
             "td-tpm",
             "td-fido",
@@ -78,6 +80,8 @@ mod tests {
                 "td-alloc".to_string(),
                 "td-ui".to_string(),
                 "td-font".to_string(),
+                "td-coverage".to_string(),
+                "td-math".to_string(),
                 "td-std".to_string(),
                 "td-tpm".to_string(),
                 "td-fido".to_string(),

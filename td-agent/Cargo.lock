@@ -44,6 +44,16 @@ name = "td-civil"
 version = "0.1.0"
 
 [[package]]
+name = "td-coverage"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-font",
+ "td-math",
+ "td-std",
+]
+
+[[package]]
 name = "td-editor"
 version = "0.1.0"
 dependencies = [
@@ -107,6 +117,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-math"
+version = "0.1.0"
+
+[[package]]
 name = "td-png"
 version = "0.1.0"
 dependencies = [
@@ -155,6 +169,7 @@ name = "td-ui"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-coverage",
  "td-font",
 ]
 

@@ -16,6 +16,7 @@
 //! reads the environment, a clock, a descriptor or the filesystem.
 
 use crate::sfnt::{Error, Outline, Point};
+use td_std::vec::Vec;
 
 /// A mask's width and height; past it the outline is refused.
 pub const MAX_MASK_AXIS: usize = 512;
@@ -37,10 +38,9 @@ pub const BAND_ROWS: usize = 16;
 pub const MAX_BAND_WIDTH: usize = 8192;
 /// A fill's or a stroke's default work: 2²⁸, sixteen times the cells of a
 /// 4096-pixel square region. A unit takes 1 to 5 ns, so an op spending it
-/// all takes at most about 1.4 s (td-ui/DESIGN.md, "Reader and
-/// coverage"). The costliest of the corpus's 2630 fills spent 11.7
-/// million at 4096 pixels and 46.5 million at 8192; of its 481 strokes,
-/// 37 and 148 million.
+/// all takes at most about 1.4 s (td-coverage/DESIGN.md, §2). The
+/// costliest of the corpus's 2630 fills spent 11.7 million at 4096 pixels
+/// and 46.5 million at 8192; of its 481 strokes, 37 and 148 million.
 pub const DEFAULT_FILL_WORK: u64 = 1 << 28;
 /// Edges one fill keeps at most: with its two band indices each is 32
 /// bytes, so 32 MiB. Past it the fill is refused. A rasterizer's caller
@@ -224,8 +224,8 @@ pub enum FillError {
     Alloc,
 }
 
-impl std::fmt::Display for FillError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for FillError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::Work => "fill work spent",
             Self::Edges => "fill edges past their bound",
@@ -235,7 +235,7 @@ impl std::fmt::Display for FillError {
     }
 }
 
-impl std::error::Error for FillError {}
+impl core::error::Error for FillError {}
 
 impl From<crate::allocation::Error> for FillError {
     fn from(_: crate::allocation::Error) -> Self {
@@ -290,7 +290,7 @@ impl Edge {
     }
 
     fn end_row(&self, rows: usize) -> usize {
-        (self.y1.ceil() as usize).min(rows)
+        (crate::math::ceil32(self.y1) as usize).min(rows)
     }
 }
 
@@ -384,9 +384,9 @@ impl Grid {
             let next = along(bottom);
             let d = dy * direction;
             let (low, high) = if x < next { (x, next) } else { (next, x) };
-            let low_floor = low.floor();
+            let low_floor = crate::math::floor32(low);
             let first = low_floor as usize;
-            let high_ceil = high.ceil();
+            let high_ceil = crate::math::ceil32(high);
             let end = high_ceil as usize;
             let reach = if end <= first + 1 {
                 // Within one cell: split by the edge's mean position.
@@ -508,7 +508,7 @@ impl Rasterizer {
     /// part's half or an exactly reserved part's room but one element, is
     /// counted once more. A glyph's grid is not counted.
     pub fn scratch_bound(&self, width: usize) -> usize {
-        use std::mem::size_of;
+        use core::mem::size_of;
         let width = width.min(MAX_BAND_WIDTH);
         let limit = self.edge_limit;
         let edges = limit.max(4).next_power_of_two();
@@ -548,7 +548,7 @@ impl Rasterizer {
     /// The bytes of scratch held between covers: the accumulator and,
     /// after a fill, room for at most `RETAINED_EDGES` edges.
     pub fn held_bytes(&self) -> usize {
-        use std::mem::size_of;
+        use core::mem::size_of;
         let Bands {
             starts,
             order,
@@ -597,7 +597,8 @@ impl Rasterizer {
             mask.clear();
             return Ok(());
         };
-        let (left, bottom, right, top) = (left.floor(), bottom.floor(), right.ceil(), top.ceil());
+        let (floor, ceil) = (crate::math::floor32, crate::math::ceil32);
+        let (left, bottom, right, top) = (floor(left), floor(bottom), ceil(right), ceil(top));
         let axis = MAX_MASK_AXIS as f32;
         if right - left > axis || top - bottom > axis || left.abs() > 1e6 || top.abs() > 1e6 {
             return Err(Error::Limit("coverage"));
@@ -788,11 +789,11 @@ impl Rasterizer {
         let covered = self.cover_region(admission, map, cells, region, clip, work, out, draw);
         let Bands { order, active, .. } = &mut self.bands;
         if self.edges.capacity() > RETAINED_EDGES {
-            std::mem::take(&mut self.edges);
+            core::mem::take(&mut self.edges);
         }
         for indices in [order, active] {
             if indices.capacity() > RETAINED_EDGES {
-                std::mem::take(indices);
+                core::mem::take(indices);
             }
         }
         covered
@@ -850,7 +851,7 @@ impl Rasterizer {
             work,
             origin,
             size,
-            diagonal: (columns as f64).hypot(rows as f64),
+            diagonal: crate::math::hypot(columns as f64, rows as f64),
             bounds,
             project,
             side: &mut self.side,
@@ -866,7 +867,7 @@ impl Rasterizer {
                 let Some(touched) = grid.touched.get_mut(band_row) else {
                     break;
                 };
-                let (low, high) = std::mem::replace(touched, UNTOUCHED);
+                let (low, high) = core::mem::replace(touched, UNTOUCHED);
                 // A rise beside a row untouched is left: the side is
                 // cleared before each cover.
                 if low > high {
@@ -1004,7 +1005,7 @@ impl Rasterizer {
             work,
             origin,
             size,
-            diagonal: (wide as f64).hypot(tall as f64),
+            diagonal: crate::math::hypot(wide as f64, tall as f64),
             bounds,
             project,
             side: &mut self.side,
@@ -1029,7 +1030,7 @@ impl Rasterizer {
                         let Some(touched) = grid.touched.get_mut(band_row) else {
                             break;
                         };
-                        let range = std::mem::replace(touched, UNTOUCHED);
+                        let range = core::mem::replace(touched, UNTOUCHED);
                         let row = band_top + band_row;
                         *line = (range, cut.beside(side, row), cut.row(row), 0.0);
                         let (low, high) = range;
@@ -1173,7 +1174,7 @@ impl Rasterizer {
                     let Some(touched) = grid.touched.get_mut(band_row) else {
                         break;
                     };
-                    let (low, high) = std::mem::replace(touched, UNTOUCHED);
+                    let (low, high) = core::mem::replace(touched, UNTOUCHED);
                     if low > high {
                         continue;
                     }
@@ -1309,8 +1310,9 @@ impl Rasterizer {
     fn curve(&mut self, from: (f32, f32), control: (f32, f32), to: (f32, f32)) {
         let dx = from.0 - 2.0 * control.0 + to.0;
         let dy = from.1 - 2.0 * control.1 + to.1;
-        let difference = (dx * dx + dy * dy).sqrt();
-        let steps = ((8.0 * difference).sqrt().ceil() as usize).clamp(1, MAX_CURVE_SEGMENTS);
+        let difference = crate::math::sqrt32(dx * dx + dy * dy);
+        let steps = (crate::math::ceil32(crate::math::sqrt32(8.0 * difference)) as usize)
+            .clamp(1, MAX_CURVE_SEGMENTS);
         let mut pen = from;
         for step in 1..=steps {
             let t = step as f32 / steps as f32;
@@ -1554,7 +1556,7 @@ impl Flattener<'_> {
         } else {
             (-1.0, to, from)
         };
-        for row in low as usize..high.ceil() as usize {
+        for row in low as usize..crate::math::ceil32(high) as usize {
             let part = high.min((row + 1) as f32) - low.max(row as f32);
             if let Some(rise) = self.side.get_mut(row) {
                 *rise += sign * part;
@@ -1623,10 +1625,10 @@ impl Flattener<'_> {
 /// at n = √(24 m), here of device points.
 pub(crate) fn cubic_steps([p0, p1, p2, p3]: [(f64, f64); 4]) -> usize {
     let second = |p: (f64, f64), q: (f64, f64), r: (f64, f64)| {
-        (p.0 - 2.0 * q.0 + r.0).hypot(p.1 - 2.0 * q.1 + r.1)
+        crate::math::hypot(p.0 - 2.0 * q.0 + r.0, p.1 - 2.0 * q.1 + r.1)
     };
     let most = second(p0, p1, p2).max(second(p1, p2, p3));
-    ((24.0 * most).sqrt().ceil() as usize).clamp(1, MAX_PIECE_SEGMENTS)
+    (crate::math::ceil(crate::math::sqrt(24.0 * most)) as usize).clamp(1, MAX_PIECE_SEGMENTS)
 }
 
 /// Whether a placed point is within `MAX_POINT` on both axes; NaN is not.
@@ -1693,8 +1695,8 @@ impl Cut {
         project: bool,
         columns: usize,
     ) -> Self {
-        let reach = (right.ceil() as usize).clamp(1, columns.max(1));
-        let fraction = right - right.floor();
+        let reach = (crate::math::ceil(right) as usize).clamp(1, columns.max(1));
+        let fraction = right - crate::math::floor(right);
         Self {
             left: left as f32,
             top: top as f32,
@@ -1728,7 +1730,7 @@ impl Cut {
     /// Row `row`'s rise beside the side, taken: none without one.
     fn beside(&self, side: &mut [f32], row: usize) -> f32 {
         match self.side {
-            Some(_) => side.get_mut(row).map_or(0.0, std::mem::take),
+            Some(_) => side.get_mut(row).map_or(0.0, core::mem::take),
             None => 0.0,
         }
     }
@@ -1784,7 +1786,7 @@ fn fold_fine_within(sum: f32, share: f32) -> f32 {
 
 /// Coverage 0 to 1 as a byte, rounded.
 fn to_byte(coverage: f32) -> u8 {
-    (coverage.clamp(0.0, 1.0) * 255.0).round() as u8
+    crate::math::round32(coverage.clamp(0.0, 1.0) * 255.0) as u8
 }
 
 /// A cell's coverage from its winding sum, as a byte.

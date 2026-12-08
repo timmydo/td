@@ -13,7 +13,10 @@ mod app_policy;
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-ui/src/atlas.rs")]
 mod atlas;
 #[allow(dead_code, reason = "shared td-ui outline face")]
-#[cfg_attr(not(feature = "target-recipe"), path = "../../td-ui/src/coverage.rs")]
+#[cfg_attr(
+    not(feature = "target-recipe"),
+    path = "../../td-coverage/src/coverage.rs"
+)]
 mod coverage;
 #[allow(dead_code, reason = "shared td-ui outline face")]
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-ui/src/face.rs")]
@@ -21,6 +24,13 @@ mod face;
 #[allow(dead_code, reason = "shared td-ui outline face")]
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-ui/src/face_file.rs")]
 mod face_file;
+// What `coverage` rounds and roots through, by std's methods.
+#[allow(dead_code, reason = "shared td-coverage arithmetic")]
+#[cfg_attr(
+    not(feature = "target-recipe"),
+    path = "../../td-coverage/src/std_math.rs"
+)]
+mod math;
 #[allow(dead_code, reason = "shared td-ui outline face")]
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-font/src/sfnt.rs")]
 mod sfnt;
@@ -1275,6 +1285,7 @@ mod confinement {
         "face.rs",
         "face_file.rs",
         "gzip.rs",
+        "math.rs",
         "png_encode.rs",
         "scm.rs",
         "secret_memory.rs",
@@ -1301,7 +1312,11 @@ mod confinement {
         ("configure.rs", include_str!("configure.rs")),
         ("conn.rs", include_str!("conn.rs")),
         ("control.rs", include_str!("control.rs")),
-        ("coverage.rs", include_str!("../../td-ui/src/coverage.rs")),
+        (
+            "coverage.rs",
+            include_str!("../../td-coverage/src/coverage.rs"),
+        ),
+        ("math.rs", include_str!("../../td-coverage/src/std_math.rs")),
         ("crc32.rs", include_str!("../../engine/src/crc32.rs")),
         ("deflate.rs", include_str!("../../td-util/src/deflate.rs")),
         ("desktop.rs", include_str!("desktop.rs")),

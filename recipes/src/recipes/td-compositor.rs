@@ -55,7 +55,10 @@ const MODULES: &[(&str, &str)] = &[
         "control",
         include_str!("../../../td-compositor/src/control.rs"),
     ),
-    ("coverage", include_str!("../../../td-ui/src/coverage.rs")),
+    (
+        "coverage",
+        include_str!("../../../td-coverage/src/coverage.rs"),
+    ),
     ("crc32", include_str!("../../../engine/src/crc32.rs")),
     ("deflate", include_str!("../../../td-util/src/deflate.rs")),
     (
@@ -110,6 +113,7 @@ const MODULES: &[(&str, &str)] = &[
         "layout",
         include_str!("../../../td-compositor/src/layout.rs"),
     ),
+    ("math", include_str!("../../../td-coverage/src/std_math.rs")),
     (
         "output",
         include_str!("../../../td-compositor/src/output.rs"),
@@ -264,7 +268,7 @@ const PULSE: &[(&str, &str)] = &[
 ];
 
 /// td-std, the heap facade the mounted DEFLATE and PNG encoders, td-font's
-/// sfnt reader (and,
+/// sfnt reader, td-coverage's rasterizer (and,
 /// in the session tests, td-inflate's gzip.rs) name their types through:
 /// compiled to an rlib both builds link, as td-pulse's is.
 const STD: &[(&str, &str)] = &[(
@@ -650,7 +654,8 @@ mod tests {
             .any(|pair| pair == ["-o", "{root}/session-tests"]));
     }
 
-    /// The mounted encoders, td-font's sfnt.rs, and gzip.rs in the session
+    /// The mounted encoders, td-font's sfnt.rs, td-coverage's coverage.rs,
+    /// and gzip.rs in the session
     /// tests, name
     /// td-std: both builds link its rlib, and what is staged is td-std's
     /// file.

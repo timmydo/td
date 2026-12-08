@@ -23,6 +23,8 @@ pub fn recipe() -> Recipe {
             "td-alloc",
             "td-ui",
             "td-font",
+            "td-coverage",
+            "td-math",
             "td-compositor",
         ])
         .build_root()
@@ -57,6 +59,8 @@ mod tests {
                 "td-alloc".into(),
                 "td-ui".into(),
                 "td-font".into(),
+                "td-coverage".into(),
+                "td-math".into(),
                 "td-compositor".into(),
             ])
         );
@@ -85,12 +89,14 @@ mod tests {
             [
                 "td-alloc",
                 "td-civil",
+                "td-coverage",
                 "td-fetch-client",
                 "td-font",
                 "td-fs",
                 "td-html",
                 "td-json",
                 "td-kv",
+                "td-math",
                 "td-news",
                 "td-std",
                 "td-toml",

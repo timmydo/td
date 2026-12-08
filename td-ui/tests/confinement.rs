@@ -30,7 +30,6 @@ const PURE: &[&str] = &[
     "clipboard_text.rs",
     "confirmations.rs",
     "control.rs",
-    "coverage.rs",
     "data.rs",
     "driven.rs",
     "editor.rs",
@@ -65,7 +64,6 @@ const PURE: &[&str] = &[
     "repeat.rs",
     "rich.rs",
     "split.rs",
-    "stroke.rs",
     "text.rs",
     "theme.rs",
     "tree_table.rs",
@@ -877,7 +875,8 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
 }
 
 #[test]
-fn the_crate_depends_only_on_allocation_helpers_and_the_font_reader_and_declares_its_gate() {
+fn the_crate_depends_only_on_allocation_helpers_coverage_and_the_font_reader_and_declares_its_gate()
+{
     let manifest =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
     let code: String = manifest
@@ -892,6 +891,10 @@ fn the_crate_depends_only_on_allocation_helpers_and_the_font_reader_and_declares
     assert!(
         code.contains("td-font = { path = \"../td-font\" }"),
         "the toolkit reads fonts through the shared reader"
+    );
+    assert!(
+        code.contains("td-coverage = { path = \"../td-coverage\" }"),
+        "the toolkit covers glyphs and paths through the shared rasterizer"
     );
     assert!(code.contains("[workspace]"), "own workspace root");
     assert!(code.contains("[package.metadata.td-gate]"));
@@ -916,8 +919,8 @@ fn the_crate_depends_only_on_allocation_helpers_and_the_font_reader_and_declares
         lock.lines()
             .filter(|line| line.trim() == "[[package]]")
             .count(),
-        4,
-        "the toolkit lock lists itself, td-alloc, td-font and td-std"
+        6,
+        "the toolkit lock lists itself, td-alloc, td-coverage, td-font, td-math, td-std"
     );
     assert!(!lock.contains("source ="));
 }

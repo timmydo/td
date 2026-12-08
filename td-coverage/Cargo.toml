@@ -1,0 +1,34 @@
+[package]
+name = "td-coverage"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Antialiased coverage and strokes: paths and glyph outlines into area coverage, bounded and no_std"
+
+[workspace]
+
+[[example]]
+name = "no_std"
+path = "examples/no_std.rs"
+crate-type = ["rlib"]
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+
+[dependencies]
+td-alloc = { path = "../td-alloc" }
+td-font = { path = "../td-font" }
+td-math = { path = "../td-math" }
+td-std = { path = "../td-std" }

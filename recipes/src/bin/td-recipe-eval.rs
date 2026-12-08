@@ -94,8 +94,9 @@ use td_recipe::catalog;
 // checks/provisioned_account.rs mounts td-encoding, which names its heap
 // types as td-std's `string` and `vec`: those are alloc's modules, and this
 // workspace takes no crate beyond its own, so alloc stands in under that
-// name. td-encoding's tests hold it to those two; td-font's sfnt.rs,
-// mounted below, names only `vec`, as its own test holds.
+// name. td-encoding's tests hold it to those two; td-font's sfnt.rs and
+// td-coverage's coverage.rs, mounted below, name only `vec`, as their
+// own tests hold.
 extern crate alloc as td_std;
 
 #[path = "td_recipe_eval/check_runner.rs"]
@@ -119,12 +120,12 @@ mod warm;
 // (qemu_boot/update.rs, `BarText`). Each sits at the root, where its
 // `crate::` paths look: `face` asks `font` for a stand-in, `font` reads
 // `font_data`, and `coverage` grows its scratch through `allocation`,
-// td-engine's mount of td-alloc.
+// td-engine's mount of td-alloc, and rounds and roots through `math`.
 #[allow(dead_code, reason = "shared td-ui outline face")]
 #[path = "../../../td-ui/src/atlas.rs"]
 mod atlas;
 #[allow(dead_code, reason = "shared td-ui outline face")]
-#[path = "../../../td-ui/src/coverage.rs"]
+#[path = "../../../td-coverage/src/coverage.rs"]
 mod coverage;
 #[allow(dead_code, reason = "shared td-ui outline face")]
 #[path = "../../../td-ui/src/face.rs"]
@@ -138,6 +139,9 @@ mod font;
 #[allow(dead_code, reason = "shared td-compositor Unifont")]
 #[path = "../../../td-compositor/src/font_data.rs"]
 mod font_data;
+#[allow(dead_code, reason = "shared td-coverage arithmetic")]
+#[path = "../../../td-coverage/src/std_math.rs"]
+mod math;
 #[allow(dead_code, reason = "shared td-ui outline face")]
 #[path = "../../../td-font/src/sfnt.rs"]
 mod sfnt;

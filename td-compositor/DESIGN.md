@@ -1319,18 +1319,20 @@ caller filled toward the ink, as td-ui's raster blends, never from a read of
 the frame. Characters are not case-folded: a title shows as its client
 wrote it.
 
-The compositor mounts td-font's `sfnt` and td-ui's `coverage`, `atlas`,
-`face` and `face_file` sources by path, as td-ui mounts this crate's `font`
-and `wire`, and the target recipe stages them flat like any module. They
-use only `std`, td-alloc and (`sfnt`, which is `no_std`) `core` and
-td-std's `vec`, carry no `unsafe` and name only each other, this crate's
-`allocation` (its mount of td-alloc) and its `font` (whose `stand_in` the face
-draws for a symbol it lacks), which the compositor's build holds them to; a
-change to them selects the compositor's checks. The recipe's session-tests
-build also compiles text.rs's tests, so it stages td-ui's test font encoder,
+The compositor mounts td-font's `sfnt`, td-coverage's `coverage` (with
+td-coverage's `std_math` as `math`), and td-ui's `atlas`, `face` and
+`face_file` sources by path, as td-ui mounts this crate's `font` and
+`wire`, and the target recipe stages them flat like any module. They use
+only `std`, td-alloc and (`sfnt` and `coverage`, which are `no_std`)
+`core` and td-std's `vec`, carry no `unsafe` and name only each other,
+this crate's `allocation` (its mount of td-alloc), `math`, and its
+`font` (whose `stand_in` the face draws for a symbol it lacks), which the
+compositor's build holds them to; a change to them selects the
+compositor's checks. The recipe's session-tests build also compiles
+text.rs's tests, so it stages td-ui's test font encoder,
 `tests/fonts/mod.rs`, at `tests/fonts.rs`.
 
-td-recipe-eval mounts the same five modules, with this crate's `font` and
+td-recipe-eval mounts the same six modules, with this crate's `font` and
 `font_data`, so `qemu-boot-live` draws the status bar's expected clock as
 `text.rs` draws it, from the image's own face, and matches the installed
 session's display pixel for pixel. Its tests pin the cell, text row,
