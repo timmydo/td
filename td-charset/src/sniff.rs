@@ -67,6 +67,49 @@ pub fn sniff(bytes: &[u8], declared: Option<&[u8]>, html: bool, fallback: Encodi
     }
 }
 
+/// The HTML Standard's "get an XML encoding" (§13.2.3.2), which HTML
+/// asks when its meta prescan names nothing, and XML after the mark and
+/// the transport's label: input beginning `<?xml` (byte for byte), the
+/// first `encoding` before its first `>`, bytes up to 0x20 passed by
+/// either side of its `=`, then a quoted label holding no byte up to
+/// 0x20. A UTF-16 label becomes UTF-8, as the bytes holding it are
+/// ASCII's; any other is as `for_label` gives it, `replacement` and
+/// x-user-defined among them. Read within the first 1024 bytes; a label
+/// unknown, unquoted, unfinished there, or none, names nothing.
+pub fn xml_declaration(input: &[u8]) -> Option<Encoding> {
+    let bytes = input.get(..input.len().min(HTML_SCAN_LIMIT))?;
+    if !bytes.starts_with(b"<?xml") {
+        return None;
+    }
+    let end = bytes.iter().position(|&b| b == b'>')?;
+    let declaration = bytes.get(..end)?;
+    let at = declaration
+        .windows(b"encoding".len())
+        .position(|word| word == b"encoding")?;
+    let mut p = at + b"encoding".len();
+    let low = |p: usize| bytes.get(p).is_some_and(|&b| b <= 0x20);
+    while low(p) {
+        p += 1;
+    }
+    if bytes.get(p) != Some(&b'=') {
+        return None;
+    }
+    p += 1;
+    while low(p) {
+        p += 1;
+    }
+    let quote = *bytes.get(p).filter(|q| matches!(q, b'"' | b'\''))?;
+    let value = bytes.get(p + 1..)?;
+    let label = value.get(..value.iter().position(|&b| b == quote)?)?;
+    if label.iter().any(|&b| b <= 0x20) {
+        return None;
+    }
+    match Encoding::for_label(label)? {
+        Encoding::Utf16Le | Encoding::Utf16Be => Some(Encoding::Utf8),
+        encoding => Some(encoding),
+    }
+}
+
 /// Prescan complete meta tags in the first 1024 bytes. Follows HTML's byte
 /// prescan rules for comments, tag skipping, attributes, duplicates and pragmas.
 /// A token cut by the byte limit is ignored. Does not tokenize the document.

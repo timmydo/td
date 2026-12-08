@@ -557,6 +557,9 @@ first, when td-charset knows the label (ISO-8859-1 and ASCII meaning
 windows-1252, as WHATWG has them). Then, for HTML alone, a `<meta
 charset>` or a `<meta http-equiv=content-type>` complete in the first
 1024 bytes (HTML's prescan, a UTF-16 one meaning UTF-8). Then, as the
+HTML Standard has it "for compatibility with existing content", an XML
+declaration beginning the page naming one there (its "get an XML
+encoding", td-charset's `xml_declaration`). Then, as the
 HTML Standard's detection step allows, UTF-8 when every byte shown is
 UTF-8; else windows-1252, the standard's default for a browser with no
 locale. The detection is all or nothing, as validity detection such as
@@ -565,12 +568,18 @@ an unlabelled page makes the whole page windows-1252. A sequence the
 bound cuts counts as UTF-8 when the bytes past it finish it, and one the
 body ends in when UTF-8 beyond ASCII comes before it (a lead byte after
 ASCII alone is as likely windows-1252's last letter); decoding makes the
-latter one U+FFFD. Text takes the same order without the `<meta>`, as
+latter one U+FFFD. Text takes the same order without the `<meta>` or the
+XML declaration, as
 browsers read text: Firefox prescans no `text/plain`, and the HTML
 Standard's page-load model for text does not say.
 `application/xhtml+xml`, and XML shown as text (`text/xml`, a
-`text/*+xml` type), take XML's rules: the mark, the label, else UTF-8;
-the XML declaration is not read. A label td-charset does not know (Big5,
+`text/*+xml` type), take XML's rules: the mark, the label, then the
+encoding the document's own XML declaration names (`<?xml … encoding=
+"…"?>` beginning the document, read in its first 1024 bytes by the HTML
+Standard's "get an XML encoding", a UTF-16 one meaning UTF-8), else
+UTF-8. A UTF-16 document with neither a byte order mark nor a label
+(`<\0?\0x\0`) is not yet told from UTF-8.
+A label td-charset does not know (Big5,
 EUC-JP, ISO-2022-JP) is passed over as if absent. Malformed bytes, and a
 sequence the body ends in, are each U+FFFD and the page renders on: only
 want of memory for its text fails a page, as the static resource notice
@@ -3582,9 +3591,11 @@ order; each is its own design amendment when it starts:
   by its lines and its lines wrapped at its box, all built.
 - **Encodings.** A key choosing the encoding a page is decoded with
   (the HTML Standard's user override, kept with the page in the
-  history); the XML declaration for `application/xhtml+xml`; Big5,
-  EUC-JP and ISO-2022-JP in td-charset; and detection for unlabelled
-  pages in a legacy encoding, which windows-1252 misreads.
+  history); Big5, EUC-JP and ISO-2022-JP in td-charset; and detection
+  for unlabelled pages in a legacy encoding, which windows-1252
+  misreads; a UTF-16 page with no mark told by its first bytes. The XML
+  declaration, read for XHTML, for XML shown as text and for HTML with
+  no `<meta>`, is built (§5, "Encodings").
 - **More faces.** Kerning from `GPOS`, then Noto's CJK (CFF
   collections), colour emoji and variable fonts, each waiting for
   td-font's reader, which td-ui's faces use, to take that form

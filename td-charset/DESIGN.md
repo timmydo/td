@@ -78,10 +78,23 @@ attributes, `charset`, and `content` gated by `http-equiv=content-type`.
 An unfinished tag or value at the scan limit supplies no encoding. UTF-16
 meta labels become UTF-8; x-user-defined becomes windows-1252. This is the
 HTML meta prescan subset, not a full HTML tokenizer or the browser's whole
-encoding algorithm: XML declarations, parent context, overrides, locale and
-statistical detection are outside its contract. In particular the prescan
+encoding algorithm: parent context, overrides, locale and statistical
+detection are outside its contract. In particular the prescan
 does not interpret script raw text. It does not guess UTF-8 from validity
 or infer an East Asian charset from arbitrary bytes.
+
+`xml_declaration` is the HTML Standard's "get an XML encoding"
+(§13.2.3.2), which HTML asks when its meta prescan names nothing ("for
+compatibility with existing content") and XML after the mark and the
+transport's label: input that begins `<?xml`, byte for byte; the first
+`encoding`, wherever it stands, before the first `>`; bytes up to 0x20
+passed by about its `=`; a label quoted by `"` or `'` holding no byte up
+to 0x20. A UTF-16 label becomes UTF-8, as the ASCII bytes holding it
+say; any other is `for_label`'s (`replacement` and x-user-defined as
+they are). It reads the first 1024 bytes alone, so a declaration whose
+`>` or closing quote lies past them names nothing. `sniff` does not
+call it; its caller orders it. The prescan's own step for a UTF-16 XML
+declaration with no byte order mark (`<\0?\0x\0`) is not taken.
 
 Call sniff after collecting min(1024, input length) bytes for HTML, or at
 least three bytes/EOF otherwise; it owns no streaming prefix buffer. A

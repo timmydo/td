@@ -1616,6 +1616,22 @@ pub(crate) mod tests {
             shown("text/xml; charset=iso-8859-1", b"<a>caf\xe9</a>"),
             ("<a>café</a>".into(), Some("windows-1252".into()))
         );
+        // With no label, XML's own declaration names its encoding: shown
+        // as text, and an XHTML page, its title too.
+        let declared = b"<?xml version=\"1.0\" encoding=\"iso-8859-15\"?><a>\xa4</a>";
+        let (text, note) = shown("text/xml", declared);
+        assert!(text.ends_with("<a>€</a>"), "{text}");
+        assert_eq!(note.as_deref(), Some("ISO-8859-15"));
+        // HTML with no `<meta>` reads one too, for compatibility.
+        let html = b"<?xml version=\"1.0\" encoding=\"iso-8859-2\"?><p>\xb1";
+        assert_eq!(shown("text/html", html).0, "ą");
+        let page = b"<?xml version=\"1.0\" encoding=\"windows-1252\"?>\
+                     <html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Caf\xe9</title>\
+                     </head><body><p>caf\xe9 \x80</p></body></html>";
+        let doc = reply(200, Some("application/xhtml+xml"), page);
+        assert_eq!(doc.title.as_deref(), Some("Café"));
+        assert_eq!(text_of(&doc), "café €");
+        assert_eq!(doc.note.as_deref(), Some("windows-1252"));
     }
 
     /// A page in another encoding is decoded by the Content-Type's

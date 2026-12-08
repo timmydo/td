@@ -10,15 +10,17 @@ use td_charset::{Decoder, Encoding};
 pub enum Rules {
     /// HTML's (HTML Standard, "Determining the character encoding"): a
     /// byte order mark, the `content-type`'s charset, a `<meta>` naming
-    /// one in the first 1024 bytes, then UTF-8 when every byte shown is
-    /// UTF-8 (the standard's optional detection step), else windows-1252,
-    /// its default for a browser with no locale.
+    /// one in the first 1024 bytes, an XML declaration naming one there
+    /// (the standard's "get an XML encoding", for compatibility), then
+    /// UTF-8 when every byte shown is UTF-8 (the standard's optional
+    /// detection step), else windows-1252, its default for a browser
+    /// with no locale.
     Html,
     /// XML's, for `application/xhtml+xml` and XML shown as text: a byte
-    /// order mark, the charset, else UTF-8. The XML declaration is not
-    /// read.
+    /// order mark, the charset, the XML declaration's, else UTF-8.
     Xml,
-    /// Plain text's: HTML's without the `<meta>`, as browsers read text
+    /// Plain text's: HTML's without the `<meta>` or the XML declaration,
+    /// as browsers read text
     /// (Firefox prescans no `text/plain`).
     Text,
 }
@@ -173,7 +175,19 @@ pub fn decode(
         Rules::Xml => Encoding::Utf8,
         Rules::Html | Rules::Text => Encoding::Windows1252,
     };
-    let chosen = sniff::sniff(&body, declared, rules == Rules::Html, fallback);
+    let mut chosen = sniff::sniff(&body, declared, rules == Rules::Html, fallback);
+    // XML with neither a byte order mark nor a label, and HTML with no
+    // `<meta>` either, is in the encoding an XML declaration names, if
+    // one does; text never.
+    if rules != Rules::Text && chosen.source == Source::Fallback {
+        if let Some(encoding) = sniff::xml_declaration(&body) {
+            chosen = sniff::Selection {
+                encoding,
+                source: Source::Declared,
+                bom_len: 0,
+            };
+        }
+    }
     let bom = chosen.bom_len;
     let utf8 = utf8(body.get(bom..).unwrap_or_default(), most);
     let encoding = match chosen.source {
@@ -420,6 +434,27 @@ mod tests {
             text(b"\xff\xfe\xe9\x00\xac\x20", Some("utf-8"), html),
             ("é€".into(), "UTF-16LE")
         );
+        // An XML declaration, after the mark, the label and (HTML's) a
+        // `<meta>`, before UTF-8; text's never.
+        let declared = b"<?xml version=\"1.0\" encoding=\"windows-1252\"?>caf\xe9";
+        let shown = "<?xml version=\"1.0\" encoding=\"windows-1252\"?>café";
+        assert_eq!(
+            text(declared, None, Rules::Xml),
+            (shown.into(), "windows-1252")
+        );
+        assert_eq!(
+            text(declared, Some("iso-8859-2"), Rules::Xml).1,
+            "ISO-8859-2"
+        );
+        let marked = b"\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"windows-1252\"?>";
+        assert_eq!(text(marked, None, Rules::Xml).1, "UTF-8", "the mark first");
+        let utf8 = b"<?xml version=\"1.0\" encoding=\"iso-8859-2\"?>caf\xc3\xa9";
+        for rules in [Rules::Xml, html] {
+            assert_eq!(text(utf8, None, rules).1, "ISO-8859-2", "{rules:?}");
+        }
+        assert_eq!(text(utf8, None, Rules::Text).1, "UTF-8");
+        let meta = b"<?xml version=\"1.0\" encoding=\"iso-8859-2\"?><meta charset=koi8-r>";
+        assert_eq!(text(meta, None, html).1, "KOI8-R", "a <meta> first");
     }
 
     /// A UTF-8 body with no label that ends in an unfinished sequence is

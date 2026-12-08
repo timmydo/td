@@ -464,3 +464,65 @@ fn decode_refuses_when_reservation_is_refused() {
         expected
     );
 }
+/// The HTML Standard's "get an XML encoding": `<?xml` first, byte for
+/// byte; the first `encoding` before the first `>`, wherever it stands;
+/// bytes up to 0x20 about its `=`; a quoted label with none such in it.
+#[test]
+fn an_xml_declaration_names_its_encoding() {
+    use sniff::xml_declaration as xml;
+    for bytes in [
+        b"<?xml version=\"1.0\" encoding=\"Shift_JIS\"?><a/>".as_slice(),
+        b"<?xml version='1.0' encoding = 'shift_jis' standalone='yes'?>",
+        b"<?xml\tversion=\"1.0\"\nencoding\n=\n\"sjis\"?>",
+        // As the spec reads it: any `<?xml` start, `encoding` anywhere
+        // in the declaration.
+        b"<?xml-stylesheet encoding=\"sjis\"?>",
+        b"<?xml version=\"1.0\" xencoding=\"sjis\"?>",
+        // Any byte up to 0x20 is passed by, not white space alone.
+        b"<?xml version=\"1.0\" encoding\x00=\x0b\"sjis\"?>",
+    ] {
+        assert_eq!(xml(bytes), Some(Encoding::ShiftJis), "{bytes:?}");
+    }
+    // A UTF-16 label in ASCII's bytes is UTF-8; other labels as given.
+    for (label, encoding) in [
+        ("UTF-16", Encoding::Utf8),
+        ("utf-16be", Encoding::Utf8),
+        ("iso-2022-kr", Encoding::Replacement),
+        ("x-user-defined", Encoding::UserDefined),
+    ] {
+        let mut bytes = [0u8; 64];
+        let mut at = 0;
+        for part in ["<?xml version=\"1.0\" encoding=\"", label, "\"?>"] {
+            bytes[at..at + part.len()].copy_from_slice(part.as_bytes());
+            at += part.len();
+        }
+        assert_eq!(xml(&bytes[..at]), Some(encoding), "{label}");
+    }
+    for bytes in [
+        // Not first, not `<?xml` in its case, `encoding` not in its case
+        // or past the first `>`, no `>`, unquoted, unknown, or a label
+        // holding white space.
+        b" <?xml version=\"1.0\" encoding=\"gbk\"?>".as_slice(),
+        b"<?XML version=\"1.0\" encoding=\"gbk\"?>",
+        b"<?xml version=\"1.0\" ENCODING=\"gbk\"?>",
+        b"<?xml version=\"1.0\"?><a encoding=\"gbk\"/>",
+        b"<?xml version=\"1.0\" encoding=\"gbk\"",
+        b"<?xml version=\"1.0\" encoding=gbk?>",
+        b"<?xml version=\"1.0\" encoding=\"nonesuch\"?>",
+        b"<?xml version=\"1.0\" encoding=\" gbk\"?>",
+        b"<?xml version=\"1.0\" encoding=\"gbk\n\"?>",
+        b"<?xml version=\"1.0\" encoding=\"gbk\x01\"?>",
+    ] {
+        assert_eq!(xml(bytes), None, "{bytes:?}");
+    }
+    // Its first 1024 bytes alone: a declaration whose `>` is the last of
+    // them names its encoding, one a byte later nothing.
+    let mut long = [b' '; 1025];
+    let (head, tail) = (b"<?xml version=\"1.0\"", b"encoding=\"gbk\"?>");
+    long[..head.len()].copy_from_slice(head);
+    long[1024 - tail.len()..1024].copy_from_slice(tail);
+    assert_eq!(xml(&long), Some(Encoding::Gbk));
+    long[1024 - tail.len()..1024].fill(b' ');
+    long[1025 - tail.len()..].copy_from_slice(tail);
+    assert_eq!(xml(&long), None);
+}
