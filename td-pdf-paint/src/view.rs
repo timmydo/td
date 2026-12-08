@@ -163,9 +163,12 @@ impl View {
         let top = *layout.tops.get(page)?;
         let gap = self.gap();
         let (width, _) = self.extent(layout);
-        let (pw, ph) = ((w * self.zoom).ceil(), (h * self.zoom).ceil());
-        let x = ((width - pw) / 2.0).max(gap).floor();
-        let y = (gap + top * self.zoom + page as f64 * gap).floor();
+        let (pw, ph) = (
+            td_math::f64::ceil(w * self.zoom),
+            td_math::f64::ceil(h * self.zoom),
+        );
+        let x = td_math::f64::floor(((width - pw) / 2.0).max(gap));
+        let y = td_math::f64::floor(gap + top * self.zoom + page as f64 * gap);
         Some((x, y, pw as usize, ph as usize))
     }
 
@@ -319,8 +322,8 @@ impl View {
             if let Some((x, y, w, h)) = self.page(layout, page) {
                 each(
                     page,
-                    (x - self.x).floor() as i64,
-                    (y - self.y).floor() as i64,
+                    td_math::f64::floor(x - self.x) as i64,
+                    td_math::f64::floor(y - self.y) as i64,
                     w,
                     h,
                 );

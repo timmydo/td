@@ -3,13 +3,13 @@ name = "td-pdf-view"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "td's PDF viewer: td-pdf's pages painted through td-ui's coverage rasterizer"
+description = "td's PDF viewer: a td-ui window over td-pdf-paint's tiles, painted on a render thread"
 
 # Own workspace root, so cargo behaves the same from the main checkout as
 # from a worktree nested under it. Its dependencies are td's allocation
-# policy, its PDF reader and its toolkit, sibling paths in the one spelling
-# the lock guard admits (AGENTS.md 'Rust code'); the confinement tests pin
-# that they are the only ones.
+# policy, its PDF reader, its painter and its toolkit, sibling paths in
+# the one spelling the lock guard admits (AGENTS.md 'Rust code'); the
+# confinement tests pin that they are the only ones.
 [workspace]
 
 [package.metadata.td-gate]
@@ -35,6 +35,7 @@ indexing_slicing = "deny"
 [dependencies]
 td-alloc = { path = "../td-alloc" }
 td-pdf = { path = "../td-pdf" }
+td-pdf-paint = { path = "../td-pdf-paint" }
 td-ui = { path = "../td-ui" }
 
 [dev-dependencies]

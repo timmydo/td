@@ -4,9 +4,9 @@
 //! and turned into a path of lines and quadratics in user space.
 
 use td_alloc::{Budget, BudgetError, BudgetVec};
+use td_coverage::coverage::Segment;
+use td_font::sfnt::{Font, Grow, Outline, Point};
 use td_pdf::{Face, Matrix};
-use td_ui::coverage::Segment;
-use td_ui::sfnt::{Font, Grow, Outline, Point};
 
 /// A `BudgetVec` an outline grows into: a refused charge is td-font's
 /// `Error::Refused`.

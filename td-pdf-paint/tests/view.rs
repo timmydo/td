@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 use td_alloc::Budget;
-use td_pdf_view::view::{Layout, Placed, View, GAP, TILE};
+use td_pdf_paint::view::{Layout, Placed, View, GAP, TILE};
 
 fn layout(pages: &[(f64, f64)]) -> Layout {
     let budget = Budget::new(1 << 20).unwrap();
@@ -71,7 +71,7 @@ fn zooming_keeps_the_point_under_the_anchor() {
     assert!((view.y + ay - (page.1 + 200.0)).abs() < 1.5, "{view:?}");
     // Bounded, and fitted again.
     view.zoom_to(&layout, 1e9, (0.0, 0.0));
-    assert_eq!(view.zoom, td_pdf_view::MAX_SCALE);
+    assert_eq!(view.zoom, td_pdf_paint::MAX_SCALE);
     view.zoom_to(&layout, 0.0, (0.0, 0.0));
     assert_eq!(view.zoom, 0.1);
     view.fit_width(&layout);
@@ -152,7 +152,7 @@ fn a_scale_change_keeps_the_zoom_within_its_bound() {
     view.zoom_to(&layout, 12.0, (0.0, 0.0));
     view.fit = false;
     view.fit_to(&layout, 1248, 1000, 2.0);
-    assert_eq!(view.zoom, td_pdf_view::MAX_SCALE);
+    assert_eq!(view.zoom, td_pdf_paint::MAX_SCALE);
     assert_eq!(view.scale, 2.0);
     view.fit_to(&layout, 624, 500, 1.0);
     assert_eq!(view.zoom, 8.0);
@@ -164,7 +164,7 @@ fn a_page_past_any_drawn_is_held_to_its_bound() {
     let layout = layout(&[(huge, huge), (huge, huge), (600.0, 800.0)]);
     assert_eq!(
         layout.size(0),
-        Some((td_pdf_view::view::MAX_SIDE, td_pdf_view::view::MAX_SIDE))
+        Some((td_pdf_paint::view::MAX_SIDE, td_pdf_paint::view::MAX_SIDE))
     );
     let mut view = View::new(&layout, 624, 500, 1.0);
     // At the least zoom, every tile shown lies in the viewport.
@@ -177,7 +177,7 @@ fn a_page_past_any_drawn_is_held_to_its_bound() {
     for placed in &shown {
         assert!(placed.x < 624 && placed.y < 500, "{placed:?}");
     }
-    view.zoom_to(&layout, td_pdf_view::MAX_SCALE, (0.0, 0.0));
+    view.zoom_to(&layout, td_pdf_paint::MAX_SCALE, (0.0, 0.0));
     view.go_to(&layout, 1);
     assert!(!tiles(&view, &layout).is_empty());
 }

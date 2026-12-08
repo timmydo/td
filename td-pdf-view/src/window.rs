@@ -6,7 +6,7 @@
 use core::fmt::Write;
 
 use td_alloc::{Budget, BudgetString, BudgetVec};
-use td_pdf_view::view::{Key, Layout, Placed, View};
+use td_pdf_paint::view::{Key, Layout, Placed, View};
 use td_ui::picture::Fitted;
 use td_ui::raster::{Composition, Draw, Primitive, Raster, Rect, Surface, CHROME};
 use td_ui::window::{Clipboard, Flow, Handler, Input};
@@ -197,7 +197,7 @@ impl Viewer {
             Ok(painted) => (Some(painted.picture), Some(painted.charge)),
             // A tile stopped because the view moved on is asked again
             // when it is shown.
-            Err(td_pdf_view::Error::Pdf(td_pdf::Error::Cancelled)) => return,
+            Err(td_pdf_paint::Error::Pdf(td_pdf::Error::Cancelled)) => return,
             Err(error) => {
                 eprintln!(
                     "td-pdf-view: page {} could not be drawn: {error}",

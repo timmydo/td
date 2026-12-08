@@ -75,7 +75,11 @@ fn radial(px: f64, py: f64, r0: f64, cx: f64, cy: f64, dr: f64, extend: [bool; 2
         return None;
     }
     // Linear, the discriminant is b² and q is 2b.
-    let root = if linear { b.abs() } else { disc.sqrt() };
+    let root = if linear {
+        b.abs()
+    } else {
+        td_math::f64::sqrt(disc)
+    };
     let q = b + root.copysign(b);
     if !q.is_finite() {
         return None;
@@ -105,7 +109,7 @@ fn radial(px: f64, py: f64, r0: f64, cx: f64, cy: f64, dr: f64, extend: [bool; 2
 fn sample(stops: &[Rgba], t: f64) -> Option<Rgba> {
     let last = stops.len().checked_sub(1)?;
     let at = t * last as f64;
-    let index = (at.floor().max(0.0) as usize).min(last);
+    let index = (td_math::f64::floor(at).max(0.0) as usize).min(last);
     let low = *stops.get(index)?;
     let high = *stops.get((index + 1).min(last))?;
     let f = (at - index as f64).clamp(0.0, 1.0) as f32;

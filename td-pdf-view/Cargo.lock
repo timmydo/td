@@ -59,11 +59,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-pdf-paint"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-coverage",
+ "td-font",
+ "td-math",
+ "td-pdf",
+]
+
+[[package]]
 name = "td-pdf-view"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
  "td-pdf",
+ "td-pdf-paint",
  "td-test-compositor",
  "td-ui",
 ]

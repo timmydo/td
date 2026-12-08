@@ -103,7 +103,7 @@ An `Outline` is generic over its three stores, its points, its contour
 ends and its decoding flags, each a `Grow`: `Vec` by default (`new`),
 which grows unrefused, or storage the caller supplies (`with_storage`,
 which clears it), for a caller that charges its outlines to a budget
-of its own, as the PDF viewer is to (td-pdf/DESIGN.md §8.4). A store
+of its own, as the PDF painter is to (td-pdf-paint/DESIGN.md). A store
 that refuses to grow is `Error::Refused`, naming it (`points`,
 `contours` or `flags`): `Font::outline` leaves the outline empty, as
 any refused glyph's is, and `push_contour` leaves the contours before
@@ -131,6 +131,9 @@ compiles it as before.
 - **td-pdf** depends on it by path for an embedded TrueType program's
   maps, names and advances (td-pdf/DESIGN.md §6.4), and will for more
   of what a PDF's font programs need (below).
+- **td-pdf-paint** depends on it by path for the outlines it fills
+  (`Font`, `Outline` over its budgeted `Grow` stores;
+  td-pdf-paint/DESIGN.md).
 
 So that every mounter can compile it, `src/sfnt.rs` names nothing of
 std, nothing of its mounter (`crate`, `super`), declares no module and

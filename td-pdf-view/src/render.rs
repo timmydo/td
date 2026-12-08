@@ -9,8 +9,8 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 
 use td_alloc::{Budget, BudgetShared, BudgetVec, Charge};
 use td_pdf::{Document, Effort};
-use td_pdf_view::view::{Key, Layout};
-use td_pdf_view::{draw_tile, extent, Error, Faces, Request, Tile};
+use td_pdf_paint::view::{Key, Layout};
+use td_pdf_paint::{draw_tile, extent, Error, Faces, Request, Tile};
 use td_ui::face_file::{self, Family};
 use td_ui::picture::Fitted;
 
@@ -308,7 +308,7 @@ fn paint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use td_pdf_view::view::{Layout, View};
+    use td_pdf_paint::view::{Layout, View};
 
     /// One 100 by 100 page, red over its bottom half.
     fn document() -> Vec<u8> {

@@ -1,0 +1,41 @@
+[package]
+name = "td-pdf-paint"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "td's PDF painter: td-pdf's pages painted into tiles through td-coverage, no_std"
+
+# Own workspace root, so cargo behaves the same from the main checkout as
+# from a worktree nested under it. Its dependencies are td's allocation
+# policy, its coverage rasterizer, its font reader, its arithmetic and its
+# PDF reader, none of which links std, sibling paths in the one spelling
+# the lock guard admits (AGENTS.md 'Rust code'); the confinement tests
+# pin that they are the only ones. The example builds it without std.
+[workspace]
+
+[[example]]
+name = "no_std"
+path = "examples/no_std.rs"
+crate-type = ["rlib"]
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+
+[dependencies]
+td-alloc = { path = "../td-alloc" }
+td-coverage = { path = "../td-coverage" }
+td-font = { path = "../td-font" }
+td-math = { path = "../td-math" }
+td-pdf = { path = "../td-pdf" }

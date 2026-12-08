@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use td_alloc::Budget;
 use td_pdf::{Document, Effort, Face};
-use td_pdf_view::{draw_tile, extent, Drawn, Error, Faces, Request, Tile};
+use td_pdf_paint::{draw_tile, extent, Drawn, Error, Faces, Request, Tile};
 
 /// A document writer that records where each object starts.
 struct Pdf {
@@ -742,8 +742,8 @@ fn every_budget_short_of_a_busy_page_is_refused_by_name() {
     let tile = whole(100, 100);
     // Below the rasterizer's scratch, which is charged first, coarsely;
     // past it, every 64 bytes, through the page's own charges.
-    let scratch = td_ui::coverage::Rasterizer::new()
-        .with_edge_limit(td_pdf_view::MAX_EDGES)
+    let scratch = td_coverage::coverage::Rasterizer::new()
+        .with_edge_limit(td_pdf_paint::MAX_EDGES)
         .scratch_bound(100);
     let mut budget = 256usize;
     let mut fine = 0;
@@ -851,7 +851,7 @@ fn mutated_pages_paint_or_refuse_without_panicking() {
 #[test]
 fn every_cell_painted_is_paid_for() {
     // One shading over the whole 100 by 100 tile: four units a cell, so
-    // less than 40 000 cannot pay for it, whatever td-ui charged.
+    // less than 40 000 cannot pay for it, whatever td-coverage charged.
     let data = doc(
         "",
         b"/S sh",
@@ -918,7 +918,7 @@ fn a_crop_box_off_the_origin_and_a_user_unit_place_the_page() {
 
 #[test]
 fn a_clip_refused_keeps_the_clip_it_is_within() {
-    // A clip through a point past f32, so past td-ui's range, is refused
+    // A clip through a point past f32, so past td-coverage's range, is refused
     // and skipped,
     // its push the clip below it: outside the first clip stays clipped,
     // inside it the fill paints.

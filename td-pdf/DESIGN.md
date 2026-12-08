@@ -947,7 +947,7 @@ reader td-ui's TrueType reader moved into (td-font/DESIGN.md), which
 td-ui re-exports and the compositor and the recipe evaluator mount by
 file: this crate for the mapping, the viewer for the outline, which
 it reads into storage charged to its tile's budget
-(td-pdf-view/DESIGN.md §2).
+(td-pdf-paint/DESIGN.md §2).
 
 **Fonts.**
 
@@ -983,18 +983,19 @@ ending the walk, for the viewer's contents pane and its links.
 
 ### 8.4 The viewer: td-pdf-view
 
-td-pdf-view is a td-ui program, its own crate. Its painter, its view
-and the program on a host are built and state themselves in
-td-pdf-view/DESIGN.md; the rest of what follows is its roadmap. Its
-contract with this crate:
+td-pdf-view is a td-ui program, its own crate over td-pdf-paint, the
+`no_std` library of its painter and view. The painter, the view and the
+program on a host are built and state themselves in
+td-pdf-paint/DESIGN.md and td-pdf-view/DESIGN.md; the rest of what
+follows is their roadmap. Its contract with this crate:
 
-- It implements `Device` over td-ui's coverage rasterizer (built)
-  (`td_ui::coverage::Rasterizer`, `td_ui::stroke`), not td-page's
-  vector painter, whose display list is built only from SVG text and
-  holds no images or glyphs. It composites what the rasterizer covers
-  itself, through `td_ui::coverage::Spans`, keeps the clip scopes §8.1
-  pushes as masks, and samples images under an arbitrary transform with
-  a sampler of its own.
+- It implements `Device` over td-coverage's rasterizer (built)
+  (`td_coverage::coverage::Rasterizer`, `td_coverage::stroke`), not
+  td-page's vector painter, whose display list is built only from SVG
+  text and holds no images or glyphs. It composites what the rasterizer
+  covers itself, through `td_coverage::coverage::Spans`, keeps the clip
+  scopes §8.1 pushes as masks, and samples images under an arbitrary
+  transform with a sampler of its own.
 - Glyph outlines come from the program bytes §8.2 hands over, read
   through td-font (§8.2): TrueType as embedded subsets are (glyphs by id
   with no Unicode cmap, the (3,0) and (1,0) cmaps of formats 0, 4 and 6,
@@ -1174,8 +1175,9 @@ Each a reviewed commit that passes on its own:
    (§6.4), annotations' appearances (§6.5), transparency groups (§6.1),
    shadings and tiling patterns (§6.6): the step is built.
 3. td-pdf-view, run on a host as `td-pdf-view FILE`. Built: the
-   painter, the view and the program (td-pdf-view/DESIGN.md); the
-   page cache of display lists remains.
+   painter and the view (td-pdf-paint/DESIGN.md), which links no std
+   and was built for bare metal by hand, and the program
+   (td-pdf-view/DESIGN.md); the page cache of display lists remains.
 4. CFF fonts.
 5. The host route (§8.5): the companion install, `TD_PDF_VIEWER`, the
    session's runtime directory, and td-mail and td-web opening PDFs.

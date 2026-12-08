@@ -1,5 +1,5 @@
-//! td's PDF viewer (DESIGN.md): a page of a td-pdf `Document` painted
-//! into a tile of pixels through td-ui's coverage rasterizer, every byte
+//! td's PDF painter (DESIGN.md): a page of a td-pdf `Document` painted
+//! into a tile of pixels through td-coverage's rasterizer, every byte
 //! it holds charged to the caller's budget and every cell to its work.
 
 #![cfg_attr(not(test), no_std)]
@@ -82,7 +82,7 @@ pub struct Request<'r, 'f> {
 
 /// What a painted tile met and did not draw: td-pdf's gaps, and how many
 /// primitives the painter itself skipped (a fill or stroke past
-/// `MAX_EDGES` or td-ui's per-fill work, a glyph whose outline does not
+/// `MAX_EDGES` or td-coverage's per-fill work, a glyph whose outline does not
 /// read or whose face is not loaded, an image or shading under a
 /// transform with no inverse).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

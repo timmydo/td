@@ -1,18 +1,18 @@
-//! The painter (DESIGN.md, "The painter"): td-pdf's `Device` over td-ui's
+//! The painter (DESIGN.md, "The painter"): td-pdf's `Device` over td-coverage's
 //! coverage rasterizer, compositing what it covers into a tile of
 //! premultiplied pixels under a stack of clip masks and group layers.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use td_alloc::{Budget, BudgetVec, Charge};
+use td_coverage::coverage::DEFAULT_FILL_WORK;
+use td_coverage::coverage::{Affine, FillError, Rasterizer, Region, Rule, Segment, Spans, Work};
+use td_coverage::stroke::{Cap, Join, Stroke};
+use td_font::sfnt::Font;
 use td_pdf::{
     Area, Device, Error, Face, FillRule, Glyph, GlyphSource, Image, Line, LineCap, LineJoin,
     Matrix, Rgba, Segment as PdfSegment, Shading,
 };
-use td_ui::coverage::DEFAULT_FILL_WORK;
-use td_ui::coverage::{Affine, FillError, Rasterizer, Region, Rule, Segment, Spans, Work};
-use td_ui::sfnt::Font;
-use td_ui::stroke::{Cap, Join, Stroke};
 
 use crate::glyph::{self, Faces};
 use crate::{Request, MAX_EDGES};
@@ -94,10 +94,10 @@ impl Canvas<'_> {
             .map_or(0, |layer| layer.base)
     }
 
-    /// Settles one cover: what td-ui and the sink spent comes off the
+    /// Settles one cover: what td-coverage and the sink spent comes off the
     /// tile's work. Each was allowed all that was left, so the cover
     /// spends at most twice it; their sum past it, or the sink's
-    /// allowance running out, stops the tile. A refusal of td-ui's own
+    /// allowance running out, stops the tile. A refusal of td-coverage's own
     /// (its edges, its own work or a point past its range) skips the
     /// primitive.
     fn settle(
@@ -121,7 +121,7 @@ impl Canvas<'_> {
         }
     }
 
-    /// td-ui's allowance for one cover, at most its own for one, and the
+    /// td-coverage's allowance for one cover, at most its own for one, and the
     /// sink's: each what is left of the tile's.
     fn allowances(&self, cost: u64) -> (u64, Meter) {
         (
@@ -422,7 +422,7 @@ impl<'p, 'f> Painter<'p, 'f> {
         affine(&transform.then(&self.device))
     }
 
-    /// `dash` as td-ui takes it, in `self.dashes`: solid where any length
+    /// `dash` as td-coverage takes it, in `self.dashes`: solid where any length
     /// is negative or not finite.
     fn dashes(&mut self, dash: &[f64]) -> Result<(), Error> {
         self.dashes.clear();
@@ -493,7 +493,7 @@ enum Read {
 fn outline(font: &Font<'_>, id: u16, into: &mut glyph::Glyph) -> Read {
     match font.outline(id, into) {
         Ok(()) => Read::Units(font.units_per_em()),
-        Err(td_ui::sfnt::Error::Refused(_)) => Read::Refused,
+        Err(td_font::sfnt::Error::Refused(_)) => Read::Refused,
         Err(_) => Read::Skipped,
     }
 }
@@ -506,7 +506,7 @@ fn top(masks: &BudgetVec<BudgetVec<u8>>, clips: usize) -> Option<&[u8]> {
         .map(|mask| mask.as_slice())
 }
 
-/// Runs one fill or stroke within `given` of td-ui's units: its result,
+/// Runs one fill or stroke within `given` of td-coverage's units: its result,
 /// and the units it spent.
 #[allow(clippy::too_many_arguments)]
 fn rasterize(
@@ -581,7 +581,7 @@ fn pen<'d>(line: &Line<'_>, map: &Affine, dashes: &'d [f32]) -> Option<Stroke<'d
     let width = if line.width > 0.0 {
         line.width
     } else {
-        let stretch = (map.a * map.d - map.b * map.c).abs().sqrt();
+        let stretch = td_math::f64::sqrt((map.a * map.d - map.b * map.c).abs());
         if !(stretch > 0.0 && stretch.is_finite()) {
             return None;
         }
@@ -642,7 +642,7 @@ fn blend(pixel: &mut [u8], source: [u32; 4], cover: u32) {
     }
 }
 
-/// A sink's allowance of work: `cost` a cell td-ui reports, whatever
+/// A sink's allowance of work: `cost` a cell td-coverage reports, whatever
 /// the clip, until `left` runs out, when it is `short` and paints no
 /// more.
 struct Meter {
@@ -862,8 +862,8 @@ impl Device for Painter<'_, '_> {
         // Nearest the pixel's centre, the image's top row along y = 1.
         let sample = |x: i32, y: i32| {
             let (u, v) = inverse.apply(f64::from(x) + 0.5, f64::from(y) + 0.5);
-            let column = ((u * w).floor().max(0.0) as usize).min(last_column);
-            let row = (((1.0 - v) * h).floor().max(0.0) as usize).min(last_row);
+            let column = (td_math::f64::floor(u * w).max(0.0) as usize).min(last_column);
+            let row = (td_math::f64::floor((1.0 - v) * h).max(0.0) as usize).min(last_row);
             let at = (row * image.width + column) * 4;
             let rgba = image.rgba.get(at..at + 4)?;
             let [r, g, b, a] = [0, 1, 2, 3].map(|i| u32::from(rgba.get(i).copied().unwrap_or(0)));

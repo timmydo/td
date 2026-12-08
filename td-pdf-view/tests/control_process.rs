@@ -16,7 +16,7 @@ mod native_compositor {
     use std::time::{Duration, Instant};
 
     use td_alloc::Budget;
-    use td_pdf_view::view::{Layout, View};
+    use td_pdf_paint::view::{Layout, View};
     use td_test_compositor::{Compositor, Controls, Directory, TIMEOUT};
 
     /// One 200 by 100 page: red over its left half, blue over its right.

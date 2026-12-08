@@ -2,9 +2,9 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 //! What the compiler cannot say about td-pdf-view: a manifest of
-//! td-alloc, td-pdf and td-ui alone, `unsafe` forbidden, a library that
-//! opens, starts and reads nothing of the system, and a program that
-//! opens only the document it is named and runs nothing.
+//! td-alloc, td-pdf, td-pdf-paint and td-ui alone, `unsafe` forbidden,
+//! and a program that opens only the document it is named and runs
+//! nothing.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -17,13 +17,11 @@ fn read(path: &str) -> String {
     std::fs::read_to_string(root().join(path)).unwrap()
 }
 
-/// The library: the painter and the view.
-const SOURCES: &[&str] = &["glyph.rs", "lib.rs", "paint.rs", "shade.rs", "view.rs"];
-/// The program over it: its arguments, the render thread and the window.
+/// The program: its arguments, the render thread and the window.
 const PROGRAM: &[&str] = &["main.rs", "render.rs", "window.rs"];
 
 #[test]
-fn the_manifest_names_its_three_siblings_and_forbids_unsafe() {
+fn the_manifest_names_its_four_siblings_and_forbids_unsafe() {
     let manifest = read("Cargo.toml");
     let (_, dependencies) = manifest.split_once("[dependencies]\n").unwrap();
     let lines: Vec<&str> = dependencies
@@ -36,6 +34,7 @@ fn the_manifest_names_its_three_siblings_and_forbids_unsafe() {
         [
             "td-alloc = { path = \"../td-alloc\" }",
             "td-pdf = { path = \"../td-pdf\" }",
+            "td-pdf-paint = { path = \"../td-pdf-paint\" }",
             "td-ui = { path = \"../td-ui\" }",
         ]
     );
@@ -50,47 +49,13 @@ fn the_manifest_names_its_three_siblings_and_forbids_unsafe() {
 }
 
 #[test]
-fn the_painter_opens_nothing() {
+fn the_program_opens_the_document_it_is_named_and_runs_nothing() {
     let names: BTreeSet<String> = std::fs::read_dir(root().join("src"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    let expected: BTreeSet<String> = SOURCES
-        .iter()
-        .chain(PROGRAM)
-        .map(|s| s.to_string())
-        .collect();
+    let expected: BTreeSet<String> = PROGRAM.iter().map(|s| s.to_string()).collect();
     assert_eq!(names, expected);
-    for source in SOURCES {
-        let text = read(&format!("src/{source}")).replace("#![forbid(unsafe_code)]", "");
-        // No std at all: nothing of the system is in reach but through
-        // td-ui, and of td-ui only its rasterizer, stroker and font
-        // reader, none of which opens, reads or starts anything.
-        assert!(!names_word(&text, "std"), "{source} names std");
-        assert!(!text.contains("unsafe"), "{source} names unsafe");
-        // Every whole-word td_ui, however it is spelt, names one of them.
-        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-        for (at, _) in text.match_indices("td_ui") {
-            let before = text[..at].chars().next_back();
-            let after = &text[at + "td_ui".len()..];
-            if before.is_some_and(word) || after.chars().next().is_some_and(word) {
-                continue;
-            }
-            let module = after
-                .strip_prefix("::")
-                .and_then(|rest| rest.split(|c: char| !word(c)).next())
-                .unwrap_or("");
-            assert!(
-                ["coverage", "sfnt", "stroke"].contains(&module),
-                "{source} names td_ui as {after:.20}"
-            );
-        }
-    }
-    assert!(read("src/lib.rs").contains("#![forbid(unsafe_code)]"));
-}
-
-#[test]
-fn the_program_opens_the_document_it_is_named_and_runs_nothing() {
     let mut opens = 0;
     for source in PROGRAM {
         let text = read(&format!("src/{source}")).replace("#![forbid(unsafe_code)]", "");
@@ -118,10 +83,4 @@ fn the_program_opens_the_document_it_is_named_and_runs_nothing() {
         assert!(!text.contains("std::fs"), "{source} names std::fs");
     }
     assert!(read("src/main.rs").contains("#![forbid(unsafe_code)]"));
-}
-
-/// Whether `text` holds `word` as a whole identifier.
-fn names_word(text: &str, word: &str) -> bool {
-    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .any(|w| w == word)
 }

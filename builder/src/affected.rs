@@ -1527,11 +1527,13 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
-    // td-pdf and its one reader, td-pdf-view, have no recipe yet
-    // (td-pdf/DESIGN.md §8.7): the cargo-test preflight is everything that
-    // compiles them. The recipe-free test below fails once a recipe names
-    // either or either gains another reader, so the arm is revisited then.
-    if (p.starts_with("td-pdf/") || p.starts_with("td-pdf-view/")) && !p.contains("..") {
+    // td-pdf and its readers, td-pdf-paint and td-pdf-view, have no recipe
+    // yet (td-pdf/DESIGN.md §8.7): the cargo-test preflight is everything
+    // that compiles them. The recipe-free test below fails once a recipe
+    // names one or any gains another reader, so the arm is revisited then.
+    if (p.starts_with("td-pdf/") || p.starts_with("td-pdf-paint/") || p.starts_with("td-pdf-view/"))
+        && !p.contains("..")
+    {
         sel.add_preflight("cargo-test");
         return;
     }
@@ -10824,7 +10826,7 @@ mod tests {
         // The format check rides with the workspace.
         // td-picture reads td-ui for its pictures: its test and Clippy legs,
         // as do td-mixer for its panel, td-desktop for its viewer and
-        // td-pdf-view for its painter, with its native window case.
+        // td-pdf-view for its window, with its native window case.
         assert_eq!(comp.len(), 90, "{comp:?}");
         // Runtime td-vm/ spellings conservatively connect the same reader set.
         assert_eq!(vm, comp);
@@ -11881,6 +11883,50 @@ mod tests {
         }
     }
 
+    /// The PDF reader, its painter and its viewer have no recipe: an edit
+    /// to any runs its crate's legs and its readers', never the recipe
+    /// checks, and each crate's own readers follow it down the chain.
+    #[test]
+    fn pdf_paths_run_their_crates_and_readers_without_distro_checks() {
+        let root = repo_root();
+        if !root.join("td-pdf-paint/Cargo.toml").is_file() {
+            return;
+        }
+        let chains: &[(&str, &[&str])] = &[
+            ("td-pdf", &["td-pdf", "td-pdf-paint", "td-pdf-view"]),
+            ("td-pdf-paint", &["td-pdf-paint", "td-pdf-view"]),
+            ("td-pdf-view", &["td-pdf-view"]),
+        ];
+        for (krate, legs) in chains {
+            for file in ["src/lib.rs", "Cargo.toml", "Cargo.lock"] {
+                let path = format!("{krate}/{file}");
+                let commands = cargo_test_cmds(&root, &[path.clone()]).unwrap();
+                for leg in *legs {
+                    assert!(
+                        commands.iter().any(|command| command.contains(&format!(
+                            "cargo test --frozen --manifest-path {leg}/Cargo.toml"
+                        ))),
+                        "{path}: {leg}: {commands:?}"
+                    );
+                }
+                let output = path_output(&root, &path);
+                assert!(!output.contains("td-builder check"), "{path}: {output}");
+                assert!(!output.contains("recipe-checks scope"), "{path}: {output}");
+            }
+            let design = format!("{krate}/DESIGN.md");
+            assert!(path_output(&root, &design).contains("Selected checks: none"));
+        }
+        for path in [
+            "td-pdf-paints/src/lib.rs",
+            "td-pdf-paint/../td-sh/src/main.rs",
+        ] {
+            assert!(
+                path_output(&root, path).contains("td-builder check"),
+                "{path}"
+            );
+        }
+    }
+
     #[test]
     fn mime_paths_run_shared_and_mail_consumers_without_distro_checks() {
         let root = repo_root();
@@ -12052,13 +12098,17 @@ mod tests {
             })
             .collect();
         // td-header, td-mime and td-nfc share the recipe-free routing arm until packaging gains
-        // a consumer, and td-pdf and td-pdf-view have their own. Any such admission must
+        // a consumer, and td-pdf, td-pdf-paint and td-pdf-view have their own. Any such
+        // admission must
         // revisit that arm too.
-        for name in
-            names
-                .into_iter()
-                .chain(["td-header", "td-mime", "td-nfc", "td-pdf", "td-pdf-view"])
-        {
+        for name in names.into_iter().chain([
+            "td-header",
+            "td-mime",
+            "td-nfc",
+            "td-pdf",
+            "td-pdf-paint",
+            "td-pdf-view",
+        ]) {
             for (path, text) in &texts {
                 assert!(
                     !text.contains(name),
@@ -12118,8 +12168,13 @@ mod tests {
                 };
                 assert_eq!(
                     readers_of("td-pdf"),
-                    ["td-pdf-view"],
+                    ["td-pdf-paint", "td-pdf-view"],
                     "td-pdf gained a reader; revisit its affected-check mapping"
+                );
+                assert_eq!(
+                    readers_of("td-pdf-paint"),
+                    ["td-pdf-view"],
+                    "td-pdf-paint gained a reader; revisit its affected-check mapping"
                 );
                 assert!(
                     readers_of("td-pdf-view").is_empty(),
