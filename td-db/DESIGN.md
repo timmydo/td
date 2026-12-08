@@ -2299,7 +2299,15 @@ list, first number), a list being a trigram or the overflow list
 2^24 past them all, holding blocks of up to 960 ascending `u32`
 numbers, inline for the same reason; **counts**, by (scope, list),
 the numbers the list's blocks hold, under the empty key a merge's
-progress and under the key `00` a vacuum pass's cursor.
+progress and under the key `00` a vacuum pass's cursor. A merge
+(starting a slice, reading its parts or finishing it), a delete and a
+search alike refuse, `Invalid`, a pending entry of another shape: a
+key not exactly (scope, number, part), a part not whole trigrams or
+of more than 960, or an overflow part (below) holding any. A search
+reads a part into a buffer of 960 trigrams, so it refuses a longer one
+as a row past its buffer. A slice's first key gives the scope by its
+length, which a get of its number's mapping, present for every
+pending row, confirms; each later row's key must be as long.
 
 - Insert: a blob's trigram set is extracted by the connection thread that
   uploads it, before any transaction names it, and travels with the ticket;
@@ -2352,8 +2360,9 @@ progress and under the key `00` a vacuum pass's cursor.
   number's mapping: deleted rows' numbers are vacuum's to drop. A list's
   worst case is 2 visits (its last block and its count), 4 tree operations
   and 8,264 log bytes, so a whole step of 256 lists is some 770 visits
-  (64 more on a slice's first step, whose rows are found a cursor each,
-  and one a row finishing finds deleted), 1,026 operations and 2.0 MiB
+  (65 more on a slice's first step, whose rows are found a cursor each
+  and its first row's number mapping by a get, and one a row
+  finishing finds deleted), 1,026 operations and 2.0 MiB
   of log, within the engine's bounds (65,536 visits less the catalog
   head's get and 258 for reading the slice, four a row and its progress
   and counter; 32,768 operations; 4 MiB less 64 KiB);
@@ -4494,10 +4503,16 @@ answer.
   1, 2, 7 and 256; a 6,000-byte term of some 5,000 distinct trigrams
   answers within its reads; the counter's total is the postings'
   numbers and its stale exactly those of deleted rows, after every
-  write and step, a slice's rows deleted mid-slice included; a
+  write and step, a slice's rows deleted mid-slice included, and a
+  row of three parts deleted once its lists are done and one part
+  finished; a
   pending row of 69 parts deleted mid-slice spends its plan's visits
   exactly and aborts `Budget` one under; a pending part of another
-  shape refuses its row's delete; merges
+  shape, or a key a byte past (scope, number, part) beside its row's
+  part, or a byte past or short of it in that part's stead, as the
+  index's only pending row or a later row, refuses its row's delete,
+  a merge and a search alike, and finishing a slice refuses a long
+  key its lists never read; merges
   after deletes keep every deleted number and its count, a vacuum pass
   then drops them all and the count to zero, and searches give the
   model's rows before and after; after deleting four rows in five, and

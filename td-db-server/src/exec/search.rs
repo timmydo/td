@@ -22,7 +22,7 @@
 
 use super::access::Access;
 use super::lookup::{sort_u32, trigram, Walk};
-use super::merge::{OVERFLOW_LIST, OVERFLOW_PART, SCOPE_MAX};
+use super::merge::{pending_part, OVERFLOW_LIST, OVERFLOW_PART, PENDING_KEY_SHAPE, SCOPE_MAX};
 use super::postings::{self, GALLOP_RATIO};
 use super::resume::inclusive;
 use super::value::{Loc, V};
@@ -911,6 +911,9 @@ impl Executor<'_> {
                     t.qend = true;
                     break;
                 };
+                if kl != t.scope + 5 {
+                    return Err(PENDING_KEY_SHAPE);
+                }
                 let num = self.key_number(r.buf.ekey, kl, t.scope)?;
                 match number {
                     None => number = Some(num),
@@ -926,18 +929,20 @@ impl Executor<'_> {
                     .arena
                     .get(r.buf.ekey.at..r.buf.ekey.at + kl)
                     .ok_or_else(bad)?;
-                if k.get(t.scope + 4).copied() == Some(OVERFLOW_PART) {
+                let part = *k.get(t.scope + 4).ok_or_else(bad)?;
+                let v = self
+                    .st
+                    .arena
+                    .get(r.buf.evalue.at..r.buf.evalue.at + vl)
+                    .ok_or_else(bad)?;
+                let chunks = pending_part(part, v)?;
+                if part == OVERFLOW_PART {
                     overflow = true;
                     continue;
                 }
                 if failed {
                     continue;
                 }
-                let v = self
-                    .st
-                    .arena
-                    .get(r.buf.evalue.at..r.buf.evalue.at + vl)
-                    .ok_or_else(bad)?;
                 let term = self
                     .st
                     .arena
@@ -945,7 +950,7 @@ impl Executor<'_> {
                     .ok_or_else(bad)?;
                 // Both sorted: a document trigram past the term's next
                 // means the document lacks it.
-                for chunk in v.as_chunks::<4>().0 {
+                for chunk in chunks {
                     let Some(want) = term.get(4 * matched..4 * matched + 4) else {
                         break;
                     };

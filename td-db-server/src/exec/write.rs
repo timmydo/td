@@ -5,7 +5,10 @@
 
 use super::access::Access;
 use super::lookup::{encode_key, sort_u32, trigram};
-use super::merge::{read_counter, slice_next, Counter, LISTS_DONE, OVERFLOW_LIST, OVERFLOW_PART};
+use super::merge::{
+    pending_part, read_counter, slice_next, Counter, LISTS_DONE, OVERFLOW_LIST, OVERFLOW_PART,
+    PENDING_KEY_SHAPE,
+};
 use super::value::V;
 use super::BUSY_TRIGRAM;
 use super::{
@@ -1304,9 +1307,10 @@ impl Executor<'_> {
         let counts = ix.tree.saturating_add(4);
         let mut found = false;
         // The numbers a slice under way has put in lists: every one once
-        // its lists are done, else its trigrams below the next list,
-        // whose parts are all still here. A later list never takes the
-        // row: a merge reads its lists from the parts this deletes.
+        // its lists are done, its parts then perhaps partly finished,
+        // else its trigrams below the next list, whose parts are all
+        // still here. A later list never takes the row: a merge reads
+        // its lists from the parts this deletes.
         let mut merged = 0u64;
         let mut below: Option<u32> = None;
         let r = (|| loop {
@@ -1323,19 +1327,14 @@ impl Executor<'_> {
                     t => below = t,
                 }
             }
-            // Each part's shape as a merge reads it.
-            let part = *self.scr.ekey.get(kl.wrapping_sub(1)).ok_or_else(bad)?;
-            let v = self.scr.part.get(..vl).ok_or_else(bad)?;
-            let (c, rest) = v.as_chunks::<4>();
-            let over = part == OVERFLOW_PART;
-            let shaped = if over {
-                v.is_empty()
-            } else {
-                rest.is_empty() && c.len() <= PART_TRIGRAMS
-            };
-            if !shaped {
-                return Err(Fail::Invalid("a pending part of another shape"));
+            // Each part's key and shape as a merge reads them.
+            if kl != mk + 1 {
+                return Err(PENDING_KEY_SHAPE);
             }
+            let part = *self.scr.ekey.get(mk).ok_or_else(bad)?;
+            let v = self.scr.part.get(..vl).ok_or_else(bad)?;
+            let c = pending_part(part, v)?;
+            let over = part == OVERFLOW_PART;
             if let Some(t) = below {
                 let n = if over {
                     usize::from(OVERFLOW_LIST < t)

@@ -130,6 +130,28 @@ impl Counter {
 }
 
 const SHAPE: Fail = Fail::Invalid("a trigram counter of another shape");
+/// A pending key not exactly (scope, number, part): a merge (starting
+/// a slice, reading its parts or finishing it), a delete and a search
+/// refuse it.
+pub(crate) const PENDING_KEY_SHAPE: Fail = Fail::Invalid("a pending key of another shape");
+const PENDING_PART_SHAPE: Fail = Fail::Invalid("a pending part of another shape");
+
+/// Pending part `part`'s trigrams `v`, as a merge, a delete and a
+/// search take them: whole, at most [`BLOCK`], and none in an
+/// [`OVERFLOW_PART`].
+pub(crate) fn pending_part(part: u8, v: &[u8]) -> Result<&[[u8; 4]], Fail> {
+    let (c, rest) = v.as_chunks::<4>();
+    let shaped = if part == OVERFLOW_PART {
+        v.is_empty()
+    } else {
+        rest.is_empty() && c.len() <= BLOCK
+    };
+    if shaped {
+        Ok(c)
+    } else {
+        Err(PENDING_PART_SHAPE)
+    }
+}
 
 /// The counter of the index whose number tree is `back`, read into
 /// `buf`; none yet is zero of each.
@@ -469,7 +491,9 @@ impl<'s> Executor<'s> {
 
     /// A new slice: the first scope in pending's key order, its oldest
     /// rows up to [`MERGE_ROWS`], each found by a cursor from past the
-    /// one before, so a row's further parts are not read.
+    /// one before, so a row's further parts are not read. The first
+    /// key's scope is confirmed by its number's mapping, and each later
+    /// key must be as long.
     fn start_slice<A: Access>(&mut self, a: &mut A, ix: &IndexMeta) -> Result<Option<Slice>, Fail> {
         let pending = ix.tree.saturating_add(2);
         let mut s = Slice {
@@ -505,17 +529,24 @@ impl<'s> Executor<'s> {
             };
             let Some((kl, _)) = got else { break };
             let k = self.scr.ekey.get(..kl).ok_or_else(bad)?;
-            let slen = kl
-                .checked_sub(5)
-                .ok_or(Fail::Invalid("a pending key short"))?;
+            let slen = kl.checked_sub(5).ok_or(PENDING_KEY_SHAPE)?;
             let num = k
                 .get(slen..slen + 4)
                 .and_then(|b| <[u8; 4]>::try_from(b).ok())
                 .map(u32::from_be_bytes)
                 .ok_or_else(bad)?;
+            if s.n > 0 && slen != s.slen {
+                return Err(PENDING_KEY_SHAPE);
+            }
             if s.n == 0 {
                 if slen > SCOPE_MAX {
                     return Err(Fail::Invalid("a trigram scope past its bound"));
+                }
+                // The first key's length gives the scope: its number
+                // mapped there, as every pending row's is, confirms it.
+                let mapped = k.get(..slen + 4).ok_or_else(bad)?;
+                if a.get(ix.tree, mapped, &mut self.scr.evalue)?.is_none() {
+                    return Err(PENDING_KEY_SHAPE);
                 }
                 s.slen = slen;
                 s.scope
@@ -591,17 +622,22 @@ impl<'s> Executor<'s> {
                         *ended.get_mut(i).ok_or_else(bad)? = true;
                         return Ok(());
                     };
-                    let part = *self.scr.ekey.get(kl.wrapping_sub(1)).ok_or_else(bad)?;
+                    if kl != pl + 1 {
+                        return Err(PENDING_KEY_SHAPE);
+                    }
+                    let part = *self.scr.ekey.get(pl).ok_or_else(bad)?;
+                    let v = self.scr.part.get(..vl).ok_or_else(bad)?;
+                    let c = pending_part(part, v)?;
                     // An overflow row's one part stands for its list.
                     let over = [OVERFLOW_LIST];
                     let mut nums = [0u32; BLOCK];
                     let vals: &[u32] = if part == OVERFLOW_PART {
                         &over
                     } else {
-                        let v = self.scr.part.get(..vl).ok_or_else(bad)?;
-                        let n = postings::decode(v, &mut nums)
-                            .ok_or(Fail::Invalid("a pending part of another shape"))?;
-                        nums.get(..n).ok_or_else(bad)?
+                        for (d, x) in nums.iter_mut().zip(c) {
+                            *d = u32::from_be_bytes(*x);
+                        }
+                        nums.get(..c.len()).ok_or_else(bad)?
                     };
                     let Some(&last) = vals.last() else { continue };
                     let ns = nseen.get_mut(i).ok_or_else(bad)?;
@@ -839,6 +875,11 @@ impl<'s> Executor<'s> {
                     else {
                         return Ok(true);
                     };
+                    // Its key is (scope, number, part), so PART_LOG holds
+                    // its delete.
+                    if kl != ll + 1 {
+                        return Err(PENDING_KEY_SHAPE);
+                    }
                     // A part deleted is followed by the cursor's next
                     // step, which says whether it was the row's last.
                     let room = a.visits().saturating_add(PART_VISITS + TAIL_VISITS) <= VISITS
@@ -1014,10 +1055,11 @@ mod tests {
         // the slice and the storage reads end a step.
         // Before its units the room check counts the visits already
         // spent: the progress, the counter and each row's parts and end
-        // (`READ_VISITS`), a new slice's cursor a row, and the cursor
-        // end of each row finishing finds deleted.
+        // (`READ_VISITS`), a new slice's cursor a row and its first
+        // row's number mapping, and the cursor end of each row
+        // finishing finds deleted.
         let units = u64::from(MERGE_SLICE);
-        let before = READ_VISITS + 2 * MERGE_ROWS as u64;
+        let before = READ_VISITS + 2 * MERGE_ROWS as u64 + 1;
         assert!(before + units * LIST_VISITS.max(PART_VISITS) + TAIL_VISITS <= VISITS);
         assert!(units * (LIST_OPS + 1) + TAIL_OPS <= OPS);
         assert!(units * LIST_LOG.max(PART_LOG) + TAIL_LOG <= PAYLOAD);

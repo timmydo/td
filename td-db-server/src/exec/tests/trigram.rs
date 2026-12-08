@@ -5,7 +5,8 @@
 //! until a vacuum drops them; searches over every mix of pending,
 //! merged, overflow and deleted rows, whole and paged, held to the
 //! reference's candidates; the bounds of a merge step and a search;
-//! allocation; a seeded random workload.
+//! pending entries of another shape refused alike; allocation; a
+//! seeded random workload.
 
 use super::model::{Ever, Model, O};
 use super::*;
@@ -1139,45 +1140,206 @@ fn a_widest_pending_delete_spends_its_planned_visits() {
     });
 }
 
-/// A pending part of another shape refuses its row's delete, as it
-/// would a merge: bytes past whole trigrams, more than 960 trigrams,
-/// or an overflow part holding any.
-#[test]
-fn a_delete_refuses_a_pending_part_of_another_shape() {
-    tri_world(|db, e, ex, w| {
-        put_rows(e, ex, w, &[row(1, 1, "alpha"), row(1, 2, "bravo")]);
-        put_blob(db, e, ex, w, (1, 3), b"an overflow body", true);
-        let doc = w.cat.indexes()[DOC] + PENDING;
-        let bd = w.cat.indexes()[BD] + PENDING;
-        let dk: Vec<Vec<u8>> = dump(e, doc).into_keys().collect();
-        let bk: Vec<Vec<u8>> = dump(e, bd).into_keys().collect();
-        assert_eq!((dk.len(), bk.len()), (2, 1));
-        assert_eq!(bk[0].last(), Some(&0xFF));
-        let cases = [
-            (doc, &dk[0], vec![0u8; 5], "del", 1),
-            (doc, &dk[1], vec![0u8; 4 * 961], "del", 2),
-            (bd, &bk[0], vec![0u8; 4], "del_bd", 3),
-        ];
-        for (tree, key, value, del, id) in cases {
-            let ops = [Op::Put {
+/// Commit `ops` as they are, past the executor and the reference.
+fn raw(e: &mut Eng<'_>, ops: &[Op<'_>]) {
+    let p = Ops {
+        ops,
+        blobs: &[],
+        result: &[],
+    };
+    let r = req(e, &p);
+    let o = e.run_group(&[Request::Txn(r)]).unwrap().results()[0];
+    assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+}
+
+/// A merge step of index `ii`, past the reference: its outcome.
+fn merge_raw(e: &mut Eng<'_>, ex: &mut Executor<'_>, ii: usize, slice: u32) -> Outcome {
+    let prog = ex.trigram_merge(ii as u32, slice);
+    let r = req(e, &prog);
+    e.run_group(&[Request::Txn(r)]).unwrap().results()[0]
+}
+
+/// Plant `value` under `k` in index `ii`'s pending tree `tree`, in the
+/// stead of `was` if given: row `id`'s delete and a merge step answer
+/// `Invalid(why)`, a search of its scope `Invalid(sought)`, the engine
+/// unfailed; then put the tree back as it was. The step's three units
+/// are row 1's three lists ("alpha"), so it reads every pending key of
+/// row 1 and the first of each later row, and has none left to finish:
+/// the slice's lists meet a damaged entry, not finishing.
+fn refused_alike(
+    e: &mut Eng<'_>,
+    ex: &mut Executor<'_>,
+    w: &World<'_>,
+    (tree, ii): (u32, usize),
+    (was, k, value): (Option<&[u8]>, &[u8], &[u8]),
+    id: u64,
+    (why, sought): (&'static str, &'static str),
+) {
+    let (del, find) = if ii == DOC {
+        ("del", "find")
+    } else {
+        ("del_bd", "find_bd")
+    };
+    let whole = dump(e, tree);
+    let put = Op::Put {
+        tree,
+        key: k,
+        value,
+    };
+    match was {
+        Some(old) if old != k => raw(e, &[Op::Delete { tree, key: old }, put]),
+        _ => raw(e, &[put]),
+    }
+    let a = [u(1), u(id)];
+    let (o, _) = command(e, ex, "r", &[(w.st(del), &a, &[])]);
+    let refused = Outcome::Rejected(td_db::error::Error::Invalid(why));
+    assert_eq!(o, refused, "{del} {id} {k:?}");
+    let o = merge_raw(e, ex, ii, 3);
+    assert_eq!(o, refused, "a merge past {id} {k:?}");
+    let q = query(e, ex, "r", w.st(find), &[u(1), t("alpha")], None);
+    assert_eq!(
+        q.err(),
+        Some(ExecError::Invalid(sought)),
+        "{find} past {id} {k:?}"
+    );
+    assert!(!e.failed());
+    let back: Vec<Op<'_>> = match whole.get(k) {
+        Some(v) => vec![Op::Put {
+            tree,
+            key: k,
+            value: v,
+        }],
+        None => vec![Op::Delete { tree, key: k }],
+    };
+    raw(e, &back);
+    if let Some(old) = was.filter(|old| *old != k) {
+        raw(
+            e,
+            &[Op::Put {
                 tree,
-                key,
-                value: &value,
-            }];
-            let planted = Ops {
-                ops: &ops,
-                blobs: &[],
-                result: &[],
-            };
-            let r = req(e, &planted);
-            let o = e.run_group(&[Request::Txn(r)]).unwrap().results()[0];
+                key: old,
+                value: &whole[old],
+            }],
+        );
+    }
+    assert_eq!(dump(e, tree), whole, "put back");
+}
+
+/// A pending entry of another shape refuses its row's delete, a merge
+/// and a search alike: a part of bytes past whole trigrams, of more
+/// than 960 trigrams, or an overflow part holding any; a key a byte
+/// past or short of (scope, number, part), beside its row's well-formed
+/// part, in its stead as the index's only pending row (where a merge
+/// has no other key to measure it by), or as a later row's. A search's
+/// buffer holds a part of 960 trigrams, so it refuses a longer one as a
+/// row past it. Finishing a slice refuses a long key its lists never
+/// read. Put back, every one goes through.
+#[test]
+fn a_pending_entry_of_another_shape_is_refused_alike() {
+    tri_world(|db, e, ex, w| {
+        let part = "a pending part of another shape";
+        let key = "a pending key of another shape";
+        let past = "a row past its buffer";
+        let long = |k: &[u8]| [k, &[0]].concat();
+        let short = |k: &[u8]| k[..k.len() - 1].to_vec();
+        let doc = (w.cat.indexes()[DOC] + PENDING, DOC);
+        let bd = (w.cat.indexes()[BD] + PENDING, BD);
+        // Row 1 the text index's only pending row.
+        put_rows(e, ex, w, &[row(1, 1, "alpha")]);
+        put_blob(db, e, ex, w, (1, 3), b"an overflow body", true);
+        let dp = dump(e, doc.0);
+        let bp = dump(e, bd.0);
+        let (k0, v0) = dp.iter().next().unwrap();
+        let (b0, _) = bp.iter().next().unwrap();
+        assert_eq!((dp.len(), bp.len()), (1, 1));
+        assert_eq!(b0.last(), Some(&0xFF));
+        let both = (part, part);
+        refused_alike(e, ex, w, doc, (Some(k0), k0, &[0; 5]), 1, both);
+        refused_alike(e, ex, w, bd, (Some(b0), b0, &[0; 4]), 3, both);
+        let keyed = (key, key);
+        let (long0, short0) = (long(k0), short(k0));
+        refused_alike(e, ex, w, doc, (Some(k0), &long0, v0), 1, keyed);
+        refused_alike(e, ex, w, doc, (Some(k0), &short0, v0), 1, keyed);
+        // Row 2 after it.
+        put_rows(e, ex, w, &[row(1, 2, "bravo")]);
+        let dp = dump(e, doc.0);
+        let (k1, v1) = dp.iter().nth(1).unwrap();
+        let wide = (part, past);
+        refused_alike(e, ex, w, doc, (Some(k1), k1, &[0; 4 * 961]), 2, wide);
+        refused_alike(e, ex, w, doc, (None, &long0, v0), 1, keyed);
+        let (long1, short1) = (long(k1), short(k1));
+        refused_alike(e, ex, w, doc, (Some(k1), &long1, v1), 2, keyed);
+        refused_alike(e, ex, w, doc, (Some(k1), &short1, v1), 2, keyed);
+        search_all(e, ex, w, &[1]);
+        // A slice's six lists merged in one step with no unit left to
+        // finish, then a long key beside row 1's part: finishing, not
+        // the lists, meets it.
+        let o = merge(e, ex, w, DOC, 6);
+        assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+        assert!(state(e, ex, DOC).merging);
+        assert_eq!(dump(e, doc.0).len(), 2);
+        let planted = Op::Put {
+            tree: doc.0,
+            key: &long0,
+            value: v0,
+        };
+        raw(e, &[planted]);
+        let refused = Outcome::Rejected(td_db::error::Error::Invalid(key));
+        assert_eq!(merge_raw(e, ex, DOC, MERGE_SLICE), refused, "finishing");
+        raw(
+            e,
+            &[Op::Delete {
+                tree: doc.0,
+                key: &long0,
+            }],
+        );
+        merge_all(e, ex, w, DOC, MERGE_SLICE);
+        merge_all(e, ex, w, BD, MERGE_SLICE);
+        let gone = [("del", vec![u(1), u(1)]), ("del_bd", vec![u(1), u(3)])];
+        w.both(e, ex, "r", &gone, &[]).unwrap();
+    });
+}
+
+/// A row of three parts deleted once its slice's lists are done and
+/// finishing has deleted its first part, not its others: it counts
+/// stale every list it is in, not only its parts' left.
+#[test]
+fn a_delete_mid_finish_counts_every_list_of_its_row() {
+    tri_world(|db, e, ex, w| {
+        const N: usize = 2_000;
+        let set: Vec<u32> = (0..N as u32).map(|i| i * 7 + 3).collect();
+        put_set(db, e, ex, w, (1, 1), b"a row of three parts", Some(set));
+        let base = w.cat.indexes()[BD];
+        assert_eq!(dump(e, base + PENDING).len(), 3);
+        // A list a block of one number. Each step's slice is at most
+        // the lists left, so the last takes them all with no unit to
+        // finish a part.
+        for steps in 0.. {
+            let merged = dump(e, base + POSTINGS).len();
+            if merged == N {
+                break;
+            }
+            assert!(steps < 100, "no end of merging");
+            let slice = (N - merged).min(MERGE_SLICE as usize) as u32;
+            let o = merge(e, ex, w, BD, slice);
             assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
-            let a = [u(1), u(id)];
-            let (o, _) = command(e, ex, "r", &[(w.st(del), &a, &[])]);
-            let shape = td_db::error::Error::Invalid("a pending part of another shape");
-            assert_eq!(o, Outcome::Rejected(shape), "{del} {id}");
-            assert!(!e.failed());
         }
+        assert!(state(e, ex, BD).merging);
+        assert_eq!(dump(e, base + PENDING).len(), 3);
+        // One unit: finishing deletes the row's first part only.
+        merge(e, ex, w, BD, 1);
+        assert!(state(e, ex, BD).merging);
+        assert_eq!(dump(e, base + PENDING).len(), 2);
+        w.both(e, ex, "r", &[("del_bd", vec![u(1), u(1)])], &[])
+            .unwrap();
+        let s = state(e, ex, BD);
+        assert_eq!((s.pending, s.stale), (0, N as u32), "{s:?}");
+        assert_eq!(dead(e, w, BD).len(), N);
+        merge_all(e, ex, w, BD, MERGE_SLICE);
+        assert_eq!(state(e, ex, BD).stale, N as u32);
+        vacuum_pass(e, ex, w, BD, VACUUM_SLICE);
+        check_vacuumed(e, w, BD);
+        assert_eq!(state(e, ex, BD).stale, 0);
     });
 }
 
