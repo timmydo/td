@@ -52,6 +52,9 @@ pub struct AppLevel {
 pub struct Snapshot {
     pub outputs: Vec<Output>,
     pub master: Option<Level>,
+    /// The microphone mute (APPLICATIONS.md §K.4, "The microphone mute"):
+    /// `Some(muted)` when the daemon shows this account one.
+    pub microphone: Option<bool>,
     pub apps: Vec<AppLevel>,
 }
 
@@ -60,6 +63,8 @@ pub struct Snapshot {
 pub enum Target {
     /// The output that plays.
     Master,
+    /// The microphone mute, which has a mute and no level.
+    Microphone,
     /// Every stream of one application, by the name `AppLevel::name` holds.
     App(String),
 }
@@ -211,6 +216,14 @@ pub fn read<T: Transport>(
             },
         )?;
     }
+    // The microphone mute, last: a daemon that shows none leaves no row.
+    let sources = client.sources()?;
+    entries(&sources, |source| {
+        if snapshot.microphone.is_none() {
+            snapshot.microphone = Some(source.muted);
+        }
+        Ok(())
+    })?;
     Ok(snapshot)
 }
 
@@ -234,6 +247,19 @@ pub fn apply<T: Transport>(
             let sink = client.sink(DEFAULT_SINK)?;
             client.set_sink_mute(sink.index, *muted)?;
         }
+        Job::Mute(Target::Microphone, muted) => {
+            let sources = client.sources()?;
+            let mut index = None;
+            entries(&sources, |source| {
+                index = index.or(Some(source.index));
+                Ok(())
+            })?;
+            if let Some(index) = index {
+                client.set_source_mute(index, *muted)?;
+            }
+        }
+        // The panel offers no level for it.
+        Job::Level(Target::Microphone, _) => {}
         Job::Level(Target::App(name), wanted) => {
             each_stream(admission, client, name, |client, stream| {
                 let levels = levels_like(&mut levels, &stream.volume, volume_of(*wanted));

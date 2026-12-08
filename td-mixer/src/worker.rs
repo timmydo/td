@@ -44,9 +44,12 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// full and offers it again.
 const QUEUE: usize = 8;
 
-/// What the subscription asks to hear: outputs, streams, the default.
-pub const MASK: u32 =
-    subscription::MASK_SINK | subscription::MASK_SINK_INPUT | subscription::MASK_SERVER;
+/// What the subscription asks to hear: outputs, the microphone mute,
+/// streams, the default.
+pub const MASK: u32 = subscription::MASK_SINK
+    | subscription::MASK_SOURCE
+    | subscription::MASK_SINK_INPUT
+    | subscription::MASK_SERVER;
 
 /// What the window hears. `answered` counts the actions, oldest first,
 /// whose batch this ends, applied or not: the window shows those still
@@ -485,6 +488,34 @@ mod tests {
             .format_info(1, &[]);
     }
 
+    /// td-audio's microphone mute, as its source list shows it.
+    fn source_entry(writer: &mut Writer, muted: bool) {
+        writer
+            .u32(0)
+            .string("td-audio-input")
+            .string("Microphone")
+            .sample_spec(spec())
+            .channel_map(&[1, 2])
+            .u32(tag::INVALID_INDEX)
+            .cvolume(&[client::VOLUME_NORM, client::VOLUME_NORM])
+            .boolean(muted)
+            .u32(tag::INVALID_INDEX)
+            .null_string()
+            .usec(0)
+            .string("td-audio")
+            .u32(0)
+            .proplist(&[])
+            .usec(0)
+            .volume(client::VOLUME_NORM)
+            .u32(2)
+            .u32(0x10001)
+            .u32(tag::INVALID_INDEX)
+            .u32(0)
+            .null_string()
+            .u8(1)
+            .format_info(1, &[]);
+    }
+
     fn input_entry(writer: &mut Writer, index: u32, client: u32, app: &str, at: u32, muted: bool) {
         writer
             .u32(index)
@@ -507,8 +538,8 @@ mod tests {
             .format_info(1, &[]);
     }
 
-    /// The three replies one snapshot reads, from `tag`: HDA playing at
-    /// `master`, USB beside it, Firefox's one stream at `app`.
+    /// The four replies one snapshot reads, from `tag`: HDA playing at
+    /// `master`, USB beside it, Firefox's one stream at `app`, no source.
     fn snapshot_replies(tag: u32, master: u32, app: u32) -> Vec<Vec<u8>> {
         vec![
             reply(tag, |writer| server_info(writer, "intel-0")),
@@ -533,6 +564,8 @@ mod tests {
             reply(tag + 2, |writer| {
                 input_entry(writer, 4, 9, "Firefox", volume_of(app), false);
             }),
+            // No microphone mute: a daemon showing none.
+            reply(tag + 3, |_| {}),
         ]
     }
 
@@ -550,6 +583,7 @@ mod tests {
                     playing: false,
                 },
             ],
+            microphone: None,
             master: Some(Level {
                 percent: master,
                 muted: false,
@@ -671,7 +705,8 @@ mod tests {
             [
                 command::GET_SERVER_INFO,
                 command::GET_SINK_INFO_LIST,
-                command::GET_SINK_INPUT_INFO_LIST
+                command::GET_SINK_INPUT_INFO_LIST,
+                command::GET_SOURCE_INFO_LIST
             ]
         );
     }
@@ -861,7 +896,8 @@ mod tests {
                 command::SET_SINK_VOLUME,
                 command::GET_SERVER_INFO,
                 command::GET_SINK_INFO_LIST,
-                command::GET_SINK_INPUT_INFO_LIST
+                command::GET_SINK_INPUT_INFO_LIST,
+                command::GET_SOURCE_INFO_LIST
             ]
         );
     }
@@ -1004,10 +1040,10 @@ mod tests {
         reader.u32().unwrap();
         // Outputs, streams and the server: a stream's level, an output
         // coming or going, the default changing.
-        assert_eq!(reader.u32().unwrap(), 0x1 | 0x4 | 0x80);
+        assert_eq!(reader.u32().unwrap(), 0x1 | 0x2 | 0x4 | 0x80);
 
         let mut script = snapshot_replies(2, 45, 30);
-        script.extend(snapshot_replies(5, 45, 80));
+        script.extend(snapshot_replies(6, 45, 80));
         let mut connection = Some(connected(&script));
         let mut shown = Vec::new();
         for _ in 0..asked.get() {
@@ -1029,6 +1065,41 @@ mod tests {
         );
     }
 
+    /// The microphone's mute is written to the first source the daemon
+    /// shows, by its index; a daemon showing none is written nothing.
+    #[test]
+    fn the_microphone_mute_is_written_to_the_source_shown() {
+        let mut client = connected(&[
+            reply(2, |writer| source_entry(writer, false)),
+            reply(3, |_| {}),
+        ]);
+        model::apply(
+            &crate::UNLIMITED,
+            &mut client,
+            &Job::Mute(Target::Microphone, true),
+        )
+        .unwrap();
+        assert_eq!(
+            commands(&mut client),
+            [command::GET_SOURCE_INFO_LIST, command::SET_SOURCE_MUTE]
+        );
+        let sent = packets(&mut client);
+        let mut reader = Reader::new(sent.last().unwrap());
+        reader.u32().unwrap();
+        reader.u32().unwrap();
+        assert_eq!(reader.u32().unwrap(), 0, "the source's index");
+        assert_eq!(reader.string().unwrap(), None);
+        assert!(reader.boolean().unwrap(), "muted");
+        let mut client = connected(&[reply(2, |_| {})]);
+        model::apply(
+            &crate::UNLIMITED,
+            &mut client,
+            &Job::Mute(Target::Microphone, true),
+        )
+        .unwrap();
+        assert_eq!(commands(&mut client), [command::GET_SOURCE_INFO_LIST]);
+    }
+
     /// Streams group by application: one row each, at the loudest
     /// stream's level, muted only when every stream is; a stream with no
     /// name is its client's.
@@ -1044,8 +1115,14 @@ mod tests {
                 input_entry(writer, 5, 12, "", volume_of(60), false);
                 input_entry(writer, 6, 9, "Firefox", volume_of(70), false);
             }),
+            reply(5, |writer| source_entry(writer, true)),
         ]);
         let snapshot = model::read(&crate::UNLIMITED, &mut client).unwrap();
+        assert_eq!(
+            snapshot.microphone,
+            Some(true),
+            "the microphone mute, muted"
+        );
         assert_eq!(snapshot.outputs[0].label, "intel-0", "no description");
         let apps: Vec<_> = snapshot
             .apps
@@ -1187,6 +1264,7 @@ mod tests {
                 }
             }),
             reply(4, |_| {}),
+            reply(5, |_| {}),
         ]);
         let snapshot = model::read(&crate::UNLIMITED, &mut client).unwrap();
         assert_eq!(snapshot.outputs.len(), MAX_OUTPUTS);

@@ -60,12 +60,16 @@ pub enum Key {
     Down,
     Up,
     Mute,
+    /// The microphone mute (APPLICATIONS.md §K.4, "The microphone mute").
+    MicMute,
 }
 
-/// The output as last read, or that it could not be.
+/// The output as last read, or that it could not be; or, after the mic-mute
+/// key, the microphone mute, which the bar's field never shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reading {
     Level { percent: u32, muted: bool },
+    Microphone { muted: bool },
     Unavailable,
 }
 
@@ -88,6 +92,8 @@ impl fmt::Display for Field {
         match self.0 {
             Reading::Level { muted: true, .. } => out.write_str("MUTE"),
             Reading::Level { percent, .. } => write!(out, "VOL {percent}%"),
+            Reading::Microphone { muted: true } => out.write_str("MIC MUTE"),
+            Reading::Microphone { muted: false } => out.write_str("MIC ON"),
             Reading::Unavailable => out.write_str("NO AUDIO"),
         }
     }
@@ -103,6 +109,10 @@ impl fmt::Display for Marker {
             Reading::Level { percent, muted } => {
                 let muted = if muted { "yes" } else { "no" };
                 write!(out, "TD-VOLUME level={percent} muted={muted}")
+            }
+            Reading::Microphone { muted } => {
+                let muted = if muted { "yes" } else { "no" };
+                write!(out, "TD-MIC muted={muted}")
             }
             Reading::Unavailable => out.write_str("TD-VOLUME unavailable"),
         }
@@ -132,6 +142,8 @@ impl fmt::Display for Notice {
         match self.0 {
             Reading::Level { muted: true, .. } => out.write_str("MUTED"),
             Reading::Level { percent, .. } => write!(out, "VOLUME {percent}%"),
+            Reading::Microphone { muted: true } => out.write_str("MIC MUTED"),
+            Reading::Microphone { muted: false } => out.write_str("MIC ON"),
             Reading::Unavailable => out.write_str("NO AUDIO"),
         }
     }
@@ -156,6 +168,8 @@ pub fn step(key: Key, percent: u32, muted: bool) -> (u32, bool) {
             false,
         ),
         Key::Mute => (percent, !muted),
+        // Not the output's: `press` takes it to the microphone instead.
+        Key::MicMute => (percent, muted),
     }
 }
 
@@ -179,6 +193,9 @@ struct KeyError<E> {
 /// One key on `client`: read the output, write what the key changes to the
 /// index that read named, and read back what the daemon now holds.
 fn press<T: Transport>(client: &mut Client<T>, key: Key) -> Result<Reading, KeyError<T::Error>> {
+    if key == Key::MicMute {
+        return press_microphone(client);
+    }
     let sink = client.sink(DEFAULT_SINK).map_err(|error| KeyError {
         written: false,
         error,
@@ -199,6 +216,43 @@ fn press<T: Transport>(client: &mut Client<T>, key: Key) -> Result<Reading, KeyE
         client.set_sink_mute(sink.index, muted).map_err(written)?;
     }
     read(client).map_err(written)
+}
+
+/// The microphone mute's source and its mute, read on `client`; `None` when
+/// the daemon shows this connection none.
+fn microphone<T: Transport>(
+    client: &mut Client<T>,
+) -> client::Result<Option<(u32, bool)>, T::Error> {
+    let sources = client.sources()?;
+    match sources.iter().next() {
+        Some(source) => {
+            let source = source?;
+            Ok(Some((source.index, source.muted)))
+        }
+        None => Ok(None),
+    }
+}
+
+/// The mic-mute key: read the microphone mute, write its opposite, and read
+/// back what the daemon now holds. A daemon that shows no microphone mute
+/// is no audio, as one that cannot be reached is.
+fn press_microphone<T: Transport>(client: &mut Client<T>) -> Result<Reading, KeyError<T::Error>> {
+    let unwritten = |error| KeyError {
+        written: false,
+        error,
+    };
+    let written = |error| KeyError {
+        written: true,
+        error,
+    };
+    let Some((index, muted)) = microphone(client).map_err(unwritten)? else {
+        return Ok(Reading::Unavailable);
+    };
+    client.set_source_mute(index, !muted).map_err(written)?;
+    match microphone(client).map_err(written)? {
+        Some((_, muted)) => Ok(Reading::Microphone { muted }),
+        None => Ok(Reading::Unavailable),
+    }
 }
 
 /// A connection, authenticated and named within `within`.
@@ -588,7 +642,7 @@ mod tests {
                     reader.string().unwrap();
                     Some((index, reader.cvolume().unwrap()))
                 }
-                command::SET_SINK_MUTE => {
+                command::SET_SINK_MUTE | command::SET_SOURCE_MUTE => {
                     let index = reader.u32().unwrap();
                     reader.string().unwrap();
                     Some((index, vec![u32::from(reader.boolean().unwrap())]))
@@ -626,6 +680,90 @@ mod tests {
                 (command::SET_SINK_MUTE, Some((3, vec![0]))),
                 (command::GET_SINK_INFO, None),
             ]
+        );
+    }
+
+    /// A version-35 source list in the shape td-audio writes: the
+    /// microphone mute alone, at source 0; or no source at all.
+    fn sources(tag: u32, muted: Option<bool>) -> Vec<u8> {
+        reply(tag, |writer| {
+            let Some(muted) = muted else {
+                return;
+            };
+            writer
+                .u32(0)
+                .string("td-audio-input")
+                .string("Microphone")
+                .sample_spec(tag::SampleSpec {
+                    format: tag::SAMPLE_S16LE,
+                    channels: 2,
+                    rate: 48_000,
+                })
+                .channel_map(&[1, 2])
+                .u32(tag::INVALID_INDEX)
+                .cvolume(&[client::VOLUME_NORM, client::VOLUME_NORM])
+                .boolean(muted)
+                .u32(tag::INVALID_INDEX)
+                .null_string()
+                .usec(0)
+                .string("td-audio")
+                .u32(0)
+                .proplist(&[tag::text_property("device.class", "sound")])
+                .usec(0)
+                .volume(client::VOLUME_NORM)
+                .u32(2)
+                .u32(0x10001)
+                .u32(tag::INVALID_INDEX)
+                .u32(0)
+                .null_string()
+                .u8(1)
+                .format_info(1, &[]);
+        })
+    }
+
+    /// The mic-mute key reads the microphone mute, writes its opposite to
+    /// the source it read, and reads it back; it touches no sink. A daemon
+    /// showing no microphone mute is no audio, and nothing is written.
+    #[test]
+    fn the_mic_mute_key_toggles_the_microphone_alone() {
+        let text = |shown: &dyn fmt::Display| shown.to_string();
+        let mut client = connected(&[
+            sources(2, Some(false)),
+            reply(3, |_| {}),
+            sources(4, Some(true)),
+        ]);
+        assert_eq!(
+            press(&mut client, Key::MicMute).unwrap(),
+            Reading::Microphone { muted: true }
+        );
+        assert_eq!(
+            requests(&mut client),
+            [
+                (command::GET_SOURCE_INFO_LIST, None),
+                (command::SET_SOURCE_MUTE, Some((0, vec![1]))),
+                (command::GET_SOURCE_INFO_LIST, None),
+            ]
+        );
+        let mut client = connected(&[sources(2, None)]);
+        assert_eq!(
+            press(&mut client, Key::MicMute).unwrap(),
+            Reading::Unavailable
+        );
+        assert_eq!(
+            requests(&mut client),
+            [(command::GET_SOURCE_INFO_LIST, None)]
+        );
+        assert_eq!(
+            text(&Reading::Microphone { muted: true }.notice()),
+            "MIC MUTED"
+        );
+        assert_eq!(
+            text(&Reading::Microphone { muted: false }.notice()),
+            "MIC ON"
+        );
+        assert_eq!(
+            text(&Marker(Reading::Microphone { muted: true })),
+            "TD-MIC muted=yes"
         );
     }
 

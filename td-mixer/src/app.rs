@@ -51,6 +51,7 @@ const VALUE_CELLS: usize = 11;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Key {
     Master,
+    Microphone,
     Output(String),
     App(String),
 }
@@ -65,6 +66,8 @@ pub enum Daemon {
 
 enum Row<'a> {
     Master(Level),
+    /// The microphone mute: whether it is muted.
+    Microphone(bool),
     Output(&'a Output),
     App(&'a AppLevel),
 }
@@ -73,7 +76,7 @@ impl Row<'_> {
     /// Whether this is the row `key` names.
     fn is(&self, key: &Key) -> bool {
         match (self, key) {
-            (Self::Master(_), Key::Master) => true,
+            (Self::Master(_), Key::Master) | (Self::Microphone(_), Key::Microphone) => true,
             (Self::Output(output), Key::Output(name)) => &output.name == name,
             (Self::App(app), Key::App(name)) => &app.name == name,
             _ => false,
@@ -83,6 +86,7 @@ impl Row<'_> {
     fn key(&self, admission: &impl Reservations) -> Option<Key> {
         Some(match self {
             Self::Master(_) => Key::Master,
+            Self::Microphone(_) => Key::Microphone,
             Self::Output(output) => Key::Output(td_alloc::string_in(admission, &output.name).ok()?),
             Self::App(app) => Key::App(td_alloc::string_in(admission, &app.name).ok()?),
         })
@@ -92,13 +96,14 @@ impl Row<'_> {
         match self {
             Self::Master(level) => Some(*level),
             Self::App(app) => Some(app.level),
-            Self::Output(_) => None,
+            Self::Output(_) | Self::Microphone(_) => None,
         }
     }
 
     fn target(&self, admission: &impl Reservations) -> Option<Target> {
         match self {
             Self::Master(_) => Some(Target::Master),
+            Self::Microphone(_) => Some(Target::Microphone),
             Self::App(app) => td_alloc::string_in(admission, &app.name)
                 .ok()
                 .map(Target::App),
@@ -308,6 +313,7 @@ impl<A: Reservations> App<A> {
             .master
             .map(Row::Master)
             .into_iter()
+            .chain(self.snapshot.microphone.map(Row::Microphone))
             .chain(self.snapshot.outputs.iter().map(Row::Output))
             .chain(self.snapshot.apps.iter().map(Row::App))
     }
@@ -496,6 +502,10 @@ impl<A: Reservations> App<A> {
     }
 
     fn toggle_mute(&mut self) {
+        if let Some(Row::Microphone(muted)) = self.focused() {
+            self.send(Job::Mute(Target::Microphone, !muted), None);
+            return;
+        }
         let Some((target, level)) = self.adjustable() else {
             return;
         };
@@ -511,7 +521,7 @@ impl<A: Reservations> App<A> {
                 };
                 Some(name)
             }
-            Some(Row::Master(_) | Row::App(_)) => {
+            Some(Row::Master(_) | Row::Microphone(_) | Row::App(_)) => {
                 self.toggle_mute();
                 return;
             }
@@ -660,6 +670,7 @@ impl<A: Reservations> App<A> {
 fn copy(admission: &impl Reservations, target: &Target) -> Option<Target> {
     Some(match target {
         Target::Master => Target::Master,
+        Target::Microphone => Target::Microphone,
         Target::App(name) => Target::App(td_alloc::string_in(admission, name).ok()?),
     })
 }
@@ -685,6 +696,11 @@ fn show(snapshot: &mut Snapshot, job: &Job) {
                 level.percent = *percent;
             }
         }
+        Job::Mute(Target::Microphone, muted) => {
+            if snapshot.microphone.is_some() {
+                snapshot.microphone = Some(*muted);
+            }
+        }
         Job::Mute(target, muted) => {
             if let Some(level) = level_of(snapshot, target) {
                 level.muted = *muted;
@@ -696,6 +712,7 @@ fn show(snapshot: &mut Snapshot, job: &Job) {
 fn level_of<'a>(snapshot: &'a mut Snapshot, target: &Target) -> Option<&'a mut Level> {
     match target {
         Target::Master => snapshot.master.as_mut(),
+        Target::Microphone => None,
         Target::App(name) => snapshot
             .apps
             .iter_mut()
@@ -771,7 +788,7 @@ impl<A: Reservations> Composition for Frame<'_, A> {
         let selected = app.selected();
         if let Some(list) = layout.list {
             // The daemon bounds the snapshot. Format just the visible rows.
-            let mut metas = [LevelText::default(); 1 + model::MAX_OUTPUTS + model::MAX_APPS];
+            let mut metas = [LevelText::default(); 2 + model::MAX_OUTPUTS + model::MAX_APPS];
             for (row, slot) in app.rows().skip(app.first).take(list.rows()).zip(&mut metas) {
                 if let Some(level) = row.level() {
                     *slot = LevelText::new(level);
@@ -794,6 +811,12 @@ impl<A: Reservations> Composition for Frame<'_, A> {
                         enabled: true,
                         marked: false,
                     },
+                    Row::Microphone(muted) => Item {
+                        label: "Microphone",
+                        meta: if muted { "MUTED" } else { "ON" },
+                        enabled: true,
+                        marked: false,
+                    },
                     Row::Output(output) => Item {
                         label: &output.label,
                         meta: if output.playing { "PLAYING" } else { "" },
@@ -813,6 +836,7 @@ impl<A: Reservations> Composition for Frame<'_, A> {
         let level = focused.as_ref().and_then(Row::level);
         let name = match &focused {
             Some(Row::Master(_)) => "Volume",
+            Some(Row::Microphone(_)) => "Microphone",
             Some(Row::App(entry)) => entry.label.as_str(),
             Some(Row::Output(_)) => "Output",
             None => match app.daemon {

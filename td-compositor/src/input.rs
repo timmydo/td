@@ -58,6 +58,8 @@ const KEY_BRIGHTNESSUP: u16 = 225;
 const KEY_MUTE: u16 = 113;
 const KEY_VOLUMEDOWN: u16 = 114;
 const KEY_VOLUMEUP: u16 = 115;
+/// The mic-mute key: the ThinkPad's F4, from its `ThinkPad Extra Buttons`.
+const KEY_MICMUTE: u16 = 248;
 const KEY_1: u16 = 2;
 const KEY_2: u16 = 3;
 const KEY_3: u16 = 4;
@@ -500,14 +502,20 @@ impl KeyBindings {
         // The volume keys likewise (td-compositor/DESIGN.md, "Volume"). A
         // step repeats while held; mute acts on the press alone, since a
         // repeating toggle would land wherever the key happened to let go.
-        if event.kind == EV_KEY && matches!(event.code, KEY_MUTE | KEY_VOLUMEDOWN | KEY_VOLUMEUP) {
+        if event.kind == EV_KEY
+            && matches!(
+                event.code,
+                KEY_MUTE | KEY_MICMUTE | KEY_VOLUMEDOWN | KEY_VOLUMEUP
+            )
+        {
             let acts = match event.code {
-                KEY_MUTE => event.value == KEY_PRESS,
+                KEY_MUTE | KEY_MICMUTE => event.value == KEY_PRESS,
                 _ => matches!(event.value, KEY_PRESS | KEY_REPEAT),
             };
             if acts && !self.excluded(device) {
                 decision.volume = Some(match event.code {
                     KEY_MUTE => crate::audio::Key::Mute,
+                    KEY_MICMUTE => crate::audio::Key::MicMute,
                     KEY_VOLUMEDOWN => crate::audio::Key::Down,
                     _ => crate::audio::Key::Up,
                 });
@@ -5584,7 +5592,7 @@ mod tests {
             ..RecordingTarget::default()
         });
         let mut pointer = PointerMotion::default();
-        for code in [KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_MUTE] {
+        for code in [KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_MUTE, KEY_MICMUTE] {
             for value in [KEY_PRESS, KEY_REPEAT, KEY_RELEASE] {
                 apply(&target, key(code, value), 0, &bindings, &mut pointer, None).unwrap();
             }
@@ -5592,7 +5600,14 @@ mod tests {
         let target = target.lock().unwrap();
         assert_eq!(
             target.volume_events,
-            vec![Key::Up, Key::Up, Key::Down, Key::Down, Key::Mute]
+            vec![
+                Key::Up,
+                Key::Up,
+                Key::Down,
+                Key::Down,
+                Key::Mute,
+                Key::MicMute
+            ]
         );
         assert!(target.keys.is_empty());
         assert!(target.secret_roles.is_empty());
@@ -5616,6 +5631,7 @@ mod tests {
                 (KEY_VOLUMEDOWN, Key::Down, true),
                 (KEY_VOLUMEUP, Key::Up, true),
                 (KEY_MUTE, Key::Mute, false),
+                (KEY_MICMUTE, Key::MicMute, false),
             ] {
                 let press = bindings.feed(key(code, KEY_PRESS));
                 assert_eq!(press.volume, Some(wanted));
@@ -5642,7 +5658,7 @@ mod tests {
             attention_excluded: BTreeSet::from([KEY]),
             ..KeyBindings::default()
         };
-        for code in [KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_MUTE] {
+        for code in [KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_MUTE, KEY_MICMUTE] {
             let decision = bindings.feed_device(KEY, key(code, KEY_PRESS));
             assert!(decision.volume.is_none());
             assert!(decision.forward.is_none());

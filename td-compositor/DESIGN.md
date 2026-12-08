@@ -143,8 +143,9 @@ implementation. A short status notice shows the resulting percentage or
 failure; startup and failures also go to the compositor log. The startup floor
 is reapplied on compositor restart; brightness is not a persistent preference.
 
-VOLUME. Physical `KEY_MUTE` (113), `KEY_VOLUMEDOWN` (114) and
-`KEY_VOLUMEUP` (115) are the compositor's, as the brightness keys are:
+VOLUME. Physical `KEY_MUTE` (113), `KEY_VOLUMEDOWN` (114),
+`KEY_VOLUMEUP` (115) and `KEY_MICMUTE` (248, a ThinkPad's F4 from its
+`ThinkPad Extra Buttons`) are the compositor's, as the brightness keys are:
 they work on the lock and attention screens, never reach a Wayland
 client, and the keymap no longer names them. A step is five percent and
 lands on a multiple of five, clamped to 0–100, and repeats while held;
@@ -178,6 +179,19 @@ applied, before Firefox's tone, and requires the recorded tone at 80%,
 the cube of which is the amplitude td-audio plays. The audit boot that
 repeats that input later on the same volume steps down from the 80%
 td-audio kept, so its lines read 75% to 60%.
+
+The mic-mute key toggles td-audio's microphone mute (APPLICATIONS.md
+§K.4, "The microphone mute") on the press alone, through the same queue
+and connection: it reads the one source the output role is shown, sets
+its opposite and reads it back, touching no sink, and a daemon showing
+no source is `NO AUDIO`. Its notice is `MIC MUTED` or `MIC ON` and its
+console line `TD-MIC muted=yes`; a mic-mute key that fails is any audio
+key's failure, `NO AUDIO` and `TD-VOLUME unavailable`, which no oracle
+presses it for. The bar's field keeps showing the output, since only an
+output reading sets it. Like the other audio keys it works while locked,
+so the locked machine's microphone can be unmuted by anyone at it: v1
+records nothing, and capture, when it comes, must decide whether a
+locked screen admits only muting.
 
 A status bar owns the top 24 rows. It is BUILT IN rather than a client,
 because a client would need a way to be placed and to reserve space —

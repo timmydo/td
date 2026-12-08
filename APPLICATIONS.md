@@ -9046,12 +9046,14 @@ longer known.
 
 The sound panel, `td-mixer`, is one more controller over td-pulse, with
 no rights the CLI lacks: a td-ui window listing the playing output's
-level first, then every output, the playing one marked, then each
-application's level, named and grouped by `apps` as the CLI lists them.
-It is keyboard first: Up/Down or Tab move, Left/Right step the focused
-level on the 5% grid the volume keys use, setting the level and then
-unmuting it as they do, `m` mutes it, Return makes an output the one
-that plays; a held key repeats only a step. A press focuses a row or
+level first, then the microphone mute when the daemon shows one (§K.4),
+then every output, the playing one marked, then each application's
+level, named and grouped by `apps` as the CLI lists them. It is keyboard
+first: Up/Down or Tab move, Left/Right step the focused level on the 5%
+grid the volume keys use, setting the level and then unmuting it as they
+do, `m` mutes it, Return makes an output the one that plays; on the
+microphone row, which has no level, `m` and Return toggle its mute and a
+step does nothing; a held key repeats only a step. A press focuses a row or
 chooses an output, and on the slider drags the level of the row it began
 on, the drag ending if that row goes. The window never waits on the
 daemon. A control thread applies the panel's actions in order over one
