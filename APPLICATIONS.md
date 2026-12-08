@@ -8779,7 +8779,18 @@ Implicit selection orders card then device but excludes the exact
 the loopback can therefore claim card zero; choosing it by default would make
 successful playback inaudible. Tests that need the capture oracle name its
 card and device explicitly, while a loopback-only machine has no implicit
-audible sink.
+audible sink. Display links, the PCMs HD-audio names `HDMI <n>` for every
+HDMI and DisplayPort output, order after every other playback PCM listed
+when the daemon starts, both for the implicit choice and as fallbacks:
+nothing says a monitor with speakers is on the far end of one, and on a
+Ryzen laptop the graphics function's HDMI card probes before the analog
+codec's, so card-then-device alone chose an HDMI port with nothing
+plugged in over the speakers. An output that appears later is appended
+in arrival order and takes nothing over (below), whatever its kind. A
+machine whose only outputs are display links plays on the first, and the
+human's chosen output (below) leads whatever its kind; a machine that
+played on a display link only because it was listed first now starts on
+its other output until the human chooses the link once.
 
 **Every non-loopback playback PCM is an output.** Each is keyed by its
 card's `/proc/asound/card<N>/id` and the device (`PCH:0`), cut to the
@@ -8791,8 +8802,8 @@ gains `.<card>`, which no derived name otherwise holds. Its description
 is the PCM line's name. The key is what follows an adapter across the
 renumbering of a restart or a replug. The list is read at start and
 again while the daemon runs ("Hotplug" below). The implicit choice, or
-the named `--card`/`--device`, is first and the
-rest follow by card and device; a named loopback is an output, an
+the named `--card`/`--device`, is first and the rest follow by card and
+device, display links last; a named loopback is an output, an
 unnamed one is not. Only the active output is open. At start the daemon
 opens the first that will (a named one must; another that will not is
 reported and passed over), and every output plays in the one shape and

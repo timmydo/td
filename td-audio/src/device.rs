@@ -223,12 +223,12 @@ pub struct Output {
 }
 
 /// Every output, preferred first: the one `wanted` names, else the one
-/// `select` would choose, then the rest by card and device. The test
-/// loopback is an output only when it is the one named. Card ids are read
-/// from `card<N>/id` beside `pcm`; a card with none is keyed `card<N>`. A
-/// sink name an earlier output already took, which folding case and `_`
-/// can make, gains `.<card>`: no derived name holds a `.`, and a card's
-/// number is its own.
+/// `select` would choose, then the rest by card and device, display links
+/// last. The test loopback is an output only when it is the one named. Card
+/// ids are read from `card<N>/id` beside `pcm`; a card with none is keyed
+/// `card<N>`. A sink name an earlier output already took, which folding case
+/// and `_` can make, gains `.<card>`: no derived name holds a `.`, and a
+/// card's number is its own.
 pub fn outputs(
     admission: &impl Reservations,
     pcm: &Path,
@@ -272,6 +272,7 @@ fn listed(
     devices.sort_unstable_by_key(|playback| {
         (
             (playback.card, playback.device) != first,
+            is_display_link(playback),
             playback.card,
             playback.device,
         )
@@ -405,6 +406,12 @@ fn is_test_loopback(playback: &Playback) -> bool {
     playback.id == TEST_LOOPBACK_PCM && playback.name == TEST_LOOPBACK_PCM
 }
 
+/// An HDMI or DisplayPort output: HD-audio names every such PCM `HDMI <n>`,
+/// whatever the link, on Intel, AMD and NVIDIA alike.
+fn is_display_link(playback: &Playback) -> bool {
+    playback.id.starts_with("HDMI")
+}
+
 /// Read and parse the kernel's table.
 pub fn read(admission: &impl Reservations, path: &Path) -> io::Result<Vec<Playback>> {
     let describe = |e: io::Error| match allocation::format_in(
@@ -440,11 +447,18 @@ pub fn read(admission: &impl Reservations, path: &Path) -> io::Result<Vec<Playba
 
 /// The device this daemon will use when nobody named one.
 ///
-/// The lowest non-test card, then the lowest device on it. The image builds
-/// `snd-aloop` for an explicit in-guest oracle; selecting it by default would
-/// silently discard ordinary Firefox output instead of reaching HDA. An
-/// explicit card/device selection may still choose it. Deliberately not a
-/// guess when no ordinary playback PCM exists.
+/// The lowest non-test card, then the lowest device on it, with every
+/// display link after every other device. The image builds `snd-aloop` for an
+/// explicit in-guest oracle; selecting it by default would silently discard
+/// ordinary Firefox output instead of reaching HDA. An explicit card/device
+/// selection may still choose it. Deliberately not a guess when no ordinary
+/// playback PCM exists.
+///
+/// A display link comes last because nothing says a monitor with speakers is
+/// on the far end of it, while a laptop's speakers are always there: AMD's
+/// graphics audio function probes before the analog codec, so on a Ryzen
+/// laptop the lowest card is the HDMI one, and lowest-first played into a
+/// port with nothing plugged in.
 pub fn select<'a>(
     admission: &impl Reservations,
     devices: &'a [Playback],
@@ -466,7 +480,7 @@ pub fn select<'a>(
     devices
         .iter()
         .filter(|playback| !is_test_loopback(playback))
-        .min_by_key(|p| (p.card, p.device))
+        .min_by_key(|p| (is_display_link(p), p.card, p.device))
         .ok_or_else(|| {
             not_found(
                 admission,
@@ -622,8 +636,8 @@ mod tests {
     }
 
     /// Every playback PCM is an output under its card's id, the one
-    /// `select` picks first and the rest by card and device; naming one
-    /// puts it first.
+    /// `select` picks first and the rest by card and device, display links
+    /// last; naming one puts it first.
     #[test]
     fn outputs_are_keyed_by_card_id_and_the_chosen_one_is_first() {
         let dir = proc_tree("outputs-real", REAL, &[(0, "HDMI\n"), (1, "PCH\n")]);
@@ -631,19 +645,19 @@ mod tests {
         assert_eq!(
             shown(&outputs(&UNLIMITED, &pcm, None).unwrap()),
             [
-                (0, 3, "HDMI:3", "hdmi-3"),
-                (0, 7, "HDMI:7", "hdmi-7"),
                 (1, 0, "PCH:0", "pch-0"),
                 (1, 1, "PCH:1", "pch-1"),
+                (0, 3, "HDMI:3", "hdmi-3"),
+                (0, 7, "HDMI:7", "hdmi-7"),
             ]
         );
         assert_eq!(
-            shown(&outputs(&UNLIMITED, &pcm, Some((1, 0))).unwrap()),
+            shown(&outputs(&UNLIMITED, &pcm, Some((0, 7))).unwrap()),
             [
-                (1, 0, "PCH:0", "pch-0"),
-                (0, 3, "HDMI:3", "hdmi-3"),
                 (0, 7, "HDMI:7", "hdmi-7"),
+                (1, 0, "PCH:0", "pch-0"),
                 (1, 1, "PCH:1", "pch-1"),
+                (0, 3, "HDMI:3", "hdmi-3"),
             ]
         );
         assert!(
@@ -757,11 +771,13 @@ mod tests {
         assert!(!card0.contains(&0));
     }
 
+    /// The analog codec, though the HDMI controller holds the lower card;
+    /// a named device is taken as named.
     #[test]
-    fn selection_is_the_lowest_card_then_the_lowest_device() {
+    fn selection_is_the_lowest_card_then_the_lowest_device_display_links_last() {
         let devices = parse(&UNLIMITED, REAL).unwrap();
         let chosen = select(&UNLIMITED, &devices, None).unwrap();
-        assert_eq!((chosen.card, chosen.device), (0, 3));
+        assert_eq!((chosen.card, chosen.device), (1, 0));
         let named = select(&UNLIMITED, &devices, Some((1, 1))).unwrap();
         assert_eq!(named.name, "ALC1220 Digital");
         // A capture-only device cannot be selected even by name, because it is
@@ -769,6 +785,29 @@ mod tests {
         let err = select(&UNLIMITED, &devices, Some((1, 2))).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert!(err.to_string().contains("card 1 device 2"));
+    }
+
+    /// The ThinkPad T14s Gen 4 AMD's table, captured: the loopback, then
+    /// the graphics function's three HDMI PCMs, then the ALC257. Its
+    /// speakers play, not a port with nothing plugged in; a machine whose
+    /// only outputs are display links still plays on the first.
+    #[test]
+    fn a_ryzen_laptop_plays_on_its_codec_not_its_hdmi_ports() {
+        let t14s = "00-00: Loopback PCM : Loopback PCM : playback 8 : capture 8\n\
+                    00-01: Loopback PCM : Loopback PCM : playback 8 : capture 8\n\
+                    01-03: HDMI 0 : HDMI 0 : playback 1\n\
+                    01-07: HDMI 1 : HDMI 1 : playback 1\n\
+                    01-08: HDMI 2 : HDMI 2 : playback 1\n\
+                    02-00: ALC257 Analog : ALC257 Analog : playback 1 : capture 1\n";
+        let devices = parse(&UNLIMITED, t14s).unwrap();
+        let chosen = select(&UNLIMITED, &devices, None).unwrap();
+        assert_eq!((chosen.card, chosen.id.as_str()), (2, "ALC257 Analog"));
+        let monitor_only = "00-00: Loopback PCM : Loopback PCM : playback 8 : capture 8\n\
+                            01-03: HDMI 0 : HDMI 0 : playback 1\n\
+                            01-07: HDMI 1 : HDMI 1 : playback 1\n";
+        let devices = parse(&UNLIMITED, monitor_only).unwrap();
+        let chosen = select(&UNLIMITED, &devices, None).unwrap();
+        assert_eq!((chosen.card, chosen.device), (1, 3));
     }
 
     #[test]
