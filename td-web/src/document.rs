@@ -194,7 +194,7 @@ impl Document {
         match Self::from_reply(
             url,
             status,
-            content_type,
+            (content_type, None),
             body,
             want,
             faces,
@@ -240,7 +240,7 @@ impl Document {
     fn from_reply(
         url: Url,
         status: u16,
-        content_type: Option<&str>,
+        (content_type, chosen): (Option<&str>, Option<Encoding>),
         body: Vec<u8>,
         want: Want,
         faces: Option<&Faces>,
@@ -287,7 +287,8 @@ impl Document {
                 };
                 let declared = content_type.and_then(charset::label);
                 let declared = declared.as_ref().map(charset::Label::as_bytes);
-                let Ok(decoded) = charset::decode(&memory, body, declared, rules, most) else {
+                let Ok(decoded) = charset::decode(&memory, body, (declared, chosen), rules, most)
+                else {
                     return Some(Ok(Self::resources(Some(url), status)));
                 };
                 let note = noted(&memory, decoded.encoding, decoded.read, size);
@@ -473,6 +474,8 @@ struct Reply {
     url: Url,
     status: u16,
     kind: Option<ContentType>,
+    /// The encoding the person chose for the page, if any.
+    chosen: Option<Encoding>,
     body: Vec<u8>,
     want: Want,
     faces: SharedFaces,
@@ -748,6 +751,7 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
         url,
         status,
         kind,
+        chosen,
         body,
         want,
         faces,
@@ -759,7 +763,7 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
     let made = Document::from_reply(
         url,
         status,
-        kind.as_ref().map(ContentType::as_str),
+        (kind.as_ref().map(ContentType::as_str), chosen),
         body,
         want,
         faces.as_ref().as_ref(),
@@ -782,6 +786,7 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
             url,
             status,
             kind,
+            chosen,
             body,
             want,
             faces,
@@ -1120,12 +1125,8 @@ impl Renderer {
         }
     }
 
-    /// The reply made into a document for `want` on the render thread,
-    /// waiting for it there behind the replies handed over before it; an
-    /// error page when it could not be made there. A document whose
-    /// navigation was stopped while it was made is dropped there too. A
-    /// picture the root has no room for is handed back to be tried again,
-    /// by value as the worker's answers are.
+    /// `navigated_as` with no encoding chosen.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments, clippy::result_large_err)]
     pub fn navigated(
         &self,
@@ -1133,6 +1134,30 @@ impl Renderer {
         url: Url,
         status: u16,
         content_type: Option<&str>,
+        body: Vec<u8>,
+        want: Want,
+        name: Option<String>,
+        stopped: &Arc<AtomicBool>,
+    ) -> Option<Result<Made, Retry>> {
+        let reply = (content_type, None);
+        self.navigated_as(handoff, url, status, reply, body, want, name, stopped)
+    }
+
+    /// The reply made into a document for `want` on the render thread,
+    /// waiting for it there behind the replies handed over before it; an
+    /// error page when it could not be made there. A document whose
+    /// navigation was stopped while it was made is dropped there too. A
+    /// picture the root has no room for is handed back to be tried again,
+    /// by value as the worker's answers are. The page is decoded in
+    /// `chosen`, the encoding the person chose for it, when they did
+    /// (DESIGN.md §5, "Encodings").
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
+    pub fn navigated_as(
+        &self,
+        handoff: &Budget,
+        url: Url,
+        status: u16,
+        (content_type, chosen): (Option<&str>, Option<Encoding>),
         body: Vec<u8>,
         want: Want,
         name: Option<String>,
@@ -1150,6 +1175,7 @@ impl Renderer {
                 url,
                 status,
                 kind,
+                chosen,
                 body,
                 want,
                 faces: self.0.faces.try_clone()?,
@@ -1494,7 +1520,7 @@ pub(crate) mod tests {
         let made = Document::from_reply(
             base(),
             200,
-            Some(content_type),
+            (Some(content_type), None),
             body.to_vec(),
             WANT,
             None,

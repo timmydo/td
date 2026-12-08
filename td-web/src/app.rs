@@ -56,6 +56,8 @@ pub mod control;
 
 const MAX_ADDRESS: usize = 4096;
 const MAX_QUERY: usize = td_page::search::MAX_QUERY;
+/// The most bytes of an encoding's label the encoding row takes.
+const MAX_LABEL: usize = 64;
 /// The most pages each of back and forward keeps.
 pub const MAX_HISTORY: usize = 100;
 /// The most fetch threads at once, navigations and saves together.
@@ -89,6 +91,8 @@ enum Focus {
     Address,
     Page,
     Find,
+    /// The row choosing the encoding the page is decoded in.
+    Encoding,
 }
 
 /// A history entry: the page's URL, its fragment and the top's place;
@@ -100,6 +104,9 @@ struct Entry {
     fragment: Option<String>,
     top: Option<Anchor>,
     posted: Option<Posted>,
+    /// The encoding the person chose for its page, kept as it is gone back
+    /// to (DESIGN.md §5, "Encodings").
+    encoding: Option<td_charset::Encoding>,
 }
 
 /// A form's POST kept for its history entry: its urlencoded body, in
@@ -144,6 +151,7 @@ impl Entry {
                 Some(posted) => Some(posted.try_share()?),
                 None => None,
             },
+            encoding: self.encoding,
         })
     }
 }
@@ -253,6 +261,8 @@ struct Loading {
     /// A form's body the navigation POSTs, kept for its history entry
     /// when it answers as a POST.
     posted: Option<Posted>,
+    /// The encoding the person chose for the page, kept for its entry.
+    encoding: Option<td_charset::Encoding>,
     /// Told once the page waits for its sheets.
     styles: Receiver<()>,
     styling: bool,
@@ -290,6 +300,8 @@ struct Sheets {
     context: Context,
     slots: Slots,
     wait: Duration,
+    /// The encoding the person chose for the page, if any.
+    encoding: Option<td_charset::Encoding>,
     /// The form body the navigation POSTs.
     post: Option<Posted>,
 }
@@ -522,6 +534,8 @@ struct Current {
     /// The page as the answer to a form's POST: that form's body, kept
     /// for its history entry.
     posted: Option<Posted>,
+    /// The encoding the person chose for the page shown, if any.
+    encoding: Option<td_charset::Encoding>,
 }
 
 impl Current {
@@ -537,6 +551,7 @@ impl Current {
             field: None,
             pending: None,
             posted: None,
+            encoding: None,
             measure: None,
             relayout: None,
             again: false,
@@ -752,6 +767,8 @@ pub struct App {
     focus: Focus,
     address: EntryModel,
     query: EntryModel,
+    /// The encoding row's label, as typed.
+    encodings: EntryModel,
     current: Current,
     back: Vec<Entry>,
     forward: Vec<Entry>,
@@ -853,11 +870,11 @@ fn arrive(
             let name = octets
                 .then(|| save::name(renderer.budget(), disposition.as_deref(), &loaded.url).ok())
                 .flatten();
-            let made = renderer.navigated(
+            let made = renderer.navigated_as(
                 renderer.budget(),
                 loaded.url,
                 loaded.reply.status,
-                content_type.as_deref(),
+                (content_type.as_deref(), sheets.encoding),
                 loaded.reply.body,
                 want,
                 name,
@@ -1114,6 +1131,7 @@ impl App {
             focus: Focus::Address,
             address: entry(MAX_ADDRESS)?,
             query: entry(MAX_QUERY)?,
+            encodings: entry(MAX_LABEL)?,
             current: Current::new(Document::blank(), None),
             back: Vec::new(),
             forward: Vec::new(),
@@ -1324,6 +1342,7 @@ impl App {
             fragment,
             top,
             posted: None,
+            encoding: None,
         };
         self.load_restoring(entry, motion, false, context);
     }
@@ -1339,6 +1358,7 @@ impl App {
             fragment,
             top,
             posted,
+            encoding,
         } = entry;
         let refused = |app: &mut Self, url: Url, fragment: Option<String>, top, posted| {
             if restores {
@@ -1347,6 +1367,7 @@ impl App {
                     fragment,
                     top,
                     posted,
+                    encoding,
                 });
             }
         };
@@ -1364,6 +1385,7 @@ impl App {
                 context,
                 slots: self.slots.try_clone().ok()?,
                 wait: self.style_wait,
+                encoding,
                 post: match &posted {
                     Some(posted) => Some(posted.try_share()?),
                     None => None,
@@ -1438,6 +1460,7 @@ impl App {
             styles,
             styling: false,
             posted,
+            encoding,
         });
         // The navigation's page is made before the page shown is laid
         // again: a running relayout is cancelled, so the render thread
@@ -1519,6 +1542,8 @@ impl App {
         }
         let posted = loading.posted;
         self.install(doc, fragment, loading.top);
+        // The encoding the person chose stays with the page it decoded.
+        self.current.encoding = loading.encoding;
         // The answer to a POST keeps its form's body for its entry, with
         // how the POST that answered went; one a redirect made a GET's
         // does not.
@@ -1743,7 +1768,8 @@ impl App {
         }
     }
 
-    /// The page shown's history entry, with no form's body.
+    /// The page shown's history entry, with no form's body, in the
+    /// encoding the person chose for it.
     fn entry(&self) -> Option<Entry> {
         Some(Entry {
             url: self.current.doc.url.clone()?,
@@ -1752,6 +1778,7 @@ impl App {
                 .anchor()
                 .or_else(|| self.current.relayout.as_ref().and_then(|r| r.top)),
             posted: None,
+            encoding: self.current.encoding,
         })
     }
 
@@ -1811,8 +1838,58 @@ impl App {
         if let Some(held) = self.current.held.take() {
             self.load_restoring(held, Motion::Reload, true, same);
         } else if let Some(entry) = self.entry() {
-            self.load(entry.url, entry.fragment, Motion::Reload, entry.top, same);
+            // In the encoding the person chose for it, if they did.
+            self.load_restoring(entry, Motion::Reload, false, same);
         }
+    }
+
+    /// Opens the encoding row (DESIGN.md §5, "Encodings"), holding the
+    /// encoding the person chose for the page, if any, selected.
+    fn open_encoding(&mut self) {
+        let chosen = match &self.current.held {
+            Some(held) => held.encoding,
+            None => self.current.encoding,
+        };
+        let _ = self
+            .encodings
+            .set_text(chosen.map_or("", td_charset::Encoding::name));
+        let _ = self.encodings.act(Action::SelectAll);
+        // A message would stand in the row's place.
+        self.message = None;
+        self.focus = Focus::Encoding;
+    }
+
+    /// The page fetched again and decoded in the encoding the row names,
+    /// by any of the Encoding Standard's labels; an empty row leaves it
+    /// to the page again. A label no encoding has keeps the row, and says
+    /// so.
+    fn choose_encoding(&mut self) {
+        let typed = self.encodings.text().trim();
+        let chosen = match typed {
+            "" => None,
+            label => match td_charset::Encoding::for_label(label.as_bytes()) {
+                Some(encoding) => Some(encoding),
+                None => {
+                    self.message = Some(Cow::Borrowed(
+                        "no encoding has that name (utf-8, windows-1252, shift_jis, big5…)",
+                    ));
+                    return;
+                }
+            },
+        };
+        self.focus = Focus::Page;
+        // The choice stands for the page from now, the page decoded in it
+        // as it is fetched: at once, or at the next fetch if a resend is
+        // declined or this one stopped (DESIGN.md §5, "Encodings").
+        match self.current.held.as_mut() {
+            Some(held) => held.encoding = chosen,
+            None if self.current.doc.url.is_some() => self.current.encoding = chosen,
+            None => {
+                self.message = Some(Cow::Borrowed("no page to decode again"));
+                return;
+            }
+        }
+        self.reload();
     }
 
     /// Waits on the person before a step or reload sends a form again:
@@ -1891,6 +1968,7 @@ impl App {
             stopped,
             restores,
             posted,
+            encoding,
             ..
         } = loading;
         stopped.0.store(true, Ordering::SeqCst);
@@ -1903,6 +1981,7 @@ impl App {
                 fragment,
                 top,
                 posted,
+                encoding,
             });
         }
         true
@@ -3227,6 +3306,7 @@ impl App {
                     fragment,
                     top: None,
                     posted: Some(Posted { body, resent }),
+                    encoding: None,
                 };
                 self.load_restoring(entry, Motion::New, false, context);
             }
@@ -3471,6 +3551,7 @@ impl App {
         let entry = match self.focus {
             Focus::Address => self.address.selected_text().ok().flatten(),
             Focus::Find => self.query.selected_text().ok().flatten(),
+            Focus::Encoding => self.encodings.selected_text().ok().flatten(),
             Focus::Page => None,
         };
         let selected = entry
@@ -3582,6 +3663,7 @@ impl App {
                 return;
             }
             "C-f" => return self.open_find(),
+            "C-S-e" => return self.open_encoding(),
             "C-c" => return self.copy(clipboard),
             "C-s" => return self.save(td_alloc::Alloc::UNLIMITED),
             "C-o" => return self.open_pdf(),
@@ -3591,6 +3673,19 @@ impl App {
             _ => {}
         }
         match self.focus {
+            Focus::Encoding => match chord {
+                "Return" => self.choose_encoding(),
+                "Escape" => self.focus = Focus::Page,
+                _ => {
+                    Self::edit(
+                        &mut self.encodings,
+                        chord,
+                        clipboard,
+                        &self.window_budget,
+                        &mut self.message,
+                    );
+                }
+            },
             Focus::Address => match chord {
                 "Return" => {
                     let typed = self.address.text().to_string();
@@ -3669,6 +3764,9 @@ impl App {
             }
             Focus::Address => {
                 let _ = self.address.paste(line);
+            }
+            Focus::Encoding => {
+                let _ = self.encodings.paste(line);
             }
             Focus::Page => {
                 self.focus = Focus::Address;
@@ -4141,6 +4239,7 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
     ),
     ("Ctrl+S", "save the document in Downloads"),
     ("Ctrl+O", "open a PDF td-web does not show in td-pdf-view"),
+    ("Ctrl+Shift+E", "the encoding the page is decoded in"),
     ("Ctrl+Shift+Delete", "forget every cookie"),
     ("F8", "body text in Sans or Serif"),
     ("F9", "the page without its own styles, or with them"),
@@ -4469,6 +4568,16 @@ impl App {
             if let Some(entry) = TextEntry::new(surface, status.rect()) {
                 self.query.reveal(entry);
                 let field = self.query.field("find in the page", true, true);
+                entry.emit(field, bounds, &mut |draw| canvas.draw(draw));
+            }
+        } else if self.focus == Focus::Encoding && self.message.is_none() {
+            if let Some(entry) = TextEntry::new(surface, status.rect()) {
+                self.encodings.reveal(entry);
+                let field = self.encodings.field(
+                    "encoding: a label, or empty for the page's own",
+                    true,
+                    true,
+                );
                 entry.emit(field, bounds, &mut |draw| canvas.draw(draw));
             }
         } else {
@@ -5069,6 +5178,7 @@ mod tests {
                     dy: 12.0,
                 }),
                 posted: None,
+                encoding: None,
             };
             // The host, origin, path and fragment each need one buffer.
             for attempts in 0..=4 {
@@ -5853,6 +5963,7 @@ mod tests {
             context: Context::SameSite,
             slots: app.slots.try_clone().unwrap(),
             wait: app.style_wait,
+            encoding: None,
             post: None,
         };
         let (send, _answer) = mpsc::channel();
@@ -6569,6 +6680,7 @@ mod tests {
                 styles: mpsc::channel().1,
                 styling: false,
                 posted: None,
+                encoding: None,
             });
             given
         };
@@ -8003,6 +8115,115 @@ mod tests {
         assert_eq!(app.focused(), Some(k));
         key(&mut app, "Home");
         assert_eq!(editing(&app, k), Some((None, 14)));
+    }
+
+    /// The encoding row (Ctrl+Shift+E): a label names the encoding the
+    /// page is fetched again and decoded in, over its own; a reload and
+    /// its history entry keep it; a label no encoding has is refused, the
+    /// row kept; an empty row returns the page to its own; a page gone to
+    /// afresh is decoded by its own.
+    #[test]
+    fn the_encoding_row_decodes_the_page_as_the_person_says() {
+        let page = b"<title>J</title><p>\x93\xfa\x96{";
+        let table = Arc::new(
+            site()
+                .reply(
+                    "https://example.org/j",
+                    200,
+                    &[("content-type", "text/html")],
+                    page,
+                )
+                .page("https://example.org/k", "text/html", "<title>K</title><p>k"),
+        );
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/j");
+        let misread = page_text(&app);
+        assert_eq!(misread, "“ú–{", "read as windows-1252");
+        let mut board = Board::default();
+        let choose = |app: &mut App, board: &mut Board, label: &str| {
+            key(app, "C-S-e");
+            assert_eq!(app.focus, Focus::Encoding);
+            key(app, "C-a");
+            key(app, "Delete");
+            if !label.is_empty() {
+                app.input(Input::Paste(label), board);
+            }
+            key(app, "Return");
+            settle(app);
+        };
+        choose(&mut app, &mut board, "shift_jis");
+        assert_eq!(page_text(&app), "日本");
+        assert!(
+            app.status_text().contains("Shift_JIS"),
+            "{}",
+            app.status_text()
+        );
+        // A reload keeps it, and so does its history entry.
+        key(&mut app, "C-r");
+        settle(&mut app);
+        assert_eq!(page_text(&app), "日本");
+        typed(&mut app, "example.org/k");
+        key(&mut app, "M-Left");
+        settle(&mut app);
+        assert_eq!(page_text(&app), "日本", "gone back to in it");
+        // The row opens on the choice; a label no encoding has is refused.
+        key(&mut app, "C-S-e");
+        assert_eq!(app.encodings.text(), "Shift_JIS");
+        key(&mut app, "Escape");
+        let asked = table.urls().len();
+        key(&mut app, "C-S-e");
+        app.input(Input::Paste("nonesuch"), &mut board);
+        key(&mut app, "Return");
+        assert_eq!(app.focus, Focus::Encoding, "the row kept");
+        assert!(app.status_text().starts_with("no encoding has that name"));
+        assert_eq!(table.urls().len(), asked, "nothing fetched");
+        key(&mut app, "Escape");
+        // Empty: the page's own again.
+        choose(&mut app, &mut board, "");
+        assert_eq!(page_text(&app), misread);
+        choose(&mut app, &mut board, "sjis");
+        assert_eq!(page_text(&app), "日本");
+        // Gone to afresh, by its own.
+        typed(&mut app, "example.org/j");
+        assert_eq!(page_text(&app), misread);
+        // A form's answer: asked first, then sent again and decoded in
+        // the choice; a resend declined leaves the choice standing.
+        let form = "<form method=post action=/p><input name=x id=x></form>";
+        let table = Arc::new(
+            site()
+                .page("https://example.org/f", "text/html", form)
+                .reply(
+                    "POST https://example.org/p",
+                    200,
+                    &[("content-type", "text/html")],
+                    page,
+                ),
+        );
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/f");
+        key(&mut app, "Tab");
+        key(&mut app, "Return");
+        settle(&mut app);
+        assert_eq!(page_text(&app), misread);
+        let posts = table.posts.lock().unwrap().len();
+        choose(&mut app, &mut board, "shift_jis");
+        assert_eq!(app.status_text(), RESEND_PROMPT);
+        assert_eq!(table.posts.lock().unwrap().len(), posts, "asked first");
+        key(&mut app, "Return");
+        settle(&mut app);
+        assert_eq!(page_text(&app), "日本");
+        assert_eq!(table.posts.lock().unwrap().len(), posts + 1);
+        choose(&mut app, &mut board, "euc-jp");
+        key(&mut app, "x");
+        assert_eq!(page_text(&app), "日本", "not sent again");
+        key(&mut app, "C-S-e");
+        assert_eq!(app.encodings.text(), "EUC-JP", "the choice stands");
+        // With no page, nothing to decode again.
+        let mut blank = app_over(table);
+        key(&mut blank, "C-S-e");
+        blank.input(Input::Paste("utf-8"), &mut board);
+        key(&mut blank, "Return");
+        assert_eq!(blank.status_text(), "no page to decode again");
     }
 
     /// A text field's rules as HTML's: `maxlength` read by its integer

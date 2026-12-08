@@ -163,11 +163,13 @@ fn quoted(byte: u8) -> bool {
 /// text in place, its allocation kept; any other, and a UTF-8 body that
 /// ends in an unfinished sequence, is decoded into a string of at most
 /// `most` bytes and the body dropped. Fails only when that string cannot
-/// be had.
+/// be had. `person`, the encoding the person chose for the page (the
+/// HTML Standard's user override), decides after a byte order mark and
+/// before everything else.
 pub fn decode(
     admission: &impl td_alloc::Reservations,
     body: Vec<u8>,
-    declared: Option<&[u8]>,
+    (declared, person): (Option<&[u8]>, Option<Encoding>),
     rules: Rules,
     most: usize,
 ) -> Result<Text, td_alloc::Error> {
@@ -176,6 +178,13 @@ pub fn decode(
         Rules::Html | Rules::Text => Encoding::Windows1252,
     };
     let mut chosen = sniff::sniff(&body, declared, rules == Rules::Html, fallback);
+    if let Some(encoding) = person.filter(|_| chosen.source != Source::Bom) {
+        chosen = sniff::Selection {
+            encoding,
+            source: Source::Declared,
+            bom_len: 0,
+        };
+    }
     // XML with neither a byte order mark nor a label, and HTML with no
     // `<meta>` either, is in the encoding an XML declaration names, if
     // one does; text never.
@@ -339,19 +348,20 @@ mod tests {
     fn utf8_reuses_its_body_and_transcoding_spends_one_attempt() {
         let none = td_alloc::Alloc::new(0);
         assert_eq!(
-            decode(&none, b"hello".to_vec(), None, Rules::Text, 8)
+            decode(&none, b"hello".to_vec(), (None, None), Rules::Text, 8)
                 .unwrap()
                 .text,
             "hello"
         );
-        let transcode = |policy: &td_alloc::Alloc| decode(policy, vec![0x80], None, Rules::Text, 8);
+        let transcode =
+            |policy: &td_alloc::Alloc| decode(policy, vec![0x80], (None, None), Rules::Text, 8);
         assert!(transcode(&none).is_err());
         assert_eq!(transcode(&td_alloc::Alloc::new(1)).unwrap().text, "€");
     }
 
     fn text(body: &[u8], declared: Option<&str>, rules: Rules) -> (String, &'static str) {
         let declared = declared.map(str::as_bytes);
-        let decoded = decode(&UNLIMITED, body.to_vec(), declared, rules, 1 << 20).unwrap();
+        let decoded = decode(&UNLIMITED, body.to_vec(), (declared, None), rules, 1 << 20).unwrap();
         assert_eq!(decoded.read, body.len());
         (decoded.text, decoded.encoding.name())
     }
@@ -455,6 +465,32 @@ mod tests {
             assert_eq!(text(utf8, None, rules).1, "ISO-8859-2", "{rules:?}");
         }
         assert_eq!(text(utf8, None, Rules::Text).1, "UTF-8");
+        // The person's choice: after the mark, before the label, a
+        // `<meta>`, a declaration and UTF-8's validity.
+        let chose = |body: &[u8], label: Option<&[u8]>| {
+            let decoded = decode(
+                &UNLIMITED,
+                body.to_vec(),
+                (label, Some(Encoding::Windows1252)),
+                html,
+                1 << 20,
+            )
+            .unwrap();
+            (decoded.text, decoded.encoding.name())
+        };
+        assert_eq!(
+            chose(b"<meta charset=iso-8859-2>\xb1", Some(b"koi8-r")),
+            ("<meta charset=iso-8859-2>±".into(), "windows-1252")
+        );
+        assert_eq!(
+            chose(b"caf\xc3\xa9", None),
+            ("cafÃ©".into(), "windows-1252")
+        );
+        assert_eq!(
+            chose(b"\xef\xbb\xbfcaf\xc3\xa9", None),
+            ("café".into(), "UTF-8"),
+            "the mark first"
+        );
         let meta = b"<?xml version=\"1.0\" encoding=\"iso-8859-2\"?><meta charset=koi8-r>";
         assert_eq!(text(meta, None, html).1, "KOI8-R", "a <meta> first");
     }
@@ -479,16 +515,30 @@ mod tests {
         );
         // The bound cutting a character the bytes past it finish, or that
         // they show is not UTF-8.
-        let decoded = decode(&UNLIMITED, b"caf\xc3\xa9!".to_vec(), None, Rules::Text, 4).unwrap();
+        let decoded = decode(
+            &UNLIMITED,
+            b"caf\xc3\xa9!".to_vec(),
+            (None, None),
+            Rules::Text,
+            4,
+        )
+        .unwrap();
         assert_eq!(
             (decoded.text.as_str(), decoded.encoding),
             ("caf", Encoding::Utf8)
         );
-        let decoded = decode(&UNLIMITED, b"caf\xc3!".to_vec(), None, Rules::Text, 4).unwrap();
+        let decoded = decode(
+            &UNLIMITED,
+            b"caf\xc3!".to_vec(),
+            (None, None),
+            Rules::Text,
+            4,
+        )
+        .unwrap();
         assert_eq!(decoded.encoding, Encoding::Windows1252);
         // Within a bound the replacement does not fit: the sequence is
         // not shown and not counted.
-        let decoded = decode(&UNLIMITED, body.to_vec(), None, Rules::Text, 11).unwrap();
+        let decoded = decode(&UNLIMITED, body.to_vec(), (None, None), Rules::Text, 11).unwrap();
         assert_eq!((decoded.text.as_str(), decoded.read), ("naïve caf", 10));
     }
 
@@ -516,7 +566,7 @@ mod tests {
             let decoded = decode(
                 &UNLIMITED,
                 vec![byte; most],
-                Some(label.as_bytes()),
+                (Some(label.as_bytes()), None),
                 Rules::Text,
                 most,
             );
@@ -528,7 +578,7 @@ mod tests {
         let decoded = decode(
             &UNLIMITED,
             vec![0x80; 10],
-            Some(b"windows-1252"),
+            (Some(b"windows-1252"), None),
             Rules::Text,
             most,
         )
@@ -537,7 +587,7 @@ mod tests {
         let decoded = decode(
             &UNLIMITED,
             "é".repeat(most).into_bytes(),
-            None,
+            (None, None),
             Rules::Text,
             most + 1,
         )
@@ -550,7 +600,7 @@ mod tests {
         );
         let mut marked = b"\xef\xbb\xbf".to_vec();
         marked.extend(b"x".repeat(most));
-        let decoded = decode(&UNLIMITED, marked, None, Rules::Text, 10).unwrap();
+        let decoded = decode(&UNLIMITED, marked, (None, None), Rules::Text, 10).unwrap();
         assert_eq!((decoded.text.as_str(), decoded.read), ("xxxxxxxxxx", 13));
     }
 
@@ -579,7 +629,7 @@ mod tests {
             let decoded = decode(
                 &UNLIMITED,
                 body.to_vec(),
-                Some(label.as_bytes()),
+                (Some(label.as_bytes()), None),
                 Rules::Text,
                 most,
             );

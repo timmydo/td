@@ -113,6 +113,12 @@ pub const BINDINGS: &[Binding] = &[
         help: "Find in the page: type the query as keys, each match found as it is typed and the current one selected; Return and S-Return step, Escape returns to the page.",
     },
     Binding {
+        name: "encoding",
+        chord: Some("C-S-e"),
+        arguments: "",
+        help: "Choose the encoding the page is decoded in: type a label as keys (utf-8, shift_jis, big5 and so on), Return fetches the page again in it, an empty one returns it to the page's own; Escape returns to the page.",
+    },
+    Binding {
         name: "page-down",
         chord: Some("PageDown"),
         arguments: "",
@@ -410,6 +416,7 @@ fn facts(app: &App, budget: &td_alloc::Budget) -> Result<String, td_alloc::Error
         Focus::Address => "address",
         Focus::Page => "page",
         Focus::Find => "find",
+        Focus::Encoding => "encoding",
     };
     fields.field("focus", focus)?;
     fields.field("address", app.address.text())?;
@@ -443,6 +450,7 @@ fn facts(app: &App, budget: &td_alloc::Budget) -> Result<String, td_alloc::Error
     fields.field("selection", if selection { "some" } else { "none" })?;
     fields.field("query", app.query.text())?;
     fields.field("matches", view.hits().len())?;
+    fields.field("encoding", app.encodings.text())?;
     fields.field("styles", if app.current.styles { "page" } else { "none" })?;
     fields.field("face", if app.serif { "serif" } else { "sans" })?;
     fields.field("saving", if app.saving.is_some() { "1" } else { "0" })?;

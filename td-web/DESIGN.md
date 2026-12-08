@@ -634,7 +634,33 @@ cut in place; in another encoding, or UTF-8 holding malformed bytes or
 ending unfinished, it is decoded into a string of at most the bound, had
 at once, and the body dropped (§3). The status row names the encoding
 when it is not UTF-8 (§8). Find, the selection and copying see the
-decoded text alone. No encoding is chosen by hand (§11).
+decoded text alone.
+
+The person may choose the encoding a page is decoded in, as the HTML
+Standard's user override allows, as the person decided (2026-12-08):
+`Ctrl+Shift+E` opens the encoding row in the status row's place, as the
+find row is, holding the page's present choice selected; a label typed
+there (any the Encoding Standard names: `utf-8`, `shift_jis`, `big5`,
+`latin1` and so on) and `Enter` fetch the page again and decode it in
+that encoding, after a byte order mark and before the label, a `<meta>`,
+an XML declaration or UTF-8's validity; an empty row and `Enter` give
+it back to its own; a label no encoding has keeps the row and says so;
+`Escape` leaves it. A page keeps its decoded text alone, so a choice
+fetches it again, a reload's way (a form's answer asked first). The
+choice is the page's from when it is made: its history entry keeps it,
+so a reload, a step back or forward, a form's answer sent again and a
+page let go for a picture's room and held again keep it, and a page
+gone to afresh is decoded by its own. It stands even if that fetch does
+not happen, a form's answer not sent again or the reload stopped: the
+row then names it while the page shown is still in the encoding it was
+decoded in, and the next fetch decodes it so. With no page, or a held
+one being fetched again, the row closes and the status row says there
+is no page to decode. Any
+label the Encoding Standard names is taken, as the standard allows,
+`replacement` (the page one U+FFFD) and UTF-16 among them, an empty row
+undoing it; and it applies to XML and text as to HTML. Its style
+sheets, which take the page's encoding as theirs, follow it. The status
+row names the encoding as for any.
 
 Markup past `MAX_MARKUP` (2 MiB) and text past `MAX_TEXT` (4 MiB) are
 not parsed, and the status row says how much of the reply is shown. A
@@ -854,9 +880,10 @@ its URL, then ` - td-web`.
 | `Shift+Up`, `Shift+Down` (page) | move it to its paragraph's start or end, from there the paragraph before's start or the one after's end |
 | `Ctrl+A` (page) | select the page |
 | `Escape` (page) | stop loading, else the page's pictures still to come (§10, "Subresources"), else a save still fetching (§5), else clear the focused link, find's marks and the selection |
-| `Ctrl+C` | copy the address or find row's selection while it has focus, else the page's selection, else the focused link's URL, else the page's |
+| `Ctrl+C` | copy the address, find or encoding row's selection while it has focus, else the page's selection, else the focused link's URL, else the page's |
 | `Ctrl+S` | save the document into Downloads (§5, "Saving") |
 | `Ctrl+O` | open a kept PDF in the td-pdf-view beside td-web (§5, "Opening a PDF") |
+| `Ctrl+Shift+E` | the encoding row: a label typed and `Enter` decode the page in that encoding, an empty one in its own (§5, "Encodings") |
 | `Ctrl+Shift+Delete` | forget every cookie (§6, "Cookies") |
 | `F8` | body text in Noto Sans or Noto Serif, for this run |
 | `F9` | the page without its own styles, or with them (§10, "Without the page's styles") |
@@ -985,7 +1012,8 @@ prints the action table.
   row's `Return` takes it. Every other action is one chord of the keys
   above, delivered through the key path, so it means what that key
   means where the focus is: `address`, `back`, `forward`, `reload`,
-  `stop`, `next-link`, `previous-link`, `follow`, `find`, `page-down`,
+  `stop`, `next-link`, `previous-link`, `follow`, `find`, `encoding`,
+  `page-down`,
   `page-up`, `top`, `bottom`, `select-all`, `copy`, `save`,
   `forget-cookies`, `body-face`, `page-styles` and `close`. The seam's inputs reach no
   clipboard, so a copy through it is refused and the status row says
@@ -1009,16 +1037,19 @@ prints the action table.
   live window the display sets the surface, so its next paint undoes a
   `resize`.
 - **State.** `KEY=VALUE` fields, a value's controls each a space: `url`;
-  `title`, the window's; `focus`, `address`, `page` or `find`;
+  `title`, the window's; `focus`, `address`, `page`, `find` or
+  `encoding`;
   `address`, the row's text; `loading`, `none`, `page`, `styles` or
   `pictures`; `body`, `blank`, `page`, `picture` or `refused`;
   `status`, the response's; `back` and `forward`, the history's
   counts; `link`, the focused link's address, and `hover`, the one
   under the pointer; `selection`, `some` or `none`; `query` and
-  `matches`, find's; `styles`, `page` or `none`; `face`, `sans` or
+  `matches`, find's; `encoding`, the encoding row's text (§5,
+  "Encodings"); `styles`, `page` or `none`; `face`, `sans` or
   `serif`; `saving`, `1` while a save runs, else `0`; and `line`, the
-  status row's text, which find's row replaces while find has the
-  focus and no message is shown (its text is then `query`). Field and
+  status row's text, which find's row or the encoding row replaces
+  while it has the focus and no message is shown (its text is then
+  `query` or `encoding`). Field and
   status-line formatting use the window's page root for reservation
   attempts. If that formatting is refused, `state` returns `limit` for
   the whole request. The painted status row can still show the parts
@@ -3142,7 +3173,7 @@ and at each poll's end the window gives the focused field one, while
 the page has
 the window's keys, and lets it go, its caret with it, once the focus
 leaves the field by `Tab`, `Escape`, a click or a selection elsewhere,
-the address or find row taking the keys, or a relayout hiding the
+the address, find or encoding row taking the keys, or a relayout hiding the
 field. It takes its keys before the window's, so `/`, `Space` and the
 letters are its text; `Ctrl+A`, the arrows with `Ctrl` and `Shift`,
 `Home`, `End`, `Backspace`, `Delete`, `Ctrl+C`, `Ctrl+X` and `Ctrl+V`
@@ -3632,13 +3663,14 @@ order; each is its own design amendment when it starts:
   its cross-site cookies, its history entry and the prompt before it
   is sent again; §4, §6, §10 "Form controls"), and a text area edited
   by its lines and its lines wrapped at its box, all built.
-- **Encodings.** A key choosing the encoding a page is decoded with
-  (the HTML Standard's user override, kept with the page in the
-  history); and detection for unlabelled pages in a legacy encoding,
-  which windows-1252 misreads; a UTF-16 page with no mark told by its
-  first bytes. The XML declaration, read for XHTML, for XML shown as
-  text and for HTML with no `<meta>`, and Big5, EUC-JP and ISO-2022-JP
-  in td-charset, are built (§5, "Encodings").
+- **Encodings.** Built (§5, "Encodings"): the XML declaration, read for
+  XHTML, for XML shown as text and for HTML with no `<meta>`; Big5,
+  EUC-JP and ISO-2022-JP in td-charset; and the person's choice of
+  encoding (the HTML Standard's user override), a row naming it, kept
+  with the page in the history. To come, set aside as the person
+  decided (2026-12-08): detection for unlabelled pages in a legacy
+  encoding, which windows-1252 misreads, and a UTF-16 page with no mark
+  told by its first bytes.
 - **More faces.** Kerning from `GPOS`, then Noto's CJK (CFF
   collections), colour emoji and variable fonts, each waiting for
   td-font's reader, which td-ui's faces use, to take that form
