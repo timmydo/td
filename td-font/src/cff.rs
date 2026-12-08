@@ -4,7 +4,7 @@
 //! glyph's outline handed to the caller's `Sink` as it is decoded, so
 //! reading one holds nothing but fixed stacks.
 
-use crate::sfnt::{Error, MAX_FONT_BYTES};
+use crate::sfnt::{Error, MAX_FONT_BYTES, MAX_TABLES};
 
 /// Operands one charstring or DICT operator takes at most (Type 2's
 /// argument stack, TN 5177 Appendix B).
@@ -295,6 +295,11 @@ pub struct Cff<'a> {
     /// The Top DICT's own, if it gives one.
     font_matrix: Option<[f64; 6]>,
     keyed: Keyed<'a>,
+    /// The String INDEX: SIDs from 391 on.
+    strings: Index<'a>,
+    /// The Top DICT's Encoding: 0 Standard, 1 Expert, else an offset;
+    /// none where it does not read.
+    encoding: Option<usize>,
 }
 
 /// What a Top or Font DICT says that this reader uses.
@@ -306,6 +311,9 @@ struct Top {
     cid: bool,
     fd_array: Option<usize>,
     fd_select: Option<usize>,
+    /// Its Encoding, or why it does not read: a CID-keyed font never
+    /// uses one, so only a name-keyed font is refused for it.
+    encoding: Result<usize, Error>,
 }
 
 fn offset(operands: &[f64], item: &'static str) -> Result<usize, Error> {
@@ -326,10 +334,12 @@ fn top(bytes: &[u8]) -> Result<Top, Error> {
         cid: false,
         fd_array: None,
         fd_select: None,
+        encoding: Ok(0),
     };
     dict(bytes, "top dict", |op, operands| {
         match op {
             15 => top.charset = offset(operands, "charset")?,
+            16 => top.encoding = offset(operands, "encoding"),
             17 => top.charstrings = Some(offset(operands, "charstrings")?),
             18 => match operands {
                 [size, at] => {
@@ -399,7 +409,7 @@ impl<'a> Cff<'a> {
         }
         let (_names, at) = Index::parse(bytes, header, "name index")?;
         let (tops, at) = Index::parse(bytes, at, "top dict index")?;
-        let (_strings, at) = Index::parse(bytes, at, "string index")?;
+        let (strings, at) = Index::parse(bytes, at, "string index")?;
         let (global, _) = Index::parse(bytes, at, "global subrs")?;
         let top = top(tops.get(0).ok_or(Error::Missing("top dict"))?)?;
         let at = top.charstrings.ok_or(Error::Missing("charstrings"))?;
@@ -460,6 +470,15 @@ impl<'a> Cff<'a> {
         if !font_matrix.is_none_or(|m| m.iter().all(|v| v.is_finite())) {
             return Err(Error::Malformed("font matrix"));
         }
+        // A name-keyed font whose Encoding does not read keeps its
+        // glyphs: a PDF's own encoding and names may map every code.
+        let encoding = match keyed {
+            Keyed::Cid { .. } => Some(0),
+            Keyed::Name { .. } => top
+                .encoding
+                .ok()
+                .filter(|&at| at < 2 || encoding_end(bytes, at).is_ok()),
+        };
         Ok(Cff {
             bytes,
             global,
@@ -467,6 +486,8 @@ impl<'a> Cff<'a> {
             charset,
             font_matrix,
             keyed,
+            strings,
+            encoding,
         })
     }
 
@@ -558,26 +579,53 @@ impl<'a> Cff<'a> {
     }
 
     /// The glyph a CID-keyed font draws `cid` by, through its charset;
-    /// none where the charset does not name it. One walk of the charset,
-    /// its entries or its ranges, at most one step a glyph.
+    /// none where the charset does not name it.
     pub fn glyph_for_cid(&self, cid: u16) -> Option<u16> {
         if !self.is_cid() {
             return None;
         }
-        // A subset often keeps each CID at its own glyph.
-        if self.charset_entry(cid) == Some(cid) {
-            return Some(cid);
+        self.glyph_for_entry(cid)
+    }
+
+    /// The glyph whose charset entry is `entry`: tried as its own glyph,
+    /// as subsets keep them, then by one walk of the charset. A charset
+    /// naming an entry twice may give either glyph.
+    fn glyph_for_entry(&self, entry: u16) -> Option<u16> {
+        if self.charset_entry(entry) == Some(entry) {
+            return Some(entry);
         }
-        let Charset::Table(at) = self.charset else {
-            return None;
-        };
+        self.find_entry(|e| e == entry)
+    }
+
+    /// The first glyph whose charset entry `hit` takes, by one walk of
+    /// the charset from glyph 0: its entries or its ranges, an entry a
+    /// glyph at most.
+    fn find_entry(&self, mut hit: impl FnMut(u16) -> bool) -> Option<u16> {
         let count = self.charstrings.count;
+        let at = match self.charset {
+            Charset::Table(at) => at,
+            // ISOAdobe to SID 228, and a CID-keyed font naming none, keep
+            // each entry at its glyph; the Expert sets name nothing.
+            Charset::Predefined(0) | Charset::Identity => {
+                let last = match self.charset {
+                    Charset::Identity => count,
+                    _ => count.min(229),
+                };
+                return (0..last)
+                    .filter_map(|g| u16::try_from(g).ok())
+                    .find(|&g| hit(g));
+            }
+            Charset::Predefined(_) => return hit(0).then_some(0),
+        };
+        if hit(0) {
+            return Some(0);
+        }
         let format = *self.bytes.get(at)?;
         let mut at = at + 1;
         let mut glyph = 1usize;
         while glyph < count {
             if format == 0 {
-                if u16_at(self.bytes, at)? == cid {
+                if hit(u16_at(self.bytes, at)?) {
                     return u16::try_from(glyph).ok();
                 }
                 at += 2;
@@ -590,14 +638,154 @@ impl<'a> Cff<'a> {
             } else {
                 u16_at(self.bytes, at + 2)?
             };
-            if (first..=first.saturating_add(left)).contains(&cid) {
-                let found = glyph + usize::from(cid - first);
-                return u16::try_from(found).ok().filter(|_| found < count);
+            for step in 0..=left {
+                if glyph >= count {
+                    return None;
+                }
+                if hit(first.checked_add(step)?) {
+                    return u16::try_from(glyph).ok();
+                }
+                glyph += 1;
             }
-            glyph += usize::from(left) + 1;
             at += if format == 1 { 3 } else { 4 };
         }
         None
+    }
+
+    /// A SID's name: one of the 391 standard strings (TN 5176 Appendix
+    /// A), or from 391 on the String INDEX's.
+    pub fn sid_name(&self, sid: u16) -> Option<&'a [u8]> {
+        let sid = usize::from(sid);
+        match STANDARD_STRINGS.get(sid) {
+            Some(name) => Some(name.as_bytes()),
+            None => self.strings.get(sid - STANDARD_STRINGS.len()),
+        }
+    }
+
+    /// A name-keyed font's name for `glyph`, through its charset; none in
+    /// a CID-keyed font, past the glyphs, or for an Expert charset.
+    pub fn glyph_name(&self, glyph: u16) -> Option<&'a [u8]> {
+        if self.is_cid() {
+            return None;
+        }
+        self.sid_name(self.charset_entry(glyph)?)
+    }
+
+    /// The first glyph a name-keyed font names `name`, by one walk of the
+    /// charset comparing each glyph's name: a standard string's, or the
+    /// font's own, an own copy of a standard name among them, as a
+    /// subsetter may write one.
+    pub fn glyph_by_name(&self, name: &[u8]) -> Option<u16> {
+        if self.is_cid() {
+            return None;
+        }
+        self.find_entry(|sid| self.sid_name(sid) == Some(name))
+    }
+
+    /// A name-keyed font's built-in encoding; none for a CID-keyed font.
+    pub fn built_in_encoding(&self) -> Option<BuiltIn> {
+        if self.is_cid() {
+            return None;
+        }
+        Some(match self.encoding {
+            Some(0) => BuiltIn::Standard,
+            Some(1) => BuiltIn::Expert,
+            Some(_) => BuiltIn::Custom,
+            None => BuiltIn::Unreadable,
+        })
+    }
+
+    /// The glyph a custom built-in encoding gives `code` (TN 5176 §12):
+    /// its table, of format 0 (a code a glyph from glyph 1) or 1 (ranges
+    /// of codes), then its supplements, each a code and a SID. None for
+    /// the predefined encodings, whose codes a caller maps by name.
+    pub fn encoded_glyph(&self, code: u8) -> Option<u16> {
+        if self.built_in_encoding() != Some(BuiltIn::Custom) {
+            return None;
+        }
+        let at = self.encoding?;
+        let head = *self.bytes.get(at)?;
+        let count = *self.bytes.get(at + 1)?;
+        let mut glyph = 1u16;
+        let mut found = None;
+        let supplements = match head & 0x7f {
+            0 => {
+                for i in 0..usize::from(count) {
+                    if *self.bytes.get(at + 2 + i)? == code && found.is_none() {
+                        found = Some(glyph);
+                    }
+                    glyph += 1;
+                }
+                at + 2 + usize::from(count)
+            }
+            1 => {
+                for r in 0..usize::from(count) {
+                    let first = *self.bytes.get(at + 2 + 2 * r)?;
+                    let left = *self.bytes.get(at + 3 + 2 * r)?;
+                    if found.is_none() && (first..=first.saturating_add(left)).contains(&code) {
+                        found = Some(glyph + u16::from(code - first));
+                    }
+                    glyph += u16::from(left) + 1;
+                }
+                at + 2 + 2 * usize::from(count)
+            }
+            _ => return None,
+        };
+        let found = found.filter(|&g| usize::from(g) < self.charstrings.count);
+        if found.is_some() || head & 0x80 == 0 {
+            return found;
+        }
+        let sups = usize::from(*self.bytes.get(supplements)?);
+        for s in 0..sups {
+            let at = supplements + 1 + 3 * s;
+            if *self.bytes.get(at)? == code {
+                return self.glyph_for_entry(u16_at(self.bytes, at + 1)?);
+            }
+        }
+        None
+    }
+
+    /// The CFF in an OpenType program (`OTTO`): its `CFF ` table read as
+    /// `parse` reads a bare one. A program of TrueType outlines is
+    /// `Unsupported` here, for `sfnt` to read.
+    pub fn parse_open_type(bytes: &'a [u8]) -> Result<Cff<'a>, Error> {
+        const DIRECTORY: &str = "table directory";
+        if bytes.len() > MAX_FONT_BYTES {
+            return Err(Error::Limit("font bytes"));
+        }
+        // The versions as `sfnt` reads them, its refusals mirrored.
+        match u32_at(bytes, 0).ok_or(Error::Truncated(DIRECTORY))? {
+            0x4f54_544f => {}
+            0x0001_0000 | 0x7472_7565 => return Err(Error::Unsupported("open type outlines")),
+            0x7474_6366 => return Err(Error::Unsupported("font collection")),
+            _ => return Err(Error::Malformed("sfnt version")),
+        }
+        let tables = usize::from(u16_at(bytes, 4).ok_or(Error::Truncated(DIRECTORY))?);
+        if tables > MAX_TABLES {
+            return Err(Error::Limit("tables"));
+        }
+        let mut found = None;
+        // Every record read and held to the bytes, as `sfnt` holds them.
+        for t in 0..tables {
+            let record = 12 + 16 * t;
+            let tag = bytes
+                .get(record..record + 4)
+                .ok_or(Error::Truncated(DIRECTORY))?;
+            let start = u32_at(bytes, record + 8).ok_or(Error::Truncated(DIRECTORY))?;
+            let len = u32_at(bytes, record + 12).ok_or(Error::Truncated(DIRECTORY))?;
+            let table = usize::try_from(start)
+                .ok()
+                .zip(usize::try_from(len).ok())
+                .and_then(|(start, len)| bytes.get(start..start.checked_add(len)?))
+                .ok_or(Error::Truncated("table record"))?;
+            if tag == b"CFF " {
+                if found.is_some() {
+                    return Err(Error::Malformed("duplicate table"));
+                }
+                found = Some(table);
+            }
+        }
+        Cff::parse(found.ok_or(Error::Missing("CFF table"))?)
     }
 
     /// The Font DICT index `glyph` is drawn under, by `FDSelect`.
@@ -663,6 +851,35 @@ impl<'a> Cff<'a> {
         }
         Ok(())
     }
+}
+
+/// Checks a custom encoding at `at` (TN 5176 §12): its format (0 or 1,
+/// the high bit flagging supplements), its codes or ranges and its
+/// supplements within the bytes; gives where it ends.
+fn encoding_end(bytes: &[u8], at: usize) -> Result<usize, Error> {
+    const ITEM: &str = "encoding";
+    let head = *bytes.get(at).ok_or(Error::Truncated(ITEM))?;
+    let count = usize::from(*bytes.get(at + 1).ok_or(Error::Truncated(ITEM))?);
+    let table = match head & 0x7f {
+        0 => count,
+        1 => 2 * count,
+        _ => return Err(Error::Malformed(ITEM)),
+    };
+    let mut end = at + 2 + table;
+    if head & 0x80 != 0 {
+        let sups = usize::from(*bytes.get(end).ok_or(Error::Truncated(ITEM))?);
+        end += 1 + 3 * sups;
+    }
+    if end > bytes.len() {
+        return Err(Error::Truncated(ITEM));
+    }
+    Ok(end)
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(
+        bytes.get(at..at.checked_add(4)?)?.try_into().ok()?,
+    ))
 }
 
 /// A subroutine index's bias (TN 5177 §4.7).
@@ -1100,5 +1317,467 @@ fn fabs(v: f64) -> f64 {
         -v
     } else {
         v
+    }
+}
+
+/// A name-keyed font's built-in encoding (TN 5176 §12): one of the two
+/// predefined, whose codes a caller maps by name, or its own table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BuiltIn {
+    Standard,
+    Expert,
+    Custom,
+    /// A custom one that does not read: its format not TN 5176's, or its
+    /// table or supplements past the bytes. It maps no code.
+    Unreadable,
+}
+
+/// The 391 standard strings, SIDs 0 to 390 (TN 5176 Appendix A).
+const STANDARD_STRINGS: &[&str] = &[
+    ".notdef",
+    "space",
+    "exclam",
+    "quotedbl",
+    "numbersign",
+    "dollar",
+    "percent",
+    "ampersand",
+    "quoteright",
+    "parenleft",
+    "parenright",
+    "asterisk",
+    "plus",
+    "comma",
+    "hyphen",
+    "period",
+    "slash",
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "colon",
+    "semicolon",
+    "less",
+    "equal",
+    "greater",
+    "question",
+    "at",
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "I",
+    "J",
+    "K",
+    "L",
+    "M",
+    "N",
+    "O",
+    "P",
+    "Q",
+    "R",
+    "S",
+    "T",
+    "U",
+    "V",
+    "W",
+    "X",
+    "Y",
+    "Z",
+    "bracketleft",
+    "backslash",
+    "bracketright",
+    "asciicircum",
+    "underscore",
+    "quoteleft",
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "f",
+    "g",
+    "h",
+    "i",
+    "j",
+    "k",
+    "l",
+    "m",
+    "n",
+    "o",
+    "p",
+    "q",
+    "r",
+    "s",
+    "t",
+    "u",
+    "v",
+    "w",
+    "x",
+    "y",
+    "z",
+    "braceleft",
+    "bar",
+    "braceright",
+    "asciitilde",
+    "exclamdown",
+    "cent",
+    "sterling",
+    "fraction",
+    "yen",
+    "florin",
+    "section",
+    "currency",
+    "quotesingle",
+    "quotedblleft",
+    "guillemotleft",
+    "guilsinglleft",
+    "guilsinglright",
+    "fi",
+    "fl",
+    "endash",
+    "dagger",
+    "daggerdbl",
+    "periodcentered",
+    "paragraph",
+    "bullet",
+    "quotesinglbase",
+    "quotedblbase",
+    "quotedblright",
+    "guillemotright",
+    "ellipsis",
+    "perthousand",
+    "questiondown",
+    "grave",
+    "acute",
+    "circumflex",
+    "tilde",
+    "macron",
+    "breve",
+    "dotaccent",
+    "dieresis",
+    "ring",
+    "cedilla",
+    "hungarumlaut",
+    "ogonek",
+    "caron",
+    "emdash",
+    "AE",
+    "ordfeminine",
+    "Lslash",
+    "Oslash",
+    "OE",
+    "ordmasculine",
+    "ae",
+    "dotlessi",
+    "lslash",
+    "oslash",
+    "oe",
+    "germandbls",
+    "onesuperior",
+    "logicalnot",
+    "mu",
+    "trademark",
+    "Eth",
+    "onehalf",
+    "plusminus",
+    "Thorn",
+    "onequarter",
+    "divide",
+    "brokenbar",
+    "degree",
+    "thorn",
+    "threequarters",
+    "twosuperior",
+    "registered",
+    "minus",
+    "eth",
+    "multiply",
+    "threesuperior",
+    "copyright",
+    "Aacute",
+    "Acircumflex",
+    "Adieresis",
+    "Agrave",
+    "Aring",
+    "Atilde",
+    "Ccedilla",
+    "Eacute",
+    "Ecircumflex",
+    "Edieresis",
+    "Egrave",
+    "Iacute",
+    "Icircumflex",
+    "Idieresis",
+    "Igrave",
+    "Ntilde",
+    "Oacute",
+    "Ocircumflex",
+    "Odieresis",
+    "Ograve",
+    "Otilde",
+    "Scaron",
+    "Uacute",
+    "Ucircumflex",
+    "Udieresis",
+    "Ugrave",
+    "Yacute",
+    "Ydieresis",
+    "Zcaron",
+    "aacute",
+    "acircumflex",
+    "adieresis",
+    "agrave",
+    "aring",
+    "atilde",
+    "ccedilla",
+    "eacute",
+    "ecircumflex",
+    "edieresis",
+    "egrave",
+    "iacute",
+    "icircumflex",
+    "idieresis",
+    "igrave",
+    "ntilde",
+    "oacute",
+    "ocircumflex",
+    "odieresis",
+    "ograve",
+    "otilde",
+    "scaron",
+    "uacute",
+    "ucircumflex",
+    "udieresis",
+    "ugrave",
+    "yacute",
+    "ydieresis",
+    "zcaron",
+    "exclamsmall",
+    "Hungarumlautsmall",
+    "dollaroldstyle",
+    "dollarsuperior",
+    "ampersandsmall",
+    "Acutesmall",
+    "parenleftsuperior",
+    "parenrightsuperior",
+    "twodotenleader",
+    "onedotenleader",
+    "zerooldstyle",
+    "oneoldstyle",
+    "twooldstyle",
+    "threeoldstyle",
+    "fouroldstyle",
+    "fiveoldstyle",
+    "sixoldstyle",
+    "sevenoldstyle",
+    "eightoldstyle",
+    "nineoldstyle",
+    "commasuperior",
+    "threequartersemdash",
+    "periodsuperior",
+    "questionsmall",
+    "asuperior",
+    "bsuperior",
+    "centsuperior",
+    "dsuperior",
+    "esuperior",
+    "isuperior",
+    "lsuperior",
+    "msuperior",
+    "nsuperior",
+    "osuperior",
+    "rsuperior",
+    "ssuperior",
+    "tsuperior",
+    "ff",
+    "ffi",
+    "ffl",
+    "parenleftinferior",
+    "parenrightinferior",
+    "Circumflexsmall",
+    "hyphensuperior",
+    "Gravesmall",
+    "Asmall",
+    "Bsmall",
+    "Csmall",
+    "Dsmall",
+    "Esmall",
+    "Fsmall",
+    "Gsmall",
+    "Hsmall",
+    "Ismall",
+    "Jsmall",
+    "Ksmall",
+    "Lsmall",
+    "Msmall",
+    "Nsmall",
+    "Osmall",
+    "Psmall",
+    "Qsmall",
+    "Rsmall",
+    "Ssmall",
+    "Tsmall",
+    "Usmall",
+    "Vsmall",
+    "Wsmall",
+    "Xsmall",
+    "Ysmall",
+    "Zsmall",
+    "colonmonetary",
+    "onefitted",
+    "rupiah",
+    "Tildesmall",
+    "exclamdownsmall",
+    "centoldstyle",
+    "Lslashsmall",
+    "Scaronsmall",
+    "Zcaronsmall",
+    "Dieresissmall",
+    "Brevesmall",
+    "Caronsmall",
+    "Dotaccentsmall",
+    "Macronsmall",
+    "figuredash",
+    "hypheninferior",
+    "Ogoneksmall",
+    "Ringsmall",
+    "Cedillasmall",
+    "questiondownsmall",
+    "oneeighth",
+    "threeeighths",
+    "fiveeighths",
+    "seveneighths",
+    "onethird",
+    "twothirds",
+    "zerosuperior",
+    "foursuperior",
+    "fivesuperior",
+    "sixsuperior",
+    "sevensuperior",
+    "eightsuperior",
+    "ninesuperior",
+    "zeroinferior",
+    "oneinferior",
+    "twoinferior",
+    "threeinferior",
+    "fourinferior",
+    "fiveinferior",
+    "sixinferior",
+    "seveninferior",
+    "eightinferior",
+    "nineinferior",
+    "centinferior",
+    "dollarinferior",
+    "periodinferior",
+    "commainferior",
+    "Agravesmall",
+    "Aacutesmall",
+    "Acircumflexsmall",
+    "Atildesmall",
+    "Adieresissmall",
+    "Aringsmall",
+    "AEsmall",
+    "Ccedillasmall",
+    "Egravesmall",
+    "Eacutesmall",
+    "Ecircumflexsmall",
+    "Edieresissmall",
+    "Igravesmall",
+    "Iacutesmall",
+    "Icircumflexsmall",
+    "Idieresissmall",
+    "Ethsmall",
+    "Ntildesmall",
+    "Ogravesmall",
+    "Oacutesmall",
+    "Ocircumflexsmall",
+    "Otildesmall",
+    "Odieresissmall",
+    "OEsmall",
+    "Oslashsmall",
+    "Ugravesmall",
+    "Uacutesmall",
+    "Ucircumflexsmall",
+    "Udieresissmall",
+    "Yacutesmall",
+    "Thornsmall",
+    "Ydieresissmall",
+    "001.000",
+    "001.001",
+    "001.002",
+    "001.003",
+    "Black",
+    "Bold",
+    "Book",
+    "Light",
+    "Medium",
+    "Regular",
+    "Roman",
+    "Semibold",
+];
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing)]
+mod tests {
+    use super::STANDARD_STRINGS;
+
+    /// The table's count and each run's ends, as TN 5176 Appendix A
+    /// numbers them.
+    #[test]
+    fn the_standard_strings_are_where_their_sids_say() {
+        assert_eq!(STANDARD_STRINGS.len(), 391);
+        for (sid, name) in [
+            (0, ".notdef"),
+            (1, "space"),
+            (34, "A"),
+            (59, "Z"),
+            (66, "a"),
+            (91, "z"),
+            (95, "asciitilde"),
+            (96, "exclamdown"),
+            (104, "quotesingle"),
+            (137, "emdash"),
+            (138, "AE"),
+            (170, "copyright"),
+            (171, "Aacute"),
+            (228, "zcaron"),
+            (174, "Agrave"),
+            (199, "Zcaron"),
+            (229, "exclamsmall"),
+            (250, "threequartersemdash"),
+            (266, "ff"),
+            (274, "Asmall"),
+            (299, "Zsmall"),
+            (300, "colonmonetary"),
+            (302, "rupiah"),
+            (314, "figuredash"),
+            (346, "commainferior"),
+            (347, "Agravesmall"),
+            (348, "Aacutesmall"),
+            (363, "Ethsmall"),
+            (377, "Thornsmall"),
+            (378, "Ydieresissmall"),
+            (379, "001.000"),
+            (382, "001.003"),
+            (383, "Black"),
+            (390, "Semibold"),
+        ] {
+            assert_eq!(STANDARD_STRINGS.get(sid), Some(&name), "SID {sid}");
+        }
+        // No name twice.
+        for (i, a) in STANDARD_STRINGS.iter().enumerate() {
+            assert!(!STANDARD_STRINGS[..i].contains(a), "{a} twice");
+        }
     }
 }

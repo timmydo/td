@@ -142,6 +142,36 @@ a walk per call, so a caller that asks for many keeps what it found
 rather than asking again for each glyph it shows. `glyph_matrix` of a
 glyph past the font is `Missing`.
 
+A name-keyed font's glyphs are named through its charset:
+`sid_name` gives a SID's name, one of the 391 standard strings (TN 5176
+Appendix A, written in this crate from it, a test pinning each run's
+ends, interior names where the order is least obvious, and that none
+repeats) or from SID 391 on the String INDEX's; `glyph_name` a glyph's;
+and `glyph_by_name` the first glyph a name names, by one walk of the
+charset comparing each glyph's name, so an own copy of a standard name
+(as a subsetter may write) is found too, and the walk is one however
+many own strings spell the name. A CID-keyed font names nothing, and
+under a predefined Expert or ExpertSubset charset no glyph but
+`.notdef` is named either way. Where a charset gives one entry to two
+glyphs, `glyph_for_cid`'s first try (the entry as its own glyph) may
+give the later. Its built-in encoding (`built_in_encoding`) is
+`Standard` or `Expert`, which a caller maps code to name to glyph by
+its own tables, `Custom`, or `Unreadable`, a custom one whose format
+is not TN 5176's or whose table or supplements run past the bytes (or
+whose operand does not read), which maps no code while the font's
+glyphs stay readable, since a PDF's own encoding and names may map
+every code without it: `encoded_glyph` reads a custom table, format 0
+(a code a glyph from glyph 1) or 1 (ranges of codes), the first entry
+for a code winning, then its supplements, each a code and a SID; a
+code past the glyphs is none. A CID-keyed font's Encoding is never
+used, so one that does not read refuses nothing there.
+the CFF in an OpenType program (`OTTO`), its table directory read as
+`sfnt` reads one: TrueType's versions `Unsupported("open type
+outlines")` for `Font::parse_program` to read, a collection
+`Unsupported`, another version `Malformed`, at most `MAX_TABLES`
+records, each held to the bytes, and one `CFF ` table, a second
+`Malformed("duplicate table")`.
+
 `outline(glyph, sink)` runs the glyph's Type 2 charstring (TN 5177)
 into the caller's `Sink`: a move, lines and cubic curves, and a close
 for each contour, in font units, y up, every point handed over as it
@@ -216,28 +246,35 @@ turn, the refusal named and the outline left empty.
 `tests/cff.rs` builds CFF programs byte by byte, name-keyed and
 CID-keyed: every line and curve operator to the points it reaches, flex
 in its four forms, a width taken off the first operator that clears
-and an odd stem list after it refused, hint masks of one and two bytes
-skipped (holding a byte that would end the glyph), `dotsection` passed
-over, local and global subroutines by their bias and one that ends the
-glyph, a call past the depth, calls fanned out past the operations, a
-stack past 48, a CID-keyed font drawing each glyph under its Font
-DICT's subroutines by FDSelect ranges and by a byte a glyph, its Font
-DICT's matrix alone and after the Top DICT's, CIDs through charsets of
-format 0, 1 and 2 (a range past the glyphs naming none past them) and
-none named (each CID its glyph), masks first carrying a width and
-counter masks, the bias from 1240 subroutines, a
-name-keyed font's own charset, a `FontMatrix` of reals, reals that do
-not hold and one of many leading zeros, CharStrings offsets backwards
-and ending before their data, each refusal by name, a sink that
-refuses, and two thousand mutated programs of each keying read or
-refused without a panic.
+and an odd stem list after it refused, hint and counter masks of one
+and two bytes skipped (holding a byte that would end the glyph), a
+mask first carrying a width, `dotsection` passed over, local and
+global subroutines by their bias (107, and 1131 from 1240) and one
+that ends the glyph, a call past the depth, calls fanned out past the
+operations, a stack past 48, a CID-keyed font drawing each glyph under
+its Font DICT's subroutines by FDSelect ranges and by a byte a glyph,
+its Font DICT's matrix alone and after the Top DICT's, CIDs through
+charsets of format 0, 1 and 2 (a range past the glyphs naming none past
+them) and through none (each CID its glyph), a name-keyed font's own
+charset, glyphs named by standard and own strings and by ISOAdobe's,
+an own copy of a standard name, thirty thousand own strings spelling a
+name in one walk each, Expert charsets naming nothing, encodings of
+format 0 and of ranges each with a supplement, encodings of another
+format, past the bytes or by an operand that does not read unreadable
+with the glyphs kept, a CID-keyed font's ignored, an OpenType
+program's `CFF ` table and each version, duplicate and record its
+directory refuses, a `FontMatrix` of reals, reals that do not hold and
+one of many leading zeros, CharStrings offsets backwards and ending
+before their data, each refusal by name, a sink that refuses, and two
+thousand mutated programs of each keying and of an OpenType program,
+named and encoded, read or refused without a panic.
 
 ## 4. Roadmap (not normative)
 
 What td-pdf needs, each its own increment with its contract stated
 here when it lands (td-pdf/DESIGN.md §8.2):
 
-- CFF: a bare program's glyphs are read (§1, "CFF programs"); its
-  charset's names through the standard strings and its own, its
-  encodings, and a CFF in an OpenType program (`OTTO`, a `CFF ` table)
-  remain.
+- CFF: built (§1, "CFF programs"), bare and in OpenType, named and
+  encoded; td-pdf hands its programs over in its own increment, and
+  has no table of the Expert encoding, so a font encoded by it maps
+  no code until td-pdf carries one.

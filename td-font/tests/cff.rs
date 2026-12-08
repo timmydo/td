@@ -9,7 +9,7 @@
 //! operator's outline, subroutines and their bounds, CID-keyed fonts,
 //! and the refusals.
 
-use td_font::cff::{Cff, Sink};
+use td_font::cff::{BuiltIn, Cff, Sink};
 use td_font::sfnt::Error;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -194,6 +194,13 @@ struct Font {
     fd_matrix: Option<Vec<u8>>,
     /// A CID-keyed Top DICT naming no charset.
     no_charset: bool,
+    /// The String INDEX's own strings, SIDs from 391.
+    strings: Vec<Vec<u8>>,
+    /// A custom encoding written as given, or a predefined one's number.
+    encoding: Option<Vec<u8>>,
+    encoding_id: Option<i32>,
+    /// A predefined charset's number (a name-keyed font's).
+    charset_id: Option<i32>,
 }
 
 impl Font {
@@ -204,8 +211,8 @@ impl Font {
     }
 
     /// The font, and where its parts landed (as `layout` fills them).
-    fn build_at(&self) -> (Vec<u8>, [i32; 5]) {
-        let mut at = [0i32; 5];
+    fn build_at(&self) -> (Vec<u8>, [i32; 6]) {
+        let mut at = [0i32; 6];
         self.layout(&mut at);
         let out = self.layout(&mut at);
         (out, at)
@@ -214,7 +221,7 @@ impl Font {
     /// Writes the font with `at` as its offsets, filling `at` with where
     /// each part landed: charstrings, private, charset, fd array, fd
     /// select.
-    fn layout(&self, at: &mut [i32; 5]) -> Vec<u8> {
+    fn layout(&self, at: &mut [i32; 6]) -> Vec<u8> {
         let mut top = Vec::new();
         if let Some((_, _, _)) = &self.cid {
             top.extend(int(0));
@@ -238,6 +245,10 @@ impl Font {
             top.extend_from_slice(&[12, 36]);
             top.extend(int(at[4]));
             top.extend_from_slice(&[12, 37]);
+            if let Some(id) = self.encoding_id {
+                top.extend(int(id));
+                top.push(16);
+            }
         } else {
             top.extend(int(dict_size(&self.local)));
             top.extend(int(at[1]));
@@ -246,11 +257,22 @@ impl Font {
                 top.extend(int(at[2]));
                 top.push(15);
             }
+            if let Some(id) = self.charset_id {
+                top.extend(int(id));
+                top.push(15);
+            }
+            if self.encoding.is_some() {
+                top.extend(int(at[5]));
+                top.push(16);
+            } else if let Some(id) = self.encoding_id {
+                top.extend(int(id));
+                top.push(16);
+            }
         }
         let mut out = vec![1, 0, 4, 4];
         out.extend(index(&[b"Test".to_vec()]));
         out.extend(index(&[top]));
-        out.extend(index(&[]));
+        out.extend(index(&self.strings));
         out.extend(index(&self.global));
         at[0] = out.len() as i32;
         out.extend(index(&self.glyphs));
@@ -261,6 +283,10 @@ impl Font {
                 if let Some(charset) = &self.charset {
                     at[2] = out.len() as i32;
                     out.extend_from_slice(charset);
+                }
+                if let Some(encoding) = &self.encoding {
+                    at[5] = out.len() as i32;
+                    out.extend_from_slice(encoding);
                 }
             }
             Some((fds, select, cids)) => {
@@ -979,4 +1005,269 @@ fn masks_and_biases_past_the_first() {
         outline(&f.build(), 1).unwrap(),
         [Move(0.0, 0.0), Line(10.0, 0.0), Line(10.0, 10.0), Close]
     );
+}
+
+#[test]
+fn glyphs_are_named_by_standard_and_own_strings() {
+    let mut f = font(&["endchar", "endchar", "endchar"]);
+    // Glyph 1 is SID 34, "A"; glyph 2 SID 391, the font's own first.
+    f.charset = Some(vec![0, 0, 34, 1, 135]);
+    f.strings = vec![b"A.alt".to_vec()];
+    let bytes = f.build();
+    let cff = Cff::parse(&bytes).unwrap();
+    assert_eq!(cff.glyph_name(0), Some(b".notdef".as_slice()));
+    assert_eq!(cff.glyph_name(1), Some(b"A".as_slice()));
+    assert_eq!(cff.glyph_name(2), Some(b"A.alt".as_slice()));
+    assert_eq!(cff.glyph_name(3), None);
+    assert_eq!(cff.glyph_by_name(b"A"), Some(1));
+    assert_eq!(cff.glyph_by_name(b"A.alt"), Some(2));
+    assert_eq!(cff.glyph_by_name(b".notdef"), Some(0));
+    assert_eq!(cff.glyph_by_name(b"B"), None);
+    assert_eq!(cff.glyph_by_name(b"nonesuch"), None);
+    assert_eq!(cff.sid_name(390), Some(b"Semibold".as_slice()));
+    assert_eq!(cff.sid_name(392), None);
+    // ISOAdobe: each glyph its SID's name.
+    let bytes = font(&["endchar", "endchar", "endchar"]).build();
+    let cff = Cff::parse(&bytes).unwrap();
+    assert_eq!(cff.glyph_name(2), Some(b"exclam".as_slice()));
+    assert_eq!(cff.glyph_by_name(b"exclam"), Some(2));
+    assert_eq!(cff.glyph_by_name(b"zcaron"), None, "past the glyphs");
+    // A CID-keyed font names none.
+    let cid = ranged(vec![0, 0, 1, 0, 2, 0, 3, 0, 4]).build();
+    let cff = Cff::parse(&cid).unwrap();
+    assert_eq!(cff.glyph_name(1), None);
+    assert_eq!(cff.glyph_by_name(b"space"), None);
+    assert_eq!(cff.built_in_encoding(), None);
+}
+
+#[test]
+fn a_built_in_encoding_maps_codes_to_glyphs() {
+    let glyphs = ["endchar", "endchar", "endchar"];
+    // Standard by default, Expert by its number: a caller maps by name.
+    let cff_bytes = font(&glyphs).build();
+    let cff = Cff::parse(&cff_bytes).unwrap();
+    assert_eq!(cff.built_in_encoding(), Some(BuiltIn::Standard));
+    assert_eq!(cff.encoded_glyph(65), None);
+    let mut f = font(&glyphs);
+    f.encoding_id = Some(1);
+    let bytes = f.build();
+    assert_eq!(
+        Cff::parse(&bytes).unwrap().built_in_encoding(),
+        Some(BuiltIn::Expert)
+    );
+    // Format 0: a code a glyph from glyph 1.
+    let mut f = font(&glyphs);
+    f.encoding = Some(vec![0, 2, 66, 65]);
+    let bytes = f.build();
+    let cff = Cff::parse(&bytes).unwrap();
+    assert_eq!(cff.built_in_encoding(), Some(BuiltIn::Custom));
+    assert_eq!(cff.encoded_glyph(66), Some(1));
+    assert_eq!(cff.encoded_glyph(65), Some(2));
+    assert_eq!(cff.encoded_glyph(67), None);
+    // Format 1, a range of two codes, and a supplement naming code 200
+    // by SID 35 ("B"), glyph 2 in this charset.
+    let mut f = font(&glyphs);
+    f.charset = Some(vec![0, 0, 34, 0, 35]);
+    f.encoding = Some(vec![0x81, 1, 97, 1, 1, 200, 0, 35]);
+    let bytes = f.build();
+    let cff = Cff::parse(&bytes).unwrap();
+    assert_eq!(cff.encoded_glyph(97), Some(1));
+    assert_eq!(cff.encoded_glyph(98), Some(2));
+    assert_eq!(cff.encoded_glyph(99), None);
+    assert_eq!(cff.encoded_glyph(200), Some(2));
+    assert_eq!(cff.encoded_glyph(201), None);
+    // A range past the glyphs gives none past them.
+    let mut f = font(&glyphs);
+    f.encoding = Some(vec![1, 1, 97, 5]);
+    let bytes = f.build();
+    let cff = Cff::parse(&bytes).unwrap();
+    assert_eq!(cff.encoded_glyph(98), Some(2));
+    assert_eq!(cff.encoded_glyph(99), None);
+}
+
+/// `cff` in an OpenType program: a `head` table beside its `CFF `.
+fn open_type(tag: &[u8; 4], cff: &[u8]) -> Vec<u8> {
+    let mut out = tag.to_vec();
+    out.extend_from_slice(&2u16.to_be_bytes());
+    out.extend_from_slice(&[0; 6]);
+    let head = vec![0u8; 54];
+    let start = 12 + 2 * 16;
+    for (name, offset, len) in [
+        (b"CFF ", start + head.len(), cff.len()),
+        (b"head", start, head.len()),
+    ] {
+        out.extend_from_slice(name);
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&(offset as u32).to_be_bytes());
+        out.extend_from_slice(&(len as u32).to_be_bytes());
+    }
+    out.extend_from_slice(&head);
+    out.extend_from_slice(cff);
+    out
+}
+
+#[test]
+fn an_open_type_programs_cff_table_is_read() {
+    let cff = font(&["endchar", "10 20 rmoveto endchar"]).build();
+    let program = open_type(b"OTTO", &cff);
+    let wrapped = Cff::parse_open_type(&program).unwrap();
+    let mut record = Record::default();
+    wrapped.outline(1, &mut record).unwrap();
+    assert_eq!(record.segs, [Seg::Move(10.0, 20.0), Seg::Close]);
+    // TrueType outlines are sfnt's.
+    assert_eq!(
+        Cff::parse_open_type(&open_type(&[0, 1, 0, 0], &cff)).err(),
+        Some(Error::Unsupported("open type outlines"))
+    );
+    // No CFF table, or one past the bytes.
+    let mut none = program.clone();
+    none[12..16].copy_from_slice(b"glyf");
+    assert_eq!(
+        Cff::parse_open_type(&none).err(),
+        Some(Error::Missing("CFF table"))
+    );
+    let short = &program[..program.len() - 1];
+    assert_eq!(
+        Cff::parse_open_type(short).err(),
+        Some(Error::Truncated("table record"))
+    );
+    assert_eq!(
+        Cff::parse_open_type(&program[..20]).err(),
+        Some(Error::Truncated("table directory"))
+    );
+}
+
+#[test]
+fn named_and_encoded_mutations_read_or_refuse_without_a_panic() {
+    let mut f = font(&["endchar", "0 0 rmoveto 5 hlineto endchar", "endchar"]);
+    f.charset = Some(vec![0, 0, 34, 1, 135]);
+    f.strings = vec![b"A.alt".to_vec()];
+    f.encoding = Some(vec![0x81, 1, 97, 1, 1, 200, 0, 34]);
+    let good = open_type(b"OTTO", &f.build());
+    let mut seed = 0x6a09_e667_u32;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    for _ in 0..2000 {
+        let mut bytes = good.clone();
+        for _ in 0..1 + next() % 4 {
+            let at = next() as usize % bytes.len();
+            bytes[at] = next() as u8;
+        }
+        if let Ok(cff) = Cff::parse_open_type(&bytes) {
+            for glyph in 0..cff.glyph_count() {
+                let _ = cff.outline(glyph, &mut Record::default());
+                let _ = cff.glyph_name(glyph);
+            }
+            for code in 0..=255u8 {
+                let _ = cff.encoded_glyph(code);
+            }
+            for name in [b"A".as_slice(), b"A.alt", b".notdef", b"zz"] {
+                let _ = cff.glyph_by_name(name);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_open_type_directory_is_read_as_sfnt_reads_one() {
+    let cff = font(&["endchar"]).build();
+    for (version, error) in [
+        (*b"ttcf", Error::Unsupported("font collection")),
+        (*b"true", Error::Unsupported("open type outlines")),
+        (*b"wOFF", Error::Malformed("sfnt version")),
+    ] {
+        assert_eq!(
+            Cff::parse_open_type(&open_type(&version, &cff)).err(),
+            Some(error)
+        );
+    }
+    // Two CFF tables.
+    let mut twice = open_type(b"OTTO", &cff);
+    twice[28..32].copy_from_slice(b"CFF ");
+    assert_eq!(
+        Cff::parse_open_type(&twice).err(),
+        Some(Error::Malformed("duplicate table"))
+    );
+    // A record after the CFF table's, past the bytes.
+    let mut past = open_type(b"OTTO", &cff);
+    past[40..44].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert_eq!(
+        Cff::parse_open_type(&past).err(),
+        Some(Error::Truncated("table record"))
+    );
+}
+
+#[test]
+fn names_and_encodings_past_the_simple_cases() {
+    // A glyph named by the font's own copy of a standard name.
+    let mut f = font(&["endchar", "endchar"]);
+    f.charset = Some(vec![0, 1, 135]);
+    f.strings = vec![b"A".to_vec()];
+    let bytes = f.build();
+    let cff = Cff::parse(&bytes).unwrap();
+    assert_eq!(cff.glyph_name(1), Some(b"A".as_slice()));
+    assert_eq!(cff.glyph_by_name(b"A"), Some(1));
+    // A ranged charset in a name-keyed font: glyphs 1 to 3 are SIDs 34
+    // to 36, A to C.
+    let mut f = font(&["endchar"; 4]);
+    f.charset = Some(vec![2, 0, 34, 0, 2]);
+    let bytes = f.build();
+    let cff = Cff::parse(&bytes).unwrap();
+    assert_eq!(cff.glyph_by_name(b"C"), Some(3));
+    assert_eq!(cff.glyph_name(2), Some(b"B".as_slice()));
+    // The Expert charsets are not carried: their glyphs are unnamed.
+    for id in [1, 2] {
+        let mut f = font(&["endchar"; 3]);
+        f.charset_id = Some(id);
+        f.encoding_id = Some(1);
+        let bytes = f.build();
+        let cff = Cff::parse(&bytes).unwrap();
+        assert_eq!(cff.built_in_encoding(), Some(BuiltIn::Expert));
+        assert_eq!(cff.glyph_name(1), None);
+        assert_eq!(cff.glyph_by_name(b"exclamsmall"), None);
+        assert_eq!(cff.glyph_by_name(b".notdef"), Some(0));
+    }
+    // Format 0 with a supplement: code 66 by the table, 200 by SID 34.
+    let mut f = font(&["endchar"; 3]);
+    f.charset = Some(vec![0, 0, 34, 0, 35]);
+    f.encoding = Some(vec![0x80, 1, 66, 1, 200, 0, 35]);
+    let bytes = f.build();
+    let cff = Cff::parse(&bytes).unwrap();
+    assert_eq!(cff.encoded_glyph(66), Some(1));
+    assert_eq!(cff.encoded_glyph(200), Some(2));
+    // An encoding of another format, past the bytes, or whose operand
+    // does not read leaves the font's glyphs, the encoding unreadable.
+    for (encoding, id) in [
+        (Some(vec![2, 0]), None),
+        (Some(vec![0, 9, 65]), None),
+        (None, Some(-1)),
+    ] {
+        let mut f = font(&["endchar", "0 0 rmoveto endchar"]);
+        f.encoding = encoding;
+        f.encoding_id = id;
+        let bytes = f.build();
+        let cff = Cff::parse(&bytes).unwrap();
+        assert_eq!(cff.built_in_encoding(), Some(BuiltIn::Unreadable));
+        assert_eq!(cff.encoded_glyph(65), None);
+        assert!(cff.outline(1, &mut Record::default()).is_ok());
+    }
+    // Names are one walk of the charset, however many own strings spell
+    // the name: a font of thirty thousand "X", none a glyph's.
+    let mut f = font(&["endchar"; 3]);
+    f.strings = vec![b"X".to_vec(); 30_000];
+    let bytes = f.build();
+    let cff = Cff::parse(&bytes).unwrap();
+    for _ in 0..256 {
+        assert_eq!(cff.glyph_by_name(b"X"), None);
+    }
+    // A CID-keyed font's Encoding is never used, so one that does not
+    // read refuses nothing.
+    let mut f = ranged(vec![0, 0, 1, 0, 2, 0, 3, 0, 4]);
+    f.encoding_id = Some(-1);
+    let bytes = f.build();
+    assert!(Cff::parse(&bytes).is_ok());
 }
