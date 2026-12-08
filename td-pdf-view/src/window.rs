@@ -61,6 +61,9 @@ pub struct Viewer {
     redraw: bool,
     drag: Option<(i64, i64)>,
     quit: bool,
+    /// The window's budget, which its key list and what it says of a
+    /// failed paint are written under.
+    admission: Budget,
 }
 
 impl Viewer {
@@ -90,6 +93,7 @@ impl Viewer {
             redraw: true,
             drag: None,
             quit: false,
+            admission: budget.try_clone()?,
         };
         viewer.retitle();
         Ok(viewer)
@@ -269,6 +273,27 @@ impl Viewer {
     }
 }
 
+/// The key list's sections under `admission`: room for the one section
+/// is taken before its rows are made, so a list that cannot be held
+/// makes nothing and shows the window's own keys alone.
+fn key_sections(admission: &impl td_alloc::Reservations) -> Vec<td_ui::keys::Section> {
+    let mut sections = Vec::new();
+    if td_alloc::reserve_vec_exact(admission, &mut sections, 1).is_err() {
+        return sections;
+    }
+    // Its rows under the same admission, as the section itself.
+    let Ok(mut rows) = td_alloc::with_capacity_in(admission, KEYS.len()) else {
+        return Vec::new();
+    };
+    for &pair in KEYS {
+        // Within the room just taken, so none takes more.
+        let _ = td_alloc::push_in(admission, &mut rows, td_ui::keys::row(pair));
+    }
+    let section = td_ui::keys::Section { title: "PDF", rows };
+    let _ = td_alloc::push_in(admission, &mut sections, section);
+    sections
+}
+
 /// A fixed buffer `write!` fills, as much as fits.
 struct Text<'b> {
     bytes: &'b mut [u8],
@@ -359,14 +384,13 @@ impl Handler for Viewer {
         self.redraw = false;
         raster
             .paint(&Frame { viewer: self }, surface.bounds())
-            .map_err(|error| td_alloc::format(format_args!("{error}")).unwrap_or_default())
+            .map_err(|error| {
+                td_alloc::format_in(&self.admission, format_args!("{error}")).unwrap_or_default()
+            })
     }
 
     fn keys(&self) -> Vec<td_ui::keys::Section> {
-        let mut sections = Vec::new();
-        // A list that cannot be held shows the window's own keys alone.
-        let _ = td_alloc::push(&mut sections, td_ui::keys::Section::new("PDF", KEYS));
-        sections
+        key_sections(&self.admission)
     }
 
     fn notice(&mut self, message: &str) {
@@ -456,5 +480,19 @@ mod tests {
             len: 0,
         };
         assert!(write!(text, "page 1").is_err());
+    }
+
+    #[test]
+    fn the_key_list_is_made_under_its_admission_or_not_at_all() {
+        // The section and its rows are two reservations: either refused,
+        // the list is empty.
+        for attempts in [0, 1] {
+            let refusing = Budget::with_reservation_limit(1 << 20, attempts).unwrap();
+            assert!(key_sections(&refusing).is_empty(), "{attempts}");
+        }
+        let admitting = Budget::with_reservation_limit(1 << 20, 2).unwrap();
+        let sections = key_sections(&admitting);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(td_ui::keys::check(&sections), Vec::<String>::new());
     }
 }

@@ -41,6 +41,12 @@ fn main() -> ExitCode {
     match run(&path, named) {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
+            // A refusal with no room to say itself is memory's.
+            let why = if why.is_empty() {
+                "not enough memory"
+            } else {
+                why.as_str()
+            };
             eprintln!("td-pdf-view: {shown}: {why}");
             ExitCode::FAILURE
         }
@@ -51,8 +57,9 @@ fn main() -> ExitCode {
 /// `budget`. Its room is doubled as it fills, but never past `limit`, so
 /// the bytes held stay charged at no more than the most it reads.
 fn read(source: &mut dyn Read, budget: &Budget, limit: usize) -> Result<BudgetVec<u8>, String> {
-    let refused =
-        |what: &str| -> String { td_alloc::format(format_args!("{what}")).unwrap_or_default() };
+    let refused = |what: &str| -> String {
+        td_alloc::format_in(budget, format_args!("{what}")).unwrap_or_default()
+    };
     let memory = || refused("not enough memory for the document");
     let mut bytes = BudgetVec::new(budget).map_err(|_| memory())?;
     let mut chunk = [0u8; 64 << 10];
@@ -61,7 +68,9 @@ fn read(source: &mut dyn Read, budget: &Budget, limit: usize) -> Result<BudgetVe
             Ok(0) => return Ok(bytes),
             Ok(read) => read,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(td_alloc::format(format_args!("{error}")).unwrap_or_default()),
+            Err(error) => {
+                return Err(td_alloc::format_in(budget, format_args!("{error}")).unwrap_or_default())
+            }
         };
         let need = bytes.len().saturating_add(read);
         if need > limit {
@@ -81,8 +90,11 @@ fn read(source: &mut dyn Read, budget: &Budget, limit: usize) -> Result<BudgetVe
 }
 
 fn run(path: &std::ffi::OsStr, named: &str) -> Result<(), String> {
+    // The window's budget first: what the program says of a refusal is
+    // written under it.
+    let window = Budget::new(WINDOW_BYTES).map_err(|_| String::new())?;
     let text = |error: &dyn std::fmt::Display| {
-        td_alloc::format(format_args!("{error}")).unwrap_or_default()
+        td_alloc::format_in(&window, format_args!("{error}")).unwrap_or_default()
     };
     let document = Budget::new(render::DOCUMENT_BYTES).map_err(|e| text(&e))?;
     let bytes = if path == "-" {
@@ -91,7 +103,6 @@ fn run(path: &std::ffi::OsStr, named: &str) -> Result<(), String> {
         let mut file = std::fs::File::open(path).map_err(|e| text(&e))?;
         read(&mut file, &document, td_pdf::MAX_INPUT)?
     };
-    let window = Budget::new(WINDOW_BYTES).map_err(|e| text(&e))?;
     let cache = Budget::new(window::CACHE_BYTES).map_err(|e| text(&e))?;
     let (renderer, layout) =
         render::start(bytes, document, &window, cache).map_err(|e| text(&e))?;
@@ -126,9 +137,46 @@ mod tests {
         let bytes = read_with(200_000).unwrap();
         assert_eq!(bytes.as_slice(), &data[..]);
         assert!(bytes.capacity() <= 200_000);
-        assert!(read_with(199_999).is_err());
+        // Refusals with room to say why say it.
+        assert!(read_with(199_999).is_err_and(|why| why.contains("larger")));
         // A budget too small for it is refused, not exceeded.
         let small = Budget::new(64 << 10).unwrap();
-        assert!(read(&mut &data[..], &small, 200_000).is_err());
+        assert!(read(&mut &data[..], &small, 200_000).is_err_and(|why| why.contains("memory")));
+    }
+
+    #[test]
+    fn a_read_refused_its_reservations_is_refused_and_says_so_if_it_can() {
+        let data = [7u8; 200_000];
+        let mut silent = false;
+        for attempts in 0.. {
+            let budget = Budget::with_reservation_limit(1 << 20, attempts).unwrap();
+            match read(&mut &data[..], &budget, 200_000) {
+                Ok(bytes) => {
+                    assert_eq!(bytes.as_slice(), &data[..]);
+                    break;
+                }
+                // With no attempt left to write its text, the refusal is
+                // empty: what `main` says as memory's.
+                Err(why) => silent |= why.is_empty(),
+            }
+            assert!(attempts < 64);
+        }
+        assert!(silent);
+    }
+
+    /// A source that fails as a disk or a pipe can.
+    struct Broken;
+
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("the disk went away"))
+        }
+    }
+
+    #[test]
+    fn a_source_that_fails_is_refused_with_its_own_words() {
+        let budget = Budget::new(1 << 20).unwrap();
+        let refused = read(&mut Broken, &budget, 1 << 10);
+        assert!(refused.is_err_and(|why| why.contains("the disk went away")));
     }
 }
