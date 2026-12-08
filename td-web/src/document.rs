@@ -1663,8 +1663,10 @@ pub(crate) mod tests {
         assert_eq!(doc.note.as_deref(), Some("ISO-8859-15"));
     }
 
+    /// Shift_JIS, GBK, Big5, EUC-JP and ISO-2022-JP pages are decoded, by
+    /// their labels or a `<meta>`, and the status row names each.
     #[test]
-    fn shift_jis_and_gbk_pages_are_decoded() {
+    fn east_asian_pages_are_decoded() {
         let (text, note) = shown(
             "text/html; charset=Shift_JIS",
             b"<p>\x93\xfa\x96{\x8c\xea \xb1",
@@ -1674,6 +1676,31 @@ pub(crate) mod tests {
         let (text, note) = shown("text/html", b"<meta charset=gb2312><p>\xd6\xd0\xce\xc4");
         assert_eq!(text, "中文");
         assert_eq!(note.as_deref(), Some("GBK"));
+        for (media, body, name) in [
+            (
+                "text/html; charset=big5",
+                b"<p>\xa4\xa4\xa4\xe5".as_slice(),
+                "Big5",
+            ),
+            (
+                "text/html",
+                b"<meta charset=euc-jp><p>\xc6\xfc\xcb\xdc\xb8\xec",
+                "EUC-JP",
+            ),
+            (
+                "text/html; charset=iso-2022-jp",
+                b"<p>\x1b$BF|K\\8l\x1b(B",
+                "ISO-2022-JP",
+            ),
+        ] {
+            let (text, note) = shown(media, body);
+            let want = if name == "Big5" {
+                "中文"
+            } else {
+                "日本語"
+            };
+            assert_eq!((text.as_str(), note.as_deref()), (want, Some(name)));
+        }
     }
 
     /// A byte order mark decides, over the label, and is not shown.

@@ -36,6 +36,27 @@ impl core::fmt::Display for Finished {
 }
 impl core::error::Error for Finished {}
 
+/// What one step of decoding gives: nothing (an ISO-2022-JP escape that
+/// only changes its mode), a scalar or an error, or two scalars (Big5's
+/// four pointers that map to a letter and a combining mark).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Out {
+    Nothing,
+    One(Option<char>),
+    Two(char, char),
+}
+
+/// ISO-2022-JP's modes, an escape choosing each (the Encoding Standard's
+/// decoder states but those an escape passes through).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Mode {
+    Ascii,
+    Roman,
+    Katakana,
+    /// JIS X 0208's two-byte characters.
+    Lead,
+}
+
 /// Fixed-state scalar decoder. Feed bytes with push, drain each returned batch,
 /// then finish exactly at end of stream. Chunk boundaries have no significance.
 /// No normalization, BOM stripping, filtering, I/O or allocation is performed.
@@ -46,6 +67,10 @@ pub struct Decoder {
     len: usize,
     replacement_seen: bool,
     finished: bool,
+    /// ISO-2022-JP's mode, and its output flag: set by an escape, unset by
+    /// anything else, so two escapes in a row are an error.
+    mode: Mode,
+    escaped: bool,
 }
 impl Decoder {
     pub const fn new(encoding: Encoding) -> Self {
@@ -55,6 +80,8 @@ impl Decoder {
             len: 0,
             replacement_seen: false,
             finished: false,
+            mode: Mode::Ascii,
+            escaped: false,
         }
     }
     pub fn push(&mut self, byte: u8) -> Result<Decoded, Finished> {
@@ -73,10 +100,19 @@ impl Decoder {
             };
             self.pending.rotate_left(consumed);
             self.len -= consumed;
-            if self.encoding != Encoding::Replacement || !self.replacement_seen {
-                out.emit(value);
+            match value {
+                Out::Nothing => {}
+                Out::One(value) => {
+                    if self.encoding != Encoding::Replacement || !self.replacement_seen {
+                        out.emit(value);
+                    }
+                    self.replacement_seen = true;
+                }
+                Out::Two(first, second) => {
+                    out.emit(Some(first));
+                    out.emit(Some(second));
+                }
             }
-            self.replacement_seen = true;
         }
         Ok(out)
     }
@@ -86,17 +122,174 @@ impl Decoder {
         self.len
     }
     /// Flush an incomplete sequence as one replacement; subsequent calls are inert.
+    /// An ISO-2022-JP escape cut after its second byte is an error and that
+    /// byte decoded in the mode, as the Encoding Standard prepends it.
     pub fn finish(&mut self) -> Decoded {
         let mut out = Decoded::new();
         if self.len != 0 {
             out.emit(None);
+            let [escape, second, ..] = self.pending;
+            if self.encoding == Encoding::Iso2022Jp && self.len == 2 && escape == 0x1b {
+                // In JIS X 0208's mode it is a lead the stream ends
+                // after, an error too, as `iso_2022_jp_byte` reads it.
+                out.emit(iso_2022_jp_byte(self.mode, second));
+            }
             self.len = 0;
         }
         self.finished = true;
         out
     }
-    fn step(&self) -> Option<(usize, Option<char>)> {
+    fn step(&mut self) -> Option<(usize, Out)> {
         let [a, b, c, d] = self.pending;
+        match self.encoding {
+            Encoding::Big5 => {
+                if a < 128 {
+                    return Some((1, Out::One(Some(char::from(a)))));
+                }
+                if !(0x81..=0xfe).contains(&a) {
+                    return Some((1, Out::One(None)));
+                }
+                if self.len < 2 {
+                    return None;
+                }
+                let value = if (0x40..=0x7e).contains(&b) || (0xa1..=0xfe).contains(&b) {
+                    let pointer = u32::from(a - 0x81) * 157
+                        + u32::from(b - if b < 0x7f { 0x40 } else { 0x62 });
+                    match pointer {
+                        1133 => return Some((2, Out::Two('\u{ca}', '\u{304}'))),
+                        1135 => return Some((2, Out::Two('\u{ca}', '\u{30c}'))),
+                        1164 => return Some((2, Out::Two('\u{ea}', '\u{304}'))),
+                        1166 => return Some((2, Out::Two('\u{ea}', '\u{30c}'))),
+                        _ => lookup(include_bytes!("../data/big5.bin"), pointer),
+                    }
+                } else {
+                    None
+                };
+                return Some((
+                    if value.is_none() && b < 128 { 1 } else { 2 },
+                    Out::One(value),
+                ));
+            }
+            Encoding::EucJp => {
+                if a < 128 {
+                    return Some((1, Out::One(Some(char::from(a)))));
+                }
+                if a != 0x8e && a != 0x8f && !(0xa1..=0xfe).contains(&a) {
+                    return Some((1, Out::One(None)));
+                }
+                if self.len < 2 {
+                    return None;
+                }
+                let row = |byte: u8| (0xa1..=0xfe).contains(&byte);
+                let (consumed, value) = if a == 0x8e {
+                    let kana = (0xa1..=0xdf).contains(&b);
+                    (
+                        2,
+                        kana.then(|| char::from_u32(0xff61 - 0xa1 + u32::from(b)))
+                            .flatten(),
+                    )
+                } else if a == 0x8f && row(b) {
+                    // JIS X 0212, a third byte after its own lead.
+                    if self.len < 3 {
+                        return None;
+                    }
+                    let value = if row(c) {
+                        lookup(
+                            include_bytes!("../data/jis0212.bin"),
+                            u32::from(b - 0xa1) * 94 + u32::from(c - 0xa1),
+                        )
+                    } else {
+                        None
+                    };
+                    return Some((
+                        if value.is_none() && c < 128 { 2 } else { 3 },
+                        Out::One(value),
+                    ));
+                } else if a != 0x8f && row(b) {
+                    (
+                        2,
+                        lookup(
+                            include_bytes!("../data/jis0208.bin"),
+                            u32::from(a - 0xa1) * 94 + u32::from(b - 0xa1),
+                        ),
+                    )
+                } else {
+                    (2, None)
+                };
+                // A byte that ends no character, if ASCII, is read again.
+                return Some((
+                    if value.is_none() && b < 128 {
+                        1
+                    } else {
+                        consumed
+                    },
+                    Out::One(value),
+                ));
+            }
+            Encoding::Iso2022Jp => return self.iso_2022_jp(),
+            _ => {}
+        }
+        let out = self.step_single(a, b, c, d)?;
+        Some((out.0, Out::One(out.1)))
+    }
+    /// One ISO-2022-JP step: an escape changing the mode (an error if the
+    /// last thing was an escape too), or a byte or pair in the mode. An
+    /// escape it does not know is an error for its ESC alone, the bytes
+    /// after it read again in the mode.
+    fn iso_2022_jp(&mut self) -> Option<(usize, Out)> {
+        let [a, b, c, _] = self.pending;
+        if a == 0x1b {
+            if self.len < 2 {
+                return None;
+            }
+            if b != 0x24 && b != 0x28 {
+                self.escaped = false;
+                return Some((1, Out::One(None)));
+            }
+            if self.len < 3 {
+                return None;
+            }
+            let mode = match (b, c) {
+                (0x28, 0x42) => Mode::Ascii,
+                (0x28, 0x4a) => Mode::Roman,
+                (0x28, 0x49) => Mode::Katakana,
+                (0x24, 0x40 | 0x42) => Mode::Lead,
+                _ => {
+                    self.escaped = false;
+                    return Some((1, Out::One(None)));
+                }
+            };
+            self.mode = mode;
+            let twice = self.escaped;
+            self.escaped = true;
+            return Some((3, if twice { Out::One(None) } else { Out::Nothing }));
+        }
+        self.escaped = false;
+        if self.mode != Mode::Lead {
+            return Some((1, Out::One(iso_2022_jp_byte(self.mode, a))));
+        }
+        if !(0x21..=0x7e).contains(&a) {
+            return Some((1, Out::One(None)));
+        }
+        if self.len < 2 {
+            return None;
+        }
+        // An escape in place of the trail byte: the lead is an error, the
+        // escape read next.
+        if b == 0x1b {
+            return Some((1, Out::One(None)));
+        }
+        let value = if (0x21..=0x7e).contains(&b) {
+            lookup(
+                include_bytes!("../data/jis0208.bin"),
+                u32::from(a - 0x21) * 94 + u32::from(b - 0x21),
+            )
+        } else {
+            None
+        };
+        Some((2, Out::One(value)))
+    }
+    fn step_single(&self, a: u8, b: u8, c: u8, d: u8) -> Option<(usize, Option<char>)> {
         if let Some(table) = self.encoding.single_byte() {
             return Some((
                 1,
@@ -240,6 +433,21 @@ impl Decoder {
             // All remaining variants were handled by single_byte above.
             _ => Some((1, None)),
         }
+    }
+}
+/// An ISO-2022-JP byte in a one-byte mode: ASCII's but for shift out and
+/// shift in; JIS X 0201 Roman's, its yen sign and overline in ASCII's
+/// backslash and tilde; or a halfwidth katakana. In JIS X 0208's mode,
+/// nothing: a byte alone there is a lead with no trail, which `finish`
+/// relies on.
+fn iso_2022_jp_byte(mode: Mode, byte: u8) -> Option<char> {
+    match (mode, byte) {
+        (_, 0x0e | 0x0f | 0x1b) => None,
+        (Mode::Roman, 0x5c) => Some('\u{a5}'),
+        (Mode::Roman, 0x7e) => Some('\u{203e}'),
+        (Mode::Ascii | Mode::Roman, 0..=0x7f) => Some(char::from(byte)),
+        (Mode::Katakana, 0x21..=0x5f) => char::from_u32(0xff61 - 0x21 + u32::from(byte)),
+        _ => None,
     }
 }
 fn word(bytes: &[u8], position: usize) -> Option<u32> {

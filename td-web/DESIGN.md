@@ -579,8 +579,9 @@ encoding the document's own XML declaration names (`<?xml … encoding=
 Standard's "get an XML encoding", a UTF-16 one meaning UTF-8), else
 UTF-8. A UTF-16 document with neither a byte order mark nor a label
 (`<\0?\0x\0`) is not yet told from UTF-8.
-A label td-charset does not know (Big5,
-EUC-JP, ISO-2022-JP) is passed over as if absent. Malformed bytes, and a
+A label the Encoding Standard does not name is passed over as if
+absent; td-charset decodes every one it names, Big5, EUC-JP and
+ISO-2022-JP among them. Malformed bytes, and a
 sequence the body ends in, are each U+FFFD and the page renders on: only
 want of memory for its text fails a page, as the static resource notice
 (§3). `MAX_MARKUP`
@@ -3591,11 +3592,11 @@ order; each is its own design amendment when it starts:
   by its lines and its lines wrapped at its box, all built.
 - **Encodings.** A key choosing the encoding a page is decoded with
   (the HTML Standard's user override, kept with the page in the
-  history); Big5, EUC-JP and ISO-2022-JP in td-charset; and detection
-  for unlabelled pages in a legacy encoding, which windows-1252
-  misreads; a UTF-16 page with no mark told by its first bytes. The XML
-  declaration, read for XHTML, for XML shown as text and for HTML with
-  no `<meta>`, is built (§5, "Encodings").
+  history); and detection for unlabelled pages in a legacy encoding,
+  which windows-1252 misreads; a UTF-16 page with no mark told by its
+  first bytes. The XML declaration, read for XHTML, for XML shown as
+  text and for HTML with no `<meta>`, and Big5, EUC-JP and ISO-2022-JP
+  in td-charset, are built (§5, "Encodings").
 - **More faces.** Kerning from `GPOS`, then Noto's CJK (CFF
   collections), colour emoji and variable fonts, each waiting for
   td-font's reader, which td-ui's faces use, to take that form

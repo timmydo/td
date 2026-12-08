@@ -56,9 +56,6 @@ fn labels_and_aliases() {
         b"\x0butf8".as_slice(),
         b"utf-7",
         b"iso-8859-12",
-        b"big5",
-        b"euc-jp",
-        b"iso-2022-jp",
         b"utf8\0",
         b"",
     ] {
@@ -397,6 +394,9 @@ fn every_two_byte_input_is_bounded_and_finishes() {
         Encoding::ShiftJis,
         Encoding::EucKr,
         Encoding::Gbk,
+        Encoding::Big5,
+        Encoding::EucJp,
+        Encoding::Iso2022Jp,
     ] {
         for pair in 0..=u16::MAX {
             let bytes = pair.to_be_bytes();
@@ -525,4 +525,135 @@ fn an_xml_declaration_names_its_encoding() {
     long[1024 - tail.len()..1024].fill(b' ');
     long[1025 - tail.len()..].copy_from_slice(tail);
     assert_eq!(xml(&long), None);
+}
+/// Big5, EUC-JP and ISO-2022-JP by their labels, and each pointer of
+/// Big5's and both JIS indexes as the Encoding Standard's decoders read
+/// it: Big5's four two-scalar pointers, EUC-JP's halfwidth katakana and
+/// JIS X 0212 after 0x8F, a byte that ends no character read again when
+/// ASCII.
+#[test]
+fn big5_and_euc_jp_decode_every_pointer() {
+    assert_eq!(Encoding::for_label(b"big5-hkscs"), Some(Encoding::Big5));
+    assert_eq!(Encoding::for_label(b"x-euc-jp"), Some(Encoding::EucJp));
+    assert_eq!(
+        Encoding::for_label(b"csiso2022jp"),
+        Some(Encoding::Iso2022Jp)
+    );
+    check(Encoding::Big5, b"\xa4\xa4 ok", "中 ok", false);
+    check(
+        Encoding::Big5,
+        b"\x88\x62\x88\xa5",
+        "\u{ca}\u{304}\u{ea}\u{30c}",
+        false,
+    );
+    check(Encoding::Big5, b"\x81\x30\x80", "\u{fffd}0\u{fffd}", true);
+    check(Encoding::Big5, b"a\xa4", "a\u{fffd}", true);
+    check(Encoding::EucJp, b"\xa4\xa2\x8e\xb1", "あｱ", false);
+    check(
+        Encoding::EucJp,
+        b"\x8e\x30\x8f\xa2\x30",
+        "\u{fffd}0\u{fffd}0",
+        true,
+    );
+    check(Encoding::EucJp, b"\x8f\x30\xa4", "\u{fffd}0\u{fffd}", true);
+    // A high byte that ends no character is consumed with the lead: after
+    // 0x8E one, after 0x8F and a row byte the three.
+    check(Encoding::EucJp, b"\x8e\xe0a", "\u{fffd}a", true);
+    check(Encoding::EucJp, b"\x8f\xa1\x80a", "\u{fffd}a", true);
+    check(
+        Encoding::EucJp,
+        b"\x8f\xa1\x8e\xb1",
+        "\u{fffd}\u{fffd}",
+        true,
+    );
+    // Big5's trail bounds: 0x7F (read again), 0x80, 0xA0 and 0xFF.
+    check(Encoding::Big5, b"\xa4\x7f", "\u{fffd}\u{7f}", true);
+    check(
+        Encoding::Big5,
+        b"\xa4\x80\xa4\xa0",
+        "\u{fffd}\u{fffd}",
+        true,
+    );
+    check(Encoding::Big5, b"\xa4\xffa", "\u{fffd}a", true);
+    let big5 = include_bytes!("../data/big5.bin").as_slice();
+    for pointer in 0..126 * 157usize {
+        let (lead, col) = (pointer / 157 + 0x81, pointer % 157);
+        let trail = col + if col < 63 { 0x40 } else { 0x62 };
+        let (expected, n) = match pointer {
+            1133 => (['\u{ca}', '\u{304}'], 2),
+            1135 => (['\u{ca}', '\u{30c}'], 2),
+            1164 => (['\u{ea}', '\u{304}'], 2),
+            1166 => (['\u{ea}', '\u{30c}'], 2),
+            _ => match entry(big5, pointer) {
+                Some(value) => ([value, '\0'], 1),
+                None if trail < 128 => (['�', char::from(trail as u8)], 2),
+                None => (['�', '\0'], 1),
+            },
+        };
+        let decoded = decode(&UNLIMITED, Encoding::Big5, &[lead as u8, trail as u8], 8).unwrap();
+        assert!(
+            decoded.text.chars().eq(expected[..n].iter().copied())
+                && decoded.had_errors == (expected[0] == '�'),
+            "Big5 pointer {pointer}: {}",
+            decoded.text
+        );
+    }
+    for (table, prefix) in [
+        (include_bytes!("../data/jis0208.bin").as_slice(), None),
+        (include_bytes!("../data/jis0212.bin").as_slice(), Some(0x8f)),
+    ] {
+        for pointer in 0..94 * 94usize {
+            let pair = [(pointer / 94 + 0xa1) as u8, (pointer % 94 + 0xa1) as u8];
+            let bytes = match prefix {
+                Some(lead) => &[lead, pair[0], pair[1]][..],
+                None => &pair[..],
+            };
+            let value = entry(table, pointer);
+            let decoded = decode(&UNLIMITED, Encoding::EucJp, bytes, 8).unwrap();
+            assert!(
+                decoded.text.chars().eq([value.unwrap_or('�')])
+                    && decoded.had_errors == value.is_none(),
+                "EUC-JP {prefix:?} pointer {pointer}: {}",
+                decoded.text
+            );
+        }
+    }
+}
+/// ISO-2022-JP's escapes choose its mode, held from byte to byte as each
+/// is pushed: ASCII, JIS X 0201 Roman (yen sign and overline), halfwidth
+/// katakana and JIS X 0208 pairs. Two escapes with nothing between are
+/// an error; an escape it does not know is an error for its ESC, the
+/// rest read again; an ESC in place of a trail byte makes the lead an
+/// error; shift out and in are errors; and a stream ending in an escape
+/// or a lead is an error, an escape's second byte read in the mode.
+#[test]
+fn iso_2022_jp_escapes_choose_its_modes() {
+    let iso = Encoding::Iso2022Jp;
+    check(iso, b"a\x1b$B$\"\x1b(Bb", "aあb", false);
+    check(iso, b"\x1b(J\\~\x1b(B\\", "¥‾\\", false);
+    check(iso, b"\x1b(I1\x1b(B", "ｱ", false);
+    check(iso, b"\x1b$@$\"", "あ", false);
+    check(iso, b"\x1b(B\x1b(Ba", "\u{fffd}a", true);
+    check(iso, b"\x1b(Xa", "\u{fffd}(Xa", true);
+    check(iso, b"\x1bAb", "\u{fffd}Ab", true);
+    check(iso, b"\x1b$B$\x1b(Ba", "\u{fffd}a", true);
+    check(iso, b"\x1b$B$\x80", "\u{fffd}", true);
+    check(iso, b"a\x0eb\x80", "a\u{fffd}b\u{fffd}", true);
+    check(iso, b"a\x1b", "a\u{fffd}", true);
+    check(iso, b"a\x1b$", "a\u{fffd}$", true);
+    check(iso, b"\x1b$B$", "\u{fffd}", true);
+    check(iso, b"\x1b$B\x1b$", "\u{fffd}\u{fffd}", true);
+    check(iso, b"\x1b(I\x1b(", "\u{fffd}\u{ff68}", true);
+    // JIS X 0208's mode: a byte no lead (space, line feed) is an error;
+    // a pair the index lacks is one error for both.
+    check(iso, b"\x1b$B \n", "\u{fffd}\u{fffd}", true);
+    check(iso, b"\x1b$B\"/a", "\u{fffd}\u{fffd}", true);
+    // Katakana past 0x5F, and shift out and in in Roman, are errors.
+    check(iso, b"\x1b(I`", "\u{fffd}", true);
+    check(iso, b"\x1b(J\x0e\x0f", "\u{fffd}\u{fffd}", true);
+    // An unknown escape is an error for its ESC, the rest read again.
+    check(iso, b"\x1b(B\x1b(X\x1b(Ba", "\u{fffd}(Xa", true);
+    // A failed escape clears the output flag: an escape straight after
+    // it, nothing read again between, is not a second error.
+    check(iso, b"\x1b(B\x1b\x1b(Ba", "\u{fffd}a", true);
 }

@@ -276,7 +276,9 @@ fn utf8(bytes: &[u8], most: usize) -> Utf8 {
 /// how many of the bytes that holds: those before the first batch the
 /// bound refused, less any the decoder still held unfinished. The string
 /// is had once: a byte decodes to at most three bytes of UTF-8 (a scalar
-/// of four takes four), the end to one replacement more.
+/// of four takes four), the end to at most two scalars more (a
+/// replacement, and an ISO-2022-JP escape's held byte), which the bytes
+/// held for them had not yet spent.
 fn decoded(
     admission: &impl td_alloc::Reservations,
     bytes: &[u8],

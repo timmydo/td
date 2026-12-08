@@ -104,6 +104,9 @@ pub fn generate(directory: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
                         | "UTF-16LE"
                         | "UTF-16BE"
                         | "Shift_JIS"
+                        | "Big5"
+                        | "EUC-JP"
+                        | "ISO-2022-JP"
                         | "EUC-KR"
                         | "GBK"
                         | "gb18030"
@@ -160,7 +163,7 @@ pub fn generate(directory: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
         if values.len() != 128
             && !matches!(
                 name.as_str(),
-                "jis0208" | "euc-kr" | "gb18030" | "gb18030-ranges"
+                "jis0208" | "jis0212" | "big5" | "euc-kr" | "gb18030" | "gb18030-ranges"
             )
         {
             continue;

@@ -10,7 +10,17 @@ contract live in [data/README.md](data/README.md).
 ## Supported encodings and labels
 
 The decoder supports UTF-8, UTF-16LE/BE, every WHATWG single-byte encoding,
-Shift_JIS, EUC-KR, GBK/gb18030, replacement and x-user-defined. Single-byte
+Shift_JIS, EUC-JP, ISO-2022-JP, Big5, EUC-KR, GBK/gb18030, replacement and
+x-user-defined: every encoding the WHATWG Encoding Standard decodes. Big5
+decodes its four pointers that stand for a letter and a combining mark as
+the two; EUC-JP decodes halfwidth katakana after 0x8E and JIS X 0212 after
+0x8F; ISO-2022-JP keeps its mode (ASCII, JIS X 0201 Roman, halfwidth
+katakana, JIS X 0208) across bytes as its escapes choose it, an escape with
+nothing decoded since the last one an error, an escape it does not know an
+error for its ESC with the bytes after it read again in the mode, and a
+stream ending inside an escape an error with that escape's second byte read
+in the mode. Each decoder follows the standard's, a byte that ends no
+character read again when it is ASCII. Single-byte
 coverage includes windows-1252, ISO-8859-2 through -8, -8-I, -10, -13 through
 -16, the other Windows pages, IBM866, KOI8-R/U and Macintosh pages.
 WHATWG maps ISO-8859-1 and ASCII labels to windows-1252, ISO-8859-9 to
@@ -20,10 +30,9 @@ ISO-8859-8 and -8-I remain distinct identities for callers that need layout
 policy, though their scalar mappings are identical.
 
 `Encoding::for_label` trims ASCII tab, LF, FF, CR and space and compares
-ASCII case insensitively. It returns None for unsupported or unknown labels,
-including Big5, EUC-JP and ISO-2022-JP. Replacement labels are recognized;
-the replacement decoder emits one error replacement for any nonempty stream.
-There is no claim to implement every WHATWG encoding or an encoder.
+ASCII case insensitively. It returns None for unknown labels. Replacement
+labels are recognized; the replacement decoder emits one error replacement
+for any nonempty stream. There is no encoder.
 
 ## Streaming and resource ownership
 
@@ -35,8 +44,10 @@ of the 207 GB18030 ranges. State retains at most three unfinished bytes
 between calls; `pending` says how many, so a caller that stops between
 batches knows which input bytes its output covers. No decoder
 allocation, I/O, recursion or retained output occurs.
-`finish` emits one replacement for an unfinished sequence and closes the
-stream; repeated finishes are inert and subsequent pushes return Finished.
+`finish` emits one replacement for an unfinished sequence (for an
+ISO-2022-JP escape cut after its second byte, that replacement and the
+byte as the mode reads it, two scalars at most) and closes the stream;
+repeated finishes are inert and subsequent pushes return Finished.
 Decoders can be copied as pure checkpoints; callers own admission and output.
 
 Undefined mappings and malformed input produce U+FFFD and set the batch's

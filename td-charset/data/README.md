@@ -18,7 +18,8 @@ cold generator/test inputs, not runtime tables or network build inputs.
 
 `*.bin` holds little-endian u32 scalar values, with `0xffffffff` for an
 unassigned index entry. `gb18030-ranges.bin` holds alternating u32 pointers
-and scalar offsets. All 27 single-byte indexes, JIS0208, EUC-KR, GB18030 and
+and scalar offsets. All 27 single-byte indexes, JIS0208, JIS0212, Big5,
+EUC-KR, GB18030 and
 GB18030 ranges are retained; unused multibyte indexes in the source JSON are
 not generated. ISO-8859-8-I shares ISO-8859-8's mapping while retaining its
 own label identity. `src/labels.rs` derives from the same pinned labels.
