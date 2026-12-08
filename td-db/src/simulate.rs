@@ -472,6 +472,10 @@ impl Model {
                 Ok(())
             })?;
             for &(id, refs) in heads.iter() {
+                // A manifest outlives no reference (DESIGN.md §11).
+                if refs == 0 {
+                    return Err(Error::Invalid("model: blob without references"));
+                }
                 let b = snap
                     .blob(&id)?
                     .ok_or(Error::Invalid("model: blob not found"))?;
@@ -1555,7 +1559,7 @@ impl<'b> Sim<'b> {
             seed: self.config.seed,
             steps: self.config.steps,
             step: self.step,
-            oracle,
+            oracle: self.oracle(oracle),
             what,
             error: None,
             numbers: None,
@@ -1593,12 +1597,20 @@ impl<'b> Sim<'b> {
         }
     }
 
-    /// `oracle`, or past tolerance the damage oracle.
+    /// `oracle`, or past tolerance the damage oracle for one on what the
+    /// store answered; every failure is labelled through it.
     fn oracle(&self, oracle: Oracle) -> Oracle {
-        if self.damaged {
-            Oracle::Damage
-        } else {
-            oracle
+        match oracle {
+            Oracle::Model
+            | Oracle::Query
+            | Oracle::Durability
+            | Oracle::Receipts
+            | Oracle::Structure
+                if self.damaged =>
+            {
+                Oracle::Damage
+            }
+            o => o,
         }
     }
 
@@ -1645,7 +1657,8 @@ impl<'b> Sim<'b> {
         })
     }
 
-    /// After an operation that answered `Ok`: no write or sync failed
+    /// After an operation that left the store running (`Ok`, or a
+    /// `Space` or `Busy` refusal): no write or sync failed
     /// and the power stayed on since the [`mark`](Self::mark), as
     /// either is fatal to the store (DESIGN.md §7).
     fn unscathed(&self, storage: &SimStorage, what: &'static str) -> Result<(), End> {
@@ -1983,6 +1996,7 @@ impl<'b> Sim<'b> {
             }
             Err(err) if e.failed() && self.excused(storage, &err)? => Ok(Checkpointed::Failed),
             Err(Error::Space | Error::Busy(_)) if !e.failed() => {
+                self.unscathed(storage, "a checkpoint refused over a failed write or sync")?;
                 self.summary.checkpoint_refusals += 1;
                 Ok(Checkpointed::Refused)
             }
@@ -2034,7 +2048,10 @@ impl<'b> Sim<'b> {
                     }
                     return Ok(false);
                 }
-                Err(Error::Busy(_) | Error::Space) if !e.failed() => self.batch.skip(at),
+                Err(Error::Busy(_) | Error::Space) if !e.failed() => {
+                    self.unscathed(storage, "an upload refused over a failed write or sync")?;
+                    self.batch.skip(at)
+                }
                 Err(err) => return Err(self.engine(Oracle::Engine, "an upload failed", err)),
             }
         }
@@ -2267,17 +2284,14 @@ impl<'b> Sim<'b> {
             .map_err(|err| self.engine(Oracle::Model, "the content could not be read", err))?;
         if d.ordered != self.model.digest() {
             return Err(self.fail_numbers(
-                self.oracle(Oracle::Model),
+                Oracle::Model,
                 "the content digest is not the model's",
                 snap.commit_seq(),
                 self.seq,
             ));
         }
         if d.set != self.model.set_digest() {
-            return Err(self.fail(
-                self.oracle(Oracle::Model),
-                "the order-free digest is not the model's",
-            ));
+            return Err(self.fail(Oracle::Model, "the order-free digest is not the model's"));
         }
         Ok(())
     }
@@ -2423,13 +2437,8 @@ impl<'b> Sim<'b> {
         let mut count = 0u64;
         let mut wrong: Option<&'static str> = None;
         let present = |tree| snap.tree_info(tree).map(|i| i.is_some());
-        let has = present(RECEIPTS).map_err(|err| {
-            self.engine(
-                self.oracle(Oracle::Receipts),
-                "the receipts could not be read",
-                err,
-            )
-        })?;
+        let has = present(RECEIPTS)
+            .map_err(|err| self.engine(Oracle::Receipts, "the receipts could not be read", err))?;
         if has {
             let r = scan(&snap, RECEIPTS, SCAN, |k, v| {
                 if k == &receipt::HORIZON_KEY[..] {
@@ -2460,48 +2469,32 @@ impl<'b> Sim<'b> {
                 count += 1;
                 Ok(())
             });
-            r.map_err(|err| {
-                self.engine(
-                    self.oracle(Oracle::Receipts),
-                    "the receipts could not be read",
-                    err,
-                )
-            })?;
+            r.map_err(|err| self.engine(Oracle::Receipts, "the receipts could not be read", err))?;
         }
         if let Some(what) = wrong {
-            return Err(self.fail(self.oracle(Oracle::Receipts), what));
+            return Err(self.fail(Oracle::Receipts, what));
         }
         if count != seq {
             return Err(self.fail_numbers(
-                self.oracle(Oracle::Receipts),
+                Oracle::Receipts,
                 "receipts are not one per commit",
                 count,
                 seq,
             ));
         }
         let mut expiries = 0u64;
-        if present(RECEIPT_EXPIRY).map_err(|err| {
-            self.engine(
-                self.oracle(Oracle::Receipts),
-                "the receipts could not be read",
-                err,
-            )
-        })? {
+        if present(RECEIPT_EXPIRY)
+            .map_err(|err| self.engine(Oracle::Receipts, "the receipts could not be read", err))?
+        {
             scan(&snap, RECEIPT_EXPIRY, SCAN, |_, _| {
                 expiries += 1;
                 Ok(())
             })
-            .map_err(|err| {
-                self.engine(
-                    self.oracle(Oracle::Receipts),
-                    "the expiries could not be read",
-                    err,
-                )
-            })?;
+            .map_err(|err| self.engine(Oracle::Receipts, "the expiries could not be read", err))?;
         }
         if expiries != count {
             return Err(self.fail_numbers(
-                self.oracle(Oracle::Receipts),
+                Oracle::Receipts,
                 "expiry entries are not one per receipt",
                 expiries,
                 count,
@@ -2576,7 +2569,7 @@ impl<'b> Sim<'b> {
                 Ok(())
             }
             Err(QueryEnd::Engine(err)) => Err(self.engine(Oracle::Query, "a query failed", err)),
-            Err(QueryEnd::Wrong(what)) => Err(self.fail(self.oracle(Oracle::Query), what)),
+            Err(QueryEnd::Wrong(what)) => Err(self.fail(Oracle::Query, what)),
         }
     }
 
@@ -2800,10 +2793,7 @@ impl<'b> Sim<'b> {
     fn release(&mut self, p: Pin<'_>, e: &SimEngine<'_>, storage: &SimStorage) -> Result<(), End> {
         match digests(&p.snap, self.budget) {
             Ok(d) if d.ordered == p.digest => Ok(()),
-            Ok(_) => Err(self.fail(
-                self.oracle(Oracle::Model),
-                "a held snapshot read another state",
-            )),
+            Ok(_) => Err(self.fail(Oracle::Model, "a held snapshot read another state")),
             Err(Error::SnapshotExpired) => {
                 self.summary.snapshots_expired += 1;
                 Ok(())

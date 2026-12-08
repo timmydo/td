@@ -10475,7 +10475,19 @@ mod tests {
             .collect();
         let mut refs: BTreeMap<[u8; 32], u64> = BTreeMap::new();
         let (tx, rx) = std::sync::mpsc::channel();
+        // Stops the readers however the scope ends, a writer's panic
+        // included.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, SeqCst);
+            }
+        }
         std::thread::scope(|sc| {
+            // Moved in, so a writer's panic drops it, and the tickets
+            // it holds, before the scope waits on the uploaders.
+            let rx = rx;
+            let _stop = Stop(&stop);
             for t in 0..3u8 {
                 let (tx, db) = (tx.clone(), &db);
                 sc.spawn(move || {
@@ -10486,7 +10498,18 @@ mod tests {
                         } else {
                             blob_bytes(rng.below(150_000) as usize, t * 40 + i)
                         };
-                        match upload(db, &data) {
+                        // Every upload slot is held by a ticket the
+                        // writer has yet to link, which it will: wait,
+                        // so that how many link is not the scheduler's.
+                        let r = loop {
+                            match upload(db, &data) {
+                                Err(Error::Busy("uploads")) => {
+                                    std::thread::sleep(std::time::Duration::from_micros(100))
+                                }
+                                r => break r,
+                            }
+                        };
+                        match r {
                             Ok(ticket) => tx.send(ticket).unwrap(),
                             Err(Error::Space | Error::Busy(_)) => std::thread::yield_now(),
                             Err(e) => panic!("{e:?}"),
@@ -10588,7 +10611,6 @@ mod tests {
                     e.checkpoint().unwrap();
                 }
             }
-            stop.store(true, SeqCst);
         });
         assert!(!e.failed && !db.failed());
         assert!(refs.len() > 10, "{} blobs", refs.len());

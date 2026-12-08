@@ -666,9 +666,6 @@ pub(crate) fn recovery(b: &mut Bench<'_>) -> Result<(), Fail> {
                 let db = db(b.budget, &m, frames)?;
                 let mut e = open(&db)?;
                 while e.log_used() < vol {
-                    if due.is_none() && e.needs_checkpoint() {
-                        due = Some(e.log_used());
-                    }
                     let mut pick = || load.base + rng.below(keys);
                     group(
                         &mut e,
@@ -678,6 +675,9 @@ pub(crate) fn recovery(b: &mut Bench<'_>) -> Result<(), Fail> {
                         v,
                         &mut pick,
                     )?;
+                    if due.is_none() && e.needs_checkpoint() {
+                        due = Some(e.log_used());
+                    }
                 }
                 (e.commit_seq(), e.log_used())
             };
@@ -730,19 +730,23 @@ pub(crate) fn recovery(b: &mut Bench<'_>) -> Result<(), Fail> {
         let met = b.report.target(load.target, full);
         let mut s = Samples::new(b.budget, 1)?;
         s.ps(full)?;
+        let (due_note, due_at) = match due {
+            Some(d) => ("a checkpoint was due at", d),
+            None => ("no checkpoint was due by", v2),
+        };
         b.report.row(
             format_args!("recovery/{}, a full default ring", load.name),
             &s.summary(),
             format_args!(
-                "128 MiB, extrapolated from {}; {met}; a checkpoint was due at {}",
+                "128 MiB, extrapolated from {}; {met}; {due_note} {}",
                 super::Size(v2),
-                super::Size(due.unwrap_or(v2))
+                super::Size(due_at)
             ),
         )?;
     }
     b.report.say(format_args!(
-        "recovery read a log the kernel still cached ({} MiB ring): no device reads",
-        ring >> 20
+        "recovery read a log the kernel still cached ({} ring): no device reads",
+        super::Size(ring)
     ))?;
     drop(m);
     remove(path);

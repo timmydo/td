@@ -2409,7 +2409,7 @@ progress and under the key `00` a vacuum pass's cursor.
   time: each list holds a block with a number at or past the window's start,
   the start leaps to the largest first such number until all agree, and the
   window ends at the smallest last number held; the lists' numbers in it are
-  intersected smallest first, by a branch-free merge or, past 16 times the
+  intersected smallest first, by a branch-free merge or, past 6 times the
   length, galloping. A list more than 16 times the rarest's count is brought
   to the start by a reverse cursor from it (two reads at most) instead of
   block by block. The overflow list is read beside it, and the scope's
@@ -2789,11 +2789,14 @@ executors held, queries waiting and wakes sent and not yet taken up.
 Whenever its lock is free it holds one invariant: a role is sent no
 more wakes than it has waiting queries, and a role with more waiting
 queries than wakes is one whose share would not admit another executor
-were each woken query already holding one. An executor given back, and
-a woken query that takes up a wake but no executor, wake queries round
-from their role, its own last, until that holds again. A woken query
-stays counted as waiting until it retakes the lock, reading the clock
-first, and takes no executor past its time. So an executor some
+were each woken query already holding one, a role at most its cap (an
+arrival of a role at its cap may have taken the executor its woken
+query was woken for, and that query takes none). An executor given
+back, and a woken query that takes up a wake but no executor, wake
+queries round from their role, its own last, until that holds again.
+A woken query stays counted as waiting until it retakes the lock,
+reading the clock first, and takes no executor past its time, passing
+its wake on. So an executor some
 waiting query's share admits always has a woken query on its way to
 it, and no query sleeps out its wait beside one. A query arriving as
 one comes back may take it first, so a wait is bounded by its cap, not
@@ -4157,7 +4160,7 @@ before it was set keep their binding.
 | Trigram pending rows | merge above 256, refuse at 1,024 |
 | Trigram merge | 64 rows a slice; 256 lists or parts a step |
 | Trigram vacuum | stale 960 and a quarter of postings; 256 blocks a step |
-| Trigram search | 64 counts ranked; 4 lists intersected; galloping past 16 times |
+| Trigram search | 64 counts ranked; 4 lists intersected; galloping past 6 times |
 | Build step | 256 rows, each its table's insert bound; past its reads, again smaller |
 | Deferred verdicts | 1,024 rows, 64 KiB of keys a transaction; past them, at the write |
 | Pending migrations | 1; its program's commands 2,048, run once each |
@@ -5064,9 +5067,10 @@ sync one failed, an injected one with the power off, or `Failed` once a
 write or sync failed or the power went; a flaky open only by the `Os`
 read error its scheduled failure caused. A read of a unit damaged for
 good is never excused: past tolerance it is a refusal. Any other error
-breaks an oracle. An open, checkpoint, upload or group that answers `Ok`
-after a write or sync failed or the power went since the step began
-breaks the engine oracle: those are fatal (section 7). A checkpoint
+breaks an oracle. An open, checkpoint, upload or group that answers `Ok`,
+or a checkpoint or upload refused `Space` or `Busy` with the store
+running, after a write or sync failed or the power went since the step
+began breaks the engine oracle: those are fatal (section 7). A checkpoint
 refused `Space` or `Busy` lets the held snapshots go and the run take
 its next step; the gate holds such refusals to a tenth of a run's steps.
 Half of all runs end in a damaged phase past tolerance: a live tree's
@@ -5074,7 +5078,9 @@ root or other grid blocks rot or fail their reads, both copies of the
 live superblock pair rot, or writes fail, misdirect and get lost at
 random. There every answer is `Corrupt`, a refusal, or the model's at
 some commit, never another; the summary says whether the store answered
-or refused, a transaction rejected `Corrupt` included.
+or refused, a transaction rejected `Corrupt` included. There a failure
+of the model, query, durability, receipt or structure oracle is named
+the damage oracle's.
 
 `td-db-sim`, a std-only binary of the crate:
 
@@ -5233,7 +5239,7 @@ missed, and their full-ring figures agree within 7%.
 | trigram extraction, rows filled to 1,024 / 65,535 B | 100 | 19.9 / 12.3 MiB/s | | 883 / 6,015 distinct a row |
 | trigram: an upload's set, 75 KiB / 16 MiB of words | 100 / 10 | 298 µs / 53.1 ms | 322 µs / 53.6 ms | 246 / 301 MiB/s in 64 KiB frames; 6,084 / 6,698 distinct |
 | intersect 88k:88k merge / gallop | 100 | 281 / 624 µs | 293 / 646 µs | `intersect` merges |
-| intersect 6k:88k merge / gallop | 100 | 166 / 80.7 µs | 176 / 90.2 µs | `intersect` merges (ratio 14) |
+| intersect 6k:88k merge / gallop | 100 | 166 / 80.7 µs | 176 / 90.2 µs | `intersect` gallops (ratio 14) |
 | intersect 390:88k merge / gallop | 100 | 157 / 10.5 µs | 166 / 15.4 µs | `intersect` gallops |
 | commit, group of 1 | 1000 | 8.96 ms | 11.3 ms | sync 8.81 ms, 150 µs beside it |
 | commit, group of 64 | 300 | 11.2 ms | 12.6 ms | 5,730 txn/s; 2.40 ms beside the sync, 79 pages sealed |
@@ -5381,8 +5387,13 @@ again.
   second. Waiting queries spinning on the pool, measured and not built,
   answered 328,000 a second at 0.06 ms but left those asleep to their
   cap: a p99.9 of 100 ms, and some `Busy`.
-- Intersection: `intersect` merges below a length ratio of 16, but
-  galloping is already twice as fast at 1:14; merge wins at 1:4.
+- Intersection: `intersect` gallops past a length ratio of 6, where
+  the two cost the same: over 512 distinct pairs of one block's 960
+  numbers against a sixth, merge 1.85 µs and galloping 1.84 µs;
+  galloping 1.2× faster at 1:8, 1.9× at 1:16 and twice as fast at 1:14
+  over whole lists; merge 1.3× faster at 1:4. Timing one pair
+  repeatedly lets the branch predictor learn it and favours galloping
+  at every ratio.
 - H128 without SHA-NI: 28.1 µs a block (p99 29.4 µs), 6.6× the
   SHA-NI path, measured once on this host with a scratch copy of
   td-primitives' scalar rounds that is not part of the harness. The

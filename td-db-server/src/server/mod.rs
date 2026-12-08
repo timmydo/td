@@ -684,7 +684,8 @@ pub(crate) const EXEC_WAIT: Duration = Duration::from_millis(100);
 /// Whenever `state` is unlocked: a role is sent no more wakes than it
 /// has waiting queries; and a role with more waiting queries than wakes
 /// sent to it is one its share does not admit, were each woken query
-/// already holding an executor ([`ExecGate::dispatch`]). A woken query
+/// already holding an executor, a role at most its cap
+/// ([`ExecGate::dispatch`]). A woken query
 /// stays counted as waiting until it locks `state` again; it then takes
 /// up a wake sent to its role, if one is, and with it an executor or,
 /// failing that, it passes the wake on. So an executor that some
@@ -935,13 +936,15 @@ impl<'p, T> ExecGate<'p, T> {
     /// role `r`, its own last, a query of each role with more waiting
     /// than woken whose share admits one more executor, the executors
     /// the queries already woken will take counted as held, until no
-    /// role's does.
+    /// role's does. A role is counted at most its cap: a query of its
+    /// arriving may take the executor one of its woken queries was
+    /// woken for, and that query then takes none.
     fn dispatch(&self, st: &mut ExecState, r: usize) -> Wakes {
         let mut wakes = Wakes::default();
         let k = self.roles;
         let mut counted = st.held;
-        for (c, &w) in counted.iter_mut().zip(&st.woken) {
-            *c = c.saturating_add(w);
+        for ((c, &w), &cap) in counted.iter_mut().zip(&st.woken).zip(&self.cap) {
+            *c = c.saturating_add(w).min(cap);
         }
         loop {
             let mut sent = false;
@@ -1422,6 +1425,110 @@ mod tests {
         });
     }
 
+    /// A clock that reads `t` at once the first time and, after that,
+    /// once `go` is set: a query on it, woken, stays counted as waiting
+    /// until the test lets it read on.
+    fn held_clock<'a>(t: &'a AtomicU64, go: &'a AtomicBool) -> impl Fn() -> u64 + 'a {
+        let first = AtomicBool::new(true);
+        move || {
+            if !first.swap(false, Ordering::SeqCst) {
+                while !go.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+            }
+            t.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A query woken past its time takes no executor but passes its
+    /// wake on: the other role's waiting query, which the give-back did
+    /// not wake, is sent one and takes the executor. Each reads its
+    /// clock only when let, so a wait no wake ends stays counted.
+    #[test]
+    fn a_query_woken_past_its_time_passes_its_wake_on() {
+        let c = Config::parse("executors 1\nrole a group 1\nrole b group 1\n").unwrap();
+        let pool = [Mutex::new(())];
+        let gate = ExecGate::new(c.roles(), &pool).unwrap();
+        let (ta, tb) = (AtomicU64::new(0), AtomicU64::new(0));
+        let (go_a, go_b) = (AtomicBool::new(false), AtomicBool::new(false));
+        let now_a = held_clock(&ta, &go_a);
+        let now_b = held_clock(&tb, &go_b);
+        // b's, so that its give-back wakes a's query, round from b.
+        let h = gate.lease(1, || 0, 0).unwrap();
+        std::thread::scope(|s| {
+            let _end = (Expire(&ta), Expire(&tb));
+            let _go = (SetOnDrop(&go_a), SetOnDrop(&go_b));
+            let a = s.spawn(|| gate.lease(0, &now_a, u64::MAX).is_some());
+            waiting(&gate, 0, 1);
+            let b = s.spawn(|| gate.lease(1, &now_b, u64::MAX).is_some());
+            waiting(&gate, 1, 1);
+            ta.store(
+                2 * u64::try_from(EXEC_WAIT.as_nanos()).unwrap(),
+                Ordering::SeqCst,
+            );
+            drop(h);
+            assert_eq!(lock(&gate.state).woken, held(&[1, 0]));
+            go_a.store(true, Ordering::SeqCst);
+            assert!(!answered(a));
+            let st = lock(&gate.state);
+            assert_eq!((st.waiting, st.woken), (held(&[0, 1]), held(&[0, 1])));
+            drop(st);
+            go_b.store(true, Ordering::SeqCst);
+            assert!(answered(b));
+        });
+        let st = lock(&gate.state);
+        assert_eq!(
+            (st.held, st.waiting, st.woken),
+            (held(&[]), held(&[]), held(&[]))
+        );
+    }
+
+    /// A capped role's query arriving takes the executor its woken
+    /// query was woken for; an executor given back then wakes the other
+    /// role's waiting query itself, not through that woken query.
+    #[test]
+    fn a_capped_role_overtaking_its_woken_query_costs_no_other_a_wake() {
+        let c = Config::parse(
+            "executors 2\nrole a group 1 executors 1 executor-reserve 0\n\
+             role b group 1 executor-reserve 0\n",
+        )
+        .unwrap();
+        let pool = [Mutex::new(()), Mutex::new(())];
+        let gate = ExecGate::new(c.roles(), &pool).unwrap();
+        let still = AtomicU64::new(0);
+        let (go_a, go_b) = (AtomicBool::new(false), AtomicBool::new(false));
+        let now = || still.load(Ordering::SeqCst);
+        let (now_a, now_b) = (held_clock(&still, &go_a), held_clock(&still, &go_b));
+        let a = gate.lease(0, now, 0).unwrap();
+        let b = gate.lease(1, now, 0).unwrap();
+        std::thread::scope(|s| {
+            let _end = Expire(&still);
+            let _go = (SetOnDrop(&go_a), SetOnDrop(&go_b));
+            let wa = s.spawn(|| gate.lease(0, &now_a, u64::MAX).is_some());
+            waiting(&gate, 0, 1);
+            // a's executor back wakes its query, which reads its clock
+            // while one of a's arriving takes the executor first.
+            drop(a);
+            assert_eq!(lock(&gate.state).woken, held(&[1, 0]));
+            let a = gate.lease(0, now, 0).unwrap();
+            let wb = s.spawn(|| gate.lease(1, &now_b, u64::MAX).is_some());
+            waiting(&gate, 1, 1);
+            drop(b);
+            assert_eq!(lock(&gate.state).woken, held(&[1, 1]));
+            go_b.store(true, Ordering::SeqCst);
+            assert!(answered(wb));
+            assert_eq!(lock(&gate.state).woken, held(&[1, 0]));
+            go_a.store(true, Ordering::SeqCst);
+            drop(a);
+            assert!(answered(wa));
+        });
+        let st = lock(&gate.state);
+        assert_eq!(
+            (st.held, st.waiting, st.woken),
+            (held(&[]), held(&[]), held(&[]))
+        );
+    }
+
     /// A barrier for rounds that a failure opens for good: every thread
     /// waiting, or coming to wait, leaves together.
     struct Rounds {
@@ -1491,7 +1598,8 @@ mod tests {
     /// come back together. Whenever the gate's lock is free its
     /// invariant holds: no role is sent more wakes than it has waiting
     /// queries, and none with more waiting than woken has a share that
-    /// admits one more executor, the woken counted as holding one. And
+    /// admits one more executor, the woken counted as holding one
+    /// within their role's cap. And
     /// every query gets an executor within its `EXEC_WAIT`, so each wake
     /// reaches one, and no role holds past its share.
     #[test]
@@ -1522,9 +1630,12 @@ mod tests {
                 while !stop.load(Ordering::SeqCst) {
                     let st = lock(&gate.state);
                     let woken = st.woken;
+                    // Each role at most its cap: stronger than held
+                    // plus woken, as admission only falls as either
+                    // grows.
                     let mut counted = st.held;
-                    for (c, w) in counted.iter_mut().zip(woken) {
-                        *c += w;
+                    for ((c, w), x) in counted.iter_mut().zip(woken).zip(roles) {
+                        *c = (*c + w).min(x.executors);
                     }
                     for w in 0..3 {
                         if woken[w] > st.waiting[w]

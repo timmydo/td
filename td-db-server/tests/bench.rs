@@ -35,6 +35,7 @@ const CASES: &[&str] = &[
     "commit/16 puts, cached",
     "commit/16 puts, scattered",
     "commit/a writer's miss",
+    "recovery/scattered rows, a full default ring",
     "recovery/clustered rows, a full default ring",
     "recovery/large values, a full default ring",
     "mta/load, a transaction of 64 search rows",
@@ -128,7 +129,12 @@ fn a_quick_run_reports_every_case() {
             .filter(|l| l.starts_with(&prefix) && l.contains(" of log "))
             .count();
         assert_eq!(of_log, 1, "{load}:\n{text}");
+        // A quick run's 16 KiB of a 512 KiB ring finds no checkpoint due.
+        let full = format!("recovery/{load}, a full default ring");
+        let line = text.lines().find(|l| l.starts_with(&full)).unwrap();
+        assert!(line.contains("; no checkpoint was due by "), "{line}");
     }
+    assert!(text.contains("(512 KiB ring): no device reads"), "{text}");
     // The five targets, stated in the header.
     let targets = text.lines().filter(|l| l.starts_with("# target: ")).count();
     assert_eq!(targets, 5, "{text}");

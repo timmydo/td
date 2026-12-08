@@ -1410,6 +1410,7 @@ fn an_expired_snapshot_is_refused_without_waiting_for_an_executor() {
         "the stall held no executor: {before} {w1:?}, {after} {w2:?}"
     );
     assert!(expired && waited < wait, "{expired} after {waited:?}");
+    assert_eq!(old.message(), "snapshot expired");
     // Past the stall the snapshot is gone and a query reads a new one.
     std::thread::sleep(Duration::from_millis(1500));
     assert!(!get_busy(&mut old, get).0);
@@ -1463,6 +1464,7 @@ fn a_snapshot_dropped_expired_leaves_no_age_in_stats() {
                 .map(drop)
         };
         assert!(matches!(r, Err(Error::Refused(Refusal::Busy))), "{r:?}");
+        assert_eq!(app.message(), "snapshot expired");
         assert!(
             snapshot_ages(&f).iter().all(|&a| a == 0),
             "{:?}",

@@ -167,6 +167,36 @@ fn a_failure_names_its_replay() {
         .ends_with("lost: no space in the store; replay: td-db-sim --seed 42"));
 }
 
+/// Past tolerance, a failure of an oracle on what the store answered
+/// is the damage oracle's, however it is reached; the engine's and the
+/// harness's keep their own.
+#[test]
+fn past_tolerance_an_answer_breaks_the_damage_oracle() {
+    let b = budget();
+    let mut sim = Sim::new(&Config { seed: 1, steps: 1 }, &b).unwrap();
+    let label = |sim: &Sim<'_>, o| match sim.fail_numbers(o, "x", 1, 0) {
+        End::Fail(f) => f.oracle,
+        End::Refused => panic!("refused"),
+    };
+    let answers = [
+        Oracle::Model,
+        Oracle::Query,
+        Oracle::Durability,
+        Oracle::Receipts,
+        Oracle::Structure,
+    ];
+    for o in answers.into_iter().chain([Oracle::Engine, Oracle::Harness]) {
+        assert_eq!(label(&sim, o), o);
+    }
+    sim.damaged = true;
+    for o in answers {
+        assert_eq!(label(&sim, o), Oracle::Damage, "{o:?}");
+    }
+    for o in [Oracle::Engine, Oracle::Harness] {
+        assert_eq!(label(&sim, o), o);
+    }
+}
+
 /// The model applies operations as the engine does, keeps its
 /// order-free digest current, and refuses what no commit could hold.
 /// Commit `groups` generated groups, checkpointing when the engine

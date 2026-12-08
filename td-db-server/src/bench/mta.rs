@@ -438,6 +438,7 @@ impl Server {
                     // Its own pid, recorded at its start.
                     let _ = child.kill();
                     let _ = child.wait();
+                    server_log(self.log.as_path());
                     return Err(Fail::Msg("the server did not stop; killed"));
                 }
             }
@@ -1464,6 +1465,11 @@ fn crowd(
             }
         };
         let mut ok = failed.is_none() && wait(&ready, handles.as_slice());
+        // A failed start stops the roles before letting them go, so that
+        // none issues an operation.
+        if !ok {
+            stop.store(true, Ordering::SeqCst);
+        }
         let start = Instant::now();
         go.store(true, Ordering::SeqCst);
         if ok {

@@ -2,14 +2,18 @@
 //! caller's `u32` slice, and the intersection of sorted, distinct
 //! number arrays a search runs over blocks it holds.
 //!
-//! Lengths within 16x of each other merge: one pass, its step decided by
+//! Lengths within 6x of each other merge: one pass, its step decided by
 //! comparisons turned into increments rather than branches. Past that the
 //! shorter side gallops through the longer: an exponential probe from
 //! where the last search ended, then a binary search in the bracket.
 
 /// Numbers a posting block holds at most.
 pub(crate) const BLOCK: usize = 960;
-/// A length ratio past which an intersection gallops.
+/// A length ratio past which an intersection gallops: where the two
+/// cost the same (DESIGN.md §20).
+const MERGE_RATIO: usize = 6;
+/// A ratio of a list's count to the rarest's past which a search brings
+/// the list to its window by a reverse cursor, not block by block.
 pub(crate) const GALLOP_RATIO: usize = 16;
 
 /// Decode the big-endian `u32`s of `bytes` into `out`; the count, or
@@ -53,9 +57,9 @@ pub(crate) fn seek(s: &[u32], from: usize, x: u32) -> usize {
 /// `a[..n] ∩ b` into `a`'s prefix; its length. Both sorted, distinct.
 pub(crate) fn intersect(a: &mut [u32], n: usize, b: &[u32]) -> usize {
     let n = n.min(a.len());
-    if n.saturating_mul(GALLOP_RATIO) < b.len() {
+    if n.saturating_mul(MERGE_RATIO) < b.len() {
         gallop_short(a, n, b)
-    } else if b.len().saturating_mul(GALLOP_RATIO) < n {
+    } else if b.len().saturating_mul(MERGE_RATIO) < n {
         gallop_long(a, n, b)
     } else {
         merge(a, n, b)
