@@ -72,16 +72,6 @@ pub struct View {
     pub selection: Option<Selection>,
 }
 
-/// The page's extent in device pixels: its overflow's right and bottom.
-fn extent(laid: &Laid, scale: i64) -> (i64, i64) {
-    let o = laid.layout.overflow;
-    let s = scale as f64;
-    (
-        ((o.x + o.width).max(0.0) * s).ceil() as i64,
-        ((o.y + o.height).max(laid.layout.height).max(0.0) * s).ceil() as i64,
-    )
-}
-
 impl View {
     /// What focus steps over: the laid focusables, links and controls,
     /// when the view takes controls, else the laid links.
@@ -104,9 +94,9 @@ impl View {
 
     /// Scrolled into the page's extent.
     pub fn clamp(&mut self, laid: &Laid, pane: &Pane) {
-        let (right, bottom) = extent(laid, pane.scale);
-        self.y = self.y.min(bottom - pane.height()).max(0);
-        self.x = self.x.min(right - pane.width()).max(0);
+        let (right, bottom) = pane.scroll_limits(laid.layout.overflow, laid.layout.height);
+        self.x = self.x.clamp(0, right);
+        self.y = self.y.clamp(0, bottom);
     }
 
     pub fn scroll(&mut self, laid: &Laid, pane: &Pane, dy: i64, dx: i64) {
@@ -121,14 +111,8 @@ impl View {
     }
 
     pub fn end(&mut self, laid: &Laid, pane: &Pane) {
-        self.y = i64::MAX / 4;
+        self.y = i64::MAX;
         self.clamp(laid, pane);
-    }
-
-    /// The pane's top and bottom in the page's CSS px.
-    fn shown(&self, pane: &Pane) -> (f64, f64) {
-        let s = pane.scale.max(1) as f64;
-        (self.y as f64 / s, (self.y + pane.height()) as f64 / s)
     }
 
     /// Scrolls so line `at`, and `x` CSS px along it, are in the pane.
@@ -191,7 +175,7 @@ impl View {
 
     /// The lines meeting the pane, by index.
     fn lines_shown<'a>(&self, laid: &'a Laid, pane: &Pane) -> impl Iterator<Item = usize> + 'a {
-        let (top, bottom) = self.shown(pane);
+        let (top, bottom) = pane.visible_y(self.y);
         let count = laid.lines().len();
         meeting(laid.line_spans(), top, bottom)
             .flat_map(move |chunk| (chunk * CHUNK)..((chunk + 1) * CHUNK).min(count))
@@ -204,7 +188,7 @@ impl View {
 
     /// The top's place: the first line reaching below the pane's top.
     pub fn anchor(&self, laid: &Laid, pane: &Pane) -> Option<Anchor> {
-        let (top, _) = self.shown(pane);
+        let (top, _) = pane.visible_y(self.y);
         let lines = laid.lines();
         let at = self
             .lines_shown(laid, pane)
@@ -238,7 +222,7 @@ impl View {
     /// The status row's place: the last line shown whole, counted from
     /// one, of the layout's lines.
     pub fn bottom(&self, laid: &Laid, pane: &Pane) -> (usize, usize) {
-        let (top, bottom) = self.shown(pane);
+        let (top, bottom) = pane.visible_y(self.y);
         let whole = self
             .lines_shown(laid, pane)
             .filter(|&at| {

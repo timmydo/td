@@ -9,7 +9,9 @@ drawing's size attributes, §5), with no external dependencies.
 Whole-pixel and 1/64-pixel geometry uses td-math for rounding.
 Rounding to nearest takes ties away from zero. `viewport::Pane` projects a
 scrolled CSS page into a device-pixel `Frame`. It clips against the pane
-before narrowing the result to td-pixels' rectangle dimensions. The library does not
+before narrowing the result to td-pixels' rectangle dimensions. Scroll
+limits include the layout height and overflow, rounded outward to device
+pixels, with the horizontal inset deducted from the available width. The library does not
 fetch, decode images, paint, run scripts, handle input, or
 depend on td-ui. td-web consumes it (td-web/DESIGN.md §10). td-html's
 text and rich renderers, which td-mail and td-news keep, remain

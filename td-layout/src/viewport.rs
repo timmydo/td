@@ -28,6 +28,26 @@ impl Pane {
             scale: self.scale,
         }
     }
+    /// Furthest horizontal and vertical scroll offsets in device pixels.
+    pub fn scroll_limits(&self, overflow: crate::block::Rect, layout_height: f64) -> (i64, i64) {
+        let scale = self.scale as f64;
+        let right = (overflow.x + overflow.width).max(0.0);
+        let bottom = (overflow.y + overflow.height).max(layout_height).max(0.0);
+        let width = td_math::f64::ceil(right * scale) as i64;
+        let height = td_math::f64::ceil(bottom * scale) as i64;
+        (
+            width.saturating_sub(self.width()).max(0),
+            height.saturating_sub(self.height()).max(0),
+        )
+    }
+
+    /// Visible vertical interval in page CSS pixels at a device scroll offset.
+    pub fn visible_y(&self, scroll_y: i64) -> (f64, f64) {
+        let scale = self.scale.max(1) as f64;
+        let bottom = i128::from(scroll_y) + i128::from(self.height());
+        (scroll_y as f64 / scale, bottom as f64 / scale)
+    }
+
     pub fn height(&self) -> i64 {
         i64::from(self.rect.height)
     }
@@ -132,6 +152,33 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrolling_includes_insets_fractional_overflow_and_the_page_height() {
+        let pane = Pane {
+            rect: Rect {
+                x: 15,
+                y: 10,
+                width: 100,
+                height: 40,
+            },
+            inset: 4,
+            scale: 2,
+            line: 12,
+        };
+        let overflow = crate::block::Rect {
+            x: -2.0,
+            y: 0.0,
+            width: 60.25,
+            height: 18.0,
+        };
+        assert_eq!(pane.scroll_limits(overflow, 40.25), (25, 41));
+        assert_eq!(pane.visible_y(41), (20.5, 40.5));
+        assert_eq!(
+            pane.scroll_limits(crate::block::Rect::default(), 1.0),
+            (0, 0)
+        );
+    }
 
     #[test]
     fn a_clip_bounded_on_one_axis_reaches_the_scrolled_pane() {
