@@ -6,6 +6,7 @@ pub mod fonts;
 mod generated;
 pub mod inline;
 pub mod list;
+pub mod search;
 pub mod text;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, Ordering};

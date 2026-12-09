@@ -264,6 +264,11 @@ list or pixel buffer is allocated here.
 
 ## 4. Fonts and inline flow
 
+`search::Matcher` takes displayed scalars and their source positions. It
+uses td-font’s prose mapping and single-scalar lowercase, keeps up to
+256 query scalars under the caller’s budget, and reports non-overlapping
+matches. The caller marks each boundary a match cannot cross.
+
 FontMetrics has two operations: advance(style, scalar), returning an
 advance in 1/64 CSS px, and line(style), returning height and baseline in
 the same units. Values must stay stable within a layout call. Calls may populate a

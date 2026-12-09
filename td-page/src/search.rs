@@ -7,14 +7,14 @@
 //! across a nested box (`text::Event::Enter`), at most `MAX_HITS`
 //! matches, all in a scratch budget of the page's.
 
-use std::ops::ControlFlow;
+use core::ops::ControlFlow;
 
 use crate::page::Laid;
 use crate::text::{self, Event, Place};
 use td_alloc::{Budget, BudgetError, BudgetVec};
-use td_ui::prose;
+use td_layout::search::Matcher;
 
-pub const MAX_QUERY: usize = 256;
+pub use td_layout::search::MAX_QUERY;
 pub const MAX_HITS: usize = 10_000;
 /// Find's scratch and matches, a child of the page's budget.
 pub const SEARCH_BYTES: usize = 2 << 20;
@@ -27,69 +27,22 @@ pub struct Hit {
     pub end: Place,
 }
 
-/// One scalar folded for matching: a tab as a space, another control as
-/// U+FFFD, then its lowercase when that is one scalar.
-fn fold(c: char) -> char {
-    let c = prose::shown(c);
-    let mut lower = char::to_lowercase(c);
-    match (lower.next(), lower.next()) {
-        (Some(single), None) => single,
-        _ => c,
-    }
-}
-
 /// The matches of `query` in `laid`, in tree order, as the walk meets
 /// them (a float's text where it lies); none for an empty query. A
 /// refusal of the scratch budget leaves nothing behind.
 pub fn find(laid: &Laid, query: &str, page: &Budget) -> Result<BudgetVec<Hit>, BudgetError> {
     let memory = page.child(SEARCH_BYTES.saturating_add(Budget::metadata_bytes()))?;
     let mut hits = BudgetVec::new(&memory)?;
-    let count = query.chars().take(MAX_QUERY).count();
-    if count == 0 {
+    let Some(mut matcher) = Matcher::new(query, &memory)? else {
         return Ok(hits);
-    }
-    let mut needle = td_alloc::BudgetVec::with_capacity(&memory, count)?;
-    for c in query.chars().take(MAX_QUERY) {
-        needle.try_push(fold(c))?;
-    }
-    // Knuth, Morris and Pratt's failure function.
-    let mut borders = BudgetVec::filled(&memory, count, 0usize)?;
-    let mut k = 0usize;
-    for i in 1..count {
-        let c = needle.get(i).copied();
-        while k > 0 && needle.get(k).copied() != c {
-            k = borders.get(k - 1).copied().unwrap_or(0);
-        }
-        if needle.get(k).copied() == c {
-            k += 1;
-        }
-        if let Some(slot) = borders.get_mut(i) {
-            *slot = k;
-        }
-    }
-    // Where each of the last `count` scalars started, by position mod count.
-    let mut starts = BudgetVec::filled(&memory, count, Place::default())?;
-    let mut matched = 0usize;
-    let mut seen = 0usize;
+    };
     let mut failed = None;
-    // A scalar, or none where a paragraph ends, which no match crosses.
     let mut step = |c: Option<char>, start: Place, end: Place| -> ControlFlow<()> {
-        let Some(c) = c.map(fold) else {
-            matched = 0;
+        let Some(c) = c else {
+            matcher.boundary();
             return ControlFlow::Continue(());
         };
-        if let Some(slot) = starts.get_mut(seen % count) {
-            *slot = start;
-        }
-        seen += 1;
-        while matched > 0 && needle.get(matched).copied() != Some(c) {
-            matched = borders.get(matched - 1).copied().unwrap_or(0);
-        }
-        if needle.get(matched).copied() == Some(c) {
-            matched += 1;
-        }
-        if matched == count {
-            let first = starts.get((seen - count) % count).copied().unwrap_or(start);
+        if let Some(first) = matcher.feed(c, start) {
             if hits.len() >= MAX_HITS {
                 return ControlFlow::Break(());
             }
@@ -97,8 +50,6 @@ pub fn find(laid: &Laid, query: &str, page: &Budget) -> Result<BudgetVec<Hit>, B
                 failed = Some(error);
                 return ControlFlow::Break(());
             }
-            // Matches do not overlap.
-            matched = 0;
         }
         ControlFlow::Continue(())
     };

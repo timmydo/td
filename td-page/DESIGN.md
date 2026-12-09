@@ -45,7 +45,8 @@ A page made, laid out and painted, and the places over it:
 - `vector`: a td-svg drawing painted into a picture at a device size,
   bounded (§5); `tree`'s `Tree::svg_markup` appends an inline drawing's
   markup for td-svg to read (§6);
-- `text`, `search`, `view`: places, text, find, selection, links and
+- `text`, `search`, `view`: places, text, find through td-layout’s
+  streaming matcher, selection, links and
   scrolling over a layout; a view taking controls (`View::controls`)
   rings a layout's links and the form controls a person can use
   together (`Laid::focusables`; a control disabled or not shown is
