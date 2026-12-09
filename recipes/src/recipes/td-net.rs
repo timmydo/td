@@ -9,7 +9,8 @@ use crate::types::Recipe;
 /// dependency. The engine also shares td-calendar date conversion and
 /// td-fs helpers, td-inflate decodes gzip and zlib (its heap types through
 /// td-std), td-primitives is its TLS and signature cryptography, and
-/// td-tls-provider puts that behind rustls; all are staged beside it and the
+/// td-tls-provider puts that behind rustls, td-h1 is its HTTP/1.1 codec and
+/// td-url reads its URLs; all are staged beside it and the
 /// crate's manifest names the main tree. The lock
 /// is the crate's own committed one,
 /// and the closure is the tier's reviewed vendored set; nothing else enters.
@@ -27,6 +28,8 @@ pub fn recipe() -> Recipe {
             "td-calendar",
             "td-primitives",
             "td-tls-provider",
+            "td-h1",
+            "td-url",
         ])
         .build_root()
         .native_inputs(&["rust-toolchain", "td-link", "glibc-x86-64"])
@@ -55,7 +58,9 @@ mod tests {
                 "td-fs".to_string(),
                 "td-calendar".to_string(),
                 "td-primitives".to_string(),
-                "td-tls-provider".to_string()
+                "td-tls-provider".to_string(),
+                "td-h1".to_string(),
+                "td-url".to_string()
             ])
         );
         assert_eq!(recipe.cargo_subdir.as_deref(), Some("net"));

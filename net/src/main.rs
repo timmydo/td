@@ -60,6 +60,7 @@ mod test_https;
 #[cfg(test)]
 #[path = "../../td-fs/src/temp_dir.rs"]
 mod test_temp;
+mod transport;
 
 // The rule for reading a file that must be a real, bounded regular file:
 // td-fs's, shared rather than mirrored.

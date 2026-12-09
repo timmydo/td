@@ -1,0 +1,415 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+use super::*;
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+
+/// A loopback origin answering one connection: it records the request
+/// head, writes `reply`, then holds the connection `hold` before closing.
+struct Origin {
+    port: u16,
+    head: mpsc::Receiver<String>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Origin {
+    fn start(reply: Vec<u8>, hold: Duration) -> Origin {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (send, head) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let _ = send.send(String::from_utf8_lossy(&read_head(&mut stream)).into_owned());
+            let _ = stream.write_all(&reply);
+            std::thread::sleep(hold);
+        });
+        Origin {
+            port,
+            head,
+            worker: Some(worker),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    fn head(&self) -> String {
+        self.head.recv_timeout(Duration::from_secs(5)).unwrap()
+    }
+}
+
+impl Drop for Origin {
+    fn drop(&mut self) {
+        // Unblock an accept that never came.
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn read_head(stream: &mut impl Read) -> Vec<u8> {
+    let mut head = Vec::new();
+    let mut byte = [0u8];
+    while head.len() < 8192 && !head.ends_with(b"\r\n\r\n") {
+        match stream.read(&mut byte) {
+            Ok(1) => head.push(byte[0]),
+            _ => break,
+        }
+    }
+    head
+}
+
+fn plain() -> Client {
+    Client::new(public_tls().unwrap(), Duration::from_secs(5))
+}
+
+fn soon() -> Option<Instant> {
+    Some(Instant::now() + Duration::from_secs(10))
+}
+
+fn body_of(response: Response) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    response.into_body().read_to_end(&mut body)?;
+    Ok(body)
+}
+
+/// The head is td-h1's, for the path td-url normalised, closing the
+/// connection; a length-framed body is read whole.
+#[test]
+fn a_get_sends_the_normalised_path_and_reads_its_body() {
+    let origin = Origin::start(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec(),
+        Duration::ZERO,
+    );
+    let response = plain()
+        .get(&origin.url("/a/../b?q=1#frag"), soon())
+        .unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(body_of(response).unwrap(), b"hello");
+    assert_eq!(
+        origin.head(),
+        format!(
+            "GET /b?q=1 HTTP/1.1\r\nhost: 127.0.0.1:{}\r\nuser-agent: td-net/1\r\naccept: */*\r\nconnection: close\r\n\r\n",
+            origin.port
+        )
+    );
+}
+
+/// Chunked and until-close bodies decode; an interim head is skipped; a
+/// body short of its framing is an error, not its end.
+#[test]
+fn bodies_are_read_as_framed_and_a_short_one_fails() {
+    for (reply, body) in [
+        (
+            &b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;x=y\r\nde\r\n0\r\n\r\n"[..],
+            &b"abcde"[..],
+        ),
+        (b"HTTP/1.1 200 OK\r\n\r\nto the end", b"to the end"),
+        (b"HTTP/1.1 204 No Content\r\nContent-Length: 4\r\n\r\n", b""),
+        (b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n", b""),
+    ] {
+        let origin = Origin::start(reply.to_vec(), Duration::ZERO);
+        let response = plain().get(&origin.url("/"), soon()).unwrap();
+        assert_eq!(body_of(response).unwrap(), body);
+    }
+    for reply in [
+        &b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf"[..],
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n",
+    ] {
+        let origin = Origin::start(reply.to_vec(), Duration::ZERO);
+        let response = plain().get(&origin.url("/"), soon()).unwrap();
+        let error = body_of(response).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{reply:?}");
+    }
+    let origin = Origin::start(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n".to_vec(),
+        Duration::ZERO,
+    );
+    let response = plain().get(&origin.url("/"), soon()).unwrap();
+    assert_eq!(
+        body_of(response).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+/// A redirect is the answer, its body read like any other; nothing else
+/// is asked.
+#[test]
+fn a_redirect_is_handed_back() {
+    let origin = Origin::start(
+        b"HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 2\r\n\r\nno".to_vec(),
+        Duration::ZERO,
+    );
+    let response = plain().get(&origin.url("/"), soon()).unwrap();
+    assert_eq!(response.status, 302);
+    assert_eq!(body_of(response).unwrap(), b"no");
+}
+
+/// A head td-h1 refuses, or one past the bound, is a protocol error; so
+/// is a connection that ends before its head does, and an endless run of
+/// informational heads.
+#[test]
+fn a_head_that_is_not_http_is_refused() {
+    // Informational heads without end hold no exchange: past MAX_INTERIM
+    // they are refused.
+    let endless = "HTTP/1.1 100 Continue\r\n\r\n".repeat(MAX_INTERIM + 1);
+    let long = format!("HTTP/1.1 200 OK\r\nx: {}\r\n\r\n", "v".repeat(MAX_HEAD));
+    for reply in [
+        &b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"[..],
+        b"SSH-2.0-OpenSSH\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nx: y",
+        long.as_bytes(),
+    ] {
+        let origin = Origin::start(reply.to_vec(), Duration::ZERO);
+        match plain().get(&origin.url("/"), soon()) {
+            Err(Error::Protocol(_)) => {}
+            Err(other) => panic!("{reply:?}: {other}"),
+            Ok(_) => panic!("{reply:?} was taken"),
+        }
+    }
+    // Held open after the run, so only the bound can end it.
+    let origin = Origin::start(endless.into_bytes(), Duration::from_secs(3));
+    match plain().get(&origin.url("/"), soon()) {
+        Err(Error::Protocol(why)) => assert!(why.contains("informational"), "{why}"),
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("an endless run of interim heads was taken"),
+    }
+}
+
+/// The deadline is the whole exchange's: a silent origin fails the head
+/// at it, one that stops mid-body fails the read at it, and a deadline
+/// already passed asks nothing.
+#[test]
+fn the_deadline_covers_the_head_and_the_body() {
+    let started = Instant::now();
+    let origin = Origin::start(Vec::new(), Duration::from_secs(3));
+    let deadline = Some(Instant::now() + Duration::from_millis(300));
+    match plain().get(&origin.url("/"), deadline) {
+        Err(Error::Timeout(_)) => {}
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("answered"),
+    }
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let origin = Origin::start(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npart".to_vec(),
+        Duration::from_secs(3),
+    );
+    let started = Instant::now();
+    let deadline = Some(Instant::now() + Duration::from_millis(500));
+    let response = plain().get(&origin.url("/"), deadline).unwrap();
+    let error = body_of(response).unwrap_err();
+    assert!(
+        matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ),
+        "{error}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let passed = Some(Instant::now() - Duration::from_millis(1));
+    assert!(matches!(
+        plain().get(&origin.url("/"), passed),
+        Err(Error::Timeout(_))
+    ));
+    // A peer that takes the connection and never starts the TLS handshake:
+    // with no deadline, the connect budget, shared with the handshake, ends
+    // it.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let holder = std::thread::spawn(move || {
+        let held = listener.accept();
+        std::thread::sleep(Duration::from_secs(3));
+        drop(held);
+    });
+    let started = Instant::now();
+    let result = Client::new(public_tls().unwrap(), Duration::from_millis(300))
+        .get(&format!("https://127.0.0.1:{port}/"), None);
+    assert!(
+        matches!(result, Err(Error::Timeout(_))),
+        "{:?}",
+        result.err()
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    holder.join().unwrap();
+}
+
+/// A URL td-url refuses is refused before anything is sent, and a closed
+/// port is a connect failure.
+#[test]
+fn a_bad_url_or_a_closed_port_fails_plainly() {
+    for url in [
+        "http://user:pw@127.0.0.1/",
+        "ftp://127.0.0.1/",
+        "http://127.0.0.1\\@evil/",
+    ] {
+        assert!(
+            matches!(plain().get(url, soon()), Err(Error::Url(_))),
+            "{url}"
+        );
+    }
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    assert!(matches!(
+        plain().get(&format!("http://127.0.0.1:{port}/"), soon()),
+        Err(Error::Connect(_))
+    ));
+}
+
+/// TLS is verified against the client's roots: the account fixture's CA
+/// reaches its localhost server, and the public roots refuse it.
+#[test]
+fn tls_is_verified_against_the_clients_roots() {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    let cert = CertificateDer::from_pem_slice(include_bytes!(
+        "../../../td-tls-provider/tests/fixtures/account-ca/server.pem"
+    ))
+    .unwrap();
+    let key = PrivateKeyDer::from_pem_slice(include_bytes!(
+        "../../../td-tls-provider/tests/fixtures/account-ca/server.key"
+    ))
+    .unwrap();
+    let config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(td_tls_provider::shared())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let connection = rustls::ServerConnection::new(Arc::clone(&config)).unwrap();
+            let mut stream = rustls::StreamOwned::new(connection, socket);
+            if read_head(&mut stream).is_empty() {
+                continue;
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret");
+            stream.conn.send_close_notify();
+            let _ = stream.flush();
+        }
+    });
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(
+            CertificateDer::from_pem_slice(include_bytes!(
+                "../../../td-tls-provider/tests/fixtures/account-ca/ca.pem"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    let private = Client::new(with_roots(roots).unwrap(), Duration::from_secs(5));
+    let url = format!("https://localhost:{port}/");
+    let response = private.get(&url, soon()).unwrap();
+    assert_eq!(body_of(response).unwrap(), b"secret");
+    match plain().get(&url, soon()) {
+        Err(Error::Tls(why)) => assert!(why.contains("certificate"), "{why}"),
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("an unknown issuer was trusted"),
+    }
+    // The same trusted server under an address its certificate does not
+    // name: the name is verified, not only the chain.
+    match private.get(&format!("https://127.0.0.1:{port}/"), soon()) {
+        Err(Error::Tls(why)) => assert!(why.contains("certificate"), "{why}"),
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("a certificate for localhost was taken for 127.0.0.1"),
+    }
+    server.join().unwrap();
+}
+
+/// A TLS peer that drips one record a byte at a time cannot hold a read
+/// past the deadline: every raw read inside the record is armed again.
+#[test]
+fn a_dripping_tls_peer_is_held_to_the_deadline() {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    let cert = CertificateDer::from_pem_slice(include_bytes!(
+        "../../../td-tls-provider/tests/fixtures/account-ca/server.pem"
+    ))
+    .unwrap();
+    let key = PrivateKeyDer::from_pem_slice(include_bytes!(
+        "../../../td-tls-provider/tests/fixtures/account-ca/server.key"
+    ))
+    .unwrap();
+    let config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(td_tls_provider::shared())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let connection = rustls::ServerConnection::new(config).unwrap();
+        let mut stream = rustls::StreamOwned::new(connection, socket);
+        if read_head(&mut stream).is_empty() {
+            return;
+        }
+        let mut answer = b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n".to_vec();
+        answer.extend_from_slice(&[b'x'; 64]);
+        stream.conn.writer().write_all(&answer).unwrap();
+        let mut records = Vec::new();
+        while stream.conn.wants_write() {
+            stream.conn.write_tls(&mut records).unwrap();
+        }
+        // A byte every 100 ms: the record takes seconds to arrive whole.
+        for byte in records {
+            if stream.sock.write_all(&[byte]).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(
+            CertificateDer::from_pem_slice(include_bytes!(
+                "../../../td-tls-provider/tests/fixtures/account-ca/ca.pem"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    let client = Client::new(with_roots(roots).unwrap(), Duration::from_secs(5));
+    let started = Instant::now();
+    let deadline = Some(Instant::now() + Duration::from_millis(1500));
+    let result = client
+        .get(&format!("https://localhost:{port}/"), deadline)
+        .and_then(|response| body_of(response).map_err(Error::Io));
+    assert!(
+        matches!(&result, Err(Error::Timeout(_) | Error::Io(_))),
+        "{:?}",
+        result.as_ref().err()
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(2500),
+        "{:?}",
+        started.elapsed()
+    );
+    drop(server.join());
+}

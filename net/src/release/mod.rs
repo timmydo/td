@@ -122,7 +122,7 @@ fn lock(path: &Path) -> Result<File> {
 
 struct Source {
     base: String,
-    agent: Option<ureq::Agent>,
+    client: Option<crate::transport::Client>,
     deadline: Instant,
     requests: u64,
     bytes: u64,
@@ -131,28 +131,28 @@ impl Source {
     fn new(base: &str) -> Result<Self> {
         let deadline = Instant::now() + Duration::from_secs(3600);
         let base = base.trim_end_matches('/').to_string();
-        let agent = if let Some(local) = base.strip_prefix("file:") {
+        let client = if let Some(local) = base.strip_prefix("file:") {
             if !Path::new(local).is_absolute() {
                 return Err("local repository must be absolute".into());
             }
             None
         } else {
-            let uri: ureq::http::Uri = base.parse().map_err(|_| "invalid repository URL")?;
-            let loopback = matches!(uri.host(), Some("127.0.0.1") | Some("[::1]"));
-            if !(uri.scheme_str() == Some("https")
-                || (uri.scheme_str() == Some("http") && loopback))
-                || uri.authority().is_none()
-                || base.contains(['@', '?', '#', '\\'])
-            {
+            let url = td_url::Url::parse(&base).map_err(|_| "invalid repository URL")?;
+            let loopback = matches!(url.destination.host.as_str(), "127.0.0.1" | "[::1]");
+            if !(url.https || loopback) || base.contains(['@', '?', '#', '\\']) {
                 return Err(
                     "repository requires HTTPS, loopback HTTP or file:/absolute/path".into(),
                 );
             }
-            Some(crate::http::agent_before(deadline, false)?)
+            let tls = crate::transport::public_tls().map_err(|e| e.to_string())?;
+            Some(crate::transport::Client::new(
+                tls,
+                crate::http::CONNECT_TIMEOUT,
+            ))
         };
         Ok(Self {
             base,
-            agent,
+            client,
             deadline,
             requests: 0,
             bytes: 0,
@@ -163,26 +163,17 @@ impl Source {
             return Err("release download exceeded one hour".into());
         }
         // Only compiled names, decimal versions and validated hashes reach this method.
-        let bytes = if let Some(agent) = &self.agent {
+        let bytes = if let Some(client) = &self.client {
             self.requests += 1;
-            let remaining = self
-                .deadline
-                .checked_duration_since(Instant::now())
-                .ok_or("release download deadline")?;
-            let mut response = agent
-                .get(format!("{}/{relative}", self.base))
-                .config()
-                .timeout_global(Some(remaining))
-                .build()
-                .call()
+            let response = client
+                .get(&format!("{}/{relative}", self.base), Some(self.deadline))
                 .map_err(|e| e.to_string())?;
-            if response.status().as_u16() != 200 {
-                return Err(format!("repository {relative}: HTTP {}", response.status()));
+            if response.status != 200 {
+                return Err(format!("repository {relative}: HTTP {}", response.status));
             }
             let mut bytes = Vec::new();
             io(response
-                .body_mut()
-                .as_reader()
+                .into_body()
                 .take(maximum + 1)
                 .read_to_end(&mut bytes))?;
             if bytes.len() as u64 > maximum {

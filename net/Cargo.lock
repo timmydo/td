@@ -233,6 +233,10 @@ name = "td-fs"
 version = "0.1.0"
 
 [[package]]
+name = "td-h1"
+version = "0.1.0"
+
+[[package]]
 name = "td-inflate"
 version = "0.1.0"
 dependencies = [
@@ -248,9 +252,11 @@ dependencies = [
  "sha2",
  "td-engine",
  "td-fs",
+ "td-h1",
  "td-inflate",
  "td-primitives",
  "td-tls-provider",
+ "td-url",
  "ureq",
  "webpki-roots",
 ]
@@ -269,6 +275,13 @@ version = "0.1.0"
 dependencies = [
  "rustls",
  "td-primitives",
+]
+
+[[package]]
+name = "td-url"
+version = "0.1.0"
+dependencies = [
+ "td-std",
 ]
 
 [[package]]

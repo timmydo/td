@@ -1188,6 +1188,18 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
+    // td-net's HTTP/1.1 codec: its own suite cannot see a transport the
+    // codec breaks, so td-net's suite runs too, and as for td-tls-provider
+    // the chain targets that build td-net.
+    if p.starts_with("td-h1/") && !p.contains("..") {
+        sel.add_preflight("cargo-test");
+        sel.add_preflight("net-test");
+        sel.add_target("check");
+        sel.add_target("recipe-checks");
+        add_chain_targets(sel);
+        return;
+    }
+
     // The target guest crates compile offline in the cargo-test preflight. Their
     // sources are embedded into target-static recipes, whose link/behavior tests
     // live in the recipe-owned checks.
@@ -1725,9 +1737,10 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     ];
     if SHARED_LIBRARIES.iter().any(|dir| p.starts_with(dir)) && !p.contains("..") {
         sel.add_preflight("cargo-test");
-        // td-net builds td-alloc and td-std through td-inflate using net/Cargo.lock.
+        // td-net builds td-alloc and td-std through td-inflate using
+        // net/Cargo.lock, and reads every URL with td-url.
         if pattern_matches(
-            "td-alloc/src/*|td-alloc/Cargo.toml|td-alloc/build.rs|td-std/src/*|td-std/Cargo.toml|td-std/build.rs",
+            "td-alloc/src/*|td-alloc/Cargo.toml|td-alloc/build.rs|td-std/src/*|td-std/Cargo.toml|td-std/build.rs|td-url/src/*|td-url/Cargo.toml",
             p,
         ) {
             sel.add_preflight("net-test");
@@ -3319,6 +3332,15 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
         "net-test"
     );
     assert_no_preflight!("td-tls-provider/src/lib.rs", "local-source-roster");
+    // td-net's HTTP/1.1 codec and its URL parser reach td-net's own suite.
+    assert_preflight!("td-h1/src/chunked.rs", "net-test");
+    assert_preflight!("td-h1/src/chunked.rs", "cargo-test");
+    assert_target!("td-h1/src/chunked.rs", "recipe-checks");
+    assert_preflight!("td-h1/Cargo.toml", "net-test");
+    assert_no_preflight!("td-h1/src/chunked.rs", "local-source-roster");
+    assert_preflight!("td-url/src/lib.rs", "net-test");
+    assert_preflight!("td-url/src/lib.rs", "cargo-test");
+    assert_no_preflight!("td-url/DESIGN.md", "net-test");
     assert_target!("td-boot/Cargo.toml", "check");
     assert_target!("td-boot/Cargo.toml", "recipe-checks");
     // protocol.rs is the deployment contract the recipes and td-install

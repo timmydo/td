@@ -110,8 +110,16 @@ actual HTTP GET attempts, not inferred chunk counts.
 
 HTTP redirects, ambient proxies, credentials in URLs, query strings and
 fragments are refused. Plain HTTP is limited to numeric loopback addresses.
-A reused HTTP agent permits keep-alive; requests are sequential. The absolute
-acquisition budget is one hour, including individual DNS/request deadlines.
+Each GET is one connection, closed after its response, through td-net's own
+HTTP/1.1 client (`net/src/transport`: td-url reads the URL, td-h1 frames the
+exchange, rustls over `td-tls-provider` with webpki-roots' public roots
+carries HTTPS) with `user-agent: td-net/1`; requests are sequential. The
+repository URL is held to td-url's rules (at most 2,048 bytes, a host that
+is a DNS name of letters, digits and hyphens or an IP address, nothing
+percent-encoded in the authority). The absolute acquisition budget is
+one hour: the name lookup, and every raw read and write on the socket (the
+TLS handshake's and those within one TLS record included) are held to
+what is left of it; the connect and the handshake share 30 s within it.
 There is no automatic retry loop: rerun the command to resume cached objects.
 Disk I/O and hashing do not acquire asynchronous interruption guarantees.
 

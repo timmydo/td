@@ -704,6 +704,7 @@ mod tests {
                 "td-font",
                 "td-fs",
                 "td-gif",
+                "td-h1",
                 "td-html",
                 "td-inflate",
                 "td-install",
