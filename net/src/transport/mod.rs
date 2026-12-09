@@ -304,13 +304,12 @@ impl Client {
         Client { user_agent, ..self }
     }
 
-    /// `send`, following redirects as `redirects` says, as ureq did: every
-    /// 3xx but 304 is one, its `location` joined against the URL that
-    /// answered (td-url's `join_within`); a 3xx with several `location`
-    /// fields, and a redirect from https to plain http, are refused. A 307
-    /// or 308 keeps the method but
-    /// is not followed for POST, PUT, PATCH or DELETE; any other turns all
-    /// but GET and HEAD into a GET without a body. `authorization` and
+    /// `send`, following redirects as `redirects` says: every 3xx but 304
+    /// is one, its `location` joined against the URL that answered
+    /// (td-url's `join_within`); a 3xx with several `location` fields, and
+    /// a redirect from https to plain http, are refused. A 307 or 308 keeps
+    /// the method but is not followed for POST, PUT, PATCH or DELETE; any
+    /// other turns all but GET and HEAD into a GET without a body. `authorization` and
     /// `cookie` are dropped at the first hop whatever its origin, and a
     /// `host` the caller named, which names the first origin. Every hop is
     /// within the one `timing`.
@@ -631,8 +630,8 @@ impl Client {
         ))
     }
 
-    /// Ask `proxy` over `tunnel` for a tunnel to `url`'s origin, as ureq
-    /// asked: `CONNECT host:port`, the client's `user-agent`, Basic
+    /// Ask `proxy` over `tunnel` for a tunnel to `url`'s origin:
+    /// `CONNECT host:port`, the client's `user-agent`, Basic
     /// `proxy-authorization` when the proxy URL named a user, and nothing but
     /// a 200 taken. The answer's head is read an octet at a time, so nothing
     /// of the tunnel is read with it.

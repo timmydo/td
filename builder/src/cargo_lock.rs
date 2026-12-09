@@ -58,17 +58,17 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
 checksum = \"512761e0bb2578dd7380c6baaa0f4ce03e84f95e960231d1dec8bf4d7d6e2627\"\n\
 \n\
 [[package]]\n\
-name = \"td-fetch\"\n\
+name = \"td-net\"\n\
 version = \"0.1.0\"\n\
 dependencies = [\n\
- \"ureq\",\n\
+ \"rustls\",\n\
 ]\n\
 \n\
 [[package]]\n\
-name = \"ureq\"\n\
-version = \"2.10.1\"\n\
+name = \"rustls\"\n\
+version = \"0.23.46\"\n\
 source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
-checksum = \"b74fc6b57825be3373f7054754755f03ac3a8f5d70015f0ffa7ebd06bfeeeb67\"\n";
+checksum = \"48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf\"\n";
         let got = parse_lock_checksums(lock);
         assert_eq!(
             got,
@@ -79,9 +79,9 @@ checksum = \"b74fc6b57825be3373f7054754755f03ac3a8f5d70015f0ffa7ebd06bfeeeb67\"\
                     "512761e0bb2578dd7380c6baaa0f4ce03e84f95e960231d1dec8bf4d7d6e2627".to_string()
                 ),
                 (
-                    "ureq".to_string(),
-                    "2.10.1".to_string(),
-                    "b74fc6b57825be3373f7054754755f03ac3a8f5d70015f0ffa7ebd06bfeeeb67".to_string()
+                    "rustls".to_string(),
+                    "0.23.46".to_string(),
+                    "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf".to_string()
                 ),
             ]
         );
@@ -89,16 +89,15 @@ checksum = \"b74fc6b57825be3373f7054754755f03ac3a8f5d70015f0ffa7ebd06bfeeeb67\"\
 
     #[test]
     fn parse_lock_checksums_covers_the_real_td_net_lock() {
-        // The td-net crate-closure warm vendors 44 crates since ureq 3 (73 under ureq 2);
-        // the parser must see at least 40 in the real net/Cargo.lock (drift guard: a
-        // lockfile-format change that blinds the parser reds here, not as a silently-cold
-        // warm).
+        // The td-net crate-closure warm vendors 34 crates; the parser must see at
+        // least 30 in the real net/Cargo.lock (drift guard: a lockfile-format change
+        // that blinds the parser reds here, not as a silently-cold warm).
         let lock =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../net/Cargo.lock"))
                 .unwrap();
         let got = parse_lock_checksums(&lock);
         assert!(
-            got.len() >= 40,
+            got.len() >= 30,
             "only {} checksummed packages parsed",
             got.len()
         );

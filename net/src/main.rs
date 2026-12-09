@@ -74,9 +74,10 @@ mod td_fs;
 mod td_fs_replace;
 
 fn main() {
-    // Every ureq agent that names no TLS configuration, http.rs's among them,
-    // takes the process default, and with no built-in provider panics without
-    // one. This is before any applet, so no path can reach TLS without it.
+    // td-net links no built-in crypto provider. Every TLS configuration it
+    // builds names td-tls-provider; this makes td's the process default too,
+    // before any applet runs, so a configuration that named none would run
+    // on td-primitives rather than panic.
     let _ = td_tls_provider::provider().install_default();
     let Ok(args) = std::env::args_os()
         .map(std::ffi::OsString::into_string)

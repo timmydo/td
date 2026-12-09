@@ -706,12 +706,12 @@ fn follow(n: u32, past_is_error: bool) -> Redirects {
     }
 }
 
-/// Redirects are followed as ureq followed them: a relative location joined
-/// against the URL that answered, `authorization` and `cookie` left behind
-/// and every other field kept, a 303 turning POST into a GET without its
-/// body, a 302 keeping HEAD, and 304 an answer, not a redirect.
+/// Redirects are followed: a relative location joined against the URL that
+/// answered, `authorization` and `cookie` left behind and every other field
+/// kept, a 303 turning POST into a GET without its body, a 302 keeping
+/// HEAD, and 304 an answer, not a redirect.
 #[test]
-fn redirects_are_followed_as_ureq_followed_them() {
+fn redirects_are_followed() {
     let (port, worker) = routes(4, |head| {
         let line = head.lines().next().unwrap_or_default().to_string();
         if line.starts_with("POST /a/form ") {

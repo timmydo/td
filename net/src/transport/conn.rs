@@ -15,7 +15,7 @@ use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
 use super::Error;
 
-/// The most addresses of one name tried, as ureq tried.
+/// The most addresses of one name tried.
 const MAX_ADDRESSES: usize = 16;
 /// The least an address is given to connect, however many share the budget.
 const MIN_PER_ADDRESS: Duration = Duration::from_millis(10);
@@ -48,7 +48,7 @@ fn left_until(at: Option<Instant>) -> Option<Option<Duration>> {
     }
 }
 
-/// Which address families a name may resolve to, as ureq's `IpFamily`.
+/// Which address families a name may resolve to.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum Family {
     #[default]
@@ -151,8 +151,8 @@ fn address_specific(error: &io::Error) -> bool {
 }
 
 /// Connect to the first of `addresses` that answers before `until`, the
-/// time shared among them as ureq shared it: half of what is left to the
-/// first, half of the rest to the next, and all that is left to the last.
+/// time shared among them: half of what is left to the first, half of the
+/// rest to the next, and all that is left to the last.
 pub(super) fn connect(addresses: &[SocketAddr], until: Instant) -> Result<TcpStream, Error> {
     let mut last = None;
     for (at, address) in addresses.iter().enumerate() {

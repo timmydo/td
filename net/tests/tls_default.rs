@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! HTTPS through the real binary. td-net links no built-in crypto provider, so an
-//! agent that names no TLS configuration, as http.rs's do, depends on main having
-//! installed td's: without that ureq panics at the first connection, which no
+//! HTTPS through the real binary. td-net links no built-in crypto provider, so
+//! every TLS configuration it builds must name td's (td-tls-provider), and main
+//! installs td's as rustls's process default besides: a configuration that took
+//! no provider would otherwise panic at the first connection, which no
 //! plain-HTTP test or in-process unit test can see.
 
 #[path = "../../td-fs/src/temp_dir.rs"]
@@ -66,7 +67,7 @@ fn origin(dir: &std::path::Path) -> (Origin, u16) {
 }
 
 #[test]
-fn an_agent_with_no_tls_configuration_reaches_a_certificate_check_rather_than_a_panic() {
+fn a_public_roots_fetch_reaches_a_certificate_check_rather_than_a_panic() {
     let dir = temp_dir::TempDir::new("td-tls-default").unwrap();
     let (_origin, port) = origin(dir.path());
     let out = Command::new(TD_NET)
