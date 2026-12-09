@@ -1138,37 +1138,188 @@ fourth a decision: the user made it, for
 confinement like td-web's over rendering inside td-web or td-mail), with
 no network, no fetch service and no file of the human's but the document
 it is handed.
-How a document reaches it is not settled, and is decided in the design of
-its own increment (§8.7), amending what it must. What binds that design:
+How a document reaches it is the general "open with" route below, which
+every handler takes, Firefox among them; the user chose it over a
+viewer always running or a new request from the portal to root.
 
-- **Starting.** The portal finds a handler already on the session bus
-  and cannot start a service-account application, which only root's
-  `td-authd application-start` can (`applications/portals.md`). Either the
-  viewer is a service with a bus intake, as td-web's `org.td.web.*` is,
-  taking a document per window, or the portal gains a request that
-  `td-authd` starts it with one: a new admission either way.
-- **Handoff.** `OpenFile` takes a regular file its caller opened by path
-  and copies it, with positioned reads, into a handoff directory: a pipe
-  is refused, and accepting one would let a client stall the portal by
-  holding it open. It carries a descriptor and no type, so the caller
-  names the handler (as `td-open --with` and the portal's `td.handler`
-  do), and the portal still checks the signature. Firefox's `~/Opened`
-  is the one writable handoff view (`unsafe/td-authd.md`, td-authd's portal
-  files); a viewer's own amends those.
+**Open with.** On an unconfined desktop, `xdg-open` runs the handler a
+type names, as the user, who may run anything. On td an application
+runs as its own account in a jail only root builds, and only the
+compositor, which owns the session's input, asks root to start one
+(request `0d`, a launcher card's start), "no more than repeating a
+click". The portal stays unable to start anything; the person's pick,
+made on the compositor's own UI, is what starts a handler. This is
+`OpenFile`'s route; `OpenURI`'s links keep theirs, the caller naming
+the browser and a closed one failing the request.
+
+The handlers are a fixed set both the portal and the compositor
+compile in, each with the intake the portal calls: `firefox`, for any
+file, and `pdf`, td-pdf-view's application, for PDFs. A caller is the
+application the broker authenticates (`td.AppId`), or its uid when it
+has none, never a bus connection, of which one application may hold
+16; every per-caller bound below is keyed on it.
+
+1. **The request.** An application calls `OpenFile` with a descriptor,
+   as td-open does. Before anything is shown, the portal requires a
+   readable regular file of at most 64 MiB, captures its name once
+   from the descriptor, and reads its head with a positioned read: a
+   PDF by td-ui's `viewer::is_pdf` rule (`OpenFile` declares no type,
+   so its name ending `.pdf` and its signature) has both handlers;
+   anything else has `firefox` alone, as every file has today. A
+   caller's `td.handler` narrows the set to the handler it names
+   (`firefox` or `pdf`). Naming `pdf` stands for the declared type a
+   caller that knows one has, as td-mail does for an attachment saved
+   under a name without `.pdf`: the signature is still required, and
+   a document without it is refused with NotSupported, as `web` is for
+   a file today. The spec's `ask` option is ignored, as it is today.
+2. **Who must choose.** A set of one handler that is running, which
+   only the portal can say (its bus name held by its assigned account,
+   as `OpenURI` authenticates a browser today: a window's app id proves
+   nothing), is handed the file with no chooser, when that handler adds
+   a document beside what it shows, as Firefox's tab does. Any other
+   set, and any handler that would replace what the person is reading
+   (td-pdf-view, until it opens windows of its own), is chosen.
+3. **The chooser.** The portal asks the compositor, on a
+   `td_portal_manager_v1` connection of its own (version 2), to let the
+   person choose among the handlers' names, naming the caller's
+   application, or none, and the file's name. That connection takes
+   the private listener's second slot, beside the FileChooser dialog's,
+   and keeps alive as the dialog's does, by a `wl_display.sync` about
+   every ten seconds under the 30-second inactivity timeout. The
+   compositor draws the chooser itself, an overlay like the launcher
+   card, stacked above every portal dialog so no portal toplevel can
+   cover or dress it, and holds a compromised portal to the same rules
+   the portal keeps:
+   - its rows are only those of the names in its own handler set that
+     root's installed set admits, as the card's are, by display name,
+     at most four, with Cancel; none left is a refusal;
+   - its text is the compositor's own: the caller by its launcher
+     display name, "a program" when the portal names none or one with
+     no launcher row, and a file
+     name it bounds itself (the handoff's alphabet and 128 bytes,
+     refusing others), so a compromised portal can mislabel a chooser
+     but never put free text in it, and the chooser proves no caller to
+     the person;
+   - a row is picked by a press on it or by its number key, never by
+     Enter or by a selection carried over: no row is selected when it
+     maps, and it takes no input until half a second has passed with
+     none, each key or press before then starting the half second
+     again, so a person typing into another window when it maps picks
+     nothing; Escape, Cancel or a press outside it cancels; every key
+     press and button press while it is shown, the ignored ones
+     included, is its own and reaches no client;
+   - it does not rise over the lock or the attention screen, whose
+     approval and PIN prompts included, the launcher, the sheet or the
+     screenshot card, a request made then being refused, and a lock,
+     secure attention or one of those opening while it is shown cancels
+     it.
+
+   The pick is a choice of which application opens a document, made
+   on the compositor's UI as a card's press is; it is not elevation
+   (principle 7), grants nothing beyond that start, and needs no secure
+   attention.
+4. **The start.** The person's pick, input the compositor itself
+   delivered to its own chooser, is the consent. The compositor sends
+   `0d` for the chosen handler whether or not a window claiming it is
+   mapped, since root's start of a running unit changes nothing, and
+   answers the portal `chosen(name)` once root accepts the start or
+   joins one already in flight (`84`, `ff 01`), or `refused` when its
+   worker cannot take the request or root refuses it. The bar shows
+   the start as it shows a card's. Root's interface does not change;
+   the portal can ask for a chooser, never make the pick. The handler's
+   window is not raised: a running Firefox opens a tab where it is, as
+   a link does today.
+5. **The handoff.** Only then does the portal copy the document, under
+   the name captured in step 1, into the chosen handler's handoff
+   directory, refusing a copy that is no longer a regular file within
+   the limit or whose first bytes are not the head it read: that pins
+   the type the person saw, and a caller that changes it after the pick
+   has caused only a handler's start; the rest of the content is
+   hostile to every handler anyway, which parses it in its jail. It
+   calls the handler's bus intake once its authenticated name appears,
+   the name's appearance and the intake's answer together within 30
+   seconds of `chosen`: Firefox's `OpenURL` with a `file:` URL,
+   td-pdf-view's `Open` with the copy's directory and name inside its
+   own `Opened`, which it refuses to resolve anywhere else. A handler
+   that does not appear in time fails the request.
+6. **Bounds.** One chooser is shown at a time, and a request while one
+   is shown is refused, never queued; so is one from a caller whose
+   last chooser closed without a pick (cancelled, expired, withdrawn
+   or left behind) less than 10 seconds before. A chooser lives at
+   most 60 seconds, then closes as cancelled, and the portal withdraws
+   it (destroying it) when its caller closes the request or leaves;
+   the compositor cancels every chooser of a portal connection that
+   ends, and the portal opens one such connection per chooser. The
+   compositor keeps its own bounds, whatever the portal does: one
+   chooser, its 60 seconds, and a gap after one closes before the next
+   is shown, 2 seconds after a pick and doubling after each chooser in
+   a row that closed without one, to at most 60. The portal's open
+   requests stay bounded at 16, 4 a caller, links included, beside its
+   bound per bus connection before the caller is known. The person's
+   cancel is the Request's response 1; a refusal, an expiry or a
+   failed start is response 2.
+
+   Each phase has its own deadline, enforced on the portal's 10-second
+   owner audit: finding a running handler 20 seconds, as today; the
+   chooser 60; from `chosen` to the intake's answer 30. A request is
+   answered within their sum and the audit, 120 seconds.
+7. **No default.** Every start through a chooser is the person's pick;
+   the compositor keeps no preference to remember one by (§8.8).
+
+What each part amends, in its own landing:
+
+- **The compositor.** `td_portal_manager_v1` version 2: a
+  `choose_handler(new_id, names, caller, file)` request making a
+  choice object, whose destruction withdraws it, with the events
+  `chosen(name)`, `cancelled` and `refused`, cut over together with
+  the portal, which refuses a version-shifted registry; the chooser
+  overlay, its input and its bounds; td-compositor/DESIGN.md wherever
+  it changes: the manager's version and what it carries, its
+  conformance list, the overlays' precedence, the launcher card's
+  "with no mapped surface" `0d` and "the one way it starts a
+  program", which a pick now bypasses, and the private-listener
+  passage, which names uid 1000 where the code admits 991.
+- **td-authd.** Its `0d` passage (td-authd/DESIGN.md, the private
+  channel's requests) states the second way the compositor reaches
+  it: a pick on a chooser the portal asked for, as much the person's
+  click as a card's.
+- **The portal.** `OpenFile`'s handler set, checks before the
+  chooser, captured name, head check and chooser wait; `td.handler`'s
+  `pdf`; `applications/portals.md` (the `OpenURI` row, the service
+  bounds and who draws the dialog) and `unsafe/td-portal.md` if the
+  connection carries a descriptor.
+- **The caller.** td-open waits 30 seconds for an answer; it waits
+  120, step 6's sum, its usage and `--with` gain `pdf`, and td-mail
+  names `pdf` for an attachment it knows is one
+  (`applications/updates.md#opening-links-and-attachments`).
+- **Handoff directories.** td-authd's `prepare-portal-handoff`, which
+  admits Firefox alone, prepares td-pdf-view's `Opened` and its view
+  for the portal at startup as Firefox's is (td-authd/DESIGN.md's
+  portal handoff, `unsafe/td-authd.md`'s portal files), granted to the
+  viewer read-only; the 16 kept copies are counted across handlers. A
+  compromised portal now writes every handler's `Opened` and calls
+  every handler's intake, which `applications/privilege-separation.md`
+  states beside Firefox's view.
+- **The viewer as a td application.** `pdf`'s carried ledger row
+  (WORKLOADS.md); its package, unit and launcher card; its jail's
+  allowlist (`unsafe/td-jail.md`,
+  `applications/jail.md#per-application-allowlists`) and the boot check
+  of the application filter (`--probe-application-filter`); a bus
+  intake, `org.td.pdf.*` with `Open(directory, name)` accepted only
+  from the portal, as td-web takes links, and its grant in
+  `applications/bus.md`; started with no document, it waits for one;
+  `applications/architecture.md#the-launcher`; td-pdf-view/DESIGN.md
+  and §8.4, which say it reads a path or `-` and opens no other
+  document. It ships in every image, source-built, so a PDF's chooser
+  always has both rows.
+- **Resources.** Its jail's `memory-high` and `memory-max` cover §8.4's
+  memory at the portal's 64 MiB handoff limit.
 - **td-web.** td-web calls no portal and forbids `unsafe`, so it cannot
   pass a descriptor itself. Its route is through a file in its own
   private `/tmp`, as td-news writes its digest, opened through a td-open
   packaged with it, which sends a file it opened by path; no grant of
   the human's files is needed. That amends td-web/DESIGN.md ("calls no
-  portal") and its recipe.
-- **Amendments.** WORKLOADS.md's ledger (an account of the carried
-  block); `unsafe/td-jail.md`'s set of static-application allowlists and
-  `applications/jail.md#per-application-allowlists`;
-  `applications/portals.md`'s `OpenURI` and `OpenFile` handler set; and
-  the boot check of the application filter
-  (`--probe-application-filter`).
-- **Resources.** Its jail's `memory-high` and `memory-max` cover §8.4's
-  memory at the portal's 64 MiB handoff limit.
+  portal", §1, §3, §5 and §7) and its recipe.
 
 ### 8.6 The standard security handler
 
@@ -1234,7 +1385,11 @@ Each a reviewed commit that passes on its own:
 5. The host route (§8.5): built (the install beside the launched
    programs, td-ui's `viewer`, td-mail's attachments and td-web's
    `Ctrl+O`).
-6. The route on td, from its own design (§8.5).
+6. The route on td, the "open with" route (§8.5), in its own
+   increments: the compositor's chooser, the portal cut over to its
+   protocol; `OpenFile` through it, starting a closed Firefox;
+   td-pdf-view as a td application; and PDFs routed to it, with its
+   handoff directory.
 7. Find, selection and copy, with td-web's bounds on a find's scratch
    and a copy's size as the model.
 8. Then, in order: the standard security handler from revisions 5 and
@@ -1267,18 +1422,14 @@ the part they concern:
   standalone AES that crate keeps out on purpose: an exception there, as
   `bcrypt_pbkdf` has, or another home; a change to td-primitives also
   amends `builder/src/crypto_policy.rs`.
-- **Amendments on td.** Beyond §8.5's list: td-authd/DESIGN.md's portal
-  handoff, `unsafe/td-portal.md` and `unsafe/td-authd.md` if either
-  gains authority, `applications/architecture.md#the-launcher` and
-  `applications/updates.md#opening-links-and-attachments`, and
-  td-web/DESIGN.md §1, §3, §5 and §7.
-- **The portal's check.** The signature is read from the first bytes the
-  portal copies, not a separate read of the caller's descriptor, and
-  before anything kept is evicted or 64 MiB of something else copied.
-- **td-mail's opener.** It runs `$OPENER` with one argument and no
-  word-splitting, keeps `WAYLAND_SOCKET`, and shares its download
-  response with its command-line mode; naming a handler needs its opener
-  to change.
+- **The portal's check.** Settled (§8.5, "Open with"): the head read
+  to choose is compared with the copy's first bytes, and nothing kept
+  is evicted before the choice.
+- **td-mail's opener.** Settled: the caller names no handler; the
+  portal finds them by the document, and the person chooses.
+- **A remembered handler.** "Always use this for PDF documents" needs a
+  preference the compositor keeps across sessions, which it has none
+  of, and a place to clear it; until then each start is chosen.
 - **Shared resources.** Fonts and image XObjects shared across pages are
   decoded again per page unless the viewer's cache keys them by object
   number.
