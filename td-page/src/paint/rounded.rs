@@ -7,7 +7,7 @@
 //! rows that are alike is one fill.
 
 use super::{Painter, Rect};
-use td_ui::picture::Fitted;
+use td_pixels::{over_opaque, Fitted};
 
 /// Rows a pixel's coverage is sampled at: its share of each sampled row
 /// is exact, so a pixel is mixed in sixteenths across an edge's steep
@@ -74,32 +74,20 @@ impl Picture<'_> {
     /// blends it; the ground past its edges.
     fn over(&self, x: i64, y: i64, ground: u32) -> u32 {
         let factor = self.factor.max(1);
-        let at = |device: i64, origin: i64| usize::try_from(device - origin).ok();
-        let (Some(column), Some(row)) = (at(x, self.x), at(y, self.y)) else {
-            return ground;
+        let at = |device: i64, origin: i64| {
+            (device >= origin)
+                .then(|| device.abs_diff(origin) / factor as u64)
+                .and_then(|offset| usize::try_from(offset).ok())
         };
-        let (column, row) = (column / factor, row / factor);
-        if column >= self.fitted.width {
-            return ground;
-        }
-        let start = row
-            .checked_mul(self.fitted.width)
-            .and_then(|n| n.checked_add(column))
-            .and_then(|n| n.checked_mul(4));
-        let Some(&[blue, green, red, alpha]) = start
-            .and_then(|start| self.fitted.bgra.get(start..start + 4))
-            .and_then(|px| <&[u8; 4]>::try_from(px).ok())
+        let Some(top) = at(x, self.x)
+            .zip(at(y, self.y))
+            .and_then(|(column, row)| self.fitted.pixel(column, row))
         else {
             return ground;
         };
-        let keep = 255 - u32::from(alpha);
-        let mut out = 0u32;
-        for (top, shift) in [(red, 16u32), (green, 8), (blue, 0)] {
-            let under = (ground >> shift) & 255;
-            let channel = (u32::from(top) + (under * keep + 127) / 255).min(255);
-            out |= channel << shift;
-        }
-        out
+        let mut out = ground.to_le_bytes();
+        over_opaque(&mut out, &top);
+        u32::from_le_bytes(out) & 0xff_ffff
     }
 }
 
@@ -601,6 +589,25 @@ pub(super) fn paint(p: &mut Painter, shape: &Rounded<'_>, clip: Rect) {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scaled_picture_samples_are_clipped_before_blending() {
+        let fitted = Fitted {
+            width: 1,
+            height: 1,
+            bgra: vec![8, 16, 32, 128],
+        };
+        let picture = Picture {
+            fitted: &fitted,
+            x: i64::MIN,
+            y: 5,
+            factor: 2,
+        };
+        let ground = 0x204060;
+        assert_eq!(picture.over(i64::MIN + 1, 6, ground), 0x303038);
+        assert_eq!(picture.over(i64::MAX, 5, ground), ground);
+        assert_eq!(picture.over(i64::MIN, 4, ground), ground);
+    }
 
     #[test]
     fn radii_past_their_sides_are_scaled_together() {

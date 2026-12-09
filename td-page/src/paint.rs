@@ -5117,7 +5117,7 @@ mod tests {
         use crate::pipeline::tests::{again_of, made, relaid};
         use crate::pipeline::Rung;
         use td_alloc::{BudgetShared, BudgetVec};
-        use td_ui::picture::Fitted;
+        use td_pixels::Fitted;
         let root = Budget::new(512 << 20).unwrap();
         let made = made(markup, WANT, &root).unwrap();
         let node = made.tree.pictures()[0];

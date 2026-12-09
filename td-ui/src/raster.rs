@@ -637,7 +637,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
                 .iter_mut()
                 .zip(top.as_chunks::<4>().0)
             {
-                over(out, top);
+                td_pixels::over_opaque(out, top);
             }
         }
     }
@@ -690,7 +690,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
                     0 => {}
                     _ => {
                         for out in span.iter_mut() {
-                            over(out, top);
+                            td_pixels::over_opaque(out, top);
                         }
                     }
                 }
@@ -914,28 +914,6 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
                     pixel.copy_from_slice(paint);
                 }
             }
-        }
-    }
-}
-
-/// A premultiplied pixel over an opaque one: copied when it is opaque,
-/// nothing when it is clear, else each colour channel `top + out * (255 -
-/// alpha) / 255`, rounded.
-#[inline(always)]
-fn over(out: &mut [u8; 4], top: &[u8; 4]) {
-    match top[3] {
-        255 => *out = *top,
-        0 => {}
-        alpha => {
-            let keep = 255 - u16::from(alpha);
-            let mix =
-                |out: u8, top: u8| top.saturating_add(((u16::from(out) * keep + 127) / 255) as u8);
-            *out = [
-                mix(out[0], top[0]),
-                mix(out[1], top[1]),
-                mix(out[2], top[2]),
-                255,
-            ];
         }
     }
 }

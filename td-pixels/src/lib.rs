@@ -298,6 +298,28 @@ fn span(i: usize, out: usize, from: usize) -> impl Iterator<Item = (usize, u64)>
     })
 }
 
+/// A premultiplied pixel over an opaque one: copied when it is opaque,
+/// nothing when it is clear, else each colour channel `top + out * (255 -
+/// alpha) / 255`, rounded.
+#[inline(always)]
+pub fn over_opaque(out: &mut [u8; 4], top: &[u8; 4]) {
+    match top[3] {
+        255 => *out = *top,
+        0 => {}
+        alpha => {
+            let keep = 255 - u16::from(alpha);
+            let mix =
+                |out: u8, top: u8| top.saturating_add(((u16::from(out) * keep + 127) / 255) as u8);
+            *out = [
+                mix(out[0], top[0]),
+                mix(out[1], top[1]),
+                mix(out[2], top[2]),
+                255,
+            ];
+        }
+    }
+}
+
 /// A picture fitted to the size it is drawn at: premultiplied, in the
 /// raster's byte order (blue, green, red, alpha).
 #[derive(Debug, Eq, PartialEq)]
@@ -413,8 +435,8 @@ impl Fitted {
         if x >= self.width || y >= self.height {
             return None;
         }
-        let at = (y * self.width + x) * 4;
-        self.bgra.get(at..at + 4)?.first_chunk::<4>().copied()
+        let at = y.checked_mul(self.width)?.checked_add(x)?.checked_mul(4)?;
+        self.bgra.get(at..)?.first_chunk::<4>().copied()
     }
 }
 
@@ -423,6 +445,18 @@ impl Fitted {
 mod tests {
     use super::*;
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
+    #[test]
+    fn a_fitted_pixel_needs_a_representable_offset_and_four_bytes() {
+        let fitted = Fitted {
+            width: usize::MAX,
+            height: 2,
+            bgra: vec![1, 2, 3, 255, 4],
+        };
+        assert_eq!(fitted.pixel(0, 0), Some([1, 2, 3, 255]));
+        assert_eq!(fitted.pixel(1, 0), None);
+        assert_eq!(fitted.pixel(0, 1), None);
+    }
 
     /// A picture at its own size is its fit at that size, in place; an
     /// exact fit of that enlarges by overlap, a pixel within one pixel

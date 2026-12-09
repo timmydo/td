@@ -3946,8 +3946,10 @@ number links anew.
 
 The toolkit re-exports td-pixels as `picture` and its device-pixel
 rectangle as `raster::Rect`. Layout and drawing use the same half-open
-containment and intersection operations. Its storage and resampling
-use only core, td-std and td-alloc in production.
+containment and intersection operations. The raster and rounded page
+pictures composite fitted BGRA samples with `td_pixels::over_opaque`.
+Pixel storage, resampling and compositing use only core, td-std and
+td-alloc in production.
 
 A section may show a picture (`Message::picture`): a
 `picture::Picture`, eight-bit RGBA with straight alpha that its owner
