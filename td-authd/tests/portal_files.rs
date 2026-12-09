@@ -71,3 +71,41 @@ fn the_portal_downloads_view_needs_firefoxs_downloads_row() {
         assert!(!downloads_granted(&table(revoked)), "{revoked:?}");
     }
 }
+
+/// Firefox's handoff view is always prepared; td-pdf-view's only once the
+/// image declares `pdf`, and an undeclared name in the table never is.
+#[test]
+fn a_handoff_view_is_prepared_for_firefox_and_each_declared_handler() {
+    let views = |registry: &[&str]| {
+        let registry: Vec<String> = registry.iter().map(|name| name.to_string()).collect();
+        prepared(&registry)
+            .map(|(_, _, view)| *view)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(views(&[]), ["/var/td-portal-files/1000/Opened"]);
+    assert_eq!(
+        views(&["mail", "firefox"]),
+        ["/var/td-portal-files/1000/Opened"]
+    );
+    assert_eq!(
+        views(&["pdf"]),
+        [
+            "/var/td-portal-files/1000/Opened",
+            "/var/td-portal-files/1000/Opened-pdf"
+        ]
+    );
+}
+
+/// One handler's failure leaves the others still prepared or released,
+/// and the first failure is the answer.
+#[test]
+fn every_handoff_view_is_tried_and_the_first_failure_returned() {
+    let mut tried = Vec::new();
+    let result = each(HANDOFFS, |&(application, _, _)| {
+        tried.push(application);
+        Err(format!("{application} failed"))
+    });
+    assert_eq!(tried, ["firefox", "pdf"]);
+    assert_eq!(result.unwrap_err(), "firefox failed");
+    assert!(each(HANDOFFS, |_| Ok(())).is_ok());
+}

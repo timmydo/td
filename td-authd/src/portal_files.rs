@@ -1,6 +1,6 @@
 //! Root preparation of the portal's fixed read-only Downloads view, which
-//! follows Firefox's `Downloads` grant, and its writable view of Firefox's
-//! handoff directory.
+//! follows Firefox's `Downloads` grant, and its writable view of each file
+//! handler's handoff directory.
 
 use crate::mount_sys::ViewAccess;
 use crate::workload_accounts::Kind;
@@ -22,10 +22,18 @@ const VIEW: &str = "/var/td-portal-files/1000/Downloads";
 /// row for the human's `Downloads`.
 pub(crate) const FILE_CHOOSER_APPLICATION: &str = "firefox";
 const FILE_CHOOSER_DIRECTORY: &str = "Downloads";
-/// Where the portal writes the files OpenURI.OpenFile hands Firefox; the
-/// same directory is Firefox's read-only `~/Opened` grant.
+/// The directory in a handler's application home the portal writes the
+/// files OpenURI.OpenFile hands it into: its read-only `~/Opened` grant.
 const HANDOFF: &str = "Opened";
-const HANDOFF_VIEW: &str = "/var/td-portal-files/1000/Opened";
+/// The handler whose view is prepared whatever the image's registry says:
+/// Firefox, the one every image ships and the portal's default.
+const ALWAYS_HANDED: &str = "firefox";
+/// Each handler's application, its view's entry in the portal's session
+/// directory, and that view: Firefox's, and td-pdf-view's (`pdf`).
+const HANDOFFS: &[(&str, &str, &str)] = &[
+    ("firefox", "Opened", "/var/td-portal-files/1000/Opened"),
+    ("pdf", "Opened-pdf", "/var/td-portal-files/1000/Opened-pdf"),
+];
 const DEADLINE: Duration = Duration::from_secs(5);
 const PORTAL_LOCK: &str = "portal-1000-downloads";
 const MAX_MOUNTINFO: u64 = 1024 * 1024;
@@ -332,30 +340,77 @@ pub(crate) fn unmount(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn require_handoff_view(source: &File, parent: &File, options: &str) -> Result<(), String> {
+fn require_handoff_view(
+    source: &File,
+    parent: &File,
+    target: &str,
+    options: &str,
+) -> Result<(), String> {
     for required in ["rw", "nosuid", "nodev", "noexec"] {
         if !options.split(',').any(|option| option == required) {
             return Err(format!("handoff mount lacks {required}"));
         }
     }
     let source = source.metadata().map_err(|e| e.to_string())?;
-    let view = child(parent, HANDOFF, PORTAL, false)?;
+    let view = child(parent, target, PORTAL, false)?;
     let view = view.metadata().map_err(|e| e.to_string())?;
     if source.dev() != view.dev() || source.ino() != view.ino() {
-        return Err("handoff view no longer names Firefox's handoff directory".into());
+        return Err("handoff view no longer names its application's handoff directory".into());
     }
     Ok(())
 }
 
-/// Exposes Firefox's private `Opened` directory, created here at mode 0700
-/// under its application home, as the portal's writable view: filesystem
-/// Firefox UID/GID maps to portal 991, so what the portal writes is
-/// Firefox's on disk and no other identity can read it.
+/// Exposes each handler's private `Opened` directory, created here at mode
+/// 0700 under its application home, as the portal's writable view of it:
+/// filesystem the application's UID/GID maps to portal 991, so what the
+/// portal writes is the application's on disk and no other identity can
+/// read it. `ALWAYS_HANDED`'s is always prepared, even when the image's
+/// registry cannot be read; another handler's only once the registry
+/// declares its application (td-pdf/DESIGN.md §8.5). Each handler is tried
+/// whatever became of another's, and the first failure is returned.
 pub(crate) fn prepare_handoff(
     admission: &dyn crate::allocation::Reservations,
 ) -> Result<(), String> {
     launch::require_launch_startup()?;
-    let uid = application::admitted_uid(admission, "firefox")?;
+    let registry = crate::software::load_registry(admission);
+    let handlers = prepared(registry.as_deref().unwrap_or_default());
+    let views = each(handlers, |&(application, target, view)| {
+        let uid = application::admitted_uid(admission, application)?;
+        prepare_one(uid, target, view)
+    });
+    registry.and(views)
+}
+
+/// The handlers whose views are prepared, given the image's declared
+/// applications: `ALWAYS_HANDED`'s always, another's once it is declared.
+fn prepared(
+    registry: &[String],
+) -> impl Iterator<Item = &'static (&'static str, &'static str, &'static str)> + '_ {
+    HANDOFFS.iter().filter(move |(application, _, _)| {
+        *application == ALWAYS_HANDED || registry.iter().any(|name| name == application)
+    })
+}
+
+/// Runs `step` on every item, one failing leaving the rest still tried,
+/// and gives back the first failure.
+fn each<T>(
+    items: impl IntoIterator<Item = T>,
+    mut step: impl FnMut(T) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut first = Ok(());
+    for item in items {
+        let done = step(item);
+        if first.is_ok() {
+            first = done;
+        }
+    }
+    first
+}
+
+/// Prepares one handler's handoff: `Opened` under the application home of
+/// `uid`, published writable for the portal at `view`, the session
+/// directory's entry `target`.
+fn prepare_one(uid: u32, target: &str, view: &str) -> Result<(), String> {
     let root = directory(Path::new("/"), 0, true)?;
     let var = child(&root, "var", 0, true)?;
     let lib = child(&var, "lib", 0, true)?;
@@ -363,7 +418,7 @@ pub(crate) fn prepare_handoff(
     let applications = child(&td, "applications", 0, true)?;
     let home = child(&applications, &uid.to_string(), uid, true)?;
     if home.metadata().map_err(|e| e.to_string())?.mode() & 0o7777 != 0o700 {
-        return Err("Firefox's application home must have mode 0700".into());
+        return Err("an application home must have mode 0700".into());
     }
     match fs::DirBuilder::new()
         .mode(0o700)
@@ -395,31 +450,37 @@ pub(crate) fn prepare_handoff(
     }
     let source = child(&home, HANDOFF, uid, true)?;
     if source.metadata().map_err(|e| e.to_string())?.mode() & 0o7777 != 0o700 {
-        return Err("Firefox's handoff directory must have mode 0700".into());
+        return Err("a handoff directory must have mode 0700".into());
     }
     let grants = ensure_root_child(&var, "td-portal-files")?;
     let session = ensure_root_child(&grants, "1000")?;
-    if let Some(options) = mount_options_at(HANDOFF_VIEW)? {
-        return require_handoff_view(&source, &session, &options);
+    if let Some(options) = mount_options_at(view)? {
+        return require_handoff_view(&source, &session, target, &options);
     }
-    let target = ensure_root_child(&session, HANDOFF)?;
+    let destination = ensure_root_child(&session, target)?;
     let namespace = namespace_mapping(uid, PORTAL)?;
     let mount = mount_sys::clone_directory(source.as_fd()).map_err(|e| e.to_string())?;
     mount_sys::view_attributes(mount.as_fd(), namespace.as_fd(), ViewAccess::Writable)
         .map_err(|e| e.to_string())?;
-    mount_sys::publish(mount.as_fd(), target.as_fd()).map_err(|e| e.to_string())?;
-    let options = mount_options_at(HANDOFF_VIEW)?.ok_or("published handoff mount is missing")?;
-    require_handoff_view(&source, &session, &options)
+    mount_sys::publish(mount.as_fd(), destination.as_fd()).map_err(|e| e.to_string())?;
+    let options = mount_options_at(view)?.ok_or("published handoff mount is missing")?;
+    require_handoff_view(&source, &session, target, &options)
 }
 
-/// The supervisor calls this after all services stop and before unmounting /var.
+/// The supervisor calls this after all services stop and before unmounting
+/// /var: every handoff view prepared goes, each tried whatever became of
+/// another's.
 pub(crate) fn release_handoff() -> Result<(), String> {
     launch::require_launch_startup()?;
-    if mount_options_at(HANDOFF_VIEW)?.is_none() {
+    each(HANDOFFS, |&(_, _, view)| release_handoff_view(view))
+}
+
+fn release_handoff_view(view: &str) -> Result<(), String> {
+    if mount_options_at(view)?.is_none() {
         return Ok(());
     }
-    unmount(HANDOFF_VIEW)?;
-    if mount_options_at(HANDOFF_VIEW)?.is_some() {
+    unmount(view)?;
+    if mount_options_at(view)?.is_some() {
         return Err("handoff mount remains after unmount".into());
     }
     Ok(())

@@ -1306,14 +1306,14 @@ What each part amends, in its own landing:
   sum with a margin, and its usage and `--with` gain `pdf` (both
   built); td-mail names `pdf` for an attachment it knows is one
   (`applications/updates.md#opening-links-and-attachments`).
-- **Handoff directories.** td-authd's `prepare-portal-handoff`, which
-  admits Firefox alone, prepares td-pdf-view's `Opened` and its view
-  for the portal at startup as Firefox's is (td-authd/DESIGN.md's
-  portal handoff, `unsafe/td-authd.md`'s portal files), granted to the
-  viewer read-only; each view keeps its own newest 16 copies. A
-  compromised portal now writes every handler's `Opened` and calls
-  every handler's intake, which `applications/privilege-separation.md`
-  states beside Firefox's view.
+- **Handoff directories** (built). td-authd's `prepare-portal-handoff`,
+  once the image's registry declares `pdf`, prepares td-pdf-view's
+  `Opened` and its view for the portal at startup as Firefox's is
+  (td-authd/DESIGN.md's portal handoff, `unsafe/td-authd.md`'s portal
+  files), granted to the viewer read-only; each view keeps its own
+  newest 16 copies. A compromised portal now writes every handler's
+  `Opened` and calls every handler's intake, which
+  `applications/privilege-separation.md` states beside Firefox's view.
 - **The viewer as a td application.** `pdf`'s carried ledger row
   (WORKLOADS.md); its package, unit and launcher card; its jail's
   allowlist (`unsafe/td-jail.md`,
@@ -1405,7 +1405,7 @@ Each a reviewed commit that passes on its own:
    OpenURI); td-pdf-view as a td application (its intake built:
    td-pdf-view/DESIGN.md); and PDFs routed to it (built, the portal's
    side: applications/portals.md, OpenURI), with root's handoff
-   directory for it.
+   directory for it (built: td-authd/DESIGN.md, "Portal handoff").
 7. Find, selection and copy, with td-web's bounds on a find's scratch
    and a copy's size as the model.
 8. Then, in order: the standard security handler from revisions 5 and

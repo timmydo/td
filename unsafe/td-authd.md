@@ -315,9 +315,10 @@ that account's grant views, which root publishes at its launch from the
 root-only workload grant table, or for a workspace's account from the
 plans of its running instances, which root admitted by the same path
 validator (td-authd/DESIGN.md, "Workload grant table", "Workspace launch
-intake", "Workspace instances"). It may also map the Firefox UID/GID
-to portal UID/GID 991 for the portal's writable handoff view of
-Firefox's private `Opened` directory, the one use of the writable
+intake", "Workspace instances"). It may also map a handler's UID/GID,
+Firefox's or, once the image declares it, td-pdf-view's (`pdf`), to
+portal UID/GID 991 for the portal's writable handoff view of that
+application's private `Opened` directory, the only uses of the writable
 profile with a portal destination. Mapping, publication and release are
 root-only. The same instruction and
 adoption sites serve all four mount profiles.
@@ -333,7 +334,8 @@ path validator (for a workspace's account, or td-agent's own trees in
 their exact shapes, `validate_view`), opened below the human home
 without following links and on the home's own mount, and a destination
 only below `/var/lib/td/grant-views/UID`, a root-owned tree outside
-every workload-writable home; the handoff consumer selects only
-Firefox's `Opened` directory and the fixed portal destination. No
+every workload-writable home; the handoff consumer selects only a
+fixed handler table's `Opened` directories and their fixed portal
+destinations. No
 consumer provides a general mount operation or accepts a path from an
 application.

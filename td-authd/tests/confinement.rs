@@ -1620,16 +1620,27 @@ fn the_production_source_and_raw_boundary_are_closed() {
     let files = include_str!("../src/portal_files.rs");
     assert_eq!(
         fingerprint(files),
-        0xdcdecf671d0483fd,
+        0xd348483552d79807,
         "root portal grant controller changed"
     );
     assert_eq!(files.matches("Command::new(\"/bin/td-authd\")").count(), 1);
-    // One unmount, the fixed applet, for the portal's two fixed views, the
-    // Downloads view and the Firefox handoff view, and the grant views.
+    // One unmount, the fixed applet, for the portal's fixed views, the
+    // Downloads view and the handlers' handoff views, and the grant views.
     assert_eq!(files.matches("Command::new(\"/bin/umount\")").count(), 1);
     assert_eq!(files.matches(".arg(path)").count(), 1);
     assert!(files.contains("grant_views::unmount_all(VIEW)"));
-    assert!(files.contains("unmount(HANDOFF_VIEW)?"));
+    assert!(files.contains("unmount(view)?"));
+    // The handlers' handoff views are a fixed table: Firefox's, always,
+    // and td-pdf-view's once the image declares it; no other.
+    assert!(files.contains(
+        "const HANDOFFS: &[(&str, &str, &str)] = &[\n    (\"firefox\", \"Opened\", \"/var/td-portal-files/1000/Opened\"),\n    (\"pdf\", \"Opened-pdf\", \"/var/td-portal-files/1000/Opened-pdf\"),\n];"
+    ));
+    assert!(files.contains(
+        "*application == ALWAYS_HANDED || registry.iter().any(|name| name == application)"
+    ));
+    assert!(files.contains("const ALWAYS_HANDED: &str = \"firefox\";"));
+    assert!(files.contains("let handlers = prepared(registry.as_deref().unwrap_or_default());"));
+    assert!(files.contains("each(HANDOFFS, |&(_, _, view)| release_handoff_view(view))"));
     assert_eq!(files.matches(".spawn(").count(), 1);
     assert_eq!(
         files.matches("launch::require_launch_startup()?").count(),
@@ -1637,15 +1648,15 @@ fn the_production_source_and_raw_boundary_are_closed() {
     );
     assert_eq!(files.matches("mount_sys::new_user_namespace(").count(), 1);
     assert_eq!(files.matches("mount_sys::clone_directory(").count(), 2);
-    // The Downloads view is read-only; only the handoff view is writable,
-    // and only Firefox's UID maps to it.
+    // The Downloads view is read-only; only the handoff views are writable,
+    // and only their applications' UIDs map to them.
     assert_eq!(files.matches("mount_sys::view_attributes(").count(), 2);
     assert_eq!(files.matches("ViewAccess::ReadOnly)").count(), 1);
     assert_eq!(files.matches("ViewAccess::Writable)").count(), 1);
     assert_eq!(files.matches("namespace_mapping(uid, PORTAL)").count(), 1);
     assert_eq!(
         files
-            .matches("admitted_uid(admission, \"firefox\")")
+            .matches("admitted_uid(admission, application)")
             .count(),
         1
     );

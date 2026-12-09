@@ -151,7 +151,12 @@ mod tests {
         assert_eq!(TD_JAIL_FIXTURE_DOWNLOAD_TARGET, "/home/td/Downloads");
         let authd = include_str!("../../../td-authd/src/portal_files.rs");
         assert!(authd.contains("const HANDOFF: &str = \"Opened\";"));
-        assert!(authd.contains("const HANDOFF_VIEW: &str = \"/var/td-portal-files/1000/Opened\";"));
+        assert!(authd.contains(r#"("firefox", "Opened", "/var/td-portal-files/1000/Opened"),"#));
+        // The PDF viewer's view: root's row and the portal's path agree.
+        assert!(
+            handoff.contains("const PDF_HOST: &str = \"/var/td-portal-files/1000/Opened-pdf\";")
+        );
+        assert!(authd.contains(r#"("pdf", "Opened-pdf", "/var/td-portal-files/1000/Opened-pdf"),"#));
         let firefox = include_str!("firefox.rs");
         assert!(
             firefox.contains("with_filesystem(\"~/Opened\", FilesystemAccess::ReadOnly, false)")

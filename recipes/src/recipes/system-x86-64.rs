@@ -2351,9 +2351,10 @@ fn build_desktop_td_svc_conf() -> String {
          requires=td-firstboot\n\
          timeout=30\n\
          \n\
-         # Root maps Firefox's private handoff directory writable for the\n\
-         # portal, which copies OpenURI.OpenFile's files there for Firefox to\n\
-         # read through its read-only ~/Opened grant.\n\
+         # Root maps each file handler's private handoff directory, Firefox's\n\
+         # and, once the image declares it, the PDF viewer's, writable for the\n\
+         # portal, which copies OpenURI.OpenFile's files there for the handler\n\
+         # to read through its read-only ~/Opened grant.\n\
          [firefox-handoff]\n\
          type=oneshot\n\
          exec=/bin/td-authd prepare-portal-handoff\n\
@@ -9504,9 +9505,7 @@ mod tests {
             Some("td-firstboot")
         );
         // Firefox's handoff view: the portal writes, Firefox reads ~/Opened.
-        assert!(
-            grants.contains(r#"const HANDOFF_VIEW: &str = "/var/td-portal-files/1000/Opened";"#)
-        );
+        assert!(grants.contains(r#"("firefox", "Opened", "/var/td-portal-files/1000/Opened"),"#));
         assert_eq!(
             unit_key("firefox-handoff", "exec").as_deref(),
             Some("/bin/td-authd prepare-portal-handoff")

@@ -106,36 +106,47 @@ another path. This uses no new raw syscall surface.
 ## Portal handoff
 
 The root-only `prepare-portal-handoff` startup operation gives the portal
-one writable directory that Firefox, and only Firefox, reads: the files
-OpenURI.OpenFile copies for Firefox to open (`applications/portals.md`). The
-directory is `Opened` in Firefox's private application home
-`/var/lib/td/applications/UID`, with UID the active, ledger-admitted
-Firefox assignment. Preparation creates it at mode 0700 owned by that UID
-when absent, and otherwise requires exactly that ownership and mode. A
-detached, nonrecursive idmapped clone maps filesystem Firefox UID/GID to
-portal UID/GID 991 with nosuid, nodev and noexec, and is published at the
-root-owned `/var/td-portal-files/1000/Opened`. The portal therefore sees its
-own private directory and every file it creates is Firefox's on disk;
-Firefox's read-only `~/Opened` grant resolves to the same directory at
+one writable directory for each handler OpenURI.OpenFile copies a file
+for, which that handler, and only it, reads (`applications/portals.md`,
+td-pdf/DESIGN.md §8.5, "Open with"). The handlers are a fixed table:
+Firefox, whose view is always prepared, at
+`/var/td-portal-files/1000/Opened`; and td-pdf-view (`pdf`), at
+`/var/td-portal-files/1000/Opened-pdf`, prepared only once the image's
+application registry (`/etc/td-applications.tsv`) declares it, so an
+image without it prepares Firefox's alone. Each directory is `Opened` in
+its application's private home `/var/lib/td/applications/UID`, with UID
+the active, ledger-admitted assignment. Preparation creates it at mode
+0700 owned by that UID when absent, and otherwise requires exactly that
+ownership and mode. A detached, nonrecursive idmapped clone maps
+filesystem application UID/GID to portal UID/GID 991 with nosuid, nodev
+and noexec, and is published at the handler's root-owned view. The
+portal therefore sees a private directory per handler and every file it
+creates there is that application's on disk; the application's
+read-only `~/Opened` grant resolves to the same directory at
 `/home/td/Opened`. The human UID and the other applications have no
-mapping and no grant, and the application home's mode 0700 keeps them out
-of the source.
+mapping and no grant, and the application home's mode 0700 keeps them
+out of the source. A compromised portal reaches every handler's
+`Opened`, as it reaches Firefox's (applications/privilege-separation.md).
 
 Every component is opened through a retained parent without following
 links, as above. Repeated preparation accepts only the same directory at
 the fixed view with rw, nosuid, nodev and noexec. It uses the existing
-namespace helper with the one-entry map Firefox UID to 991, the existing
-application mount attributes and the existing publication; no syscall,
-flag value or caller-selected path is added. Firefox and the portal order
-after this unit without requiring it: an unavailable view refuses OpenFile
-alone, and the browser still starts. Only a missing or Firefox-unreadable
-directory stops it, since the jail refuses a read-only grant without create
-whose source it cannot use. An interrupted creation leaves a root-owned
-directory, which the next preparation completes when it is still empty and
-private, as application filesystem grants do; a non-empty or wider
-root-owned remnant is refused and needs removing by hand. The
-fixed root-only `release-portal-handoff` operation runs at shutdown beside
-`release-portal-files`, with the same fixed-path unmount and checks.
+namespace helper with the one-entry map of the application's UID to 991,
+the existing application mount attributes and the existing publication;
+no syscall, flag value or caller-selected path is added. Each handler is
+tried whatever became of another's, and the first failure is the
+unit's. Firefox and the portal order after this unit without requiring
+it, as td-pdf-view's unit will once it is packaged: an unavailable
+view refuses the copies for that handler alone (the portal offers a PDF
+to Firefox alone without td-pdf-view's), and the handler still starts.
+Only a missing or unreadable directory stops a handler, since the jail
+refuses a read-only grant without create whose source it cannot use. An
+interrupted creation leaves a root-owned directory, which the next
+preparation completes when it is still empty and private, as application
+filesystem grants do; a non-empty or wider root-owned remnant is refused
+and needs removing by hand. The fixed root-only `release-portal-handoff`
+operation runs at shutdown beside `release-portal-files`, trying to unmount
+every view prepared with the same fixed-path unmount and checks.
 
 ## Private channel
 

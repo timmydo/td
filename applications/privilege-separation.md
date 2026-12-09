@@ -94,13 +94,17 @@ manifest lists, verifies their exact source mount identity, which it
 derives from the mount covering the human's home and the directory's
 path below it, and rejects nested mounts outside that listed source or
 aliases to protected state. The portal retains its separate read-only
-mapped Downloads view. It also has one writable view,
-`/var/td-portal-files/1000/Opened`, of Firefox's private mode-0700
-`Opened` directory under Firefox's application home, mapping Firefox's
-UID/GID to the portal's: what the portal writes there is Firefox's on
-disk, which Firefox reads through its read-only `~/Opened` grant at
-`/home/td/Opened`, and no human or other application identity can read
-it (td-authd/DESIGN.md, "Portal handoff"). Grant preparation and jail
+mapped Downloads view. It also has one writable view per file handler:
+`/var/td-portal-files/1000/Opened` of Firefox's private mode-0700
+`Opened` directory under Firefox's application home, and, once the
+image declares td-pdf-view (`pdf`), `/var/td-portal-files/1000/Opened-pdf`
+of its own, each mapping its application's UID/GID to the portal's:
+what the portal writes there is that application's on disk, which it
+reads through its read-only `~/Opened` grant at `/home/td/Opened`, and
+no human or other application identity can read it (td-authd/DESIGN.md,
+"Portal handoff"). A compromised portal can therefore write each
+handler's `Opened` and call each handler's intake, as it can Firefox's.
+Grant preparation and jail
 admission resolve the primary UID 1000 through the same bounded,
 root-owned account database reader, deriving `/var/home/NAME` from its
 validated name and canonical home. This lookup changes no application
