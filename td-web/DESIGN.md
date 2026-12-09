@@ -810,7 +810,9 @@ its launcher card, as every service-account application is (it has no
 A program may ask for td-web link by link: `td-open --with web LINK`
 sets the OpenURI request's `td.handler` option to `web`, and the portal
 hands the link to td-web rather than Firefox (`applications/portals.md`,
-OpenURI). td-web's side is its link intake (`links.rs`), on only when
+OpenURI). td-web's side is its link intake (`links.rs`), which runs over
+the portal intake td-busd's source keeps for applications (`portal_intake.rs`,
+mounted by path; td-busd itself does not compile it), on only when
 `WEB_LINKS_FROM=portal`, which the `web` application's manifest sets, so
 td-web run on a host takes nothing from that host's bus. The intake
 connects to the session bus on a thread of its own and takes

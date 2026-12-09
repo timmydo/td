@@ -1,27 +1,22 @@
 //! Links other programs open in td-web (DESIGN.md §7): with `WEB_LINKS_FROM`
 //! set to `portal`, as td's `web` application sets it, td-web holds a name
 //! under its `org.td.web.*` grant on the session bus and takes
-//! `OpenURL(s)` at `/org/td/web` from the desktop portal alone: each call's
-//! sender must be the bus's present owner of
-//! `org.freedesktop.portal.Desktop`, which the broker reserves to
+//! `OpenURL(s)` at `/org/td/web` from the desktop portal alone, through the
+//! portal intake td-busd's source keeps for an application's intake
+//! (`portal_intake.rs`): each call's sender must be the bus's present owner
+//! of `org.freedesktop.portal.Desktop`, which the broker reserves to
 //! td-portal. The portal chooses td-web per request and authenticates it
-//! by its broker credentials before calling (applications/portals.md, OpenURI);
-//! this side refuses every other caller, the login user's own unjailed
-//! processes included. A link taken goes to the window, which opens it as
-//! a typed address, its cookies sent as another site's link sends them.
-//! No descriptor is taken, no signal sent, nothing else served.
+//! by its broker credentials before calling (applications/portals.md,
+//! OpenURI); this side refuses every other caller, the login user's own
+//! unjailed processes included. A link taken goes to the window, which
+//! opens it as a typed address, its cookies sent as another site's link
+//! sends them.
 
-use crate::bus_client;
-use crate::message::{self, Builder, Message, MessageType};
-use crate::wire::{Endian, Value};
+use crate::message::Message;
+use crate::portal_intake::{self, Refusal, Serves, Spec, INVALID_ARGS, UNKNOWN_METHOD};
+use crate::wire::Value;
 use std::ffi::OsStr;
-use std::fmt;
-use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixStream;
-use std::path::Path;
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::Receiver;
 
 /// The setting that turns the intake on, and its one value.
 pub const SETTING: &str = "WEB_LINKS_FROM";
@@ -32,35 +27,26 @@ pub const NAME_BASE: &str = "org.td.web";
 pub const PATH: &str = "/org/td/web";
 pub const INTERFACE: &str = "org.td.web";
 pub const MEMBER: &str = "OpenURL";
-const PORTAL: &str = "org.freedesktop.portal.Desktop";
-const BUS: &str = "org.freedesktop.DBus";
-const BUS_PATH: &str = "/org/freedesktop/DBus";
-const DO_NOT_QUEUE: u32 = 4;
-const PRIMARY_OWNER: u32 = 1;
-const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
-const INVALID_ARGS: &str = "org.freedesktop.DBus.Error.InvalidArgs";
-const ACCESS_DENIED: &str = "org.freedesktop.DBus.Error.AccessDenied";
-const LIMITS: &str = "org.freedesktop.DBus.Error.LimitsExceeded";
-const FAILED: &str = "org.freedesktop.DBus.Error.Failed";
 /// The portal's own link bound (td-portal/src/open_uri.rs).
 const MAX_URL_BYTES: usize = 8192;
-/// The largest frame read whole; a larger one, which no portal call is,
-/// is read past and dropped.
-const MAX_FRAME: usize = 64 * 1024;
-const MAX_AUTH_LINE: usize = 512;
-/// Frames read while waiting on one of td-web's own calls.
-const MAX_UNRELATED: usize = 64;
-/// How long each of td-web's own bus exchanges may take, all its frames.
-const EXCHANGE: Duration = Duration::from_secs(5);
-/// Links waiting for the window, and calls waiting while td-web asks the
-/// bus something: one more of either is refused as busy.
-const WAITING: usize = 4;
-/// Why the intake stopped, said once on stderr: a fixed text, so a
-/// failure allocates nothing to say it.
-type Error = &'static str;
-const UNDECODED: Error = "a bus frame did not decode";
-const UNENCODED: Error = "a bus message could not be encoded";
-const LATE: Error = "the session bus did not answer in time";
+
+static SPEC: Spec = Spec {
+    program: "td-web",
+    intake: "links",
+    thread: "td-web-links",
+    connect: "td-web-links-connect",
+    name_base: NAME_BASE,
+    not_portal: "td-web takes links from the desktop portal alone",
+    portal_unknown: "td-web could not ask the bus who the portal is: ask again",
+    busy: "td-web is busy: ask again",
+    full: "td-web has links waiting: ask again",
+    closed: "td-web's window has closed",
+};
+
+static SERVES: Serves<String> = Serves {
+    check: asked,
+    take: taken,
+};
 
 /// Starts taking links when `setting` asks for it and `address` names a
 /// unix-path bus: the window's end of the links taken, else none. A bus
@@ -74,158 +60,32 @@ pub fn start(
     if setting != Some(OsStr::new(FROM_PORTAL)) {
         return None;
     }
-    let Some(path) = address.and_then(bus_client::unix_path) else {
-        eprintln!("td-web: links: no unix-path session bus");
-        return None;
-    };
-    let Ok(path) = td_alloc::string_in(&admission, path) else {
-        eprintln!("td-web: links: no memory for the bus path");
-        return None;
-    };
-    let Ok(name) = td_alloc::string_in(&admission, "td-web-links") else {
-        eprintln!("td-web: links: no memory for the worker name");
-        return None;
-    };
-    let (links, window) = mpsc::sync_channel(WAITING);
-    let spawned = std::thread::Builder::new().name(name).spawn(move || {
-        if let Err(why) = serve(admission, Path::new(&path), std::process::id(), &links) {
-            eprintln!("td-web: links: {why}");
-        }
-    });
-    match spawned {
-        Ok(_) => Some(window),
-        Err(why) => {
-            eprintln!("td-web: links: {why}");
-            None
-        }
-    }
-}
-
-/// Connects and serves until the bus or the window goes.
-fn serve(
-    admission: td_alloc::Alloc,
-    path: &Path,
-    pid: u32,
-    links: &SyncSender<String>,
-) -> Result<(), Error> {
-    let stream = bus_client::connect_within(path, EXCHANGE, "td-web-links-connect")
-        .map_err(|_| "the session bus could not be reached")?;
-    let uid = std::fs::metadata("/proc/self")
-        .map_err(|_| "td-web's own uid could not be read")?
-        .uid();
-    run(admission, stream, uid, pid, links)
-}
-
-/// Authenticates as `uid`, takes a name and answers calls until the bus
-/// or the window goes.
-fn run(
-    admission: td_alloc::Alloc,
-    stream: UnixStream,
-    uid: u32,
-    pid: u32,
-    links: &SyncSender<String>,
-) -> Result<(), Error> {
-    let mut bus = Bus {
-        admission,
-        stream,
-        serial: 0,
-        waiting: [const { None }; WAITING],
-    };
-    let unique = bus.open(uid)?;
-    // The pid first, then the connection's unique name, which the bus
-    // never gives twice: a same-uid process holding one name does not keep
-    // td-web from the other, though one holding both, foreseen, would.
-    let by_pid = td_alloc::format_in(&bus.admission, format_args!("{NAME_BASE}.p{pid}"))
-        .map_err(|_| "no memory for the bus name")?;
-    let by_unique = td_alloc::format_in(
-        &bus.admission,
-        format_args!("{NAME_BASE}.u{}", Suffix(&unique)),
-    )
-    .map_err(|_| "no memory for the bus name")?;
-    if !bus.take(&by_pid)? && !bus.take(&by_unique)? {
-        return Err("the bus gave td-web none of its names");
-    }
-    loop {
-        let frame = if let Some(frame) = bus.waiting.first_mut().and_then(Option::take) {
-            bus.waiting.rotate_left(1);
-            frame
-        } else {
-            match bus.frame(None)? {
-                Frame::Whole(frame) => frame,
-                Frame::Dropped | Frame::Late => continue,
-            }
-        };
-        let (call, _) = message::decode(&frame, 0).map_err(|_| UNDECODED)?;
-        if call.kind == MessageType::MethodCall && !bus.answer(&call, links)? {
-            return Ok(());
-        }
-    }
-}
-
-/// A unique name as a bus name's last element: `:1.23` as `1_23`.
-struct Suffix<'a>(&'a str);
-
-impl fmt::Display for Suffix<'_> {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for c in self.0.chars() {
-            match c {
-                ':' => {}
-                '.' => out.write_str("_")?,
-                c if c.is_ascii_alphanumeric() || c == '_' => {
-                    fmt::Write::write_char(out, c)?;
-                }
-                _ => out.write_str("_")?,
-            }
-        }
-        Ok(())
-    }
-}
-
-/// td-web's connection to the session bus, and the calls to td-web that
-/// arrived while it asked the bus something.
-struct Bus {
-    admission: td_alloc::Alloc,
-    stream: UnixStream,
-    serial: u32,
-    waiting: [Option<Vec<u8>>; WAITING],
-}
-
-/// The bus's answer to one of td-web's calls: its return, a refusal, or
-/// none in time, among too much other traffic or past the deadline, the
-/// stream still between frames.
-enum Answer {
-    Returned(Vec<u8>),
-    Refused,
-    Unanswered,
-}
-
-/// A frame read: whole, read past as too large, or not begun by the
-/// deadline, the stream still between frames.
-enum Frame {
-    Whole(Vec<u8>),
-    Dropped,
-    Late,
-}
-
-/// What an `OpenURL` call asks, or the error it is answered with.
-enum Asked<'a> {
-    Link(&'a str),
-    Refused(&'static str, &'static str),
+    portal_intake::start(admission, address, &SPEC, &SERVES)
 }
 
 /// What a call to td-web asks: `OpenURL` with one `http` or `https` link
 /// as the portal admits it; any other member of td-web's is unknown.
-fn asked<'a>(call: &Message<'a>) -> Asked<'a> {
+fn asked(call: &Message<'_>) -> Result<(), Refusal> {
     let fields = &call.fields;
     if fields.path != Some(PATH)
         || fields.interface != Some(INTERFACE)
         || fields.member != Some(MEMBER)
     {
-        return Asked::Refused(UNKNOWN_METHOD, "td-web serves OpenURL alone");
+        return Err((UNKNOWN_METHOD, "td-web serves OpenURL alone"));
     }
     match (fields.signature, call.args()) {
-        (Some("s"), [Value::Str(url)]) if link(url) => Asked::Link(url),
-        _ => Asked::Refused(INVALID_ARGS, "OpenURL takes one http or https link"),
+        (Some("s"), [Value::Str(url)]) if link(url) => Ok(()),
+        _ => Err((INVALID_ARGS, "OpenURL takes one http or https link")),
+    }
+}
+
+/// The link of a call `asked` admitted, for the window.
+fn taken(admission: &td_alloc::Alloc, call: &Message<'_>) -> Result<String, portal_intake::Error> {
+    match call.args() {
+        [Value::Str(url)] => {
+            td_alloc::string_in(admission, url).map_err(|_| "no memory for a link")
+        }
+        _ => Err("an admitted call lost its link"),
     }
 }
 
@@ -240,294 +100,31 @@ fn link(url: &str) -> bool {
         && scheme.is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
 }
 
-impl Bus {
-    /// Sets the stream's timeouts: `deadline`'s remainder, or none to wait
-    /// for the next call; a write is bounded either way.
-    fn within(&mut self, deadline: Option<Instant>) -> Result<(), Error> {
-        let left = match deadline {
-            Some(deadline) => Some(
-                deadline
-                    .checked_duration_since(Instant::now())
-                    .filter(|left| !left.is_zero())
-                    .ok_or(LATE)?,
-            ),
-            None => None,
-        };
-        self.stream
-            .set_read_timeout(left)
-            .and_then(|()| self.stream.set_write_timeout(left.or(Some(EXCHANGE))))
-            .map_err(|_| "the bus connection's timeouts could not be set")
-    }
-
-    fn write(&mut self, mut bytes: &[u8]) -> Result<(), Error> {
-        while !bytes.is_empty() {
-            match self.stream.write(bytes) {
-                Ok(0) => return Err("the session bus closed"),
-                Ok(written) => bytes = bytes.get(written..).unwrap_or_default(),
-                Err(why) if why.kind() == ErrorKind::Interrupted => {}
-                Err(_) => return Err("writing to the session bus failed"),
-            }
-        }
-        Ok(())
-    }
-
-    fn read(&mut self, mut bytes: &mut [u8]) -> Result<(), Error> {
-        while !bytes.is_empty() {
-            match self.stream.read(bytes) {
-                Ok(0) => return Err("the session bus closed"),
-                Ok(read) => bytes = bytes.get_mut(read..).unwrap_or_default(),
-                Err(why) if why.kind() == ErrorKind::Interrupted => {}
-                Err(_) => return Err("reading from the session bus failed"),
-            }
-        }
-        Ok(())
-    }
-
-    /// One line of the authentication exchange, without its line end.
-    fn line(&mut self) -> Result<[u8; MAX_AUTH_LINE], Error> {
-        let mut line = [0u8; MAX_AUTH_LINE];
-        for at in 0..MAX_AUTH_LINE {
-            let mut byte = [0u8; 1];
-            self.read(&mut byte)?;
-            if byte == *b"\n" {
-                return Ok(line);
-            }
-            if let Some(slot) = line.get_mut(at) {
-                *slot = byte[0];
-            }
-        }
-        Err("an oversized bus authentication line")
-    }
-
-    /// Authenticates as `uid`, taking no descriptors, and says hello: the
-    /// unique name the bus gave td-web.
-    fn open(&mut self, uid: u32) -> Result<String, Error> {
-        self.within(Some(deadline()?))?;
-        self.write(bus_client::auth_line(uid).as_bytes())?;
-        if !self.line()?.starts_with(b"OK ") {
-            return Err("the session bus refused authentication");
-        }
-        self.write(b"BEGIN\r\n")?;
-        let call =
-            Builder::method_call(Endian::Little, BUS_PATH, Some(BUS), "Hello").destination(BUS);
-        let Answer::Returned(reply) = self.call(call)? else {
-            return Err("the session bus did not say hello to td-web");
-        };
-        let (reply, _) = message::decode(&reply, 0).map_err(|_| UNDECODED)?;
-        match reply.args() {
-            [Value::Str(unique)] if crate::name::valid_unique_name(unique) => {
-                td_alloc::string_in(&self.admission, unique)
-                    .map_err(|_| "no memory for the unique name")
-            }
-            _ => Err("the session bus gave td-web no unique name"),
-        }
-    }
-
-    /// Asks for `name`, td-web's alone: whether the bus gave it.
-    fn take(&mut self, name: &str) -> Result<bool, Error> {
-        let call = Builder::method_call(Endian::Little, BUS_PATH, Some(BUS), "RequestName")
-            .destination(BUS)
-            .body("su", |writer| {
-                writer.string(name)?;
-                writer.uint32(DO_NOT_QUEUE);
-                Ok(())
-            })
-            .map_err(|_| UNENCODED)?;
-        let Answer::Returned(reply) = self.call(call)? else {
-            return Ok(false);
-        };
-        let (reply, _) = message::decode(&reply, 0).map_err(|_| UNDECODED)?;
-        Ok(matches!(reply.args(), [value] if value.as_u32() == Some(PRIMARY_OWNER)))
-    }
-
-    /// Whether `sender`, a unique name, owns `name` now: no owner, which
-    /// the bus answers with an error, is no; none when the bus's answer
-    /// did not come in time.
-    fn owns(&mut self, sender: &str, name: &str) -> Result<Option<bool>, Error> {
-        let call = Builder::method_call(Endian::Little, BUS_PATH, Some(BUS), "GetNameOwner")
-            .destination(BUS)
-            .body("s", |writer| writer.string(name))
-            .map_err(|_| UNENCODED)?;
-        let reply = match self.call(call)? {
-            Answer::Returned(reply) => reply,
-            Answer::Refused => return Ok(Some(false)),
-            Answer::Unanswered => return Ok(None),
-        };
-        let (reply, _) = message::decode(&reply, 0).map_err(|_| UNDECODED)?;
-        Ok(Some(
-            matches!(reply.args(), [Value::Str(owner)] if *owner == sender)
-                && crate::name::valid_unique_name(sender),
-        ))
-    }
-
-    /// The next frame, read by `deadline` or waited for. One larger than
-    /// `MAX_FRAME` is read past and dropped; one not begun by the deadline
-    /// is late, and the stream is still between frames. A deadline passing
-    /// inside a frame is fatal.
-    fn frame(&mut self, deadline: Option<Instant>) -> Result<Frame, Error> {
-        match self.within(deadline) {
-            Err(LATE) => return Ok(Frame::Late),
-            other => other?,
-        }
-        let mut head = [0u8; message::HEADER_LEN];
-        let first = loop {
-            match self.stream.read(&mut head) {
-                Ok(0) => return Err("the session bus closed"),
-                Ok(read) => break read,
-                Err(why) if why.kind() == ErrorKind::Interrupted => {}
-                Err(why) if matches!(why.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    return Ok(Frame::Late);
-                }
-                Err(_) => return Err("reading from the session bus failed"),
-            }
-        };
-        self.read(head.get_mut(first..).unwrap_or_default())?;
-        let total = message::frame_len(&head)
-            .map_err(|_| UNDECODED)?
-            .ok_or("a short bus header")?;
-        let rest = total
-            .checked_sub(message::HEADER_LEN)
-            .ok_or("an invalid bus frame length")?;
-        if total > MAX_FRAME {
-            let mut left = rest;
-            let mut scratch = [0u8; 4096];
-            while left > 0 {
-                let part = left.min(scratch.len());
-                self.read(scratch.get_mut(..part).unwrap_or_default())?;
-                left -= part;
-            }
-            return Ok(Frame::Dropped);
-        }
-        let mut bytes = td_alloc::filled_vec(&self.admission, total, 0u8)
-            .map_err(|_| "no memory for a bus frame")?;
-        if let Some(start) = bytes.get_mut(..message::HEADER_LEN) {
-            start.copy_from_slice(&head);
-        }
-        self.read(bytes.get_mut(message::HEADER_LEN..).unwrap_or_default())?;
-        Ok(Frame::Whole(bytes))
-    }
-
-    /// Sends a call to the bus and returns its answer, every frame read by
-    /// one deadline. A call to td-web that arrives meanwhile waits to be
-    /// answered after, up to `WAITING` of them; one more is refused as
-    /// busy. Anything else, a reply the bus did not send among it, is
-    /// passed over. Past the deadline, or `MAX_UNRELATED` frames, the call
-    /// is unanswered; its late answer, should it come, is passed over as
-    /// any reply is.
-    fn call(&mut self, call: Builder<'_>) -> Result<Answer, Error> {
-        self.serial = self.serial.checked_add(1).ok_or("bus serials ran out")?;
-        let serial = self.serial;
-        let deadline = deadline()?;
-        self.within(Some(deadline))?;
-        let frame = call.serial(serial).encode().map_err(|_| UNENCODED)?;
-        self.write(&frame)?;
-        for _ in 0..MAX_UNRELATED {
-            let frame = match self.frame(Some(deadline))? {
-                Frame::Whole(frame) => frame,
-                Frame::Dropped => continue,
-                Frame::Late => return Ok(Answer::Unanswered),
-            };
-            let (reply, _) = message::decode(&frame, 0).map_err(|_| UNDECODED)?;
-            if reply.kind == MessageType::MethodCall {
-                if let Some(slot) = self.waiting.iter_mut().find(|slot| slot.is_none()) {
-                    *slot = Some(frame);
-                } else {
-                    self.refuse(&reply, LIMITS, "td-web is busy: ask again")?;
-                }
-                continue;
-            }
-            if reply.fields.reply_serial != Some(serial) || reply.fields.sender != Some(BUS) {
-                continue;
-            }
-            return match reply.kind {
-                MessageType::MethodReturn => Ok(Answer::Returned(frame)),
-                MessageType::Error => Ok(Answer::Refused),
-                _ => Err("the bus answered td-web's call with neither"),
-            };
-        }
-        Ok(Answer::Unanswered)
-    }
-
-    /// Answers a call to td-web: whether the window is still there to take
-    /// links.
-    fn answer(&mut self, call: &Message<'_>, links: &SyncSender<String>) -> Result<bool, Error> {
-        let url = match asked(call) {
-            Asked::Link(url) => url,
-            Asked::Refused(error, text) => return self.refuse(call, error, text).map(|()| true),
-        };
-        let portal = match call.fields.sender {
-            Some(sender) => self.owns(sender, PORTAL)?,
-            None => Some(false),
-        };
-        let Some(portal) = portal else {
-            let text = "td-web could not ask the bus who the portal is: ask again";
-            return self.refuse(call, FAILED, text).map(|()| true);
-        };
-        if !portal {
-            let text = "td-web takes links from the desktop portal alone";
-            return self.refuse(call, ACCESS_DENIED, text).map(|()| true);
-        }
-        let taken =
-            td_alloc::string_in(&self.admission, url).map_err(|_| "no memory for a link")?;
-        match links.try_send(taken) {
-            Ok(()) => self.reply(call).map(|()| true),
-            Err(TrySendError::Full(_)) => {
-                let text = "td-web has links waiting: ask again";
-                self.refuse(call, LIMITS, text).map(|()| true)
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                let text = "td-web's window has closed";
-                self.refuse(call, FAILED, text).map(|()| false)
-            }
-        }
-    }
-
-    fn reply(&mut self, call: &Message<'_>) -> Result<(), Error> {
-        if call.flags & message::FLAG_NO_REPLY_EXPECTED != 0 {
-            return Ok(());
-        }
-        let Some(sender) = call.fields.sender else {
-            return Ok(());
-        };
-        let reply = Builder::method_return(Endian::Little, call.serial).destination(sender);
-        self.send(reply)
-    }
-
-    fn refuse(&mut self, call: &Message<'_>, error: &str, text: &str) -> Result<(), Error> {
-        if call.flags & message::FLAG_NO_REPLY_EXPECTED != 0 {
-            return Ok(());
-        }
-        let Some(sender) = call.fields.sender else {
-            return Ok(());
-        };
-        let reply = Builder::error(Endian::Little, error, call.serial)
-            .destination(sender)
-            .body("s", |writer| writer.string(text))
-            .map_err(|_| UNENCODED)?;
-        self.send(reply)
-    }
-
-    fn send(&mut self, message: Builder<'_>) -> Result<(), Error> {
-        self.within(None)?;
-        self.serial = self.serial.checked_add(1).ok_or("bus serials ran out")?;
-        let frame = message
-            .serial(self.serial)
-            .encode()
-            .map_err(|_| UNENCODED)?;
-        self.write(&frame)
-    }
-}
-
-/// When one of td-web's own exchanges must be over.
-fn deadline() -> Result<Instant, Error> {
-    Instant::now().checked_add(EXCHANGE).ok_or(LATE)
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
     use super::*;
+    use crate::message::{self, Builder, MessageType};
+    use crate::portal_intake::{
+        Error, ACCESS_DENIED, BUS, DO_NOT_QUEUE, FAILED, LIMITS, MAX_FRAME, MAX_UNRELATED, PORTAL,
+        PRIMARY_OWNER, WAITING,
+    };
+    use crate::wire::Endian;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
     use std::thread;
+
+    /// The intake as td-web runs it, over a stream a test plays the bus on.
+    fn run(
+        admission: td_alloc::Alloc,
+        stream: UnixStream,
+        uid: u32,
+        pid: u32,
+        links: &mpsc::SyncSender<String>,
+    ) -> Result<(), Error> {
+        portal_intake::run(admission, stream, uid, pid, &SPEC, &SERVES, links)
+    }
 
     const PORTAL_UNIQUE: &str = ":1.5";
     const WEB_UNIQUE: &str = ":1.9";
@@ -707,7 +304,7 @@ mod tests {
         broker.name(EXISTS);
         assert_eq!(
             worker.join().unwrap(),
-            Err("the bus gave td-web none of its names")
+            Err("the bus gave the program none of its names")
         );
     }
 

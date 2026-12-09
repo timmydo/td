@@ -64,6 +64,9 @@ mod message;
 mod name;
 mod picture;
 mod pictures;
+// The portal intake an application's intake runs over (`links.rs`).
+#[path = "../../td-busd/src/portal_intake.rs"]
+mod portal_intake;
 mod save;
 mod submit;
 mod subresource;

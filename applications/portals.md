@@ -49,7 +49,12 @@ own 0.5 to 3.0.
 The service compiles td-busd's canonical bounded message, name, and wire
 modules directly rather than growing a second D-Bus codec, and its
 `bus_client` module for the bounded connect and the `AUTH EXTERNAL` line,
-which td-open, td-secret and td-busd's own probe share. One decoded frame
+which td-open, td-secret and td-busd's own probe share. An application
+that takes calls from this service alone, as td-web takes links, runs
+td-busd's `portal_intake` over the same modules: a name under its grant,
+and each call admitted only from the present owner of
+`org.freedesktop.portal.Desktop`; td-busd does not compile that file,
+which spends a td-alloc allowance. One decoded frame
 is capped at 256 KiB. A larger broker-valid frame retains at most its bounded
 header, drains its body without allocating, and keeps the service available. A
 reply-expected method call receives `LimitsExceeded`; a call carrying
