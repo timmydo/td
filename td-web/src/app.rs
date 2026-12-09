@@ -12195,6 +12195,84 @@ mod tests {
         assert!(app.current.pictures.is_none());
     }
 
+    /// A `data:` background picture is decoded with no request, from a
+    /// `style` attribute and a sheet alike, once for both, and painted.
+    #[test]
+    fn data_background_pictures_are_decoded_with_no_request() {
+        assert_eq!(pictures::MAX_DATA_URL, td_css::MAX_TOKEN_BYTES);
+        let src = format!("data:image/png;base64,{}", base64(&png(4, 4, [0, 255, 0])));
+        let markup = format!(
+            "<style>.s{{width:4px;height:4px;background:url({src})}}</style>\
+             <body style=margin:0><div class=s></div>\
+             <div style=\"width:4px;height:4px;background:url('{src}')\"></div>"
+        );
+        let table = Arc::new(Table::default().page("https://example.org/d", "text/html", &markup));
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/d");
+        pictured(&mut app);
+        assert!(asks(&table, ".png").is_empty());
+        assert_eq!(tiles_painted(&mut app), 2);
+        let count = app.current.pictures.as_ref().unwrap().count(|_| true);
+        assert_eq!((count.shown, count.of), (1, 1));
+        let pixels = window_pixels(&mut app);
+        let frame = app.current.view.frame(&app.pane());
+        for y in [1, 5] {
+            assert_eq!(
+                pixel(&app, &pixels, (frame.x + 1, frame.y + y)),
+                [0, 255, 0, 255]
+            );
+        }
+        // Three asked anew with the render thread held: one on the lane,
+        // the others waiting for it holding back no fetched one after
+        // them.
+        let mut markup = (1..=3)
+            .map(|n| {
+                let src = format!("data:image/png;base64,{}", base64(&png(n, 1, [0, 0, 9])));
+                format!("<div style=\"height:1px;background:url('{src}')\"></div>")
+            })
+            .collect::<String>();
+        markup.push_str("<div style='height:1px;background:url(/h.png)'></div>");
+        let table = Arc::new(
+            Table::default()
+                .page("https://example.org/d3", "text/html", &markup)
+                .picture("https://example.org/h.png", &png(2, 1, [0, 0, 9])),
+        );
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/d3");
+        pictured(&mut app);
+        assert_eq!(tiles_painted(&mut app), 4);
+        app.let_go_pictures();
+        table.asked.lock().unwrap().clear();
+        let held = hold_render(&app);
+        app.start_pictures();
+        for _ in 0..1000 {
+            app.poll(0);
+            if !asks(&table, "/h.png").is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(asks(&table, "/h.png").len(), 1);
+        let pictures = app.current.pictures.as_ref().unwrap();
+        let data = |b: &str| b.starts_with("data:");
+        assert_eq!(pictures::tests::backdrops_asked_where(pictures, data), 1);
+        drop(held);
+        pictured(&mut app);
+        assert_eq!(tiles_painted(&mut app), 4);
+    }
+
+    /// How many background tiles a paint of the page draws from: the
+    /// distinct pictures its image draws name past the inline ones'.
+    fn tiles_painted(app: &mut App) -> usize {
+        let inline = fits(app).len() as u64;
+        let ids: std::collections::BTreeSet<u64> = images(app)
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|&id| id >= inline)
+            .collect();
+        ids.len()
+    }
+
     /// At scale two a picture laid at its size fills a box twice its
     /// pixels each way, drawn scaled with no copy made.
     #[test]

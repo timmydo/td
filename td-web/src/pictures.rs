@@ -63,6 +63,9 @@ pub const MAX_BACKGROUNDS: usize = 64;
 /// The most ways a page's styles name them, a sheet and its text as
 /// written each; one past it draws nothing.
 pub const MAX_BACKGROUND_KEYS: usize = 4 * MAX_BACKGROUNDS;
+/// The longest `data:` background picture's URL: td-css's longest token,
+/// `MAX_TOKEN_BYTES`, which a style's URL is (a test holds them equal).
+pub const MAX_DATA_URL: usize = 16 << 10;
 /// An inbox's places: each inline picture's, then each background
 /// picture's.
 const MAX_PLACES: usize = MAX_PICTURES + MAX_BACKGROUNDS;
@@ -697,6 +700,8 @@ pub struct Pictures {
     keys: BudgetVec<Key>,
     /// The next background picture to ask for.
     backdrop_next: usize,
+    /// The `data:` background picture last handed to the render thread.
+    backdrop_data_at: Option<usize>,
     /// Each entry's choice, made as the pictures are made and again as a
     /// relayout for another width or scale comes; empty when no `img` has
     /// a `srcset` or a `picture`'s `source` with one, each then its `src`,
@@ -927,6 +932,7 @@ impl Pictures {
             backdrops: BudgetVec::new(&term)?,
             keys: BudgetVec::new(&term)?,
             backdrop_next: 0,
+            backdrop_data_at: None,
             choices,
             environment: *environment,
             inbox: BudgetShared::new(&term, inbox)?,
@@ -1188,16 +1194,26 @@ impl Pictures {
     /// The background pictures wanted asked for, in the order the
     /// layouts named them, while slots last, as an `img`'s are: each a
     /// picture of density 1, its place in the inbox after the inline
-    /// pictures'.
+    /// pictures'. One that must wait, for a slot or the lane, holds back
+    /// none after it that need not.
     fn ask_backdrops(&mut self, asker: &Asker<'_>) {
-        while let Some(backdrop) = self.backdrops.get(self.backdrop_next) {
-            let at = self.backdrop_next;
+        let mut next = self.backdrop_next;
+        while let Some(backdrop) = self.backdrops.get(next) {
+            let at = next;
+            next += 1;
             if !matches!(backdrop.state, State::Wanted) {
-                self.backdrop_next += 1;
+                continue;
+            }
+            // A `data:` one decoded on the render thread with no request,
+            // taking no slot, one on its lane at a time.
+            if is_data(backdrop.url.as_str()) {
+                if !self.backdrop_data_out() {
+                    self.backdrop_data(asker, at);
+                }
                 continue;
             }
             if asker.slots.out() >= asker.most {
-                return;
+                continue;
             }
             let place = MAX_PICTURES + at;
             if !self.inbox.rearm(place) {
@@ -1205,7 +1221,7 @@ impl Pictures {
                 continue;
             }
             let Some(slot) = asker.slots.take_within(asker.most) else {
-                return;
+                continue;
             };
             let Some(deadline) = Instant::now().checked_add(asker.wait) else {
                 self.mark_backdrop(at, State::Refused(Why::Failed));
@@ -1241,14 +1257,67 @@ impl Pictures {
             };
             self.mark_backdrop(at, state);
         }
+        // Past those no longer wanted.
+        while self
+            .backdrops
+            .get(self.backdrop_next)
+            .is_some_and(|b| !matches!(b.state, State::Wanted))
+        {
+            self.backdrop_next += 1;
+        }
     }
 
-    /// Background picture `at` in `state`, the next asked after it.
+    /// Whether a `data:` background picture is on the lane or being
+    /// decoded.
+    fn backdrop_data_out(&self) -> bool {
+        self.backdrop_data_at
+            .and_then(|at| self.backdrops.get(at))
+            .is_some_and(|b| matches!(b.state, State::Asked))
+    }
+
+    /// `data:` background picture `at` handed to the render thread to
+    /// decode from its URL; left wanted when the lane is full, to be
+    /// handed again.
+    fn backdrop_data(&mut self, asker: &Asker<'_>, at: usize) {
+        let place = MAX_PICTURES + at;
+        if !self.inbox.rearm(place) {
+            self.mark_backdrop(at, State::Refused(Why::Failed));
+            return;
+        }
+        let data = (|| {
+            let url = self.backdrops.get(at).ok_or(BudgetError::Limit)?;
+            Ok::<_, BudgetError>(Data {
+                owed: Owed {
+                    at: place,
+                    inbox: self.inbox.try_clone()?,
+                    armed: true,
+                },
+                source: DataSource::Background(BudgetString::copy(&self.term, url.url.as_str())?),
+                scale: self.environment.resolution_dppx,
+                term: self.term.try_clone()?,
+            })
+        })();
+        let Ok(data) = data else {
+            self.mark_backdrop(at, State::Refused(Why::Room));
+            return;
+        };
+        match asker.renderer.post(Lane::Picture(data)) {
+            Ok(()) => {
+                self.mark_backdrop(at, State::Asked);
+                self.backdrop_data_at = Some(at);
+            }
+            Err(Lane::Picture(data)) => {
+                data.owed.disarm();
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Background picture `at` in `state`.
     fn mark_backdrop(&mut self, at: usize, state: State) {
         if let Some(backdrop) = self.backdrops.get_mut(at) {
             backdrop.state = state;
         }
-        self.backdrop_next = self.backdrop_next.max(at + 1);
     }
 
     /// The background pictures the boxes of `laid`, the layout shown,
@@ -1279,23 +1348,28 @@ impl Pictures {
             if self.keys.len() >= MAX_BACKGROUND_KEYS {
                 return false;
             }
-            let joined = match from {
-                SheetBase::Document => td_url::resolve(base, text),
-                SheetBase::Gathered(at) => {
-                    let answered = sheets.and_then(|sheets| sheets.answered(at as usize));
-                    match answered.and_then(|url| Url::parse(url).ok()) {
-                        Some(base) => td_url::resolve(&base, text),
-                        // A `data:` sheet's: only an absolute URL.
-                        None => Url::parse(text.trim()).map(|url| Reference::Fetch {
-                            url,
-                            fragment: None,
-                        }),
+            // A `data:` URL is its own, whatever its base, not joined.
+            let at = if is_data(text) {
+                self.backdrop_of(text, &mut work)
+            } else {
+                let joined = match from {
+                    SheetBase::Document => td_url::resolve(base, text),
+                    SheetBase::Gathered(at) => {
+                        let answered = sheets.and_then(|sheets| sheets.answered(at as usize));
+                        match answered.and_then(|url| Url::parse(url).ok()) {
+                            Some(base) => td_url::resolve(&base, text),
+                            // A `data:` sheet's: only an absolute URL.
+                            None => Url::parse(text.trim()).map(|url| Reference::Fetch {
+                                url,
+                                fragment: None,
+                            }),
+                        }
                     }
+                };
+                match joined {
+                    Ok(Reference::Fetch { url, .. }) => self.backdrop_of(&url.text(), &mut work),
+                    Ok(Reference::Other { .. }) | Err(_) => Ok(None),
                 }
-            };
-            let at = match joined {
-                Ok(Reference::Fetch { url, .. }) => self.backdrop_of(&url.text(), &mut work),
-                Ok(Reference::Other { .. }) | Err(_) => Ok(None),
             };
             let key = at.and_then(|at| {
                 Ok(Key {
@@ -1342,9 +1416,11 @@ impl Pictures {
         Some(Named::New(hash))
     }
 
-    /// The background picture fetched from `url`, wanted if it is new;
-    /// none past `MAX_BACKGROUNDS`. Each URL of its length compared is
-    /// taken from `work`, refused `Limit` once it is spent.
+    /// The background picture fetched from `url`, or decoded from it, a
+    /// `data:` one, wanted if it is new; none past `MAX_BACKGROUNDS`, or
+    /// a URL past `MAX_URL`, or a `data:` one past `MAX_DATA_URL`. Each
+    /// URL of its length compared is taken from `work`, refused `Limit`
+    /// once it is spent.
     fn backdrop_of(&mut self, url: &str, work: &mut usize) -> Result<Option<usize>, BudgetError> {
         for (at, b) in self.backdrops.iter().enumerate() {
             if b.url.as_str().len() != url.len() {
@@ -1357,7 +1433,11 @@ impl Pictures {
                 return Ok(Some(at));
             }
         }
-        if self.backdrops.len() >= MAX_BACKGROUNDS || url.len() > td_url::MAX_URL {
+        let most = match is_data(url) {
+            true => MAX_DATA_URL,
+            false => td_url::MAX_URL,
+        };
+        if self.backdrops.len() >= MAX_BACKGROUNDS || url.len() > most {
             return Ok(None);
         }
         self.backdrops.try_push(Backdrop {
@@ -1415,8 +1495,7 @@ impl Pictures {
                     inbox,
                     armed: true,
                 },
-                tree,
-                chosen,
+                source: DataSource::Candidate { tree, chosen },
                 scale: self.environment.resolution_dppx,
                 term,
             })
@@ -2583,14 +2662,25 @@ pub struct Decode {
     term: Budget,
 }
 
-/// A `data:` picture for the render thread to decode, from its page's
-/// tree: the candidate chosen, its `src` or one of its `srcset`'s.
+/// A `data:` picture for the render thread to decode: from its page's
+/// tree, the candidate chosen, its `src` or one of its `srcset`'s; or a
+/// background picture's URL, as its style wrote it.
 pub struct Data {
     owed: Owed,
-    tree: BudgetShared<Tree>,
-    chosen: Chosen,
+    source: DataSource,
     scale: f64,
     term: Budget,
+}
+
+/// Where a `data:` picture's URL is read from.
+enum DataSource {
+    Candidate {
+        tree: BudgetShared<Tree>,
+        chosen: Chosen,
+    },
+    /// A background picture's, laid at density 1, kept in the pictures
+    /// term.
+    Background(BudgetString),
 }
 
 /// A page's inline drawings for the render thread to paint, one after
@@ -2861,22 +2951,22 @@ pub(crate) fn decode(job: Decode) {
 pub(crate) fn decode_data(job: Data) {
     let Data {
         owed,
-        tree,
-        chosen,
+        source,
         scale,
         term,
     } = job;
     if owed.gone() {
         return;
     }
-    let outcome = match tree
-        .candidate(chosen)
-        .and_then(|src| td_page::gather::data(src, &term))
-    {
+    let (src, density) = match &source {
+        DataSource::Candidate { tree, chosen } => (tree.candidate(*chosen), chosen.density),
+        DataSource::Background(url) => (Some(url.as_str()), 1.0),
+    };
+    let outcome = match src.and_then(|src| td_page::gather::data(src, &term)) {
         Some(Ok(Some((essence, bytes)))) if bytes.len() as u64 <= MAX_PICTURE_BODY => decoded(
             &bytes,
             Some(essence),
-            (chosen.density, scale),
+            (density, scale),
             &term,
             &owed.inbox,
             false,
@@ -2887,7 +2977,7 @@ pub(crate) fn decode_data(job: Data) {
         Some(Err(_)) => Outcome::Refused(Why::Room),
         Some(Ok(None)) | None => Outcome::Refused(Why::Skipped),
     };
-    drop(tree);
+    drop(source);
     owed.answer(outcome);
 }
 /// On the render thread: a batch of inline drawings, each written out
@@ -3179,6 +3269,18 @@ pub(crate) mod tests {
             .entries
             .iter()
             .filter(|entry| matches!(entry.state, State::Asked))
+            .count()
+    }
+
+    /// How many background pictures whose URL `which` takes are asked.
+    pub(crate) fn backdrops_asked_where(
+        pictures: &Pictures,
+        which: impl Fn(&str) -> bool,
+    ) -> usize {
+        pictures
+            .backdrops
+            .iter()
+            .filter(|b| matches!(b.state, State::Asked) && which(b.url.as_str()))
             .count()
     }
 

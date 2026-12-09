@@ -1481,8 +1481,12 @@ the working peak of the one being decoded, charged before it
 begins and returned once it is kept, and their bookkeeping (each
 picture's entry, its inbox, at most `MAX_PICTURES` places and
 `MAX_BACKGROUNDS` more, each background picture's URL and the ways
-its styles name it, a
-fetch's URL, and, on a page with candidates, each picture's choice).
+its styles name it, some 5 MiB at most by their bounds
+("Subresources", "Background pictures"), a fetch's URL, the URL of a
+`data:` picture being decoded, and, on a page with candidates, each
+picture's choice). The set a layout lays its pictures from is on the
+page's budget beside it, and copies the text of each way a style
+names a background picture that has come, at most 4 MiB.
 A picture being replaced (below, "Choosing again") holds its old
 pixels and its replacement's at once, from the replacement's decoding
 until the layouts that laid the old one go: the peak is old plus new
@@ -2239,17 +2243,29 @@ read for is held to `MAX_URL_WORK` (4 MiB), each URL its bytes and
 and its bytes again for each text compared, past which the boxes
 after name none. Each layout is read from its first box, so on a page
 whose layouts name the same values in the same order those boxes stay
-unnamed, their pictures undrawn. A URL is joined as CSS Values 4 §4.5
-joins it: one a linked or imported sheet names against the URL the
-sheet answered from, after redirects (td-page's `Sheets::answered`,
-by the sheet's index td-css keeps, `SheetBase`); a `style` element's
-or attribute's against the page's `<base href>`, else its URL; a
-`data:` sheet's only when absolute. Only an `http` or `https` URL is
-fetched; a `data:` background picture draws nothing. Each URL is
-fetched once whatever names it, at most `MAX_BACKGROUNDS` (64) a
-page, and the ways a page's styles name them, a sheet and a text
-each, at most `MAX_BACKGROUND_KEYS` (256); one past either draws
-nothing. A page
+unnamed, their pictures undrawn. A `data:` URL
+is its own whatever its base, never joined. Another is joined as CSS
+Values 4 §4.5 joins it: one a linked or imported sheet names against
+the URL the sheet answered from, after redirects (td-page's
+`Sheets::answered`, by the sheet's index td-css keeps, `SheetBase`);
+a `style` element's or attribute's against the page's `<base href>`,
+else its URL; a `data:` sheet's only when absolute. An `http` or
+`https` URL is fetched; a `data:` one, which sheets hold for small
+icons, is decoded on the render thread with no request and no slot,
+as a `data:` `img` is, one on its lane at a time, from its URL copied
+into the pictures term, at most `MAX_DATA_URL` (16 KiB, td-css's
+longest token, which a test holds them to); one of any other scheme
+draws nothing. A `data:` picture waiting for the lane holds back no
+`http` one after it. Each URL is fetched once whatever names it, at
+most `MAX_BACKGROUNDS` (64) a page, and the ways a page's styles name
+them, a sheet and a text each, at most `MAX_BACKGROUND_KEYS` (256);
+one past either draws nothing. Their texts are the pictures term's
+bookkeeping ("Memory"): each picture's URL, a `data:` one at most
+`MAX_DATA_URL` and another at most `MAX_URL`, each way's text as
+written, at most td-css's longest token, and the URL of the `data:`
+one being decoded, so at most some 5 MiB in all by those bounds, not
+by one of its own; and a layout's set copies the text of each way
+whose picture has come, at most 4 MiB, into the page's budget. A page
 whose `style` elements, gathered sheets and `style` attributes hold
 no `url(` or `src(` (td-page's `sheets::names_url`) makes no
 background pictures, so such a page with no `img` holds no pictures
@@ -3922,9 +3938,9 @@ td-layout's automatic one (increment 6); of generated content
 hidden rather than showing inline); and a pseudo-element's inline
 margins, borders and padding, as any inline box's; presentational
 attributes; web fonts
-(`@font-face` is skipped); a `data:` background picture, an inline
-box's background picture and `background-attachment: fixed` (below,
-"Background pictures"); and transforms, which td-css does not compute;
+(`@font-face` is skipped); an inline box's background picture and
+`background-attachment: fixed` (below, "Background pictures"); and
+transforms, which td-css does not compute;
 SVG and MathML,
 outside td-dom's projection; frames, `object`, `embed`, `video` and
 `audio`; and `:visited`, which td-css never matches.
