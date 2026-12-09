@@ -14,11 +14,11 @@ pub const FORMAT: u32 = 1;
 pub const LEN: usize = SECTOR;
 
 pub const FLAG_BARRIER: u64 = 1;
-pub const FLAG_FOLLOWER: u64 = 2;
 /// The log is archived (DESIGN.md §17): `archived_lsn` bounds the
 /// ring's reclaim. Set and cleared only by the offline archive commands.
 pub const FLAG_ARCHIVE: u64 = 4;
-pub(crate) const KNOWN_FLAGS: u64 = FLAG_BARRIER | FLAG_FOLLOWER | FLAG_ARCHIVE;
+/// Bit 1 is unused: a copy that sets it is refused like any unknown bit.
+pub(crate) const KNOWN_FLAGS: u64 = FLAG_BARRIER | FLAG_ARCHIVE;
 
 /// A place in the log: the LSN after an entry, the last commit sequence
 /// before it, and the chain value there (the checksum of the entry
@@ -50,7 +50,8 @@ pub struct Superblock {
     pub blocks_used: u64,
     pub flags: u64,
     /// Under [`FLAG_ARCHIVE`], the LSN the archive had copied and
-    /// synced to when this checkpoint was taken; else zero.
+    /// synced to when this checkpoint was taken; else zero, which
+    /// [`Superblock::encode`] writes whatever this holds.
     pub archived_lsn: u64,
 }
 
@@ -86,9 +87,9 @@ impl Superblock {
         let _ = self.free_set_root.encode(out, 176);
         let _ = put_u64(out, 200, self.blocks_used);
         let _ = put_u64(out, 208, self.flags);
-        // 216..224 hold the archived LSN under FLAG_ARCHIVE alone, else
-        // zero; 224..256 are reserved: written zero, ignored on read.
-        // The catalog's head is the schema's one record (§15).
+        // Zero without the flag, so no copy is written that would not
+        // decode. Every byte from 224 on is zero; the catalog's head is
+        // the schema's one record (§15).
         if self.flags & FLAG_ARCHIVE != 0 {
             let _ = put_u64(out, 216, self.archived_lsn);
         }
@@ -96,8 +97,16 @@ impl Superblock {
         let _ = put(out, 0, &checksum.0);
     }
 
-    /// Decode copy `copy`; `None` if it is not a valid copy for that
-    /// slot. A known magic with an unknown format is `Err`.
+    /// Decode copy `copy`. `None` is no copy for that slot: no magic, a
+    /// checksum that does not verify, or another slot's copy. A copy
+    /// that verifies is a writer's, not a torn write, so what this
+    /// build would not write refuses it: an unknown format or flag bit
+    /// is `Format`; a byte from 224 on not zero, an archived LSN without
+    /// the archive flag, or a log or archived LSN out of bounds is
+    /// `Corrupt`. The format is judged before the slot, and the slot
+    /// before the rest: an unknown format refuses whatever slot it
+    /// names, and a copy of this format for another slot is no copy
+    /// whatever else it holds.
     pub fn decode(buf: &[u8; LEN], copy: u32) -> Result<Option<Self>, Error> {
         if array::<8>(buf, 16).as_ref() != Some(MAGIC) {
             return Ok(None);
@@ -108,13 +117,14 @@ impl Superblock {
         if u32_at(buf, 24) != Some(FORMAT) {
             return Err(Error::Format("superblock format"));
         }
-        if u32_at(buf, 28) != Some(copy)
-            || buf.get(256..).is_some_and(|t| t.iter().any(|&b| b != 0))
-        {
+        if u32_at(buf, 28) != Some(copy) {
             return Ok(None);
         }
+        if buf.get(224..).is_some_and(|t| t.iter().any(|&b| b != 0)) {
+            return Err(Error::corrupt("superblock reserved bytes", 0));
+        }
         let field = |at| u64_at(buf, at).unwrap_or_default();
-        let mut sb = Self {
+        let sb = Self {
             store_id: array(buf, 32).unwrap_or_default(),
             store_epoch: array(buf, 48).unwrap_or_default(),
             sequence: field(64),
@@ -130,7 +140,7 @@ impl Superblock {
             free_set_root: Pointer::decode(buf, 176).unwrap_or_default(),
             blocks_used: field(200),
             flags: field(208),
-            archived_lsn: 0,
+            archived_lsn: field(216),
         };
         if sb.flags & !KNOWN_FLAGS != 0 {
             return Err(Error::Format("superblock flags"));
@@ -138,12 +148,13 @@ impl Superblock {
         if !lsn_fits(sb.log_lsn, sb.log_blocks) {
             return Err(Error::corrupt("superblock log LSN", 0));
         }
-        // Without the flag the bytes are reserved: ignored.
-        if sb.flags & FLAG_ARCHIVE != 0 {
-            sb.archived_lsn = field(216);
-            if !archived_fits(sb.archived_lsn, sb.log_lsn, sb.log_blocks) {
-                return Err(Error::corrupt("superblock archived LSN", 0));
-            }
+        let archived_ok = if sb.flags & FLAG_ARCHIVE != 0 {
+            archived_fits(sb.archived_lsn, sb.log_lsn, sb.log_blocks)
+        } else {
+            sb.archived_lsn == 0
+        };
+        if !archived_ok {
+            return Err(Error::corrupt("superblock archived LSN", 0));
         }
         Ok(Some(sb))
     }
@@ -357,44 +368,103 @@ mod tests {
         buf
     }
 
-    /// Under FLAG_ARCHIVE bytes 216..224 hold the archived LSN; 224..256
-    /// are reserved, written zero and ignored on read (DESIGN.md §3).
+    /// Bytes 216..224 hold the archived LSN; every byte from 224 on is
+    /// zero. A copy whose checksum verifies with one that is not was
+    /// written so, not torn: it is `Corrupt`, and open refuses rather
+    /// than fall back to the older pair. The same byte changed without
+    /// its checksum is no copy (DESIGN.md §3).
     #[test]
-    fn the_archived_lsn_is_its_bytes_and_the_rest_reserved() {
+    fn the_archived_lsn_is_its_bytes_and_the_rest_zero() {
         let sb = sample(4);
         let mut buf = [0u8; LEN];
         sb.encode(2, &mut buf);
         assert_eq!(u64_at(&buf, 216), Some(3 * 4096));
-        assert!(buf[224..256].iter().all(|&b| b == 0));
-        let other = bytes_with(&sb, 2, |b| b[224..256].fill(0xAB));
-        assert_eq!(Superblock::decode(&other, 2).unwrap(), Some(sb));
+        assert!(buf[224..].iter().all(|&b| b == 0));
+        let refused = Error::corrupt("superblock reserved bytes", 0);
+        for at in [224, 255, 256, 300, LEN - 1] {
+            let other = bytes_with(&sb, 2, |b| b[at] = 0xAB);
+            assert_eq!(Superblock::decode(&other, 2), Err(refused), "byte {at}");
+            let mut torn = buf;
+            torn[at] = 0xAB;
+            assert_eq!(Superblock::decode(&torn, 2), Ok(None), "byte {at}");
+        }
+        for at in [224, 300] {
+            let s = store();
+            write_pair(&s, &sample(3)).unwrap();
+            for slot in pair_slots(sb.sequence) {
+                let copy = bytes_with(&sb, slot, |b| b[at] = 0xAB);
+                s.write_at(&copy, u64::from(slot) * BLOCK64).unwrap();
+            }
+            assert_eq!(select(&s).err(), Some(refused), "byte {at}");
+        }
+        // The format is judged before the slot, the slot before the rest.
+        let misplaced = bytes_with(&sb, 2, |b| b[224] = 0xAB);
+        assert_eq!(Superblock::decode(&misplaced, 0), Ok(None));
+        let foreign = bytes_with(&sb, 2, |b| b[24] = 2);
+        assert_eq!(
+            Superblock::decode(&foreign, 0),
+            Err(Error::Format("superblock format"))
+        );
     }
 
-    /// Without FLAG_ARCHIVE, bytes 216..256 are reserved: written zero,
-    /// ignored on read, so twins that differ only there still agree.
+    /// Without FLAG_ARCHIVE the archived LSN is zero: written zero
+    /// whatever the caller holds, so every copy a store writes decodes,
+    /// and a copy that has it otherwise is refused `Corrupt`.
     #[test]
-    fn without_the_archive_flag_its_bytes_stay_reserved() {
+    fn without_the_archive_flag_the_archived_lsn_is_zero() {
         let sb = Superblock {
             flags: FLAG_BARRIER,
             archived_lsn: 0,
             ..sample(4)
         };
         let mut buf = [0u8; LEN];
-        // An archived LSN given without the flag is not written.
-        Superblock {
+        let held = Superblock {
             archived_lsn: 4096,
             ..sb
+        };
+        held.encode(2, &mut buf);
+        assert!(buf[216..].iter().all(|&b| b == 0));
+        assert_eq!(Superblock::decode(&buf, 2).unwrap(), Some(sb));
+        assert_eq!(held.body_hash(), sb.body_hash());
+        for at in [216, 223] {
+            let bad = bytes_with(&sb, 2, |b| b[at] = 0x10);
+            assert_eq!(
+                Superblock::decode(&bad, 2),
+                Err(Error::corrupt("superblock archived LSN", 0)),
+                "byte {at}"
+            );
         }
-        .encode(2, &mut buf);
-        assert!(buf[216..256].iter().all(|&b| b == 0));
-        let a = bytes_with(&sb, 0, |b| b[216..256].fill(0xAB));
-        let b = bytes_with(&sb, 2, |b| b[216..256].fill(0x5C));
-        assert_eq!(Superblock::decode(&a, 0).unwrap(), Some(sb));
-        assert_eq!(Superblock::decode(&b, 2).unwrap(), Some(sb));
+        let a = bytes_with(&sb, 0, |b| b[216..224].fill(0xAB));
         let s = store();
         s.write_at(&a, 0).unwrap();
-        s.write_at(&b, 2 * BLOCK64).unwrap();
-        assert_eq!(select(&s).unwrap().superblock, sb);
+        write_pair(&s, &Superblock { sequence: 3, ..sb }).unwrap();
+        assert_eq!(
+            select(&s),
+            Err(Error::corrupt("superblock archived LSN", 0))
+        );
+    }
+
+    /// Every bit of a copy is read: one flipped, its checksum made
+    /// again, is refused or decodes as another superblock, with the
+    /// archive flag and without.
+    #[test]
+    fn no_byte_of_a_copy_is_ignored() {
+        for sb in [
+            sample(4),
+            Superblock {
+                flags: FLAG_BARRIER,
+                archived_lsn: 0,
+                ..sample(4)
+            },
+        ] {
+            for at in 16..LEN {
+                for bit in 0..8 {
+                    let bad = bytes_with(&sb, 2, |b| b[at] ^= 1 << bit);
+                    let r = Superblock::decode(&bad, 2);
+                    assert!(r != Ok(Some(sb)), "byte {at} bit {bit}: {r:?}");
+                }
+            }
+        }
     }
 
     /// With the flag, an archived LSN the checkpoint's log cannot hold
@@ -438,9 +508,17 @@ mod tests {
     fn unknown_format_and_flags_refuse() {
         let mut sb = sample(1);
         let mut buf = [0u8; LEN];
-        sb.flags = 8;
-        sb.encode(1, &mut buf);
-        assert!(Superblock::decode(&buf, 1).is_err());
+        // Bit 1 is unused: a copy that sets it is refused like any
+        // other unknown flag.
+        for flags in [2, FLAG_BARRIER | 2 | FLAG_ARCHIVE, 8] {
+            sb.flags = flags;
+            sb.encode(1, &mut buf);
+            assert_eq!(
+                Superblock::decode(&buf, 1),
+                Err(Error::Format("superblock flags")),
+                "{flags:#x}"
+            );
+        }
         sb.flags = 0;
         sb.encode(1, &mut buf);
         buf[24] = 2;

@@ -1192,6 +1192,25 @@ fn boundary_places_and_commits_are_refused() {
     assert!(crate::log::verify(&entry).is_none());
 }
 
+/// A segment's header carries format 1, the one its reader takes; a
+/// header of any other format word does not decode, however its
+/// checksum reads.
+#[test]
+fn a_segment_header_is_format_one() {
+    let (first, entries) = some_entries();
+    let sealed = segment(first, &entries);
+    assert_eq!(&sealed[24..28], &1u32.to_le_bytes());
+    let head: [u8; SECTOR] = sealed[..SECTOR].try_into().unwrap();
+    assert!(Header::decode(&head).is_some());
+    for format in [0u32, 2, 3] {
+        let mut other = head;
+        other[24..28].copy_from_slice(&format.to_le_bytes());
+        let sum = H128::of(&other[16..]);
+        other[..16].copy_from_slice(&sum.0);
+        assert_eq!(Header::decode(&other), None, "format {format}");
+    }
+}
+
 #[test]
 fn the_archive_header_reads_back_and_refuses_damage() {
     let h = ArchiveHeader {

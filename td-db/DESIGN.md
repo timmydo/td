@@ -228,28 +228,33 @@ off  len  field
 152  24   directory_root  pointer to the tree directory's root
 176  24   free_set_root   pointer to the free-set index page
 200  8    blocks_used
-208  8    flags           bit 0 barrier, bit 1 follower, bit 2
-                          archive (section 17)
-216  8    archived_lsn    with bit 2: the LSN the archive has
-                          copied to
-224  32   reserved        written zero, ignored on read
-256  ..   zero
+208  8    flags           bit 0 barrier, bit 2 archive (section 17)
+216  8    archived_lsn    the LSN the archive has copied to; zero
+                          without bit 2
+224  ..   zero
 ```
 
-`archived_lsn` is read and written only with bit 2 set: without it
-bytes 216..224 are reserved like the rest, so a store written before
-the archive reads the same, and twins that differ only there agree.
-With it, an LSN off a sector, past `log_lsn` or more than a ring
-behind it refuses the copy `Corrupt`. With or without it, a `log_lsn`
-off a sector, or one with less than a ring's bytes and a sector more
-below 2^64, refuses the copy `Corrupt`, and no checkpoint writes one
-(`Invalid`): every LSN the log reaches from a checkpoint, an entry's
-end, the probe past the last and the ring's end, is then a `u64`, and
-the log's scan and replay check each addition besides. It is the one
-field the archive
-adds: where the archive ends in commits, chain and clock is the
-archive's own to say (section 17). The schema's version and digest are
-the catalog head's (section 15), not the superblock's.
+`archived_lsn` is written zero without bit 2, whatever the caller
+holds. A copy without the magic, whose checksum does not verify or
+whose `copy` names another slot is no copy, as a torn write leaves.
+One whose checksum verifies was written so, and what this build would
+not write refuses it, and with it the open, whatever the other copies
+hold: an unknown format, or a flag bit other than these two (bit 1 is
+unused), is `Format`; a non-zero `archived_lsn` without bit 2, or any
+byte from 224 on not zero, is `Corrupt`. The format is judged before the slot and the slot before
+the rest: an unknown format refuses whatever slot it names, and a copy
+of this format naming another slot is no copy, whatever else it holds.
+With bit 2, an LSN off a
+sector, past `log_lsn` or more than a ring behind it refuses the copy
+`Corrupt`. With or without it, a `log_lsn` off a sector, or one with
+less than a ring's bytes and a sector more below 2^64, refuses the
+copy `Corrupt`, and no checkpoint writes one (`Invalid`): every LSN
+the log reaches from a checkpoint, an entry's end, the probe past the
+last and the ring's end, is then a `u64`, and the log's scan and
+replay check each addition besides. Where the archive ends in
+commits, chain and clock is the archive's own to say (section 17).
+The schema's version and digest are the catalog head's (section 15),
+not the superblock's.
 
 Integers are little endian in every format here except inside keys.
 Open reads all four copies and takes the highest valid sequence, even
@@ -3461,7 +3466,7 @@ prune.lock       the history's lock: a prune's alone, a recovery's
                  shared; empty, made on demand
 ```
 
-A segment is a header sector ("TDDBARC1", format 2, store_id,
+A segment is a header sector ("TDDBARC1", format 1, store_id,
 store_epoch, and the place it begins: LSN, commit, chain and clock),
 then at least one entry, each the log's bytes as the ring holds them,
 then a seal sector ("TDDBARCS": the place it ends, its entry count and
@@ -4819,10 +4824,20 @@ answer.
   decode, and one ends its segment only at the length, commits and
   clock its header and size say, over at least one entry, a sector or
   more each, and whole sectors; boundary places and a wrapping LSN are
-  refused; the header reads back and refuses damage; the names round
-  trip. The superblock's `archived_lsn` is read only with the flag,
-  and one outside the checkpoint's log is refused, as is one behind
-  the last while the flag stays, and not once it is cleared; a
+  refused; a segment's header carries format 1, and one re-sealed
+  with another does not decode; the header reads back and refuses
+  damage; the names round trip. The superblock's `archived_lsn` is
+  written zero without the flag whatever the caller holds; a copy
+  that verifies with it otherwise, or with a byte from 224 on not
+  zero, is `Corrupt` and refuses the open rather than fall back to
+  the older pair, while such a byte changed without its checksum
+  leaves no copy, as does a misplaced copy whatever else it holds,
+  while an unknown format refuses whatever slot it names; flag bit 1
+  is refused like any unknown bit, `Format` in a copy and `Invalid`
+  in a checkpoint; every bit of a copy, flipped and checksummed
+  again, is refused or decodes as another superblock; with the flag,
+  an archived LSN outside the checkpoint's log is refused, as is one
+  behind the last while the flag stays, and not once it is cleared; a
   `log_lsn` off a sector or without a ring and a sector below 2^64
   does not decode, the last that leaves that room does, and no
   checkpoint writes one (`superblock.rs`, `store.rs`); the log's scan,

@@ -12,7 +12,7 @@
 //!          then zeros
 //! segment  header[4096] entry+ seal[4096]
 //! header   checksum[16] = H128 of bytes 16..4096
-//!          "TDDBARC1" format:u32 (2) zero:u32
+//!          "TDDBARC1" format:u32 (1) zero:u32
 //!          store_id[16] store_epoch[16]
 //!          first_lsn:u64 first_seq:u64 first_chain[16] first_now_ms:i64,
 //!          then zeros
@@ -47,7 +47,7 @@ pub const ARCHIVE_MAGIC: &[u8; 8] = b"TDDBARH1";
 pub const ARCHIVE_FORMAT: u32 = 1;
 pub const MAGIC: &[u8; 8] = b"TDDBARC1";
 pub const SEAL_MAGIC: &[u8; 8] = b"TDDBARCS";
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 1;
 /// The archive's header, a segment's header and its seal take one log
 /// sector each, so that a segment's entries lie at sector boundaries as
 /// on the ring.

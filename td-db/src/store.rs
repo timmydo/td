@@ -495,6 +495,8 @@ mod tests {
         let writes = s.stats().unwrap().writes;
         for bad in [
             Checkpoint { flags: 8, ..next },
+            // Bit 1 is unused.
+            Checkpoint { flags: 2, ..next },
             Checkpoint {
                 commit_seq: 4,
                 ..next
