@@ -455,11 +455,6 @@ impl StyleSet {
             return Err(Error::InvalidContext);
         }
         let memory = work.substitution.memory.try_clone()?;
-        let mut winners = BudgetMap::new(&memory)?;
-        // Custom declarations are sorted once rather than inserted one by
-        // one: a map's shifting insertion is quadratic in descending names.
-        let mut inline_custom = td_alloc::BudgetVec::new(&memory)?;
-        let mut custom_candidates = td_alloc::BudgetVec::new(&memory)?;
         #[cfg(not(test))]
         let candidates = self
             .index
@@ -478,6 +473,16 @@ impl StyleSet {
                 .candidates(element, target, &mut work.budget, &memory)?
         };
         work.stats.candidate_rules = candidates.len();
+        // A pseudo-element with no candidate, which on most pages is every
+        // element's, builds nothing more.
+        if target.is_some() && candidates.is_empty() {
+            return Ok(None);
+        }
+        let mut winners = BudgetMap::new(&memory)?;
+        // Custom declarations are sorted once rather than inserted one by
+        // one: a map's shifting insertion is quadratic in descending names.
+        let mut inline_custom = td_alloc::BudgetVec::new(&memory)?;
+        let mut custom_candidates = td_alloc::BudgetVec::new(&memory)?;
         let mut order = 0usize;
         // Whether a matched rule declares `content`.
         let mut content = false;
@@ -1179,7 +1184,11 @@ mod pseudo_tests {
                 Some(V::Content(content)) => content
                     .items()
                     .iter()
-                    .map(|ContentItem::Text(t)| t.to_string())
+                    .map(|item| match item {
+                        ContentItem::Text(t) => t.to_string(),
+                        ContentItem::Attr(n) => format!("attr({})", n.as_str()),
+                        other => format!("{other:?}"),
+                    })
                     .collect(),
                 Some(V::Keyword(word)) => vec![format!("<{word}>")],
                 other => panic!("{other:?}"),
@@ -1191,6 +1200,15 @@ mod pseudo_tests {
         assert_eq!(texts("'★' / 'star'"), ["★"]);
         // An escape takes one white space after it, as anywhere.
         assert_eq!(texts("'\\2014  x'"), ["\u{2014} x"]);
+        // Attributes, their names folded as HTML's are, and the quotes.
+        assert_eq!(
+            texts("'(' ATTR( Data-X ) ')' / attr(title)"),
+            ["(", "attr(data-x)", ")"]
+        );
+        assert_eq!(
+            texts("open-quote Close-Quote no-open-quote no-close-quote"),
+            ["OpenQuote", "CloseQuote", "NoOpenQuote", "NoCloseQuote"]
+        );
         // Invalid, so the initial `normal` stands.
         for invalid in [
             "a",
@@ -1202,8 +1220,13 @@ mod pseudo_tests {
             "none 'a'",
             "url(x.png)",
             "counter(x)",
-            "attr(title)",
-            "open-quote",
+            "attr()",
+            "attr(a b)",
+            "attr(a, 'x')",
+            "attr('a')",
+            "attr(1)",
+            "quote",
+            "'a' / open-quote",
             "",
         ] {
             assert_eq!(texts(invalid), ["<normal>"], "{invalid}");

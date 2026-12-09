@@ -573,7 +573,7 @@ no layout reads yet (below, "Grid").
 | grid-row-start, grid-row-end, grid-column-start, grid-column-end | auto, a custom-ident, a nonzero integer and an optional custom-ident, or span with a positive integer, a custom-ident or both | auto; no |
 | justify-items | normal, stretch, baseline, first baseline, last baseline, legacy, legacy with left, right or center, and center, start, end, self-start, self-end, flex-start, flex-end, left, right, each after an optional safe or unsafe | legacy, computing to normal; no |
 | justify-self | auto and justify-items' values but the legacy ones | auto; no |
-| content | normal, none, or strings with optional `/` alternative text (below, "Generated content") | normal; no |
+| content | normal, none, or strings, `attr()` and the quote keywords, with optional `/` alternative text (below, "Generated content") | normal; no |
 
 Line-height numbers stay numbers through inheritance; lengths and
 percentages compute against the declaring element's font size and then
@@ -694,6 +694,10 @@ two `:is()` rules, circle and then square. Physical left stands for
 inline-start, and `counter-reset` and `text-align: match-parent` are
 absent: td-layout numbers by HTML's list owners itself.
 Presentational hints such as a list's `type` attribute are not mapped.
+Its `q` is quoted as HTML §15.3.4 (Phrasing content) quotes it,
+`q::before { content: open-quote }` and `q::after { content:
+close-quote }`, rules keyed by tag in the pseudo-elements' buckets
+("Cascade"), so a page without a `q` matches neither.
 `border-spacing` is one longhand, as [CSS 2.2
 §17.6.1](https://www.w3.org/TR/CSS22/tables.html#separated-borders) and
 CSS Tables 3 define it, computing to `ComputedValue::Spacing`, both axes
@@ -846,23 +850,33 @@ any name is allocated, so an invalid value allocates none.
 
 `content` follows [CSS Generated Content 3
 §1](https://www.w3.org/TR/css-content-3/#content-property)
-as far as strings go: `normal`, `none`, or one or more strings, each
-as its token decoded it (escapes included), then optionally a `/` and
-one or more strings of alternative text, which is checked and dropped,
-as nothing reads it. It computes to the keyword, or to
-`ComputedValue::Content`, a shared `Content` of `ContentItem::Text`
-items in order. It is not inherited and its initial value is `normal`;
+without counters or images: `normal`, `none`, or a list of strings,
+each as its token decoded it (escapes included), CSS 2.2's
+`attr(name)` (one identifier, no type or fallback), and the four
+quote keywords `open-quote`, `close-quote`, `no-open-quote` and
+`no-close-quote`; then optionally a `/` and one or more strings or
+`attr()`s of alternative text, which is checked and dropped, as
+nothing reads it. It computes to the keyword, or to
+`ComputedValue::Content`, a shared `Content` of `ContentItem`s in
+order: `Text`, `Attr` with its name ASCII-lowercased (HTML's
+attribute names are), and the quote items. What an `attr()` and a
+quote show is the caller's: the attribute is the originating
+element's, and the quotation mark depends on the quotes open before
+it in tree order (td-layout/DESIGN.md, "Generated content");
+`quotes` is not computed, so the caller's marks are `quotes: auto`'s.
+It is not inherited and its initial value is `normal`;
 it is the rare group's last longhand ("Computed-style sharing"), so a
 style that sets it pays for a group of its own, and the pool
-fingerprints, compares and charges a list by its strings, each as a
-grid name is. Everything else the specification lists (`attr()`,
-`counter()` and `counters()`, the quotes, `url()` and other images,
-`contents`) makes the declaration invalid, so an earlier `content`
-stands; a list past MAX_CONTENT_ITEMS (64) items or MAX_CONTENT_BYTES
-(16 KiB) of strings is invalid too, not a refusal. td-css computes
-`content` on any element, the pseudo-elements' alone among them showing
-it: on an ordinary element td-layout ignores it, where a browser would
-replace the element's content by an image.
+fingerprints, compares and charges a list by its items, each kind
+apart and each string or name as a grid name is. Everything else the
+specification lists (`counter()` and `counters()`, `url()` and other
+images, `contents`, `attr()` with a type or fallback) makes the
+declaration invalid, so an earlier `content` stands; a list past
+MAX_CONTENT_ITEMS (64) items or MAX_CONTENT_BYTES (16 KiB) of strings
+and names is invalid too, not a refusal. td-css computes `content` on
+any element, the pseudo-elements' alone among them showing it: on an
+ordinary element td-layout ignores it, where a browser would replace
+the element's content by an image.
 
 `position: absolute` and `position: fixed` are taken by a
 pseudo-element's cascade alone, which computes the keyword so td-layout

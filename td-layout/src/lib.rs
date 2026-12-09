@@ -846,7 +846,8 @@ impl<'d> StyledDocument<'d> {
         let own = link(self, (&mut *last, &mut *previous_root), b)?;
         let leaf = BoxId(self.boxes.len());
         let computed = self.styles.get(style).ok_or(Error::Invalid)?;
-        if generation.text(leaf, computed, charge)? {
+        let element = self.document().node(node).and_then(|n| n.element());
+        if generation.text(leaf, computed, element, charge)? {
             self.admit(depth.saturating_add(2))?;
             let b = BoxNode {
                 kind: BoxKind::Generated,

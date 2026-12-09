@@ -540,11 +540,9 @@ fn value_work(value: &ComputedValue) -> usize {
         _ => 0,
     }
 }
-/// A `content` list's strings, which are all it holds.
+/// A `content` list's strings and attribute names, the storage it holds.
 fn content_texts(content: &Content) -> impl Iterator<Item = &crate::syntax::Text> {
-    content.items().iter().map(|item| match item {
-        ContentItem::Text(text) => text,
-    })
+    content.items().iter().filter_map(ContentItem::text)
 }
 /// A group's visits: one, and its marked slots', which alone its
 /// fingerprints and comparisons read.
@@ -572,7 +570,9 @@ fn owned_work(value: &ComputedValue) -> usize {
         }
         ComputedValue::GridAreas(areas) => areas.areas().iter().map(|a| a.name.len() + 1).sum(),
         ComputedValue::GridLine(line) => line.name.as_ref().map_or(0, |n| n.len()),
-        ComputedValue::Content(content) => content_texts(content).map(|t| t.len() + 1).sum(),
+        ComputedValue::Content(content) => {
+            content.items().len() + content_texts(content).map(|t| t.len()).sum::<usize>()
+        }
         _ => 0,
     }
 }
@@ -787,8 +787,9 @@ fn hash_grid(value: &ComputedValue, zero: Zero, hash: &mut impl Hasher) {
         }
         ComputedValue::Content(content) => {
             content.items().len().hash(hash);
-            for text in content_texts(content) {
-                text.hash(hash);
+            for item in content.items() {
+                core::mem::discriminant(item).hash(hash);
+                item.text().hash(hash);
             }
         }
         _ => {}
@@ -2038,6 +2039,29 @@ mod tests {
         };
         let work: Vec<usize> = styles(&declarations).iter().map(content).collect();
         assert_eq!(work, [4, 4, 4, 3, 101]);
+        // A string, an attribute of that name and the quotes are apart,
+        // in value and in fingerprint.
+        let kinds: Vec<String> = ["'a'", "attr(a)", "open-quote", "close-quote"]
+            .iter()
+            .map(|v| format!("content:{v}"))
+            .collect();
+        let mut pool = StylePool::new(PoolLimits::default()).unwrap();
+        for style in styles(&kinds) {
+            pool.intern(style).unwrap();
+        }
+        assert_eq!(pool.len(), 4);
+        let keys: Vec<u64> = styles(&kinds)
+            .iter()
+            .map(|s| {
+                let mut hasher = Fingerprint::new(1);
+                s.rare
+                    .values
+                    .iter()
+                    .for_each(|v| hash_value(v, Zero::Bits, &mut hasher));
+                hasher.finish()
+            })
+            .collect();
+        assert!(keys.iter().enumerate().all(|(i, k)| !keys[..i].contains(k)));
         // Lists apart by a string alone are apart by their fingerprint.
         let distinct: Vec<String> = (0..300).map(|i| format!("content:'{i}'")).collect();
         let (_, comparisons) = interned(&distinct);

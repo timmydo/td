@@ -223,6 +223,55 @@ mod cases {
         );
     }
 
+    /// `attr()` shows its element's attribute, nothing for one it lacks;
+    /// the quotes nest in tree order, double outside and single within,
+    /// and the user-agent sheet quotes a `q`.
+    #[test]
+    fn attributes_and_quotes_are_generated() {
+        assert_eq!(
+            lay(
+                "<p><a href=/x title=T>a</a><a>b</a></p>",
+                "a::after{content:' (' attr(href) attr(TITLE) ')'}",
+                400.0
+            ),
+            ["a[ (/xT)]b[ ()]"]
+        );
+        assert_eq!(
+            lay("<p><q>a <q>b <q>c</q></q></q> d", "", 400.0),
+            ["[\u{201c}]a [\u{2018}]b [\u{2018}]c[\u{2019}][\u{2019}][\u{201d}] d"]
+        );
+        // A close quote at depth 0 shows nothing; `no-open-quote` steps
+        // the depth unseen, so a later close quote shows.
+        assert_eq!(
+            lay(
+                "<p><i>x</i><b>y</b>",
+                "i::before{content:close-quote 'c'} b::before{content:no-open-quote} \
+                 b::after{content:close-quote}",
+                400.0
+            ),
+            ["[c]xy[\u{201d}]"]
+        );
+        assert_eq!(
+            lay(
+                "<p><i>x</i><b>y</b>",
+                "i::before{content:open-quote} i::after{content:no-close-quote} \
+                 b::after{content:close-quote}",
+                400.0
+            ),
+            ["[\u{201c}]xy"]
+        );
+        // An open quote in a pseudo-element left ungenerated steps nothing.
+        assert_eq!(
+            lay(
+                "<p><i>x</i><b>y</b>",
+                "i::before{content:open-quote;position:absolute} \
+                 b::after{content:close-quote 'e'}",
+                400.0
+            ),
+            ["xy[e]"]
+        );
+    }
+
     /// `none`, `normal`, the empty string and `display: none` generate no
     /// text, and nothing at all but the empty string's box; nor does a
     /// replaced element or a break have pseudo-elements.

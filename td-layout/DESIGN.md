@@ -826,8 +826,14 @@ anything in a subtree laid as none. A pseudo-element whose display is
 **Cascade.** While cascading, after an element's own style, the styled
 document asks td-css for its two pseudo-elements' styles, but only
 when its style set selects a pseudo-element at all
-(`StyleSet::has_pseudo_rules`), so a page whose sheets name none pays
-nothing. A probe td-css answers None, no rule declaring `content`
+(`StyleSet::has_pseudo_rules`), so a set whose sheets name none pays
+nothing; HTML_UA_CSS names `q`'s, keyed by tag, so on a page without
+a `q` or author pseudo-element rules a probe is one tag lookup in each
+pseudo-element's buckets, td-css building nothing past it. 2 MiB of
+`<div><p>` (131,000 elements) styles in 361.7 ms with those rules and
+346.5 ms without, its cascade work 19,660,578 units against
+19,398,438 (release, fastest of seven, a loaded host, 2026-12-09). A
+probe td-css answers None, no rule declaring `content`
 among those its own buckets gather and match (a `*::before` reset of
 `box-sizing` declares none), is charged its units without an
 element's 64 ("Cascade work"); one that computes a style is charged
@@ -839,9 +845,29 @@ charged with the styled document, and the link map's slots with the
 scratch.
 
 **Text.** Box generation makes a pseudo-element's boxes where tree
-order meets them and appends its list's strings, in order, to one
-generated text the styled document keeps, its capacity charged in
-doubling steps against `Limits::bytes` as list items are, with each
+order meets them and appends its list's text, item by item, to one
+generated text the styled document keeps: a string; for `attr(name)`
+the originating element's attribute of that name (td-css lowercases
+the name, as HTML's parser does attributes'), nothing where it has
+none; and for the quotes the mark `quotes: auto` gives English, which
+td-css does not compute, so a page's `q { quotes: none }` is not
+honoured: `open-quote` shows the mark for the current depth and
+deepens it; `close-quote` above depth 0 shallows it and shows that
+depth's closing mark, and at depth 0 changes nothing and shows
+nothing; `no-open-quote` and `no-close-quote` step the depth unseen.
+Depth 0's marks are U+201C and U+201D, every deeper one's U+2018 and
+U+2019 ([CSS Generated Content 3
+§3](https://www.w3.org/TR/css-content-3/#quotes)), the depth one
+count over the page's pseudo-elements in tree order, those that
+generate a box alone: a quote keyword in a pseudo-element left
+ungenerated, `display: none` or absolutely or fixed positioned
+(`q::before { content: open-quote; position: absolute }`), does not
+step it. A `content` value's strings are bounded by td-css's
+MAX_CONTENT_BYTES, but an `attr()`'s text is the attribute's, as long
+as td-html let it be: it is bounded only by the page's byte limit,
+against which all generated text is charged. The text's capacity is
+charged in doubling steps against `Limits::bytes` as list items are,
+with each
 generated text box's record, its box and byte range, beside it;
 `StyledDocument::generated_text(BoxId)` reads one. A pseudo-element's
 box is one below its element in `MAX_DEPTH` and its text box two, and
@@ -866,8 +892,8 @@ style, but finds, selects and copies none of it (td-web/DESIGN.md,
 content out of a selection and of find; a line of generated text alone
 lays no piece.
 
-`content` holds strings alone: `attr()`, the quotes, counters and
-images are invalid in td-css, so their declarations are dropped. There
+Counters and images in `content` are invalid in td-css, so their
+declarations are dropped, and `quotes` is not computed. There
 is no `::marker`, `::first-line` or `::first-letter`, and a
 pseudo-element's inline margins, borders and padding are deferred as
 any inline box's are ("Fonts and inline flow").

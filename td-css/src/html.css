@@ -65,3 +65,5 @@ thead, tbody, tfoot, table > tr { vertical-align: middle }
 tr, td, th { vertical-align: inherit }
 table > form, thead > form, tbody > form, tfoot > form, tr > form {
   display: none !important }
+q::before { content: open-quote }
+q::after { content: close-quote }

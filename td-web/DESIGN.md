@@ -3366,11 +3366,13 @@ lines with the page's, not each painted whole as CSS 2.2 appendix E
 does; an inline-block's `vertical-align` other than `baseline` is
 td-layout's later increment; table layout beyond
 td-layout's automatic one (increment 6); of generated content
-(td-layout/DESIGN.md, "Generated content"), anything in `content`
-but strings (`attr()`, the quotes, counters, images), `::marker`,
-`::first-line` and `::first-letter`, an absolutely or fixed positioned
-pseudo-element (not generated at all, as td lays no such box, so a CSS
-tooltip stays hidden rather than showing inline), and a pseudo-element's inline
+(td-layout/DESIGN.md, "Generated content"), counters and images in
+`content`; the `quotes` property, which td does not compute, so every
+`open-quote` and `close-quote` shows the English marks and a page's
+`q { quotes: none }` is not honoured; `::marker`, `::first-line` and
+`::first-letter`; an absolutely or fixed positioned pseudo-element
+(not generated at all, as td lays no such box, so a CSS tooltip stays
+hidden rather than showing inline); and a pseudo-element's inline
 margins, borders and padding, as any inline box's; presentational
 attributes; web fonts
 (`@font-face` is skipped); background images, border radii, shadows,
@@ -3731,7 +3733,7 @@ order; each is its own design amendment when it starts:
   laying a grown or stretched item's content again past two nested
   re-lays and at the line `align-content` grows) and the rest of grid
   (`dense`, baseline self-alignment, `order`, subgrid);
-  the rest of generated content (`attr()`, quotes, counters,
+  the rest of generated content (counters, `quotes`,
   `::marker`); element state (`:hover`, `:focus`) reported to the
   cascade.
 - **Pictures.** A lower candidate tried for a fetched body past

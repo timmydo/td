@@ -5,6 +5,7 @@ use td_alloc::{Budget, BudgetString, BudgetVec};
 use td_css::selectors::PseudoElement;
 use td_css::values::{ComputedValue, ContentItem};
 use td_css::{ComputedStyle, Property};
+use td_html::document::Element;
 
 /// A generated text box's bytes in the styled document's generated text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +49,20 @@ pub(crate) struct Generation {
     text: BudgetString,
     /// The text's capacity charged so far, in doubling steps.
     text_charged: usize,
+    /// Quotes opened and not closed, in tree order so far.
+    quotes: u32,
+}
+
+/// The quotation marks of `quotes: auto` for English, which td-css does
+/// not compute: double at the outer level, single within it, the inner
+/// pair for every level past it (CSS Generated Content 3 §3.1).
+fn quote(depth: u32, open: bool) -> &'static str {
+    match (depth, open) {
+        (0, true) => "\u{201c}",
+        (0, false) => "\u{201d}",
+        (_, true) => "\u{2018}",
+        (_, false) => "\u{2019}",
+    }
 }
 impl Generation {
     pub fn new(memory: &Budget) -> Result<Self, Error> {
@@ -56,6 +71,7 @@ impl Generation {
             texts: BudgetVec::new(memory)?,
             text: BudgetString::new(memory)?,
             text_charged: 0,
+            quotes: 0,
         })
     }
     /// One found while cascading; `charge` admits the record's growth.
@@ -89,13 +105,18 @@ impl Generation {
             .and_then(|at| self.pending.get(at))
             .map(|p| p.style)
     }
-    /// The text of `content` appended for box `id`, its items' strings in
-    /// order; false, appending nothing, when it is empty. `charge`
-    /// admits the text's and the record's growth.
+    /// The text of `content` appended for box `id` of `element`'s
+    /// pseudo-element, its items' text in order: a string, the element's
+    /// attribute an `attr()` names (nothing for one it lacks), and the
+    /// quotation mark a quote keyword gives at the quote depth, which
+    /// every quote keyword steps in tree order. False, appending nothing,
+    /// when it is empty. `charge` admits the text's and the record's
+    /// growth.
     pub fn text(
         &mut self,
         id: BoxId,
         style: &ComputedStyle,
+        element: Option<&Element>,
         charge: &mut dyn FnMut(usize) -> Result<(), Error>,
     ) -> Result<bool, Error> {
         let Some(ComputedValue::Content(content)) = style.get(Property::Content) else {
@@ -103,7 +124,31 @@ impl Generation {
         };
         let start = self.text.len();
         for item in content.items() {
-            let ContentItem::Text(text) = item;
+            let text: &str = match item {
+                ContentItem::Text(text) => text,
+                ContentItem::Attr(name) => element.and_then(|e| e.attribute(name)).unwrap_or(""),
+                ContentItem::OpenQuote | ContentItem::NoOpenQuote => {
+                    let mark = quote(self.quotes, true);
+                    self.quotes = self.quotes.saturating_add(1);
+                    if *item == ContentItem::OpenQuote {
+                        mark
+                    } else {
+                        ""
+                    }
+                }
+                ContentItem::CloseQuote | ContentItem::NoCloseQuote => {
+                    // At depth 0 a close quote closes nothing, shows none.
+                    let Some(depth) = self.quotes.checked_sub(1) else {
+                        continue;
+                    };
+                    self.quotes = depth;
+                    if *item == ContentItem::CloseQuote {
+                        quote(depth, false)
+                    } else {
+                        ""
+                    }
+                }
+            };
             let needed = self
                 .text
                 .len()
