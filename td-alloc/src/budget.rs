@@ -255,10 +255,62 @@ impl Drop for Charge {
     }
 }
 
+/// Storage admitted before external work. Field order frees the value first.
+pub struct Resident<T> {
+    value: T,
+    charge: Charge,
+}
+
+impl<T> Resident<T> {
+    /// `value` holding `charge`, shrunk to the `retained` bytes it keeps.
+    pub fn new(value: T, charge: Charge, retained: usize) -> Result<Self, BudgetError> {
+        let mut out = Self { value, charge };
+        Charge::shrink_to(&mut out.charge, retained)?;
+        Ok(out)
+    }
+
+    pub fn budget(&self) -> &Budget {
+        self.charge.budget()
+    }
+}
+
+impl<T> core::ops::Deref for Resident<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for Resident<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.value.fmt(f)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn failed_shrink_and_final_drop_free_values_before_credit() {
+        struct Value<'a>(&'a Budget, usize);
+        impl Drop for Value<'_> {
+            fn drop(&mut self) {
+                assert!(self.0.used() >= self.1);
+            }
+        }
+        let root = Budget::new(1024).unwrap();
+        let base = root.used();
+        assert!(Resident::new(Value(&root, base + 128), root.charge(128).unwrap(), 129).is_err());
+        assert_eq!(root.used(), base);
+        let resident =
+            Resident::new(Value(&root, base + 64), root.charge(128).unwrap(), 64).unwrap();
+        assert_eq!(root.used(), base + 64);
+        drop(resident);
+        assert_eq!(root.used(), base);
+    }
+
     #[test]
     fn identity_distinguishes_shared_handles_from_equal_limits_and_children() {
         let root = Budget::new(4096).unwrap();

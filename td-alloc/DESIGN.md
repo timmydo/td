@@ -275,6 +275,11 @@ without changing the charge. Release the corresponding resources before
 shrinking: changing accounting does not resize or free storage. A zero-byte
 charge still retains its budget identity and metadata until dropped.
 
+`Resident<T>` holds an externally allocated value with its charge. The
+caller supplies the retained byte count, including spare capacity.
+Construction shrinks the charge to that size. Both a refused shrink and
+normal destruction drop the value before releasing its bytes.
+
 The limit bounds the requested layouts of participating heap allocations,
 including spare capacity and budget metadata. It excludes allocator-internal
 metadata, fragmentation, stack storage, OS page commitment, mappings and
