@@ -64,20 +64,7 @@ pub enum Weight {
     Medium,
 }
 
-/// Which faces a glyph is drawn from. `Cell` is the grid every widget
-/// lays text out on; the others are prose (`prose`): drawn from the pen
-/// at the glyph's `x` with the prose line's baseline below its `y`, at the
-/// glyph's `prose::Size`, and clipped only by the draw's clip. A raster
-/// without the prose faces draws a prose glyph as a `Cell` one.
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
-pub enum TextFamily {
-    #[default]
-    Cell,
-    Sans,
-    Serif,
-    /// The monospace face's outlines on a prose line, for code in prose.
-    Mono,
-}
+pub use td_font::prose::TextFamily;
 
 /// Transparent glyph paint; the caller supplies the already-painted background.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

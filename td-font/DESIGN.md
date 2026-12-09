@@ -238,6 +238,13 @@ can reuse these metrics at each device size and supply its bitmap cell.
 together at the nearest whole zoom for the requested device em, with
 one as the minimum zoom.
 
+### Shared prose faces
+
+`prose::FontData` retains validated Sans and Serif styles and optional
+monospace styles in shared byte slices. Every supplied style parses and
+each regular face admits the supported range of sizes. A raster can
+share its file handles, and a layout can borrow the same families.
+
 ### Style selection
 
 `style::Style` resolves a requested style against the faces supplied by

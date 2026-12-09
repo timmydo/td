@@ -103,3 +103,9 @@ impl Typeface {
         self.face.1.as_mut()
     }
 }
+
+impl From<&Typeface> for td_font::prose::StyleBytes {
+    fn from(typeface: &Typeface) -> Self {
+        typeface.styles()
+    }
+}

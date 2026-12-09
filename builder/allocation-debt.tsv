@@ -4071,6 +4071,7 @@ td-ui/src/open.rs	unchecked-growth-or-clone	5
 td-ui/src/pinned_face.rs	allocating-conversion	2
 td-ui/src/pinned_face.rs	allocation-macro	3
 td-ui/src/pinned_face.rs	unchecked-growth-or-clone	1
+td-ui/src/prose.rs	heap-owner	2
 td-ui/src/prose.rs	unchecked-growth-or-clone	7
 td-ui/src/raster.rs	allocating-constructor	2
 td-ui/src/raster.rs	allocation-macro	1

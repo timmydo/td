@@ -74,7 +74,7 @@ impl Pages {
                     || Atlas::with_keys(PAGE_KEYS),
                     |page| page.face.into_atlas(),
                 );
-                let face = styles.face_in(atlas, pixels).ok()?;
+                let face = super::face_in(styles, atlas, pixels).ok()?;
                 self.made = self.made.saturating_add(1);
                 *place = Some(Page {
                     family,

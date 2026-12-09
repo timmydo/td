@@ -12,7 +12,7 @@
 //! pinned ones).
 
 use td_alloc::Budget;
-use td_font::family::{Advance, Family, FamilyLines, Measured, Monospace};
+use td_font::family::{Advance, FamilyLines, Measured, Monospace};
 pub(crate) use td_font::metrics::pixels;
 use td_font::metrics::BitmapCell;
 pub use td_font::metrics::{LineBox, Reach, UNIT};
@@ -28,20 +28,12 @@ pub use wrap::{wrap, wrap_at_most, Line, Piece, Placed};
 use crate::atlas::{Atlas, Slot, Style, PAGE_HEIGHT, PAGE_WIDTH};
 use crate::face::Face;
 use crate::raster::{Draw, GlyphStyle, Primitive, Rect, Scale, TextFamily};
-use crate::sfnt::{Error, Font};
+use crate::sfnt::Error;
 use crate::typeface::Typeface;
 use crate::{CELL_HEIGHT, CELL_WIDTH};
 
-/// The prose size in pixels per em at scale one; the device size is the
-/// scale times it.
-pub const SIZE: u16 = 16;
-/// The least prose size a glyph may name, in device pixels per em: the
-/// outline face's least, at which a Latin x-height is three pixels.
-pub const MIN_SIZE: u16 = 6;
-/// The greatest prose size a glyph may name, in device pixels per em: a
-/// 64-pixel heading at scale three, 96 at two. An atlas page holds 44 to
-/// 58 Latin glyphs of Noto at it.
-pub const MAX_SIZE: u16 = 192;
+pub use td_font::prose::{FontData, Refused, MAX_SIZE, MIN_SIZE, SIZE};
+use td_font::prose::{Styles, MAX_SCALE};
 /// The pages the prose faces hold for sizes other than a raster's own
 /// (`SIZE` at its scale): one family at one size each, the page drawn
 /// from longest ago remade in its place when another is needed.
@@ -82,10 +74,6 @@ pub const OVERHANG: u32 = SIZE as u32 * MAX_SCALE as u32;
 /// Measurements `Metrics` holds before it forgets them all and starts
 /// again, so its memory is bounded whatever text it measures.
 pub const MAX_MEASURES: usize = 8192;
-/// The largest scale `Scale` admits, at which `Faces::new` checks a face
-/// still sizes.
-const MAX_SCALE: u8 = 4;
-
 /// A prose glyph's size: `DEFAULT`, the prose size `SIZE` at the
 /// surface's scale, or a whole number of device pixels per em within
 /// `MIN_SIZE` and `MAX_SIZE`, which does not move with the scale. A size
@@ -166,88 +154,11 @@ pub enum Source {
     Bitmap,
 }
 
-/// One family's style bytes: the regular, then bold, italic and bold
-/// italic as it has them.
-#[derive(Clone, Debug)]
-struct Styles {
-    regular: Arc<[u8]>,
-    others: [Option<Arc<[u8]>>; 3],
+fn face_in(styles: &Styles, atlas: Atlas, pixels: u16) -> Result<Face, Error> {
+    let (regular, [bold, italic, bold_italic]) = styles.styles();
+    Face::sized_in(atlas, regular.clone(), bold.clone(), f32::from(pixels))?
+        .with_slant(italic.clone(), bold_italic.clone())
 }
-
-impl Styles {
-    /// Every style parsed, and the face sized at the least and greatest
-    /// prose sizes and the prose size at the least and greatest scales, so
-    /// a face that exists sizes at every size a glyph may name.
-    fn checked(regular: Arc<[u8]>, others: [Option<Arc<[u8]>>; 3]) -> Result<Self, (Style, Error)> {
-        let styles = Self { regular, others };
-        for style in [
-            Style::Regular,
-            Style::Bold,
-            Style::Italic,
-            Style::BoldItalic,
-        ] {
-            if let Some(bytes) = styles.family().bytes(style) {
-                Font::parse(bytes).map_err(|why| (style, why))?;
-            }
-        }
-        for scale in [1, MAX_SCALE] {
-            let scale = Scale::new(scale).map_err(|_| (Style::Regular, Error::Limit("scale")))?;
-            crate::sfnt::Cell::sized(&styles.regular, f32::from(default_pixels(scale)))
-                .map_err(|why| (Style::Regular, why))?;
-        }
-        for pixels in [MIN_SIZE, MAX_SIZE] {
-            crate::sfnt::Cell::sized(&styles.regular, f32::from(pixels))
-                .map_err(|why| (Style::Regular, why))?;
-        }
-        Ok(styles)
-    }
-
-    fn family(&self) -> Family<'_> {
-        let [bold, italic, bold_italic] = &self.others;
-        Family {
-            regular: &self.regular,
-            bold: bold.as_deref(),
-            italic: italic.as_deref(),
-            bold_italic: bold_italic.as_deref(),
-        }
-    }
-
-    /// Every style as one face at `pixels` per em.
-    fn face(&self, pixels: u16) -> Result<Face, Error> {
-        self.face_in(Atlas::new(), pixels)
-    }
-
-    /// `face`, covering into `atlas`'s storage.
-    fn face_in(&self, atlas: Atlas, pixels: u16) -> Result<Face, Error> {
-        let [bold, italic, bold_italic] = &self.others;
-        Face::sized_in(atlas, self.regular.clone(), bold.clone(), f32::from(pixels))?
-            .with_slant(italic.clone(), bold_italic.clone())
-    }
-}
-
-/// Validated font bytes shared by measurement and raster faces.
-#[derive(Clone, Debug)]
-pub struct FontData {
-    sans: Styles,
-    serif: Styles,
-    mono: Option<Styles>,
-}
-
-/// A family's style `Faces::new` refused, and why.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Refused {
-    pub family: TextFamily,
-    pub style: Style,
-    pub error: Error,
-}
-
-impl std::fmt::Display for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?} {:?}: {}", self.family, self.style, self.error)
-    }
-}
-
-impl std::error::Error for Refused {}
 
 /// The prose faces: Sans and Serif in four styles each, and the monospace
 /// face's styles when a program has them (`with_mono`), held once and
@@ -272,50 +183,6 @@ impl Clone for Faces {
     }
 }
 
-impl FontData {
-    /// Sans and Serif, each its regular, bold, italic and bold italic
-    /// styles. A style that does not parse, or a family that does not
-    /// size at `MIN_SIZE`, `MAX_SIZE` and the prose size at every scale,
-    /// is refused by name.
-    pub fn new(sans: [Arc<[u8]>; 4], serif: [Arc<[u8]>; 4]) -> Result<Self, Refused> {
-        Self::checked(sans, serif)
-    }
-
-    fn checked<T: Into<Arc<[u8]>>>(sans: [T; 4], serif: [T; 4]) -> Result<Self, Refused> {
-        let family = |family: TextFamily, [regular, bold, italic, bold_italic]: [T; 4]| {
-            Styles::checked(
-                regular.into(),
-                [
-                    Some(bold.into()),
-                    Some(italic.into()),
-                    Some(bold_italic.into()),
-                ],
-            )
-            .map_err(|(style, error)| Refused {
-                family,
-                style,
-                error,
-            })
-        };
-        Ok(Self {
-            sans: family(TextFamily::Sans, sans)?,
-            serif: family(TextFamily::Serif, serif)?,
-            mono: None,
-        })
-    }
-
-    /// These faces with the monospace face's styles, shared with
-    /// `typeface`: the `Mono` family's outlines, and the first fallback of
-    /// a scalar Sans or Serif lacks. A style that does not parse, or a face
-    /// that does not size as `new` asks, is refused with the reader's
-    /// error.
-    pub fn with_mono(mut self, typeface: &Typeface) -> Result<Self, Error> {
-        let (regular, others) = typeface.styles();
-        self.mono = Some(Styles::checked(regular, others).map_err(|(_, why)| why)?);
-        Ok(self)
-    }
-}
-
 impl Faces {
     /// Build raster faces over validated font data.
     pub fn from_data(bytes: FontData) -> Self {
@@ -327,7 +194,9 @@ impl Faces {
     }
 
     pub fn new(sans: [Vec<u8>; 4], serif: [Vec<u8>; 4]) -> Result<Self, Refused> {
-        FontData::checked(sans, serif).map(Self::from_data)
+        let sans = Styles::complete(TextFamily::Sans, sans.map(Arc::from))?;
+        let serif = Styles::complete(TextFamily::Serif, serif.map(Arc::from))?;
+        Ok(Self::from_data(FontData::from_families(sans, serif)))
     }
 
     pub fn with_mono(self, typeface: &Typeface) -> Result<Self, Error> {
@@ -336,7 +205,7 @@ impl Faces {
 
     /// Whether the monospace face is among them.
     pub fn has_mono(&self) -> bool {
-        self.bytes.mono.is_some()
+        self.bytes.mono().is_some()
     }
 
     /// The pages of sizes other than the prose size held at the scale
@@ -392,12 +261,11 @@ impl AtSize {
         let pixels = default_pixels(scale);
         Ok(Self {
             metrics: Metrics::from_data(Some(bytes), scale),
-            sans: bytes.sans.face(pixels)?,
-            serif: bytes.serif.face(pixels)?,
+            sans: face_in(bytes.sans(), Atlas::new(), pixels)?,
+            serif: face_in(bytes.serif(), Atlas::new(), pixels)?,
             mono: bytes
-                .mono
-                .as_ref()
-                .map(|mono| mono.face(pixels))
+                .mono()
+                .map(|mono| face_in(mono, Atlas::new(), pixels))
                 .transpose()?,
             pages: pages::Pages::default(),
         })
@@ -426,9 +294,9 @@ impl AtSize {
         }
         let bytes = self.metrics.bytes.as_ref()?;
         let (family, styles) = match (source, family) {
-            (Source::Family, TextFamily::Sans) => (TextFamily::Sans, &bytes.sans),
-            (Source::Family, TextFamily::Serif) => (TextFamily::Serif, &bytes.serif),
-            (Source::Mono, _) => (TextFamily::Mono, bytes.mono.as_ref()?),
+            (Source::Family, TextFamily::Sans) => (TextFamily::Sans, bytes.sans()),
+            (Source::Family, TextFamily::Serif) => (TextFamily::Serif, bytes.serif()),
+            (Source::Mono, _) => (TextFamily::Mono, bytes.mono()?),
             _ => return None,
         };
         self.pages.glyph(styles, family, pixels, style, scalar)
@@ -478,14 +346,14 @@ impl Metrics {
         };
         let lines = bytes.map_or_else(FamilyLines::default, |bytes| {
             FamilyLines::new(
-                bytes.sans.family(),
-                bytes.serif.family(),
-                bytes.mono.as_ref().map(Styles::family),
+                bytes.sans().family(),
+                bytes.serif().family(),
+                bytes.mono().map(Styles::family),
             )
         });
         let line = lines.line_at(default_pixels(scale));
         let mono = bytes
-            .and_then(|bytes| bytes.mono.as_ref())
+            .and_then(|bytes| bytes.mono())
             .and_then(|mono| mono.family().cell_advance());
         Self {
             scale,
@@ -637,20 +505,16 @@ impl Metrics {
     ) -> cache::Value {
         let (family, style, scalar) = key;
         let styles = match family {
-            TextFamily::Sans => Some(&bytes.sans),
-            TextFamily::Serif => Some(&bytes.serif),
+            TextFamily::Sans => Some(bytes.sans()),
+            TextFamily::Serif => Some(bytes.serif()),
             TextFamily::Mono | TextFamily::Cell => None,
         };
         let glyph = Measured::lookup(
             styles.map(Styles::family),
-            bytes
-                .mono
-                .as_ref()
-                .zip(mono)
-                .map(|(styles, cell)| Monospace {
-                    family: styles.family(),
-                    cell,
-                }),
+            bytes.mono().zip(mono).map(|(styles, cell)| Monospace {
+                family: styles.family(),
+                cell,
+            }),
             style,
             scalar,
         );
