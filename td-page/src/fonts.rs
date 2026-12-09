@@ -68,6 +68,20 @@ pub fn font(style: &ComputedStyle, body: TextFamily, scale: Scale) -> Font {
 /// The shared layout adapter with the UI metrics a page can also paint with.
 pub struct Measure(layout::Measure<Metrics>);
 
+impl core::ops::Deref for Measure {
+    type Target = layout::Measure<Metrics>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for Measure {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 impl Measure {
     /// Measure shared font data with cache storage charged to `budget`.
     pub fn from_data(

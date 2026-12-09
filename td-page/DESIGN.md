@@ -23,7 +23,10 @@ A page made, laid out and painted, and the places over it:
   the refusal td-web's;
 - `pipeline`, `page`, `fonts`: parsed, cascaded and laid out by
   td-layout over td-font’s validated font data, using the same CSS font
-  adapter for measurement and paint, stepping down the cuts on refusal, and laid out again for a new viewport, scale, face or styles;
+  adapter for measurement and paint. `Laid::new` takes td-layout's measure
+  over td-font metrics. The painter can lend it the same measure it draws with.
+  The pipeline steps down the cuts on refusal and lays the page out again
+  for a new viewport, scale, face or styles;
 - `inline`, `memory`: the inline picture types from td-picture over td-pixels, each at the density
   its `Set` gives it (`Shown::at`: a `srcset` candidate's in the
   layout's environment, else the picture's own, an entry no larger
@@ -126,7 +129,7 @@ on the thread that dropped it; none is given in production.
 ## 3. Trust and build
 
 A standalone `td-*` roster crate (AGENTS.md "Rust code"): `std` and
-td's own crates by path (td-alloc, td-charset, td-css, td-html,
+td's own crates by path (td-alloc, td-charset, td-css, td-font, td-html,
 td-layout, td-picture, td-pixels, td-svg-paint, td-ui, td-url), no external dependency, and
 `#![forbid(unsafe_code)]`. Its inputs are hostile: every parser it
 feeds is bounded by td-web/DESIGN.md §10's limits and the crates' own.

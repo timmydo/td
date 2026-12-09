@@ -171,6 +171,25 @@ impl<M: BorrowMut<Metrics>> Measure<M> {
     }
 }
 
+/// The span down the page in CSS px the ink of glyphs of `style` on a
+/// baseline at `baseline` can cover: drawn from td-font's `top_at` down its
+/// line box at their size, which a tight `line-height` makes taller than
+/// td-layout's, and passing that by its reach, a device pixel more each
+/// way for the pen's rounding.
+pub fn glyph_ink<M: BorrowMut<Metrics>>(
+    measure: &mut Measure<M>,
+    style: &ComputedStyle,
+    baseline: f64,
+    scale: f64,
+) -> (f64, f64) {
+    let font = measure.font(style);
+    let reach = measure.reach(font);
+    let line = measure.metrics.borrow().line_at(font.size);
+    let above = f64::from(line.baseline) + f64::from(reach.above) + 1.0;
+    let below = f64::from(line.height) - f64::from(line.baseline) + f64::from(reach.below) + 1.0;
+    (baseline - above / scale, baseline + below / scale)
+}
+
 /// Device units of 1/64 px at `scale` as 1/64 CSS px, rounded.
 pub fn css(device: u32, scale: Scale) -> u32 {
     let scale = scale.value() as u64;

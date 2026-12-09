@@ -31,6 +31,7 @@ indexing_slicing = "deny"
 td-alloc = { path = "../td-alloc" }
 td-charset = { path = "../td-charset" }
 td-css = { path = "../td-css" }
+td-font = { path = "../td-font" }
 td-html = { path = "../td-html" }
 td-layout = { path = "../td-layout" }
 td-pixels = { path = "../td-pixels" }

@@ -4,9 +4,9 @@
 //! indexes over it. Each is immutable once made and shared between the
 //! window thread and the render thread; a layout is replaced whole.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use core::borrow::BorrowMut;
+use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::fonts::Measure;
 use crate::inline::{Blank, FitCopy, Inline, Set};
 use crate::sheets::Omitted;
 use crate::tree::{Tree, NONE};
@@ -14,12 +14,13 @@ use td_alloc::{Budget, BudgetError, BudgetShared, BudgetVec};
 use td_css::selectors::PseudoElement;
 use td_css::values::{ComputedValue, Property};
 use td_css::{ComputedStyle, StyleSet};
+use td_font::prose::{Metrics, TextFamily};
 use td_html::document::NodeId;
 use td_layout::block::{layout_with_budget, BoxGeometry, IntrinsicSize, Layout, Rect, Request};
+use td_layout::fonts::Measure;
 use td_layout::inline::{FontMetrics, Line, UNIT};
 use td_layout::{BoxKind, BoxNode, Error, Limits, StyleId, StyledDocument, TableRole};
 use td_pixels::Fitted;
-use td_ui::raster::TextFamily;
 
 /// Lines, boxes and markers an index by height spans together.
 pub const CHUNK: usize = 64;
@@ -294,24 +295,7 @@ pub fn marker_box(marker: &td_layout::list::MarkerFragment) -> (f64, f64) {
     (marker.y, marker.y + marker.height.max(1.0))
 }
 
-/// The span down the page in CSS px the ink of glyphs of `style` on a
-/// baseline at `baseline` can cover: drawn from td-ui's `top_at` down its
-/// line box at their size, which a tight `line-height` makes taller than
-/// td-layout's, and passing that by its reach, a device pixel more each
-/// way for the pen's rounding.
-pub fn glyph_ink(
-    measure: &mut Measure,
-    style: &ComputedStyle,
-    baseline: f64,
-    scale: f64,
-) -> (f64, f64) {
-    let font = measure.font(style);
-    let reach = measure.reach(font);
-    let line = measure.metrics().line_at(font.size);
-    let above = f64::from(line.baseline) + f64::from(reach.above) + 1.0;
-    let below = f64::from(line.height) - f64::from(line.baseline) + f64::from(reach.below) + 1.0;
-    (baseline - above / scale, baseline + below / scale)
-}
+pub use td_layout::fonts::glyph_ink;
 
 /// The indexes of chunks of `spans` meeting `top..bottom`.
 pub fn meeting(spans: &[Span], top: f64, bottom: f64) -> impl Iterator<Item = usize> + '_ {
@@ -657,7 +641,7 @@ fn fit(
 /// index.
 fn alt_sizes(
     styled: &Styled,
-    measure: &mut Measure,
+    measure: &mut impl FontMetrics,
     pictures: Option<&Set>,
     memory: &Budget,
 ) -> Result<BudgetVec<(usize, IntrinsicSize, Option<u32>)>, BudgetError> {
@@ -865,9 +849,9 @@ impl Laid {
     /// their size and fitted to their boxes, the copies `reuse` made of
     /// the same pictures at the same size shared.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub fn new<M: BorrowMut<Metrics>>(
         styled: BudgetShared<Styled>,
-        measure: &mut Measure,
+        measure: &mut Measure<M>,
         want: Want,
         retained: usize,
         cancel: &AtomicBool,
@@ -1478,8 +1462,7 @@ pub(crate) mod tests {
     use crate::sheets;
     use crate::tree::Source;
     use std::cell::Cell;
-    use td_ui::prose::Metrics;
-    use td_ui::raster::Scale;
+    use td_font::prose::Scale;
 
     impl Laid {
         /// The bytes `bytes` counts for its refused pictures.
@@ -1525,7 +1508,7 @@ pub(crate) mod tests {
             Styled::new(tree, &set, markup.len(), limits, omitted, coloured, &page).unwrap();
         let styled = BudgetShared::new(&page, styled).unwrap();
         let scale = Scale::new(want.scale).unwrap();
-        let mut measure = Measure::new(Metrics::new(None, scale), want.body);
+        let mut measure = Measure::from_data(None, scale, want.body, &page);
         Laid::new(
             styled,
             &mut measure,
@@ -1902,7 +1885,7 @@ pub(crate) mod tests {
         drop(set);
         let styled = BudgetShared::new(&page, styled).unwrap();
         let used = page.used();
-        let mut measure = Measure::new(Metrics::new(None, Scale::new(1).unwrap()), WANT.body);
+        let mut measure = Measure::from_data(None, Scale::new(1).unwrap(), WANT.body, &page);
         let cancel = AtomicBool::new(false);
         SET_BEFORE_WALK.with(|set| set.set(true));
         let laid = Laid::new(

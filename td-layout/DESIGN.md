@@ -285,7 +285,9 @@ td-layout's fonts::Measure over td-font's prose measurements (td-web/DESIGN.md Â
 style and device size, calls advance_at and line_at at that size, and
 divides the returned device units, line height and baseline multiplied
 by 64, by the scale. td-web paints at the same sizes with the same
-metrics, so what it draws agrees with what was laid out.
+metrics, so what it draws agrees with what was laid out. `glyph_ink`
+uses the baseline, line box and ink reach to bound a glyph's vertical
+extent in CSS pixels, allowing one device pixel for pen rounding.
 
 After whitespace processing, breaking follows prose::wrap: a space is a
 break opportunity after that space; a word moves intact when it fits alone;

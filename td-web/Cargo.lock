@@ -144,6 +144,7 @@ dependencies = [
  "td-alloc",
  "td-charset",
  "td-css",
+ "td-font",
  "td-html",
  "td-layout",
  "td-picture",
