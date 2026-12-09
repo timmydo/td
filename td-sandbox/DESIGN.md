@@ -12,11 +12,12 @@ or network, and every shell or command in one, is a request to root's
 workspace launch intake at `/run/td-authd/1000/workspace`
 (td-authd/DESIGN.md, "Workspace launch intake"), which admits the primary
 human's peers alone. td-jail's workspace kind owns namespace, mount,
-identity, capability, seccomp and descendant confinement; APPLICATIONS.md
-section C is normative for that boundary. The frontend forbids unsafe code
-and depends on td-alloc, td-alloc-std, td-fs and td-pty. Its executable is the workspace's
-immutable entry; the target recipe stages engine's Flathub declarations
-(`flathub_app.rs`) and the ledger's names (`workload_accounts.rs`) too.
+identity, capability, seccomp and descendant confinement;
+`applications/jail.md` is normative for that boundary. The frontend
+forbids unsafe code and depends on td-alloc, td-alloc-std, td-fs and
+td-pty. Its executable is the workspace's immutable entry; the target
+recipe stages engine's Flathub declarations (`flathub_app.rs`) and the
+ledger's names (`workload_accounts.rs`) too.
 
 Sandboxes run only on td, where the intake runs: on any other host every
 public command that needs the intake reports its absence. `help`, `runtimes`,
@@ -238,7 +239,7 @@ On td a sandbox may name a declared Flathub runtime
 `freedesktop-sdk-25-08`) with `td-sandbox runtime NAME RUNTIME`, and drop
 it with `td-sandbox runtime NAME native`; `inspect` shows it. The launch
 request names it and root's spec carries it after `profile`
-(APPLICATIONS.md §C). Setting one requires a declared name. Reading a
+(`applications/jail.md`). Setting one requires a declared name. Reading a
 record checks the name's syntax alone, so a sandbox whose runtime a later
 system no longer declares still inspects, clears to `native` and deletes.
 td-jail is the authority at launch: it refuses an undeclared name, and
@@ -248,7 +249,7 @@ root refuses a runtime that is not installed before it answers.
 adds td's glibc where a program built for another glibc system looks
 for it: `/lib` holds a link to each of td glibc's versioned shared
 objects and to gcc-runtime's `libgcc_s.so.1`, and `/lib64` is a link to
-`/lib` (APPLICATIONS.md §C). Such a program, Claude Code's native build
+`/lib` (`applications/jail.md`). Such a program, Claude Code's native build
 among them, then runs by name, its `/lib64/ld-linux-x86-64.so.2` being
 td's loader and its `libc.so.6` found in `/lib` by that loader's
 default search; no wrapper, explicit loader invocation or ELF rewrite
@@ -281,7 +282,7 @@ runtime's code runs under the workspace filter (the development profile
 when network is on), as the sandbox's account, with the sandbox's grants
 and network and the host-local sockets that network reaches, and outside
 the application kind's D-Bus, portal and Wayland boundaries
-(APPLICATIONS.md §C). The launch holds that generation until it ends
+(`applications/jail.md`). The launch holds that generation until it ends
 (WORKLOADS.md, "Runtimes").
 
 `td-sandbox runtimes` lists `native`, `native-glibc` and the compiled
@@ -330,7 +331,7 @@ and replacement binaries persist in the account's home across sessions;
 validate, install or update third-party payloads. Those runtime files
 never become target recipe inputs or distribution seeds. The one managed
 foreign runtime is a declared Flathub runtime, admitted under
-APPLICATIONS.md §W.9 and bound as above.
+`applications/updates.md#flathub-applications` and bound as above.
 
 Network defaults to off: root's spec names `development-offline`, the
 development syscall policy and executable home in a private network
@@ -343,10 +344,11 @@ limitation.
 What the account does not bound is who may drive it: any program running
 as the human can reach the intake and so start a shell in any sandbox the
 ledger holds, with that sandbox's grants and network, and change those
-grants within what the writer admits (td-login/THREAT-MODEL.md §1). The
-account keeps a sandbox from the human's ungranted files, the human's
-other sandboxes and applications, and the human's processes; it does not
-keep the human's other programs from the sandbox.
+grants within what the writer admits
+(`td-login/threat-model/assets-and-adversaries.md`). The account keeps a
+sandbox from the human's ungranted files, the human's other sandboxes
+and applications, and the human's processes; it does not keep the
+human's other programs from the sandbox.
 
 ## Image default profile
 

@@ -17,7 +17,7 @@
 //! The send's right is a pipe or socket the compositor created, whose
 //! open-file description it may still share; `Outgoing` adds
 //! `O_NONBLOCK` to that description's status word through the raw
-//! module's two pinned `fcntl` commands (UNSAFE.md §19) and restores the
+//! module's two pinned `fcntl` commands (UNSAFE.md, td-ui) and restores the
 //! exact original word when it is done or cancelled, best-effort on
 //! drop. The receive's endpoint is this process's own socket, made
 //! nonblocking by safe `std`.

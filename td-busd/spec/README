@@ -39,7 +39,7 @@ its own server, stating what the reference implementation is REQUIRED to
 answer — including to peers no client would ever be. They are the only fixtures
 here that neither this author nor a running daemon produced.
 
-  hand-laid   what SHOULD happen, as the author read §D
+  hand-laid   what SHOULD happen, as the author read `applications/bus.md`
   recorded    what DOES happen, between real programs
   auth/       what upstream REQUIRES, in upstream's own words
 
@@ -120,12 +120,14 @@ Provenance
              --print-reply /org/freedesktop/DBus org.freedesktop.DBus.AddMatch
              "string:type='signal',interface='org.freedesktop.DBus',\
 member='NameOwnerChanged'"
-    covers:  a match rule with the escaping §D's parser has to handle
+    covers: a match rule with the escaping `applications/bus.md`'s
+    parser has to handle
 
   libdbus-becomemonitor.conversation
     client:  dbus-monitor 1.15.8 (libdbus)
     command: dbus-monitor --address unix:path=<socket>
-    covers:  BecomeMonitor — which §D REFUSES, so this is a recording of
+    covers: BecomeMonitor — which `applications/bus.md` REFUSES, so this
+    is a recording of
              traffic td-busd must reject rather than serve. Note dbus-monitor
              1.15.8 does NOT call AddMatch: it passes an empty rule array to
              BecomeMonitor, which is why AddMatch above is a separate file
@@ -214,11 +216,11 @@ Provenance — auth/
   one failure looked like any other.
 
   Of the 15: 10 pass and 5 are recorded deviations — two DBUS_COOKIE_SHA1 and
-  one ANONYMOUS, mechanisms §D refuses by name, and two that open with
-  `NO_CREDENTIALS`, which this crate has no identity for. On the only transport
-  it serves SO_PEERCRED always answers; a peer it could not answer for has to
-  be refused before a handshake exists, which is the transport's job and not
-  built yet (UNSAFE.md surface #10).
+  one ANONYMOUS, mechanisms `applications/bus.md` refuses by name, and two that
+  open with `NO_CREDENTIALS`, which this crate has no identity for. On the only
+  transport it serves SO_PEERCRED always answers; a peer it could not answer
+  for has to be refused before a handshake exists, which is the transport's job
+  (`unsafe/td-busd.md`).
 
   All five are REPLAYED. An earlier draft skipped the last two by name and
   checked their excuse against the fact that the script still said
@@ -276,10 +278,11 @@ Provenance — auth/
 Descriptor passing
 ------------------
 
-`dbus-capture` forwards bytes and cannot forward SCM_RIGHTS: doing so needs
-`UNSAFE.md` surface #10, which this crate does not have. A recording of a
-conversation that passed a descriptor would therefore hold a message whose
-UNIX_FDS field describes descriptors the bytes do not carry.
+`dbus-capture` forwards bytes and cannot forward SCM_RIGHTS: it is a safe
+`std` example, and the crate's descriptor passing is confined to its
+transport (`unsafe/td-busd.md`). A recording of a conversation that passed a
+descriptor would therefore hold a message whose UNIX_FDS field describes
+descriptors the bytes do not carry.
 
 Two guards, because the first one is a judgement call and the second is not:
 
@@ -347,10 +350,8 @@ Not yet done
     client and a daemon frame in a file would not be noticed. Causal order is
     guaranteed by the recorder instead, which logs a frame before forwarding
     it, so a reply can never be recorded ahead of the request that caused it.
-  * Recordings of td-busd ITSELF answering a real client. That needs the
-    socket, which needs surface #10. Until then a recording is replayed
-    through `Handshake::feed` and the decoder directly, which covers the
-    parsing and the replies but not the transport.
-  * Routing, names and match rules (rung 14). When those land the recordings
-    grow into whole call/reply exchanges, and this corpus is the shape they
-    go in.
+  * Recordings of td-busd ITSELF answering a real client. A recording is
+    replayed through `Handshake::feed` and the decoder directly, which
+    covers the parsing and the replies but not the transport.
+  * Recordings of whole call/reply exchanges through td-busd's routing,
+    names and match rules. This corpus is the shape they go in.

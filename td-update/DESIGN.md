@@ -133,19 +133,19 @@ archive paths are never extracted during this preparation.
 
 The standard kernel enables the i386 ABI and `CONFIG_COMPAT_32BIT_TIME`.
 td-jail's development syscall policy admits ordinary x86-64 and i386 code
-(APPLICATIONS.md §C), and i386 programs that issue the 32-bit time
+(`applications/jail.md`), and i386 programs that issue the 32-bit time
 syscalls (older libcs, raw syscalls) need them for their time and futex
 calls. Ordinary application confinement kills non-x86-64 syscall
 architectures, and the independent target probe checks both unconfined
 compatibility execution and confined rejection. The build host needs IA32
-emulation too, because td-jail-test runs that probe there (DEVELOPMENT.md,
+emulation too, because td-jail-test runs that probe there (TESTING.md,
 "Host kernel").
 
 The new evaluator warms declared fixed-output inputs for `system-x86-64`,
 then invokes `build-run` through the existing sandbox and recipe
 graph. It receives the exact builder just compiled through
 `TD_BUILDER_SELF`. `build-run` alone runs under that builder's
-`build-with-budget` wrapper (DEVELOPMENT.md, "Image build parallelism"),
+`build-with-budget` wrapper (CHECKS.md, "Image build parallelism"),
 which takes a memory grant from the account's check host and sizes the
 kernel's `make -j` and recipe Cargo jobs from it at two GiB a job, up to
 the CPUs. Warming holds no grant. The wrapper says when it starts waiting

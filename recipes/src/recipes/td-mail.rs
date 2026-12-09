@@ -1,7 +1,7 @@
 use crate::types::Recipe;
 
 /// td-mail, td's JMAP mail client in a td-ui window and the program the
-/// `mail` application packages (APPLICATIONS.md §W.8). Built as td-news
+/// `mail` application packages (applications/updates.md#td-mail-and-td-news). Built as td-news
 /// and td-taskmgr are: a static Cargo build from the checkout's own
 /// `td-mail/` tree with the toolkit, whose editor core is the document
 /// pane a message is read in, td-page, which makes, lays out and paints

@@ -13,10 +13,10 @@
 //! companions its launch gives them (`td-net launch --companions`): td-jail
 //! and td-txt, installed beside them and linked nowhere, which the launch
 //! names to td-agent as its workspace jail and the td-txt its tools run
-//! (APPLICATIONS.md §X.7). td-net is therefore built first and asked.
-//! td-pdf-view, which td-mail and td-web find beside their own file rather
-//! than through td-net (td-ui's `viewer`), goes in `~/.local/lib/td` with
-//! them too, its name in `~/.local/bin` a link to that file.
+//! (applications/host-mode.md#an-unjailed-installed-launch). td-net is therefore built first and
+//! asked. td-pdf-view, which td-mail and td-web find beside their own file rather than through
+//! td-net (td-ui's `viewer`), goes in `~/.local/lib/td` with them too, its name in `~/.local/bin` a
+//! link to that file.
 //!
 //! A development fixture, not host mode's jail: every program is built before
 //! any is installed, so a failed build leaves the installed set as it was;

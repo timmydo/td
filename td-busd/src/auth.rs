@@ -1,7 +1,7 @@
 //! The EXTERNAL auth handshake every connection completes before its first
 //! message.
 //!
-//! `APPLICATIONS.md` §D fixes the transcript:
+//! applications/bus.md fixes the transcript:
 //!
 //! ```text
 //! C: \0AUTH EXTERNAL 31303030      ("1000" hex-encoded)
@@ -30,17 +30,17 @@
 //!   EXTERNAL ADMITS BY CREDENTIAL. A peer that states an identity that does
 //!   not resolve is refused, but it may simply not state one — an empty
 //!   `AUTH EXTERNAL` and an empty `DATA` reach the same `accept`, as
-//!   dbus-daemon allows and §D blesses. So `resolves` decides whether a STATED
+//!   dbus-daemon allows and applications/bus.md blesses. So `resolves` decides whether a STATED
 //!   claim costs a retry; it is not a gate on admission, and nothing later
 //!   should be built as though a connection's uid had been checked against
 //!   something the peer said.
 //! * **Nothing here reads a socket.** The peer credential arrives as a
-//!   parameter, which is what keeps `getsockopt` — and with it `UNSAFE.md`
-//!   surface #10 — out of this landing.
+//!   parameter, which keeps `getsockopt` and the rest of UNSAFE.md, td-busd out
+//!   of this module.
 
 use std::fmt;
 
-/// §D's caps. A line is bounded as it ACCUMULATES rather than once it is
+/// applications/bus.md's caps. A line is bounded as it ACCUMULATES rather than once it is
 /// complete: a peer that never sends a terminator would otherwise be buffered
 /// without limit, which is the same argument that applies the message layer's
 /// ceilings in `frame_len` rather than after a frame has arrived.
@@ -193,7 +193,7 @@ impl PeerIdentity {
 /// serve, or an identity that does not resolve, earns `REJECTED` — the peer is
 /// allowed to try again, which is how a client that probes `ANONYMOUS` before
 /// `EXTERNAL` reaches a working session. What is fatal is STRUCTURAL: a line
-/// that never ends, a peer talking around `BEGIN`, a command budget spent. §D
+/// that never ends, a peer talking around `BEGIN`, a command budget spent. applications/bus.md
 /// lists both under "refused"; the D-Bus specification distinguishes them, and
 /// the 16-command cap is what keeps the retryable half bounded.
 ///
@@ -295,7 +295,7 @@ impl<'a> Handshake<'a> {
     }
 
     /// Whether descriptor passing was negotiated. A peer that skipped
-    /// `NEGOTIATE_UNIX_FD` is refused any message carrying one, per §D, and
+    /// `NEGOTIATE_UNIX_FD` is refused any message carrying one, per applications/bus.md, and
     /// this is what the message layer asks.
     pub fn unix_fd(&self) -> bool {
         self.unix_fd
@@ -376,7 +376,7 @@ impl<'a> Handshake<'a> {
                 0 => return Err(AuthError::InteriorNul),
                 _ => {
                     // The terminator is not part of the line, so it does not
-                    // count against the cap: §D bounds lines over 4 KiB, and a
+                    // count against the cap: applications/bus.md bounds lines over 4 KiB, and a
                     // CR that pushed a full one over would make the real bound
                     // 4095. `pending` still tops out at `MAX_LINE + 1`.
                     if self.pending.len() >= MAX_LINE && byte != b'\r' {
@@ -452,7 +452,7 @@ impl<'a> Handshake<'a> {
                 self.reset_attempt();
                 Ok(rejected())
             }
-            // "Unknown commands get ERROR without changing state" — §D, and the
+            // "Unknown commands get ERROR without changing state" — applications/bus.md, and the
             // specification's "receive other" in every server state. That is
             // also where a known command out of its phase lands, and where
             // `BEGIN junk` lands: neither takes an argument, and one that
@@ -468,7 +468,7 @@ impl<'a> Handshake<'a> {
         if mechanism.is_empty() {
             return rejected();
         }
-        // ANONYMOUS and DBUS_COOKIE_SHA1 are named refusals in §D; everything
+        // ANONYMOUS and DBUS_COOKIE_SHA1 are named refusals in applications/bus.md; everything
         // else unknown lands in the same place, since REJECTED lists what IS
         // served rather than judging what was asked for.
         if mechanism != b"EXTERNAL" {
@@ -523,7 +523,7 @@ impl<'a> Handshake<'a> {
             return error();
         };
         // The decoded bytes are the identity as TEXT — "1000", not 1000 — and
-        // §D refuses a non-numeric one. What this rejects that `parse` would
+        // applications/bus.md refuses a non-numeric one. What this rejects that `parse` would
         // not is a leading sign: "+1000" parses to 1000, and a uid text never
         // carries one. It does not canonicalise — "01000" still authenticates
         // — which is harmless because the claim is compared as a number and
@@ -576,7 +576,7 @@ impl<'a> Handshake<'a> {
     }
 }
 
-/// The mechanisms this broker serves, which is the one §D names.
+/// The mechanisms this broker serves, which is the one applications/bus.md names.
 fn rejected() -> Vec<u8> {
     b"REJECTED EXTERNAL\r\n".to_vec()
 }
@@ -707,7 +707,7 @@ mod tests {
         assert!(PeerIdentity::from_uid_map(65537, &[0xff, b'\n']).is_none());
     }
 
-    /// §D's transcript, byte for byte.
+    /// applications/bus.md's transcript, byte for byte.
     #[test]
     fn the_specified_transcript_authenticates() {
         let mut shake = handshake();
@@ -825,7 +825,7 @@ mod tests {
         assert_eq!(feed(&mut shake, b"DATA 39\r\n"), "REJECTED EXTERNAL\r\n");
     }
 
-    /// The mechanisms §D names, plus the probe order a real client uses.
+    /// The mechanisms applications/bus.md names, plus the probe order a real client uses.
     #[test]
     fn only_external_is_served_and_a_probe_may_retry() {
         for mechanism in ["ANONYMOUS", "DBUS_COOKIE_SHA1", "GSSAPI", ""] {
@@ -1106,7 +1106,7 @@ mod tests {
         flood.extend(std::iter::repeat_n(b'A', MAX_LINE + 1));
         assert_eq!(shake.feed(&flood), Err(AuthError::LineTooLong));
 
-        // ...and it is exactly §D's bound: MAX_LINE bytes of line is a line,
+        // ...and it is exactly applications/bus.md's bound: MAX_LINE bytes of line is a line,
         // and the CRLF that ends it does not count against the cap.
         let mut shake = handshake();
         let mut full = vec![0u8];

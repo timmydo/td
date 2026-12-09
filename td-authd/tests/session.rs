@@ -2350,9 +2350,9 @@ fn an_upgrade_runs_through_the_paired_session() {
     assert!(session.operation.is_none());
 }
 
-/// Until item 9 a production build answers every `20` with `a0 00` before
-/// starting anything, and every build so answers the operations their
-/// increments have not fixed.
+/// Until the protected tier's activation a production build answers every
+/// `20` with `a0 00` before starting anything, and every build so answers
+/// the operations not yet fixed.
 #[test]
 fn production_refuses_every_storage_operation_before_any_worker_starts() {
     use crate::storage::Selection as Storage;

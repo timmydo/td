@@ -1,4 +1,4 @@
-//! A spec whose halves come from Flathub (APPLICATIONS.md §W.9): the
+//! A spec whose halves come from Flathub (applications/updates.md#flathub-applications): the
 //! application tree from the account's cache, the runtime's from the
 //! runtime store. td-app, run as this same account and as the runtime
 //! account when the owner asked td-software to install or update it,

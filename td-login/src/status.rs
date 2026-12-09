@@ -2,7 +2,7 @@
 //! `/proc/self/status`.
 //!
 //! This is not a convenience: it is the post-condition half of the credential
-//! switch (THREAT-MODEL.md §2, Layer 2). `creds::apply` re-reads it after
+//! switch (td-login/threat-model/core-invariant.md, Layer 2). `creds::apply` re-reads it after
 //! `setgroups`/`setgid`/`setuid` and refuses to `exec` unless the kernel agrees
 //! with what was asked for, so a partially applied switch cannot reach a shell.
 //! It is also how td-login learns its OWN uid — safe `std` exposes no
@@ -27,7 +27,7 @@ pub struct Status {
     pub gid: [u32; 4],
     /// The supplementary set, sorted so it compares as a set rather than a list.
     pub groups: Vec<u32>,
-    /// Thread count. The raw syscalls are per-thread (THREAT-MODEL.md §2), so
+    /// Thread count. The raw syscalls are per-thread (td-login/threat-model/core-invariant.md), so
     /// anything but 1 makes a switch unverifiable.
     pub threads: u32,
     /// Permitted, effective, ambient and inheritable capability sets.

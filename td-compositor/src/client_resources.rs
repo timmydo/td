@@ -16,7 +16,7 @@ pub(crate) struct ClientResourceSnapshot {
     /// ceiling has to be able to tell.
     pub copied_shm_bytes: usize,
     /// High-water of how many client buffers were held at once, which the
-    /// bytes do not say. `APPLICATIONS.md` §M's fourth row counts per
+    /// bytes do not say. applications/hardware-rendering.md's accounting row counts per
     /// outstanding lifetime as well as per kind, and a kind that costs td no
     /// bytes still costs it a holding.
     pub copied_buffers: usize,

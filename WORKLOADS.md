@@ -38,11 +38,11 @@ can create, delete and launch any sandbox and spend workload rows, and
 empty or enter any confined conversation's slot; the admin service's
 read-only status socket, so it can read every retained update job's
 status and log (td-update/ADMIN.md); and no bound on the
-processes it leaves (td-login/THREAT-MODEL.md §1). Every other td-agent
-workspace on td is jailed and runs as a workload account. A template
-explicitly naming a td-sandbox profile shares that sandbox’s account,
-home and grants with its other commands and conversations
-(td-agent/DESIGN.md, "Named sandboxes").
+processes it leaves (`td-login/threat-model/assets-and-adversaries.md`).
+Every other td-agent workspace on td is jailed and runs as a workload
+account. A template explicitly naming a td-sandbox profile shares that
+sandbox’s account, home and grants with its other commands and
+conversations (td-agent/DESIGN.md, "Named sandboxes").
 
 The alternative, every workload as the human with sharing by plain bind
 mounts, is simpler and was rejected. Its jail is then the only wall: an
@@ -52,9 +52,9 @@ signal the human's unconfined processes. It also passes the compositor
 control socket's check, which admits "exact human kernel credentials"
 (td-compositor/DESIGN.md §15), so the compositor could not tell a request
 from the human apart from one from an escaped workload.
-`APPLICATIONS.md` §L already makes distinct application identities a
-prerequisite for elevation ("`td-compositor` must NOT share a uid with
-anything an application can become").
+`applications/privilege-separation.md` already makes distinct
+application identities a prerequisite for elevation ("`td-compositor`
+must NOT share a uid with anything an application can become").
 
 ## Where things stand
 
@@ -85,7 +85,7 @@ Already built and reused by this design:
   seeded once with Firefox's and mail's writable Downloads and each of
   mail and news's own human-editable configuration directory (td-authd/DESIGN.md,
   "Workload grant table" and "Application filesystem grants";
-  `UNSAFE.md` §16); td-jail binds only the views a manifest lists, each
+  `unsafe/td-authd.md`); td-jail binds only the views a manifest lists, each
   compared with the identity td-authd published it by, one derivation
   (`engine/src/mount_identity.rs`) for both: the mount covering the
   human's home, the home's path below it and the row's path;
@@ -101,14 +101,14 @@ Already built and reused by this design:
 - the portal's fixed read-only Downloads view (1000→991), present while
   Firefox holds the Downloads grant;
 - the signed Flathub runtime fetch and its generations, in the runtime
-  store below, and the leases a launch holds on them (`APPLICATIONS.md`
-  §W.9);
+  store below, and the leases a launch holds on them
+  (`applications/updates.md#flathub-applications`);
 - td-jail's one runtime mount at `/usr`, shared by the application kind
   and the workspace kind, whose spec may name a runtime (`runtime=`) and
   which td-sandbox sandboxes set with `td-sandbox runtime` and td-agent
   templates with their `runtime` key;
 - td-portal's caller identity from the bus broker's uid and jail lineage
-  (`APPLICATIONS.md` §E).
+  (`applications/portals.md`).
 
 Each sandbox runs as an account of its own, `tdw<uid>`
 from 98304 up, which root's workspace intake allocates through
@@ -135,9 +135,10 @@ ledger accounts, with private scratch and per-launch directory plans.
 Reviews use the same intake with leased `review-N` accounts.
 
 Not built: subordinate accounts, the `map-subuid` operation
-`APPLICATIONS.md` names, and socket grants, whose rows the table already
-parses and no request writes. Workspace directories travel in each launch
-plan rather than through persistent grant-table requests.
+`applications/packages.md#writable-state-stays-in-the-home-directory`
+names, and socket grants, whose rows the table already parses and no
+request writes. Workspace directories travel in each launch plan rather
+than through persistent grant-table requests.
 
 ## A launch
 
@@ -165,7 +166,7 @@ every workload that names it:
   and `libgcc_s.so.1` linked at `/lib` and `/lib64` in place of the
   host's, so a program built for another glibc system runs by its
   `/lib64/ld-linux-x86-64.so.2`; it stores and installs nothing
-  (`APPLICATIONS.md` §C);
+  (`applications/jail.md`);
 - **a Flathub runtime**, such as `org.freedesktop.Platform//25.08`, at
   `/usr`, with td-jail's `/bin /sbin /lib /lib64` aliases into it for
   application launches and `/lib /lib64` only for workspace launches,
@@ -180,7 +181,7 @@ its environment policy and, with the application, its dynamic-library
 policy are keyed by. Every Flathub declaration uses the one repository
 constant. Application declarations name the runtime they accept.
 Workspaces name a runtime by its td name (td-sandbox/DESIGN.md,
-"Runtime"; td-agent/DESIGN.md §8, Runtime; `APPLICATIONS.md` §C) and
+"Runtime"; td-agent/DESIGN.md §8, Runtime; `applications/jail.md`) and
 install none. td-software lists every declared runtime, including
 `freedesktop-sdk-25-08`, and installs or updates it through root's
 `runtime-cache` operation. A workspace launch without a runtime's
@@ -191,27 +192,29 @@ no application environment or dynamic-library policy.
 Runtimes live in one store, `/var/lib/td/runtimes/`, one store per
 runtime named by its td name, owned by the runtime account `td-runtimes`
 (UID 998, the desktop's alone) and written only by td-app running as it,
-with §W.9's layout and admission rules 1–3 and 5. Deploy trees are
-readable by every account. A workload can therefore no longer write its
-own runtime. td-firstboot makes the store root and the account's cgroup
-delegation; root's `runtime-cache` operation, and `application-cache`'s
-install and update, are the only ways anything runs as the
-account (td-authd/DESIGN.md).
+with `applications/updates.md#flathub-applications`'s layout and
+admission rules 1–3 and 5. Deploy trees are readable by every account. A
+workload can therefore no longer write its own runtime. td-firstboot
+makes the store root and the account's cgroup delegation; root's
+`runtime-cache` operation, and `application-cache`'s install and update,
+are the only ways anything runs as the account (td-authd/DESIGN.md).
 
 Each runtime keeps its `current` and `previous` generations and any
-generation a running launch or an application's validation holds (§W.9's
-shared `flock`). Applications and workspaces follow `current`; installing
-or updating an application checks it against the runtime's `current`
-under rule 4 and rule 5's dynamic validator, and an application whose
-runtime's `current` moved revalidates offline at its next launch or is
-refused; no application pins an older runtime commit. Installing an
-application installs or updates its runtime first. Removing an application
-keeps the shared runtime; explicit runtime removal in td-software refuses
-while an installed application needs it. A running workspace keeps its
-held generation, but its next launch requires a reinstall.
+generation a running launch or an application's validation holds
+(`applications/updates.md#flathub-applications`'s shared `flock`).
+Applications and workspaces follow `current`; installing or updating an
+application checks it against the runtime's `current` under rule 4 and
+rule 5's dynamic validator, and an application whose runtime's `current`
+moved revalidates offline at its next launch or is refused; no
+application pins an older runtime commit. Installing an application
+installs or updates its runtime first. Removing an application keeps the
+shared runtime; explicit runtime removal in td-software refuses while an
+installed application needs it. A running workspace keeps its held
+generation, but its next launch requires a reinstall.
 
-Runtimes are never recipe inputs and are outside every closure, as §W.9
-already requires of Flathub bytes. No Flathub byte enters the image.
+Runtimes are never recipe inputs and are outside every closure, as
+`applications/updates.md#flathub-applications` already requires of
+Flathub bytes. No Flathub byte enters the image.
 
 ## Accounts
 
@@ -275,7 +278,7 @@ confined workload reaches outside its runtime and home:
   filesystem uid/gid 1000 to the workload's account, read-only or
   writable, and always nosuid and nodev. No row asks for execution: an
   application's views are always noexec, and a sandbox's or workspace's
-  are executable, by its account's kind alone (`UNSAFE.md` §16).
+  are executable, by its account's kind alone (`unsafe/td-authd.md`).
   Rows are validated (account, directory, mode) triples. td's own trees
   in the home (`.td` and every top-level `.td-*`, `.cache`, `.config`
   whole, `.local/share`, `.local/state`), the sensitive trees td-agent
@@ -327,7 +330,7 @@ what it was launched with. These standing-row revocation rules apply to
 applications and sandboxes; workspace views follow their active launch
 plans. A confined workload cannot grant itself anything. An application's
 FileChooser request goes through td-portal's existing view and copy rules
-(`APPLICATIONS.md` §E); it does not create a standing grant.
+(`applications/portals.md`); it does not create a standing grant.
 
 There is no FUSE document portal: `CONFIG_FUSE_FS` stays off, and grants
 are mounts.
@@ -345,7 +348,7 @@ All confined workload launches on td go through root:
   `td-jail --workspace` as that account. The human's admitted connection
   becomes the jail's channel (td-authd/DESIGN.md, "Workspace launch
   intake" and "Workspace instances"). td-jail admits only the ledger
-  account caller class (`APPLICATIONS.md` §C, "The `workspace` kind").
+  account caller class (`applications/jail.md#the-workspace-kind`).
   The account's uid is the jail's inside as well as out; mapping workspace
   processes to uid 1000 would require subordinate mapping, which is not
   built.
@@ -371,7 +374,7 @@ own account.
    runs as that workload's ledger account, with its grants,
    under its seccomp filter and outside the application kind's bus,
    portal and Wayland boundaries, and td's own glibc programs there can
-   load its code (APPLICATIONS.md §C), so such a workspace is no host
+   load its code (`applications/jail.md`), so such a workspace is no host
    for td's control plane (TRUST.md, "Trust zones"). The target above
    is unchanged.
 5. The ledger allocator in td-authd, with applications moved onto it:
@@ -389,13 +392,13 @@ own account.
    row from 66560 up and prepare its home, cgroup and runtime
    directory; an application the image ships keeps needing a carried
    row from the carried block, since nothing allocates at boot).
-6. The grant table and the generalized idmapped grant (`UNSAFE.md` §16).
+6. The grant table and the generalized idmapped grant (`unsafe/td-authd.md`).
    Landed, in three landings. First, td-jail derives the identity a
    view of a human directory must show from the mount covering the
    human's home, the home's path below that mount and the directory's
    path below the home, so nothing is mounted
    at a granted directory to mark it, and init no longer binds
-   `Downloads` onto itself (`APPLICATIONS.md` §C, "Filesystem grants").
+   `Downloads` onto itself (`applications/jail.md#filesystem-grants`).
    Second, the root-only grant table keyed by account, seeded once by
    td-firstboot with Firefox's writable Downloads, and per-launch
    publication: `application-start` publishes an application account's
@@ -547,4 +550,4 @@ mode 0660 with its reserved
 workload group (65536) until unplug. td-jail verifies and pins the nodes
 and their read-only sysfs leaves before mounting them into the instance.
 Other application and workspace mounts keep their existing device view.
-See APPLICATIONS.md, "Using a website passkey in Firefox".
+See `applications/private-home-frontend.md#using-a-website-passkey-in-firefox`.

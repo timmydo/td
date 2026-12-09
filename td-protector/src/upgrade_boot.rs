@@ -795,7 +795,8 @@ fn tpm_protector<T: Tpm>(
     if !seal {
         return Ok(Protector::None);
     }
-    // 8c names no PCR 7: whether Secure Boot is on is 8i's reading.
+    // The seal names no PCR 7: whether Secure Boot is on is firmware
+    // authentication's reading, which is planned.
     let policy = match tpm
         .open()
         .map_err(ObserveError::Tpm)

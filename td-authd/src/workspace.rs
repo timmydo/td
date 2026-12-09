@@ -824,7 +824,7 @@ fn read_line(
     Ok(())
 }
 
-/// The launch spec root writes (APPLICATIONS.md §C, "The `workspace`
+/// The launch spec root writes (applications/jail.md, "The `workspace`
 /// kind"): the development profile, sharing the host's network only for a
 /// sandbox whose network row is `host`, the request's runtime, td-sandbox
 /// as the entry and the account's home. Nothing else: the views td-jail
@@ -885,7 +885,7 @@ struct Places<'a> {
     human: &'a Path,
 }
 
-/// A workspace instance's spec (APPLICATIONS.md §C, "The `workspace`
+/// A workspace instance's spec (applications/jail.md, "The `workspace`
 /// kind"): its profile, its runtime, td-agent as the entry with td-txt
 /// beside it, the account's home, for `development` the four persistent
 /// scratch directories of the account's own tree, and a line per plan

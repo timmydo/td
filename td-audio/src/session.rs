@@ -32,9 +32,9 @@ pub const SINK_DESCRIPTION: &str = "td audio";
 /// The sink's index. There is one sink, so it is 0 and stays 0.
 pub const SINK_INDEX: u32 = 0;
 
-/// The microphone mute's one source (§K.4, "The microphone mute"), shown to
-/// a controller or the compositor and to no player. It records nothing:
-/// capture is not in v1.
+/// The microphone mute's one source (applications/audio.md#reaching-the-hardware, "The microphone
+/// mute"), shown to a controller or the compositor and to no player. It records nothing: capture is
+/// not in v1.
 pub const SOURCE_NAME: &str = "td-audio-input";
 pub const SOURCE_DESCRIPTION: &str = "Microphone";
 pub const SOURCE_INDEX: u32 = 0;
@@ -104,9 +104,8 @@ pub enum Disconnect {
     /// The client framed something this server will not accept. `wire` decides
     /// this before any body is buffered.
     Framing(wire::Error),
-    /// A packet did not match its schema. §K.3: the tags make a malformed
-    /// packet detectable, and the schemas make a well-formed but unexpected one
-    /// an error.
+    /// A packet did not match its schema. applications/audio.md#the-wire-protocol: the tags make a
+    /// malformed packet detectable, and the schemas make a well-formed but unexpected one an error.
     Schema(tag::Error),
     /// A command arrived before `AUTH`.
     Unauthenticated(u32),
@@ -214,8 +213,8 @@ struct Stream {
     /// the client re-sending it.
     volume: u32,
     name: String,
-    /// A `DRAIN` waiting on the mixer. §K.3: per-stream drain is bookkeeping,
-    /// not the ALSA ioctl.
+    /// A `DRAIN` waiting on the mixer. applications/audio.md#the-wire-protocol: per-stream drain is
+    /// bookkeeping, not the ALSA ioctl.
     draining: Option<u32>,
     /// The client has been told the stream started.
     started: bool,
@@ -338,11 +337,10 @@ pub struct Session {
     next_channel: u64,
     client_index: u32,
     subscribed: u32,
-    /// Whether this connection is a controller (§K.5): it may list every
-    /// stream and client and reach other connections' streams. Set by the
-    /// daemon from the role fixed at accept; false is the player's and the
-    /// compositor's view, in which a list is a command this server does not
-    /// have.
+    /// Whether this connection is a controller (applications/audio.md#the-daemon-and-its-account):
+    /// it may list every stream and client and reach other connections' streams. Set by the daemon
+    /// from the role fixed at accept; false is the player's and the compositor's view, in which a
+    /// list is a command this server does not have.
     controller: bool,
     /// Whether this connection sees the output's real level and mute and may
     /// set them: a controller's, or the compositor's, which may do no more.
@@ -773,7 +771,8 @@ impl Session {
     ///
     /// Kept separate from `feed` because most of it is caused by the device
     /// consuming audio rather than by the client saying anything, and a server
-    /// that only spoke when spoken to would stall exactly as §K.3 describes.
+    /// that only spoke when spoken to would stall exactly as
+    /// applications/audio.md#the-wire-protocol describes.
     pub fn service(&mut self, mixer: &mut Mixer) {
         let Some(version) = self.version() else {
             return;
@@ -1016,11 +1015,10 @@ impl Session {
             }
             command::UPDATE_PLAYBACK_STREAM_PROPLIST => self.update_proplist(reader, tag),
             _ => {
-                // §K.3's list is what playback needs; anything else is a
-                // control-panel feature this server does not have. Saying so
-                // exactly is what lets a client fall back rather than hang.
-                // A player's sink write lands here unparsed, so its view of
-                // the output stays the one the captured fixtures describe.
+                // applications/audio.md#the-wire-protocol's list is what playback needs; anything
+                // else is a control-panel feature this server does not have. Saying so exactly is
+                // what lets a client fall back rather than hang. A player's sink write lands here
+                // unparsed, so its view of the output stays the one the captured fixtures describe.
                 self.error(tag, error::NOTIMPLEMENTED);
                 Ok(())
             }
@@ -1036,10 +1034,10 @@ impl Session {
         // pure state machine does not log that peer-chosen request: reconnects
         // could reset a local budget and block the daemon's audio thread.
         let _requested_shared_memory = crate::proto::requested_shared_memory(raw);
-        // §K.3: the cookie "is still parsed at its exact 256-byte length and
-        // then ignored". Parsing it is not ceremony — it is what proves the
-        // packet ends where the schema says, and the byte after it would
-        // otherwise be read as the next command.
+        // applications/audio.md#the-wire-protocol: the cookie "is still parsed at its exact
+        // 256-byte length and then ignored". Parsing it is not ceremony — it is what proves the
+        // packet ends where the schema says, and the byte after it would otherwise be read as the
+        // next command.
         let cookie = reader.arbitrary().map_err(Disconnect::Schema)?;
         let cookie_len = cookie.len();
         reader.finish().map_err(Disconnect::Schema)?;
@@ -1190,11 +1188,11 @@ impl Session {
         mixer: &Mixer,
     ) -> Result<(), Disconnect> {
         reader.finish().map_err(Disconnect::Schema)?;
-        // §K.3 wants a player shown "an empty list, not an error, so device
-        // pickers see 'no microphone' rather than a broken server". An empty
-        // list is a REPLY whose payload is nothing at all. A controller or
-        // the compositor is shown the microphone mute's one source (§K.4,
-        // "The microphone mute"), which records nothing.
+        // applications/audio.md#the-wire-protocol wants a player shown "an empty list, not an
+        // error, so device pickers see 'no microphone' rather than a broken server". An empty list
+        // is a REPLY whose payload is nothing at all. A controller or the compositor is shown the
+        // microphone mute's one source (applications/audio.md#reaching-the-hardware, "The
+        // microphone mute"), which records nothing.
         if !self.output {
             self.reply(tag, |_| {});
             return Ok(());
@@ -1599,7 +1597,7 @@ impl Session {
         );
         // The reply's `missing` is the first byte grant, and it is the only one
         // that does not arrive as a REQUEST frame. A server that sent 0 here
-        // and waited would be the stall §K.3 describes.
+        // and waited would be the stall applications/audio.md#the-wire-protocol describes.
         let missing = if corked {
             0
         } else {
@@ -1759,13 +1757,12 @@ impl Session {
             self.error(tag, error::NOENTITY);
             return Ok(());
         };
-        // §K.3: "A stream is drained when its own output-frame position has
-        // been consumed by the device, which is bookkeeping against the mixer
-        // rather than an ioctl; the ALSA DRAIN in the roster exists for
-        // shutting the device down, not for serving this command."
-        // DRAIN disables the prebuffer gate even when the stream is already
-        // empty. Otherwise an immediately answered drain followed by a short
-        // write remains stuck below the old threshold.
+        // applications/audio.md#the-wire-protocol: "A stream is drained when its own output-frame
+        // position has been consumed by the device, which is bookkeeping against the mixer rather
+        // than an ioctl; the ALSA DRAIN in the roster exists for shutting the device down, not for
+        // serving this command." DRAIN disables the prebuffer gate even when the stream is already
+        // empty. Otherwise an immediately answered drain followed by a short write remains stuck
+        // below the old threshold.
         if mixer
             .begin_drain(stream.id, stream.prebuffer_frames)
             .is_err()
@@ -1816,12 +1813,11 @@ impl Session {
             .checked_div(sink_frame_bytes)
             .unwrap_or(0)
             .saturating_mul(client_frame_bytes);
-        // §K.3: "A Pulse timing reply is not a scalar: it carries timestamps
-        // plus read and write indexes, and clients compute latency from those —
-        // so the server must report a consistent SET, not one number squeezed
-        // into a field." `latency_usec` is the mixer's single derived sum, and
-        // the indexes below come from the same snapshot, so the two cannot
-        // disagree.
+        // applications/audio.md#the-wire-protocol: "A Pulse timing reply is not a scalar: it
+        // carries timestamps plus read and write indexes, and clients compute latency from those —
+        // so the server must report a consistent SET, not one number squeezed into a field."
+        // `latency_usec` is the mixer's single derived sum, and the indexes below come from the
+        // same snapshot, so the two cannot disagree.
         self.reply(tag, |writer| {
             writer
                 .usec(timing.latency_usec)
@@ -2147,7 +2143,8 @@ impl Session {
     }
 }
 
-/// The exact cookie length §K.3 names. Parsed, checked, and then ignored.
+/// The exact cookie length applications/audio.md#the-wire-protocol names. Parsed, checked, and then
+/// ignored.
 pub const AUTH_COOKIE_LEN: usize = 256;
 
 /// What this server calls itself. Clients parse it, and some compare it, so it
@@ -2285,7 +2282,8 @@ struct Shown<'a> {
     state: u32,
     volume: u32,
     muted: bool,
-    /// Its ports, to a connection that sees outputs (§K.4, "Ports").
+    /// Its ports, to a connection that sees outputs (applications/audio.md#reaching-the-hardware,
+    /// "Ports").
     ports: Option<crate::sink::Ports>,
 }
 
@@ -2373,7 +2371,7 @@ fn write_sink_info(writer: &mut tag::Writer, spec: SampleSpec, version: u32, sho
     }
     if version >= 16 {
         // No ports but the card's own, which its headphone jack chooses
-        // between and no write switches (§K.4, "Ports").
+        // between and no write switches (applications/audio.md#reaching-the-hardware, "Ports").
         write_ports(writer, version, ports);
     }
     if version >= 21 {
@@ -3516,7 +3514,7 @@ mod tests {
     }
 
     /// The captured AUTH, as bytes. Its cookie is this host's and means nothing
-    /// here; §K.3 parses it for its length and ignores it.
+    /// here; applications/audio.md#the-wire-protocol parses it for its length and ignores it.
     const CAPTURED_AUTH: &str = "\
 4c000000084c000000004cc00000237800000100f75401b750382a5100436705420ed97d89cdd9ff\
 0b417983479c5f9bb667199830a8f3b51a5fc5dc33cea7db91a4762dd367ca72236243516ff73009\
@@ -3527,7 +3525,8 @@ e0b2613f434ed18749b0756e1139aa7b879b6b2cf99afa9c3315529abb8cc619a26c7c0b30ed8d10
 f53729572f29b951922476138e139f679b8032523865ed4192343b4402926780fab24837";
 
     /// An older client that sets a feature bit is parsed at ITS version, not at
-    /// 35. This is §K.3's dangerous-direction correction, reaching the session.
+    /// 35. This is applications/audio.md#the-wire-protocol's dangerous-direction correction,
+    /// reaching the session.
     #[test]
     fn an_old_client_with_a_feature_bit_is_parsed_at_its_own_version() {
         let (mut session, mut mixer) = fixture();
@@ -3767,7 +3766,7 @@ f53729572f29b951922476138e139f679b8032523865ed4192343b4402926780fab24837";
     }
 
     /// A cookie of the wrong length is refused rather than accepted, because
-    /// §K.3 pins the length exactly.
+    /// applications/audio.md#the-wire-protocol pins the length exactly.
     #[test]
     fn an_auth_with_a_short_cookie_is_refused() {
         let (mut session, mut mixer) = fixture();
@@ -3784,7 +3783,8 @@ f53729572f29b951922476138e139f679b8032523865ed4192343b4402926780fab24837";
     }
 
     /// The `GET_SOURCE_INFO_LIST` answer is an empty list, not an error —
-    /// §K.3's "device pickers see 'no microphone' rather than a broken server".
+    /// applications/audio.md#the-wire-protocol's "device pickers see 'no microphone' rather than a
+    /// broken server".
     #[test]
     fn there_are_no_sources_and_that_is_a_reply_not_an_error() {
         let (mut session, mut mixer) = fixture();
@@ -4079,8 +4079,8 @@ f53729572f29b951922476138e139f679b8032523865ed4192343b4402926780fab24837";
     }
 
     /// Creating a stream answers with the buffer attributes AND a first byte
-    /// grant. §K.3: without grants "the client writes one buffer and stops
-    /// forever", and the reply's `missing` is the first one.
+    /// grant. applications/audio.md#the-wire-protocol: without grants "the client writes one buffer
+    /// and stops forever", and the reply's `missing` is the first one.
     #[test]
     fn creating_a_stream_grants_bytes_in_the_reply() {
         let (mut session, mut mixer) = fixture();
@@ -4266,8 +4266,7 @@ f53729572f29b951922476138e139f679b8032523865ed4192343b4402926780fab24837";
     }
 
     /// Audio on the stream channel reaches the mixer and comes back out of the
-    /// sink. This is the whole path rung 26 exists to build, end to end and
-    /// with no socket.
+    /// sink. This is the server's whole path, end to end and with no socket.
     #[test]
     fn audio_written_on_the_stream_channel_reaches_the_sink() {
         let (mut session, mut mixer) = fixture();
@@ -4353,8 +4352,8 @@ f53729572f29b951922476138e139f679b8032523865ed4192343b4402926780fab24837";
         assert!(commands(&mut session).is_empty());
     }
 
-    /// §K.3: per-stream DRAIN is bookkeeping. A stream with audio still queued
-    /// gets no reply until the device has consumed it — and critically, the
+    /// applications/audio.md#the-wire-protocol: per-stream DRAIN is bookkeeping. A stream with
+    /// audio still queued gets no reply until the device has consumed it — and critically, the
     /// mixer is never asked to stop.
     #[test]
     fn drain_waits_for_the_mixer_and_never_stops_the_device() {
@@ -4521,8 +4520,8 @@ f53729572f29b951922476138e139f679b8032523865ed4192343b4402926780fab24837";
 
     /// The timing reply is a consistent set, and the indexes come from the same
     /// snapshot as the latency — so `read_index` can never exceed
-    /// `write_index`, which is the shape of the double-counting bug §K.3 warns
-    /// about.
+    /// `write_index`, which is the shape of the double-counting bug
+    /// applications/audio.md#the-wire-protocol warns about.
     #[test]
     fn the_timing_reply_is_a_consistent_set() {
         let (mut session, mut mixer) = fixture();
@@ -4579,8 +4578,8 @@ f53729572f29b951922476138e139f679b8032523865ed4192343b4402926780fab24837";
             "there is audio in flight, so there is latency"
         );
         // The figure is the mixer's own derived sum, not a number this module
-        // made up, and not a constant. §K.3: "A constant 50 ms is not an
-        // implementation."
+        // made up, and not a constant. applications/audio.md#the-wire-protocol: "A constant 50 ms
+        // is not an implementation."
         let id = session.stream_id(channel).unwrap();
         let timing = mixer.timing(id).unwrap();
         assert_eq!(sink_usec, timing.latency_usec);
@@ -4792,7 +4791,8 @@ f53729572f29b951922476138e139f679b8032523865ed4192343b4402926780fab24837";
 
     /// Flush drops this stream's queue and nothing else — the other stream's
     /// audio survives. A flush that reached the mixed output would silence
-    /// every app, which is the same mistake §K.3 names for DRAIN.
+    /// every app, which is the same mistake applications/audio.md#the-wire-protocol names for
+    /// DRAIN.
     #[test]
     fn flush_drops_only_its_own_stream() {
         let (mut session, mut mixer) = fixture();
@@ -5396,7 +5396,8 @@ f53729572f29b951922476138e139f679b8032523865ed4192343b4402926780fab24837";
         let (mut session, mut mixer) = fixture();
         session.feed(&auth_packet(35), &mut mixer).unwrap();
         let _ = session.take_output();
-        // 13 is STAT in the protocol and is not on §K.3's playback list.
+        // 13 is STAT in the protocol and is not on applications/audio.md#the-wire-protocol's
+        // playback list.
         session.feed(&build(13, 70, |_| {}), &mut mixer).unwrap();
         let replies = packets(&mut session);
         let mut reader = tag::Reader::new(replies.first().unwrap());
@@ -5411,8 +5412,8 @@ f53729572f29b951922476138e139f679b8032523865ed4192343b4402926780fab24837";
     }
 
     /// A packet that does not match its schema ends the connection rather than
-    /// being half-applied. §K.3: the schemas are what make a well-formed but
-    /// unexpected packet an error.
+    /// being half-applied. applications/audio.md#the-wire-protocol: the schemas are what make a
+    /// well-formed but unexpected packet an error.
     #[test]
     fn a_packet_that_misses_its_schema_ends_the_connection() {
         let (mut session, mut mixer) = fixture();

@@ -26,10 +26,10 @@ builds it with the other desktop programs and puts `td-news` in
 `~/.local/bin` as a link to td-net's launcher. Run that way, it serves
 td's fetch service for this launch alone, runs td-news under your
 Wayland session and stops the service when td-news exits
-(APPLICATIONS.md §X.7). It is not the jail: td-news runs as you, with
-your whole privilege, and nothing confines it. It needs cargo and a C
-compiler (`cc`, `gcc`, or `TD_CC_HOME`), and crates.io the first time,
-for td-net's dependencies:
+(`applications/host-mode.md#an-unjailed-installed-launch`). It is not
+the jail: td-news runs as you, with your whole privilege, and nothing
+confines it. It needs cargo and a C compiler (`cc`, `gcc`, or
+`TD_CC_HOME`), and crates.io the first time, for td-net's dependencies:
 
 ```bash
 ./install-apps

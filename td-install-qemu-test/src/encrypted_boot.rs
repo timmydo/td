@@ -1,6 +1,6 @@
 //! The guest legs of `qemu-boot-encrypted` (td-install/ENCRYPTION.md
-//! increment 6) that need a key the installed system never shows: the
-//! recovery key, which the host carries in this leg's initramfs only, and
+//! "Selector release") that need a key the installed system never
+//! shows: the recovery key, which the host carries in this leg's initramfs only, and
 //! the volume key, which this process takes from luks into RAM to
 //! search for it and never prints. Every copy here is zeroed when dropped.
 

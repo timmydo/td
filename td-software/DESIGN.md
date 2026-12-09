@@ -6,9 +6,10 @@ document (`AGENTS.md` routes here). Each *As built* note records how
 the code realises the section it follows, and where a note and the text
 before it differ, the note describes the code. Sections that still say
 *proposal* or *would* describe the design as it was reviewed; the notes
-beside them are what was built. One item stays outside it: §B.5's hide
-list (§7). The other it left out, removing the `/bin/<app>` links, has
-landed separately (§6, last paragraphs).
+beside them are what was built. One item stays outside it:
+`applications/packages.md#activation-and-state`'s hide list (§7). The
+other it left out, removing the `/bin/<app>` links, has landed
+separately (§6, last paragraphs).
 
 td-software is a td-ui program and the only place a session owner
 installs, updates and removes applications. The repository user
@@ -20,9 +21,10 @@ after a removal.
 Three problems prompted it:
 
 - Firefox's first launch spent minutes downloading from Flathub with
-  nothing on screen. Per §W.9 as it then stood, td-jail waited for
-  `td-app update` when no generation served the declaration, and the
-  card's request `0d` is answered at once (`84`).
+  nothing on screen. Per `applications/updates.md#flathub-applications`
+  as it then stood, td-jail waited for `td-app update` when no
+  generation served the declaration, and the card's request `0d` is
+  answered at once (`84`).
 - Claude Code is being removed from td entirely, in a separate change,
   so td-software offers it in no form.
 - A jailed application that cannot be started from a terminal should not
@@ -30,28 +32,31 @@ Three problems prompted it:
 
 ## 1. What "installed" means
 
-**Today.** `APPLICATIONS.md` §A says there is no application-manager
-binary, and §B.5 says "there is no install". Every application the
-machine can run is fixed by the deployment. Applications differ only in
-where their bytes come from:
+**Today.** `applications/architecture.md` says there is no application-manager
+binary, and `applications/packages.md#activation-and-state` says "there
+is no install". Every application the machine can run is fixed by the
+deployment. Applications differ only in where their bytes come from:
 
 | kind | example | declaration | bytes |
 |---|---|---|---|
-| image-shipped, source-built | mail, news | recipe, in the image | `/td/store`, in `root.erofs` (§B.1) |
-| Flathub | Firefox | `FLATHUB_SOURCES` row and spec, in the image | the application in the account's `.td/flathub/` cache, its runtime in the runtime store `/var/lib/td/runtimes/<name>/` (§W.9) |
+| image-shipped, source-built | mail, news | recipe, in the image | `/td/store`, in `root.erofs` (`applications/packages.md#where-packages-live`) |
+| Flathub | Firefox | `FLATHUB_SOURCES` row and spec, in the image | the application in the account's `.td/flathub/` cache, its runtime in the runtime store `/var/lib/td/runtimes/<name>/` (`applications/updates.md#flathub-applications`) |
 
-The Claude release stream (§W.9) is the third kind today; its removal
-from td takes it out of scope here.
+The Claude release stream
+(`applications/updates.md#flathub-applications`) is the third kind
+today; its removal from td takes it out of scope here.
 
 These are fixed by the deployment, and this proposal keeps them fixed:
 
 - the registry `/etc/td-applications.tsv` and the launcher table
-  `/etc/td-launcher.tsv` (§A.0, "Launcher integration");
+  `/etc/td-launcher.tsv` (`applications/architecture.md#the-launcher`,
+  "Launcher integration");
 - the workload account ledger `/var/lib/td/accounts.tsv`, whose carried
   rows give Firefox 65536, mail 65537, news 65538 and web 65540 (and a
-  retained install keeps Claude's 65539) (§L; td-authd/DESIGN.md,
-  "Workload account ledger"); rows are never removed, and the one added
-  at run time is a Flathub application's, by its first install;
+  retained install keeps Claude's 65539)
+  (`applications/privilege-separation.md`; td-authd/DESIGN.md, "Workload
+  account ledger"); rows are never removed, and the one added at run
+  time is a Flathub application's, by its first install;
 - the accounts, cgroups and runtimes that firstboot prepares at sysinit
   (td-authd/DESIGN.md, "Application runtime preparation" and
   "Application state preparation");
@@ -66,9 +71,10 @@ also holds runtimes installed explicitly for workspaces (td-authd/DESIGN.md,
 "Application cache operation"). The registry and
 principal table still list every declaration the image ships, so the set
 an owner can install is the reviewed set in git. It changes through `td
-update` and `td upgrade`, as principle 6 and §W say. Image-shipped
-source-built applications are always installed. td-software lists them
-but cannot remove them, because their bytes are part of the deployment.
+update` and `td upgrade`, as principle 6 and `applications/updates.md`
+say. Image-shipped source-built applications are always installed.
+td-software lists them but cannot remove them, because their bytes are
+part of the deployment.
 
 As a result there is no mutable registry and no new elevation
 operation. The only new mutable things are which of the image's
@@ -80,14 +86,17 @@ account ledger").
 
 ## 2. Non-goals
 
-These stay out because principle 5, §B.6 and §Z refuse them:
+These stay out because principle 5,
+`applications/packages.md#deliberately-not-built` and
+`applications/no-server.md` refuse them:
 
 - No application repository, catalogue server, mirror or index that td
   hosts.
   td-software does not browse Flathub and does not take arbitrary refs.
 - No authority of its own. It never runs a payload, never writes a cache
   or table, and never runs an upstream `Exec=` line.
-- No package tier for store-shipped applications, which is §W.2's
+- No package tier for store-shipped applications, which is
+  `applications/updates.md#system-updates-and-the-applications-inside-them`'s
   deferred column.
 
 ## 3. Trust boundaries
@@ -95,13 +104,15 @@ These stay out because principle 5, §B.6 and §Z refuse them:
 **Process.** td-software runs as the human, UID 1000, like td-taskmgr or
 td-dua. Fixed private request `22`, beside `07` to `0c`, starts it
 (td-authd/DESIGN.md, "Fixed program launch prerequisite"). It gets no
-root credentials, no capability and no authority channel (§L).
+root credentials, no capability and no authority channel
+(`applications/privilege-separation.md`).
 
 **Who writes the cache.** The cache is still written only by td-app,
 running as the application's account. Root started it the way it
 started `firefox-update`: a oneshot that ran `td-app update NAME
---force` as `tda65536` (§W.9). The design replaced the per-application
-units with one fixed root operation, modelled on `application-start`:
+--force` as `tda65536` (`applications/updates.md#flathub-applications`).
+The design replaced the per-application units with one fixed root
+operation, modelled on `application-start`:
 
 ```text
 application-cache OWNER APP install|update|remove|delete-data|status
@@ -125,14 +136,15 @@ request per application at a time and never kills one early.
 NAME`, `remove NAME`, `delete-data NAME`, `status NAME` and `launch NAME`
 on the compositor
 control socket. That socket admits only exact human kernel credentials
-(td-compositor/DESIGN.md §15, "Access control"), and §W.7 (2) already
+(td-compositor/DESIGN.md §15, "Access control"), and
+`applications/updates.md#relaunching-a-shipped-application` (2) already
 plans to expose launches there. The compositor forwards each request
 over its pinned private channel. Root validates the name against the
 image's registry.
 
-This keeps §L's "no public launch listener". It also generalizes `0d`
-from one fixed name to a validated one; `0e`, the update unit's, is
-retired with it (§6, increment 4).
+This keeps `applications/privilege-separation.md`'s "no public launch
+listener". It also generalizes `0d` from one fixed name to a validated
+one; `0e`, the update unit's, is retired with it (§6, increment 4).
 
 *As built (increment 2, the request path):* td-compositor/DESIGN.md §15,
 "Application requests", and td-authd/DESIGN.md, "Application requests".
@@ -149,15 +161,16 @@ stays the compositor's: it does what the card's application entry does,
 for a launcher table application by name since the third increment, and
 since the cutover never starts one root says is not installed.
 
-**Consent.** None of these requests is elevation. §W.9's argument still
-holds: running the application's own account to write its own cache
-grants the human nothing new. Install and update do exactly what a first
-launch and the forced check did before. Remove deletes only what a
-reinstall can fetch again, and keeps `/var/lib/td/applications/APP_UID`
-state (§4.2). Delete data deletes only state the application's own
-account wrote under its own home. No td-software operation takes the
-secure path: each changes only what one application account owns, never
-the human's files, a system location or another application.
+**Consent.** None of these requests is elevation.
+`applications/updates.md#flathub-applications`'s argument still holds:
+running the application's own account to write its own cache grants the
+human nothing new. Install and update do exactly what a first launch and
+the forced check did before. Remove deletes only what a reinstall can
+fetch again, and keeps `/var/lib/td/applications/APP_UID` state (§4.2).
+Delete data deletes only state the application's own account wrote under
+its own home. No td-software operation takes the secure path: each
+changes only what one application account owns, never the human's files,
+a system location or another application.
 
 The cost is that any human-UID program can reach the control socket. Such
 a program could remove Firefox's payload, start a large download, or
@@ -169,10 +182,11 @@ hostile program running as the human, which the repository user accepted
 in exchange for no secure prompt.
 
 **Status.** The human cannot read the cache: each application home is
-mode 0700 and owned by its account, and so is the cache (§W.9). A new
-read-only `td-app status APP` verb would take no lock, as `ready` takes
-none. Root would run it through the operation above and relay its
-bounded typed answer. The answer gives:
+mode 0700 and owned by its account, and so is the cache
+(`applications/updates.md#flathub-applications`). A new read-only
+`td-app status APP` verb would take no lock, as `ready` takes none. Root
+would run it through the operation above and relay its bounded typed
+answer. The answer gives:
 
 - the kind;
 - `current` and `previous`, with refs, commits or versions, timestamps
@@ -192,7 +206,7 @@ writer holding it, so a record a killed check left never reads as
 running. "Out of their bounds" is the graph's objects done out of those
 known so far and of the object bound, and its bytes out of the transfer
 bound: OSTree names no total before the trees are read. The record's
-exact shape is §W.9's.
+exact shape is `applications/updates.md#flathub-applications`'s.
 
 ## 4. Behaviour
 
@@ -208,7 +222,8 @@ which shows when each was last checked.
 
 There is a case to design. After a system update, `ready` also answers
 `absent` for a generation that no longer serves because the declaration
-or policy changed (`checks=`, §W.9). That application is
+or policy changed (`checks=`,
+`applications/updates.md#flathub-applications`). That application is
 still installed. Proposal: `status` reports it as installed but stale.
 The launch then runs an offline revalidation, which reruns rule 5 over
 the deploy trees already present and fetches nothing, and launches if
@@ -226,32 +241,33 @@ revalidate offline against this system and its runtime; update it in
 td-software` (or the not-installed refusal, should `current` have gone
 meanwhile). A generation stops serving when the system's policy or the
 runtime store's `current` changed, since an application follows its
-runtime's `current` (§W.9); with no runtime installed `revalidate`
-answers `absent`, so a machine whose cache held Firefox's runtime before
-the runtime store refuses Firefox until its owner updates it, which
-installs the runtime.
-It never runs `td-app update`: the check beside a launch is gone. The
-refusal is td-jail's failed exit, so the unit fails, td-svc's backoff
-holds a repeat, and the bar's launch reads `FAILED TO START`; the card
-lists only installed applications and the control socket's `launch`
-refuses one root says is not installed with the same first text
+runtime's `current` (`applications/updates.md#flathub-applications`);
+with no runtime installed `revalidate` answers `absent`, so a machine
+whose cache held Firefox's runtime before the runtime store refuses
+Firefox until its owner updates it, which installs the runtime. It never
+runs `td-app update`: the check beside a launch is gone. The refusal is
+td-jail's failed exit, so the unit fails, td-svc's backoff holds a
+repeat, and the bar's launch reads `FAILED TO START`; the card lists
+only installed applications and the control socket's `launch` refuses
+one root says is not installed with the same first text
 (td-compositor/DESIGN.md §15), so a person meets the refusal there
 first. `revalidate` never waits behind an update: it takes the cache
-lock only when no writer that fetches or removes holds it, and
-otherwise answers `busy`, which td-jail refuses with exactly `an update
-of NAME is running; launch it when it finishes`. A launch during an
-update therefore runs the generation `ready` answers while it still
-serves, as before, and refuses only once it stopped serving: when the
-update's runtime half moved the runtime store's `current` and its
-application half has not yet published, which lasts as long as that
-half's download and validation. It waits only behind another launch's
-revalidation, which fetches nothing, for up to two minutes.
+lock only when no writer that fetches or removes holds it, and otherwise
+answers `busy`, which td-jail refuses with exactly `an update of NAME is
+running; launch it when it finishes`. A launch during an update
+therefore runs the generation `ready` answers while it still serves, as
+before, and refuses only once it stopped serving: when the update's
+runtime half moved the runtime store's `current` and its application
+half has not yet published, which lasts as long as that half's download
+and validation. It waits only behind another launch's revalidation,
+which fetches nothing, for up to two minutes.
 
 ### 4.2 Install, update and remove
 
 - **Install** runs `td-app runtime update RUNTIME --force` as the
   runtime account, then `td-app update APP --force` on an account with
-  no `current`. Every admission rule of §W.9 applies unchanged,
+  no `current`. Every admission rule of
+  `applications/updates.md#flathub-applications` applies unchanged,
   including the feed transport under the autotest token. The runtime's
   separately polled status supplies progress during this first half.
 - **Update** is the same command on an installed account, and the only
@@ -263,10 +279,11 @@ revalidation, which fetches nothing, for up to two minutes.
   it schedules nothing in the background.
 - **Remove** is a new td-app verb. It clears `current` and `previous`,
   and collects every generation, deploy and object graph that no launch
-  holds. Held generations follow §W.9's lease: they outlive their last
-  launch until the store's next write collects them, a later update,
-  revalidation or removal. Removing an application keeps its shared
-  runtime; that is removed explicitly from its runtime entry.
+  holds. Held generations follow
+  `applications/updates.md#flathub-applications`'s lease: they outlive
+  their last launch until the store's next write collects them, a later
+  update, revalidation or removal. Removing an application keeps its
+  shared runtime; that is removed explicitly from its runtime entry.
 
   It keeps `admitted`, so a reinstall cannot admit a commit older than
   one already admitted. It also keeps the jail state under
@@ -276,7 +293,8 @@ revalidation, which fetches nothing, for up to two minutes.
   deletes that jail state, run as the application's account. It cannot
   be undone; td-software confirms it with td-ui's dialog and it takes no
   secure path (§3). It refuses while an instance of the application
-  runs. *As built:* td-app knows that from §W.9's lease: every launch
+  runs. *As built:* td-app knows that from
+  `applications/updates.md#flathub-applications`'s lease: every launch
   holds its generation's selection, so once `remove` has run and a
   collection under the cache lock leaves a generation, an instance runs.
   It also refuses while `current` or `previous` exists.
@@ -358,7 +376,8 @@ desktop-program entries and close. That is exactly the ten entries the
 card reserves, and `registry_entries_are_searchable_and_fit_the_card`
 refuses overflow (td-compositor/DESIGN.md, the launcher). The compositor
 reads no launcher table: "fully table-driven compositor discovery
-remains later work" (§A.0, "Launcher integration").
+remains later work" (`applications/architecture.md#the-launcher`,
+"Launcher integration").
 
 **The source stays immutable; the selection is root's.** The compositor
 would read the builder-authenticated `/etc/td-launcher.tsv` for each
@@ -384,9 +403,10 @@ the launcher opens, which costs one bounded exchange.
 **Matching windows.** Activating an entry raises a mapped surface whose
 app id matches. Today the image passes that id as
 `--application-app-id` for Firefox alone. Matching by table needs the
-manifest's alias (§A, "Application identity") as a fourth launcher-table
-column, or a second immutable table built by the same compiler (as
-built, the fourth column: §6, increment 3). Each
+manifest's alias
+(`applications/architecture.md#application-identity--short-names-not-reverse-dns`)
+as a fourth launcher-table column, or a second immutable table built by
+the same compiler (as built, the fourth column: §6, increment 3). Each
 entry's start request then carries its name instead of being the
 name-free `0d` (as built: §6, increment 3).
 
@@ -487,19 +507,20 @@ can be installed at every commit.
    *As built (the table and the installed set):* the launcher table's
    fourth column is the app id an application's windows announce: the
    manifest's alias, or for an application without one its entry's file
-   name, which a td-ui program gives its window (APPLICATIONS.md §A.0).
-   No second table was needed. Root answers the installed set as request
-   `23` (td-authd/DESIGN.md, "Application requests"): a row for each of
-   the registry's Flathub declarations, with whether its last status read
+   name, which a td-ui program gives its window
+   (`applications/architecture.md#the-launcher`). No second table was
+   needed. Root answers the installed set as request `23`
+   (td-authd/DESIGN.md, "Application requests"): a row for each of the
+   registry's Flathub declarations, with whether its last status read
    found `current` and whether that may change soon, followed through
    `24`'s own per-name entries rather than a request of their own. So
-   the set costs no more reads than a status, an operation on a name
-   and the set never wait on each other, and the 16 names root follows
-   bound it: td-software names only Flathub declarations too, and a
-   test holds them to 8, so the two never fill what root follows; a
-   registry with more answers no set. A name the answer leaves out is
-   one the image ships, which is always installed, so an answer bounded
-   by the compiled-in declarations still covers a table of 256.
+   the set costs no more reads than a status, an operation on a name and
+   the set never wait on each other, and the 16 names root follows bound
+   it: td-software names only Flathub declarations too, and a test holds
+   them to 8, so the two never fill what root follows; a registry with
+   more answers no set. A name the answer leaves out is one the image
+   ships, which is always installed, so an answer bounded by the
+   compiled-in declarations still covers a table of 256.
 
    *As built (opening at an entry):* td-software takes `--select APP`, a
    name in the registry grammar, and opens with that application
@@ -549,8 +570,9 @@ can be installed at every commit.
      `application-cache … install` run, so the oracles install
      through the path that ships.
    - One oracle installs through td-software's request path.
-   - §W.9 and the matching sections of td-authd/DESIGN.md and
-     td-compositor/DESIGN.md are amended in the same landing.
+   - `applications/updates.md#flathub-applications` and the matching
+     sections of td-authd/DESIGN.md and td-compositor/DESIGN.md are
+     amended in the same landing.
 
    *As built (the cutover):* one commit. td-jail's launch is §4.1's
    note. `td-app update` has no throttle and one form, `update NAME
@@ -597,28 +619,31 @@ way.
 account, policy, `/bin/claude` and release-stream support are removed in
 a separate change, and td-software offers it neither as built-in nor as
 installable. A terminal application td-software installs later uses the
-terminal presentation §W.7 plans.
+terminal presentation
+`applications/updates.md#relaunching-a-shipped-application` plans.
 
 **`/bin/<app>` for window applications.** The image has none; a
 separate change removed them. td-software's launches go through
 td-authd's direct presentation, whose application-exec wrapper execs
 `/bin/td-jail` with the application's name as its `argv[0]`
-(td-authd/DESIGN.md, "Fixed application launch prerequisite"), and §A.0
-resolves the application from that `argv[0]`. td-jail refuses a by-name
-launch under any UID but the application's own account, so a shell
-cannot start one. The application names stay a farm in the system
-recipe's tests (`bin_farms()`), whose disjointness guard keeps any
-applet from taking one, and the image's shape check refuses a `/bin`
-entry under any of them.
+(td-authd/DESIGN.md, "Fixed application launch prerequisite"), and
+`applications/architecture.md#the-launcher` resolves the application
+from that `argv[0]`. td-jail refuses a by-name launch under any UID but
+the application's own account, so a shell cannot start one. The
+application names stay a farm in the system recipe's tests
+(`bin_farms()`), whose disjointness guard keeps any applet from taking
+one, and the image's shape check refuses a `/bin` entry under any of
+them.
 
 ## 7. Decisions
 
 The repository user settled the open questions:
 
 1. **Fresh installs.** Nothing is installed by default and nothing
-   fetches during installation or boot, as §W.9 says. td-software lists
-   Firefox first with Install, so the first download is one the owner
-   asked for and can watch.
+   fetches during installation or boot, as
+   `applications/updates.md#flathub-applications` says. td-software
+   lists Firefox first with Install, so the first download is one the
+   owner asked for and can watch.
 2. **Removal and state.** Remove keeps the jail state by default; a
    separate "Delete data" action deletes it (§4.2).
 3. **Confirmation.** No td-software operation takes the secure path.
@@ -630,4 +655,6 @@ The repository user settled the open questions:
 6. **Status transport.** Root relays `td-app status` (§3); no status
    file is provisioned.
 7. **Applications in the image.** td-software shows mail and news as
-   built in and offers no hiding. §B.5's hide list can follow later.
+   built in and offers no hiding.
+   `applications/packages.md#activation-and-state`'s hide list can
+   follow later.

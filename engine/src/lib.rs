@@ -31,11 +31,11 @@
 //! `elf` (the read-only ELF inspection), `dynamic_application` (the
 //! offline loader-graph validator) and `ostree_deploy` moved here from the
 //! builder so the image build and `td-net`'s on-demand Flathub admission
-//! (APPLICATIONS.md §W.9) run one implementation. The builder keeps the ELF
+//! (applications/updates.md#flathub-applications) run one implementation. The builder keeps the ELF
 //! writers, and td-net, `ostree_deploy`'s only caller, passes it the rename
 //! that publishes a deploy: this crate stays free of syscalls. `flathub_app`
-//! holds §W.9's declarations and the pure half of its admission: the cache's
-//! state formats and rules 3 and 4.
+//! holds applications/updates.md#flathub-applications's declarations and the pure half of its
+//! admission: the cache's state formats and rules 3 and 4.
 //!
 //! `local_source` is back to being shared by BOTH engine bins (re #469
 //! local-source-roster split): the exclusion rule and staging shape a

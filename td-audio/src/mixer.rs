@@ -1,15 +1,15 @@
 //! Many streams, one device.
 //!
-//! §K.5 refuses a single-stream v1: "a daily driver wants browser plus
-//! notification, so mix from the start". Everything here is protocol-free on
-//! purpose — a stream is an id, a queue of interleaved `S16_LE` bytes and a
-//! volume, and nothing in this module knows what a tagstruct is. Rung 26 adds
-//! the Pulse server above it; the fixture in `main.rs` drives it today.
+//! applications/audio.md#the-daemon-and-its-account refuses a single-stream v1: "a daily driver
+//! wants browser plus notification, so mix from the start". Everything here is protocol-free on
+//! purpose — a stream is an id, a queue of interleaved `S16_LE` bytes and a volume, and nothing in
+//! this module knows what a tagstruct is. The Pulse server sits above it; the tone fixture in
+//! `main.rs` also drives it.
 //!
 //! # The three accounting traps, and how each is avoided
 //!
-//! §K.3 names them, and all three are places where a plausible implementation is
-//! wrong in a way that only shows up as bad lip-sync.
+//! applications/audio.md#the-wire-protocol names them, and all three are places where a plausible
+//! implementation is wrong in a way that only shows up as bad lip-sync.
 //!
 //! **Do not double-count.** Bytes already accepted that have been handed to the
 //! mixer are represented in the mixer queue, so adding the accept counter to the
@@ -36,7 +36,7 @@ use std::fmt;
 use std::io;
 
 /// `PA_VOLUME_NORM`: unity gain. Volumes are the protocol's own fixed-point
-/// scale, so rung 26 needs no conversion and this module needs no floats in its
+/// scale, so the server needs no conversion and this module needs no floats in its
 /// interface.
 pub const VOLUME_NORM: u32 = td_pulse::client::VOLUME_NORM;
 /// The loudest a stream may be set to — 0 dB. td does not offer software gain
@@ -155,8 +155,8 @@ struct Stream {
     target_frames: u64,
     volume: u32,
     /// The human's level for the application that owns this stream, and its
-    /// mute (§K.5): a gain of its own, multiplied after `volume`, which the
-    /// application sets and cannot reach. Unity for a controller's stream.
+    /// mute (applications/audio.md#the-daemon-and-its-account): a gain of its own, multiplied after
+    /// `volume`, which the application sets and cannot reach. Unity for a controller's stream.
     app_volume: u32,
     app_muted: bool,
     /// THE position. Frames this stream has handed the mixer, ever.
@@ -258,7 +258,8 @@ impl Stream {
     }
 }
 
-/// A consistent set of positions for one stream, as §K.3 requires.
+/// A consistent set of positions for one stream, as applications/audio.md#the-wire-protocol
+/// requires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timing {
     /// Bytes the client has written, ever. Pulse's `write_index`.
@@ -338,9 +339,9 @@ pub struct Mixer {
     /// are applied to the summed mix, after every stream's own gain and
     /// before saturation.
     outputs: OutputSet,
-    /// The microphone mute (§K.4, "The microphone mute"): the input's one
-    /// setting, which the daemon writes to each card's capture switches.
-    /// Unmuted at start, and not kept across restarts.
+    /// The microphone mute (applications/audio.md#reaching-the-hardware, "The microphone mute"):
+    /// the input's one setting, which the daemon writes to each card's capture switches. Unmuted at
+    /// start, and not kept across restarts.
     input_muted: bool,
 }
 
@@ -544,9 +545,9 @@ impl Mixer {
 
     /// Frames this stream may still send before its queue is full.
     ///
-    /// This is what a Pulse `REQUEST` grant is computed from, and §K.3 is blunt
-    /// about why it matters: without byte grants the client writes one buffer
-    /// and stops forever.
+    /// This is what a Pulse `REQUEST` grant is computed from, and
+    /// applications/audio.md#the-wire-protocol is blunt about why it matters: without byte grants
+    /// the client writes one buffer and stops forever.
     pub fn request_frames(&self, id: StreamId) -> io::Result<u64> {
         let stream = self.find(id).ok_or_else(|| Self::missing(id))?;
         Ok(stream
@@ -704,7 +705,7 @@ impl Mixer {
         self.out_frames_written.saturating_sub(self.device_delay)
     }
 
-    /// The §K.3 position set for one stream.
+    /// The applications/audio.md#the-wire-protocol position set for one stream.
     pub fn timing(&self, id: StreamId) -> io::Result<Timing> {
         let stream = self.find(id).ok_or_else(|| Self::missing(id))?;
         let frame_bytes = self.spec.frame_bytes.max(1) as u64;
@@ -2685,8 +2686,8 @@ mod tests {
         );
     }
 
-    /// Two streams sum. This is the assertion §K.5 asks for by name: the answer
-    /// is written down in advance and the mixer has to produce it.
+    /// Two streams sum. This is the assertion applications/audio.md#the-daemon-and-its-account asks
+    /// for by name: the answer is written down in advance and the mixer has to produce it.
     #[test]
     fn two_streams_are_summed_sample_by_sample() {
         let mut sink = MemorySink::new(Spec::fixed(), 64, 4);
@@ -2946,7 +2947,8 @@ mod tests {
         assert_eq!(played, vec![11, 22, 33, 44]);
     }
 
-    /// §K.3's first trap: the reported latency must not count a frame twice.
+    /// applications/audio.md#the-wire-protocol's first trap: the reported latency must not count a
+    /// frame twice.
     #[test]
     fn latency_counts_each_frame_exactly_once() {
         let mut sink = MemorySink::new(Spec::fixed(), 4800, 480);
@@ -3008,8 +3010,8 @@ mod tests {
         assert!(mixer.timing(StreamId(1)).unwrap().read_index > 0);
     }
 
-    /// §K.3's third trap: draining one stream is bookkeeping, and must not stop
-    /// the shared device or silence anybody else.
+    /// applications/audio.md#the-wire-protocol's third trap: draining one stream is bookkeeping,
+    /// and must not stop the shared device or silence anybody else.
     #[test]
     fn a_stream_drains_without_touching_the_device() {
         let mut sink = MemorySink::new(Spec::fixed(), 480, 240);

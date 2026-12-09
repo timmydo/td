@@ -10,7 +10,7 @@
 //!
 //! Payload authentication is td-boot's job, NOT this program's: `--fds-key`
 //! only re-hashes its own copy against the digest td-boot already verified.
-//! UNSAFE.md §1 records the surface. Unlike builder's crate-level
+//! UNSAFE.md, td-kexec records the surface. Unlike builder's crate-level
 //! `#![allow(unsafe_code)]`, the confinement here is compiler-enforced: the
 //! crate `#![deny(unsafe_code)]`s and only `syscall5` carries a scoped
 //! `#[allow]`, so any other `unsafe` reds; the `confinement` tests pin which
@@ -1429,7 +1429,7 @@ mod tests {
         assert_eq!(memfd_bytes(memfd).len() as u64, length);
     }
 
-    // fcntl(2) F_SETLEASE and F_RDLCK, test-only (UNSAFE.md §1): a read
+    // fcntl(2) F_SETLEASE and F_RDLCK, test-only (UNSAFE.md, td-kexec): a read
     // lease is refused with EAGAIN exactly when the inode's i_writecount is
     // positive (fs/locks.c `check_conflicting_open`), the counter
     // kexec_file_load's `deny_write_access` refuses on with ETXTBSY. Exec
@@ -1543,7 +1543,7 @@ mod tests {
         assert!(prepare_handoff(&dir, &digest_of(b""), &mut Untouchable, None).is_err());
     }
 
-    /// The UNSAFE.md §1 contract the compiler cannot express: which requests
+    /// The UNSAFE.md, td-kexec contract the compiler cannot express: which requests
     /// reach the one instruction, with which pinned values.
     mod confinement {
         use super::super::*;

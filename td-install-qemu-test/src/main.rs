@@ -1430,8 +1430,9 @@ fn consent_report(
 }
 
 /// The installed application oracle uses the standard VM's loopback-only root
-/// SSH key, which that boot's health requires sshd to refuse (APPLICATIONS.md
-/// §L.1, L7). Its inputs exist only on the full-system diagnostic ISO.
+/// SSH key, which that boot's health requires sshd to refuse
+/// (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch).
+/// Its inputs exist only on the full-system diagnostic ISO.
 fn seed_system_autotest(source: &Path, state: &Path) -> Result<(), String> {
     let private = read(&source.join(SYSTEM_AUTOTEST_PRIVATE), 4096)?;
     let authorized = read(&source.join(SYSTEM_AUTOTEST_AUTHORIZED), 4096)?;

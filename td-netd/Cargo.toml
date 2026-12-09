@@ -38,9 +38,9 @@ td-source-scan = { path = "../td-source-scan" }
 # so the same source is an independently `cargo clippy`/`cargo test`-able crate.
 
 # unsafe is confined in SOURCE, not here: src/main.rs `#![deny(unsafe_code)]`s the
-# whole crate and scopes a `#[allow]` to src/sys.rs's `syscall6` (UNSAFE.md §2). This
-# is the SECOND target-side unsafe surface after td-kexec (a recorded AGENTS.md
-# amendment). Compiler-enforced, so an `unsafe` added anywhere else reds the build;
+# whole crate and scopes a `#[allow]` to src/sys.rs's `syscall6`, td-netd's
+# target-side unsafe surface in UNSAFE.md's roster. Compiler-enforced, so an
+# `unsafe` added anywhere else reds the build;
 # no crate-wide allow to override it.
 
 [lints.clippy]

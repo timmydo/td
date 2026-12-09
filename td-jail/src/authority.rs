@@ -29,10 +29,10 @@ const APPLICATION_UID: u32 = 1000;
 const APPLICATION_GID: u32 = 1000;
 pub(crate) const CGROUP_ROOT: &str = "/sys/fs/cgroup/td-user-1000";
 pub(crate) const RUNTIME_ROOT_NAME: &str = "td-app";
-/// td-fetchd's directory under the runtime directory (APPLICATIONS.md
-/// §W.8), bound into a jail only under `sockets=fetch`, and as a directory
-/// rather than a socket inode, Pulse's shape, so the socket a restarted
-/// service makes is the one a running jail connects to.
+/// td-fetchd's directory under the runtime directory
+/// (applications/updates.md#td-mail-and-td-news), bound into a jail only under
+/// `sockets=fetch`, and as a directory rather than a socket inode, Pulse's shape, so the socket a
+/// restarted service makes is the one a running jail connects to.
 pub(crate) const FETCH_RUNTIME_NAME: &str = "td-fetch";
 /// The socket td-fetchd serves under that directory.
 pub(crate) const FETCH_SOCKET_FILE: &str = "socket";
@@ -156,7 +156,7 @@ impl ApplicationFilter {
 pub(crate) struct LaunchPlan {
     /// The application's td identity, which is also what the jail registers
     /// with the broker as this instance's app id. The name is already the
-    /// launcher key, the store path shape and the state directory; §D adds the
+    /// launcher key, the store path shape and the state directory; applications/bus.md adds the
     /// bus credential to that list rather than introducing a second name.
     pub(crate) name: String,
     pub(crate) package_files: PathBuf,
@@ -321,12 +321,11 @@ pub(crate) struct ResolvedFile {
 /// The operator's zone as a NAME, and the compiled TZif the application's own
 /// runtime carries for it.
 ///
-/// §O answered the timezone question with "a per-user `TZ=` reading the
-/// runtime's own zoneinfo is zero td code", and the split here is that answer
-/// with the environment variable removed: td owns the NAME, the runtime owns
-/// the ZONE FILE, and neither has to ship the other's half. glibc reads
-/// `/etc/localtime` when `TZ` is unset, so a bind is the whole mechanism and
-/// no application has to be told anything.
+/// applications/settled-questions.md answered the timezone question with "a per-user `TZ=` reading
+/// the runtime's own zoneinfo is zero td code", and the split here is that answer with the
+/// environment variable removed: td owns the NAME, the runtime owns the ZONE FILE, and neither has
+/// to ship the other's half. glibc reads `/etc/localtime` when `TZ` is unset, so a bind is the
+/// whole mechanism and no application has to be told anything.
 ///
 /// The name is independent of native-system zoneinfo: an application's
 /// compiled file must come from its own runtime, even when td's root carries
@@ -403,7 +402,7 @@ pub(crate) fn application_name(argv0: &OsStr) -> io::Result<&str> {
 
 /// A product launch runs only as the account the deployment assigned to
 /// `name`, which td-authd's supervised start drops to before it execs
-/// td-jail (APPLICATIONS.md §A.0). Any other caller, the human's shell
+/// td-jail (applications/architecture.md#the-launcher). Any other caller, the human's shell
 /// included, is refused here rather than failing later on a home, cache or
 /// bus registration that is not its own.
 pub(crate) fn require_application_account(name: &str) -> io::Result<()> {
@@ -660,9 +659,9 @@ where
         require_owned_directory(&runtime, outside_identity, true)
             .map_err(|error| invalid(format!("{what} runtime {}: {error}", runtime.display())))?;
         let socket = resolved_socket(&runtime.join(FETCH_SOCKET_FILE), outside_identity.0, what)?;
-        // Mode 0600 is the whole of the service's authentication (§W.8),
-        // checked here as Pulse's mode is, and required again by the
-        // readback.
+        // Mode 0600 is the whole of the service's authentication
+        // (applications/updates.md#td-mail-and-td-news), checked here as Pulse's mode is, and
+        // required again by the readback.
         require_exact_mode(&socket, 0o600, what)?;
         if socket.parent() != Some(runtime.as_path()) {
             return Err(invalid(format!(
@@ -690,7 +689,7 @@ where
         Some((runtime, socket)) => (Some(runtime), Some(socket)),
         None => (None, None),
     };
-    // Unconditional, like the mount it feeds: APPLICATIONS.md §C's mount plan,
+    // Unconditional, like the mount it feeds: applications/jail.md's mount plan,
     // step 12, binds the bus ALWAYS, because the BROKER is the policy. A jail
     // that omitted it when a manifest asked for no bus would put that decision
     // in the component with no policy language and take it away from the one
@@ -701,8 +700,9 @@ where
     // comes from the list below, match rules, admission keyed on the
     // registered instance, no host pid for a jailed caller, and a descriptor
     // budget charged per admission key. Applications ship beside Firefox —
-    // mail and news (APPLICATIONS.md rung 31); what no oracle yet drives is
-    // a message routed between two applications' peers, and §D says so.
+    // mail and news (applications/updates.md#td-mail-and-td-news); what no
+    // oracle yet drives is a message routed between two applications' peers,
+    // and applications/bus.md says so.
     let state = prepare_state(
         name,
         outside_identity,
@@ -805,7 +805,7 @@ where
 
 /// The application and runtime trees: both from `/td/store`, or, for a spec
 /// naming Flathub refs, the application's from the account's cache and the
-/// runtime's from the runtime store, each held (APPLICATIONS.md §W.9).
+/// runtime's from the runtime store, each held (applications/updates.md#flathub-applications).
 fn resolve_trees(
     name: &str,
     package: &Path,
@@ -2045,7 +2045,7 @@ fn granted_views(
 }
 
 /// The views a sandbox's or workspace's account `uid`, of `kind`, binds
-/// in its workspace jail (APPLICATIONS.md §C, "The `workspace` kind"):
+/// in its workspace jail (applications/jail.md#the-workspace-kind):
 /// those its manifest lists, admitted for its kind, each at the human's
 /// own path where the kind's `require_target` admits it, executable, of
 /// those whose target `wanted` takes: a workspace's spec lines name the
@@ -2456,8 +2456,9 @@ impl GrantBoundary {
             state.state_root.clone(),
             state.runtime.clone(),
             canonical_candidate(&state.real_home.join(".local/share/flatpak"))?,
-            // The account's Flathub cache beside the state (§W.9): nothing
-            // in a jail may write what a later launch binds.
+            // The account's Flathub cache beside the state
+            // (applications/updates.md#flathub-applications): nothing in a jail may write what a
+            // later launch binds.
             canonical_candidate(&state.real_home.join(".td"))?,
             package_files.to_path_buf(),
             runtime_files.to_path_buf(),
@@ -3235,8 +3236,8 @@ pub(crate) fn valid_timezone_name(name: &str) -> bool {
 /// `MUTABLE_ETC` link out to state that `td-firstboot` mints, and a link
 /// pointing at an unminted file is "nobody has said" and not a misconfigured
 /// machine. A file that IS there and says something wrong is the other fact,
-/// and it is REFUSED — quietly showing UTC instead is what §O called a daily
-/// irritant.
+/// and it is REFUSED — quietly showing UTC instead is what applications/settled-questions.md called
+/// a daily irritant.
 fn system_timezone_name(path: &Path) -> io::Result<Option<String>> {
     let text = match read_bounded_path(path, MAX_TIMEZONE_BYTES) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -5695,7 +5696,7 @@ mod tests {
 
     /// A machine nobody has configured and a machine configured WRONGLY must
     /// not look the same. The first is UTC; the second is a refusal, because
-    /// the quiet UTC is the answer §O called a daily irritant.
+    /// the quiet UTC is the answer applications/settled-questions.md called a daily irritant.
     #[test]
     fn an_unset_zone_is_no_zone_and_a_malformed_one_is_a_refusal() {
         use std::os::unix::fs::symlink;
@@ -6118,8 +6119,8 @@ mod tests {
         assert!(validate_stage2_loader_library_path(Some("/app/lib")).is_err());
     }
 
-    /// The Flathub form (APPLICATIONS.md §W.9): the declared refs in place of
-    /// store paths, with the same loader policy as the store form.
+    /// The Flathub form (applications/updates.md#flathub-applications): the declared refs in place
+    /// of store paths, with the same loader policy as the store form.
     #[test]
     fn a_spec_may_name_its_declared_flathub_refs() {
         let store =

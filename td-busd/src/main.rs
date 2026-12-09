@@ -2,20 +2,21 @@
 
 //! td-busd — td's session D-Bus broker.
 //!
-//! The wire format, the `EXTERNAL` handshake, and — since surface #10 — the
-//! socket they happen on. `run` binds the session bus and serves it; `probe` is
-//! what `APPLICATIONS.md` §A's `ready=` line calls to decide the bus is up.
+//! The wire format, the `EXTERNAL` handshake, and the socket they happen on
+//! (UNSAFE.md, td-busd). `run` binds the session bus and serves it; `probe` is
+//! what applications/architecture.md's `ready=` line calls to decide the bus is up.
 //!
 //! A connection says `Hello`, earns a `:1.N`, and is addressable by unique or
 //! well-known name. Directed calls and replies are relayed with an
 //! authenticated `SENDER`; the broker serves the bounded name, credential and
-//! match-rule methods documented in `APPLICATIONS.md` §D. Permitted signals
+//! match-rule methods documented in applications/bus.md. Permitted signals
 //! broadcast once to each matching, visible recipient, including filtered
 //! `NameOwnerChanged` transitions.
 //!
-//! Rung 15's first increment is here too, on td's own interface rather than
-//! the specification's: `td.Jail1.Register` and `td.Jail1.Complete` at
-//! `/td/Jail1` record which jailed instance a process belongs to, and
+//! Jail identity (applications/bus.md#jail-identity) is here too, on td's own
+//! interface rather than the specification's: `td.Jail1.Register` and
+//! `td.Jail1.Complete` at `/td/Jail1` record which jailed instance a process
+//! belongs to, and
 //! `lineage` answers that question for a connection. The stock deployment
 //! policy constrains that answer using its kernel UID before it drives
 //! per-connection visibility, ownership and signal policy.
@@ -89,8 +90,8 @@ const MAX_ACCEPT_FAILURES: usize = 32;
 const REFUSALS_PER_LINE: usize = 64;
 
 /// This process's uid, without a syscall of its own: procfs owns `/proc/self`
-/// as the process does. `getuid(2)` would be a fourth entry on surface #10 for
-/// a number a `stat` already answers.
+/// as the process does. `getuid(2)` would be a fourth entry on
+/// UNSAFE.md, td-busd for a number a `stat` already answers.
 fn current_uid() -> Result<u32, String> {
     let entry = std::fs::metadata("/proc/self")
         .map_err(|error| format!("cannot read /proc/self: {error}"))?;
@@ -396,7 +397,7 @@ mod tests {
         assert!(dispatch(&argv(&["monitor"])).is_err());
     }
 
-    /// The supervision units in APPLICATIONS.md §A spell both of these, and
+    /// The supervision units in applications/architecture.md spell both of these, and
     /// both need their arguments. A `run` that took none would bind whatever
     /// path an empty string names; a `probe` that took none would report a bus
     /// it never contacted.
@@ -535,14 +536,14 @@ mod tests {
             .map(str::to_string)
     }
 
-    /// §D's ceiling, against a real bus, from ONE process — which is the
+    /// applications/bus.md's ceiling, against a real bus, from ONE process — which is the
     /// share half rather than the global half, and is what a test running in
     /// a single process can reach. A proved unconfined peer has no jail
     /// instance, so every connection it makes carries the same process
     /// fallback key and the bus closes the one past the instance share.
     ///
     /// That is the point of the share: reaching the GLOBAL ceiling from one
-    /// peer is precisely what §D says must not lock everyone else off the bus.
+    /// peer is precisely what applications/bus.md says must not lock everyone else off the bus.
     /// The quota's own unit tests cover both halves with synthetic instance
     /// keys; this one proves the accept loop consults it at all.
     #[test]
@@ -672,7 +673,7 @@ mod tests {
         }
     }
 
-    /// `UNSAFE.md` surface #10, pinned. The roster there is worth what these
+    /// UNSAFE.md, td-busd, pinned. The roster there is worth what these
     /// assertions are worth: the file says two scoped allows in one module and
     /// three syscalls, and this is what makes that a checked property rather
     /// than a sentence somebody wrote once.
@@ -684,8 +685,7 @@ mod tests {
         let keyword = format!("un{}", "safe");
         let lint = format!("{keyword}_code");
         // `deny`, not `forbid`: the two scoped allows below could not exist
-        // under `forbid`, and that is the whole difference between this crate
-        // before surface #10 and after it.
+        // under `forbid`.
         assert_eq!(
             source("main").matches(&format!("#![deny({lint})]")).count(),
             1,
@@ -711,13 +711,13 @@ mod tests {
     }
 
     /// Two scoped allows, of two DIFFERENT shapes, and one assembly body.
-    /// §D turned down a hand-rolled descriptor owner precisely to take the
+    /// applications/bus.md turned down a hand-rolled descriptor owner precisely to take the
     /// second one, so its count is a decision and not an accident.
     ///
     /// The adoption has two CALLERS — `receive` and `peer_pidfd` — and stays
     /// one allow, which is the property worth pinning: a second adoption site
     /// is a second place to get the ordering rule wrong, and the ordering rule
-    /// is the whole discipline `UNSAFE.md` §10 records for it.
+    /// is the whole discipline UNSAFE.md, td-busd records for it.
     #[test]
     fn the_syscall_layer_is_exactly_two_allows_and_one_instruction() {
         let keyword = format!("un{}", "safe");
@@ -726,7 +726,7 @@ mod tests {
         assert_eq!(
             sys.matches(&format!("#[allow({lint})]")).count(),
             2,
-            "surface #10 is one syscall body and one descriptor adoption"
+            "the td-busd surface is one syscall body and one descriptor adoption"
         );
         // One assembly block, one `syscall` instruction in it.
         assert_eq!(sys.matches("core::arch::asm!").count(), 1);
@@ -805,7 +805,7 @@ mod tests {
             "a registry arm stopped asking the kernel who is calling"
         );
         // Every mention of the sampled credential EXCEPT its uid, which is
-        // the one field that legitimately comes from `SO_PEERCRED`: §D says
+        // the one field that legitimately comes from `SO_PEERCRED`: applications/bus.md says
         // registration is authenticated by uid. Counting the whole word and
         // subtracting `.uid` rather than searching for `.pid` is deliberate —
         // one alias binding, `let sampled = self.credential;`, walks past the
@@ -909,7 +909,7 @@ mod tests {
     /// The two are different questions and the order records which governs. A
     /// method return is addressed by `reply_serial` to a caller that already
     /// reached this connection, so filtering it by the sender's talk set drops
-    /// the answer to a call the broker itself delivered — §D grants a sandbox
+    /// the answer to a call the broker itself delivered — applications/bus.md grants a sandbox
     /// the portal's replies, so the symmetric direction cannot be a denial.
     /// What replaces the filter is stricter, not weaker: the reply is carried
     /// only if this connection is the one that call was routed to.
@@ -1101,7 +1101,7 @@ mod tests {
     /// `recvmsg` reports is already installed and a refusal ahead of the
     /// adoption leaks one per malformed message. `peer_pidfd` refuses before
     /// it adopts, so that `adopt` is never handed a negative number —
-    /// `OwnedFd` has a validity niche and `-1` is outside it. `UNSAFE.md` §10
+    /// `OwnedFd` has a validity niche and `-1` is outside it. UNSAFE.md, td-busd
     /// records both orders and says which is which.
     ///
     /// Pinned in the source because no behaviour can hold it: every kernel td
@@ -1159,7 +1159,7 @@ mod tests {
         assert_eq!(
             sys.matches("const SO_").count(),
             2,
-            "surface #10 reads two options"
+            "the td-busd surface reads two options"
         );
     }
 
@@ -1228,7 +1228,7 @@ mod tests {
         assert_eq!(
             sys.matches("const SYS_").count(),
             3,
-            "surface #10 is three syscalls"
+            "the td-busd surface is three syscalls"
         );
         assert!(
             !sys.contains("SYS_CLOSE"),
@@ -1237,7 +1237,7 @@ mod tests {
     }
 
     /// The callers. `sys` is reachable only from `transport`, which is
-    /// narrower than §D's draft — that named `auth.rs` too, and the handshake
+    /// narrower than applications/bus.md's draft — that named `auth.rs` too, and the handshake
     /// turned out to need no syscall of its own, because `transport` feeds it
     /// bytes it has already read.
     #[test]

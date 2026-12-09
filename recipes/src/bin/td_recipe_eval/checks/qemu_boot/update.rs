@@ -2941,7 +2941,7 @@ mod tests {
 
     /// The installation prompt (tag 5) is read for its full deployment ID
     /// and Enter's row, every row but the time line required; the Enter
-    /// row of the prompt L4 showed is no prompt at all.
+    /// row of an earlier prompt layout is no prompt at all.
     #[test]
     fn the_installation_prompt_is_read_for_its_id() {
         let id = "ab".repeat(32);
@@ -2957,7 +2957,8 @@ mod tests {
                 "row {missing}"
             );
         }
-        // The prompt Enter confirmed until L4: its last rows moved up one.
+        // The earlier layout of the prompt Enter confirmed; the current one moved
+        // its last rows up one.
         let mut enter: Vec<(usize, String)> = install_rows(&id)
             .into_iter()
             .take(6)

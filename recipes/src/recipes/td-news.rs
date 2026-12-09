@@ -1,7 +1,7 @@
 use crate::types::Recipe;
 
 /// td-news, td's feed reader in a td-ui window and the program the `news`
-/// application packages (APPLICATIONS.md §W.8). Built as td-taskmgr is: a
+/// application packages (applications/updates.md#td-mail-and-td-news). Built as td-taskmgr is: a
 /// static Cargo build from the checkout's own `td-news/` tree with the
 /// toolkit, whose editor core is the document view that reads an article,
 /// td's other shared crates it names, and the compositor's shared font

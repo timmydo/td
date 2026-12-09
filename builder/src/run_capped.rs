@@ -12,7 +12,8 @@
 //! and normally `exec` the target: rlimits survive `execve`, so the ceiling
 //! binds the test binary and everything it forks. Opted-in trusted-root tests
 //! instead run beneath a namespace supervisor; their signal deaths become
-//! nonzero 128+signal exit codes. See DEVELOPMENT.md for the fixture contract.
+//! nonzero 128+signal exit codes. See TESTING.md, "Trusted filesystem roots
+//! for permission tests", for the fixture contract.
 //!
 //! What this bounds is narrower than "memory", deliberately. `RLIMIT_DATA`
 //! makes covered `brk`/`mmap` requests fail with `ENOMEM`; the kernel does not

@@ -13,7 +13,7 @@ use crate::types::{Recipe, Step};
 // the dash/ash goldens; see td-sh/tests/conformance.rs) — a lexer/parser, word
 // expansion (parameter/command/arithmetic substitution, field splitting,
 // pathname expansion), control flow, functions and the core builtins. The crate
-// root confines its kernel interface to sys.rs (UNSAFE.md §8).
+// root confines its kernel interface to sys.rs (UNSAFE.md, td-sh).
 // td-sh IS the shipped `/bin/sh` and `/bin/ash`: system-x86-64 packs this output
 // into the real root and into BOTH initramfs images, where it replaced the
 // busybox multicall outright rather than beside it. Every generated script --

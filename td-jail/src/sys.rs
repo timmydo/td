@@ -336,7 +336,7 @@ pub fn bring_up_loopback() -> io::Result<()> {
 ///
 /// The descriptor is pinned to 0 and the argument to 0: the kernel then
 /// refuses a terminal that is already another session's, which is the
-/// operator's-terminal case §C excludes, and a steal is never requested.
+/// operator's-terminal case applications/jail.md excludes, and a steal is never requested.
 /// The caller reads the result back from procfs; this is the request only.
 pub fn acquire_controlling_terminal() -> io::Result<()> {
     check(syscall5(SYS_IOCTL, 0, TIOCSCTTY, 0, 0, 0))

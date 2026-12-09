@@ -11,7 +11,7 @@ UI toolkit for a terminal device.
 `td-term/DESIGN.md` is the behavioural contract for the terminal these
 pieces serve: its bounds (§2: the keyboard-queue and PTY-output ceilings)
 and its threads' lifecycle (§4: a reader or writer is never joined on a
-teardown path). The raw surface is `UNSAFE.md` §29's.
+teardown path). The raw surface is `unsafe/td-pty.md`'s.
 
 ## Interface
 
@@ -38,7 +38,7 @@ teardown path). The raw surface is `UNSAFE.md` §29's.
 
 ## Invariants
 
-- `unsafe` is confined to the private `sys` module under `UNSAFE.md` §29:
+- `unsafe` is confined to the private `sys` module under `unsafe/td-pty.md`:
   three function-scoped allowances, one syscall instruction, one adoption
   site for the slave and one pre-exec hook; the crate root denies it and
   is the module's only caller. The queue module has no raw boundary.
@@ -51,7 +51,7 @@ teardown path). The raw surface is `UNSAFE.md` §29's.
 - Production code has no `unwrap`, `expect`, panics or panicking indexing.
   Its allocations are recorded debt (`td-alloc/DESIGN.md`); migrating
   them to td-alloc adds a dependency, which amends this list, the
-  confinement test and `UNSAFE.md` §29 together.
+  confinement test and `unsafe/td-pty.md` together.
 - The manifest and lock name no dependency; `tests/confinement.rs` pins
   that, the source inventory, the raw layer's fingerprint and every call
   site.
@@ -67,7 +67,7 @@ subsequent reader threads live only as long as that frontend process.
 HUP/INT/QUIT/TERM/TSTP are blocked and synchronously consumed, never handled
 by a Rust signal handler. Suspension requests terminate the relay; SIGKILL
 cannot restore attributes. The safe API exposes enter/read/window/signal and
-restore, not arbitrary ioctl requests or signal sets. UNSAFE.md section 29
+restore, not arbitrary ioctl requests or signal sets. `unsafe/td-pty.md`
 records its requests and syscalls; the complete raw-source fingerprint,
 call inventory, and a PTY restoration test pin the implementation.
 

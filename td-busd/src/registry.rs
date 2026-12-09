@@ -9,7 +9,7 @@
 //!
 //! So every connection has an OUTBOX and a thread that drains it. A sender
 //! appends and moves on; a recipient that will not read fills its own queue and
-//! is disconnected for it. That is the shape §D asks for when it says the queue
+//! is disconnected for it. That is the shape applications/bus.md asks for when it says the queue
 //! ceiling is in bytes: a queue is only a queue if somebody else owns the far
 //! end of it.
 
@@ -29,7 +29,7 @@ use crate::{message, policy};
 /// The most bytes one connection may have waiting to be written.
 ///
 /// **Reaching it refuses the SENDER; it does not disconnect the recipient.**
-/// That is a change from what a draft of §D specified, and review found why it
+/// That is a change from what a draft of applications/bus.md specified, and review found why it
 /// had to change: this ceiling is one whole maximum message, so two maximum
 /// messages back to back exceed it BY CONSTRUCTION — the first is still in the
 /// writer's hands when the second arrives, however promptly the recipient
@@ -49,7 +49,7 @@ use crate::{message, policy};
 /// The ceiling is a whole message, and `push` accepts unconditionally into a
 /// queue that is EMPTY AND HAS NOTHING IN FLIGHT, so a legal 16 MiB message is
 /// not permanently undeliverable to a peer whose queue happened to be
-/// non-empty. Without the ceiling the queue is the denial of service §D
+/// non-empty. Without the ceiling the queue is the denial of service applications/bus.md
 /// describes. The exception is per-connection only, and it is not an absolute
 /// guarantee that a maximum message is always deliverable: the bus ceiling
 /// below has no exception, so a maximum message is refused when the BUS is
@@ -57,19 +57,19 @@ use crate::{message, policy};
 /// outright, which the code has never made true.
 pub const MAX_OUTGOING_BYTES: usize = MAX_MESSAGE;
 
-/// The same bound across the whole bus. §D is explicit that this memory is
-/// charged to `td-busd` rather than to any application's cgroup, so §P's caps
-/// do not reach it and only this does.
+/// The same bound across the whole bus. applications/bus.md is explicit that this memory is
+/// charged to `td-busd` rather than to any application's cgroup, so applications/resource-caps.md's
+/// caps do not reach it and only this does.
 pub const MAX_OUTGOING_BYTES_TOTAL: usize = MAX_MESSAGE * 4;
 
 /// A secondary guard against many tiny messages, which the byte ceilings above
 /// do not bound: a million one-byte frames cost far more in per-frame
-/// bookkeeping than in bytes. §D asks for the count to be exactly this — a
+/// bookkeeping than in bytes. applications/bus.md asks for the count to be exactly this — a
 /// backstop beside the byte limit rather than the limit itself, which is the
 /// mistake it records a draft having made.
 pub const MAX_OUTGOING_MESSAGES: usize = 4096;
 
-/// How many calls one connection may have outstanding at once, per §D's
+/// How many calls one connection may have outstanding at once, per applications/bus.md's
 /// bounds list.
 ///
 /// Charged to the CALLER. The table is the broker's memory and a peer that
@@ -101,7 +101,7 @@ const SETTLE: Duration = Duration::from_millis(500);
 
 /// A frame that did not fit, and why.
 ///
-/// The frame comes BACK. §D's remedy for the bus ceiling is to disconnect the
+/// The frame comes BACK. applications/bus.md's remedy for the bus ceiling is to disconnect the
 /// largest consumer and carry on, which means the caller wants to try again —
 /// and retrying with a clone would double a 16 MiB message at the exact moment
 /// the broker is short of memory.
@@ -131,7 +131,7 @@ pub enum Overflow {
     /// connections together may hold what one of them may, and nobody is
     /// disconnected for a recipient that is slow to read.
     Share(usize),
-    /// The bus's ceiling. §D calls this a broker-level condition: the fault is
+    /// The bus's ceiling. applications/bus.md calls this a broker-level condition: the fault is
     /// a policy elsewhere, so it is logged apart from an ordinary refusal.
     Bus(usize),
 }
@@ -506,7 +506,7 @@ impl Outbox {
         // some moment and 64 of them each landing a maximum message is 64
         // times the ceiling. Measured on the first draft: eight connections
         // took 134 MiB against a 67 MiB bound. When the BUS is full the right
-        // answer is that the bus is full — §D's remedy is to disconnect the
+        // answer is that the bus is full — applications/bus.md's remedy is to disconnect the
         // largest consumer, which the caller does with `relieve_largest`.
         let mut held = self.total.load(Ordering::Acquire);
         loop {
@@ -771,10 +771,10 @@ impl Outbox {
     /// The socket this outbox writes to.
     ///
     /// The caller writes; this type does not. `sendmsg` lives behind the one
-    /// raw-syscall surface UNSAFE.md §10 rosters, and the transport is its
+    /// raw-syscall surface UNSAFE.md, td-busd rosters, and the transport is its
     /// only caller, so the queue hands the socket over rather than reaching
     /// for the syscall itself. The split also puts descriptor attachment where
-    /// descriptors already are when the rest of rung 14 lands.
+    /// descriptors already are.
     pub fn stream(&self) -> &UnixStream {
         &self.stream
     }
@@ -820,9 +820,9 @@ pub struct Subscriber {
 
 /// One call that has been routed and not yet answered.
 ///
-/// §D asks for this table for two reasons and the second is the sharper one.
+/// applications/bus.md asks for this table for two reasons and the second is the sharper one.
 /// A caller whose callee disconnects mid-call otherwise waits for ever, which
-/// is the "left waiting on a serial" failure §D argues against everywhere
+/// is the "left waiting on a serial" failure applications/bus.md argues against everywhere
 /// else. And with nothing recording which call is outstanding to whom, ANY
 /// peer may send a `METHOD_RETURN` carrying an arbitrary `REPLY_SERIAL` to
 /// any other peer — libdbus and GDBus both match a pending call by serial
@@ -841,7 +841,7 @@ struct Pending {
 
 /// The most well-known names one connection may hold or queue for.
 ///
-/// A bound rather than a policy: §D's default sandboxed policy owns no name
+/// A bound rather than a policy: applications/bus.md's default sandboxed policy owns no name
 /// at all, so this is what stops an UNCONFINED peer -- which this design
 /// deliberately leaves unrestricted otherwise -- from filling the directory
 /// with names nobody will ever ask for. Thirty-two is `MAX_SERVICES`, and for
@@ -2083,7 +2083,7 @@ impl Bus {
         names
     }
 
-    /// Disconnect whoever is holding the most, which is what §D asks for when
+    /// Disconnect whoever is holding the most, which is what applications/bus.md asks for when
     /// the BUS's ceiling is reached: refusing everyone would punish the peers
     /// a policy failure elsewhere has already inconvenienced.
     pub fn relieve_largest(&self) -> Option<String> {
@@ -2522,7 +2522,7 @@ mod tests {
         assert_eq!(bus.queued_bytes(), before, "an unnamed peer was relieved");
     }
 
-    /// §D's remedy when the BUS ceiling is reached: the largest consumer goes,
+    /// applications/bus.md's remedy when the BUS ceiling is reached: the largest consumer goes,
     /// rather than everyone being refused. The test above proves the ceiling
     /// binds; this one proves the remedy picks the right connection and gives
     /// its bytes back, which is what makes the bus usable again afterwards.
@@ -2811,7 +2811,7 @@ mod tests {
         }
     }
 
-    /// Relieving the largest consumer MAKES ROOM. That is what turns §D's
+    /// Relieving the largest consumer MAKES ROOM. That is what turns applications/bus.md's
     /// remedy from a diagnosis into a remedy: the broker retries the append it
     /// just failed, rather than reporting the ceiling to whoever asked.
     #[test]

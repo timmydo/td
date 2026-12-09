@@ -1,6 +1,6 @@
 //! The td fetch service, as a client: HTTP through the unix socket
 //! `$XDG_RUNTIME_DIR/td-fetch/socket`, whose directory td-jail binds into a
-//! jail that carries `sockets=fetch` (td's APPLICATIONS.md §W.8); the
+//! jail that carries `sockets=fetch` (td's applications/updates.md#td-mail-and-td-news); the
 //! directory rather than the socket inode, so a restarted service's fresh
 //! socket is at the same path. The service holds the TLS trust, the
 //! resolver, the timeouts and the body caps; this side holds a socket and

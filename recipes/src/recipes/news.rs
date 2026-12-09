@@ -18,7 +18,7 @@ const PROGRAM: &str = "td-news";
 const PROGRAM_RECIPE: &str = "td-news";
 /// The link opener the manifest names as `$BROWSER`: td-ui's opener runs
 /// it with the link, and it hands the link to the portal's `OpenURI`
-/// (APPLICATIONS.md §W.6).
+/// (applications/updates.md#opening-links-and-attachments).
 const OPENER: &str = "td-open";
 const OPENER_ENTRY: &str = "/app/bin/td-open";
 
@@ -32,13 +32,12 @@ pub fn recipe() -> Recipe {
     else {
         return invalid_recipe("launcher");
     };
-    // The fetch socket for the protocol the program speaks (APPLICATIONS.md
-    // §W.8; no network of its own) and the Wayland socket, which is the
-    // window the program draws in as well as the one the jail requires of
-    // every application. No terminal grant: the reader draws through
-    // td-ui, and a pty would be a descriptor nothing reads. No bus name:
-    // the opener is a portal client, which the default grant admits; the
-    // image's bus-holding applications are Firefox and web, each with its
+    // The fetch socket for the protocol the program speaks
+    // (applications/updates.md#td-mail-and-td-news; no network of its own) and
+    // the Wayland socket, which is the window the program draws in as well as the one the jail
+    // requires of every application. No terminal grant: the reader draws through td-ui, and a pty
+    // would be a descriptor nothing reads. No bus name: the opener is a portal client, which the
+    // default grant admits; the image's bus-holding applications are Firefox and web, each with its
     // oracle (system-x86-64's tripwire).
     let Ok(permissions) = PermissionPolicy::new()
         .with_socket(PermissionSocket::Wayland)

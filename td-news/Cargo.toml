@@ -15,8 +15,9 @@ path = "src/main.rs"
 # td-news is a TARGET-built application, NOT part of td's control-plane engine
 # workspace. It is standalone — its own workspace root — with a lock that
 # names itself and the td siblings it draws through. Its closure is `std`
-# and td's own crates (td's AGENTS.md principle 2, and APPLICATIONS.md
-# §W.8): what ten crates used to supply is those crates, the XML reader
+# and td's own crates (td's AGENTS.md principle 2, and
+# applications/updates.md#td-mail-and-td-news): what ten crates used to
+# supply is those crates, the XML reader
 # under `src/`, and one unix socket to td's fetch service.
 #
 # From a nested checkout (a worktree that lives physically under another

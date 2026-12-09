@@ -5,8 +5,9 @@ use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 
 // The message headers, ancillary parser and retry loops, one file with
-// td-secret's raw module (UNSAFE.md §6, §12); this module keeps the
-// instruction, the two wrappers that carry its flags, and the adoption.
+// td-secret's raw module (UNSAFE.md, td-compositor, UNSAFE.md, td-portal); this
+// module keeps the instruction, the two wrappers that carry its flags, and
+// the adoption.
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-secret/src/scm.rs")]
 #[cfg_attr(feature = "target-recipe", path = "secret/scm.rs")]
 mod scm;
@@ -88,7 +89,7 @@ const DRM_IOCTL_MODE_GETCONNECTOR: usize = 0xc050_64a7;
 
 /// The dumb-buffer trio. These ALLOCATE, which the four above do not.
 ///
-/// They are the whole of what `APPLICATIONS.md` §M calls the honest toll: a
+/// They are the whole of what applications/hardware-rendering.md calls the honest toll: a
 /// dumb buffer has no `write(2)` path, so pixels reach a card only through a
 /// mapping of its descriptor, and refusing that forever is the one way td could
 /// paint itself out of hardware rendering.
@@ -920,7 +921,7 @@ pub struct DrmDumbBuffer {
 /// same bytes. A confinement test pins the declaration so a derive cannot
 /// appear above it unnoticed.
 ///
-/// `UNSAFE.md` §6 budgeted this shape before the code existed, and it is a new
+/// UNSAFE.md, td-compositor budgeted this shape before the code existed, and it is a new
 /// CLASS rather than another syscall on an existing surface. Every other unsafe
 /// site in this crate is an instruction one-shot: it begins at `syscall` and
 /// ends when it returns, and what returns is a number safe code then owns. A

@@ -7,7 +7,7 @@
 //! dispatch the finished Paste through the controller for final admission.
 //! `Outgoing`, the writer over the send's right, is the toolkit's
 //! (`td_ui::clipboard`), which owns the destination's status flags under
-//! UNSAFE.md §19; `Incoming` stays here because it admits the paste into
+//! UNSAFE.md, td-ui; `Incoming` stays here because it admits the paste into
 //! the editor's `Paste` as the bytes arrive.
 
 use std::fs::File;

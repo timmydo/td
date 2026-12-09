@@ -14,12 +14,12 @@ pub fn recipe() -> Recipe {
         // refusal this crate returns as an error and a refusal it reaches by
         // panicking are no longer the same observation.
         //
-        // Since surface #10 the selftest also binds a socket, serves one peer
-        // on it and probes it, so this step exercises the three rostered
-        // syscalls on the target build rather than the codec alone. That
-        // matters here more than on the host: `SO_PEERCRED` and SCM_RIGHTS are
-        // the parts a sandbox can refuse, and a broker whose codec is perfect
-        // and whose socket will not bind is a broker this check used to pass.
+        // The selftest also binds a socket, serves one peer on it and probes
+        // it, so this step exercises the syscalls UNSAFE.md, td-busd rosters
+        // on the target build rather than the codec alone. That matters here
+        // more than on the host: `SO_PEERCRED` and SCM_RIGHTS are the parts a
+        // sandbox can refuse, and a broker whose codec is perfect and whose
+        // socket will not bind must not pass this check.
         Step::run("{root}", &[bin, "selftest"]),
         Step::MkDir {
             path: "{out}".into(),

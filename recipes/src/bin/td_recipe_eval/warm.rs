@@ -368,8 +368,9 @@ fn crate_name_from_pin(file: &str, version: &str) -> Result<String, String> {
 }
 
 /// `td-feed export flathub`: every declared Flathub ref, resolved under the
-/// signature rules and published into the host's feed (APPLICATIONS.md
-/// §W.9). Fetching is this command's whole job, so a failure is its own.
+/// signature rules and published into the host's feed
+/// (applications/updates.md#flathub-applications). Fetching is this command's
+/// whole job, so a failure is its own.
 pub(crate) fn export_flathub(runner: &RecipeCheckRunner) -> Result<(), String> {
     let builder = runner.control_builder_path();
     let td_net = resolve_td_net(builder).map_err(|e| format!("no td-net fetch tool ({e})"))?;

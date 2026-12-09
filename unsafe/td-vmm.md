@@ -1,0 +1,50 @@
+# td-vmm host KVM machine
+
+One surface record of `UNSAFE.md`, which holds the rule and the
+roster; read it first.
+
+The host tool's three function-scoped allowances in `td-vmm/src/kvm.rs`
+cover one x86-64 syscall instruction, one adoption of the fresh RAM
+file, VM or vCPU descriptor and one bounded mutable slice over a live
+read/write mapping. The raw calls are memfd_create, mmap, munmap, ioctl
+and getsockopt. The paired NIC reads only SOL_SOCKET/SO_TYPE on its
+cloned stdin descriptor and requires SOCK_DGRAM and two unnamed AF_UNIX
+endpoints. memfd_create takes one fixed name and MFD_CLOEXEC. mmap maps
+the private memory file or vCPU descriptor shared read/write at offset
+zero. Only the memory file has positioned I/O, which checks every guest
+range. The optional Linux framebuffer reader uses positioned reads from
+its fixed visible rows while the vCPU runs. Firmware scanout instead
+reads bounded visible rows from a separate 4 MiB memfd. The screen
+socket supplies no address or length. The ioctl requests are
+GET_API_VERSION, GET_VCPU_MMAP_SIZE, GET_SUPPORTED_CPUID, CREATE_VM,
+SET_TSS_ADDR, SET_IDENTITY_MAP_ADDR, SET_USER_MEMORY_REGION,
+CREATE_IRQCHIP, CREATE_PIT2, CREATE_VCPU, SET_CPUID2, GET_SREGS,
+SET_SREGS, SET_REGS, RUN and IRQ_LINE in the KVM namespace. Low RAM
+occupies slot zero. RAM above 3 GiB occupies slot two at 4 GiB in the
+same sparse mapping. The intervening PCI aperture is unregistered and
+all virtio rings and descriptors exclude it. Firmware boot adds an owned
+memfd in slot one with KVM_MEM_READONLY, ending at 4 GiB. Its mapping
+outlives the VM. The adjacent variables area is outside the slot.
+Bounded MMIO accesses reach a private byte array owned by the monitor.
+For firmware video, slot three maps only its dedicated memfd at a 4 MiB
+aligned PCI BAR between the end of low RAM and the IOAPIC. Disabling or
+relocating the BAR removes the old slot before a new one is registered.
+The video mapping also outlives the VM. The VMX identity map is at
+0xff7fc000 and the three TSS pages start at 0xff7fd000, below either
+supported ROM. The monitor drives COM1 IRQ 4 and the shared virtio
+interrupt on IRQ 11. Under the bus lock, the playback clock reads
+bounded descriptor and sample ranges through the RAM file, publishes the
+used entry, then tests interrupt suppression and updates IRQ 11. The
+clock only borrows file descriptors. The registered mapping and the vCPU
+descriptor remain on the vCPU thread. The optional pointer receiver
+writes complete virtio-input events into bounds-checked guest buffers
+through the RAM file under that same lock. It borrows the VM descriptor
+for IRQ 11 and never receives the vCPU. The optional PCIe slot receiver
+updates slot presence and drives IRQ 10 under the bus lock. It has no
+access to guest memory or the vCPU. The optional i8042 keyboard uses IRQ 1.
+Its receive thread can change that line under the same controller lock
+as the vCPU port handler. It receives neither a vCPU descriptor nor
+access to guest memory. The optional COM1 receiver has the same limits
+and drives IRQ 4 under the UART lock shared with the vCPU port handler.
+The mapping and descriptor lifetimes and the guest interface are
+specified in `td-vmm/DESIGN.md`.

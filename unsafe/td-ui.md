@@ -1,0 +1,168 @@
+# `td-ui` — the shared Wayland client transport
+
+One surface record of `UNSAFE.md`, which holds the rule and the
+roster; read it first.
+
+td-ui's `sys.rs` carries exactly FOUR x86-64 Linux syscalls through one
+function-scoped instruction: `recvmsg` (47), `sendmsg` (46), `fcntl` (72)
+pinned to `F_DUPFD_CLOEXEC` (1030) for the transport and to `F_GETFL` (3)
+and `F_SETFL` (4) for the clipboard destination owner, and `poll` (7) for
+the connection's wait once a consumer holds its waker. A second
+function-scoped allowance adopts newly installed nonnegative descriptors
+into `OwnedFd`. Safe `std` owns
+connection setup, byte-only sends, timeouts, pool file creation and
+unlinking, positional pixel writes and
+keymap reads, and every close. No raw pointer or unowned received
+descriptor escapes the private module; the crate root denies `unsafe`,
+and the two allowances are the module's only ones. Other architectures
+are refused at compile time rather than inheriting its ABI. The rest of
+the toolkit — the client over the transport, the raster, the chrome
+bands, the keymap compiler, the repeat policy, the pointer and
+data-device decoders, the widget window, the terminal model, renderer,
+keyboard encoder and terminfo compiler, and the mounted font, wire and
+report-text sources — has no raw boundary.
+
+Every td-owned graphical program shares this one client, and every such
+program's clipboard writes through its one destination owner; td-editor's
+record (`unsafe/td-editor.md`)
+records what the editor keeps. The ancillary length is written as the
+8-byte `size_t` it is. Reusing this module does not transfer its
+authorization to a new consumer: a program that depends on td-ui
+inherits the transport through `wayland::Connection`, alone or beneath
+`client::Client`, and the destination owner through
+`clipboard::Outgoing`, and nothing else, and one that needs a raw
+surface of its own gets its own roster entry. The PTY is td-pty's
+(`unsafe/td-pty.md`).
+
+The inherited-stream `fcntl` caller is pinned to `F_DUPFD_CLOEXEC`,
+minimum descriptor 3. It duplicates the borrowed `WAYLAND_SOCKET`
+descriptor; it never adopts or closes that original. The kernel's
+successful returned descriptor is adopted once and converted to
+`UnixStream`, then checked with safe `peer_addr`. Duplication works for
+sockets, where reopening procfs does not. The original remains open until
+its existing owner or process exit closes it. This mode requires exclusive
+use of the inherited stream; socket timeouts are shared with the original.
+Failed duplication adopts nothing.
+
+The status `fcntl` callers are the clipboard destination owner's,
+`status` pinned to `F_GETFL` (3) and `set_status` to `F_SETFL` (4), with
+the caller's flags word. The private `Destination` in `clipboard.rs`
+converts the supplied `OwnedFd` into a safe `File`, refuses anything but
+a pipe/socket and writable access mode, captures the original status
+word, adds only `O_NONBLOCK` (0o4000), and reads the exact status back
+before writing; a readback that differs restores the word on the way
+out. Safe `File` writes are bounded by `Outgoing`'s chunk, work and
+deadline limits. No descriptor number or caller-selected command escapes
+the raw module, and the flags word a caller passes is the one it read
+back with `O_NONBLOCK` set, or the original. Only `Outgoing` constructs
+and uses the owner. The owner exists before the flag is set, so every
+exit after it restores the word: explicit completion and cancel restore
+the original with readback and report restoration failures; a refused
+readback in the constructor and drop make the same best-effort cleanup.
+The owned `File` remains live until restoration has been attempted, then
+std closes it: no adoption site or close syscall. Flags are shared with
+the sender's open-file description; the caller must supply an
+exclusively used write endpoint, not one concurrently used or
+reconfigured by another writer. `Incoming`, the reader, owns no received
+right: it makes its own socket pair nonblocking with safe `std` and hands
+the client the producer end to send.
+
+The receive callers are the connection's reader, `Connection::read_more`,
+and `peer::drain`, which reads the far end of a socket pair a consumer's
+tests own and hands the rights it adopts to the test as `File`s; it is
+public because those tests are another crate, and it is held to the
+connection's own byte and right budgets. `recvmsg` always requests
+`MSG_CMSG_CLOEXEC` (0x40000000), with one borrowed byte slice and 128
+aligned ancillary bytes. The bounded walk adopts every recognizable
+nonnegative `SOL_SOCKET` (1) / `SCM_RIGHTS` (1) descriptor before checking
+truncation or policy, continuing past unknown records and invalid descriptor
+entries while record boundaries remain trustworthy. A broken boundary stops
+the walk; Linux supplies conforming framing and closes rights that do not
+fit. Truncation, unknown control kinds, invalid entries and broken framing
+are refused after ownership has been established, so drops close all
+delivered descriptors. Valid rights move into the connection's FIFO, bounded
+to eight pending descriptors independently of its byte queue. Queue
+overflow, parse failure, disconnect and connection teardown drop all
+remaining owners. The FIFO is never lent out: the client pops one right at
+a time in arrival order, and its only other writer is the test-support
+`peer::push_descriptor`, held to the same bound. The client's two consumers,
+the keymap reader and the data source's send, are recorded below; a
+consumer of the toolkit with objects of its own pops their rights through
+the client's accessor under its own contract (`unsafe/td-editor.md`
+records that the editor has none).
+
+The poll caller is `Connection::read_more`, and only once a consumer has
+asked for the connection's `Waker`. `readable` builds a two-entry `pollfd`
+array on its own frame — the connection's stream and the waker's own end
+of a private nonblocking datagram pair, each borrowed, each `POLLIN` (1)
+only — and passes its length and a timeout of at most 65535 milliseconds
+taken from the connection's bounded wait, never a negative (infinite)
+one. It returns which entries reported any event; a hangup or error is
+readiness, so the read that follows reports it. Interruption is readiness
+of neither. No descriptor is adopted, closed or chosen by the caller: the
+two are the connection's own, and the waker's end is drained with at
+most 64 safe nonblocking receives. The pollfd layout is asserted at
+eight bytes.
+
+The only send caller is the connection's descriptor-send path. `sendmsg`
+carries exactly one borrowed `File` in a 24-byte ancillary extent,
+`cmsg_len=20`, and fixed `SOL_SOCKET`/`SCM_RIGHTS`. The caller supplies only
+the client's unlinked 0600 regular SHM backing files, or a fresh private
+endpoint a consumer's clipboard hands it. `MSG_NOSIGNAL` (0x4000) makes peer
+loss an error. A successful short write transfers the descriptor once; only
+the remaining ordinary bytes are retried. Interrupted calls transfer
+nothing. The complete message has one five-second write deadline, including
+retries, capped by the startup deadline while the consumer holds one.
+
+The client is the toolkit's one consumer of a received right, through two
+pops. `client::read_keymap` pops exactly one per `wl_keyboard.keymap`,
+including unsupported formats and events queued on a retired keyboard, whose
+descriptor is dropped without reading it. An active text-v1 map converts the
+owner to `File` with safe `From`, requires a regular file covering the
+advertised 1..=1 MiB extent, and reads exactly that extent with
+`FileExt::read_exact_at` at offset zero, so the compositor's shared offset
+never moves. The payload must be UTF-8 with one trailing NUL, and the
+complete bounded compiler must accept it before any press translates. No
+mapping or procfs reopen is used; a concurrent truncation returns an I/O
+error, not SIGBUS. Reads of an admitted regular file are synchronous; no
+hard latency claim is made for a stalled filesystem. A refused map leaves
+the keyboard without one until a later map succeeds. The other pop is a
+source's send, `wl_data_source.send` or, for a consumer that asked for the
+primary selection, `zwp_primary_selection_source_v1.send`, at one site for
+both: after the complete schema is checked, exactly one right is popped
+per send; for the live source and a supported text MIME it
+is handed to the consumer as an owned descriptor inside the typed outcome,
+otherwise it is dropped, closing the descriptor, and the consumer's use of a
+handed-on right is its own contract: the widget window and the editor's
+window (`unsafe/td-editor.md`) each hand it to `clipboard::Outgoing`. A
+missing descriptor waits in the loop for at most the write deadline,
+without assuming ancillary boundaries coincide with wire-message
+boundaries.
+
+Confinement tests pin the complete raw source fingerprint, the syscall and
+flag values, the two function-only allowances, the single instruction and
+adoption sites, that no other td-ui module names the raw module and that
+only `wayland.rs` calls its four transport wrappers (the poll with two
+readable-only entries) and only
+`clipboard.rs` its two status wrappers, through the destination owner
+alone, whose whole implementation is fingerprinted and whose five status
+calls are pinned each at its exact site and in its exact form, that
+the crate root denies `unsafe`, that the keymap reader and the send
+are the only pops beyond the FIFO's own accessor, the reader with its
+format, size and regular-file checks, and that the module names no
+terminal request, session call or signal mask. Kernel tests exercise
+transfer, close-on-exec duplication, refusal cleanup and truncated
+rights, poll readiness per entry with timeout and hangup, and the
+destination owner over real pipes and sockets: nonblocking mode and its
+restoration through a shared alias on completion, cancel and drop, the
+refusals, the deadline and the byte budget; a byte-level synthetic
+control test checks cleanup beyond unrecognized records and invalid
+entries.
+
+No mmap, ioctl, session call, signal mask, GPU access, poll beyond the
+connection's two-entry wait, close syscall, credential call, raw
+environment-fd adoption or received-fd consumer beyond the keymap reader
+and the send hand-off is authorized here. A fifth syscall, fourth fcntl
+command, another caller, or additional allowance amends this section
+and `td-ui/DESIGN.md` in the same landing; a consumer that takes a right
+from the FIFO records that consumer in its own section.

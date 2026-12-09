@@ -1,5 +1,5 @@
-//! td-mixer: the sound panel (APPLICATIONS.md §K.5). It takes no argument
-//! but these.
+//! td-mixer: the sound panel (applications/audio.md#the-daemon-and-its-account). It takes no
+//! argument but these.
 #![forbid(unsafe_code)]
 
 mod window;

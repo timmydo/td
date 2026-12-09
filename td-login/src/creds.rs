@@ -1,11 +1,10 @@
 //! The ONE place td-login changes process credentials.
 //!
-//! THREAT-MODEL.md §2 is the specification for this file. In short: the order is
-//! `setgroups` -> `setgid` -> `setuid`, every return value is checked, and the
-//! result is then read back out of `/proc/self/status` and compared before any
-//! caller is allowed to `exec`. `Credentials` cannot be built without all three
-//! of uid, gid and group list, so "forgot the groups" is not a reachable state
-//! rather than a mistake to remember not to make.
+//! td-login/threat-model/core-invariant.md is the specification for this file. In short: the order
+//! is `setgroups` -> `setgid` -> `setuid`, every return value is checked, and the result is then
+//! read back out of `/proc/self/status` and compared before any caller is allowed to `exec`.
+//! `Credentials` cannot be built without all three of uid, gid and group list, so "forgot the
+//! groups" is not a reachable state rather than a mistake to remember not to make.
 
 use crate::status::{Status, EFFECTIVE, FILESYSTEM, REAL, SAVED};
 use crate::sys;
@@ -111,14 +110,13 @@ impl Credentials {
 /// process states this one cannot be in is otherwise only assertable by
 /// inspection.
 fn may_switch(before: &Status) -> Result<(), String> {
-    // EVERY uid column, not the effective one. THREAT-MODEL.md §4 says td-login
-    // is never installed setuid-root, and this is what turns that from a
-    // packaging promise into a refusal: under a setuid-root exec the real uid
-    // stays the caller's while the effective one is 0, so an "is the effective
-    // uid 0" gate would let an unprivileged caller through — and `exec-as` takes
-    // the forced policy path, so they would reach root without authenticating. The
-    // recipe's shape check asserts the shipped binary carries no setuid bit;
-    // this asserts it a second way, at the moment it would matter.
+    // EVERY uid column, not the effective one. td-login/threat-model/privilege-drop.md says
+    // td-login is never installed setuid-root, and this is what turns that from a packaging promise
+    // into a refusal: under a setuid-root exec the real uid stays the caller's while the effective
+    // one is 0, so an "is the effective uid 0" gate would let an unprivileged caller through — and
+    // `exec-as` takes the forced policy path, so they would reach root without authenticating. The
+    // recipe's shape check asserts the shipped binary carries no setuid bit; this asserts it a
+    // second way, at the moment it would matter.
     if before.uid != [0; 4] {
         return Err(format!(
             "only root may switch credentials (uid columns are {:?}); td-login is \
@@ -142,7 +140,7 @@ fn may_switch(before: &Status) -> Result<(), String> {
 
 /// Apply `want` to THIS process, then prove it took.
 ///
-/// Order is the contract (THREAT-MODEL.md §2): supplementary groups first,
+/// Order is the contract (td-login/threat-model/core-invariant.md): supplementary groups first,
 /// because `setgroups(2)` needs the `CAP_SETGID` that `setuid(2)` is about to
 /// remove; the primary group second; the uid last. Each return value is checked,
 /// so a failure stops here instead of continuing with a half-changed identity.

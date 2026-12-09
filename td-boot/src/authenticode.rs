@@ -5,7 +5,8 @@
 //! staged `BOOTX64.NEW`'s in its place (td-install/ENCRYPTION.md
 //! "Prediction"). OVMF's agreement is recorded over td's unsigned kernel;
 //! the certificate-table path is tested on constructed images alone until
-//! increment 8i records a signed image under OVMF.
+//! firmware authentication (td-install/ENCRYPTION.md "Firmware
+//! authentication") records a signed image under OVMF.
 use crate::sha256::Sha256;
 
 /// An image larger than this is refused; td's kernel is a few tens of MiB.

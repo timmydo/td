@@ -5,20 +5,14 @@
 //! `td-util/src/sys.rs`. `syscall3` forwards to it and deliberately carries no
 //! allowance of its own — the tests assert that, because a second one would be
 //! a second place the confinement could move to. Everything else in the crate,
-//! and every other function in this module, is ordinary safe Rust. This is the
-//! THIRTEENTH target-side exception `UNSAFE.md` records.
-//!
-//! `APPLICATIONS.md` §I rung 25 and §K.5 both said "#11", which was already
-//! `td-profiler` when the audio reversal reached the ladder and is now two
-//! behind: `td-portal` took #12 in the meantime. Both are corrected in the same
-//! landing as this file, because a surface number that names another crate is
-//! the one kind of error the roster cannot absorb — it is the roster.
+//! and every other function in this module, is ordinary safe Rust.
+//! UNSAFE.md, td-audio records the surface.
 //!
 //! The surface is THREE syscalls. `ioctl(2)` carries the eleven PCM requests
-//! `APPLICATIONS.md` §K.4 pins and the five control requests below; `poll(2)`
+//! applications/audio.md#reaching-the-hardware pins and the five control requests below; `poll(2)`
 //! is how the writer waits for the device to make room without spinning; and
 //! `getsockopt(2)`, restricted to the one `SOL_SOCKET`/`SO_PEERCRED` pair, is
-//! how §K.5's daemon learns who
+//! how applications/audio.md#the-daemon-and-its-account's daemon learns who
 //! connected before it reads a byte from them. Nothing else: `read(2)`,
 //! `write(2)`, `open(2)` and `close(2)` all ride `std`, because an ALSA PCM in
 //! `SNDRV_PCM_ACCESS_RW_INTERLEAVED` mode transfers through an ioctl rather
@@ -26,24 +20,23 @@
 //!
 //! # Why the mmap machinery is absent
 //!
-//! §K.4's central refusal: RW mode needs no mapped ring, no status or control
-//! page, no `SYNC_PTR` and no boundary arithmetic over shared memory. At 48 kHz
-//! stereo `S16_LE` the copy mmap would avoid is under 200 KiB/s. So there is no
-//! `mmap(2)` here, and the absence is a design decision rather than an omission
-//! — the confinement tests refuse the `SYNC_PTR` request by name.
+//! applications/audio.md#reaching-the-hardware's central refusal: RW mode needs no mapped ring, no
+//! status or control page, no `SYNC_PTR` and no boundary arithmetic over shared memory. At 48 kHz
+//! stereo `S16_LE` the copy mmap would avoid is under 200 KiB/s. So there is no `mmap(2)` here, and
+//! the absence is a design decision rather than an omission — the confinement tests refuse the
+//! `SYNC_PTR` request by name.
 //!
 //! # The control device, and the five requests it is opened for
 //!
 //! Output volume is multiplication in the mixer, but a codec boots with its
 //! own output amplifiers muted and its master gain at the bottom, and the
-//! kernel leaves turning them on to userspace (§K.4, "The card's mixer"). So
-//! the active output's card control node, `controlC<card>`, and for the
-//! microphone mute each offered card's with a capture device, is opened for
-//! exactly five requests: `ELEM_LIST`, `ELEM_INFO`, `ELEM_READ` (the
-//! headphone jack), `ELEM_WRITE` and `TLV_READ`. Adding, replacing,
-//! removing or locking an element, writing a TLV, its event stream and the
-//! power requests stay outside: the confinement tests refuse them by name,
-//! and the call-site pins keep any other request from being composed.
+//! kernel leaves turning them on to userspace (applications/audio.md#reaching-the-hardware, "The
+//! card's mixer"). So the active output's card control node, `controlC<card>`, and for the
+//! microphone mute each offered card's with a capture device, is opened for exactly five requests:
+//! `ELEM_LIST`, `ELEM_INFO`, `ELEM_READ` (the headphone jack), `ELEM_WRITE` and `TLV_READ`. Adding,
+//! replacing, removing or locking an element, writing a TLV, its event stream and the power
+//! requests stay outside: the confinement tests refuse them by name, and the call-site pins keep
+//! any other request from being composed.
 //!
 //! # The request numbers are COMPOSED from the pinned lengths
 //!
@@ -54,14 +47,13 @@
 //! length: change the length, get a different request number, and the kernel's
 //! dispatch answers `ENOTTY` instead of copying a size nobody intended.
 //!
-//! That prevents exactly one of the two failures, and §K.4 is emphatic that an
-//! earlier draft claimed it covered both. The kernel copies the number of bytes
-//! the request encodes through whatever pointer it is handed; it cannot know how
-//! large the caller's allocation is, so a correct request number with an
-//! undersized buffer is still an out-of-bounds write. The second half is
-//! discharged by TYPE: each variable-length request takes one newtype whose
-//! payload is a fixed-size array, and no call site sizes a buffer or composes a
-//! request by hand.
+//! That prevents exactly one of the two failures, and applications/audio.md#reaching-the-hardware
+//! is emphatic that an earlier draft claimed it covered both. The kernel copies the number of bytes
+//! the request encodes through whatever pointer it is handed; it cannot know how large the caller's
+//! allocation is, so a correct request number with an undersized buffer is still an out-of-bounds
+//! write. The second half is discharged by TYPE: each variable-length request takes one newtype
+//! whose payload is a fixed-size array, and no call site sizes a buffer or composes a request by
+//! hand.
 //!
 //! # These constants are x86-64 facts, not merely Linux facts
 //!
@@ -123,7 +115,7 @@ const fn ctl_ioc(dir: u32, nr: u32, size: usize) -> usize {
 
 /// `struct snd_pcm_info` — 288 bytes on x86-64.
 pub const PCM_INFO_LEN: usize = 288;
-/// `struct snd_pcm_hw_params` — 608 bytes on x86-64 (§K.4).
+/// `struct snd_pcm_hw_params` — 608 bytes on x86-64 (applications/audio.md#reaching-the-hardware).
 pub const HW_PARAMS_LEN: usize = 608;
 /// `struct snd_pcm_sw_params` — 136 bytes on x86-64.
 pub const SW_PARAMS_LEN: usize = 136;
@@ -136,8 +128,8 @@ const INT_LEN: usize = 4;
 /// `struct pollfd` — `{ int fd; short events; short revents; }`.
 const POLLFD_LEN: usize = 8;
 /// `struct ucred` — `{ pid_t pid; uid_t uid; gid_t gid; }`, three 32-bit
-/// fields. §K.5 pins the length: "`getsockopt(2)` restricted to
-/// `SOL_SOCKET`/`SO_PEERCRED` with a pinned 12-byte `[i32; 3]`."
+/// fields. applications/audio.md#the-daemon-and-its-account pins the length: "`getsockopt(2)`
+/// restricted to `SOL_SOCKET`/`SO_PEERCRED` with a pinned 12-byte `[i32; 3]`."
 pub const UCRED_LEN: usize = 12;
 /// `SOL_SOCKET`. The level is pinned because `getsockopt` is, like `ioctl`, one
 /// syscall onto a wide space of operations: the surface is the (level, option)
@@ -152,10 +144,10 @@ const SO_PEERCRED: usize = 17;
 const PVERSION: usize = ioc(IOC_READ, 0x00, INT_LEN);
 /// `SNDRV_PCM_IOCTL_INFO` = `0x81204101`.
 ///
-/// NOT optional, and §K.4 says why: discovery reads a device number out of
-/// `/proc/asound/pcm` and turns it into a path, and `INFO` is what confirms the
-/// node just opened is the playback device that file named. A daemon that skips
-/// it is trusting a path string on a real machine.
+/// NOT optional, and applications/audio.md#reaching-the-hardware says why: discovery reads a device
+/// number out of `/proc/asound/pcm` and turns it into a path, and `INFO` is what confirms the node
+/// just opened is the playback device that file named. A daemon that skips it is trusting a path
+/// string on a real machine.
 const INFO: usize = ioc(IOC_READ, 0x01, PCM_INFO_LEN);
 /// `SNDRV_PCM_IOCTL_HW_REFINE` = `0xC2604110`.
 const HW_REFINE: usize = ioc(IOC_READ | IOC_WRITE, 0x10, HW_PARAMS_LEN);
@@ -174,8 +166,9 @@ const DROP: usize = ioc(0, 0x43, 0);
 /// `SNDRV_PCM_IOCTL_DRAIN` = `0x00004144`.
 ///
 /// This drains and stops the shared mixed PCM, so it is a DEVICE-shutdown call
-/// and never the implementation of a per-stream Pulse `DRAIN` — §K.3 is explicit
-/// that draining one client's stream this way would silence every other app.
+/// and never the implementation of a per-stream Pulse `DRAIN` —
+/// applications/audio.md#the-wire-protocol is explicit that draining one client's stream this way
+/// would silence every other app.
 const DRAIN: usize = ioc(0, 0x44, 0);
 /// `SNDRV_PCM_IOCTL_WRITEI_FRAMES` = `0x40184150`.
 const WRITEI_FRAMES: usize = ioc(IOC_WRITE, 0x50, XFERI_LEN);
@@ -237,8 +230,8 @@ pub const ENODEV: i32 = 19;
 ///
 /// The layout knowledge lives in `pcm.rs`, next to the readback that checks it;
 /// this module hands the kernel a buffer and gives one back. The newtype is the
-/// buffer-size half of the §K.4 obligation: `info()` cannot be called with
-/// anything but 288 bytes because there is nothing else to call it with.
+/// buffer-size half of the applications/audio.md#reaching-the-hardware obligation: `info()` cannot
+/// be called with anything but 288 bytes because there is nothing else to call it with.
 pub struct PcmInfo(pub [u8; PCM_INFO_LEN]);
 
 /// `struct snd_pcm_hw_params` as opaque bytes — 608 of them, always.
@@ -448,7 +441,8 @@ pub fn hw_refine(fd: RawFd, params: &mut HwParams) -> io::Result<()> {
 ///
 /// Commits the configuration, and writes back what the kernel actually chose —
 /// which the caller MUST read, because nothing observable distinguishes a mask
-/// the kernel narrowed from one it honoured until the pitch is wrong (§K.4).
+/// the kernel narrowed from one it honoured until the pitch is wrong
+/// (applications/audio.md#reaching-the-hardware).
 pub fn hw_params(fd: RawFd, params: &mut HwParams) -> io::Result<()> {
     check(syscall3(
         SYS_IOCTL,
@@ -505,11 +499,11 @@ pub enum Draining {
 ///
 /// `EAGAIN` is not a failure here and this is the trap: the kernel's
 /// `snd_pcm_drain` moves the stream to `SNDRV_PCM_STATE_DRAINING` and then, if
-/// the descriptor is non-blocking — which this daemon's always is, because §K.4
-/// pairs RW transfers with `poll` — returns `-EAGAIN` rather than waiting. A
-/// caller that treated that as an error would end every successful run with a
-/// failure and close the descriptor while the tail was still playing, which
-/// truncates exactly the audio `DRAIN` was asked to preserve.
+/// the descriptor is non-blocking — which this daemon's always is, because
+/// applications/audio.md#reaching-the-hardware pairs RW transfers with `poll` — returns `-EAGAIN`
+/// rather than waiting. A caller that treated that as an error would end every successful run with
+/// a failure and close the descriptor while the tail was still playing, which truncates exactly the
+/// audio `DRAIN` was asked to preserve.
 pub fn drain(fd: RawFd) -> io::Result<Draining> {
     match check(syscall3(SYS_IOCTL, fd as usize, DRAIN, 0)) {
         Ok(()) => Ok(Draining::Finished),
@@ -521,9 +515,9 @@ pub fn drain(fd: RawFd) -> io::Result<Draining> {
 /// `ioctl(fd, SNDRV_PCM_IOCTL_DELAY, &mut sframes)` — frames still ahead of the
 /// last written one, in the kernel buffer and the device.
 ///
-/// This is the hardware term of the §K.3 latency sum, and the only one this
-/// module can answer. It is negative on some devices when the stream has
-/// underrun, so the caller gets the signed value rather than a clamped one.
+/// This is the hardware term of the applications/audio.md#the-wire-protocol latency sum, and the
+/// only one this module can answer. It is negative on some devices when the stream has underrun, so
+/// the caller gets the signed value rather than a clamped one.
 pub fn delay(fd: RawFd) -> io::Result<i64> {
     let mut out = [0u8; SFRAMES_LEN];
     check(syscall3(
@@ -698,8 +692,8 @@ fn accepted_frames(result: i64, offered: usize) -> io::Result<usize> {
 
 /// `poll(&pollfd, 1, timeout_ms)` on a playback PCM.
 ///
-/// The kernel paces the writer here: RW mode plus `poll` is the whole of §K.4's
-/// "no mmap" claim, and this is the wait half of it.
+/// The kernel paces the writer here: RW mode plus `poll` is the whole of
+/// applications/audio.md#reaching-the-hardware's "no mmap" claim, and this is the wait half of it.
 pub fn poll_writable(fd: RawFd, timeout_ms: i32) -> io::Result<Ready> {
     let mut pollfd = [0u8; POLLFD_LEN];
     write_i32(&mut pollfd, 0, fd)?;
@@ -742,7 +736,7 @@ fn classify(revents: i16) -> Ready {
 
 /// Who is on the other end of a connected Unix socket.
 ///
-/// APPLICATIONS.md §K.5 gates the traversable socket with SO_PEERCRED.
+/// applications/audio.md#the-daemon-and-its-account gates the traversable socket with SO_PEERCRED.
 /// Deployment policy admits the human, audio service and assigned Firefox
 /// UIDs. This record supplies kernel identity; it does not grant admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -755,9 +749,9 @@ pub struct Peer {
 /// `getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &mut ucred, &mut len)`.
 ///
 /// The kernel sets these from the peer's credentials at `connect(2)` time and a
-/// process cannot forge them, which is exactly why §K.3 authenticates this way
-/// rather than by the cookie — a cookie is a file any process that can read it
-/// can replay.
+/// process cannot forge them, which is exactly why applications/audio.md#the-wire-protocol
+/// authenticates this way rather than by the cookie — a cookie is a file any process that can read
+/// it can replay.
 ///
 /// The returned length is checked, not assumed. `getsockopt` writes back how
 /// much it filled, and a kernel that filled less would leave the tail of the
@@ -1153,7 +1147,8 @@ mod tests {
     /// The test above would also catch a wrong length, but only as a wrong
     /// request number, which reads as an ioctl-numbering bug rather than as what
     /// it is: this crate and the kernel disagreeing about how many bytes cross
-    /// the boundary. `608` is the one §K.4 derives field by field.
+    /// the boundary. `608` is the one applications/audio.md#reaching-the-hardware derives field by
+    /// field.
     #[test]
     fn the_struct_lengths_are_the_x86_64_ones() {
         assert_eq!(PCM_INFO_LEN, 288);
@@ -1252,8 +1247,9 @@ mod tests {
     }
 
     /// `writei` refuses a frame count its buffer cannot back, BEFORE the kernel
-    /// is handed a pointer. This is the buffer-size half of §K.4's obligation
-    /// for the one request whose length is not fixed by its type.
+    /// is handed a pointer. This is the buffer-size half of
+    /// applications/audio.md#reaching-the-hardware's obligation for the one request whose length is
+    /// not fixed by its type.
     #[test]
     fn writei_refuses_to_let_the_kernel_read_past_the_buffer() {
         let buf = [0u8; 16];

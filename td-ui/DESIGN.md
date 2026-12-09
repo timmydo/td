@@ -39,7 +39,7 @@ environment values, the bounded connect, request framing with at most one
 descriptor per send, the receive path that owns every delivered right until
 an event's consumer takes it, the startup and write deadlines, the unlinked
 private pool file and the pointer image, over the private raw module `sys`
-that `UNSAFE.md` §19 records; and the client over that connection
+that `unsafe/td-ui.md` records; and the client over that connection
 (`client`): the object table with its fixed and dynamic ids, the registry
 with its budgets, the three globals every consumer binds, one toplevel
 surface with its SHM buffers and frame callback, the seat with the keyboard
@@ -105,8 +105,8 @@ its handler paints into a raster over the surface and reads the
 keyboard's chords, the left button's press, drag and release in surface
 pixels with Shift, wheel travel, the surface on configure, focus and the
 close request. td-news and td-mail have moved onto it, with their lists
-and td-editor's pane (APPLICATIONS.md §W.8, "Reworked again"), and the
-cell screen and its window are deleted (increment 13).
+and td-editor's pane (`applications/updates.md#td-mail-and-td-news`),
+and the cell screen and its window are deleted (increment 13).
 
 Moved and newly built (increment 16): the clipboard's transfer owners
 under `clipboard`, td-editor's `Outgoing` moved here with the destination
@@ -162,11 +162,12 @@ PTY with its reader, writer and waiter threads is td-pty's (`UNSAFE.md`
 §29), so that programs and tests needing only a terminal device do not
 depend on the toolkit. The `mail`,
 `news` and `web` jails allow neither the PTY's requests nor everything else this crate can call
-(`APPLICATIONS.md`, "Per-application allowlists"), so a program in those packages
-that starts using more of the crate re-derives its list. Newly built beside them: `vt_keys`, the chord encoder that replaces the
+(`applications/jail.md#per-application-allowlists`), so a program in
+those packages that starts using more of the crate re-derives its list.
+Newly built beside them: `vt_keys`, the chord encoder that replaces the
 compositor's evdev key table, so the terminal reads the chords the
-toolkit's keymap makes of any compositor's map rather than verifying td's
-byte for byte; and the client's `activated`, `presented` and
+toolkit's keymap makes of any compositor's map rather than verifying
+td's byte for byte; and the client's `activated`, `presented` and
 `focus_serial` accessors the terminal's readiness and proof read.
 `td-term/DESIGN.md` is the normative contract for all of it; this
 document records only the toolkit's side.
@@ -889,7 +890,7 @@ of its own files may name each module.
   make at most four attempts a step, of 16 KiB, or 256 KiB for a picture
   so its larger budget arrives in the same deadline; a failure is
   terminal. They are transport owners over the raw module's pinned
-  `fcntl` status commands (`UNSAFE.md` §19), not clipboard ownership,
+  `fcntl` status commands (`unsafe/td-ui.md`), not clipboard ownership,
   which is the client's.
 - `window`: `DEFAULT_WIDTH` and `DEFAULT_HEIGHT`; `Flow`;
   `PointerPhase`, the driven seam's, re-exported; `Input<'a>`, the
@@ -992,15 +993,16 @@ of its own files may name each module.
 ## Driving
 
 A td program is operated by a person at the keyboard and by an agent
-acting for that person, and APPLICATIONS.md §S asks that agents be a
-first-class consumer rather than a reader of an accessibility tree bolted
-on afterwards. The toolkit therefore carries the driven UI's mechanism,
-so that every consumer speaks one protocol on one transport and a
-consumer adds only its own vocabulary. The shape is td-editor's, the
-tree's precedent: a display-independent dispatcher, a headless replay of
-it, and a control socket on the live window, all speaking one envelope.
-td-editor's CONTROL.md remains the reference for its own verbs and their
-admission rules; this section is normative for what moved here.
+acting for that person, and `applications/accessibility.md` asks that
+agents be a first-class consumer rather than a reader of an
+accessibility tree bolted on afterwards. The toolkit therefore carries
+the driven UI's mechanism, so that every consumer speaks one protocol on
+one transport and a consumer adds only its own vocabulary. The shape is
+td-editor's, the tree's precedent: a display-independent dispatcher, a
+headless replay of it, and a control socket on the live window, all
+speaking one envelope. td-editor's CONTROL.md remains the reference for
+its own verbs and their admission rules; this section is normative for
+what moved here.
 
 The split is fixed. The toolkit owns the wire (frame, envelope, codecs,
 the two response lines and the transport's two error codes), the private
@@ -1011,9 +1013,9 @@ decision, per request, whether it reads or acts. The toolkit never
 decides that last question: as td-editor separates `response(&Controller)`
 from `execute(&mut Controller)`, a consumer answers a reading verb from a
 borrow and dispatches an acting verb through the same admission its
-keyboard goes through. Reading is the lower authority (§S); a consumer
-that wants to grant it separately does so at its own boundary, not in the
-toolkit.
+keyboard goes through. Reading is the lower authority
+(`applications/accessibility.md`); a consumer that wants to grant it
+separately does so at its own boundary, not in the toolkit.
 
 ### Framing
 
@@ -1123,7 +1125,7 @@ gate's derived test commands then set the variable the capped runner
 consumes to run each test binary under a private caller-owned root with
 its own `/tmp`, so the fixtures' ancestry is trusted inside the gate's
 namespace, where the host's root otherwise appears as the unmapped
-overflow UID and publication refuses (DEVELOPMENT.md, "Trusted filesystem
+overflow UID and publication refuses (TESTING.md, "Trusted filesystem
 roots for permission tests"). That is a test environment, not a
 production admission; the socket module reads no such variable and its
 confinement test pins that.
@@ -1355,11 +1357,12 @@ denote literal Tabs):
 
 The reading verbs borrow the controller; `action`, `key`, `held`, `pointer`,
 `wheel`, `resize`, `focus` and `tick` go through the consumer's own
-admission, which is where reading and acting are told apart (§S). The
-digest is an equality witness for tests and agents, not a hash for
-anything adversarial; a frame of any size crosses the wire in pages under
-the frame ceiling, and `paint` repaints per request, so the pages of one
-frame are consistent only while the consumer's state is.
+admission, which is where reading and acting are told apart
+(`applications/accessibility.md`). The digest is an equality witness for
+tests and agents, not a hash for anything adversarial; a frame of any
+size crosses the wire in pages under the frame ceiling, and `paint`
+repaints per request, so the pages of one frame are consistent only
+while the consumer's state is.
 
 A socket consumer runs `Worker<Payload>`: `Payload`'s `Parse` validates the
 envelope and the field count on the worker's thread, so a malformed frame is
@@ -1557,7 +1560,7 @@ not frames, and stays its own).
   Removal of the bound seat's global releases the keyboard, the pointer and
   the seat, forgets the global and is reported as `SeatRemoved`, not as a
   fatal required removal. Keymaps are the client's one right consumer
-  (`UNSAFE.md` §19): format 1 only, a regular file covering the advertised
+  (`unsafe/td-ui.md`): format 1 only, a regular file covering the advertised
   1..=1 MiB extent read positionally at zero, so the compositor's shared
   offset never moves, UTF-8 with one trailing NUL, compiled whole by
   `keyboard` before any press translates (the compiler's own `parse` takes
@@ -1705,7 +1708,7 @@ not frames, and stays its own).
 - Production code has no `unwrap`, `expect`, panics or panicking indexing;
   invalid input returns a diagnostic or error naming the item.
 - `unsafe` is confined to `sys`, the transport's raw module, under
-  `UNSAFE.md` §19: two function-scoped allowances, one syscall
+  `unsafe/td-ui.md`: two function-scoped allowances, one syscall
   instruction carrying `recvmsg`, `sendmsg`, `fcntl` pinned to
   `F_DUPFD_CLOEXEC`, `F_GETFL` and `F_SETFL`, and `poll` over the
   connection's stream and its waker, one descriptor adoption site, and a
@@ -1714,7 +1717,7 @@ not frames, and stays its own).
   destination owner through the two status ones, each at one site.
   Reusing it does not transfer authorization to a new consumer, which
   gets its own roster entry. The toolkit has no PTY: td-term takes it
-  from td-pty (`UNSAFE.md` §29) and forbids `unsafe`.
+  from td-pty (`unsafe/td-pty.md`) and forbids `unsafe`.
 - The terminal modules keep the bounds `td-term/DESIGN.md` §2 states
   for them (CSI parameters, grid, history and reply ceilings) and admit
   a reply whole or not at all; the keyboard-queue and PTY-output
@@ -2825,9 +2828,9 @@ the configuration home: `$XDG_CONFIG_HOME/<app_id>/theme`, else
 (`xdg::dir`), which for td-news and td-mail is beside their
 `config.toml`, found by the same rule. Under the application jail that
 home is the application's own private configuration directory
-(APPLICATIONS.md §B.4), so a jailed program's choice stays in its
-state. An `app_id` that
-is not one plain name of ASCII letters, digits, `-`, `_` and `.` up to
+(`applications/packages.md#writable-state-stays-in-the-home-directory`),
+so a jailed program's choice stays in its state. An `app_id` that is not
+one plain name of ASCII letters, digits, `-`, `_` and `.` up to
 `MAX_APP_ID`, not beginning with `.`, has no file. The file holds the
 theme's name and a newline; a reader takes at most `MAX_FILE_BYTES` of a
 regular file, checked before the nonblocking open and again once open,
@@ -3441,26 +3444,27 @@ shown or followed. `open::file` is the one other target: a local file
 the program wrote (td-news's digest), which must be an absolute UTF-8
 path and is given as a `file://` URL with every byte but an unreserved
 one or `/` percent-encoded. The portal's `OpenURI` refuses `file`
-(APPLICATIONS.md §W.6), so a program in a jail cannot open one this way.
-The browser is the program's configured command, else `BROWSER`, else
-`xdg-open`, split on whitespace and run directly, never through a shell:
-a word holding `{url}` has it replaced by the link (quotes put around
-the bare placeholder are taken off), and a command without one gets the
-link as its last word. The child's standard streams are `/dev/null`, its
-environment is the program's without `WAYLAND_SOCKET` (so the browser
-cannot speak on the program's display connection) and, through
-`open::link_on`, with `WAYLAND_DISPLAY` set to a path the caller names
-(td-term, whose own environment need not name the socket it dials, names
-that socket, made absolute so the browser's libwayland does not resolve
-it under `XDG_RUNTIME_DIR`), and it is reaped on its own thread, so the
-window's loop never waits on it; the program reports the program
-started, or why none was, in its status. A `WAYLAND_SOCKET` descriptor
-the program inherited without close-on-exec is still inherited by the
-browser, as by any child: the client duplicates it and leaves the
-original alone. td's launchers pass `WAYLAND_DISPLAY`. The pins in
-`tests/confinement.rs` hold `BROWSER` as the opener's one environment
-read outside tests (the face and theme files' reads are pinned with
-them), the `WAYLAND_SOCKET` removal and the named `WAYLAND_DISPLAY`.
+(`applications/updates.md#opening-links-and-attachments`), so a program
+in a jail cannot open one this way. The browser is the program's
+configured command, else `BROWSER`, else `xdg-open`, split on whitespace
+and run directly, never through a shell: a word holding `{url}` has it
+replaced by the link (quotes put around the bare placeholder are taken
+off), and a command without one gets the link as its last word. The
+child's standard streams are `/dev/null`, its environment is the
+program's without `WAYLAND_SOCKET` (so the browser cannot speak on the
+program's display connection) and, through `open::link_on`, with
+`WAYLAND_DISPLAY` set to a path the caller names (td-term, whose own
+environment need not name the socket it dials, names that socket, made
+absolute so the browser's libwayland does not resolve it under
+`XDG_RUNTIME_DIR`), and it is reaped on its own thread, so the window's
+loop never waits on it; the program reports the program started, or why
+none was, in its status. A `WAYLAND_SOCKET` descriptor the program
+inherited without close-on-exec is still inherited by the browser, as by
+any child: the client duplicates it and leaves the original alone. td's
+launchers pass `WAYLAND_DISPLAY`. The pins in `tests/confinement.rs`
+hold `BROWSER` as the opener's one environment read outside tests (the
+face and theme files' reads are pinned with them), the `WAYLAND_SOCKET`
+removal and the named `WAYLAND_DISPLAY`.
 
 `viewer` opens PDFs for td-mail and td-web on a host (td-pdf/DESIGN.md
 §8.5). A document is a PDF by its declared type (`application/pdf`,
@@ -3469,30 +3473,30 @@ or `application/octet-stream` with a name ending `.pdf`) and `%PDF-`
 in its first `HEAD` (1024) bytes together: a signature alone, in an
 HTML page or a text file, never makes one. td-pdf-view is found beside
 the program's own file (`std::env::current_exe`), where
-`./install-apps` puts both (APPLICATIONS.md §X.7), so a launch by name
-or by path, or a program run with no launch, finds the build it came
-with, and no variable a shell left behind names another. It must be a
-regular file, not a link (its own entry, so a link planted there cannot
-name another file), its owner may run, owned by the program file's
-owner and writable by no one else, so no other user who can make files
-in that directory (a shared or sticky one) can plant one. A program
-whose own file was replaced while it ran (`./install-apps` again) finds
-none: the new viewer is not the build it came with. A program on a
-`WAYLAND_SOCKET` descriptor is on its own connection, which the viewer
-cannot share, and a `WAYLAND_DISPLAY` left beside it may name no
-socket or another compositor's: it opens documents as it did before.
-Any other reaches the display as td-ui does, by `WAYLAND_DISPLAY` or
-its default. The viewer is started with no shell, its output on
-`/dev/null`, without the program's `WAYLAND_SOCKET`; `open_file` reaps
-it on a thread of its own and, should it end with `REFUSED` (2),
-td-pdf-view's status for a document it refuses before any window
-(encrypted, not opening, or too large), runs the program's fallback
-there, which opens the file as before; a viewer that ends otherwise,
-after its window, has shown the document and hands nothing back.
-`open_stdin` hands the child to the caller, which writes the document
-and reaps it. The confinement test holds `viewer.rs` to two
-environment reads (the descriptor and the program's file), the
-removal, and no shell.
+`./install-apps` puts both
+(`applications/host-mode.md#an-unjailed-installed-launch`), so a launch
+by name or by path, or a program run with no launch, finds the build it
+came with, and no variable a shell left behind names another. It must be
+a regular file, not a link (its own entry, so a link planted there
+cannot name another file), its owner may run, owned by the program
+file's owner and writable by no one else, so no other user who can make
+files in that directory (a shared or sticky one) can plant one. A
+program whose own file was replaced while it ran (`./install-apps`
+again) finds none: the new viewer is not the build it came with. A
+program on a `WAYLAND_SOCKET` descriptor is on its own connection, which
+the viewer cannot share, and a `WAYLAND_DISPLAY` left beside it may name
+no socket or another compositor's: it opens documents as it did before.
+Any other reaches the display as td-ui does, by `WAYLAND_DISPLAY` or its
+default. The viewer is started with no shell, its output on `/dev/null`,
+without the program's `WAYLAND_SOCKET`; `open_file` reaps it on a thread
+of its own and, should it end with `REFUSED` (2), td-pdf-view's status
+for a document it refuses before any window (encrypted, not opening, or
+too large), runs the program's fallback there, which opens the file as
+before; a viewer that ends otherwise, after its window, has shown the
+document and hands nothing back. `open_stdin` hands the child to the
+caller, which writes the document and reaps it. The confinement test
+holds `viewer.rs` to two environment reads (the descriptor and the
+program's file), the removal, and no shell.
 
 ## Shared tree table
 
@@ -4475,12 +4479,12 @@ held to.
 
 td has no GPU stack to run that model on. The compositor composites in
 software and scans out DRM dumb buffers. Clients present only through
-`wl_shm`, and APPLICATIONS.md records `zwp_linux_dmabuf_v1` as absent
-("no GPU, nothing to export"). A client's GPU-rendered frame reaches the
-screen without a copy only as a dmabuf, which the compositor imports and
-then either composites on the GPU or scans out directly. Until then, a GPU
-frame is read back into `wl_shm`, which costs more than the mask blend it
-replaces.
+`wl_shm`, and `applications/wayland-gap.md` records
+`zwp_linux_dmabuf_v1` as absent ("no GPU, nothing to export"). A
+client's GPU-rendered frame reaches the screen without a copy only as a
+dmabuf, which the compositor imports and then either composites on the
+GPU or scans out directly. Until then, a GPU frame is read back into
+`wl_shm`, which costs more than the mask blend it replaces.
 
 GPU text therefore needs, in this order:
 
@@ -4491,7 +4495,7 @@ GPU text therefore needs, in this order:
 2. **A render-node grant.** Applications reach the GPU only through td-jail
    and the confinement path. GPU drivers are among the kernel's largest
    attack surfaces, so the grant is a threat-model decision
-   (APPLICATIONS.md), not plumbing.
+   (`applications/hardware-rendering.md`), not plumbing.
 3. **The compositor's GPU path.** That means dmabuf import with explicit
    synchronization, and GPU composition or direct scanout in its DRM
    backend. The compositor is where td-term's and every client's pixels
@@ -4905,7 +4909,7 @@ regressions. Those increments extend the original sequence below.
    `Geometry` and `Scene` compose them and `--preview` stays
    byte-identical. Landed.
 3. Transport, in two landings. (a) `sys` (sendmsg, recvmsg, the pinned
-   fcntl request) with `UNSAFE.md` §19, and `wayland` with the endpoint,
+   fcntl request) with `unsafe/td-ui.md`, and `wayland` with the endpoint,
    connect, `Connection`, pool files, the pointer image and `peer::drain`;
    td-editor's window drives the connection from its own loop and its
    transport tests moved. Landed. (b) `client::Client` with the object
@@ -4996,16 +5000,16 @@ regressions. Those increments extend the original sequence below.
     key vocabulary and chord translation, and `screen_app`, the window
     that presented it and polled a `Handler`, proven with a recording
     handler against a scripted peer. Landed; td-news and td-mail drew
-    in it (APPLICATIONS.md §W.8, "Reworked"), each landed in its own
-    increment with its recipe, package and unit; both moved off it in
+    in it, each landed in its own increment with its recipe, package
+    and unit; both moved off it in
     increment 12 and it is deleted in increment 13.
 12. The widget window under "Widget window": `window`, the same loop
     without the grid, whose handler paints into a raster over the
     surface and reads chords, button phases and wheel travel in surface
     pixels, proven with a recording handler against the scripted peer.
     td-news has moved onto it with the toolkit's `List` and td-editor's
-    document pane (APPLICATIONS.md §W.8, "Reworked again"), and td-mail
-    likewise, reading a message in the pane; td-mail's composing
+    document pane (`applications/updates.md#td-mail-and-td-news`), and
+    td-mail likewise, reading a message in the pane; td-mail's composing
     increment follows.
 13. The cell screen deleted: `screen`, `screen_app` and their two test
     files are gone, with their public surface, their "Cell screen"
@@ -5029,7 +5033,8 @@ regressions. Those increments extend the original sequence below.
     scripted peer; td-editor's window on the moved writer,
     its own raw module down to two syscalls. Landed. td-mail and
     td-news copy and paste through it in their own increment
-    (APPLICATIONS.md §W.8, "Reworked again" and "Composing in place").
+    (`applications/updates.md#td-mail-and-td-news`, "Composing in
+    place").
     The primary selection, the client's second board under the same
     rules, landed after for td-term, which sets it from a selection and
     pastes it on a middle click.
@@ -5061,7 +5066,7 @@ regressions. Those increments extend the original sequence below.
 23. td-term on td-ui: td-term its own crate and static binary over the
     toolkit, out of the compositor multicall: the VT model and its
     corpus, the renderer and its goldens, the terminfo compiler, and the
-    PTY with its four ioctl requests (now td-pty's, `UNSAFE.md` §29)
+    PTY with its four ioctl requests (now td-pty's, `unsafe/td-pty.md`)
     moved here;
     `vt_keys`, the chord encoder, and the client's `activated`,
     `presented` and `focus_serial` accessors newly built; `reportable`

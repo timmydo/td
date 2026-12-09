@@ -9,9 +9,9 @@ that evidence, run on demand rather than by `check` or `ready`; it boots
 the medium as optical media, `./test-iso` boots it as optical media by hand,
 and `native-install-system` boots its own media both ways.
 `native-boot-media` checks optical and raw-disk discovery on KVM. Version 1 fixes the keyboard layout at `us`: a choice of layout waits
-for a keyboard catalog, a later increment. From ENCRYPTION.md increment
-7, the selector's disk-recovery prompt reads the kernel's US keymap
-whatever layout is chosen ("Keyboard console"). Every home-path consumer
+for a keyboard catalog, a later increment. The selector's disk-recovery
+prompt reads the kernel's US keymap whatever layout is chosen
+(ENCRYPTION.md "Keyboard console"). Every home-path consumer
 now follows the installed account ("Media, boot and persistence").
 
 ## Version 1
@@ -283,7 +283,7 @@ manifest's refusal before replacement.
 
 Task #14 extends the preceding preserve mode. The typed-key path is
 implemented; webcam scanning and migration acceptance remain pending.
-[ENCRYPTION.md](ENCRYPTION.md#planned-encrypted-reinstall-from-live-usb)
+[ENCRYPTION.md](encryption/encrypted-reinstall.md)
 owns eligibility, protector transitions, interruption recovery and the
 acceptance gate. Existing unencrypted reinstall keeps its current flow.
 An encrypted disk must never be retried as Fresh install automatically.
@@ -623,27 +623,30 @@ td-svc's `unless-exists=` (td-svc/DESIGN.md §3), so each settles ready
 without running and what requires it, such as boot health after the
 terminal, still runs. The terminal, Firefox, mail, news and web, and the
 workspace switches that place them, name `/run/td-applications-on-demand`
-instead, which a live boot also has (APPLICATIONS.md §W.7, §W.9). The session's
-services, the secure attention path and td-authd's authority run as on an
+instead, which a live boot also has
+(`applications/updates.md#relaunching-a-shipped-application`,
+`applications/updates.md#flathub-applications`). The session's services,
+the secure attention path and td-authd's authority run as on an
 installed boot. The `[setup]` td-svc unit starts the wizard once the
-compositor serves (under the autotest token, also once TLS setup's console
-output has ended); the compositor prepares its session with td-authd, which
-binds the setup intake, before its display listener exists. It runs as
-`tdi1000` through td-login's checked service path, in its own service
-cgroup, unjailed and without disk authority, on the compositor's socket by
-`WAYLAND_DISPLAY`. The compositor admits that identity as a display client
-only, never as the human. The wizard maps alone on the first workspace,
-where the session begins, with the whole output and the keyboard. A person
-can still open a terminal or the launcher's programs, and from that
-terminal `mail` or `news` (APPLICATIONS.md §W.7); such a window maps
-beside the wizard and takes the keyboard as any newly mapped window does.
-The unit is ready when the compositor's layout report names a window with
-td-setup's app id; it is never restarted, so a wizard that exits is not
-relaunched behind the person, and an installed boot's unit exits at once.
-Under the autotest token a live boot prints `TD-SETUP-LIVE-READY` once
-td-setup's is the session's one window, the first workspace active and the
-only one occupied, visible, focused and at least 752x480, and td-authd's
-setup intake exists.
+compositor serves (under the autotest token, also once TLS setup's
+console output has ended); the compositor prepares its session with
+td-authd, which binds the setup intake, before its display listener
+exists. It runs as `tdi1000` through td-login's checked service path, in
+its own service cgroup, unjailed and without disk authority, on the
+compositor's socket by `WAYLAND_DISPLAY`. The compositor admits that
+identity as a display client only, never as the human. The wizard maps
+alone on the first workspace, where the session begins, with the whole
+output and the keyboard. A person can still open a terminal or the
+launcher's programs, and from that terminal `mail` or `news`
+(`applications/updates.md#relaunching-a-shipped-application`); such a
+window maps beside the wizard and takes the keyboard as any newly mapped
+window does. The unit is ready when the compositor's layout report names
+a window with td-setup's app id; it is never restarted, so a wizard that
+exits is not relaunched behind the person, and an installed boot's unit
+exits at once. Under the autotest token a live boot prints
+`TD-SETUP-LIVE-READY` once td-setup's is the session's one window, the
+first workspace active and the only one occupied, visible, focused and
+at least 752x480, and td-authd's setup intake exists.
 
 When the command line also holds `td.setup-input=1`, td-setup says on
 standard error, which the unit leaves on the console, one
@@ -1322,7 +1325,7 @@ with both probes, as `qemu-boot-encrypted`'s wizard leg proves.
 
 ### Storage choice
 
-This section is ENCRYPTION.md increment 7's, and current: `serve`
+ENCRYPTION.md "Activation" governs this section: `serve`
 chooses storage from its own probes, and the person may choose
 unencrypted storage where they allow device-bound.
 
@@ -1915,23 +1918,25 @@ profile publication, right after `td-firstboot ensure-login-directory
 "The login record").
 
 Stage-1 init runs it before releasing procfs or starting users. It
-publishes `/run/td-sshd.conf` (td-login/THREAT-MODEL.md §1 states how),
-then writes the cutover record (td-authd/DESIGN.md amendment 7). Failure
-stops boot.
-The supervised server explicitly requires that path. There is no optional
-include and no immutable config with a stale human name. Only root can
-modify its file or parent. The complete policy formatter is shared with
-`td-ssh-test`, which reads `td-sshd -T`'s report for a renamed human, the
-stock name and root under each form: that each form's file parses, what its
-`Match` blocks select for each name, and that form's `allowusers` lines. `-T`
-prints compiled constants, `permitrootlogin` among them, and runs no
-admission, so it says nothing of who would be refused. The check's logins,
-with the desktop policy's root-owned paths redirected to test files,
-check that the owner's key authenticates before and after enrollment. Refusing other accounts is `qemu-login-system`'s
-(td-login/TOKEN-LOGIN.md, C11) and, for root, the autotest boot health's
-`TD-ROOT-SSH-REFUSED` (td-login/THREAT-MODEL.md §8). The
-generated policy contains no secrets
-and is recreated on every boot, including deployment updates.
+publishes `/run/td-sshd.conf`
+(`td-login/threat-model/assets-and-adversaries.md` states how), then
+writes the cutover record (td-authd/DESIGN.md amendment 7). Failure
+stops boot. The supervised server explicitly requires that path. There
+is no optional include and no immutable config with a stale human name.
+Only root can modify its file or parent. The complete policy formatter
+is shared with `td-ssh-test`, which reads `td-sshd -T`'s report for a
+renamed human, the stock name and root under each form: that each form's
+file parses, what its `Match` blocks select for each name, and that
+form's `allowusers` lines. `-T` prints compiled constants,
+`permitrootlogin` among them, and runs no admission, so it says nothing
+of who would be refused. The check's logins, with the desktop policy's
+root-owned paths redirected to test files, check that the owner's key
+authenticates before and after enrollment. Refusing other accounts is
+`qemu-login-system`'s (td-login/TOKEN-LOGIN.md, C11) and, for root, the
+autotest boot health's `TD-ROOT-SSH-REFUSED`
+(`td-login/threat-model/real-image-proof.md`). The generated policy
+contains no secrets and is recreated on every boot, including deployment
+updates.
 
 Keyboard and timezone choices must actually affect the installed session;
 only supported choices with available data may be offered.
@@ -2029,26 +2034,25 @@ applet, then reads it back from procfs before reporting
 succeed; the serial console retains its independent recovery path.
 `/etc/hostname`, the kernel name and the existing network/app-jail
 consumers therefore share the installed choice from boot;
-APPLICATIONS.md §L.1's `set-hostname` says which of them a rename
-changes at once and which at the next boot. Later defaults do not
-replace saved state. Malformed shared state therefore prevents
-acknowledgement across deployments; rolling back does not repair it.
-Recovery requires restoring a canonical, root-owned mode-0644
+`applications/privilege-separation.md#elevation`'s `set-hostname` says
+which of them a rename changes at once and which at the next boot. Later
+defaults do not replace saved state. Malformed shared state therefore
+prevents acknowledgement across deployments; rolling back does not
+repair it. Recovery requires restoring a canonical, root-owned mode-0644
 `lib/td/hostname` in the volume's `@var` subvolume from a trusted
 recovery environment. The in-system rename is `set-hostname`
-(APPLICATIONS.md §L.1, live since its L4): `td-authd request-hostname
-NAME` queues the name and, after the session owner's consent, root
-rewrites the saved file canonically, which the next boot activates. It
-replaces only a valid saved name, so repair keeps this recovery and has
-no in-system UI. The saved account and
-hostname activate at boot. The installer sets them up; a user-facing
-recovery flow remains to be implemented, and no root path exists for
-it: root has no login (APPLICATIONS.md §L.1). The QEMU
-installer selects `td-qemu-installed`, checks its
-saved bytes alongside timezone state, and requires activation on both
-full-system cold boots and the additional application-evidence boot.
-Unit tests retain the same saved inode and bytes across a changed
-deployment default.
+(`applications/privilege-separation.md#the-v1-operations`): `td-authd
+request-hostname NAME` queues the name and, after the session owner's
+consent, root rewrites the saved file canonically, which the next boot
+activates. It replaces only a valid saved name, so repair keeps this
+recovery and has no in-system UI. The saved account and hostname
+activate at boot. The installer sets them up; a user-facing recovery
+flow remains to be implemented, and no root path exists for it: root has
+no login (`applications/privilege-separation.md#elevation`). The QEMU
+installer selects `td-qemu-installed`, checks its saved bytes alongside
+timezone state, and requires activation on both full-system cold boots
+and the additional application-evidence boot. Unit tests retain the same
+saved inode and bytes across a changed deployment default.
 
 The existing application launcher reads that name and binds each runtime's
 own zone file at its jailed `/etc/localtime`. Static mail and news carry

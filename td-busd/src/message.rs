@@ -7,7 +7,7 @@
 //! bytes that are not there and look for the first field at 20.
 //!
 //! Every refusal below disconnects the sender rather than producing an error
-//! reply, per `APPLICATIONS.md` §D. That is why they are all here at the
+//! reply, per applications/bus.md. That is why they are all here at the
 //! decode boundary and none of them is a policy decision.
 
 use std::fmt;
@@ -21,7 +21,7 @@ pub const HEADER_LEN: usize = 16;
 
 pub const PROTOCOL_VERSION: u8 = 1;
 
-/// §D's ceilings. Each is a named constant with a refusal test.
+/// applications/bus.md's ceilings. Each is a named constant with a refusal test.
 pub const MAX_HEADER_FIELDS_BYTES: u32 = 64 * 1024;
 pub const MAX_BODY_BYTES: u32 = 16 * 1024 * 1024;
 pub const MAX_FDS_PER_MESSAGE: u32 = 64;
@@ -248,7 +248,7 @@ pub struct Message<'a> {
     /// relay walks the body twice and copies it twice either way. The second
     /// walk is redundant for a body that was just decoded against the same
     /// signature and byte order, and skipping it is an optimisation with a
-    /// trusted-input footgun in it — recorded in `APPLICATIONS.md` §D rather
+    /// trusted-input footgun in it — recorded in applications/bus.md rather
     /// than taken here.
     body: &'a [u8],
 }

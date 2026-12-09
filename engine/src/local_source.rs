@@ -21,8 +21,8 @@ use std::os::unix::fs::symlink;
 use std::path::{Component, Path, PathBuf};
 
 /// Entries excluded from local-source staging at every depth: build output,
-/// VCS metadata, and design documents (`DEVELOPMENT.md` "Local-source
-/// staging excludes ..."). Excluded from BOTH the staged tree and its
+/// VCS metadata, and design documents (`BUILD-CACHE.md` "Local-source
+/// staging"). Excluded from BOTH the staged tree and its
 /// content address — a design document must not be a build input.
 pub fn excluded_entry(name: &OsStr) -> bool {
     matches!(

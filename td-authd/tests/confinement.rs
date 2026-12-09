@@ -255,7 +255,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     assert_eq!(login.matches("Instant::now()").count(), 7);
     assert_eq!(
         fingerprint(login),
-        0x66fba2fcb04b1842,
+        0x19687a3428f85b4c,
         "login worker supervisor changed"
     );
     assert_eq!(
@@ -306,7 +306,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
         1
     );
     // Amendment 10: no storage worker starts in production until
-    // td-install/ENCRYPTION.md's item 9, and the one worker is td-install's
+    // the protected tier's activation, and the one worker is td-install's
     // fixed verb.
     let storage = include_str!("../src/storage.rs")
         .split("#[cfg(test)]")
@@ -335,7 +335,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     assert!(!session.contains("::launch("));
     assert_eq!(
         fingerprint(storage),
-        0x6efc37146ff88255,
+        0xc7639e7995c6884f,
         "storage worker supervisor changed"
     );
     assert_eq!(
@@ -345,7 +345,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
         1
     );
     // Amendment 10's disk proof: only a build whose `storage::OPERATIONS`
-    // is set decodes `1b 0b`, so until td-install/ENCRYPTION.md's item 9
+    // is set decodes `1b 0b`, so until the protected tier's activation
     // a production build reads one as a protocol violation, and the
     // storage worker it starts is the same fixed verb under the same
     // gate. Its two workers start only through `proof::Proving`.
@@ -1931,10 +1931,10 @@ fn the_production_source_and_raw_boundary_are_closed() {
     );
 }
 
-const RAW_FINGERPRINT: u64 = 0xb64878d738ec4031;
+const RAW_FINGERPRINT: u64 = 0x586a2f9a37d9bcee;
 const GRANT_REQUESTS_FINGERPRINT: u64 = 0x0a84daa75dd3b10d;
 const GRANT_VIEWS_FINGERPRINT: u64 = 0x41716653c7aed847;
-const WORKSPACE_FINGERPRINT: u64 = 0x6326288eacd2c767;
+const WORKSPACE_FINGERPRINT: u64 = 0xe7d75bf2cb9f800d;
 const APPLICATION_FINGERPRINT: u64 = 0x5b45681b92afd52c;
 
 fn fingerprint(source: &str) -> u64 {
@@ -1944,15 +1944,15 @@ fn fingerprint(source: &str) -> u64 {
 }
 
 const LOGIN_STATE_FINGERPRINT: u64 = 0x10b1af1d87d02b94;
-const SHARED_LOGIN_STATE_FINGERPRINT: u64 = 0x36b736e5dda17cc6;
+const SHARED_LOGIN_STATE_FINGERPRINT: u64 = 0xdd45f7b51b1271d8;
 const SHARED_HOSTNAME_FINGERPRINT: u64 = 0x49026f28c1db76ec;
 
 const CACHE_FINGERPRINT: u64 = 0x7a89543a2b70237c;
-const SOFTWARE_FINGERPRINT: u64 = 0xd81228b4c7ba895e;
-const LAUNCH_FINGERPRINT: u64 = 0x91d1f690af7b2435;
+const SOFTWARE_FINGERPRINT: u64 = 0xd11a11dc2d125b1b;
+const LAUNCH_FINGERPRINT: u64 = 0x07d37fc369aaaa6c;
 const MAIN_FINGERPRINT: u64 = 0x732f80995752d76d;
 const STDERR_TAIL_FINGERPRINT: u64 = 0xbdb65e9deb0791c8;
-const SESSION_FINGERPRINT: u64 = 0xe4313758133907a5;
+const SESSION_FINGERPRINT: u64 = 0x7e248d866bef1ad4;
 
 const INTAKE_RAW_FINGERPRINT: u64 = 0x320c8b6ddbfe29af;
 const INTAKE_FINGERPRINT: u64 = 0xca50da9225e5e54e;
@@ -1962,9 +1962,9 @@ const INSTALLATION_FINGERPRINT: u64 = 0xfaa09d0fcd131ee5;
 const SHARED_LOGIN_TIER_FINGERPRINT: u64 = 0xb0d5ccf021f64f9d;
 const SHARED_MEMORY_FINGERPRINT: u64 = 0xe860c6bf21db03b0;
 const ROLLBACK_FINGERPRINT: u64 = 0xf96a32041165e345;
-const ELEVATION_FINGERPRINT: u64 = 0xf1b6c4eceb548dea;
+const ELEVATION_FINGERPRINT: u64 = 0x293654d2125dd0a7;
 const SET_HOSTNAME_FINGERPRINT: u64 = 0xabd5973fb6b28ecb;
-const BACKOFF_FINGERPRINT: u64 = 0x2749dbb039baaa3a;
+const BACKOFF_FINGERPRINT: u64 = 0x44907b8671cafe6b;
 const SHARED_SAVED_FINGERPRINT: u64 = 0x181983faf45559fa;
 const REVOCATION_FINGERPRINT: u64 = 0x65addeaec2b8d9eb;
 const SHARED_CUTOVER_FINGERPRINT: u64 = 0xe6f67d09736859f4;

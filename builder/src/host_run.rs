@@ -3,10 +3,10 @@
 //! a C compiler resolved as the seed provisioning resolves them, and the
 //! binary taken from cargo's own report of where it put it.
 //!
-//! A development fixture, not host mode's jail (APPLICATIONS.md §X.7):
-//! nothing built here enters a build, so the host's own cargo and C
-//! compiler serve, with no static or musl requirement, and a missing piece
-//! is one named line.
+//! A development fixture, not host mode's jail
+//! (applications/host-mode.md#an-unjailed-installed-launch): nothing built here enters a build, so
+//! the host's own cargo and C compiler serve, with no static or musl requirement, and a missing
+//! piece is one named line.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

@@ -3,7 +3,7 @@
 //!
 //! td's controllers — the `td-audio` CLI personalities, the compositor's
 //! volume keys and bar, the mixer panel — are ordinary Pulse clients of the
-//! daemon's socket (`APPLICATIONS.md` §K.5). This is the one client they
+//! daemon's socket (applications/audio.md#the-daemon-and-its-account). This is the one client they
 //! share. It owns no socket: the caller hands it a [`Transport`], td's
 //! controllers `socket::UnixSocket`, so this module stays bytes in and bytes
 //! out and the client can be driven by a scripted server in tests.
@@ -19,8 +19,8 @@
 //! broken, since its framing or its tags are no longer known.
 //!
 //! Requests are the packets libpulse sends for the same questions, and the
-//! tests pin each one against a capture (§K.3): 16.1's where libpulse 17.0
-//! sends the same bytes, 17.0's own otherwise.
+//! tests pin each one against a capture (applications/audio.md#the-wire-protocol): 16.1's where
+//! libpulse 17.0 sends the same bytes, 17.0's own otherwise.
 
 use crate::proto::{self, command};
 use crate::tag::{self, Property, Reader, Writer};
@@ -524,7 +524,8 @@ impl<T: Transport> Client<T> {
     /// Create this connection's one playback stream in `spec`, at unity,
     /// uncorked, with the server's buffering, named by `properties`: the
     /// packet libpulse sends for `pa_stream_connect_playback` with no flags.
-    /// `spec` is S16LE or FLOAT32LE, the formats td speaks (§K.3).
+    /// `spec` is S16LE or FLOAT32LE, the formats td speaks
+    /// (applications/audio.md#the-wire-protocol).
     pub fn create_playback(
         &mut self,
         spec: tag::SampleSpec,

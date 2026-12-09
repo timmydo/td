@@ -5,7 +5,7 @@
 //! (`client`), td-audio's socket as its transport (`socket`), and what a
 //! controller shows and groups of a stream listing (`apps`).
 //!
-//! The normative design is `APPLICATIONS.md` §K.3. `td-audio` serves this
+//! The normative design is applications/audio.md#the-wire-protocol. `td-audio` serves this
 //! protocol on its socket; a control client speaks the same bytes, so the
 //! codec lives here once rather than in a copy per consumer. Every module is
 //! safe code: the daemon's syscall surface stays in `td-audio`.
@@ -191,7 +191,7 @@ mod tests {
     /// The codec is bytes in and bytes out. Outside the lines `PERMITTED`
     /// names, no file names an OS facility, a clock, a thread, a
     /// syscall, a device or the PCM and control requests td-audio refuses
-    /// (`UNSAFE.md` §13): the daemon links this crate, so a name here would
+    /// (UNSAFE.md, td-audio): the daemon links this crate, so a name here would
     /// reach the shipped binary past td-audio's own scans. Whole files, not
     /// the text before the tests: production code may follow a test module.
     /// Comments are kept, so a `//` inside a string literal hides nothing and

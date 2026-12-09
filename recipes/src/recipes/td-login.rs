@@ -22,16 +22,15 @@ use crate::types::{Recipe, Step};
 // under a scoped `#[allow]` beneath a crate-level `deny`, carrying exactly three
 // syscalls — setgroups(116), setgid(106), setuid(105) — issued once each, in
 // that order, from one function, with the result read back out of
-// /proc/self/status before anything execs. That is the FOURTH target-side unsafe
-// exception recorded in UNSAFE.md, after td-kexec, td-netd and td-init, and the
-// crate's `mod confinement` tests pin every part of it the compiler cannot.
+// /proc/self/status before anything execs. UNSAFE.md, td-login records it, and
+// the crate's `mod confinement` tests pin every part of it the compiler cannot.
 //
 // Why not `CommandExt::uid()/gid()/groups()`, which would need no unsafe at all:
 // `groups` is unstable on the pinned stable rustc (feature(setgroups)), so the
 // only reachable std behaviour DROPS every supplementary group — a user in
 // `wheel` would silently lose it — and std applies credentials in a forked child
 // where nothing can read back what actually took. The readback is the whole
-// defence; see THREAT-MODEL.md section 2.
+// defence; see td-login/threat-model/core-invariant.md.
 //
 // system-x86-64 SHIPS this as /bin/td-login and the /bin/login farm, off
 // busybox. Unlike the td-util cutover the success paths need no synthetic
@@ -57,13 +56,11 @@ use crate::types::{Recipe, Step};
 //
 // The crate root declares sibling modules and two path-qualified shared
 // sources: td-authd's primary account reader and td-secret's login-state
-// predicate, which the console refusal asks (THREAT-MODEL.md §3). Preserve
-// that directory layout when staging the sources. MODULES is held to the
-// root's `mod` lines by
-// `the_recipe_writes_out_exactly_the_modules_the_crate_declares` below, and
-// each shared source to its declared path by
-// `the_shared_sources_are_staged_at_their_declared_paths`; the crate's
-// confinement scan pins the local and the shared sources.
+// predicate, which the console refusal asks (td-login/THREAT-MODEL.md#authentication-policy).
+// Preserve that directory layout when staging the sources. MODULES is held to the root's `mod`
+// lines by `the_recipe_writes_out_exactly_the_modules_the_crate_declares` below, and each shared
+// source to its declared path by `the_shared_sources_are_staged_at_their_declared_paths`; the
+// crate's confinement scan pins the local and the shared sources.
 //
 // Every source below is written out with a WriteFile, which the ladder
 // `no_bootstrap_step_invokes_host_find_or_xargs` guard scans as a command
@@ -256,8 +253,9 @@ mod tests {
     /// Each shared source is staged where `main.rs`'s `#[path]` resolves from
     /// `{src}/td-login/src`, under the `mod` line that attribute governs, and
     /// those three are the crate root's only path attributes. The login-state
-    /// predicate is the one the console refusal reads (THREAT-MODEL.md §3);
-    /// the ledger reader resolves application accounts (§7).
+    /// predicate is the one the console refusal reads
+    /// (td-login/THREAT-MODEL.md#authentication-policy); the ledger reader
+    /// resolves application accounts (td-login/threat-model/account-database.md).
     #[test]
     fn the_shared_sources_are_staged_at_their_declared_paths() {
         let mut names: Vec<&str> = SHARED.iter().map(|(name, _)| *name).collect();

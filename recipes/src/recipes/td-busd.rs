@@ -130,7 +130,7 @@ mod tests {
         assert_eq!(declared, staged);
     }
 
-    /// `UNSAFE.md` §10, checked against the SHIPPED source — not the crate a
+    /// UNSAFE.md, td-busd, checked against the SHIPPED source — not the crate a
     /// host cargo happens to lint. The crate has its own confinement tests;
     /// this is the one that binds the roster to the bytes the recipe writes
     /// into the store, which is what the roster is a claim about.
@@ -139,7 +139,7 @@ mod tests {
     /// redded it. That was the design: the amendment had to be a landing
     /// rather than a diff nobody noticed, and it was.
     #[test]
-    fn the_shipped_source_confines_the_unsafe_lint_to_surface_ten() {
+    fn the_shipped_source_confines_the_unsafe_lint_to_its_surface() {
         let keyword = format!("un{}", "safe");
         let lint = format!("{keyword}_code");
         assert!(MAIN_RS.contains(&format!("#![deny({lint})]")));

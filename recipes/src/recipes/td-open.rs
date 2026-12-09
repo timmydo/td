@@ -2,13 +2,12 @@ use crate::types::Recipe;
 
 /// td-open, the link and file opener the `mail` and `news` packages ship
 /// at `/app/bin/td-open` and name as `$BROWSER` (and mail as `$OPENER`)
-/// (APPLICATIONS.md §W.6). It hands one link to the desktop portal's
-/// `OpenURI`, or one file's descriptor to `OpenFile`, so the applications
-/// carry no D-Bus code of their own. Built as td-news is: a static Cargo
-/// build from the checkout's `td-open/` tree, with td-busd staged beside it
-/// for the broker codec and td-secret for the shared descriptor module
-/// (UNSAFE.md §12, §23) the crate mounts by `#[path]`, and a committed lock
-/// naming the crate alone.
+/// (applications/updates.md#opening-links-and-attachments). It hands one link to the desktop
+/// portal's `OpenURI`, or one file's descriptor to `OpenFile`, so the applications carry no D-Bus
+/// code of their own. Built as td-news is: a static Cargo build from the checkout's `td-open/`
+/// tree, with td-busd staged beside it for the broker codec and td-secret for the shared descriptor
+/// module (UNSAFE.md, td-portal, UNSAFE.md, td-open) the crate mounts by `#[path]`, and a committed
+/// lock naming the crate alone.
 pub fn recipe() -> Recipe {
     Recipe::rust("td-open", "0.1.0")
         .local_source("td-open")

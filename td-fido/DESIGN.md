@@ -5,13 +5,12 @@ td's std-only crates share. AGENTS.md principle 2 puts code two crates
 need in one sibling crate: td-secret's portable vault, store enrollment
 and login keys use a security key today, td-tpm salts and encrypts its
 PIN-authorized sessions with this crate's P-256, AES and HMAC-SHA256,
-and `td-install/ENCRYPTION.md` increment 8 has td-boot's selector unlock
-a disk with one. Increment 8a moved
-the code here from td-secret with no behaviour change; td-secret is its
-first consumer. It is pure `std`, depends on no crate, compiles the
-engine's SHA-256 as shared source, and forbids `unsafe`; it adds no
-syscall surface to `UNSAFE.md`. Its hidraw transport is std file I/O
-and its report descriptor a sysfs read, so it needs no hidraw ioctl.
+and td-boot's selector unlocks a disk with one
+(`td-install/ENCRYPTION.md`, "FIDO2 protectors"). It is pure `std`,
+depends on no crate, compiles the engine's SHA-256 as shared source,
+and forbids `unsafe`; it adds no syscall surface to `UNSAFE.md`. Its
+hidraw transport is std file I/O and its report descriptor a sysfs
+read, so it needs no hidraw ioctl.
 
 ## Scope
 
@@ -27,8 +26,8 @@ prerequisites" onward):
   and makeCredential with proof of possession.
 - `fido_pin`: PIN protocols one and two, the PIN and pinUvAuthToken
   flows, hmac-secret and the login profile; `fido_transaction`: one
-  owned PIN transaction over a `Channel`. Since increment 8b the login
-  profile's admission requires getInfo's versions to include
+  owned PIN transaction over a `Channel`. The login profile's admission
+  requires getInfo's versions to include
   `FIDO_2_1`, after its typed refusals (`LoginRefusal::NoFido21`), and
   `Transaction::probe` is TOKEN-LOGIN.md's no-PIN probe: the
   PIN-authorized hmac-secret assertion without its pinUvAuthParam and
@@ -43,7 +42,7 @@ prerequisites" onward):
 - `same(a, b)`: equality of two secrets comparing every byte, which the
   repeat and probe comparisons share.
 - `fido_disk`: the disk protector's flows (td-install/ENCRYPTION.md,
-  "FIDO2 protectors"), since increment 8b: its client-data hash, the
+  "FIDO2 protectors"): its client-data hash, the
   keyslot passphrase (HKDF-SHA256 through `hkdf_expand`), `release` and
   `create`, over `fido_transaction::Devices`, the device access
   td-secret's login worker shares, and a `Person` that answers PIN steps
@@ -127,13 +126,12 @@ td-secret depends on td-fido by path, `td-fido = { path = "../td-fido"
 }`, and imports its modules under their old names, so its own
 modules, and the files td-firstboot and td-portal share with it, name
 them as before. td-tpm depends on it the same way for its salted
-sessions (td-tpm/DESIGN.md). Per `td-install/ENCRYPTION.md` item 8,
-td-protector, td-boot and td-install use it for the disk protectors.
-Since increment 8b td-boot does, for its
-selector's FIDO2 client: `fido_disk` over root-admitted devices, each
-session's worker td-boot's own `fido-worker` verb (`Program::ROOT`),
-whose desktop verb it never builds or dispatches. Since increment 8e
-td-install does too, for its storage worker's disk proof
+sessions (td-tpm/DESIGN.md). td-protector, td-boot and td-install use
+it for the disk protectors (`td-install/ENCRYPTION.md`, "Protected
+tier"). td-boot does, for its selector's FIDO2 client: `fido_disk` over
+root-admitted devices, each session's worker td-boot's own `fido-worker`
+verb (`Program::ROOT`), whose desktop verb it never builds or
+dispatches. td-install does too, for its storage worker's disk proof
 (td-install/DESIGN.md, "Storage operation worker"): `fido_disk::authorize`
 the same way, each session's worker td-install's own `fido-worker` verb;
 any other
@@ -238,5 +236,5 @@ and descriptor names into fixed stack buffers sized for the numeric fields.
 Root accepts
 root-owned private nodes and nodes assigned to Firefox's reserved
 group. The advisory lock coordinates td workers. Direct application
-access can operate concurrently (APPLICATIONS.md, "Using a website
-passkey in Firefox").
+access can operate concurrently
+(`applications/private-home-frontend.md#using-a-website-passkey-in-firefox`).

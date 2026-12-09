@@ -7,10 +7,8 @@
 # There is no `exclude` list: each of them carries its own empty `[workspace]`
 # table, which is what actually pins it as its own root and stops cargo's upward
 # walk from a nested checkout (.claude/worktrees/* lives physically under the
-# main checkout). An `exclude` here only stops cargo at THIS manifest, so the
-# list was redundant — `td-portal` and `td-login` were never in it and always
-# built correctly. Removing it also removes a line every agent adding a crate
-# would have edited at once (APPLICATIONS.md §V.0).
+# main checkout). An `exclude` here would only stop cargo at THIS manifest, so
+# it would add nothing but a line every agent adding a crate edits at once.
 #
 # Each standalone crate states its own reason for being outside the workspace in
 # its own manifest, which is where a reader adding one will be. One that is not

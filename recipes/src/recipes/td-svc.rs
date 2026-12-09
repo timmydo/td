@@ -13,7 +13,7 @@ use crate::types::{Recipe, Step};
 // backoff, readiness probing, an ordered shutdown, Ctrl-Alt-Del, and log
 // capture. `td-svc/DESIGN.md` is the normative specification.
 //
-// td-svc is the FIFTH target-side unsafe exception, and only just: one scoped
+// td-svc is a target-side unsafe exception (UNSAFE.md), and only just: one scoped
 // `#[allow]` on a `syscall2` body carrying `kill(2)`, and nothing else. It
 // `#![deny(unsafe_code)]`s, since `forbid` cannot host that allow. Everything
 // else is reachable through safe `std` — `Command`/`Child` for processes,

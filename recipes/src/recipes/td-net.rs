@@ -1,9 +1,9 @@
 use crate::types::Recipe;
 
 /// td-net, the control-plane network multicall, built as a TARGET recipe from
-/// the checkout's own trees (APPLICATIONS.md §W.8): the first control-plane
+/// the checkout's own trees (applications/updates.md#td-mail-and-td-news): the first control-plane
 /// program rebuilt on the target toolchain, as AGENTS.md foresees, and the
-/// target's one network client (APPLICATIONS.md §B.6): among others the
+/// target's one network client (applications/packages.md#deliberately-not-built): among others the
 /// `td-fetchd` applet the jailed applications reach over a socket, Git's HTTP(S)
 /// helpers and `td-curl`. `net/` is the crate; `engine/` is its path
 /// dependency. The engine also shares td-calendar date conversion and

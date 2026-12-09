@@ -1330,7 +1330,7 @@ struct PromptFacts {
 /// The effective uid, out of `/proc/self/status` rather than `getuid(2)`.
 ///
 /// `\$` is the only escape that needs it, and reading it is what keeps this
-/// off td-sh's syscall surface — the roster in UNSAFE.md §8 stays at four.
+/// off td-sh's syscall surface — the roster in UNSAFE.md, td-sh stays at four.
 /// The EFFECTIVE uid is the second field, which is the one that decides
 /// whether the shell can write where root can.
 fn effective_uid() -> Option<u32> {
@@ -1805,7 +1805,7 @@ fn read_line_bytewise(handle: &std::fs::File) -> Result<Vec<u8>, String> {
             // `read_line`, which this replaces, retried an interrupted read;
             // treating it as end of input would truncate a script that has
             // more. Unreachable while td-sh installs no handler, and reachable
-            // the moment `trap 'action'` is served, which UNSAFE.md §8 defers.
+            // the moment `trap 'action'` is served, which UNSAFE.md, td-sh defers.
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(crate::exec::strerror(&e)),
             Ok(0) => return Ok(bytes),

@@ -2,7 +2,7 @@
 //!
 //! A surface's contents are a BUFFER, not a pixel array. Today exactly one
 //! kind exists — `ShmSnapshot`, the client's bytes copied out of a wl_shm
-//! pool — and the hardware-rendering landing `APPLICATIONS.md` §M plans adds
+//! pool — and the hardware-rendering landing applications/hardware-rendering.md plans adds
 //! `Dmabuf { planes, fourcc, modifier, fences }` beside it, which td can
 //! neither read nor free the way it reads and frees a copy.
 //!
@@ -111,7 +111,7 @@ impl ShmSnapshot {
 
 /// What a set of buffers costs, kept PER KIND rather than as one number.
 ///
-/// `APPLICATIONS.md` §M's fourth row: counting CPU bytes is the wrong unit the
+/// applications/hardware-rendering.md's accounting row: counting CPU bytes is the wrong unit the
 /// moment a buffer lives on a card. A dmabuf occupies no compositor memory and
 /// some quantity of device memory, so a ceiling that added the two would be
 /// adding different things, and one that kept counting only compositor bytes
@@ -121,8 +121,8 @@ impl ShmSnapshot {
 /// outstanding lifetime": how much is held, and how many holdings there are.
 /// The second is not derivable from the first — a thousand one-pixel cursors
 /// and one window can cost the same bytes and are not the same problem — and
-/// it is what a lease-based release will be counted in when §M's second row
-/// lands.
+/// it is what a lease-based release will be counted in when applications/hardware-rendering.md's
+/// leases row lands.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BufferCharge {
     shm_bytes: usize,
@@ -210,13 +210,12 @@ impl BufferCharge {
     /// Whether this charge fits under `ceiling`, every kind at once.
     ///
     /// Both sides are destructured without `..` deliberately, and that is
-    /// what carries §M's fourth row out to the callers. A second kind adds a
-    /// field to the charge, which stops THIS function compiling; answering
-    /// for it means giving `BufferCeiling` a limit of its own, which stops
-    /// every BUFFER ceiling compiling until its author says what that ceiling
-    /// allows of the new resource. Ceilings over things that are not buffers
-    /// — a `wl_shm` pool's bytes, a deferred-event queue's — are unaffected,
-    /// and should be: they bound one resource that has no kind.
+    /// what carries applications/hardware-rendering.md's accounting row out to the callers. A
+    /// second kind adds a field to the charge, which stops THIS function compiling; answering for
+    /// it means giving `BufferCeiling` a limit of its own, which stops every BUFFER ceiling
+    /// compiling until its author says what that ceiling allows of the new resource. Ceilings over
+    /// things that are not buffers — a `wl_shm` pool's bytes, a deferred-event queue's — are
+    /// unaffected, and should be: they bound one resource that has no kind.
     ///
     /// An accessor returning one total could not do that: summing the fields
     /// would compile, and would quietly bound a card's memory in CPU bytes at
@@ -225,9 +224,9 @@ impl BufferCharge {
     /// holdings today, because every copy is released at commit, so a
     /// client's holdings track its live surfaces and `MAX_OBJECTS` already
     /// bounds those. The quantity that needs a bound of its own is an
-    /// outstanding LEASE, which §M's second row introduces. A kind that
-    /// carries a lifetime cost adds a field the pattern below must mention,
-    /// so discarding it stays a written decision rather than a default.
+    /// outstanding LEASE, which applications/hardware-rendering.md's leases row introduces. A kind
+    /// that carries a lifetime cost adds a field the pattern below must mention, so discarding it
+    /// stays a written decision rather than a default.
     pub fn fits(self, ceiling: BufferCeiling) -> bool {
         let BufferCharge {
             shm_bytes,

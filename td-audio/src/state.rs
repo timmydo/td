@@ -1,6 +1,6 @@
-//! What the human set on the outputs, kept across restarts (APPLICATIONS.md
-//! §K.5): the preference list and each output's level and mute, by key, in
-//! `/var/lib/td-audio/state`.
+//! What the human set on the outputs, kept across restarts
+//! (applications/audio.md#the-daemon-and-its-account): the preference list
+//! and each output's level and mute, by key, in `/var/lib/td-audio/state`.
 //!
 //! The file is the audio account's own, in a directory `td-seatd
 //! exec-audio` makes for it as root. It is read once, at start; a file that

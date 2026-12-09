@@ -1,8 +1,6 @@
 //! The protected tier's TPM PIN (DESIGN.md "PIN and tpm-pin policy"): the
 //! PIN codec, the authValue a PIN gives a tpm-pin object, the tpm-pin
 //! policy, and the chain check that answers whether a PIN may be asked.
-//! Library code: nothing in production calls it before ENCRYPTION.md
-//! increment 8c.
 
 use crate::{ObserveError, CAP_PCR, SELECTOR_IMAGE_PCR, SELECTOR_INITRD_PCR};
 use std::fmt;

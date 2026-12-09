@@ -623,11 +623,11 @@ pub struct SourcePin {
     pub url: String,
     pub sha256: String,
     pub file: String,
-    /// APPLICATIONS.md §B.8: a prebuilt payload that is NOT a bootstrap seed and
-    /// never becomes one. The mark rides the SOURCE pin rather than the finished
-    /// package, because marking only the output would leave the packaging recipe
-    /// free to execute the pinned bytes while building it, and would let a second
-    /// recipe consume the same archive and emit an unmarked output.
+    /// applications/packages.md#the-sandboxed-application-marker: a prebuilt payload that is NOT a
+    /// bootstrap seed and never becomes one. The mark rides the SOURCE pin rather than the finished
+    /// package, because marking only the output would leave the packaging recipe free to execute
+    /// the pinned bytes while building it, and would let a second recipe consume the same archive
+    /// and emit an unmarked output.
     ///
     /// PRIVATE where the other four are public, so `mark_foreign` is the single
     /// spelling: a struct literal carrying `foreign: true` would set it without
@@ -650,7 +650,8 @@ impl SourcePin {
 
     /// A method rather than a fifth argument to `new`: a bare `true` at a call
     /// site is the least reviewable way to spell a trust decision, and this one
-    /// is §B.8's reviewed exception to "no foreign binary in the build graph".
+    /// is applications/packages.md#the-sandboxed-application-marker's reviewed exception to "no
+    /// foreign binary in the build graph".
     pub fn mark_foreign(mut self) -> SourcePin {
         self.foreign = true;
         self
@@ -943,11 +944,11 @@ pub struct Recipe {
     /// this rung's COMPILER/tools — the prior rung's output used to build this
     /// one (guix's native-inputs). `build-plan --auto` chains them like inputs.
     pub native_inputs: Option<Vec<String>>,
-    /// DATA inputs (APPLICATIONS.md §B.8): declared to be copied or named rather
-    /// than built with. `inputs`/`native_inputs` are the tool, compilation and
-    /// execution channel; this is the other one, and the split exists because an
-    /// edge carried no label saying WHY an input was there — so a check could
-    /// see "image recipe → firefox" and not tell payload from compiler.
+    /// DATA inputs (applications/packages.md#the-sandboxed-application-marker): declared to be
+    /// copied or named rather than built with. `inputs`/`native_inputs` are the tool, compilation
+    /// and execution channel; this is the other one, and the split exists because an edge carried
+    /// no label saying WHY an input was there — so a check could see "image recipe → firefox" and
+    /// not tell payload from compiler.
     ///
     /// It is a channel rather than a predicate over the existing list because
     /// the difference has to be enforceable, not merely readable. What is
@@ -955,9 +956,9 @@ pub struct Recipe {
     /// `{payload:NAME}` template, which the expander for a step that runs a
     /// command has no name for, and its sandbox bind is `noexec` so it cannot
     /// be executed where it lies. Neither stops a step COPYING a payload and
-    /// running or linking the copy; §B.8 carries that concession and what
-    /// closing it would cost, and this doc deliberately claims no more than the
-    /// two properties above.
+    /// running or linking the copy; applications/packages.md#the-sandboxed-application-marker
+    /// carries that concession and what closing it would cost, and this doc deliberately claims no
+    /// more than the two properties above.
     pub payload_inputs: Option<Vec<String>>,
     /// Build inside the Debian build root (AGENTS.md, "Debian build root"): the pinned
     /// root is the sandbox's read-only `/`, so steps may run its C tools.
@@ -1134,10 +1135,10 @@ impl Recipe {
     /// own sake: `check_runner` resolves pin keys out of `inputs`,
     /// `native_inputs` AND `payload_inputs`, staging each as a seed source — so
     /// a pin named here had its bytes fetched and interned while the recipe
-    /// carried no record of it. §B.8's table names `nativeInputs` as one of the
-    /// two channels a marked path must be REFUSED on, and a channel the recipe
-    /// cannot see cannot refuse anything. No shipped recipe names a pin key
-    /// here today, so this changes no emitted recipe.
+    /// carried no record of it. applications/packages.md#the-sandboxed-application-marker's table
+    /// names `nativeInputs` as one of the two channels a marked path must be REFUSED on, and a
+    /// channel the recipe cannot see cannot refuse anything. No shipped recipe names a pin key here
+    /// today, so this changes no emitted recipe.
     pub fn native_inputs(mut self, xs: &[&str]) -> Recipe {
         self.native_inputs = Some(vs(xs));
         self.add_source_pins_for_keys(xs.iter().copied());
@@ -1298,16 +1299,17 @@ impl Recipe {
         let pins = self.source_pins.get_or_insert_with(Vec::new);
         if let Some(existing) = pins.iter_mut().find(|existing| existing.key == pin.key) {
             // Dedup by key is pre-existing; dropping the newcomer's MARK with it
-            // would not be. Two pins under one key disagreeing about §B.8's
-            // answer is a conflict either order could hide, so the taint sticks
-            // to the pin that is kept.
+            // would not be. Two pins under one key disagreeing about
+            // applications/packages.md#the-sandboxed-application-marker's answer is a conflict
+            // either order could hide, so the taint sticks to the pin that is kept.
             existing.foreign |= pin.foreign();
             return;
         }
         pins.push(pin);
     }
 
-    /// Whether this recipe's own source is a §B.8 foreign payload.
+    /// Whether this recipe's own source is a
+    /// applications/packages.md#the-sandboxed-application-marker foreign payload.
     ///
     /// COMPUTED from the pins rather than cached beside them: `source_pins` is
     /// public and consumers hold it, so a cache is a second answer that anything
@@ -1327,7 +1329,7 @@ impl Recipe {
     }
 
     /// The Flathub runtime ref td-app fetches for this application
-    /// (APPLICATIONS.md §W.9): its name is in td-engine's declaration table
+    /// (applications/updates.md#flathub-applications): its name is in td-engine's declaration table
     /// under the runtime policy it declares, and it stages no runtime. The
     /// builder applies the same rule. Such a package runs foreign bytes it
     /// does not carry, so it is foreign without a foreign pin.
@@ -1393,9 +1395,9 @@ impl Recipe {
             o.push(("buildRoot".into(), Json::Str("debian".into())));
         }
         // Likewise emitted only when TRUE, and never as `false`: the mark must
-        // cross into the build JSON (§B.8 — `build_plan_auto` sees nothing else),
-        // and a `"foreign":false` on every recipe would change every derivation
-        // hash in the tree to say what their absence already says.
+        // cross into the build JSON (applications/packages.md#the-sandboxed-application-marker —
+        // `build_plan_auto` sees nothing else), and a `"foreign":false` on every recipe would
+        // change every derivation hash in the tree to say what their absence already says.
         if self.is_foreign() {
             o.push(("foreign".into(), Json::Bool(true)));
         }
@@ -1519,9 +1521,10 @@ mod tests {
     }
 
     /// The payload channel is a SEPARATE key, and its absence is byte-identical
-    /// to the shape that existed before it — otherwise landing §B.8's channel
-    /// would change every derivation hash in the tree for a metadata reason,
-    /// which is the same argument that keeps `source_pins` out of this JSON.
+    /// to the shape that existed before it — otherwise landing
+    /// applications/packages.md#the-sandboxed-application-marker's channel would change every
+    /// derivation hash in the tree for a metadata reason, which is the same argument that keeps
+    /// `source_pins` out of this JSON.
     #[test]
     fn the_payload_channel_is_its_own_key_and_costs_nothing_unset() {
         let plain = Recipe::gnu("fixture", "1.0").inputs(&["gcc"]);
@@ -1573,11 +1576,12 @@ mod tests {
         assert!(application.get("provenance").is_none());
     }
 
-    /// §B.8's containment edge must attach NO pin, and that is what keeps the
-    /// taint off it: `inputs`, `native_inputs` and `source_input` all attach, so
-    /// an image naming a payload as DATA would otherwise be marked for the
-    /// payload's own pin — making `root.erofs`, the deployment and td foreign
-    /// outputs, which §B.8 calls absurd and the end of the closure query.
+    /// applications/packages.md#the-sandboxed-application-marker's containment edge must attach NO
+    /// pin, and that is what keeps the taint off it: `inputs`, `native_inputs` and `source_input`
+    /// all attach, so an image naming a payload as DATA would otherwise be marked for the payload's
+    /// own pin — making `root.erofs`, the deployment and td foreign outputs, which
+    /// applications/packages.md#the-sandboxed-application-marker calls absurd and the end of the
+    /// closure query.
     #[test]
     fn the_containment_edge_attaches_no_source_pin() {
         // A REAL pin key: with a made-up one nothing attaches on any channel and
@@ -1613,11 +1617,11 @@ mod tests {
         );
     }
 
-    /// §B.8's mark crosses the wall the test above keeps `source_pins` behind.
-    /// The pin is the source of truth and stays out of the build JSON; the
-    /// derived flag is what `build_plan_auto` — which sees the emitted JSON and
-    /// nothing else — has to read, so a landing that marked the pin and stopped
-    /// would enforce the rule in one of the two places a plan is built.
+    /// applications/packages.md#the-sandboxed-application-marker's mark crosses the wall the test
+    /// above keeps `source_pins` behind. The pin is the source of truth and stays out of the build
+    /// JSON; the derived flag is what `build_plan_auto` — which sees the emitted JSON and nothing
+    /// else — has to read, so a landing that marked the pin and stopped would enforce the rule in
+    /// one of the two places a plan is built.
     #[test]
     fn a_foreign_pin_marks_the_recipe_and_the_mark_reaches_the_build_json() {
         let pin = SourcePin::new("app-source", "u", "s", "f").mark_foreign();
@@ -1726,7 +1730,8 @@ mod tests {
                 assert!(recipe.to_json().get("foreignSource").is_some());
                 continue;
             }
-            // A Flathub application with no source of its own (§W.9).
+            // A Flathub application with no source of its own
+            // (applications/updates.md#flathub-applications).
             if stem == "firefox" {
                 assert!(recipe.flathub_runtime().is_some());
                 assert!(recipe.to_json().get("foreign").is_some());
@@ -1745,7 +1750,8 @@ mod tests {
     /// NOT before this commit, and `check_runner` resolves pin keys out of that
     /// list too — so a foreign pin named there would have had its bytes fetched
     /// and interned while the recipe carried no record of it, the funnel claim
-    /// failing on one of the two channels §B.8's table names explicitly.
+    /// failing on one of the two channels
+    /// applications/packages.md#the-sandboxed-application-marker's table names explicitly.
     ///
     /// `inputs` is asserted beside it because nothing asserted it either:
     /// deleting its attachment left the whole suite green, and thirty shipped

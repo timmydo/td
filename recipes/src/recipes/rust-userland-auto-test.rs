@@ -119,8 +119,9 @@ pub fn recipe() -> Recipe {
         dynamic_contract("ripgrep", rg, "ld-linux-x86-64.so.2\nlibc.so.6"),
         dynamic_contract("fd", fd, "libc.so.6"),
         // The three applications are td's own root crates built static
-        // from the checkout by the Cargo runner over td-ui (APPLICATIONS.md
-        // §W.8, td-web/DESIGN.md §3): their contract is the td-owned static
+        // from the checkout by the Cargo runner over td-ui
+        // (applications/updates.md#td-mail-and-td-news, td-web/DESIGN.md §3):
+        // their contract is the td-owned static
         // PIE, not the glibc one.
         static_contract("td-news", news),
         static_contract("td-mail", mail),

@@ -24,7 +24,7 @@
 //!   print the first address.
 //! * `td-netd reach HOST PORT` — resolve HOST (if a name) and TCP-connect it.
 //!
-//! UNSAFE CONFINEMENT (UNSAFE.md §2): the crate `#![deny(unsafe_code)]`s and
+//! UNSAFE CONFINEMENT (UNSAFE.md, td-netd): the crate `#![deny(unsafe_code)]`s and
 //! only `sys::syscall6` carries a scoped `#[allow]`. Through it go the
 //! interface-config ioctls (SIOCSIFFLAGS/ADDR/NETMASK, SIOCGIFHWADDR,
 //! SIOCADDRT/SIOCDELRT), the passphrase prompt's TCGETS/TCSETS on standard

@@ -1,6 +1,6 @@
 //! `td-recipe-eval qemu-boot-encrypted --tpm /absolute/path/to/swtpm`:
-//! td-install/ENCRYPTION.md increment 6's oracle, outside the integration
-//! tier. It installs a device-bound system as `qemu-install-encrypted`
+//! td-install/encryption/acceptance-evidence.md's boot oracle, outside the
+//! integration tier. It installs a device-bound system as `qemu-install-encrypted`
 //! does, onto a disposable disk under firmware measuring into the pinned
 //! swtpm, then boots the selector td ships from that disk through the same
 //! firmware and the same TPM state, and drives every leg of "Acceptance
@@ -163,7 +163,7 @@ impl Change {
     /// Where the leg answers recovery: the changed initramfs on the VT,
     /// through the PS/2 keyboard with the serial line idle, the others on
     /// the serial line with the VT idle (ENCRYPTION.md "Acceptance
-    /// evidence", increment 7).
+    /// evidence").
     fn line(self) -> AnswerLine {
         match self {
             Self::Initramfs => AnswerLine::Vt,
@@ -1155,8 +1155,8 @@ const FACE_RECIPE: &str = "jetbrains-mono-nerd-font";
 /// begins: `protocol::TIMEZONE_ID`.
 const ZONE_SEEK: &str = "europe/lon";
 
-/// The default wizard's leg (ENCRYPTION.md "Acceptance evidence",
-/// increment 7): the production live medium over USB on a machine with the
+/// The default wizard's leg (ENCRYPTION.md "Acceptance evidence"): the
+/// production live medium over USB on a machine with the
 /// swtpm, a display device and the PS/2 keyboard, its wizard driven with
 /// physical keys to a review naming device-bound storage and consent to
 /// the same; the recovery key read only from the completion page's pixels

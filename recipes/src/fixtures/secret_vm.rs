@@ -284,7 +284,7 @@ pub const LOGIN_SYSTEM_PHASES: &[&str] = &[
 pub const LOGIN_SYSTEM_CUT_PHASE: &str = "cut";
 /// The stock image's hostname, which its lock surface shows.
 pub const LOGIN_SYSTEM_HOST: &str = "td";
-/// The serial greeter's one refusal line (td-login/THREAT-MODEL.md §3).
+/// The serial greeter's one refusal line (td-login/THREAT-MODEL.md#authentication-policy).
 pub const CONSOLE_REFUSED: &str =
     "td-login: login keys enrolled or unavailable; console login refused";
 /// One unlock as the guest asks the host to see it: the PIN step empty and

@@ -4,11 +4,11 @@
 //! useful half: a jailed application sees itself as pid 1 of a nested
 //! namespace and cannot describe itself out of the number the kernel attached
 //! to its socket. What that number does not say is which application it is.
-//! §D's answer is descent: the broker holds each instance's stage-2 pid, and a
+//! applications/bus.md's answer is descent: the broker holds each instance's stage-2 pid, and a
 //! connection belongs to the instance whose stage-2 pid is one of its
 //! ancestors.
 //!
-//! The obvious implementation of that is wrong, and §D says why. Checking the
+//! The obvious implementation of that is wrong, and applications/bus.md says why. Checking the
 //! connecting pid's start time before and after the walk closes pid reuse at
 //! the ENDPOINTS and nowhere else: an intermediate ancestor can exit and have
 //! its pid reused between two hops, after which the walk continues up a
@@ -30,11 +30,11 @@
 //! retry against an active attacker is a loop rather than a resolution.
 //!
 //! This is a sampled view of `/proc` and that is a real limitation rather than
-//! an implementation detail. §D names the durable fix: a kernel-maintained
+//! an implementation detail. applications/bus.md names the durable fix: a kernel-maintained
 //! boundary, either pidfds held from creation or `cgroup.procs` membership of
-//! the per-instance cgroup §P already delegates. Take the cgroup oracle when
-//! that delegation lands; this walk is the fallback for the ordering where it
-//! has not, which is the ordering td is in.
+//! the per-instance cgroup applications/resource-caps.md already delegates. Take the cgroup oracle
+//! when that delegation lands; this walk is the fallback for the ordering where it has not, which
+//! is the ordering td is in.
 //!
 //! # The peer's own pid, and why a pidfd is what proves it
 //!
@@ -54,7 +54,7 @@
 //! resolving `Unconfined`, which is privilege UP.
 //!
 //! So the pid is taken from `SO_PEERPIDFD` instead, and the argument is a
-//! liveness one rather than the "a pidfd cannot be recycled" one §D first
+//! liveness one rather than the "a pidfd cannot be recycled" one applications/bus.md first
 //! gave. That claim is true of the HANDLE and false of the NUMBER: holding a
 //! pidfd across a reap does not stop the pid being handed out again, which is
 //! measured rather than assumed. What a pidfd gives is the ability to ask.
@@ -95,7 +95,7 @@ const MAX_DEPTH: usize = 1024;
 /// The lineage answer after the stock kernel-UID policy is applied.
 ///
 /// `Unconfined` is a POSITIVE result rather than a default, which is what lets
-/// §E rest full portal access on it. It means the walk terminated without
+/// applications/portals.md rest full portal access on it. It means the walk terminated without
 /// meeting any registered stage-2 pid AND every registered instance was
 /// accounted for at query time — so "descends from none of them" is a
 /// statement about a complete registry rather than an absence of evidence.
@@ -121,7 +121,7 @@ pub enum Identity {
         /// registered the same name in between. One walk answers about one
         /// instance, and the grant is part of that answer.
         ///
-        /// Empty is the ordinary case and the default: §D's sandboxed policy
+        /// Empty is the ordinary case and the default: applications/bus.md's sandboxed policy
         /// owns no name unless a permission file says otherwise.
         owned: Vec<String>,
     },
@@ -132,7 +132,7 @@ pub enum Identity {
 }
 
 impl Identity {
-    /// The `td.AppId` value §D adds to `GetConnectionCredentials`, when there
+    /// The `td.AppId` value applications/bus.md adds to `GetConnectionCredentials`, when there
     /// is one. Absent for everything else — an entry that is missing says "not
     /// known", which is the same rule the uid and pid entries already follow.
     pub fn app_id(&self) -> Option<&str> {
@@ -364,17 +364,20 @@ pub struct Instance {
     pub starttime: u64,
     /// Names this instance may activate on its own private listener.
     ///
-    /// Predeclared at phase one because §D puts them there, and stored unread
+    /// Predeclared at phase one because applications/bus.md puts them there, and stored unread
     /// until activation lands. Carrying them now rather than adding them later
     /// is what keeps the registration protocol from needing a breaking change
     /// the moment it acquires its first real consumer: `td.Jail1` is versioned
     /// for that eventuality, and spending the version on a field the design
     /// already specifies would be spending it badly.
-    #[allow(dead_code, reason = "read by activation; predeclared here per §D")]
+    #[allow(
+        dead_code,
+        reason = "read by activation; predeclared here per applications/bus.md"
+    )]
     pub services: Vec<String>,
     /// Well-known names this instance may take on the session bus.
     ///
-    /// §D's `[Session Bus Policy]` `own` entries, which are the only widening
+    /// applications/bus.md's `[Session Bus Policy]` `own` entries, which are the only widening
     /// of a default policy that owns no name. Unlike `services` this one is
     /// READ: `policy::may_own` consults the copy that reached the identity.
     ///
@@ -402,7 +405,7 @@ pub struct Registration {
     pub app_id: String,
     /// Names this instance may activate on its own private listener.
     pub services: Vec<String>,
-    /// Names it may take on the session bus — §D's `own` entries.
+    /// Names it may take on the session bus — applications/bus.md's `own` entries.
     pub owned: Vec<String>,
 }
 
@@ -490,7 +493,7 @@ struct Pending {
 /// one-shot token,
 /// and stage 1 completes with the pid `Command::spawn` returned. A connection
 /// arriving between the two phases resolves against a registry that does not
-/// yet contain the instance — it fails closed, as §D requires, rather than
+/// yet contain the instance — it fails closed, as applications/bus.md requires, rather than
 /// being queued.
 pub struct Instances {
     inner: Mutex<State>,
@@ -524,7 +527,7 @@ pub const MAX_SERVICES: usize = 32;
 /// bounds `may_own`, which scans the list on each `RequestName`.
 ///
 /// It is a ceiling rather than a budget. Thirty-two exact well-known names is
-/// already far more than any application in §B declares.
+/// already far more than any application in applications/packages.md declares.
 ///
 /// `td_engine::permissions::MAX_OWNED_BUS_NAMES` is the same number, stated
 /// again because that crate is not linked here, and charged by `td-jail`'s
@@ -595,7 +598,7 @@ impl Instances {
     /// CONSUMING somebody else's in-flight registration. The real stage 1's
     /// `Complete` then fails — and by then stage 2 has already been spawned,
     /// because its pid is what `Complete` was going to carry. A live jail with
-    /// no registration on record is exactly the `Unconfined` answer §E exists
+    /// no registration on record is exactly the `Unconfined` answer applications/portals.md exists
     /// to prevent. See `fresh_token`.
     pub fn open(
         &self,
@@ -706,19 +709,19 @@ impl Instances {
     /// The process and not the CONNECTION, which a draft claimed and a review
     /// caught. One connection would be the stronger rule and it would break
     /// the only launcher there is: td-jail closes every descriptor above
-    /// stderr between `unshare` and the spawn (§A step 0), so the connection
-    /// stage 0 registered on is gone by the time stage 1 has a pid to report.
-    /// Stage 1 reconnects, and it is the same PROCESS throughout because
-    /// `unshare(CLONE_NEWPID)` does not move the caller.
+    /// stderr between `unshare` and the spawn (stage 1, applications/jail.md#mount-plan), so the
+    /// connection stage 0 registered on is gone by the time stage 1 has a pid to report. Stage 1
+    /// reconnects, and it is the same PROCESS throughout because `unshare(CLONE_NEWPID)` does not
+    /// move the caller.
     ///
     /// Together they say a registrant may label its own child and nothing
-    /// else. That is not authenticity — §D's v1 exposure stands, and a rogue
+    /// else. That is not authenticity — applications/bus.md's v1 exposure stands, and a rogue
     /// can still call its own child `org.mozilla.firefox` — but it is the
     /// difference between mislabelling a process you already own and
     /// relabelling somebody else's.
     ///
     /// This is a requirement on td-jail rather than an observation about it,
-    /// and §D records it as one: a launcher that registered on behalf of a
+    /// and applications/bus.md records it as one: a launcher that registered on behalf of a
     /// sibling rather than a descendant would be refused here.
     pub fn complete(
         &self,
@@ -812,7 +815,7 @@ impl Instances {
         // it currently is, so if the child it meant had been reaped and its
         // number reused, the reusing process would have to be another of the
         // registrant's own children to pass. The worst available is
-        // mislabelling a process it already owns, which is §D's v1 exposure,
+        // mislabelling a process it already owns, which is applications/bus.md's v1 exposure,
         // rather than reaching one it does not.
         if stat.ppid != completer.pid {
             return Err(format!(
@@ -904,7 +907,7 @@ impl Instances {
     /// below cannot tell "this instance ended" from "this instance's pid may
     /// have been reused underneath the walk I just did", so it refuses, and a
     /// registry nobody prunes turns every ordinary application exit into a
-    /// permanent denial for everybody. Reaping is safe for the reason §E gives
+    /// permanent denial for everybody. Reaping is safe for the reason applications/portals.md gives
     /// for the whole design: stage 2 is PID 1 of the instance's pid namespace,
     /// so killing it kills the namespace, and a dead instance has no live
     /// descendants left to misattribute.
@@ -912,7 +915,7 @@ impl Instances {
     /// THIRD, the walk, outside the lock.
     ///
     /// FOURTH, a registration IN FLIGHT makes `Unconfined` unsayable, which is
-    /// §E's own list of `Unknown` cases and not a conservative extra. Between
+    /// applications/portals.md's own list of `Unknown` cases and not a conservative extra. Between
     /// phase one and phase two an instance has no pid on record, so a peer
     /// descending from it walks straight past and off the top — and answering
     /// `Unconfined` there would hand full portal access to the one process
@@ -1071,7 +1074,7 @@ fn sweep_pending(state: &mut State, now: Instant) {
     let expired = before.saturating_sub(state.pending.len());
     if expired > 0 {
         // Loudly, because the consequence is a launch that fails much later
-        // and somewhere else: `Complete` will find no token, and §D requires
+        // and somewhere else: `Complete` will find no token, and applications/bus.md requires
         // stage 1 to refuse to proceed without one. A silent expiry would make
         // that refusal look like a bug in the jail.
         eprintln!(
@@ -1309,7 +1312,7 @@ fn standing_of(procfs: &dyn Procfs, instance: &Instance) -> Standing {
 ///
 /// `Instances::resolve` reaps these before it calls the walk, so in production
 /// this reports only an instance that died between that reap and this check —
-/// which is exactly the race §E names, and which denies rather than reaps
+/// which is exactly the race applications/portals.md names, and which denies rather than reaps
 /// because a process that vanished mid-answer has not been shown to be absent
 /// from the lineage just walked.
 fn unaccounted_instance(procfs: &dyn Procfs, live: &[Instance]) -> Option<String> {
@@ -1641,7 +1644,7 @@ mod tests {
         );
     }
 
-    /// The finding §D was written against: the substitution the ENDPOINT check
+    /// The finding applications/bus.md was written against: the substitution the ENDPOINT check
     /// cannot see, caught while the walk is still in the middle of it.
     ///
     /// The walk starts at 300, whose parent is 200. After it has read 300 and

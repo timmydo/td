@@ -1,4 +1,4 @@
-//! Linux x86-64 descriptor-bound file syscalls (UNSAFE.md §14).
+//! Linux x86-64 descriptor-bound file syscalls (UNSAFE.md, td-editor).
 
 use std::fs::File;
 use std::io;

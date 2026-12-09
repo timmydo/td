@@ -3,7 +3,7 @@
 //! `Framebuffer` was the only answer, and three of its properties had become
 //! the renderer's: one implicit output, a `write(2)`-able device, and a
 //! `paint` that returned when the pixels were on glass. None survives KMS
-//! (`APPLICATIONS.md` §M), and the third is the expensive one to discover
+//! (applications/hardware-rendering.md), and the third is the expensive one to discover
 //! late — a caller that reads "paint returned" as "the frame is visible" is
 //! correct against fbdev and wrong against a page flip, and nothing in the
 //! type would have said so.
@@ -201,7 +201,7 @@ impl OutputTransform {
     }
 }
 
-/// One output, named — `APPLICATIONS.md` §M's sixth row.
+/// One output, named — applications/hardware-rendering.md's output-identity row.
 ///
 /// `dimensions` is the SCANOUT size in device pixels, which is what a backend
 /// allocates and what `wl_output.mode` carries. `logical_dimensions` is what
@@ -391,8 +391,8 @@ pub trait OutputBackend {
     ///
     /// Not defaulted. A backend that reported `Normal` at scale 1 by
     /// inheriting a default would be claiming something about its connector
-    /// that it never checked, which is the answer §M's sixth row exists to
-    /// stop being implicit.
+    /// that it never checked, which is the answer applications/hardware-rendering.md's
+    /// output-identity row exists to stop being implicit.
     fn output(&self) -> Output;
 
     /// The output's size in pixels — what this backend scans out, and what a
@@ -406,11 +406,10 @@ pub trait OutputBackend {
         self.output().dimensions
     }
 
-    /// The formats this backend can scan out. §M's rule is that nothing here
-    /// may be advertised to a CLIENT until a linear CPU composition fallback
-    /// exists; what a backend can put on glass and what td is willing to
-    /// accept from a client are separate questions, and this answers the
-    /// first one only.
+    /// The formats this backend can scan out. applications/hardware-rendering.md's rule is that
+    /// nothing here may be advertised to a CLIENT until a linear CPU composition fallback exists;
+    /// what a backend can put on glass and what td is willing to accept from a client are separate
+    /// questions, and this answers the first one only.
     fn supported_formats(&self) -> &[Fourcc];
 
     /// The row pitch the next `begin_frame` target will carry, at least

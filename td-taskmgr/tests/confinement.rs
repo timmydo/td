@@ -104,7 +104,7 @@ fn process_signal_surface_is_fixed_and_private() {
     let hash = raw.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
     });
-    assert_eq!(hash, 0x99692c0034621d25);
+    assert_eq!(hash, 0xdef03f5e2d1df046);
     assert_eq!(raw.matches("#[allow(unsafe_code)]").count(), 1);
     assert_eq!(raw.matches("unsafe {").count(), 1);
     assert_eq!(raw.matches("std::arch::asm!").count(), 1);

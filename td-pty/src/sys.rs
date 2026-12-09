@@ -1,5 +1,5 @@
 //! Linux x86-64 PTY device, session and foreground-relay syscalls;
-//! UNSAFE.md section 29. One function-scoped syscall instruction carries
+//! UNSAFE.md, td-pty. One function-scoped syscall instruction carries
 //! `ioctl` pinned to five PTY and two termios requests, `setsid` for a PTY
 //! child, and `rt_sigprocmask`/`rt_sigtimedwait` over one compiled signal
 //! set for the foreground relay; one function-scoped adoption site owns

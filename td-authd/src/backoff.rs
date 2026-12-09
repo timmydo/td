@@ -63,9 +63,9 @@ impl std::fmt::Display for Refused {
 /// An intake with a row, in the file's order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Row {
-    /// The hostname intake, from L4.
+    /// The hostname intake.
     Hostname,
-    /// The update queue, from L5.
+    /// The update queue.
     Update,
 }
 

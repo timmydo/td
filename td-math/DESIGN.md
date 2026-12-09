@@ -2,7 +2,7 @@
 
 td-math provides scalar arithmetic over core. It has no dependencies or heap allocation.
 On x86_64 targets with SSE2, two function-scoped allowances call scalar
-register intrinsics for square root (UNSAFE.md §31). Other targets use
+register intrinsics for square root (`unsafe/td-math.md`). Other targets use
 the portable integer square root. Both assume the standard Rust floating-
 point environment.
 

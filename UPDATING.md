@@ -12,7 +12,7 @@ project. Security releases go first and land on their own.
 Before a refresh that reaches the boot path, learn whether main is green:
 `git fetch origin`, then `td-builder main-integration status`, which reads the
 last fetched head. Without a pass, get a verdict first with `td-builder
-main-integration run --once` (`DEVELOPMENT.md`) and read any red, or nothing
+main-integration run --once` (`INTEGRATION.md`) and read any red, or nothing
 will separate a bump's red from one already there.
 
 # What td pins
@@ -32,9 +32,10 @@ re-resolved build root, and their upstream release series is Debian
 stable's. Moving to a newer upstream series means moving the root to a newer
 Debian release, which is its own decision (below).
 
-Flathub applications and Claude Code float by design (`APPLICATIONS.md`
-§W.9): td-app fetches their newest signed release, so there is nothing to
-bump. What is reviewed there is the declaration and the signing key.
+Flathub applications and Claude Code float by design
+(`applications/updates.md#flathub-applications`): td-app fetches their
+newest signed release, so there is nothing to bump. What is reviewed
+there is the declaration and the signing key.
 
 # Finding what is behind
 
@@ -171,7 +172,7 @@ and its licences, Noto's eight faces and their licence), per commit.
    write the table aside).
 
    A new kernel series also needs its syscall table read before its pin can
-   land. `APPLICATIONS.md`, "The seccomp filter", says what that review
+   land. `applications/jail.md#the-seccomp-filter` says what that review
    decides; a catalog test (`td-jail-seccomp-probe.rs`) reds until a reviewer
    states the new series there.
 
@@ -186,7 +187,7 @@ and its licences, Noto's eight faces and their licence), per commit.
    reviewed.
 
    A source pin re-keys every recipe check. A change to the boot path (the
-   kernel, `system-x86-64`, the boot crates `DEVELOPMENT.md` names) also
+   kernel, `system-x86-64`, the boot crates `INTEGRATION.md` names) also
    deserves the integration tier before pushing:
    `td-builder check integration`. A new kernel series can change the order
    output reaches the console as well as what it prints, and the oracles read
@@ -234,7 +235,7 @@ new release's MSRV against the pinned Rust toolchain.
 ## Rust toolchain
 
 A new toolchain can change which syscalls `mail`, `news` and `web` reach: derive
-their lists again (`APPLICATIONS.md`, "Per-application allowlists").
+their lists again (`applications/jail.md#per-application-allowlists`).
 
 The five `rust-*-dist` pins move together, to one dated directory of
 `static.rust-lang.org/dist`, with hashes from that date's
@@ -322,7 +323,7 @@ lives apart from the pins.
 # Debian build root
 
 A new glibc can change which syscalls `mail`, `news` and `web` reach: derive their
-lists again (`APPLICATIONS.md`, "Per-application allowlists").
+lists again (`applications/jail.md#per-application-allowlists`).
 
 The lock's header comment is the authoritative procedure. In short:
 
@@ -393,7 +394,7 @@ a line another program split.
 
 To tell whose it is, run the failing oracle three times on the new pin and
 three on the old, on the same base and on the same host, the old pin in a
-worktree of its own. `DEVELOPMENT.md` lists the oracles and what a host needs
+worktree of its own. `INTEGRATION.md` lists the oracles and what a host needs
 to run them.
 
 ```text

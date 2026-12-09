@@ -1,7 +1,7 @@
 //! The guest legs of `qemu-install-encrypted` (td-install/ENCRYPTION.md
-//! increments 5 and 7): the service, started without a storage operand,
-//! reviews device-bound storage with the TPM and keyboard console its
-//! probes find, and is driven as both of its peers through the
+//! "Device-bound formatting" and "Activation"): the service, started
+//! without a storage operand, reviews device-bound storage with the TPM
+//! and keyboard console its probes find, and is driven as both of its peers through the
 //! recovery-key phase, and the installed volume then opened with the key
 //! it sent; without either probe it reviews unencrypted. The key's digits
 //! stay in this process and the service: no record, argv or environment

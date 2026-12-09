@@ -1,13 +1,12 @@
 //! Playback-device discovery: `/proc/asound/pcm`, and each card's id beside it.
 //!
-//! §K.4 names the wrong file and says exactly why it is wrong. `/proc/asound/
-//! cards` lists CARDS — one entry per adapter, with no playback device or
-//! subdevice number — while the node this daemon must open is
-//! `/dev/snd/pcmC<card>D<device>p`, whose `<device>` appears only in `pcm`. A
-//! card with no playback PCM at all (an HDMI-capture-only adapter, a card whose
-//! only stream is capture) is indistinguishable from a usable one in `cards`, so
-//! a daemon that guessed `D0p` would open the wrong node or fail on a real
-//! machine while passing every test on a single-device fixture.
+//! applications/audio.md#reaching-the-hardware names the wrong file and says exactly why it is
+//! wrong. `/proc/asound/ cards` lists CARDS — one entry per adapter, with no playback device or
+//! subdevice number — while the node this daemon must open is `/dev/snd/pcmC<card>D<device>p`,
+//! whose `<device>` appears only in `pcm`. A card with no playback PCM at all (an HDMI-capture-only
+//! adapter, a card whose only stream is capture) is indistinguishable from a usable one in `cards`,
+//! so a daemon that guessed `D0p` would open the wrong node or fail on a real machine while passing
+//! every test on a single-device fixture.
 //!
 //! Both are ordinary file reads, so this costs no syscall surface. The format is
 //! stable and line-oriented, written by `snd_pcm_proc_read` as
@@ -46,9 +45,10 @@ pub struct Playback {
     /// How many playback substreams the device has. At least one, or this is
     /// not a `Playback`.
     pub subdevices: u32,
-    /// How many capture substreams it has, if any. Recorded but unused: §K.5
-    /// ships no microphone in v1, and this is what makes "the hardware has one
-    /// and td declines to open it" a visible fact rather than an absence.
+    /// How many capture substreams it has, if any. Recorded but unused:
+    /// applications/audio.md#the-daemon-and-its-account ships no microphone in v1, and this is what
+    /// makes "the hardware has one and td declines to open it" a visible fact rather than an
+    /// absence.
     pub capture_subdevices: u32,
 }
 
@@ -507,8 +507,8 @@ mod tests {
 
     /// Captured verbatim from a real multi-card x86-64 machine: an HD-audio
     /// controller whose only PCMs are two HDMI outputs, plus a codec card with
-    /// an analog duplex device, a digital output, and — the case §K.4 is about —
-    /// a THIRD device that is capture-only.
+    /// an analog duplex device, a digital output, and — the case
+    /// applications/audio.md#reaching-the-hardware is about — a THIRD device that is capture-only.
     const REAL: &str = "\
 00-03: HDMI 0 : HDMI 0 : playback 1
 00-07: HDMI 1 : HDMI 1 : playback 1
@@ -517,7 +517,8 @@ mod tests {
 01-02: ALC1220 Alt Analog : ALC1220 Alt Analog : capture 1
 ";
 
-    /// QEMU's `intel-hda` with `hda-duplex`, the §K.5 first target.
+    /// QEMU's `intel-hda` with `hda-duplex`, the applications/audio.md#the-daemon-and-its-account
+    /// first target.
     const QEMU_HDA: &str = "00-00: ALC262 Analog : ALC262 Analog : playback 1 : capture 1\n";
 
     /// `CONFIG_SND_ALOOP`, the in-guest test oracle: two devices, each with
@@ -757,8 +758,8 @@ mod tests {
         );
     }
 
-    /// The bug §K.4 exists to prevent: guessing `D0p` on this machine opens
-    /// nothing at all, because card 0's devices are 3 and 7.
+    /// The bug applications/audio.md#reaching-the-hardware exists to prevent: guessing `D0p` on
+    /// this machine opens nothing at all, because card 0's devices are 3 and 7.
     #[test]
     fn the_device_number_is_not_zero_on_a_real_card() {
         let devices = parse(&UNLIMITED, REAL).unwrap();
@@ -889,8 +890,8 @@ mod tests {
             .contains("lists no non-test playback device"));
     }
 
-    /// §K.4's rule, tested: an unparseable line is refused with the line in the
-    /// diagnostic. Each of these is a plausible corruption rather than noise.
+    /// applications/audio.md#reaching-the-hardware's rule, tested: an unparseable line is refused
+    /// with the line in the diagnostic. Each of these is a plausible corruption rather than noise.
     #[test]
     fn a_line_that_does_not_parse_is_refused_by_name() {
         for (bad, why) in [

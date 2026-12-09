@@ -1,4 +1,4 @@
-//! The raw half of the credential-descriptor transport (UNSAFE.md §12):
+//! The raw half of the credential-descriptor transport (UNSAFE.md, td-portal):
 //! one `syscall` instruction carrying `recvmsg`, `sendmsg` and `close`, and
 //! one adoption. The message headers, the ancillary parser and the retry
 //! loops are `scm.rs`, a safe child td-compositor's raw module mounts too.

@@ -4,7 +4,7 @@
 //!
 //! `Pty` opens `/dev/ptmx` without acquiring it, unlocks it, sizes it and
 //! hands out its slave by descriptor, through the four device `ioctl(2)`
-//! requests UNSAFE.md section 29 pins in the raw layer. `spawn` starts a caller-composed
+//! requests UNSAFE.md, td-pty pins in the raw layer. `spawn` starts a caller-composed
 //! command on the slave; one reader, one writer and one waiter thread then
 //! carry output, keyboard input and the child's exit, each reporting its
 //! own ending on a channel, since nothing may join a thread parked in a

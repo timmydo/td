@@ -1,12 +1,12 @@
 //! The daemon: a Unix socket, a set of client sessions, and one PCM.
 //!
-//! §K.5 fixes the shape. The socket is `/run/td-audio/native`, in a directory
-//! `td-seatd` creates and this daemon does not: "`td-seatd` **creates the
-//! directory only**; it cannot create a listening socket and exit, because a
-//! listening socket dies with the process that holds it unless it is passed on,
-//! and nothing here passes descriptors between units. The daemon binds its own
-//! socket." The directory is 0755 and the socket is 0666, and the gate is
-//! `SO_PEERCRED` rather than mode bits, "in code that can say why it refused".
+//! applications/audio.md#the-daemon-and-its-account fixes the shape. The socket is
+//! `/run/td-audio/native`, in a directory `td-seatd` creates and this daemon does not: "`td-seatd`
+//! **creates the directory only**; it cannot create a listening socket and exit, because a
+//! listening socket dies with the process that holds it unless it is passed on, and nothing here
+//! passes descriptors between units. The daemon binds its own socket." The directory is 0755 and
+//! the socket is 0666, and the gate is `SO_PEERCRED` rather than mode bits, "in code that can say
+//! why it refused".
 //!
 //! One audio thread. Audio arrives from clients, is summed, and is handed to
 //! the device; a second would buy nothing but a lock around the mixer. (A
@@ -29,15 +29,15 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// §K.5: "its socket lives at `/run/td-audio/native`".
+/// applications/audio.md#the-daemon-and-its-account: "its socket lives at `/run/td-audio/native`".
 pub const SOCKET_PATH: &str = "/run/td-audio/native";
 
-/// §K.5: "the socket is 0666", because the gate is `SO_PEERCRED` and not the
-/// mode. A 0600 socket would exclude the jailed app this exists to serve.
+/// applications/audio.md#the-daemon-and-its-account: "the socket is 0666", because the gate is
+/// `SO_PEERCRED` and not the mode. A 0600 socket would exclude the jailed app this exists to serve.
 pub const SOCKET_MODE: u32 = 0o666;
 
 /// The human seat user; deployment policy separately admits the audio service
-/// and the immutable assigned Firefox UID (APPLICATIONS.md §K.5).
+/// and the immutable assigned Firefox UID (applications/audio.md#the-daemon-and-its-account).
 pub const SEAT_UID: u32 = 1000;
 
 /// The most clients this daemon will hold at once.
@@ -162,10 +162,9 @@ pub struct Policy {
 impl Policy {
     /// The uid this daemon runs as, plus the seat user.
     ///
-    /// The daemon's own uid is included because §K.5's CLI personalities are
-    /// "ordinary Pulse *clients* of the daemon's own socket" — `td-audio
-    /// volume` connects the same way Firefox does, and it runs as the audio
-    /// user.
+    /// The daemon's own uid is included because applications/audio.md#the-daemon-and-its-account's
+    /// CLI personalities are "ordinary Pulse *clients* of the daemon's own socket" — `td-audio
+    /// volume` connects the same way Firefox does, and it runs as the audio user.
     pub fn for_uid(own: u32) -> Self {
         let mut allowed_uids = vec![own];
         if own != SEAT_UID {
@@ -250,8 +249,9 @@ impl Policy {
         (self.output_uid == Some(peer.uid)).then_some(Role::Output)
     }
 
-    /// Why a peer was refused, in words a log line can carry. §K.5 asks for a
-    /// decision "in code that can say why it refused".
+    /// Why a peer was refused, in words a log line can carry.
+    /// applications/audio.md#the-daemon-and-its-account asks for a decision "in code that can say
+    /// why it refused".
     fn refusal<'a>(&'a self, peer: &'a sys::Peer, browser: Option<u32>) -> impl fmt::Display + 'a {
         let fixed = &self.allowed_uids;
         let extra = [
@@ -299,10 +299,10 @@ const MAX_FRAMES_PER_CLIENT_PASS: usize = 32;
 const MAX_FRAMES_PER_PASS: usize = 256;
 
 /// The applications a connection can be a player for, each with a level of
-/// its own that the daemon keeps (§K.5) so it outlives the application's
-/// streams and connections. `Policy::role` makes only the browser's account
-/// a player, so this is the browser alone; a later player application is a
-/// row here, which keeps the table fixed and allocation-free.
+/// its own that the daemon keeps (applications/audio.md#the-daemon-and-its-account) so it outlives
+/// the application's streams and connections. `Policy::role` makes only the browser's account a
+/// player, so this is the browser alone; a later player application is a row here, which keeps the
+/// table fixed and allocation-free.
 const PLAYER_APPLICATIONS: &[&str] = &[BROWSER];
 
 /// Unity and unmuted: an application the human has not turned down.
@@ -435,11 +435,12 @@ pub enum Stopped {
 /// Opens an output's device, in the fixed shape, for a switch.
 pub type Open<S> = fn(&crate::device::Playback) -> io::Result<S>;
 
-/// Writes the microphone mute to card `card`'s capture switches (§K.4, "The
-/// microphone mute").
+/// Writes the microphone mute to card `card`'s capture switches
+/// (applications/audio.md#reaching-the-hardware, "The microphone mute").
 pub type InputSwitch = fn(u32, bool) -> io::Result<()>;
 
-/// How often a running daemon reads its outputs again (§K.4, "Hotplug").
+/// How often a running daemon reads its outputs again (applications/audio.md#reaching-the-hardware,
+/// "Hotplug").
 const RESCAN_PERIOD: Duration = Duration::from_secs(1);
 
 /// The longest the microphone mute waits before telling a card that would
@@ -507,7 +508,8 @@ pub struct Server<S: AudioSink> {
     hardware_muted: Option<bool>,
     /// When telling it last failed, while it still has not followed.
     hardware_failed: Option<Instant>,
-    /// When the playing device's ports were last read (§K.4, "Ports").
+    /// When the playing device's ports were last read (applications/audio.md#reaching-the-hardware,
+    /// "Ports").
     ports_read: Option<Instant>,
     /// Writes the microphone mute to one card's capture switches; `None`
     /// for a daemon with none to write.
@@ -630,7 +632,7 @@ impl<S: AudioSink> Server<S> {
 
     /// Read the outputs again from `pcm` about once a second, as discovery
     /// first read them with `wanted`, adding the outputs that appear and
-    /// dropping those that go (§K.4, "Hotplug").
+    /// dropping those that go (applications/audio.md#reaching-the-hardware, "Hotplug").
     pub fn rescanning(mut self, pcm: PathBuf, wanted: Option<(u32, u32)>) -> Self {
         self.rescan = Some(Rescanning {
             pcm,
@@ -686,8 +688,8 @@ impl<S: AudioSink> Server<S> {
     }
 
     /// The uids this daemon will admit, for the banner it prints on startup.
-    /// §K.5 wants the decision visible, and a daemon that announces who it
-    /// serves is one whose refusals can be read against something.
+    /// applications/audio.md#the-daemon-and-its-account wants the decision visible, and a daemon
+    /// that announces who it serves is one whose refusals can be read against something.
     pub fn policy_uids(&self) -> Vec<u32> {
         self.policy.permitted()
     }
@@ -753,11 +755,11 @@ impl<S: AudioSink> Server<S> {
     }
 
     /// Tell the playing device's own output stage the active output's mute
-    /// when it has not been told it yet (§K.4, "The card's mixer"). A stage
-    /// that will not follow does not stop the audio: it is tried again once
-    /// a rescan period has passed, as a card whose control node td-seatd is
-    /// still handing over will follow a moment later, and its failing is
-    /// said on stderr, as the rescan's own trouble is, once until it follows.
+    /// when it has not been told it yet (applications/audio.md#reaching-the-hardware, "The card's
+    /// mixer"). A stage that will not follow does not stop the audio: it is tried again once a
+    /// rescan period has passed, as a card whose control node td-seatd is still handing over will
+    /// follow a moment later, and its failing is said on stderr, as the rescan's own trouble is,
+    /// once until it follows.
     fn follow_hardware(&mut self) {
         let muted = self.mixer.master_muted();
         if self.hardware_muted == Some(muted) {
@@ -788,9 +790,9 @@ impl<S: AudioSink> Server<S> {
         }
     }
 
-    /// Read the playing device's ports once a rescan period (§K.4,
-    /// "Ports"), and when they changed, record them on its output and say
-    /// so as a sink change to whoever hears one: a headphone plugged in or
+    /// Read the playing device's ports once a rescan period
+    /// (applications/audio.md#reaching-the-hardware, "Ports"), and when they changed, record them
+    /// on its output and say so as a sink change to whoever hears one: a headphone plugged in or
     /// pulled out reaches the panel and the CLI's `status`.
     fn follow_ports(&mut self) {
         if self
@@ -815,12 +817,11 @@ impl<S: AudioSink> Server<S> {
     }
 
     /// Tell each offered card that has a capture device the microphone mute
-    /// when they have not been told it yet (§K.4, "The microphone mute"),
-    /// once per card. A card that will not take it, a control node left
-    /// root's say, is tried again, every card, after a rescan period that
-    /// doubles with each failure up to `INPUT_RETRY_MAX`, or at once when
-    /// the mute asked for changes; the failing is said once, naming the
-    /// card, until they all follow.
+    /// when they have not been told it yet (applications/audio.md#reaching-the-hardware, "The
+    /// microphone mute"), once per card. A card that will not take it, a control node left root's
+    /// say, is tried again, every card, after a rescan period that doubles with each failure up to
+    /// `INPUT_RETRY_MAX`, or at once when the mute asked for changes; the failing is said once,
+    /// naming the card, until they all follow.
     fn follow_input(&mut self) {
         let Some(input) = self.input else {
             return;
@@ -1012,8 +1013,8 @@ impl<S: AudioSink> Server<S> {
     fn admit(&mut self, stream: UnixStream, peer: sys::Peer, replaced_idle: &mut bool) {
         let browser = self.policy.browser();
         let Some(role) = self.policy.role_with_browser(&peer, browser) else {
-            // §K.5 asks for the decision to be "in code that can say why it
-            // refused", so it says so.
+            // applications/audio.md#the-daemon-and-its-account asks for the decision to be "in code
+            // that can say why it refused", so it says so.
             diagnostic(
                 &self.admission,
                 &mut self.diagnostics,
@@ -1450,8 +1451,8 @@ impl<S: AudioSink> Server<S> {
                         frames_left = frames_left.saturating_sub(per_client);
                         // A protocol error is not survivable: the stream is out
                         // of frame and every later byte would be read at the
-                        // wrong offset. §K.3's schemas exist to detect exactly
-                        // this, and detecting it means hanging up.
+                        // wrong offset. applications/audio.md#the-wire-protocol's schemas exist to
+                        // detect exactly this, and detecting it means hanging up.
                         report_disconnect(
                             &self.admission,
                             &mut self.diagnostics,
@@ -1602,7 +1603,8 @@ impl<S: AudioSink> Server<S> {
 
     /// The active output is gone: play on the first other output that opens,
     /// in preference order. `false` when none does, which ends the daemon as
-    /// losing its one device always has (§K.5: no silent fake sink).
+    /// losing its one device always has (applications/audio.md#the-daemon-and-its-account: no
+    /// silent fake sink).
     ///
     /// Outputs that open and are then lost before taking a frame would be
     /// switched between forever, and the supervisor never told; so once
@@ -1865,8 +1867,8 @@ impl<S: AudioSink> Server<S> {
         match self.sink.wait(0)? {
             crate::sink::Wait::Gone => return Ok(true),
             crate::sink::Wait::Underrun => {
-                // §K.4's recovery: re-prepare and re-prime. The mixer rebases
-                // its output axis, so the clients' positions stay consistent
+                // applications/audio.md#reaching-the-hardware's recovery: re-prepare and re-prime.
+                // The mixer rebases its output axis, so the clients' positions stay consistent
                 // across the gap rather than jumping by the lost frames.
                 self.mixer.recover(&mut self.sink)?;
                 // Deliberately NOT started here. `PREPARE` left the ring empty
@@ -2029,10 +2031,9 @@ impl<S: AudioSink> Server<S> {
 
     /// Unbind. Called on the way out so a restart does not meet its own socket.
     ///
-    /// The device is drained rather than dropped: §K.4's `DRAIN` exists for
-    /// exactly this, and stopping with audio in the ring truncates whatever was
-    /// playing. The bound inside `drain_all` is what keeps a wedged card from
-    /// hanging shutdown.
+    /// The device is drained rather than dropped: applications/audio.md#reaching-the-hardware's
+    /// `DRAIN` exists for exactly this, and stopping with audio in the ring truncates whatever was
+    /// playing. The bound inside `drain_all` is what keeps a wedged card from hanging shutdown.
     pub fn shutdown(&mut self) {
         let _ = self.mixer.drain_all(&mut self.sink, 64);
         let _ = self.sink.drain();
@@ -2093,8 +2094,8 @@ fn remove_stale_socket(path: &Path) -> io::Result<()> {
     std::fs::remove_file(path)
 }
 
-/// One line about a client that was hung up on. §K.5 wants the refusal to be
-/// able to say why.
+/// One line about a client that was hung up on. applications/audio.md#the-daemon-and-its-account
+/// wants the refusal to be able to say why.
 fn diagnostic(
     admission: &impl crate::allocation::Reservations,
     diagnostics: &mut Vec<String>,
@@ -2441,13 +2442,17 @@ pub(crate) mod tests {
         None
     }
 
-    /// The socket is 0666 and the daemon does not create its directory. §K.5
-    /// specifies both, and a 0600 socket would exclude the jailed app.
+    /// The socket is 0666 and the daemon does not create its directory.
+    /// applications/audio.md#the-daemon-and-its-account specifies both, and a 0600 socket would
+    /// exclude the jailed app.
     #[test]
     fn the_socket_is_world_writable_because_the_gate_is_peercred() {
         let (mut server, path) = server("mode");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, SOCKET_MODE, "§K.5 pins the socket at 0666");
+        assert_eq!(
+            mode, SOCKET_MODE,
+            "applications/audio.md#the-daemon-and-its-account pins the socket at 0666"
+        );
         assert_eq!(server.socket_path(), path.as_path());
         server.shutdown();
         assert!(!path.exists(), "the socket is removed on the way out");
@@ -2877,8 +2882,9 @@ pub(crate) mod tests {
         })
     }
 
-    /// TWO clients each play a stream. This is rung 26's acceptance criterion
-    /// and §K.5's "mix from the start — browser plus notification".
+    /// TWO clients each play a stream. This is
+    /// applications/audio.md#the-daemon-and-its-account's "mix from the start —
+    /// browser plus notification".
     ///
     /// It did not work. Every session numbers its Pulse channels from zero, and
     /// that number was handed straight to the shared mixer as its key, so the

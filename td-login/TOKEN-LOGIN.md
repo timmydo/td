@@ -10,36 +10,38 @@ consent descriptions, the CTAP login primitives, td-secret's private
 the paired requests `1a` to `1c` with its cutover and reboot guard
 (`td-authd/DESIGN.md`, amendments 1 to 7), firstboot's login directory,
 SSH renders and cutover record, td-login's console refusal
-(`THREAT-MODEL.md` §3), the tier marker on every deployment built from
-increment 4's C10b ("Deployments"), `sshd`'s `stop=leaf`, and the
-compositor's `K` screen, disclosures, PIN field and lock surface. Since
-A5, production admits a first enrollment, an addition and a removal:
-the session owner selects each on the attention screen's `K`, and the
-first enrollment ends automatic console login and the
-unlocked start for that account until its last key is removed. A
+(`td-login/THREAT-MODEL.md#authentication-policy`), the tier marker on
+every deployment built from increment 4's C10b ("Deployments"), `sshd`'s
+`stop=leaf`, and the compositor's `K` screen, disclosures, PIN field and
+lock surface. Since A5, production admits a first enrollment, an
+addition and a removal: the session owner selects each on the attention
+screen's `K`, and the first enrollment ends automatic console login and
+the unlocked start for that account until its last key is removed. A
 machine with neither a record nor an invalid directory, as every stock
-machine is until its owner enrolls, behaves as `THREAT-MODEL.md` §3
-states: it logs in automatically and never locks, and it sees only
-increment 3's exclusion of a security key's own keyboard and increment
-4's live exceptions (`Super+l` consumed, attention `L`, `D`'s text;
-"Increments"). `qemu-login-system` shows the tier end to end on the
-full system image in QEMU over UHID virtual keys ("Evidence"); QEMU
-proves no USB controller, YubiKey, lid switch or hardware suspend.
-The tier's acceptance evidence is the hardware record on a ThinkPad
-T430s ("Evidence"), which follows this increment: no document, UI or
-release note may describe the tier as usable before that record exists.
-Other documents point here rather than restate it.
+machine is until its owner enrolls, behaves as
+`td-login/THREAT-MODEL.md#authentication-policy` states: it logs in
+automatically and never locks, and it sees only increment 3's exclusion
+of a security key's own keyboard and increment 4's live exceptions
+(`Super+l` consumed, attention `L`, `D`'s text; "Increments").
+`qemu-login-system` shows the tier end to end on the full system image
+in QEMU over UHID virtual keys ("Evidence"); QEMU proves no USB
+controller, YubiKey, lid switch or hardware suspend. The tier's
+acceptance evidence is the hardware record on a ThinkPad T430s
+("Evidence"), which follows this increment: no document, UI or release
+note may describe the tier as usable before that record exists. Other
+documents point here rather than restate it.
 
-**Enrollment requires §L.1 elevation.** Enrolling a key disables automatic physical
-login, and there is no `su` and root has no login at all,
-so an enrolled machine would otherwise have no administrative path. The
-activation increment therefore landed only after the `APPLICATIONS.md`
-§L.1 consent-only elevation workstream, whose "Elevation increments" L1
-to L7, all landed, made `deploy-rollback`, `set-hostname` and
-`deploy-publish` consent operations and then deleted `su` and
-locked root ("Retiring the escape hatch"). Enrollment does not exist on
-any build without that elevation. Root login is never re-enabled as an
-administrative path.
+**Enrollment requires elevation**
+(`applications/privilege-separation.md#elevation`). Enrolling a key
+disables automatic physical login, and there is no `su` and root has no
+login at all, so an enrolled machine would otherwise have no
+administrative path. Consent-only elevation is that path:
+`deploy-rollback`, `set-hostname` and `deploy-publish` are consent
+operations (`applications/privilege-separation.md#the-v1-operations`),
+while root stays locked
+(`applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch`).
+Enrollment does not exist on any build without that elevation. Root
+login is never re-enabled as an administrative path.
 
 ## The tier
 
@@ -82,7 +84,8 @@ It does **not** protect:
   locked machine, and malicious input devices (`td-compositor/DESIGN.md`,
   "Physical secure attention").
 - Software in an unlocked session, and a person at an unlocked session who
-  arrived before the lock (`APPLICATIONS.md` §L.1 scope). Idle-timeout
+  arrived before the lock
+  (`applications/privilege-separation.md#elevation` scope). Idle-timeout
   locking is a follow-up.
 - Root, which can remove or rewrite the record, and anyone holding an
   enrolled key together with its PIN.
@@ -118,12 +121,13 @@ text; `td-secret/DESIGN.md`, "Login-key worker", gives the frames.
 record. It is the credential-switch program, single-threaded with three
 confined syscalls; a device protocol would widen that surface for nothing.
 It only refuses interactive logins when a record may exist
-(`THREAT-MODEL.md` §3).
+(`td-login/THREAT-MODEL.md#authentication-policy`).
 
 **td-compositor** (UID 993) owns the lock surface, every presentation and
-the PIN field. As for §W.4 operations, root cannot observe its framebuffer
-and trusts the paired peer's receipts. Its amendments are in
-`td-compositor/DESIGN.md`, "Session lock and login-key entry".
+the PIN field. As for `applications/updates.md#the-credential-manager`
+operations, root cannot observe its framebuffer and trusts the paired
+peer's receipts. Its amendments are in `td-compositor/DESIGN.md`,
+"Session lock and login-key entry".
 
 There is no public intake. No application, human-UID process, control
 socket, automation session or VM bridge can start a login-key operation or
@@ -310,8 +314,9 @@ are separated from notebook and application-store credentials by
 credential, challenge domain and salt. Creation uses fixed login display
 labels and requests no credProtect. Admission also refuses a key whose
 getInfo options carry `alwaysUv` with the value true; one reporting
-false is admitted. Since `td-install/ENCRYPTION.md` increment 8b,
-admission also requires getInfo's versions to include `FIDO_2_1`, since
+false is admitted. Admission also requires getInfo's versions to
+include `FIDO_2_1` (`td-install/ENCRYPTION.md`, "FIDO2 protectors"),
+since
 CTAP 2.0's hmac-secret returns the same output with or without the PIN,
 so a stolen key would unlock without it; and the probe step adds one
 assertion with presence and no PIN, which must return a verified,
@@ -416,9 +421,8 @@ independent `td-fido/tests/login_ctap_vectors.py`:
   or lists none; one whose `alwaysUv` is true; one that cannot hold a PIN,
   whose getInfo omits options or the `clientPin` option; and one with no
   PIN set (`clientPin` false), which another tool can set. Then, untyped,
-  one whose versions lack `FIDO_2_1`, so every key refused before 8b
-  meets the same refusal. Every other getInfo refusal is the notebook's
-  and untyped.
+  one whose versions lack `FIDO_2_1`. Every other getInfo refusal is the
+  notebook's and untyped.
 - The no-PIN probe sends getKeyAgreement, then getAssertion `{1:
   "td.invalid", 2: hash, 3: [{"id", "type": "public-key"}], 4:
   {"hmac-secret": {1: keyAgreement, 2: saltEnc, 3: saltAuth[, 4:
@@ -744,7 +748,7 @@ first generation, which `td-install/ENCRYPTION.md`, "Verified account
 handoff", owns.
 
 The serial greeter's console login, and every other interactive td-login
-path, is refused as `THREAT-MODEL.md` §3 specifies.
+path, is refused as `td-login/THREAT-MODEL.md#authentication-policy` specifies.
 
 ## SSH
 
@@ -780,9 +784,10 @@ generates both on every boot (`build_bootsuccess` in
 `recipes/src/recipes/system-x86-64.rs`), and the policy's `Match` block
 names that file and the owner’s `.ssh/authorized_keys`
 (`td-firstboot/src/ssh_policy.rs`). Root has no SSH
-login in either form: both carry `PermitRootLogin no` (`APPLICATIONS.md`
-§L.1, L7), and root's password field is `!`. This is that rule's one
-statement; other documents point here.
+login in either form: both carry `PermitRootLogin no`
+(`applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch`),
+and root's password field is `!`. This is that rule's one statement;
+other documents point here.
 
 A server image (`server-x86-64`, td-svc/DESIGN.md §10, "Profiles")
 retains separate ordinary and enforced forms. The primary's `Match`
@@ -815,9 +820,10 @@ install, admits no account on a td image: root is refused, every
 account but the primary is locked, and the primary's `Match` block names
 its own file. It remains as the carrier of the QEMU root-refusal
 fixture's key, and the enforced form's `AllowUsers` is defence in depth
-over it. A deployment older than L7 reads it as root's
-(`APPLICATIONS.md` §L.1, "The rollback window"), which is why firstboot
-warns while it holds a key.
+over it. A deployment that does not lock root reads it as root's
+(`applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch`,
+"The rollback window"), which is why firstboot warns while it holds a
+key.
 
 On the server profile alone, the enforced form restricts `AllowUsers`
 to the primary and omits its home key file. Stage 1 publishes the
@@ -836,8 +842,9 @@ specified in `td-authd/DESIGN.md` amendment 7. Its failure path permits
 one guarded reboot.
 
 The restarted greeter re-enters `login-primary`, which refuses and
-returns the terminal to root (`THREAT-MODEL.md` §3). The greeter's
-`tty=` containment covers its leader and every process whose controlling
+returns the terminal to root
+(`td-login/THREAT-MODEL.md#authentication-policy`). The greeter's `tty=`
+containment covers its leader and every process whose controlling
 terminal is that device (`td-svc/DESIGN.md`, "Stopping"). A process that
 holds a descriptor to the line without it being its controlling
 terminal, because it opened the line that way or called `setsid()` and
@@ -849,8 +856,8 @@ the refusal's hand-back runs, because the node stays the account's own
 until the restarted greeter's refusal takes it for root. Revocation
 therefore returns the line to root:root with the pinned mode before it
 restarts the greeter (`td-authd/DESIGN.md`, amendment 7), which narrows
-that window to the time between the state change and the revocation;
-the refusal's hand-back alone does not close it.
+that window to the time between the state change and the revocation; the
+refusal's hand-back alone does not close it.
 
 Removing the last key restores automatic console login. The graphical session that performed
 the change stays unlocked; td-authd's next login-state answer makes the
@@ -889,7 +896,7 @@ a new version cannot ship a marker that omits it.
 The marker is not in the manifest. td-boot's `parse_manifest` admits
 exactly the four-line `td-deployment-v1` form, and an installed
 selector, which nothing updates but its owner's consented selector
-update (planned, `td-install/ENCRYPTION.md` increment 8), would refuse
+update (`td-install/ENCRYPTION.md`, "Selector update"), would refuse
 every deployment carrying a fifth line or a new manifest version. The
 initramfs is already covered, and a member that nothing at boot reads
 changes no boot.
@@ -1004,8 +1011,9 @@ lists the tests supply, through root's answer.
 
 **First enrollment** applies only to an unenrolled account and is
 authorized by the physical selection alone: no key exists yet, and a person
-at the automatically logged-in session holds the account under §L.1's
-scope. The person chooses:
+at the automatically logged-in session holds the account under
+`applications/privilege-separation.md#elevation`'s scope. The person
+chooses:
 
 - `2`, two keys: the primary, then a backup created with the primary
   excluded. td asks for a separate physical key but cannot prove distinct
@@ -1047,9 +1055,10 @@ elsewhere it requires a disclosure that the machine will log in without
 a key, confirmed the same way; the record is then unlinked and the
 cutover restores automatic console login.
 
-**On a protected volume** (`td-install/ENCRYPTION.md` increment 8,
-inert until its item 9; td-authd's `/var/lib/td/login/protected` marker
-or the boot's `/run/td-admit` present), this is the one place the rule
+**On a protected volume** (`td-install/ENCRYPTION.md`, "Protected
+tier", inert until its activation; td-authd's
+`/var/lib/td/login/protected` marker or the boot's `/run/td-admit`
+present), this is the one place the rule
 is stated. Removing every key is refused, as above: td-authd refuses it
 from the worker's baseline with `85`, and the worker, which reads the
 marker and `/run/td-admit` as root does, refuses a description of it as
@@ -1080,10 +1089,10 @@ reads only a private copy of the header area the worker verified
 (`--header`), so a repair cryptsetup would make of a stale copy never
 writes the disk, and its child is killed at the operation's deadline or
 cancellation (`td-install/DESIGN.md`, "Storage operation worker").
-ENCRYPTION.md increment 8e's documentation commit fixes the rest, and
-its last commit implements it over the storage-operation wire
+The rest is implemented over the storage-operation wire
 (td-authd/DESIGN.md amendment 10), live in test builds and lifted in
-production with item 9's activation:
+production with the protected tier's activation
+(`td-install/encryption/increments.md`):
 
 - **Selection.** On the key-management screen, while the last `1a`
   answer's protected byte reads `01`, choosing `1`, `2`, `A` or a
@@ -1112,8 +1121,9 @@ production with item 9's activation:
   nothing; a disk key's PIN, presence and device kinds show the rows
   above.
 
-Until item 9, outside test builds, a protected machine refuses every
-login-key operation that only a disk proof can authorize: a first
+Until the protected tier's activation, outside test builds, a protected
+machine refuses every login-key operation that only a disk proof can
+authorize: a first
 enrollment, which has no enrolled key to assert, is refused from the
 worker's baseline with `84`, and the worker refuses a description of
 it as INTERNAL; where the proof is decoded, a first enrollment without
@@ -1144,13 +1154,15 @@ With one key lost and another enrolled, unlock with the other, remove the
 lost key and add a replacement.
 
 With every key lost or every PIN blocked, local unlock is unavailable.
-An authorized SSH key still opens the primary account, while §L.1 local
-elevation requires an unlocked session. There is no
-password, recovery code or fallback; recovery is physical only, and that
-is deliberate. td ships no privileged recovery environment, and its live
-medium is none: the live session is unprivileged (`APPLICATIONS.md`
-§L.1, Recovery). On an unencrypted volume, anyone who can start an
-external recovery environment on the machine (another OS, through a
+An authorized SSH key still opens the primary account, while local
+elevation (`applications/privilege-separation.md#elevation`) requires an
+unlocked session. There is no password, recovery code or fallback;
+recovery is physical only, and that is deliberate. td ships no
+privileged recovery environment, and its live medium is none: the live
+session is unprivileged
+(`applications/privilege-separation.md#the-v1-operations`, Recovery). On
+an unencrypted volume, anyone who can start an external recovery
+environment on the machine (another OS, through a
 firmware boot menu or a UEFI shell) can mount `@var` and delete
 `/var/lib/td/login/1000`, which restores automatic login. The
 same access repairs the unavailable state. A damaged record is removed
@@ -1174,16 +1186,19 @@ is not backed up, and a key is not a backup of anything.
 ## Administration
 
 A key and its PIN are required only to unlock and to add or remove keys,
-which is how recovery policy changes. Ordinary elevation is the §L.1
-consent-only mechanism, which an enrolled machine always has
-("Enrollment requires §L.1 elevation", above, owns that prerequisite).
-As on every td machine, `su` no longer exists and root's password field
-is locked (§L.1's L6 and L7), interactive root login is refused
-(`THREAT-MODEL.md` §3) and root SSH is refused (SSH). Root remains
-reachable only through root-owned services and physical access, and root
-can remove or rewrite the record, so a change made as root bypasses the
-key requirement. Software in an unlocked session acts as UID 1000 with
-all of that account's data, which needs no root (§L.1 scope).
+which is how recovery policy changes. Ordinary elevation is the
+`applications/privilege-separation.md#elevation` consent-only mechanism,
+which an enrolled machine always has ("Enrollment requires elevation",
+above, owns that prerequisite). As on every td machine, there is no `su`
+and root's password field is locked
+(`applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch`),
+interactive root login is refused
+(`td-login/THREAT-MODEL.md#authentication-policy`) and root SSH is
+refused (SSH). Root remains reachable only through root-owned services
+and physical access, and root can remove or rewrite the record, so a
+change made as root bypasses the key requirement. Software in an
+unlocked session acts as UID 1000 with all of that account's data, which
+needs no root (`applications/privilege-separation.md#elevation` scope).
 
 ## Other contracts
 
@@ -1191,7 +1206,7 @@ all of that account's data, which needs no root (§L.1 scope).
 scope; `td-install/ENCRYPTION.md`, "Device-bound default", owns the rule
 that their combination is not lost-laptop protection. Login records are
 not disk protectors and never become ones. The protected tier's plan
-(`td-install/ENCRYPTION.md` increment 8, "FIDO2 protectors") keeps its
+(`td-install/ENCRYPTION.md`, "FIDO2 protectors") keeps its
 disk credentials separate: created for the disk, held in the volume's
 LUKS2 header rather than the record, with their own client-data domain
 and salts. One physical key may hold a login credential and a disk
@@ -1199,13 +1214,13 @@ credential, and enrolling either never creates or changes the other;
 that tier's shape minimums govern disk protectors.
 
 **Secret store.** Application-store enrollment, release and writes
-(`APPLICATIONS.md` §W.4) are unchanged and use their own TPM-bound
-credentials. Logging in releases nothing. Releasing the store at login is
-a follow-up, specified separately. It must account for the slot salts being
-public on an unencrypted disk: anyone who later holds a key and its PIN can
-recompute a wrapping key derived only from the hmac-secret output, and
-then open any earlier copy of the store, so it needs rotation or a further
-secret.
+(`applications/updates.md#the-credential-manager`) are unchanged and use
+their own TPM-bound credentials. Logging in releases nothing. Releasing
+the store at login is a follow-up, specified separately. It must account
+for the slot salts being public on an unencrypted disk: anyone who later
+holds a key and its PIN can recompute a wrapping key derived only from
+the hmac-secret output, and then open any earlier copy of the store, so
+it needs rotation or a further secret.
 
 **Portable notebook.** td-pass credentials are separate. One physical key
 can hold login, notebook and application-store credentials; each
@@ -1357,8 +1372,10 @@ whole record and the enforced form that firstboot rendered before
 The stock VM stays unenrolled: no recipe or firstboot path writes a record,
 and its valid, empty directory is decided unenrolled without any helper,
 so this tier leaves the existing serial-console and SSH oracles unchanged.
-`APPLICATIONS.md` §L.1's L7, which locks root and refuses root SSH in
-both forms, changed them on its own account.
+Their root refusals follow from root's lock and the refusal of root SSH
+in both forms
+(`applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch`),
+not from this tier.
 
 QEMU proves protocol composition, td's state machine, the refusal paths,
 the trusted input and display path, relock on crash and resume, console
@@ -1564,23 +1581,24 @@ and the oracle that shows it.
      on a full system is `qemu-login-system`'s (C11). No boot archive
      changes.
    - C5, landed: td-login's console refusal through the shared predicate
-     (`THREAT-MODEL.md` §3), compiled into td-login as its second
-     reviewed `#[path]` and staged by its recipe: interactive `login` and
-     `login-primary`, for a caller root in some uid column, read the state
-     on the real root before anything else that could start a session and,
-     unless it is unenrolled, hand the line back to root:root with
-     `TTY_MODE`, write the one fixed line and park; and the deletion of
-     `build_autologin`'s `login -f` branch, a non-primary autologin
-     account now refusing the build and `system_def_is_self_consistent`
-     requiring the autologin account to be the primary account. Host tests
-     cover the decision on each state and cause, a spawned gate on each
-     refusing state that writes the line last within a 30-second deadline
-     and is still alive after a further grace period, an unenrolled one
-     returning, the hand-back's order (owner first, nothing written
-     before a refused chown, a wrong read-back refused), the grant's
-     writes and the recipe's staging; the refusal on a full system is
-     `qemu-login-system`'s (C11). It changes every boot's greeter path,
-     so its landing runs `check integration` by hand.
+     (`td-login/THREAT-MODEL.md#authentication-policy`), compiled into
+     td-login as its second reviewed `#[path]` and staged by its recipe:
+     interactive `login` and `login-primary`, for a caller root in some
+     uid column, read the state on the real root before anything else
+     that could start a session and, unless it is unenrolled, hand the
+     line back to root:root with `TTY_MODE`, write the one fixed line
+     and park; and the deletion of `build_autologin`'s `login -f`
+     branch, a non-primary autologin account now refusing the build and
+     `system_def_is_self_consistent` requiring the autologin account to
+     be the primary account. Host tests cover the decision on each state
+     and cause, a spawned gate on each refusing state that writes the
+     line last within a 30-second deadline and is still alive after a
+     further grace period, an unenrolled one returning, the hand-back's
+     order (owner first, nothing written before a refused chown, a wrong
+     read-back refused), the grant's writes and the recipe's staging;
+     the refusal on a full system is `qemu-login-system`'s (C11). It
+     changes every boot's greeter path, so its landing runs `check
+     integration` by hand.
    - Firstboot publishes the desktop SSH policy specified in "SSH".
    - C7, landed, the activating commit: the compositor's locked start
      (`td-compositor/DESIGN.md`, "The lock surface"). In the paired
@@ -1766,7 +1784,8 @@ and the oracle that shows it.
    recipe at the same relative path (the compositor's under `auth/`,
    behind its `cfg_attr` pair, as it stages `td-authd/src/consent.rs`):
    - `td-secret/src/login_state.rs`, the predicate, compiled by
-     td-firstboot, td-login (`THREAT-MODEL.md` §3) and td-authd;
+     td-firstboot, td-login
+     (`td-login/THREAT-MODEL.md#authentication-policy`) and td-authd;
    - `td-secret/src/login_tier.rs`, std-only: the marker's grammar and
      the bounded newc reader with its file checks ("Deployments"); the
      worker's own module, and `#[path]` in td-authd. It hashes with the
@@ -1781,9 +1800,9 @@ and the oracle that shows it.
      reasoned `dead_code` allowance, as td-secret compiles the shared
      hash.
 
-**Prerequisite:** the §L.1 elevation workstream through its L7
-(`APPLICATIONS.md` §L.1, "Elevation increments"), which has landed, as
-"Enrollment requires §L.1 elevation" above requires.
+**Prerequisite:** consent-only elevation with root locked
+(`applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch`),
+as "Enrollment requires elevation" above requires.
 
 5. **Activation:** enrollment UI and automatic-login cutover, the
    in-boot console state check (`td-firstboot console-login-state`), the `stop=leaf`
@@ -1792,17 +1811,19 @@ and the oracle that shows it.
    deployment-marker check on enrollment, and revocation with its reboot
    guard, which returns the greeter's line to root:root with the pinned
    mode before it restarts the greeter ("Cutover"). It lands only after
-   the prerequisite, and its oracle uses the §L.1 operations; this
+   the prerequisite, and its oracle uses the
+   `applications/privilege-separation.md#elevation` operations; this
    activates the tier.
    - Full-system QEMU: both enrollment choices through the attention
      screen; enrollment in a boot whose serial session was logged in and
      runs a process that ignores TERM, and in which a primary SSH
      session is open, followed by observation that the SSH session survives, the serial containment
      empties and the greeter
-     refuses; a root SSH attempt, refused before enrollment (§L.1's L7)
-     and after; a cold reboot that is locked with the desktop SSH policy;
-     additions to eight; removal disclosures; removal of every key
-     followed by immediate serial login and an unlocked next boot;
+     refuses; a root SSH attempt, refused before enrollment
+     (`applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch`)
+     and after; a cold reboot that is locked with the desktop SSH
+     policy; additions to eight; removal disclosures; removal of every
+     key followed by immediate serial login and an unlocked next boot;
      enrollment refused while `previous` lacks the marker.
    - Failure injection: the authority killed between publication and
      restart, after which the next generation's check completes the
@@ -1854,8 +1875,8 @@ and the oracle that shows it.
      - The fixed `td-firstboot console-login-state` verb reads the reduced
        console state for a running cutover.
 
-     A2 amends `THREAT-MODEL.md` §1's render and serialization
-     statements to match.
+     A2 amends `td-login/threat-model/assets-and-adversaries.md`'s render
+     and serialization statements to match.
    - A3, landed: td-authd's revocation and reboot guard, amendment 7 as stated
      there: the check and when it runs, the cutover beside the operation
      slot, the line's hand-back, `9a`'s revocation byte, the reboot and
@@ -1905,7 +1926,7 @@ and the oracle that shows it.
        approval after ten seconds still proceeds, and a receipt at
        root's deadline, defence in depth behind the compositor's own
        deadline, ends as TIMEOUT) and device-dispatcher tests, as for
-       L3's prompt.
+       `deploy-rollback`'s prompt.
    - A5, landed: activation:
      - `login::WRITES` is gone with its refusal: production admits
        enrollment, addition and removal, and `9b 00` is no longer sent;

@@ -2112,7 +2112,7 @@ fn keyboard_message(message: &Message) -> Result<KeyboardMessage> {
     Ok(event)
 }
 
-/// The keymap consumer `UNSAFE.md` §19 records: the one right of a
+/// The keymap consumer UNSAFE.md, td-ui records: the one right of a
 /// `wl_keyboard.keymap`, read positionally from a regular file covering
 /// its advertised extent and compiled whole.
 fn read_keymap(fd: OwnedFd, format: u32, size: u32) -> Result<Keymap> {

@@ -377,8 +377,8 @@ fn run_inner(
     crate::native_tests::run_cases(client)?;
     let (mail, fetch) = live_fixture.ok_or("missing mail integration fixtures")?;
     // One process per case: probes running concurrently in one process
-    // contend for td-mta's process-wide tickets (DEVELOPMENT.md, "Native
-    // mail fixtures").
+    // contend for td-mta's process-wide tickets (TESTING.md, "Native mail
+    // fixtures").
     for (selector, target, case) in [
             ("--test", "postgres_probe", "real_postgres_td_mail_reads_and_downloads"),
             ("--test", "postgres_probe", "real_postgres_td_mail_sends_plain_text"),

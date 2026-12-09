@@ -42,7 +42,7 @@ pub(crate) const REASON_BYTES: usize = 200;
 const READ_BUDGET: usize = 16 * 1024;
 /// A frame's payload bound (td-authd/DESIGN.md, "Private channel").
 const FRAME_BYTES: usize = crate::channel::MAX_MESSAGE;
-/// The image's application registry (APPLICATIONS.md §A.0), immutable:
+/// The image's application registry (applications/architecture.md#the-launcher), immutable:
 /// the names the installed set follows.
 pub(crate) const REGISTRY: &str = "/etc/td-applications.tsv";
 /// The registry's bounds, the builder's own (engine/src/launcher.rs).
@@ -483,7 +483,7 @@ fn checked(name: &str, bytes: &[u8]) -> Option<(Vec<u8>, Found)> {
 /// `NAME<TAB>PATH` line each, ended by a newline, at most 256 and none
 /// twice. Only names in the registry grammar are kept: that is the
 /// grammar every request names an application in, and the builder's
-/// identity grammar is wider (APPLICATIONS.md §A), so a name outside it
+/// identity grammar is wider (applications/architecture.md), so a name outside it
 /// is one no request can name.
 fn registry_names(
     admission: &dyn allocation::Reservations,

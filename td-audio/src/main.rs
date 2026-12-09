@@ -1,17 +1,18 @@
 //! td-audio — td's audio daemon.
 //!
-//! The normative design is `APPLICATIONS.md` §K, and the confined surface is
-//! `UNSAFE.md` §13. This landing is §I's rungs 25 AND 26: the ALSA PCM back end
-//! and the mixer that sits on it, driven by a fixture that writes a tone; and
-//! the PulseAudio protocol, the per-connection session, and the `serve`
-//! personality that binds §K.5's socket and drives them.
+//! The normative design is applications/audio.md, and the confined surface is
+//! UNSAFE.md, td-audio. The crate is the ALSA PCM back end and the mixer that
+//! sits on it, driven by a fixture that writes a tone; and the PulseAudio
+//! protocol, the per-connection session, and the `serve` personality that
+//! binds applications/audio.md#the-daemon-and-its-account's socket and drives
+//! them.
 //!
-//! Rung 25 is the half that is testable with no browser, no jail and no
-//! protocol — which is why the ladder puts it first: it is the cheapest place
-//! to find out that the pinned kernel's sound pins are wrong. Rung 26's own
-//! gate is a client playing audio through the daemon. The control
-//! personalities §K.5 describes — `status`, `volume`, `apps` and the rest —
-//! are Pulse clients of this socket, in `control`, through td-pulse's client.
+//! The back end is testable with no browser, no jail and no protocol, which
+//! makes it the cheapest place to find out that the pinned kernel's sound pins
+//! are wrong. The server's gate is a client playing audio through the daemon.
+//! The control personalities applications/audio.md#the-daemon-and-its-account
+//! describes — `status`, `volume`, `apps` and the rest — are Pulse clients of
+//! this socket, in `control`, through td-pulse's client.
 #![deny(unsafe_code)]
 
 #[allow(dead_code, reason = "shared immutable application policy")]
@@ -187,13 +188,12 @@ fn parse_probe(arguments: &[OsString]) -> io::Result<PathBuf> {
 
 /// Run the daemon.
 ///
-/// §K.5 puts the socket at `/run/td-audio/native` in a directory `td-seatd`
-/// creates, and authorizes on `SO_PEERCRED` rather than on mode bits. The
-/// image runs it as the dedicated `audio` account; the daemon resolves that
-/// identity at run time and admits its own uid plus the seat user rather than
-/// compiling an account number into this protocol boundary. The browser's
-/// account comes from the deployment's policy, and the compositor's only
-/// from `--output-uid`.
+/// applications/audio.md#the-daemon-and-its-account puts the socket at `/run/td-audio/native` in a
+/// directory `td-seatd` creates, and authorizes on `SO_PEERCRED` rather than on mode bits. The
+/// image runs it as the dedicated `audio` account; the daemon resolves that identity at run time
+/// and admits its own uid plus the seat user rather than compiling an account number into this
+/// protocol boundary. The browser's account comes from the deployment's policy, and the
+/// compositor's only from `--output-uid`.
 fn serve_daemon(arguments: &[OsString]) -> io::Result<()> {
     let mut options = parse(arguments)?;
     let wanted = options.card.zip(options.device);
@@ -328,8 +328,9 @@ fn open_first<S>(
 /// This process's real uid, from `/proc/self/status`.
 ///
 /// Read rather than asked for: `getuid(2)` would be a fourth syscall on the
-/// surface `UNSAFE.md` §13 records, and the answer is already a file this
-/// daemon can read. §K.5's policy needs the number, not the syscall.
+/// surface UNSAFE.md, td-audio records, and the answer is already a file this
+/// daemon can read. applications/audio.md#the-daemon-and-its-account's policy needs the number, not
+/// the syscall.
 fn current_uid() -> io::Result<u32> {
     let status = fs::read_to_string("/proc/self/status")?;
     status
@@ -564,7 +565,7 @@ fn render(path: &Path, options: &Options) -> io::Result<()> {
 
 /// Check a recorded WAVE against the tone that should be in it.
 ///
-/// §K's fourth test level: rate, duration, non-silence, and correlation with
+/// applications/audio.md's fourth test level: rate, duration, non-silence, and correlation with
 /// the expected waveform. The correlation is what makes this an oracle rather
 /// than a smoke test — a check for "not all zeroes" passes on noise, and an
 /// exact byte comparison fails on any resampling the capture path did.
@@ -809,7 +810,7 @@ fn play(options: &Options) -> io::Result<()> {
 
     // Everything queued has reached the speakers, so bring the last partial
     // period out too. The DEVICE drain, which is what this ioctl is for; a
-    // per-stream drain never reaches here (§K.3).
+    // per-stream drain never reaches here (applications/audio.md#the-wire-protocol).
     sink.drain()?;
     for (id, _) in &running {
         let timing = mixer.timing(*id)?;
@@ -1395,7 +1396,8 @@ mod tests {
         );
     }
 
-    /// The eleven `ioctl` requests §K.4 pins, each composed from a length.
+    /// The eleven `ioctl` requests applications/audio.md#reaching-the-hardware pins, each composed
+    /// from a length.
     ///
     /// `ioctl(2)` is one syscall onto an unbounded space of operations, so the
     /// number in `rax` is not the surface — the request in `rsi` is, and a
@@ -1421,8 +1423,8 @@ mod tests {
         ("WRITEI_FRAMES", "IOC_WRITE", "0x50", "XFERI_LEN"),
     ];
 
-    /// The control device's five (§K.4, "The card's mixer"), through the
-    /// control composer.
+    /// The control device's five (applications/audio.md#reaching-the-hardware, "The card's mixer"),
+    /// through the control composer.
     const CONTROL_COMPOSE: &str = concat!("ctl_i", "oc(");
 
     const CONTROL_REQUESTS: &[(&str, &str, &str, &str)] = &[
@@ -1505,8 +1507,8 @@ mod tests {
 
     /// `getsockopt(2)` is, like `ioctl(2)`, one syscall onto a wide space of
     /// operations, so the surface is the (level, option) PAIR and not the
-    /// number in `rax`. §K.5 pins it: "`getsockopt(2)` restricted to
-    /// `SOL_SOCKET`/`SO_PEERCRED` with a pinned 12-byte `[i32; 3]`."
+    /// number in `rax`. applications/audio.md#the-daemon-and-its-account pins it: "`getsockopt(2)`
+    /// restricted to `SOL_SOCKET`/`SO_PEERCRED` with a pinned 12-byte `[i32; 3]`."
     #[test]
     fn the_socket_option_is_exactly_one_pinned_pair() {
         let sys = squeeze(source("sys.rs"));
@@ -1558,13 +1560,12 @@ mod tests {
     /// Requests deliberately OUTSIDE the surface, each one this daemon could
     /// plausibly have reached for and does not.
     ///
-    /// `SYNC_PTR` and the `MMAP` family are §K.4's central refusal: RW mode
-    /// needs no mapped ring, and taking one would add shared-control-page
-    /// correctness as a dependency to save under 200 KiB/s of copying.
-    /// `READI_FRAMES` is capture, which §K.5 does not ship in v1. The control
-    /// device is opened for its five requests alone: adding, replacing,
-    /// removing or locking an element, writing a TLV, its event stream and
-    /// its power requests are all outside.
+    /// `SYNC_PTR` and the `MMAP` family are applications/audio.md#reaching-the-hardware's central
+    /// refusal: RW mode needs no mapped ring, and taking one would add shared-control-page
+    /// correctness as a dependency to save under 200 KiB/s of copying. `READI_FRAMES` is capture,
+    /// which applications/audio.md#the-daemon-and-its-account does not ship in v1. The control
+    /// device is opened for its five requests alone: adding, replacing, removing or locking an
+    /// element, writing a TLV, its event stream and its power requests are all outside.
     const REFUSED: &[&str] = &[
         "ELEM_ADD",
         "ELEM_REPLACE",

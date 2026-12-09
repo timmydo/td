@@ -1,6 +1,6 @@
 //! The operator-owned application permission policy.
 //!
-//! `APPLICATIONS.md` section B.2 keeps this keyfile separate from immutable
+//! `applications/packages.md#what-a-package-is` keeps this keyfile separate from immutable
 //! package metadata and the compiled jail spec. This module gives that mutable
 //! policy a closed, typed vocabulary; the later spec compiler consumes these
 //! values rather than interpreting arbitrary keys at launch.
@@ -99,7 +99,7 @@ pub const APPLICATION_PULSE_CONFIG: &str = "autospawn = no\nenable-shm = no\n";
 pub enum PermissionSocket {
     Wayland,
     PulseAudio,
-    /// The fetch service's socket (APPLICATIONS.md §W.8): td-fetchd's
+    /// The fetch service's socket (applications/updates.md#td-mail-and-td-news): td-fetchd's
     /// `td-fetch` under the runtime directory, bound read-only beside the
     /// bus. It mediates the transport, not the destinations.
     Fetch,
@@ -385,7 +385,7 @@ pub struct PermissionPolicy {
     sockets: BTreeSet<PermissionSocket>,
     allow_devel: bool,
     /// `devices=tty`: the launch acquires the launcher's fresh terminal as
-    /// the application's controlling terminal (APPLICATIONS.md §C).
+    /// the application's controlling terminal (applications/jail.md).
     terminal: bool,
     filesystems: BTreeMap<String, FilesystemPermission>,
     session_bus: BTreeMap<String, BusAccess>,
@@ -565,10 +565,10 @@ impl PermissionPolicy {
     /// filesystem entries, resource limits, and `[Session Bus Policy]` `own` entries —
     /// the last of which the broker consults when the application asks for
     /// the name. `see` and `talk` parse and are refused here: widening what a
-    /// sandbox may ADDRESS is a decision about the imported services §B.3.2
-    /// lists, not a mechanism this file is waiting on, and admitting the
-    /// entries before that decision would make the file claim a grant nothing
-    /// applies.
+    /// sandbox may ADDRESS is a decision about the imported services
+    /// applications/packages.md#the-firefox-platform-stop-line lists, not a mechanism this file is
+    /// waiting on, and admitting the entries before that decision would make the file claim a grant
+    /// nothing applies.
     ///
     /// Wayland is REQUIRED and not merely honoured, which is what the
     /// destructure below is for: every rule here is a statement about a named
@@ -580,7 +580,7 @@ impl PermissionPolicy {
             sockets,
             allow_devel,
             // Honoured: stage 1 acquires the fresh terminal and reads it
-            // back, or refuses the launch (APPLICATIONS.md §C).
+            // back, or refuses the launch (applications/jail.md).
             terminal: _,
             filesystems: _,
             session_bus,
@@ -987,8 +987,9 @@ fn validate_filesystem_location(location: &str, create: bool) -> Result<(), Stri
         if paths_overlap(relative, ".local/share/flatpak") {
             return Err("the per-user Flatpak repository may not be granted".into());
         }
-        // The jail's state and the account's Flathub cache (APPLICATIONS.md
-        // §W.9), whose selected trees are launched without being read again.
+        // The jail's state and the account's Flathub cache
+        // (applications/updates.md#flathub-applications), whose selected trees
+        // are launched without being read again.
         if paths_overlap(relative, ".td") {
             return Err("td's per-account state may not be granted".into());
         }
@@ -1100,7 +1101,7 @@ const MIN_BUS_SUFFIX_BASE_COMPONENTS: usize = 3;
 
 /// One `[Session Bus Policy]` entry: an exact name, or for `own` alone the
 /// suffix grant `BASE.*`, which covers the names under `BASE`
-/// (APPLICATIONS.md §B.2). td-busd's `app_policy::owned_grant` is the same
+/// (applications/packages.md#what-a-package-is). td-busd's `app_policy::owned_grant` is the same
 /// rule at the broker.
 fn validate_bus_entry(name: &str, access: BusAccess) -> Result<(), String> {
     let Some(base) = name.strip_suffix(".*") else {

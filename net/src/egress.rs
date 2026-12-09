@@ -1,11 +1,11 @@
-// td-egressd: the egress relay (td-agent/DESIGN.md §10; APPLICATIONS.md
-// §W.8, "The egress relay"). td-agent's one way to a destination its
-// in-jail proxy admitted: a connection on its socket names a host and
-// port; the relay resolves the name, refuses the whole request when any
-// address it resolves to is one no workspace may reach, connects to the
-// first admitted address that answers, and then splices bytes both ways
-// under an idle and a total deadline. It holds no other policy: which
-// destinations a workspace may reach is td-agent's.
+// td-egressd: the egress relay (td-agent/DESIGN.md §10;
+// applications/updates.md#td-mail-and-td-news, "The egress relay"). td-agent's
+// one way to a destination its in-jail proxy admitted: a connection on its
+// socket names a host and port; the relay resolves the name, refuses the
+// whole request when any address it resolves to is one no workspace may
+// reach, connects to the first admitted address that answers, and then
+// splices bytes both ways under an idle and a total deadline. It holds no
+// other policy: which destinations a workspace may reach is td-agent's.
 //
 // One request per connection over a Unix socket, mode 0600 in a 0700
 // directory as fetchd's is:

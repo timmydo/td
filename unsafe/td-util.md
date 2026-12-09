@@ -1,0 +1,92 @@
+# `td-util` — the diagnostics multicall
+
+One surface record of `UNSAFE.md`, which holds the rule and the
+roster; read it first.
+
+The `td-util` diagnostics multicall has one `syscall3` instruction in
+`src/sys.rs`. The pager issues three value-pinned ioctl requests from
+`term.rs`: `TCGETS`/`TCSETS` (0x5401/0x5402) to take a keystroke without
+waiting for Enter, and `TIOCGWINSZ` (0x5413) to ask how many rows a page
+is. Neither operation is reachable through safe `std`: there is no
+stable API for terminal modes at all, and `IsTerminal` answers only
+whether a descriptor is a terminal, never how big. Because `ioctl(2)` is
+one syscall onto an unbounded space of operations, the number in `rax`
+is not the surface — the request in `rsi` is, so all three are pinned by
+VALUE and each call site is pinned whole, the same argument that pinned
+`LOOP_SET_FD` rather than trusting the name. Deliberately NOT in that
+surface: `TIOCSWINSZ` (the setter; nothing td ships has a reason to
+resize an operator's terminal), `TCSETSW`/`TCSETSF` (they drain or
+discard pending terminal I/O another process may own — a pager has no
+business throwing away what someone else wrote), `TIOCSTI` (it injects
+input into a terminal, the classic escape from a restricted session),
+`TIOCSCTTY` (that is td-init's, for cttyhack), and `isatty`, which
+`std::io::IsTerminal` already answers safely. The termios buffer is
+OPAQUE BYTES in `sys.rs`; `term.rs` is the only module that knows what a
+field means, it never CONSTRUCTS a termios (the kernel's own bytes are
+read, two `c_lflag` bits and two `c_cc` slots are patched, and the
+untouched original is what `Drop` writes back), and it re-reads the
+whole struct and refuses to page unless the kernel agrees: the two flag
+bits cleared, `VMIN`/`VTIME` took, and NO OTHER BYTE moved. All three
+are load-bearing. `TCSETS` can succeed having applied only part of what
+was asked, and a terminal still in canonical mode is indistinguishable
+from one whose reader has not typed yet, so that failure presents as a
+hung pager rather than as anything about terminal modes; control bytes
+that did not take make a command read wait for several keystrokes or
+time out and read EOF, which this pager treats as `q`; and the third is
+what makes "never constructs a termios" a property rather than a claim,
+since a ZEROED buffer passes the other two — a zeroed `c_lflag` has
+ICANON and ECHO clear — while `c_cflag = 0` is B0, a hang-up on a serial
+console, and `c_oflag = 0` drops ONLCR so every line staircases. The
+guard holds a `BorrowedFd`, not a bare `RawFd`: it issues a syscall from
+`Drop` on a descriptor it does not own, so the borrow checker is what
+stops the terminal being closed — or closed and RECYCLED — before the
+restore reaches it. `ISIG` is deliberately left ON, so Ctrl-C still ends
+a pager stuck on a huge file. Any additional syscall, request or scoped
+allowance amends this section; `td-util/src/main.rs`'s confinement tests
+assert the roster and its value-pinned numbers, the three request values
+and that each is named exactly twice, the whole `asm!` block including
+which register each argument lands in (and that `options(nomem)` stays
+absent, since two of the three requests have the kernel write through a
+pointer), that the crate names the unsafe lint exactly twice, that
+`term.rs` is the ioctl wrappers' only caller, and that no module names
+the syscall module any way but plain `use crate::sys;` — an alias would
+give the audited calls a name none of those scans looks for. Two of
+those assertions are about an ARGUMENT rather than a call, which is
+where this surface's real risk lives: `WINSIZE_LEN` is pinned because
+TIOCGWINSZ copies `sizeof(struct winsize)` through the pointer with no
+length negotiation, so a shorter buffer is an out-of-bounds kernel write
+from code the compiler reads as safe; and `raw()` patching the kernel's
+own bytes is pinned because the runtime check that would catch a
+constructed termios can only fire against a real terminal, which the
+gate has none of.
+
+The tar publisher reaches two td-fs wrappers from td-editor's surface
+(`unsafe/td-editor.md`). It checks
+the previous and staged regular file with the size-only attribute query,
+and publishes a new archive name with descriptor-bound no-replace rename.
+The tar confinement test pins those call sites. The other build-tool
+applets walk, read, write and spawn through safe standard-library APIs.
+
+Seven modules are not td-util's own: `main.rs` reaches td-alloc, the
+engine's CRC, SHA-256, tar extractor, tar writer and bounded gzip file
+read, and td-inflate's decoder by
+`#[path = "../../td-alloc/src/lib.rs"]`,
+`#[path = "../../engine/src/crc32.rs"]`,
+`#[path = "../../engine/src/sha256.rs"]`,
+`#[path = "../../engine/src/tar_extract.rs"]`,
+`#[path = "../../engine/src/tar_write.rs"]`,
+`#[path = "../../engine/src/gzip_file.rs"]` and
+`#[path = "../../td-inflate/src/gzip.rs"]`. Those seven attributes are the
+only decoupling constructs the confinement scan admits, each pinned
+verbatim and removed exactly once before the scan refuses the rest,
+and the engine files themselves are scanned: no `unsafe` and no
+decoupling construct of their own.
+
+The flock applet uses the same instruction for x86-64 flock (73) and
+fcntl (72). flock takes an inherited nonnegative descriptor or an opened
+lock file and one of LOCK_SH, LOCK_EX or LOCK_UN, optionally LOCK_NB.
+The kernel checks the supplied descriptor. No descriptor is adopted.
+The command form clears close-on-exec with F_SETFD (2) and argument
+zero on its own live lock File, keeps it through the child wait, and
+lets descendants inherit the same open file description. Tests pin both
+call sites, their selectors and flags, and flock.rs as their only caller.

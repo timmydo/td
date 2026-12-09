@@ -2,20 +2,19 @@
 //! `/etc/shadow`: td keeps no secret in its accounts, only the marker
 //! `classify` reads, so nothing about them needs a root-only file.
 //!
-//! Parsing is fail-closed (THREAT-MODEL.md §7). A malformed line fails the whole
-//! lookup instead of being skipped — skipping is how a crafted entry shadows a
-//! real one — a duplicate user name is an error rather than a first-wins or
-//! last-wins guess, and a uid two names claim resolves to neither: a `Secret`
-//! is a property of a name, while the uid is what the kernel enforces. Signed
-//! deployment tables may be projected read-only for the validated saved username
-//! before consumers start. Readers still validate the live files; see
-//! THREAT-MODEL.md and td-install/INSTALLER.md for admission and publication.
+//! Parsing is fail-closed (td-login/threat-model/account-database.md). A malformed line fails the
+//! whole lookup instead of being skipped — skipping is how a crafted entry shadows a real one — a
+//! duplicate user name is an error rather than a first-wins or last-wins guess, and a uid two names
+//! claim resolves to neither: a `Secret` is a property of a name, while the uid is what the kernel
+//! enforces. Signed deployment tables may be projected read-only for the validated saved username
+//! before consumers start. Readers still validate the live files; see THREAT-MODEL.md and
+//! td-install/INSTALLER.md for admission and publication.
 //!
 //! A workload account is not here at all: `tda<uid>` names the workload
 //! account ledger's application row holding that uid and `tdw<uid>` its
 //! sandbox or workspace row, and no passwd or group entry may take either
 //! form or an id in a workload account range, so neither file can speak for
-//! an account of the other class (THREAT-MODEL.md §7).
+//! an account of the other class (td-login/threat-model/account-database.md).
 
 pub use crate::workload_accounts::ledger_account_name as ledger_name;
 use crate::workload_accounts::{self, Kind, Ledger, LEDGER_UIDS};
@@ -87,7 +86,7 @@ pub enum Denied {
 ///
 /// `forced` is `login -f` / `exec-as`: the CALLER has already
 /// established the right to start this session, so no secret is consulted —
-/// except that a locked account stays locked (THREAT-MODEL.md §3).
+/// except that a locked account stays locked (td-login/THREAT-MODEL.md#authentication-policy).
 pub fn may_start_session(secret: Secret, forced: bool) -> Result<(), Denied> {
     match secret {
         Secret::Locked => Err(Denied::Locked),
@@ -741,10 +740,9 @@ mod tests {
         assert_eq!(classify("x"), Secret::Locked);
     }
 
-    /// The policy table of THREAT-MODEL.md §3, asserted as a table. The row that
-    /// matters most is `Locked` under `forced`: busybox's `login -f` skips the
-    /// database entirely, so a locked account could be revived by editing
-    /// /etc/autologin. Here it cannot.
+    /// The policy table of td-login/THREAT-MODEL.md#authentication-policy, asserted as a table. The
+    /// row that matters most is `Locked` under `forced`: busybox's `login -f` skips the database
+    /// entirely, so a locked account could be revived by editing /etc/autologin. Here it cannot.
     #[test]
     fn the_authentication_policy_denies_everything_it_cannot_verify() {
         assert_eq!(may_start_session(Secret::NoPassword, false), Ok(()));

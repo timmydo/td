@@ -15,7 +15,10 @@ it in the same landing.
 
 - Before changing files, read `DEVELOPMENT.md` completely: the worktree,
   commit, review, ready and submission workflow, and the crate manifest and
-  lock rules.
+  lock rules. It routes to its detail documents: check selection and reuse
+  (`CHECKS.md`), test hosts and fixtures (`TESTING.md`), the post-landing
+  integration tier (`INTEGRATION.md`), host build caches (`BUILD-CACHE.md`)
+  and integrator landing (`LANDING.md`).
 - Before changing recipe inputs, source pins, the Debian build root, the
   Rust toolchain, what an image ships, or how a foreign payload enters or
   runs, read `TRUST.md`.
@@ -24,12 +27,14 @@ it in the same landing.
 - Documents not named for a crate:
   - outdated pins (sources, the Rust toolchain, the Debian build root,
     Cargo locks): `UPDATING.md`;
-  - application packaging or confinement: `APPLICATIONS.md`;
+  - application packaging or confinement: `APPLICATIONS.md`, then the
+    part under `applications/` the task reaches;
   - the account a workload (an application, a td-sandbox sandbox or a
     td-agent workspace) runs as, shared runtimes, or grants of the human's
     files to a workload: `WORKLOADS.md`;
-  - changing or adding `unsafe`: `UNSAFE.md` and the touched crate's
-    normative document;
+  - changing or adding `unsafe`: `UNSAFE.md` (the rule and roster), the
+    touched surface's record under `unsafe/` and the crate's normative
+    document;
   - login or credentials: `td-login/THREAT-MODEL.md`;
   - trusted-main remote administration: `td-update/ADMIN.md`;
   - disk encryption or session unlock: `td-install/ENCRYPTION.md`;
@@ -171,7 +176,7 @@ cargo run --release --manifest-path builder/Cargo.toml -- check
 
 The system-level KVM oracles are the separate `td-builder check
 integration` tier, which main runs after a landing and no branch's
-`ready` runs; `DEVELOPMENT.md` says how.
+`ready` runs; `INTEGRATION.md` says how.
 
 Build the builder with:
 
@@ -179,10 +184,10 @@ Build the builder with:
 cargo build --release --manifest-path builder/Cargo.toml
 ```
 
-Host test and review preparation owns standard compiler commands, headers
-and libraries. A missing `cc` is an environment defect to fix there; agents
-should not repair it with per-test compiler overrides or target recipe inputs.
-See `DEVELOPMENT.md` and `td-agent/DESIGN.md` for host preparation.
+Host test and review preparation (`TESTING.md`, `td-agent/DESIGN.md`)
+owns standard compiler commands, headers and libraries. A missing `cc` is
+an environment defect to fix there, not with per-test compiler overrides
+or target recipe inputs.
 
 Recipes should test their realized output. For bounded preflight selection:
 
@@ -210,10 +215,6 @@ boundaries are:
   (the control-plane workspace includes its source under `cfg(test)` or in
   host-only QEMU oracle code),
   so normal return and assertion unwinding both reclaim them;
-- reserve the `-rolling` suffix for a long-lived stacked workstream that
-  continues after partial landings; use a descriptive non-rolling branch for a
-  one-off change;
-- one self-contained, green commit is one independently landable increment;
 - never use `git stash` in this repository;
 - never signal a process by matching its command line: every worktree runs the
   same binary path, so `pkill -f td-builder` cannot mean "mine". Stop your own
@@ -258,23 +259,17 @@ message.
   (`-D unused`; `-D warnings` for the crypto crates) in shipped targets, and
   in test targets of crates declaring `clippy-all-targets`. Keep a
   test-only helper inside its `#[cfg(test)]` module.
-- `unsafe` is confined to the syscall surfaces, `td-primitives`' runtime-checked
-  and `td-math`'s target-guaranteed instructions, `td-alloc`'s checked heap ownership,
-  and the separately recorded
-  test-only allocation instrumentation in `UNSAFE.md`. A new
+- `unsafe` is confined to the surfaces `UNSAFE.md` records. A new
   surface, syscall, value-pinned request, or scoped allow requires an amendment
   there and in any component design/threat model in the same landing. Each
   crate's confinement tests must pin the source-level contract the compiler
   cannot express.
 - `builder`, `recipes`, and `engine` are one zero-external-dependency
   workspace. Every other crate is a standalone `td-*` roster crate whose
-  lock lists only itself and the `td-*` siblings it declares, each as
-  `NAME = { path = "../NAME" }` alone on its line under a bare
-  `[dependencies]` or `[dev-dependencies]` header. The only external
-  closures are td-net's vendored one and those
-  `builder/src/crypto_policy.rs` pins for td-crypto, td-tls-provider and
-  td-mta. `DEVELOPMENT.md`, "Crate manifests and locks", carries the full
-  manifest, lock and gate-discovery rules and that admission.
+  lock lists only itself and the `td-*` siblings it declares by path. The
+  only external closures are td-net's vendored one and those
+  `builder/src/crypto_policy.rs` pins. `DEVELOPMENT.md`, "Crate manifests
+  and locks", carries the manifest, lock and gate-discovery rules.
 - Libraries are `no_std` outside tests where possible, taking heap types
   from `td-std` (`td-std/DESIGN.md`).
 - Callers supply storage: new or changed APIs take a buffer, td-alloc

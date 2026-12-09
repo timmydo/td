@@ -75,12 +75,13 @@ pinned sources, in the Debian build root
 
 No compiler in this graph is source-bootstrapped: the build root's GCC and
 binutils and the toolchain's rustc and LLVM compile the source-built outputs;
-glibc and libgcc are imported prebuilt. The closure query's provenance claim (`APPLICATIONS.md` §B.8) names them as
-trust roots wherever they reach.
-What td establishes is that nothing undeclared enters a build. Recipe steps
-may execute only unmarked outputs of earlier recipes, executables created by
-the current build, and, in a recipe that declares it, the Debian build root's
-tools. Host `/bin`, `/usr`, ambient `PATH`, and arbitrary host store paths are
+glibc and libgcc are imported prebuilt. The closure query's provenance
+claim (`applications/packages.md#the-sandboxed-application-marker`)
+names them as trust roots wherever they reach. What td establishes is
+that nothing undeclared enters a build. Recipe steps may execute only
+unmarked outputs of earlier recipes, executables created by the current
+build, and, in a recipe that declares it, the Debian build root's tools.
+Host `/bin`, `/usr`, ambient `PATH`, and arbitrary host store paths are
 never target inputs.
 
 `td-builder build` stages declared inputs and sets compatibility `NIX_STORE`
@@ -106,20 +107,22 @@ payload in `/td/store`, not a build-tool trust root. The mark is load-bearing:
 Adding an application is a reviewed pin. Adding a class of foreign output is
 an amendment to this file.
 
-Flathub applications and runtimes are the second class (`APPLICATIONS.md`
-§W.9). Their bytes are neither pinned nor in
-`/td/store` or the image: what is reviewed is each declaration
-(repository, exact app and runtime refs and td's own policy) and Flathub's
-signing key compiled into td-net. The payload is fetched, only when the
-session owner installs or updates it in td-software (or an autotest
-oracle boot installs it through the same root operation), the
+Flathub applications and runtimes are the second class
+(`applications/updates.md#flathub-applications`). Their bytes are
+neither pinned nor in `/td/store` or the image: what is reviewed is each
+declaration (repository, exact app and runtime refs and td's own policy)
+and Flathub's signing key compiled into td-net. The payload is fetched,
+only when the session owner installs or updates it in td-software (or an
+autotest oracle boot installs it through the same root operation), the
 application into its account's private cache and its runtime into the
 runtime store a dedicated runtime account owns, and admitted only under
-that signature, exact ref bindings, a monotonic commit time and
-§B.3.1's bounds and validators. It is never an input to any recipe, is
-outside every closure and source-bootstrap claim, and runs only through
+that signature, exact ref bindings, a monotonic commit time and the
+bounds and validators of
+`applications/packages.md#the-firefox-deploy-tree-proof`. It is never an
+input to any recipe, is outside every closure and source-bootstrap
+claim, and runs only through
 the same confinement or, for a runtime a td workspace names, inside that
-workspace's jail (`APPLICATIONS.md` §C). That jail confines less than
+workspace's jail (`applications/jail.md`). That jail confines less than
 an application's: the runtime's code runs under the workspace kind's
 seccomp filter (the development profile where that applies), with the
 workspace's grants (its writable worktrees and shares, its network and
@@ -135,18 +138,21 @@ its `RUNPATH` resolve into the runtime there.
 The image asserts that a dynamic payload's `PT_INTERP` is absent from the
 image root, but this does not prove the bytes can execute only in a jail: an
 explicit store `ld.so` can load them, a `native-glibc` workspace names td's
-loader at that interpreter path inside its jail (`APPLICATIONS.md` §C), and
+loader at that interpreter path inside its jail (`applications/jail.md`), and
 static payloads have no interpreter.
 The claim is narrower and exact: no foreign application binary is a tool,
 compilation input, or execution input to a source-built output. td's supported
 run path puts applications behind td-owned namespace, seccomp, D-Bus, portal,
 and Wayland boundaries; a Flathub runtime a workspace names has the
-workspace's boundaries alone (above). See `APPLICATIONS.md` §B.8.
+workspace's boundaries alone (above). See
+`applications/packages.md#the-sandboxed-application-marker`.
 
 Image-shipped applications ride the system deployment, so independent
-side-by-side retention is deferred for them (`APPLICATIONS.md` §W.2); a
-Flathub application keeps its current and previous generations in its
-account's cache, and its runtime in the runtime store (§W.9).
+side-by-side retention is deferred for them
+(`applications/updates.md#system-updates-and-the-applications-inside-them`);
+a Flathub application keeps its current and previous generations in its
+account's cache, and its runtime in the runtime store
+(`applications/updates.md#flathub-applications`).
 
 ## Pinned upstream data
 
@@ -373,8 +379,8 @@ it. The image ships launchers, not the toolchain: `td-rust` downloads the
 same pinned components on first use into the invoking account's private
 cache. Recipe builds retain their declared `rust-toolchain` input; the
 account cache is never a target recipe input. `td-link/DESIGN.md` specifies
-the runtime linker and `APPLICATIONS.md` §G specifies the downloader.
-Every Rust output links its prebuilt standard library. A
+the runtime linker and `applications/app-environment.md` specifies the
+downloader. Every Rust output links its prebuilt standard library. A
 stronger claim needs a separately specified diverse bootstrap or
 diverse-double-compilation proof. Every Rust output a td recipe builds,
 Cargo's build scripts and proc macros included, links through `td-link`
@@ -382,24 +388,24 @@ Cargo's build scripts and proc macros included, links through `td-link`
 gcc-style link line, refuses compile requests, unknown linker options,
 host library paths on its line and inputs that are not ELF objects or
 ordinary archives, and runs the toolchain's rust-lld with td glibc's and
-gcc-runtime's start files and libraries, so no GCC or binutils takes part
-in the link. td-link is itself a Debian build-root member: the root's GCC
-links its throwaway first stage, and its claim to link without GCC rests
-on its second and third stages linking byte-identically. The image ships
-td-link, not GCC or binutils: its `/bin/cc` is td-link, so rustc's and
-Cargo's default linker, and the native control-plane build on a td host,
-link through it, and a td host compiles no C outside the build root.
-Every Cargo recipe builds in the Debian build root: the C its build
-scripts compile is the root's GCC, which the runner's CFLAGS forbid to
-link, against td glibc's headers and GCC's own freestanding headers,
-archived by the root's `ar`, and the root's `objcopy` splits its
-companions. Each object the build leaves must show it: its dependency
-list resolves into those headers or the build's trees, and the recipe
-declares how many objects there are. No Cargo recipe declares any today,
-so an object from one fails its build. Every other recipe that runs
-rustc directly builds there too, but td-link-test, which builds outside
-it to prove td-link needs no GCC or binutils, and the root's `objcopy`
-splits its companions.
+gcc-runtime's start files and libraries, so no GCC or binutils takes
+part in the link. td-link is itself a Debian build-root member: the
+root's GCC links its throwaway first stage, and its claim to link
+without GCC rests on its second and third stages linking
+byte-identically. The image ships td-link, not GCC or binutils: its
+`/bin/cc` is td-link, so rustc's and Cargo's default linker, and the
+native control-plane build on a td host, link through it, and a td host
+compiles no C outside the build root. Every Cargo recipe builds in the
+Debian build root: the C its build scripts compile is the root's GCC,
+which the runner's CFLAGS forbid to link, against td glibc's headers and
+GCC's own freestanding headers, archived by the root's `ar`, and the
+root's `objcopy` splits its companions. Each object the build leaves
+must show it: its dependency list resolves into those headers or the
+build's trees, and the recipe declares how many objects there are. No
+Cargo recipe declares any today, so an object from one fails its build.
+Every other recipe that runs rustc directly builds there too, but
+td-link-test, which builds outside it to prove td-link needs no GCC or
+binutils, and the root's `objcopy` splits its companions.
 
 Cargo dependency sources are fixed-output inputs selected by committed
 `Cargo.lock` checksums. Builds run offline. Git dependencies are unsupported

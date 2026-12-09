@@ -2924,9 +2924,9 @@ struct StepCtx {
     tools: String,
     jobs: String,
     inputs: Vec<(String, String)>,
-    /// TD_PAYLOAD_MAP — the DATA channel (APPLICATIONS.md §B.8), disjoint from
-    /// `inputs` by construction: assembly refuses a name in both and withholds
-    /// every payload from TD_INPUT_MAP.
+    /// TD_PAYLOAD_MAP — the DATA channel
+    /// (applications/packages.md#the-sandboxed-application-marker), disjoint from `inputs` by
+    /// construction: assembly refuses a name in both and withholds every payload from TD_INPUT_MAP.
     payloads: Vec<(String, String)>,
 }
 
@@ -2942,9 +2942,9 @@ impl StepCtx {
     /// entries into argv gives a step names it never spelled, and `{in:x}/..` is
     /// the store directory — so `glob:{in:mes}/../*-firefox-140` puts a payload
     /// on a command line with no `{payload:}` (refused there) and no `{in:}`
-    /// (withheld from the map): the resolution half of §B.8, defeated by a
-    /// template that resolves something else. Every `glob:` in the tree already
-    /// reads `{root}`.
+    /// (withheld from the map): the resolution half of
+    /// applications/packages.md#the-sandboxed-application-marker, defeated by a template that
+    /// resolves something else. Every `glob:` in the tree already reads `{root}`.
     fn check_glob_dir(&self, pat: &str) -> Result<(), String> {
         let dir = match pat.rfind('/') {
             Some(i) => pat.get(..i).unwrap_or("."),
@@ -2961,7 +2961,7 @@ impl StepCtx {
         }
         Err(format!(
             "glob:{pat} reads {} — a glob may only read the build's own tree \
-             ({} or {}), never a staged input (APPLICATIONS.md section B.8)",
+             ({} or {}), never a staged input (applications/packages.md#the-sandboxed-application-marker)",
             resolved.display(),
             self.root,
             self.out
@@ -2972,8 +2972,9 @@ impl StepCtx {
     /// the operations the builder performs itself — `Unpack`'s input,
     /// `CopyTree`'s source, `CopyFile`'s file, `StageRuntimeClosure`'s roots,
     /// and `CompileApplicationTables`' package/runtime pairs. This is the resolution
-    /// half of §B.8's channel: a step that runs a program the recipe chose has
-    /// no name for a payload at all. That is a property, not a scan for one.
+    /// half of applications/packages.md#the-sandboxed-application-marker's channel: a step that
+    /// runs a program the recipe chose has no name for a payload at all. That is a property, not a
+    /// scan for one.
     fn expand_data(&self, s: &str) -> Result<String, String> {
         self.expand_with(s, true)
     }
@@ -3008,7 +3009,7 @@ impl StepCtx {
                                         "mesboot step template: `{name}' is a payloadInput \
                                          and is not reachable through {{in:}} — it is staged \
                                          as data for unpack/copyTree/copyFile/stageRuntimeClosure/compileApplicationTables only \
-                                         (APPLICATIONS.md section B.8)"
+                                         (applications/packages.md#the-sandboxed-application-marker)"
                                     ));
                                 }
                                 Some(
@@ -3028,7 +3029,7 @@ impl StepCtx {
                                          copyFile's `file', stageRuntimeClosure's `roots', and \
                                          compileApplicationTables' `packages' or `runtimes' — a payload is never \
                                          named by a step that \
-                                         runs a command (APPLICATIONS.md section B.8)"
+                                         runs a command (applications/packages.md#the-sandboxed-application-marker)"
                                     ));
                                 }
                                 Some(
@@ -3287,7 +3288,8 @@ fn copy_file_writable(from: &Path, dest_dir: &Path) -> Result<(), String> {
 /// keeps a payload template out of `to`; this keeps the DESTINATION out of
 /// `{root}`, `{tools}` and every other tree, because a data step that could
 /// place an executable copy of a payload where a later `run` names it would
-/// hand the recipe exactly the tool §B.8's `ro,noexec` bind withholds.
+/// hand the recipe exactly the tool applications/packages.md#the-sandboxed-application-marker's
+/// `ro,noexec` bind withholds.
 fn confined_destination(out: &Path, to: &Path) -> Result<(), String> {
     let plain = to.components().all(|component| {
         matches!(
@@ -3302,7 +3304,7 @@ fn confined_destination(out: &Path, to: &Path) -> Result<(), String> {
     else {
         return Err(format!(
             "copyFile: destination {} is not a plain path inside the build output {} \
-             (APPLICATIONS.md section B.8)",
+             (applications/packages.md#the-sandboxed-application-marker)",
             to.display(),
             out.display()
         ));
@@ -3333,15 +3335,14 @@ fn confined_destination(out: &Path, to: &Path) -> Result<(), String> {
 }
 
 /// `copyFile`: one regular file to an exact destination path. The source may be
-/// a payload (APPLICATIONS.md §B.8) — a marked payload that upstream publishes
-/// as a bare executable rather than an archive has no other way to reach its
-/// `/app` entry name — so the copy is at least as strict as the tree copy: no
-/// symlink or parent component in the source, a destination confined to the
-/// build output and never overwritten, and a mode taken from the recipe's
-/// `exec` rather than from the fetched bytes. That last point is a widening
-/// the tree copy does not have — it can only preserve a mode — and is why the
-/// destination is confined: an execute bit may be minted only under `{out}`,
-/// which is writable and executable for a build's own products already.
+/// a payload (applications/packages.md#the-sandboxed-application-marker) — a marked payload that
+/// upstream publishes as a bare executable rather than an archive has no other way to reach its
+/// `/app` entry name — so the copy is at least as strict as the tree copy: no symlink or parent
+/// component in the source, a destination confined to the build output and never overwritten, and a
+/// mode taken from the recipe's `exec` rather than from the fetched bytes. That last point is a
+/// widening the tree copy does not have — it can only preserve a mode — and is why the destination
+/// is confined: an execute bit may be minted only under `{out}`, which is writable and executable
+/// for a build's own products already.
 fn copy_single_file(out: &Path, file: &Path, to: &Path, exec: bool) -> Result<(), String> {
     regular_file_without_symlink_components("copyFile", file)?;
     confined_destination(out, to)?;
@@ -3456,10 +3457,11 @@ fn runtime_candidate_index(
 /// daemon-compatible hash scanner, excluding unrelated build-provenance strings.
 /// `roots_declared` gates what a step may NAME as a root; `refs_declared` gates
 /// what the walk may FOLLOW out of the bytes it stages. They differ by exactly the
-/// payloads (APPLICATIONS.md §B.8), and keeping them apart is the point: a payload
-/// is a legitimate root because a step named it, and a payload REACHED from an
+/// payloads (applications/packages.md#the-sandboxed-application-marker), and keeping them apart is
+/// the point: a payload is a legitimate root because a step named it, and a payload REACHED from an
 /// ordinary input is a td-built output embedding a foreign path, which is the case
-/// §B.8 exists to red rather than to stage silently.
+/// applications/packages.md#the-sandboxed-application-marker exists to red rather than to stage
+/// silently.
 fn runtime_store_closure(
     candidates: &BTreeMap<String, PathBuf>,
     roots_declared: &BTreeSet<String>,
@@ -3511,11 +3513,11 @@ fn runtime_store_closure(
         // An item declared ONLY as a root — nameable, but not an ordinary input —
         // may reach the whole declared set; an ordinary input may reach only
         // ordinary inputs. Today the two sets differ by exactly the payloads, so
-        // this is §B.8's rule stated without naming it: an application may name
-        // its runtime and its own store path (an absolute RUNPATH into itself is
-        // the ordinary shape), while an ordinary input dragging a payload into
-        // the staged tree still reds. For a build with no payload the sets are
-        // equal, the difference is empty, and nothing changes.
+        // this is applications/packages.md#the-sandboxed-application-marker's rule stated without
+        // naming it: an application may name its runtime and its own store path (an absolute
+        // RUNPATH into itself is the ordinary shape), while an ordinary input dragging a payload
+        // into the staged tree still reds. For a build with no payload the sets are equal, the
+        // difference is empty, and nothing changes.
         let reachable = if roots_declared.contains(&path) && !refs_declared.contains(&path) {
             roots_declared
         } else {
@@ -3706,11 +3708,11 @@ fn copy_store_item_writable(from: &Path, to: &Path) -> Result<(), String> {
 /// The two declared sets `stageRuntimeClosure` gates on: what a step may NAME as
 /// a root, and what an ORDINARY item may reach.
 ///
-/// §B.8 names this step a permitted payload consumer, so payloads join the ROOT
-/// set. They stay out of the REFERENCE set, or an ordinary input embedding a
-/// payload's store path would drag it into the staged tree with no step naming
-/// it — `copy_store_item_writable` writes it out with its exec bits on a
-/// writable mount, `noexec` undone by a different door.
+/// applications/packages.md#the-sandboxed-application-marker names this step a permitted payload
+/// consumer, so payloads join the ROOT set. They stay out of the REFERENCE set, or an ordinary
+/// input embedding a payload's store path would drag it into the staged tree with no step naming it
+/// — `copy_store_item_writable` writes it out with its exec bits on a writable mount, `noexec`
+/// undone by a different door.
 ///
 /// Split out because `stage_runtime_closure` reads the real store dir and so
 /// cannot be unit-tested; this is where the two sets are decided.
@@ -4217,7 +4219,7 @@ fn refuse_aliased_payloads(
         if let Some((iname, _)) = inputs.iter().find(|(_, ipath)| ipath == ppath) {
             return Err(format!(
                 "payload `{pname}' is also reachable as input `{iname}' ({ppath}): the payload \
-                 channel is disjoint from the input channel (APPLICATIONS.md section B.8)"
+                 channel is disjoint from the input channel (applications/packages.md#the-sandboxed-application-marker)"
             ));
         }
     }
@@ -6708,12 +6710,12 @@ mod tests {
     /// The data expander's CALLERS are pinned, because the channel is only as
     /// narrow as its call sites.
     ///
-    /// `expand_data` resolving `{payload:}` is the whole permission §B.8 grants,
-    /// and the compiler has nothing to say about which expander a step picked — a
-    /// new step that reached for it, or an existing one changed to, would widen
-    /// the channel with every other test in this file still green. Six sites, and
-    /// which FIELD each serves, since `copyTree`'s `dest` or `copyFile`'s `to`
-    /// taking it would put a payload path on the writable side of a copy.
+    /// `expand_data` resolving `{payload:}` is the whole permission
+    /// applications/packages.md#the-sandboxed-application-marker grants, and the compiler has
+    /// nothing to say about which expander a step picked — a new step that reached for it, or an
+    /// existing one changed to, would widen the channel with every other test in this file still
+    /// green. Six sites, and which FIELD each serves, since `copyTree`'s `dest` or `copyFile`'s
+    /// `to` taking it would put a payload path on the writable side of a copy.
     #[test]
     fn only_the_six_typed_data_fields_use_the_data_expander() {
         let compact = compact_mesboot_dispatch();
@@ -6730,7 +6732,7 @@ mod tests {
             6,
             "only unpack's `input', copyTree's `from', copyFile's `file', \
              stageRuntimeClosure's `roots', and compileApplicationTables' `packages' and \
-             `runtimes' may resolve a payload (APPLICATIONS.md section B.8)"
+             `runtimes' may resolve a payload (applications/packages.md#the-sandboxed-application-marker)"
         );
         let positions: Vec<usize> = sites
             .iter()
@@ -6746,8 +6748,9 @@ mod tests {
         );
     }
 
-    /// The payload channel's resolution boundary (APPLICATIONS.md §B.8): a payload
-    /// has a name in the DATA expander and none in the command one.
+    /// The payload channel's resolution boundary
+    /// (applications/packages.md#the-sandboxed-application-marker): a payload has a name in the
+    /// DATA expander and none in the command one.
     ///
     /// All four arms matter and each fails differently if it is wrong. A
     /// `{payload:}` that merely MISSED in a command context would fall through to
@@ -7211,7 +7214,8 @@ mod tests {
     /// path or a second declared payload. AGENTS.md has an application NAME its
     /// runtime through this channel, and an absolute RUNPATH into its own path
     /// is the ordinary shape of a self-contained payload — so both errored on
-    /// the exact arrangement §B.8 describes, and rung 5 would have hit it first.
+    /// the exact arrangement
+    /// applications/packages.md#the-sandboxed-application-marker describes.
     #[test]
     fn a_payload_may_reach_itself_and_a_second_payload() {
         let _d_cleanup = crate::test_temp::TempDir::new("td-payload-self").unwrap();

@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 # The confinement tests read src/ through td-source-scan's shared scans;
 # secret-line's and the boot menu's terminal tests open PTYs through
-# td-pty's pinned surface (UNSAFE.md §29), since td-init's own roster has
+# td-pty's pinned surface (unsafe/td-pty.md), since td-init's own roster has
 # no PTY request.
 # Dev-only: the recipe compiles src/main.rs with a direct rustc and no
 # `--test`, so the shipped binary never sees it.

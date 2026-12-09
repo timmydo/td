@@ -1,5 +1,5 @@
 //! The workspace jail's launch (DESIGN.md §8): the tool host as td-jail's
-//! `workspace` kind (APPLICATIONS.md §C), over one stream socket that is
+//! `workspace` kind (applications/jail.md), over one stream socket that is
 //! both its frames and its lifetime.
 //!
 //! td-agent writes the kind's spec, one per instance, and td-jail admits
@@ -94,7 +94,7 @@ impl Unjailed {
     }
 }
 
-/// The host trees td-jail binds into every instance (APPLICATIONS.md §C,
+/// The host trees td-jail binds into every instance (applications/jail.md,
 /// the `workspace` kind), which a `PATH` directory must resolve into.
 pub(crate) const SYSTEM_TREES: &[&str] = &[
     "/bin", "/gnu", "/lib", "/lib32", "/lib64", "/libx32", "/nix", "/sbin", "/td", "/usr",

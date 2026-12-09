@@ -92,7 +92,7 @@ KERNEL_CAPI oracle is a host test artifact. Its reviewed source recipe,
 closure pins and AF_ALG-enabled kernel remain in git at
 `28dd1d6afdf6d8222252bcb2d693834125d77fa5`, before the cutover.
 To reproduce it, use an isolated checkout of that commit under the owning
-worktree's `.td-build-cache/agent-scratch/`, follow DEVELOPMENT.md's host
+worktree's `.td-build-cache/agent-scratch/`, follow TESTING.md's host
 preparation, and build `cryptsetup-x86-64` and `linux-x86-64` there.
 Keep those outputs for the stock interoperability modes; never introduce
 them as inputs to the current distribution recipes. The `cutover` runtime

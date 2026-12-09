@@ -48,8 +48,9 @@ pub const ENCRYPTED_MARKER: &str = "TD-INSTALL-ENCRYPTED-WRITTEN";
 /// A bare line after either encrypted leg's last record, on which the host
 /// stops: the records before it, which carry arguments, are then whole.
 pub const ENCRYPTED_END_MARKER: &str = "TD-INSTALL-ENCRYPTED-END";
-// qemu-boot-encrypted's guest evidence (td-install/ENCRYPTION.md increment
-// 6). No record carries a key's bytes or anything derived from them.
+// qemu-boot-encrypted's guest evidence (td-install/ENCRYPTION.md
+// "Selector release"). No record carries a key's bytes or anything
+// derived from them.
 /// The installed leg's recovery key went to the host over the private
 /// second serial port, never the console.
 pub const ENCRYPTED_KEY_SENT_MARKER: &str = "TD-INSTALL-ENCRYPTED-KEY-SENT";

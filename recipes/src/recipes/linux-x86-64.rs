@@ -764,7 +764,7 @@ pub fn recipe() -> Recipe {
     //    framebuffer (FB_VGA16 and FB_UVESA, off by allnoconfig, are not
     //    guarded; they serve only non-UEFI boots).
     //
-    //    SANDBOXED APPLICATIONS (APPLICATIONS.md §0): the namespace, seccomp and
+    //    SANDBOXED APPLICATIONS (applications/kernel-prerequisite.md): the namespace, seccomp and
     //    cgroup symbols td-jail needs. Every one of them is PROMPTED, so allnoconfig
     //    answers it `n` regardless of a `default y` — which is why PID_NS and UTS_NS
     //    are off today despite defaulting on.
@@ -798,7 +798,8 @@ pub fn recipe() -> Recipe {
     //
     //    PostgreSQL needs SysV shared memory. Both td-jail and the builder give
     //    workloads a private IPC namespace before executing them.
-    //    Audio arrives here with td-audio (§K.4). SOUND/SND/SND_PCM are the core;
+    // Audio arrives here with td-audio (applications/audio.md#reaching-the-hardware).
+    // SOUND/SND/SND_PCM are the core;
     //    SND_HDA_INTEL and SND_HDA_GENERIC are the codec path that covers both
     //    QEMU's `-device intel-hda` and ordinary desktop hardware (since 7.2
     //    SND_HDA_INTEL depends on PCI itself, not on the SND_PCI menu, which stays
@@ -808,7 +809,8 @@ pub fn recipe() -> Recipe {
     //    and it has no prompt of its own, so olddefconfig drops a line naming it
     //    and writing one would read as a pin without being one. SND_PCM_OSS is
     //    pinned OFF rather than left to
-    //    olddefconfig: §K.4 refuses OSS emulation on the merits ("Choosing a
+    // olddefconfig: applications/audio.md#reaching-the-hardware refuses OSS emulation on the merits
+    // ("Choosing a
     //    deprecated compatibility shim to make an unsafe roster smaller is precisely
     //    the bad trade the maintainer's premise forbids"), and a `default y` that
     //    quietly enabled `sound/core/oss/pcm_oss.c` would put that shim in the image
@@ -1044,19 +1046,20 @@ pub fn recipe() -> Recipe {
     //
     //    COMPAT_32BIT_TIME has a visible prompt, so allnoconfig turns it off.
     //    It and IA32_EMULATION stay on because td-jail's development syscall
-    //    policy admits ordinary i386 code beside x86-64 (APPLICATIONS.md §C),
+    //    policy admits ordinary i386 code beside x86-64 (applications/jail.md),
     //    and i386 code that issues the 32-bit time syscalls (older libcs, raw
     //    syscalls) needs COMPAT_32BIT_TIME for its time and futex calls; and the QEMU oracle's seccomp probe runs an
     //    unconfined i386 syscall before proving td-jail's filter kills one
     //    (UNSAFE.md). td-jail-test runs the same probe on the build host
-    //    (DEVELOPMENT.md, Host kernel).
+    //    (TESTING.md, Host kernel).
     //
     //    EFI needs ACPI; EFI_STUB selects the already enabled RELOCATABLE.
     //
     //    SECURITYFS and SECURITY (both pinned ON) exist only so securityfs
     //    registers: the selector's prediction reads the firmware's TPM event
-    //    log from it (td-install/ENCRYPTION.md "Prediction"). TCG_TPM only
-    //    implies SECURITYFS, and Linux 7.2 registers securityfs from the LSM
+    //    log from it (td-install/encryption/protected-selector-update.md,
+    // "Prediction"). TCG_TPM only implies SECURITYFS, and Linux 7.2 registers securityfs from the
+    // LSM
     //    framework's initcall alone, so SECURITYFS without SECURITY builds a
     //    filesystem nothing registers. No security module is built or active:
     //    every LSM and the hook sets are pinned OFF, INTEGRITY (default y
@@ -1466,7 +1469,7 @@ mod tests {
         ("CONFIG_ZRAM=y", "ZRAM off — /sys/block/zram0 does not exist, so the desktop has no compressed swap"),
         ("CONFIG_PSI=y", "PSI off — /proc/pressure/memory does not exist, so td-svc oom-watch acts only at its memory floor, after thrashing has begun"),
         ("CONFIG_ZRAM_DEF_COMP_ZSTD=y", "ZRAM_DEF_COMP_ZSTD off — zram0 would compress with another algorithm than the zstd zram-swap asks for"),
-        ("CONFIG_SND_PCM=y", "SND_PCM off — /dev/snd/pcmC*D*p would not exist, so td-audio has no device to open (APPLICATIONS.md K.4)"),
+        ("CONFIG_SND_PCM=y", "SND_PCM off — /dev/snd/pcmC*D*p would not exist, so td-audio has no device to open (applications/audio.md#reaching-the-hardware)"),
         ("CONFIG_SND_HDA_INTEL=y", "SND_HDA_INTEL off — QEMU -device intel-hda and ordinary desktop codecs both go through it, so /proc/asound/pcm would be empty"),
         ("CONFIG_SND_HDA_GENERIC=y", "SND_HDA_GENERIC off — the HDA controller would bind no codec, so the card would enumerate with no playback device"),
         ("CONFIG_SND_ALOOP=y", "SND_ALOOP off — nothing can capture what was played, so the tone fixture has no in-image oracle"),
@@ -1669,7 +1672,7 @@ mod tests {
         ("CONFIG_IA32_EMULATION_DEFAULT_DISABLED", "IA32 emulation disabled at boot — the td-jail probe needs compatibility execution"),
         ("CONFIG_X86_X32_ABI", "X86_X32_ABI on — x32 calls could reach an unmodelled compatibility ABI instead of the deliberate kill probe"),
         ("CONFIG_RT_GROUP_SCHED", "RT_GROUP_SCHED on — real-time tasks in the populated root can block enabling the cpu controller, and td does not delegate real-time bandwidth"),
-        ("CONFIG_SND_PCM_OSS", "SND_PCM_OSS on — APPLICATIONS.md K.4 refuses the deprecated OSS emulation layer on the merits, and olddefconfig must not bring it back as a default"),
+        ("CONFIG_SND_PCM_OSS", "SND_PCM_OSS on — applications/audio.md#reaching-the-hardware refuses the deprecated OSS emulation layer on the merits, and olddefconfig must not bring it back as a default"),
         ("CONFIG_CFG80211_REQUIRE_SIGNED_REGDB", "CFG80211_REQUIRE_SIGNED_REGDB on — it selects the trusted keyring and its openssl-linked certs/ tool"),
         ("CONFIG_SYSTEM_TRUSTED_KEYRING", "SYSTEM_TRUSTED_KEYRING on — a select overrode its pin, and certs/ would need openssl"),
         ("CONFIG_USB_NET_NET1080", "USB_NET_NET1080 on — NetChip host-to-host cables are USB drivers nothing asked for"),

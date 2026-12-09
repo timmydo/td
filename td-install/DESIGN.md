@@ -176,7 +176,7 @@ image build refuses a selector initramfs whose `/bin/secret-line` does
 not link td-init, and a deployment initramfs or root that carries it.
 `losetup` and `mknod` are in both initramfs: the deployment binds its
 verified root with them, and the installed selector's staged-update
-commit (ENCRYPTION.md "Selector update", from 8e) binds `current`'s
+commit (ENCRYPTION.md "Selector update") binds `current`'s
 `root.erofs` read-only to read its template, making `/dev/loop0` first
 when devtmpfs has none; so the image build refuses either initramfs
 whose `/bin/losetup` or `/bin/mknod` does not link td-init. The selector
@@ -213,7 +213,7 @@ carry key material to td-luks are std's, created by td-protector's
 runner, and the device-mapper requests td-luks's own.
 The one exception is publication onto a disk this process holds, which
 binds a loop device over the volume with two value-pinned requests
-(`UNSAFE.md` §21, §5 "Publishing through a loop over the claim"). Any
+(`unsafe/td-install.md`, §5 "Publishing through a loop over the claim"). Any
 further syscall is an amendment to `UNSAFE.md` and is reviewed as one —
 not a thing to discover in a diff.
 
@@ -552,7 +552,7 @@ boot a different entry. Verification is repeated after the writable
 transaction before handing descriptor-bound payloads to kexec.
 
 `td-init boot-menu` owns the fixed keyboard and serial consoles through
-its existing termios boundary (UNSAFE.md section 3). The selector alone
+its existing termios boundary (`unsafe/td-init.md`). The selector alone
 links `/bin/boot-menu`; neither the deployment initramfs nor root farm
 does. If neither console is usable before interaction, it reports automatic
 selection. Losing all input after stopping the countdown fails the menu.
@@ -894,7 +894,7 @@ one, so it is that command's template as shipped.
 `td-init reread-partitions DEVICE` is the explicit kernel refresh between
 whole-disk formatting and using the new partition nodes. It accepts one
 absolute real block-device path and issues the value-pinned BLKRRPART
-request through td-init's existing syscall boundary (UNSAFE.md §3). Linux
+request through td-init's existing syscall boundary (`unsafe/td-init.md`). Linux
 requires CAP_SYS_ADMIN, rejects a partition operand, and refuses a disk
 whose partitions remain open. A scan error stops the operation; no unmount,
 force, retry or regular-file fallback occurs. It emits no stdout on success.
@@ -983,7 +983,7 @@ would surface only after the disk was written.
 
 The loop is bound in one `LOOP_CONFIGURE` call and checked through sysfs
 before use, including that it is backed by the destination's own file;
-UNSAFE.md §21 owns that surface, its layout and its read-back.
+`unsafe/td-install.md` owns that surface, its layout and its read-back.
 It is not read-only, not partition-scanned and not direct-I/O. The formatter
 then holds it only through a read-only descriptor, because the pinned kernel
 refuses to mount a device another descriptor holds open for writing. A
@@ -1364,8 +1364,8 @@ state setup are unchanged. The full-system oracle moves an installed
 pending candidate to `/dev/vdb` behind a blank disk, then requires its
 UUID evidence, persistent state, greeter and successful acknowledgement.
 
-Encrypted volumes are increment 6's target ([ENCRYPTION.md](ENCRYPTION.md)
-"Selector release"). Discovery identifies a LUKS2 partition whose header,
+Encrypted volumes follow [ENCRYPTION.md](ENCRYPTION.md)
+"Selector release". Discovery identifies a LUKS2 partition whose header,
 read by td-protector's bounded reader, carries the expected UUID and the
 `td-system` label ("Read-only volume discovery primitive"), and
 `on-volume` pins it as it pins a Btrfs partition. That partition and the
@@ -1398,7 +1398,7 @@ through the same `secret-line` and its security keys through td-boot's
 FIDO2 client, one client per Enter, opens it on the released keyslot
 alone, takes the volume key, then runs td-protector's plan and lockout
 steps; a device-bound or refused header keeps the device-bound order,
-and from 8f an upgrading one runs td-protector's upgrade boot
+and an upgrading one runs td-protector's upgrade boot
 (ENCRYPTION.md "Re-encrypting upgrade") or, in U5, the protected
 release; the upgrade's no-mains and cancelled boots keep the
 device-bound order without a reseal, the cancelled one's cancellation
@@ -1434,10 +1434,10 @@ is the walk above, so a mapping over another device, or whose Btrfs
 carries another UUID or none, refuses. The running system never opens
 or unlocks the volume: it runs no td-luks, reaches no TPM and reads
 no key, so a LUKS2 partition with no active mapping, or with an active
-mapping under another name, refuses. The planned exception is
-ENCRYPTION.md increment 8's `td-install storage-operation` ("Storage
-operation worker" below): the
-upgrade's first phase reads one TPM capability, it and the requests
+mapping under another name, refuses. The planned exception is the
+protected tier's `td-install storage-operation` (ENCRYPTION.md
+"Protected tier"; "Storage operation worker" below): the upgrade's
+first phase reads one TPM capability, it and the requests
 import key-less tokens, protector management adds and kills keyslots
 under a disk proof's secret, a FIDO2 passphrase or the recovery key, a
 request reads the volume key through td-luks's volume-key dump under
@@ -1534,21 +1534,20 @@ oracle passes `audit=1`. Linux permanently disables audit initialization on
 any earlier `audit=0`; a later `audit=1` cannot restore it. The built-in
 prefix therefore contains no audit token. Firmware boots without an explicit
 policy retain Linux's initialized but disabled audit default; initialization
-can still permit unconditional seccomp diagnostics. The selector's
-keyboard console is no longer deferred: increment 7 specifies it
-(ENCRYPTION.md "Keyboard console"). The kernel carries the firmware
-framebuffer (simpledrm over sysfb's simple-framebuffer) and the prefix's
-`console=tty0`, so a UEFI GOP display shows the kernel's messages even
-where td has no driver for it. td-boot's lines are mirrored to the VT
-and the recovery prompt is offered on both consoles; an installer that
-encrypts only where the live system shows a keyboard console
-("Activation") remains increment 7's target. What stays deferred is a
-display with neither a UEFI GOP framebuffer nor a td driver, a keyboard
-td's kernel has no driver for (Bluetooth and SPI keyboards, and I2C-HID
-ones on a controller, or an interrupt's GPIO controller, it does not
-drive), keymaps other than US on the VT, and a console policy for the
-running system's own text greeter, which stays on `ttyS0`, so a machine
-without a serial port has none.
+can still permit unconditional seccomp diagnostics. ENCRYPTION.md
+"Keyboard console" specifies the selector's keyboard console. The kernel
+carries the firmware framebuffer (simpledrm over sysfb's
+simple-framebuffer) and the prefix's `console=tty0`, so a UEFI GOP
+display shows the kernel's messages even where td has no driver for it.
+td-boot's lines are mirrored to the VT and the recovery prompt is
+offered on both consoles, and the installer encrypts only where the
+live system shows a keyboard console ("Activation"). What stays
+deferred is a display with neither a UEFI GOP framebuffer nor a td
+driver, a keyboard td's kernel has no driver for (Bluetooth and SPI
+keyboards, and I2C-HID ones on a controller, or an interrupt's GPIO
+controller, it does not drive), keymaps other than US on the VT, and a
+console policy for the running system's own text greeter, which stays
+on `ttyS0`, so a machine without a serial port has none.
 Each kernel entry prepends the built-in prefix; selector-to-deployment
 kexec therefore adds a second copy. The current short profile arguments
 fit, but this consumes part of both td-boot's 2048-byte command-line bound
@@ -1627,7 +1626,7 @@ the exact empty extension reply, is refused. An unsupported TPM, malformed
 reply, nonzero initial PCR, uncertain extension or readback mismatch
 refuses kexec on an unencrypted boot; an encrypted one prints the fixed
 `TD-BOOT-UNMEASURED` line and boots, a protected release with a method-0
-record and, from 8f's upgrade-boot commit, a device-bound one with none
+record and a device-bound one with none
 (ENCRYPTION.md "Verified account handoff").
 It never resets a PCR or retries an extension. A failed handoff requires a
 cold boot; it cannot measure another candidate on the already-used PCR.
@@ -1645,23 +1644,26 @@ states remains governed by [ENCRYPTION.md](ENCRYPTION.md).
 
 ### Storage operation worker
 
-Fixed by [ENCRYPTION.md](ENCRYPTION.md) increment 8e's documentation commit
-before its code, the upgrade and its cancellation by 8f's, and protector
-management by 8g's. `storage_operation.rs` implements the selector update,
-the disk proof's keyslot test, the upgrade's phase 1 and its cancellation,
-and protector management's addition, removal, recovery-key removal and
-requests; the upgrade boot is the selector's. td-authd refuses every storage
-operation in a production build until that document's item 9, and starts a
-disk proof's worker only in builds that decode the proof, test builds until
-then. The worker compiles td-secret's endpoint (`frames.rs`, whose shared
-secret frame `16` it reads into clearing storage) and memory rules
-(`memory.rs`) and td-authd's consent descriptions by `#[path]`, admits and
-writes the ESP through `td-fat`, and asks a disk security key through
-td-fido's `fido_disk::authorize` over root-admitted devices, each HID
-session's worker this program's own `fido-worker` verb, started from
-`/proc/self/exe` as td-boot's selector starts its own; td-install never
-builds or dispatches the desktop verb. Discovery takes the one `td.volume=`
-UUID of `/proc/cmdline`, asks `td-boot volume` for its partition and holds
+[ENCRYPTION.md](ENCRYPTION.md) fixes the selector update ("Selector
+update"), the upgrade and its cancellation ("Re-encrypting upgrade")
+and protector management ("Protector management").
+`storage_operation.rs` implements the selector update, the disk proof's
+keyslot test, the upgrade's phase 1 and its cancellation, and protector
+management's addition, removal, recovery-key removal and requests; the
+upgrade boot is the selector's. td-authd refuses every storage
+operation in a production build until the protected tier's activation
+(`encryption/increments.md`), and starts a disk proof's worker only in
+builds that decode the proof, test builds until then. The worker
+compiles td-secret's endpoint (`frames.rs`, whose shared secret frame
+`16` it reads into clearing storage) and memory rules (`memory.rs`) and
+td-authd's consent descriptions by `#[path]`, admits and writes the ESP
+through `td-fat`, and asks a disk security key through td-fido's
+`fido_disk::authorize` over root-admitted devices, each HID session's
+worker this program's own `fido-worker` verb, started from
+`/proc/self/exe` as td-boot's selector starts its own; td-install
+never builds or dispatches the desktop verb. Discovery takes the one
+`td.volume=` UUID of `/proc/cmdline`, asks `td-boot volume` for its
+partition and holds
 that partition open; the volume's files are read through the running
 system's `/run/td-volume`, and `current`'s manifest is read there by the
 worker itself and must hash to the ID it serves. It starts no td-boot child
@@ -1927,8 +1929,8 @@ time holds no I/O.
   so a cancellation, which closes root's end, ends it. Root gives a
   proof's storage worker, and protector management's, one second after
   closing its channel before it kills it (td-authd/DESIGN.md amendment
-  10), so the copy is removed; until item 9 only a test build's root
-  starts this path.
+  10), so the copy is removed; until the protected tier's activation
+  only a test build's root starts this path.
 
   Success sends `14` with no commit round, and
   the worker exits; the secret, output and passphrase are zeroed first.
@@ -2327,8 +2329,8 @@ does. td-install-qemu-test/DESIGN.md "Device-bound installation" owns
 the guest's side.
 
 `td-recipe-eval qemu-boot-encrypted --tpm /absolute/path/to/swtpm` is
-selector release's oracle (ENCRYPTION.md "Acceptance evidence", increment
-6). It sits outside the integration tier, and without `--tpm` it is an
+selector release's oracle (ENCRYPTION.md "Acceptance evidence"). It
+sits outside the integration tier, and without `--tpm` it is an
 unprovisioned host gap (exit 69). It installs as the installed leg above
 does, from the `install-encrypted-key` phase, which writes the recovery
 key to a virtio serial port backed by a mode-0600 host file. The host
@@ -2356,11 +2358,11 @@ media when each boot ends. Each disk copy is searched by
 `encrypted-inspect` before it is deleted. Every boot's console is
 captured whole to a private file and scanned as raw bytes.
 
-ENCRYPTION.md increment 7 changed both oracles ("Acceptance evidence"):
-the guest's service runs with no storage operand, for there is none, so
-its no-TPM leg expects an unencrypted review rather than a refusal, and
-legs without a display device or without a keyboard expect one too;
-`qemu-boot-encrypted` gained the default wizard's leg, first, on its own
+Under ENCRYPTION.md "Activation" ("Acceptance evidence"), the guest's
+service runs with no storage operand, for there is none, so its no-TPM
+leg expects an unencrypted review rather than a refusal, and legs
+without a display device or without a keyboard expect one too;
+`qemu-boot-encrypted` runs the default wizard's leg first, on its own
 machine, and its changed-initramfs leg answers recovery on the VT
 through QMP key events with nothing typed on the serial line.
 
@@ -2382,9 +2384,9 @@ stronger claim than it is:
   authenticates the selector or a deployment (§6); D2's payload check is
   integrity, not authenticity. Chaining to the platform's own trust root
   (shim, MOK, a signed PE) is a separate trust policy increment with its
-  own key management. ENCRYPTION.md increment 8 plans it as an optional
-  increment: a signed image holding the selector's initramfs, and a
-  TPM-held db key ("Firmware authentication").
+  own key management. ENCRYPTION.md "Firmware authentication" plans an
+  optional one: a signed image holding the selector's initramfs, and a
+  TPM-held db key.
 - **No measured boot / TPM.** Nothing is sealed to PCRs.
 - **No ESP redundancy.** One ESP. A machine whose ESP is destroyed is
   recovered by reinstalling it, not by a second copy.
@@ -2572,7 +2574,7 @@ Ordered by dependency, not by size. Each is one landing with its own tests.
    `disk_scan_partitions` if ANY partition is currently open — so a reinstall
    onto a disk with something mounted cannot rescan at all. The owner
    AUTHORISED that amendment; it is declined rather than unavailable, because
-   it would make `td-install` a ninth entry on `UNSAFE.md`'s roster to serve
+   it would make `td-install` a new entry on `UNSAFE.md`'s roster to serve
    the one destination the tests cannot reach. A loop device over the
    partition's byte range is the other, and it needs `LOOP_SET_STATUS64` for
    the offset — another ioctl, so it trades the surface rather than avoiding
@@ -2580,7 +2582,7 @@ Ordered by dependency, not by size. Each is one landing with its own tests.
    process holding the disk's exclusive claim cannot mount a partition of
    it, so §5 "Publishing through a loop over the claim" binds one over the
    held descriptor with `LOOP_CONFIGURE`, and `td-install` joined the roster
-   for that step alone (UNSAFE.md §21). The formatter still writes no
+   for that step alone (`unsafe/td-install.md`). The formatter still writes no
    partition device.
 
    One tempting way out does not exist, and is written down because it reads

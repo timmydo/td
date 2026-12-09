@@ -1308,8 +1308,8 @@ const PINS: &[PinDef] = &[
     },
 ];
 
-/// The pins APPLICATIONS.md §B.8 marks FOREIGN: a prebuilt payload that is not a
-/// bootstrap seed and never becomes one.
+/// The pins applications/packages.md#the-sandboxed-application-marker marks FOREIGN: a prebuilt
+/// payload that is not a bootstrap seed and never becomes one.
 ///
 /// A roster rather than a field on every `PinDef`, for UNSAFE.md's reason — the
 /// COUNT is what a reviewer reads, and `foreign: false` written fifty-odd times
@@ -1445,7 +1445,8 @@ pub fn by_key(key: &str) -> Option<SourcePin> {
     by_key_with(key, FOREIGN)
 }
 
-/// Every NAME a §B.8-marked pin answers to — its key AND its aliases.
+/// Every NAME a marked pin (applications/packages.md#the-sandboxed-application-marker)
+/// answers to — its key AND its aliases.
 ///
 /// A set built from keys alone is a hole rather than an approximation, and
 /// review is what found it: `by_key` RESOLVES an alias, so a recipe naming a

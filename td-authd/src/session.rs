@@ -1106,10 +1106,10 @@ impl Session {
         Ok(answer)
     }
 
-    /// A storage operation from the worker's baseline on. Until item 9 a
-    /// production build refuses every one (`active` false), and every
-    /// build the operations its increments have not fixed, before any
-    /// worker starts.
+    /// A storage operation from the worker's baseline on. Until the
+    /// protected tier's activation a production build refuses every one
+    /// (`active` false), and every build the operations not yet fixed,
+    /// before any worker starts.
     fn begin_storage(
         &mut self,
         selection: crate::storage::Selection,

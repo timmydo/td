@@ -3,7 +3,7 @@
 //! the request's `td.handler` option is `web`; `file` and every other
 //! scheme are refused. `OpenFile`'s descriptor is copied into Firefox's
 //! handoff directory (`handoff.rs`) and Firefox is handed the copy the same
-//! way; td-web opens no file (APPLICATIONS.md §E row 4).
+//! way; td-web opens no file (applications/portals.md, OpenURI).
 //!
 //! The handler is found on the bus, not started: the portal lists the names
 //! under the handler's grant, `org.mozilla.firefox.*` or `org.td.web.*`,

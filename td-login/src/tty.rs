@@ -1,7 +1,7 @@
 //! Handing the terminal to the user `login` logs in: `chown` to uid:gid and
 //! `chmod 0600`, so the next session cannot read the previous user's terminal.
 //!
-//! This is the sharpest edge in the program (THREAT-MODEL.md §6). Whoever execs
+//! This is the sharpest edge in the program (td-login/threat-model/terminal.md). Whoever execs
 //! `login` chooses what is on fd 0, and a `login` that chowns "whatever fd 0 is
 //! called" hands the target user ownership of any file the caller could open.
 //! So the object is identified five ways before anything is changed, and a
@@ -42,7 +42,7 @@ pub fn hand_over(uid: u32, gid: u32) -> Result<Option<PathBuf>, String> {
 }
 
 /// Take the terminal on fd 0 back for root:root with `TTY_MODE`, for the
-/// console refusal (THREAT-MODEL.md §3). `Ok(None)` is a caller with no
+/// console refusal (td-login/THREAT-MODEL.md#authentication-policy). `Ok(None)` is a caller with no
 /// controlling terminal; `Err` a hand-back that did not take, which the
 /// caller warns about and refuses anyway.
 pub fn reclaim() -> Result<Option<PathBuf>, String> {

@@ -1,4 +1,4 @@
-//! The elevation principal table (APPLICATIONS.md §L.1, "Principal
+//! The elevation principal table (applications/privilege-separation.md#elevation, "Principal
 //! table"): which accounts may perform which v1 operation, read from the
 //! deployment image before any description exists. A missing, unreadable
 //! or malformed table grants nothing.

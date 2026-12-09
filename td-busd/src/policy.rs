@@ -1,11 +1,11 @@
 //! Who may see what, and who may talk to whom.
 //!
-//! §D's per-caller filter. Everything the broker answers about the bus is
+//! applications/bus.md's per-caller filter. Everything the broker answers about the bus is
 //! answered to SOMEBODY, and until this module existed the answer did not
 //! depend on who asked: `ListNames` reported every connection on the bus to
 //! every caller, and a credentials lookup handed any peer's host pid to any
 //! peer. That is correct for a session of mutually trusting programs and it
-//! is not the confinement boundary §D describes.
+//! is not the confinement boundary applications/bus.md describes.
 //!
 //! The lineage result, constrained by the kernel application UID, is what
 //! this reads. Each arm is
@@ -13,21 +13,21 @@
 //!
 //! - `Unconfined` is a POSITIVE grant and is unrestricted. td's trust model
 //!   says a same-uid process that is not a jailed application may do what
-//!   same-uid processes may do; §E is explicit that this is a proved answer
+//!   same-uid processes may do; applications/portals.md is explicit that this is a proved answer
 //!   and not a fallback, which is the whole reason the oracle landed before
 //!   this filter did.
-//! - `Jailed` gets §D's sandboxed policy and immutable deployment grants.
+//! - `Jailed` gets applications/bus.md's sandboxed policy and immutable deployment grants.
 //! - `Launcher` is a deployed application UID before entering a jail. It
 //!   may register its fixed identity but gets no peer or portal access.
 //! - `Unknown` is denied everything the boundary protects, which is every
-//!   other peer. It is the ambiguous case and §D fails it closed, because
+//!   other peer. It is the ambiguous case and applications/bus.md fails it closed, because
 //!   failing the other way is privilege up: a peer whose lineage the broker
 //!   could not prove would otherwise collect the unconfined grant it was
 //!   unable to demonstrate it was entitled to. It keeps the broker and its
 //!   own name, and that is not a softening — see `may_see`.
 //!
 //! What this module does NOT decide is which methods a confined peer may
-//! call. §D settles that in the other direction: the whole
+//! call. applications/bus.md settles that in the other direction: the whole
 //! `org.freedesktop.DBus` roster stays callable and it is the ANSWERS that
 //! are filtered, because a `see` policy expressed as refused calls is a
 //! filter on questions nobody needed to ask. `td.Jail1` is not part of that
@@ -41,7 +41,7 @@ use crate::lineage::Identity;
 /// unreachable.
 const BUS_NAME: &str = "org.freedesktop.DBus";
 
-/// The portal namespace, reserved by §D rather than merely conventional.
+/// The portal namespace, reserved by applications/bus.md rather than merely conventional.
 ///
 /// A confined application may see and talk to the portal, and that is the
 /// only peer other than the broker it reaches by default: portals are how a
@@ -70,7 +70,7 @@ const IMPL_PORTAL_ROOT: &str = "org.freedesktop.impl.portal";
 
 /// Whether `name` is one this broker keeps out of general circulation.
 ///
-/// §D: applications cannot own the broker or the reserved
+/// applications/bus.md: applications cannot own the broker or the reserved
 /// `org.freedesktop.portal.*` and `org.freedesktop.impl.portal.*` names, and
 /// the reservation survives the portal's death — a restarted portal
 /// re-registers through the supervised path rather than racing for the name.
@@ -89,14 +89,14 @@ pub fn is_reserved_name(name: &str) -> bool {
 
 /// Whether `caller` may take `name` as a well-known name.
 ///
-/// §D's default sandboxed policy MAY OWN NO NAME, and the widening it
+/// applications/bus.md's default sandboxed policy MAY OWN NO NAME, and the widening it
 /// provides for is the `[Session Bus Policy]` `own` entries in the
 /// application's permission file. Those entries reach the broker as the
 /// `owned` list on a `Jailed` identity, resolved once at accept with the rest
 /// of the identity, so this is a comparison against a fixed set rather than a
 /// lookup that could answer differently twice on one connection.
 ///
-/// A grant is an exact name or §D's one suffix form, `BASE.*`, and
+/// A grant is an exact name or applications/bus.md's one suffix form, `BASE.*`, and
 /// `app_policy::grant_covers` is the whole rule. An exact grant of
 /// `org.example.Thing` is not a grant of `org.example.Thing.Sub`; a suffix
 /// grant covers the names under its base and not the base itself. The suffix
@@ -237,7 +237,7 @@ pub fn may_see(caller: &Identity, own: Option<&str>, target: &str) -> bool {
 /// name is one the caller may look up and address — but the uid and pid behind
 /// it belong to whoever HOLDS it, which on a bus with two windows of one
 /// application is the other window.
-/// §D singles the credential methods out for precisely this: another
+/// applications/bus.md singles the credential methods out for precisely this: another
 /// instance's host pid is an identifier for `/proc` spelunking outside the
 /// jail and the input to the lineage walk this broker's identity story rests
 /// on, and nothing in "you may own this name" is a licence to learn where its
@@ -281,7 +281,7 @@ pub fn may_learn_pid(caller: &Identity) -> bool {
 
 /// Whether `caller` may send a directed message to `target`.
 ///
-/// Deliberately the same rule as `may_see` rather than a second table. §D
+/// Deliberately the same rule as `may_see` rather than a second table. applications/bus.md
 /// grants a sandboxed peer the portal and the names its permission file
 /// names, and `BusAccess::Own` allows `Talk` — so the two sets coincide, and
 /// one function behind both keeps them from drifting apart in silence. They
@@ -294,7 +294,7 @@ pub fn may_talk(caller: &Identity, own: Option<&str>, target: &str) -> bool {
 
 /// Whether `caller` may originate a directed SIGNAL.
 ///
-/// §D's default sandboxed policy grants a confined peer the right to CALL any
+/// applications/bus.md's default sandboxed policy grants a confined peer the right to CALL any
 /// portal member and to RECEIVE the portal's replies and directed signals. It
 /// does not grant the reverse: a signal aimed at the portal is the sandbox
 /// telling the portal something happened, which is a channel nothing asked
@@ -475,7 +475,7 @@ mod tests {
         assert!(!may_register(&jailed()));
     }
 
-    /// Only an unconfined peer may originate a directed signal. §D grants a
+    /// Only an unconfined peer may originate a directed signal. applications/bus.md grants a
     /// sandbox the right to CALL the portal and to RECEIVE its signals, and
     /// says nothing about sending any.
     #[test]
@@ -485,7 +485,7 @@ mod tests {
         assert!(!may_signal(&Identity::Unknown("unplaceable".into())));
     }
 
-    /// §D's default sandboxed policy owns no name. A confined peer whose
+    /// applications/bus.md's default sandboxed policy owns no name. A confined peer whose
     /// permission file said nothing is that default.
     #[test]
     fn a_confined_peer_owns_no_name_by_default() {
@@ -499,9 +499,8 @@ mod tests {
 
     /// The widening: a name the application's permission file granted it.
     ///
-    /// This is what §B.3.2 needs for Firefox to be reachable as
-    /// `org.mozilla.firefox` rather than merely routable by a name nothing
-    /// may hold.
+    /// This is what applications/packages.md#the-firefox-platform-stop-line needs for Firefox to be
+    /// reachable as `org.mozilla.firefox` rather than merely routable by a name nothing may hold.
     #[test]
     fn a_confined_peer_owns_the_names_its_permission_file_granted() {
         let firefox = granted(&["org.mozilla.firefox"]);
@@ -512,12 +511,13 @@ mod tests {
         assert!(!may_own(&firefox, "org.freedesktop.FileManager1"));
     }
 
-    /// An EXACT grant is not a namespace; only §B.2's `BASE.*` form is.
+    /// An EXACT grant is not a namespace; only applications/packages.md#what-a-package-is's
+    /// `BASE.*` form is.
     ///
     /// The suffix case is the one that matters in practice, because it is
     /// what an MPRIS player would need and what a prefix rule would quietly
     /// hand over: `org.mozilla.firefox` granting
-    /// `org.mozilla.firefox.Anything` would let one grant cover names §D
+    /// `org.mozilla.firefox.Anything` would let one grant cover names applications/bus.md
     /// never named. The neighbour case is the cheaper mistake and is pinned
     /// beside it.
     #[test]
@@ -535,7 +535,7 @@ mod tests {
         }
     }
 
-    /// §D's suffix form covers the names under its base, for owning and for
+    /// applications/bus.md's suffix form covers the names under its base, for owning and for
     /// addressing alike, and nothing beside or above it.
     #[test]
     fn a_suffix_grant_covers_only_the_names_under_its_base() {
@@ -637,7 +637,7 @@ mod tests {
     ///
     /// The name resolves to whoever holds it, so answering credentials about
     /// a granted name hands one instance the host pid of another — the one
-    /// disclosure §D names explicitly, reached through a widening that was
+    /// disclosure applications/bus.md names explicitly, reached through a widening that was
     /// about names rather than peers.
     #[test]
     fn a_grant_does_not_carry_the_holders_credentials() {

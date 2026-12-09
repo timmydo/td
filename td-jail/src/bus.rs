@@ -4,7 +4,7 @@
 //! exchanges on each, since every connection owes the broker a `Hello` before
 //! anything else — four call/reply pairs to place one jail.
 //!
-//! `APPLICATIONS.md` §D gives the jail two obligations on the bus: register an
+//! applications/bus.md gives the jail two obligations on the bus: register an
 //! instance before it unshares, and complete that registration with the
 //! stage-2 pid once there is one. Both are ordinary D-Bus method calls, so
 //! this module speaks enough of the wire to make them and to read what comes
@@ -28,14 +28,13 @@
 //! # Two connections, not one
 //!
 //! Phase one runs in stage 0 and phase two in stage 1, and they cannot share a
-//! connection: §A step 0 closes every descriptor above stderr between the
-//! `unshare` and the spawn. So each call here opens its own connection and
-//! drops it. What ties the phases together is the token and the fact that
-//! both calls come from the same PROCESS — `unshare(CLONE_NEWPID)` does not
-//! move the caller, and nothing between the phases `exec`s, so both the pid
-//! and the start time the broker reads are the same at each call.
+//! connection: stage 1 (applications/jail.md#mount-plan) closes every descriptor above stderr
+//! between the `unshare` and the spawn. So each call here opens its own connection and drops it.
+//! What ties the phases together is the token and the fact that both calls come from the same
+//! PROCESS — `unshare(CLONE_NEWPID)` does not move the caller, and nothing between the phases
+//! `exec`s, so both the pid and the start time the broker reads are the same at each call.
 //!
-//! Both, because that is what §D's completion rule compares. The broker takes
+//! Both, because that is what applications/bus.md's completion rule compares. The broker takes
 //! the caller's pid from `SO_PEERPIDFD` rather than `SO_PEERCRED` — the two
 //! render the same number, but only the descriptor says the number has not
 //! been freed — and reads the start time from `/proc` between two agreeing
@@ -103,7 +102,7 @@ pub struct Registration<'a> {
     pub app_id: &'a str,
     /// Names the instance may activate on its own private listener.
     pub services: &'a [String],
-    /// Names it may take on the session bus — §D's `own` entries.
+    /// Names it may take on the session bus — applications/bus.md's `own` entries.
     pub owned: &'a [String],
 }
 
@@ -201,7 +200,7 @@ impl Write for Timed<'_> {
 ///
 /// Done on a thread rather than with a non-blocking socket because the
 /// non-blocking route needs `fcntl`, and this crate's whole `unsafe` surface
-/// is one `syscall5` in `sys.rs` that `UNSAFE.md` §9 pins. A thread costs a
+/// is one `syscall5` in `sys.rs` that UNSAFE.md, td-jail pins. A thread costs a
 /// few microseconds on a path taken twice per launch. If the connect never
 /// returns, the thread is left holding it and the process exits out from
 /// under it, which is exactly what should happen to a launch that failed.
@@ -273,14 +272,14 @@ fn connect_endpoint_within(socket: &Path, budget: Duration, what: &str) -> io::R
 ///
 /// Closing it needs one of two things this commit deliberately does not do.
 /// A bounded connect needs a non-blocking socket, which needs `socket(2)` and
-/// `connect(2)` -- or `fcntl(2)` -- added to `UNSAFE.md` §9's twelve. Or the
+/// `connect(2)` -- or `fcntl(2)` -- added to UNSAFE.md, td-jail's twelve. Or the
 /// connection is opened before the unshare, where a helper is possible, and
-/// held; but §H requires the broker connection to be CLOSED before stage 2 is
+/// held; but applications/testing.md requires the broker connection to be CLOSED before stage 2 is
 /// spawned rather than merely marked `CLOEXEC`, precisely so the channel that
 /// completes registrations cannot reach the confined side even if process
 /// creation fails, and phase two cannot open before the spawn it needs the
 /// pid of. Splitting `CLONE_NEWPID` out of the unshare so the connect happens
-/// before it runs into the same §H rule. A liveness residual does not buy a
+/// before it runs into the same applications/testing.md rule. A liveness residual does not buy a
 /// weakening of that.
 ///
 /// Split out from the connect so the deadline can be tested on its own. The

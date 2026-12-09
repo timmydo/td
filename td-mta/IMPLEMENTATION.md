@@ -2193,10 +2193,12 @@ Implement the remaining work as independently reviewable increments:
     RESOURCES.md scopes the evidence; complete allocation/native/RSS accounting,
     maximum inputs, CPU paths and production caller stacks remain pending.
   - **M07e2a — Rust allocation probe foundation:** a separate test executable
-    forwards System allocation through the approved UNSAFE.md T1 boundary.
-    Checked counters and positive controls qualify the probe before measuring
-    repeated digest and SMTP success/refusal paths. Native heap accounting,
-    TLS generation/session measurements and whole-service RSS remain pending.
+    forwards System allocation through the approved
+    `unsafe/td-mta-allocation-probe.md` boundary. Checked counters and
+    positive controls qualify the probe before measuring repeated digest
+    and SMTP success/refusal paths. Native heap accounting, TLS
+    generation/session measurements and whole-service RSS remain
+    pending.
   - **M07e2b — bounded native bookkeeping:** a test-only fixed address/size
     table tracks ownership and coherent requested-byte snapshots without heap
     storage or pointer access. Collision, saturation, resize ownership and

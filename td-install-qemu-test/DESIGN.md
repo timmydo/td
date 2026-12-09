@@ -39,7 +39,7 @@ terminate the VM at the deadline.
 
 The complete crate tree is a `local_source` input, declaration-pinned by
 seed/local-source-roster.txt and re-derived live from the checkout on every
-run (`DEVELOPMENT.md` "Ready"). It is not a production system input. The
+run (`BUILD-CACHE.md` "Local-source staging"). It is not a production system input. The
 recipe writes td-install's three protocol codec files beside that tree, as
 td-authd's recipe writes the consent codec, and the fixture compiles them
 through `#[path]`, so it speaks the service's protocols with the service's
@@ -162,12 +162,12 @@ final successful reread before emitting the partition-refresh evidence.
 The host requires the exact configured UUID and the planned /dev/vda2 or
 /dev/sda2 target partition in that evidence on both media attachments. This exercises
 partition publication during the same boot; firmware reboot cannot mask a
-missing reread. UNSAFE.md §3 owns the td-init request; this crate still has
-no raw syscall surface.
-These internal refusal oracles bind the existing applets' path-labelled
-diagnostics and numeric OS error suffix. A diagnostic-format or path-binding
-change must update the fixture rather than accepting any nonzero exit as
-evidence of a busy device.
+missing reread. `unsafe/td-init.md` owns the td-init request; this crate
+still has no raw syscall surface. These internal refusal oracles bind
+the existing applets' path-labelled diagnostics and numeric OS error
+suffix. A diagnostic-format or path-binding change must update the
+fixture rather than accepting any nonzero exit as evidence of a busy
+device.
 
 The live guest supplies `--seed` to `td-install format` instead of the
 staged-publishing operands, and on its ordinary legs `--publish /bin/td-boot
@@ -693,7 +693,7 @@ booted here; `qemu-boot-encrypted` boots it.
 ### Selector release legs
 
 `qemu-boot-encrypted` (td-install/DESIGN.md, ENCRYPTION.md "Acceptance
-evidence", increment 6) uses three more phases.
+evidence", "Selector release") uses three more phases.
 
 **`install-encrypted-key`** runs `install-encrypted` and then, after
 every check, writes the recovery key's 48 digits and a newline to

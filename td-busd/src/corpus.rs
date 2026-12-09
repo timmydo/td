@@ -29,7 +29,7 @@ pub struct Stream {
 
 /// One encoding that must be refused, and the refusal it must produce.
 ///
-/// §I requires malformed bodies in BOTH endian modes. `big` is the big-endian
+/// applications/testing.md requires malformed bodies in BOTH endian modes. `big` is the big-endian
 /// spelling of a fixture whose bytes would otherwise mean something else read
 /// the other way round: a `s` whose length is `01 00 00 00` is one byte
 /// little-endian and 16 megabytes big-endian, which is a different refusal
@@ -681,7 +681,7 @@ pub struct Transcript {
 }
 
 pub const TRANSCRIPTS: &[Transcript] = &[
-    // §D's transcript exactly, in one write — which is how a client that does
+    // applications/bus.md's transcript exactly, in one write — which is how a client that does
     // not wait for each reply actually sends it.
     Transcript {
         name: "the specified EXTERNAL handshake",
@@ -1132,7 +1132,7 @@ fn check_auth() -> Result<(), String> {
         }
     }
 
-    // The accumulating line cap is the memory bound, and it is exact: §D
+    // The accumulating line cap is the memory bound, and it is exact: applications/bus.md
     // bounds a line over 4 KiB, and the CRLF that ends one is not part of it.
     let mut shake = Handshake::new(peer, guid);
     let mut full = vec![0u8];

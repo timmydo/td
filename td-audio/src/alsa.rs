@@ -1,11 +1,10 @@
 //! The ALSA PCM back end: one device, opened, configured, and written to.
 //!
-//! §K.4's shape, in order. Discovery has already turned `/proc/asound/pcm` into
-//! a card and device number; this module opens the node those name, asks
-//! `SNDRV_PCM_IOCTL_INFO` whether the kernel agrees about what was opened,
-//! refines a hardware configuration instead of asserting one, commits it, READS
-//! BACK what was actually chosen, and refuses to serve a stream the device did
-//! not take.
+//! applications/audio.md#reaching-the-hardware's shape, in order. Discovery has already turned
+//! `/proc/asound/pcm` into a card and device number; this module opens the node those name, asks
+//! `SNDRV_PCM_IOCTL_INFO` whether the kernel agrees about what was opened, refines a hardware
+//! configuration instead of asserting one, commits it, READS BACK what was actually chosen, and
+//! refuses to serve a stream the device did not take.
 //!
 //! The last step is the one that is easy to skip and expensive to skip: nothing
 //! observable distinguishes a mask the kernel narrowed from one it honoured
@@ -199,8 +198,8 @@ impl AlsaSink {
 /// Ask the kernel what it just opened, and refuse if it is not what discovery
 /// promised.
 ///
-/// §K.4: `INFO` is not optional once discovery reads `/proc/asound/pcm`, because
-/// a daemon that skips it is trusting a path string on a real machine.
+/// applications/audio.md#reaching-the-hardware: `INFO` is not optional once discovery reads
+/// `/proc/asound/pcm`, because a daemon that skips it is trusting a path string on a real machine.
 fn confirm_identity(fd: RawFd, playback: &Playback) -> io::Result<Identity> {
     let mut info = PcmInfo::zeroed();
     sys::info(fd, &mut info)?;
@@ -406,7 +405,7 @@ fn configure(fd: RawFd, request: Request) -> io::Result<Chosen> {
     ))
 }
 
-/// What §K.4 calls "then read back".
+/// What applications/audio.md#reaching-the-hardware calls "then read back".
 fn readback(params: &HwParams, request: Request) -> io::Result<Chosen> {
     let refused = |what: String| io::Error::new(io::ErrorKind::InvalidData, what);
 
@@ -904,8 +903,8 @@ mod tests {
         assert!(err.to_string().contains("leaves room for"), "{err}");
     }
 
-    /// The readback is what §K.4 says it is: a device that narrowed a parameter
-    /// to something other than what was asked is refused, and the diagnostic
+    /// The readback is what applications/audio.md#reaching-the-hardware says it is: a device that
+    /// narrowed a parameter to something other than what was asked is refused, and the diagnostic
     /// says which parameter and to what.
     #[test]
     fn a_device_that_changed_the_rate_is_refused() {

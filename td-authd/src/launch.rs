@@ -590,7 +590,7 @@ impl Launch<'_> {
     }
 }
 
-/// What `0d` starts (APPLICATIONS.md §W.9): an application's unit, named
+/// What `0d` starts (applications/updates.md#flathub-applications): an application's unit, named
 /// after the application, a registry name the peer chose and root checks
 /// against the registry. `0e`, which started Firefox's update unit, is
 /// retired: an application updates only through td-software's requests.

@@ -83,7 +83,7 @@ user: the browsing it does, and the state its cookie jar keeps (§6,
 "Cookies"), stay outside the human's UID domain, as Firefox's do. Its
 registry name is `web`, its account `tda65540`, its external UID 65540
 (mail uses 65537, news 65538, and 65539 remains
-reserved, APPLICATIONS.md §L), the workload
+reserved, `applications/privilege-separation.md`), the workload
 account ledger's carried row (td-authd/DESIGN.md, "Workload account
 ledger"), its home `/var/lib/td/applications/65540`. Inside its jail it is UID 1000, as
 every application is.
@@ -313,7 +313,7 @@ made and laid out again on the render thread while the window's paints
 
 td-jail gives td-web an allowlist seccomp program in place of the
 standard one, derived from its realized binary as mail's and news's
-were (APPLICATIONS.md, "Per-application allowlists"): the list every
+were (`applications/jail.md#per-application-allowlists`): the list every
 td static application shares, without td-kv's `fdatasync`, which mail
 and news add and td-web does not link. What is off it answers `ENOSYS`;
 `socket` is `AF_UNIX` alone and `ioctl` `FIONBIO` alone. A change that
@@ -410,7 +410,8 @@ image/png;q=0.8, image/jpeg;q=0.8, image/gif;q=0.8, image/webp;q=0.8, */*;q=0.1`
 "Subresources"), and a navigation's hops, a save's and a page's own site's subresources the jar's
 `cookie` for them (§6, "Cookies"). Every request names its limit, so the service asks for
 gzip and deflate itself and hands td-web the decoded body, the limit
-bounding its decoded bytes (APPLICATIONS.md, the fetch service).
+bounding its decoded bytes (`applications/updates.md#td-mail-and-td-news`,
+"The fetch service").
 
 ## 5. Documents
 
@@ -582,8 +583,9 @@ be made each say so in the status row and open nothing; td-web has no
 other program to hand the bytes to, and `Ctrl+S` still saves them. A
 viewer that never reads its input would hold the body's handle until
 td-web ends; td-pdf-view reads it whole first. The viewer runs
-unjailed as the caller, as every APPLICATIONS.md §X.7 program does. On
-td no viewer is beside td-web, and the page offers none
+unjailed as the caller, as every
+`applications/host-mode.md#an-unjailed-installed-launch` program does.
+On td no viewer is beside td-web, and the page offers none
 (td-pdf/DESIGN.md §8.5, "On td").
 
 **Encodings.** Markup and text are decoded to UTF-8 on the render thread
@@ -807,8 +809,8 @@ its launcher card, as every service-account application is (it has no
 
 A program may ask for td-web link by link: `td-open --with web LINK`
 sets the OpenURI request's `td.handler` option to `web`, and the portal
-hands the link to td-web rather than Firefox (APPLICATIONS.md §E row 4).
-td-web's side is its link intake (`links.rs`), on only when
+hands the link to td-web rather than Firefox (`applications/portals.md`,
+OpenURI). td-web's side is its link intake (`links.rs`), on only when
 `WEB_LINKS_FROM=portal`, which the `web` application's manifest sets, so
 td-web run on a host takes nothing from that host's bus. The intake
 connects to the session bus on a thread of its own and takes
@@ -818,30 +820,33 @@ bus never gives twice. The jail's pid namespace makes the first nearly
 constant, so a same-uid process can hold it first; one that foresaw the
 second too would keep the intake off, which the login user's own
 processes can do to td-web in many ways. It serves `OpenURL(s)` at
-`/org/td/web` on interface `org.td.web`, and nothing else. The portal authenticates td-web by its broker credentials
-before calling; td-web in turn takes a call only from the present owner
-of `org.freedesktop.portal.Desktop`, which the broker reserves to
+`/org/td/web` on interface `org.td.web`, and nothing else. The portal
+authenticates td-web by its broker credentials before calling; td-web in
+turn takes a call only from the present owner of
+`org.freedesktop.portal.Desktop`, which the broker reserves to
 td-portal, asking the bus for that owner on each call, so neither
 another application (which the broker would not route) nor the login
 user's own unjailed processes (which it would) can hand td-web a link.
 The link must be `http` or `https`, with no whitespace or control
 character, within the portal's 8192-byte bound, as the portal admits
 one; the window opens it as a typed address, which td-url encodes or
-refuses further, replacing the page shown, which stays in history
-behind it, but sends its cookies as another site's link does, never
-the `Strict` ones (§6, "Cookies"). At most four links wait for the window, and a fifth is
-refused as busy; up to four calls that arrive while the intake asks the
-bus something wait in four inline slots and are answered in arrival
-order. A fifth is refused as busy. The worker owns the reservation allowance
-for its frame buffers, bus names and accepted links. A frame larger than 64 KiB, which no portal call is, is read past
-and dropped; a failure stops the intake, said once on stderr, and
-td-web runs on. While the intake runs an idle window looks for links
-every quarter second. A burst of traffic or a slow bus while the intake
-asks who the portal is leaves that call refused, to be asked again, and
-the intake running; the bus's late answer is passed over.
-Like Firefox, td-web is found, not started: a link for a td-web that is
-not running fails, and the caller is told so (APPLICATIONS.md §W.9).
-td-web opens no file, so `OpenFile` stays Firefox's.
+refuses further, replacing the page shown, which stays in history behind
+it, but sends its cookies as another site's link does, never the
+`Strict` ones (§6, "Cookies"). At most four links wait for the window,
+and a fifth is refused as busy; up to four calls that arrive while the
+intake asks the bus something wait in four inline slots and are answered
+in arrival order. A fifth is refused as busy. The worker owns the
+reservation allowance for its frame buffers, bus names and accepted
+links. A frame larger than 64 KiB, which no portal call is, is read past
+and dropped; a failure stops the intake, said once on stderr, and td-web
+runs on. While the intake runs an idle window looks for links every
+quarter second. A burst of traffic or a slow bus while the intake asks
+who the portal is leaves that call refused, to be asked again, and the
+intake running; the bus's late answer is passed over. Like Firefox,
+td-web is found, not started: a link for a td-web that is not running
+fails, and the caller is told so
+(`applications/updates.md#flathub-applications`). td-web opens no file,
+so `OpenFile` stays Firefox's.
 
 ## 8. Window and keys
 
@@ -1899,7 +1904,8 @@ The service's workers are counted the same way: `[web-fetch]` serves
 td-web never has more requests out than that, so a navigation is served
 at once whatever a page's sheets do. A sheet's fetch asks
 each hop with what is left of its page's `STYLE_WAIT` as the request's
-`deadline` (APPLICATIONS.md, the fetch service), which the service
+`deadline` (`applications/updates.md#td-mail-and-td-news`, "The fetch
+service"), which the service
 holds its exchange with the origin to; and before each hop it looks
 whether its page has gone on without it, stopped, styled or past its
 wait, and asks no further hop if so. So the worst a hostile page can do
@@ -1924,9 +1930,9 @@ test's wait. A sheet slower than `STYLE_WAIT` is never applied, since
 its fetch is given up there; a reload asks again. The cost is the
 service's: eight threads more than its default four, outside td-web's
 jail (§3), each counted request's memory bounded as the service bounds
-it (APPLICATIONS.md §W.8, which records the worst case and that the
-unit has no cap of its own yet) and a sheet's decoded body by td-web's
-1 MiB limit.
+it (`applications/updates.md#td-mail-and-td-news`, which records the
+worst case and that the unit has no cap of its own yet) and a sheet's
+decoded body by td-web's 1 MiB limit.
 
 Pictures take at most `PICTURE_SLOTS` (6) of the eight slots at once,
 counting sheets' among them: a picture is asked only while fewer than
@@ -3708,7 +3714,8 @@ order; each is its own design amendment when it starts:
   its own by `linkat` (failing on an existing name) or `renameat2` with
   `RENAME_NOREPLACE`, so no partial file ever holds the final name: one
   of those calls added to td-web's allowlist, with the probe's witness
-  (APPLICATIONS.md, "Per-application allowlists"; UNSAFE.md §9).
+  (`applications/jail.md#per-application-allowlists`;
+  `unsafe/td-jail.md`).
 - **More of saving**: a `content-disposition` of `attachment` on a type
   td-web shows offered for saving rather than shown; a name and place
   chosen through td-portal's FileChooser, which today admits Firefox
@@ -3724,8 +3731,9 @@ order; each is its own design amendment when it starts:
 - **Driving in the image.** td-web takes td-ui's seam on a host (§8,
   "Driving"); an oracle booting it driven needs td-jail to bind a
   private socket directory into the `web` jail and `bind`, `listen` and
-  `accept4` in its allowlist (APPLICATIONS.md, "Per-application
-  allowlists"; UNSAFE.md §9), with the probe's witness. td-ui's
+  `accept4` in its allowlist
+  (`applications/jail.md#per-application-allowlists`;
+  `unsafe/td-jail.md`), with the probe's witness. td-ui's
   composition naming a picture's factor would let the seam's `frame`
   draw one as the window does.
 - **HTML mail.** td-mail shows a message's HTML through td-page

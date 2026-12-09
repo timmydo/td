@@ -603,8 +603,8 @@ fn application_manifest(text: &str, expected_name: &str) -> Result<ApplicationMa
 }
 
 /// A spec's runtime: a store root in the image, or a Flathub runtime ref
-/// td-app fetches into the account's cache (APPLICATIONS.md §W.9), which puts
-/// nothing in the image.
+/// td-app fetches into the account's cache (applications/updates.md#flathub-applications), which
+/// puts nothing in the image.
 #[derive(Debug, PartialEq, Eq)]
 enum SpecRuntime {
     Store(PathBuf),

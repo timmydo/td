@@ -49,7 +49,7 @@ for the digest, and never links the engine. Tests use `td_fs::TempDir`.
 `td-db`, `td-db-client`, `td-db-plan` and `td-db-types` are
 `#![forbid(unsafe_code)]`. `td-db-server` `deny`s it and carries exactly
 one recorded surface, the btrfs no-copy-on-write file flag (section 3,
-`UNSAFE.md` §30); section 20 states what evidence would justify
+`unsafe/td-db-server.md`); section 20 states what evidence would justify
 proposing any other.
 
 Not goals: ad-hoc SQL, a query optimizer, interactive write transactions,
@@ -161,7 +161,7 @@ compression for the file, which td-db's own checksums replace; a btrfs
 snapshot of the subvolume still makes the next write to each shared
 extent copy once, so a store must not live in a subvolume that is
 snapshotted while it serves. These four value-pinned calls are
-`td-db-server`'s whole unsafe surface (`UNSAFE.md` §30); the engine
+`td-db-server`'s whole unsafe surface (`unsafe/td-db-server.md`); the engine
 receives an opened `File` and never makes them. A later `ENOSPC` is an
 I/O failure (section 7).
 
@@ -5491,9 +5491,10 @@ reached by three wrappers (`fstatfs`, `ioctl` pinned to
 `FS_IOC_GETFLAGS`, and `add_nocow`, whose one `FS_IOC_SETFLAGS` sets
 the flags it read itself with `FS_NOCOW_FL` added) on a borrowed
 `File`, with `file.rs` the only caller
-(`UNSAFE.md` §30). A proposal to add any other `unsafe` or syscall surface
-(explicit SIMD through `std::arch`, hardware CRC, `O_DIRECT`,
-`fallocate`, `io_uring`, `peer_cred` by syscall) must show all of:
+(`unsafe/td-db-server.md`). A proposal to add any other `unsafe` or
+syscall surface (explicit SIMD through `std::arch`, hardware CRC,
+`O_DIRECT`, `fallocate`, `io_uring`, `peer_cred` by syscall) must show
+all of:
 
 1. an end-to-end benchmark above in which the component is at least 10%
    of time or the cause of a missed target, or, for `O_DIRECT`, a
@@ -5501,7 +5502,7 @@ the flags it read itself with `FS_NOCOW_FL` added) on a borrowed
    owner declines to accept;
 2. at least a 2× gain over the best safe form, after that form was
    restructured for autovectorization and its generated code inspected;
-3. for instructions, td-primitives' proof pattern (`UNSAFE.md` §26):
+3. for instructions, td-primitives' proof pattern (`unsafe/td-primitives.md`):
    runtime detection, pointer-free intrinsics, the scalar path kept and
    differentially tested;
 4. the `UNSAFE.md` amendment and this section's amendment in the same

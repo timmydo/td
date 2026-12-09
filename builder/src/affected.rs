@@ -130,7 +130,7 @@ fn pattern_matches(alts: &str, s: &str) -> bool {
 }
 
 /// The crates whose whole tree is a `local_source` seed of their own recipe
-/// (APPLICATIONS.md §W.8): the name, when `p` lies anywhere beneath one. The
+/// (applications/updates.md#td-mail-and-td-news): the name, when `p` lies anywhere beneath one. The
 /// separator matters (`td-install-qemu-tests/x` is not
 /// `td-install-qemu-test/x`), and a `..` names no path a recipe can stage.
 fn local_source_crate(p: &str) -> Option<&'static str> {
@@ -1000,7 +1000,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         // would run nothing while waiving the full check. The union of BOTH former
         // rules. The host net-test preflight compiles and tests td-net. The target
         // builds it too, as the `td-net` recipe's local source with its sibling trees
-        // staged beside it (APPLICATIONS.md §W.8), but that identity is
+        // staged beside it (applications/updates.md#td-mail-and-td-news), but that identity is
         // re-derived LIVE from the checkout by both td-recipe-eval and td-builder on
         // every run (re #469 local-source-roster split) — an edit here selects no
         // local-source preflight.
@@ -1129,10 +1129,10 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
 
     if pattern_matches("*.md|.gitignore", p) {
         // A retained document inside a local-source tree (engine/, td-boot/, or a
-        // lone local-source crate — APPLICATIONS.md §W.8) still enters that seed's
-        // staged bytes, but its identity is re-derived LIVE from the checkout on
-        // every run (re #469 local-source-roster split), so there is no committed
-        // row for the edit to move and no preflight it needs to select.
+        // lone local-source crate — applications/updates.md#td-mail-and-td-news) still enters that
+        // seed's staged bytes, but its identity is re-derived LIVE from the checkout on every run
+        // (re #469 local-source-roster split), so there is no committed row for the edit to move
+        // and no preflight it needs to select.
         return; // docs — no checks
     }
 
@@ -1274,7 +1274,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // mixer, tone and unsafe-confinement assertions; recipe-checks holds the
     // source-built static link. It is not selected into an image yet — the
     // `/dev/snd` ownership, the unit, and the service-only credential class
-    // APPLICATIONS.md §K.5 names are still owed — so there is no image
+    // applications/audio.md#the-daemon-and-its-account names are still owed — so there is no image
     // assertion to route to.
     if pattern_matches(
         "td-audio/*|td-audio/src/*|td-audio/Cargo.toml|td-audio/Cargo.lock",
@@ -1791,7 +1791,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
 
     // td-svc: the target-built service supervisor, a standalone std-only crate
     // OUTSIDE the engine workspace — same routing as td-login/td-init, and the
-    // fifth unsafe exception: it `#![deny(unsafe_code)]`s with ONE scoped allow on
+    // an unsafe exception (UNSAFE.md, td-svc): it `#![deny(unsafe_code)]`s with ONE scoped allow on
     // src/sys.rs's `syscall2`, carrying `kill(2)` alone. DESIGN.md beside it is
     // the normative spec for that surface and for why every OTHER capability it
     // needs is reachable through safe std. Its unit tests run on the host
@@ -5026,12 +5026,11 @@ fn toml_string(value: &str) -> Option<&str> {
 /// A standalone target crate the `cargo-test` preflight gates, discovered from
 /// the tree rather than listed here.
 ///
-/// APPLICATIONS.md §V.0 named the shape this replaces as the thing concurrent
-/// agents collide on: two central tables, each carrying a hardcoded array
-/// length, so every pair of agents adding a crate conflicted on the row AND on
-/// the count. Both are now derived. A crate joins the gate by EXISTING — a
-/// `td-*/Cargo.toml` at the repo root — so adding one touches no file outside
-/// the new crate's own directory.
+/// Discovered, not tabled: a central table carrying a hardcoded array length
+/// is the shape concurrent agents collide on, since every pair of agents
+/// adding a crate would conflict on the row AND on the count. A crate joins the gate by EXISTING —
+/// a `td-*/Cargo.toml` at the repo root — so adding one touches no file outside the new crate's own
+/// directory.
 ///
 /// The prefix is the whole of the discovery rule because it already describes
 /// exactly the gated set: the three workspace members are compiled by
@@ -11229,7 +11228,7 @@ mod tests {
             "recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs",
         ] {
             let selected = cargo_test_cmds(&root, &[path.to_string()]).unwrap();
-            // DEVELOPMENT.md names td-vm as the only reader: a new one reds here
+            // CHECKS.md names td-vm as the only reader: a new one reds here
             // until the doc says so.
             assert_eq!(selected, readers, "{path}");
             assert!(workspace.iter().all(|c| selected.contains(c)), "{path}");

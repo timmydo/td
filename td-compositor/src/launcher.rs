@@ -54,7 +54,7 @@ pub enum LaunchRequest {
     Dua,
     Agent,
     Software,
-    /// The sound panel, td-mixer (APPLICATIONS.md §K.5).
+    /// The sound panel, td-mixer (applications/audio.md#the-daemon-and-its-account).
     Mixer,
     /// The password notebook, which root opens (td-pass/DESIGN.md).
     Notebook,

@@ -23,10 +23,11 @@ make:
 
 - **Use:** both coding and general assistance, coding first.
 - **Run target:** an unjailed installed launch on a development host first
-  (`./install-apps`, as td-news and td-mail, APPLICATIONS.md §X.7), so
-  the harness can be exercised against OpenRouter at once; on td, a
-  program of td's account outside application confinement, as td-review
-  is, started from the launcher's card, rather than a jailed application
+  (`./install-apps`, as td-news and td-mail,
+  `applications/host-mode.md#an-unjailed-installed-launch`), so the
+  harness can be exercised against OpenRouter at once; on td, a program
+  of td's account outside application confinement, as td-review is,
+  started from the launcher's card, rather than a jailed application
   (§8, "On td").
 - **Coordination:** no orchestrator. Every conversation is a peer with
   the same tools and prompt; the human creates each and can archive or
@@ -84,14 +85,14 @@ send is written anew by td-jpeg's encoder, and each is sent in base64
 by td-encoding's (§6, Pictures). It
 carries no TLS, resolves no names and opens no network
 connection itself: every request to a model provider goes through the td
-fetch service (APPLICATIONS.md §W.8) by td-fetch-client, as td-news and
-td-mail do, so it needs no dependency sign-off and no td-crypto
-admission. JSON and TOML are the td-json and td-toml crates td-news and
-td-mail also depend on. Its `grep`
-and `sed` tools are td-txt, the same multicall the image
-ships as `/bin/grep` and `/bin/sed`, run as a program rather than
-reimplemented (§12). It is zone-one source: not a foreign payload, not a
-plugin host, and not a client of any td-run server (principle 5).
+fetch service (`applications/updates.md#td-mail-and-td-news`) by
+td-fetch-client, as td-news and td-mail do, so it needs no dependency
+sign-off and no td-crypto admission. JSON and TOML are the td-json and
+td-toml crates td-news and td-mail also depend on. Its `grep` and `sed`
+tools are td-txt, the same multicall the image ships as `/bin/grep` and
+`/bin/sed`, run as a program rather than reimplemented (§12). It is
+zone-one source: not a foreign payload, not a plugin host, and not a
+client of any td-run server (principle 5).
 
 Out of scope, each a later reviewed addition: web search, a provider dialect other than
 OpenAI Chat Completions, pictures other than the PNG and JPEG the person
@@ -289,7 +290,7 @@ source writes or absent inputs must be reported as limitations.
 Repository reviews validate the inherited host build environment before
 metadata or paid completions. The parent PATH's canonical system/profile
 directories remain inherited under §8. Generic PATH aliases to executables
-in that closure are preserved by the workspace jail (APPLICATIONS.md §C),
+in that closure are preserved by the workspace jail (`applications/jail.md`),
 including a host-provided `~/.local/bin/cc` symlink. Standard compiler commands
 are the host's responsibility. td-agent creates no compiler wrapper,
 special argv[0] mode or dispatch variable. No agent-set CC or source linker
@@ -2459,7 +2460,8 @@ streams, in two layers:
    sequence of `chunk N` frames ending in `end` or `error kind: reason`,
    read through the client module's `post_stream`. The five minutes are
    replaced by a two-minute idle deadline on every origin read and write
-   and a thirty-minute total, both the service's (APPLICATIONS.md §W.8).
+   and a thirty-minute total, both the service's
+   (`applications/updates.md#td-mail-and-td-news`).
 2. **td-agent:** an SSE reader over those frames. It handles `data:` lines,
    skips `:` comment lines (OpenRouter's `: OPENROUTER PROCESSING`), stops at
    `data: [DONE]`, and bounds each event. Tool-call fragments are assembled
@@ -2730,7 +2732,7 @@ any request, naming the setting that chose it.
   could inherit.
 - **On td:** the same file. td-agent is a program of td's account there,
   outside application confinement (§8). An application's home is its
-  own (APPLICATIONS.md §C), and the image's grants of the human's
+  own (`applications/jail.md`), and the image's grants of the human's
   (Downloads, `~/Opened` read-only, Claude's `~/src`) leave
   `~/.config` out; nothing enforces that a later reviewed grant does,
   so one that reached `~/.config/td-agent` would expose the key and
@@ -3983,12 +3985,13 @@ Every instance has:
   under its conversation, on a host as a descendant of its conversation
   process, where later limits attach (below).
 - **Isolation:** private PID, UTS, and, where the kernel provides it, IPC
-  namespaces (td today does not, APPLICATIONS.md §0); no new privileges.
-  The development syscall policy allows ordinary x86-64/i386 code, threads,
-  clone3, nested isolation and mounts, debugging and io_uring under kernel
-  permissions. Keyrings, handle-based filesystem access, BPF and a small
-  host-administration roster remain denied (APPLICATIONS.md §C). Reviews and
-  Git maintenance keep their separate restrictive filter.
+  namespaces (td today does not, `applications/kernel-prerequisite.md`);
+  no new privileges. The development syscall policy allows ordinary
+  x86-64/i386 code, threads, clone3, nested isolation and mounts,
+  debugging and io_uring under kernel permissions. Keyrings,
+  handle-based filesystem access, BPF and a small host-administration
+  roster remain denied (`applications/jail.md`). Reviews and Git
+  maintenance keep their separate restrictive filter.
 - **Inheritance:** no descriptor but the instance's pipe, no runtime
   directory, and an environment scrubbed to `PATH`, `HOME`, `TMPDIR`,
   `LANG` and `TERM=dumb`, plus `SSL_CERT_FILE` and `SSL_CERT_DIR` when
@@ -4025,7 +4028,8 @@ protected entry is itself a mount. The isolated filter refuses mount APIs.
 Development permits nested isolation after dropping capabilities in the
 owning namespace; the kernel locks inherited mounts and their readonly flags
 against the child's namespace. Nonrecursive clones cannot split locked Git
-submounts from their parents (APPLICATIONS.md §C, live development oracle). The chain:
+submounts from their parents (`applications/jail.md`, live development
+oracle). The chain:
 
 - the workspace repository `<repo>.git`, read-write, as a mount, with
   `config`, `config.worktree`, `commondir`, `shallow`, `hooks/`, `info/`,
@@ -4142,20 +4146,22 @@ this.
 
 **Admission.** Every worktree, shared directory, the workspace root, any
 extra directory granted later, and every mount of the git chain passes the
-source checks of td-jail's filesystem grants (APPLICATIONS.md §C):
+source checks of td-jail's filesystem grants (`applications/jail.md`):
 canonicalization with links refused, type, device and inode checked before
 and after the bind, comparison by mount identity, and refusal of overlap
-with td's reserved trees and state. The `workspace` kind departs from §C in
-three ways its amendment names:
+with td's reserved trees and state. The `workspace` kind departs from
+`applications/jail.md` in three ways its amendment names:
 
-- its targets are the sources' real paths, where a §C home grant is
-  mounted at `/home/td/<rel>`;
-- it nests the read-only and read-write mounts of the git chain, where §C
-  refuses overlapping grants; no other overlap is admitted;
+- its targets are the sources' real paths, where a
+  `applications/jail.md` home grant is mounted at `/home/td/<rel>`;
+- it nests the read-only and read-write mounts of the git chain, where
+  `applications/jail.md` refuses overlapping grants; no other overlap is
+  admitted;
 - worktrees are not mounted `noexec`, because `shell` runs code built
   there (`cargo test`, `./run.sh`); they stay `nosuid,nodev`.
 
-td-agent then refuses, for every one of those sources, on top of §C:
+td-agent then refuses, for every one of those sources, on top of
+`applications/jail.md`:
 
 - one that is, contains, or lies inside td-agent's configuration
   directory, its state directory, its jail directory, the publish
@@ -4207,9 +4213,9 @@ td-builder's `run-capped` keeps a tighter ambient one. The limits are
 designed so that adding them later changes no structure. On a host every
 process a conversation causes, its jail instances and everything in
 them, descends from its conversation process (§2), and td-jail's host
-launch, configured with `cgroup-root=none` as APPLICATIONS.md §X.1
-requires today, leaves each instance in its launcher's cgroup. The later
-design is then additive:
+launch, configured with `cgroup-root=none` as
+`applications/host-mode.md#what-it-is` requires today, leaves each
+instance in its launcher's cgroup. The later design is then additive:
 
 - **A node per conversation.** On a host with a delegated cgroup v2
   subtree, the broker moves itself into a leaf of its own,
@@ -4218,7 +4224,7 @@ design is then additive:
   `cgroup.procs` before starting anything. Every instance inherits the
   node, whose `memory.max`, `memory.high`, `cpu.max` and `pids.max` then
   bound the whole conversation, with `memory.swap.max` equal to
-  `memory.max` as td-jail writes it (`APPLICATIONS.md` §P), since the
+  `memory.max` as td-jail writes it (`applications/resource-caps.md`), since the
   desktop's zram pool is charged to no cgroup. Joining a cgroup is a
   file write, so td-agent still needs no `unsafe`. A node per workspace above its
   conversations, and a total above those, hold no processes and are the
@@ -4257,33 +4263,35 @@ also remains there, while its confined td tools run under a leased review
 account's delegation through root.
 
 **Mechanism.** td has one confinement implementation, td-jail
-(APPLICATIONS.md §C), and td-agent does not grow a second one. The jail is
+(`applications/jail.md`), and td-agent does not grow a second one. The jail is
 a new td-jail launch kind, `workspace`, whose policy is the list above.
 It grants no Wayland, bus, audio, fetch or tty, binds the admitted sources
 and the git chain, and runs the tool host as its entry. That kind is
 specified by td-jail, APPLICATIONS.md and UNSAFE.md.
 
-**On a development host.** td-jail's `--host` launch (APPLICATIONS.md §X.1)
-already runs for an unprivileged caller inside a user namespace it
-creates; the capability its stage 1 raises is the new namespace's. The
-`workspace` kind differs from §X.1's host application launch in ways its
-§X amendment must name:
+**On a development host.** td-jail's `--host` launch
+(`applications/host-mode.md#what-it-is`) already runs for an
+unprivileged caller inside a user namespace it creates; the capability
+its stage 1 raises is the new namespace's. The `workspace` kind differs
+from `applications/host-mode.md#what-it-is`'s host application launch in
+ways its `applications/host-mode.md` amendment must name:
 
-- §X.1 launches a materialized package, and its applications need the
-  caller's Wayland socket and a local td-busd socket. A `workspace`
-  instance runs the installed tool host and td-txt, which the same
-  `./install-apps` that installs td-agent builds from the checkout, bound
-  read-only into the instance, with no package, no Wayland and no bus.
-  A td-agent broker running when `./install-apps` replaces it starts
-  later conversations from the new file, which work. The conversations
-  it already runs, and its own archive and delete survey, find their
-  file gone: their workspace preparation and tracking are refused, and
-  so are their tools unless they had already found their programs,
-  which then run the newly installed td-jail and tool host;
-- §X refuses to borrow the host's own `/etc` or system trees, but a coding
-  agent's tools on a host are the host's: its compiler, git and shell. The
-  `workspace` kind binds them read-only, for that kind alone, as an
-  availability divergence;
+- `applications/host-mode.md#what-it-is` launches a materialized
+  package, and its applications need the caller's Wayland socket and a
+  local td-busd socket. A `workspace` instance runs the installed tool
+  host and td-txt, which the same `./install-apps` that installs
+  td-agent builds from the checkout, bound read-only into the instance,
+  with no package, no Wayland and no bus. A td-agent broker running when
+  `./install-apps` replaces it starts later conversations from the new
+  file, which work. The conversations it already runs, and its own
+  archive and delete survey, find their file gone: their workspace
+  preparation and tracking are refused, and so are their tools unless
+  they had already found their programs, which then run the newly
+  installed td-jail and tool host;
+- `applications/host-mode.md` refuses to borrow the host's own `/etc` or
+  system trees, but a coding agent's tools on a host are the host's: its
+  compiler, git and shell. The `workspace` kind binds them read-only,
+  for that kind alone, as an availability divergence;
 - `./install-apps` builds td-jail and td-txt from the checkout and
   installs them beside td-agent, td-net's launch names them to it, and
   td-agent writes each instance's spec for td-jail under
@@ -4293,8 +4301,8 @@ If that amendment is not made, tool execution is refused by name on a
 host. There is no silent unconfined fallback.
 
 **The td-jail kind.** The `workspace` kind is
-APPLICATIONS.md §C's `td-jail --workspace LAUNCHER-PID SPEC [ARG...]`,
-with §X.8
+`applications/jail.md`'s `td-jail --workspace LAUNCHER-PID SPEC [ARG...]`,
+with `applications/host-mode.md#the-workspace-kind-on-a-host`
 naming its host divergences, and it settles four things this section
 left open. On a development host,
 the spec is td-agent's to write, per instance: an ordered keyfile of the entry and td-txt, the home, the
@@ -4320,7 +4328,7 @@ kind's own live test launches it on a socket, reads its plan back from
 inside, and is ignored where unprivileged user namespaces are absent.
 
 **The chain.** td-jail binds the chain above
-from two spec keys (APPLICATIONS.md §C, The `workspace` kind): a
+from two spec keys (`applications/jail.md`, The `workspace` kind): a
 `checkout`, a worktree whose `.git` file is bound read-only over it,
 and a `repository`, a workspace repository read-write with every
 protected entry of the list above bound over it from fixed names, the
@@ -4689,7 +4697,7 @@ td-authd's request `0c` (td-authd/DESIGN.md) from the account home, with
 `TD_AGENT_JAIL=/bin/td-jail`, `TD_AGENT_TXT=/bin/td-txt` and
 `XDG_RUNTIME_DIR=/run/user/1000`, where the fetch service's and the
 egress relay's sockets are. It runs `td-jail --workspace` itself, which
-td admits for its account alone (APPLICATIONS.md §C), with td's `/td`
+td admits for its account alone (`applications/jail.md`), with td's `/td`
 bound where its `/bin` links resolve; its tools' `PATH` is td's `/bin`,
 then, in a workspace whose template names a runtime, that runtime's
 `/usr/bin` (Runtime, below).
@@ -4782,7 +4790,7 @@ instance and restarting the servers (§12, Lifetime). Every development
 instance of the workspace, its file tools', each `shell`, `grep`, `sed`
 and background call's and each MCP server's, carries it in its spec as
 `runtime=NAME`, after the profile and before the entry, where td-jail
-reads it (APPLICATIONS.md §C, The `workspace` kind); maintenance and
+reads it (`applications/jail.md`, The `workspace` kind); maintenance and
 review instances never do, and keep the host's own trees. With a runtime
 td-agent names no path directory and no alias source in `/usr`, `/lib`
 or `/lib64`, which inside the jail would be the runtime's and which
@@ -4823,7 +4831,7 @@ workspace can be unconfined, and neither has a template, so
 unconfined workspace with one, and `jail::launch_unjailed` refuses a
 policy that names one, since nothing would bind it.
 
-The runtime runs as in any workspace jail (APPLICATIONS.md §C, Runtime),
+The runtime runs as in any workspace jail (`applications/jail.md`, Runtime),
 as the workspace's own ledger account on td, with the workspace's worktrees,
 shared directories, network and the host-local sockets that reaches,
 outside the application kind's bus, portal and Wayland boundaries, and
@@ -6987,34 +6995,32 @@ crossings of §3 go through, so a policy taken while it waits judges it
 again and a repeated call is the person's.
 
 The request carries `public` and asks for no redirect
-(APPLICATIONS.md §W.8): the service refuses a destination that resolves
-to a private, shared, translated or local address, or this machine's
-own, whatever the allowlist says, and a `location` comes back to td-agent,
-which joins it to the URL, takes it as it took the first (a scheme, a
-letter first, not followed by `//`, which parsers read differently, is
-refused), and
-judges its destination again: a destination already let through in the
-call is not asked again, so a redirect back to the same host goes
-without a second card, but a deny taken since still refuses it. At
-most five redirects. The response is at most 8 MiB. A page
-(`text/html`, `application/xhtml+xml`, or a body that begins as one) is
-rendered as text by td-html, its first 2 MiB at a width of 100
-columns, which bounds a table's columns so that a wide cell does not pad
-every row to it, its links listed at the end; text types
-and an untyped UTF-8 body come as they are, decoded as UTF-8 with
+(`applications/updates.md#td-mail-and-td-news`): the service refuses a
+destination that resolves to a private, shared, translated or local
+address, or this machine's own, whatever the allowlist says, and a
+`location` comes back to td-agent, which joins it to the URL, takes it
+as it took the first (a scheme, a letter first, not followed by `//`,
+which parsers read differently, is refused), and judges its destination
+again: a destination already let through in the call is not asked again,
+so a redirect back to the same host goes without a second card, but a
+deny taken since still refuses it. At most five redirects. The response
+is at most 8 MiB. A page (`text/html`, `application/xhtml+xml`, or a
+body that begins as one) is rendered as text by td-html, its first 2 MiB
+at a width of 100 columns, which bounds a table's columns so that a wide
+cell does not pad every row to it, its links listed at the end; text
+types and an untyped UTF-8 body come as they are, decoded as UTF-8 with
 anything else replaced, whatever charset is declared; anything else is
 refused by its type. Control characters other than newline and tab are
 dropped. The answer names the URL, the status and the type, the text's
-length, and the part shown, `max_bytes` (32 KiB by default, at most
-256 KiB) from `offset`, both moved back to a character's start, and
-where to read on; a part always holds at least the character at its
-offset, so reading on moves. The fetch runs on a thread so that an
-interrupt ends the call at once, saying so, the thread left to the
-service's own deadline. A page cut at 2 MiB says so at its end, and
-`<pre>` text wider than the width is wrapped. What comes back is
-untrusted content like any tool result, and the tool's description
-says so. A conversation with no workspace has no network
-policy, so it has no `web_fetch`.
+length, and the part shown, `max_bytes` (32 KiB by default, at most 256
+KiB) from `offset`, both moved back to a character's start, and where to
+read on; a part always holds at least the character at its offset, so
+reading on moves. The fetch runs on a thread so that an interrupt ends
+the call at once, saying so, the thread left to the service's own
+deadline. A page cut at 2 MiB says so at its end, and `<pre>` text wider
+than the width is wrapped. What comes back is untrusted content like any
+tool result, and the tool's description says so. A conversation with no
+workspace has no network policy, so it has no `web_fetch`.
 
 **Where conversation tools run.** The conversation tools run in the
 conversation process; their definitions are JSON schemas with

@@ -2,8 +2,7 @@
 //! policy", DESIGN.md "Protected roles"): the lockout hierarchy's
 //! authorization `L` XORed with a key HKDF-SHA256 derives from the volume
 //! key, the volume UUID and a fresh nonce, authenticated by HMAC-SHA256
-//! over the nonce, the ciphertext and the storage primary's Name. Library
-//! code: nothing in production calls it before ENCRYPTION.md increment 8c.
+//! over the nonce, the ciphertext and the storage primary's Name.
 
 use crate::hmac::{hkdf_expand, hmac_sha256};
 use crate::pin::PRIMARY_NAME_LEN;

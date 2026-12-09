@@ -1,10 +1,11 @@
 //! `td-install storage-operation --uid 1000`: td-authd's root storage
 //! worker (DESIGN.md "Storage operation worker", td-authd/DESIGN.md
-//! amendment 10). In increment 8e it carries the selector update in both
-//! forms and the keyslot test of a login-key operation's disk proof, and in
-//! 8f the re-encrypting upgrade's phase 1 and its cancellation; td-authd
-//! starts it only in test builds until ENCRYPTION.md's item 9, so nothing
-//! in production runs it.
+//! amendment 10). It carries the selector update in both forms, the
+//! keyslot test of a login-key operation's disk proof, the re-encrypting
+//! upgrade's phase 1 and its cancellation, and protector management
+//! (below); td-authd starts it only in test builds until the protected
+//! tier's activation (td-install/encryption/increments.md), so nothing in
+//! production runs it.
 //!
 //! The worker reads everything an update needs before it presents the
 //! description, so the approval's time holds no I/O, and after root's
@@ -16,7 +17,7 @@
 //! disk security key's assertion, and tests the keyslot that secret opens
 //! against an unchanged header. Phase 1 presents its review and each new
 //! key's ceremony, then writes key-less header commits and the selector;
-//! the cancellation removes what phase 1 wrote. In 8g protector
+//! the cancellation removes what phase 1 wrote. Protector
 //! management adds and removes a FIDO2 protector or removes the recovery
 //! key: a disk proof whose secret the worker keeps, an addition's new key's
 //! ceremony, then after root's `13` td-protector's `manage` plan, its

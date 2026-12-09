@@ -1,19 +1,18 @@
 //! The pstream framing layer: a 20-byte descriptor and a body.
 //!
-//! §K.3: "Frames are a 20-byte descriptor of five big-endian `u32` — `length`,
-//! `channel`, `offset_hi`, `offset_lo`, `flags`. `channel == 0xFFFFFFFF` marks
-//! a control frame carrying a **tagstruct**; any other channel is stream data
-//! for that playback stream, with `flags` as the seek mode."
+//! applications/audio.md#the-wire-protocol: "Frames are a 20-byte descriptor of five big-endian
+//! `u32` — `length`, `channel`, `offset_hi`, `offset_lo`, `flags`. `channel == 0xFFFFFFFF` marks a
+//! control frame carrying a **tagstruct**; any other channel is stream data for that playback
+//! stream, with `flags` as the seek mode."
 //!
-//! That is the whole of it, because `enable-shm=no` deleted the rest. §K.2: the
-//! flatpak client config upstream already generates forces sandboxed clients
-//! onto plain socket data, so a server that declines both the SHM and memfd
-//! feature bits in the handshake matches what every flatpak app on every distro
-//! does today — and that removes `SCM_RIGHTS`, pool and block identifiers,
-//! release/revoke synchronisation, seal policy, and recovery from a client
-//! dying with blocks in flight from v1 entirely. This module has no ancillary
-//! data path at all, which is why `td-audio` needs no descriptor-adoption
-//! allowance in `UNSAFE.md` §13.
+//! That is the whole of it, because `enable-shm=no` deleted the rest.
+//! applications/audio.md#what-the-sandbox-expects-to-find: the flatpak client config upstream
+//! already generates forces sandboxed clients onto plain socket data, so a server that declines
+//! both the SHM and memfd feature bits in the handshake matches what every flatpak app on every
+//! distro does today — and that removes `SCM_RIGHTS`, pool and block identifiers, release/revoke
+//! synchronisation, seal policy, and recovery from a client dying with blocks in flight from v1
+//! entirely. This module has no ancillary data path at all, which is why `td-audio` needs no
+//! descriptor-adoption allowance in UNSAFE.md, td-audio.
 
 use crate::tag;
 use std::fmt;
@@ -502,8 +501,9 @@ mod tests {
         assert_eq!(57600 / 4, 14400);
     }
 
-    /// §K.2's whole point: with the SHM feature bit cleared there is no shared
-    /// memory path, so a frame that claims one is refused rather than handled.
+    /// applications/audio.md#what-the-sandbox-expects-to-find's whole point: with the SHM feature
+    /// bit cleared there is no shared memory path, so a frame that claims one is refused rather
+    /// than handled.
     #[test]
     fn a_shared_memory_frame_is_refused_rather_than_handled() {
         let bytes = Descriptor::encode(16, 0, 0, FLAG_SHMDATA);

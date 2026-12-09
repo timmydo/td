@@ -603,7 +603,7 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
         (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
     });
     assert_eq!(
-        hash, 0x06e1d4018d1c7abe,
+        hash, 0xaa866beba6448bec,
         "review the complete raw layer before updating its fingerprint"
     );
     for pin in [

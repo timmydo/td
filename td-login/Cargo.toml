@@ -34,9 +34,9 @@ td-source-scan = { path = "../td-source-scan" }
 #
 # unsafe is confined in SOURCE, not here: src/main.rs `#![deny(unsafe_code)]`s the
 # whole crate and src/sys.rs scopes a `#[allow]` to `syscall2` — the one raw
-# syscall body, through which setgroups/setgid/setuid go. This is the FOURTH
-# target-side unsafe surface (a recorded AGENTS.md amendment) and the narrowest:
-# three syscalls, one call site each, in one function. THREAT-MODEL.md §2 states
+# syscall body, through which setgroups/setgid/setuid go. This is td-login's
+# target-side unsafe surface (UNSAFE.md) and the narrowest:
+# three syscalls, one call site each, in one function. td-login/threat-model/core-invariant.md states
 # why they are not `CommandExt::uid()`. The `deny` reds an added `unsafe`, but a
 # module can demote that lint without using `unsafe` at all, so `main.rs`'s
 # confinement tests are the real enforcement: they pin the syscall roster, the

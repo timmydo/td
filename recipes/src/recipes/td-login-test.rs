@@ -92,7 +92,7 @@ pub fn recipe() -> Recipe {
                      printf '%s\\n' \"$l\" | grep -q -x -F login || {{ echo \"td-login does not serve applet 'login'\" >&2; exit 1; }}; \
                      n=$(printf '%s\\n' \"$l\" | wc -l); \
                      [ \"$n\" -eq 1 ] || {{ echo \"td-login serves $n applets, expected exactly 1 — update this check deliberately when adding one\" >&2; exit 1; }}; \
-                     if printf '%s\\n' \"$l\" | grep -q -x -F su; then echo 'td-login still lists su, which APPLICATIONS.md L6 deleted' >&2; exit 1; fi; \
+                     if printf '%s\\n' \"$l\" | grep -q -x -F su; then echo 'td-login still lists su, which td does not ship' >&2; exit 1; fi; \
                      if printf '%s\\n' \"$l\" | grep -q -x -F verify-credentials; then echo 'verify-credentials is a probe, not an applet; listing it would put an unaccounted name in the /bin farm' >&2; exit 1; fi"
                 ),
             ],
@@ -115,7 +115,7 @@ pub fn recipe() -> Recipe {
                      '{bin}' >/dev/null 2>&1; \
                      [ $? -eq 2 ] || {{ echo 'td-login must exit 2 with no argument at all' >&2; exit 1; }}; \
                      '{bin}' su root >/dev/null 2>&1; \
-                     [ $? -eq 2 ] || {{ echo 'td-login su did not exit 2 (usage); su is no applet since APPLICATIONS.md L6' >&2; exit 1; }}; \
+                     [ $? -eq 2 ] || {{ echo 'td-login su did not exit 2 (usage); su is no applet' >&2; exit 1; }}; \
                      e=$('{bin}' exec-as -l -- /bin/true 2>&1); \
                      [ $? -ne 0 ] || {{ echo 'exec-as accepted an option instead of refusing it' >&2; exit 1; }}; \
                      case \"$e\" in *\"takes no options\"*) : ;; *) echo \"exec-as refused an option for the wrong reason: $e\" >&2; exit 1;; esac; \

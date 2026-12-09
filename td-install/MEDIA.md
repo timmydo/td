@@ -341,7 +341,7 @@ D6); the live branch never releases, opens a volume or runs it. Then it:
 
 0. caps PCR 12 through td-protector before anything else, when
    `/dev/tpmrm0` exists, so that no live session can release a td disk's
-   protector (ENCRYPTION.md increment 6's live selector cap). A PCR 12
+   protector (ENCRYPTION.md "Selector release"). A PCR 12
    already non-zero (`AlreadyClosed`, as after a chainloader or `kexec`
    that extended it) means release is already closed, and the live boot
    proceeds. A TPM with no SHA-256 PCR bank allocated (`NoSha256Bank`,
@@ -357,9 +357,9 @@ D6); the live branch never releases, opens a volume or runs it. Then it:
    skips the cap, so a machine without one still boots the live medium
    and installs unencrypted. The console says the cap is starting, since
    a stuck TPM holds each command for the kernel's timeout, and then
-   names each outcome (from ENCRYPTION.md increment 7, on the VT as well
-   as the serial console, "Keyboard console"); `native-boot-live` attaches
-   no TPM, so its boot is the skip's evidence;
+   names each outcome, on the VT as well as the serial console
+   (ENCRYPTION.md "Keyboard console"); `native-boot-live` attaches no
+   TPM, so its boot is the skip's evidence;
 1. takes half of `MemTotal` as the RAM disk size, refusing less than
    512 MiB;
 2. draws a fresh version-4 volume UUID from `/dev/urandom`;

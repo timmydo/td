@@ -917,11 +917,11 @@ What is built on this crate follows choices the user made when it was
 designed, kept here because they bind the roadmap:
 
 - **A viewer of its own, confined.** td-pdf-view is its own jailed
-  application, the fourth static one on td's runtime (APPLICATIONS.md,
-  "Per-application allowlists", which calls a fourth a decision), not a
-  document type inside td-web or td-mail: confinement like td-web's,
-  over rendering untrusted documents inside the programs that hold mail
-  and browsing.
+  application, the fourth static one on td's runtime
+  (`applications/jail.md#per-application-allowlists`, which calls a
+  fourth a decision), not a document type inside td-web or td-mail:
+  confinement like td-web's, over rendering untrusted documents inside
+  the programs that hold mail and browsing.
 - **Encryption later.** The standard security handler is its own
   increment; until it lands an encrypted document is refused by name
   (§4).
@@ -1074,7 +1074,7 @@ follows is their roadmap. Its contract with this crate:
 ### 8.5 Reaching the viewer
 
 td-mail and td-web open a PDF in td-pdf-view in both configurations
-(APPLICATIONS.md §X, "The two-configuration rule"), by one rule: a
+(`applications/host-mode.md`, "The two-configuration rule"), by one rule: a
 document is a PDF when its declared type says so (a mail part's or a
 reply's `application/pdf`, its type and subtype compared without case
 and its parameters ignored, or `application/octet-stream` with a name
@@ -1093,7 +1093,8 @@ of the host desktop's file associations.
 
 - `./install-apps` installs td-pdf-view in `~/.local/lib/td` beside
   the programs td-net launches, with `~/.local/bin/td-pdf-view` a link
-  to that file for direct use (built: APPLICATIONS.md §X.7).
+  to that file for direct use (built:
+  `applications/host-mode.md#an-unjailed-installed-launch`).
 - td-mail and td-web find it beside their own file (td-ui's `viewer`,
   built): a launch by name or by path, or a program run with no launch,
   finds the build it came with, and no variable a shell left behind
@@ -1127,11 +1128,13 @@ of the host desktop's file associations.
   `%PDF-`, served with no type or as `application/octet-stream`, is no
   longer shown as text.
   Without a viewer, td-web behaves as it did. The viewer runs unjailed
-  as the caller, as every §X.7 program does.
+  as the caller, as every
+  `applications/host-mode.md#an-unjailed-installed-launch` program does.
 
 **On td.** td-pdf-view is a static application on td's runtime, the
-fourth after mail, news and web (APPLICATIONS.md, "Per-application
-allowlists", which calls a fourth a decision: the user made it, for
+fourth after mail, news and web
+(`applications/jail.md#per-application-allowlists`, which calls a
+fourth a decision: the user made it, for
 confinement like td-web's over rendering inside td-web or td-mail), with
 no network, no fetch service and no file of the human's but the document
 it is handed.
@@ -1140,7 +1143,7 @@ its own increment (§8.7), amending what it must. What binds that design:
 
 - **Starting.** The portal finds a handler already on the session bus
   and cannot start a service-account application, which only root's
-  `td-authd application-start` can (APPLICATIONS.md §E). Either the
+  `td-authd application-start` can (`applications/portals.md`). Either the
   viewer is a service with a bus intake, as td-web's `org.td.web.*` is,
   taking a document per window, or the portal gains a request that
   `td-authd` starts it with one: a new admission either way.
@@ -1150,7 +1153,7 @@ its own increment (§8.7), amending what it must. What binds that design:
   holding it open. It carries a descriptor and no type, so the caller
   names the handler (as `td-open --with` and the portal's `td.handler`
   do), and the portal still checks the signature. Firefox's `~/Opened`
-  is the one writable handoff view (UNSAFE.md §16, td-authd's portal
+  is the one writable handoff view (`unsafe/td-authd.md`, td-authd's portal
   files); a viewer's own amends those.
 - **td-web.** td-web calls no portal and forbids `unsafe`, so it cannot
   pass a descriptor itself. Its route is through a file in its own
@@ -1159,10 +1162,11 @@ its own increment (§8.7), amending what it must. What binds that design:
   the human's files is needed. That amends td-web/DESIGN.md ("calls no
   portal") and its recipe.
 - **Amendments.** WORKLOADS.md's ledger (an account of the carried
-  block); UNSAFE.md §9's set of static-application allowlists and
-  APPLICATIONS.md's "Per-application allowlists"; APPLICATIONS.md §E's
-  `OpenURI` and `OpenFile` handler set; and the boot check of the
-  application filter (`--probe-application-filter`).
+  block); `unsafe/td-jail.md`'s set of static-application allowlists and
+  `applications/jail.md#per-application-allowlists`;
+  `applications/portals.md`'s `OpenURI` and `OpenFile` handler set; and
+  the boot check of the application filter
+  (`--probe-application-filter`).
 - **Resources.** Its jail's `memory-high` and `memory-max` cover §8.4's
   memory at the portal's 64 MiB handoff limit.
 
@@ -1264,9 +1268,10 @@ the part they concern:
   `bcrypt_pbkdf` has, or another home; a change to td-primitives also
   amends `builder/src/crypto_policy.rs`.
 - **Amendments on td.** Beyond §8.5's list: td-authd/DESIGN.md's portal
-  handoff, UNSAFE.md's td-portal and td-authd sections if either gains
-  authority, APPLICATIONS.md §A.0 and §W.6, and td-web/DESIGN.md §1, §3,
-  §5 and §7.
+  handoff, `unsafe/td-portal.md` and `unsafe/td-authd.md` if either
+  gains authority, `applications/architecture.md#the-launcher` and
+  `applications/updates.md#opening-links-and-attachments`, and
+  td-web/DESIGN.md §1, §3, §5 and §7.
 - **The portal's check.** The signature is read from the first bytes the
   portal copies, not a separate read of the caller's descriptor, and
   before anything kept is evicted or 64 MiB of something else copied.

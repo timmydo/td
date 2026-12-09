@@ -142,7 +142,7 @@ fn hex(len: usize) -> String {
     "ff".repeat(len)
 }
 
-/// 8e's update-retry token at its bounds, as the vectors' largest.
+/// The update-retry token at its bounds, as the vectors' largest.
 fn largest_retry() -> Token {
     Token::UpdateRetry(UpdateRetry {
         pair: [0xff; 32],
@@ -150,7 +150,7 @@ fn largest_retry() -> Token {
     })
 }
 
-/// The tokens increment 8i adds, at the bounds their formats take
+/// The tokens firmware authentication adds, at the bounds their formats take
 /// (td-protector/DESIGN.md, "Protected roles"): the secure-boot token's
 /// RSA-2048 key, whose TPM2B_PUBLIC holds 316 bytes and private area 236
 /// before its IV, at 320 and 256.
@@ -172,9 +172,9 @@ fn later_tokens() -> Vec<String> {
 
 /// The largest protected state: keyslot 0, four fido2 keyslots and two
 /// tpm-pin ones (a PIN change cut between its add and its retirement),
-/// every token at its bound, the upgrade's own token and 8e's update-retry
-/// token beside them, then 8i's tokens. td's reader reads the header
-/// before the last two, which it does not know yet.
+/// every token at its bound, the upgrade's own token and the update-retry
+/// token beside them, then firmware authentication's tokens. td's reader
+/// reads the header before the last two, which it does not know yet.
 #[test]
 #[ignore = "set TD_LUKS to the built td-luks executable"]
 fn the_largest_protected_header_fits() {

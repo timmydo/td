@@ -6,7 +6,7 @@
 //! td-firstboot provisions once in the login user's own configuration directory. Saved
 //! attachments land in the writable `Downloads` grant, the directory Firefox shares.
 //! Composing is in td-mail's own window, in td-ui's editor pane the
-//! crate embeds (APPLICATIONS.md §W.8, "Composing in place"), so the
+//! crate embeds (applications/updates.md#td-mail-and-td-news, "Composing in place"), so the
 //! package ships no editor and its manifest names none.
 use crate::application::ApplicationDeclaration;
 use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
@@ -22,11 +22,12 @@ const PROGRAM: &str = "td-mail";
 const PROGRAM_RECIPE: &str = "td-mail";
 /// The link opener the manifest names as `$BROWSER`: td-ui's opener runs
 /// it with the link, and it hands the link to the portal's `OpenURI`
-/// (APPLICATIONS.md §W.6).
+/// (applications/updates.md#opening-links-and-attachments).
 const OPENER: &str = "td-open";
 const OPENER_ENTRY: &str = "/app/bin/td-open";
 /// The other browser td-mail opens a page's link in with Shift held: the
-/// same opener, asking the portal for td-web (APPLICATIONS.md §W.6).
+/// same opener, asking the portal for td-web
+/// (applications/updates.md#opening-links-and-attachments).
 const OTHER_BROWSER: &str = "/app/bin/td-open --with web";
 
 pub fn recipe() -> Recipe {
@@ -42,13 +43,12 @@ pub fn recipe() -> Recipe {
     else {
         return invalid_recipe("launcher");
     };
-    // The fetch socket for the protocol the program speaks (APPLICATIONS.md
-    // §W.8; no network of its own) and the Wayland socket, which is the
-    // window the program draws in as well as the one the jail requires of
-    // every application. No terminal grant: the client draws through td-ui,
-    // and a pty would be a descriptor nothing reads. The credential client
-    // and the link opener need only the default portal grant; mail still
-    // owns no bus name.
+    // The fetch socket for the protocol the program speaks
+    // (applications/updates.md#td-mail-and-td-news; no network of its own) and
+    // the Wayland socket, which is the window the program draws in as well as the one the jail
+    // requires of every application. No terminal grant: the client draws through td-ui, and a pty
+    // would be a descriptor nothing reads. The credential client and the link opener need only the
+    // default portal grant; mail still owns no bus name.
     let Ok(permissions) = PermissionPolicy::new()
         .with_socket(PermissionSocket::Wayland)
         .and_then(|permissions| permissions.with_socket(PermissionSocket::Fetch))

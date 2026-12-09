@@ -31,7 +31,7 @@ use crate::types::{Recipe, Step};
 // staged at the checkout's layout.
 //
 // The pager's three terminal ioctls, and flock's lock and descriptor
-// inheritance calls, are covered by UNSAFE.md section 7 and the crate's
+// inheritance calls, are covered by UNSAFE.md, td-util and the crate's
 // confinement tests.
 //
 // system-x86-64 packs td-util into the real root AND both initramfs cpios, routes

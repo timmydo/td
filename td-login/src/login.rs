@@ -5,8 +5,8 @@
 //! `login -f <user>`, which is how the machine reaches its greeter at all. The
 //! `-f` (already-authenticated) path is therefore the one the boot proves on
 //! every start; the interactive path is the one the policy table of
-//! THREAT-MODEL.md §3 governs. Both console logins, the interactive one and
-//! `login-primary`, first pass `guard_console`.
+//! td-login/THREAT-MODEL.md#authentication-policy governs. Both console logins, the interactive one
+//! and `login-primary`, first pass `guard_console`.
 
 use crate::creds::Credentials;
 use crate::db::{self, Account, Denied};
@@ -16,8 +16,8 @@ use crate::status::Status;
 use crate::{emit, emit_err, primary_account};
 use std::path::Path;
 
-/// THREAT-MODEL.md §3's one line, written whole to standard error when the
-/// console refuses.
+/// td-login/THREAT-MODEL.md#authentication-policy's one line, written whole to standard error when
+/// the console refuses.
 pub(crate) const CONSOLE_REFUSED: &str =
     "td-login: login keys enrolled or unavailable; console login refused\n";
 
@@ -114,7 +114,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     }
     // `-p` carries the caller's environment into a session. Below root that
     // session could only be the caller's own, so it would grant nothing, but
-    // THREAT-MODEL.md §5 holds every other front end to a clean environment.
+    // td-login/threat-model/environment.md holds every other front end to a clean environment.
     if opts.preserve && !status.is_root() {
         return Err("only root may use -p (it keeps the caller's environment)".into());
     }
@@ -132,11 +132,12 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     }
 }
 
-/// The console gate (THREAT-MODEL.md §3): returns only on a verifiably
+/// The console gate (td-login/THREAT-MODEL.md#authentication-policy): returns only on a verifiably
 /// unenrolled machine, and otherwise refuses for good.
 ///
 /// It concerns a caller root in some uid column. One root in none can switch
-/// to nobody but itself (`creds::may_switch`, §4), so it reaches no session it
+/// to nobody but itself (`creds::may_switch`,
+/// td-login/threat-model/privilege-drop.md), so it reaches no session it
 /// lacked, and it cannot read the root-only directory either: gating it would
 /// refuse every unprivileged `login` on an unenrolled machine for nothing.
 pub(crate) fn guard_console(status: &Status) {
@@ -260,7 +261,7 @@ pub(crate) fn authorize(name: &str, forced: bool) -> Result<Account, String> {
         Denied::ServiceOnly => format!("account {name:?} is service-only"),
         Denied::NeedsPassword => format!(
             "account {name:?} has a password and this build verifies no hash scheme \
-             (see td-login/THREAT-MODEL.md section 3)"
+             (see td-login/THREAT-MODEL.md#authentication-policy)"
         ),
         Denied::NotService => format!("account {name:?} is not a service account"),
     })?;
@@ -302,7 +303,7 @@ fn commit(account: &Account, mode: Env, status: &Status) -> Result<u8, String> {
     let creds = Credentials::new(account.uid, account.gid, &groups);
 
     // The terminal hand-over needs root and must therefore precede the switch.
-    // A refusal is a warning, not a failed login: see THREAT-MODEL.md section 6.
+    // A refusal is a warning, not a failed login: see td-login/threat-model/terminal.md.
     if status.is_root() {
         if let Err(why) = crate::tty::hand_over(account.uid, account.gid) {
             emit_err(&format!("login: not claiming the terminal: {why}\n"));

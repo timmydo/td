@@ -388,8 +388,9 @@ impl CacheAnswer {
     }
 }
 
-/// What root may be asked of the applications' units (APPLICATIONS.md
-/// §W.9): start an application's, which root checks against its registry.
+/// What root may be asked of the applications' units
+/// (applications/updates.md#flathub-applications): start an application's,
+/// which root checks against its registry.
 /// An application updates only through td-software's requests; `0e`, the
 /// retired update unit's request, is never sent.
 #[derive(Clone, Debug, Eq, PartialEq)]

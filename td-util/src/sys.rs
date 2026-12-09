@@ -1,5 +1,5 @@
 //! x86-64 Linux descriptor operations used by the pager and flock.
-//! UNSAFE.md section 7 and the confinement tests own the syscall contract.
+//! UNSAFE.md, td-util and the confinement tests own the syscall contract.
 //!
 //! The termios and winsize buffers are OPAQUE BYTES here. This module never
 //! decides what a field means — it hands the kernel a buffer and gives one back —

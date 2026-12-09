@@ -3,8 +3,8 @@
 td writes its own cryptography when that makes the system smaller and easier
 to audit than the library it replaces. This crate is where that code lives.
 Its library is std only and depends on no crate, and it contains no assembly.
-Its one `unsafe` surface, `UNSAFE.md` §26, is calling CPU instructions a runtime
-check found.
+Its one `unsafe` surface, `unsafe/td-primitives.md`, is calling CPU
+instructions a runtime check found.
 
 ## Rules
 
@@ -235,7 +235,7 @@ Both are ignored tests: timing is noisy, so no gate or `ready` runs them.
 They run from the test executables an x86-64 portable build of td-crypto
 publishes (td-crypto/PORTABLE.md, "Timing-leakage run"), so what is
 measured is the code the pinned Rust toolchain makes with the portable
-flags; `DEVELOPMENT.md` gives the command. The classes are:
+flags; `TESTING.md` gives the command. The classes are:
 
 | Path | Fixed class | Other class |
 |---|---|---|

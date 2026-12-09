@@ -12,7 +12,7 @@
 //! recipe — which stages `src/*.rs` alone and never `spec/` — compiles this file
 //! with the corpus absent. That is the trade: the hand-laid fixtures run on the
 //! target because they are small and fixed, while the recordings are host-side
-//! because they are neither. Rung 14's routing recordings will be whole method
+//! because they are neither. Routing recordings would be whole method
 //! call/reply exchanges, and a `panic=abort`, `opt-level=s` target binary is not
 //! where a growing interop corpus belongs.
 
@@ -369,9 +369,9 @@ mod tests {
                         conversation.name
                     )
                 });
-                // The recorder cannot forward descriptors (no surface #10), so
-                // a fixture referencing one would describe bytes it does not
-                // have. `decode_from_client(_, 0)` already refuses any message
+                // The recorder does not forward descriptors, so a fixture
+                // referencing one would describe bytes it does not have.
+                // `decode_from_client(_, 0)` already refuses any message
                 // declaring one, so this states the property directly rather
                 // than leaving it implied by another error's wording.
                 assert_eq!(
@@ -394,8 +394,8 @@ mod tests {
     }
 
     /// Every reply the daemon sent must decode too. These are the shapes this
-    /// crate has to PRODUCE at rung 14, so decoding them is the cheapest
-    /// available check that the encoder has a target to match.
+    /// crate has to PRODUCE, so decoding them is the cheapest available check
+    /// that the encoder has a target to match.
     #[test]
     fn every_recorded_daemon_message_decodes() {
         for conversation in conversations() {

@@ -2,7 +2,7 @@
 // rustls and td-primitives this crate already links.
 // The system image's autotest-only Firefox proof uses it in place of
 // `openssl req`/`x509`/`s_server`/`s_client`
-// (APPLICATIONS.md §B.8 item 6):
+// (applications/packages.md#the-sandboxed-application-marker item 6):
 //
 //   td-test-https mint DIR
 //       Mint a fresh ECDSA P-256 authority and a localhost server identity

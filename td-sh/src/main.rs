@@ -12,7 +12,7 @@
 //! The interpreter keeps a per-environment descriptor table. External commands
 //! inherit its explicit file descriptors through the handoff in `fd_exec`.
 //! The confined kernel interface for that handoff, signals, terminal state,
-//! readiness and umask is documented in UNSAFE.md §8 and pinned below.
+//! readiness and umask is documented in UNSAFE.md, td-sh and pinned below.
 //!
 //! Catching a signal remains deferred — `trap 'action' SIG` needs a handler, and a handler on
 //! x86-64 needs a hand-laid `SA_RESTORER` trampoline to return through, where

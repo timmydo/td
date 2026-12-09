@@ -250,7 +250,8 @@ fn main() -> ExitCode {
 /// mount moves, so the cause is on the console above the panic.
 ///
 /// No shell starts in its place. One here would be root's, on the console,
-/// with no login, and root has none (APPLICATIONS.md §L.1, L7).
+/// with no login, and root has none
+/// (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch).
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     Exit(u8),
@@ -493,7 +494,8 @@ mod confinement {
         assert!(!claim.contains("emit_err"));
     }
 
-    /// Neither PID-1 failure path reaches a shell (APPLICATIONS.md §L.1, L7):
+    /// Neither PID-1 failure path reaches a shell
+    /// (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch):
     /// `main` runs cttyhack only as the applet its table names, and init names
     /// no shell or console wrapper of its own. Code only, so the fixtures the
     /// tests parse do not count.

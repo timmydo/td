@@ -23,7 +23,7 @@
 //! ```
 //!
 //! No `unsafe`, and no descriptor passing: a proxy that forwarded SCM_RIGHTS
-//! would need `UNSAFE.md` surface #10, which this crate does not have. A
+//! would need UNSAFE.md, td-busd, which this crate does not have. A
 //! recording therefore holds what a client sends, and a conversation that
 //! carried a descriptor would record the message and lose the descriptor — so
 //! the tool refuses to be used that way rather than writing a fixture that
@@ -319,9 +319,9 @@ fn run() -> Result<String, String> {
         return Err("nothing crossed: the client never connected".to_string());
     }
     // A conversation that negotiated descriptor passing may have carried one,
-    // and a proxy without surface #10 did not forward it. Recording it anyway
-    // would put a fixture in the corpus whose UNIX_FDS field describes
-    // descriptors the bytes never had.
+    // and this proxy does not forward it. Recording it anyway would put a
+    // fixture in the corpus whose UNIX_FDS field describes descriptors the
+    // bytes never had.
     let mut whole = Vec::new();
     for frame in &frames {
         whole.extend_from_slice(&frame.bytes);

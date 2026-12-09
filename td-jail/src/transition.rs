@@ -70,13 +70,14 @@ const REAPER_CHILD_ARG: &str = "--internal-reaper-child";
 const REAPER_ORPHAN_ARG: &str = "--internal-reaper-orphan";
 const SURVIVOR_CHILD_ARG: &str = "--internal-survivor-child";
 const SURVIVOR_ORPHAN_ARG: &str = "--internal-survivor-orphan";
-/// §H item 12's three roles. The driver is the only one an operator names.
+/// applications/testing.md stage-1 teardown check's three roles. The driver is the only one an
+/// operator names.
 ///
 /// The driver spawns the stage-1 role rather than being stage 1 itself for
 /// one reason that decides the whole shape: it has to KILL stage 1, and the
 /// only kill safe Rust offers is `Child::kill` on a process you spawned.
 /// Reaching a pid td-jail did not spawn would mean `kill(2)` with a real pid,
-/// and `UNSAFE.md` §9 pins that syscall to pid -1 — so an outside-in probe
+/// and UNSAFE.md, td-jail pins that syscall to pid -1 — so an outside-in probe
 /// would have to widen the crate's audited syscall surface to test it.
 pub const KILL_REAPS_PROBE_ARG: &str = "--probe-kill-reaps";
 const KILL_REAPS_STAGE1_ARG: &str = "--internal-kill-reaps-stage-1";
@@ -91,7 +92,8 @@ pub const WORKSPACE_DEGRADATION: &str =
 pub const HOST_DEGRADATION_WAYLAND: &str =
     "TD-JAIL-HOST-DEGRADATION wayland-global-filter=unenforced reason=direct-host-socket";
 const STAGE2_MARKER: &str = "TD-JAIL-STAGE2-OK";
-/// What the §H item 12 driver prints once the killed instance is gone.
+/// What the applications/testing.md stage-1 teardown check driver prints once the killed instance
+/// is gone.
 ///
 /// Fixed rather than carrying the pids it observed: the pids differ every
 /// boot, and a console oracle that has to pattern-match cannot say the line
@@ -124,8 +126,8 @@ const OLD_ROOT: &str = "/oldroot";
 const REAPER_PROBE_PATH: &str = "/tmp/td-jail-reaper-probe";
 const REAPER_TIMEOUT: Duration = Duration::from_secs(2);
 const REAPER_POLL: Duration = Duration::from_millis(5);
-/// How long §H item 12's driver gives the kernel to empty the killed
-/// instance out of the host's `/proc`.
+/// How long applications/testing.md stage-1 teardown check's driver gives the kernel to empty the
+/// killed instance out of the host's `/proc`.
 ///
 /// Generous because the failure it must not produce is a flake: the teardown
 /// it waits for is a kernel one with no userspace polling in it, so a real
@@ -136,7 +138,7 @@ const KILL_REAPS_TIMEOUT: Duration = Duration::from_secs(10);
 /// margin covers the final directory removal and the driver's observation.
 const KILL_REAPS_CGROUP_TIMEOUT: Duration = Duration::from_secs(12);
 const KILL_REAPS_POLL: Duration = Duration::from_millis(10);
-/// The ceiling on every process that deliberately holds still for item 12.
+/// The ceiling on every process that deliberately holds still for the stage-1 teardown check (applications/testing.md).
 ///
 /// The driver's own deadline is far shorter, so no passing run reaches this.
 /// It exists so that a defect in the probe cannot leave a jailed process
@@ -451,7 +453,8 @@ pub struct Stage2Launch {
 #[derive(Debug, Eq, PartialEq)]
 pub enum Stage2Action {
     Probe,
-    /// §H item 12: become the instance, then wait to be torn down.
+    /// applications/testing.md stage-1 teardown check: become the instance, then wait to be torn
+    /// down.
     ///
     /// It shares `Probe`'s containment exactly — same absent filesystem plan,
     /// same empty `/etc` binding, same probe-only reaper-probe bind — because
@@ -1503,7 +1506,7 @@ fn random_token() -> io::Result<[u8; TOKEN_LEN]> {
 
 /// A name for one launch of one application.
 ///
-/// §D's instance name identifies a LAUNCH, not an application: two windows of
+/// applications/bus.md's instance name identifies a LAUNCH, not an application: two windows of
 /// the same program are two instances, and the broker refuses a name that is
 /// already registered. So it carries a random suffix rather than the pid — a
 /// pid is unique among live processes and is reissued, which is the property
@@ -4655,17 +4658,18 @@ pub fn contain_application_session(expected_parent: u32) -> io::Result<()> {
 /// that way.
 struct ProbeInstance {
     child: Child,
-    /// The proof pipe's write end (§C). Stage 2's liveness watcher reads the
-    /// other end, so CLOSING this is how stage 1 says "I am gone" — and §H
-    /// item 12 is the proof that stage 1 dying says it too. A role that
+    /// The proof pipe's write end (applications/jail.md). Stage 2's liveness watcher reads the
+    /// other end, so CLOSING this is how stage 1 says "I am gone" — and applications/testing.md
+    /// the stage-1 teardown check is the proof that stage 1 dying says it too. A role that
     /// drops this has ended its own instance.
     proof_writer: io::PipeWriter,
     stage2_output: io::PipeReader,
 }
 
-/// The namespace transition `--probe-transition` and §H item 12 share.
+/// The namespace transition `--probe-transition` and applications/testing.md stage-1 teardown check
+/// share.
 ///
-/// One function rather than two because item 12's whole claim is about what
+/// One function rather than two because the stage-1 teardown check's whole claim is about what
 /// stage 1's death does to a REAL transition: a kill-reaps role that built
 /// its instance a little differently would be proving the property about
 /// something the production path does not have.
@@ -4806,7 +4810,8 @@ pub fn probe_transition() -> io::Result<()> {
     writeln!(io::stdout(), "{TRANSITION_MARKER} pid=1")
 }
 
-/// What the §H item 12 driver saw, so its diagnostic can name it.
+/// What the applications/testing.md stage-1 teardown check driver saw, so its diagnostic can name
+/// it.
 struct KillReapsObservation {
     stage1: u32,
     stage2: u32,
@@ -4816,7 +4821,8 @@ struct KillReapsObservation {
     cgroup_membership: String,
 }
 
-/// §H item 12: `kill -KILL` of stage 1 reaps the whole instance.
+/// applications/testing.md stage-1 teardown check: `kill -KILL` of stage 1 reaps the whole
+/// instance.
 ///
 /// The driver spawns the stage-1 role, learns stage 2's host pid from it,
 /// resolves the descendant's host pid itself by walking its own `/proc`,
@@ -4836,7 +4842,7 @@ struct KillReapsObservation {
 ///
 /// The instance uses the production detached cleanup watcher and a dedicated
 /// `td-jail-cleanup-*` leaf. That avoids Firefox's one-active-instance rule
-/// while proving §C's other teardown sentence: both stage 2 and its child are
+/// while proving applications/jail.md's other teardown sentence: both stage 2 and its child are
 /// observed in the leaf before the kill, and success waits for the watcher to
 /// remove that populated leaf after the keepalive dies with stage 1.
 pub fn probe_kill_reaps() -> io::Result<()> {
@@ -5166,14 +5172,14 @@ fn read_report_line(reader: &mut impl Read, role: &str) -> io::Result<String> {
     }
 }
 
-/// §H item 12's stage 1: build a real instance, name it to the driver, then
-/// hold the proof pipe open and wait to be killed.
+/// applications/testing.md stage-1 teardown check's stage 1: build a real instance, name it to the
+/// driver, then hold the proof pipe open and wait to be killed.
 ///
 /// It reports ONE host pid and ONE namespace pid, and the asymmetry is the
 /// whole point. Stage 2's host pid is usable because
 /// `unshare(CLONE_NEWPID)` does not move the caller: stage 1 stays in the
 /// outer namespace, so the pid `Command::spawn` handed it is one the driver
-/// can look up in `/proc`. §C says the same thing about the pid stage 1
+/// can look up in `/proc`. applications/jail.md says the same thing about the pid stage 1
 /// registers with the broker.
 ///
 /// The descendant's is a NAMESPACE pid, because stage 1 has no way to learn
@@ -5347,8 +5353,8 @@ fn find_jailed_descendant(stage2: u32, namespace_pid: u32) -> io::Result<u32> {
     Ok(pid)
 }
 
-/// Stage 2's §H item 12 role: become the instance a `kill -KILL` of stage 1
-/// must reap, then wait to be reaped.
+/// Stage 2's applications/testing.md stage-1 teardown check role: become the instance a `kill
+/// -KILL` of stage 1 must reap, then wait to be reaped.
 ///
 /// It starts the SAME liveness watcher `Launch` does rather than a
 /// probe-shaped imitation, because that watcher is the mechanism under test:
@@ -6099,7 +6105,7 @@ fn clone_terminal_descriptor() -> io::Result<std::os::fd::OwnedFd> {
 /// of the detached session the containment bootstrap proved, makes it that
 /// session's controlling terminal and reads the result back from procfs. The
 /// kernel refuses a terminal another session already owns, which is the
-/// operator's-terminal case §C excludes, and it refuses a caller that is not
+/// operator's-terminal case applications/jail.md excludes, and it refuses a caller that is not
 /// a session leader, which is the supervised-group path; both are named in
 /// the diagnostic rather than worked around.
 fn acquire_fresh_terminal() -> io::Result<()> {
@@ -6718,7 +6724,7 @@ pub fn launch_application(
 
     // Phase one. What is load-bearing is that it precedes the SPAWN: the
     // pending registration has to exist before any process that could connect
-    // from inside the jail does. Before the unshare as well, which §D
+    // from inside the jail does. Before the unshare as well, which applications/bus.md
     // specifies and which buys the cheap half — a refused registration costs
     // no namespaces, no mounts and no child to reap.
     //
@@ -6734,10 +6740,10 @@ pub fn launch_application(
     // The connection is opened and dropped rather than held. The descriptor
     // sweep preserves only the cleanup keepalive and a Flathub launch's
     // generation and runtime locks, so no connection survives into phase
-    // two. That is the real reason §D compares the same PROCESS across the
+    // two. That is the real reason applications/bus.md compares the same PROCESS across the
     // phases rather than the same connection.
     //
-    // No predeclared service names yet. §D carries them for app-local
+    // No predeclared service names yet. applications/bus.md carries them for app-local
     // activation, which lands with the activation listener; an empty list is
     // the honest statement that this instance activates none.
     //
@@ -6905,7 +6911,7 @@ pub fn launch_application(
         // A failed completion kills the jail rather than launching one the broker
         // has no record of: an unregistered application resolves `Unconfined`,
         // which is full portal access for the one process that is certainly
-        // confined. This is §D's "stage 1 refuses to proceed without the token",
+        // confined. This is applications/bus.md's "stage 1 refuses to proceed without the token",
         // placed where it is actually enforceable.
         // Phase two runs after installing the user namespace map. EXTERNAL
         // must claim our inside UID; the broker retains its outside credential.
@@ -7013,7 +7019,7 @@ pub fn write_filter(filter: authority::ApplicationFilter) -> io::Result<()> {
     seccomp::write_filter(filter, io::stdout().lock())
 }
 
-// The `workspace` kind (APPLICATIONS.md §C). Its stages are the
+// The `workspace` kind (applications/jail.md). Its stages are the
 // application launch's, with three differences: a plan of the host's own
 // system trees and the spec's directories at their real paths rather than
 // a package; its own seccomp program; and stdio that is one stream socket,
@@ -9743,7 +9749,7 @@ mod tests {
             .unwrap_or_else(|_| panic!("td-busd's {name} is not a literal this can read"))
     }
 
-    /// §D's instance name is the application's own name and a fresh suffix.
+    /// applications/bus.md's instance name is the application's own name and a fresh suffix.
     ///
     /// Fresh matters: the broker refuses a name that is already registered, so
     /// a suffix that repeated would make the second window of a program fail
@@ -10917,10 +10923,10 @@ mod tests {
         );
     }
 
-    /// Each §H item 12 role takes exactly the argv it needs and no more,
-    /// and every sibling probe arg in this parser has a test saying so.
-    /// These had none: a reviewer deleted the extra-argument guard from the
-    /// driver's arm and the whole suite stayed green.
+    /// Each applications/testing.md stage-1 teardown check role takes exactly the argv it needs and
+    /// no more, and every sibling probe arg in this parser has a test saying so. These had none: a
+    /// reviewer deleted the extra-argument guard from the driver's arm and the whole suite stayed
+    /// green.
     ///
     /// It matters most for the two INTERNAL roles. They are argv the
     /// launcher could be handed, and a role that silently ignored trailing
@@ -11351,11 +11357,11 @@ mod tests {
         }
     }
 
-    /// §H item 12's driver, in the parts a host can run.
+    /// applications/testing.md stage-1 teardown check's driver, in the parts a host can run.
     ///
     /// What it cannot run is the instance: stage 1 unshares `CLONE_NEWUSER`,
     /// which the kernel refuses to a multi-threaded caller, and libtest runs
-    /// every test off the main thread — the same constraint §C states as the
+    /// every test off the main thread — the same constraint applications/jail.md states as the
     /// reason stage 1 unshares in its own `main` before spawning anything.
     /// A helper that unshared here gets `EINVAL` however the harness is
     /// configured. `--probe-transition` has the same target-only shape.

@@ -35,7 +35,7 @@
 //!
 //! Terminal ioctls for the pager and descriptor operations for flock live in
 //! sys.rs. The confinement tests pin the instructions, operations and callers
-//! recorded in UNSAFE.md section 7.
+//! recorded in UNSAFE.md, td-util.
 
 mod cat;
 mod cmp;
@@ -318,8 +318,8 @@ mod tests {
 
 /// The crate's `unsafe` surface, asserted against its own source TEXT.
 ///
-/// td-util is the SEVENTH target-side unsafe exception UNSAFE.md records, and
-/// like the six before it the exception is worth what its confinement is worth.
+/// td-util is a target-side unsafe exception (UNSAFE.md, td-util), and like
+/// every other the exception is worth what its confinement is worth.
 /// The compiler checks that `unsafe` appears only where a scoped `#[allow]`
 /// permits it; it cannot check that there is exactly ONE such allow, that the
 /// assembly body is the audited one, that the syscall number and the three ioctl

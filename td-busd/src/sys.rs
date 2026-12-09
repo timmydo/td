@@ -1,4 +1,4 @@
-//! The raw-syscall layer, `UNSAFE.md` surface #10.
+//! The raw-syscall layer, UNSAFE.md, td-busd.
 //!
 //! Everything a broker does to a Unix socket that stable `std` already does
 //! safely is done with `std`: `socket`, `bind`, `listen`, `accept`, and byte
@@ -16,9 +16,9 @@
 //!   spelling of it at all.
 //!
 //! `close(2)` is deliberately NOT here, and its absence is the point of the
-//! second allow below. §D's draft roster carried it from an earlier design that
+//! second allow below. applications/bus.md's draft roster carried it from an earlier design that
 //! held a received descriptor as a bare integer in a hand-rolled owner whose
-//! `Drop` closed it — which §D then rejected, because a hand-rolled owner is a
+//! `Drop` closed it — which applications/bus.md then rejected, because a hand-rolled owner is a
 //! fresh chance at a double close in a type `std` already ships correct. Taking
 //! the `OwnedFd` instead means `std` does every close, so the syscall roster is
 //! three rather than four.
@@ -143,7 +143,7 @@ fn syscall5(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
 }
 
 /// The one descriptor adoption SITE, a scoped allow of a DIFFERENT shape from
-/// the syscall layer above and recorded separately in `UNSAFE.md` §10. Two
+/// the syscall layer above and recorded separately in UNSAFE.md, td-busd. Two
 /// callers reach it; the allow stays one, which is the property the
 /// confinement test pins.
 ///
@@ -157,7 +157,7 @@ fn syscall5(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
 ///
 /// `fd` must be a descriptor the kernel has just installed in this process and
 /// that nothing else owns. Two callers, and they order the adoption against
-/// their refusals OPPOSITELY — see each, and `UNSAFE.md` §10. `receive` adopts
+/// their refusals OPPOSITELY — see each, and UNSAFE.md, td-busd. `receive` adopts
 /// every number `recvmsg` returned before it examines anything. `peer_pidfd`
 /// refuses first, because the number it would adopt is itself in doubt.
 #[allow(unsafe_code)]
@@ -193,7 +193,7 @@ fn errno_result(value: isize, operation: &str) -> io::Result<usize> {
     })
 }
 
-/// What the kernel says the peer is. `pid` is what §D keys a jail instance on;
+/// What the kernel says the peer is. `pid` is what applications/bus.md keys a jail instance on;
 /// `uid` is what `EXTERNAL` admits by.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PeerCredential {
@@ -737,7 +737,7 @@ mod tests {
         )
     }
 
-    /// The ordering rule of `APPLICATIONS.md` §D, measured rather than read.
+    /// The ordering rule of applications/bus.md, measured rather than read.
     ///
     /// A peer sends more descriptors than the control buffer holds. The kernel
     /// installs the ones that fit, closes the excess, and raises `MSG_CTRUNC`.
@@ -869,7 +869,7 @@ mod tests {
 
     /// A cmsg that is not SCM_RIGHTS carries no descriptors, and must not be
     /// read as though it did. `SCM_CREDENTIALS` is the one that would arrive
-    /// here in practice, and §D refuses it.
+    /// here in practice, and applications/bus.md refuses it.
     #[test]
     fn only_scm_rights_yields_descriptors() {
         let mut other = [0u8; CMSG_HEADER + 4];

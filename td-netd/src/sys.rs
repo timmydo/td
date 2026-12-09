@@ -1,4 +1,4 @@
-//! The confined raw-syscall surface (UNSAFE.md §2). `syscall6`'s body is the
+//! The confined raw-syscall surface (UNSAFE.md, td-netd). `syscall6`'s body is the
 //! ONLY `unsafe` in the crate; the scoped `#[allow]` under the crate's
 //! `#![deny(unsafe_code)]` is the compiler-enforced confinement. Every other
 //! function here passes integers, or pointers as integers to buffers it keeps

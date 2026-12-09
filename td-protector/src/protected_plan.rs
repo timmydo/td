@@ -4,8 +4,8 @@
 //! resealed, one plan's ordered cryptsetup steps, and the lockout token's
 //! writes. It runs no cryptsetup and reaches no TPM; the protected release
 //! executes the steps after the cap, once cryptsetup's own metadata agrees
-//! with the header (`Plan::confirm`). Upgrading headers are 8f's planner's
-//! and device-bound ones `transition`'s; this one refuses both.
+//! with the header (`Plan::confirm`). Upgrading headers are the upgrade's
+//! planner's and device-bound ones `transition`'s; this one refuses both.
 
 use crate::lockout;
 use crate::luks;
@@ -96,7 +96,7 @@ impl Step {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     /// The header is device-bound or upgrading (`luks2::Kind`): another
-    /// planner's, or none before 8f.
+    /// planner's.
     NotProtected,
     /// A fido2-primary token beside a tpm-pin or lockout token: no shape
     /// holds both ("Protectors and shapes").

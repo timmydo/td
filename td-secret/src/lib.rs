@@ -706,12 +706,12 @@ mod confinement {
                     );
                 }
             }
-            // UNSAFE.md T4: the PTY fixture's one caller. The needle is
-            // built so that this file does not match itself.
+            // UNSAFE.md, td-secret-pty-fixture: the PTY fixture's one caller.
+            // The needle is built so that this file does not match itself.
             if source.contains(&format!("pty_fixture_sys{}", "::")) {
                 assert_eq!(name, "pin_terminal.rs", "unexpected PTY fixture caller");
             }
-            // UNSAFE.md §15: the two descriptor receivers, beside the
+            // UNSAFE.md, td-secret: the two descriptor receivers, beside the
             // transport itself (sys.rs's safe child scm.rs).
             if !matches!(name, "sys.rs" | "scm.rs")
                 && (production.contains("recv_with_fds") || production.contains("take_received"))
@@ -769,8 +769,9 @@ mod confinement {
             0xf402e082e7175844,
             "credential client changed"
         );
-        // UNSAFE.md T4: the test-only PTY fixture issues one instruction,
-        // ioctl with exactly TIOCSPTLCK and TIOCGPTPEER, and one adoption.
+        // UNSAFE.md, td-secret-pty-fixture: the test-only PTY fixture issues
+        // one instruction, ioctl with exactly TIOCSPTLCK and TIOCGPTPEER,
+        // and one adoption.
         let pty = include_str!("pty_fixture_sys.rs");
         assert_eq!(pty.matches("core::arch::asm!").count(), 1);
         assert_eq!(pty.matches("const SYS_").count(), 1);

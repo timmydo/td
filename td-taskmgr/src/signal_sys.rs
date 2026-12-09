@@ -1,4 +1,4 @@
-//! The complete process-signal boundary recorded in UNSAFE.md §20.
+//! The complete process-signal boundary recorded in UNSAFE.md, td-taskmgr.
 use crate::actions::Signal;
 use std::fs::File;
 use std::io;

@@ -8,10 +8,9 @@
 //! `NAME`, `NAME (2)` and so on, through a descriptor of the directory
 //! opened once without following a link, and writes the whole body, held
 //! in memory before the file is made, then syncs it and the directory.
-//! Every call it makes is on the shared allowlist (APPLICATIONS.md, "Per-application
-//! allowlists"): `openat`, `read`, `write`, `fsync`, `ftruncate`,
-//! `statx` and `unlink`; no rename or link, which would want `renameat2`
-//! or `linkat`.
+//! Every call it makes is on the shared allowlist
+//! (applications/jail.md#per-application-allowlists): `openat`, `read`, `write`, `fsync`,
+//! `ftruncate`, `statx` and `unlink`; no rename or link, which would want `renameat2` or `linkat`.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -25,7 +24,7 @@ use std::path::{Path, PathBuf};
 use td_alloc::Reservations;
 use td_url::Url;
 
-/// td-jail's application home (APPLICATIONS.md §C): td-web's own
+/// td-jail's application home (applications/jail.md): td-web's own
 /// account's, in which `Downloads` is the human's only as a grant view.
 pub const JAIL_HOME: &str = "/home/td";
 /// What the human runs to let td-web save; it takes effect from td-web's

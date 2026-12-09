@@ -233,7 +233,7 @@ fn complete_raw_layer_and_production_callers_are_pinned() {
         (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
     });
     assert_eq!(
-        hash, 0x227896fa334f0c4e,
+        hash, 0x25b451d195223a1e,
         "review the complete raw layer before updating its fingerprint"
     );
     for pin in [
@@ -249,7 +249,7 @@ fn complete_raw_layer_and_production_callers_are_pinned() {
         assert!(raw.contains(pin), "{pin}");
     }
     // The clipboard destination's status commands went to td-ui with the
-    // writer (UNSAFE.md §19): no fcntl, no descriptor owner here.
+    // writer (UNSAFE.md, td-ui): no fcntl, no descriptor owner here.
     for gone in [
         "SYS_FCNTL",
         "F_GETFL",
@@ -299,7 +299,7 @@ fn complete_raw_layer_and_production_callers_are_pinned() {
         assert!(files.contains(pin), "file transaction pin: {pin}");
     }
     let adapter = include_str!("../src/wayland.rs");
-    // The transport and the client over it are td-ui's (UNSAFE.md §19),
+    // The transport and the client over it are td-ui's (UNSAFE.md, td-ui),
     // both right consumers with them: production code reaches each
     // through one import, owns no connection, object table, keyboard or
     // clipboard state of its own, touches the connection only for the

@@ -8,7 +8,7 @@
 
 //! Source-level contracts the compiler cannot express: what the crate is
 //! made of, that it depends on nothing, and the complete raw layer beneath
-//! the PTY with its one caller (UNSAFE.md §29).
+//! the PTY with its one caller (UNSAFE.md, td-pty).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -93,7 +93,7 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
         (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
     });
     assert_eq!(
-        hash, 0x3d4869d9e21756f1,
+        hash, 0xb4760c3f8dd6d07d,
         "review the complete raw layer before updating its fingerprint"
     );
     for pin in [

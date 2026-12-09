@@ -49,7 +49,7 @@ fn nibble(b: u8) -> Result<u8, String> {
 /// Sign, and VERIFY what was signed before handing it back.
 ///
 /// The readback is this crate's rule wherever nothing observable distinguishes
-/// the wrong outcome (UNSAFE.md's losetup and termios cases make the same
+/// the wrong outcome (UNSAFE.md, td-init's losetup and termios cases make the same
 /// argument): a corrupted signature looks exactly like a good one until a
 /// machine refuses to boot, or a builder refuses a cache. Checking here rather
 /// than at each call site is what makes it hold for both signing domains.

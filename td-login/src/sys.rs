@@ -4,17 +4,16 @@
 //! scoped `#[allow]`: `syscall2`, the `syscall`-instruction body copied from
 //! `td-init/src/sys.rs` (itself copied from `builder/src/sys.rs`). Everything
 //! else in the crate — and every other function in this module — is ordinary
-//! safe Rust. This is the FOURTH target-side unsafe exception UNSAFE.md records,
-//! after td-kexec (two syscalls), td-netd (one ioctl), and td-init (eight).
+//! safe Rust. This is the target-side unsafe exception UNSAFE.md records for
+//! td-login.
 //!
 //! The amended surface is exactly the THREE credential-setting syscalls below.
 //! They are here rather than behind `CommandExt::uid()/gid()/groups()` for two
-//! reasons THREAT-MODEL.md §2 states in full: `groups` is unstable on the pinned
-//! stable rustc, so the only reachable `std` behaviour drops every supplementary
-//! group; and `std` applies them in a forked child, where td-login can never
-//! read back what actually took. Doing them in this process is what makes the
-//! post-condition check possible, and the post-condition check is the whole
-//! defence.
+//! reasons td-login/threat-model/core-invariant.md states in full: `groups` is unstable on the
+//! pinned stable rustc, so the only reachable `std` behaviour drops every supplementary group; and
+//! `std` applies them in a forked child, where td-login can never read back what actually took.
+//! Doing them in this process is what makes the post-condition check possible, and the
+//! post-condition check is the whole defence.
 //!
 //! Deliberately NOT in the surface: `getuid`/`getgid`/`getgroups` (the same
 //! answers come from `/proc/self/status`, which the post-condition check has to

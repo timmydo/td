@@ -1510,8 +1510,8 @@ fn offer_reseal<T: Tpm>(
         console(NO_RESEAL_REQUEST);
         return Ok(None);
     }
-    // 8c names no PCR 7: whether Secure Boot is on is 8i's reading of the
-    // event log.
+    // The seal names no PCR 7: whether Secure Boot is on is firmware
+    // authentication's reading of the event log.
     let policy = match tpm
         .open()
         .map_err(ObserveError::Tpm)

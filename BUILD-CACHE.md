@@ -1,0 +1,160 @@
+# Shared build cache and local sources
+
+How td's host caches are kept and reclaimed, and how a recipe built from
+the checkout's own trees is identified. `DEVELOPMENT.md`, "Seed tables",
+gives the regeneration commands a change runs; read this for disk space,
+cache collection, or before changing local-source staging.
+
+# Reclaiming the shared build cache
+
+The shared work dir under `~/.td/build-daemon/ladder-shared-v1` keeps
+every output every worktree has built. Collection keeps what each
+worktree's last runs needed and nothing else; there is no age window.
+Every build records, under `gc-roots/`, per worktree and per target, the
+store basename of each rung as its `STEP` line names it, so a build
+stopped or failed part way keeps what it finished for its retry; a build
+that completes replaces the record's outputs with exactly the rungs it
+named. A build-run memo hit records that memo and the trees it names,
+and a check's verdict memo is recorded under the check when a pass
+writes it, a memo hit reads it, or a branch run defers to it. A target
+the worktree builds again therefore stops rooting what it no longer
+names; one it never builds again stays rooted as last built. A record
+that would say what it already says is not rewritten.
+
+Normal builds, checks (including verdict memo hits) and boot preparation
+attempt that collection before taking the shared ladder lock, whenever a
+record has changed since the last completed sweep. It takes the ladder
+exclusively without waiting; a live build defers it to a later invocation,
+and failed or deferred sweeps do not advance the shared completion stamp.
+Cleanup failures warn and leave the requested operation running; automatic
+reports go to stderr. No host scheduler is needed. Until some record names
+an output, nothing in the cache is collected. This is not a byte cap: what
+the worktrees' last runs needed can still fill the disk, and cleanup runs
+only when td is invoked.
+
+A record's worktree is gone only when git has removed it: the directory
+is absent, and so is git's administrative directory for it (recorded with
+the roots) from a `.git/worktrees/` that is itself visible, or that
+directory's name now belongs to a worktree elsewhere. A worktree
+deleted by hand stays live until `git worktree prune` removes that entry,
+a main checkout is never gone, and a sweep that cannot see the repository
+(the check sandbox sees only its own worktree) judges nothing gone. A gone
+worktree's record still roots until a live worktree's record of the same
+build or check is at least as new or already names all it names, and of several
+gone ones only the newest does, so removing a worktree does not collect
+what its successor is about to reuse. So a key no live worktree builds
+again keeps its last gone record, one per key. Records that are never
+judged gone (a main checkout, a root that is not a git checkout, the old
+path of a `git worktree move`) root until their record is replaced;
+removing their directory under `gc-roots/` releases them. A record from
+a newer td-recipe-eval stops every sweep until this one is as new.
+
+To see what a sweep would reclaim, or run one on demand:
+
+```text
+td-recipe-eval gc-store --dry-run
+td-recipe-eval gc-store
+```
+
+`gc-store` keeps the closure of every recorded output over the cache's
+reference graph — what a recorded output references stays with it — with
+the receipts whose outputs all stay and the memos a record names, and
+removes the other rows, trees, receipts and memos. The seed store is not
+touched.
+
+It holds the ladder exclusively, as `clear-store` does: it waits for the
+running builds, checks and boots that hold it to finish and blocks new ones
+while it runs, so run it when builds are quiet. A check whose verdict memo
+hits never takes the ladder, and its read of that memo may overlap the memo
+reaping; nothing worse than a record naming a removed memo comes of it. A
+missing root costs a rebuild, never a wrong build: the cache is
+content-addressed, and a missing rung cold-climbs on its next use.
+
+# Shell proof cache
+
+Beside the ladder's records, `td-shell-cache/` keeps what the
+rust-toolchain check's `td shell` proof built (ripgrep, fd, uutils), so a
+rerun over an unchanged package is a content-addressed hit, committed into
+that run's own store as a build would be, rather than a ten-minute
+rebuild; a miss rebuilds on an emptied `newstore`, never beside the build
+it replaces. The check holds it exclusively while it runs, saying so when
+it waits, and empties it when the toolchain the packages link changes, so
+it holds one toolchain's builds; two worktrees on different toolchains
+empty it in turn. `gc-store` leaves it and `clear-store` drops it.
+
+# Cargo registry archives
+
+Cargo registry archives are downloaded once per host, not once per
+worktree. The vendor warms (`td-feed warm crate`, `crate-local`,
+`crate-lock`) still publish each recipe's closure into the worktree's
+`.td-build-cache/crate-vendor/RECIPE/vendor`, but take each locked
+`NAME-VERSION.crate` from `~/.td/crates` when a copy of it, opened without
+following links, hashes to the lock's checksum, and put there each crate
+they had to fetch once it has passed both the index and the lock check. A
+crate taken from there is checked against the lock alone, since it passed
+the index when it was fetched; a stale, foreign or partial file, a link or
+anything not a regular file is refetched and replaced, never used. These
+copies, and the vendor set's from them, use `copy_file_range`, which
+btrfs serves by sharing extents when the worktree and the cache are on
+the same filesystem, so there a worktree's crates take no space beyond
+the cache's; elsewhere it copies. Either way the copy is hashed before
+it is published, and a clone is copy-on-write. Like `~/.td/sources` it
+has no override and is not collected (delete it to reclaim the space);
+unlike it, no sandbox binds it. Without a HOME nothing is shared.
+
+# Local-source staging
+
+A recipe built from the checkout's own trees (a `local_source`, with any
+sibling `local_source_trees`) is pinned differently from a fetched seed:
+DECLARATION-only, by `seed/local-source-roster.txt`, which the evaluator
+and td-builder both compile in. That table records only which key stages
+which paths — never a content hash — because a local source's bytes are
+the checkout itself, so a committed hash would go stale on every ordinary
+edit to a staged tree. Instead, both the evaluator (interning a seed) and
+td-builder (independently re-deriving a `--auto` map/db entry's identity,
+straight from the repository root, using the identical exclusion rule and
+staging shape) re-derive a local source's identity LIVE from the working
+tree on every run. An ordinary edit inside a staged tree therefore needs no
+table regeneration and moves no row; only adding, removing, or renaming a
+`local_source`/`local_source_trees` declaration does, and the
+`local-source-roster` preflight reds naming the stale key until the table is
+regenerated (`DEVELOPMENT.md`, "Seed tables", gives the command).
+
+A key must never appear in both tables; td-builder refuses that outright,
+naming the key, on every path that gates one (the keyed seed db, the
+separate local-source seed db below, and a `--auto` map entry alike). The
+recipe catalog declares the local-source roster, including each recipe's
+sibling trees.
+
+A local source's registration lives in its OWN per-run, disposable seed db
+— never in the shared db keyed by `seed/seed-digests.txt`'s digest. That
+keyed db is authenticated wholesale for every worktree still on the same
+digest table; since a local source's identity does not move with that
+table, an interned local-source row there would poison the shared db on
+the very next ordinary edit to its staged tree, for every later
+`build-plan`, on every worktree sharing the table. td-builder therefore
+refuses a local-source-roster row outright if it ever finds one in the
+keyed db, naming the key, and the runner interns a local source only into
+its own run's separate db, removed once that run's `build-plan --auto` has
+read it.
+
+The root `TD_AUTO_REPO_ROOT` names for a `--auto` re-derivation is
+anchored to the checkout td-builder was built from — its own committed
+roster must be byte-identical to the one compiled in — but this is a
+sanity check on an already-trusted input (the same convention
+`provision_auto_vendor` uses for a rust step's committed `Cargo.lock`),
+not a cryptographic proof: it catches a stale td-builder or a directory
+that is plainly not the repository, not a purpose-built directory
+carrying a copy of the roster.
+
+Local-source staging excludes entries named `target`, `.git`, or
+`DESIGN.md` at every depth, including sibling trees — for BOTH the
+evaluator's intern and td-builder's re-derivation, from the one shared
+`td_engine::local_source` implementation. Those entries are absent from
+the staged build input, its content address, and the recipe-check memo
+fingerprint. Design documents must not be consumed by these builds.
+Other files, including README documents and licenses, remain pinned
+inputs, and the checkout's dirty and untracked files are included
+exactly as tracked ones are — a build reads what is on disk now, not the
+last commit. Editing `DESIGN.md` alone selects no checks; the profiler
+design is the exception and retains its runtime-contract checks.

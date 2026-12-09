@@ -43,7 +43,8 @@ const RECOVERY_DIGITS: usize = 48;
 
 /// Whether this build offers the disk proofs, `R` and `S` on the
 /// authorization screen: td-authd's `storage::OPERATIONS`, which decodes
-/// `1b 0b`. Until td-install/ENCRYPTION.md's item 9 a production build
+/// `1b 0b`. Until the protected tier activates
+/// (td-install/encryption/increments.md) a production build
 /// shows `NOT AVAILABLE IN THIS BUILD` for each and sends nothing; a
 /// source test pins the two to one value.
 pub(crate) const DISK_PROOFS: bool = cfg!(test);

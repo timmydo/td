@@ -1,0 +1,395 @@
+# `td-compositor` — the software Wayland server
+
+One surface record of `UNSAFE.md`, which holds the rule and the
+roster; read it first.
+
+The status worker issues x86-64 `fstatfs(2)` (138) through the same
+instruction on an open directory for `/var/home`. The kernel writes its
+120-byte result into fifteen initialized native words. The worker reads
+the available block count and fragment size to display free space.
+
+The `td-compositor` software Wayland server, whose one `syscall5` body
+in `td-compositor/src/sys.rs` carries `recvmsg(2)` for wl_shm, clipboard
+and demo-client keymap SCM_RIGHTS reception, `close(2)` for discarded
+raw descriptors and owned clipboard endpoints, and `sendmsg(2)` for the
+td-native demo client's wl_shm pool descriptor, the server's wl_keyboard
+keymap descriptor, and the transport selftest. Stable Rust exposes no
+stable ancillary-data API. The bounded parser records the first content
+or policy refusal, including an unsupported kind, invalid rights-payload
+width, or negative descriptor, but continues over valid framing. Any
+recognizable SCM_RIGHTS descriptors that the kernel already installed
+are collected and closed before the receive is refused. A structural
+framing error instead closes everything collected through the last
+trusted boundary and returns immediately because later records cannot be
+identified. That parser, the message headers and the receive and send
+loops are `td-secret/src/scm.rs`, one safe file with td-portal's module
+(`unsafe/td-portal.md`),
+mounted beneath this `sys.rs` (staged at `secret/scm.rs` for the target
+build). It names no syscall, number, flag or adoption: it reaches the
+kernel only through this module's two pinned wrappers, `recvmsg` with
+`MSG_CMSG_CLOEXEC` into a 1024-byte control buffer and `sendmsg` with no
+flags (Rust ignores SIGPIPE, so a departed client is the EPIPE
+`write_peer_disconnected` names). The `syscall5` body also carries
+`getsockopt(2)` once per accepted private-portal connection, with level
+fixed to `SOL_SOCKET=1`, option fixed to x86-64 `SO_PEERCRED=17`, and an
+exact 12-byte `[u32; 3]` result. The wrapper refuses a different
+returned length and exposes only the uid word; `server.rs` has one
+pinned caller and accepts only portal UID 991 before allocating a
+private client slot. The dedicated compositor admits the compiled human
+UID 1000 on its public Wayland, control and readiness sockets, and on
+public Wayland also the compiled live installer UID 990 and the
+deployment's application UIDs, through one pinned `session.rs` caller of
+the same peer-uid wrapper. For a public Wayland client that can own a
+force-quit target, `quit_target.rs` reads the peer UID and calls the
+fixed `SO_PEERPIDFD=77` wrapper. The kernel supplies a four-byte
+descriptor, adopted through the received-descriptor wrapper. The peer
+pidfd must still name the same live process after the compositor opens
+its procfs directory. The private portal listener uses its separate
+UID-991 check, not that human admission. These sockets use mode 0666
+under compositor-owned directories; the credential check precedes
+protocol reads, writes and slot admission. Host development uses private
+mode-0600 sockets. Stable `std` exposes neither Unix peer credentials
+nor a safe wrapper for this option. It also carries `fcntl(2)` with only
+`F_GETFL=3` and `F_SETFL=4`: `conn.rs` temporarily adds x86-64
+`O_NONBLOCK=0o4000` while the bounded clipboard writer drains one
+destination, then restores the exact prior status word. This closes the
+indefinite-write denial of service without holding a registry lock
+across I/O; another command, caller, or flag is an amendment here. The
+surface also carries `ioctl(2)`. The compositor owns no terminal, and
+its allow-list refuses PTY requests like any other. Two requests serve
+the ABSOLUTE pointer: `EVIOCGABS(ABS_X)`/`EVIOCGABS(ABS_Y)`
+(0x80184540/0x80184541), reached only from `input.rs`. A tablet reports
+a position in its own units, so mapping one to a screen needs the
+device's declared range, and nothing but this ioctl reports it — `/sys`
+carries which axes exist but not their bounds, and guessing would put
+the pointer somewhere other than where the operator is pointing. It is
+asked at open, and again only where an answer can have gone stale
+without a report saying so — a tablet's recovery, which a `SYN_DROPPED`
+and a button overflow both reach, since each discards a report this
+crate never sees the axes of; the SPAN is a property of the device
+rather than of any report, so nothing asks per frame. A device that
+refuses it is relative, which is the ordinary case and not an error. It
+carries out four of the six words: the two bounds; `value` — where the
+axis IS at the moment it is asked, which is the only account of a
+device's position before it has reported anything, and which the kernel
+needs because it omits an axis whose value has not changed; and
+`resolution`, the units per millimetre that scale a touchpad's finger
+travel. The argument is pinned. `EVIOCGABS` copies `sizeof(struct
+input_absinfo)` — 24 bytes, six `__s32` — through the pointer, and it
+takes that length from the MINIMUM of the REQUEST NUMBER's own size
+field and its own `sizeof`. Half of that is protective, and the half
+that is not is the reason the two must be pinned TOGETHER: an oversized
+number cannot make the copy longer, but a buffer shortened without the
+number is 24 bytes written into less — an out-of-bounds kernel write
+from code the compiler reads as safe. Both numbers encode that same 24
+and a test checks it against `ABSINFO_WORDS`, so the two cannot drift
+apart. The axis is named by an ENUM rather than by a number at the call
+site, td-sh's `Disposition` shape: the two requests differ in one
+nibble, and a caller free to compose one could compose a third. Its
+buffer is an `[i32; 6]`, a layout the language guarantees, so its field
+ORDER is a tested function — `value`, `minimum` and `maximum` are three
+ADJACENT words of the same type, so an index off by one is a well-formed
+position and range that maps every report to the wrong part of the
+screen, with nothing observable to say so. Five requests serve DRM/KMS
+DISCOVERY, reached only from `drm.rs` — a second disjoint module on this
+surface, and not a widening of the pointer's. `DRM_IOCTL_VERSION`
+(0xc0406400) asks which driver is behind a card node;
+`DRM_IOCTL_MODE_GETRESOURCES` (0xc04064a0) asks what it has;
+`DRM_IOCTL_MODE_GETCONNECTOR` (0xc05064a7) and
+`DRM_IOCTL_MODE_GETENCODER` (0xc01464a6) ask about one connector and one
+encoder. `applications/hardware-rendering.md`'s first step is a DRM/KMS
+output backend, and these four are the half of it that only READS: none
+of them modesets or allocates.
+
+The fifth exists because "reads only" was not true of the OPEN.
+`DRM_IOCTL_DROP_MASTER` (0x641f) writes nothing to a display; it gives
+back authority this process is handed without asking for it.
+`drm_master_open` in `drivers/gpu/drm/drm_auth.c` makes the first opener
+of a PRIMARY node the DRM master whenever `dev->master` is NULL, and an
+in-kernel client — fbcon, fbdev emulation — never sets it, so on a td
+image the plain `open` of the selected card IS the acquisition. What
+holding it costs: the framebuffer console keeps painting, because
+`drm_fb_helper_fb_dirty` commits the damage whatever its vblank wait
+does: it waits only on a CRTC showing the fbdev framebuffer, none while
+another master's framebuffer is up, and ignores the `-EBUSY` that wait
+returns under a foreign master (`drm_fb_helper.c:325-327`, `:339`); what
+a foreign master actually blocks is any OTHER process becoming master
+(`drm_auth.c:260`) plus the `setcmap` and `pan_display` fbdev ioctls
+(`drm_fb_helper.c:953`, `:1337`). `open_card`, the one path that opens a
+card, drops the mastership the open granted, and the confinement test
+pins the DROP rather than the absence of the SET. The one place
+mastership is TAKEN is then the backend's explicit `SET_MASTER`.
+
+Three requests serve the MAPPING. `MODE_CREATE_DUMB` (0xc02064b2),
+`MODE_MAP_DUMB` (0xc01064b3) and `MODE_DESTROY_DUMB` (0xc00464b4)
+allocate a scanout-sized buffer, report the offset to map it at, and
+free it. They are what makes `mmap` unavoidable and the mapping class
+below real.
+
+Five requests serve the MODESET, and this is the group that CHANGES WHAT
+IS ON SCREEN. `SET_MASTER` (0x641e) is the authority for the rest:
+opening a primary node already grants mastership when `dev->master` is
+NULL and `open_card` gives it straight back, so `open_kms` re-takes it
+deliberately and holds it for the KMS backend's life; the backend's
+teardown gives it back with `DROP_MASTER` after restoring the CRTC.
+`MODE_GETCRTC`/`MODE_SETCRTC` (0xc06864a1/0xc06864a2) read and write one
+CRTC's mode, framebuffer and connector set, both carrying the 104-byte
+`drm_mode_crtc`; `MODE_ADDFB2` (0xc06864b8) registers a buffer as a
+scanout framebuffer and `MODE_RMFB` (0xc00464af) unregisters one, and
+`RMFB`'s size field is 4 rather than a struct's because it takes a bare
+`unsigned int`.
+
+Once the backend's framebuffer is on the primary plane, the fbdev console's
+damage stops reaching the screen: `drm_atomic_helper_dirtyfb` skips every
+plane whose current framebuffer is not the one being damaged
+(`drm_damage_helper.c:168`), so the console commits its updates to a buffer
+nothing scans out. That is the accepted cost of driving the card; the serial
+console is the recovery path, and `drm_lastclose` restores fbcon when the
+compositor's descriptors close.
+
+Boot evidence is the compositor's own `TD-COMPOSITOR-KMS-READY` and
+`TD-COMPOSITOR-FLIP-OK` lines.
+
+`MODE_PAGE_FLIP` (0xc018_64b0) is the fourteenth DRM request in the
+roster. It carries the 24-byte
+`drm_mode_crtc_page_flip`, which is four `u32` and a `u64`; the kernel's own
+handler takes the wider `drm_mode_crtc_page_flip_target`, but the request
+number is sized for the narrower struct and the repurposed field is read only
+under a `TARGET` flag this crate never sets, so the narrower one is what must
+be sent and its reserved word must be zero.
+
+The `u64` is `user_data`: it goes in with the flip and comes back in the
+completion event, so a page flip is SELF-IDENTIFYING: a caller with two
+frames in flight can tell which one completed without keeping a side
+table and without assuming completions arrive in the order frames were
+queued. `FrameId` is the newtype that keeps that identity from being a
+bare integer.
+
+Reading those completions adds NO syscall surface. They arrive on the card
+descriptor as ordinary readable bytes, so `File`'s own `read` serves: the
+backend blocks in it on a `dup` of the card from a thread of its own, and no
+`fcntl` touches the card. The parser is byte-at-a-time through `get` rather
+than a cast over the buffer: the bytes come from a `Vec<u8>` with no alignment
+guarantee, an
+event shorter than its header must be refused rather than advanced past, and
+an event type this build has never heard of is stepped over by the length it
+declared rather than by any assumption here.
+
+`MODE_SETPLANE` and `MODE_ATOMIC` hold the ABSENT role: a request named
+"not ours" after it is admitted asserts nothing while still passing, so
+the stand-in moves when one is rostered. The two are the next real
+steps, not arbitrary: `SETPLANE` puts a buffer on an overlay plane,
+which is what direct scanout of a dmabuf needs, and `ATOMIC` commits a
+whole display state at once, which is what replaces this legacy
+modeset-and-flip pair once more than one plane is in play.
+
+Every rostered DRM request is pinned for `EVIOCGABS`'s reason, arriving at it
+a third way.
+`_IOC` packs the argument's SIZE into bits 16..30 of a request number, and the
+kernel copies exactly that many bytes through the pointer, so each number
+states the layout of the struct it is issued with: a Rust `#[repr(C)]` that
+drifts from its request is an out-of-bounds kernel write through code the
+compiler reads as safe. A test extracts that size field from each of the four
+and compares it to `size_of` of the struct, and a second test writes out the
+kernel's own byte counts — 64, 64, 80 and 20 for Linux 7.3.1 on x86-64 —
+rather than deriving them from the request numbers, because deriving them
+would let both sides move together. `DrmModeInfo` is pinned at 68 bytes in
+that second test for a reason no request number can express: it is never an
+ioctl argument but the ELEMENT of the array `modes_ptr` points at, so its size
+is the kernel's copy STRIDE, and a drift there walks a 68-byte record across a
+differently-sized slot.
+
+Two properties of these four are unlike the evdev requests. They are issued
+through a SECOND entry point, `drm_ioctl`, which retries `EINTR` and `EAGAIN`
+up to a bounded count: `drm_ioctl` in the kernel takes the mode-config lock with
+`mutex_lock_interruptible`, so a restart is an ordinary answer rather than a
+failure, which is why libdrm's own `drmIoctl` is a loop. Bounded rather than
+unbounded, because a device answering `EAGAIN` forever is a broken device and a
+compositor that hangs in discovery never gets to say so. That second entry
+point shares the ONE allow-list — it calls the same `ioctl_checked` — so the
+roster remains one list rather than two. And three of the four are two-call
+requests, where the first asks a COUNT and the second offers buffers sized from
+it: a count read from the device is then used as an allocation length, so each
+is checked against a ceiling (64 objects of a kind, 256 modes) before anything
+is allocated from it, and a fill reporting more than it was given is retried
+rather than believed, since the kernel copies a connector's mode and encoder
+arrays all-or-nothing.
+
+The request roster is enforced in code, not only in a test — one
+allow-list refuses anything outside the seventeen before either entry
+point issues the syscall. Received Wayland descriptors preserve the
+exact open-file description installed by SCM_RIGHTS. Reopening a regular
+file checks inode permissions again and can fail across the
+compositor/human UID boundary even though the receiver owns a valid
+descriptor. `sys::take_received` consumes that number through the
+`ReceivedFd` owner and its one `into_file` conversion. The conversion's
+scoped allow calls `File::from_raw_fd`; `ManuallyDrop` suppresses the
+raw owner's close after File assumes sole ownership. The source-pinned
+consumers are `conn.rs` for keymaps, `server.rs` for SHM pools, and
+`client.rs` for the shipped descriptor selftest. Each removes the number
+from its raw disposal queue before adoption and uses positional reads,
+preserving shared offsets. Server-routed clipboard endpoints retain an
+opaque `TransferEndpoint` File owner, consuming their received
+descriptor through the same pinned `ReceivedFd::into_file` conversion in
+`server.rs`. A VM export can supply a native owned Unix socket endpoint
+without raw adoption; an imported selection consumes its destination
+File in the bounded clipboard writer. The compositor's own clients adopt
+no selection endpoint. No registry or runtime lock spans endpoint I/O.
+The VM worker may call exactly the bounded `conn::write_clipboard`
+helper; its source pin refuses every other reach into that Wayland
+transport module. Deliberately NOT in that surface: framebuffer and
+evdev READING (ordinary files — every input REPORT td acts on arrives as
+bytes off a `File`; the one thing that does not is the POSITION a resync
+reads, since `EVIOCGABS` answers `value` beside the bounds and a
+tablet's recovery frame publishes it, which is a cursor move that came
+through this surface rather than through a file; a touchpad's recovery
+publishes nothing, and its `resolution` scales how far a finger moves
+the cursor), Unix socket setup and byte I/O (`std`), mmap beyond the
+scanout mapping below (wl_shm pixels are copied with `FileExt`), device
+ownership (safe `td-seatd`), or any terminal control: the compositor
+starts processes only through `Command`. Nor, on the evdev side:
+`EVIOCGABS` for any axis but X and Y (a pressure or tilt axis is not a
+place on a screen, and the request number is composed from the axis, so
+serving one would mean composing them);
+`EVIOCGBIT`/`EVIOCGNAME`/`EVIOCGPROP` (which axes a device HAS is
+answered by whether `EVIOCGABS` reports a SPAN — the call itself
+succeeds for every axis on a device that has an absinfo table at all,
+zeroed where it has none — its name by `/sys`, and whether it is a
+touchpad by the `properties` and `capabilities/key` bitmaps `/sys`
+prints); and `EVIOCGRAB`, which would take a device away from everything
+else on the machine — td's compositor owns the console outright, so
+there is nothing to take it from, and a grab that outlived a crash would
+leave a keyboard nothing can type on. `td-compositor/DESIGN.md` is the
+normative UI-stack specification. Its confinement tests pin the allow
+count, assembly body, syscall numbers, callers, and absence of unsafe
+from every other module; adding another syscall or scoped allow is an
+amendment there AND here. The syscall families are pinned to their
+modules: transport to `client.rs`/`conn.rs`/`server.rs`, absolute axis
+queries and evdev clock selection to `input.rs`, peer authentication to
+`server.rs` and `session.rs`, DRM to `drm.rs`, and the monotonic cutoff
+to `runtime.rs`. The runtime has two total `sys::` references to the
+same monotonic-clock wrapper: one after ordinary-screen restoration and
+one after complete trusted-prompt presentation. Session policy has one
+pinned peer-UID reference. No other module may reach a syscall wrapper,
+but for sys.rs's own child `scm.rs`, whose one pinned import reaches
+only `recvmsg`, `sendmsg`, `close_raw`, `raw_errno` and
+`CONTROL_CAPACITY`. `conn.rs` is the demo client's transport; the
+descriptor queue is intrinsic to that connection. A `Connection` is
+crate-visible, though, so a module could reach `sendmsg`/`recvmsg`
+through one without ever spelling `sys::` — which is all the caller scan
+looks for. The transport's USERS are therefore pinned by that same test
+to `client.rs` and `conn.rs`, and a module joining that roster is an
+amendment here, as a new caller is. The demo client's keymap descriptor
+is claimed with `Connection::take_fd` and validated by
+`conn::verify_keymap`, both in the module the roster names.
+
+## The mapping class
+
+The DRM/KMS output backend (`applications/hardware-rendering.md`) cannot
+keep the no-mmap property — a dumb buffer has no `write(2)` path, so
+pixels enter through a mapping of the card descriptor.
+
+It is a separate CLASS rather than one more syscall on an existing one.
+Every other surface on the roster is a syscall-instruction one-shot: the
+unsafe begins at the instruction and ends when it returns, and what
+returns is a number that safe code then owns. td-profiler's perf ring
+(`unsafe/td-profiler.md`) is the
+other rostered mapping and it is not this shape either — `Ring` copies
+bytes out before they leave the module, so no pointer and no borrowed
+region escapes `sys.rs`, which is exactly why "owns the pointer accesses
+into the perf ring mapping" is enough to describe it. A scanout target
+inverts that. The mapping IS the destination: the renderer writes pixels
+INTO it, so a slice over kernel-owned memory must cross a module
+boundary and stay valid while the frame is drawn. Neither "one
+instruction" nor "nothing escapes the module" covers a lifetime-carrying
+mapping, and a class nobody named is a class somebody adds quietly.
+
+- `mmap(2)` and `munmap(2)` are on this surface. `mmap` is issued once,
+  from `drm_map_dumb`, as a `PROT_READ | PROT_WRITE`, `MAP_SHARED`
+  mapping of one owned card descriptor at the offset
+  `DRM_IOCTL_MODE_MAP_DUMB` reported for a buffer this crate created
+  with `DRM_IOCTL_MODE_CREATE_DUMB`. `munmap` receives only the owned
+  pair, from `Drop`. That is td-profiler's pinning, for td-profiler's
+  reason. The protection and visibility are constants, not parameters,
+  so this is one scanout target rather than a general mapping facility.
+- `MappedRegion` owns the pair. Its `length` is the length `mmap` was
+  called with, held in the type rather than recomputed at each use; both
+  come from the single construction site, so there is no second path on
+  which they could disagree. A length that can drift from its mapping is
+  an out-of-bounds write the compiler reads as safe — the `EVIOCGABS`
+  buffer's failure mode, one layer up, and the reason that request
+  number and `ABSINFO_WORDS` are pinned together.
+- `Drop` unmaps and nothing else does. The type is neither `Clone` nor
+  `Copy`: the region's lifetime is the value's, which is the property
+  its name claims.
+- `bytes_mut` lends a slice and no pointer escapes, and the borrow
+  cannot outlive the guard — the `ReceivedFd` and `BorrowedFd` guard
+  style this section uses for descriptors, applied to bytes instead. It
+  is the crate's ONE `core::slice::from_raw_parts_mut`, and the
+  confinement test pins that count.
+- Confinement tests pin the allow count, both syscall numbers, the
+  single owning module, the single construction site, and the length.
+  `drm.rs` is pinned as naming neither `SYS_MMAP`, `SYS_MUNMAP` nor
+  `from_raw_parts`.
+- A dmabuf that must be CPU-read needs `DMA_BUF_IOCTL_SYNC` bracketing
+  the access. That is a further value-pinned `ioctl` request, not a
+  widening of the entry point to caller-supplied requests, and it is
+  named here so the count is right when it arrives rather than
+  discovered in a diff. Nothing reads a dmabuf yet.
+
+The class also carries an allowance rather than a body: `unsafe impl
+Send for MappedRegion`. The backend is owned by the compositor's
+runtime, which crosses threads behind its lock, and a raw pointer field
+makes the region `!Send` by default. It is sound for the reasons the
+region type already holds. It is the sole owner of one process-wide
+mapping that is not tied to a thread. Its bytes are reached only through
+`bytes_mut(&mut self)`, so moving the owner moves the only way in. And
+`munmap` from any thread unmaps the same pair. `Sync` is deliberately
+NOT implemented: a shared reference lends nothing, and nothing needs
+one. The confinement test pins the impl by its exact text, the allowance
+count at five, and the absence of `Sync`. It adds no syscall, no request
+and no second construction site; the backend maps two buffers through
+the same `drm_map_dumb`, each owned by its own region.
+
+`mmap(2)` takes six arguments and the `syscall5` body five, so
+`syscall6` is a second `core::arch::asm!` body rather than a widened
+first, which would append a zero at every call site this crate's tests
+pin by exact text. `ScanoutBuffer` releases in a deliberate ORDER — the
+region unmaps, then the framebuffer is unregistered and the GEM handle
+freed — expressed as field declaration order with no `Drop` of its own,
+because a type's own destructor runs BEFORE its fields are dropped and
+writing the release there would invert exactly the order it is meant to
+guarantee. A confinement test pins both halves.
+
+That ordering is hygiene, not a kernel requirement: `drm_gem_mmap_obj`
+takes its own reference for the mapping
+(`drivers/gpu/drm/drm_gem.c:1237`, "Take a ref for this mapping of the
+object ... cleaned up by the corresponding vm_close"), while
+`MODE_DESTROY_DUMB` is `drm_gem_handle_delete` and drops only the
+handle's reference. Closing the handle while mapped leaves the mapping
+valid, which is what libdrm and Mesa do routinely, and
+`MappedRegion::drop` never touches the handle in any case. The order is
+kept because releasing in the order things were acquired is worth having
+by default; it is recorded as a preference so a later reader does not
+build on it as a constraint.
+
+Refusing `mmap` forever is the one way td could paint itself out of
+hardware rendering.
+
+The trusted evdev profile selects `CLOCK_MONOTONIC` with the additional
+`EVIOCSCLOCKID` request `0x400445a0`. Its operand is one live four-byte
+`i32`, fixed to clock ID 1; no caller supplies a clock or a request. At
+startup a refusal is fatal before that reader starts. A node the hotplug
+poll admits later (td-compositor/DESIGN.md, "Input hotplug") is dropped
+on `ENODEV`, left a candidate on `EINTR` and otherwise retired, and its
+reader is not started. The compositor's `clock_gettime(2)` (syscall 228
+on x86-64) uses the same fixed clock and a live 16-byte `[i64; 2]`
+timespec. It validates the seconds/nanoseconds ranges and returns
+nonwrapping nanoseconds. Both operations use the shared syscall body and
+no scoped allow of their own. Source confinement pins the clock, operand
+widths, request, syscall, and caller modules. Input selects the clock;
+runtime orders its cutoff sample after ordinary-screen restoration,
+exercised by its transition tests. The presentation sample bounds a disk
+installation's Enter confirmation and every elevation's approving Enter,
+an update's included: only a later physical evdev timestamp can confirm
+the still-visible exact request.

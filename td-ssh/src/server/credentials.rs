@@ -1,6 +1,6 @@
 //! The credential switch: setgroups, setgid, setuid, in that order, then a
 //! readback of what the kernel actually holds. It follows td-login's
-//! `creds.rs` (td-login/THREAT-MODEL.md section 2) and reads status through a
+//! `creds.rs` (td-login/threat-model/core-invariant.md) and reads status through a
 //! descriptor because the pre-auth jail has no `/proc` (DESIGN.md section 4).
 
 use super::login_status::{Status, EFFECTIVE, FILESYSTEM, REAL, SAVED};

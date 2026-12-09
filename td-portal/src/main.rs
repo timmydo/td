@@ -3829,7 +3829,7 @@ pub fn take_received(fd: RawFd) -> Result<File, String> {
         ));
         // The dialog no longer passes Wayland descriptors itself: the shared
         // client owns the keymap fd and the SHM pool over its own recvmsg /
-        // sendmsg surface (UNSAFE.md §19). The portal's remaining descriptor
+        // sendmsg surface (UNSAFE.md, td-ui). The portal's remaining descriptor
         // discipline is the secret store's, pinned in secret.rs's own tests.
     }
 

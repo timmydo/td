@@ -28,8 +28,8 @@
 //! fails the boot: PID 1 reports it and returns, and `main` lets that return
 //! panic the kernel, which td's `panic=-1` turns into a reboot; a pending
 //! deployment's spent attempt counts toward td-boot's automatic rollback. A
-//! console shell in its place would be root's with no login (APPLICATIONS.md
-//! §L.1, L7).
+//! console shell in its place would be root's with no login
+//! (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch).
 
 use crate::sys;
 use std::fs::{File, OpenOptions};
@@ -965,7 +965,8 @@ mod tests {
     /// No shell stands in for a table PID 1 cannot use: a missing table, and
     /// one that opens and yields no jobs, both come back with no job at all and
     /// the reason, and PID 1's `jobs` turns that into the refusal that fails
-    /// the boot (APPLICATIONS.md §L.1, L7).
+    /// the boot
+    /// (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch).
     #[test]
     fn an_unusable_table_fails_the_boot_and_runs_no_shell() {
         let dir = std::env::temp_dir().join(format!("td-init-tab-{}", std::process::id()));

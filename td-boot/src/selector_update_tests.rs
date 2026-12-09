@@ -1,7 +1,7 @@
 //! The pre-seal and the commit over an ESP the test builds with td's own
 //! FAT32 writer, a header the scripted cryptsetup rewrites, and a
 //! `current` deployment and selector the test names
-//! (td-install/ENCRYPTION.md item 8, 8e's "Commit tests").
+//! (td-install/ENCRYPTION.md "Selector update", its commit checks).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -491,8 +491,9 @@ fn an_authentic_pair_imports_the_prediction_then_commits() {
     assert_eq!(pair_on(&fake.disk), (kernel(1), initrd, false));
 }
 
-/// ENCRYPTION.md 8e's commit tests: another template with this selector's
-/// exact archive, another kernel, and a pair from `previous` each delete
+/// ENCRYPTION.md "Selector update"'s commit checks: another template with
+/// this selector's exact archive, another kernel, and a pair from
+/// `previous` each delete
 /// the staged update after the cap with no object imported; another
 /// archive is refused as another template is.
 #[test]

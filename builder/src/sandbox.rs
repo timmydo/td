@@ -1427,16 +1427,18 @@ fn build_root_item(drv: &Derivation, manifest: &StageManifest) -> io::Result<Opt
     }
 }
 
-/// The store paths a drv declared through the DATA channel (APPLICATIONS.md §B.8),
-/// read out of `TD_PAYLOAD_MAP` in the drv's own env.
+/// The store paths a drv declared through the DATA channel
+/// (applications/packages.md#the-sandboxed-application-marker), read out of `TD_PAYLOAD_MAP` in the
+/// drv's own env.
 ///
 /// ABSENT is none; PRESENT AND MALFORMED is an ERROR. The two are
 /// indistinguishable in the result, and reading a corrupt map as "no payloads"
 /// would mount a payload executable on a JSON slip.
 ///
-/// Only the DECLARED payloads, not their closure: §B.8 rests on a payload being
-/// self-contained, and one that dragged td-built dependencies in would leave those
-/// binds executable.
+/// Only the DECLARED payloads, not their closure:
+/// applications/packages.md#the-sandboxed-application-marker rests on a payload being
+/// self-contained, and one that dragged td-built dependencies in would leave those binds
+/// executable.
 fn payload_paths(drv: &Derivation) -> io::Result<Vec<String>> {
     let Some((_, map)) = drv.env.iter().find(|(k, _)| k == "TD_PAYLOAD_MAP") else {
         return Ok(Vec::new());
@@ -1491,7 +1493,7 @@ fn plan_bind_restrictions<'a>(
                 return Err(err(format!(
                     "closure items {canonical} and {other} stage onto the same name but \
                      take different mount flags — the later bind would shadow the \
-                     earlier one's restriction (APPLICATIONS.md section B.8)"
+                     earlier one's restriction (applications/packages.md#the-sandboxed-application-marker)"
                 )));
             }
         }
@@ -1507,7 +1509,7 @@ fn plan_bind_restrictions<'a>(
             return Err(err(format!(
                 "TD_PAYLOAD_MAP names {path}, which is not in this build's input \
                  closure — the noexec restriction would apply to nothing and the \
-                 build would look identical (APPLICATIONS.md section B.8)"
+                 build would look identical (applications/packages.md#the-sandboxed-application-marker)"
             )));
         }
     }
@@ -3258,7 +3260,7 @@ mod tests {
                 "let plan = plan_bind_restrictions(drv, closure)?;",
             ],
             "one reader of the payload set, one planner, and the planner is what \
-             the staging loop consumes (APPLICATIONS.md section B.8)"
+             the staging loop consumes (applications/packages.md#the-sandboxed-application-marker)"
         );
     }
 
@@ -3286,7 +3288,7 @@ mod tests {
             calls,
             ["sys::restrict_mount(dst, *noexec, false).map_err(mount_restriction_error)?;"],
             "the payload restriction must reach the kernel through mount_setattr and nowhere \
-             else (APPLICATIONS.md section B.8)"
+             else (applications/packages.md#the-sandboxed-application-marker)"
         );
         // The creating bind must stay a bare MS_BIND: a flag word there applies
         // nothing, so the mistake is invisible at the call site.

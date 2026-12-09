@@ -1,11 +1,10 @@
 //! The PulseAudio tagstruct codec.
 //!
-//! §K.3 describes the encoding and the one distinction the decoder turns on: a
-//! tagstruct is self-describing **at the value level and not at the message
-//! level**. Every value carries its type tag, so a parser can walk one and skip
-//! values without knowing what they mean — but nothing in the encoding says how
-//! many values a command carries or what each one *is*. That comes from the
-//! command number and the negotiated version.
+//! applications/audio.md#the-wire-protocol describes the encoding and the one distinction the
+//! decoder turns on: a tagstruct is self-describing **at the value level and not at the message
+//! level**. Every value carries its type tag, so a parser can walk one and skip values without
+//! knowing what they mean — but nothing in the encoding says how many values a command carries or
+//! what each one *is*. That comes from the command number and the negotiated version.
 //!
 //! So this module gives two things and not three. It gives a `Reader` that
 //! walks tagged values and refuses anything malformed, and a `Writer` that
@@ -17,8 +16,8 @@
 //!
 //! # Two corrections that a from-memory decoder gets wrong
 //!
-//! §K.3 records both, and each would produce a decoder that fails only against
-//! real clients.
+//! applications/audio.md#the-wire-protocol records both, and each would produce a decoder that
+//! fails only against real clients.
 //!
 //! **A boolean is its own pair of tag bytes and is NOT a `B`.** `'1'` and `'0'`
 //! are complete values with no payload; `B` is an arbitrary byte with one. A
@@ -172,7 +171,7 @@ impl<'a> Reader<'a> {
 
     /// How far in the walk has got, for a diagnostic.
     /// Are there more values?
-    /// The exhaustion check §K.3 asks for.
+    /// The exhaustion check applications/audio.md#the-wire-protocol asks for.
     ///
     /// A schema that reads the values it expects and stops has proved nothing
     /// about the rest of the packet. Requiring the packet to END where the
@@ -255,10 +254,10 @@ impl<'a> Reader<'a> {
     /// Reply-side value. This server WRITES these and never reads one, so the
     /// only callers today are the tests that verify its replies against the
     /// schemas — which is exactly what makes those tests an oracle rather than
-    /// a restatement of the writer. §K.5's `td-audio status`/`volume`
-    /// personalities are ordinary clients of this socket and will read them for
-    /// real; deleting the half of a codec that a complete implementation needs,
-    /// to satisfy a lint, would be the wrong trade.
+    /// a restatement of the writer. applications/audio.md#the-daemon-and-its-account's `td-audio
+    /// status`/`volume` personalities are ordinary clients of this socket and will read them for
+    /// real; deleting the half of a codec that a complete implementation needs, to satisfy a lint,
+    /// would be the wrong trade.
     #[allow(dead_code)]
     pub fn u64(&mut self) -> Result<u64> {
         self.take_tag(TAG_U64, "u64")?;
@@ -268,10 +267,10 @@ impl<'a> Reader<'a> {
     /// Reply-side value. This server WRITES these and never reads one, so the
     /// only callers today are the tests that verify its replies against the
     /// schemas — which is exactly what makes those tests an oracle rather than
-    /// a restatement of the writer. §K.5's `td-audio status`/`volume`
-    /// personalities are ordinary clients of this socket and will read them for
-    /// real; deleting the half of a codec that a complete implementation needs,
-    /// to satisfy a lint, would be the wrong trade.
+    /// a restatement of the writer. applications/audio.md#the-daemon-and-its-account's `td-audio
+    /// status`/`volume` personalities are ordinary clients of this socket and will read them for
+    /// real; deleting the half of a codec that a complete implementation needs, to satisfy a lint,
+    /// would be the wrong trade.
     #[allow(dead_code)]
     pub fn s64(&mut self) -> Result<i64> {
         self.take_tag(TAG_S64, "s64")?;
@@ -281,10 +280,10 @@ impl<'a> Reader<'a> {
     /// Reply-side value. This server WRITES these and never reads one, so the
     /// only callers today are the tests that verify its replies against the
     /// schemas — which is exactly what makes those tests an oracle rather than
-    /// a restatement of the writer. §K.5's `td-audio status`/`volume`
-    /// personalities are ordinary clients of this socket and will read them for
-    /// real; deleting the half of a codec that a complete implementation needs,
-    /// to satisfy a lint, would be the wrong trade.
+    /// a restatement of the writer. applications/audio.md#the-daemon-and-its-account's `td-audio
+    /// status`/`volume` personalities are ordinary clients of this socket and will read them for
+    /// real; deleting the half of a codec that a complete implementation needs, to satisfy a lint,
+    /// would be the wrong trade.
     #[allow(dead_code)]
     pub fn usec(&mut self) -> Result<u64> {
         self.take_tag(TAG_USEC, "usec")?;
@@ -299,10 +298,10 @@ impl<'a> Reader<'a> {
     /// Reply-side value. This server WRITES these and never reads one, so the
     /// only callers today are the tests that verify its replies against the
     /// schemas — which is exactly what makes those tests an oracle rather than
-    /// a restatement of the writer. §K.5's `td-audio status`/`volume`
-    /// personalities are ordinary clients of this socket and will read them for
-    /// real; deleting the half of a codec that a complete implementation needs,
-    /// to satisfy a lint, would be the wrong trade.
+    /// a restatement of the writer. applications/audio.md#the-daemon-and-its-account's `td-audio
+    /// status`/`volume` personalities are ordinary clients of this socket and will read them for
+    /// real; deleting the half of a codec that a complete implementation needs, to satisfy a lint,
+    /// would be the wrong trade.
     #[allow(dead_code)]
     pub fn volume(&mut self) -> Result<u32> {
         self.take_tag(TAG_VOLUME, "volume")?;
@@ -463,16 +462,16 @@ impl<'a> Reader<'a> {
 
     /// Skip one value of whatever type without knowing what it means.
     ///
-    /// This is the property §K.3 says the encoding buys: a value can be walked
-    /// past on tags alone. It is what lets a schema tolerate a trailing field a
-    /// newer client added without the server having to model it.
-    /// Walk past one value of any type without interpreting it.
+    /// This is the property applications/audio.md#the-wire-protocol says the encoding buys: a value
+    /// can be walked past on tags alone. It is what lets a schema tolerate a trailing field a newer
+    /// client added without the server having to model it. Walk past one value of any type without
+    /// interpreting it.
     ///
     /// Not reachable from this server's schemas, which are exact by design —
-    /// §K.3: "the schemas are what make a well-formed but unexpected one an
-    /// error". It is here because a tagstruct walker that cannot skip cannot
-    /// report WHERE a packet diverged, and the test below is what proves the
-    /// span arithmetic for every tag, including the two compound ones.
+    /// applications/audio.md#the-wire-protocol: "the schemas are what make a well-formed but
+    /// unexpected one an error". It is here because a tagstruct walker that cannot skip cannot
+    /// report WHERE a packet diverged, and the test below is what proves the span arithmetic for
+    /// every tag, including the two compound ones.
     #[allow(dead_code)]
     pub fn skip(&mut self) -> Result<()> {
         let tag = self.peek("a value")?;
@@ -676,15 +675,15 @@ pub(crate) mod tests {
 
     /// CAPTURED, not written from memory.
     ///
-    /// §K.3: "Do not write the command table from memory. Capture it: run the
-    /// pinned runtime's own libpulse ... against a logging stub ... and commit
-    /// the captures as golden fixtures. This is the `.filez` rule again: the
-    /// bytes in tree are the oracle."
+    /// applications/audio.md#the-wire-protocol: "Do not write the command table from memory.
+    /// Capture it: run the pinned runtime's own libpulse ... against a logging stub ... and commit
+    /// the captures as golden fixtures. This is the `.filez` rule again: the bytes in tree are the
+    /// oracle."
     ///
     /// These are the exact packets libpulse 16.1 sent to a logging stub over a
     /// Unix socket. The cookie bytes in `AUTH` are that run's real cookie and
-    /// carry no meaning here — this server never reads one (§K.3 authenticates
-    /// by `SO_PEERCRED` and parses the cookie only to consume its 256 bytes).
+    /// carry no meaning here — this server never reads one (applications/audio.md#the-wire-protocol
+    /// authenticates by `SO_PEERCRED` and parses the cookie only to consume its 256 bytes).
     pub(crate) mod captured {
         /// `AUTH`, tag 0. Note the version word: `0xc0000023`.
         pub const AUTH: &str = "\
@@ -730,8 +729,8 @@ ffffff4cffffffff4c000000007602000100000001000030303030303030303050746d656469612e
         pub const DELETE_PLAYBACK_STREAM: &str = "4c000000044c000000044c00000000";
     }
 
-    /// The captured `AUTH` decodes to exactly what §K.3 predicts, including the
-    /// feature bits in the version word's high half.
+    /// The captured `AUTH` decodes to exactly what applications/audio.md#the-wire-protocol
+    /// predicts, including the feature bits in the version word's high half.
     #[test]
     fn the_captured_auth_decodes_and_carries_feature_bits() {
         let bytes = unhex(captured::AUTH);
@@ -771,8 +770,8 @@ ffffff4cffffffff4c000000007602000100000001000030303030303030303050746d656469612e
 
     /// The whole `CREATE_PLAYBACK_STREAM` schema, read value by value against
     /// the captured bytes. This is the assertion that would fail on the two
-    /// mistakes §K.3 names: sixteen booleans read as `B` would desynchronise
-    /// the packet, and reading the cvolume as a `V` would too.
+    /// mistakes applications/audio.md#the-wire-protocol names: sixteen booleans read as `B` would
+    /// desynchronise the packet, and reading the cvolume as a `V` would too.
     #[test]
     fn the_captured_create_playback_stream_matches_the_version_35_schema() {
         let bytes = unhex(captured::CREATE_PLAYBACK_STREAM);
@@ -942,8 +941,8 @@ ffffff4cffffffff4c000000007602000100000001000030303030303030303050746d656469612e
     }
 
     /// A `B` where a boolean belongs desynchronises the packet — which is the
-    /// failure §K.3 says a from-memory alphabet produces. Asserted so the
-    /// distinction cannot be quietly removed.
+    /// failure applications/audio.md#the-wire-protocol says a from-memory alphabet produces.
+    /// Asserted so the distinction cannot be quietly removed.
     #[test]
     fn a_byte_is_not_a_boolean_and_a_volume_is_not_a_cvolume() {
         let mut writer = Writer::new();
@@ -966,8 +965,8 @@ ffffff4cffffffff4c000000007602000100000001000030303030303030303050746d656469612e
         assert!(reader.cvolume().is_err(), "a `V` must not read as a `v`");
     }
 
-    /// The malformed corpus §K.3 asks for. Each entry is a packet that a
-    /// permissive decoder would accept or hang on.
+    /// The malformed corpus applications/audio.md#the-wire-protocol asks for. Each entry is a
+    /// packet that a permissive decoder would accept or hang on.
     #[test]
     fn the_malformed_corpus_is_refused_without_panicking() {
         let cases: Vec<(&str, Vec<u8>)> = vec![

@@ -1,7 +1,7 @@
 # Recorded D-Bus conversation. See ./README for the format and
 # for how this file was produced.
 name: libdbus-becomemonitor
-note: libdbus 1.15.8 via dbus-monitor: Hello then BecomeMonitor, which APPLICATIONS.md D refuses
+note: libdbus 1.15.8 via dbus-monitor: Hello then BecomeMonitor, which applications/bus.md refuses
 
 C 00415554482045585445524e414c2033313330333033310d0a
 S 4f4b2061373436623366333930306162663466616436643064643436613861363234320d0a

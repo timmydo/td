@@ -1,13 +1,13 @@
-//! Flathub applications, installed from td-software (APPLICATIONS.md §W.9): the
-//! reviewed declarations, the layout of an application's cache and of the
-//! runtime store, and the pure halves of admission.
+//! Flathub applications, installed from td-software (applications/updates.md#flathub-applications):
+//! the reviewed declarations, the layout of an application's cache and of the runtime store, and
+//! the pure halves of admission.
 //!
 //! `td-app` (td-net) performs the I/O. Everything here is std-only, does
 //! none and uses no other module, so td-jail can `#[path]`-include it to
 //! read the same `selection` and pointers td-app writes, and td-sandbox and
 //! td-agent to name the same runtimes.
 
-/// One declared Flathub runtime (APPLICATIONS.md §W.9): the ref fetched and
+/// One declared Flathub runtime (applications/updates.md#flathub-applications): the ref fetched and
 /// its td name. The bytes are not reviewed; the ref, Flathub's signing key
 /// and the admission rules are.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

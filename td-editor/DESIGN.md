@@ -1112,11 +1112,11 @@ prompt below now connects `M-x ispell-buffer` to the same scan request.
 
 The current compositor and terminal use CPU bitmap rendering into XRGB8888
 buffers. GNU Unifont is a font choice, not evidence of GPU acceleration.
-`APPLICATIONS.md` section M owns future hardware rendering; `td-jail`
-currently refuses `devices=dri`. A client with only `sockets=wayland` cannot
-assume a render node or a GPU API. A host compositor may accelerate its own
-composition of an editor's shared-memory buffer without accelerating the
-editor's rasterization.
+`applications/hardware-rendering.md` owns future hardware rendering;
+`td-jail` currently refuses `devices=dri`. A client with only
+`sockets=wayland` cannot assume a render node or a GPU API. A host
+compositor may accelerate its own composition of an editor's
+shared-memory buffer without accelerating the editor's rasterization.
 
 The mandatory reference backend rasterizes Unifont into persistent `wl_shm`
 buffers. It is the deterministic test backend and the fallback on machines
@@ -1361,8 +1361,8 @@ the grant must not expose `/dev/dri/card*`, framebuffer or input devices.
 The current refusal is policy/implementation state, not a Linux or Wayland
 restriction. See the [kernel render-node contract](https://www.kernel.org/doc/html/latest/gpu/drm-uapi.html#render-nodes).
 
-`APPLICATIONS.md` section M remains the normative owner of this system work.
-The required increments for Firefox are:
+`applications/hardware-rendering.md` remains the normative owner of this
+system work. The required increments for Firefox are:
 
 1. Add an explicit render-node grant to permission validation, launch plans,
    device verification and mounts. Expose only the selected character device
@@ -1479,7 +1479,8 @@ tab. Missing paths create empty dirty tabs without creating a disk file.
 Ordinary no-option/filename invocation uses this same experimental window;
 GPU integration remains a separate milestone. The in-jail td-mail
 acceptance test is moot: td-mail composes in the embedded document view
-and its package ships no editor (APPLICATIONS.md §W.5).
+and its package ships no editor
+(`applications/updates.md#the-mail-and-text-editor`).
 
 The file window reuses the preview's transport, input dispatcher and
 bitmap renderer, with the window's theme and medium weight. It requires a
@@ -2260,7 +2261,7 @@ lookup is involved.
 
 The descriptor transport (sendmsg, recvmsg and F_DUPFD_CLOEXEC, one syscall
 site and one owned-descriptor adoption site) is td-ui's, recorded as
-`UNSAFE.md` §19, as are the clipboard destination's fcntl status
+`unsafe/td-ui.md`, as are the clipboard destination's fcntl status
 commands, moved there with the outgoing writer; the file adapter’s shared td-fs surface,
 §14, is the file adapter's size-only flistxattr query and renameat2,
 through one syscall site that adopts no descriptor and changes no
@@ -2274,7 +2275,7 @@ parked by its loop under its rules until they arrive, and hands the editor a
 send's right typed; the editor pops none.
 
 Keymap admission is the client's, under the rules `td-ui/DESIGN.md`
-records and `UNSAFE.md` §19 rosters; there is no fallback physical US
+records and `unsafe/td-ui.md` rosters; there is no fallback physical US
 translation. The editor acts on the outcome: a refused initial or
 replacement map disables input and cancels prefixes and repeat, retaining
 all text, and a valid later map restores keyboard access after the
@@ -2718,8 +2719,8 @@ object-lifetime and simultaneous-transfer admission rules.
 It must also prove interoperability with real toolkit sources: this endpoint
 is a socket, so a producer requiring a FIFO specifically is not supported.
 
-The fcntl F_GETFL=3 and F_SETFL=4 commands are td-ui's surface 19,
-moved there from surface 14 with the writer; the editor has no
+The fcntl F_GETFL=3 and F_SETFL=4 commands are td-ui's surface
+(`unsafe/td-ui.md`); the editor has no
 additional syscall, descriptor adoption site, worker or dependency.
 Confinement pins the complete raw source and constants, that the
 transfer module names no raw module, and the re-export. The editor's
@@ -3165,7 +3166,7 @@ are diagnosed on use, never substituted with physical US text.
 
 `TypeCatalog::parse` alone remains insufficient for keyboard activation.
 td-ui's client calls the whole compiler at its keymap consumer
-(`UNSAFE.md` §19). Confinement tests pin the raw boundary and the
+(`unsafe/td-ui.md`). Confinement tests pin the raw boundary and the
 compiler/seat access roster: the compiler, the repeat policy and the
 keyboard's state are td-ui's (`td_ui::keyboard`, `td_ui::repeat`, the
 client's `Input`), reached only through the client's typed outcomes and
@@ -3194,32 +3195,34 @@ pane is td-ui's editor core (`td_ui::editor` and its `editor_*`
 siblings, `td-ui/DESIGN.md`, "Editor core"), the document model,
 controller, keys, layout, scene and clipboard capture
 this editor's own window drives, so each host depends on `td-ui` alone
-and its recipe stages no editor tree; the landings are APPLICATIONS.md
-§W.8, "Reworked again", and "Composing in place". The host owns the
-window, the surface, the event loop and every widget around the pane;
-the pane is a `td_ui::editor::Controller` from `Controller::pane`, placed
-by `Event::Frame` with the pane's rectangle and the host's surface on
-each configure, and repainted through `Controller::scene` into a raster
-over the host's surface with `Geometry::bounds` as the clip. The host
+and its recipe stages no editor tree
+(`applications/updates.md#td-mail-and-td-news`, "The pane is td-ui's"
+and "Composing in place"). The host owns the window, the surface, the
+event loop and every widget around the pane; the pane is a
+`td_ui::editor::Controller` from `Controller::pane`, placed by
+`Event::Frame` with the pane's rectangle and the host's surface on each
+configure, and repainted through `Controller::scene` into a raster over
+the host's surface with `Geometry::bounds` as the clip. The host
 translates its keyboard and pointer input into the controller's existing
 `Event::Key` chords and `Event::Pointer` physical pixels; ticks, focus
 and scroll are the same events the editor's own adapter sends. Requests
 the controller returns (files, clipboard, prompts) are the host's to
 serve or ignore: a reader ignores them all; td-mail's composer serves
 `save` by writing the document's `save_snapshot` bytes over the retained
-draft, whole or not at all, and answering `Event::Saved`, `close-tab`
-by popping a clean draft or asking about a dirty one (the window's own
-close request puts the same question), and `cut`, `copy` and `paste` with
-a kill ring of its own, an `editor_clipboard::Snapshot` captured into
-memory and returned through `editor_clipboard::Paste`, so the document's
-bounds hold and the editor's own `Event::Cut`/`Event::Paste` apply; the
-toolkit's data path, for the system clipboard, is a later increment. A
-pane the host loads without `ReadOnly` is editable, and the host sets
-`Command::AutoFill(true)` on a mail draft as the editor's own window does. A
-host whose text is its own, td-pass's vault entries, clears `Event::Fillable`
-instead, copies and cuts through `Snapshot::capture_selection` rather than
-the whole-line capture, finds through `editor_search::History`, and sends
-`Event::Clear` on lock (`td-ui/DESIGN.md`, "Editor core").
+draft, whole or not at all, and answering `Event::Saved`, `close-tab` by
+popping a clean draft or asking about a dirty one (the window's own
+close request puts the same question), and `cut`, `copy` and `paste`
+with a kill ring of its own, an `editor_clipboard::Snapshot` captured
+into memory and returned through `editor_clipboard::Paste`, so the
+document's bounds hold and the editor's own `Event::Cut`/`Event::Paste`
+apply; the toolkit's data path, for the system clipboard, is a later
+increment. A pane the host loads without `ReadOnly` is editable, and the
+host sets `Command::AutoFill(true)` on a mail draft as the editor's own
+window does. A host whose text is its own, td-pass's vault entries,
+clears `Event::Fillable` instead, copies and cuts through
+`Snapshot::capture_selection` rather than the whole-line capture, finds
+through `editor_search::History`, and sends `Event::Clear` on lock
+(`td-ui/DESIGN.md`, "Editor core").
 
 What the pane does not do: it draws no menu bar, tab strip, minibuffer or
 status row (so notices are the host's to show), owns no Wayland surface,
@@ -3338,7 +3341,7 @@ the explicit compositor tool and run the ignored native cases. Bare Cargo
 tests still require an absolute `TD_TEST_COMPOSITOR` path and explicit
 ignored-test selection. The fixture drives the compositor through the shared
 `td-test-compositor` harness, whose ordinary suite runs the bounded
-observation/capture decoders. DEVELOPMENT.md defines tool preparation,
+observation/capture decoders. TESTING.md defines tool preparation,
 narrowing, non-vacuous result checks, ownership and cancellation boundaries.
 The owned compositor starts with an empty inherited environment, an owner
 stdin lifetime and separate input/capture grants. Session readiness, numbered

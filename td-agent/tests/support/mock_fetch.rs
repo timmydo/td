@@ -1,4 +1,4 @@
-//! A td-fetch socket for the offline tests (APPLICATIONS.md §W.8): the
+//! A td-fetch socket for the offline tests (applications/updates.md#td-mail-and-td-news): the
 //! protocol td-agent's client speaks to td-fetchd, served from a thread at
 //! `RUNTIME/td-fetch/socket`, answering each request with the next of a
 //! script of recorded exchanges and keeping every request it was sent, so

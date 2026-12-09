@@ -1232,7 +1232,7 @@ mod confinement {
 
     /// `send_signal` is the supervisor's, and the early OOM killer's one
     /// borrowing of it is a `SIGKILL` to a single pid above 1 whose start
-    /// time it has just read back (DESIGN.md §12, UNSAFE.md §5). Any other
+    /// time it has just read back (DESIGN.md §12, UNSAFE.md, td-svc). Any other
     /// module naming it, or oom.rs naming it again or with another target
     /// or signal, is a new caller that review has not seen.
     #[test]

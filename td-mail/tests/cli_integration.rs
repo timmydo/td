@@ -759,7 +759,7 @@ fn test_train_missing_id_errors() {
 
 /// The one transport is td's fetch service, so a runtime directory without
 /// its socket is a named diagnostic rather than a silent failure or a direct
-/// connection: td's APPLICATIONS.md §X.
+/// connection: td's applications/host-mode.md.
 #[test]
 fn test_connect_without_fetch_service_names_the_socket() {
     let server = MockJmapServer::start();

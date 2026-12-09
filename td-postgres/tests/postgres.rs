@@ -36,7 +36,7 @@ struct Server {
 impl Server {
     fn start() -> Self {
         let initdb = td_fs::executable_on_path("initdb").expect(
-            "PostgreSQL 17's initdb must be first on PATH (DEVELOPMENT.md, Native mail fixtures)",
+            "PostgreSQL 17's initdb must be first on PATH (TESTING.md, Native mail fixtures)",
         );
         let bin = initdb.parent().unwrap().to_path_buf();
         for companion in ["postgres", "pg_ctl"] {

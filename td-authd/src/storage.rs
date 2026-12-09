@@ -20,7 +20,7 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-/// Until td-install/ENCRYPTION.md's item 9 a production build answers
+/// Until the protected tier's activation a production build answers
 /// every storage operation `a0 00` before starting anything; host
 /// fixtures drive them.
 pub(crate) const OPERATIONS: bool = cfg!(test);

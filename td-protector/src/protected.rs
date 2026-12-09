@@ -5,8 +5,9 @@
 //! codecs: `encode` writes the compact JSON `cryptsetup token import`
 //! takes, keys in the documented order, and `decode` and `from_json`
 //! admit exactly that format, each key once, in any order.
-//! Library code: nothing in production writes one before ENCRYPTION.md
-//! item 9, and the reader only bounds and classifies them.
+//! Library code: nothing in production writes one before the protected
+//! tier's activation (td-install/encryption/increments.md), and the reader
+//! only bounds and classifies them.
 
 use crate::pin::{PinPcrs, PRIMARY_NAME_LEN, SALT_LEN};
 use crate::token::{hex, slot_number, unhex, MAX_SLOT, MAX_TOKEN_JSON, TOKEN_TYPE};
@@ -14,7 +15,7 @@ use td_json::Json;
 use td_tpm::SealedObject;
 
 /// The token type of the upgrade's state token, its own so that a selector
-/// from before increment 8 ignores it as foreign.
+/// that knows only the device-bound tier ignores it as foreign.
 pub const UPGRADE_TYPE: &str = "td-upgrade";
 /// The token type of a running-system request the selector carries out.
 pub const REQUEST_TYPE: &str = "td-request";

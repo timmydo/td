@@ -1,7 +1,7 @@
 //! The applications the deployment ships: the registry's names
 //! (`/etc/td-applications.tsv`) and the launcher table's display names
 //! (`/etc/td-launcher.tsv`), both immutable tables the image builds
-//! (APPLICATIONS.md §A.0). Pure: the window reads the files and hands
+//! (applications/architecture.md#the-launcher). Pure: the window reads the files and hands
 //! their text here. Root, not this list, decides what a request may name.
 
 /// The registry the image installs.

@@ -362,7 +362,7 @@ boot path, so it is accepted and not bounded by the ceiling.
 
 Activation, deactivation, status and reencryption's devices go through
 `/dev/mapper/control` ioctls. This is td-luks's one `unsafe` surface, and
-UNSAFE.md §24 records its boundary:
+`unsafe/td-luks.md` records its boundary:
 
 - **Requests:** `DM_VERSION`, `DM_DEV_CREATE`, `DM_TABLE_LOAD`,
   `DM_TABLE_CLEAR`, `DM_DEV_SUSPEND` (suspend and resume),
@@ -755,7 +755,7 @@ Each increment is one landable commit, or a short series:
     and the stock end-state failure retained as negative evidence.
 - **C.** The device-mapper surface: `open`, `open-volume-key`, `close`
   and `status` for headers without the reencryption requirement, with
-  UNSAFE.md's section and the interop oracle for activation. The binary
+  `unsafe/td-luks.md` and the interop oracle for activation. The binary
   uses `bin/dm.rs` and `bin/dm_sys.rs`; `tests/activation.rs` and
   `tests/confinement.rs` hold authorization and the syscall boundary.
   `fixtures/activation.rs` runs the pinned stock comparison in QEMU;
@@ -788,6 +788,6 @@ Each increment is one landable commit, or a short series:
     watches;
   - the kernel recipe drops `CONFIG_CRYPTO_USER_API_*` and asserts it
     absent;
-  - ENCRYPTION.md increment 3, td-install/DESIGN.md D6 and D7,
+  - ENCRYPTION.md, td-install/DESIGN.md D6 and D7,
     td-protector/DESIGN.md "LUKS runner", UNSAFE.md, UPDATING.md
     and AGENTS.md are amended to match.

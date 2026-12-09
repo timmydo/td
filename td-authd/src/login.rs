@@ -71,7 +71,7 @@ pub(crate) enum Selection {
     Remove(Vec<Slot>),
     /// `1b 0b P`: a first enrollment, addition or removal authorized by a
     /// disk proof (amendment 10). Decoded only where `storage::OPERATIONS`
-    /// is set, so until td-install/ENCRYPTION.md's item 9 a production
+    /// is set, so until the protected tier's activation a production
     /// build reads one as a protocol violation.
     Proven(Proof, Box<Selection>),
 }

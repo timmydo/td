@@ -1,4 +1,4 @@
-//! The crate's one raw boundary (UNSAFE.md §30) pinned at the source:
+//! The crate's one raw boundary (UNSAFE.md, td-db-server) pinned at the source:
 //! `nocow_sys.rs` whole, its one instruction, allowance and three
 //! value-pinned calls, the files that may name `unsafe` and the one
 //! caller; and the kernel's answer on the test's own filesystem.
@@ -120,9 +120,9 @@ fn the_nocow_boundary_is_one_instruction_and_three_pinned_calls() {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     });
     // Pins the entire boundary: any change to it is reviewed here and in
-    // UNSAFE.md §30.
+    // UNSAFE.md, td-db-server.
     assert_eq!(
-        hash, 0xc638_7ce3_e1f2_38a9,
+        hash, 0xe024_b8bf_e909_dece,
         "nocow_sys.rs changed: {hash:#x}"
     );
     assert_eq!(raw.matches("unsafe").count(), 2);

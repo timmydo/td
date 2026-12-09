@@ -5,8 +5,8 @@
 //! controlling terminal: no job control, and ^C kills nothing. This applet is
 //! the standard fix — `setsid(2)`, open the console, claim it, exec — and it is
 //! why a busybox inittab spawns console shells through it. td's own table
-//! spawns none, and td-init offers no shell when PID 1 fails (APPLICATIONS.md
-//! §L.1, L7).
+//! spawns none, and td-init offers no shell when PID 1 fails
+//! (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch).
 //!
 //! No `dup2(2)` is needed to put the console on 0/1/2: `Stdio::from(File)` makes
 //! `CommandExt::exec` do that redirection in its own (safe) pre-exec setup.

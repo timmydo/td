@@ -5,7 +5,7 @@
 //! display-independent input layer, the shared font, the hint face and
 //! wire codecs and the clipped XRGB raster with its palette and scrollbar
 //! geometry, the Wayland
-//! client connection over its own raw descriptor transport (UNSAFE.md §19)
+//! client connection over its own raw descriptor transport (UNSAFE.md, td-ui)
 //! and the client over it (`client`: the object table, one toplevel surface
 //! with its buffers and pointer image, the seat with its devices and the
 //! clipboard, and the turn loop that drives a consumer's `App`), and the

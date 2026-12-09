@@ -214,9 +214,9 @@ impl LauncherRow {
     }
 
     /// The row for a package's export and manifest, whose identities the
-    /// caller has matched: the app id is the alias, the foreign id §A keeps
-    /// for matching a toplevel, or for a td-built application without one
-    /// its entry's file name, which a td-ui program gives its window.
+    /// caller has matched: the app id is the alias, the foreign id applications/architecture.md
+    /// keeps for matching a toplevel, or for a td-built application without one its entry's file
+    /// name, which a td-ui program gives its window.
     pub fn for_manifest(
         export: LauncherExport,
         manifest: &ApplicationManifest,

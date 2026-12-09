@@ -379,7 +379,8 @@ runs the ignored `real_postgres_performance_harness` case. It reuses the
 foreground-service fixture's disposable cluster and selected
 configuration, with the cloud SMTP listener raised to four sessions from
 one peer, and starts the real `desktop` and `cloud` serving processes.
-DEVELOPMENT.md says how to run and size it. No gate or `ready` runs it,
+TESTING.md, "Mail performance harness", says how to run and size it. No
+gate or `ready` runs it,
 and nothing in it is a threshold: its assertions check only that the
 measured work happened, so a regression shows in the report, not as a
 failure.

@@ -1,13 +1,12 @@
 //! The `AudioSink` boundary, and the in-memory sink that stands in for a card.
 //!
-//! §K.1 asks for this seam explicitly, and for the reason to be recorded: td
-//! serves the PulseAudio protocol first because that is the only interface the
-//! target application speaks, not because PipeWire was voted down. A future
-//! PipeWire service would sit on the other side of this trait, so the mixer
-//! above it must not know what a `snd_pcm_hw_params` is — and, symmetrically,
-//! nothing below it may know what a Pulse stream is.
+//! applications/audio.md#the-pulseaudio-protocol asks for this seam explicitly, and for the reason
+//! to be recorded: td serves the PulseAudio protocol first because that is the only interface the
+//! target application speaks, not because PipeWire was voted down. A future PipeWire service would
+//! sit on the other side of this trait, so the mixer above it must not know what a
+//! `snd_pcm_hw_params` is — and, symmetrically, nothing below it may know what a Pulse stream is.
 //!
-//! The second reason is testing. §K's four levels start with "an in-memory
+//! The second reason is testing. applications/audio.md's four levels start with "an in-memory
 //! `AudioSink` replacing ALSA, asserting exact decoded PCM, drain timing,
 //! underflow and mixing". `MemorySink` is that sink: it models a bounded device
 //! ring with a clock the test advances by hand, so backpressure, underrun and
@@ -16,8 +15,8 @@
 use std::io;
 use std::os::fd::RawFd;
 
-/// The rate the device is fixed at (§K.5). The protocol admits only this rate
-/// and channel count; its one Firefox float format is converted without
+/// The rate the device is fixed at (applications/audio.md#the-daemon-and-its-account). The protocol
+/// admits only this rate and channel count; its one Firefox float format is converted without
 /// resampling before this boundary.
 pub const RATE: u32 = 48000;
 /// Stereo.
@@ -49,7 +48,8 @@ impl Spec {
 
     /// Frames as microseconds at this rate. Every latency figure the daemon
     /// reports goes through here, so that "converted at the actually-negotiated
-    /// rate" (§K.3) is a property of one function rather than of every caller.
+    /// rate" (applications/audio.md#the-wire-protocol) is a property of one function rather than of
+    /// every caller.
     pub fn frames_to_usec(&self, frames: u64) -> u64 {
         if self.rate == 0 {
             return 0;
@@ -85,8 +85,8 @@ pub trait AudioSink {
     fn spec(&self) -> Spec;
 
     /// Frames still ahead of the last accepted one, in the kernel and the
-    /// device. This is the hardware term of §K.3's latency sum and the only
-    /// term this layer can answer.
+    /// device. This is the hardware term of applications/audio.md#the-wire-protocol's latency sum
+    /// and the only term this layer can answer.
     fn device_delay(&mut self) -> io::Result<u64>;
 
     /// Wait for room, at most `timeout_ms`.
@@ -102,9 +102,9 @@ pub trait AudioSink {
     /// Stop now, discarding what is queued.
     fn stop(&mut self) -> io::Result<()>;
 
-    /// Play out what is queued, then stop. DEVICE shutdown: §K.3 is explicit
-    /// that a per-client Pulse `DRAIN` must never reach here, because it would
-    /// silence every other stream.
+    /// Play out what is queued, then stop. DEVICE shutdown: applications/audio.md#the-wire-protocol
+    /// is explicit that a per-client Pulse `DRAIN` must never reach here, because it would silence
+    /// every other stream.
     fn drain(&mut self) -> io::Result<()>;
 
     /// Return an underrun stream to a state that accepts frames again.
@@ -140,16 +140,16 @@ pub trait AudioSink {
     fn is_running(&self) -> bool;
 
     /// Bring the device's own output stage in line with the output's mute
-    /// (APPLICATIONS.md §K.4, "The card's mixer"): its gains to unity the
+    /// (applications/audio.md#reaching-the-hardware, "The card's mixer"): its gains to unity the
     /// first time, its switches off for a mute and on otherwise. A sink with
     /// no such stage has nothing to do.
     fn follow_mute(&mut self, _muted: bool) -> io::Result<()> {
         Ok(())
     }
 
-    /// Where the device plays, as its card's headphone jack says (§K.4,
-    /// "Ports"); `None` for a sink with no such jack, or one whose card is
-    /// not open yet.
+    /// Where the device plays, as its card's headphone jack says
+    /// (applications/audio.md#reaching-the-hardware, "Ports"); `None` for a sink with no such jack,
+    /// or one whose card is not open yet.
     fn ports(&mut self) -> Option<Ports> {
         None
     }

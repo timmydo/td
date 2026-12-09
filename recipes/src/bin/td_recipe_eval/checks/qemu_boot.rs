@@ -92,7 +92,8 @@ const GIT_RUNTIME_MARKER: &str = td_recipe::shared::GIT_RUNTIME_MARKER;
 const SSHD_MARKER: &str = td_recipe::shared::SSHD_MARKER;
 
 /// Printed under the autotest token once root's field reads `!` and the seeded root
-/// key's SSH login is refused (APPLICATIONS.md §L.1, L7).
+/// key's SSH login is refused
+/// (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch).
 const ROOT_SSH_REFUSED_MARKER: &str = td_recipe::shared::ROOT_SSH_REFUSED_MARKER;
 
 /// Printed under the autotest token from the running daemon's `/proc`: a live pre-auth
@@ -136,10 +137,10 @@ const TD_PORTAL_UNAVAILABLE_RUNTIME_MARKER: &str =
 const TD_PORTAL_UNAVAILABLE_CONSOLE_MARKER: &str =
     "portal-evidence: TD-PORTAL-UNAVAILABLE-READY interfaces=5 error=UnknownInterface";
 /// Printed by the greeter's kernel-capability farm, as the unprivileged login user,
-/// once the RUNNING kernel has been observed to carry the sandbox features §0 pins
-/// that can be witnessed from `/proc` — every one but `CONFIG_MEMCG`, which needs a
-/// mounted cgroup2 and so waits for td-svc's delegation. The producer already greps
-/// the resolved `.config`; this is what makes a kernel regression red the IMAGE
+/// once the RUNNING kernel has been observed to carry the sandbox features
+/// applications/kernel-prerequisite.md pins that can be witnessed from `/proc` — every one but
+/// `CONFIG_MEMCG`, which needs a mounted cgroup2 and so waits for td-svc's delegation. The producer
+/// already greps the resolved `.config`; this is what makes a kernel regression red the IMAGE
 /// rather than the first application to be jailed.
 const TD_SANDBOX_KERNEL_MARKER: &str = td_recipe::shared::TD_SANDBOX_KERNEL_MARKER;
 const TD_COMPOSITOR_KMS_MARKER: &str = td_recipe::shared::TD_COMPOSITOR_KMS_MARKER;
@@ -168,7 +169,7 @@ const TD_COMPOSITOR_FLIP_MARKER: &str = td_recipe::shared::TD_COMPOSITOR_FLIP_MA
 const DRM_REPORT_MAX: usize = 384;
 const TD_JAIL_TRANSITION_MARKER: &str = td_recipe::shared::TD_JAIL_TRANSITION_MARKER;
 const TD_JAIL_SECCOMP_PROBE_MARKER: &str = td_recipe::shared::TD_JAIL_SECCOMP_PROBE_MARKER;
-/// APPLICATIONS.md §H item 12. What it attests is stated once, on
+/// applications/testing.md stage-1 teardown check. What it attests is stated once, on
 /// `td_recipe::shared::TD_JAIL_KILL_REAPS_MARKER`; read it there.
 const TD_JAIL_KILL_REAPS_MARKER: &str = td_recipe::shared::TD_JAIL_KILL_REAPS_MARKER;
 const TD_FIREFOX_BOOT_MARKER: &str = td_recipe::shared::TD_FIREFOX_BOOT_MARKER;
@@ -252,7 +253,7 @@ enum VolumeFrom {
     Unity,
     /// The level an earlier physical-input boot's keys left on the same
     /// volume, which td-audio keeps in `/var/lib/td-audio/state` across the
-    /// restart (APPLICATIONS.md §K.4, "Kept across restarts").
+    /// restart (applications/audio.md#reaching-the-hardware, "Kept across restarts").
     Kept,
 }
 
@@ -480,10 +481,9 @@ const FIREFOX_AUDIO_UNITY_AC_RMS: f64 = 5_792.4;
 const FIREFOX_AUDIO_KEYED_RMS_TOLERANCE: f64 = 0.08;
 /// At 48 kHz stereo S16, the physical-input boot's host timeout remains below
 /// the 768 MiB absolute capture ceiling: the applications' fetch
-/// (APPLICATIONS.md §W.9) took the timeout past the 640 MiB one, and the unit
-/// test below pins that the default timeout fits. QEMU records
-/// leading/trailing silence too, so the disk ceiling covers that whole bound
-/// while verification streams it.
+/// (applications/updates.md#flathub-applications) took the timeout past the 640 MiB one, and the
+/// unit test below pins that the default timeout fits. QEMU records leading/trailing silence too,
+/// so the disk ceiling covers that whole bound while verification streams it.
 const MAX_AUDIO_CAPTURE_BYTES: u64 = 768 * 1024 * 1024;
 const QMP_OUTPUT_HEIGHT: u32 = 800;
 // The file chooser's client rectangle, by td-compositor's
@@ -576,9 +576,9 @@ const PERSISTENT_DEPLOYMENT_COPIES: u64 = 3;
 // its whole logical size on the host.
 const PERSISTENT_NON_DEBUG_BYTES: u64 = 9 * 1024 * 1024 * 1024;
 const PERSISTENT_VOLUME_HEADROOM: u64 = 1024 * 1024 * 1024;
-/// The application accounts' Flathub caches on `/home` (APPLICATIONS.md
-/// §W.9): Firefox and its runtime, with room for a generation being
-/// fetched.
+/// The application accounts' Flathub caches on `/home`
+/// (applications/updates.md#flathub-applications): Firefox and its runtime, with
+/// room for a generation being fetched.
 pub(crate) const APPLICATION_CACHE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const PERSISTENT_VOLUME_BYTES: u64 = td_engine::target_profile::DEPLOYMENT_DEBUG_CEILING_BYTES
     * PERSISTENT_DEPLOYMENT_COPIES
@@ -2309,7 +2309,7 @@ fn validate_system_boot(
         return Err(format!(
             "the userland health checks passed, but the sandbox-kernel marker \
              ({TD_SANDBOX_KERNEL_MARKER:?}) was absent — the kernel this image BOOTED is \
-             missing at least one feature APPLICATIONS.md §0 pins for the application \
+             missing at least one feature applications/kernel-prerequisite.md pins for the application \
              tier. The console names the symbol and what a jail loses without it \
              (`kernel: … (CONFIG_… off) — …`). Nothing else on the image notices: every \
              the later td-jail transition and filter markers cannot print on a kernel with no \
@@ -2351,7 +2351,7 @@ fn validate_system_boot(
     }
     if !result.evidence.td_jail_kill_reaps {
         return Err(format!(
-            "td-jail's transition and filter proofs passed, but the §H item 12 marker \
+            "td-jail's transition and filter proofs passed, but the applications/testing.md stage-1 teardown check marker \
              ({TD_JAIL_KILL_REAPS_MARKER:?}) was absent — killing stage 1 did not reap the \
              whole instance or the detached cleanup watcher did not remove its populated \
              application cgroup. What the marker attests is on \
@@ -2438,7 +2438,7 @@ fn validate_system_boot(
              ({TD_FETCH_BOOT_MARKER:?}) — td-fetchd did not serve its socket under the \
              UI user's runtime directory, or its probe did not get the policy's exact \
              refusal of a loopback URL, so the terminal applications' one network \
-             client is not there (APPLICATIONS.md §W.8). Last serial output:\n{}",
+             client is not there (applications/updates.md#td-mail-and-td-news). Last serial output:\n{}",
             tail(&result.console, 80)
         ));
     }
@@ -2630,9 +2630,10 @@ fn validate_system_boot(
     require_primary_profile(result, "tester")
 }
 
-/// APPLICATIONS.md §L.1, L7: an autotest boot's health refuses the root key
-/// the disposable volume seeds and finds no `/bin/su`. Boot health fails the
-/// deployment before either marker if root is admitted or `su` exists.
+/// An autotest boot's health refuses the root key the disposable volume seeds
+/// and finds no `/bin/su`
+/// (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch). Boot
+/// health fails the deployment before either marker if root is admitted or `su` exists.
 fn require_root_refusal(result: &BootResult, context: &str) -> Result<(), String> {
     for (present, marker, what) in [
         (
@@ -3079,7 +3080,7 @@ fn switch_outputs_listed(payload: &str) -> Result<(), String> {
 /// What `output 1` and `play` printed, with their exit statuses: the
 /// switch named the USB output and succeeded, and the tone was sent whole
 /// and drained with nothing dropped, and the player saw no seam: one
-/// `STARTED` and no `UNDERFLOW` across the switch (§K.4).
+/// `STARTED` and no `UNDERFLOW` across the switch (applications/audio.md#reaching-the-hardware).
 fn switch_played(payload: &str) -> Result<(), String> {
     let Some((switch, play)) = payload.split_once("| ") else {
         return Err(format!("the switch report has no `| `: {payload:?}"));
@@ -3098,7 +3099,7 @@ fn switch_played(payload: &str) -> Result<(), String> {
 
 /// What `td-audio play` printed, with its exit status: the stream sent all
 /// `tone_ms` of the tone and drained it with nothing dropped, and saw no
-/// seam: one `STARTED` and no `UNDERFLOW` (§K.4).
+/// seam: one `STARTED` and no `UNDERFLOW` (applications/audio.md#reaching-the-hardware).
 fn played_whole(play: &str, tone_ms: u64) -> bool {
     let frames = tone_ms * u64::from(FIREFOX_AUDIO_RATE) / 1_000;
     // From the end: no seam and a clean exit, then the whole tone sent.
@@ -3241,8 +3242,8 @@ const HOTPLUG_WAIT_TENTHS: u32 = 300;
 /// How long, in tenths of a second, the human's choice of the new output
 /// is tried again: listed from `/proc/asound/pcm`, it can be named before
 /// `td-seatd watch`'s next tick hands its node to audio, and until then a
-/// choice is refused as `ACCESS` (§K.4, "Hotplug"). The choice after the
-/// tries is the one reported.
+/// choice is refused as `ACCESS` (applications/audio.md#reaching-the-hardware, "Hotplug"). The
+/// choice after the tries is the one reported.
 const HOTPLUG_CHOOSE_TENTHS: u32 = 50;
 /// The serial shell's reports.
 const HOTPLUG_BOOT_REPORT: &str = "TD-AUDIO-HOTPLUG-BOOT";
@@ -4286,9 +4287,10 @@ fn create_persistent_volume_layout(
 
 /// Seed the disposable system-boot volume with a loopback root key in the
 /// daemon's default persistent AuthorizedKeysFile, which boot health requires
-/// the daemon to refuse (APPLICATIONS.md §L.1, L7). The private half exists only
-/// in this host-side test fixture; the authorization is loopback-restricted, and
-/// the guest health probe never rewrites either file.
+/// the daemon to refuse
+/// (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch).
+/// The private half exists only in this host-side test fixture; the authorization is
+/// loopback-restricted, and the guest health probe never rewrites either file.
 fn stage_root_ssh_refusal_fixture(seed: &Path) -> Result<(), String> {
     let private = seed.join(ROOT_SSH_REFUSAL_PRIVATE_KEY_PATH);
     let authorized = seed.join(ROOT_SSH_REFUSAL_AUTHORIZED_KEYS_PATH);
@@ -5703,7 +5705,7 @@ fn boot_source(
     // leaving the kernel's audit state off still permits unconditional seccomp
     // kill records to reach printk when CONFIG_AUDIT is compiled in.
     // A boot that starts the system's applications fetches them from a
-    // feed of the host's (APPLICATIONS.md §W.9), reached over the user
+    // feed of the host's (applications/updates.md#flathub-applications), reached over the user
     // network and named on its line. The guard outlives QEMU's reaping.
     let applications = !matches!(source, BootSource::LiveSetup { .. });
     let feed = if feed::serves(applications, plan.extra_append) {
@@ -13438,7 +13440,7 @@ mod tests {
         }
     }
 
-    /// APPLICATIONS.md §L.1, L7: each refusal marker has its own row.
+    /// Each root-refusal marker has its own row.
     #[test]
     fn a_boot_that_kept_its_initramfs_is_refused() {
         let mut result = BootResult {

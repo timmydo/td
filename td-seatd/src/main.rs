@@ -31,7 +31,7 @@ const MAX_CONTROL_DEVICES: usize = 32;
 const RUNTIME_BASE: &str = "/run/user";
 const AUDIO_RUNTIME: &str = "/run/td-audio";
 /// Where the audio daemon keeps what the human set across restarts
-/// (APPLICATIONS.md §K.5): its own, made by root before each start.
+/// (applications/audio.md#the-daemon-and-its-account): its own, made by root before each start.
 const AUDIO_STATE: &str = "/var/lib/td-audio";
 const COMPOSITOR_RUNTIME_NAME: &str = "td-compositor";
 const READY_MARKER: &str = "TD-SEAT-READY";
@@ -41,7 +41,7 @@ const INPUT_MAJOR: u64 = 13;
 /// ALSA's character-device major (`CONFIG_SND_MAJOR`).
 const SOUND_MAJOR: u64 = 116;
 /// How often `watch` reads `/dev/input` and `/dev/snd`
-/// (td-compositor/DESIGN.md, "Input hotplug"; APPLICATIONS.md §K.5).
+/// (td-compositor/DESIGN.md, "Input hotplug"; applications/audio.md#the-daemon-and-its-account).
 const WATCH_PERIOD: Duration = Duration::from_millis(250);
 /// `/dev/input` entries a watch tick handles, in read order: the input
 /// core allots at most 1024 character devices.
@@ -90,7 +90,7 @@ const PLAYBACK_NODES: NodeClass = NodeClass {
 };
 
 /// `/dev/snd/controlC<card>`, the audio account's: the card mixer td-audio
-/// sets its output stage through (APPLICATIONS.md §K.4, "The card's mixer").
+/// sets its output stage through (applications/audio.md#reaching-the-hardware, "The card's mixer").
 const CONTROL_NODES: NodeClass = NodeClass {
     name: control_name,
     major: SOUND_MAJOR,
@@ -706,9 +706,9 @@ fn settled(path: &Path, class: NodeClass, account: Account, require_char: bool) 
 }
 
 /// `td-seatd watch` (td-compositor/DESIGN.md, "Input hotplug";
-/// APPLICATIONS.md §K.5): every 250 ms, the boot node assignment for each
-/// event node, playback node and card control node that appears after the
-/// `[seat]` oneshot. Nothing it meets ends it.
+/// applications/audio.md#the-daemon-and-its-account): every 250 ms, the boot node assignment for
+/// each event node, playback node and card control node that appears after the `[seat]` oneshot.
+/// Nothing it meets ends it.
 fn watch(assignment: Assignment) -> Result<(), String> {
     let mut input = NodeWatch::default();
     let mut playback = NodeWatch::default();

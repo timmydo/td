@@ -1,0 +1,173 @@
+# Post-landing integration tier
+
+The PostgreSQL and system-level KVM oracles run after a change lands,
+not in any branch's `ready` (`DEVELOPMENT.md`, "Ready"). This document
+says what the tier proves, what a host needs to run it, and how main's
+integration runner drives it. Read it before changing the boot path or
+the oracles, or to run the tier by hand.
+
+# The integration tier
+
+The PostgreSQL and system-level KVM oracles share the post-landing tier, `td-builder check
+integration`, which `check` alone does not include. It runs on the host,
+never in the gate sandbox. Each run checks the native PostgreSQL suite and
+`postgresql-x86-64-test#1`, the recipe-built server's cluster. The package
+step warms its declared closure and bypasses its recipe verdict memo. The
+`vm-workspace` step runs the VM workspace and Git enrollment assertions
+with native qcow2 creation and disk locking. `vm-lifecycle` builds td-vmm
+and boots two small x86 guests on KVM. Each reports execution on its serial
+port. The case kills one supervisor, verifies the guest retains both locks
+and stops the two instances independently. The `native-boot-server`
+step boots a freshly composed published server disk from its EFI system
+partition and the published live ISO from a read-only virtio-scsi CD-ROM
+using pinned OVMF. The live selector must find `/dev/sr0` and boot the
+composed deployment on its fresh RAM volume. For each image a second KVM
+guest checks the baked SSH account and key against the console fingerprint.
+It exercises service status and log access, refusal of service control,
+an account-owned SSH key, a PTY and a 2 MiB transfer across a rekey.
+A fresh copy of the published disk also boots with a read-only NoCloud
+seed. A private peer uses the recipe-built OpenSSH client for the same
+session checks and must authenticate with both the seed and baked keys.
+The step also boots the server selector directly and checks a
+synced write across two cold boots of a private Btrfs disk. A first boot
+with a read-only NoCloud disk verifies the hostname and the exact installed
+Ed25519 key. It also checks the DHCP lease and DNS lookup over an isolated
+virtio NIC, reaches steady health and leaves the seed unchanged. A diskless KVM
+client logs in over the paired Ethernet link with the metadata key, checks the
+server fingerprint and verifies that sshd refuses a different key. The Azure and EC2 boots reuse one provisioned disk.
+A private peer verifies the metadata requests, including Azure’s ready report
+and EC2’s token. SSH checks both the baked and metadata keys. On a fresh disk
+it installs a signed release fixture. On a private copy a guest replays the
+Btrfs log and unmounts without selecting a deployment. With that copy attached
+read-only, the selector must report unavailable bookkeeping and select the
+previous deployment, preserving the complete disk digest. A healthy
+candidate stays current across a cold boot with its attempt counter cleared.
+On the original power-cut disk, three guest-requested reboots lead to unattended rollback
+to a healthy previous deployment with the same machine identity.
+Three standalone kernel probes use the same runner. Run
+`td-recipe-eval native-boot-kernel /absolute/path/to/td-vmm` to boot
+the kernel recipe's initramfs. Substitute `native-boot-erofs` to read
+the sentinel from a td-built read-only filesystem or `native-boot-kexec`
+to boot the two-kernel handoff fixture. Existing scripts can use
+`qemu-boot`, `qemu-boot-erofs` and `qemu-boot-kexec` with their optional
+recipe name. These names use `td-vmm` from the caller's path.
+
+The `native-boot-uefi` step cold-boots the EFI partition produced by
+`td-install layout` and verifies boot from a second disk when the first
+has an empty EFI partition. Run it directly with
+`td-recipe-eval native-boot-uefi /absolute/path/to/td-vmm`.
+
+The `native-boot-media` step cold-boots the same hybrid ISO as a CD-ROM
+and as a raw virtio disk on td-vmm with pinned OVMF. It also boots each
+with the other discovery path disabled. All four boots must reach the
+diagnostic initramfs. Run it directly with
+`td-recipe-eval native-boot-media /absolute/path/to/td-vmm`.
+
+The `native-install` step boots the hybrid installer as an optical or read-only
+raw disk on td-vmm,
+installs to private virtio disks with 512-byte and 4096-byte sectors,
+checks duplicate-UUID refusal and boots each installed deployment twice
+with the installation media detached.
+The second boot must find the same state after the disk moves to
+`/dev/vdb`. On another disk, the installer interrupts publication while
+the staged kernel is incomplete. After a power cut the detached disk must
+refuse to select a deployment. Reinstalling from the original ISO must
+create a new volume identity and boot the expected deployment. The optical
+installer must also refuse an undersized or read-only destination, exhausted
+scratch space, and a root payload that fails manifest verification. Each
+refusal must preserve the length and SHA-256 of the entire destination.
+A writable source disk must also stay excluded while mounted. After the
+guest releases its mounts, it must be able to claim the source exclusively.
+The host checks that both disks retain every byte. Run this case with
+`td-recipe-eval native-install /absolute/path/to/td-vmm`. These native
+steps run before desktop image warming. To
+run just the native server oracle from a checkout, invoke
+`td-recipe-eval native-boot-server /absolute/path/to/td-vmm`.
+The `native-deploy-rollback` step boots a private two-deployment desktop
+disk three times with td-vmm. It uses the AT keyboard, captured display
+and ttyS0 to check physical approval and refusal, rollback, hostname
+backoff and persistence. Run it directly with
+`td-recipe-eval native-deploy-rollback /absolute/path/to/td-vmm`.
+The `native-admin-update` step tests signed updates over guest loopback,
+with the real admin daemon, SSH server, physical approval and automatic
+rollback. It runs six boots on a private disk. `publish --test` builds
+td-vmm from the checkout and runs the same local oracle. The separate
+operator command `qemu-admin-update --public` retains its public network.
+The `native-boot-audio` step switches a playing stream between two
+virtio outputs and checks the waveform in both captures.
+`native-boot-audio-hotplug` adds, removes and reinserts the second output
+through a PCIe slot. It checks fallback, device selection and the restored
+volume in both the daemon's reports and the captured waveforms.
+The `native-boot-live` step drives the graphical installer from the production
+optical medium and checks the detached system twice both before and after
+a preserving reinstall. Run it directly with
+`td-recipe-eval native-boot-live /absolute/path/to/td-vmm`.
+The tier then runs `warm system-x86-64 --flathub` to warm the image
+inputs and export the declared application and runtime into the host
+feed (`applications/updates.md#flathub-applications`). The
+`native-install-system` step installs the deployment through the
+installation service from optical and raw media. It checks two detached
+boots per disk and runs the jailed applications on the raw-installed
+disk using a private KVM guest as their feed. Run it after warming with
+`td-recipe-eval native-install-system /absolute/path/to/td-vmm`. The
+`native-boot-system` step runs the transactional desktop boots on KVM,
+including the two physical-input Firefox sessions and the capture of the
+first session's audio. Its application feed is a private guest on the
+same isolated link. The `native-remote-desktop` step boots a second
+guest with the viewer, its headless compositor and the pinned OpenSSH
+client. It checks the enrolled machine's physical lock and secure
+attention while the viewer edits files and exchanges clipboard contents
+across the private link. Each step has a banner saying what it proves,
+its outcome and wall time, recorded in the check history as
+`integration:STEP` (`td-recipe-eval check-history integration`). On its
+own it runs only those steps; beside gate goals (`td-builder check check
+integration`), it runs after the gates pass and says so when they do
+not. The VM boots require read/write access to `/dev/kvm`. On td use
+`td-sandbox device NAME kvm on` and start a new session. The native
+guests use private sockets for their network, display, keyboard and
+pointer. The evaluator and monitor each hold the same private socket
+directory open so a hosted check can verify its identity across a
+single-UID namespace. Firmware boots use the recipe-pinned OVMF. A
+missing KVM device or permission is a host gap (exit 69). A failed check
+exits 1. The tier records a pass only after all required checks run
+successfully.
+
+# Main integration runner
+
+On a provisioned host, `td-builder main-integration run`, started from any
+checkout of the repository, fetches `origin/main` five minutes after
+each pass and runs that head's own `td-builder check recipe-checks
+integration` in a detached worktree of its own, under
+`~/.local/state/td/main-integration` (or `TD_MAIN_INTEGRATION_DIR`):
+every recipe check, unscoped and with the deferral flag scrubbed, then
+the oracles once the gates pass. A failed recipe check reds the head
+and the oracles do not boot. The runner invokes each head's builder
+with the tier arguments and scrubbed environment of the runner's own
+build, so a landing that changes those in `main_integration.rs` takes
+effect only from a runner built with it: stop the runner; if main's
+newest head already has a verdict from it, run `run --once --again`;
+then start `run` again. Heads that land during a run are not
+queued: the next run takes the newest, so a burst of landings costs one
+run. Each head's verdict and log are kept there; a red run prints the
+commits since the last green one as suspects. A run killed by a signal
+records nothing and runs again; any other failure, the check host's
+included, is red, since an exit of 1 cannot say whose. `td-builder
+main-integration status` says what the newest fetched main has (pass,
+fail, host-gap, running or none yet) and exits 0, 1 or 69 as `run
+--once` does, or 3 while it has no verdict. A red one is healed as any
+red gate on main is (`ci/revert-suspect.sh`), and `run --once --again`
+re-runs the newest head once a red's cause is understood. One runner
+holds the state at a time; the system guests take the check host's
+memory like any check, so a host of its own keeps it out of the agents'
+way. No branch's
+`ready` runs it, so the integration boots run after landing: the
+selection prints that the tier is deferred to main, and names in its
+notes a change to the boot path — the code, manifest, lock or build
+script of td-boot, td-btrfs, td-desktop-peer, td-firstboot, td-init, td-install,
+td-install-qemu-test, td-json, td-kexec, td-login, td-protector, td-sh,
+td-svc, td-tpm or td-vmm, or the recipe of the same name; the linux-x86-64,
+system-x86-64 or server-x86-64 recipe; the
+oracles' code; or the integration and native test dispatch in `builder/src/`. The cost is that a
+boot-breaking change is found on main, after it lands. A branch that
+expects to touch the boot can run the tier by hand with `td-builder
+check integration` before pushing.

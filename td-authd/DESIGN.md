@@ -5,8 +5,9 @@ one-operation token release. The paired compositor invokes its secret session ex
 enrollment, release, and a queued credential write. The public write intake
 admits only the configured human; it cannot select or acknowledge a prompt. The image
 starts it paired with the dedicated compositor and uses its terminal launcher.
-The eventual operation policy follows APPLICATIONS.md §L.1 and principle 7:
-one named operation, typed and descriptor-pinned arguments, one protected
+The eventual operation policy follows
+`applications/privilege-separation.md#elevation` and principle 7: one
+named operation, typed and descriptor-pinned arguments, one protected
 consent bound to that request, no remembered approval. Protector changes
 add fresh hardware-backed authentication under
 [`td-install/ENCRYPTION.md`](../td-install/ENCRYPTION.md). Separate
@@ -89,7 +90,7 @@ or consent and does not use the attention channel.
 
 `mount_sys.rs` confines four fixed calls and descriptor adoption separately
 from the channel transport. The compositor does not include this module.
-UNSAFE.md §16 records the exact syscall numbers, flags and layouts. The
+`unsafe/td-authd.md` records the exact syscall numbers, flags and layouts. The
 kernel or filesystem refusing idmapped mounts fails preparation; there is
 no chmod, ownership rewrite, writable view or ACL fallback.
 
@@ -106,7 +107,7 @@ another path. This uses no new raw syscall surface.
 
 The root-only `prepare-portal-handoff` startup operation gives the portal
 one writable directory that Firefox, and only Firefox, reads: the files
-OpenURI.OpenFile copies for Firefox to open (APPLICATIONS.md §E). The
+OpenURI.OpenFile copies for Firefox to open (`applications/portals.md`). The
 directory is `Opened` in Firefox's private application home
 `/var/lib/td/applications/UID`, with UID the active, ledger-admitted
 Firefox assignment. Preparation creates it at mode 0700 owned by that UID
@@ -742,7 +743,7 @@ an error, never an empty ledger:
 
 - td-login's `exec-service-as tda<uid>`, and `tdw<uid>` for a sandbox or
   workspace row, resolves the name from the ledger alone
-  (td-login/THREAT-MODEL.md §7).
+  (`td-login/threat-model/account-database.md`).
 - The application policy (`td-busd/src/app_policy.rs`) joins the image's
   declarations, `/etc/td-bus-applications.tsv` at
   `td-bus-applications-v2`, a `NAME CLASS OWNED` row per application with
@@ -919,8 +920,8 @@ then stand, and the next allocation, finding the row, adopts the tree.
 its home ("Workspace launch intake"), and leaves them at 1777. Root's
 spec for a `development` instance names the four directories as its
 scratch lines, and td-jail admits those from a workspace account's spec
-alone, and only its own tree's, whole and in order (APPLICATIONS.md §C,
-"The `workspace` kind"). A deployment from before the tree
+alone, and only its own tree's, whole and in order
+(`applications/jail.md#the-workspace-kind`). A deployment from before the tree
 does not count it among the taken uids, so after a lost ledger such a
 deployment could give a forgotten workspace's uid to a new sandbox,
 whose account would then hold that tree's group.
@@ -931,11 +932,11 @@ Whatever launches a sandbox through root must therefore prepare the
 delegation again on its first launch of each boot, as the allocation's
 preparation does, before td-login places the account; until then
 td-login's placement for `tdw<uid>` finds no `td-workload-UID` and warns,
-as for any account without one (td-login/THREAT-MODEL.md §2). Root's
-workspace intake does so at every sandbox launch, and at a workspace's
-first instance since the service started and after each creation or
-deletion of its slot, through `prepare-workload`, and makes a failed
-placement fatal.
+as for any account without one
+(`td-login/threat-model/core-invariant.md`). Root's workspace intake
+does so at every sandbox launch, and at a workspace's first instance
+since the service started and after each creation or deletion of its
+slot, through `prepare-workload`, and makes a failed placement fatal.
 
 ## Workload grant table
 
@@ -1238,9 +1239,10 @@ closes the file before the audit and retains no descriptor or child.
 The image compositor runs at its reserved identity and uses this channel
 for human terminals and the task manager. The configured application card
 activates a supervised window; when there is none it asks root to start
-the application's unit (APPLICATIONS.md §W.9). No card entry updates an
-application: that is td-software's, through request `24`.
-Direct compositor spawning remains a host-development mode.
+the application's unit (`applications/updates.md#flathub-applications`).
+No card entry updates an application: that is td-software's, through
+request `24`. Direct compositor spawning remains a host-development
+mode.
 
 Startup requires all four root uid/gid columns, one thread, and only fd
 0/1/2 inherited from the trusted supervisor. It proves each standard
@@ -1483,7 +1485,7 @@ confinement, as td-review does: it reads its API key from its own file
 in the human's configuration, keeps its conversations in the human's
 state directory, sends model requests through the fetch service, and
 runs every tool a model asks for inside `td-jail --workspace`, which on
-td serves this account alone (APPLICATIONS.md §C), under its approval
+td serves this account alone (`applications/jail.md`), under its approval
 policy (td-agent/DESIGN.md §11); a workspace reaches the network only
 through the relay, per connection, as its policy, the person, or in
 `auto` the classifier allows. What a model writes reaches the human's
@@ -1522,11 +1524,12 @@ path or file, and td-software leaves its selection where it was for a
 name its registry lacks, so root does not look it up.
 
 Request `30` is the task manager's shape for td-mixer, the sound panel
-(APPLICATIONS.md §K.5): it execs `/bin/td-mixer` with no arguments from
-`/`, adding only `WAYLAND_DISPLAY`. The panel is an ordinary controller
-of td-audio's socket, which admits the human's uid as one already, as it
-does `td-audio` run from a terminal: the card and the bar's audio field
-add ways to start, not a new reach.
+(`applications/audio.md#the-daemon-and-its-account`): it execs
+`/bin/td-mixer` with no arguments from `/`, adding only
+`WAYLAND_DISPLAY`. The panel is an ordinary controller of td-audio's
+socket, which admits the human's uid as one already, as it does
+`td-audio` run from a terminal: the card and the bar's audio field add
+ways to start, not a new reach.
 
 An authority older than one of requests `07` through `0f`, `22`
 through `24` or `30`, or than `22`'s name form or the named `0d` and `0f`,
@@ -1703,24 +1706,27 @@ still has only that UID. Broker and jail activation must independently bind
 that identity to its installed application.
 
 The wrapper constructs only `/bin/td-jail` with APP as its argv[0], which is
-how td-jail selects the application (APPLICATIONS.md §A.0), so the launch
-needs no `/bin/APP` link; td-jail refuses a by-name launch under any UID
-other than the one the deployment assigned APP. It supplies the canonical
-HOME and USER/LOGNAME for the selected account, its private runtime,
-`/bin/false` SHELL and `/bin` PATH, passes literal application arguments without a shell and sets
-no compositor control endpoint; td-jail's product resolver fixes the
-display endpoint. There is no terminal presentation: td-term's `--command`
-cannot set its program's argv[0], so it could not name an unlinked
-application. `direct` is the only presentation word.
-The bounding capability set is not a held privilege and is not required
-empty. No new syscall or unsafe surface is
-introduced; confinement pins the complete application controller and startup.
+how td-jail selects the application
+(`applications/architecture.md#the-launcher`), so the launch needs no
+`/bin/APP` link; td-jail refuses a by-name launch under any UID other
+than the one the deployment assigned APP. It supplies the canonical HOME
+and USER/LOGNAME for the selected account, its private runtime,
+`/bin/false` SHELL and `/bin` PATH, passes literal application arguments
+without a shell and sets no compositor control endpoint; td-jail's
+product resolver fixes the display endpoint. There is no terminal
+presentation: td-term's `--command` cannot set its program's argv[0], so
+it could not name an unlinked application. `direct` is the only
+presentation word. The bounding capability set is not a held privilege
+and is not required empty. No new syscall or unsafe surface is
+introduced; confinement pins the complete application controller and
+startup.
 
 ## Application cache operation
 
 The root operation `application-cache OWNER APP VERB` changes or reads
 one Flathub application's cache as that application's account
-(td-software/DESIGN.md §3, APPLICATIONS.md §W.9). OWNER is 1000; APP has
+(td-software/DESIGN.md §3,
+`applications/updates.md#flathub-applications`). OWNER is 1000; APP has
 the registry name grammar; VERB is exactly `install`, `update`,
 `remove`, `delete-data` or `status`. No caller supplies an executable,
 UID, path, ref or flag. td-software's requests reach it through the
@@ -1758,14 +1764,14 @@ runtime account, `/bin/td-login exec-service-as td-runtimes --
 /bin/td-app runtime update RUNTIME --force` with RUNTIME the declared
 runtime's td name, and the application's only once that succeeds, since
 td-app validates the application against the runtime store's `current`
-(APPLICATIONS.md §W.9); a failed runtime check fails the operation with
-td-app's diagnostic. An application's `remove` keeps its shared runtime:
-workspaces may still need it. Only explicit `runtime-cache remove` removes
-it, after checking every declared application that uses it: a registry,
-policy, admission or status that cannot be read counts as occupied;
-one outside the registry or without an account needs no runtime. A removal leaves the
-application's ledger row and home, whose jail state only `delete-data`
-deletes.
+(`applications/updates.md#flathub-applications`); a failed runtime check
+fails the operation with td-app's diagnostic. An application's `remove`
+keeps its shared runtime: workspaces may still need it. Only explicit
+`runtime-cache remove` removes it, after checking every declared
+application that uses it: a registry, policy, admission or status that
+cannot be read counts as occupied; one outside the registry or without
+an account needs no runtime. A removal leaves the application's ledger
+row and home, whose jail state only `delete-data` deletes.
 
 The runtime removal's check and write are separate. Request `24` serializes
 mutations of a runtime and all applications that use it within one paired
@@ -1822,12 +1828,12 @@ one.
 
 The root operation `runtime-cache RUNTIME VERB` changes or reads one
 runtime's store as the runtime account (WORKLOADS.md, "Runtimes";
-APPLICATIONS.md §W.9). RUNTIME is the td name of a runtime
-`flathub_app::FLATHUB_RUNTIMES` declares, compiled into root; VERB is
-exactly `install`, `update`, `remove` or `status`. The account is
-compiled too, `td-runtimes`, UID 998: no caller supplies an account,
-UID, path, ref or flag. Startup is audited as for "Application cache
-operation", which has no admission step here: the account is no
+`applications/updates.md#flathub-applications`). RUNTIME is the td name
+of a runtime `flathub_app::FLATHUB_RUNTIMES` declares, compiled into
+root; VERB is exactly `install`, `update`, `remove` or `status`. The
+account is compiled too, `td-runtimes`, UID 998: no caller supplies an
+account, UID, path, ref or flag. Startup is audited as for "Application
+cache operation", which has no admission step here: the account is no
 ledger's. Root runs `/bin/td-login exec-service-as td-runtimes --
 /bin/td-app runtime update RUNTIME --force` for `install` and `update`
 and `runtime VERB RUNTIME` otherwise, through the same command builder
@@ -1948,26 +1954,25 @@ generation in the builder's bounds (1 MiB, 256 lines, no name twice);
 a registry root cannot read answers `ff 02` and is read again by the
 next request. Root keeps only the names in the registry grammar, the
 grammar every request names an application in: the builder's identity
-grammar is wider (APPLICATIONS.md §A), and a name outside it is one no
-request can name. A declaration is one `flathub_app::FLATHUB_SOURCES`
-names, compiled into root; a test holds them to 8, half the 16 names
-root follows, so the set never fills what root follows for td-software
-and the answer fits a frame. A registry with more answers `ff 02`
-rather than leave one out, since leaving one out would say the image
-ships it. A registry name the answer leaves out is one the
-image ships, always installed. `STATE`'s bit `01` says the last read of
-that name's status found a `current` generation, which is what
-installed means; bit `02` says that may change soon: no read has
-finished, an operation runs on it, or the last read, whether it was
-read or failed, began before the last operation ended. A failed read
-begun after it is settled and not installed. Each
-row follows its name as a status request would, starting a read when
-one is due and never more often, so asking costs no more reads than
-`24`'s status; with no room among the names root follows, a row is
-`02` and starts nothing. On a live boot `23` answers `ff 03`. Each row
-due starts its own read, so a `23` asked every interval runs up to one
-`td-app status` per declaration each interval, as many as td-software
-polling each would.
+grammar is wider (`applications/architecture.md`), and a name outside it
+is one no request can name. A declaration is one
+`flathub_app::FLATHUB_SOURCES` names, compiled into root; a test holds
+them to 8, half the 16 names root follows, so the set never fills what
+root follows for td-software and the answer fits a frame. A registry
+with more answers `ff 02` rather than leave one out, since leaving one
+out would say the image ships it. A registry name the answer leaves out
+is one the image ships, always installed. `STATE`'s bit `01` says the
+last read of that name's status found a `current` generation, which is
+what installed means; bit `02` says that may change soon: no read has
+finished, an operation runs on it, or the last read, whether it was read
+or failed, began before the last operation ended. A failed read begun
+after it is settled and not installed. Each row follows its name as a
+status request would, starting a read when one is due and never more
+often, so asking costs no more reads than `24`'s status; with no room
+among the names root follows, a row is `02` and starts nothing. On a
+live boot `23` answers `ff 03`. Each row due starts its own read, so a
+`23` asked every interval runs up to one `td-app status` per declaration
+each interval, as many as td-software polling each would.
 
 The serving loop's work per request is bounded: it reads the registry
 (at most 1 MiB) once per generation, or again on each request while it
@@ -2054,7 +2059,7 @@ removes it:
    read-only, nosuid, nodev and noexec for an `ro` row and nosuid, nodev
    and noexec for an `rw` one, moved onto its empty mountpoint. A
    sandbox's or workspace's account takes the same words without noexec
-   (`UNSAFE.md` §16): its shell runs what the human shares with it, and
+   (`unsafe/td-authd.md`): its shell runs what the human shares with it, and
    the account's ledger kind
    alone selects them, never a row, a request or a caller. They clear
    nothing, so a view of a source whose own mount is noexec would be
@@ -2080,7 +2085,7 @@ in line with its grant ("Portal file preparation").
 
 td-jail binds only what the manifest lists, at `/home/td/PATH` in an
 application's jail and at the human's own path below `/var/home/NAME` in
-a sandbox's workspace jail (APPLICATIONS.md §C, "The `workspace` kind");
+a sandbox's workspace jail (`applications/jail.md#the-workspace-kind`);
 it reads the manifest through the same root-owned directories without
 following links, requires each listed view to be exactly the one mount
 at its path with the options above and the identity it derives for the
@@ -2351,7 +2356,7 @@ opens the PTY, or the pipes, and runs the command (td-sandbox/DESIGN.md,
 relay protocol on the connection after the answer.
 
 td-jail's workspace kind admits that caller as a ledger account
-(APPLICATIONS.md §C, "The `workspace` kind"): root's spec, the account's
+(`applications/jail.md#the-workspace-kind`): root's spec, the account's
 home, its manifest's views at the human's paths and the intake's
 connection as its channel. The account and the jail share one identity:
 uid and gid the account's inside and out. The jail's launcher is the
@@ -2482,7 +2487,7 @@ Remaining jail holders can delay the client's EOF until they too have
 exited; EOF never precedes that claim's return. Sandbox
 relays retain their own lifetime protocol and root keeps no clone there.
 This adds a value-pinned poll caller to the existing instruction, recorded
-in UNSAFE.md §16; it adds no instruction or descriptor adoption.
+in `unsafe/td-authd.md`; it adds no instruction or descriptor adoption.
 
 When the instance ends, failed or not, root takes its plan from the
 account's and publishes the account's views again from the rest, so a
@@ -2491,7 +2496,7 @@ stays; a refusal after step 4, or a panic of its thread, does the same
 before its answer. A failed republication is logged and leaves the views
 until the account's next instance or shutdown. td-jail examines and
 binds, of the views the manifest lists, only those the spec's lines name
-(APPLICATIONS.md §C, "The `workspace` kind"), so an instance never binds
+(`applications/jail.md#the-workspace-kind`), so an instance never binds
 another's directories and a sibling's publication or release never
 fails its launch. A view a running instance bound is never released
 under its jail, which holds its own bind; a republication may release a
@@ -2583,12 +2588,13 @@ running as UID 1000 may create a sandbox that is not held, delete and
 change any sandbox and start a shell or command in any the ledger holds
 that is not deleted, with that sandbox's grants and network; and may
 create, delete and start an instance in any workspace slot, with any plan
-root admits of the human's home (td-login/THREAT-MODEL.md §1).
+root admits of the human's home
+(`td-login/threat-model/assets-and-adversaries.md`).
 
 The controller is safe std over the shared peer-uid query; its
 descriptors are the accepted socket and the stderr pair, handed to the
 child through std's `Stdio`, and its kill and population reads are plain
-files of the delegation opened through its descriptor (`UNSAFE.md` §16,
+files of the delegation opened through its descriptor (`unsafe/td-authd.md`,
 "Workspace launch intake"). Confinement tests pin its source, its fixed
 helper, jail and emptier argv, the peer rule, its one allocation per
 kind at `create` after the held check and without any deletion, its
@@ -3271,7 +3277,7 @@ after the credential intake has checked the root-owned runtime parents; a
 live boot binds "Whole-disk installation intake" instead. It has the same
 protected-parent, mode-0600 human socket, per-fragment UID and live
 sender-pidfd policy, but refuses every incoming SCM_RIGHTS descriptor. It
-uses the unchanged named transport in UNSAFE.md section 16. No public
+uses the unchanged named transport in `unsafe/td-authd.md`. No public
 message grants consent.
 
 The client `td-authd request-update SOURCE DEPLOYMENT-ID` requires a root
@@ -3280,7 +3286,7 @@ body length covers exactly 64 lowercase hexadecimal ID bytes followed by a
 UTF-8 absolute path of at most 4096 bytes. NUL and parent traversal refuse.
 Root pins the final directory without following a symlink, requires its
 owner to be UID 1000, and checks a bounded requester-owned regular manifest
-through that descriptor against the ID. Since L5 the queue has the
+through that descriptor against the ID. The queue has the
 hostname intake's durable backoff ("Elevation operations", Backoff):
 before the source is read a running backoff refuses; after the checks
 the principal table must grant the requester, the owner,
@@ -3301,25 +3307,26 @@ receipt starts a sixty-second selection window. Extra traffic, foreign
 senders, descriptors, disconnect or expiry retire the pending request.
 
 Only private request 19 selects a queued installation, the operation
-`deploy-publish` (APPLICATIONS.md §L.1). A busy operation slot answers
-99 00 first. Root then reads the principal table again, as admission
-did, and answers 99 02 unless its `deploy-publish` row grants the
-session owner, the only requester the intake admits ("Elevation
-operations"), leaving the request queued; then no ready request answers
-99 00. On an enrolled or unavailable machine, a queued deployment that
-cannot read the login record answers 99 01 and is retired with
-completion byte 00 ("Login keys and session lock", amendment 8). A
-selection holds the directory File, draws a fresh 32-byte nonce from
-`/dev/urandom` and answers 92 DESCRIPTION. The description is consent
-tag 5: owner, nonce, requester UID and full deployment ID. It shares one operation slot with secret operations
-and read-only inspection. The root installation controller accepts exact
+`deploy-publish` (`applications/privilege-separation.md#elevation`). A
+busy operation slot answers 99 00 first. Root then reads the principal
+table again, as admission did, and answers 99 02 unless its
+`deploy-publish` row grants the session owner, the only requester the
+intake admits ("Elevation operations"), leaving the request queued; then
+no ready request answers 99 00. On an enrolled or unavailable machine, a
+queued deployment that cannot read the login record answers 99 01 and is
+retired with completion byte 00 ("Login keys and session lock",
+amendment 8). A selection holds the directory File, draws a fresh
+32-byte nonce from `/dev/urandom` and answers 92 DESCRIPTION. The
+description is consent tag 5: owner, nonce, requester UID and full
+deployment ID. It shares one operation slot with secret operations and
+read-only inspection. The root installation controller accepts exact
 presentation (13) and then one exact commit (14), within 120 seconds of
 selection, each carrying the description. The compositor sends commit
 only after Enter approves the fully presented prompt
-(td-compositor/DESIGN.md, "Elevation consent").
-Root rechecks the submitting process immediately beforehand. Keyboard
-confirmation authorizes this installation only; it cannot release
-secrets or authorize protector changes.
+(td-compositor/DESIGN.md, "Elevation consent"). Root rechecks the
+submitting process immediately beforehand. Keyboard confirmation
+authorizes this installation only; it cannot release secrets or
+authorize protector changes.
 
 At commit root consumes the confirmation, then clears the queue's
 backoff; a backoff it cannot clear fails the installation before
@@ -3438,24 +3445,21 @@ staged into the target authority recipe.
 
 ## Elevation operations
 
-Implemented and live: `deploy-rollback` (L3), from the principal table
-and request `1d` through its commit and td-boot's checked pair;
-`set-hostname` (L4), from its intake and backoff through request `1e`'s
-commit and the canonical write; and `deploy-publish` (L5), tag 5, the
+Implemented and live: `deploy-rollback`, from the principal table and
+request `1d` through its commit and td-boot's checked pair;
+`set-hostname`, from its intake and backoff through request `1e`'s
+commit and the canonical write; and `deploy-publish`, tag 5, the
 table's row for request 19 and the update queue's backoff ("Consent for
 a locally built system"). Since TOKEN-LOGIN.md increment 5's A4 the
 login tags' disclosure steps await the same approval, live since its A5
-admits a write.
-APPLICATIONS.md §L.1, "The v1 operations", says what
-`deploy-rollback`, `set-hostname` and `deploy-publish` are and why,
-and its "Elevation increments" which commit lands each part;
-`td-compositor/DESIGN.md`, "Elevation consent", says which presses
-confirm. At `10` and above the private channel routes requests `10` to
-`21`, `25`, `26`, `28` to `2b` and `2d` to `2f` to the secret session, and
-`22` to `24`, `27`, `2c` and `30` to their own handlers, and refuses the
-rest;
-ENCRYPTION.md increment 8e's storage commit first routed `20` there
-("Login keys and session lock", amendment 10).
+admits a write. `applications/privilege-separation.md#the-v1-operations`
+says what `deploy-rollback`, `set-hostname` and `deploy-publish` are
+and why; `td-compositor/DESIGN.md`, "Elevation consent", says which
+presses confirm. At `10` and above the private channel routes requests
+`10` to `21`, `25`, `26`, `28` to `2b` and `2d` to `2f` to the secret
+session, and `22` to `24`, `27`, `2c` and `30` to their own handlers,
+and refuses the rest; `20` is the storage operations' ("Login keys and
+session lock", amendment 10).
 
 **Consent tags.** Tags 11 (`deploy-rollback`) and 12 (`set-hostname`)
 follow the login tags. No consent description carries an approval key:
@@ -3661,8 +3665,8 @@ describes tag 12; a failure of any of these ends the request as
 `9e 00`, and the client reads 00. The request counted at admission, so
 one that fails here has counted though no prompt was shown.
 
-**Backoff.** The hostname intake, since L4, and the update queue, since
-L5, each queue one request at a time and keep a backoff of their own.
+**Backoff.** The hostname intake and the update queue each queue one
+request at a time and keep a backoff of their own.
 Every admitted request counts until an approval: the intake refuses new
 requests until 30 seconds after the latest an admitted request can end,
 doubling with each consecutive unapproved request to at most 960
@@ -3683,28 +3687,28 @@ admitted. Any process of UID 1000 can spend an intake's shared count:
 each request it gets admitted delays the person's own renames or updates
 by up to 180 plus 960 seconds, and one that asks again as each deadline
 passes can keep them waiting indefinitely; that is the accepted trade
-APPLICATIONS.md §L.1's prompt-spam row names. The file is the line
-`td-authd-backoff-v1`, then a row for each intake whose count is not
-zero, `hostname` before `update`: its name, the count and the deadline
-in seconds since the epoch, each after a tab in canonical decimal; every
-line ends in a newline. Each intake writes its own row and keeps the
-other's as read, so a file root cannot read is never replaced. It is
-written through `td-firstboot/src/saved.rs`'s synced temporary and
-rename, and admitted only as one link of root's, mode 0600, at most 256
-bytes, opened without following a link or waiting on a FIFO; a missing
-directory is created by std, mode 0700, beneath a parent of root's that
-no other may write. A missing directory or file reads as zero; a
-malformed file, or one root cannot read, refuses both intakes with a
-named diagnostic on root's standard error, and the hostname intake's
-`1f` answers `02`. A failed write does the same and stays until a later
-write succeeds, whatever is read in between: admission retries the
-write, so the first one that succeeds admits again. The standing failure
-is the generation's: a new authority generation starts without it, and
-its first admission refuses again by failing the same write. The
-deadline is wall-clock. One set forward shortens the refusal; one set
-back cannot lengthen it past 180 plus 960 seconds from when admission
-reads it, since admission cuts a later deadline to that bound and writes
-the cut one back.
+`applications/privilege-separation.md#elevation`'s prompt-spam row
+names. The file is the line `td-authd-backoff-v1`, then a row for each
+intake whose count is not zero, `hostname` before `update`: its name,
+the count and the deadline in seconds since the epoch, each after a tab
+in canonical decimal; every line ends in a newline. Each intake writes
+its own row and keeps the other's as read, so a file root cannot read is
+never replaced. It is written through `td-firstboot/src/saved.rs`'s
+synced temporary and rename, and admitted only as one link of root's,
+mode 0600, at most 256 bytes, opened without following a link or waiting
+on a FIFO; a missing directory is created by std, mode 0700, beneath a
+parent of root's that no other may write. A missing directory or file
+reads as zero; a malformed file, or one root cannot read, refuses both
+intakes with a named diagnostic on root's standard error, and the
+hostname intake's `1f` answers `02`. A failed write does the same and
+stays until a later write succeeds, whatever is read in between:
+admission retries the write, so the first one that succeeds admits
+again. The standing failure is the generation's: a new authority
+generation starts without it, and its first admission refuses again by
+failing the same write. The deadline is wall-clock. One set forward
+shortens the refusal; one set back cannot lengthen it past 180 plus 960
+seconds from when admission reads it, since admission cuts a later
+deadline to that bound and writes the cut one back.
 
 Recovery from an unusable backoff is outside td's operations, since
 nothing td offers the person writes `/var/lib/td/authd`: a file root
@@ -3747,8 +3751,9 @@ rename protocol, root-owned, mode 0644 and newline-terminated, from
 `td-firstboot/src/saved.rs`, which td-authd compiles by `#[path]` rather
 than copying and which runs no `td-firstboot` command. The public client
 then reads byte 01, and 00 on failure, as for an update. Root changes
-neither the kernel name nor `/etc/hosts`; APPLICATIONS.md §L.1 says what
-reads which name until the next boot.
+neither the kernel name nor `/etc/hosts`;
+`applications/privilege-separation.md#elevation` says what reads which
+name until the next boot.
 
 Host tests drive the intake's UID, greeting, name and sender rules, one
 request at a time, the refusal bytes, the backoff's grammar, file
@@ -3998,7 +4003,7 @@ contracts above as follows; increment numbers are TOKEN-LOGIN.md's.
    directory without the record name is unenrolled, and anything else is
    enforced. A later state that enforces without a record extends that
    shared check, never root's reduction alone:
-   `td-install/ENCRYPTION.md` increment 8's protected marker and the
+   the protected tier's marker (`td-install/ENCRYPTION.md`) and the
    boot's `/run/td-admit` do (amendment 9), so a valid directory without
    the record name is enforced while either exists.
 
@@ -4260,7 +4265,7 @@ contracts above as follows; increment numbers are TOKEN-LOGIN.md's.
    marker; no machine enrolled before increment 5, and an unenrolled
    machine reads no marker. The full-system refusal, in
    `qemu-login-system` (C11), depends on C10b's marked deployments.
-9. **Session admission.** `td-install/ENCRYPTION.md` increment 8's
+9. **Session admission.** `td-install/ENCRYPTION.md`'s
    "Verified account handoff" owns the admission record and the rules
    td-authd applies to it. At an installed boot's Prepare, before the
    compositor's first `1a`, root reads, unlinks and judges
@@ -4288,7 +4293,7 @@ contracts above as follows; increment numbers are TOKEN-LOGIN.md's.
    ("Enrollment, addition and removal"): the last key's removal is
    refused (`85`), and so is a first enrollment without a disk proof
    (`84`), the operation only that proof can authorize; until
-   ENCRYPTION.md's item 9 no production build decodes the proof
+   the protected tier's activation no production build decodes the proof
    (amendment 10), so there every first enrollment is.
    The disk proof's keyslot test runs through amendment 10's
    `storage-operation`, never in the login worker. Both peers ship the
@@ -4310,22 +4315,22 @@ contracts above as follows; increment numbers are TOKEN-LOGIN.md's.
    the protected marker was made or found; and the admission byte goes
    with the generation's first `1a` answer whatever that answer's
    state.
-10. **Storage operations.** Fixed by ENCRYPTION.md increment 8e's
-    documentation commit, before their code. The selector update is
-    implemented (`storage.rs`, `20 01`); like the login worker's writes
-    it starts no worker outside test builds (`OPERATIONS`) until
-    ENCRYPTION.md's item 9, so a production build answers every `20`
-    `a0 00`. The disk proofs are implemented too (`proof.rs`, `1b 0b`)
-    and decoded only where `OPERATIONS` is set, so a production build
-    reads `1b 0b` as a malformed selection, a protocol violation, until
-    item 9 lifts both together. The upgrade and its cancellation are
-    fixed by ENCRYPTION.md increment 8f's documentation commit, before
-    their code, and implemented (`20 02`, `20 03`) behind the same
-    `OPERATIONS`. Protector management (`20 04` to `20 09`) is fixed by
-    increment 8g's documentation commit, before its code. Its consent
-    tags 19 to 24 and the choose step are implemented. So are the
-    addition, the removal and the recovery-key removal (`20 04` to
-    `20 06`), behind the same `OPERATIONS`, and the compositor selects
+10. **Storage operations.** ENCRYPTION.md fixes each one ("Selector
+    update", "Re-encrypting upgrade", "Protector management"). The
+    selector update is implemented (`storage.rs`, `20 01`); like the
+    login worker's writes it starts no worker outside test builds
+    (`OPERATIONS`) until the protected tier's activation
+    (`td-install/encryption/increments.md`), so a production build
+    answers every `20` `a0 00`. The disk proofs are implemented too
+    (`proof.rs`, `1b 0b`) and decoded only where `OPERATIONS` is set,
+    so a production build reads `1b 0b` as a malformed selection, a
+    protocol violation, until that activation lifts both together. The
+    upgrade and its cancellation are implemented (`20 02`, `20 03`)
+    behind the same `OPERATIONS`. Protector management (`20 04` to
+    `20 09`): its consent tags 19 to 24 and the choose step are
+    implemented. So are the addition, the removal and the recovery-key
+    removal (`20 04` to `20 06`), behind the same `OPERATIONS`, and the
+    compositor selects
     them. So are the three requests (`20 07` to `20 09`), behind the
     same `OPERATIONS`, and the compositor selects them. Secure Boot
     enrollment (`20 0a`) is not yet fixed.
@@ -4337,7 +4342,7 @@ contracts above as follows; increment numbers are TOKEN-LOGIN.md's.
     authority's process group, the nonblocking framed endpoint), with
     the same presentation and commit rounds, cancellation, deadlines and
     teardown, and holding the same single operation slot, carries
-    ENCRYPTION.md increment 8's selector update, upgrade and its
+    the protected tier's selector update, upgrade and its
     cancellation, protector management (token addition and removal,
     recovery-key removal, the PIN-change, TPM-clear and re-enrollment
     requests), optional Secure Boot enrollment, and the keyslot test of
@@ -4433,10 +4438,10 @@ contracts above as follows; increment numbers are TOKEN-LOGIN.md's.
     first enrollment 240 for one key and 360 for two, each plus the
     reading allowance where it discloses, so `LOGIN_LONGEST` becomes
     480. Only a build with `storage::OPERATIONS`, a test build until
-    ENCRYPTION.md's item 9, decodes a disk-proof selection; elsewhere
-    one is a protocol violation, and 8d's interim refusals stand. In a
-    test build a first enrollment on a protected machine without a proof
-    still ends with `84`.
+    the protected tier's activation, decodes a disk-proof selection;
+    elsewhere one is a protocol violation, and the protected-volume
+    refusals (`84`, `85`) stand. In a test build a first enrollment on a
+    protected machine without a proof still ends with `84`.
 
     **Consent tags.** Tags 13, 14 and 15 are a first enrollment, an
     addition and a removal authorized by a disk proof: each is tag 8's,
@@ -4803,12 +4808,13 @@ contracts above as follows; increment numbers are TOKEN-LOGIN.md's.
     reads `01`; root decides from its own read at the operation's start,
     so the byte is a display choice and authorizes nothing. A live boot
     answers `00`, having no installed volume, and a compositor built
-    without disk proofs ignores the byte. Both peers shipped it
-    atomically, still `TDLA003`, with 8e's disk-proof commit.
+    without disk proofs ignores the byte. Both peers ship it
+    atomically, still `TDLA003`, with the disk proofs.
 
-    Until ENCRYPTION.md's item 9 a production build answers every `20`
-    with `a0 00` before starting anything (`storage::OPERATIONS`, false
-    there as `login::WRITES` was before activation), so nothing in
+    Until the protected tier's activation a production build answers
+    every `20` with `a0 00` before starting anything
+    (`storage::OPERATIONS`, false there as `login::WRITES` was before
+    activation), so nothing in
     production starts the storage worker; test builds set it, so host
     fixtures drive every implemented operation.
 

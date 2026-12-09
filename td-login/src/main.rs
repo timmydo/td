@@ -17,8 +17,8 @@
 //!
 //! The crate is `#![deny(unsafe_code)]` with ONE scoped exception: `sys.rs`'s
 //! `syscall2`, through which `setgroups`/`setgid`/`setuid` go. That is the
-//! FOURTH target-side unsafe surface UNSAFE.md records, after td-kexec, td-netd
-//! and td-init, and the narrowest of them. THREAT-MODEL.md section 2 says why it
+//! target-side unsafe surface UNSAFE.md records for td-login (its roster
+//! entry), and the narrowest of them. td-login/threat-model/core-invariant.md says why it
 //! is not `CommandExt::uid()`: `groups` is unstable on the pinned stable rustc,
 //! and `std` applies credentials in a forked child where nothing can read back
 //! what actually took. `mod confinement` below is what holds the surface — a
@@ -66,8 +66,9 @@ type Applet = fn(&[String]) -> Result<u8, String>;
 /// Every applet this multicall serves, paired with the function that runs it.
 /// ONE table, so a name cannot exist without an arm or an arm without a name —
 /// `--list`, argv[0] dispatch, and the shipped /bin symlink farm all read it.
-/// There is no `su` (APPLICATIONS.md §L.1, L6); root-run probes use
-/// `exec-primary`.
+/// There is no `su`
+/// (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch);
+/// root-run probes use `exec-primary`.
 const APPLETS: &[(&str, Applet)] = &[("login", login::run)];
 
 /// The multicall's own name, the one basename that reaches the explicit form.
@@ -126,7 +127,8 @@ fn primary_arguments(
 
 fn primary_run(args: &[String], login: bool) -> Result<u8, String> {
     // The greeter's console login: refused, before anything else, while login
-    // keys are enrolled or their state is unavailable (THREAT-MODEL.md §3).
+    // keys are enrolled or their state is unavailable
+    // (td-login/THREAT-MODEL.md#authentication-policy).
     if login {
         login::guard_console(&status::Status::read()?);
     }
@@ -228,7 +230,7 @@ enum Route<'a> {
 /// over all four uid columns — never the absence of a second symlink.
 ///
 /// Any other basename is usage before argv[1] is looked at: a stale link to a
-/// retired applet (`/bin/su` since APPLICATIONS.md §L.1, L6) must not reach
+/// retired applet such as `/bin/su` must not reach
 /// the explicit form, where `su exec-primary -- /bin/sh` would start a shell.
 fn route(argv: &[String]) -> Route<'_> {
     let prog = basename(argv.first().map(String::as_str).unwrap_or(SELF));
@@ -439,7 +441,8 @@ mod tests {
 
     /// `su` is no applet by either entry form: a stale `/bin/su` symlink, or a
     /// caller still spelling `td-login su`, reaches usage and exit 2, never a
-    /// credential switch (APPLICATIONS.md §L.1, L6).
+    /// credential switch
+    /// (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch).
     #[test]
     fn su_is_not_served_by_either_entry_form() {
         assert!(lookup("su").is_none());
@@ -684,7 +687,9 @@ mod confinement {
     use td_source_scan::{self as scan, squeeze, unsafe_allows, unsafe_blocks, unsafe_items};
 
     /// The three reviewed shared sources, as `main.rs` names them by `#[path]`
-    /// (THREAT-MODEL.md §3 and §7), and the file name each is scanned under.
+    /// (td-login/THREAT-MODEL.md#authentication-policy and
+    /// td-login/threat-model/account-database.md), and the file name each is
+    /// scanned under.
     const SHARED: &[(&str, &str)] = &[
         (
             "../../td-authd/src/primary_account.rs",
@@ -747,7 +752,7 @@ mod confinement {
     ];
 
     /// The ORDER the three must be issued in, and the file that issues them.
-    /// This is THREAT-MODEL.md section 2 Layer 1 as an assertion: supplementary
+    /// This is td-login/threat-model/core-invariant.md Layer 1 as an assertion: supplementary
     /// groups while still privileged, then the primary group, then the uid —
     /// which is the call that takes the privilege the other two need away.
     const ORDER: &[&str] = &["setgroups", "setgid", "setuid"];
@@ -1298,7 +1303,7 @@ mod confinement {
             (0..ORDER.len()).collect::<Vec<usize>>(),
             "the credential syscalls are out of order in {SWITCH}: they must run \
              {ORDER:?} — groups and gid need the privilege setuid takes away \
-             (td-login/THREAT-MODEL.md section 2)"
+             (td-login/threat-model/core-invariant.md)"
         );
     }
 
@@ -1339,7 +1344,7 @@ mod confinement {
     /// where `creds::apply`'s readback cannot see them — every assertion above
     /// green, and the process that actually runs the user's shell never verified.
     /// `env_clear` is pinned in the same breath: without it the session inherits
-    /// whatever the caller set (THREAT-MODEL.md section 5).
+    /// whatever the caller set (td-login/threat-model/environment.md).
     #[test]
     fn the_child_process_api_is_never_used_to_set_credentials() {
         // MetadataExt reads take no argument; CommandExt setters require one.
@@ -1396,8 +1401,9 @@ mod confinement {
         );
     }
 
-    /// td-login must never be reachable as a setuid-root program (THREAT-MODEL.md
-    /// section 4). Nothing in the crate may set a mode with the setuid or setgid
+    /// td-login must never be reachable as a setuid-root program
+    /// (td-login/threat-model/privilege-drop.md). Nothing in the crate may set
+    /// a mode with the setuid or setgid
     /// bit, and the one place it sets a mode at all is the terminal's mode write,
     /// shared by the grant and the refusal's hand-back.
     #[test]
@@ -1470,9 +1476,9 @@ mod confinement {
         );
     }
 
-    /// THREAT-MODEL.md §3's console refusal comes before anything that could
-    /// start a session: `login-primary` asks before it resolves or forwards
-    /// the account, and interactive `login` before it prompts or looks one up.
+    /// td-login/THREAT-MODEL.md#authentication-policy's console refusal comes before anything that
+    /// could start a session: `login-primary` asks before it resolves or forwards the account, and
+    /// interactive `login` before it prompts or looks one up.
     #[test]
     fn the_console_gate_precedes_every_console_session() {
         let gate = concat!("guard_", "console(");

@@ -839,7 +839,7 @@ pub fn qemu_admin_update_cli(admission: &allocation::Alloc, args: &[String]) -> 
 /// Install the production system from an ISO inside a disposable QEMU machine.
 
 /// Install the production system device-bound from an ISO under the pinned
-/// swtpm (td-install/ENCRYPTION.md increment 5). Outside the integration
+/// swtpm (td-install/encryption/acceptance-evidence.md). Outside the integration
 /// tier, like `qemu-secret-system`; without `--tpm` it is a host gap.
 pub fn qemu_install_encrypted_cli(
     admission: &allocation::Alloc,
@@ -867,8 +867,8 @@ pub fn qemu_install_encrypted_cli(
 }
 
 /// Install a device-bound system under the pinned swtpm, then boot it
-/// through the same firmware and TPM and drive td-install/ENCRYPTION.md
-/// increment 6's acceptance legs. Outside the integration tier, like
+/// through the same firmware and TPM and drive the boot oracle's legs
+/// (td-install/encryption/acceptance-evidence.md). Outside the integration tier, like
 /// `qemu-install-encrypted`; without `--tpm` it is a host gap.
 pub fn qemu_boot_encrypted_cli(
     admission: &allocation::Alloc,
@@ -1389,9 +1389,9 @@ fn parse_bundle_args(args: &[String]) -> Result<crate::checks::bundle::BundleOpt
 /// a terminal.
 ///
 /// `--flathub` also exports every declared Flathub ref into the host's feed
-/// (`td-feed export flathub`, APPLICATIONS.md §W.9), which the QEMU oracles'
-/// guests fetch their applications from. It is the integration tier's warm:
-/// `./update`'s does not ask, so a system update needs no Flathub.
+/// (`td-feed export flathub`, applications/updates.md#flathub-applications), which the QEMU
+/// oracles' guests fetch their applications from. It is the integration tier's warm: `./update`'s
+/// does not ask, so a system update needs no Flathub.
 pub fn warm_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
     const STEM: &str = "system-x86-64";
     const USAGE: &str = "usage: warm [TARGET] [--flathub]";
@@ -5483,15 +5483,14 @@ fn push_seed_input(inputs: &mut Vec<SeedInput>, seen: &mut HashSet<String>, inpu
 /// class, no lock of store paths, no PATH lookup, and no store discovery.
 /// Every declaration channel is classified: `sourceInput`, `inputs`,
 /// `nativeInputs` AND `payload_inputs`. The last is a DATA channel
-/// (APPLICATIONS.md §B.8) and what travels it is restricted elsewhere — but it
-/// is still a declared dependency, so it is classified here like any other. A
-/// channel that skipped this would be one whose paths reach a build with no
-/// provenance class at all, which is precisely the ingress #469 exists to stop.
-/// A recipe that declares a host tool no recipe builds
-/// (bash, coreutils, make, …) fails closed with `PROVENANCE_REJECTED` until
-/// that tool exists as a recipe output. Deliberately pure — no subprocess, no
-/// filesystem — so the entry points run it BEFORE any ambient execution
-/// (builder placement, interning): a rejected graph executes NOTHING.
+/// (applications/packages.md#the-sandboxed-application-marker) and what travels it is restricted
+/// elsewhere — but it is still a declared dependency, so it is classified here like any other. A
+/// channel that skipped this would be one whose paths reach a build with no provenance class at
+/// all, which is precisely the ingress #469 exists to stop. A recipe that declares a host tool no
+/// recipe builds (bash, coreutils, make, …) fails closed with `PROVENANCE_REJECTED` until that tool
+/// exists as a recipe output. Deliberately pure — no subprocess, no filesystem — so the entry
+/// points run it BEFORE any ambient execution (builder placement, interning): a rejected graph
+/// executes NOTHING.
 pub(crate) fn classify_graph_inputs(nodes: &[RecipeNode]) -> Result<Vec<SeedInput>, String> {
     // Built ONCE per call. `catalog::lookup` CONSTRUCTS every recipe in the
     // catalog and then searches linearly, and the marked-ness question is asked
@@ -5501,10 +5500,10 @@ pub(crate) fn classify_graph_inputs(nodes: &[RecipeNode]) -> Result<Vec<SeedInpu
     classify_graph_inputs_with(nodes, |name| marked.contains(name))
 }
 
-/// APPLICATIONS.md §B.8's table: a marked path is permitted on `payload_inputs`
-/// and REFUSED on `inputs`/`native_inputs`. In the `provenance rejected` shape
-/// because that is what it is — a foreign payload reaching the tool, compilation
-/// and execution channel is the ingress the marker exists to name.
+/// applications/packages.md#the-sandboxed-application-marker's table: a marked path is permitted on
+/// `payload_inputs` and REFUSED on `inputs`/`native_inputs`. In the `provenance rejected` shape
+/// because that is what it is — a foreign payload reaching the tool, compilation and execution
+/// channel is the ingress the marker exists to name.
 fn refuse_foreign_on_the_tool_channel(
     node: &RecipeNode,
     is_marked: &impl Fn(&str) -> bool,
@@ -5513,8 +5512,9 @@ fn refuse_foreign_on_the_tool_channel(
 }
 
 /// Report a payload template where the command expander would refuse it, before
-/// the build reaches a sandbox. This is a syntax audit, not §B.8's enforcement:
-/// the separate input map and `noexec` bind remain the boundaries.
+/// the build reaches a sandbox. This is a syntax audit, not
+/// applications/packages.md#the-sandboxed-application-marker's enforcement: the separate input map
+/// and `noexec` bind remain the boundaries.
 fn check_payload_template(
     stem: &str,
     step: usize,
@@ -5530,7 +5530,7 @@ fn check_payload_template(
         let excerpt = text.lines().nth(line.saturating_sub(1)).unwrap_or(text);
         format!(
             "{PROVENANCE_REJECTED}recipe {stem}: step {step} `{field}' line {line} names \
-             payload `{name}': {reason}: {excerpt:?} (APPLICATIONS.md section B.8)"
+             payload `{name}': {reason}: {excerpt:?} (applications/packages.md#the-sandboxed-application-marker)"
         )
     };
     let mut offset = 0;
@@ -5718,7 +5718,7 @@ fn visit_step_templates(
     Ok(())
 }
 
-/// APPLICATIONS.md §B.8's cheap, pure template audit.
+/// applications/packages.md#the-sandboxed-application-marker's cheap, pure template audit.
 fn refuse_payload_templates(stem: &str, recipe: &Recipe) -> Result<(), String> {
     let mut payloads: HashSet<&str> = recipe
         .payload_inputs
@@ -5744,15 +5744,15 @@ fn refuse_payload_templates(stem: &str, recipe: &Recipe) -> Result<(), String> {
     Ok(())
 }
 
-/// Every name §B.8 marks: marked RECIPES (built from a payload) and marked PINS
-/// (the payload's own bytes).
+/// Every name applications/packages.md#the-sandboxed-application-marker marks: marked RECIPES
+/// (built from a payload) and marked PINS (the payload's own bytes).
 ///
-/// The pin half is the one §B.8 names first and the one a recipe-only check
-/// misses: a recipe naming a marked pin in `inputs` has that pin's bytes staged
-/// as a seed source, builds from them, and is merely MARKED for it — so the
-/// packaging recipe is "free to execute the pinned foreign binary while building
-/// it", which is the exact failure the pin-level mark exists to prevent. Only a
-/// later consumer would have been refused, and there need not be one.
+/// The pin half is the one applications/packages.md#the-sandboxed-application-marker names first
+/// and the one a recipe-only check misses: a recipe naming a marked pin in `inputs` has that pin's
+/// bytes staged as a seed source, builds from them, and is merely MARKED for it — so the packaging
+/// recipe is "free to execute the pinned foreign binary while building it", which is the exact
+/// failure the pin-level mark exists to prevent. Only a later consumer would have been refused, and
+/// there need not be one.
 ///
 /// `source_input` is deliberately admitted for its owning packaging recipe. Its
 /// source-specific mark moves the bytes onto the same typed DATA surface before
@@ -5787,7 +5787,7 @@ fn refuse_foreign_with(
             if is_foreign(input) {
                 return Err(format!(
                     "{PROVENANCE_REJECTED}recipe {stem}: `{input}' is a marked foreign payload \
-                     (APPLICATIONS.md section B.8) and is named in `{channel}'. A payload is \
+                     (applications/packages.md#the-sandboxed-application-marker) and is named in `{channel}'. A payload is \
                      staged as DATA through `payload_inputs'; the tool, compilation and \
                      execution channel refuses one."
                 ));
@@ -5839,8 +5839,8 @@ fn classify_graph_inputs_with(
     Ok(seed_inputs)
 }
 
-/// APPLICATIONS.md §B.8's containment answer for one closure: the marked paths
-/// it holds, so its provenance claim can say "apart from these".
+/// applications/packages.md#the-sandboxed-application-marker's containment answer for one closure:
+/// the marked paths it holds, so its provenance claim can say "apart from these".
 #[derive(Debug)]
 pub(crate) struct PayloadClosure {
     /// Every recipe the targets' closure reaches.
@@ -5851,8 +5851,8 @@ pub(crate) struct PayloadClosure {
     /// prebuilt is in here": `rust-toolchain` is the upstream Rust release
     /// and a member of this very closure, and the Debian build root builds
     /// most of it. Both are td's declared trust roots, which AGENTS.md's claim names as
-    /// its exception; §B.8's mark is about APPLICATION payloads and says
-    /// nothing about them.
+    /// its exception; applications/packages.md#the-sandboxed-application-marker's mark is about
+    /// APPLICATION payloads and says nothing about them.
     pub(crate) seeds: usize,
     /// The members DERIVED from a payload — excluded from the claim, sorted.
     pub(crate) foreign_members: Vec<String>,
@@ -5879,7 +5879,7 @@ pub(crate) struct PayloadClosure {
 }
 
 impl PayloadClosure {
-    /// Members §B.8's mark does not cover.
+    /// Members applications/packages.md#the-sandboxed-application-marker's mark does not cover.
     ///
     /// Deliberately NOT called `source_bootstrapped`, which review caught the
     /// wire label claiming: the two prebuilt trust roots above are inside this
@@ -6120,10 +6120,10 @@ fn application_store_closure_report(
 /// The target `payload-closure` answers for when asked about none.
 const PAYLOAD_CLOSURE_DEFAULT: &str = "system-x86-64";
 
-/// `td-recipe-eval payload-closure [TARGET...]` — print §B.8's answer for a
-/// target (default the shipped deployment), as `report` spells it. PURE: it
-/// reads the catalog and builds nothing, so it is a question anyone can ask of
-/// a checkout.
+/// `td-recipe-eval payload-closure [TARGET...]` — print
+/// applications/packages.md#the-sandboxed-application-marker's answer for a target (default the
+/// shipped deployment), as `report` spells it. PURE: it reads the catalog and builds nothing, so it
+/// is a question anyone can ask of a checkout.
 pub(crate) fn payload_closure_cli(args: &[String]) -> Result<(), String> {
     print!("{}", payload_closure_report(args)?);
     Ok(())
@@ -6142,13 +6142,14 @@ fn payload_closure_report(args: &[String]) -> Result<String, String> {
     Ok(payload_closure(&targets)?.report())
 }
 
-/// §B.8's closure query: what a target's closure CONTAINS that the
-/// provenance claim does not cover.
+/// applications/packages.md#the-sandboxed-application-marker's closure query: what a target's
+/// closure CONTAINS that the provenance claim does not cover.
 ///
 /// Containment is COMPUTED from the graph rather than declared beside it, for
 /// `is_foreign`'s reason — a declared set is a second source of truth for a
-/// trust answer, and the graph already carries the edge, since §B.8's
-/// containment edge is exactly `payload_inputs` and nothing else.
+/// trust answer, and the graph already carries the edge, since
+/// applications/packages.md#the-sandboxed-application-marker's containment edge is exactly
+/// `payload_inputs` and nothing else.
 pub(crate) fn payload_closure(targets: &[&str]) -> Result<PayloadClosure, String> {
     let nodes = recipe_closure(targets)?;
     let marked = marked_names();
@@ -6174,11 +6175,12 @@ fn payload_closure_of(
     Ok(contains_payloads(nodes, seeds.len(), &is_marked))
 }
 
-/// §B.8's containment answer, computed. DERIVING and CONTAINING are the two it
-/// keeps apart, and §B.8 needs them apart here rather than anywhere else: a
-/// recipe built FROM a payload is foreign, while one that merely stages a
-/// payload as data is not — or `root.erofs`, and with it the deployment and td,
-/// would be a foreign output, which is both absurd and the end of the query.
+/// applications/packages.md#the-sandboxed-application-marker's containment answer, computed.
+/// DERIVING and CONTAINING are the two it keeps apart, and
+/// applications/packages.md#the-sandboxed-application-marker needs them apart here rather than
+/// anywhere else: a recipe built FROM a payload is foreign, while one that merely stages a payload
+/// as data is not — or `root.erofs`, and with it the deployment and td, would be a foreign output,
+/// which is both absurd and the end of the query.
 ///
 /// A member is classified by its OWN recipe and a non-member by the injected
 /// question, which is not a shortcut but the only sound reading: the two
@@ -7784,8 +7786,9 @@ mod tests {
         assert!(classify_graph_inputs_with(&[clean()], |_| false).is_ok());
     }
 
-    /// §B.8's table at eval. The question is supplied here so both directions of
-    /// the rule stay observable independently of the one shipped foreign recipe.
+    /// applications/packages.md#the-sandboxed-application-marker's table at eval. The question is
+    /// supplied here so both directions of the rule stay observable independently of the one
+    /// shipped foreign recipe.
     #[test]
     fn a_marked_payload_is_refused_on_the_tool_channel_and_allowed_as_data() {
         let marked = |name: &str| name == "firefox";
@@ -7931,7 +7934,7 @@ mod tests {
             assert!(e.starts_with(PROVENANCE_REJECTED), "{e}");
             assert!(
                 e.contains("marked foreign payload") && e.contains(MARKED),
-                "and for the B.8 reason, not ordinary provenance: {e}"
+                "and for the marker reason, not ordinary provenance: {e}"
             );
         }
         // The DATA channel stays permitted through the whole pass.
@@ -7943,9 +7946,10 @@ mod tests {
         assert!(classify_graph_inputs_with(&[], marked).is_ok());
     }
 
-    /// A recipe carrying a MARKED pin of its own — §B.8's payload as it enters
-    /// the store. Built here so fixtures can choose their identity independently
-    /// of the reviewed production roster.
+    /// A recipe carrying a MARKED pin of its own —
+    /// applications/packages.md#the-sandboxed-application-marker's payload as it enters the store.
+    /// Built here so fixtures can choose their identity independently of the reviewed production
+    /// roster.
     fn packaged_payload(stem: &str, pin_key: &str) -> Recipe {
         Recipe::gnu(stem, "1")
             .source_input(pin_key)
@@ -7958,10 +7962,10 @@ mod tests {
             .mark_foreign()])
     }
 
-    /// §B.8's derive/contain split, which is the whole of the containment rule:
-    /// an image that STAGES a payload as data must not become a foreign output,
-    /// or `root.erofs` — and with it the deployment, and td — is one, and the
-    /// query this answers has nothing left to say.
+    /// applications/packages.md#the-sandboxed-application-marker's derive/contain split, which is
+    /// the whole of the containment rule: an image that STAGES a payload as data must not become a
+    /// foreign output, or `root.erofs` — and with it the deployment, and td — is one, and the query
+    /// this answers has nothing left to say.
     #[test]
     fn containing_a_payload_is_not_deriving_from_one() {
         let payload = packaged_payload("app", "app-archive");

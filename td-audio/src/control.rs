@@ -1,4 +1,4 @@
-//! The control personalities: `APPLICATIONS.md` §K.5's CLI.
+//! The control personalities: applications/audio.md#the-daemon-and-its-account's CLI.
 //!
 //! Each is an ordinary Pulse client of the daemon's own socket, through
 //! td-pulse's client, so it is a controller only when it runs as a

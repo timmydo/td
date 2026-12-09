@@ -11,14 +11,13 @@
 
 //! td-open — hands one `http` or `https` link, or one local file, to the
 //! browser through the desktop portal and waits for its answer
-//! (APPLICATIONS.md §W.6). A jailed application's manifest names it as
-//! `$BROWSER` and `$OPENER`: td-ui's opener runs it with a link or a
-//! `file://` URL, and td-mail's attachment opener with a path. A link goes
-//! to `OpenURI`; a file is opened here, in the application's own view, and
-//! its descriptor goes to `OpenFile`, which copies it for the browser.
-//! `--with firefox` or `--with web` asks for that browser by the request's
-//! `td.handler` option; without it the portal's default, Firefox, opens
-//! it. The portal, not this program, decides what is opened and by whom.
+//! (applications/updates.md#opening-links-and-attachments). A jailed application's manifest names
+//! it as `$BROWSER` and `$OPENER`: td-ui's opener runs it with a link or a `file://` URL, and
+//! td-mail's attachment opener with a path. A link goes to `OpenURI`; a file is opened here, in the
+//! application's own view, and its descriptor goes to `OpenFile`, which copies it for the browser.
+//! `--with firefox` or `--with web` asks for that browser by the request's `td.handler` option;
+//! without it the portal's default, Firefox, opens it. The portal, not this program, decides what
+//! is opened and by whom.
 
 // The bus address, bounded connect and SASL opening every td client shares.
 #[path = "../../td-busd/src/bus_client.rs"]
@@ -41,8 +40,9 @@ mod name;
     reason = "the shared broker codec is broader than one client"
 )]
 mod wire;
-// The shared credential-descriptor module (UNSAFE.md §12, §23): td-open
-// sends one descriptor with OpenFile and receives none.
+// The shared credential-descriptor module (UNSAFE.md, td-portal,
+// UNSAFE.md, td-open): td-open sends one descriptor with OpenFile and receives
+// none.
 #[path = "../../td-secret/src/sys.rs"]
 #[allow(
     dead_code,

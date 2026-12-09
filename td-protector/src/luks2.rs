@@ -779,7 +779,7 @@ mod tests {
         ];
         assert!(refused(&two).contains("more than 1 device-bound td token beside a td-upgrade"));
         // A protected token that is not its format refuses the header, as
-        // does a role td does not know yet (8i's).
+        // does a role td does not know yet (firmware authentication's).
         let bad = encoded(&lockout()).replacen(r#""keyslots":[]"#, r#""keyslots":["1"]"#, 1);
         assert_eq!(
             refused(&[(3, bad)]),

@@ -57,8 +57,8 @@ const FIONBIO: u32 = 0x5421;
 
 // The highest number reviewed for this policy, from Linux 7.3's syscall_64.tbl.
 // A higher one answers ENOSYS, as a kernel without it does, until a review
-// raises this (APPLICATIONS.md, "The seccomp filter"). The recipe catalog holds
-// the pinned kernel's series to the one reviewed.
+// raises this (applications/jail.md#the-seccomp-filter). The recipe catalog
+// holds the pinned kernel's series to the one reviewed.
 const HIGHEST_REVIEWED_SYSCALL: u32 = 472;
 // The hole in that table. An x86-only syscall lands here, as uprobe and
 // uretprobe did just below it, so it answers as above the ceiling does.
@@ -218,7 +218,7 @@ macro_rules! define_policy {
             ret(SECCOMP_RET_ALLOW),
         );
 
-        // The `workspace` kind's program (APPLICATIONS.md §C): the standard
+        // The `workspace` kind's program (applications/jail.md): the standard
         // program but for its socket rules. A tool may make no Unix socket,
         // so it can reach none published in a worktree, and its only Unix
         // sockets are stream pairs: what a build's or test's own processes
@@ -742,7 +742,7 @@ pub(crate) fn workspace_program() -> io::Result<Program<'static>> {
 }
 
 // What a td-owned static application's jail reaches, by number. The derivation
-// is in APPLICATIONS.md, "Per-application allowlists": the realized binaries'
+// is in applications/jail.md#per-application-allowlists: the realized binaries'
 // reachable set, without what only an option td never sets can arrive at, plus
 // the one call no instruction in them names. socket, socketpair, setsockopt,
 // ioctl and clone are not here:
@@ -902,7 +902,7 @@ fn allowlist_program(extra: &[u32]) -> io::Result<Vec<SockFilter>> {
         ret(SECCOMP_RET_ALLOW),
         ret(errno(ENOPROTOOPT)),
         // ioctl requests are unsigned 32-bit values in the kernel ABI. Why this
-        // is the one request: APPLICATIONS.md, "Per-application allowlists".
+        // is the one request: applications/jail.md#per-application-allowlists.
         jump_eq(SYS_IOCTL, 0, 4),
         load(OFFSET_ARG1_LOW),
         jump_eq(FIONBIO, 0, 1),

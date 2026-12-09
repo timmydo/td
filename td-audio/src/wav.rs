@@ -1,6 +1,6 @@
-//! RIFF/WAVE, written and read, and the oracle §K's fourth test level needs.
+//! RIFF/WAVE, written and read, and the oracle applications/audio.md's fourth test level needs.
 //!
-//! §K's headless testing ladder ends at QEMU's `-audiodev wav` backend: play a
+//! applications/audio.md's headless testing ladder ends at QEMU's `-audiodev wav` backend: play a
 //! deterministic tone, terminate so the WAV header finalises, then assert rate,
 //! duration, non-silence and correlation with the expected waveform. That last
 //! step is the interesting one — a check for "the file is not all zeroes" passes
@@ -71,7 +71,7 @@ impl Wave {
         (self.frames() as u64).saturating_mul(1000) / u64::from(self.rate)
     }
 
-    /// The largest absolute sample. Zero is silence, which §K says is a failure
+    /// The largest absolute sample. Zero is silence, which applications/audio.md says is a failure
     /// rather than a pass.
     pub fn peak(&self) -> i32 {
         self.samples
@@ -186,7 +186,7 @@ pub fn parse(bytes: &[u8]) -> io::Result<Wave> {
 
 /// Normalised cross-correlation of two signals at zero lag, in `-1.0..=1.0`.
 ///
-/// This is the §K oracle's "correlation with the expected waveform". It is
+/// This is the applications/audio.md oracle's "correlation with the expected waveform". It is
 /// scale-invariant, so a backend that applied gain still correlates at 1.0,
 /// and it collapses towards zero for noise, silence or a different frequency —
 /// which are the three ways a sound path can be broken while still producing

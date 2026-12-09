@@ -12,7 +12,7 @@ session policy, the pointer and clipboard gestures, and the readiness socket.
 This document is the normative contract for the terminal as a whole, td-ui's
 terminal modules and td-pty included, and the starting point for successive agents; the
 root `AGENTS.md` and `DEVELOPMENT.md` still govern changes and submission.
-The raw surface beneath the PTY is `UNSAFE.md` §29's; td-term itself forbids
+The raw surface beneath the PTY is `unsafe/td-pty.md`'s; td-term itself forbids
 `unsafe`.
 
 ## 1. td-term boundary and philosophy
@@ -501,7 +501,7 @@ The compositor's keymap arrives as a descriptor the client reads positionally
 at offset zero, so reading one SCM_RIGHTS duplicate cannot advance the shared
 open-file-description offset seen by a restarted or second client, and
 td-ui's bounded XKB text-v1 compiler compiles it whole before any press
-translates (`td-ui/DESIGN.md`, "Invariants"; `UNSAFE.md` §19). A keymap the
+translates (`td-ui/DESIGN.md`, "Invariants"; `unsafe/td-ui.md`). A keymap the
 compiler refuses before the child starts closes the terminal: a terminal that
 started its shell with no way to type into it would not be a terminal. After
 that, a refused map is logged and leaves the keyboard without one until a
@@ -775,8 +775,9 @@ session child is told the same absolute path. Its streams are
 reaps it; each followed link holds one such thread until its browser
 exits, at the rate a person clicks. td-term's environment in the image
 carries no `BROWSER` and the image has no `xdg-open`, so until
-APPLICATIONS.md §W.6's `OpenURI` opener lands a followed link rings the
-bell there; in a session whose environment names a browser it opens.
+`applications/updates.md#opening-links-and-attachments`'s `OpenURI`
+opener lands a followed link rings the bell there; in a session whose
+environment names a browser it opens.
 
 The child can ask for the pointer (§2). Setting tracking mode 9, 1000,
 1002 or 1003 replaces whichever was set, and resetting the one that is set
@@ -1093,8 +1094,8 @@ where the devpts default would be 0600 owned by group root.
 
 Stable Rust does not expose the required PTY operations. td-pty's raw module
 carries `ioctl(2)` pinned to exactly five device requests, each at its own
-wrapper with the request never a parameter, and `UNSAFE.md` §29 is their normative
-record:
+wrapper with the request never a parameter, and `unsafe/td-pty.md` is
+their normative record:
 
 - `TIOCSPTLCK=0x40045431`, to unlock the slave;
 - `TIOCGPTPEER=0x5441`, to obtain the slave as a new owned descriptor;
@@ -1151,40 +1152,39 @@ so td-pty's `spawn` does it for a `ChildCommand` with `leads_session`: a
 pre-exec hook in the forked child, after `std` has put the slave on
 descriptors zero to two, issues `setsid(2)` and then `TIOCSCTTY` with
 argument zero on descriptor zero -- two raw syscalls on td-pty's raw surface
-(UNSAFE.md §29), nothing that allocates or locks -- and an error from either
-fails the spawn rather than starting a shell with no job control. That
-failure is td-term's, in `start` before readiness is published, and its
-message names the session; the wrapper it replaced failed inside a child
-already started, which then exited. The claim never steals: a terminal
-another session holds is refused. This replaced
+(`unsafe/td-pty.md`), nothing that allocates or locks -- and an error
+from either fails the spawn rather than starting a shell with no job
+control. That failure is td-term's, in `start` before readiness is
+published, and its message names the session; the wrapper it replaced
+failed inside a child already started, which then exited. The claim
+never steals: a terminal another session holds is refused. This replaced
 td-term's use of td-init's `cttyhack --stdin`, which did the same from a
-second exec, because a terminal that runs on a host without td-init has no
-`/bin/cttyhack` to name. A `--command PROGRAM [ARG...]` on its own command
-line ends td-term's flags and is exec'd exactly as given and, under td's
-profile (the desktop's every child leads, §7), leads NO session: the slave
-is its stdio, and it starts in td-term's session with no controlling
-terminal. The session exists for a shell, which expects a
+second exec, because a terminal that runs on a host without td-init has
+no `/bin/cttyhack` to name. A `--command PROGRAM [ARG...]` on its own
+command line ends td-term's flags and is exec'd exactly as given and,
+under td's profile (the desktop's every child leads, §7), leads NO
+session: the slave is its stdio, and it starts in td-term's session with
+no controlling terminal. The session exists for a shell, which expects a
 controlling terminal it does not create; a program that wants one names
 `/bin/cttyhack --stdin` itself, and a td-jail terminal application must
-not, because the jail's terminal grant
-(`devices=tty`, its own increment in APPLICATIONS.md §C) acquires the
-terminal inside stage 1's detached session, and the kernel refuses
-`TIOCSCTTY` for a terminal another session already holds. The consequence
-for a child that
-never acquires the slave is stated here because a unit author would
-otherwise discover it: the slave then belongs to no session and has no
-foreground process group, so the kernel generates NO terminal signals for
-it -- no `SIGWINCH` when td-term resizes it, no `SIGINT` for `^C`, no
-`SIGHUP` when the terminal closes. Such a child must read its window size
-itself and notices the hangup only as `EIO` on the slave. A jailed terminal
+not, because the jail's terminal grant (`devices=tty`, its own increment
+in `applications/jail.md`) acquires the terminal inside stage 1's
+detached session, and the kernel refuses `TIOCSCTTY` for a terminal
+another session already holds. The consequence for a child that never
+acquires the slave is stated here because a unit author would otherwise
+discover it: the slave then belongs to no session and has no foreground
+process group, so the kernel generates NO terminal signals for it -- no
+`SIGWINCH` when td-term resizes it, no `SIGINT` for `^C`, no `SIGHUP`
+when the terminal closes. Such a child must read its window size itself
+and notices the hangup only as `EIO` on the slave. A jailed terminal
 application is unaffected, which is the case `--command` exists for; an
 unjailed program that wants those signals names the wrapper. An explicit
 program is an absolute path, refused at argument parsing before td-term
 dials the compositor; the constant shell path is checked when the child
 command is assembled. td-term has no PATH to search for it (the browser
 a followed link starts is the exception, §3), and its argv after
-`--command` is bytes rather than text, since a filename argument is whatever
-the filesystem holds.
+`--command` is bytes rather than text, since a filename argument is
+whatever the filesystem holds.
 
 The child starts in the verified account home by default: setting `HOME` does
 not move a process, so without an explicit working directory the shell would

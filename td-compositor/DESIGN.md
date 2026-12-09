@@ -19,33 +19,35 @@ Linux devtmpfs + sysfs + fbdev + evdev
 `td-seatd` is a root oneshot for one permanently configured local seat, and
 in its `watch` mode the root daemon `[seat-watch]`, which gives each evdev
 node that appears later the same assignment, and each playback node the
-audio account's (`APPLICATIONS.md` §K.5). It creates the private human
-runtime `/run/user/1000` and the compositor's `/run/td-compositor/1000`
-below root-owned parents. It selects one DRM card: the lowest-numbered
-`/dev/dri/cardN` with a connector reporting `connected`, else the
-lowest-numbered, and names it at the root-owned link `/run/td-seat-card`,
-which the compositor opens. It selects once, at boot: a display turned on later
-does not move the choice, and a card that registers later stays root's until the
-next boot. A link whose card has gone is an error rather than the framebuffer
-fallback. It validates the framebuffer, that card and the
-evdev nodes as character devices, the evdev nodes
-of input major 13, assigns them to compositor UID/GID 993 with mode 0600,
-and verifies the result. Any other card stays root's. The human cannot open
-those devices. The card is
-optional: a framebuffer with no card has no link and boots with `card=none`
-on the ready line. The kernel builds in simpledrm (td-install/ENCRYPTION.md "Keyboard
-console"), so a UEFI GOP display is itself a card, simpledrm's `card0`, and
-a machine has none only when its display has neither a UEFI GOP framebuffer
-simple-framebuffer can describe nor a td driver, or when it has no display
-at all. A card that appears after assignment is not taken as assigned: the
-compositor cannot open it until the next assignment. The render node is not
-the display, and seatd leaves it alone. It also assigns only playback PCM
-nodes to the dedicated audio account and creates `/run/td-audio`;
-`APPLICATIONS.md` §K.5 owns that boundary. There is no multi-user
-arbitration, VT switching or live seat reassignment, and no hotplug but
-evdev's. Deployment reboot discards earlier open descriptors. "Input hotplug
-(target)", under "Physical secure attention", specifies evdev hotplug and
-records the repository owner's decisions on it.
+audio account's (`applications/audio.md#the-daemon-and-its-account`). It
+creates the private human runtime `/run/user/1000` and the compositor's
+`/run/td-compositor/1000` below root-owned parents. It selects one DRM
+card: the lowest-numbered `/dev/dri/cardN` with a connector reporting
+`connected`, else the lowest-numbered, and names it at the root-owned
+link `/run/td-seat-card`, which the compositor opens. It selects once,
+at boot: a display turned on later does not move the choice, and a card
+that registers later stays root's until the next boot. A link whose card
+has gone is an error rather than the framebuffer fallback. It validates
+the framebuffer, that card and the evdev nodes as character devices, the
+evdev nodes of input major 13, assigns them to compositor UID/GID 993
+with mode 0600, and verifies the result. Any other card stays root's.
+The human cannot open those devices. The card is optional: a framebuffer
+with no card has no link and boots with `card=none` on the ready line.
+The kernel builds in simpledrm (td-install/ENCRYPTION.md "Keyboard
+console"), so a UEFI GOP display is itself a card, simpledrm's `card0`,
+and a machine has none only when its display has neither a UEFI GOP
+framebuffer simple-framebuffer can describe nor a td driver, or when it
+has no display at all. A card that appears after assignment is not taken
+as assigned: the compositor cannot open it until the next assignment.
+The render node is not the display, and seatd leaves it alone. It also
+assigns only playback PCM nodes to the dedicated audio account and
+creates `/run/td-audio`;
+`applications/audio.md#the-daemon-and-its-account` owns that boundary.
+There is no multi-user arbitration, VT switching or live seat
+reassignment, and no hotplug but evdev's. Deployment reboot discards
+earlier open descriptors. "Input hotplug (target)", under "Physical
+secure attention", specifies evdev hotplug and records the repository
+owner's decisions on it.
 
 Assignment uses safe std path ownership and permission operations, with a
 check/use window between rejecting a symlink and changing the node. The fixed
@@ -87,7 +89,7 @@ multicall executable as `td-compositor`; the package installs it as a relative
 symlink rather than storing or compiling the artifact twice. The invoked name
 selects the client protocol loop, but the artifact contains both sides and is
 not a privilege-separation boundary. Keeping the pair in one package avoids a
-second unsafe exception for the client half of wl_shm.
+separate unsafe exception for the client half of wl_shm.
 
 ## 2. Hardware profile
 
@@ -151,8 +153,9 @@ client, and the keymap no longer names them. A step is five percent and
 lands on a multiple of five, clamped to 0–100, and repeats while held;
 either step unmutes. Mute toggles on the press alone, since a repeating
 toggle would land wherever the key was let go. The compositor is an
-ordinary Pulse client of `td-audio` (APPLICATIONS.md §K.5), admitted in
-the output role the audio unit names its uid for: it reads and sets the
+ordinary Pulse client of `td-audio`
+(`applications/audio.md#the-daemon-and-its-account`), admitted in the
+output role the audio unit names its uid for: it reads and sets the
 output's level and mute and hears the output change, and reaches no
 stream. Two threads, on two td-pulse connections, keep the daemon off
 the input path. `td-audio-control` takes keys from a two-entry queue the
@@ -163,35 +166,35 @@ two-second deadline for the key, on a connection kept between keys. A
 kept connection that fails before anything was written, as one to a
 restarted daemon does, is retried once fresh inside that deadline;
 nothing else is, so a key never lands twice, and a failure goes to the
-compositor log. `td-audio-watch` holds a sink
-subscription and re-reads the output on each sink event, so a change
-made by the CLI reaches the bar; while the daemon is away it reconnects
-after one second, doubling to thirty, and starting over only once a
-connection showed a reading. Only the installed authority-paired
-compositor starts them, after giving the runtime the key queue so no
-first reading is lost; a development or headless compositor has no
-volume control and no field. A key's outcome is a notice,
-`VOLUME 45%`, `MUTED` or `NO AUDIO`, shown at once, and a console line,
-`TD-VOLUME level=45 muted=no` or `TD-VOLUME unavailable`, written as
-one write beginning a line of its own. The physical-input boot waits on
-those lines: it presses volume-down four times, each after the last was
-applied, before Firefox's tone, and requires the recorded tone at 80%,
-the cube of which is the amplitude td-audio plays. The audit boot that
-repeats that input later on the same volume steps down from the 80%
-td-audio kept, so its lines read 75% to 60%.
+compositor log. `td-audio-watch` holds a sink subscription and re-reads
+the output on each sink event, so a change made by the CLI reaches the
+bar; while the daemon is away it reconnects after one second, doubling
+to thirty, and starting over only once a connection showed a reading.
+Only the installed authority-paired compositor starts them, after giving
+the runtime the key queue so no first reading is lost; a development or
+headless compositor has no volume control and no field. A key's outcome
+is a notice, `VOLUME 45%`, `MUTED` or `NO AUDIO`, shown at once, and a
+console line, `TD-VOLUME level=45 muted=no` or `TD-VOLUME unavailable`,
+written as one write beginning a line of its own. The physical-input
+boot waits on those lines: it presses volume-down four times, each after
+the last was applied, before Firefox's tone, and requires the recorded
+tone at 80%, the cube of which is the amplitude td-audio plays. The
+audit boot that repeats that input later on the same volume steps down
+from the 80% td-audio kept, so its lines read 75% to 60%.
 
-The mic-mute key toggles td-audio's microphone mute (APPLICATIONS.md
-§K.4, "The microphone mute") on the press alone, through the same queue
-and connection: it reads the one source the output role is shown, sets
-its opposite and reads it back, touching no sink, and a daemon showing
-no source is `NO AUDIO`. Its notice is `MIC MUTED` or `MIC ON` and its
-console line `TD-MIC muted=yes`; a mic-mute key that fails is any audio
-key's failure, `NO AUDIO` and `TD-VOLUME unavailable`, which no oracle
-presses it for. The bar's field keeps showing the output, since only an
-output reading sets it. Like the other audio keys it works while locked,
-so the locked machine's microphone can be unmuted by anyone at it: v1
-records nothing, and capture, when it comes, must decide whether a
-locked screen admits only muting.
+The mic-mute key toggles td-audio's microphone mute
+(`applications/audio.md#reaching-the-hardware`, "The microphone mute")
+on the press alone, through the same queue and connection: it reads the
+one source the output role is shown, sets its opposite and reads it
+back, touching no sink, and a daemon showing no source is `NO AUDIO`.
+Its notice is `MIC MUTED` or `MIC ON` and its console line `TD-MIC
+muted=yes`; a mic-mute key that fails is any audio key's failure, `NO
+AUDIO` and `TD-VOLUME unavailable`, which no oracle presses it for. The
+bar's field keeps showing the output, since only an output reading sets
+it. Like the other audio keys it works while locked, so the locked
+machine's microphone can be unmuted by anyone at it: v1 records nothing,
+and capture, when it comes, must decide whether a locked screen admits
+only muting.
 
 A status bar owns the top 24 rows. It is BUILT IN rather than a client,
 because a client would need a way to be placed and to reserve space —
@@ -1050,9 +1053,10 @@ Scanout sits behind `output.rs`'s `OutputBackend`, implemented by fbdev's
 `supported_formats`, `begin_frame(damage)`, `present`, `frame_presented` and
 `recover_stalled_frame`, with two provided methods:
 `dimensions`, a view of `output()`, and `paint`, which renders a scene into
-the target and submits it. That split is `APPLICATIONS.md` §M's third row, and
-it exists so the fbdev assumptions the renderer had absorbed become one
-backend's answers rather than the shape of the code.
+the target and submits it. That split is
+`applications/hardware-rendering.md`'s output-backend row, and it exists
+so the fbdev assumptions the renderer had absorbed become one backend's
+answers rather than the shape of the code.
 
 **`paint` is defined as SUBMIT, and that is the load-bearing part.** It
 returns a `Submission`: `Presented` means the pixels are on glass, `Queued`
@@ -1139,8 +1143,8 @@ reasons the poll was wrong are the constraints the delivery path meets:
     keyboard delivery at once, whatever the paint does. fbdev's cutoff
     likewise precedes the scanout that shows the change.
 
-Naming those is what §M asks for. Guessing at the response is what it calls
-painting into the corner.
+Naming those is what `applications/hardware-rendering.md` asks for.
+Guessing at the response is what it calls painting into the corner.
 
 `supported_formats` answers in `Fourcc`, a NEWTYPE and not an alias for
 `u32`. That matters because `wl_shm`'s two enumerants are `u32` as well, and
@@ -1148,16 +1152,17 @@ an alias would let the compiler accept one wherever the other belongs — the
 exact mix-up the separate namespace exists to prevent. Those two say what a
 client may hand td to copy; a fourcc says what hardware may scan out. fbdev
 advertises `XR24` alone, since `open` refuses anything but 32 bits per pixel.
-§M's rule that nothing here may be advertised to a CLIENT until a linear CPU
-composition fallback exists is untouched: what a backend can put on glass and
-what td will accept from a client are separate questions, and this answers
-only the first.
+`applications/hardware-rendering.md`'s rule that nothing here may be
+advertised to a CLIENT until a linear CPU composition fallback exists is
+untouched: what a backend can put on glass and what td will accept from
+a client are separate questions, and this answers only the first.
 
-**The output is named** — §M's sixth row. `Output` carries an `OutputId`, the
-scanout `dimensions`, an `OutputScale` and an `OutputTransform`, and a backend
-answers it from `output()` rather than inheriting a default: a backend that
-reported `Normal` at scale 1 by default would be claiming something about its
-connector that it never checked.
+**The output is named** — `applications/hardware-rendering.md`'s
+output-identity row. `Output` carries an `OutputId`, the scanout
+`dimensions`, an `OutputScale` and an `OutputTransform`, and a backend
+answers it from `output()` rather than inheriting a default: a backend
+that reported `Normal` at scale 1 by default would be claiming something
+about its connector that it never checked.
 
 Two sizes now exist and they are different questions. `dimensions` is what the
 backend scans out and what a frame is allocated at. `logical_dimensions` is
@@ -1465,19 +1470,19 @@ and return a live toplevel to the tiling tree without erasing a later local or
 ordinary xdg-foreign parent. Screenshots, notifications, and inhibitors remain
 outside this manager version.
 
-The E2 application-compatibility experiment on 2026-08-25 fixes the priority
+An application-compatibility measurement on 2026-08-25 fixes the priority
 of the next globals without changing that current-state list. GTK 4.22.1's
 `gtk4-demo`, run against Weston through a registry-listener filter, completed
 its XDG configure and attached a shm buffer with `wl_subcompositor` hidden. It
 refused the display before creating a surface when
 `wl_data_device_manager` alone was hidden. The data-device manager was
 therefore a first-window blocker for that GTK, while the subcompositor was a
-usability requirement rather than a first-toplevel requirement. Both have
-since landed in td's ten-global registry. The stronger current claim is the
-system-image Firefox proof recorded in `APPLICATIONS.md`; this experiment
-remains the compatibility evidence that set their order.
+usability requirement rather than a first-toplevel requirement. Both are in
+td's ten-global registry. The stronger current claim is the system-image
+Firefox proof recorded in `APPLICATIONS.md`; this measurement remains the
+compatibility evidence that set their order.
 
-The same experiment closes the no-GPU presentation question. GTK 4.22.1's
+The same measurement closes the no-GPU presentation question. GTK 4.22.1's
 forced Cairo configuration attached shm with and without the subcompositor.
 More importantly, a Wayland-EGL smoke client compiled by exact Freedesktop SDK
 25.08 and executed against the exact pinned Freedesktop Platform 25.08
@@ -1485,8 +1490,8 @@ reported llvmpipe and created, attached, and committed a `wl_shm` buffer when
 the reference compositor advertised neither dmabuf nor `wl_drm`. Exact pinned
 Firefox 154.0 also acknowledged its XDG configure and attached two shm buffers
 on that no-dmabuf display. These are development-host compatibility results,
-not tests of td's wire implementation; `APPLICATIONS.md` §F records the exact
-commits, limitations, and runtime-major repeat rule.
+not tests of td's wire implementation; `applications/wayland-gap.md`
+records the exact commits, limitations, and runtime-major repeat rule.
 
 **Decorations are the compositor's.** td answers every
 `zxdg_toplevel_decoration_v1` with `server_side` and never `client_side`: a
@@ -1943,8 +1948,8 @@ premultiplied-alpha rule.
 What that copy becomes is a BUFFER rather than a pixel array. `buffer.rs`
 holds a `SurfaceBuffer` whose one variant today is `ShmSnapshot` — the copied
 bytes, their geometry, and the format the client declared — and the
-hardware-rendering landing `APPLICATIONS.md` §M plans adds `Dmabuf { planes,
-fourcc, modifier, fences }` beside it.
+hardware-rendering landing `applications/hardware-rendering.md` plans
+adds `Dmabuf { planes, fourcc, modifier, fences }` beside it.
 
 What the enum buys while it has one variant, stated exactly, because the
 loose version of this claim is worth more than it is true. Every accessor
@@ -1963,15 +1968,16 @@ fields. Linear CPU bytes, which a dmabuf has only through a mapping, return an
 `Option`, and four production readers ask. None takes the empty path today,
 because the one variant always has bytes; what the split records is which of
 them WOULD once a second variant lands. Three would. `draw_surface` draws
-nothing, which is what §M's refusal to advertise dmabuf before a CPU
-composition fallback exists means in code. The application content scan says
-nothing AND drops any count it stored for the buffer that was replaced, since
-a retained count would be read as current. `drawn_cursor_image` reports no
-cursor, because published evidence must describe what was drawn. The fourth,
-`surface_rgb_at`, would still not be reached even then: its only caller is
-the diagnostic sampling below the content scan's own check, so a buffer that
-got that far is already known readable. Its own `?` is defensive against a
-caller that does not exist yet.
+nothing, which is what `applications/hardware-rendering.md`'s refusal to
+advertise dmabuf before a CPU composition fallback exists means in code.
+The application content scan says nothing AND drops any count it stored
+for the buffer that was replaced, since a retained count would be read
+as current. `drawn_cursor_image` reports no cursor, because published
+evidence must describe what was drawn. The fourth, `surface_rgb_at`,
+would still not be reached even then: its only caller is the diagnostic
+sampling below the content scan's own check, so a buffer that got that
+far is already known readable. Its own `?` is defensive against a caller
+that does not exist yet.
 
 Opacity is the second question. `pixel_is_opaque` answers per kind instead of
 each caller comparing a raw format number against a `wl_shm` enumerant, which
@@ -2018,13 +2024,14 @@ client sizing its own buffer all count one resource with no kind.
 number that meant "bytes" is the thing being replaced, not a caller to
 preserve.
 
-A charge carries TWO quantities per kind, which is `APPLICATIONS.md` §M's
-fourth row read literally — per buffer type and per outstanding lifetime.
-`host_bytes` is how much of td's own address space is held; `held` is how
-many buffers are held. The second is not derivable from the first, and it is
-what a lease-based release will be counted in when §M's second row lands: a
-thousand one-pixel cursors and one window can weigh the same and are not the
-same problem.
+A charge carries TWO quantities per kind, which is
+`applications/hardware-rendering.md`'s fourth row read literally — per
+buffer type and per outstanding lifetime. `host_bytes` is how much of
+td's own address space is held; `held` is how many buffers are held. The
+second is not derivable from the first, and it is what a lease-based
+release will be counted in when `applications/hardware-rendering.md`'s
+leases row lands: a thousand one-pixel cursors and one window can weigh
+the same and are not the same problem.
 
 Ceilings do not compare a total. Each names its limit PER KIND, as a
 `BufferCeiling` struct literal, and `BufferCharge::fits` destructures both
@@ -2063,10 +2070,11 @@ track its live surfaces and `MAX_OBJECTS` already bounds those. A cap loose
 enough to change no behaviour today could never be driven red by a test, and
 one tight enough to fire would be new policy refusing clients that work now —
 which an accounting change must not smuggle in. The quantity that needs its
-own bound is an outstanding LEASE, and §M's second row is where it arrives.
-What keeps that from being forgotten is the same `..`-free pattern: a kind
-with a lifetime cost adds a field `fits` must mention, so discarding it is a
-written decision rather than a default.
+own bound is an outstanding LEASE, and
+`applications/hardware-rendering.md`'s leases row is where it arrives.
+What keeps that from being forgotten is the same `..`-free pattern: a
+kind with a lifetime cost adds a field `fits` must mention, so
+discarding it is a written decision rather than a default.
 
 **One place decides that a buffer's lifetime is over.** `give_back_buffer`
 sends `wl_buffer.release`, and eight call sites that each carried their own
@@ -2126,17 +2134,18 @@ worth closing while the release path was being made one thing, because after
 dmabuf a dropped buffer stops being a protocol discourtesy and becomes
 retained GPU memory.
 
-This is NOT §M's second row. Leases and completion have not landed, and td
-still gives a client's buffer back the moment it stops needing the bytes. The
-eight callers are four ways of reaching that moment: it copied them, so the
-pixels are td's; it looked and declined to keep them, which is an oversized
-cursor refused or a popup taken down because its parent has gone; a newer
-commit replaced a cached one before it applied; or the surface or subsurface
+This is NOT `applications/hardware-rendering.md`'s leases row. Leases
+and completion have not landed, and td still gives a client's buffer
+back the moment it stops needing the bytes. The eight callers are four
+ways of reaching that moment: it copied them, so the pixels are td's; it
+looked and declined to keep them, which is an oversized cursor refused
+or a popup taken down because its parent has gone; a newer commit
+replaced a cached one before it applied; or the surface or subsurface
 went away, which is every caller of `release_cached_commit` — the
 `wl_subsurface.destroy` and `destroy_surface` paths, and the unreachable
-missing-surface arm this commit added. The cursor site is both of
-the first two — `copy_buffer` sits inside the size check and the release sits
-outside it — which is why counting sites per case gets it wrong.
+missing-surface arm this commit added. The cursor site is both of the
+first two — `copy_buffer` sits inside the size check and the release
+sits outside it — which is why counting sites per case gets it wrong.
 
 "Released at commit" was therefore never quite the rule: a teardown releases a
 cached buffer too, which the subsurface section above already stated. What
@@ -2908,118 +2917,126 @@ already-running client. In authority mode its entries are table-driven
 (td-software/DESIGN.md §5): fixed entries first, a terminal entry that starts a
 `td-term`, Software, the desktop programs and an explicit close entry, and
 after them each application of the image's launcher table,
-`/etc/td-launcher.tsv` (APPLICATIONS.md §A.0), that root's installed set says
-is installed, sorted by display name and labelled with it uppercased, its
-search text the display name, the row's terms and the registry name. The
-desktop programs are system tools the image ships beside the terminal:
-Software, Task Manager, Sound, Text Editor, Photos, Code Review, Disk
-Usage and Coding Agent issue fixed private requests 22, 07, 30, 08, 09, 0a,
-0b and 0c, and
-run with the human credentials described in td-authd/DESIGN.md (the task
-manager with its system PID view). No request carries a path; Code Review's
-fixed `--choose-repo`, added by the authority, has td-review ask which
+`/etc/td-launcher.tsv` (`applications/architecture.md#the-launcher`),
+that root's installed set says is installed, sorted by display name and
+labelled with it uppercased, its search text the display name, the row's
+terms and the registry name. The desktop programs are system tools the
+image ships beside the terminal: Software, Task Manager, Sound, Text
+Editor, Photos, Code Review, Disk Usage and Coding Agent issue fixed
+private requests 22, 07, 30, 08, 09, 0a, 0b and 0c, and run with the
+human credentials described in td-authd/DESIGN.md (the task manager with
+its system PID view). No request carries a path; Code Review's fixed
+`--choose-repo`, added by the authority, has td-review ask which
 repository, for the reason td-authd/DESIGN.md gives. Password Notebook,
 last of them, issues the secret session's request 28 instead, and root
 starts td-pass and its vault service itself (td-pass/DESIGN.md, "Trusted
-td backend"); its `a8 01`, that root could not open one, is reported only
-on standard error, as a refused desktop program is, and root's log says
-why. A press the authority worker takes in the turn a session lock
+td backend"); its `a8 01`, that root could not open one, is reported
+only on standard error, as a refused desktop program is, and root's log
+says why. A press the authority worker takes in the turn a session lock
 revoked the notebook is dropped, so no window opens behind the lock.
 With the notebook already open the entry starts nothing and raises no
-window. The card has no update
-entry: an application updates only from td-software (td-software/DESIGN.md
-§7), and `--update-application` and private request `0e` are retired with the
-row. A filter that matches no other entry but
-an application root says is not installed shows one row, `INSTALL` and its
-uppercase display name, the first such by display name, its search text the
-application's with `install`, which asks root for td-software opened at that
-application (`22` and its registry name). The compositor reports a
-refused Install request only on its standard error. Direct development mode
-shows a terminal entry, an input-monitor entry that starts `td-ui-demo`, and close; it
-hides the table and the desktop programs and refuses their requests, and
-there the programs run directly on the user's Wayland session. The terminal is
-FIRST, so it is what an unfiltered Enter opens. The card shows a window of at
-most eleven rows, which a full card holds and
-`the_window_fits_and_every_entry_is_reachable` states, over every match: the
-window follows the selection, so the keyboard reaches every entry, as the
-filter does; the same test holds a table of 256 applications reachable by
-selection, by a press where its row is shown, and by its name. Each entry
-owns a label, lowercase search terms, and a typed launch request; a table
-application's request names its position in the card's order, which the
-runtime turns back into its registry name. The pure launcher model stores a
-bounded 64-byte ASCII filter, requires every whitespace-separated term to
-occur in an entry's search text, and resets selection to the first match
-after an edit. An empty result is explicit and Enter leaves it open;
-Backspace can recover it. Opening clears the previous filter. The pointer
-reaches the same model: while the overlay is up the adapter withholds every
-press from the runtime's report, as it always has, and asks the runtime what a
-LEFT one meant on the card; other buttons ask nothing. The press is the
-device's own transition in that report, never the seat's, since a withheld
-press never reaches the forwarded set and another device's release could
-otherwise read as one. A press in a row's highlight area is `Choose(row)`, a
-position in the window of the FILTERED list that selects and activates it
-exactly as Enter would; a press off the card is Close; the title, the filter
-line and the air between rows ask nothing. The paint and the hit test share
-one card and row geometry and one window, so a click lands on the row it was
-drawn over. A row is on the card only when its whole label fits, so on a
-short output a row the card cut off is not drawn and the pointer cannot choose
-it, even where a sliver of its highlight area would remain; the window moves
-so the selection is always a row that is drawn. While the overlay is open,
-all non-modifier keys are consumed by the compositor, and modified keys that
-are not launcher commands do not become text. Activation with a match closes
-the overlay before native process creation or application surface
+window. The card has no update entry: an application updates only from
+td-software (td-software/DESIGN.md §7), and `--update-application` and
+private request `0e` are retired with the row. A filter that matches no
+other entry but an application root says is not installed shows one row,
+`INSTALL` and its uppercase display name, the first such by display
+name, its search text the application's with `install`, which asks root
+for td-software opened at that application (`22` and its registry name).
+The compositor reports a refused Install request only on its standard
+error. Direct development mode shows a terminal entry, an input-monitor
+entry that starts `td-ui-demo`, and close; it hides the table and the
+desktop programs and refuses their requests, and there the programs run
+directly on the user's Wayland session. The terminal is FIRST, so it is
+what an unfiltered Enter opens. The card shows a window of at most
+eleven rows, which a full card holds and
+`the_window_fits_and_every_entry_is_reachable` states, over every match:
+the window follows the selection, so the keyboard reaches every entry,
+as the filter does; the same test holds a table of 256 applications
+reachable by selection, by a press where its row is shown, and by its
+name. Each entry owns a label, lowercase search terms, and a typed
+launch request; a table application's request names its position in the
+card's order, which the runtime turns back into its registry name. The
+pure launcher model stores a bounded 64-byte ASCII filter, requires
+every whitespace-separated term to occur in an entry's search text, and
+resets selection to the first match after an edit. An empty result is
+explicit and Enter leaves it open; Backspace can recover it. Opening
+clears the previous filter. The pointer reaches the same model: while
+the overlay is up the adapter withholds every press from the runtime's
+report, as it always has, and asks the runtime what a LEFT one meant on
+the card; other buttons ask nothing. The press is the device's own
+transition in that report, never the seat's, since a withheld press
+never reaches the forwarded set and another device's release could
+otherwise read as one. A press in a row's highlight area is
+`Choose(row)`, a position in the window of the FILTERED list that
+selects and activates it exactly as Enter would; a press off the card is
+Close; the title, the filter line and the air between rows ask nothing.
+The paint and the hit test share one card and row geometry and one
+window, so a click lands on the row it was drawn over. A row is on the
+card only when its whole label fits, so on a short output a row the card
+cut off is not drawn and the pointer cannot choose it, even where a
+sliver of its highlight area would remain; the window moves so the
+selection is always a row that is drawn. While the overlay is open, all
+non-modifier keys are consumed by the compositor, and modified keys that
+are not launcher commands do not become text. Activation with a match
+closes the overlay before native process creation or application surface
 activation; activation with no matches keeps both the overlay and input
-capture active. The input adapter updates its capture state from the model's
-post-action visibility instead of guessing which action opened or closed it.
-It never enables capture before a successful open. An overlay action is
-transactional with its framebuffer paint: a failed paint restores the complete
-prior launcher model, so another input device cannot observe model state with
-stale capture. In direct mode the compositor requires an explicit absolute
-`--terminal-client` and an absolute `--launcher-client` for `td-ui-demo`; the
-authority's card takes no client and reads the launcher table instead. The
-table is the builder's and immutable, read once at startup in the builder's
-bounds (1 MiB, 256 rows of four fields, display names of at most 128 bytes, at
-most 32 terms of 64 bytes, app ids of 1 to 128 ASCII letters, digits, `.`,
-`_` and `-`, no name or app id twice); a missing or malformed table ends the
-start, as a malformed bus application policy does, and a row whose name is
-outside the registry grammar every request names applications in is left off
-the card, since no request could start it. Root's installed set
-(td-authd/DESIGN.md, request `23`) is asked when the authority connects, each
-time the card opens, when an application operation has started and when a
-control `launch` is refused or finds no settled answer, and again each second
-while root says a row may change or could not read its registry;
-the sampler's one-second tick brings a new answer to the card. Before the
-first answer no table application is shown; a live boot's answer shows none
-and offers no Install row.
-An answer naming anything outside the table ends the generation. The
-supervised service owns the application instance, started on request or under
-the oracle's token (APPLICATIONS.md §W.9): an application's entry activates a
-mapped toplevel whose own app id is its table row's, switching workspaces and
-leaving an unrelated fullscreen view if necessary. Any client may claim an app
-id, so this is a window to raise, not a proof of who drew it. It never starts
-another process: with no mapped surface it asks the authority (request `0d`
-and the name) to have root start the application's supervised unit, which
-td-svc answers as already running if it is, and reports a refusal. The bar
-shows that launch until a window with its app id maps or the start fails (the
+capture active. The input adapter updates its capture state from the
+model's post-action visibility instead of guessing which action opened
+or closed it. It never enables capture before a successful open. An
+overlay action is transactional with its framebuffer paint: a failed
+paint restores the complete prior launcher model, so another input
+device cannot observe model state with stale capture. In direct mode the
+compositor requires an explicit absolute `--terminal-client` and an
+absolute `--launcher-client` for `td-ui-demo`; the authority's card
+takes no client and reads the launcher table instead. The table is the
+builder's and immutable, read once at startup in the builder's bounds (1
+MiB, 256 rows of four fields, display names of at most 128 bytes, at
+most 32 terms of 64 bytes, app ids of 1 to 128 ASCII letters, digits,
+`.`, `_` and `-`, no name or app id twice); a missing or malformed table
+ends the start, as a malformed bus application policy does, and a row
+whose name is outside the registry grammar every request names
+applications in is left off the card, since no request could start it.
+Root's installed set (td-authd/DESIGN.md, request `23`) is asked when
+the authority connects, each time the card opens, when an application
+operation has started and when a control `launch` is refused or finds no
+settled answer, and again each second while root says a row may change
+or could not read its registry; the sampler's one-second tick brings a
+new answer to the card. Before the first answer no table application is
+shown; a live boot's answer shows none and offers no Install row. An
+answer naming anything outside the table ends the generation. The
+supervised service owns the application instance, started on request or
+under the oracle's token
+(`applications/updates.md#flathub-applications`): an application's entry
+activates a mapped toplevel whose own app id is its table row's,
+switching workspaces and leaving an unrelated fullscreen view if
+necessary. Any client may claim an app id, so this is a window to raise,
+not a proof of who drew it. It never starts another process: with no
+mapped surface it asks the authority (request `0d` and the name) to have
+root start the application's supervised unit, which td-svc answers as
+already running if it is, and reports a refusal. The bar shows that
+launch until a window with its app id maps or the start fails (the
 strip's LAUNCH cell above), and the card asks once per launch of an
-application; a launch of another application takes the cell. The image has no
-`/bin/<application>` route (APPLICATIONS.md §A.0), though no single-instance
+application; a launch of another application takes the cell. The image
+has no `/bin/<application>` route
+(`applications/architecture.md#the-launcher`), though no single-instance
 lock has landed. Direct `td-ui-demo` and `td-term` requests select their
-program and take the same two run flags. The compositor derives a
-unique readiness-socket name beside the socket and passes both paths as literal
-argv values without a shell. It reaps exited native children before each launch
-and retains at most 16 live launched clients. A native launch or reap failure
-is reported without terminating the evdev reader. Application activation is a
-scene mutation, so its paint or focus failure propagates like any other
-input-driven scene failure. Reaping also removes a dead child's private
-readiness socket and reports any path that cannot be safely removed. Opening
-the modal overlay immediately withdraws ungrabbed pointer focus; closing it
-immediately restores focus under the stationary cursor. An existing implicit
-grab remains routed through the overlay until release, but unmapping its
+program and take the same two run flags. The compositor derives a unique
+readiness-socket name beside the socket and passes both paths as literal
+argv values without a shell. It reaps exited native children before each
+launch and retains at most 16 live launched clients. A native launch or
+reap failure is reported without terminating the evdev reader.
+Application activation is a scene mutation, so its paint or focus
+failure propagates like any other input-driven scene failure. Reaping
+also removes a dead child's private readiness socket and reports any
+path that cannot be safely removed. Opening the modal overlay
+immediately withdraws ungrabbed pointer focus; closing it immediately
+restores focus under the stationary cursor. An existing implicit grab
+remains routed through the overlay until release, but unmapping its
 surface clears the grab and sends leave before object deletion. If the
-compositor exits while a launched child is still live, its readiness socket may
-remain until logout clears the runtime-directory tmpfs. Names carry the
-compositor pid, so that residual path cannot block a later compositor.
+compositor exits while a launched child is still live, its readiness
+socket may remain until logout clears the runtime-directory tmpfs. Names
+carry the compositor pid, so that residual path cannot block a later
+compositor.
 
 The application-window observer is an oracle's readiness check, apart from the
 card: it is optional in either mode, and configured by the paired
@@ -4465,8 +4482,9 @@ class real. Five MODESET — `SET_MASTER`, `MODE_GETCRTC`, `MODE_SETCRTC`,
 `MODE_ADDFB2` and `MODE_RMFB` — and with `DROP_MASTER` that is the whole
 surface, plus `MODE_PAGE_FLIP` — the fourteenth — which exchanges the
 framebuffer a CRTC is scanning out for another and reports when. The
-confinement test names `MODE_SETPLANE` and `MODE_ATOMIC` as absent so that §M's
-remaining rows add them by amendment.
+confinement test names `MODE_SETPLANE` and `MODE_ATOMIC` as absent so
+that `applications/hardware-rendering.md`'s remaining rows add them by
+amendment.
 
 A page flip is the completion path this document recorded as missing, and it
 needed no invented correlation: `DRM_IOCTL_MODE_PAGE_FLIP` carries a `u64`
@@ -4602,9 +4620,9 @@ visible. Once the backend's framebuffer is on the primary plane, fbcon's
 damage lands in a buffer nothing scans out (`drm_damage_helper.c:168`). That
 loss is accepted: the serial `ttyS0` greeter remains the recovery console, and
 when the compositor exits the kernel's `drm_lastclose` restores fbcon. The
-selector's disk-recovery prompt, increment 7's on the VT
-(td-install/ENCRYPTION.md "Keyboard console"), runs before any
-compositor exists, so this loss never reaches it.
+selector's disk-recovery prompt on the VT
+(`td-install/encryption/keyboard-console.md`) runs before any compositor
+exists, so this loss never reaches it.
 
 The backend unwinds in one order, for a narrower reason than it first appears.
 `SETCRTC` is the only teardown step the kernel flags `DRM_MASTER`
@@ -4642,7 +4660,7 @@ because either alone permits the bad order.
 The kernel does not require this order. A GEM mapping holds its own reference
 to the object, so closing the handle first leaves the mapping valid; the order
 is kept as hygiene — release in the reverse of acquisition — and not as a
-correctness constraint. `UNSAFE.md` §6 carries the citation.
+correctness constraint. `unsafe/td-compositor.md` carries the citation.
 
 `DROP_MASTER` is on the roster because opening a primary node
 GRANTS mastership: `drm_master_open` makes the first opener master when
@@ -4754,7 +4772,7 @@ only through `&mut self`, so moving the owner moves the only way in.
 Confinement tests pin these bodies, the `Send`, the mapping construction and
 length, and the backend `ScanoutBuffer`'s unmap-before-handle-release
 order.
-`UNSAFE.md` §6 records the complete mapping contract.
+`unsafe/td-compositor.md` records the complete mapping contract.
 
 ## 5. Boot and recovery
 
@@ -5984,16 +6002,16 @@ of `--terminal-client PATH`. Exactly one is required. Authority mode's card is
 the launcher table's; an application's entry activates its existing Wayland
 surface and never invokes a program. When it finds no surface it asks the
 authority, with request `0d` and the application's name, to have root start
-the application's supervised unit, named after it (APPLICATIONS.md §W.9),
-answered at once and leaving no handle; the compositor never sends the retired
-`0e`. The
-card's Install row asks with `22` and the name for td-software opened at that
-application, and `23` for root's installed set. While the bar shows a launch
-from the card, the worker asks `0f` with the name the launch started for the
-unit's state on each turn of its loop, at most every 250 ms, and root starts
-at most one status read a second whatever the rate. The image selects this
-client through the paired service at UID 993. The direct launcher remains
-available for host development.
+the application's supervised unit, named after it
+(`applications/updates.md#flathub-applications`), answered at once and
+leaving no handle; the compositor never sends the retired `0e`. The
+card's Install row asks with `22` and the name for td-software opened at
+that application, and `23` for root's installed set. While the bar shows
+a launch from the card, the worker asks `0f` with the name the launch
+started for the unit's state on each turn of its loop, at most every 250
+ms, and root starts at most one status read a second whatever the rate.
+The image selects this client through the paired service at UID 993. The
+direct launcher remains available for host development.
 
 The authority card also offers `td-term (sandbox)`, searchable by sandbox,
 private home or terminal. Selecting it opens a filterable card of sandbox
@@ -6048,15 +6066,16 @@ within five seconds. The worker polls an active secret operation at most
 250 ms apart, including during terminal traffic.
 
 The client compiles the exact td-authd channel/sys sources under its private
-authority module. Their fixed syscall/descriptor contract is UNSAFE.md §16;
-surface 6 explicitly includes those two shared function-scoped allowances.
-Safe client code owns the queue and handle policy; the existing Wayland/PTY
-transport receives no authority descriptors. Host and target-producer tests
-exercise wire refusal, bounded lifecycle and a sender moved to a worker after
-the greeting. Linux attaches `task_tgid(current)` credentials, so moving the
-channel to another thread retains the pinned process; a forked child remains
-a different sender and is refused. This is tested, not inferred from numeric
-PID equality.
+authority module. Their fixed syscall/descriptor contract is
+`unsafe/td-authd.md`; `unsafe/td-compositor.md` explicitly includes those two shared
+function-scoped allowances. Safe client code owns the queue and handle
+policy; the existing Wayland/PTY transport receives no authority
+descriptors. Host and target-producer tests exercise wire refusal,
+bounded lifecycle and a sender moved to a worker after the greeting.
+Linux attaches `task_tgid(current)` credentials, so moving the channel
+to another thread retains the pinned process; a forked child remains a
+different sender and is refused. This is tested, not inferred from
+numeric PID equality.
 
 The launcher table is consumed by Runtime::set_launcher_table for the scene
 card. LiveInputTarget handles a table application's activation before calling
@@ -6333,10 +6352,9 @@ recovery token and explicit unrecoverability ("The credential store
 screen" above); W selects the ready credential write queued through
 `td-secret set`; I selects a queued system
 installation, K opens the key-management screen ("Login-key
-operations" below), and L locks the session ("Session lock and
-login-key entry" below, item 5); ENCRYPTION.md increment 8e adds S, the
-storage screen ("Storage operations" below), which is
-implemented. Only one operation is selected per successfully
+operations" below), L locks the session ("Session lock and login-key
+entry" below, item 5), and S opens the storage screen ("Storage
+operations" below). Only one operation is selected per successfully
 opened and closed attention lifetime. Held keys, repeats and a second
 device pressing an already-held logical key cannot select an operation; a key held only by
 a security key's own keyboard does not count as held (below). Ordinary
@@ -6460,11 +6478,13 @@ root reaps its
 child before clearing the runtime release. Runtime locks never span channel
 I/O. Root retains its independent deadlines and exact step checks.
 
-APPLICATIONS.md §W.4 requires a token assertion bound to each secret
-request. The trusted keyboard selects the operation. A Firefox instance
-with direct access to the same key can independently solicit a touch.
-Ordinary elevation and hardware PIN policy retain their separate contracts
-in §L.1 and td-install/ENCRYPTION.md.
+`applications/updates.md#the-credential-manager` requires a token
+assertion bound to each secret request. The trusted keyboard selects the
+operation. A Firefox instance with direct access to the same key can
+independently solicit a touch. Ordinary elevation and hardware PIN
+policy retain their separate contracts in
+`applications/privilege-separation.md#elevation` and
+td-install/ENCRYPTION.md.
 
 Trusted evdev clients explicitly select `CLOCK_MONOTONIC` before reading.
 After cancellation has drained known held input, the runtime repaints the
@@ -6574,8 +6594,9 @@ transport"). Of the compositor's nodes, only `/dev/input/event*` are
 assigned late. Framebuffer, card, backlight and VM-port assignment stay
 boot snapshots. Playback nodes are
 assigned late to the audio account by the same watcher with the same
-rules ("Playback nodes" below; `APPLICATIONS.md` §K.5), and no node
-moves between accounts: section 1's absent live seat reassignment stays
+rules ("Playback nodes" below;
+`applications/audio.md#the-daemon-and-its-account`), and no node moves
+between accounts: section 1's absent live seat reassignment stays
 absent.
 
 **Root: `td-seatd watch`.** A new root daemon unit, `[seat-watch]`
@@ -6638,16 +6659,17 @@ prunes nothing, so while it stays cut a reused inode can go unreported.
 Each card's control node, `controlC<card>`, is a class of its own beside
 the playback nodes, with its own reported sets and listing state and a
 cap of ALSA's 32 cards: the audio account sets its card's output stage
-through it (`APPLICATIONS.md` §K.4, "The card's mixer"), so it is
-assigned at boot, at each audio start and by the watcher alike.
-Capture, timer and sequencer nodes are never touched. A missing
-`/dev/snd` is a complete, empty listing, not a failure: devtmpfs creates
-it with the first sound card and removes it with the last. The check/use
-window argument above holds for root-owned `/dev/snd` unchanged.
+through it (`applications/audio.md#reaching-the-hardware`, "The card's
+mixer"), so it is assigned at boot, at each audio start and by the
+watcher alike. Capture, timer and sequencer nodes are never touched. A
+missing `/dev/snd` is a complete, empty listing, not a failure: devtmpfs
+creates it with the first sound card and removes it with the last. The
+check/use window argument above holds for root-owned `/dev/snd`
+unchanged.
 
 Polling is chosen over the alternatives, as td-disks' media watcher
 chose it. A `NETLINK_KOBJECT_UEVENT` listener (td-profiler's
-`UeventSocket`, `UNSAFE.md` §11) or inotify on `/dev/input` would wake
+`UeventSocket`, `unsafe/td-profiler.md`) or inotify on `/dev/input` would wake
 only on change, but either is a new raw-syscall surface in a crate that
 forbids `unsafe`, and a netlink listener still needs a rescan after
 `ENOBUFS`; polling is that rescan alone. The kernel's usermode uevent
@@ -6713,10 +6735,10 @@ one. Each tick, in order:
    described this descriptor's device. `ENODEV` drops the candidate,
    `EINTR` closes it and leaves it a candidate, and any other refusal
    retires the inode. At startup a refusal stays fatal; the implementing
-   landing amends `UNSAFE.md` §6's "Refusal is fatal before that reader
-   starts" accordingly, with no request, operand or caller module
-   changed. Selecting the clock flushes a non-empty client queue and
-   queues `SYN_DROPPED` (`evdev_set_clk_type`), which the reader's
+   landing amends `unsafe/td-compositor.md`'s "Refusal is fatal before
+   that reader starts" accordingly, with no request, operand or caller
+   module changed. Selecting the clock flushes a non-empty client queue
+   and queues `SYN_DROPPED` (`evdev_set_clk_type`), which the reader's
    dropped-report path discards through the next `SYN_REPORT`: keys
    typed between the open and the selection are lost, not delivered
    late.
@@ -6829,8 +6851,8 @@ made that a keyboard is attached, or that the chord is reachable, at any
 moment; hotplug makes no authentication-readiness claim. The
 security-key exclusion keeps every startup residual, plus the 5 s bound
 above. The input hotplug watcher handles evdev. The separate Firefox
-launch grant governs hidraw (APPLICATIONS.md, "Using a website passkey
-in Firefox").
+launch grant governs hidraw
+(`applications/private-home-frontend.md#using-a-website-passkey-in-firefox`).
 
 **Evidence owed.** td-seatd host tests over scratch trees: a late node
 is assigned, an assigned one is left alone, a recreated inode is
@@ -6863,26 +6885,26 @@ every assigned node at startup.
    poll, its first reader.
 2. The hotplug poll, probe completeness at startup and late, the
    in-lifetime rule, Q1's parity and the announcement, with the
-   `UNSAFE.md` §6 sentence. On an image it is inert, since nothing yet
-   assigns a late node, except startup's deferral of an incomplete USB
-   device, which makes three sentences false that it rewrites: section
-   1's "opening all input nodes", the residual's "(a HID device whose
-   driver has not probed by compositor startup reads as zero bytes)",
-   and above, "an empty accessible roster still fails". Landed, with
-   those three rewritten, and with them the fixed-roster paragraph's
-   "has no input hotplug service" and the "Decided once against the
-   fixed roster" comment in `input.rs`.
+   `unsafe/td-compositor.md` sentence. On an image it is inert, since
+   nothing yet assigns a late node, except startup's deferral of an
+   incomplete USB device, which makes three sentences false that it
+   rewrites: section 1's "opening all input nodes", the residual's "(a
+   HID device whose driver has not probed by compositor startup reads as
+   zero bytes)", and above, "an empty accessible roster still fails".
+   Landed, with those three rewritten, and with them the fixed-roster
+   paragraph's "has no input hotplug service" and the "Decided once
+   against the fixed roster" comment in `input.rs`.
 3. td-seatd's major check, `watch` and the `[seat-watch]` unit, with
-   `APPLICATIONS.md` §L.1's td-seatd row and its item 1, the unit-edge
-   pins, TOKEN-LOGIN.md's "Evidence" addition, and every current-state
-   sentence this makes false rewritten in the same landing: section 1's
-   "There is no ... hotplug"; above, "late USB nodes can remain
-   root-owned", "A restart alone does not assign a new device", "keeps
-   its fixed roster", "The fixed startup roster means a key inserted
-   later adds no keyboard at all" and "requires compositor restart to
-   add a replacement"; and item 6's "Since the roster is fixed".
-   Landed, with those rewritten ("keeps its fixed roster" went with the
-   poll).
+   `applications/privilege-separation.md#elevation`'s td-seatd row and
+   its item 1, the unit-edge pins, TOKEN-LOGIN.md's "Evidence" addition,
+   and every current-state sentence this makes false rewritten in the
+   same landing: section 1's "There is no ... hotplug"; above, "late USB
+   nodes can remain root-owned", "A restart alone does not assign a new
+   device", "keeps its fixed roster", "The fixed startup roster means a
+   key inserted later adds no keyboard at all" and "requires compositor
+   restart to add a replacement"; and item 6's "Since the roster is
+   fixed". Landed, with those rewritten ("keeps its fixed roster" went
+   with the poll).
 4. The qemu oracle.
 
 **Decisions.** Two questions here were the repository owner's, not an
@@ -6915,11 +6937,11 @@ weighed:
   session: on the lock surface no menu letter selects, and the chord
   opens only the token-gated unlock ("The lock surface"). They are
   reachable from an unlocked session, and a walk-up attacker at an
-  unlocked session is out of scope by decision (`APPLICATIONS.md` §L.1's
-  threat table). An unenrolled machine is never locked, except that an
-  unenrolled protected machine answers unavailable: outside an admitted
-  boot's first session it locks with no unlock, where nothing selects
-  either.
+  unlocked session is out of scope by decision
+  (`applications/privilege-separation.md#elevation`'s threat table). An
+  unenrolled machine is never locked, except that an unenrolled
+  protected machine answers unavailable: outside an admitted boot's
+  first session it locks with no unlock, where nothing selects either.
 - Attaching before boot gives the same parity, but on an enrolled
   machine that route is visible: a forced restart loses work and starts
   locked, needing the owner's key. A hot attach is silent and acts in
@@ -6994,15 +7016,13 @@ issues them. They grant no live-media execution authority.
 
 ### Elevation consent
 
-Implemented and live for `deploy-rollback` (L3) and `set-hostname`
-(L4): `B` and `H`, their menu rows, the confirmation below, root's
-refusals and the success screens; and since L5 for an update
-(`deploy-publish`), which `I` selects ("Physical installation
-confirmation" above). APPLICATIONS.md §L.1, "The v1
-operations", says what the operations are and why, and
-"Elevation increments" when each part lands; td-authd/DESIGN.md,
-"Elevation operations", gives the protocol. This section alone says
-which input confirms.
+Implemented and live for `deploy-rollback` and `set-hostname`: `B` and
+`H`, their menu rows, the confirmation below, root's refusals and the
+success screens; and for an update (`deploy-publish`), which `I`
+selects ("Physical installation confirmation" above).
+`applications/privilege-separation.md#the-v1-operations` says what the
+operations are and why; td-authd/DESIGN.md, "Elevation operations",
+gives the protocol. This section alone says which input confirms.
 
 A fresh physical `B` on the attention menu asks root for a rollback
 (`1d`), and a fresh physical `H` selects the queued settings request
@@ -7082,15 +7102,15 @@ press has decided, later presses neither approve nor end the request.
 
 The settle discards an Enter already in flight when the prompt appears;
 it does not answer a habituated Enter on a prompt the person opened
-(APPLICATIONS.md §L.1, "The v1 operations", Consent). The first-press
-rule is what keeps a security key's OTP interface from approving where
-its exclusion fails: it types modhex letters before its Enter, and its
-first letter ends the request. Nothing else approves or ends the
-request: a press stamped before presentation or held from before it,
-repeats and held logical keys, and injected, automation, control,
-Wayland and bridge input. A security key's own keyboard neither approves
-nor counts, though its Escape still cancels. A replaced or hidden prompt
-confirms nothing.
+(`applications/privilege-separation.md#the-v1-operations`, Consent). The
+first-press rule is what keeps a security key's OTP interface from
+approving where its exclusion fails: it types modhex letters before its
+Enter, and its first letter ends the request. Nothing else approves or
+ends the request: a press stamped before presentation or held from
+before it, repeats and held logical keys, and injected, automation,
+control, Wayland and bridge input. A security key's own keyboard neither
+approves nor counts, though its Escape still cancels. A replaced or
+hidden prompt confirms nothing.
 
 Host tests drive a rollback's, a hostname change's and an update's
 prompt against a scripted authority to its one commit and its success
@@ -7419,24 +7439,24 @@ nothing but cancelling.
 
 ### Storage operations
 
-Fixed by `td-install/ENCRYPTION.md` increment 8e's documentation
-commit before their code, and implemented: the storage screen and the
-selector update (`LoginSelection::SelectorUpdate`, polled as a login
-operation is, with its own end table), the disk proofs
-(`LoginSelection::Proven`) and the recovery-key profile. The upgrade
-and its cancellation are fixed by increment 8f's documentation commit
-before their code, and implemented (`LoginSelection::Upgrade` and
-`UpgradeCancel`, each with its own end table). Protector management is
-fixed by increment 8g's documentation commit before its code. All six
-operations are implemented: `LoginSelection::Protector`, the `A`, `R`,
-`X`, `N`, `T` and `E` rows and their screens.
-td-authd/DESIGN.md amendment 10 gives the wire, and ENCRYPTION.md the
-operations. Until that document's item 9, root refuses every storage
-operation in a production build and decodes no disk proof there, so
-the storage screen ends at `NOT AVAILABLE IN THIS BUILD`, and the
-client sends no disk proof: `secret_client::DISK_PROOFS` is
+Implemented: the storage screen; the selector update
+(`LoginSelection::SelectorUpdate`, polled as a login operation is, with
+its own end table; `td-install/encryption/protected-selector-update.md`);
+the disk proofs (`LoginSelection::Proven`) and the recovery-key profile;
+the upgrade and its cancellation (`LoginSelection::Upgrade` and
+`UpgradeCancel`, each with its own end table;
+`td-install/encryption/protected-reencrypting-upgrade.md`); and the six
+protector-management operations (`LoginSelection::Protector`, the `A`,
+`R`, `X`, `N`, `T` and `E` rows and their screens;
+`td-install/encryption/protected-protector-management.md`).
+td-authd/DESIGN.md amendment 10 gives the wire, and those parts the
+operations. Until the protected tier's activation
+(`td-install/encryption/increments.md`, item 9), root refuses every
+storage operation in a production build and decodes no disk proof
+there, so the storage screen ends at `NOT AVAILABLE IN THIS BUILD`, and
+the client sends no disk proof: `secret_client::DISK_PROOFS` is
 `cfg!(test)`, as td-authd's `storage::OPERATIONS` is, a source test
-pins the two to the same value, and item 9 lifts both together.
+pins the two to the same value, and activation lifts both together.
 
 **The storage screen.** The attention menu gains `S: DISK ENCRYPTION`
 below `H`'s row, so every row above keeps its place and only `ESC TO
@@ -7451,11 +7471,10 @@ under the menu's rules and before the lifetime's operation, opens the
 storage screen, which names its paint as the key-management screen
 does and chooses nothing until that paint is on glass. Its rows are
 `DISK ENCRYPTION`, then one row per operation, in operation-byte
-order: in 8e `U: UPDATE THE BOOT SELECTOR`; in 8f `P: PROTECT THE DISK`
-and `C: CANCEL PROTECTING THE DISK`; in 8g `A: ADD A DISK SECURITY KEY`,
-`R: REMOVE A DISK SECURITY KEY`, `X: REMOVE THE RECOVERY KEY`, `N:
-CHANGE THE DISK PIN`, `T: CLEAR THE TPM` and `E: RE-ENROLL A NEW TPM`;
-each later increment adds its own row with its operation. On that screen
+order: `U: UPDATE THE BOOT SELECTOR`, `P: PROTECT THE DISK`, `C:
+CANCEL PROTECTING THE DISK`, `A: ADD A DISK SECURITY KEY`, `R: REMOVE A
+DISK SECURITY KEY`, `X: REMOVE THE RECOVERY KEY`, `N: CHANGE THE DISK
+PIN`, `T: CLEAR THE TPM` and `E: RE-ENROLL A NEW TPM`. On that screen
 the menu's letters select nothing and Escape still cancels. A choice is
 the lifetime's one operation, read under the menu's rules, so a security
 key's own keyboard neither opens the screen nor chooses on it; on the
@@ -7561,8 +7580,9 @@ and before its receipt, `08`, `0f`, `10`, `80`, and `0e` and `28` after
 the acknowledged commit, with the selector update's texts; its lifetime
 is 240 seconds.
 
-**Protector management.** The storage screen's 8g rows open their own
-screens, each named by its paint and read under the same rules. Only a
+**Protector management.** The storage screen's protector rows open
+their own screens, each named by its paint and read under the same
+rules. Only a
 screen's last choice sends the selection, which is the lifetime's one
 operation; Escape before it closes attention and cancels nothing at
 root, since nothing was sent. Every letter on these screens is read as
@@ -7750,7 +7770,8 @@ answer, starts unlocked, and the direct development profile has no
 authority and never locks. Every generation, a restarted compositor's
 included, therefore starts locked on that rule, and no client pixel of
 that generation precedes the lock surface on glass, with one exception:
-`td-install/ENCRYPTION.md` increment 8's verified account handoff, the
+the verified account handoff
+(`td-install/encryption/protected-account-handoff.md`), the
 connect-time answer's admission byte (`td-authd/DESIGN.md`, amendment
 9). `01` makes that first paint the session instead, for that
 generation alone, whatever the answer's state, and the source pin names
@@ -8053,9 +8074,9 @@ excluded from every selection, confirmation and field below.
      client's, and its sheet does not list it.
    - **`L`.** Implemented (C9). Only the attention menu grows: `L: LOCK
      SCREEN` sits below `K`, and the menu's last row, `ESC TO RETURN`,
-     moves down one (on 1280x800 `L` at 528; `B`'s row, below it since
-     L3, is at 564, `H`'s, below that since L4, at 600, and `ESC TO
-     RETURN` at 636, "Elevation consent"). Every other attention screen
+     moves down one (on 1280x800 `L` at 528; `B`'s row, below it, at
+     564, `H`'s, below that, at 600, and `ESC TO RETURN` at 636,
+     "Elevation consent"). Every other attention screen
      keeps its rows, its last at 528, and the rows the boot oracles read
      (276, 312, 456) do not move. The eleven-row menu is 374 pixels tall
      at double scale and keeps the menu's long-standing top, 276 on
@@ -8406,7 +8427,7 @@ deployment for `td-update trust-image`; its installation approval changes no
 publisher policy. `td-update/ADMIN.md` owns both recovery operations.
 
 The shared td-authd channel module also contains the root workspace
-intake's fixed `POLLRDHUP` lifetime check (UNSAFE.md §16). The compositor
+intake's fixed `POLLRDHUP` lifetime check (`unsafe/td-authd.md`). The compositor
 never calls it; its own authority-channel operations are unchanged.
 
 ## Remote desktop layout

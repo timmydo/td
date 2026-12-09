@@ -1,10 +1,10 @@
 // td-fetchd — the target's one network client: an HTTP(S) fetch service for the
 // jailed terminal applications, served over a unix socket in a directory of its
 // own, `td-fetch/socket` under the runtime directory, which td-jail binds as a
-// directory into a jail that carries `sockets=fetch` (APPLICATIONS.md §W.8), so
-// a restarted service's fresh socket is the one a running jail connects to. The
-// applications hold no TCP socket, resolve no names and carry no trust store;
-// this applet does, once, with the tier's reviewed closure.
+// directory into a jail that carries `sockets=fetch` (applications/updates.md#td-mail-and-td-news),
+// so a restarted service's fresh socket is the one a running jail connects to. The applications
+// hold no TCP socket, resolve no names and carry no trust store; this applet does, once, with the
+// tier's reviewed closure.
 //
 // One request per connection. The client writes a text head, a blank line and
 // the body it announced; the service answers with a text head, a blank line
@@ -54,7 +54,7 @@
 // answers the resolver one way now and another way later is defended only as
 // far as the address it returned is the one connected to; and a name lookup
 // is outside every deadline, td's address-policy resolver being a blocking
-// call (all four are §W.8's recorded gaps).
+// call (all four are applications/updates.md#td-mail-and-td-news's recorded gaps).
 //
 // Authentication is the socket's: `/run/user/<uid>` is mode 0700 and the
 // socket 0600, so only that uid connects. This crate forbids `unsafe`, so

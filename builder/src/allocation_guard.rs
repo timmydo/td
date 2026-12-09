@@ -563,7 +563,7 @@ fn owned_source(name: &str, source: &str) -> Result<(), String> {
         || (name != "owned.rs" && compact.contains("#[path"))
     {
         return Err(format!(
-            "td-alloc/{name}: allocation confinement changed; review UNSAFE.md section 28"
+            "td-alloc/{name}: allocation confinement changed; review UNSAFE.md, td-alloc"
         ));
     }
     if name == "owned.rs" {

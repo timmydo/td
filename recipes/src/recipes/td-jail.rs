@@ -269,12 +269,11 @@ mod tests {
         assert!(transition.contains(crate::shared::TD_JAIL_TRANSITION_MARKER));
     }
 
-    /// The §H item 12 marker is a literal in td-jail and a constant in
-    /// `shared.rs`, in different crates with no compiler relationship. The
-    /// boot oracle reads the ladder one and the guest prints the td-jail
-    /// one, so if they ever differ the marker simply never appears and the
-    /// boot fails with the row's absence diagnostic rather than with the
-    /// truth, which is that two strings drifted.
+    /// The applications/testing.md stage-1 teardown check marker is a literal in td-jail and a
+    /// constant in `shared.rs`, in different crates with no compiler relationship. The boot oracle
+    /// reads the ladder one and the guest prints the td-jail one, so if they ever differ the marker
+    /// simply never appears and the boot fails with the row's absence diagnostic rather than with
+    /// the truth, which is that two strings drifted.
     #[test]
     fn recipe_embeds_the_kill_reaps_marker() {
         let transition = source("transition").expect("transition source");
@@ -284,8 +283,8 @@ mod tests {
         )));
     }
 
-    /// §H item 12's driver, pinned at source level because its composition
-    /// is what no test can reach.
+    /// applications/testing.md stage-1 teardown check's driver, pinned at source level because its
+    /// composition is what no test can reach.
     ///
     /// A reviewer showed the gap by mutation: deleting the
     /// `require_instance_shape` CALL, or replacing the
@@ -502,7 +501,7 @@ mod tests {
     /// `run_stage2_kill_hold` starts a SECOND liveness watcher, and the
     /// ordering pin above it covers only the Launch arm's.
     ///
-    /// UNSAFE.md §9 says the watcher is created after the filter readback
+    /// UNSAFE.md, td-jail says the watcher is created after the filter readback
     /// so it inherits the filter, and names the embedded-source test as
     /// what holds that. This keeps that sentence true for both sites: the
     /// arm is dispatched from `run_stage2`'s terminal `match`, which is
@@ -609,9 +608,9 @@ mod tests {
             .find("sys::set_dumpable(false)?;")
             .expect("nondumpable transition");
         // Anchored on the readback that precedes it rather than on the call
-        // alone: §H item 12's held stage 2 starts the SAME watcher, earlier
-        // in the file, so a bare `find` would return that one and this
-        // ordering assertion would silently be about a different frame.
+        // alone: applications/testing.md stage-1 teardown check's held stage 2 starts the SAME
+        // watcher, earlier in the file, so a bare `find` would return that one and this ordering
+        // assertion would silently be about a different frame.
         const WATCHER_AFTER_DUMPABLE_READBACK: &str = concat!(
             "return Err(io::Error::other(\"PID 1 remained dumpable\"));\n",
             "            }\n",

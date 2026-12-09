@@ -4207,10 +4207,10 @@ fn draw_surface(
         return;
     };
     // Where the renderer reads a buffer's BYTES. A kind that has none without
-    // a mapping draws nothing rather than being assumed readable: §M's dmabuf
-    // is not advertised in the software phase, so this cannot be reached
-    // today, and it is what keeps a later variant from painting a window's
-    // worth of whatever the frame already held.
+    // a mapping draws nothing rather than being assumed readable:
+    // applications/hardware-rendering.md's dmabuf is not advertised in the software phase, so this
+    // cannot be reached today, and it is what keeps a later variant from painting a window's worth
+    // of whatever the frame already held.
     let Some(pixels) = surface.linear_bytes() else {
         return;
     };
@@ -6826,7 +6826,7 @@ mod tests {
     /// all and nothing says why.
     ///
     /// Bytes and HOLDINGS are checked at every step, because they are the two
-    /// halves of `APPLICATIONS.md` §M's fourth row and they fail differently:
+    /// halves of applications/hardware-rendering.md's accounting row and they fail differently:
     /// a leaked holding is invisible to a byte ceiling, and would still be
     /// wrong under a kind whose cost is a card's rather than td's.
     #[test]

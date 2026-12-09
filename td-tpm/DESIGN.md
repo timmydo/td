@@ -2,8 +2,8 @@
 
 td-tpm is td's shared TPM 2.0 client. AGENTS.md principle 2 puts code
 two crates need in one sibling crate, so td-secret's credential stores
-and td-protector, the disk protector of `td-install/ENCRYPTION.md`
-increment 4, run over this crate instead of each carrying a copy.
+and td-protector, the disk protector of `td-install/ENCRYPTION.md`,
+run over this crate instead of each carrying a copy.
 td-boot's selector PCR 11 measurement reads, extends and reads back
 through `read_pcr` and `extend_pcr`; the client's unit tests and
 td-boot's pin those exact command bytes. It is pure `std`, depends on
@@ -98,11 +98,11 @@ The crate owns the protocol and nothing a consumer persists or decides:
 
 ## Salted and PIN-authorized sessions
 
-`td-install/ENCRYPTION.md` increment 8a adds these for the tpm-pin
-protector ("PIN and dictionary-attack policy" there); nothing in
-production calls them before item 9. They are bytes over the same safe
-file I/O, `session.rs` and `auth.rs`; TPM 2.0 Part 1 specifies each
-derivation.
+These serve `td-install/ENCRYPTION.md`'s tpm-pin protector ("PIN and
+dictionary-attack policy" there); nothing in production calls them
+before the protected tier's activation. They are bytes over the same
+safe file I/O, `session.rs` and `auth.rs`; TPM 2.0 Part 1 specifies
+each derivation.
 
 - **Salted sessions.** A session is salted to the unpersonalized
   storage primary: td-tpm draws an ephemeral P-256 scalar from
@@ -211,11 +211,12 @@ derivation.
 
 ## Lockout hierarchy
 
-`td-install/ENCRYPTION.md` increment 8a's lockout commands ("Lockout"
-there), `lockout.rs`: library code nothing in production calls before
-item 9, bytes over the same safe file I/O in the sessions above. Which
-values, Names and sequences they serve is td-protector's (take, proof,
-reset and clear, td-protector/DESIGN.md "Protected roles").
+`td-install/ENCRYPTION.md`'s lockout commands ("Lockout" there),
+`lockout.rs`: library code nothing in production calls before the
+protected tier's activation, bytes over the same safe file I/O in the
+sessions above. Which values, Names and sequences they serve is
+td-protector's (take, proof, reset and clear, td-protector/DESIGN.md
+"Protected roles").
 
 - **The authorization.** `LockoutAuth` holds 32 bytes in one heap
   allocation, zeroed on drop and never printed. `generate` reads them
@@ -277,11 +278,12 @@ reset and clear, td-protector/DESIGN.md "Protected roles").
 
 ## Planned: protected-tier commands
 
-Nothing here is current. `td-install/ENCRYPTION.md` increment 8i adds,
-still as bytes over the same safe file I/O, in the sessions above, and
+Nothing here is current. `td-install/ENCRYPTION.md`'s firmware
+authentication ("Firmware authentication") adds, still as bytes over
+the same safe file I/O, in the sessions above, and
 with no syscall surface:
 
-- **Signing keys (8i).** Creating an RSA-2048 signing key under the
+- **Signing keys.** Creating an RSA-2048 signing key under the
   storage primary with a policy and an authValue, transient or kept by
   the caller; TPM2_Sign with RSASSA over a caller's SHA-256 digest;
   PolicyOR; and TPM2_ObjectChangeAuth, which returns a new private area

@@ -2148,7 +2148,7 @@ td-txt-authored case files
 
     What closed it is the trick td-sh uses for `sh < script`, with its caveats
     (`stdin_raw` in td-sh/src/process.rs is the dup, line.rs the seek-back, and
-    UNSAFE.md's `poll(2)` section the write-up): a safe `dup` of fd 0 --
+    unsafe/td-sh.md's `poll(2)` section the write-up): a safe `dup` of fd 0 --
     `stdin().as_fd().try_clone_to_owned()`, which SHARES the file description,
     so seeking the clone moves fd 0 -- then a seek back by what was read and not
     consumed, counted in BYTES, which is what td-txt holds anyway. Regular

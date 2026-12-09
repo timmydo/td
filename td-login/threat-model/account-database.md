@@ -1,0 +1,100 @@
+# Account database parsing
+
+One section of `td-login/THREAT-MODEL.md`, which holds the scope, how
+far principle 7 holds, the authentication policy and the index of
+sections; read it first.
+
+Against A2, the parsers fail closed rather than fail soft:
+
+- A malformed line is a **hard error for the whole lookup**, not a
+  skipped line. Skipping is how a crafted entry gets to shadow a real
+  one. The tradeoff is deliberate and worth naming: one bad line in
+  `/etc/passwd` locks *everyone* out, which on a mutable-`/etc` system
+  would be a denial of service. The td deployment base is checked at build
+  time; a saved-name projection is completely validated and made read-only
+  before consumers start. Invalid retained state still stops boot and
+  requires trusted recovery. Between "nobody logs in" and "the wrong person
+  logs in", this program picks the first.
+- A duplicate user name in `/etc/passwd` is an error.
+  Two entries for `root` with different uids is an ambiguity nothing
+  downstream can resolve safely, and "first wins" versus "last wins" is
+  exactly the kind of ordering assumption this document exists to
+  refuse.
+- `home` and `shell` must be absolute paths. `login` execs the shell by
+  absolute path with no `PATH` search, so a relative shell would
+  resolve against the current directory.
+- uid and gid must parse as `u32`. No wrapping, no negative-as-huge.
+- A `/etc/passwd` record must carry **all seven** fields, not merely the
+  name and password the decision reads. The password field is the
+  *second* of seven and an empty one means `NoPassword`, so a record
+  that loses its tail keeps a name and an empty secret: accepting a
+  short line is how corruption of a **locked** account turns into an
+  account anybody may log into.
+- A `/etc/group` line naming a user is only honoured if the group's gid
+  parses; a malformed group file fails the lookup rather than silently
+  granting a smaller set.
+
+For an approved task-manager signal the trusted session resolves the
+target's pinned process identity and workload ledger account. The fixed
+delivery executable runs through `exec-service-as` as that account in
+the host PID namespace, so kernel signal permissions still apply.
+td-authd/DESIGN.md specifies the single-use consent and target checks.
+
+Workload accounts come from the workload account ledger
+(`td-authd/DESIGN.md`, "Workload account ledger") alone. `tda<uid>`, `tda`
+followed by digits, is an application account's reserved form, and
+`tdw<uid>` a sandbox's or workspace's; another name that merely begins
+`tda` or `tdw` is an ordinary name.
+
+- `exec-service-as tda<uid>` or `tdw<uid>` reads the ledger through the
+  shared reader in `engine/src/workload_accounts.rs` (`Ledger::account`),
+  which opens `/var/lib/td` without following links, requires it
+  root-owned and writable by no one else, and requires `accounts.tsv` to
+  be a single-link, bounded, root-owned regular file of mode 0644 at the
+  canonical format. The uid must be spelled canonically and a row of a
+  kind the form names must hold it: an application row for `tda`, a
+  sandbox or workspace row for `tdw`. An application row never answers
+  for `tdw<uid>`, nor a sandbox or workspace row for `tda<uid>`, and the
+  ranges keep the kinds' uids apart. The account is then fixed, not read:
+  gid equal to uid, home `/var/lib/td/applications/<uid>` or
+  `/var/lib/td/workloads/<uid>` by kind, shell `/bin/false`, the service
+  class, and no supplementary group. A missing, hostile or malformed
+  ledger, or a uid it does not hold, refuses. Any application row
+  resolves, a retired application's (a former install's `tda65539`)
+  included, and any sandbox or workspace row: td-login
+  reads no declarations or grants, and `exec-service-as`'s caller is root,
+  which could run as any uid anyway. Such an account may have no home,
+  runtime or cgroup delegation prepared, since firstboot prepares only the
+  declared service applications at boot and a sandbox's delegation lasts
+  from its allocation to shutdown; td-login only warns when the join
+  fails (`td-login/threat-model/assets-and-adversaries.md`), and the
+  root launchers that start applications, td-authd's among them, select
+  only declared ones and make a failed placement fatal. Root's workspace
+  intake launches, and empties a deleted sandbox's home, as a sandbox's
+  account only after preparing its delegation again, and makes a failed
+  placement fatal (td-authd/DESIGN.md, "Workspace launch intake").
+- Every lookup, human or service, reads passwd and group whole and
+  refuses when any entry is of either reserved form or holds a uid or gid
+  in the ledger's ranges (65536 through 131071), or a group lists a
+  reserved-form member. Such an entry would be a second account policy
+  for a ledger uid, the class confusion the alias rule above refuses
+  within passwd: an empty password field the forced paths admit, or
+  supplementary groups the ledger's account does not have. The range
+  check needs no ledger read, so an ordinary login does not depend on the
+  ledger.
+- `login`, `login -f`, `exec-as` and `exec-primary` refuse a reserved-form
+  name before any lookup, and a primary name of that form stays refused
+  by the shared primary validator.
+- Reserving a form refuses a human who already holds a name of it. The
+  `tdw` form arrived after installs whose primary name was chosen freely,
+  so a human named `tdw` and digits (`tdw7`) on such an install loses
+  every login lookup and fails primary preparation on each boot of a
+  deployment that reserves the form, until rolled back or renamed. The
+  risk is accepted as very unlikely: the installer refuses such names from
+  then on, and the alternative, a passwd account that can speak for a
+  ledger account, is the class confusion this section refuses.
+
+The supplementary set handed to `setgroups(2)` is the user's `/etc/group`
+memberships **plus** the primary gid, sorted and deduplicated. Sorting is
+not cosmetic: it makes the set comparable, which is what lets Layer 2
+assert equality against `/proc/self/status`.

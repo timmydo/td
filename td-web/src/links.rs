@@ -5,7 +5,7 @@
 //! sender must be the bus's present owner of
 //! `org.freedesktop.portal.Desktop`, which the broker reserves to
 //! td-portal. The portal chooses td-web per request and authenticates it
-//! by its broker credentials before calling (APPLICATIONS.md §E row 4);
+//! by its broker credentials before calling (applications/portals.md, OpenURI);
 //! this side refuses every other caller, the login user's own unjailed
 //! processes included. A link taken goes to the window, which opens it as
 //! a typed address, its cookies sent as another site's link sends them.

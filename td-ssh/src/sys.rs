@@ -1,4 +1,4 @@
-//! The whole raw Linux boundary of td-ssh (UNSAFE.md section 27): one syscall
+//! The whole raw Linux boundary of td-ssh (UNSAFE.md, td-ssh): one syscall
 //! instruction, value-pinned requests, and nothing a caller can aim elsewhere.
 
 use std::fs::{File, OpenOptions};

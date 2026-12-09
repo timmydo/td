@@ -121,7 +121,7 @@ const BASE_ENVIRONMENT: &[(&str, &str)] = &[
 pub struct ApplicationSpec {
     name: String,
     /// The declared Flathub app ref, when the application tree comes from
-    /// the account's cache rather than the package (APPLICATIONS.md §W.9).
+    /// the account's cache rather than the package (applications/updates.md#flathub-applications).
     source: Option<String>,
     runtime: String,
     entry: String,

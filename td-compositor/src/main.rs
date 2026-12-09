@@ -1271,8 +1271,8 @@ mod confinement {
     const SYS: &str = include_str!("sys.rs");
     const SCM: &str = include_str!("../../td-secret/src/scm.rs");
     const DRM: &str = include_str!("drm.rs");
-    const AUTHORITY_FINGERPRINT: u64 = 0xa79df48a4d6a6263;
-    const AUTH_SYS_FINGERPRINT: u64 = 0xb64878d738ec4031;
+    const AUTHORITY_FINGERPRINT: u64 = 0x0534cec6f50a94ad;
+    const AUTH_SYS_FINGERPRINT: u64 = 0x586a2f9a37d9bcee;
     const AUTH_CHANNEL_FINGERPRINT: u64 = 0xdf20e4130b2d96e2;
     const AUTHORITY: &str = include_str!("authority.rs");
     const AUTH_CHANNEL: &str = include_str!("../../td-authd/src/channel.rs");
@@ -1619,7 +1619,7 @@ mod confinement {
     /// and what returns is a number that safe code then owns. `bytes_mut` is
     /// not. It lends a slice over kernel-owned memory which outlives the call
     /// and crosses a module boundary, because the renderer writes pixels INTO
-    /// the mapping — the lifetime-carrying class `UNSAFE.md` §6 budgeted before
+    /// the mapping — the lifetime-carrying class UNSAFE.md, td-compositor budgeted before
     /// any of it existed. Pinning each body by its exact text is what stops a
     /// fifth from arriving quietly beside them.
     ///
@@ -1883,8 +1883,8 @@ unsafe impl Send for MappedRegion {}"#;
     ///
     /// The two that inherit it are the next two real steps and not arbitrary:
     /// `SETPLANE` puts a second buffer on an overlay plane, which is what
-    /// direct scanout of a dmabuf needs (§M row 2), and `ATOMIC` commits a
-    /// whole display state at once, which is what replaces this legacy
+    /// direct scanout of a dmabuf needs (applications/hardware-rendering.md's leases row), and
+    /// `ATOMIC` commits a whole display state at once, which is what replaces this legacy
     /// modeset-and-flip pair when more than one plane is in play.
     #[test]
     fn the_ioctl_surface_is_seventeen_pinned_requests_and_sixteen_wrappers() {
@@ -2155,7 +2155,7 @@ unsafe impl Send for MappedRegion {}"#;
     ///
     /// What is pinned is a PREFERENCE, not a safety property. The kernel
     /// tolerates either order, since a GEM mapping holds its own reference to
-    /// the object; `UNSAFE.md` §6 carries the citation and the correction of an
+    /// the object; UNSAFE.md, td-compositor carries the citation and the correction of an
     /// earlier claim that it was required.
     #[test]
     fn a_scanout_buffer_unmaps_before_it_releases_the_handle() {
@@ -2269,14 +2269,14 @@ unsafe impl Send for MappedRegion {}"#;
         assert_eq!(occurrences(SYS, unmap), 1);
         assert_eq!(occurrences(SYS, map), 1);
         // The mapping is pinned to a SHARED read/write mapping of one owned
-        // card descriptor, which is `UNSAFE.md` §6's pinning for §11's reason:
-        // a caller-supplied protection or visibility would make this a general
+        // card descriptor, which UNSAFE.md, td-compositor pins: a
+        // caller-supplied protection or visibility would make this a general
         // mapping facility rather than the one scanout target it is.
         assert_eq!(occurrences(SYS, "const PROT_READ: usize = 0x1;"), 1);
         assert_eq!(occurrences(SYS, "const PROT_WRITE: usize = 0x2;"), 1);
         assert_eq!(occurrences(SYS, "const MAP_SHARED: usize = 0x1;"), 1);
         // The region is CONSTRUCTED once, and the length it stores is the
-        // length `mmap` was called with. `UNSAFE.md` §6 claims this is pinned;
+        // length `mmap` was called with. UNSAFE.md, td-compositor claims this is pinned;
         // a review found that it was not, and that `length: length + 4096`
         // passed the whole suite while handing out a slice 4096 bytes past the
         // mapping. Pinning the literal is what makes the section's claim true:
@@ -3649,8 +3649,8 @@ pub struct MappedRegion {
     }
 
     /// Elevation consent (DESIGN.md, "Elevation consent"): `B` asks root
-    /// for a rollback in every build, since L3, and `H` for the queued
-    /// hostname change, since L4; and an elevation's or an update's one
+    /// for a rollback in every build, and `H` for the queued hostname
+    /// change; and an elevation's or an update's one
     /// commit, root's exact description, follows only the approving Enter
     /// the evdev adapter offers, as a login disclosure step's receipt
     /// does. What a runtime test cannot see is held here: that no
@@ -3669,8 +3669,8 @@ pub struct MappedRegion {
                 .unwrap()
                 .0
         };
-        // `B` and `H`: the lifetime's one selection, root's rollback (L3)
-        // and the queued hostname change (L4), in every build; no
+        // `B` and `H`: the lifetime's one selection, root's rollback
+        // and the queued hostname change, in every build; no
         // test-only switch decides either.
         let select = body(input, "    fn select(");
         assert!(select

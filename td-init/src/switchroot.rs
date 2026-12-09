@@ -10,7 +10,9 @@
 //! refusal names its cause on the console while the initramfs is intact. As
 //! PID 1 the refusal then fails the boot (`main`'s `Outcome`): the kernel
 //! panics, td's `panic=-1` reboots, and a pending deployment's attempt is
-//! spent. No shell is offered (APPLICATIONS.md §L.1, L7). One window remains, as it does in
+//! spent. No shell is offered
+//! (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch).
+//! One window remains, as it does in
 //! util-linux: the API mounts move before the root does, so a failed root move
 //! strands them under NEWROOT. Everything that can be checked has been by then.
 //! The old rootfs is freed last, after the chroot, through a handle and the

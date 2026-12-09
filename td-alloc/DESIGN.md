@@ -3,7 +3,7 @@
 td-alloc owns fallible growth and budgeted storage. Its library root,
 `src/owned.rs`, is `no_std`. It uses `core` and takes heap collection
 types from td-std. Only `src/raw.rs` calls the global allocation
-functions in Rust's `alloc` crate under UNSAFE.md section 28. The normal
+functions in Rust's `alloc` crate under `unsafe/td-alloc.md`. The normal
 Cargo test pass compiles `examples/no_std.rs` with its own panic handler.
 Linking std through the library would supply a second handler and fail.
 
@@ -321,7 +321,7 @@ SmallText<N> keeps at most min(N, 255) UTF-8 bytes in fixed storage. Copy
 and append reject overflow without changing existing text, ASCII folding
 preserves validity, and constant-time str views expose no mutable bytes.
 It never allocates; an enclosing budgeted owner accounts for its storage.
-Its one private unchecked UTF-8 conversion is recorded in UNSAFE.md §28.
+Its one private unchecked UTF-8 conversion is recorded in `unsafe/td-alloc.md`.
 
 BudgetString's `push_str_within_capacity` appends without reserving or growing,
 refusing before mutation when the bytes do not fit. Its `truncate` cuts back

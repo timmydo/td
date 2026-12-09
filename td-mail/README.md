@@ -862,10 +862,10 @@ builds it with the other desktop programs and puts `td-mail` in
 `~/.local/bin` as a link to td-net's launcher. Run that way, it serves
 td's fetch service for this launch alone, runs td-mail under your
 Wayland session and stops the service when td-mail exits
-(APPLICATIONS.md §X.7). It is not the jail: td-mail runs as you, with
-your whole privilege, and nothing confines it. It needs cargo and a C
-compiler (`cc`, `gcc`, or `TD_CC_HOME`), and crates.io the first time,
-for td-net's dependencies:
+(`applications/host-mode.md#an-unjailed-installed-launch`). It is not
+the jail: td-mail runs as you, with your whole privilege, and nothing
+confines it. It needs cargo and a C compiler (`cc`, `gcc`, or
+`TD_CC_HOME`), and crates.io the first time, for td-net's dependencies:
 
 ```bash
 ./install-apps

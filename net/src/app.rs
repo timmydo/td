@@ -1,5 +1,5 @@
 //! td-app: fetch, admit and select Flathub runtimes and applications
-//! (APPLICATIONS.md §W.9).
+//! (applications/updates.md#flathub-applications).
 //!
 //! `td-app runtime update NAME --force` runs as the runtime account and owns
 //! one store below its home, `/var/lib/td/runtimes/NAME`, which every
@@ -1683,10 +1683,10 @@ fn own_directory(path: &Path, uid: u32) -> Result<Option<fs::Metadata>, String> 
 
 /// `td-app delete-data`: the application's jail state, as its account,
 /// only once it is removed and no instance runs. Every running launch holds
-/// a generation's selection (§W.9's lease), so a generation left after
-/// collection under the lock is a running instance. A launch that starts
-/// meanwhile finds no `current` and waits for this lock before it fetches,
-/// so it starts on the state as this leaves it.
+/// a generation's selection (applications/updates.md#flathub-applications's lease), so a generation
+/// left after collection under the lock is a running instance. A launch that starts meanwhile finds
+/// no `current` and waits for this lock before it fetches, so it starts on the state as this leaves
+/// it.
 fn delete_data(home: &Path, store: &Store, source: FlathubSource) -> Result<Outcome, String> {
     let cache = &store.root;
     // Never installed and no state: nothing to lock against.

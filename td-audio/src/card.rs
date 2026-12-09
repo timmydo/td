@@ -1,5 +1,5 @@
 //! The card's mixer: the control node beside the active output's PCM
-//! (APPLICATIONS.md §K.4, "The card's mixer").
+//! (applications/audio.md#reaching-the-hardware, "The card's mixer").
 //!
 //! Volume is multiplication in the daemon's mixer, so the card's own output
 //! stage has one job: pass the mix at unity. A codec does not boot that way.
@@ -11,11 +11,10 @@
 //!
 //! An output element is one named `<stage> Playback Switch` or `<stage>
 //! Playback Volume` for a stage in `STAGES`, on the mixer interface. The
-//! microphone mute (§K.4, "The microphone mute") writes each card's capture
-//! switches, `Capture Switch` and `<input> Capture Switch`, which is what a
-//! ThinkPad's mic-mute LED shows. Nothing else is touched: in particular not
-//! the `Mic`, `Line` or `Beep` playback elements, which route an input back
-//! into the output, and no capture gain.
+//! microphone mute (applications/audio.md#reaching-the-hardware, "The microphone mute") writes each
+//! card's capture switches, `Capture Switch` and `<input> Capture Switch`, which is what a
+//! ThinkPad's mic-mute LED shows. Nothing else is touched: in particular not the `Mic`, `Line` or
+//! `Beep` playback elements, which route an input back into the output, and no capture gain.
 //!
 //! The node is the root-owned `/dev/snd/controlC<card>` td-seatd hands to the
 //! audio account beside its playback nodes. Its buffers are fixed: no element
@@ -304,9 +303,9 @@ impl Card {
         self.set_switches(Role::Switch, muted)
     }
 
-    /// Where the card plays, as its headphone jack says (§K.4, "Ports"):
-    /// `None` for a card with no headphone jack, which has nothing to say.
-    /// A jack that will not read is the error.
+    /// Where the card plays, as its headphone jack says
+    /// (applications/audio.md#reaching-the-hardware, "Ports"): `None` for a card with no headphone
+    /// jack, which has nothing to say. A jack that will not read is the error.
     pub fn ports(&self) -> io::Result<Option<Ports>> {
         let mut plugged = None;
         for element in self.elements.into_iter().flatten() {
@@ -353,7 +352,8 @@ impl Card {
 }
 
 /// Open card `card`'s mixer and set its capture switches to the microphone
-/// mute (§K.4, "The microphone mute"): the server's input follower.
+/// mute (applications/audio.md#reaching-the-hardware, "The microphone mute"): the server's input
+/// follower.
 pub fn set_input_muted(card: u32, muted: bool) -> io::Result<()> {
     Card::open_for(card, Purpose::Input)?.set_input_muted(muted)
 }

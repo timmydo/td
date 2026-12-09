@@ -12,14 +12,14 @@ use td_engine::permissions::{
 const RUNTIME: &str = "freedesktop-platform-25-08";
 const ENTRY: &str = "/app/bin/firefox";
 /// The branch of the app ref it follows; the version itself floats with
-/// Flathub (APPLICATIONS.md §W.9).
+/// Flathub (applications/updates.md#flathub-applications).
 const VERSION: &str = "stable";
 
 /// Flathub's Firefox, as a declaration alone: the package carries its
 /// manifest, spec and launcher row, the spec names the app and runtime refs
 /// in td-engine's Flathub table, and the account's td-app fetches, verifies
-/// and validates both at its first launch (APPLICATIONS.md §W.9). No byte of
-/// it is in the image, so the recipe has no source, no payload and no steps.
+/// and validates both at its first launch (applications/updates.md#flathub-applications). No byte
+/// of it is in the image, so the recipe has no source, no payload and no steps.
 pub fn recipe() -> Recipe {
     if dynamic_application_policy("firefox", RUNTIME).is_none() {
         return invalid_recipe("dynamic-policy");
@@ -45,14 +45,14 @@ pub fn recipe() -> Recipe {
         // grant table (td-authd/DESIGN.md, "Workload grant table"),
         // published per launch; the policy declares none. Below: the files
         // the portal's OpenURI.OpenFile copies for Firefox to open, prepared
-        // by td-authd's portal handoff (APPLICATIONS.md §E).
+        // by td-authd's portal handoff (applications/portals.md).
         .and_then(|value| value.with_filesystem("~/Opened", FilesystemAccess::ReadOnly, false))
         .and_then(|value| value.with_session_bus("org.mozilla.firefox", BusAccess::Own))
         // The remote-control name appends an encoding of the profile; the
-        // portal's OpenURI hands links to it (APPLICATIONS.md §E).
+        // portal's OpenURI hands links to it (applications/portals.md).
         .and_then(|value| value.with_session_bus("org.mozilla.firefox.*", BusAccess::Own))
         // memory-max is also each process's RLIMIT_DATA; why 1.75 GiB is in
-        // APPLICATIONS.md §B.3.1.
+        // applications/packages.md#the-firefox-deploy-tree-proof.
         .and_then(|value| value.with_memory_high(DEFAULT_MEMORY_HIGH_BYTES))
         .and_then(|value| value.with_memory_max(1792 * 1024 * 1024))
         .and_then(|value| value.with_pids_max(DEFAULT_PIDS_MAX))

@@ -504,7 +504,7 @@ pub(crate) fn assert_sibling_sources_staged(recipe: Recipe, crates: &[&str]) {
 
 /// A td-owned program built by direct rustc from a `local_source` tree of the
 /// checkout named `name` (td-install-qemu-test; the two applications it once
-/// built draw through td-ui and are Cargo builds now, APPLICATIONS.md §W.8)
+/// built draw through td-ui and are Cargo builds now, applications/updates.md#td-mail-and-td-news)
 /// and linked static exactly as td-sh is. The interned tree is copied to
 /// `{src}/<name>` before the compile so its paths remap to `/td-build` as
 /// every other direct recipe's do; rustc reads `src/main.rs` and resolves
@@ -1073,7 +1073,7 @@ pub const SYSTEM_PERSIST_READ_MARKER: &str = "TD-PERSIST-READ-OK";
 /// 30-second end-barrier drain after that same soak.
 ///
 /// Raised by 900 seconds when the applications left the image
-/// (APPLICATIONS.md §W.9): an oracle's Firefox fetches from the host's
+/// (applications/updates.md#flathub-applications): an oracle's Firefox fetches from the host's
 /// feed before it starts, bounded by the 900-second `APPLICATION_FETCH`
 /// service, and the greeter's horizon starts before that fetch. Only a
 /// fresh volume's first boot spends it; a reused one's install finds its
@@ -1161,7 +1161,7 @@ pub const SSHD_JAIL_MARKER: &str = "TD-SSHD-JAIL-OK";
 /// Printed by the root-owned health target, only under the QEMU autotest token, after
 /// root's `/etc/passwd` password field reads exactly `!` and the running daemon refuses the
 /// loopback root key the disposable test volume seeds into the persistent
-/// authorization file, which the client offered first (td-login/THREAT-MODEL.md §8).
+/// authorization file, which the client offered first (td-login/threat-model/real-image-proof.md).
 pub const ROOT_SSH_REFUSED_MARKER: &str = "TD-ROOT-SSH-REFUSED";
 
 /// The `SHA256:` fingerprint of that seeded root key. Health requires the client to log
@@ -1171,7 +1171,8 @@ pub const ROOT_SSH_REFUSAL_KEY_FINGERPRINT: &str =
     "SHA256:7bGtBoc60emJordMICWlxUawPtxs9Vs/xOd1s/eKvuY";
 
 /// Printed beside `ROOT_SSH_REFUSED_MARKER` after a listing of the running root's `/bin`
-/// holds `sh` and no `su`, dangling links included (APPLICATIONS.md §L.1, L6 and L7).
+/// holds `sh` and no `su`, dangling links included
+/// (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch).
 pub const SU_ABSENT_MARKER: &str = "TD-SU-ABSENT";
 
 /// Printed by the root-owned health target only after EVERY `/bin` name the static td-util
@@ -1335,7 +1336,7 @@ pub const TD_POINTER_ABSOLUTE_MARKER: &str = "TD-POINTER-ABSOLUTE";
 
 /// Printed by `/etc/bootsuccess`, as the unprivileged login user, once the RUNNING
 /// kernel has been observed to carry the sandbox features
-/// `recipes/src/recipes/linux-x86-64.rs` pins for APPLICATIONS.md §0 — user, pid,
+/// `recipes/src/recipes/linux-x86-64.rs` pins for applications/kernel-prerequisite.md — user, pid,
 /// uts and net namespaces, each with a non-zero ucount ceiling; seccomp with BPF
 /// filtering; inotify; and cgroup v2 with the pids controller enabled.
 ///
@@ -1351,15 +1352,15 @@ pub const TD_POINTER_ABSOLUTE_MARKER: &str = "TD-POINTER-ABSOLUTE";
 /// repeated. What it adds is that the kernel the image BOOTS is the kernel that
 /// config described: a pin only constrains the producer, and the image's kernel
 /// could be replaced, rebuilt from a stale tree, or selected from a deployment
-/// nobody re-checked. §0 asks for a regression to red the IMAGE rather than the
-/// first application, and only a runtime observation can do that.
+/// nobody re-checked. applications/kernel-prerequisite.md asks for a regression to
+/// red the IMAGE rather than the first application, and only a runtime observation
+/// can do that.
 ///
 /// It reads `/proc` rather than issuing `unshare(2)` and `seccomp(2)`, and that is
-/// a real limit rather than a preference. Those two calls belong to surface #9;
-/// inventing a prober for this rung would mean an `unsafe` surface added outside
-/// the crate that owns it. So this asserts the kernel is CAPABLE; the functional
-/// `unshare` probe lands with td-jail's transition rung and the filter-install
-/// probe with its seccomp rung, where each syscall joins the roster. The gap is
+/// a real limit rather than a preference. Those two calls belong to td-jail's
+/// surface (UNSAFE.md, td-jail); a prober here would be an `unsafe` surface outside
+/// the crate that owns it. So this asserts the kernel is CAPABLE; td-jail's own
+/// probes exercise `unshare` and the filter install. The gap is
 /// narrow: `/proc/self/ns/user` exists if
 /// and only if `CONFIG_USER_NS`, and `Seccomp_filters:` appears in
 /// `/proc/self/status` if and only if `CONFIG_SECCOMP_FILTER`, so what is
@@ -1383,7 +1384,7 @@ pub const TD_JAIL_SECCOMP_PROBE_MARKER: &str = "TD-JAIL-SECCOMP-PROBE-OK";
 pub const TD_JAIL_APPLICATION_FILTER_PROBE_MARKER: &str = "TD-JAIL-APPLICATION-FILTER-PROBE-OK";
 
 /// td-compositor opened the card as the compositor account, took DRM
-/// mastership, and set the mode it will scan out from: APPLICATIONS.md §M row
+/// mastership, and set the mode it will scan out from: applications/hardware-rendering.md row
 /// 1, printed by the running compositor rather than by a probe beside it.
 ///
 /// The line carries what the backend found and did, because the numbers are
@@ -1409,7 +1410,7 @@ pub const TD_COMPOSITOR_KMS_MARKER: &str = "TD-COMPOSITOR-KMS-READY";
 /// The swap chain numbers frames from 2, so the cookie is at least `0x2`.
 pub const TD_COMPOSITOR_FLIP_MARKER: &str = "TD-COMPOSITOR-FLIP-OK";
 
-/// APPLICATIONS.md §H item 12: `kill -KILL` of stage 1 reaped the whole
+/// applications/testing.md stage-1 teardown check: `kill -KILL` of stage 1 reaped the whole
 /// instance.
 ///
 /// This doc is the ONE declared owner of what the marker attests. Everything
@@ -1426,7 +1427,7 @@ pub const TD_COMPOSITOR_FLIP_MARKER: &str = "TD-COMPOSITOR-FLIP-OK";
 ///   read back — the same `start_probe_instance` `--probe-transition` uses,
 ///   so this is not a second, easier transition;
 /// - stage 2 came up as PID 1 of that namespace, armed BOTH liveness
-///   mechanisms §C describes (`PR_SET_PDEATHSIG` and the proof-pipe watcher
+///   mechanisms applications/jail.md describes (`PR_SET_PDEATHSIG` and the proof-pipe watcher
 ///   thread), and spawned a descendant inside the namespace;
 /// - stage 1 reported outward the two things only it knows: stage 2's HOST
 ///   pid, and the namespace pid stage 2 named for the descendant. It does
@@ -1466,7 +1467,7 @@ pub const TD_COMPOSITOR_FLIP_MARKER: &str = "TD-COMPOSITOR-FLIP-OK";
 /// host pid. So the descendant's disappearance is evidence about namespace
 /// teardown.
 ///
-/// The marker also attests §C's other sentence, that the independent cgroup
+/// The marker also attests applications/jail.md's other sentence, that the independent cgroup
 /// watcher drains the leaf: the probe's instance runs in a dedicated
 /// `td-jail-cleanup-<random>` leaf through the production cleanup path, a
 /// prefix of its own so that Firefox's one-active-instance rule holds, stage
@@ -1515,9 +1516,9 @@ pub const TD_WEB_LINK_TARGET: &str = "https://127.0.0.1/td-web-link";
 // td-fetchd's probe, as the UI user, has asked the fetch service for a
 // loopback URL and received the policy's exact refusal: the socket is
 // served, the framing is understood and the policy is on, in a VM with no
-// route out (APPLICATIONS.md §W.8). The in-jail half is the mail, news and web
-// markers above: their jails carry `sockets=fetch`, and stage 2 refuses to
-// launch without the socket bound.
+// route out (applications/updates.md#td-mail-and-td-news). The in-jail half is the mail, news and
+// web markers above: their jails carry `sockets=fetch`, and stage 2 refuses to launch without the
+// socket bound.
 pub const TD_FETCH_BOOT_MARKER: &str = "TD-FETCH-OK";
 
 // td-software's request path ran end to end (td-software/DESIGN.md §6.4):
@@ -2664,7 +2665,7 @@ mod tests {
     /// build path, which is exactly why it must: `post_bootstrap_back_edges` asks
     /// whether a post-bootstrap recipe reaches into the bootstrap interior, and a
     /// back edge spelled `payload_inputs` is still a back edge — one the guard
-    /// would simply not see (APPLICATIONS.md §B.8).
+    /// would simply not see (applications/packages.md#the-sandboxed-application-marker).
     fn direct_recipe_inputs(recipe: &Recipe) -> Vec<&str> {
         recipe
             .inputs
@@ -3633,7 +3634,7 @@ mod tests {
         assert!(
             misplaced.is_empty(),
             "payload_inputs requires mesboot typed data steps or an application spec compiler \
-             (APPLICATIONS.md section B.8): {misplaced:?}"
+             (applications/packages.md#the-sandboxed-application-marker): {misplaced:?}"
         );
     }
 

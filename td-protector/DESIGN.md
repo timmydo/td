@@ -4,28 +4,26 @@ td-protector is the disk-protector policy of
 [ENCRYPTION.md](../td-install/ENCRYPTION.md)'s device-bound tier, carried
 for both of its consumers: the installer, which probes for a usable TPM
 with the observed-policy read before a device-bound service starts and
-seals and verifies the first-boot protector (increment 5), and the
-selector, which releases, seals
-the device-bound protector and caps PCR 12 (increment 6), and whose
-volume discovery already identifies a td LUKS2 volume through the header
+seals and verifies the first-boot protector, and the selector, which
+releases, seals the device-bound protector and caps PCR 12, and whose
+volume discovery identifies a td LUKS2 volume through the header
 identity below (td-install/DESIGN.md "Read-only volume discovery
-primitive"). It runs over the
-shared TPM 2.0 client [td-tpm](../td-tpm/DESIGN.md) and owns only what
-ENCRYPTION.md makes disk-specific: which PCRs a protector names, the
-release cap, and the protector secret. It is pure `std`, depends only on
-td-tpm and the std-only td-json, forbids `unsafe` and adds no syscall
-surface to `UNSAFE.md`: its td-luks runner's pipes and children are
-std's.
+primitive"). It runs over the shared TPM 2.0 client
+[td-tpm](../td-tpm/DESIGN.md) and owns only what ENCRYPTION.md makes
+disk-specific: which PCRs a protector names, the release cap, and the
+protector secret. It is pure `std`, depends only on td-tpm and the
+std-only td-json, forbids `unsafe` and adds no syscall surface to
+`UNSAFE.md`: its td-luks runner's pipes and children are std's.
 
-Increment 5 adds the two persisted formats the installer writes and the
+It holds the two persisted formats the installer writes and the
 selector reads: the recovery key's encoding and the td LUKS2 token, with
 the bounded reader that finds tokens in a LUKS2 header before the cap.
-Increment 6 adds what the installer and the selector share for keyslot
-changes: the td-luks runner ("LUKS runner"), moved from
-td-install with DESIGN.md "Device-bound formatting"'s descriptor rules
-unchanged, and the pure transition planner ("Transitions"); then the
-release orchestration that runs ENCRYPTION.md's release order ("Release
-orchestration"), which the installed selector, td-boot, calls.
+It holds what the installer and the selector share for keyslot changes:
+the td-luks runner ("LUKS runner"), under DESIGN.md "Device-bound
+formatting"'s descriptor rules, and the pure transition planner
+("Transitions"); and the release orchestration that runs ENCRYPTION.md's
+release order ("Release orchestration"), which the installed selector,
+td-boot, calls.
 
 ## Policies
 
@@ -598,9 +596,8 @@ its header holds.
 
 ## PIN and tpm-pin policy
 
-ENCRYPTION.md increment 8a's first td-protector commit: library code
-that nothing in production calls until 8c, in the `pin` module, over
-td-tpm's existing commands.
+The `pin` module, over td-tpm's existing commands, which the protected
+release ("Release" below) and its seals use.
 
 **PIN.** `pin::Pin` wraps td-tpm's shared device PIN codec, `device_pin`
 (td-tpm/DESIGN.md, "What belongs to consumers"), in this crate's domain.
@@ -642,9 +639,10 @@ adminWithPolicy, with userWithAuth and noDA clear, and the authValue
 `auth_value` gives. Whether a new seal names PCR 7 is td-boot's reading
 of the measured boot (ENCRYPTION.md, "Firmware authentication"), never a
 header field. `PinPolicy::new` and `release_pin_policy` admit an
-unmeasured, all-zero PCR 4, 7 or 9, as release must; 8c's seal takes
-`observe_pin`, the tpm-pin counterpart of `observe`, which refuses an
-unmeasured PCR before it seals, as the device-bound seal does.
+unmeasured, all-zero PCR 4, 7 or 9, as release must; a tpm-pin seal
+takes `observe_pin`, the tpm-pin counterpart of `observe`, which
+refuses an unmeasured PCR before it seals, as the device-bound seal
+does.
 
 **Chain check.** `chain_check` takes its own client, the token's
 `PinPcrs`, the storage primary's 34-byte Name the token recorded and
@@ -668,38 +666,35 @@ failed flush, also one after a Load that succeeded, are `Other` and
 never read as a refusal. The Load runs whatever the digest, so that
 ENCRYPTION.md's warning can tell a changed chain the TPM still loads
 from a cleared, replaced or intercepted TPM; which of `PrimaryRefused`,
-`LoadRefused` and `Other` leads to which line is 8c's. `Ok` answers
-that the PIN may be asked.
+`LoadRefused` and `Other` leads to which line is the protected
+release's. `Ok` answers that the PIN may be asked.
 
 ## Protected roles (planned)
 
-ENCRYPTION.md increment 8 adds the
-protected tier's roles here ("Protected tier" there owns the flows and
-the shapes; this section owns the formats, policies and plan rules),
-each landing in the sub-increment ENCRYPTION.md names.
+This section owns the protected tier's formats, policies and plan
+rules; ENCRYPTION.md "Protected tier" owns its flows and shapes.
 
-The PIN codec, the authValue and the tpm-pin policy with its chain
-check are current ("PIN and tpm-pin policy"), as are, from 8a's last
-commit, the lockout token's encryption, the codecs of the tokens 8a
-names and the reader's protected bounds below, and, from 8c's first
-commit, the plans on protected headers and the runner's `token import
---token-replace`, and from its second the protected release with the
-lockout's take, proof, counter and reset, which td-boot's installed
-selector runs on a protected header from its third and on a U5 one
-from 8f, and the deployment initramfs's PolicyPCR-only check of tpm-pin
-tokens, and, from 8e, the update-retry token's codec, reader bound and
-tag (`update_retry`) and a selector update's pre-seal and token steps
-(below), and, from 8f's first commit, the reader's upgrade view, the
-upgrade's plans and the runner's `reencrypt` shapes (below), which the
-selector's upgrade boot runs from 8f's last commit. Before item 9 only a
-header root wrote through the worker, or one forged on the disk, reaches
-them. Protector management's planners (8g, below) are current: the
+Current are the PIN codec, the authValue and the tpm-pin policy with
+its chain check ("PIN and tpm-pin policy"); the lockout token's
+encryption, the protected tokens' codecs and the reader's protected
+bounds (below); the plans on protected headers and the runner's `token
+import --token-replace`; the protected release with the lockout's take,
+proof, counter and reset, which td-boot's installed selector runs on a
+protected header and on a U5 one, and the deployment initramfs's
+PolicyPCR-only check of tpm-pin tokens; the update-retry token's codec,
+reader bound and tag (`update_retry`) and a selector update's pre-seal
+and token steps (below); the reader's upgrade view, the upgrade's plans
+and the runner's `reencrypt` shapes (below), which the selector's
+upgrade boot runs; and protector management's planners (below). The
 storage worker plans through `manage` and seals requests, and the
 selector's protected release checks a request's tag. It removes one
 whose tag fails, a re-enrollment on the recorded primary, and a clear or
 re-enrollment with no TPM td can prove. It carries out a PIN change, a
-TPM clear and a TPM re-enrollment. The secure-boot and config tokens are
-not current.
+TPM clear and a TPM re-enrollment. Until the protected tier's
+activation (`td-install/encryption/increments.md`) only a header root
+wrote through the worker, or one forged on the disk, reaches them. The
+secure-boot and config tokens, firmware authentication's (ENCRYPTION.md
+"Firmware authentication"), are not current.
 
 **Lockout.** `lockout::seal(volume_key, uuid, l, name)` and `open`
 implement ENCRYPTION.md's lockout token: HKDF-SHA256 over the volume key
@@ -759,7 +754,7 @@ and a pending one has empty `keyslots`; `shape` is `tpm` or `fido2`;
 tags; `pair` is the SHA-256 over the staged pair's two digests and `tag`
 its 32-byte HMAC-SHA256 under the update-retry key; `operation` is
 `pin-change`, `tpm-clear` or `tpm-reenroll`, and a request's `nonce`
-and `tag` are 32 bytes each (8g; "Protector management" below);
+and `tag` are 32 bytes each ("Protector management" below);
 `account` is `1000`; `proven` is `0` until a take's LockReset or a proof
 under the lockout token succeeds and `1` after (ENCRYPTION.md
 "Lockout"), outside the tag, since whoever can write the header can
@@ -778,30 +773,32 @@ integrity HMAC (2 + 32), an IV (2 + 16) and the encrypted sensitive area
 both and encodes the token). A TPM whose object exceeds either bound is
 refused at the seal, before the cap and before any keyslot is added or
 header written, and is a TPM unusable for td (ENCRYPTION.md
-"Re-encrypting upgrade"): 8c's seal pins that ordering. The secure-boot
-token's are sized for an RSA-2048 key, at most 320 and 256 bytes (its
-TPM2B_PUBLIC holds 316 bytes; its private area 236 before the IV), the
-sizes the header measurement takes and 8i's codec pins against the
-emulator. `keyslots` names at most one keyslot; the lockout,
-`td-upgrade` and `td-request` tokens name none, a tpm-pin token or the
-marker naming none is an orphan, and a fido2 one is pending or an
-orphan. `protected::Token` carries the tokens 8a
-names: `encode` writes the compact JSON in the order above and refuses
-a value outside these bounds, and `decode` (4096 bytes at most) and
-`from_json` admit exactly the format, each key once in any order,
-refusing an unknown, missing or repeated key, another type, role,
-account, `pcrs`, shape or operation, a keyslot text that is not a
+"Re-encrypting upgrade"): the tpm-pin seal pins that ordering. The
+secure-boot token's are sized for an RSA-2048 key, at most 320 and 256
+bytes (its TPM2B_PUBLIC holds 316 bytes; its private area 236 before
+the IV), the sizes the header measurement takes and firmware
+authentication's codec is to pin against the emulator. `keyslots` names
+at most one keyslot; the lockout, `td-upgrade` and `td-request` tokens
+name none, a tpm-pin token or the marker naming none is an orphan, and
+a fido2 one is pending or an orphan. `protected::Token` carries every
+token above but the secure-boot and config ones: `encode` writes the
+compact JSON in the order above and refuses a value outside these
+bounds, and `decode` (4096 bytes at most) and `from_json` admit
+exactly the format, each key once in any order, refusing an unknown,
+missing or repeated key, another type, role, account, `pcrs`, shape or
+operation, a keyslot text that is not a
 canonical number up to 31, more than one keyslot or one where none
 belongs, and uppercase, odd or wrongly sized hexadecimal. No field
 carries a version: the role, the type and the `/v1` derivation domains
-carry it. A role td does not know yet, such as 8i's, falls to the
-device-bound codec, which refuses it. The `td-upgrade` and
-`td-request` types are their own, so that a selector from before
-increment 8 ignores them as foreign tokens; their empty `keyslots`, the
-lockout's, the secure-boot, config and update-retry tokens' make none of
-them an orphan. `config::tag(volume_key, uuid, bytes)` is
-ENCRYPTION.md's configuration tag ("Firmware authentication"), checked
-in constant time; the secure-boot and config tokens land with 8i.
+carry it. A role td does not know yet, such as firmware
+authentication's, falls to the device-bound codec, which refuses it.
+The `td-upgrade` and `td-request` types are their own, so that a
+device-bound-only selector ignores them as foreign tokens; their empty
+`keyslots`, the lockout's, the secure-boot, config and update-retry
+tokens' make none of them an orphan. `config::tag(volume_key, uuid,
+bytes)` is ENCRYPTION.md's configuration tag ("Firmware
+authentication"), checked in constant time; the secure-boot and config
+tokens are firmware authentication's, which is planned.
 `update_retry::token(volume_key, uuid, kernel, initrd)` and `verifies`
 are ENCRYPTION.md's retry tag ("Selector update"): a 32-byte key
 HKDF-SHA256 derives from the volume key with an empty salt and the info
@@ -835,15 +832,15 @@ keeps its 4096-byte bound per token, which the largest tokens fit (a
 tpm-pin token at its bounds is 1038 bytes, a fido2 one 824).
 
 The device-bound planner plans only device-bound headers
-(`Refusal::NotDeviceBound`), so before 8c and 8f a selector boots a
-protected or upgrading header with no device-bound plan, as 8f's
-still does an upgrading one's no-mains or cancelled boot: a device-bound
+(`Refusal::NotDeviceBound`), so a selector boots an upgrading header's
+no-mains or cancelled boot with no device-bound plan: a device-bound
 token releases and the volume opens after its keyslot's test, every
 token and keyslot left as it is but for the cancelled boot's own
 `upgrade::cancel`. In a device-bound header it treats the
 protected tier's tokens as it treats foreign ones, their keyslots and
 token numbers taken and never removed; the pending tokens an interrupted
-phase 1 leaves are removed by 8f's planner (`upgrade::pending_orphans`).
+phase 1 leaves are removed by the upgrade's planner
+(`upgrade::pending_orphans`).
 
 Measured with td-luks, matching the pinned cryptsetup 2.8.8 sizes, on files the test
 builds (`tests/header_fit.rs`, ENCRYPTION.md "Re-encrypting upgrade"),
@@ -863,12 +860,12 @@ writes longer offsets and sizes: probed by hand on a 20 GiB file with no
 tokens, an offline reencryption interrupted after its first GiB grew the
 JSON from 1976 bytes to 2114, and 14-digit byte counts add a few bytes
 per field, which the 2.3 KiB margin absorbs. The pinned sizes hold for
-the test's fixture, a 20 MiB file, and 8f's planner bounds each plan's
-size from the header's own before writing ("Upgrade plans"). The
-protected header, 8e's update-retry token included and before 8i's
-tokens are added, and a U2 header holding only what U2 holds are read
-back through `luks2::read` and agree with cryptsetup's own metadata
-dump.
+the test's fixture, a 20 MiB file, and the upgrade's planner bounds each
+plan's size from the header's own before writing ("Upgrade plans"). The
+protected header, the update-retry token included and without the
+secure-boot and config tokens, and a U2 header holding only what U2
+holds are read back through `luks2::read` and agree with cryptsetup's
+own metadata dump.
 
 **Plans on protected headers.** The recovery keyslot is the one the
 `recovery-key` marker names; an orphan is any keyslot no token of any
@@ -888,14 +885,15 @@ fido2 token without a `td-upgrade` token is an orphan. The upgrade
 planner bounds each plan's resulting JSON size and refuses a plan whose
 header could outgrow the 12 KiB area, before writing.
 
-Since 8c, `protected_plan` is that planner for protected headers, pure
-as `transition` is. `check` admits a header only when it is protected
+`protected_plan` is that planner for protected headers, pure as
+`transition` is. `check` admits a header only when it is protected
 (`luks2::Kind`; device-bound headers are `transition`'s and upgrading
-ones 8f's), of one shape, the FIDO2-primary shape being a header with a
-fido2-primary token and the TPM-primary shape any other, with no
-fido2-primary token beside a tpm-pin or lockout token (`MixedShape`), a
-TPM-primary header holding a marker that names a keyslot
-(`NoRecoveryMarker`), and no keyslot named by two tokens of any type
+ones the upgrade's), of one shape, the FIDO2-primary shape being a
+header with a fido2-primary token and the TPM-primary shape any other,
+with no fido2-primary token beside a tpm-pin or lockout token
+(`MixedShape`), a TPM-primary header holding a marker that names a
+keyslot (`NoRecoveryMarker`), and no keyslot named by two tokens of any
+type
 but two tpm-pin tokens (`SharedKeyslot`). `plan` takes the protector
 whose keyslot's test passed this boot (`Opened`: a tpm-pin or fido2
 token, or the recovery key on the marker's keyslot), which the release
@@ -910,7 +908,7 @@ failing closed:
   without a reseal plans nothing, orphans included, as the device-bound
   recovery without a reseal does, so a boot through a security key, a
   locked-out TPM's included, never retires the tpm-pin protector. The
-  one exception, from 8g, is `request::plan` ("Protector management"
+  one exception is `request::plan` ("Protector management"
   below): a request whose tag verifies and which the person confirmed,
   and the removal of one it does not carry out.
 - An orphan keyslot is killed only beside a marker naming the recovery
@@ -932,7 +930,7 @@ failing closed:
   `lockout_proven` replaces it there with `proven` set, and
   `lockout_remove` removes it. Only a header `check` admits in the TPM
   shape takes one; a FIDO2-shape header is refused with `NoLockout`.
-- A selector update's token steps are the planner's too, since 8e:
+- A selector update's token steps are the planner's too:
   `predicted_import` imports the pre-seal's object as a tpm-pin token
   naming the keyslot that released, at the lowest free number, only on a
   TPM-shape header whose one tpm-pin token names that keyslot
@@ -949,7 +947,7 @@ not fit is refused by td-luks's own commit, which leaves the header
 unchanged: the plans stay within the reader's per-class bounds, which
 the header measurement below covers with 1 KiB to spare.
 
-**Upgrade plans.** Since 8f, `upgrade` is the upgrade's planner, pure
+**Upgrade plans.** `upgrade` is the upgrade's planner, pure
 as `transition` is, over `luks2::read_upgrade`'s view: the header,
 its `Volume` and the length of the used copy's JSON text, up to its NUL
 padding. `Volume` holds the data segment's identity, whether a
@@ -1000,7 +998,7 @@ device-bound header, which the selector's device-bound flow runs once
 its plan, a reseal's included, ran and the volume opened, on the
 header read again and confirmed against cryptsetup's metadata
 (`upgrade_boot::orphans`, which runs nothing without them). Phase 1's
-two functions, which 8f's storage-operation commit adds, are
+two functions are
 `phase_one_fits` and `phase_one`. `phase_one_fits` takes the view, the
 shape and the new key count: it refuses a header that is not converged
 (device-bound, keyslot 0 and exactly one other keyslot, which the one
@@ -1122,9 +1120,9 @@ reports increasing whole percentages, skips empty or unreadable lines,
 and decides success from the child's exit status. `token-replace` is one
 header commit replacing the token in place.
 
-**Upgrade boot.** Since 8f `upgrade_boot` is the selector's flow while
+**Upgrade boot.** `upgrade_boot` is the selector's flow while
 the header carries a `td-upgrade` token (ENCRYPTION.md "Re-encrypting
-upgrade"), which td-boot dispatches to from 8f's last commit, beside
+upgrade"), which td-boot dispatches to beside
 `protected_release`, over the same `Tpm`, `Runner`, `Fido` and
 `Prompt` and a `Host` for the volume (the header read again, the
 mapping's open with or without a keyslot, and the volume key, both
@@ -1167,7 +1165,7 @@ each commit leaves a state the next boot continues from. The take's
 `lockout_stage` is the protected release's, given the upgrade's
 import.
 
-**Release.** Since 8c the protected path is its own module,
+**Release.** The protected path is its own module,
 `protected_release`, beside the device-bound `release::release`, which
 td-boot keeps for device-bound headers and an upgrading one's no-mains
 and cancelled boots; `release` refuses a header whose `Kind` is not
@@ -1247,8 +1245,8 @@ failing closed:
 - A sealed object over the token's bounds is refused at its seal, before
   the cap, with no keyslot added and no tpm-pin token imported; the
   boot's lockout step runs as without a reseal.
-- A selector update's pre-seal (ENCRYPTION.md "Selector update", since
-  8e): after a TPM PIN release and before the cap, `release` calls the
+- A selector update's pre-seal (ENCRYPTION.md "Selector update"):
+  after a TPM PIN release and before the cap, `release` calls the
   caller's `PreSeal` hook, and a `Predicted` it returns (PCRs 4, 7 and
   9) is sealed from the released secret under the typed PIN with a
   fresh `/dev/random` salt, to the token's own selection at the
@@ -1274,9 +1272,9 @@ lockout's commands: a take's three calls (td-tpm's take, which sends
 HierarchyChangeAuth and SetPrimaryPolicy, then
 DictionaryAttackParameters and LockReset) or a proof's two
 (SetPrimaryPolicy, DictionaryAttackParameters), then at most one
-counter reset and, from its increment, one requested clear.
+counter reset and one requested clear.
 
-**Protector management** (8g; ENCRYPTION.md "Protector management").
+**Protector management** (ENCRYPTION.md "Protector management").
 
 *The request tag.* `request::tag(volume_key, uuid, operation, nonce,
 header)` computes ENCRYPTION.md's request tag:
@@ -1586,10 +1584,10 @@ fresh TPM state is `OtherPrimary`.
 
 A normal cargo pass with it ignored is not TPM integration evidence.
 
-Protected-token tests pin each 8a token's exact encoding for fixed
-values and the largest encoding of each kind (tpm-pin 1038 bytes, fido2
-824, marker 63, lockout 376, `td-upgrade` 125, `td-request` 210, a
-`tpm-reenroll` one) as
+Protected-token tests pin each protected token's exact encoding for
+fixed values and the largest encoding of each kind (tpm-pin 1038 bytes,
+fido2 824, marker 63, lockout 376, `td-upgrade` 125, `td-request` 210,
+a `tpm-reenroll` one) as
 literals that `tests/token_vectors.py`, a stdlib-only host tool and no
 build input, computes independently (Python's `json`, `hmac` and
 `hashlib`), round trip them, and refuse every key, type, role, keyslot,

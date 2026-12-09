@@ -1,5 +1,5 @@
 //! Linux x86-64 descriptor transport for the Wayland client and the
-//! clipboard destination's status commands; UNSAFE.md section 19. One
+//! clipboard destination's status commands; UNSAFE.md, td-ui. One
 //! function-scoped syscall instruction carries `recvmsg`, `sendmsg`,
 //! `fcntl` pinned to `F_DUPFD_CLOEXEC` for the transport and to `F_GETFL`
 //! and `F_SETFL` for the destination owner, and `poll` over exactly the

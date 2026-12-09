@@ -4677,7 +4677,7 @@ impl Client {
     /// `set_desync_ends_the_hold_and_gives_the_cached_buffer_back` pins.
     /// Every entry on that list is td deciding.
     ///
-    /// `APPLICATIONS.md` §M's second row is where that stops being true. A
+    /// applications/hardware-rendering.md's leases row is where that stops being true. A
     /// dmabuf is never copied, so nothing is freed by copying it, and its
     /// release waits on the GPU or the flip — an answer td does not have at
     /// the moment the protocol event arrives. When a lease exists, this is
@@ -11642,7 +11642,8 @@ mod tests {
         );
     }
 
-    /// §M's sixth row: the wl_output events are the DESCRIPTOR's values.
+    /// applications/hardware-rendering.md's output-identity row: the wl_output events are the
+    /// DESCRIPTOR's values.
     ///
     /// Encoded against an output the one backend cannot report — a rotated,
     /// scale-3 second output — because at `FIRST`/`Normal`/scale 1 every
@@ -11716,7 +11717,7 @@ mod tests {
         wire::Cursor::new(&events[5].payload).finish().unwrap();
     }
 
-    /// §F of APPLICATIONS.md states td's advertised globals as a fact about
+    /// applications/wayland-gap.md states td's advertised globals as a fact about
     /// this function, and a table in a document cannot notice when the code
     /// moves under it. This is that claim as a test: the SET, the order, the
     /// name each is advertised under and the version each is offered at.

@@ -1,4 +1,4 @@
-//! Linux x86-64 private-channel transport; roster section 16.
+//! Linux x86-64 private-channel transport (UNSAFE.md, td-authd).
 
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};

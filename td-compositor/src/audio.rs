@@ -1,5 +1,5 @@
 //! The volume keys and the bar's audio field, over td-audio's socket
-//! (td-compositor/DESIGN.md, "Volume"; APPLICATIONS.md §K.5).
+//! (td-compositor/DESIGN.md, "Volume"; applications/audio.md#the-daemon-and-its-account).
 //!
 //! The compositor is an ordinary Pulse client of the daemon, admitted in
 //! the output role: it sets and reads the output's level and mute and hears
@@ -60,7 +60,7 @@ pub enum Key {
     Down,
     Up,
     Mute,
-    /// The microphone mute (APPLICATIONS.md §K.4, "The microphone mute").
+    /// The microphone mute (applications/audio.md#reaching-the-hardware, "The microphone mute").
     MicMute,
 }
 

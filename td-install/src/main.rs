@@ -8,7 +8,7 @@
 //! assumed from which of the two it is; both are asked of the destination.
 //!
 //! `td-install/DESIGN.md` is the normative specification for this path.
-//! `loop_sys.rs` holds its one `unsafe` surface (UNSAFE.md §21), which the
+//! `loop_sys.rs` holds its one `unsafe` surface (UNSAFE.md, td-install), which the
 //! `confinement` tests below pin.
 #![deny(unsafe_code)]
 
@@ -12141,7 +12141,7 @@ mod tests {
         }
     }
 
-    // ── The unsafe surface (UNSAFE.md §21) ─────────────────────────────────
+    // ── The unsafe surface (UNSAFE.md, td-install) ─────────────────────────────────
     //
     // The compiler checks that `unsafe` appears only where an allow permits
     // it; it cannot check that there is ONE allow, that the assembly body and

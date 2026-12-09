@@ -1,6 +1,5 @@
-// The client draws in a td-ui window: the terminal surface it once carried
-// (UNSAFE.md §17) went with the terminal, and the Wayland transport is
-// td-ui's (§19), so no `unsafe` is written here.
+// The client draws in a td-ui window, and the Wayland transport is td-ui's
+// (UNSAFE.md, td-ui), so the crate forbids `unsafe`.
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 

@@ -1,4 +1,4 @@
-//! The copies OpenURI.OpenFile hands Firefox (APPLICATIONS.md §E row 4).
+//! The copies OpenURI.OpenFile hands Firefox (applications/portals.md, OpenURI).
 //!
 //! td-authd maps Firefox's private `Opened` directory writable at
 //! `/var/td-portal-files/1000/Opened` for this portal alone; Firefox reads

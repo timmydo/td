@@ -1,10 +1,9 @@
 //! Protocol version negotiation, the command table, and the error codes.
 //!
-//! §K.3 is explicit about where this table comes from: "Do not write the
-//! command table from memory. Capture it: run the pinned runtime's own
-//! libpulse ... against a logging stub ... and commit the captures as golden
-//! fixtures. This is the `.filez` rule again: the bytes in tree are the
-//! oracle."
+//! applications/audio.md#the-wire-protocol is explicit about where this table comes from: "Do not
+//! write the command table from memory. Capture it: run the pinned runtime's own libpulse ...
+//! against a logging stub ... and commit the captures as golden fixtures. This is the `.filez` rule
+//! again: the bytes in tree are the oracle."
 //!
 //! Every number below was established that way. The client-to-server commands
 //! were read off a Unix socket while libpulse 16.1 — `pactl`, `paplay`, and a
@@ -28,12 +27,11 @@
 //! captured packet for the second is in this module's tests. Implementing the
 //! two unused commands would have added code no client exercises while
 //! leaving the paths clients actually use unhandled, which is the exact
-//! failure §K.3's capture rule exists to prevent.
+//! failure applications/audio.md#the-wire-protocol's capture rule exists to prevent.
 
-/// The version this server advertises. §K.3: "A lower version would shrink the
-/// schemas but steer clients into downgrade paths nothing in the ecosystem
-/// exercises — `pipewire-pulse` answers 35, so 35 is what modern libpulse is
-/// tested against."
+/// The version this server advertises. applications/audio.md#the-wire-protocol: "A lower version
+/// would shrink the schemas but steer clients into downgrade paths nothing in the ecosystem
+/// exercises — `pipewire-pulse` answers 35, so 35 is what modern libpulse is tested against."
 pub const VERSION: u32 = 35;
 
 /// The oldest version this server will agree to speak.
@@ -49,8 +47,8 @@ pub const MIN_VERSION: u32 = 21;
 /// version; the high half is feature bits.
 pub const VERSION_MASK: u32 = 0xFFFF;
 
-/// Shared-memory transport. §K.2 clears this, which deletes `SCM_RIGHTS`,
-/// pools, block identifiers and seal policy from v1 entirely.
+/// Shared-memory transport. applications/audio.md#what-the-sandbox-expects-to-find clears this,
+/// which deletes `SCM_RIGHTS`, pools, block identifiers and seal policy from v1 entirely.
 pub const FLAG_SHM: u32 = 0x8000_0000;
 
 /// memfd transport. Cleared for the same reason.
@@ -61,13 +59,12 @@ pub const FEATURE_BITS: u32 = FLAG_SHM | FLAG_MEMFD;
 
 /// The version to parse a connection's packets at.
 ///
-/// §K.3, and this is the whole of the rule: "Advertise version 35 and parse
-/// each command at `min(client_version & PA_PROTOCOL_VERSION_MASK, 35)`. The
-/// mask is not decoration, and an earlier draft's `min(client_version, 35)` on
-/// the raw word is wrong in the dangerous direction: the `AUTH` version field
-/// carries protocol FEATURE bits in its high half ... so an *older* client that
-/// sets one of them presents a raw word far above 35 and would be parsed at 35,
-/// against schemas it does not speak. Mask first, cap second."
+/// applications/audio.md#the-wire-protocol, and this is the whole of the rule: "Advertise version
+/// 35 and parse each command at `min(client_version & PA_PROTOCOL_VERSION_MASK, 35)`. The mask is
+/// not decoration, and an earlier draft's `min(client_version, 35)` on the raw word is wrong in the
+/// dangerous direction: the `AUTH` version field carries protocol FEATURE bits in its high half ...
+/// so an *older* client that sets one of them presents a raw word far above 35 and would be parsed
+/// at 35, against schemas it does not speak. Mask first, cap second."
 pub fn negotiate(raw_version: u32) -> u32 {
     (raw_version & VERSION_MASK).min(VERSION)
 }
@@ -77,7 +74,7 @@ pub fn negotiate(raw_version: u32) -> u32 {
 /// The reply carries a bare version, so a client that asked for shared memory
 /// is told plainly that it did not get it and falls back to socket data — which
 /// is what every flatpak app already does, because the client config flatpak
-/// generates sets `enable-shm=no` (§K.2).
+/// generates sets `enable-shm=no` (applications/audio.md#what-the-sandbox-expects-to-find).
 pub fn auth_reply_version(negotiated: u32) -> u32 {
     negotiated & !FEATURE_BITS
 }
@@ -106,11 +103,11 @@ pub mod command {
     /// parsing and printing replies framed this way.
     pub const REPLY: u32 = 2;
 
-    /// A byte grant: `channel`, then a `u32` count. §K.3: "`REQUEST` is what
-    /// makes sound happen at all — without byte grants the client writes one
-    /// buffer and stops forever." Established empirically: with 61 the client's
-    /// write callback fired and it kept writing; without any grant it wrote one
-    /// buffer and stopped, exactly as §K.3 says.
+    /// A byte grant: `channel`, then a `u32` count. applications/audio.md#the-wire-protocol:
+    /// "`REQUEST` is what makes sound happen at all — without byte grants the client writes one
+    /// buffer and stops forever." Established empirically: with 61 the client's write callback
+    /// fired and it kept writing; without any grant it wrote one buffer and stopped, exactly as
+    /// applications/audio.md#the-wire-protocol says.
     pub const REQUEST: u32 = 61;
 
     /// The client wrote past the buffer: `channel`. Established by the overflow
@@ -146,20 +143,21 @@ pub mod command {
     /// `channel`.
     pub const DELETE_PLAYBACK_STREAM: u32 = 4;
 
-    /// Version word and a 256-byte cookie. §K.3 authenticates by `SO_PEERCRED`
-    /// uid and parses the cookie only to consume its exact length.
+    /// Version word and a 256-byte cookie. applications/audio.md#the-wire-protocol authenticates by
+    /// `SO_PEERCRED` uid and parses the cookie only to consume its exact length.
     pub const AUTH: u32 = 8;
 
     /// One proplist. The reply carries the client index at version >= 13.
     pub const SET_CLIENT_NAME: u32 = 9;
 
-    /// `channel`. §K.3: this is bookkeeping against the mixer, NOT the ALSA
-    /// `DRAIN` ioctl, "which drains and stops the shared mixed PCM — draining
-    /// one stream would silence every other app."
+    /// `channel`. applications/audio.md#the-wire-protocol: this is bookkeeping against the mixer,
+    /// NOT the ALSA `DRAIN` ioctl, "which drains and stops the shared mixed PCM — draining one
+    /// stream would silence every other app."
     pub const DRAIN_PLAYBACK_STREAM: u32 = 12;
 
-    /// `channel` and a client timeval to echo. The reply is §K.3's "consistent
-    /// set, not one number squeezed into a field".
+    /// `channel` and a client timeval to echo. The reply is
+    /// applications/audio.md#the-wire-protocol's "consistent set, not one number squeezed into a
+    /// field".
     pub const GET_PLAYBACK_LATENCY: u32 = 14;
 
     /// Nothing.
@@ -173,9 +171,9 @@ pub mod command {
     /// Nothing.
     pub const GET_SINK_INFO_LIST: u32 = 22;
 
-    /// Nothing. §K.3 wants a player an empty list here, "not an error, so
-    /// device pickers see 'no microphone' rather than a broken server"; a
-    /// controller or the compositor is shown the microphone mute's source.
+    /// Nothing. applications/audio.md#the-wire-protocol wants a player an empty list here, "not an
+    /// error, so device pickers see 'no microphone' rather than a broken server"; a controller or
+    /// the compositor is shown the microphone mute's source.
     pub const GET_SOURCE_INFO_LIST: u32 = 24;
 
     /// A `u32` client index. Captured from the pinned runtime's libpulse
@@ -209,7 +207,7 @@ pub mod command {
 
     /// A `u32` index, a string and a boolean, in `SET_SINK_MUTE`'s two forms:
     /// `pa_context_set_source_mute_by_index` and `_by_name`. td-audio's one
-    /// source is the microphone mute (APPLICATIONS.md §K.4, "The microphone
+    /// source is the microphone mute (applications/audio.md#reaching-the-hardware, "The microphone
     /// mute"), which only a controller or the compositor is shown.
     pub const SET_SOURCE_MUTE: u32 = 40;
 
@@ -671,8 +669,8 @@ pub(crate) mod tests {
         reader.finish().unwrap();
     }
 
-    /// The cork packets differ only in the boolean, and §K.3's own correction
-    /// applies: a boolean is its own tag byte, not a `B`. `0x30`/`0x31` are
+    /// The cork packets differ only in the boolean, and applications/audio.md#the-wire-protocol's
+    /// own correction applies: a boolean is its own tag byte, not a `B`. `0x30`/`0x31` are
     /// `'0'`/`'1'`.
     #[test]
     fn cork_and_uncork_differ_only_in_the_boolean() {
@@ -703,7 +701,7 @@ pub(crate) mod tests {
     }
 
     /// The wire uses a property update, not `SET_PLAYBACK_STREAM_NAME`. This
-    /// is the captured proof behind §K.3's command list.
+    /// is the captured proof behind applications/audio.md#the-wire-protocol's command list.
     #[test]
     fn renaming_a_stream_arrives_as_a_proplist_update() {
         let bytes = unhex(captured::RENAME_VIA_PROPLIST);
@@ -725,10 +723,10 @@ pub(crate) mod tests {
         reader.finish().unwrap();
     }
 
-    /// §K.3's dangerous-direction correction, as a test. The captured `AUTH`
-    /// word is `0xc0000023`: masking first gives 35, and taking `min` on the
-    /// raw word would too — so the captured packet alone does NOT catch the
-    /// bug. The case that does is an OLDER client with a feature bit set.
+    /// applications/audio.md#the-wire-protocol's dangerous-direction correction, as a test. The
+    /// captured `AUTH` word is `0xc0000023`: masking first gives 35, and taking `min` on the raw
+    /// word would too — so the captured packet alone does NOT catch the bug. The case that does is
+    /// an OLDER client with a feature bit set.
     #[test]
     fn negotiation_masks_before_it_caps() {
         assert_eq!(negotiate(0xc000_0023), 35, "the captured word");

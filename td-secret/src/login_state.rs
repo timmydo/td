@@ -3,7 +3,7 @@
 //! record's name, or else the protected marker's, is in it. It reads no
 //! record bytes. td-secret's record
 //! store, td-firstboot, td-authd and td-login (for its console refusal,
-//! td-login/THREAT-MODEL.md §3) compile this one file; it uses std alone.
+//! td-login/THREAT-MODEL.md#authentication-policy) compile this one file; it uses std alone.
 #![forbid(unsafe_code)]
 
 use std::fs::{self, File, Metadata, OpenOptions};

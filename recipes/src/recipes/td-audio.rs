@@ -9,10 +9,11 @@ use crate::types::{Recipe, Step};
 // broker policy, for direct rustc module resolution, and first compiles the
 // td-pulse protocol codec to the rlib the daemon links as `td_pulse`.
 //
-// This is APPLICATIONS.md §I rungs 25 and 26 — the ALSA PCM back end and its
-// mixer, driven by a tone fixture, plus the PulseAudio protocol and the socket
-// the daemon serves it on. The system image supplies §K.5's dedicated `audio`
-// account before its unit selects and starts this output.
+// This is the ALSA PCM back end and its mixer, driven by a tone fixture, plus
+// the PulseAudio protocol and the socket the daemon serves it on
+// (applications/audio.md). The system image supplies the dedicated `audio`
+// account (applications/audio.md#the-daemon-and-its-account) before its unit
+// selects and starts this output.
 const MAIN_RS: &str = include_str!("../../../td-audio/src/main.rs");
 const MODULES: &[(&str, &str)] = &[
     ("allocation", include_str!("../../../td-alloc/src/lib.rs")),
@@ -295,7 +296,7 @@ mod tests {
         );
     }
 
-    /// The shipped text carries the surface `UNSAFE.md` §13 records, and nothing
+    /// The shipped text carries the surface UNSAFE.md, td-audio records, and nothing
     /// more.
     ///
     /// The crate's own confinement tests already hold this, but they hold it for
@@ -313,7 +314,7 @@ mod tests {
         assert!(sys.contains("const SYS_IOCTL: usize = 16;"));
         assert!(sys.contains("const SYS_POLL: usize = 7;"));
         assert!(sys.contains("const SYS_GETSOCKOPT: usize = 55;"));
-        // Three syscalls, and no fourth: the roster is what `UNSAFE.md` §13
+        // Three syscalls, and no fourth: the roster is what UNSAFE.md, td-audio
         // counts.
         assert_eq!(sys.matches(concat!("const ", "SYS_")).count(), 3);
         // And the one socket option, with its level, pinned by value.
@@ -481,9 +482,9 @@ mod tests {
     /// prohibition, and nothing else.
     const KEYWORD_USES_IN_ALLOCATION: usize = 1;
 
-    /// The two §K.4 bounds that would be invisible in a passing build: no
-    /// mmap machinery, and the card control device named in production code
-    /// by the card's mixer alone ("The card's mixer").
+    /// The two applications/audio.md#reaching-the-hardware bounds that would be invisible in a
+    /// passing build: no mmap machinery, and the card control device named in production code by
+    /// the card's mixer alone ("The card's mixer").
     #[test]
     fn the_staged_source_refuses_the_mmap_ring_and_confines_the_control_device() {
         // Every staged file, td-pulse's included: the daemon links the codec,

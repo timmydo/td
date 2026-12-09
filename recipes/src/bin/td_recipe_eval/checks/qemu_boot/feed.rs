@@ -1,5 +1,5 @@
 //! The host's Flathub feed, served to one boot that starts the system's
-//! applications (APPLICATIONS.md §W.9). Their packages carry no application
+//! applications (applications/updates.md#flathub-applications). Their packages carry no application
 //! bytes, so such a guest's first launch fetches them: from this feed, which
 //! `td-recipe-eval warm --flathub` filled with `td-feed export flathub`, and
 //! from Flathub only for a ref the feed lacks.

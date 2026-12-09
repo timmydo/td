@@ -13221,9 +13221,9 @@ mod tests {
         assert_eq!(target.notices, [Notice::LoginKeys]);
     }
 
-    /// A build whose `DISK_PROOFS` is false, as production is until
-    /// td-install/ENCRYPTION.md's item 9, ignores the protected byte: each
-    /// choice selects at once, as before the byte existed, and no disk
+    /// A build whose `DISK_PROOFS` is false, as production is until the
+    /// protected tier activates (td-install/encryption/increments.md),
+    /// ignores the protected byte: each choice selects at once and no disk
     /// proof is ever sent.
     #[test]
     fn a_build_without_disk_proofs_ignores_the_protected_byte() {

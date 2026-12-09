@@ -604,7 +604,7 @@ The mail release checks run the td-postgres and td-mta unit suites, the
 PostgreSQL 17 integration suite for the client, mail service, deployment
 and restore drill, and the td-built PostgreSQL package check. The development
 machine needs the host tools listed under “Native mail fixtures” in
-DEVELOPMENT.md. The launcher records the pass in the job and reuses it from
+TESTING.md. The launcher records the pass in the job and reuses it from
 the operator checkout's `.td-build-cache/mail-release-passes/` when both
 the candidate and controller revisions match. A grant-approval retry can
 therefore use the same pass. The distribution's desktop and VM tests run

@@ -10,9 +10,8 @@ need in one sibling crate. It is pure `std`, depends on no crate,
 forbids `unsafe` and adds no syscall surface to `UNSAFE.md`: its I/O is
 std's positioned reads and writes and `fsync` on a file the caller
 holds. It formats nothing; td-install formats the ESP with the engine's
-writer (`engine/src/fat.rs`). Since ENCRYPTION.md increment 8e's second
-commit it is library code with no consumer; 8e's later commits link it
-into td-install's `storage-operation` and td-boot's selector.
+writer (`engine/src/fat.rs`). td-install's `storage-operation` and
+td-boot's selector link it.
 
 ## Device and volume
 
@@ -69,9 +68,9 @@ the pair, and the staged pair if any.
 td-fat assumes it alone writes the ESP while a value holds it: nothing
 else mounts it or writes the partition. td-install's worker and the
 selector each hold the disk for one operation and mount nothing there.
-Secure Boot enrollment (ENCRYPTION.md increment 8i) adds `TDCONFIG` and
-`TDCONFIG.NEW` beside the pair; admitting them is a change to this rule
-in that increment, not here.
+Secure Boot enrollment (ENCRYPTION.md "Firmware authentication") adds
+`TDCONFIG` and `TDCONFIG.NEW` beside the pair; admitting them is a
+change to this rule with that enrollment, not here.
 
 ## Reading
 

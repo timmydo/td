@@ -1,7 +1,7 @@
 //! The confined raw-syscall layer — the whole `unsafe` surface of this crate.
 //!
 //! The crate denies unsafe code except for the syscall instruction and
-//! adoption of inherited and freshly created descriptors (UNSAFE.md §8).
+//! adoption of inherited and freshly created descriptors (UNSAFE.md, td-sh).
 //!
 //! Twelve syscalls are reached from five modules:
 //! `builtin.rs`, for `ulimit` queries and the `umask` and `trap` builtins; `process.rs`, for the

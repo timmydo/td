@@ -31,8 +31,8 @@ const LINKS_NAMES: &str = "org.td.web.*";
 pub fn recipe() -> Recipe {
     // td-web is no other program's `BROWSER`, and opens nothing through
     // one of its own; it takes the links the portal's OpenURI hands it
-    // when a caller asks for td-web (td-web/DESIGN.md §7, APPLICATIONS.md
-    // §E row 4), which this setting turns on.
+    // when a caller asks for td-web (td-web/DESIGN.md §7,
+    // applications/portals.md#order, OpenURI), which this setting turns on.
     let Ok(declaration) = ApplicationDeclaration::new("static-runtime", APPLICATION_ENTRY)
         .and_then(|declaration| declaration.with_environment(LINKS_SETTING, LINKS_FROM))
     else {

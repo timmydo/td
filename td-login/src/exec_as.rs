@@ -107,7 +107,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     // something, and `creds::may_switch` refuses that over all four uid
     // columns; `creds::apply` returns early when the credentials already
     // match, so an account naming itself just runs the program as itself, and
-    // root targeting root stops at root's lock. THREAT-MODEL.md §3.
+    // root targeting root stops at root's lock. td-login/THREAT-MODEL.md#authentication-policy.
     let account = login::authorize(&opts.user, true)?;
     let groups = db::supplementary(&opts.user)?;
     let session = session_for(&account, &groups, opts, &session::inherited());
@@ -138,7 +138,8 @@ mod tests {
         xs.iter().map(|s| (*s).to_string()).collect()
     }
 
-    /// The shared argv grammar for APPLICATIONS.md's service broker unit.
+    /// The shared argv grammar for the service units of
+    /// applications/architecture.md#supervision.
     /// The service-only account gate is tested by `authorize_service`.
     #[test]
     fn the_designs_own_unit_line_parses() {

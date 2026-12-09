@@ -7,9 +7,8 @@
 //! does not call of it stays, allowed on its `mod` line rather than
 //! trimmed, since a binary crate exports nothing and `dead_code` fires here.
 //!
-//! `unsafe` is forbidden for the whole crate: the terminal surface the
-//! reader once carried (UNSAFE.md §18) went with the terminal, and the
-//! Wayland transport is td-ui's (§19).
+//! `unsafe` is forbidden for the whole crate: the Wayland transport is
+//! td-ui's (UNSAFE.md, td-ui).
 
 #![forbid(unsafe_code)]
 

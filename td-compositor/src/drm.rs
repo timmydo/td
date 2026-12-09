@@ -100,8 +100,8 @@ impl Scanout {
     /// Scale one and no transform, and both are ASSERTED rather than read:
     /// a DRM connector carries a rotation property and a physical size this
     /// could compute a scale from, and consuming either needs the renderer
-    /// §M row 6 says does not exist yet. Reporting a transform td does not
-    /// apply would tell clients the picture is turned when it is not.
+    /// applications/hardware-rendering.md's output-identity row says does not exist yet. Reporting
+    /// a transform td does not apply would tell clients the picture is turned when it is not.
     pub fn output(&self) -> Result<Output, String> {
         let width = usize::from(self.mode.hdisplay);
         let height = usize::from(self.mode.vdisplay);

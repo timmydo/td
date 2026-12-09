@@ -2,18 +2,18 @@
 //!
 //! Every output is a sink to a controller: its own index, name, description
 //! and level, which the mixer applies to the summed mix while that output is
-//! the active one (APPLICATIONS.md §K.4). A player is shown none of this: one
-//! sink, `td-audio`, at unity, which follows whichever output plays.
+//! the active one (applications/audio.md#reaching-the-hardware). A player is shown none of this:
+//! one sink, `td-audio`, at unity, which follows whichever output plays.
 //!
 //! A daemon handed one opened device and no list — every test that builds a
 //! `Mixer` alone — has a single stand-in output under the player's name, so
 //! a controller's view of it is the one sink it always was.
 //!
-//! Outputs come and go while the daemon runs (§K.4, "Hotplug"): a rescan
-//! adds each new one under an index never used before and drops each one
-//! gone, remembering its level by key against its return. The human's
-//! choices are kept as a preference list of keys, most recent first, which
-//! orders a fallback and brings a chosen output back when it reappears.
+//! Outputs come and go while the daemon runs (applications/audio.md#reaching-the-hardware,
+//! "Hotplug"): a rescan adds each new one under an index never used before and drops each one gone,
+//! remembering its level by key against its return. The human's choices are kept as a preference
+//! list of keys, most recent first, which orders a fallback and brings a chosen output back when it
+//! reappears.
 
 use crate::device::{Output, Playback};
 use crate::mixer::{VOLUME_MAX, VOLUME_NORM};
@@ -47,8 +47,8 @@ pub struct Entry {
     /// level, so unmuting restores what was set.
     pub volume: u32,
     pub muted: bool,
-    /// Its ports as its card's jacks last said, while it plays (§K.4,
-    /// "Ports"); not kept across restarts.
+    /// Its ports as its card's jacks last said, while it plays
+    /// (applications/audio.md#reaching-the-hardware, "Ports"); not kept across restarts.
     pub ports: Option<crate::sink::Ports>,
 }
 

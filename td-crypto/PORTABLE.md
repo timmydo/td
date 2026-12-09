@@ -642,7 +642,8 @@ sources, as the host test builds the command replaced were, and a
 namespace would neither change their timing source (`Instant`, through
 the vDSO) nor add a boundary the measurement needs.
 td-primitives/DESIGN.md ("Timing measurement") says what is measured and
-records results, and DEVELOPMENT.md gives the procedure.
+records results, and TESTING.md, "Timing-leakage harness", gives the
+procedure.
 
 ## Private gateway process peer
 
@@ -1087,14 +1088,15 @@ These are checks for the named probe, not exhaustive classification of all
 allocator machinery; source confinement enforces its import boundary. The artifact inventory, static ELF checks and runtime
 namespace include this executable explicitly. No common compiler/linker flag
 changes. The runtime runs each mode in a fresh process. The default requires
-its exact success line after model, forwarding and digest/SMTP checks. UNSAFE.md T1 and
-td-mta/RESOURCES.md define the scope: requested Rust bytes only; libc's
+its exact success line after model, forwarding and digest/SMTP checks.
+`unsafe/td-mta-allocation-probe.md` and td-mta/RESOURCES.md define the
+scope: requested Rust bytes only; libc's
 internal allocations are outside it, and no RSS, whole-service or
 allocation-elimination guarantee is inferred.
 
 ## Libc-boundary and foreign-symbol checks
 
-No libc-boundary allocation diagnostic is built (UNSAFE.md T2 is retired);
+No libc-boundary allocation diagnostic is built;
 td-mta/RESOURCES.md, "Libc-boundary observation", says why and records the
 current run's stack-mapping, requested-byte and RSS results. The build
 lists each retained executable's defined symbols with the build root's
@@ -1262,4 +1264,5 @@ The mail artifact includes td's own synchronous PostgreSQL client,
 scenarios are not qualification of PostgreSQL. Existing crypto, TLS, MIME,
 configuration and operator-CLI portable checks retain their stated scope.
 Post-landing integration requires real PostgreSQL client and service
-fixtures; see DEVELOPMENT.md and td-mta/CONFORMANCE.md.
+fixtures; see TESTING.md, "Native mail fixtures", and
+td-mta/CONFORMANCE.md.

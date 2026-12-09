@@ -473,7 +473,7 @@ The helper verifies the live procfs identity, caller and target accounts
 and protected-process rules before sending SIGKILL on the same descriptor.
 A native client can be launched from any terminal or desktop entry point.
 
-The signal adapter is recorded in UNSAFE.md §20. One x86-64 syscall
+The signal adapter is recorded in `unsafe/td-taskmgr.md`. One x86-64 syscall
 instruction issues pidfd_send_signal with null siginfo and zero flags;
 only the adapter resolves the closed named-signal enum to numbers. A
 separate fixed signal-zero startup probe opens and validates the manager's

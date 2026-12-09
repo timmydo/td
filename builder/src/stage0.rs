@@ -132,7 +132,7 @@ impl HostFacts {
 
     /// Why td's control plane may not be built, checked or run here: td has
     /// no `/usr`, so on td one is a Flathub runtime a workspace named
-    /// (APPLICATIONS.md §C), whose `gcc` and `ar` follow td's `/bin` on
+    /// (applications/jail.md), whose `gcc` and `ar` follow td's `/bin` on
     /// `PATH` and from which td's glibc loads. None elsewhere.
     pub(crate) fn runtime_refusal(self) -> Option<String> {
         (self.native_td && self.has_usr).then(|| {

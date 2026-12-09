@@ -271,7 +271,7 @@ static int prove_i386_boundary(int confined) {
         if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGSYS)
             return fail("i386 syscall was not killed with SIGSYS");
     } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        return fail("the kernel cannot execute the i386 ABI: td-jail's probe needs IA32 emulation (DEVELOPMENT.md, Host kernel)");
+        return fail("the kernel cannot execute the i386 ABI: td-jail's probe needs IA32 emulation (TESTING.md, Host kernel)");
     }
     return 0;
 }
@@ -646,7 +646,7 @@ mod tests {
     // safe, but nobody would have decided that. The values below are a
     // reviewer's statement that the table was read; no test can check that
     // without the kernel's tree, so raising one means doing what
-    // APPLICATIONS.md, "The seccomp filter", says.
+    // applications/jail.md#the-seccomp-filter says.
     #[test]
     fn the_pinned_kernel_is_within_the_series_seccomp_was_reviewed_against() {
         const REVIEWED_SERIES: (u32, u32) = (7, 3);
@@ -675,7 +675,7 @@ mod tests {
         assert!(
             series <= REVIEWED_SERIES,
             "Linux {version} is newer than the {REVIEWED_SERIES:?} series seccomp was reviewed \
-             against: review its syscall_64.tbl (APPLICATIONS.md, \"The seccomp filter\")"
+             against: review its syscall_64.tbl (applications/jail.md#the-seccomp-filter)"
         );
     }
 

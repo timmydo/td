@@ -568,7 +568,7 @@ Reject duplicate or overlapping binds of the same address family and port,
 including wildcard overlap. IPv6 binds are IPv6-only: the binary's confined listener adapter sets
 IPV6_V6ONLY before bind and the safe receiving adapter reads it back. Separate
 IPv4 binds are required when needed. This policy is independent of ambient
-kernel defaults; UNSAFE.md section 22 records the socket boundary.
+kernel defaults; `unsafe/td-mta.md` records the socket boundary.
 Refuse mapped IPv6 bind spellings and
 zone-qualified addresses.
 

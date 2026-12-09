@@ -3,7 +3,8 @@
 //! `sendmsg`. No raw surface of its own: it is a child of a raw module, which
 //! supplies `recvmsg`, `sendmsg` and `close_raw` (and with them its own
 //! flags), `raw_errno` and its `CONTROL_CAPACITY`. td-secret's `sys.rs`
-//! (UNSAFE.md §12) and td-compositor's (§6) both mount this one file.
+//! (UNSAFE.md, td-portal) and td-compositor's (UNSAFE.md, td-compositor)
+//! both mount this one file.
 
 use super::{close_raw, raw_errno, recvmsg, sendmsg, CONTROL_CAPACITY};
 use std::fmt;

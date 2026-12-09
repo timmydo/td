@@ -135,7 +135,7 @@ pub fn environment(
 /// command does NOT: it is exec'd as given, with the slave on its stdio and no
 /// session or controlling terminal of its own. A program that wants one says
 /// so through `/bin/cttyhack --stdin`; td-jail's terminal grant (`devices=tty`
-/// in APPLICATIONS.md) instead acquires the terminal inside its own detached
+/// in applications/jail.md) instead acquires the terminal inside its own detached
 /// session, which the kernel refuses for a terminal another session already
 /// holds. Both paths must be absolute: a
 /// relative program would be resolved against an ambient PATH this adapter

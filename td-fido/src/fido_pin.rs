@@ -132,8 +132,7 @@ impl Profile {
     }
 
     /// Typed refusals precede the shared policy: TOKEN-LOGIN.md, "Token
-    /// profile". `FIDO_2_1` comes last, so a key refused before 8b required
-    /// it meets the same refusal.
+    /// profile". `FIDO_2_1` comes last.
     pub(super) fn parse_login(response: &[u8]) -> Result<Self, LoginFailure> {
         let claims = Self::claims(response, true)?;
         let refusal = if !claims.hmac_secret {

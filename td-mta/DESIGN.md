@@ -926,60 +926,62 @@ up to eight connected TCP sockets. UNSAFE.md
 section 22 pins the syscall ABI.
 The binary denies unsafe code
 with function-scoped termination and listener exceptions recorded in
-UNSAFE.md section 22. The signal boundary stays in `signal_sys.rs`. On x86-64 and aarch64 Linux, serve blocks SIGINT and
-SIGTERM before starting workers, then consumes them synchronously with
-zero-timeout `rt_sigtimedwait` in its control loop. The two fixed raw
-operations are `rt_sigprocmask(SIG_BLOCK)` and `rt_sigtimedwait`, over an
-eight-byte mask containing only those two signals. No handler, descriptor,
-FFI, allocation, pointer retention or signal-disposition change is involved.
-The mask remains in force until this one-command process exits. Other CLI
-commands in that binary use their documented signal policy. The separate
-deployment supervisor uses the same two operations while it holds the
-activation lock to run its fenced recovery on termination. PRODUCTION.md
-describes the independently retained controller and its recovery commands.
-Its unprivileged clock-transfer helper pins each path component with a
-metadata-only no-follow descriptor relative to the preceding directory.
-It checks ownership, permissions, regular-file type and size on the held
-inodes. The controller's one scoped `openat` boundary is recorded in
-UNSAFE.md section 22. This preserves search-only parent permissions on
-both GNU and musl Linux.
-Each SMTP or JMAP listener probe constructs a runtime clock, TLS clock
-handle and client configuration behind the three `Arc`s required by the
-transport and TLS APIs. The allocation inventory records those three
-sites. Each sampling worker reuses its configuration across handshakes.
-Source confinement pins the full raw module and
-its callers. Process-directed supervisor/terminal signals use the same
-orderly stop path as the private control command; thread-directed signals
-are not a control interface. Cold configuration and storage setup retain inherited signal behavior;
-blocking begins immediately before control binding and worker creation.
-Once blocked, both signals request stop even with inherited SIG_IGN; no
-disposition is rewritten or signal re-raised. Blocking native I/O during
-serving retains its existing limits. CONFIG.md owns shutdown timing and observations.
-The process test has the separate UNSAFE.md T3 boundary to signal only its
+`unsafe/td-mta.md`. The signal boundary stays in `signal_sys.rs`. On
+x86-64 and aarch64 Linux, serve blocks SIGINT and SIGTERM before
+starting workers, then consumes them synchronously with zero-timeout
+`rt_sigtimedwait` in its control loop. The two fixed raw operations are
+`rt_sigprocmask(SIG_BLOCK)` and `rt_sigtimedwait`, over an eight-byte
+mask containing only those two signals. No handler, descriptor, FFI,
+allocation, pointer retention or signal-disposition change is involved.
+The mask remains in force until this one-command process exits. Other
+CLI commands in that binary use their documented signal policy. The
+separate deployment supervisor uses the same two operations while it
+holds the activation lock to run its fenced recovery on termination.
+PRODUCTION.md describes the independently retained controller and its
+recovery commands. Its unprivileged clock-transfer helper pins each path
+component with a metadata-only no-follow descriptor relative to the
+preceding directory. It checks ownership, permissions, regular-file type
+and size on the held inodes. The controller's one scoped `openat`
+boundary is recorded in `unsafe/td-mta.md`. This preserves search-only
+parent permissions on both GNU and musl Linux. Each SMTP or JMAP
+listener probe constructs a runtime clock, TLS clock handle and client
+configuration behind the three `Arc`s required by the transport and TLS
+APIs. The allocation inventory records those three sites. Each sampling
+worker reuses its configuration across handshakes. Source confinement
+pins the full raw module and its callers. Process-directed
+supervisor/terminal signals use the same orderly stop path as the
+private control command; thread-directed signals are not a control
+interface. Cold configuration and storage setup retain inherited signal
+behavior; blocking begins immediately before control binding and worker
+creation. Once blocked, both signals request stop even with inherited
+SIG_IGN; no disposition is rewritten or signal re-raised. Blocking
+native I/O during serving retains its existing limits. CONFIG.md owns
+shutdown timing and observations. The process test has the separate
+`unsafe/td-mta-termination-sender.md` boundary to signal only its
 retained children on both architectures.
 
 The separate binary-only `listener_sys.rs` boundary creates IPv6 stream
 sockets with close-on-exec, sets SO_REUSEADDR and IPV6_V6ONLY to one, binds
 the checked numeric address and listens with backlog 128. One scoped raw
 instruction and one fresh descriptor adoption are confined and fingerprinted
-as specified in UNSAFE.md section 22. OwnedFd closes all failure paths;
+as specified in `unsafe/td-mta.md`. OwnedFd closes all failure paths;
 IPv4 retains std binding. No pointer, descriptor or socket-option escape
 hatch enters the library. The configured port and family are verified
 again by the receiving adapters before readiness.
 The separate test executable
 `tests/rust_alloc_probe.rs` has the user-approved allocation instrumentation
-exception specified in UNSAFE.md T1. Its single scoped GlobalAlloc
-implementation forwards all four operations to System without changing
-layouts, pointers, results or failure behavior. Fixed atomic counters observe
-requested Rust bytes, which are all the heap the selected crates
-themselves request, as none of them compiles C; libc's own internal
-allocations and thread stacks are outside the count, and RSS needs a
-separate measurement.
-The probe has its own main and no libtest workers. It is never a library
-module, runtime feature or installed executable. Source confinement and the
-portable artifact inventory/symbol check enforce this boundary.
-Any further platform or test instrumentation surface must amend UNSAFE.md and
-this design, name each operation, and add confinement tests before landing.
+exception specified in `unsafe/td-mta-allocation-probe.md`. Its single
+scoped GlobalAlloc implementation forwards all four operations to System
+without changing layouts, pointers, results or failure behavior. Fixed
+atomic counters observe requested Rust bytes, which are all the heap the
+selected crates themselves request, as none of them compiles C; libc's
+own internal allocations and thread stacks are outside the count, and
+RSS needs a separate measurement. The probe has its own main and no
+libtest workers. It is never a library module, runtime feature or
+installed executable. Source confinement and the portable artifact
+inventory/symbol check enforce this boundary. Any further platform or
+test instrumentation surface must amend UNSAFE.md and this design, name
+each operation, and add confinement tests before landing.
 
 ## 4. Deployment and transport
 

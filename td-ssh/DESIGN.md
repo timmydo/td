@@ -393,10 +393,12 @@ refused and `td-admin-key-only` is not; `AllowUsers` names it if present; shell
 exists and is executable; key found in one of the account's files. `td-login/src/db.rs`
 is mounted by `#[path]`, so accounts parse fail-closed exactly as td-login reads
 them, including its refusal of any passwd or group entry that speaks for a
-workload account (td-login/THREAT-MODEL.md §7); the crate root mounts the
-ledger reader `engine/src/workload_accounts.rs` that file names, and an
-application account, being no passwd entry, is never an SSH login. This is the account-locking rule `td-login/TOKEN-LOGIN.md`, "SSH" relies on
-for refusing non-primary accounts in the ordinary form.
+workload account (`td-login/threat-model/account-database.md`); the
+crate root mounts the ledger reader `engine/src/workload_accounts.rs`
+that file names, and an application account, being no passwd entry, is
+never an SSH login. This is the account-locking rule
+`td-login/TOKEN-LOGIN.md`, "SSH" relies on for refusing non-primary
+accounts in the ordinary form.
 
 **Key files.** A root-owned absolute path is read by the monitor, after
 canonicalizing it, since `/etc/ssh/authorized_keys` is a reviewed symlink into
@@ -740,7 +742,7 @@ closed stdin, and which nothing else takes; `-l [-E sha256] -f`, printing
 one fingerprint line (256/ED25519, 640/MLDSA87-P384 or 704/MLDSA87-ED448), its comment through the filter
 above; `-q -Y sign -n -f` (a signature is synced in a private staging directory
 and renamed into place exclusively through td-fs’s descriptor-bound
-`RENAME_NOREPLACE` wrapper (UNSAFE.md §14)); `-q -Y
+`RENAME_NOREPLACE` wrapper (`unsafe/td-editor.md`)); `-q -Y
 verify -n -I -f -s`. SSHSIG uses SHA-512 with allowed-signers files of plain
 `principal[,principal] ALGORITHM KEY` lines, with no options. It writes no protected
 key: every td caller makes an unprotected one, so any other `-N`, or none, refuses, rather
@@ -753,9 +755,10 @@ td-ssh update changes no machine's host identity.
 td-ssh writes no primitive of its own. All of them are `td-primitives`, whose
 `td-primitives/DESIGN.md` owns what each one claims and what none of them claims,
 source-level constant time and erasure included, and its `unsafe` around CPU
-instructions a runtime check found (`UNSAFE.md` §26). They reach a jailed stage as
-ordinary code: asking the CPU what it has takes no syscall, so the jail's allowlist
-(§4) is unchanged by which path runs.
+instructions a runtime check found (`unsafe/td-primitives.md`). They
+reach a jailed stage as ordinary code: asking the CPU what it has takes
+no syscall, so the jail's allowlist (§4) is unchanged by which path
+runs.
 
 td-ssh takes SHA-256, SHA-512, HMAC, X25519, Ed25519 and `ct` as they stand there,
 shared with TLS and td's other consumers. It added these, for itself: `OpenSshAead`
@@ -819,17 +822,19 @@ the check that a wrong KEX or AEAD cannot pass.
 
 ## 8. `unsafe`
 
-`td-primitives` has its own, for CPU instructions alone (`UNSAFE.md` §26). The `td-ssh`
-library denies it, with one function-scoped allowance around one syscall instruction
-and one around one pre-exec hook (`UNSAFE.md` §27). Its eight syscalls are `setgroups`, `setgid`,
-`setuid` (one call site each, in that order), `prctl` (pinned to
-`PR_SET_NO_NEW_PRIVS` with 1 and `PR_SET_DUMPABLE` with 0), `seccomp` (one operation,
-no flags), `ioctl` (pinned to `TIOCSPTLCK`, `TIOCGPTN`, `TIOCSWINSZ`, `TIOCGWINSZ`,
-`TCGETS`, `TCSETS`, and `TIOCSCTTY` in the hook only), `setsid` (in the hook only) and
-`umask` (one floor operation, which can only tighten). `chroot` is safe `std`.
-Confinement tests pin the module, the request list, each fixed call's arguments, the
-seccomp allowlist's numbers, the credential order and that only `td-sshd`'s stages
-reach the jail.
+`td-primitives` has its own, for CPU instructions alone
+(`unsafe/td-primitives.md`). The `td-ssh` library denies it, with one
+function-scoped allowance around one syscall instruction and one around
+one pre-exec hook (`unsafe/td-ssh.md`). Its eight syscalls are
+`setgroups`, `setgid`, `setuid` (one call site each, in that order),
+`prctl` (pinned to `PR_SET_NO_NEW_PRIVS` with 1 and `PR_SET_DUMPABLE`
+with 0), `seccomp` (one operation, no flags), `ioctl` (pinned to
+`TIOCSPTLCK`, `TIOCGPTN`, `TIOCSWINSZ`, `TIOCGWINSZ`, `TCGETS`,
+`TCSETS`, and `TIOCSCTTY` in the hook only), `setsid` (in the hook only)
+and `umask` (one floor operation, which can only tighten). `chroot` is
+safe `std`. Confinement tests pin the module, the request list, each
+fixed call's arguments, the seccomp allowlist's numbers, the credential
+order and that only `td-sshd`'s stages reach the jail.
 
 ## 9. Tests
 
@@ -923,7 +928,7 @@ user authentication, host-key pinning, algorithm restrictions and rekeying.
 Principle 4 applied at the final increment, which cut every image over and removed
 OpenSSH from them in one landing. Prior increments added code no image shipped. In
 order, each independently green: this document; the new primitives in
-`td-primitives`; client and keygen; server with `UNSAFE.md` §27; recipes and
+`td-primitives`; client and keygen; server with `unsafe/td-ssh.md`; recipes and
 interop test; cutover.
 
 The cutover: `/bin/ssh`, `/bin/ssh-keygen`, `/bin/td-ssh`, `/bin/td-ssh-keygen` and `/bin/td-sshd` come from the `td-ssh`

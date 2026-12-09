@@ -1,4 +1,4 @@
-//! The whole of this crate's `unsafe` (UNSAFE.md §26): calling a
+//! The whole of this crate's `unsafe` (UNSAFE.md, td-primitives): calling a
 //! `#[target_feature]` function from code compiled without that feature, which
 //! is sound only on a CPU that has it.
 //!

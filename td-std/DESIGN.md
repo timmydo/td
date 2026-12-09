@@ -19,7 +19,7 @@ Review checks three conditions that let the compiler enforce this boundary:
 - its dependencies are other crates that keep these conditions, td-std,
   td-math (core arithmetic with the instruction boundary in UNSAFE.md
   §31), or td-alloc (fallible allocation with the heap ownership
-  boundary in UNSAFE.md §28);
+  boundary in `unsafe/td-alloc.md`);
 - it takes what it needs of the system (a clock, a reader, an admission
   callback) from its caller as a parameter or trait.
 

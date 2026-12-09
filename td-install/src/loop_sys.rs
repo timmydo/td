@@ -1,5 +1,5 @@
 //! The confined raw-syscall layer: the whole `unsafe` surface of td-install,
-//! recorded as UNSAFE.md §21.
+//! recorded as UNSAFE.md, td-install.
 //!
 //! The crate root denies the unsafe lint and exactly one item here carries a
 //! scoped allow: `syscall3`, the `syscall`-instruction body td-util and

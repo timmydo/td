@@ -1,6 +1,6 @@
 use crate::types::Recipe;
 
-/// td-mixer, the sound panel (APPLICATIONS.md §K.5), built as a TARGET
+/// td-mixer, the sound panel (applications/audio.md#the-daemon-and-its-account), built as a TARGET
 /// recipe from the checkout's own trees. The crate depends by path on
 /// td-alloc, the Pulse client td-pulse and the shared UI toolkit td-ui;
 /// td-ui mounts the compositor's font reader, its pinned Unifont face and

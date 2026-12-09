@@ -507,7 +507,7 @@ echo "runtime-cache=$(stat -c %d:%i /usr/etc/ld.so.cache)"
 /// td-software installs it.
 const RUNTIME: &str = "freedesktop-platform-25-08";
 
-/// A workspace naming a runtime (APPLICATIONS.md §C), against td's own
+/// A workspace naming a runtime (applications/jail.md), against td's own
 /// runtime store: td-jail takes the store, its owner and the product
 /// configuration only as compiled values, so no fixture can stand in for
 /// them. Run it on td, as its account, with Firefox installed.

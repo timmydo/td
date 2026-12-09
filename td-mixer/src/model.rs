@@ -52,7 +52,7 @@ pub struct AppLevel {
 pub struct Snapshot {
     pub outputs: Vec<Output>,
     pub master: Option<Level>,
-    /// The microphone mute (APPLICATIONS.md §K.4, "The microphone mute"):
+    /// The microphone mute (applications/audio.md#reaching-the-hardware, "The microphone mute"):
     /// `Some(muted)` when the daemon shows this account one.
     pub microphone: Option<bool>,
     pub apps: Vec<AppLevel>,
@@ -171,7 +171,7 @@ pub fn read<T: Transport>(
                 .filter(|text| text.chars().any(shown))
                 .unwrap_or(&name);
             // Where it plays, when its card's jack says: `Built-in Audio:
-            // Headphones` (APPLICATIONS.md §K.4, "Ports").
+            // Headphones` (applications/audio.md#reaching-the-hardware, "Ports").
             let label = match sink.port.as_deref() {
                 Some(port) => label(
                     admission,

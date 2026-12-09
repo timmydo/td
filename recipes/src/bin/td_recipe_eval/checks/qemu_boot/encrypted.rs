@@ -1,13 +1,14 @@
 //! `td-recipe-eval qemu-install-encrypted --tpm /absolute/path/to/swtpm`:
-//! td-install/ENCRYPTION.md increment 5's encrypted-installation oracle,
-//! with increment 7's storage choice: the service takes no storage
-//! operand, and its review is device-bound exactly when the machine has
-//! the TPM, a display device and a keyboard.
+//! td-install/encryption/acceptance-evidence.md's encrypted-installation
+//! oracle, with td-install/encryption/activation.md's storage choice: the
+//! service takes no storage operand, and its review is device-bound exactly
+//! when the machine has the TPM, a display device and a keyboard.
 //! Outside the integration tier. Like `qemu-secret-system` it takes an
 //! explicit swtpm (td-secret/DESIGN.md "TPM validation"), run from a fresh
 //! state directory behind a private socket for each leg, never a host TPM;
 //! without one it is an unprovisioned host gap, not a usage error. The
-//! installed system is not booted: selector release is increment 6.
+//! installed system is not booted: `qemu-boot-encrypted` proves selector
+//! release.
 use super::install::{self, protocol, LiveInstaller, TargetDisk};
 use super::*;
 use td_engine::allocation::Alloc;
@@ -382,8 +383,8 @@ pub(crate) fn run(runner: &RecipeCheckRunner, tpm: &Path) -> Result<(), String> 
          sampled command lines, every sampled cryptsetup line one of td-install's, format \
          and add-key among them; no Btrfs or staged plaintext in a data segment that \
          started zeroed (no erasure claim); a power cut before the acknowledgement leaves the seeded \
-         table's ranges zero. The installed system is not booted: selector release is \
-         increment 6"
+         table's ranges zero. The installed system is not booted: qemu-boot-encrypted \
+         proves selector release"
     );
     Ok(())
 }

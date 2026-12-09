@@ -698,7 +698,8 @@ or clipboard-manager persistence test and adds no clipboard utility dependency.
 The default process-level control tests launch the actual editor executable
 against a bounded test Wayland peer and use only its private control socket.
 The trusted-root flag supplies the endpoint's trusted-ancestor ownership
-fixture in rootless containers (see `DEVELOPMENT.md`):
+fixture in rootless containers (see `TESTING.md`, "Trusted filesystem
+roots for permission tests"):
 
 ```text
 TD_TEST_TRUSTED_ROOT=1 cargo test --frozen --manifest-path td-editor/Cargo.toml --test control_process

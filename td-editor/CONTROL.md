@@ -1525,5 +1525,5 @@ reporting a failed shutdown. The window's confinement test pins that polling
 contract; td-ui's pins the transport's. The crate keeps its own
 `trusted-test-root` declaration: its window tests bind real sockets under the
 same 0700 fixtures, whose ancestry the gate's namespace would otherwise leave
-unmapped, and its file tests use that private root too (DEVELOPMENT.md,
+unmapped, and its file tests use that private root too (TESTING.md,
 "Trusted filesystem roots for permission tests").

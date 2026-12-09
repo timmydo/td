@@ -2,7 +2,8 @@
 //! staged selector update's PCR 4 and PCR 9 prediction
 //! (td-install/ENCRYPTION.md "Prediction").
 //!
-//! Increment 8i revisits two rules here: `predict` takes no input for the
+//! Firmware authentication (td-install/ENCRYPTION.md "Firmware
+//! authentication") revisits two rules here: `predict` takes no input for the
 //! Secure Boot configuration extension td makes into PCR 9 after
 //! ExitBootServices, and the one-PCR-9-event rule refuses a signed image
 //! that carries its initramfs inside, which logs no initrd event.

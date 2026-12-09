@@ -19,7 +19,7 @@ use crate::db::Account;
 /// The one `PATH` a td session gets. td images have no `/usr` and no `/sbin`;
 /// `/bin` is a pure symlink farm into `/td/store`. Inheriting the caller's
 /// `PATH` into a session is how a relative entry reaches a root shell, so it is
-/// set in both modes rather than preserved (THREAT-MODEL.md §5).
+/// set in both modes rather than preserved (td-login/threat-model/environment.md).
 pub const PATH: &str = "/bin";
 
 /// Fallback working directory when the account's home is unusable. `/` always
@@ -158,7 +158,7 @@ pub fn login_arg0(shell: &str) -> String {
 /// `creds::apply` verifies the switch against `/proc/self/status` before this
 /// returns, so an `exec` below always runs with credentials the kernel has
 /// confirmed. Nothing that needs root may be added between these two statements
-/// — that is the whole ordering contract of THREAT-MODEL.md §2 expressed as
+/// — that is the whole ordering contract of td-login/threat-model/core-invariant.md expressed as
 /// control flow.
 pub fn enter(session: &Session) -> Result<u8, String> {
     let uid = session.creds.target_uid();

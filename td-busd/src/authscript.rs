@@ -75,14 +75,14 @@ mod tests {
         Deviation {
             file: "anonymous-server-successful.auth-script",
             expects: "expected OK, got \"REJECTED EXTERNAL\"",
-            why: "§D serves EXTERNAL alone. ANONYMOUS is a named refusal: an \
+            why: "applications/bus.md serves EXTERNAL alone. ANONYMOUS is a named refusal: an \
                   unauthenticated peer on the session bus is not a peer this \
                   broker has anything to say to. Expects OK, gets REJECTED.",
         },
         Deviation {
             file: "cookie-sha1.auth-script",
             expects: "expected DATA, got \"REJECTED EXTERNAL\"",
-            why: "DBUS_COOKIE_SHA1 is a named refusal in §D: it authenticates \
+            why: "DBUS_COOKIE_SHA1 is a named refusal in applications/bus.md: it authenticates \
                   by a shared file under ~/.dbus-keyrings, which is a second \
                   credential store beside the kernel's and weaker than it on \
                   the only transport this broker serves. Expects DATA on the \
@@ -100,8 +100,8 @@ mod tests {
                   kernel. `PeerIdentity` has no such state, because on this \
                   broker's only transport SO_PEERCRED always answers — and a \
                   peer it could not answer for must be refused before a \
-                  handshake exists, which is the transport's job (UNSAFE.md \
-                  surface #10, not built). Modelling it here as `a credential \
+                  handshake exists, which is the transport's job \
+                  (UNSAFE.md, td-busd). Modelling it here as `a credential \
                   nothing can claim` would pass for the reason \
                   external-silly already covers, and measure nothing new.",
         },
@@ -110,7 +110,7 @@ mod tests {
             expects: ABSENT_CREDENTIAL,
             why: "NO_CREDENTIALS, as above. Its own subject — a bounded number \
                   of attempts before the connection ends — this broker has, at \
-                  a different bound: §D caps 16 COMMANDS where upstream cuts \
+                  a different bound: applications/bus.md caps 16 COMMANDS where upstream cuts \
                   off after 6 failed attempts. `MAX_COMMANDS` is what enforces \
                   it and `auth.rs` covers it; adapting the script to td's \
                   number would make it td's fixture wearing upstream's name.",
@@ -955,7 +955,7 @@ mod tests {
             disconnected: None,
             opened: false,
         };
-        // A bare newline is §D's BareNewline, and every auth error latches.
+        // A bare newline is applications/bus.md's BareNewline, and every auth error latches.
         run.send(b"\nAUTH EXTERNAL 31303030\r\n")
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(run.state(), State::NeedDisconnect);

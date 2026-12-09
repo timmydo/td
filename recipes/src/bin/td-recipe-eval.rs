@@ -51,9 +51,10 @@
 //!                         feed. The host-side operator commands (`run`,
 //!                         `qemu-boot*`) warm from a terminal
 //!   payload-closure [TARGET...]
-//!                         print APPLICATIONS.md §B.8's closure answer for
+//! print applications/packages.md#the-sandboxed-application-marker's closure answer for
 //!                         TARGET (default system-x86-64): how many recipes
-//!                         the closure holds, how many of them §B.8's mark does
+//! the closure holds, how many of them applications/packages.md#the-sandboxed-application-marker's
+//! mark does
 //!                         not cover, how many audited seed inputs they declare,
 //!                         and every marked foreign payload by name
 //!   application-closure TARGET

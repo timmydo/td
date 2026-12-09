@@ -1,13 +1,12 @@
-//! The rung-25 fixture: a deterministic tone, generated in integer arithmetic.
+//! The tone fixture: a deterministic tone, generated in integer arithmetic.
 //!
-//! §I's rung 25 is "the ALSA PCM back end alone, driven by a fixture that writes
-//! a tone — no protocol, no clients", and it sits before Firefox deliberately:
-//! it is testable with no browser, no jail and no protocol, which makes it the
-//! cheapest place to find out that the pinned kernel's sound pins are wrong.
+//! It drives the ALSA PCM back end alone — no protocol, no clients — which is
+//! testable with no browser, no jail and no protocol, and so the cheapest
+//! place to find out that the pinned kernel's sound pins are wrong.
 //!
 //! # Why the sine is a table and not `f64::sin`
 //!
-//! Because the fixture is an ORACLE. §K's fourth test level plays a
+//! Because the fixture is an ORACLE. applications/audio.md's fourth test level plays a
 //! deterministic tone and asserts rate, duration, non-silence and correlation
 //! against the expected waveform, and the expected waveform has to be something
 //! a test can recompute exactly. `f64::sin` is the platform's libm, which may

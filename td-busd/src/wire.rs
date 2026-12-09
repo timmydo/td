@@ -1392,7 +1392,7 @@ mod tests {
     ///
     /// The regression this exists for is concrete. Adding `b'h' => Some(4)`
     /// makes `read_body(&[4,0,0,0, 9,0,0,0], "ah", …)` return `Ok` with a
-    /// descriptor index that names nothing — a refusal §D puts at the decode
+    /// descriptor index that names nothing — a refusal applications/bus.md puts at the decode
     /// boundary, crossing it instead and reaching routing.
     #[test]
     fn the_fast_path_carries_only_types_with_nothing_to_check() {

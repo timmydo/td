@@ -1,4 +1,4 @@
-//! The `workspace` launch kind (APPLICATIONS.md §C, td-agent/DESIGN.md §8):
+//! The `workspace` launch kind (applications/jail.md, td-agent/DESIGN.md §8):
 //! a launch on a development host, or on td by a
 //! sandbox's or workspace's ledger account that root's intake started,
 //! whose policy is a spec file its launcher writes, for an agent's tools or
@@ -794,8 +794,8 @@ fn spec_path(
         .map_err(|_| io::ErrorKind::OutOfMemory.into())
 }
 
-/// Reads and admits `spec_path` for the calling identity (§C's source
-/// checks, with the workspace kind's departures, APPLICATIONS.md §C).
+/// Reads and admits `spec_path` for the calling identity (applications/jail.md's source
+/// checks, with the workspace kind's departures, applications/jail.md).
 pub(crate) fn resolve<I>(
     admission: &impl crate::allocation::Reservations,
     spec_path: &OsStr,

@@ -1,10 +1,10 @@
 //! Read-only ELF inspection shared by the image build and the target.
 //!
 //! The separate `elf_edit` module retargets the pinned Rust toolchain during
-//! builds and first-use downloads (APPLICATIONS.md §G). What lives here only reads: the
-//! class-dispatching header parser, the `PT_INTERP`, run-path and `DT_NEEDED`
-//! readers, the bounded link search the dynamic-application validator runs
-//! over hostile payloads, and the executable and static-shape assertions.
+//! builds and first-use downloads (applications/app-environment.md). What lives here only reads:
+//! the class-dispatching header parser, the `PT_INTERP`, run-path and `DT_NEEDED` readers, the
+//! bounded link search the dynamic-application validator runs over hostile payloads, and the
+//! executable and static-shape assertions.
 //!
 //! Scope: 32- and 64-bit little-endian ELF; application checks are x86-64.
 

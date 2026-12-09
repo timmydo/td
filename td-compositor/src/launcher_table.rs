@@ -1,9 +1,9 @@
-//! The image's launcher table, `/etc/td-launcher.tsv` (APPLICATIONS.md
-//! §A.0): one row per application the image declares, its registry name,
-//! display name, search terms and the app id its windows announce. The
-//! builder wrote and checked it and the image holds it immutable; this
-//! reader holds it to the builder's bounds again and refuses anything
-//! else, as the bus application policy is refused.
+//! The image's launcher table, `/etc/td-launcher.tsv`
+//! (applications/architecture.md#the-launcher): one row per application the
+//! image declares, its registry name, display name, search terms and the app id its windows
+//! announce. The builder wrote and checked it and the image holds it immutable; this reader holds
+//! it to the builder's bounds again and refuses anything else, as the bus application policy is
+//! refused.
 
 use std::io::Read;
 

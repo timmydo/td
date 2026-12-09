@@ -116,7 +116,7 @@ helper for the real-client read fixture. These host-only helpers follow their
 existing roster/locked-source policies, not the private crypto active-graph
 allowlist. The td-net archives are prepared only for native mail tests;
 portable crypto/mail builds and crypto-only qualification do not require them.
-DEVELOPMENT.md owns helper selection and test-runner bounds; td-mta's
+TESTING.md owns helper selection and test-runner bounds; td-mta's
 CONFORMANCE.md owns the fixture's evidence and limits.
 The wrapper qualifies the provisioned host Rust toolchain, with the
 provisioned `cc` (td-link on a td host) as its linker driver only: no
@@ -1342,7 +1342,7 @@ roughly 770 to 2500 signatures a second on that host. These are component
 measurements on one machine, not a latency bound.
 
 The session contention run (`tls_session::tests::session_contention`,
-on demand; DEVELOPMENT.md says how to run it) measures those locks through
+on demand; TESTING.md says how to run it) measures those locks through
 complete sessions. Four established server sessions time each 16 KiB
 record's `receive_record` and `read_plaintext` while two threads complete
 TLS 1.3 handshakes, each a signature and several clock callbacks, for four

@@ -1,4 +1,4 @@
-//! The btrfs no-copy-on-write flag (DESIGN.md §3; UNSAFE.md §30), this
+//! The btrfs no-copy-on-write flag (DESIGN.md §3; UNSAFE.md, td-db-server), this
 //! crate's one raw boundary: one private syscall instruction reaching
 //! `fstatfs` and `ioctl` pinned to `FS_IOC_GETFLAGS` and
 //! `FS_IOC_SETFLAGS`, each on a borrowed `File`, the set only adding

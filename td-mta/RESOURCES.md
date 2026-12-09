@@ -2907,14 +2907,15 @@ measured service.
 ## Rust allocation probe
 
 M07e2a supplies a dedicated test executable with a System-forwarding Rust
-GlobalAlloc counter, confined by UNSAFE.md T1. It counts allocation, zeroed
-allocation, reallocation, deallocation and failed calls, requested live bytes
-and lifetime peak bytes. Atomics are fixed static test overhead. Any arithmetic
-failure invalidates the run. It does not track pointer identities; valid
-GlobalAlloc callers supply matching layouts. It does not measure allocator
-headers, fragmentation, transient realloc copies, libc's internal
-allocations, RSS or stack bytes. The admitted closure compiles no C, so every
-other heap request td-mta's code and its crates make reaches this counter.
+GlobalAlloc counter, confined by `unsafe/td-mta-allocation-probe.md`. It
+counts allocation, zeroed allocation, reallocation, deallocation and
+failed calls, requested live bytes and lifetime peak bytes. Atomics are
+fixed static test overhead. Any arithmetic failure invalidates the run.
+It does not track pointer identities; valid GlobalAlloc callers supply
+matching layouts. It does not measure allocator headers, fragmentation,
+transient realloc copies, libc's internal allocations, RSS or stack
+bytes. The admitted closure compiles no C, so every other heap request
+td-mta's code and its crates make reaches this counter.
 
 All observations here run sequentially on the dedicated process's main thread.
 Snapshots require quiescence; no counter is reset. A successful call's charge
@@ -2939,14 +2940,14 @@ the fresh static executable and requires its exact completion record.
 
 M07e2b's test-only, fixed-capacity address/size bookkeeping
 (`tests/support/allocation_registry.rs`) is exercised by the Rust allocation
-probe; no executable intercepts libc allocations with it (the libc-boundary
-probe, UNSAFE.md T2, is retired). Entries contain integer addresses, never dereferenceable
-borrowed pointers. Zero marks an empty slot and one remains a reserved invalid
-address; real allocator results must be checked before insertion. Null
-arguments to `free(NULL)` and `realloc(NULL, n)` must bypass removal. A zero-
-size allocation with a nonnull address retains ownership until removal.
-Deletion shifts displaced entries backward across the vacated slot while
-preserving their lookup chains, including wraparound and a full table.
+probe; no executable intercepts libc allocations with it. Entries contain
+integer addresses, never dereferenceable borrowed pointers. Zero marks
+an empty slot and one remains a reserved invalid address; real allocator
+results must be checked before insertion. Null arguments to `free(NULL)`
+and `realloc(NULL, n)` must bypass removal. A zero- size allocation with
+a nonnull address retains ownership until removal. Deletion shifts
+displaced entries backward across the vacated slot while preserving
+their lookup chains, including wraparound and a full table.
 
 Each operation holds one atomic spin guard only while reading/updating fixed
 entries and counters. No allocation, formatting, pointer access or callback

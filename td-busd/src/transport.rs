@@ -7,9 +7,9 @@
 //! **One thread per connection**, which is a decision rather than a default. A
 //! single-threaded broker would `poll(2)` or `epoll(7)`, and neither is in
 //! stable `std` — so the design that looks cheaper would cost a fourth syscall
-//! on surface #10, for a session bus whose peer count is the number of
+//! on UNSAFE.md, td-busd, for a session bus whose peer count is the number of
 //! applications a person has open. Threads are `std`, so they cost nothing on
-//! the roster, and rung 14's routing gets a registry behind a lock rather than
+//! the roster, and routing gets a registry behind a lock rather than
 //! a readiness set to rebuild on every wakeup.
 
 use std::collections::BTreeSet;
@@ -40,7 +40,7 @@ use crate::wire::{WireError, Writer};
 pub const BUS_NAME: &str = "org.freedesktop.DBus";
 pub const BUS_PATH: &str = "/org/freedesktop/DBus";
 pub const PEER_INTERFACE: &str = "org.freedesktop.DBus.Peer";
-/// td's own interface and object, for the jail registration §D specifies.
+/// td's own interface and object, for the jail registration applications/bus.md specifies.
 ///
 /// Versioned in the name from the start, the way `org.freedesktop.systemd1`
 /// is: this is a private protocol between two td programs, and the cost of
@@ -66,9 +66,9 @@ pub const MAX_INSTANCE_NAME: usize = 64;
 /// The largest frame `message::frame_len` can return, and so the most this
 /// will ever hold for one message.
 ///
-/// DERIVED from the bounds §D states — a 16 MiB body and 64 KiB of header
+/// DERIVED from the bounds applications/bus.md states — a 16 MiB body and 64 KiB of header
 /// fields — rather than chosen. A first draft picked a round 8 MiB, which is
-/// not a smaller version of §D's bound but a DIFFERENT one: it refused legal
+/// not a smaller version of applications/bus.md's bound but a DIFFERENT one: it refused legal
 /// messages between 8 and 16 MiB that the codec had already accepted.
 ///
 /// The correction had its own bug, and it is worth recording because it is the
@@ -84,12 +84,12 @@ pub const MAX_MESSAGE: usize = (message::HEADER_LEN + message::MAX_HEADER_FIELDS
     .next_multiple_of(8)
     + message::MAX_BODY_BYTES as usize;
 
-/// §D's connection ceiling. A bus that accepted without bound would hand one
+/// applications/bus.md's connection ceiling. A bus that accepted without bound would hand one
 /// silent client a thread and a descriptor apiece until it had neither left
 /// for the portal, the compositor or anything else.
 pub const MAX_CONNECTIONS: usize = 64;
 
-/// The same ceiling's other half. §D asks for one share per jail instance as
+/// The same ceiling's other half. applications/bus.md asks for one share per jail instance as
 /// well as a global cap, and says why in terms: a global cap alone is the
 /// denial of service, since one multiprocess application can consume it by
 /// opening sockets and every other application is then locked off the bus.
@@ -135,7 +135,7 @@ const READ_CHUNK: usize = 8192;
 
 /// How long `probe` waits for a bus to say anything. A bus that accepts and
 /// then stalls — a wedged thread, or a non-td process squatting the path —
-/// would otherwise block it for ever, and `APPLICATIONS.md` §A's `ready=` line
+/// would otherwise block it for ever, and applications/architecture.md's `ready=` line
 /// is what calls it. A supervision check that can hang is one that reports
 /// nothing rather than failure, which is the shape of mistake `guid_text`
 /// above already records.
@@ -162,7 +162,7 @@ const MAX_QUEUED_FDS: usize = sys::MAX_FDS;
 ///
 /// Both counts are the bus's, not a connection's: a per-connection limit
 /// cannot see the peer that opens many connections, which is the shape of
-/// every abuse §D describes here.
+/// every abuse applications/bus.md describes here.
 #[derive(Default)]
 pub struct Quota {
     /// One entry per live connection. A `Vec` scanned linearly rather than a
@@ -760,7 +760,7 @@ pub struct Connection<'a> {
     instances: &'a Instances,
     /// Which jailed instance this peer belongs to, decided ONCE at accept.
     ///
-    /// §D says "at accept", and the timing is the point rather than an
+    /// applications/bus.md says "at accept", and the timing is the point rather than an
     /// optimisation: a lineage is a statement about a process tree at an
     /// instant, and the instant that matters is the one the kernel attached
     /// this socket to a pid. Resolving later would let an application change
@@ -772,7 +772,7 @@ pub struct Connection<'a> {
     /// Where this connection's outgoing frames go. Written by a thread of its
     /// own, so a peer that will not read cannot stall whoever sent to it.
     outbox: Arc<Outbox>,
-    /// This connection's unique name, once it has said `Hello`. §D: anything
+    /// This connection's unique name, once it has said `Hello`. applications/bus.md: anything
     /// before `Hello` disconnects, so `None` here is a peer that has not
     /// earned the right to send anything else.
     unique: Option<String>,
@@ -814,7 +814,7 @@ pub struct Connection<'a> {
 pub enum Ended {
     /// The peer closed its end. The ordinary case.
     PeerLeft,
-    /// The peer broke the protocol. §D's rule is that every auth error and
+    /// The peer broke the protocol. applications/bus.md's rule is that every auth error and
     /// every malformed message ends the connection.
     Refused(String),
     /// This side could not go on.
@@ -826,7 +826,7 @@ impl Drop for Connection<'_> {
         // Off the directory before anything else: a name that outlived its
         // connection would route a message to a socket nobody is reading.
         if let Some(unique) = self.unique.take() {
-            // §D: a caller whose callee disconnects mid-call otherwise waits
+            // applications/bus.md: a caller whose callee disconnects mid-call otherwise waits
             // for ever, which is the "left waiting on a serial" failure it
             // argues against everywhere else. Best effort, because this is
             // `Drop` and there is nowhere to report to: a caller that cannot
@@ -869,7 +869,7 @@ impl Drop for Connection<'_> {
                     .map_err(|_| ())
                     .and_then(|built| built.encode().map_err(|_| ()))
                 {
-                    // Through `deliver`, so §D's bus remedy runs here too. A
+                    // Through `deliver`, so applications/bus.md's bus remedy runs here too. A
                     // draft pushed straight to the outbox, which is the same
                     // mistake `deliver` is documented against: during a mass
                     // disconnect a full bus would bin every `NoReply` in
@@ -1293,7 +1293,7 @@ impl<'a> Connection<'a> {
         if received.count == 0 {
             return Ok(false);
         }
-        // §D: a client that skips `NEGOTIATE_UNIX_FD` is refused any message
+        // applications/bus.md: a client that skips `NEGOTIATE_UNIX_FD` is refused any message
         // carrying a descriptor, per the specification. `AGREE_UNIX_FD` is the
         // server's half of that exchange, and a peer that never asked has no
         // business sending one.
@@ -1433,9 +1433,9 @@ impl<'a> Connection<'a> {
         // one place, before anything looks at where it was going.
         //
         // Below the Hello gate, so an unknown type from a nameless connection
-        // still disconnects: §D's rule is that ANYTHING before `Hello` does.
+        // still disconnects: applications/bus.md's rule is that ANYTHING before `Hello` does.
         //
-        // §D: `Hello` first, and anything before it disconnects. The rule is
+        // applications/bus.md: `Hello` first, and anything before it disconnects. The rule is
         // the specification's and it is load-bearing here rather than
         // ceremonial — a peer with no unique name has no SENDER to stamp on
         // what it sends, so routing it would mean delivering a message whose
@@ -1539,7 +1539,7 @@ impl<'a> Connection<'a> {
         wants_reply: bool,
     ) -> Result<(), Ended> {
         if self.unique.is_some() {
-            // The specification says a second `Hello` is an error, and §D says
+            // The specification says a second `Hello` is an error, and applications/bus.md says
             // the connection ends. A peer that asks twice has lost track of
             // its own identity, which is not a state to keep serving.
             return Err(Ended::Refused("Hello twice".into()));
@@ -1593,7 +1593,7 @@ impl<'a> Connection<'a> {
     /// The bus's own interface: what a peer may ask the broker itself.
     ///
     /// Everything here is answered from the directory, and none of it reaches
-    /// another peer. §D's rule for the rest is `UnknownMethod` rather than
+    /// another peer. applications/bus.md's rule for the rest is `UnknownMethod` rather than
     /// silence — a client that calls a method this bus does not have should
     /// find out now, not on a reply that never comes. A missing method is
     /// honestly absent rather than quietly accepted, because a client told an
@@ -1622,7 +1622,7 @@ impl<'a> Connection<'a> {
         // td's own interface, at td's own object. It is NOT on
         // `org.freedesktop.DBus`: that interface is the specification's, and a
         // broker that hangs private methods off it is inventing standard
-        // surface. A separate object keeps the rule that §D's "the broker's
+        // surface. A separate object keeps the rule that applications/bus.md's "the broker's
         // own methods are at the broker's own object" states — each interface
         // answers where it lives, and nothing else.
         //
@@ -1631,7 +1631,7 @@ impl<'a> Connection<'a> {
         // the work", and together with `Hello` these are the only bus methods
         // that change anything. A `Complete` dropped for want of a reply would
         // leave a jailed application with no registration on record, which
-        // resolves `Unconfined` — the one answer §E exists to prevent.
+        // resolves `Unconfined` — the one answer applications/portals.md exists to prevent.
         //
         // Which makes the TYPE guard explicit rather than incidental. The
         // no-reply guard was doing that job by accident: `wants_reply` is
@@ -1890,7 +1890,7 @@ impl<'a> Connection<'a> {
                                         })
                                     })?;
                                 }
-                                // §D's td-owned extension, present only for a
+                                // applications/bus.md's td-owned extension, present only for a
                                 // peer whose lineage PROVED an instance. An
                                 // `Unconfined` or `Unknown` peer has no entry
                                 // rather than an empty one: this key means
@@ -1999,7 +1999,7 @@ impl<'a> Connection<'a> {
     /// not here. The broker's own name is answered from this process, which is
     /// the truthful answer: `org.freedesktop.DBus` IS td-busd.
     fn credentials_for(&self, name: &str) -> Option<(u32, i32)> {
-        // Gated here rather than at each of the three callers: §D singles
+        // Gated here rather than at each of the three callers: applications/bus.md singles
         // these out because another instance's host pid is both an identifier
         // for `/proc` spelunking outside the jail and the input to the
         // lineage walk this broker's identity story rests on. `None` is the
@@ -2266,7 +2266,7 @@ impl<'a> Connection<'a> {
     }
 
     /// `AddMatch` and `RemoveMatch`, including the per-connection count and
-    /// text budgets §D assigns them.
+    /// text budgets applications/bus.md assigns them.
     fn change_match(
         &mut self,
         message: &message::Message<'_>,
@@ -2331,7 +2331,7 @@ impl<'a> Connection<'a> {
         }
     }
 
-    /// §D's `RequestName`, with the specification's three flags and four
+    /// applications/bus.md's `RequestName`, with the specification's three flags and four
     /// answers.
     ///
     /// The whole operation is serialized against every other ownership
@@ -2422,7 +2422,7 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
-    /// §D's `ReleaseName`, serialized with the rest for the same reason.
+    /// applications/bus.md's `ReleaseName`, serialized with the rest for the same reason.
     fn give_up_name(
         &mut self,
         message: &message::Message<'_>,
@@ -2837,7 +2837,7 @@ impl<'a> Connection<'a> {
     }
 
     /// `well_known_names` with the grader a parameter: `Register`'s owned
-    /// list also admits §D's `BASE.*` suffix grant.
+    /// list also admits applications/bus.md's `BASE.*` suffix grant.
     fn graded_names(
         &mut self,
         message: &message::Message<'_>,
@@ -2950,7 +2950,7 @@ impl<'a> Connection<'a> {
     /// believing it holds a name that now routes elsewhere. There is nothing
     /// better available — this runs from `Drop` as well, so there is nowhere
     /// to report to, and disconnecting a recipient for being behind is the
-    /// thing §D's budget remedy exists to avoid, since it did not choose when
+    /// thing applications/bus.md's budget remedy exists to avoid, since it did not choose when
     /// this fired. So it is LOGGED: a broker-level condition, apart from an
     /// ordinary refusal, because reaching it means a peer's view of the bus
     /// and the bus's view of it have parted.
@@ -3119,7 +3119,7 @@ impl<'a> Connection<'a> {
         descriptors: Option<Descriptors>,
     ) -> Result<(), Ended> {
         // A destination this caller may not reach is reported ABSENT, not
-        // denied, and that is deliberate. §D asks for `AccessDenied` for what
+        // denied, and that is deliberate. applications/bus.md asks for `AccessDenied` for what
         // the default policy does not permit, and separately that a name the
         // caller may not see is reported as absent "rather than as an error
         // that confirms it exists". For a DIRECTED SEND the two rules meet,
@@ -3141,12 +3141,12 @@ impl<'a> Connection<'a> {
         // `reply_serial` to a caller that already reached this connection, so
         // filtering it by the sender's talk set drops the answer to a call the
         // broker itself delivered — the caller times out and the callee is
-        // told nothing. §D grants a sandbox the portal's REPLIES, so the
+        // told nothing. applications/bus.md grants a sandbox the portal's REPLIES, so the
         // symmetric direction cannot be a denial.
         //
         // It is filtered by OWNERSHIP instead, which is the stricter test: a
         // reply is carried only if this connection is the one that call was
-        // routed to. §D wants that for the integrity half — libdbus and GDBus
+        // routed to. applications/bus.md wants that for the integrity half — libdbus and GDBus
         // both match a pending call by serial without checking who answered,
         // so without this any peer can answer a call another peer made to a
         // third, and the client library hands it over as the answer.
@@ -3235,7 +3235,7 @@ impl<'a> Connection<'a> {
                 .route_authorized(destination, &self.identity, self.unique.as_deref())
         };
         let Some(outbox) = found else {
-            // §D's one consistent story: a name with no owner is absent, and
+            // applications/bus.md's one consistent story: a name with no owner is absent, and
             // the caller is told so rather than left waiting.
             return if wants_reply {
                 self.refuse(
@@ -3295,7 +3295,7 @@ impl<'a> Connection<'a> {
         // sender with NO reply at all and logged it as a BROKER fault. Peer
         // input must not produce a broker fault.
         // Rebuilt rather than relayed: the SENDER field is the broker's word
-        // about who sent this, and §D refuses a client-supplied one. The BODY
+        // about who sent this, and applications/bus.md refuses a client-supplied one. The BODY
         // is copied byte for byte — a broker has no business re-marshalling a
         // payload it does not read.
         let forwarded = match self.restamp(message, &sender) {
@@ -3482,7 +3482,7 @@ impl<'a> Connection<'a> {
         self.queue_own(reply)
     }
 
-    /// Append a frame to an outbox, applying §D's remedy if the BUS is full.
+    /// Append a frame to an outbox, applying applications/bus.md's remedy if the BUS is full.
     ///
     /// The remedy belongs wherever the condition is seen, not only on the
     /// routing path. A draft ran it only in `route` and turned a bus overflow
@@ -3512,7 +3512,7 @@ impl<'a> Connection<'a> {
         else {
             return Err(rejected.why);
         };
-        // §D: a broker-level condition, logged apart from an ordinary refusal
+        // applications/bus.md: a broker-level condition, logged apart from an ordinary refusal
         // because reaching it means a policy elsewhere is wrong.
         let relieved = self.bus.relieve_largest();
         eprintln!(
@@ -3573,9 +3573,9 @@ fn on_the_portal_object(message: &message::Message<'_>) -> bool {
     message.fields.path == Some(PORTAL_PATH)
 }
 
-/// One `Register` owned entry: a well-known name, or a §B.2 `BASE.*` suffix
-/// grant over one (`app_policy::owned_grant`). An exact reserved name is
-/// refused after grading, with its own `Refused` error.
+/// One `Register` owned entry: a well-known name, or a applications/packages.md#what-a-package-is
+/// `BASE.*` suffix grant over one (`app_policy::owned_grant`). An exact reserved name is refused
+/// after grading, with its own `Refused` error.
 fn owned_grant(name: &str) -> bool {
     match name.strip_suffix(".*") {
         Some(base) => {
@@ -3588,7 +3588,7 @@ fn owned_grant(name: &str) -> bool {
 /// The most bytes in a td application identity.
 const MAX_APPLICATION_ID: usize = 32;
 
-/// An application identity, in the language §D's identity section defines.
+/// An application identity, in the language applications/bus.md's identity section defines.
 ///
 /// NOT a bus name, which a draft used and a review caught. A td application's
 /// identity is a short flat name — `firefox`, `darktable` — and reverse DNS is
@@ -3689,9 +3689,9 @@ fn write_frame(stream: &UnixStream, bytes: &[u8], fds: &[RawFd]) -> Result<(), S
 }
 
 /// Connect to a running bus and complete the client half of `EXTERNAL`. This is
-/// what `td-busd probe` does, and what §A's `ready=` line calls: a bus that has
-/// bound its socket but cannot authenticate is not ready, and a readiness check
-/// that only connected would not know the difference.
+/// what `td-busd probe` does, and what applications/architecture.md's `ready=` line calls: a bus
+/// that has bound its socket but cannot authenticate is not ready, and a readiness check that only
+/// connected would not know the difference.
 pub fn probe(path: &Path, uid: u32) -> Result<String, String> {
     probe_within(path, uid, PROBE_TIMEOUT)
 }
@@ -4537,7 +4537,7 @@ mod tests {
             // The registrant is this process's PARENT, which is what makes
             // the accepted connection a strict descendant of a live instance.
             // A pidfd for an arbitrary process is unobtainable here --
-            // `pidfd_open` is not on surface #10's roster — so the pair the
+            // `pidfd_open` is not on the td-busd roster — so the pair the
             // transport would have proved is stated instead.
             let crate::lineage::Reading::Of(theirs) = RealProcfs.stat(parent) else {
                 panic!("this process's parent has a /proc entry");
@@ -4692,10 +4692,9 @@ mod tests {
 
     /// `mixed_bus` where the confined peer's instance was granted `owned`.
     ///
-    /// This is the arrangement §B.3.2 describes and the only one in this
-    /// suite that can show it working: a sandboxed application holding its
-    /// own well-known name while an unconfined peer on the same bus reaches
-    /// it by that name.
+    /// This is the arrangement applications/packages.md#the-firefox-platform-stop-line describes
+    /// and the only one in this suite that can show it working: a sandboxed application holding its
+    /// own well-known name while an unconfined peer on the same bus reaches it by that name.
     fn mixed_bus_granting(owned: &[&str]) -> (Arc<Bus>, UnixStream, UnixStream) {
         let owned: Vec<String> = owned.iter().map(|name| (*name).to_string()).collect();
         let (free_client, free_server) = UnixStream::pair().expect("socketpair");
@@ -4859,7 +4858,7 @@ mod tests {
     /// produce.
     ///
     /// Phase one is opened against this process's parent and never completed.
-    /// §E refuses a strict descendant of a PENDING registrant — deliberately,
+    /// applications/portals.md refuses a strict descendant of a PENDING registrant — deliberately,
     /// since a connection arriving between the two phases is ambiguous — so
     /// every connection from this process resolves `Unknown` for as long as
     /// the registration stays open. That is the only way to reach the arm
@@ -5541,7 +5540,7 @@ mod tests {
         one.expect_silence();
     }
 
-    /// A client cannot forge who a message came from. §D refuses a
+    /// A client cannot forge who a message came from. applications/bus.md refuses a
     /// client-supplied SENDER outright rather than overwriting it, because a
     /// client that sets one is either broken or lying and neither should be
     /// quietly corrected.
@@ -5591,7 +5590,7 @@ mod tests {
     }
 
     /// Registration is two calls, and the second is what makes the instance
-    /// resolvable. §D splits it because the pid the record needs does not
+    /// resolvable. applications/bus.md splits it because the pid the record needs does not
     /// exist when the instance does.
     #[test]
     fn registration_takes_two_calls_over_the_bus() {
@@ -5936,7 +5935,7 @@ mod tests {
             "a path-shaped instance name was accepted"
         );
 
-        // An application id that could never be a bus name, which is what §D
+        // An application id that could never be a bus name, which is what applications/bus.md
         // reports it as.
         peer.send(&register_call("fixture", "not a name", 3));
         assert_eq!(
@@ -5990,7 +5989,7 @@ mod tests {
     /// The app id is a td identity, not a bus name.
     ///
     /// A draft graded it with `valid_bus_name`, which a review showed is wrong
-    /// in both directions: §D's identity section defines a td application's
+    /// in both directions: applications/bus.md's identity section defines a td application's
     /// identity as a short FLAT name — `firefox`, `darktable` — with reverse
     /// DNS reserved as an alias for wires td does not own. A bus name requires
     /// an interior `.`, so every real td identity would have been refused, and
@@ -6036,7 +6035,7 @@ mod tests {
 
     /// `td.Jail1` answers at td's own object and nowhere else.
     ///
-    /// The same rule §D states for the broker's own interface, applied to
+    /// The same rule applications/bus.md states for the broker's own interface, applied to
     /// td's: a `Register` addressed to `/org/freedesktop/DBus` is not this
     /// method, and answering it there would put private surface on the
     /// specification's object.
@@ -7051,7 +7050,7 @@ mod tests {
     /// The filter, end to end: a confined peer is not told about a peer it
     /// may not see, whichever way it asks.
     ///
-    /// Four questions with one answer between them. §D's objection to doing
+    /// Four questions with one answer between them. applications/bus.md's objection to doing
     /// this piecemeal is that an error which confirms a name exists is not a
     /// filter, so the interesting assertion is not that any one call refuses
     /// — it is that all four agree, and that the unconfined control below
@@ -7113,7 +7112,7 @@ mod tests {
             reply.args().first()
         );
 
-        // And the credentials, which are what §D singles out: another
+        // And the credentials, which are what applications/bus.md singles out: another
         // instance's host pid is the input to the lineage walk itself.
         one.send(&name_query("GetConnectionUnixProcessID", &name_two, 5));
         let frame = one.frame();
@@ -7369,7 +7368,7 @@ mod tests {
     ///
     /// `Complete` matters at least as much as `Register` — it is the call
     /// that binds a pid to an instance — and `NO_REPLY_EXPECTED` matters
-    /// because §D is explicit that withdrawing the reply withdraws the reply
+    /// because applications/bus.md is explicit that withdrawing the reply withdraws the reply
     /// and NOT the work, so a gate placed after that check would do nothing
     /// for a caller that simply did not ask for an answer.
     #[test]
@@ -7467,7 +7466,7 @@ mod tests {
         );
 
         // And with the reply withdrawn there is no answer — but the WORK
-        // must not have happened either, which no answer can report. §D is
+        // must not have happened either, which no answer can report. applications/bus.md is
         // explicit that withdrawing the reply withdraws the reply and not the
         // work, so a gate that sat below the no-reply check would register
         // this instance and say nothing. The registry is what says so: a
@@ -7813,7 +7812,7 @@ mod tests {
     /// A caller whose callee disconnects is TOLD, rather than left waiting on
     /// a serial that will never come.
     ///
-    /// §D argues against the "left waiting" failure everywhere else and this
+    /// applications/bus.md argues against the "left waiting" failure everywhere else and this
     /// was the one place the broker still committed it.
     #[test]
     fn a_caller_is_told_when_the_peer_it_called_disconnects() {
@@ -9206,7 +9205,7 @@ mod tests {
         assert_eq!(closed.fields.sender, Some(portal_unique.as_str()));
     }
 
-    /// §D's default sandboxed policy owns no name.
+    /// applications/bus.md's default sandboxed policy owns no name.
     #[test]
     fn a_confined_peer_may_own_no_name() {
         if !pidfd_available() {
@@ -9228,10 +9227,10 @@ mod tests {
 
     /// A confined peer takes the name its permission file granted it.
     ///
-    /// §B.3.2's second bullet, on the mixed bus because a grant is only
-    /// interesting beside a peer that did not get one: both connections here
-    /// are the same process, and what separates them is which of them was
-    /// accepted while the instance record existed.
+    /// applications/packages.md#the-firefox-platform-stop-line's second bullet, on the mixed bus
+    /// because a grant is only interesting beside a peer that did not get one: both connections
+    /// here are the same process, and what separates them is which of them was accepted while the
+    /// instance record existed.
     #[test]
     fn a_confined_peer_takes_the_name_it_was_granted() {
         if !pidfd_available() {
@@ -9255,7 +9254,7 @@ mod tests {
             )
         );
 
-        // A grant is one name. Everything else is still §D's default.
+        // A grant is one name. Everything else is still applications/bus.md's default.
         app.send(&request_name("org.gnome.Nautilus", 0, 3));
         let frame = app.answer();
         let (refusal, _) = message::decode(&frame, 0).expect("decode");
@@ -9348,7 +9347,7 @@ mod tests {
         assert_eq!(answer.fields.sender, Some(app_name.as_str()));
     }
 
-    /// §D's suffix grant: Firefox's profile-derived remote-control name is
+    /// applications/bus.md's suffix grant: Firefox's profile-derived remote-control name is
     /// taken under `org.mozilla.firefox.*` and reached by an unconfined
     /// caller, while the bare base stays outside the suffix grant.
     #[test]
@@ -9381,7 +9380,7 @@ mod tests {
         assert_eq!(arrived.fields.destination, Some(remote));
     }
 
-    /// `Register` records a suffix grant and refuses one wider than §D admits.
+    /// `Register` records a suffix grant and refuses one wider than applications/bus.md admits.
     #[test]
     fn registration_admits_only_a_narrow_suffix_grant() {
         let (mut peer, hear, instances) = registering_peer_watching();
@@ -9621,7 +9620,7 @@ mod tests {
     /// `td.AppId`. A reviewer pointed out where that lands: two windows of one
     /// application share one grant, so each could have read the other's uid,
     /// host pid and application id — a host pid being the input to exactly the
-    /// `/proc` walk §E's identity story rests on. `may_ask_credentials` is the
+    /// `/proc` walk applications/portals.md's identity story rests on. `may_ask_credentials` is the
     /// narrower gate that stayed behind, and this is the end-to-end statement
     /// of the difference: the caller below can see the name, list it, and call
     /// it, and is told nothing about the process on the other end.
@@ -9641,7 +9640,7 @@ mod tests {
         let _acquired = holder.frame();
 
         // It is there, and the caller can prove it -- and learns the
-        // holder's UNIQUE name doing so, which is the routing fact §D grants
+        // holder's UNIQUE name doing so, which is the routing fact applications/bus.md grants
         // and the thread this test then has to follow.
         caller.send(&name_query("GetNameOwner", "org.mozilla.firefox", 5));
         let frame = caller.answer();
@@ -10076,7 +10075,7 @@ mod tests {
         );
     }
 
-    /// §D's bound, charged per CALLER and refused rather than trimmed.
+    /// applications/bus.md's bound, charged per CALLER and refused rather than trimmed.
     ///
     /// Trimming an old entry to make room would un-track a call that is still
     /// outstanding, sending its caller back to waiting for ever — the failure
@@ -10132,7 +10131,7 @@ mod tests {
         );
     }
 
-    /// A full BUS does not disconnect whoever calls next. §D's remedy is that
+    /// A full BUS does not disconnect whoever calls next. applications/bus.md's remedy is that
     /// the largest consumer goes; a draft ran it only on the routing path and
     /// turned a bus overflow into `Ended::Failed` everywhere else, which made
     /// the ceiling a weapon aimed at every peer except the ones responsible.
@@ -10839,7 +10838,7 @@ mod tests {
     /// Three reviews said so independently.
     ///
     /// The connector has to be a separate PROCESS, and this crate has no
-    /// `fork`: surface #10's roster is three syscalls and `fork` is not one
+    /// `fork`: the td-busd roster is three syscalls and `fork` is not one
     /// of them. So the test binary re-runs ITSELF with a filter naming the
     /// ignored helper below. Waiting for that child is what reaps it.
     #[test]
@@ -10879,7 +10878,7 @@ mod tests {
     /// A connection whose peer is gone, or `None` where one cannot be staged.
     ///
     /// The connector has to be a separate PROCESS, and this crate has no
-    /// `fork`: surface #10's roster is three syscalls and `fork` is not one
+    /// `fork`: the td-busd roster is three syscalls and `fork` is not one
     /// of them. So the test binary re-runs ITSELF with a filter naming the
     /// ignored helper below. Waiting for that child is what reaps it, and the
     /// connection it left sits in the backlog until the caller accepts it.
@@ -12402,7 +12401,7 @@ mod tests {
         );
     }
 
-    /// §D's ceiling has two halves and the second is the one that matters:
+    /// applications/bus.md's ceiling has two halves and the second is the one that matters:
     /// a global cap alone is the denial of service, because one app reaches
     /// it by opening 64 sockets and every other application is then locked
     /// off the bus. Both halves are checked here, since a quota that enforced
@@ -13418,7 +13417,7 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    /// §D: a client that skips `NEGOTIATE_UNIX_FD` is refused any message
+    /// applications/bus.md: a client that skips `NEGOTIATE_UNIX_FD` is refused any message
     /// carrying a descriptor, per the specification. The negotiation exists so
     /// that a peer which cannot handle descriptors never receives one; a
     /// server that accepted them from a peer that never asked would be
@@ -13567,7 +13566,7 @@ mod tests {
     }
 
     /// A bus that accepts and then says nothing does not hold `probe` for
-    /// ever. `APPLICATIONS.md` §A's `ready=` line calls this, so a probe that
+    /// ever. applications/architecture.md's `ready=` line calls this, so a probe that
     /// can hang is a readiness check that reports neither ready nor failed —
     /// the supervisor waits on it instead of restarting anything.
     ///

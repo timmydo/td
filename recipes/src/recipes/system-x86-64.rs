@@ -55,7 +55,7 @@ const BOOT_SUCCESS_RETRY_SECS: u8 = 3;
 /// How many /etc/bootsuccess sweeps the bus marker may be missing for before
 /// the script stops waiting for it.
 ///
-/// The bus leg does not set `healthy=0` — see APPLICATIONS.md §D on why an
+/// The bus leg does not set `healthy=0` — see applications/bus.md on why an
 /// application must not be able to reach the rollback decision — and that
 /// removed something nobody was thinking about: `healthy=0` was also what kept
 /// the loop ITERATING. Every other leg still votes, so a sweep in which only
@@ -193,7 +193,7 @@ struct ShippedApplication {
     runtime: &'static str,
     /// The recipe that builds that runtime as a payload input, or `None` when
     /// it is the declaration's Flathub runtime ref, which td-app fetches into
-    /// the account's cache and no recipe builds (APPLICATIONS.md §W.9).
+    /// the account's cache and no recipe builds (applications/updates.md#flathub-applications).
     runtime_recipe: Option<fn() -> Recipe>,
 }
 
@@ -236,7 +236,7 @@ const PROFILER_OBJECT_INDEX: &str = "/etc/td-profiler-objects.tsv";
 const PROFILER_APPLICATION_ROOTS: &str = "/etc/td-profiler-application-roots.tsv";
 const PROFILER_CAPTURE_ROOT: &str = "/var/lib/td-profiler/captures";
 const PRINCIPALS_PATH: &str = "/etc/td-principals.tsv";
-/// td-authd's elevation principal table (APPLICATIONS.md §L.1, "Principal
+/// td-authd's elevation principal table (applications/privilege-separation.md#elevation, "Principal
 /// table"), root's and mode 0444 like the principal registry.
 const ELEVATION_TABLE: &str = "/etc/td-elevation.tsv";
 const COMPOSITOR_RESERVED_UID: u32 = td_engine::permissions::TD_COMPOSITOR_UID;
@@ -396,7 +396,7 @@ const FIREFOX_INPUT_EVIDENCE_WAIT_ITERATIONS: u16 = FIREFOX_EVIDENCE_WAIT_ITERAT
     + FIREFOX_SUPPORT_TIMEOUT_SECS * FIREFOX_SUPPORT_ATTEMPTS
     + FIREFOX_NETWORK_TIMEOUT_SECS;
 // An oracle's Firefox starts once its install from the host's feed and
-// td-software's request-path evidence have finished (APPLICATIONS.md §W.9),
+// td-software's request-path evidence have finished (applications/updates.md#flathub-applications),
 // bounded by those two units' timeouts.
 const FIREFOX_FETCH_WAIT_SECS: u16 = (svc_timeouts::APPLICATION_FETCH
     + svc_timeouts::SOFTWARE_EVIDENCE
@@ -570,7 +570,7 @@ fn valid_home(uid: u32, home: &str) -> bool {
 }
 
 // Locked (`!`): no td-login path or sshd admits root
-// (APPLICATIONS.md §L.1, L7).
+// (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch).
 const ROOT_ACCOUNT: User = User {
     name: "root",
     uid: 0,
@@ -883,14 +883,15 @@ const TD_TXT_APPLETS: &[&str] = &["grep", "sed"];
 /// So their drop is asserted in Rust instead, by `find_and_xargs_left_the_image`.
 const DROPPED_APPLETS: &[&str] = &["vi", "more", "awk"];
 /// The credential switch, served by the static td-login multicall — the busybox applet
-/// that changes WHO A PROCESS IS. It is its own binary, and its own entry in UNSAFE.md,
+/// that changes WHO A PROCESS IS. It is its own binary, with its own entry in UNSAFE.md,
 /// because a credential-ordering bug in it is privilege escalation rather than a
 /// malfunction: `setuid(2)` before `setgroups(2)` drops the uid and silently keeps the
 /// previous holder's supplementary groups. td-login/THREAT-MODEL.md is the specification.
 ///
 /// The stock console enters login's forced-session path through login-primary;
-/// health probes use `PRIMARY_PROBE_LAUNCHER`. There is no `su` (APPLICATIONS.md
-/// §L.1, L6), and the shape check refuses a `/bin/su`. The boot exercises the
+/// health probes use `PRIMARY_PROBE_LAUNCHER`. There is no `su`
+/// (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch),
+/// and the shape check refuses a `/bin/su`. The boot exercises the
 /// session and credential behavior, while login's basename dispatch is covered by
 /// unit tests and the image shape check pins its symlink. TD_LOGIN_RUNTIME_MARKER
 /// also verifies that a working session retained no unexpected credentials.
@@ -1561,14 +1562,15 @@ const SETUP_INTAKE_SOCKET: &str = "/run/td-authd/1000/setup";
 /// opens the wizard and nothing else.
 const LIVE_MEDIUM: &str = "/run/td-media";
 /// Present on every boot whose Flathub applications start only when asked
-/// (APPLICATIONS.md §W.9): the deployment init creates it unless the line
+/// (applications/updates.md#flathub-applications): the deployment init creates it unless the line
 /// carries the autotest token, and on every live boot. The terminal,
 /// applications and oracles' first fetches name it in `unless-exists=`, so
 /// an ordinary boot opens no windows and downloads nothing. An automated
 /// non-live boot retains the terminal and application readiness evidence.
 const APPLICATIONS_ON_DEMAND: &str = "/run/td-applications-on-demand";
-/// Where td-app finds a feed the kernel command line named (APPLICATIONS.md
-/// §W.9): td-net reads it, root-owned, when no VM bridge gave one.
+/// Where td-app finds a feed the kernel command line named
+/// (applications/updates.md#flathub-applications): td-net reads it, root-owned,
+/// when no VM bridge gave one.
 const BOOT_FEED: &str = td_engine::flathub_app::BOOT_FEED;
 /// td-setup's smallest supported page (td-setup/src/lib.rs).
 const SETUP_MIN_WIDTH: u16 = 752;
@@ -2257,7 +2259,7 @@ fn build_desktop_td_svc_conf() -> String {
          ready-timeout=30\n\
          restart=always\n\
          \n\
-         # The fetch service (APPLICATIONS.md §W.8): td-fetchd's socket in a\n\
+         # The fetch service (applications/updates.md#td-mail-and-td-news): td-fetchd's socket in a\n\
          # directory of its own under the UI user's runtime directory, which\n\
          # td-jail binds read-only, as a directory, into a jail that carries\n\
          # sockets=fetch. After netup as well as seat: it is the one\n\
@@ -2459,7 +2461,7 @@ fn build_desktop_td_svc_conf() -> String {
          # start at boot only where the oracles ask ({applications_on_demand}\n\
          # is absent): an ordinary session runs `mail` or `news` from the\n\
          # terminal, where td-jail admits the session's own uid and its\n\
-         # diagnostics reach the shell (APPLICATIONS.md §W.7), and `web`\n\
+         # diagnostics reach the shell (applications/updates.md#relaunching-a-shipped-application), and `web`\n\
          # from its launcher card, since it runs as its own service account\n\
          # (td-web/DESIGN.md §3). restart=never:\n\
          # a client that exits is not restarted by a loop that would hide a\n\
@@ -2697,7 +2699,7 @@ fn build_desktop_td_svc_conf() -> String {
          restart=on-failure\n\
          \n\
          # An oracle installs Firefox before it starts, so its readiness\n\
-         # deadline measures a launch, not a download (APPLICATIONS.md §W.9),\n\
+         # deadline measures a launch, not a download (applications/updates.md#flathub-applications),\n\
          # through root's application-cache operation, the path td-software's\n\
          # Install takes: the boot's feed, then Flathub. It runs exactly when\n\
          # Firefox autostarts; anywhere else nothing installs until the owner\n\
@@ -3370,7 +3372,7 @@ fn build_shutdown(sys: &SystemDef) -> String {
 
 /// getty (-n -l) execs this with the tty already set up. The console's one
 /// login is the primary selector, which td-login refuses while login keys are
-/// enrolled or their state is unavailable (td-login/THREAT-MODEL.md §3); a
+/// enrolled or their state is unavailable (td-login/THREAT-MODEL.md#authentication-policy); a
 /// forced `login -f NAME` is not refused there, so no image logs in by it, and
 /// an autologin account that is not the primary one refuses the build.
 fn build_autologin(sys: &SystemDef) -> Result<String, String> {
@@ -3919,8 +3921,8 @@ const SANDBOX_KERNEL_UCOUNTS: &[(&str, &str)] = &[
     ("max_net_namespaces", "CLONE_NEWNET"),
 ];
 
-/// The kernel-capability farm (APPLICATIONS.md §0), run as the unprivileged login user
-/// because that is the uid an application will be jailed at.
+/// The kernel-capability farm (applications/kernel-prerequisite.md), run as the unprivileged login
+/// user because that is the uid an application will be jailed at.
 ///
 /// It observes the RUNNING kernel rather than re-reading the `.config` the producer
 /// already grepped: a config pin constrains what was built, and this asserts that what
@@ -4115,7 +4117,8 @@ fn build_bootsuccess(sys: &SystemDef) -> String {
     // separately preseeded root-only fixture authorizes a loopback root key in the
     // persistent default path, which the boot reads without changing: td-sshd must
     // refuse it, by its check on uid 0 before root's locked field or `PermitRootLogin
-    // no` are looked at (APPLICATIONS.md §L.1, L7).
+    // no` are looked at
+    // (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch).
     let jail_evidence = sshd_jail_evidence();
     format!(
         "#!/bin/sh\n\
@@ -4507,7 +4510,7 @@ fn build_profile(sys: &SystemDef) -> String {
     ));
     // The terminal hand-over, checked where it actually happened. `login` chowns the
     // session's terminal to the user and chmods it 0600, and a FAILED hand-over is
-    // deliberately not fatal (see td-login/THREAT-MODEL.md section 6) — the shell
+    // deliberately not fatal (see td-login/threat-model/terminal.md) — the shell
     // already holds the descriptor, so the session works and every marker still
     // prints. That is exactly why it needs saying out loud somewhere.
     //
@@ -4804,8 +4807,8 @@ const MUTABLE_ETC: &[MutableEtc] = &[
         target: SSHD_AUTHORIZED_KEYS_STATE,
         state: State::Persistent,
         why: "sshd's persistent AuthorizedKeysFile, which admits no account on a td image \
-              (td-login/TOKEN-LOGIN.md, \"SSH\"); per-machine so that keys a pre-L7 \
-              deployment would honour as root's belong to the machine, never the image, \
+              (td-login/TOKEN-LOGIN.md, \"SSH\"); per-machine so that keys an older \
+              deployment that does not lock root would honour as root's belong to the machine, never the image, \
               and are removed without a rebuild",
     },
 ];
@@ -4983,7 +4986,7 @@ fn application_payload_inputs(sys: &SystemDef) -> Vec<&'static str> {
 
 /// What the image names as an application's runtime: its staged payload,
 /// or the Flathub ref td-app fetches when no recipe builds it
-/// (APPLICATIONS.md §W.9). A missing declaration falls back to the payload
+/// (applications/updates.md#flathub-applications). A missing declaration falls back to the payload
 /// form, which the tables step refuses as undeclared.
 fn shipped_runtime(application: &ShippedApplication) -> String {
     match (
@@ -5143,7 +5146,7 @@ fn build_firefox_tls_ready() -> String {
 }
 
 /// The v1 row: the session owner may perform every v1 operation. td-authd
-/// consults it before any prompt, for `deploy-rollback` from L3.
+/// consults it before any prompt.
 fn build_elevation_table() -> String {
     format!(
         "td-elevation-v1\n{UI_UID}\tdeploy-rollback\tset-hostname\tdeploy-publish\tmanage-time\tenroll-admin-key\tmanage-volumes\treplace-publisher\tadmin-update\tsignal-processes\n"
@@ -5754,7 +5757,7 @@ fn collect_root_steps(
             link: "{root}/real-root/bin/td-software".into(),
         })?;
         // td-mixer, the sound panel, a static system-tree program the
-        // launcher's SOUND entry starts (APPLICATIONS.md §K.5).
+        // launcher's SOUND entry starts (applications/audio.md#the-daemon-and-its-account).
         add(Step::CopyTree {
             from: "{in:td-mixer}".into(),
             dest: "{root}/real-root{in:td-mixer}".into(),
@@ -5848,7 +5851,7 @@ fn collect_root_steps(
             dest: "{root}/real-root{in:td-busd}".into(),
         })?;
     }
-    // The fetch service (APPLICATIONS.md §W.8): the target-built td-net
+    // The fetch service (applications/updates.md#td-mail-and-td-news): the target-built td-net
     // multicall, static, copied whole like the session substrate; the
     // /bin/td-fetchd link below selects its applet by name.
     add(Step::CopyTree {
@@ -5949,7 +5952,7 @@ fn collect_root_steps(
     // td-luks, bound at /bin in the hashed root as mkfs.btrfs is (D6). The
     // image carries the binary and its debug companion; both initramfs
     // carry the binary, the selector's for its release and the deployment
-    // initramfs's for its unlock (ENCRYPTION.md increment 6), the companion
+    // initramfs's for its unlock (ENCRYPTION.md "Selector release"), the companion
     // staying here.
     add(Step::MkDir {
         path: "{root}/real-root{in:td-luks}".into(),
@@ -6159,10 +6162,9 @@ fn collect_root_steps(
         content: rust_config,
         exec: false,
     })?;
-    // /bin/td-fetchd — the fetch service (APPLICATIONS.md §W.8), an applet of
-    // the target-built td-net multicall: the link's basename selects it, as
-    // the applet links do on the host. Named in full by the fetchd unit's
-    // exec, ready and evidence lines.
+    // /bin/td-fetchd — the fetch service (applications/updates.md#td-mail-and-td-news), an applet
+    // of the target-built td-net multicall: the link's basename selects it, as the applet links do
+    // on the host. Named in full by the fetchd unit's exec, ready and evidence lines.
     if sys.desktop() {
         add(Step::Symlink {
             target: "{in:td-net}/bin/td-net".into(),
@@ -6187,14 +6189,14 @@ fn collect_root_steps(
     // The application cache, the Firefox fixture origin and the portal: a
     // server ships no application and has no session.
     if sys.desktop() {
-        // /bin/td-app — the Flathub cache's applet (APPLICATIONS.md §W.9), which
-        // td-jail runs by this full path as the application's account.
+        // /bin/td-app — the Flathub cache's applet (applications/updates.md#flathub-applications),
+        // which td-jail runs by this full path as the application's account.
         add(Step::Symlink {
             target: "{in:td-net}/bin/td-net".into(),
             link: "{root}/real-root/bin/td-app".into(),
         })?;
         // /bin/td-test-https — the QEMU-only Firefox HTTPS origin's mint, server
-        // and readiness probe (APPLICATIONS.md §B.8 item 6).
+        // and readiness probe (applications/packages.md#the-sandboxed-application-marker item 6).
         add(Step::Symlink {
             target: "{in:td-net}/bin/td-net".into(),
             link: "{root}/real-root/bin/td-test-https".into(),
@@ -6524,11 +6526,11 @@ fn render_shape_check(sys: &SystemDef, server_absent_bin: &str) -> String {
      [ -e \"$root/bin/verify-credentials\" ] && { echo 'root tree: verify-credentials is a readback PROBE, not an applet; a /bin symlink for it is a name no farm list accounts for' >&2; exit 1; }; \
      [ -e \"$root/bin/exec-as\" ] && { echo 'root tree: exec-as is a SUBCOMMAND, not an applet; a /bin/exec-as symlink would be a name no farm list in system-x86-64.rs accounts for, and one a reader could mistake for a general-purpose run-as-anyone tool. It is not a privilege boundary - creds::may_switch is - so this refuses an unaccounted NAME, not a reachable capability' >&2; exit 1; }; \
      [ -e \"$root/bin/exec-service-as\" ] && { echo 'root tree: exec-service-as is a SUBCOMMAND, not an applet' >&2; exit 1; }; \
-     { [ -e \"$root/bin/su\" ] || [ -L \"$root/bin/su\" ]; } && { echo 'root tree: /bin/su is packed, but td ships no su (APPLICATIONS.md section L.1, L6): root-run probes use td-login exec-primary' >&2; exit 1; }; \
+     { [ -e \"$root/bin/su\" ] || [ -L \"$root/bin/su\" ]; } && { echo 'root tree: /bin/su is packed, but td ships no su (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch): root-run probes use td-login exec-primary' >&2; exit 1; }; \
      \"$tdl\" exec-as 2>/dev/null && { echo 'td-login exec-as ACCEPTED an argv with no user and no program - its parser is what keeps a supervisor unit from starting something nobody named' >&2; exit 1; }; \
      \"$tdl\" exec-service-as 2>/dev/null && { echo 'td-login exec-service-as ACCEPTED an argv with no service account and no program' >&2; exit 1; }; \
      \"$tdl\" verify-credentials --uid 4294967294 --gid 4294967294 >/dev/null 2>&1 && { echo 'td-login verify-credentials ACCEPTED credentials this build process cannot have - the readback the TD-LOGIN-RUN-OK marker gates on proves nothing' >&2; exit 1; }; \
-     set -- $(ls -l \"$tdl\"); case \"$1\" in *[sS]*) echo \"root tree: the packed td-login carries a setuid/setgid bit (mode $1). td-login is NEVER installed setuid-root (td-login/THREAT-MODEL.md section 4): with one, an unprivileged caller starts with euid 0 and 'td-login exec-as root' becomes root without authenticating\" >&2; exit 1;; esac; \
+     set -- $(ls -l \"$tdl\"); case \"$1\" in *[sS]*) echo \"root tree: the packed td-login carries a setuid/setgid bit (mode $1). td-login is NEVER installed setuid-root (td-login/threat-model/privilege-drop.md): with one, an unprivileged caller starts with euid 0 and 'td-login exec-as root' becomes root without authenticating\" >&2; exit 1;; esac; \
      tditab=$(\"$tdi\" init --dry-run -f \"$root/etc/inittab\" 2>&1) || { echo 'td-init init --dry-run REJECTED the inittab this image ships - PID 1 would come up having understood only part of its table. Its per-line diagnostics:' >&2; printf '%s\\n' \"$tditab\" >&2; exit 1; }; \
      [ \"$(readlink \"$root/bin/td-svc\" 2>/dev/null)\" = \"{in:td-svc}/bin/td-svc\" ] || { echo 'root tree: /bin/td-svc is not a symlink to the staged service supervisor - PID 1s only respawn line would exec nothing and the machine would have no userland at all' >&2; exit 1; }; \
      tds=\"{root}/real-root{in:td-svc}/bin/td-svc\"; { [ -f \"$tds\" ] && [ -x \"$tds\" ]; } || { echo 'root tree: the td-svc binary is not packed/executable at real-root{in:td-svc}/bin/td-svc - no identity, no network, no sshd and no console' >&2; exit 1; }; \
@@ -7505,7 +7507,7 @@ mod tests {
         );
         // The console's only login is the primary selector, which td-login
         // refuses while login keys are enrolled or unavailable
-        // (td-login/THREAT-MODEL.md §3). A forced `login -f NAME` would not
+        // (td-login/THREAT-MODEL.md#authentication-policy). A forced `login -f NAME` would not
         // be refused, so a non-primary autologin account, root's included,
         // refuses the build rather than falling back to one.
         for name in SYSTEM
@@ -7607,7 +7609,7 @@ mod tests {
     }
 
     /// td-authd starts an application's unit by name for the compositor
-    /// (APPLICATIONS.md §W.9), and only the unit of a name its registry
+    /// (applications/updates.md#flathub-applications), and only the unit of a name its registry
     /// holds. No unit updates an application: the retired `0e`'s
     /// `firefox-update` is gone, and an application updates only through
     /// td-software's requests (td-software/DESIGN.md §7).
@@ -7761,9 +7763,8 @@ mod tests {
         );
     }
 
-    /// APPLICATIONS.md §L.1, L7: root's field is the ordinary lock, which
-    /// td-login refuses on every path, forced ones included, and which sshd
-    /// refuses before any key; only the primary keeps an empty field.
+    /// Root's field is the ordinary lock, which td-login refuses on every path, forced ones
+    /// included, and which sshd refuses before any key; only the primary keeps an empty field.
     #[test]
     fn root_is_locked_and_only_the_primary_is_passwordless() {
         let passwd = build_passwd(&SYSTEM);
@@ -8995,7 +8996,7 @@ mod tests {
             // The switch is an ordering, not a requirement: a channel that
             // failed loses the placement, not the applications. The fetch
             // service is a requirement: the jail proves its socket accepting
-            // before it launches (APPLICATIONS.md §W.8).
+            // before it launches (applications/updates.md#td-mail-and-td-news).
             assert_eq!(
                 unit_after(unit),
                 if unit == "mail" {
@@ -9286,7 +9287,7 @@ mod tests {
         }
         // And a fourth static application is a decision, not a silent
         // default: each of these three has a list derived from its realized
-        // binary (APPLICATIONS.md, "Per-application allowlists"), and
+        // binary (applications/jail.md#per-application-allowlists), and
         // td-jail's selection names each.
         let mut on_the_runtime: Vec<&str> = SHIPPED_APPLICATIONS
             .iter()
@@ -10721,7 +10722,7 @@ mod tests {
     /// and news ship with no bus policy at all: their one D-Bus client is
     /// td-open's or td-secret's portal call, which the broker admits as a peer
     /// that sees and addresses only the portal and itself, and the two surfaces
-    /// it could once reach are now the closed gaps §D names.
+    /// it could once reach are now the closed gaps applications/bus.md names.
     ///
     /// Which is NOT what this counts, and the gap is stated here rather than
     /// left for a reader to assume away. A package count does not bound peers:
@@ -10732,7 +10733,7 @@ mod tests {
     ///
     /// So this is a tripwire on the likeliest next step, put where adding the
     /// entry breaks the build rather than promised in prose a future change
-    /// would not have to read. APPLICATIONS.md §D carries the rest of the
+    /// would not have to read. applications/bus.md carries the rest of the
     /// sentence, including what the tripwire does not cover.
     #[test]
     fn the_image_ships_bus_holding_applications_only_with_their_oracles() {
@@ -10752,7 +10753,7 @@ mod tests {
             "a third application holding a bus name would be traffic no boot \
              oracle drives: web's is driven by web-link-evidence, a portal \
              call to the second holder beside Firefox's. The entry that lifts \
-             this count brings its oracle. See APPLICATIONS.md §D for the \
+             this count brings its oracle. See applications/bus.md for the \
              limits of this tripwire"
         );
         // Every other shipped application holds no bus name but web's link
@@ -10802,7 +10803,7 @@ mod tests {
             SHIPPED_APPLICATIONS.len(),
             4,
             "the roster changed: another application brings its own boot \
-             oracle unit, named below, and APPLICATIONS.md §D says what a \
+             oracle unit, named below, and applications/bus.md says what a \
              package count cannot cover"
         );
         for application in SHIPPED_APPLICATIONS {
@@ -10997,7 +10998,7 @@ mod tests {
     }
 
     /// The engine's permission parser and the broker's deployment grammar
-    /// are separate copies of APPLICATIONS.md §B.2's own-grant rule, and the
+    /// are separate copies of applications/packages.md#what-a-package-is's own-grant rule, and the
     /// policy this image derives passes through both.
     #[test]
     fn engine_and_broker_grade_own_grants_alike() {
@@ -11286,7 +11287,7 @@ mod tests {
         // ordering edge td-svc may release Firefox the moment the
         // compositor is ready, onto a bus that has not bound.
         //
-        // Firefox DOES need a working broker: since §D's registration
+        // Firefox DOES need a working broker: since applications/bus.md's registration
         // landed in td-jail, stage 0 opens a connection and refuses the launch
         // if `Register` or `Complete` fails, because an application the broker
         // has no record of resolves `Unconfined`. The edge is still ORDERING
@@ -11320,7 +11321,7 @@ mod tests {
              td-svc cannot tell from a permanent failure"
         );
         // A failed launch restarts; a window the human closed stays
-        // closed, since Firefox starts on demand (APPLICATIONS.md §W.9).
+        // closed, since Firefox starts on demand (applications/updates.md#flathub-applications).
         assert_eq!(
             unit_key("firefox", "restart").as_deref(),
             Some("on-failure"),
@@ -11768,7 +11769,7 @@ mod tests {
         // The autologin account is the primary one, as `login-primary`
         // resolves it from the generated passwd: the console logs in only
         // through that selector, which td-login refuses while login keys are
-        // enrolled or unavailable (td-login/THREAT-MODEL.md §3).
+        // enrolled or unavailable (td-login/THREAT-MODEL.md#authentication-policy).
         let primary = crate::primary_account::parse(&build_passwd(&SYSTEM))
             .unwrap_or_else(|error| unreachable!("the generated passwd has no primary: {error}"));
         assert_eq!(
@@ -11810,10 +11811,11 @@ mod tests {
             "td-firstboot must resolve the primary home before preparing application state"
         );
         // td-login refuses `login -f` for a LOCKED account — stricter than busybox, whose
-        // `-f` skips the account database entirely (td-login/THREAT-MODEL.md section 3). So a
-        // `passwordless: false` auto-login user is an image that boots to a getty respawn
-        // loop and never reaches a greeter, with the oracle able to report only a timeout.
-        // `password_field` writes `!` for such a user, which is exactly what td-login locks on.
+        // `-f` skips the account database entirely
+        // (td-login/THREAT-MODEL.md#authentication-policy). So a `passwordless: false` auto-login
+        // user is an image that boots to a getty respawn loop and never reaches a greeter, with the
+        // oracle able to report only a timeout. `password_field` writes `!` for such a user, which
+        // is exactly what td-login locks on.
         assert!(
             SYSTEM
                 .users
@@ -11830,8 +11832,9 @@ mod tests {
                 "user '{}' cannot be both passwordless and service-only",
                 u.name
             );
-            // APPLICATIONS.md §L.1, L7: root's password field is `!`, which every
-            // td-login path and sshd refuse; root login is never re-enabled.
+            // Root's password field is `!`, which every td-login path and sshd
+            // refuse; root login is never re-enabled
+            // (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch).
             assert!(
                 !(u.uid == 0 && (u.passwordless || u.service_only)),
                 "uid 0 ('{}') must stay locked: its password field is `!`",
@@ -11966,7 +11969,7 @@ mod tests {
                     "shipped application runtime provenance must come from its catalog recipe"
                 ),
                 // A fetched runtime is the declaration's own Flathub ref,
-                // under the policy it names (APPLICATIONS.md §W.9).
+                // under the policy it names (applications/updates.md#flathub-applications).
                 None => {
                     let source = td_engine::flathub_app::flathub_source(application.name)
                         .expect("a fetched runtime is declared");
@@ -13636,8 +13639,8 @@ mod tests {
              config"
         );
         // TOKEN-LOGIN.md, "SSH": the login state selects the form; both keep
-        // every line and refuse root (APPLICATIONS.md §L.1, L7), and the enforced
-        // one admits only the primary. Authentication, forwarding and the suite
+        // every line and refuse root, and the enforced one admits only the
+        // primary. Authentication, forwarding and the suite
         // have no keyword: td-sshd refuses a file naming one (td-ssh/DESIGN.md §5).
         for (form, admission) in [
             (
@@ -13937,8 +13940,8 @@ mod tests {
         );
     }
 
-    /// APPLICATIONS.md §L.1, L7: the seeded root key is refusal evidence, not
-    /// an administrative path; the primary's volatile key still logs in.
+    /// The seeded root key is refusal evidence, not an administrative path; the primary's volatile
+    /// key still logs in.
     #[test]
     fn boot_health_proves_root_refused_and_the_primary_admitted() {
         let bootsuccess = build_bootsuccess(&SYSTEM);
@@ -14365,8 +14368,8 @@ mod tests {
     /// one, as on demand, and Firefox and the oracles' installs name that
     /// mark. An oracle's boot installs through root's application-cache
     /// operation, the path td-software's Install takes, then drives that
-    /// path from the control socket, then starts Firefox (APPLICATIONS.md
-    /// §W.9, td-software/DESIGN.md §6.4).
+    /// path from the control socket, then starts Firefox
+    /// (applications/updates.md#flathub-applications, td-software/DESIGN.md §6.4).
     #[test]
     fn ordinary_boots_start_the_applications_on_demand() {
         let init = build_deployment_init(&SYSTEM);
@@ -14981,7 +14984,7 @@ mod tests {
     }
 
     /// The identity `exec-primary` gives a probe's shell, and nothing else of the
-    /// caller's survives (td-login/THREAT-MODEL.md §5). `SHELL` is the fifth, but it
+    /// caller's survives (td-login/threat-model/environment.md). `SHELL` is the fifth, but it
     /// names the account's shell rather than the `/bin/sh` the retired `su -s` set,
     /// so a probe may not read it at all.
     const PRIMARY_PROBE_IDENTITY: &[&str] = &["HOME", "USER", "LOGNAME", "PATH"];
@@ -15493,8 +15496,9 @@ mod tests {
         problems
     }
 
-    /// APPLICATIONS.md §L.1, L6: the probes `su` ran moved to `exec-primary`, whose
-    /// shell inherits only the five identity variables, starts in `/`, and gets the
+    /// Root-run probes drop to the primary account through `exec-primary`
+    /// (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch),
+    /// whose shell inherits only the five identity variables, starts in `/`, and gets the
     /// account's `SHELL`. So every body handed to `PRIMARY_PROBE_LAUNCHER /bin/sh -c`,
     /// in every generated script, reads only what a bare top-level statement of its
     /// own assigned first, or the identity — a value `su` once carried across from
@@ -15751,19 +15755,16 @@ mod tests {
                 && bootsuccess.contains(&format!(
                     "\"{TD_JAIL_TRANSITION_MARKER} pid=1\""
                 ))
-                // §H item 12, pinned leg-whole for the reason the comment
-                // further down gives: `contains` on the command and
-                // `contains` on the marker both keep matching if the `echo`
-                // moves out of the `then` branch, and the marker would then
-                // print for a probe that failed. The match is pinned too,
-                // because it is what refuses a probe that exited 0 having
-                // printed something else, and its SHAPE is the pin: the
-                // probe's diagnostic line comes first on stdout, so a bare
-                // equality test would never match, while the
-                // `case "$k" in *"MARKER")` this replaced accepted any
-                // output ENDING in the marker's bytes --
-                // `garbageTD-JAIL-KILL-REAPS-OK` among them. `grep -x -F`
-                // is the whole-line match that was meant.
+                // applications/testing.md stage-1 teardown check, pinned leg-whole for the reason
+                // the comment further down gives: `contains` on the command and `contains` on the
+                // marker both keep matching if the `echo` moves out of the `then` branch, and the
+                // marker would then print for a probe that failed. The match is pinned too, because
+                // it is what refuses a probe that exited 0 having printed something else, and its
+                // SHAPE is the pin: the probe's diagnostic line comes first on stdout, so a bare
+                // equality test would never match, while the `case "$k" in *"MARKER")` this
+                // replaced accepted any output ENDING in the marker's bytes --
+                // `garbageTD-JAIL-KILL-REAPS-OK` among them. `grep -x -F` is the whole-line match
+                // that was meant.
                 && bootsuccess.contains("/bin/td-jail --probe-kill-reaps")
                 && bootsuccess.contains(&format!(
                     "/bin/grep -q -x -F {TD_JAIL_KILL_REAPS_MARKER} ||"
@@ -17078,8 +17079,8 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
         LINUX_LOCK.lines().any(|held| held == line)
     }
 
-    /// Every kernel symbol APPLICATIONS.md §0 turns on for the application tier, plus
-    /// the one it deliberately does NOT turn on by hand.
+    /// Every kernel symbol applications/kernel-prerequisite.md turns on for the application tier,
+    /// plus the one it deliberately does NOT turn on by hand.
     ///
     /// Listed here rather than derived from the probe tables so the two can disagree:
     /// a symbol that gains a pin but no probe, or a probe naming a symbol nothing pins,
@@ -17161,7 +17162,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
         for symbol in &probed {
             assert!(
                 SANDBOX_SYMBOLS.contains(symbol),
-                "{symbol} is probed but is not one of the symbols §0 pins"
+                "{symbol} is probed but is not one of the symbols applications/kernel-prerequisite.md pins"
             );
         }
         assert!(
@@ -17697,7 +17698,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
     /// an ordinary successful boot cannot detect.
     #[test]
     fn td_login_serves_its_farm_and_the_credential_switch_is_verified() {
-        // THREAT-MODEL.md section 4 says td-login is never installed setuid-root, and
+        // td-login/threat-model/privilege-drop.md says td-login is never installed setuid-root, and
         // creds::apply refuses to switch unless all four uid columns are 0 so that a
         // setuid exec cannot reach the switch. This is the other half: the shipped
         // artifact is inspected, because the crate's own tests can only see modes
@@ -17766,8 +17767,9 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
                 "{subcommand} is a subcommand, not an applet; it must not be packed into /bin"
             );
         }
-        // No `su` at all (APPLICATIONS.md §L.1, L6): no farm serves it, nothing packs
-        // it, and the shape check refuses one in the packed tree.
+        // No `su` at all
+        // (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch):
+        // no farm serves it, nothing packs it, and the shape check refuses one in the packed tree.
         assert!(!packed_bin_names().iter().any(|n| n == "su"));
         assert!(steps.iter().all(|s| !matches!(
             s,
@@ -17879,7 +17881,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
         );
         // The empty supplementary set, for `td_login_probe`'s reason and against this
         // probe's own independent copy of the formatting: an unquoted empty value
-        // vanishes from the argv, leaving `--groups` with no argument, and rung 5's
+        // vanishes from the argv, leaving `--groups` with no argument, and td-audio's
         // `audio` uid is exactly the account that will have none.
         assert!(
             td_login_exec_as_probe(&lone).contains("--groups \"\" ||"),

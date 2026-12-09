@@ -209,7 +209,7 @@ const STAGED_FILES: &[(&str, &str)] = &[
         include_str!("../../../td-authd/src/channel.rs"),
     ),
     ("auth/sys.rs", include_str!("../../../td-authd/src/sys.rs")),
-    // sys.rs's safe SCM_RIGHTS child, one file with td-secret's (UNSAFE.md §6).
+    // sys.rs's safe SCM_RIGHTS child, one file with td-secret's (UNSAFE.md, td-compositor).
     (
         "secret/scm.rs",
         include_str!("../../../td-secret/src/scm.rs"),

@@ -5269,10 +5269,10 @@ fn cargo_c_include(name: &str, entries: &[lock::Entry]) -> Result<String, String
 /// duplicate JSON keys the parser rejects) — reject it here with a clear message rather
 /// than let it fail cryptically downstream. `lock::parse` does not enforce uniqueness.
 ///
-/// `payload` names are WITHHELD (APPLICATIONS.md §B.8): they go to TD_PAYLOAD_MAP
-/// instead, which only the typed data operations read. That is the resolution half of
-/// the channel — a step that runs a command has no name for a payload at all, rather
-/// than being scanned for one afterwards.
+/// `payload` names are WITHHELD (applications/packages.md#the-sandboxed-application-marker): they
+/// go to TD_PAYLOAD_MAP instead, which only the typed data operations read. That is the resolution
+/// half of the channel — a step that runs a command has no name for a payload at all, rather than
+/// being scanned for one afterwards.
 fn input_map_json(
     entries: &[lock::Entry],
     payload: &std::collections::BTreeSet<String>,
@@ -5312,11 +5312,11 @@ fn map_json(entries: &[lock::Entry], keep: impl Fn(&str) -> bool) -> Result<json
 /// store path satisfies all of them: the recipe declares `firefox` as a payload and
 /// `firefox-data` as an input, and `{in:firefox-data}` then hands a `Step::Run` the
 /// payload's path. `noexec` still refuses an exec, so what lapses is exactly what
-/// §B.8's table calls "the tool, compilation and execution channel — refused":
-/// `gcc -I<payload>/include` is a compilation input to a source-built output.
-/// Reads the LOCK rather than the two emitted maps: a `Json` argument needs a
-/// not-an-object arm, and the only safe thing such an arm can do is refuse —
-/// while the obvious one returns "no paths" and disables the check.
+/// applications/packages.md#the-sandboxed-application-marker's table calls "the tool, compilation
+/// and execution channel — refused": `gcc -I<payload>/include` is a compilation input to a
+/// source-built output. Reads the LOCK rather than the two emitted maps: a `Json` argument needs a
+/// not-an-object arm, and the only safe thing such an arm can do is refuse — while the obvious one
+/// returns "no paths" and disables the check.
 fn refuse_shared_paths(
     entries: &[lock::Entry],
     payload: &std::collections::BTreeSet<String>,
@@ -5331,7 +5331,7 @@ fn refuse_shared_paths(
             return Err(format!(
                 "recipe: payload `{}' resolves to {}, which another input also \
                  names — a second name for one path puts a payload back on the tool, \
-                 compilation and execution channel (APPLICATIONS.md section B.8)",
+                 compilation and execution channel (applications/packages.md#the-sandboxed-application-marker)",
                 e.name, e.path
             ));
         }
@@ -5340,7 +5340,8 @@ fn refuse_shared_paths(
 }
 
 /// The declared payload names plus a source-specific local source entry, and the
-/// refusals that make the channel a channel rather than a label (APPLICATIONS.md §B.8).
+/// refusals that make the channel a channel rather than a label
+/// (applications/packages.md#the-sandboxed-application-marker).
 ///
 /// A name in BOTH lists is the whole rule defeated by declaring it twice, so it is
 /// refused rather than resolved by precedence; and a payload no lock entry resolves is
@@ -5360,13 +5361,13 @@ fn payload_names(
         // must never be read as an absent one.
         let arr = declared.as_arr().ok_or_else(|| {
             "recipe: `payloadInputs' must be an ARRAY of input names — a malformed one \
-             would otherwise read as no payload at all (APPLICATIONS.md section B.8)"
+             would otherwise read as no payload at all (applications/packages.md#the-sandboxed-application-marker)"
                 .to_string()
         })?;
         for value in arr {
             let name = value.as_str().ok_or_else(|| {
                 "recipe: `payloadInputs' holds a non-string entry; every element names a \
-                 declared input (APPLICATIONS.md section B.8)"
+                 declared input (applications/packages.md#the-sandboxed-application-marker)"
                     .to_string()
             })?;
             names.insert(name.to_string());
@@ -5381,7 +5382,7 @@ fn payload_names(
             return Err(format!(
                 "recipe: `{src}' is declared in both `payloadInputs' and `sourceInput' \
                  — the source-specific mark alone controls whether a recipe source \
-                 is staged as DATA (APPLICATIONS.md section B.8)"
+                 is staged as DATA (applications/packages.md#the-sandboxed-application-marker)"
             ));
         }
     }
@@ -5390,7 +5391,7 @@ fn payload_names(
             return Err(format!(
                 "recipe: local source entry `{entry}' is declared explicitly in \
                  `payloadInputs'; only the source-specific `foreignSource' mark may \
-                 move a recipe source onto DATA (APPLICATIONS.md section B.8)"
+                 move a recipe source onto DATA (applications/packages.md#the-sandboxed-application-marker)"
             ));
         }
     }
@@ -5405,7 +5406,7 @@ fn payload_names(
                 return Err(format!(
                     "recipe: `{name}' is present on both the DATA channel and `{channel}' \
                      — a payload must not also travel the tool, \
-                     compilation and execution channel (APPLICATIONS.md section B.8)"
+                     compilation and execution channel (applications/packages.md#the-sandboxed-application-marker)"
                 ));
             }
         }
@@ -5715,10 +5716,9 @@ fn parse_application_permissions(
 }
 
 /// The declared Flathub runtime ref of an application whose recipe stages no
-/// runtime payload (APPLICATIONS.md §W.9). td-app fetches the application and
-/// that runtime into the account's cache and validates both trees at
-/// admission, so nothing in the build reads either. A recipe that stages the
-/// runtime keeps the store form.
+/// runtime payload (applications/updates.md#flathub-applications). td-app fetches the application
+/// and that runtime into the account's cache and validates both trees at admission, so nothing in
+/// the build reads either. A recipe that stages the runtime keeps the store form.
 fn flathub_application_runtime(
     name: &str,
     declaration: &td_engine::application::ApplicationDeclaration,
@@ -6054,13 +6054,13 @@ fn assemble_recipe_drv(
         return Err(format!(
             "recipe: buildSystem \"{build_system}\" has no typed data steps and no \
              application spec compiler, so `payloadInputs' would never be readable \
-             (APPLICATIONS.md section B.8)"
+             (applications/packages.md#the-sandboxed-application-marker)"
         ));
     }
     if build_system != "mesboot" && foreign_source {
         return Err(format!(
             "recipe: buildSystem \"{build_system}\" cannot stage a foreign source as typed \
-             data — foreignSource is mesboot-only (APPLICATIONS.md section B.8)"
+             data — foreignSource is mesboot-only (applications/packages.md#the-sandboxed-application-marker)"
         ));
     }
     // configure flags + phases (both optional) -> JSON array string. A configure
@@ -6300,7 +6300,8 @@ fn assemble_recipe_drv(
             // noexec bind on PATHS. Two names for one store path satisfy every one of
             // them and still hand a `Step::Run` the payload's path through the other
             // name — `noexec` would stop an exec, but a COMPILATION input to a
-            // source-built output is exactly what section B.8's table refuses. So the
+            // source-built output is exactly what the marker's table refuses
+            // (applications/packages.md#the-sandboxed-application-marker). So the
             // two maps are checked disjoint by VALUE as well.
             if !payloads.is_empty() {
                 push_drv_env(&mut spec, "TD_INPUT_MAP", &map.to_json_string())?;
@@ -7023,20 +7024,21 @@ fn inputs_from_recipe_json(alist: &json::Json) -> Result<Vec<String>, String> {
 /// Every declaration channel, in the order `inputs_from_recipe_json` flattens
 /// them. Named so the TOOL channels below cannot drift from the full set: a
 /// fourth channel added to one list and not the other is either a path the plan
-/// never resolves or a path §B.8's table never rules on.
+/// never resolves or a path applications/packages.md#the-sandboxed-application-marker's table never
+/// rules on.
 const CHANNELS: &[&str] = &["inputs", "nativeInputs", "payloadInputs"];
 
-/// The two channels §B.8's table calls "the tool, compilation and execution
-/// channel — refused" for a marked path. `payloadInputs` is deliberately absent:
-/// that is the DATA channel, and an image consuming an application through it is
-/// the arrangement the marker exists to permit.
+/// The two channels applications/packages.md#the-sandboxed-application-marker's table calls "the
+/// tool, compilation and execution channel — refused" for a marked path. `payloadInputs` is
+/// deliberately absent: that is the DATA channel, and an image consuming an application through it
+/// is the arrangement the marker exists to permit.
 const TOOL_CHANNELS: &[&str] = &["inputs", "nativeInputs"];
 
 /// ABSENT is empty; PRESENT AND MALFORMED is an ERROR. A channel that is not an
 /// array, or that holds a non-string, must not read as "no names": the tool
-/// channels are what §B.8's refusal reads through, so a `"inputs":"firefox"`
-/// silently becoming absent is the restriction failing open on the very list it
-/// polices. Same rule `payload_names` states in this file — a malformed
+/// channels are what applications/packages.md#the-sandboxed-application-marker's refusal reads
+/// through, so a `"inputs":"firefox"` silently becoming absent is the restriction failing open on
+/// the very list it polices. Same rule `payload_names` states in this file — a malformed
 /// declaration of a restriction is never an absent one.
 fn names_in_channel(alist: &json::Json, key: &str) -> Result<Vec<String>, String> {
     let Some(value) = alist.get(key) else {
@@ -7060,9 +7062,9 @@ fn auto_recipe_json(recipe_dir: &str, name: &str) -> Result<json::Json, String> 
     json::parse(&text).map_err(|e| format!("recipe JSON {p}: {e}"))
 }
 
-/// APPLICATIONS.md §B.8's table, enforced where the plan is WALKED — which is the
-/// only place `build_plan_auto` can enforce anything, since it sees the emitted
-/// recipe JSON and nothing else.
+/// applications/packages.md#the-sandboxed-application-marker's table, enforced where the plan is
+/// WALKED — which is the only place `build_plan_auto` can enforce anything, since it sees the
+/// emitted recipe JSON and nothing else.
 ///
 /// A marked path on `inputs`/`nativeInputs` is refused; on `payloadInputs` it is
 /// the arrangement the marker exists to permit. `auto_inputs` deliberately
@@ -7096,7 +7098,7 @@ fn refuse_foreign_on_the_tool_channel(
                     "--auto: recipe `{name}' names `{inp}' in `{channel}', but `{inp}' is a \
                      marked foreign payload — a payload may be staged as DATA through \
                      `payloadInputs' and is refused on the tool, compilation and execution \
-                     channel (APPLICATIONS.md section B.8)"
+                     channel (applications/packages.md#the-sandboxed-application-marker)"
                 ));
             }
         }
@@ -7132,7 +7134,7 @@ fn mark_of(name: &str, alist: &json::Json) -> Result<bool, String> {
         Some(json::Json::Bool(b)) => Ok(*b),
         Some(_) => Err(format!(
             "recipe `{name}': `foreign' is present but is not a boolean \
-             (APPLICATIONS.md section B.8)"
+             (applications/packages.md#the-sandboxed-application-marker)"
         )),
     }
 }
@@ -7147,7 +7149,7 @@ fn foreign_source_of(name: &str, alist: &json::Json) -> Result<bool, String> {
         Some(_) => {
             return Err(format!(
                 "recipe `{name}': `foreignSource' is present but is not a boolean \
-                 (APPLICATIONS.md section B.8)"
+                 (applications/packages.md#the-sandboxed-application-marker)"
             ));
         }
     };
@@ -7463,7 +7465,7 @@ fn claim_local_source_scratch_dir(scratch: &Path, key: &str) -> Result<PathBuf, 
 }
 
 /// Remove a staged local-source scratch tree, HONESTLY: `copy_tree` preserves
-/// the source's permission bits verbatim (`DEVELOPMENT.md` "Local-source
+/// the source's permission bits verbatim (`BUILD-CACHE.md` "Local-source
 /// staging"), so a read-only directory anywhere in a checked-out tree is
 /// copied read-only too, and a plain `remove_dir_all` can then fail to
 /// unlink entries under it (unlink needs WRITE on the containing directory,
@@ -13505,10 +13507,10 @@ daemon build START (2/2 active)
         std::fs::remove_dir_all(&d).ok();
     }
 
-    /// §B.8's table where `build_plan_auto` can enforce it — over the emitted
-    /// recipe JSON, which is all this side sees. Driven through the real
-    /// `auto_topo` on real files, so unlike the eval-side mirror this one needs
-    /// no injected question: the mark is a key in a file the test writes.
+    /// applications/packages.md#the-sandboxed-application-marker's table where `build_plan_auto`
+    /// can enforce it — over the emitted recipe JSON, which is all this side sees. Driven through
+    /// the real `auto_topo` on real files, so unlike the eval-side mirror this one needs no
+    /// injected question: the mark is a key in a file the test writes.
     #[test]
     fn auto_topo_refuses_a_marked_payload_on_the_tool_channel() {
         let _d_cleanup = crate::test_temp::TempDir::new("td-auto-foreign").unwrap();
@@ -13541,7 +13543,10 @@ daemon build START (2/2 active)
         ] {
             put(stem, json);
             let e = walk(stem).expect_err("a marked payload on the tool channel must refuse");
-            assert!(e.contains("firefox") && e.contains("section B.8"), "{e}");
+            assert!(
+                e.contains("firefox") && e.contains("the-sandboxed-application-marker"),
+                "{e}"
+            );
         }
 
         // The DATA channel is what the marker exists to permit — an image must be
@@ -13592,9 +13597,9 @@ daemon build START (2/2 active)
         std::fs::remove_dir_all(&d).ok();
     }
 
-    /// A channel is the list §B.8's refusal READS THROUGH, so a malformed one
-    /// must not read as absent: `"inputs":"firefox"` becoming "no names" is the
-    /// restriction failing open on the very list it polices. Same rule
+    /// A channel is the list applications/packages.md#the-sandboxed-application-marker's refusal
+    /// READS THROUGH, so a malformed one must not read as absent: `"inputs":"firefox"` becoming "no
+    /// names" is the restriction failing open on the very list it polices. Same rule
     /// `payload_names` already states in this file.
     #[test]
     fn a_malformed_channel_is_an_error_not_an_absent_one() {
@@ -13635,7 +13640,8 @@ daemon build START (2/2 active)
     }
 
     /// The two channel rosters must partition the same set: a fourth channel
-    /// added to `CHANNELS` alone is a path §B.8's table never rules on, and one
+    /// added to `CHANNELS` alone is a path
+    /// applications/packages.md#the-sandboxed-application-marker's table never rules on, and one
     /// added to `TOOL_CHANNELS` alone is a path the plan never resolves.
     #[test]
     fn the_tool_channels_are_a_subset_of_every_channel() {
@@ -18472,8 +18478,8 @@ daemon build START (2/2 active)
 
     /// The two maps PARTITION the lock: a payload is withheld from TD_INPUT_MAP and
     /// appears only in TD_PAYLOAD_MAP, so `{in:}` has no name for it in the builder
-    /// (APPLICATIONS.md §B.8). Asserted on both halves, because a payload that stayed
-    /// in the input map would leave the whole channel decorative.
+    /// (applications/packages.md#the-sandboxed-application-marker). Asserted on both halves,
+    /// because a payload that stayed in the input map would leave the whole channel decorative.
     #[test]
     fn a_payload_is_withheld_from_the_input_map_and_present_in_its_own() {
         let entries = lock::parse("gcc /td/store/pg\nfirefox /td/store/pf\n", "").unwrap();
@@ -18494,7 +18500,8 @@ daemon build START (2/2 active)
     /// PATHS, so a lock holding two names for one store path satisfies all of
     /// them and still hands a command-bearing step the payload's path under the
     /// other name. `noexec` refuses an exec of it; `gcc -I<payload>/include` is
-    /// the compilation input §B.8's table refuses, and nothing else catches it.
+    /// the compilation input applications/packages.md#the-sandboxed-application-marker's table
+    /// refuses, and nothing else catches it.
     #[test]
     fn two_names_for_one_path_may_not_split_across_the_two_channels() {
         let payload: std::collections::BTreeSet<String> = ["firefox".to_string()].into();

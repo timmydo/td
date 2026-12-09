@@ -201,9 +201,9 @@ const APPLICATION_CONFIGS: &[ApplicationConfig] = &[
 /// td-mail starts offline from this and says so; the operator replaces the two
 /// placeholders, binds a td-pass entry, and the client reads them when it next
 /// starts, which is when the session runs `mail` from its terminal
-/// (APPLICATIONS.md §W.7). The comments name no way to start it: the
-/// administrative escape hatch is not a flow a shipped file may depend on
-/// (AGENTS.md), and the file outlives any one way of starting the client.
+/// (applications/updates.md#relaunching-a-shipped-application). The comments name no way to start
+/// it: the administrative escape hatch is not a flow a shipped file may depend on (AGENTS.md), and
+/// the file outlives any one way of starting the client.
 const MAIL_CONFIG: &str = "\
 # td-mail. Provisioned on first boot; edit freely, it is never rewritten.
 # Paths are as the application sees them inside its jail. The client reads
@@ -1828,7 +1828,7 @@ fn provision_authorized_keys(path: &Path) -> Result<Outcome, Failure> {
                 })
                 .count();
             // Repair the mode every boot, not just at create. It admits no
-            // account on a td image, but a deployment older than L7 read it as
+            // account on a td image, but an older deployment read it as
             // root's: if anything ever widened it, a local user could append a
             // key that a rollback would honour, and it would survive reboots.
             let metadata = std::fs::metadata(path)
@@ -1845,9 +1845,11 @@ fn provision_authorized_keys(path: &Path) -> Result<Outcome, Failure> {
 }
 
 /// The console line for the persistent authorization file. Keys there admit no
-/// one on this deployment, but a rollback to one older than L7 restores root
-/// SSH with them (APPLICATIONS.md §L.1, "The rollback window"), so a file that
-/// holds any says so. Nothing on this deployment can remove them.
+/// one on this deployment, but a rollback to one that does not lock root
+/// restores root SSH with them
+/// (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch,
+/// "The rollback window"), so a file that holds any says so. Nothing on this deployment can remove
+/// them.
 fn authorized_keys_report(path: &Path, keys: usize) -> String {
     let mut line = format!("td-firstboot: {} holds {keys} key(s)\n", path.display());
     if keys > 0 {

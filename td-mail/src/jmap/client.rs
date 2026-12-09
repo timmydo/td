@@ -131,7 +131,7 @@ fn reconciliation_submissions(
 }
 
 /// The named diagnostic for a jail or a host with no fetch service, in the
-/// style APPLICATIONS.md §X asks for: what is absent, where it was looked
+/// style applications/host-mode.md asks for: what is absent, where it was looked
 /// for, and what would answer it.
 fn no_fetch_service() -> JmapError {
     let socket = match std::env::var("XDG_RUNTIME_DIR") {
@@ -227,7 +227,7 @@ fn read_batch(request: &JmapRequest) -> bool {
 
 /// One GET with the auth header, as a status, the `location` header if any,
 /// and the body bytes, through td's fetch service — which a jail carrying
-/// `sockets=fetch` has (td's APPLICATIONS.md §W.8). The redirect loops
+/// `sockets=fetch` has (td's applications/updates.md#td-mail-and-td-news). The redirect loops
 /// decide what to do with the reply; a status of 400 or more is a reply
 /// here, not an error, as the loops expect.
 struct Fetched {

@@ -1,6 +1,6 @@
 //! The build-time declaration for a shipped application package.
 //!
-//! `APPLICATIONS.md` section B.2 keeps this manifest separate from both the
+//! `applications/packages.md#what-a-package-is` keeps this manifest separate from both the
 //! jail spec and the operator's permission file. Recipes declare its authored
 //! fields and the builder binds final recipe identity/provenance before writing
 //! it; the later spec compiler consumes the validated values rather than

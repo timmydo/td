@@ -1,7 +1,7 @@
 //! Reads the recovery key td-setup's recovery-key page shows from a
 //! 1280x800 capture of the display, and nothing else: the host learns the
 //! key from the page's pixels alone (td-install/ENCRYPTION.md "Acceptance
-//! evidence", increment 7). Its references are the ten digits and the
+//! evidence"). Its references are the ten digits and the
 //! hyphen drawn by td-ui's own rasterizer, `Face` over the outline face's
 //! regular style fitted to the grid at the page's scale, in the colours the
 //! page draws the key in (td-setup `recovery.rs`: `GlyphStyle::medium(INK,

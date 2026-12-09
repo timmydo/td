@@ -904,8 +904,8 @@ fn configure(directory: &Path, limits: ResolvedResourceLimits) -> io::Result<()>
         &limits.memory_max_bytes.to_string(),
     )?;
     // zram's pool is charged to no cgroup, so swap takes the same ceiling
-    // as memory rather than the kernel's unbounded default (APPLICATIONS.md
-    // §P).
+    // as memory rather than the kernel's unbounded default
+    // (applications/resource-caps.md).
     write_control(
         &directory.join("memory.swap.max"),
         &limits.memory_max_bytes.to_string(),

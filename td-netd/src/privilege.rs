@@ -1,4 +1,4 @@
-//! td-netd's one credential change (UNSAFE.md §2). `up` and `watch` parse what
+//! td-netd's one credential change (UNSAFE.md, td-netd). `up` and `watch` parse what
 //! the network sends, frames off the air included, so a root start prepares
 //! what only root can and then drops to its own account, keeping exactly the
 //! two capabilities configuring a link takes. Nothing ever regains root: the

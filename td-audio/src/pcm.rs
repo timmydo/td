@@ -8,15 +8,13 @@
 //!
 //! # Why the parameters are an enum and not an index
 //!
-//! §K.4 names the trap. Inside `snd_pcm_hw_params` the used intervals are
-//! indexed from `FIRST_INTERVAL`, and `RATE` (11), `PERIOD_SIZE` (13) and
-//! `BUFFER_SIZE` (17) are adjacent same-typed fields. An off-by-one is therefore
-//! not a crash, a type error or a rejected ioctl — it is a well-formed
-//! constraint on the WRONG parameter, and the first symptom is that the sound
-//! comes out at the wrong pitch. So the parameters are named by an enum with
-//! exactly the arms this daemon uses, and exactly one function
-//! (`Interval::offset`) does the arithmetic that turns an arm into a byte
-//! offset.
+//! applications/audio.md#reaching-the-hardware names the trap. Inside `snd_pcm_hw_params` the used
+//! intervals are indexed from `FIRST_INTERVAL`, and `RATE` (11), `PERIOD_SIZE` (13) and
+//! `BUFFER_SIZE` (17) are adjacent same-typed fields. An off-by-one is therefore not a crash, a
+//! type error or a rejected ioctl — it is a well-formed constraint on the WRONG parameter, and the
+//! first symptom is that the sound comes out at the wrong pitch. So the parameters are named by an
+//! enum with exactly the arms this daemon uses, and exactly one function (`Interval::offset`) does
+//! the arithmetic that turns an arm into a byte offset.
 //!
 //! # What "any" means
 //!
@@ -88,8 +86,8 @@ pub enum Interval {
     BufferSize,
 }
 
-/// `SNDRV_PCM_ACCESS_RW_INTERLEAVED`. The whole of §K.4's "no mmap" decision is
-/// this one value.
+/// `SNDRV_PCM_ACCESS_RW_INTERLEAVED`. The whole of applications/audio.md#reaching-the-hardware's
+/// "no mmap" decision is this one value.
 pub const ACCESS_RW_INTERLEAVED: u32 = 3;
 /// `SNDRV_PCM_FORMAT_S16_LE`.
 pub const FORMAT_S16_LE: u32 = 2;
@@ -162,8 +160,8 @@ pub struct Range {
 impl Range {
     /// The single value this interval admits, if it admits exactly one.
     ///
-    /// This is the readback §K.4 demands: after `HW_PARAMS` nothing observable
-    /// distinguishes a mask the kernel narrowed from one it honoured, so the
+    /// This is the readback applications/audio.md#reaching-the-hardware demands: after `HW_PARAMS`
+    /// nothing observable distinguishes a mask the kernel narrowed from one it honoured, so the
     /// daemon asks what was chosen instead of assuming what was asked.
     pub fn exact(&self) -> Option<u32> {
         if self.empty || self.openmin || self.openmax || self.min != self.max {
@@ -406,7 +404,8 @@ impl SwParamsExt for SwParams {
     ) -> io::Result<()> {
         self.0 = [0u8; SW_PARAMS_LEN];
         // SNDRV_PCM_TSTAMP_NONE: this daemon derives its clock from DELAY and
-        // its own frame counters (§K.3), so it never asks the kernel to stamp.
+        // its own frame counters (applications/audio.md#the-wire-protocol), so it never asks the
+        // kernel to stamp.
         put_u32(&mut self.0, SW_TSTAMP_MODE, 0)?;
         put_u32(&mut self.0, SW_PERIOD_STEP, 1)?;
         put_u64(&mut self.0, SW_AVAIL_MIN, avail_min)?;
@@ -525,8 +524,8 @@ mod tests {
     use super::*;
 
     /// Every offset this module computes, against the numbers a compile of
-    /// `<sound/asound.h>` printed. This is the table §K.4 says an off-by-one
-    /// would otherwise turn into a wrong-pitch bug rather than an error.
+    /// `<sound/asound.h>` printed. This is the table applications/audio.md#reaching-the-hardware
+    /// says an off-by-one would otherwise turn into a wrong-pitch bug rather than an error.
     #[test]
     fn the_offsets_are_the_ones_the_uapi_header_produces() {
         assert_eq!(MASKS_OFFSET, 4);
@@ -553,8 +552,8 @@ mod tests {
         assert!(Interval::BufferSize.offset() + INTERVAL_LEN <= RMASK_OFFSET);
     }
 
-    /// Adjacent parameters have distinct offsets — the off-by-one §K.4 warns
-    /// about would make two of these equal.
+    /// Adjacent parameters have distinct offsets — the off-by-one
+    /// applications/audio.md#reaching-the-hardware warns about would make two of these equal.
     #[test]
     fn no_two_named_parameters_share_an_offset() {
         let all = [

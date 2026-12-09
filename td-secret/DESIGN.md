@@ -11,16 +11,17 @@ change application-store protection either.
 
 ## File-backed stores before enrollment
 
-This is a dependency-free Rust implementation of APPLICATIONS.md §W.4.
-The unenrolled backend is authorized by ordinary uid ownership. It does
-not claim hardware protection, user authentication, elevation, memory
-locking, or guaranteed erasure of Rust/compiler copies of secret
-buffers. Filling owned buffers with zero is best effort. The portal
-service owns the master; the human user and jailed applications cannot
-traverse or mount the store. Offline disk readers can still recover the
-unenrolled master. The application portal refuses this backend; it exists
-only for firstboot provisioning and migration into token enrollment.
-No server or external synchronization exists.
+This is a dependency-free Rust implementation of
+`applications/updates.md#the-credential-manager`. The unenrolled backend
+is authorized by ordinary uid ownership. It does not claim hardware
+protection, user authentication, elevation, memory locking, or
+guaranteed erasure of Rust/compiler copies of secret buffers. Filling
+owned buffers with zero is best effort. The portal service owns the
+master; the human user and jailed applications cannot traverse or mount
+the store. Offline disk readers can still recover the unenrolled master.
+The application portal refuses this backend; it exists only for
+firstboot provisioning and migration into token enrollment. No server or
+external synchronization exists.
 
 `/var/lib/td/secrets/<uid>` is a mode-0700 directory, with regular
 mode-0600 single-link files owned by the session's reserved portal UID.
@@ -103,14 +104,15 @@ received descriptor into File ownership, validates file type, unlinked status
 and length, and reads positionally from offset zero
 without reopening procfs or changing a shared offset. A byte beyond the
 advertised extent refuses growth. It holds one 20-second exchange deadline.
-The transport surface and source confinement are recorded in UNSAFE.md §15.
+The transport surface and source confinement are recorded in
+`unsafe/td-secret.md`.
 
 ## Writers and migration
 
 Firstboot creates the per-user store and provisions no placeholder credential.
 It neither imports nor removes a password file, and existing stored bytes
-survive every boot. td-mail's own `password_file` (`APPLICATIONS.md` §W.4) is
-outside the store.
+survive every boot. td-mail's own `password_file`
+(`applications/updates.md#the-credential-manager`) is outside the store.
 
 Before any human session starts, firstboot transfers each deployed
 session's existing store from the human UID to its reserved portal UID.
@@ -278,10 +280,9 @@ The CTAP code this section and PORTABLE.md describe (report framing,
 CBOR, the CTAP codecs, the PIN protocols, hmac-secret, P-256, AES,
 hidraw admission with its worker, and the test-only virtual
 authenticator) lives in the std-only sibling crate `td-fido`
-(td-fido/DESIGN.md), which forbids `unsafe`; `td-install/ENCRYPTION.md`
-increment 8a moved it there from this crate with no behaviour change,
-so that td-boot's selector can unlock a disk with a FIDO2 token and
-td-tpm can salt its sessions. td-secret depends on it by path and keeps
+(td-fido/DESIGN.md), which forbids `unsafe`, so that td-boot's selector
+can unlock a disk with a FIDO2 token and td-tpm can salt its sessions.
+td-secret depends on it by path and keeps
 its stores, workers, records and its `unsafe` surface: `fido_metadata.rs`
 (the TPM-sealed enrollment record), the TPM's ES256 verification the
 codecs call through td-fido's `Es256Verifier`, `fido_device.rs`'s
@@ -294,7 +295,7 @@ The module names below name td-fido's files (`td-fido/src/`, with the
 vectors under `td-fido/tests/`) unless they say otherwise. Its tests
 compile td-fido's virtual authenticator and transcript fixtures by path
 (td-fido/DESIGN.md, "Test support"). The dependency-free boundary
-PORTABLE.md states is unchanged. Since increment 8b login admission
+PORTABLE.md states is unchanged. Login admission
 requires `FIDO_2_1` and login-key creation runs a no-PIN probe
 (TOKEN-LOGIN.md, "Token profile"), through td-fido's `Transaction::probe`;
 the notebook's admission is unchanged.
@@ -388,10 +389,11 @@ allnoconfig; derived USB_XHCI_PCI is checked after olddefconfig without
 a fictitious direct pin. Besides EHCI, built in for the ThinkPad T430s's
 USB 2.0 port, the profile adds no legacy USB host controller drivers.
 Firefox's launch grants direct access to the attached USB FIDO interfaces
-(APPLICATIONS.md, "Using a website passkey in Firefox"). Raw token nodes
-are outside the compositor's input-device delegation. Separate USB
-keyboard/pointer interfaces enter the compositor's seat-assigned evdev roster, at
-startup and through hotplug; its trusted-device boundary is specified in
+(`applications/private-home-frontend.md#using-a-website-passkey-in-firefox`).
+Raw token nodes are outside the compositor's input-device delegation.
+Separate USB keyboard/pointer interfaces enter the compositor's
+seat-assigned evdev roster, at startup and through hotplug; its
+trusted-device boundary is specified in
 `td-compositor/DESIGN.md` under Physical secure attention.
 
 A root Session starts `/proc/self/exe hid-worker`, retaining the
@@ -467,7 +469,7 @@ string error API. The portable transaction runner and explicit manual
 hardware diagnostic are specified in `PORTABLE.md`. The diagnostic uses
 the existing root-only Session admission, a host-owned terminal PIN prompt,
 and no store or application authorization path. Its private terminal and
-process-protection syscall surface is recorded in `UNSAFE.md` section 15.
+process-protection syscall surface is recorded in `unsafe/td-secret.md`.
 
 Every td-owned HID worker takes a nonblocking exclusive file lock before
 opening a token. The stable empty `operation.lock` lives under root-owned
@@ -1353,7 +1355,7 @@ clients use the public socket.
 The FileChooser reads only `/var/td-portal-files/1000/Downloads`, a
 root-created read-only idmapped view of the existing human Downloads
 directory. The fixed root helper and its syscall contract are specified
-in td-authd/DESIGN.md and UNSAFE.md §16. The portal receives no writable
+in td-authd/DESIGN.md and `unsafe/td-authd.md`. The portal receives no writable
 human-home grant, ACL fallback, or file ownership rewrite. Application
 views are separately specified in td-authd/DESIGN.md. The portal starts
 after grant preparation settles, even if preparation fails. FileChooser
@@ -1782,8 +1784,8 @@ The pre-fix source-built binary fails this oracle at the admission result.
 The unchanged `td-authd/src/secret_sys.rs` transport also serves the
 `set-hostname` intake (`td-authd/DESIGN.md`, "Elevation operations"),
 which reads its sender's credentials and pidfd and refuses every
-descriptor, so no credential or descriptor reaches it. See `UNSAFE.md`
-section 16.
+descriptor, so no credential or descriptor reaches it. See
+`unsafe/td-authd.md`.
 
 ## Named-write intake and physical selection
 
@@ -1796,8 +1798,9 @@ zero core-dump soft limit) before input is read. The client creates a
 close-on-exec memfd, writes the
 bytes, and seals write, growth, shrinkage and further seal changes. The
 private raw implementation is shared from `td-authd/src/secret_sys.rs` and
-specified in UNSAFE.md §16. Owned buffers use best-effort clearing; a sealed
-memfd cannot be overwritten and disappears when its final owner closes it.
+specified in `unsafe/td-authd.md`. Owned buffers use best-effort
+clearing; a sealed memfd cannot be overwritten and disappears when its
+final owner closes it.
 
 The client connects only to `/run/td-authd/1000/set`, requires a root peer,
 and waits for the exact `TDSET02` newline greeting before transfer. It sends
@@ -1853,10 +1856,10 @@ local authority adds no remote store, synchronization service, account
 password, remembered consent, privileged shell or crypto dependency in apps.
 
 The shared named transport also serves td-authd's local installation intake,
-specified in its design and UNSAFE.md section 16. That consumer rejects all
+specified in its design and `unsafe/td-authd.md`. That consumer rejects all
 incoming rights and retains only sender pidfds. It adds no raw operations or
 credential access. Consent tag 5 describes a system installation,
-`deploy-publish`, confirmed since L5 by Enter on its prompt; secret
+`deploy-publish`, confirmed by Enter on its prompt; secret
 workers reject it, and that confirmation cannot substitute for a
 token-bound secret operation.
 
@@ -2460,9 +2463,7 @@ later awaits approval.
    when a removal leaves no key. Root must also observe a successful
    exit.
 
-**Disk proofs.** Fixed by ENCRYPTION.md increment 8e's documentation
-commit; this worker's part is implemented by its third code commit,
-and root starts it for one only from its last: a first enrollment, an
+**Disk proofs.** Root starts this worker for a first enrollment, an
 addition or a removal authorized by a disk proof (td-authd/DESIGN.md
 amendment 10, consent tags 13 to 15). The proof runs in td-install's
 storage worker, never here: this worker never tests a keyslot, reads

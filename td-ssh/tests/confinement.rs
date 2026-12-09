@@ -1,4 +1,4 @@
-//! The source-level contract of UNSAFE.md section 27, which the compiler cannot
+//! The source-level contract of UNSAFE.md, td-ssh, which the compiler cannot
 //! express: what the raw layer is made of, what it asks of the kernel, and which
 //! modules may reach which part of it.
 #![forbid(unsafe_code)]

@@ -1,0 +1,381 @@
+# How checks are selected, reused and scheduled
+
+`DEVELOPMENT.md`, "Ready", gives the pre-push workflow. This document is
+the mechanism behind it: how `ready` and `td-builder check` reuse earlier
+passes, scope the recipe checks to a branch's changes, defer work to
+main, share the per-user check host, and record the signals they send.
+Read it when a check ran or did not run unexpectedly, or before changing
+any of these mechanisms.
+
+# Reusing passes
+
+## Gate verdict journal
+
+A gate that already passed on the same content is not run again: `ready`
+gives its `td-builder check` `--resume`, whose journal
+(`.td-build-cache/gate-verdicts/`) keys each pass on HEAD's tree, the
+dirty diff and untracked files, the recipe-checks scope, and the bytes of
+the td-builder whose gate bodies ran it. HEAD's tree, not HEAD: no gate
+reads history or a message, so a run stopped to amend a commit message
+and started again runs only the gates it had not passed. A gate that
+runs first drops its pass under every key, so a rerun that fails or is
+stopped leaves nothing to resume, and a pass with unprovisioned checks
+inside it is not journaled.
+
+## Preflight verdict journal
+
+The cargo preflights (each crate's tests and clippy, the workspace's, the
+format check) share one journal per host, `~/.td/preflight-verdicts-v1`,
+and say which they reused. Each command's verdict is recorded against
+the worktree's content as a git tree (the worktree's index with every
+tracked and unignored untracked file as it is added over it, written
+through a private copy beside the real index), so any worktree of the
+repository can diff against it: `fail` before the command runs, and
+again if it reds, then also on each tree whose pass vouched for it here;
+`pass`, as its group finishes, once it passed on content unchanged since
+the run began. A command whose newest verdict on this tree is `fail`
+runs, and no pass on any tree answers for it. Trimming ages verdicts out
+oldest first, a `fail` with the rest. Otherwise it is not run again when it
+passed on this host on this tree, or on a tree that differs from this
+one only in paths that map to a check and whose `cargo_test_cmds`
+narrowing leaves it out. A difference in a path no rule maps, such as
+documentation, clears nothing, since tests read documentation (td-login
+its threat model, the builder AGENTS.md); so does any path the narrowing
+does not recognise, and a command it does not know carries only on the
+identical tree. Of the newest 64 trees with a standing pass, the eight
+nearest are weighed. A host file is trimmed to its newest 4 MiB once it
+holds twice that. The key adds what picks and configures the toolchain:
+the `rustc` cargo would run, `cargo`, `clippy`, `rustfmt` and `cc`
+versions, every `CARGO_*` and `RUST*` variable but those that set only
+parallelism or output and those `cargo run` sets for the td-builder it
+starts, `TD_RUST_HOME`, `TD_CC_HOME` and the memory cap, every cargo
+config that exists above the repository or in `CARGO_HOME`, the test
+runner's and this td-builder's loaded segments, and which `dav1d` (for
+td-photo's decode oracles) is first on `PATH` with its `--version` output,
+or that there is none. Two worktrees' builds of the same sources
+differ only in local symbol names, which the loader never reads, so
+they share passes; builders built from different sources do not.
+Commands are journaled with this td-builder's path spelled `td-builder`.
+
+The journal lives outside `~/.td/build-daemon`, which build sandboxes bind
+writable; without a HOME nothing is shared. Cargo tests run unsandboxed
+as the user, so any branch's test code could write a pass every worktree
+on the host then reuses; the journal is the user's, like the rest of
+`~/.td`.
+
+A run holds a lock in `.td-build-cache/preflight-verdicts/` throughout,
+so a second run in the worktree waits; runs in other worktrees do not,
+and a red recorded after a concurrent pass still outweighs it. A gate
+does not recheck the content, so do not edit a worktree under a running
+`ready`. The journals do not see the rest of the host; `TD_CHECK_FULL`
+runs every gate and preflight, forgetting each gate's pass and marking
+each preflight `fail` on this content before it runs.
+
+## Preflight lanes
+
+The preflights run as cargo groups, one per crate and one for the
+workspace, up to a quarter of the CPUs (at most four) at a time. Hosted,
+the request's base grant pays for one lane, with as many build jobs as
+it pays for at 2 GiB a job (and no more than the CPUs over the lanes);
+each further lane borrows that lane's tokens, all or none and without
+waiting, from those no request holds beyond one base and one gate grant,
+and none under memory pressure. When the pool lends too little to beat
+the base grant split between lanes at a job each, the run takes that
+split. Each lane that finds no group left returns one borrowed grant, so
+the lanes still running hold what they need beyond the base. Groups a
+journaled pass answers in full take no lane. Nothing polices a lane's
+memory but each test binary's cap (`TESTING.md`) and the host's emergency
+reserve. Groups start longest first, by each command's newest recorded
+wall time on this host (the journal's `durations` key, read and kept
+under the run's hold, which decides no verdict), a group holding a
+command with no record before every other and one a pass answers
+counting as free.
+
+## Recipe-check verdict memo
+
+The recipe-checks gate answers a check from its verdict memo when that check
+passed on this host before and nothing it reads has changed since: the
+closure's recipe definitions with the sources they embed — the closure of
+the owning recipe and of any recipe its runner declares it also builds
+(`CheckRunner::extra_builds`; a check run refuses to build any other) —
+the seed patches, committed cargo locks and local-source trees, the
+builder's engine sources — what a build can execute, with the seed digest
+table AND the local-source roster it compiles in, and not its routing,
+check loop, gates, isolated crypto-crate build or host commands
+(`install-apps`, `install-fonts`), which no check runs
+(`engine_set::HOST_ONLY`) — and the evaluator's own
+sources, with the script that builds it for the gate and the crate files
+its shared modules compile in (`catalog::shared_embeds`), each as
+fingerprinted when its binary was built (`td-builder engine-fingerprint`
+prints the builder's).
+A recipe file, and a file under `recipes/src/recipes` only recipes
+embed, is not in that fingerprint: it keys the checks whose closure holds
+a recipe that reads it, by that recipe's source digest (its own file,
+what it embeds, and the files of the recipes whose modules it names,
+transitively), so a uutils bump re-keys only the check that builds
+uutils. A recipe file the evaluator's own code reads stays in the
+fingerprint and re-keys every check, as fixtures and probes do. The boot
+harnesses — `checks/qemu_boot` and the host-command modules beside it,
+and the td-ui, td-font, td-coverage and td-compositor font files only the
+screen oracles mount
+(`HOST_CHECK_SOURCES` in `recipes/build.rs`) — are not in it: no recipe
+check runs them, which a test holds by name, so an edit there re-keys the
+integration oracles, whose key holds them as `host-evaluator`, and no
+recipe check; a shared embed that would compile one in fails the build.
+The repo's cargo config is in that key; the host toolchain that compiles
+either binary is not. The gate says how many checks it answered that way
+and counts them apart from the ones it ran.
+
+A check that runs says why in its log, as `[memo] CHECK runs (key K):
+...`: the key's components that changed since the pass it recorded last
+(`changed recipe uutils, changed sources uutils, changed lock ...`), or
+that it has none on record, or that `TD_CHECK_FULL` is set. Every check
+run, memoized or not, appends a line to
+`~/.td/build-daemon/check-history.jsonl` — outcome, wall time, key, and
+that reason — shared by every worktree and kept by `clear-store`;
+`td-recipe-eval check-history [CHECK...]` sums it per check, costliest
+first, to say where check time goes. A run that fails before the check
+starts (the ladder lock, the memo dir) writes no record. A check that
+runs also prints `[time] CHECK: setup, key, lock, build, test` seconds
+and records them; the summary shows the last run's. A small check's
+time is mostly `build`: re-planning and staging its whole closure,
+already-built recipes included.
+
+## Deferral to main
+
+A branch's `ready` leaves to main the recipe checks only main's churn
+re-keys. `affected-checks --run` sets `TD_CHECK_DEFER_ENGINE`, and a
+check whose key differs from a pass on record here only in its
+`builder-engine` or `evaluator` component, both of which every check's
+key holds, does not run: it prints `[td-check-memo:deferred]` with the
+components that changed, the gate counts and names it as deferred to
+main beside its memo answers, and the history records it as `deferred`,
+not as a run. Every pass of the check is weighed, not only the
+newest, since worktrees on other bases record passes of the same check in
+the shared memo; only a well-formed pass whose components hash to the
+key it is filed under counts. A change to anything else the check reads
+— its script, a recipe in its closure or the sources it embeds, a lock,
+a local source — runs it, as does a check with no
+such pass. The evaluator's own sources key a check in two
+parts: `evaluator-checks`, what is a check's own content though every
+key holds it — the Rust check bodies under
+`recipes/src/bin/td_recipe_eval/checks/`, the source pins
+(which a recipe's build JSON names only by key), a recipe file the
+evaluator's code reads, and a crate file the shared modules compile in,
+such as the TZif reader tzdata#1 asserts — which never defers, and
+`evaluator`, the rest of its code, which may. The builder-engine
+component also hides the seed tables td-builder compiles in, so
+a branch whose diff touches `seed/` defers nothing, and the selection
+says so; the same changes arriving from main are main's to run. So a
+branch that touches only the builder engine, the evaluator's shared
+code or the engine crate runs none of the checks they alone reach, and
+one that changes a recipe or a check's body still runs the checks that
+reach it whatever main did to the engine since. Weighing passes records
+nothing; the pass that defers becomes the check's recorded root, as a
+memo hit's does, so it outlives cache collection (`BUILD-CACHE.md`) while
+this worktree's last run needed it. main-integration runs every recipe
+check undeferred (`INTEGRATION.md`); on the check host's machine its passes are
+what the next branch compares with, while a runner on a host of its own
+still covers main but leaves the branches' memo to their own runs. The
+flag is part of the
+verdict-journal key, so a deferring pass is never what a full `--resume`
+finds; `TD_CHECK_FULL` runs every check here, deferral included, and
+nothing but `affected-checks --run` sets the flag. The cost is that an
+engine or evaluator change that breaks a recipe check is found on main,
+after it lands; run `td-builder check recipe-checks` before pushing one
+that expects to.
+
+## Recipe-check scheduling
+
+The gate starts its checks longest first, by each check's median executed
+time in that history (`check-history --durations`), with a check that has
+none starting before every recorded one: the gate ends when its longest
+check does. It runs one check per 4 GiB of its own grant, and on the check
+host it adds workers that each borrow 4 GiB of tokens no request holds,
+only while a new request's base grant and one gate grant stay free, so
+another worktree's check is always admitted and runs its first gate; its
+further concurrent gates may wait behind a borrowed check. The borrowers
+are as many as the pool can admit beside this request's own grants and
+that reserve, and the CPUs hold at the jobs a 4 GiB check gets: two on a
+32-token host, none when another worktree's check holds the slack. A
+borrower takes a check only once it holds its tokens, and the gate
+publishes what it borrows to the file gate-run's tree-memory watchdog adds
+to the gate's budget (`TD_GATE_BORROWED_BYTES_FILE`); without that file it
+borrows nothing.
+
+## Forcing a full run
+
+The memo does not see the host — its qemu, kernel, or toolchain — so after
+such a change, or when a recorded pass is in doubt, run everything:
+
+```text
+TD_CHECK_FULL=1 td-builder ready
+```
+
+The variable set to any value, the way `td-builder check --resume` reads it
+to rerun gates it has a passing record for; it also runs the checks a
+branch run would defer to main. A forced rerun forgets the gate's
+recorded pass, or marks the preflight failed on this content, before it
+runs, so a failure leaves nothing to answer from.
+`td-recipe-eval clear-store` drops the memos with the rest of the ladder work
+dir.
+
+# Path scoping
+
+When every changed path lies under `td-*` crates or `recipes/`, `ready`
+also scopes the recipe-checks gate: the changed paths travel to the gate in
+`TD_CHECK_SCOPE`, and the gate runs only the checks whose closure builds a
+recipe that embeds or stages their crates, naming the checks it did not
+run. That can be none: a crate some recipe embeds or stages but no recipe
+check's closure builds passes the gate with every check named as
+unreached. The few crate files the recipes crate's shared modules compile
+in (`catalog::shared_embeds`, such as td-boot's protocol and
+td-compositor's timezone rules) reach every check, and only those files
+do: the rest of their crates reach what stages them. A path with
+whitespace, or a diff too large for one variable, sends its crates
+instead. The crates that read a changed crate are not added: a recipe
+can build a reader only by staging what it reads, so the evaluator's own
+closure walk already reaches its checks, while the cargo narrowing's
+readers also include test-only and prose readers, and readers no recipe
+builds at all. A scope none of whose crates any recipe reads runs every
+check and says so.
+
+A file under `builder/src/`, or `builder/Cargo.toml`, runs the
+builder/recipes/engine workspace legs, not every crate's, unless it is
+part of how crate legs are built or checked or runs code only they
+reach: `affected.rs`, the crypto cargo driver, its policy and vendor
+preparation, the native compositor test driver, the check spine, the
+in-sandbox cargo gate, and the test runner's trusted-root path
+(`run_capped.rs`, `test_root.rs`, `sandbox.rs`, `sys.rs`); the list is
+`CRATE_LEG_SOURCES`. Those still take every crate, as does any other
+builder path. Beside a crate the narrowed file still owes its workspace
+legs, and a builder path leaves the recipe-checks run unscoped either
+way.
+
+Recipe sources scope the same way, beside crate paths or alone. A recipe
+file reaches its own recipe and the recipes whose code names its module,
+a file a recipe embeds (a `.mk`, a patch, a fixture) reaches that recipe,
+and `recipes/locks/<dir>/` reaches the recipes whose cargo lock lies
+there; each reached recipe then reaches the recipes naming its module, in
+turn. The gate runs the checks whose closure, including the builds their
+runner declares, holds a reached recipe. So a uutils bump runs the one
+check that builds uutils, not every check above the toolchain. Anything
+else under `recipes/` — the shared modules, the evaluator, `build.rs` — is
+compiled into every recipe and runs every check. The gate prints, for
+each check it runs, `reach: CHECK: WHY`, naming the recipe and path that
+reached it, so a scope that ran more than expected explains itself. A
+scoped pass is journaled under its scope, so
+`td-builder check --resume` on the same tree does not take it for a full
+one. `TD_CHECK_FULL` runs every check in full, scope or not, and
+`td-builder check recipe-checks` on its own has no scope.
+
+Cargo reader selection distinguishes an initial source-file edit from a
+whole-crate dependency change. A reader naming shared files only through
+literal imports (including escaped source fixtures) runs only when those
+files or their resolved literal embeds change. Runtime path uses retain
+the whole-crate edge. Consumer-local `include!` inputs are followed with
+their original file directories, including non-`.rs` files; text and
+byte includes remain data. Top-level literal `#[path]` modules are
+followed recursively; other module forms, computed paths, missing files,
+symlinks and bounded-scan exhaustion retain the whole-crate edge. One
+host feature exception permits an inactive
+`cfg_attr(feature = "target-recipe", path = ...)` alternative: the
+manifest must declare only the empty `target-recipe` feature, no
+defaults or other features, and no native fixture feature may be
+selected. Roster path dependencies cannot activate features, and host
+commands enable none in this shape. Any other feature arrangement keeps
+missing paths broad. Cargo dependencies and native-tool consumers always
+retain it. Only existing `src/*.rs` changes take this narrower first
+hop; manifests, deletions and other paths retain the whole-crate
+closure. Once a reader is selected, its downstream readers run by the
+whole-crate rule, including a cycle back to an initially changed crate.
+Workspace checks and recipe-check scope do not take this narrowing.
+Paths the mapping ignores, including documentation, do not broaden a
+mixed code diff. Thus a private SSH-policy edit in firstboot does not
+run consumers of its shared hostname parser.
+
+A flat recipe definition at `recipes/src/recipes/<stem>.rs`, or the
+resolved config lock `<stem>.config` beside it, also runs
+the builder/recipes/engine workspace legs and repository formatting,
+without unchanged standalone crate legs. Its stem starts with a lowercase
+ASCII letter and contains only lowercase ASCII letters, digits and `-`;
+`crate`, `self` and `super` remain unrecognized. Recipe-checks still follows
+the recipe-source scope above and validates the affected target builds.
+Beside a crate change, the definition retains the workspace legs and that crate's reader
+closure, including for a crate normally exempt from workspace checks.
+Shared recipe machinery, nested paths and unrecognized filenames retain
+the full Cargo preflight. If any standalone crate names the recipe-definition
+directory or recipe directory fragments outside line comments in its scanned
+sources, or outside `#` comments in its manifest, the full Cargo preflight
+remains required; the roster reader graph does not model that cross-boundary
+read. Every manifest-declared target file
+is inspected, including paths spelled through `..`, custom build scripts,
+and single-quoted target paths.
+
+The evaluator's own tree, `recipes/src/bin/td-recipe-eval.rs` and
+`recipes/src/bin/td_recipe_eval/`, is a workspace binary as well: a
+change there runs the workspace legs and repository formatting, plus
+the legs of each standalone crate that names `recipes/src/bin` or
+`td_recipe_eval` (or may reach a recipe directory through fragments,
+as above) and that crate's reader closure. That crate is td-vm,
+whose boot-profile test includes evaluator checks. Recipe-checks still
+treats an evaluator path as a miss and lists every check.
+
+# Image build parallelism
+
+`./publish` runs its image-build child, and `./update build` its
+`build-run` (td-update/DESIGN.md), through `td-builder
+build-with-budget ABSOLUTE-PROGRAM [ARGUMENT...]`. The wrapper joins the
+per-user check host and claims available memory tokens before starting
+the child, hence before the evaluator takes its build-cache lock. It
+requests up to two GiB per available CPU, bounded by the pool's capacity
+after its base grant, and accepts a smaller grant when peers hold tokens,
+with two GiB as the minimum. It says when it starts waiting, and prints the
+compiler job count and grant. Where the client cannot size a host (fewer
+than three tokens, or unreadable memory figures), the wrapper runs its
+child unhosted with no grant, one compiler job, in a PID namespace that
+dies with the wrapper, and says why. An idle host lingers fifteen minutes
+and serves the account's later requests.
+The grant is held until the child exits; client loss cancels the hosted
+process tree. Waiting requests share the existing admission and
+memory-pressure checks. The wrapper is recorded for `td-builder stop` in
+its checkout.
+
+Kernel `make -j{jobs}` and recipe Cargo jobs use that grant, which the
+evaluator passes through its cleared environment. A nested wrapper reuses an inherited grant.
+Lower-level build-plan commands acquire no further memory while holding cache locks. The publisher
+releases its build grant before optional checks, signing or uploads.
+This allocation is per user, like the check host; it does not coordinate
+separate accounts' concurrent builds.
+
+# When something td-builder ran was killed
+
+Every signal td-builder sends to another process is recorded in one place:
+`~/.td/kill-audit/log`. One line per signal gives the time, the sending
+td-builder and its verb, the signal, the target pid or process group, the
+reason the sender had, whether the kernel accepted the signal, and the
+target's command line as it stood just before. The gate-run watchdog, the
+build watchdog, the build daemon, the per-user check host, the check-loop
+warm step and the sandbox-reaping gate all write it, so a gate, build or
+check that died looks there first. The same line goes to the sender's stderr,
+which for the check host is `check-host-v2.log` in its runtime directory,
+`/run/user/<uid>/td-builder` where that exists; each new host rotates it and
+keeps one `.prev` generation, so the audit file is the durable copy. It is
+appended to and never rotated; truncate it when it has served. It is the
+user's own file, writable by anything running as the user, gate code inside
+the check sandbox included: a record, not tamper evidence.
+
+The directory is td-builder's own and is bound read-write into the check
+sandbox, so the gate runner inside records to the host's file. td-builder
+creates `~/.td/kill-audit` but never `~/.td` itself: inside a build sandbox
+HOME is a stand-in with no `~/.td`, so the build watchdog's line reaches the
+build log through stderr and nothing is written into the build.
+
+A line there is proof; its absence is only evidence. The file cannot show a
+death td-builder did not signal: the kernel's OOM killer, a
+`PR_SET_PDEATHSIG` cascade when a supervisor dies, the `RLIMIT_DATA` ceiling
+under `run-capped` (the process fails to allocate rather than being
+signalled), a signal from a terminal or another program, or a line lost
+because `~/.td` was absent or unwritable. The one td control-plane program
+not yet covered is `td-recipe-eval`, whose QEMU and check-runner teardown
+still kill without a record.

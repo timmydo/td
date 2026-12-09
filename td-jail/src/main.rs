@@ -330,7 +330,7 @@ mod confinement {
         }
     }
 
-    /// The cache path (APPLICATIONS.md §W.9) adds one program td-jail runs:
+    /// The cache path (applications/updates.md#flathub-applications) adds one program td-jail runs:
     /// td-app, by its full path, with nothing of td-jail's environment, and
     /// the generation it binds stays locked for the launch.
     #[test]
@@ -361,7 +361,7 @@ mod confinement {
         assert_eq!(AUTHORITY.matches("#[allow(unsafe_code)]").count(), 0);
         assert_eq!(AUTHORITY.matches("unsafe {").count(), 0);
         // The bus client reaches its socket through `std`, so it names no
-        // syscall of its own and adds nothing to surface #9.
+        // syscall of its own and adds nothing to UNSAFE.md, td-jail.
         assert_eq!(BUS.matches("#[allow(unsafe_code)]").count(), 0);
         assert_eq!(BUS.matches("unsafe {").count(), 0);
         assert_eq!(CGROUP.matches("#[allow(unsafe_code)]").count(), 0);
@@ -470,7 +470,7 @@ mod confinement {
         assert!(authority.contains("    application_account(owner, name, policy)?;\n"));
     }
 
-    /// The workspace kind (APPLICATIONS.md §C) is selected only by the exact
+    /// The workspace kind (applications/jail.md) is selected only by the exact
     /// `td-jail --workspace`, is refused where the product configuration is
     /// installed to every identity but a sandbox's or
     /// workspace's ledger account, before its spec is read, and ties the
@@ -702,12 +702,12 @@ mod confinement {
             .contains("require_runtime_tree(&mountinfo, token, WORKSPACE_RUNTIME_ALIASES)?;"));
     }
 
-    /// §D's two-phase registration is an ORDERING, and no type expresses it.
+    /// applications/bus.md's two-phase registration is an ORDERING, and no type expresses it.
     ///
     /// Both halves are load-bearing and both fail quietly if moved:
     ///
     /// Phase one must precede the SPAWN, so that the pending registration
-    /// exists before anything inside the jail can connect. §D puts it before
+    /// exists before anything inside the jail can connect. applications/bus.md puts it before
     /// the `unshare` too, which is the cheap half: a refused registration then
     /// costs no namespaces, no mounts and no child to reap.
     ///
@@ -787,7 +787,7 @@ mod confinement {
         );
         assert!(
             launch.contains("services: &[],"),
-            "the launch predeclares services now, which is a change §D has to \
+            "the launch predeclares services now, which is a change applications/bus.md has to \
              carry rather than a slip in the argument this test is about"
         );
         assert_eq!(
@@ -805,7 +805,7 @@ mod confinement {
         assert!(at("bus::register(") < at("sys::unshare_namespaces("));
         assert!(at("bus::register(") < at("close_inherited_descriptors("));
         assert!(at("bus::complete(") < at("proof_writer.write_all(&token)"));
-        // The spawn is anchored too, and not because §D asks for it. Without
+        // The spawn is anchored too, and not because applications/bus.md asks for it. Without
         // it the three assertions above hold while `command.spawn()` sits
         // ABOVE the unshare — every string still in order, and the child in
         // the host's namespaces. The sandbox would be gone and this test would

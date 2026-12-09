@@ -19,9 +19,8 @@ use crate::types::{Recipe, Step};
 // poll over the console and the first VT). That is the complement of td-util,
 // which covers the applets safe `std` already reaches and is
 // `#![forbid(unsafe_code)]` as a result. The crate confines its `unsafe` to one
-// `syscall5` body under a scoped `#[allow]` beneath a crate-level `deny` — the
-// THIRD target-side unsafe exception recorded in UNSAFE.md, after td-kexec and
-// td-netd.
+// `syscall5` body under a scoped `#[allow]` beneath a crate-level `deny`,
+// recorded in UNSAFE.md, td-init.
 //
 // system-x86-64 SHIPS this: /init (PID 1), both initramfses' mount pair, the
 // deployment initramfs' switch_root/losetup/mknod trio, and a /bin farm.

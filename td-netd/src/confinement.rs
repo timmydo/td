@@ -1,4 +1,4 @@
-//! The source-level contract UNSAFE.md §2 states and the compiler cannot:
+//! The source-level contract UNSAFE.md, td-netd states and the compiler cannot:
 //! one raw entry point in `sys.rs`, these nine call sites with their pinned
 //! numbers and arguments, and the interface-config ioctl requests.
 
@@ -122,7 +122,7 @@ fn the_unsafe_lint_is_named_exactly_twice() {
 
 const CALL: &str = concat!("sys", "call6");
 
-/// The x86_64 numbers UNSAFE.md §2 records. The number is pinned, not just
+/// The x86_64 numbers UNSAFE.md, td-netd records. The number is pinned, not just
 /// the name: a renumbered constant changes the kernel call while every
 /// name-based assertion still passes.
 const AMENDED: &[(&str, &str)] = &[

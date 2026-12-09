@@ -110,10 +110,10 @@ fn fetch_socket_location() -> String {
 
 /// td-news holds no TLS, no trust store and no resolver: the network is
 /// `td-fetchd`'s and this program holds a unix socket (td's
-/// APPLICATIONS.md §W.8). Off a td session there is no such service, and
+/// applications/updates.md#td-mail-and-td-news). Off a td session there is no such service, and
 /// that is a missing component rather than a network failure, so it is
 /// named as one — what is absent, where it belongs, and what to do about
-/// it on a host (§X).
+/// it on a host (applications/host-mode.md).
 fn no_fetch_service() -> String {
     format!(
         "no td-fetch socket at {}: td-news fetches through td's fetch service; \
@@ -131,7 +131,7 @@ pub fn fetch_feed(url: &str, feed_name: &str) -> Result<(String, Vec<Article>), 
     }
     // Inside a td jail that carries `sockets=fetch`: the fetch service
     // holds the network, this program holds a socket (td's
-    // APPLICATIONS.md §W.8). The service names its refusals, and a
+    // applications/updates.md#td-mail-and-td-news). The service names its refusals, and a
     // status is an answer to be shown, not a transport error.
     let response =
         td_fetch_client::get(url, &[], None, None).map_err(|e| format!("fetch {}: {}", url, e))?;

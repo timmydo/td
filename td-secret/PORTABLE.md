@@ -1394,7 +1394,7 @@ without asking about unsaved changes.
   lock, not the swap policy, keeps the key out of it, and an unlocked
   notebook that misses it is the gap the unwatched host warning names.
 - **Descriptors.** The watcher is td-secret's second descriptor receiver
-  (`UNSAFE.md` §15). It calls the shared receive, adoption and disposal
+  (`unsafe/td-secret.md`). It calls the shared receive, adoption and disposal
   functions once each. An owning guard closes every descriptor a frame
   carries; only the one an `Inhibit` reply names, as its one `h`
   argument, is taken. A test pins `client.rs` and this file as the

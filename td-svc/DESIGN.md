@@ -347,14 +347,15 @@ The terminal, Firefox, mail, news and web with the workspace switches around
 them, and the oracles' install and request-path evidence name
 `/run/td-applications-on-demand` instead, which the init creates on every
 boot without the autotest token and on every live one, so they run at boot
-only on an oracle's (APPLICATIONS.md §W.9). An ordinary desktop opens no
-terminal; the launcher starts terminals on request. Skipping the terminal
-satisfies its boot-health dependency without a client readiness probe, but
-only after its strict compositor dependency succeeds; seat-access evidence
-also strictly requires the compositor.
-Exiting 0 from a gated `exec=` would not do: a `restart=always` daemon that
-exits is restarted into the capped hold, and its strict dependents are
-skipped. Per **I5** a `tty=` unit may not declare it.
+only on an oracle's (`applications/updates.md#flathub-applications`). An
+ordinary desktop opens no terminal; the launcher starts terminals on
+request. Skipping the terminal satisfies its boot-health dependency
+without a client readiness probe, but only after its strict compositor
+dependency succeeds; seat-access evidence also strictly requires the
+compositor. Exiting 0 from a gated `exec=` would not do: a
+`restart=always` daemon that exits is restarted into the capped hold,
+and its strict dependents are skipped. Per **I5** a `tty=` unit may not
+declare it.
 
 `pair-exec` names a second literal argv, parsed exactly as `exec`. It requires
 `type=daemon`, `cgroup=service`, no `tty`, and a nonempty `ready` probe that
@@ -455,14 +456,15 @@ launcher, with `cgroup=session` because the leader moves into its
 application's session leaf (`td-app-UID/session`). Like Firefox's,
 the mail, news and web units run at boot only on an oracle's (§3's
 `unless-exists=`); an ordinary session starts every application from its
-launcher card (APPLICATIONS.md §W.7). No unit prepares an application's grants: its root launch
-publishes them (td-authd/DESIGN.md, "Application filesystem grants").
-Mail, news and web require `mail-fetch`, `news-fetch` and `web-fetch`,
-respectively, each td-fetchd running as that application's account on
-every boot after firstboot (td-web/DESIGN.md §3),
-since a skipped unit would satisfy `requires=` with no socket. Shutdown
-releases every grant view after services stop and before releasing the
-portal view and `/var`.
+launcher card
+(`applications/updates.md#relaunching-a-shipped-application`). No unit
+prepares an application's grants: its root launch publishes them
+(td-authd/DESIGN.md, "Application filesystem grants"). Mail, news and
+web require `mail-fetch`, `news-fetch` and `web-fetch`, respectively,
+each td-fetchd running as that application's account on every boot after
+firstboot (td-web/DESIGN.md §3), since a skipped unit would satisfy
+`requires=` with no socket. Shutdown releases every grant view after
+services stop and before releasing the portal view and `/var`.
 
 Application audio uses both edges deliberately. `audio requires=seat`
 because its private identity and runtime directory do not exist before seat
@@ -1648,7 +1650,7 @@ a press whose shutdown was refused, and for a press `attention=UNIT` ignored
 (§9); a press that lands begins a teardown and wants no new sentinel. It is
 scheduled on `backoff::delay` rather than run inline, and keyed to the
 sentinel's pid — §9 records the two loops those two choices close. td-svc
-is consequently the fifth target-side unsafe exception UNSAFE.md lists,
+is consequently a target-side unsafe exception UNSAFE.md lists,
 for exactly one syscall.
 
 Landing 6 is the supervisor-restart eviction contract §11
@@ -1666,12 +1668,12 @@ failure modes, and what bounds each, come first.
 jobs: PID 1 reports it and returns, the kernel panics, and `panic=-1`
 reboots, spending a pending deployment's boot attempt. It offers no
 console shell, which would be root's with no login
-([`APPLICATIONS.md`](../APPLICATIONS.md) §L.1, L7). td-svc handed an
-unreadable or missing table has no such exit: it prints the load error,
-comes up with zero services, and — having no exit path — idles forever
-while PID 1 never respawns it. One line, then
-silence indistinguishable from a healthy boot, and no reboot for the
-rollback to count.
+(`applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch`).
+td-svc handed an unreadable or missing table has no such exit: it prints
+the load error, comes up with zero services, and — having no exit path —
+idles forever while PID 1 never respawns it. One line, then silence
+indistinguishable from a healthy boot, and no reboot for the rollback to
+count.
 
 The build-time guards cover the *generated* table (`td-svc check` runs over
 it during the image build, and the recipe derives the inittab's `-f`, the
@@ -1748,13 +1750,14 @@ td-admin-build, compositor, broker, portal, audio, installer or notebook
 accounts. Its principal table still
 reserves the primary session's identities, which the account preflight
 requires; no account holds them. It has no notebook row: the preflight
-requires an active notebook's account (APPLICATIONS.md, the personal
-notebook), and the server ships none. Its table is the desktop's units
+requires an active notebook's account
+(`applications/privilege-separation.md`, the personal notebook), and
+the server ships none. Its table is the desktop's units
 restricted to what a headless machine needs: hostname, td-firstboot,
 rootcheck, the profiler and its evidence, netup, network, sshd and
 bootsuccess, plus the server's own metadata, cloud-metadata and
 healthwatch. The desktop's `zram` oneshot, which turns on compressed swap
-in RAM (UNSAFE.md §3, `swapon(2)`), is not among them: a server has no
+in RAM (`unsafe/td-init.md`, `swapon(2)`), is not among them: a server has no
 swap. It shares the kernel, which has zram built in, and `/bin/zram-swap`,
 which nothing there runs, so its `zram0` stays an uninitialized device.
 Each shared unit is the desktop's stanza key for key, which a recipe test
@@ -1828,7 +1831,7 @@ The keys go in the root-owned, mode-0644
 file, in both its forms, and its render refuses a file the account
 could have written (td-login/TOKEN-LOGIN.md, "SSH"). The account has
 no password and no console login, and administration stays what
-APPLICATIONS.md §L.1 describes.
+`applications/privilege-separation.md#elevation` describes.
 
 td-recipe-eval's persistent-volume layout writes the pair, and
 td-boot's live seed stages it from a server medium's provision
@@ -1975,9 +1978,9 @@ hostname=NAME keys=N`. Whoever can attach a disk can admit a key: on
 a cloud that is the instance's owner, and on hardware it is physical
 access, which can already boot a medium of its own, since the image's
 Secure Boot is off, and read a server's unencrypted volume
-(td-login/THREAT-MODEL.md §1). A live medium's provisioned keys are as
-trusted as whoever can write the medium, and a seed attached to a live
-boot adds keys for the same reason.
+(`td-login/threat-model/assets-and-adversaries.md`). A live medium's
+provisioned keys are as trusted as whoever can write the medium, and a
+seed attached to a live boot adds keys for the same reason.
 
 `native-boot-server` attaches a read-only NoCloud seed disk to a fresh
 copy of the published server disk. Its `meta-data` names the host `td-seeded`, and its
@@ -2075,7 +2078,7 @@ for the instance's life, and on Azure, whoever set the SSH keys the
 VM was created with, which Azure's access control governs. A machine that is not
 that cloud but whose firmware claims to be, and whose network answers
 at 169.254.169.254, is one whose hypervisor or physical holder chose
-that (td-login/THREAT-MODEL.md §1).
+that (`td-login/threat-model/assets-and-adversaries.md`).
 
 The Azure and EC2 boots in `native-boot-server` share a provisioned disk
 and a host identity. Each boot detects its provider through SMBIOS and
@@ -2237,18 +2240,19 @@ but its own process, and reads no table. It sets its own `oom_score_adj`
 to -1000 so the kernel's killer does not take it first.
 
 The kernel's OOM killer acts only when an allocation cannot be met. With
-compressed swap on (`zram`, UNSAFE.md §3) that comes long after the desktop
-stopped answering, because pages leave for zram and return at once while
-every task waits. So the watcher reads `/proc/meminfo` and
+compressed swap on (`zram`, `unsafe/td-init.md`) that comes long after
+the desktop stopped answering, because pages leave for zram and return
+at once while every task waits. So the watcher reads `/proc/meminfo` and
 `/proc/pressure/memory` once a second and acts on either of two signs:
 
 - **Pressure:** `full avg10`, a moving average over about ten seconds of
   the time every non-idle task was stalled on memory at once, at or above
   50% for 20 seconds by the clock while `MemAvailable` is under 20% of
   `MemTotal`. The system-wide figure also counts an application stalled
-  at its own `memory.high` (APPLICATIONS.md §P), which is that throttle
-  working, not the machine thrashing; on a machine with memory to spare
-  it never triggers. One reading that is not both starts the clock again.
+  at its own `memory.high` (`applications/resource-caps.md`), which is
+  that throttle working, not the machine thrashing; on a machine with
+  memory to spare it never triggers. One reading that is not both starts
+  the clock again.
 - **Floor:** `MemAvailable` under 5% of `MemTotal` and `SwapFree` under 5%
   of `SwapTotal` (or no swap at all), earlyoom's rule, for a spike that
   pressure has not yet caught. It acts at once.
@@ -2311,7 +2315,7 @@ may kill again if it is again the largest.
 
 Known limits: the watcher is not locked in memory and allocates on its
 kill path, so under the hardest thrash its own reads can stall; `mlockall`
-would be a new syscall (UNSAFE.md §5). Tmpfs charged to an instance leaf
+would be a new syscall (`unsafe/td-svc.md`). Tmpfs charged to an instance leaf
 counts toward it, though a file another cgroup holds open outlives its
 kill; a session process counts only the shared memory it maps, so tmpfs
 a session filled and unmapped is counted by no candidate.

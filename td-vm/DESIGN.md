@@ -93,7 +93,7 @@ write lock covering the whole disk through the operation. The latter
 conflicts with QEMU's permission-byte locks. A template reader announces consistent-read permission, denies write
 and resize permissions and checks for conflicts using QEMU's permission
 bytes. Multiple read-only guests can share the base. The host-only disk library's
-fixed fcntl call and ABI are recorded in `UNSAFE.md` H3.
+fixed fcntl call and ABI are recorded in `unsafe/td-vm.md`.
 Imports prepare under individual staging leases outside the short catalog
 publication lock. Those leases are removed with their transient staging;
 reusable instance/template lock inodes remain stable. Referenced templates cannot be removed. Read-only CLI
@@ -277,7 +277,7 @@ for the initial stock-desktop lifecycle increment. The image producer owns:
 - td-compositor, td-term, matching terminfo, and an ordinary development-user
   session. The provisioner creates state through its fixed service operation;
   root has no login, SSH included, so no step can need one
-  (APPLICATIONS.md §L.1, L7).
+  (`applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch`).
 - td-agent, the image's own coding agent, with its working directories,
   configuration and credentials reachable through its launch path. No
   foreign agent payload ships. Host CLI executables and host plugin
@@ -476,26 +476,27 @@ ordinary non-secret data in its volatile `/run/td-compositor/1000/vm-feed`.
 `TD_FEED_BASE` is unset. An explicit environment value wins. This avoids
 changing login environments or requiring a new terminal after configuration.
 The explicit Cargo archive consumer described below uses the same endpoint,
-and so does `td-app` (APPLICATIONS.md §W.9): it asks the feed first for each
-declared Flathub ref and asks Flathub only when the feed lacks one. Fill it
-with `td-feed export flathub` on the host, which resolves the declared refs
-against Flathub, verifies their signatures, fetches each graph into the
-account's `~/.td/flathub-export` cache, and publishes the graphs, their
-detached metadata and last the refs into td-feed's store. It later removes
-only graphs it created there, once no ref file names them; a graph already
-in the store when it first reached it is left. The guest
-verifies all of it again, but takes the feed's word for which signed commit
-is current, so the feed decides freshness, not integrity. Only `td-app
-update` reads the endpoint; a present file that is not canonical fails the
-update rather than sending it to Flathub. A guest no bridge serves, such
-as a QEMU oracle, can be given the same endpoint on its kernel command line
-as `td.feed=http://10.0.2.2:PORT`: on a boot that also carries the autotest
-token, the deployment init writes it to a root-owned `/run/td-feed`, which
-td-app reads when the bridge's file is absent; a second `td.feed=` refuses
-the boot. The autotest condition keeps it an oracle channel: on a physical
-machine `10.0.2.2` is an ordinary address, and whoever edits the firmware's
-load options would otherwise choose its feed. Host producer warm commands
-adopt neither endpoint.
+and so does `td-app` (`applications/updates.md#flathub-applications`):
+it asks the feed first for each declared Flathub ref and asks Flathub
+only when the feed lacks one. Fill it with `td-feed export flathub` on
+the host, which resolves the declared refs against Flathub, verifies
+their signatures, fetches each graph into the account's
+`~/.td/flathub-export` cache, and publishes the graphs, their detached
+metadata and last the refs into td-feed's store. It later removes only
+graphs it created there, once no ref file names them; a graph already in
+the store when it first reached it is left. The guest verifies all of it
+again, but takes the feed's word for which signed commit is current, so
+the feed decides freshness, not integrity. Only `td-app update` reads
+the endpoint; a present file that is not canonical fails the update
+rather than sending it to Flathub. A guest no bridge serves, such as a
+QEMU oracle, can be given the same endpoint on its kernel command line
+as `td.feed=http://10.0.2.2:PORT`: on a boot that also carries the
+autotest token, the deployment init writes it to a root-owned
+`/run/td-feed`, which td-app reads when the bridge's file is absent; a
+second `td.feed=` refuses the boot. The autotest condition keeps it an
+oracle channel: on a physical machine `10.0.2.2` is an ordinary address,
+and whoever edits the firmware's load options would otherwise choose its
+feed. Host producer warm commands adopt neither endpoint.
 
 The source archive consumer is `TD_FEED_BASE=http://HOST:PORT td-feed consume
 sources`. It resolves the checkout's recipe source pins, reads verified host
@@ -603,7 +604,7 @@ writes a separate flat archive cache. Existing host caches need that
 ordinary warm operation before export if they contain only the retired flat
 layout. Distinct from that retired per-worktree layout, the `warm crate`,
 `crate-local` and `crate-lock` jobs take and give verified archives through
-the host-wide `~/.td/crates` download cache (DEVELOPMENT.md), which only
+the host-wide `~/.td/crates` download cache (BUILD-CACHE.md), which only
 saves the download: each archive it yields is checked against the lock, and
 export reads only the canonical `RECIPE/vendor` set.
 A published cache remains successful if old-backup cleanup fails: the command
@@ -936,10 +937,11 @@ The server runs in the foreground under the host's existing service manager;
 it does not elevate credentials or install itself. The client verifies the
 server's exact UID before sending data. The server verifies the operator's
 exact UID before reading data. Both use Linux `SO_PEERCRED`, through the
-single fixed syscall documented in `UNSAFE.md` H1. Authority belongs to the
-configured account, including any process it delegates a connected socket
-to; this is not process identity or isolation from a compromised operator.
-The shared host group does not authenticate requests.
+single fixed syscall documented in `unsafe/td-vm-registrar.md`.
+Authority belongs to the configured account, including any process it
+delegates a connected socket to; this is not process identity or
+isolation from a compromised operator. The shared host group does not
+authenticate requests.
 
 The server creates only the final socket directory, mode 0711, beneath
 trusted root/account-owned ancestors; an existing directory must have that

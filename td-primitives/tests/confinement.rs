@@ -1,4 +1,4 @@
-//! UNSAFE.md §26 in terms the compiler cannot express. A `#[target_feature]`
+//! UNSAFE.md, td-primitives in terms the compiler cannot express. A `#[target_feature]`
 //! function on a CPU without the feature is undefined behaviour, and nothing but
 //! this test ties a call to a check for its features. `accel.rs` and `lib.rs` are
 //! short and fully known, so the test holds all of each: no count of tokens can see
@@ -12,7 +12,7 @@
 use std::path::Path;
 use td_source_scan::{self as scan, source, squeeze, squeezed, unsafe_allows, unsafe_blocks};
 
-/// `accel.rs` without its comments. To change it is to amend UNSAFE.md §26.
+/// `accel.rs` without its comments. To change it is to amend UNSAFE.md, td-primitives.
 const ACCEL: &str = r#"
 use crate::{aes_ni, chacha_avx2, sha_ni};
 
