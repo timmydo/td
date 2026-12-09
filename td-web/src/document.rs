@@ -25,7 +25,7 @@ use td_charset::Encoding;
 use td_page::charset::{self, Rules};
 #[cfg(test)]
 use td_ui::picture::{MAX_PICTURE_AXIS, MAX_PICTURE_PIXELS};
-use td_ui::prose::{Faces, Metrics};
+use td_ui::prose::Faces;
 use td_ui::raster::Scale;
 use td_url::Url;
 
@@ -128,7 +128,7 @@ enum Kind {
 /// page's scale and face, its caches charged to the page.
 fn measure_for(faces: Option<&Faces>, want: Want, memory: &Budget) -> Measure {
     let scale = Scale::new(want.scale).unwrap_or_default();
-    Measure::new(Metrics::new_in(faces, scale, memory), want.body)
+    Measure::from_data(faces.map(Faces::data), scale, want.body, memory)
 }
 
 impl Document {

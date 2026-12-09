@@ -18,7 +18,7 @@ A page made, laid out and painted, and the places over it:
   intrinsic size and how it is painted (td-web/DESIGN.md §10, "Form
   controls");
 - `pipeline`, `page`, `fonts`: parsed, cascaded and laid out by
-  td-layout over td-ui's faces, stepping down the cuts' ladder on a
+  td-layout over td-ui's validated font data, stepping down the cuts' ladder on a
   refusal, and laid out again for a new viewport, scale, face or styles;
 - `inline`, `memory`: the pictures a layout lays, each at the density
   its `Set` gives it (`Shown::at`: a `srcset` candidate's in the

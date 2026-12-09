@@ -1,13 +1,13 @@
 //! A computed style's font as td-ui draws it (td-web/DESIGN.md §10, "Faces"),
 //! and td-layout's metrics over td-ui's prose `Metrics`: the render
 //! thread lays a page out with one, the window thread replays advances
-//! with its own over the same faces at the same scale, so the two agree.
+//! with its own over the same validated font data at the same scale.
 
 use td_css::values::{ComputedValue, Family, Property};
 use td_css::ComputedStyle;
 use td_layout::inline::{FontLine, FontMetrics, UNIT};
 use td_ui::atlas::Style;
-use td_ui::prose::{Metrics, Reach, Size};
+use td_ui::prose::{FontData, Metrics, Reach, Size};
 use td_ui::raster::{GlyphStyle, Scale, TextFamily};
 
 /// Distinct styles a measure remembers the font of: a style is the
@@ -118,6 +118,16 @@ pub struct Measure {
 }
 
 impl Measure {
+    /// Measure shared font data with cache storage charged to `budget`.
+    pub fn from_data(
+        data: Option<&FontData>,
+        scale: Scale,
+        body: TextFamily,
+        budget: &td_alloc::Budget,
+    ) -> Self {
+        Self::new(Metrics::from_data_in(data, scale, budget), body)
+    }
+
     pub fn new(metrics: Metrics, body: TextFamily) -> Self {
         Self {
             metrics,

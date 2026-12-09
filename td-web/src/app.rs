@@ -609,8 +609,12 @@ fn measure_of<'m>(
         .is_some_and(|m| m.scale().value() == usize::from(want.scale) && m.body() == want.body);
     if !fits {
         let scale = Scale::new(want.scale).unwrap_or_default();
-        let metrics = Metrics::new_in(renderer.faces(), scale, renderer.budget());
-        *slot = Some(Measure::new(metrics, want.body));
+        *slot = Some(Measure::from_data(
+            renderer.faces().map(Faces::data),
+            scale,
+            want.body,
+            renderer.budget(),
+        ));
     }
     let measure = slot.as_mut()?;
     Some((laid, measure))
