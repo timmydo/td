@@ -26,6 +26,7 @@ mod bus_client;
 mod cookies;
 mod document;
 mod fetch;
+mod files;
 mod forms;
 mod links;
 #[cfg(test)]
@@ -63,6 +64,7 @@ mod message;
     reason = "the shared broker codec is broader than one client"
 )]
 mod name;
+mod pick;
 mod picture;
 mod pictures;
 // The portal intake an application's intake runs over (`links.rs`).

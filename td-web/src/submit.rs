@@ -38,19 +38,27 @@ const MULTIPART: &str = "multipart/form-data; boundary=";
 /// The longest content type a body is sent as: a multipart one.
 const MAX_MEDIA: usize = MULTIPART.len() + BOUNDARY;
 
-/// A form's POST body, at most `MAX_FORM_BODY` bytes, and the content
-/// type it is sent as. Its bytes, a password's perhaps, are zeroed when
-/// it is dropped, best effort.
+/// A form's POST body, at most `MAX_FORM_BODY` bytes and the bytes of
+/// the files it carries, and the content type it is sent as. Its bytes,
+/// a password's or a chosen file's perhaps, are zeroed when it is
+/// dropped, best effort.
 #[derive(PartialEq, Eq)]
 pub struct Body {
     bytes: BudgetVec<u8>,
     media: [u8; MAX_MEDIA],
     media_len: usize,
+    files: bool,
 }
 
 impl Body {
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// Whether it carries chosen files' bytes, which history does not
+    /// keep (DESIGN.md, "Form controls").
+    pub fn holds_files(&self) -> bool {
+        self.files
     }
 
     /// Its `content-type`.
@@ -130,14 +138,16 @@ fn attribute<'a>(tree: &'a Tree, node: NodeId, name: &str) -> Option<&'a str> {
 /// document's URL, and `base`, its base: the submitter's `formmethod`,
 /// `formaction` and `formenctype` before the form's `method`, `action`
 /// and `enctype`, an empty or absent action the document's URL. A GET's
-/// entries are urlencoded whatever the encoding.
+/// entries are urlencoded whatever the encoding. `files` is the bytes of
+/// the files `state` holds, room a multipart body makes beside
+/// `MAX_FORM_BODY`.
 pub fn submission(
     tree: &Tree,
     form: NodeId,
     submitter: Option<NodeId>,
     state: &dyn State,
     (page, base): (&Url, &Url),
-    budget: &Budget,
+    (budget, files): (&Budget, usize),
 ) -> Result<Submission, Refusal> {
     let from = |name: &str, form_name: &str| {
         submitter
@@ -169,7 +179,7 @@ pub fn submission(
             submitter,
             state,
         };
-        let (body, sent) = body(&written, enctype, budget)?;
+        let (body, sent) = body(&written, enctype, budget, files)?;
         let body = BudgetShared::new(budget, body).map_err(|_| Refusal::Memory)?;
         let url = match resolved {
             Some(url) => url,
@@ -232,10 +242,22 @@ impl Drop for Out {
     }
 }
 
-/// Form `form`'s POST body in `enctype`, with its entries' facts.
-fn body(form: &Form<'_>, enctype: Enctype, budget: &Budget) -> Result<(Body, Entries), Refusal> {
+/// Form `form`'s POST body in `enctype`, with its entries' facts: room
+/// for `MAX_FORM_BODY` and, in a multipart body, `files` more, the bytes
+/// of the files its state holds.
+fn body(
+    form: &Form<'_>,
+    enctype: Enctype,
+    budget: &Budget,
+    files: usize,
+) -> Result<(Body, Entries), Refusal> {
+    let files = if enctype == Enctype::Multipart {
+        files
+    } else {
+        0
+    };
     let mut out = Out {
-        bytes: td_alloc::BudgetVec::with_capacity(budget, MAX_FORM_BODY)
+        bytes: td_alloc::BudgetVec::with_capacity(budget, MAX_FORM_BODY.saturating_add(files))
             .map_err(|_| Refusal::Memory)?,
     };
     let mut media = [0u8; MAX_MEDIA];
@@ -263,17 +285,37 @@ fn body(form: &Form<'_>, enctype: Enctype, budget: &Budget) -> Result<(Body, Ent
             entries
         }
     };
-    // Kept at its length, the room let go: history holds it.
-    let mut kept =
-        td_alloc::BudgetVec::with_capacity(budget, out.bytes.len()).map_err(|_| Refusal::Memory)?;
-    kept.try_extend_from_slice(&out.bytes)
-        .map_err(|_| Refusal::Memory)?;
+    // Whether a file's bytes are among the parts: a page's files may be
+    // another form's.
+    let mut holds = false;
+    if files > 0 {
+        let _ = form.entries(&mut |_, value| {
+            if let Value::File(Some(file)) = value {
+                holds |= !file.bytes.is_empty();
+            }
+            Ok::<(), core::convert::Infallible>(())
+        });
+    }
+    // A body holding files' bytes is sent from where it was written and
+    // never kept, so never copied; another is kept at its length, the room
+    // let go: history holds it.
+    let bytes = if holds {
+        let empty = td_alloc::BudgetVec::new(budget).map_err(|_| Refusal::Memory)?;
+        core::mem::replace(&mut out.bytes, empty)
+    } else {
+        let mut kept = td_alloc::BudgetVec::with_capacity(budget, out.bytes.len())
+            .map_err(|_| Refusal::Memory)?;
+        kept.try_extend_from_slice(&out.bytes)
+            .map_err(|_| Refusal::Memory)?;
+        kept
+    };
     drop(out);
     Ok((
         Body {
-            bytes: kept,
+            bytes,
             media,
             media_len,
+            files: holds,
         },
         entries,
     ))
@@ -303,14 +345,19 @@ fn write_get(
 }
 
 /// A value's scalars as a name-value pair's (HTML's "convert to a list
-/// of name-value pairs"): a file its name, which no file's is none.
+/// of name-value pairs"): a file its name, its line breaks as CR LF; no
+/// file's none.
 fn pair_value(
     value: Value<'_>,
     scalars: &mut dyn FnMut(&mut dyn Iterator<Item = char>) -> Result<(), BudgetError>,
 ) -> Result<(), BudgetError> {
     match value {
         Value::Text(text) => scalars(text),
-        Value::File => scalars(&mut "".chars()),
+        Value::File(file) => {
+            let mut name = file.map_or("", |f| f.name).chars();
+            let mut name = controls::crlf(&mut name);
+            scalars(&mut name)
+        }
     }
 }
 
@@ -380,10 +427,29 @@ fn escaped(out: &mut Out, scalars: &mut dyn Iterator<Item = char>) -> Result<(),
     Ok(())
 }
 
+/// A file's type as a part sends it: a type and a subtype of HTTP token
+/// characters and nothing after (so no parameter, and no line break to
+/// smuggle a header through), else `application/octet-stream`, as a file
+/// of no type is sent. td-web names a file's type by its extension
+/// (`files.rs`), always such a type.
+fn part_type(media: &str) -> &str {
+    let token = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    };
+    match media.split_once('/') {
+        Some((kind, sub)) if token(kind) && token(sub) => media,
+        _ => "application/octet-stream",
+    }
+}
+
 /// The form's entries as `multipart/form-data` parts between `boundary`'s
 /// delimiters, with the delimiters written: each part a
-/// `Content-Disposition` naming its entry, escaped, then its value's
-/// bytes; a file input's no file a part of an empty file name, typed
+/// `Content-Disposition` naming its entry, escaped, a file's its file
+/// name and `Content-Type` too, then its value's bytes; a file input of
+/// no file a part of an empty file name, typed
 /// `application/octet-stream`, and no bytes.
 fn write_multipart(
     out: &mut Out,
@@ -403,8 +469,13 @@ fn write_multipart(
                 out.put(b"\r\n\r\n")?;
                 utf8(out, text)?;
             }
-            Value::File => {
-                out.put(b"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n")?;
+            Value::File(file) => {
+                out.put(b"; filename=\"")?;
+                escaped(out, &mut file.map_or("", |f| f.name).chars())?;
+                out.put(b"\"\r\nContent-Type: ")?;
+                out.put(part_type(file.map_or("", |f| f.media)).as_bytes())?;
+                out.put(b"\r\n\r\n")?;
+                out.put(file.map_or(&[], |f| f.bytes))?;
             }
         }
         out.put(b"\r\n")
@@ -423,8 +494,8 @@ fn fnv(hash: u64, bytes: &[u8]) -> u64 {
 }
 const FNV_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 
-/// A hash of the form's entries, every name and value, for its
-/// boundary.
+/// A hash of the form's entries, every name and value and each file's
+/// name, type and bytes, for its boundary.
 fn entries_hash(form: &Form<'_>) -> u64 {
     let mut hash = FNV_BASIS;
     let scalars = |hash: &mut u64, scalars: &mut dyn Iterator<Item = char>| {
@@ -438,7 +509,14 @@ fn entries_hash(form: &Form<'_>) -> u64 {
         hash = fnv(hash, &[0xff]);
         match value {
             Value::Text(text) => scalars(&mut hash, text),
-            Value::File => hash = fnv(hash, &[0xfe]),
+            Value::File(file) => {
+                hash = fnv(hash, &[0xfe]);
+                if let Some(file) = file {
+                    for piece in [file.name.as_bytes(), file.media.as_bytes(), file.bytes] {
+                        hash = fnv(fnv(hash, piece), &[0xfe]);
+                    }
+                }
+            }
         }
         hash = fnv(hash, &[0xff]);
         Ok::<(), core::convert::Infallible>(())
@@ -530,7 +608,7 @@ pub fn local(url: &Url) -> bool {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 mod tests {
     use super::*;
-    use td_page::controls::Unchanged;
+    use td_page::controls::{ChosenFile, Unchanged};
 
     fn tree(html: &str, budget: &Budget) -> Tree {
         Tree::parse(html, td_page::tree::Source::Markup, budget).unwrap()
@@ -684,19 +762,120 @@ mod tests {
     }
 
     fn sent(html: &str, submitter: Option<&str>) -> Result<Submission, Refusal> {
-        let budget = Budget::new(1 << 22).unwrap();
+        sent_with(html, submitter, &[])
+    }
+
+    /// Files a caller holds for the file input whose id is `up`.
+    #[derive(Debug)]
+    struct Held<'a> {
+        node: NodeId,
+        files: &'a [ChosenFile<'a>],
+    }
+    impl State for Held<'_> {
+        fn file(&self, node: NodeId, index: usize) -> Option<ChosenFile<'_>> {
+            self.files.get(index).copied().filter(|_| node == self.node)
+        }
+    }
+
+    /// Form `f` of `html` submitted by `submitter`, the input `up`
+    /// holding `files`, their bytes the room a multipart body is given.
+    fn sent_with(
+        html: &str,
+        submitter: Option<&str>,
+        files: &[ChosenFile<'_>],
+    ) -> Result<Submission, Refusal> {
+        let budget = Budget::new(1 << 23).unwrap();
         let tree = tree(html, &budget);
         let page = Url::parse("https://example.org/dir/page?old=1").unwrap();
         let base = Url::parse("https://example.org/base/").unwrap();
         let submitter = submitter.map(|id| by_id(&tree, id));
+        let node = tree
+            .document()
+            .nodes()
+            .find(|(_, n)| n.element().and_then(|e| e.attribute("id")) == Some("up"))
+            .map_or(tree.document().root(), |(node, _)| node);
+        let held = files.iter().map(|f| f.bytes.len()).sum();
         submission(
             &tree,
             by_id(&tree, "f"),
             submitter,
-            &Unchanged,
+            &Held { node, files },
             (&page, &base),
-            &budget,
+            (&budget, held),
         )
+    }
+
+    const REPORT: ChosenFile<'static> = ChosenFile {
+        name: "r\"e\nport.txt",
+        media: "text/plain",
+        bytes: b"one\r\ntwo",
+    };
+    const RAW: ChosenFile<'static> = ChosenFile {
+        name: "raw\r.bin",
+        media: "text/plain\r\nx-injected: 1",
+        bytes: &[0, 0xff, b'\n'],
+    };
+
+    /// A file input's files in each encoding: in multipart each its part,
+    /// its name's LF, CR and `"` escaped, its type when a clean type and
+    /// subtype else `application/octet-stream`, its bytes as chosen; the
+    /// body marked as holding files, past `MAX_FORM_BODY` by its files'
+    /// room alone; in text/plain, urlencoded and a GET each file its name,
+    /// its line breaks CR LF; and a file's bytes change the boundary.
+    #[test]
+    fn a_file_inputs_files_go_in_each_encoding() {
+        let form = |enctype: &str| {
+            format!(
+                "<form id=f method=post enctype='{enctype}'>\
+                 <input type=file name=up id=up multiple><input name=t value=v></form>"
+            )
+        };
+        let post =
+            |html: &str, files: &[ChosenFile<'_>]| match sent_with(html, None, files).unwrap() {
+                Submission::Post(_, body, _) => {
+                    let media = body.content_type().to_string();
+                    let boundary = media
+                        .strip_prefix(MULTIPART)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| "\u{0}".into());
+                    (
+                        String::from_utf8_lossy(body.bytes()).replace(&boundary, "B"),
+                        body.holds_files(),
+                        media,
+                    )
+                }
+                other => panic!("{other:?}"),
+            };
+        let (body, holds, _) = post(&form("multipart/form-data"), &[REPORT, RAW]);
+        assert_eq!(
+            body,
+            "--B\r\nContent-Disposition: form-data; name=\"up\"; filename=\"r%22e%0Aport.txt\"\r\n\
+             Content-Type: text/plain\r\n\r\none\r\ntwo\r\n\
+             --B\r\nContent-Disposition: form-data; name=\"up\"; filename=\"raw%0D.bin\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n\u{0}\u{fffd}\n\r\n\
+             --B\r\nContent-Disposition: form-data; name=\"t\"\r\n\r\nv\r\n--B--\r\n"
+        );
+        assert!(holds);
+        let (_, holds, _) = post(&form("multipart/form-data"), &[]);
+        assert!(!holds, "no file, no bytes held");
+        let (body, holds, _) = post(&form("text/plain"), &[REPORT, RAW]);
+        assert_eq!(body, "up=r\"e\r\nport.txt\r\nup=raw\r\n.bin\r\nt=v\r\n");
+        assert!(!holds, "names only");
+        let (body, _, _) = post(&form(""), &[REPORT]);
+        assert_eq!(body, "up=r%22e%0D%0Aport.txt&t=v");
+        // Past `MAX_FORM_BODY` by the files' bytes, and only multipart.
+        let big = vec![b'x'; MAX_FORM_BODY];
+        let file = ChosenFile {
+            bytes: &big,
+            ..REPORT
+        };
+        assert!(sent_with(&form("multipart/form-data"), None, &[file]).is_ok());
+        let media = |file| post(&form("multipart/form-data"), &[file]).2;
+        let other = ChosenFile {
+            bytes: b"one\r\nthree",
+            ..REPORT
+        };
+        assert_ne!(media(REPORT), media(other));
     }
 
     fn get(html: &str, submitter: Option<&str>) -> (String, Option<String>) {

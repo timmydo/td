@@ -41,6 +41,7 @@ use crate::cookies::{self, Context, Cookies};
 use crate::document::{self, Answer, Body, Document, Dropped, Lane, Made, Renderer};
 use crate::fetch;
 use crate::forms::Forms;
+use crate::pick::{self, Picked, Picker};
 use crate::pictures::{self, Pictures};
 use crate::save;
 use crate::subresource::{self, Slots};
@@ -112,28 +113,44 @@ struct Entry {
 
 /// A form's POST kept for its history entry: its body in its encoding,
 /// in the window's budget (history outlives the page that sent it), and
-/// how the POST that answered went, which sending it again keeps.
+/// how the POST that answered went, which sending it again keeps. A body
+/// that carried chosen files' bytes is not kept (`body` none): its answer
+/// is not sent again, its files to be chosen again.
 #[derive(Debug, PartialEq)]
 struct Posted {
-    body: BudgetShared<crate::submit::Body>,
+    body: Option<BudgetShared<crate::submit::Body>>,
     resent: fetch::Resent,
 }
 
 impl Posted {
     /// The same POST, its body shared, not copied; none past the budget.
     fn try_share(&self) -> Option<Self> {
+        let body = match &self.body {
+            Some(body) => Some(body.try_clone().ok()?),
+            None => None,
+        };
         Some(Self {
-            body: self.body.try_clone().ok()?,
+            body,
             resent: self.resent,
         })
     }
 
-    /// As a navigation sends it.
-    fn post(&self) -> fetch::Post<'_> {
-        fetch::Post {
-            body: self.body.bytes(),
-            media: self.body.content_type(),
+    /// As a navigation sends it: none for a body not kept.
+    fn post(&self) -> Option<fetch::Post<'_>> {
+        let body = self.body.as_ref()?;
+        Some(fetch::Post {
+            body: body.bytes(),
+            media: body.content_type(),
             public: self.resent.public,
+        })
+    }
+
+    /// The POST as its answer keeps it: a body that carried files' bytes
+    /// let go, zeroed as it drops.
+    fn kept(self) -> Self {
+        Self {
+            body: self.body.filter(|body| !body.holds_files()),
+            resent: self.resent,
         }
     }
 }
@@ -220,9 +237,41 @@ enum ControlAct {
     Enter,
 }
 
-/// What pressing a file input says: no chooser serves td-web
-/// (DESIGN.md, "Form controls").
-const NO_CHOOSER: &str = "no file chosen: td-portal's file chooser does not serve td-web";
+/// A file input whose files the person is choosing: the input, the
+/// chooser's answer to come, and the flag that tells the chooser its page
+/// was let go, set as this drops with the page.
+struct Picking {
+    node: NodeId,
+    answer: Receiver<Picked>,
+    gone: BudgetShared<AtomicBool>,
+}
+
+impl Drop for Picking {
+    fn drop(&mut self) {
+        self.gone.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A chooser thread alive, counted in the window's `choosers` until it
+/// ends.
+struct LiveChooser(BudgetShared<AtomicUsize>);
+
+impl Drop for LiveChooser {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// What a press says while a choice let go still ends.
+const STILL_ENDING: &str = "the last choice of files is still ending; try again shortly";
+
+/// What the status row says while the person chooses files.
+const CHOOSING: &str = "choosing files in td-portal's file chooser";
+
+/// What a reload or history step to the answer of a form that sent
+/// files says: their bytes were not kept.
+const FILES_NOT_KEPT: &str =
+    "the form is not sent again: its files are not kept; choose them again on its page";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Motion {
@@ -554,6 +603,9 @@ struct Current {
     /// What the page had blocked, its navigation's hops and its
     /// subresources; none for a page no navigation brought.
     tally: Option<Tally>,
+    /// A file input whose files the person is choosing, dropped with the
+    /// page.
+    picking: Option<Picking>,
 }
 
 impl Current {
@@ -566,6 +618,7 @@ impl Current {
                 ..View::default()
             },
             forms: Forms::default(),
+            picking: None,
             field: None,
             pending: None,
             posted: None,
@@ -821,6 +874,10 @@ pub struct App {
     /// The seam served on a control socket (`control`), when started
     /// with one.
     control: Option<Control<Payload>>,
+    /// The file chooser a file input asks (`pick.rs`).
+    picker: &'static dyn Picker,
+    /// Chooser threads alive, a choice let go among them until it ends.
+    choosers: BudgetShared<AtomicUsize>,
     /// Links the portal hands td-web (`links.rs`), when it takes them.
     links: Option<Receiver<String>>,
     /// A press the seam delivered and has not released: its moves are
@@ -865,7 +922,7 @@ fn arrive(
 ) -> Option<Arrival> {
     let fetcher = sheets.fetcher.as_ref();
     let gone = || stopped.load(Ordering::SeqCst);
-    let post = sheets.post.as_ref().map(Posted::post);
+    let post = sheets.post.as_ref().and_then(Posted::post);
     // Its hops are turned off by its first's site, so the key on the
     // notice of a redirect blocked lets the navigation through.
     let screen = Screen::navigation(&sheets.blocking, &sheets.tally, &url.destination.host);
@@ -1137,6 +1194,8 @@ impl App {
                 .unwrap_or_default()
         })?;
         let scratch = Scratch::new_empty();
+        let choosers =
+            BudgetShared::new(renderer.budget(), AtomicUsize::new(0)).map_err(|_| String::new())?;
         let viewers = BudgetShared::new(renderer.budget(), Viewers::default()).map_err(|_| {
             td_alloc::string_in(renderer.budget(), "no memory for the viewer count")
                 .unwrap_or_default()
@@ -1200,6 +1259,8 @@ impl App {
             scratch,
             control: None,
             links: None,
+            picker: &pick::NONE,
+            choosers,
             driven_press: false,
         })
     }
@@ -1598,9 +1659,13 @@ impl App {
         // how the POST that answered went; one a redirect made a GET's
         // does not.
         if let Some(resent) = self.current.doc.posted {
-            self.current.posted = posted.map(|posted| Posted {
-                body: posted.body,
-                resent,
+            // A body that carried files' bytes is let go here, sent once.
+            self.current.posted = posted.map(|posted| {
+                Posted {
+                    body: posted.body,
+                    resent,
+                }
+                .kept()
             });
         }
     }
@@ -1857,13 +1922,57 @@ impl App {
         }
     }
 
+    /// A history step to the answer of a form whose files were not kept:
+    /// the step is made, nothing fetched, and td-web's own page stands in
+    /// the answer's place saying its files are to be chosen again, its
+    /// entry still the answer's, so history past it stays reachable both
+    /// ways.
+    fn step_to_unsent(&mut self, motion: Motion) {
+        let entry = match motion {
+            Motion::Back => self.back.pop(),
+            Motion::Forward => self.forward.pop(),
+            Motion::New | Motion::Reload => None,
+        };
+        let Some(entry) = entry else {
+            return;
+        };
+        self.let_pending_go();
+        self.end_loading();
+        let here = match self.current.held.take() {
+            Some(held) => Some(held),
+            None => self.leaving(),
+        };
+        if let Some(here) = here {
+            match motion {
+                Motion::Back => push_bounded(&mut self.forward, here),
+                _ => push_bounded(&mut self.back, here),
+            }
+        }
+        let Entry {
+            url,
+            fragment,
+            posted,
+            encoding,
+            ..
+        } = entry;
+        let doc = self.renderer.error(Some(url), FILES_NOT_KEPT, self.want());
+        self.install(doc, fragment, None);
+        // The entry stays the answer's: its body's absence and its
+        // encoding, for the step that leaves it; its place is the notice
+        // page's, the answer's own not shown.
+        self.current.posted = posted;
+        self.current.encoding = encoding;
+        self.message = Some(Cow::Borrowed(FILES_NOT_KEPT));
+    }
+
     /// A history step: to a POST's answer, its form sent again only once
     /// the person says so.
     fn step(&mut self, motion: Motion) {
-        if self
-            .stepped(motion)
-            .is_some_and(|entry| entry.posted.is_some())
-        {
+        let posted = self.stepped(motion).and_then(|entry| entry.posted.as_ref());
+        if posted.is_some_and(|posted| posted.body.is_none()) {
+            return self.step_to_unsent(motion);
+        }
+        if posted.is_some() {
             return self.ask_resend(motion);
         }
         // A history step is the person's choice, as a typed address is.
@@ -1881,10 +1990,14 @@ impl App {
     fn reload(&mut self) {
         let same = Context::SameSite;
         let posted = match &self.current.held {
-            Some(held) => held.posted.is_some(),
-            None => self.current.posted.is_some(),
+            Some(held) => held.posted.as_ref(),
+            None => self.current.posted.as_ref(),
         };
-        if posted {
+        if posted.is_some_and(|posted| posted.body.is_none()) {
+            self.message = Some(Cow::Borrowed(FILES_NOT_KEPT));
+            return;
+        }
+        if posted.is_some() {
             return self.ask_resend(Motion::Reload);
         }
         if let Some(held) = self.current.held.take() {
@@ -2609,6 +2722,7 @@ impl App {
                 if !same {
                     self.let_go_pictures();
                     self.current.forms.clear();
+                    self.current.picking = None;
                     self.current.field = None;
                 }
                 if let (Some(pictures), Some(laid)) = (
@@ -2636,6 +2750,7 @@ impl App {
                 }
                 self.let_go_pictures();
                 self.current.forms.clear();
+                self.current.picking = None;
                 self.current.field = None;
             }
         }
@@ -2892,7 +3007,7 @@ impl App {
             if matches!(act, ControlAct::Step(_)) {
                 return false;
             }
-            self.message = Some(Cow::Borrowed(NO_CHOOSER));
+            self.choose_files(node);
             self.redraw = true;
             return true;
         }
@@ -2932,6 +3047,121 @@ impl App {
         }
         self.redraw = true;
         true
+    }
+
+    /// Asks the file chooser for file input `node`'s files, on a thread
+    /// of its own: one file, or several when it is `multiple`, its
+    /// `accept` not asked (the trusted dialog shows no page's words), the
+    /// files read into the page's budget within what the page's other
+    /// inputs leave of `MAX_FILES`. One
+    /// choice at a time; its answer is taken by `settle_pick`.
+    fn choose_files(&mut self, node: NodeId) {
+        if self.current.picking.is_some() {
+            self.message = Some(Cow::Borrowed("a file is being chosen already"));
+            return;
+        }
+        // A choice let go may leave its thread waiting on a stalled bus:
+        // no other starts until it ends, so the threads stay bounded.
+        if self.choosers.load(Ordering::SeqCst) > 0 {
+            self.message = Some(Cow::Borrowed(STILL_ENDING));
+            return;
+        }
+        let Some(page) = self.current.doc.page() else {
+            return;
+        };
+        let Some(element) = page.tree.document().node(node).and_then(|n| n.element()) else {
+            return;
+        };
+        let multiple = element.attribute("multiple").is_some();
+        let room = crate::files::MAX_FILES.saturating_sub(self.current.forms.files_beside(node));
+        let shared = |gone: BudgetShared<AtomicBool>| {
+            let told = gone.try_clone()?;
+            Ok::<_, td_alloc::BudgetError>((gone, told))
+        };
+        let flags = BudgetShared::new(&page.budget, AtomicBool::new(false)).and_then(shared);
+        let host = self
+            .current
+            .doc
+            .url
+            .as_ref()
+            .map_or("", |url| url.destination.host.as_str());
+        let (Ok(budget), Ok(site), Ok((gone, told))) = (
+            page.budget.try_clone(),
+            td_alloc::BudgetString::copy(&page.budget, host),
+            flags,
+        ) else {
+            self.message = Some(Cow::Borrowed(crate::files::Refusal::Memory.says()));
+            return;
+        };
+        let ask = pick::Ask {
+            multiple,
+            room,
+            site,
+        };
+        let Ok(live) = self.choosers.try_clone() else {
+            self.message = Some(Cow::Borrowed(crate::files::Refusal::Memory.says()));
+            return;
+        };
+        let (send, answer) = mpsc::channel();
+        let picker = self.picker;
+        self.choosers.fetch_add(1, Ordering::SeqCst);
+        // Counted until the thread ends, or its closure drops unspawned.
+        let live = LiveChooser(live);
+        let spawned = std::thread::Builder::new().spawn(move || {
+            let _live = live;
+            // A page let go drops what was chosen here, zeroed.
+            let _ = send.send(picker.pick(&ask, &budget, &told));
+        });
+        match spawned {
+            Ok(_) => {
+                self.current.picking = Some(Picking { node, answer, gone });
+                self.message = Some(Cow::Borrowed(CHOOSING));
+            }
+            Err(_) => {
+                self.message = Some(Cow::Borrowed(
+                    "no file chosen: the chooser's thread could not start",
+                ))
+            }
+        }
+    }
+
+    /// Takes the file chooser's answer, once it came: the files chosen
+    /// held for their input, in place of what it held; a choice
+    /// cancelled, refused or past the forms' room changes nothing.
+    fn settle_pick(&mut self) {
+        let Some(picking) = &self.current.picking else {
+            return;
+        };
+        let picked = match picking.answer.try_recv() {
+            Ok(picked) => picked,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Picked::Refused("no file chosen: the chooser ended without an answer")
+            }
+        };
+        let node = picking.node;
+        self.current.picking = None;
+        self.redraw = true;
+        if matches!(&self.message, Some(Cow::Borrowed(said)) if *said == CHOOSING) {
+            self.message = None;
+        }
+        match picked {
+            Picked::Chosen(files) if !files.is_empty() => {
+                let Some(page) = self.current.doc.page() else {
+                    return;
+                };
+                if self
+                    .current
+                    .forms
+                    .choose_files(&page.budget, node, files)
+                    .is_err()
+                {
+                    self.message = Some(Cow::Borrowed(crate::files::Refusal::Memory.says()));
+                }
+            }
+            Picked::Chosen(_) | Picked::Cancelled => {}
+            Picked::Refused(why) => self.message = Some(Cow::Borrowed(why)),
+        }
     }
 
     /// Keeps the editor on the focused text field: made as a field takes
@@ -3315,7 +3545,7 @@ impl App {
             submitter,
             &self.current.forms,
             (url, &base),
-            self.renderer.budget(),
+            (self.renderer.budget(), self.current.forms.files_total()),
         );
         // A password over plain http, to a host not this machine's.
         let exposed = |entries: &td_page::controls::Entries, to: &Url| {
@@ -3426,7 +3656,10 @@ impl App {
                     url,
                     fragment,
                     top: None,
-                    posted: Some(Posted { body, resent }),
+                    posted: Some(Posted {
+                        body: Some(body),
+                        resent,
+                    }),
                     encoding: None,
                 };
                 self.load_restoring(entry, Motion::New, false, context);
@@ -3545,6 +3778,12 @@ impl App {
                 return;
             }
             "Escape" => {
+                // A choice out first: let go, its dialog closed, so a
+                // chooser that never answers holds nothing.
+                if self.current.picking.take().is_some() {
+                    self.message = Some(Cow::Borrowed("the choice of files is let go"));
+                    return;
+                }
                 if !self.stop() {
                     self.current.view.focus = None;
                     self.current.view.hits = None;
@@ -4606,6 +4845,7 @@ impl Handler for App {
         self.drag_scroll(now);
         self.serve_control();
         self.take_links();
+        self.settle_pick();
         // A poll may have moved the focus or given the page the keys
         // (a relayout, a link from outside, the control seam): the
         // editor follows.
@@ -4624,7 +4864,8 @@ impl Handler for App {
             || self.control.is_some()
         {
             LOADING_WAIT_MS
-        } else if self.links.is_some() || now < self.viewer_watch {
+        } else if self.links.is_some() || self.current.picking.is_some() || now < self.viewer_watch
+        {
             LINKS_WAIT_MS
         } else {
             IDLE_WAIT_MS
@@ -4925,11 +5166,14 @@ fn run_window(start: Option<String>, control: Option<Control<Payload>>) -> Resul
     )?;
     app.home = std::env::var_os("HOME").map(PathBuf::from);
     app.control = control;
+    let bus = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
     app.links = crate::links::start(
         td_alloc::Alloc::UNLIMITED,
         std::env::var_os(crate::links::SETTING).as_deref(),
-        std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().as_deref(),
+        bus.as_deref(),
     );
+    static PORTAL: std::sync::OnceLock<pick::Portal> = std::sync::OnceLock::new();
+    app.picker = PORTAL.get_or_init(|| pick::Portal::at(bus.as_deref()));
     if let Some(start) = start {
         app.open(&start);
     }
@@ -8568,12 +8812,96 @@ mod tests {
         assert_eq!(value(&app, g).as_deref(), Some("5"));
     }
 
-    /// A file input pressed, by `Space`, `Enter` or a click, says no file
-    /// chooser serves td-web and changes nothing, the page not scrolled;
-    /// a `multipart/form-data` form is POSTed as one, its file input a
-    /// part of no file, and sent again as it was, its type with it.
+    /// One answer of `Chooser`'s, in turn.
+    enum Answer {
+        Files(Vec<(&'static str, Vec<u8>)>),
+        Cancel,
+        Refuse(&'static str),
+        /// Waits, whatever its page does, until released, then cancels.
+        Hold(&'static AtomicBool),
+        /// Waits until the page that asked is let go, then cancels.
+        WaitGone,
+    }
+
+    /// A file chooser answering in turn from its list, recording what
+    /// each choice asked and whether a waiting one saw its page go.
+    #[derive(Default)]
+    struct Chooser {
+        answers: Mutex<Vec<Answer>>,
+        asked: Mutex<Vec<(bool, String, usize)>>,
+        saw_gone: AtomicBool,
+    }
+
+    impl Chooser {
+        /// One for a window's life: a test's, leaked as the window's own
+        /// is static.
+        fn answering(answers: Vec<Answer>) -> &'static Self {
+            Box::leak(Box::new(Self {
+                answers: Mutex::new(answers),
+                ..Self::default()
+            }))
+        }
+    }
+
+    impl Picker for Chooser {
+        fn pick(&self, ask: &pick::Ask, budget: &Budget, gone: &AtomicBool) -> Picked {
+            self.asked
+                .lock()
+                .unwrap()
+                .push((ask.multiple, ask.site.to_string(), ask.room));
+            match self.answers.lock().unwrap().remove(0) {
+                Answer::Files(list) => {
+                    let mut files = crate::files::Files::new(budget).unwrap();
+                    for (name, bytes) in list {
+                        files
+                            .add(budget, name, bytes.len(), ask.room)
+                            .unwrap()
+                            .copy_from_slice(&bytes);
+                    }
+                    Picked::Chosen(files)
+                }
+                Answer::Cancel => Picked::Cancelled,
+                Answer::Refuse(why) => Picked::Refused(why),
+                Answer::Hold(released) => {
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while !released.load(Ordering::SeqCst) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Picked::Cancelled
+                }
+                Answer::WaitGone => {
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while !gone.load(Ordering::SeqCst) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    self.saw_gone
+                        .store(gone.load(Ordering::SeqCst), Ordering::SeqCst);
+                    Picked::Cancelled
+                }
+            }
+        }
+    }
+
+    /// Waits for the chooser's answer and takes it.
+    fn picked(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            app.poll(0);
+            if app.current.picking.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("the chooser did not answer");
+    }
+
+    /// A file input pressed, by `Space`, `Enter` or a click, asks the
+    /// chooser, the page not scrolled; a refusal says why and changes
+    /// nothing. A `multipart/form-data` form is POSTed as one, its file
+    /// input with no file a part of no file, and sent again as it was,
+    /// its type with it.
     #[test]
-    fn a_multipart_form_is_posted_as_one_and_a_file_input_says_why_none() {
+    fn a_multipart_form_is_posted_as_one_and_a_file_input_asks_the_chooser() {
         let form = "<title>M</title><form method=post enctype=multipart/form-data action=/p>\
                     <input name=x id=x><input type=file name=up id=up>\
                     <input type=submit id=go></form><div style=height:3000px></div>";
@@ -8587,6 +8915,12 @@ mod tests {
                 ),
         );
         let mut app = app_over(table.clone());
+        let chooser = Chooser::answering(vec![
+            Answer::Refuse("refused for the test"),
+            Answer::Cancel,
+            Answer::Refuse("refused again"),
+        ]);
+        app.picker = chooser;
         typed(&mut app, "example.org/m");
         key(&mut app, "Tab");
         assert_eq!(app.focused(), Some(by_id(&app, "x")));
@@ -8595,19 +8929,28 @@ mod tests {
         key(&mut app, "Tab");
         let up = by_id(&app, "up");
         assert_eq!(app.focused(), Some(up));
-        for chord in ["space", "Return"] {
-            app.message = None;
+        for (chord, says) in [
+            ("space", "refused for the test"),
+            ("Return", "choosing files in td-portal's file chooser"),
+        ] {
             key(&mut app, chord);
-            assert_eq!(app.status_text(), NO_CHOOSER, "{chord}");
             assert_eq!(app.current.view.y, 0, "{chord}: not scrolled");
+            picked(&mut app);
+            if chord == "Return" {
+                // A cancel says nothing and leaves the status as it was.
+                assert_ne!(app.status_text(), says);
+            } else {
+                assert_eq!(app.status_text(), says, "{chord}");
+            }
             assert!(table.posts.lock().unwrap().is_empty(), "{chord}: not sent");
         }
-        app.message = None;
         let at = on_control(&app, up);
         app.mouse(PointerPhase::Press, at, false);
         app.mouse(PointerPhase::Release, at, false);
-        assert_eq!(app.status_text(), NO_CHOOSER, "a click");
-        assert_eq!(app.focused(), Some(up));
+        picked(&mut app);
+        assert_eq!(app.status_text(), "refused again", "a click");
+        assert_eq!(chooser.asked.lock().unwrap().len(), 3);
+        assert!(app.current.forms.file(up, 0).is_none(), "nothing changed");
         key(&mut app, "Tab");
         key(&mut app, "Return");
         settle(&mut app);
@@ -8639,6 +8982,165 @@ mod tests {
         assert_eq!(posts().len(), 2);
         assert_eq!(posts()[1].1, want.into_bytes());
         assert_eq!(table.posted_types.lock().unwrap()[1], types[0]);
+    }
+
+    /// Files chosen are held for their input, asked with its `multiple`,
+    /// the page's host and the room the page's other inputs leave, never
+    /// its `accept` (the one below spells a phrase, and reaches no ask);
+    /// shown by name; sent as multipart parts with their bytes and types;
+    /// and the
+    /// answer's body, holding them, is not kept: a reload says to choose
+    /// them again and sends nothing. A choice out when its page is let go
+    /// is told so, its answer dropped.
+    #[test]
+    fn chosen_files_are_held_sent_once_and_not_kept() {
+        static HELD: AtomicBool = AtomicBool::new(false);
+        let form = "<title>F</title><form method=post enctype=multipart/form-data action=/p>\
+                    <input type=file name=up id=up multiple accept='text/your-bank-needs,.Enter,.your,.PIN'>\
+                    <input type=file name=one id=one>\
+                    <input type=submit id=go></form>";
+        let table = Arc::new(
+            site()
+                .page("https://example.org/f", "text/html", form)
+                .page(
+                    "POST https://example.org/p",
+                    "text/html",
+                    "<title>P</title>",
+                ),
+        );
+        let mut app = app_over(table.clone());
+        let chooser = Chooser::answering(vec![
+            Answer::Files(vec![("a.txt", b"hello".to_vec()), ("b.png", vec![0, 1])]),
+            Answer::Files(vec![("c.bin", vec![9; 3])]),
+            Answer::WaitGone,
+            Answer::WaitGone,
+            Answer::Hold(&HELD),
+            Answer::Cancel,
+        ]);
+        app.picker = chooser;
+        typed(&mut app, "example.org/f");
+        key(&mut app, "Tab");
+        let (up, one) = (by_id(&app, "up"), by_id(&app, "one"));
+        key(&mut app, "space");
+        picked(&mut app);
+        let held = |app: &App, node, index| {
+            app.current
+                .forms
+                .file(node, index)
+                .map(|f| (f.name.to_string(), f.media.to_string(), f.bytes.to_vec()))
+        };
+        assert_eq!(
+            held(&app, up, 1),
+            Some(("b.png".into(), "image/png".into(), vec![0, 1]))
+        );
+        assert_eq!(
+            td_page::controls::file_choice(&app.current.forms, up).map(|c| c.count),
+            Some(2)
+        );
+        key(&mut app, "Tab");
+        key(&mut app, "space");
+        picked(&mut app);
+        assert_eq!(held(&app, one, 0).map(|f| f.0), Some("c.bin".into()));
+        {
+            let asked = chooser.asked.lock().unwrap();
+            assert_eq!(
+                asked[0],
+                (true, "example.org".into(), crate::files::MAX_FILES)
+            );
+            assert_eq!(
+                asked[1],
+                (false, "example.org".into(), crate::files::MAX_FILES - 7)
+            );
+        }
+        key(&mut app, "Tab");
+        key(&mut app, "Return");
+        settle(&mut app);
+        assert_eq!(app.title(), "P - td-web");
+        let posts = table.posts.lock().unwrap().clone();
+        let body = String::from_utf8_lossy(&posts[0].1).into_owned();
+        for part in [
+            "name=\"up\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n",
+            "name=\"up\"; filename=\"b.png\"\r\nContent-Type: image/png\r\n\r\n\u{0}\u{1}\r\n",
+            "name=\"one\"; filename=\"c.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n\t\t\t\r\n",
+        ] {
+            assert!(body.contains(part), "{part:?} in {body:?}");
+        }
+        // Not kept: no reload prompt, nothing sent, the reason said.
+        assert!(app.current.posted.as_ref().unwrap().body.is_none());
+        key(&mut app, "C-r");
+        assert!(!app.prompted());
+        assert_eq!(app.status_text(), FILES_NOT_KEPT);
+        // History past the answer stays reachable both ways: a step to it
+        // shows td-web's own page in its place, sends nothing, and the
+        // next step goes on.
+        typed(&mut app, "example.org/a");
+        let at = |app: &App| app.current.doc.url.as_ref().map(Url::text);
+        key(&mut app, "M-Left");
+        settle(&mut app);
+        assert_eq!(at(&app).as_deref(), Some("https://example.org/p"));
+        assert_eq!(app.status_text(), FILES_NOT_KEPT);
+        key(&mut app, "M-Left");
+        settle(&mut app);
+        assert_eq!(app.title(), "F - td-web");
+        key(&mut app, "M-Right");
+        settle(&mut app);
+        assert_eq!(at(&app).as_deref(), Some("https://example.org/p"));
+        assert_eq!(app.status_text(), FILES_NOT_KEPT);
+        key(&mut app, "M-Right");
+        settle(&mut app);
+        assert_eq!(app.title(), "A - td-web");
+        key(&mut app, "M-Left");
+        key(&mut app, "C-r");
+        assert_eq!(app.status_text(), FILES_NOT_KEPT, "its reload too");
+        assert_eq!(table.posts.lock().unwrap().len(), 1);
+        // A choice out as its page is let go: told, its answer dropped.
+        typed(&mut app, "example.org/f");
+        key(&mut app, "Tab");
+        key(&mut app, "space");
+        assert!(app.current.picking.is_some());
+        typed(&mut app, "example.org/b");
+        let told = |chooser: &Chooser| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !chooser.saw_gone.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            chooser.saw_gone.swap(false, Ordering::SeqCst)
+        };
+        assert!(told(chooser));
+        // A chooser that never answers: `Escape` lets the choice go.
+        typed(&mut app, "example.org/f");
+        key(&mut app, "Tab");
+        key(&mut app, "space");
+        assert!(app.current.picking.is_some());
+        key(&mut app, "Escape");
+        assert!(app.current.picking.is_none());
+        assert!(told(chooser));
+        assert_eq!(app.status_text(), "the choice of files is let go");
+        // A choice let go whose thread still waits (on a stalled bus):
+        // no other starts until it ends.
+        key(&mut app, "space");
+        assert!(app.current.picking.is_some());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while chooser.asked.lock().unwrap().len() < 5 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        key(&mut app, "Escape");
+        key(&mut app, "space");
+        assert!(app.current.picking.is_none());
+        assert_eq!(app.status_text(), STILL_ENDING);
+        assert_eq!(chooser.asked.lock().unwrap().len(), 5, "not asked again");
+        HELD.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.choosers.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        key(&mut app, "space");
+        picked(&mut app);
+        assert_eq!(
+            chooser.asked.lock().unwrap().len(),
+            6,
+            "asked once it ended"
+        );
     }
 
     /// A POST is sent again only as it was first sent: a cross-site one,

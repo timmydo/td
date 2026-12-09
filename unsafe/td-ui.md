@@ -71,7 +71,15 @@ The receive callers are the connection's reader, `Connection::read_more`,
 and `peer::drain`, which reads the far end of a socket pair a consumer's
 tests own and hands the rights it adopts to the test as `File`s; it is
 public because those tests are another crate, and it is held to the
-connection's own byte and right budgets. `recvmsg` always requests
+connection's own byte and right budgets. The third is `rights::receive`,
+the safe receipt a program with no raw boundary of its own calls on a
+Unix stream it owns (td-web's file chooser connection to the session bus,
+td-web/DESIGN.md, "Form controls"): one receive into the caller's
+buffer, every delivered right adopted by this module before any refusal,
+more than `MAX_RIGHTS` (4) in one receive refused with all of them
+closed, and each right handed out as a `File` the caller owns, so no
+descriptor number reaches it; a refused receive loses the bytes it
+brought, so its caller ends the stream. `recvmsg` always requests
 `MSG_CMSG_CLOEXEC` (0x40000000), with one borrowed byte slice and 128
 aligned ancillary bytes. The bounded walk adopts every recognizable
 nonnegative `SOL_SOCKET` (1) / `SCM_RIGHTS` (1) descriptor before checking
@@ -141,9 +149,10 @@ boundaries.
 
 Confinement tests pin the complete raw source fingerprint, the syscall and
 flag values, the two function-only allowances, the single instruction and
-adoption sites, that no other td-ui module names the raw module and that
+adoption sites, that no other td-ui module names the raw module but the
+safe receipt and that
 only `wayland.rs` calls its four transport wrappers (the poll with two
-readable-only entries) and only
+readable-only entries), but `rights.rs`'s one bounded receive, and only
 `clipboard.rs` its two status wrappers, through the destination owner
 alone, whose whole implementation is fingerprinted and whose five status
 calls are pinned each at its exact site and in its exact form, that
@@ -161,8 +170,10 @@ entries.
 
 No mmap, ioctl, session call, signal mask, GPU access, poll beyond the
 connection's two-entry wait, close syscall, credential call, raw
-environment-fd adoption or received-fd consumer beyond the keymap reader
-and the send hand-off is authorized here. A fifth syscall, fourth fcntl
+environment-fd adoption or received-fd consumer beyond the keymap reader,
+the send hand-off and the safe receipt's caller is authorized here; the
+safe receipt's caller records what it does with the files in its own
+design (td-web's, "Form controls"). A fifth syscall, fourth fcntl
 command, another caller, or additional allowance amends this section
 and `td-ui/DESIGN.md` in the same landing; a consumer that takes a right
 from the FIFO records that consumer in its own section.

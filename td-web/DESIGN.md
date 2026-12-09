@@ -28,7 +28,9 @@ executable memory and never carries a JIT (§2).
 What td-web does not do, so a reader can say so: it runs no script,
 plugin or WebAssembly; it speaks to the session bus only to hold its
 link-intake name and take the calls by which the portal hands it a
-link (§7), and calls no portal or audio service; it listens on no socket but td-ui's
+link (§7), and to ask the portal's FileChooser for the files the person
+picks for a form ("Form controls"), and calls no other portal and no
+audio service; it listens on no socket but td-ui's
 control socket, and that only when run on a host with one (§8,
 "Driving"); it keeps no
 cookie, cache or history on disk: its cookies are kept in memory for
@@ -66,8 +68,9 @@ its notice, td-charset's `data/LICENSE-WHATWG` byte for byte, at
 `td-charset-notice` recipe (td-charset/DESIGN.md). It adds no external
 dependency and no `unsafe`: it declares `#![forbid(unsafe_code)]`; the
 only raw syscall surface in its closure is td-ui's Wayland transport,
-already recorded in UNSAFE.md, and td-fetch-client forbids `unsafe` as
-td-web does. It follows AGENTS.md's production-code rules (no panicking
+already recorded in UNSAFE.md, whose safe descriptor receipt
+(`td_ui::rights`) is how td-web takes a chosen file's descriptor, and
+td-fetch-client forbids `unsafe` as td-web does. It follows AGENTS.md's production-code rules (no panicking
 calls or indexing; bounded inputs).
 
 Web content is hostile input. Every parser td-web feeds is bounded by
@@ -140,8 +143,10 @@ terminal.
 
 **Downloads.** The human's files reach td-web only through the workload
 grant table (WORKLOADS.md, "Grants"; td-authd/DESIGN.md, "Workload grant
-table"), as Firefox's Downloads does, and td-web asks for no other way:
-no portal, no prompt of its own. `web` is a declared application with an
+table"), as Firefox's Downloads does, and through the files the person
+picks for a form in td-portal's trusted file chooser, each a read-only
+descriptor of that file alone ("Form controls"); td-web asks for no
+other way and makes no prompt of its own. `web` is a declared application with an
 account of its own, so root admits a directory row for it; td-software's
 folders panel lists Flathub applications alone, so the human grants it
 with `td-ctl grant application web rw Downloads`, and takes it back
@@ -314,10 +319,11 @@ recipe's `-C panic`), and a render thread found gone is started again.
 hold the window's thread, td-ui's, the render thread, `MAX_WORKERS`
 fetches and `MAX_SUBRESOURCES` subresource fetches (§10,
 "Subresources"), 15, and the link intake's thread with its passing
-connect thread (§7), 17, with room, since td-svc does not restart a
-program that exits on the cap. One CPU, twice news's, since a page is
-made and laid out again on the render thread while the window's paints
-(§10).
+connect thread (§7), 17, and while files are chosen the one chooser
+thread, which connects itself ("Form controls"), 18, with room, since
+td-svc does not restart a program that exits on the cap. One CPU,
+twice news's, since a page is made and laid out again on the render
+thread while the window's paints (§10).
 
 td-jail gives td-web an allowlist seccomp program in place of the
 standard one, derived from its realized binary as mail's and news's
@@ -935,7 +941,7 @@ its URL, then ` - td-web`.
 | `Escape` (address) | restore the current URL and return to the page |
 | `Tab`, `Shift+Tab` | focus the next or previous link or form control, clearing the selection |
 | `Enter` (page) | follow the focused link; press a focused button, a submit button submitting its form by it; in a text field, submit its form as HTML's implicit submission does; in a text area, break its line; on a file input, as `Space` |
-| `Space` (control) | toggle a focused check box, check a focused radio button (its group cleared), press a focused button; on a file input, ask to choose its files, which says no file chooser serves td-web |
+| `Space` (control) | toggle a focused check box, check a focused radio button (its group cleared), press a focused button; on a file input, choose its files in td-portal's file chooser |
 | typing (text field or area) | edit the focused text field or text area in place (an area's `Up`, `Down`, `Home` and `End` by the rows it shows, or its lines when not wrapped): letters, `Space` and `/` its text, the arrows, `Home`, `End`, `Backspace`, `Delete`, `Ctrl+A`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V` on it (§10, "Form controls") |
 | `Ctrl+Shift+H` (password) | show or mask the focused password's characters; masked again when the focus leaves |
 | `Up`, `Down` (control) | a focused select's option before or after, disabled ones passed by, not past its ends |
@@ -947,7 +953,7 @@ its URL, then ` - td-web`.
 | `Shift+Left`, `Shift+Right` (page) | move the selection's end a character; with `Ctrl`, to the word before's start or the word after's end |
 | `Shift+Up`, `Shift+Down` (page) | move it to its paragraph's start or end, from there the paragraph before's start or the one after's end |
 | `Ctrl+A` (page) | select the page |
-| `Escape` (page) | stop loading, else the page's pictures still to come (§10, "Subresources"), else a save still fetching (§5), else clear the focused link, find's marks and the selection |
+| `Escape` (page) | let a choice of files out go ("Form controls"), else stop loading, else the page's pictures still to come (§10, "Subresources"), else a save still fetching (§5), else clear the focused link, find's marks and the selection |
 | `Ctrl+C` | copy the address, find or encoding row's selection while it has focus, else the page's selection, else the focused link's URL, else the page's |
 | `Ctrl+S` | save the document into Downloads (§5, "Saving") |
 | `Ctrl+O` | open a kept PDF in the td-pdf-view beside td-web (§5, "Opening a PDF") |
@@ -1431,6 +1437,7 @@ through td-alloc as well. Any refusal follows "Cuts" below.
 | page | tree, styled and layout together | 224 MiB, td-layout's `MAX_PAGE_BYTES` |
 | sheets | their text, linked and imported sheets' kept for the page's life, compiled rules and scratch; referenced strings/tokens remain charged until their final owner drops | 48 MiB |
 | pictures | inline pictures' pixels, their fitted copies, the peak of the one decoding and their bookkeeping | 48 MiB |
+| chosen files | the files the person chose for the page's file inputs, read whole, with their names (`files.rs`), held beside the page in its budget | 24 MiB, `MAX_FILES` |
 
 The ceilings of page, sheets and pictures sum to `PAGES`, so a page
 alone is refused only by its own terms and what the root holds beside
@@ -1439,8 +1446,12 @@ handle, each relayout's cancel flag and answer slot, the paint order's
 scratch (4.5 MiB taken at the first paint, grown to at most 18 MiB by
 a paint that fills it, "Painting" below) and the window's measure
 caches, a few MiB in all and about 20 once that scratch is grown, the
-history's POST bodies, at most 1 MiB each for 101 entries (§6),
-which come out of `PAGES`; and, only while td-ui's seam reads the
+history's POST bodies, at most 1 MiB each for 101 entries (§6), the
+page's chosen files, at most 24 MiB (the table's row, outside the three
+terms), and a multipart body's room while it is written and sent (1 MiB
+and the page's chosen files' bytes, so at most 25 MiB, kept by no
+history entry once it holds files), which come out of `PAGES`; and,
+only while td-ui's seam reads the
 window on a host (§8, "Driving"), its recording of one paint, 64
 bytes a draw, at most 20 MiB and 36 MiB while it doubles the last
 time, so a page made meanwhile can be refused for it. The sheets child
@@ -3219,7 +3230,8 @@ browsers' do not, never hide its text: a field on `PAPER` framed in
 reset or plain button `input` on `CHROME`, its label centred (its
 `value`, else `Submit` or `Reset`; an image button its `alt`); a file
 input on `CHROME`, `Choose file` from its left, a rule in `BORDER`,
-then `No file chosen` in `LINE_NUMBER`; a password's value as one
+then the one file chosen's name, `N files` for more, else `No file
+chosen` in `LINE_NUMBER`; a password's value as one
 bullet a scalar, a
 line break no scalar of it; a check box or radio button filled within
 3 px when `checked`; a select its chosen option's label, kept clear of
@@ -3273,11 +3285,40 @@ passing disabled ones, itself or by its group, and stopping at its
 ends. A click acts as `Space` does, and steps a select on, round from
 its last option to its first; it never follows a link the control is
 in. A control's `href` is no link's: neither shown nor followed.
-`Space`, `Enter` or a click on a file input is the person asking to
-choose its files. td-web reads no file of the human's itself and no
-file chooser serves it (td-portal's FileChooser admits Firefox alone,
-applications/portals.md, "Order"), so the status row says no file
-chooser serves td-web and nothing changes: a file input holds no file.
+`Space`, `Enter` or a click on a file input asks td-portal's trusted
+file chooser for its files (`pick.rs`; applications/portals.md, "Caller
+authentication"), on a thread of its own, one choice at a time, the
+status row saying so meanwhile: td-web connects to the session bus,
+negotiating descriptor passing, and calls `OpenFile` modal, titled
+`td-web: a file for HOST` (`files` for a `multiple` one), HOST the
+page's host when made of host characters, else `a page`, with its
+`multiple` and td's `td.descriptors`, and no filter. The input's
+`accept` is not asked: td-portal filters by no kind but all files, and
+a filter's label is words the trusted dialog shows, which no page
+writes; so the dialog shows no words a page chose but its host. The
+portal answers with one `td.portal.Chosen.File` signal a file, each
+carrying that file's read-only descriptor, which td-web takes through
+td-ui's safe receipt, each receive within its frame so a descriptor is
+the frame's that carried it, then the Request's `Response`. Each file is
+read once, whole, into the page's budget (`files.rs`): at most 16 MiB a
+file and 24 MiB the page's files together, so a form's, at most 32
+files a choice; its name its last path element, control characters
+dropped, at most 255 bytes, and its type known by its extension (a
+short table of common ones), else `application/octet-stream`. A file
+out of order, from another sender, past its bound, a count unlike the
+files taken, a refusal or a failure leaves the input as it was and
+says why; a cancel leaves it as it was. Chosen, the files replace what
+the input held; they are held with the page's other changes, dropped
+with the page, its form's reset or a relayout's step down to another
+tree, their names and bytes zeroed as they drop, and never logged. A page let go
+while its choice is out tells the chooser, which closes the Request
+and its dialog, and `Escape` on the page lets a choice out go so, a
+portal that never answers holding nothing. A choice let go whose
+thread still waits, on a stalled bus's connect, opening or Hello
+(each of which looks whether its page went), is counted until it ends,
+and no other choice starts meanwhile, a press saying so: the chooser
+threads stay one. The input shows the one file's name, `N files` for
+more, else `No file chosen`.
 
 What the person changed is held for the page shown, in its budget,
 and dropped with it or when a relayout steps down to another tree, a
@@ -3415,8 +3456,8 @@ list (td-page's `controls::form_entries`): the submittable controls it
 owns in
 tree order, each as the person left it (`forms.rs`) else as its markup
 gives it, a disabled or nameless one, an unchecked box or radio and a
-button not the submitter passed by; a file input is one entry of no
-file. The
+button not the submitter passed by; a file input is an entry of each
+file chosen, else one of no file. The
 method, action and encoding are the
 submitter's `formmethod`, `formaction` and `formenctype` before the
 form's `method`, `action` and `enctype`; an empty or absent action is
@@ -3433,27 +3474,41 @@ any case, another or none urlencoded: `application/x-www-form-urlencoded`
 in UTF-8; `multipart/form-data` as HTML's "multipart/form-data
 encoding algorithm" writes RFC 7578's parts, each a
 `Content-Disposition` naming its entry, a name's LF, CR and `"`
-written `%0A`, `%0D` and `%22` and nothing else escaped, a file
-input's no file a part of an empty file name typed
-`application/octet-stream` and no bytes, the parts delimited by a
+written `%0A`, `%0D` and `%22` and nothing else escaped, a file's part
+its file name so escaped, its `Content-Type` (a type and subtype of
+HTTP token characters and nothing more, else
+`application/octet-stream`) and its bytes, a file input's no file a
+part of an empty file name typed `application/octet-stream` and no
+bytes, the parts delimited by a
 boundary of
 `td-web-form-` and 16 hex digits of a hash (FNV-1a) of the entries and
 a salt, the next salt tried while the body holds the boundary
 anywhere but its delimiters, eight in all, then the form refused; or
 `text/plain` (HTML's "submit as entity body" names no charset), a
-line `name=value` an entry, nothing escaped. A file input of no file
-sends an empty value in a GET, an urlencoded and a plain body, as
-HTML's name-value pairs make it, its file's name being none. The
+line `name=value` an entry, nothing escaped. A file sends its name,
+its line breaks CR LF, and a file input of no file an empty value, in
+a GET, an urlencoded and a plain body, as HTML's name-value pairs make
+it. The
 body goes with its encoding's type as the fetch service's
 `content-type` header (no `content-length`, which the
-service sets), at most `MAX_FORM_BODY` (1 MiB), written into room of
+service sets), at most `MAX_FORM_BODY` (1 MiB) and, multipart, the
+bytes of the page's chosen files beside it (so at most 25 MiB, under
+the service's 32 MiB), written into room of
 it made once, which is zeroed once the body is copied out at its
-length, its first hop asked as
+length; a body holding files' bytes is sent from that room, never
+copied. Its first hop is asked as
 a link the page followed is and its cookies so (§6), its redirects as
 "Network" says. Its answer's history entry keeps the body and its type, in
 the window's
 budget, moved to it as the page is left, and zeroes it when the last
-entry holding it goes: a reload of that answer, or
+entry holding it goes; but a body holding chosen files' bytes is not
+kept: it is let go, zeroed, as its answer is shown (one whose files
+are all empty holds their names alone and is kept). A reload of that
+answer sends nothing and says the files are not kept and are to be
+chosen again on the form's page; a history step to it is made, sends
+nothing, and shows td-web's own page saying so in the answer's place,
+its entry still the answer's, so history past it stays reachable both
+ways. Otherwise a reload of that answer, or
 a history step to it, sends the form again only once the person says
 so, its own prompt waiting on `Enter` as the password prompt does (any
 other key or act of the person's not sending it). Its answer is saved
@@ -3520,8 +3575,8 @@ zeroed as the check ends.
 
 Not shown, each a later amendment: script (§1); forms beyond
 focusing, checking, choosing, typing and submission (§10,
-"Form controls": a `pattern` checked, a date or time input checked,
-or a file chosen); positioning other than
+"Form controls": a `pattern` checked, and a date or time input checked);
+positioning other than
 static and relative (td-css computes no other, so `absolute`, `fixed`
 and `sticky` stay in flow); flex layout's reversed lines and columns
 (`wrap-reverse` laid as `wrap`, `column-reverse` as `column`), a
@@ -3891,18 +3946,17 @@ order; each is its own design amendment when it starts:
   td-portal's trusted file chooser, which shows the person's whole
   home, and only the files the person picks there reach td-web, each
   as a read-only descriptor the portal passes over the bus, for that
-  form's submission; a confinement change APPLICATIONS.md is to
-  state. td-web reads each into the page's budget, at most 16 MiB a
-  file and 24 MiB a form, zeroed, dropped with the page; a POST body
-  holding a file's bytes is not kept in history, a reload of its
-  answer saying its files must be chosen again. Built: a file input
-  shown and pressed, and a form's `multipart/form-data` and
-  `text/plain` encodings ("Form controls"). To come: the portal
-  reading the home (it reads only Firefox's Downloads view), the
-  portal admitting td-web and sending descriptors, td-web receiving
-  them, which its build, free of `unsafe` ("Trust and build"), does
-  not do, and the
-  files held and sent.
+  form's submission; a confinement change applications/portals.md
+  states ("Caller authentication"). td-web reads each into the page's
+  budget, at most 16 MiB a file and 24 MiB a form, zeroed, dropped
+  with the page; a POST body holding a file's bytes is not kept in
+  history, a reload of its answer saying its files must be chosen
+  again. Built: the file input, the portal's chooser serving td-web
+  with descriptors, td-web's client and its files, and a form's
+  `multipart/form-data` and `text/plain` encodings ("Form controls").
+  To come: td-authd publishing the home view the chooser reads
+  (td-authd/DESIGN.md, "Portal file preparation"); until it does, the
+  portal refuses td-web's choice as its view is missing.
 - **Encodings.** Built (§5, "Encodings"): the XML declaration, read for
   XHTML, for XML shown as text and for HTML with no `<meta>`; Big5,
   EUC-JP and ISO-2022-JP in td-charset; and the person's choice of

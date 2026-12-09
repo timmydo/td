@@ -115,6 +115,7 @@ fn source_inventory_and_shared_mounts_are_closed() {
                 "open.rs",
                 "pinned_face.rs",
                 "replay.rs",
+                "rights.rs",
                 "sys.rs",
                 "theme_file.rs",
                 "viewer.rs",
@@ -184,6 +185,8 @@ fn source_inventory_and_shared_mounts_are_closed() {
                 "lib.rs" => 1,
                 "wayland.rs" => 7,
                 "clipboard.rs" => 6,
+                // Its import, its one receive and its test's send.
+                "rights.rs" => 3,
                 _ => 0,
             },
             "raw-module access in {name}"
@@ -746,6 +749,21 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
         assert_eq!(transport.matches(call).count(), 1, "{call}");
     }
     assert_eq!(transport.matches("use crate::sys;").count(), 1);
+    // The safe receipt's one receive, bounded, its rights handed out as
+    // files; its send is its test's.
+    let rights = include_str!("../src/rights.rs");
+    let (rights_production, rights_tests) = rights.split_once("#[cfg(test)]").unwrap();
+    assert_eq!(rights_production.matches("sys::").count(), 1);
+    assert_eq!(
+        rights_production
+            .matches("let (count, fds) = sys::receive(stream, bytes).map_err(")
+            .count(),
+        1
+    );
+    assert!(rights_production.contains("if fds.len() > MAX_RIGHTS {"));
+    assert!(rights_production.contains("pub const MAX_RIGHTS: usize = 4;"));
+    assert!(!rights.contains("from_raw_fd") && !rights.contains("as_raw_fd"));
+    assert_eq!(rights_tests.matches("sys::").count(), 1);
     // The poll's one caller is the connection's wait.
     let read_more = transport
         .split("pub fn read_more(&mut self) -> Result<()> {")

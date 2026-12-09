@@ -39,7 +39,11 @@ environment values, the bounded connect, request framing with at most one
 descriptor per send, the receive path that owns every delivered right until
 an event's consumer takes it, the startup and write deadlines, the unlinked
 private pool file and the pointer image, over the private raw module `sys`
-that `unsafe/td-ui.md` records; and the client over that connection
+that `unsafe/td-ui.md` records; the same module's receive behind a safe
+call (`rights::receive`) for a program that takes descriptors beside a
+Unix stream's bytes from a peer of its own, at most `MAX_RIGHTS` (4) a
+receive, each handed out as a `File` (td-web's file chooser answer,
+td-web/DESIGN.md, "Form controls"); and the client over that connection
 (`client`): the object table with its fixed and dynamic ids, the registry
 with its budgets, the three globals every consumer binds, one toplevel
 surface with its SHM buffers and frame callback, the seat with the keyboard

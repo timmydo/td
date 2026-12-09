@@ -13,9 +13,10 @@
 //! search, and a radio's name and form owner are found once and compared
 //! with each pick's, which keeps its own owner.
 
+use crate::files::Files;
 use td_alloc::{Budget, BudgetError, BudgetVec};
 use td_html::document::{Document, NodeId};
-use td_page::controls::{self, Editing, State};
+use td_page::controls::{self, ChosenFile, Editing, State};
 use td_page::tree::Tree;
 
 /// The most changes a page holds; one past it is refused.
@@ -92,6 +93,8 @@ pub struct Forms {
     typed: Option<BudgetVec<(NodeId, Typed)>>,
     /// The field being edited, its caret and selection.
     editing: Option<(NodeId, Editing)>,
+    /// File inputs' chosen files, by node (`files.rs`).
+    files: Option<BudgetVec<(NodeId, Files)>>,
 }
 
 impl core::fmt::Debug for Forms {
@@ -105,6 +108,7 @@ impl Forms {
         self.changed.as_ref().map_or(0, |list| list.len())
             + self.picked.as_ref().map_or(0, |list| list.len())
             + self.typed.as_ref().map_or(0, |list| list.len())
+            + self.files.as_ref().map_or(0, |list| list.len())
     }
 
     /// Records `changed` for `node`, in its place by node; refused with
@@ -237,8 +241,9 @@ impl Forms {
 
     /// Form `form` reset (HTML §4.10.21.5): each change to a control it
     /// owns let go, so each is as its markup gives it again; a typed
-    /// text's buffer zeroed as it goes. Another form's changes, and one
-    /// to a control in none, are kept.
+    /// text's buffer and a chosen file's name and bytes zeroed as they
+    /// go. Another form's changes, and one to a control in none, are
+    /// kept.
     pub fn reset(&mut self, tree: &Tree, form: NodeId) {
         let owned = |node: NodeId| controls::form_owner(tree, node) == Some(form);
         if let Some(list) = self.changed.as_mut() {
@@ -250,9 +255,65 @@ impl Forms {
         if let Some(list) = self.typed.as_mut() {
             keep(list, |(node, _)| !owned(*node));
         }
+        if let Some(list) = self.files.as_mut() {
+            keep(list, |(node, _)| !owned(*node));
+        }
         if self.editing.is_some_and(|(node, _)| owned(node)) {
             self.editing = None;
         }
+    }
+
+    /// File input `node` holding `files` in place of what it held, the
+    /// old files dropped; refused with nothing changed past the budget or
+    /// `MAX_CHANGED`, `files` dropped.
+    pub fn choose_files(
+        &mut self,
+        budget: &Budget,
+        node: NodeId,
+        files: Files,
+    ) -> Result<(), BudgetError> {
+        let full = self.count() >= MAX_CHANGED;
+        if self.files.is_none() {
+            self.files = Some(BudgetVec::new(budget)?);
+        }
+        let Some(list) = self.files.as_mut() else {
+            return Err(BudgetError::Limit);
+        };
+        match list.binary_search_by_key(&node, |(at, _)| *at) {
+            Ok(at) => match list.get_mut(at) {
+                Some((_, held)) => {
+                    *held = files;
+                    Ok(())
+                }
+                None => Err(BudgetError::Limit),
+            },
+            Err(_) if full => Err(BudgetError::Limit),
+            Err(at) => {
+                list.try_push((node, files))?;
+                if let Some(tail) = list.get_mut(at..) {
+                    tail.rotate_right(1);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The bytes the page's chosen files hold but file input `node`'s:
+    /// what a new choice for it leaves of `MAX_FILES`.
+    pub fn files_beside(&self, node: NodeId) -> usize {
+        self.files.as_ref().map_or(0, |list| {
+            list.iter()
+                .filter(|(at, _)| *at != node)
+                .fold(0usize, |sum, (_, files)| sum.saturating_add(files.total()))
+        })
+    }
+
+    /// The bytes all the page's chosen files hold.
+    pub fn files_total(&self) -> usize {
+        self.files.as_ref().map_or(0, |list| {
+            list.iter()
+                .fold(0usize, |sum, (_, files)| sum.saturating_add(files.total()))
+        })
     }
 
     /// Forgets every change: the tree they were of is let go.
@@ -261,6 +322,7 @@ impl Forms {
         self.picked = None;
         self.typed = None;
         self.editing = None;
+        self.files = None;
     }
 
     fn find(&self, node: NodeId) -> Option<Changed> {
@@ -318,6 +380,17 @@ impl State for Forms {
         self.editing
             .filter(|&(at, _)| at == node)
             .map(|(_, editing)| editing)
+    }
+
+    fn file(&self, node: NodeId, index: usize) -> Option<ChosenFile<'_>> {
+        let list = self.files.as_ref()?;
+        let at = list.binary_search_by_key(&node, |(at, _)| *at).ok()?;
+        let file = list.get(at)?.1.get(index)?;
+        Some(ChosenFile {
+            name: file.name(),
+            media: file.media(),
+            bytes: file.bytes(),
+        })
     }
 
     fn chosen(&self, _: &Document, node: NodeId) -> Option<NodeId> {
@@ -531,16 +604,17 @@ mod tests {
     }
 
     /// A reset lets go of each change to a control its form owns, a box,
-    /// a pick, a choice, a typed text and the editing, and keeps another
+    /// a pick, a choice, a typed text, a file input's files and the
+    /// editing, and keeps another
     /// form's and those of controls in none, each still found in order.
     #[test]
     fn a_reset_lets_go_of_its_forms_changes_alone() {
         let budget = Budget::new(1 << 18).unwrap();
         let tree = parsed(
             "<input id=o1><form id=f><input type=checkbox id=c><input type=radio name=r id=r>\
-             <select id=s><option id=x></select><input id=t></form>\
+             <select id=s><option id=x></select><input id=t><input type=file id=fu></form>\
              <form id=g><input type=checkbox id=gc><input type=radio name=r id=gr>\
-             <input id=gt></form><input id=o2 type=checkbox>",
+             <input id=gt><input type=file id=gu></form><input id=o2 type=checkbox>",
         )
         .unwrap();
         let document = tree.document();
@@ -561,6 +635,13 @@ mod tests {
             .write(&budget, id("gt"), "kept", controls::MAX_FIELD)
             .unwrap();
         forms.check(&budget, id("o2"), true).unwrap();
+        for input in ["fu", "gu"] {
+            let mut files = Files::new(&budget).unwrap();
+            files
+                .add(&budget, "a.txt", 1, crate::files::MAX_FILES)
+                .unwrap();
+            forms.choose_files(&budget, id(input), files).unwrap();
+        }
         let editing = Editing {
             caret: 0,
             anchor: None,
@@ -578,7 +659,11 @@ mod tests {
         assert_eq!(forms.checked(&tree, id("gr")), Some(true));
         assert_eq!(forms.typed(id("gt")), Some("kept"));
         assert_eq!(forms.checked(&tree, id("o2")), Some(true));
-        assert_eq!(format!("{forms:?}"), "Forms(5 changed)");
+        // Its file input's files let go (zeroed as they drop); another
+        // form's kept.
+        assert!(forms.file(id("fu"), 0).is_none());
+        assert_eq!(forms.file(id("gu"), 0).map(|f| f.name), Some("a.txt"));
+        assert_eq!(format!("{forms:?}"), "Forms(6 changed)");
         // The editing of a field another form owns is kept.
         forms.edit(Some((id("gt"), editing)));
         forms.reset(&tree, id("f"));

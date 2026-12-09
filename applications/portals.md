@@ -436,9 +436,14 @@ signal to one that did not, so such a caller's `Response` counts files
 it never got and it fails closed; the portal cannot see a caller's
 negotiation to refuse it sooner. td-web's default sandbox policy already
 lets it call the portal and receive its directed signals, so its bus
-policy gains nothing. A cancel answers 1. A failure is logged as one
-fixed line naming the Request's path: no file's name or path is
-logged, the dialog's errors (which can name entries) included.
+policy gains nothing. td-web asks with no filter and a title of its
+own naming the page's host alone (td-web/DESIGN.md, "Form controls"),
+so no other word a page chose reaches the dialog: that guards against
+pages, not against a td-web no longer running td's code, whose words
+the dialog shows in its quoted caller fields, as it shows any
+caller's. A cancel answers 1. A failure is logged as one fixed line
+naming the Request's path: no file's name or path is logged, the
+dialog's errors (which can name entries) included.
 
 The human can read the original Downloads directory but cannot enter the
 portal's private compositor protocol or credential-store runtime. Human-UID

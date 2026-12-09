@@ -1662,13 +1662,11 @@ fn paint_control(
             let x = r.x + ((r.width - width) / 2.0).max(inset.0);
             text(p, measure, &mut label.chars(), x, baseline, ink);
         }
-        // Its button's label, a rule, then `NO_FILE` in the placeholder's
-        // grey.
+        // Its button's label, a rule, then the files chosen, else
+        // `NO_FILE` in the placeholder's grey.
         Control::File => {
             let label = controls::CHOOSE_FILE;
-            let shown = controls::NO_FILE;
-            // Both measured or drawn, a glyph's work a scalar.
-            if !p.work(label.chars().count() + shown.chars().count()) {
+            if !p.work(label.chars().count()) {
                 return;
             }
             text(p, measure, &mut label.chars(), left, baseline, ink);
@@ -1680,9 +1678,22 @@ fn paint_control(
                 let colour = p.colour(CONTROL_FRAME);
                 p.fill(rule, colour, inside);
             }
-            let grey = p.colour(PLACEHOLDER);
+            let choice = state.and_then(|s| controls::file_choice(s, r.node));
+            let mut digits = [0u8; 32];
+            let shown = controls::file_shown(choice, &mut digits);
+            // The files counted, and the scalars shown, a work each.
+            let counted = choice.map_or(0, |c| c.count);
+            if !p.work(counted + shown.chars().take(controls::MAX_LABEL).count()) {
+                return;
+            }
+            let ink = if choice.is_some() {
+                ink
+            } else {
+                p.colour(PLACEHOLDER)
+            };
             let x = rule_x + 1.0 + f64::from(BUTTON_PADDING.0);
-            text(p, measure, &mut shown.chars(), x, baseline, grey);
+            let mut scalars = shown.chars().take(controls::MAX_LABEL);
+            text(p, measure, &mut scalars, x, baseline, ink);
         }
         Control::Select { chosen } => {
             if let Some(option) = chosen {
@@ -3398,10 +3409,24 @@ mod tests {
         assert!(!fills(&hovered).iter().any(|&(_, c)| c == SELECTED));
     }
 
-    /// A file input shows its button's label in its ink, a rule in the
-    /// frame's colour, then `No file chosen` in the placeholder's grey.
+    /// A file input's choice as a caller holds it.
+    #[derive(Debug)]
+    struct Chosen(usize);
+    impl crate::controls::State for Chosen {
+        fn file(&self, _: NodeId, index: usize) -> Option<crate::controls::ChosenFile<'_>> {
+            (index < self.0).then_some(crate::controls::ChosenFile {
+                name: if index == 0 { "notes.txt" } else { "other.txt" },
+                media: "text/plain",
+                bytes: b"",
+            })
+        }
+    }
+
+    /// A file input shows its button's label, a rule in the frame's
+    /// colour, then `No file chosen` in the placeholder's grey, else the
+    /// one file's name, else how many, in its ink.
     #[test]
-    fn a_file_input_shows_its_label_and_no_file_chosen() {
+    fn a_file_input_shows_the_files_chosen() {
         let laid = laid("<body style=margin:0><p style=margin:0><input type=file>");
         let paint_with = |marks: Marks<'_>| {
             let memory = Budget::new(64 << 20).unwrap();
@@ -3438,6 +3463,26 @@ mod tests {
                 .any(|&(r, c)| c == CONTROL_FRAME && r.width == 1 && r.x > 1),
             "{:?}",
             fills(&none)
+        );
+        let one = Chosen(1);
+        let shown = paint_with(Marks {
+            controls: Some(&one),
+            ..Marks::default()
+        });
+        let text = glyphs(&shown);
+        assert!(
+            text.contains("notes.txt") && !text.contains("No file"),
+            "{text:?}"
+        );
+        assert_eq!(ink_of(&shown, 'n'), Some(CONTROL_INK));
+        let many = Chosen(12);
+        let text = glyphs(&paint_with(Marks {
+            controls: Some(&many),
+            ..Marks::default()
+        }));
+        assert!(
+            text.contains("12 files") && !text.contains("notes"),
+            "{text:?}"
         );
     }
 

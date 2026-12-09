@@ -47,7 +47,8 @@ pub enum Control<'a> {
     Check { radio: bool, checked: bool },
     /// A button `input`: its label.
     Button { label: &'a str },
-    /// A file input: `CHOOSE_FILE`, then `NO_FILE`.
+    /// A file input: `CHOOSE_FILE`, then the files the person chose
+    /// (`State::file`), else `NO_FILE`.
     File,
     /// A drop-down list: the option it shows, if any.
     Select { chosen: Option<NodeId> },
@@ -83,6 +84,45 @@ pub trait State: core::fmt::Debug {
     fn editing(&self, _node: NodeId) -> Option<Editing> {
         None
     }
+    /// The `index`th file file input `node` holds as the person chose
+    /// them, in the order chosen; none past the last, and none at all
+    /// while none is chosen.
+    fn file(&self, _node: NodeId, _index: usize) -> Option<ChosenFile<'_>> {
+        None
+    }
+}
+
+/// A file chosen for a file input: its name (no path), the type its
+/// chooser gave it and its bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChosenFile<'a> {
+    pub name: &'a str,
+    pub media: &'a str,
+    pub bytes: &'a [u8],
+}
+
+/// The most files of one file input read, shown or sent.
+pub const MAX_INPUT_FILES: usize = 1024;
+
+/// A file input's choice as shown: how many files, and the first's name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileChoice<'a> {
+    pub count: usize,
+    pub name: &'a str,
+}
+
+/// File input `node`'s choice as `state` holds it; none while none is
+/// chosen. At most `MAX_INPUT_FILES` counted.
+pub fn file_choice(state: &dyn State, node: NodeId) -> Option<FileChoice<'_>> {
+    let first = state.file(node, 0)?;
+    let count = 1
+        + (1..MAX_INPUT_FILES)
+            .take_while(|&index| state.file(node, index).is_some())
+            .count();
+    Some(FileChoice {
+        count,
+        name: first.name,
+    })
 }
 
 /// A file input's button label, and what it shows with no file chosen.
@@ -91,6 +131,32 @@ pub const NO_FILE: &str = "No file chosen";
 /// The room a file input keeps after its button for what it shows, in
 /// the font's `0`s.
 pub const FILE_ROOM: u32 = 20;
+
+/// What a file input shows after its button, written into `digits` when
+/// it is a count: the one file's name, `N files`, else `NO_FILE`.
+pub fn file_shown<'a>(choice: Option<FileChoice<'a>>, digits: &'a mut [u8; 32]) -> &'a str {
+    match choice {
+        Some(FileChoice { count: 1, name }) => name,
+        Some(FileChoice { count, .. }) if count > 1 => {
+            let mut n = count;
+            let mut at = digits.len();
+            let suffix = b" files";
+            at -= suffix.len();
+            if let Some(tail) = digits.get_mut(at..) {
+                tail.copy_from_slice(suffix);
+            }
+            while n > 0 && at > 0 {
+                at -= 1;
+                if let Some(d) = digits.get_mut(at) {
+                    *d = b'0' + (n % 10) as u8;
+                }
+                n /= 10;
+            }
+            core::str::from_utf8(digits.get(at..).unwrap_or_default()).unwrap_or(NO_FILE)
+        }
+        _ => NO_FILE,
+    }
+}
 
 /// A text field being edited: its caret and the selection's other end,
 /// in scalar columns of its text, and whether a password's characters
@@ -759,12 +825,12 @@ pub fn step_option(
 pub type EntrySink<'a, E> =
     dyn FnMut(&mut dyn Iterator<Item = char>, Value<'_>) -> Result<(), E> + 'a;
 
-/// An entry's value (HTML's entry list): text, or a file input's: HTML's
-/// empty `File` of no name, typed `application/octet-stream`, which a
-/// file input holding no file chosen sends.
+/// An entry's value (HTML's entry list): text, or a file input's file,
+/// none while none is chosen (HTML's empty `File` of no name, typed
+/// `application/octet-stream`).
 pub enum Value<'a> {
     Text(&'a mut dyn Iterator<Item = char>),
-    File,
+    File(Option<ChosenFile<'a>>),
 }
 
 /// What a form's entries held that a submission must say before it goes.
@@ -896,13 +962,13 @@ impl Iterator for Owned<'_> {
 /// check box or radio sends its `value` or `on`; a select its chosen
 /// option's `value` or text (the person's choice where they made one,
 /// else a `multiple` one each option its markup selects); an image
-/// button `x` and `y` of 0, prefixed by its name; a file input one entry
-/// of no file, since none is chosen (td-web/DESIGN.md, "Form controls");
-/// a hidden input named `_charset_` `UTF-8`; a text area
-/// the text the person left it, else its markup's; any other input its
-/// value as its editor holds it (`field_scalars`). Every name and value
-/// has its line breaks as CR LF. A form the tree does not rank sends
-/// nothing.
+/// button `x` and `y` of 0, prefixed by its name; a file input each file
+/// the person chose (`State::file`), at most `MAX_INPUT_FILES`, else one
+/// entry of no file; a hidden input named `_charset_` `UTF-8`; a text
+/// area the text the person left it, else its markup's; any other input
+/// its value as its editor holds it (`field_scalars`). Every name and
+/// text value has its line breaks as CR LF, a file as chosen. A form the
+/// tree does not rank sends nothing.
 pub fn form_entries<E>(
     tree: &Tree,
     form: NodeId,
@@ -916,7 +982,7 @@ pub fn form_entries<E>(
     // "create an entry").
     let mut out = |name: &mut dyn Iterator<Item = char>, value: Value<'_>| match value {
         Value::Text(value) => sink(&mut Crlf::new(name), Value::Text(&mut Crlf::new(value))),
-        Value::File => sink(&mut Crlf::new(name), Value::File),
+        file @ Value::File(_) => sink(&mut Crlf::new(name), file),
     };
     for (id, barred) in owned(tree, form) {
         let Some(element) = document.node(id).and_then(|n| n.element()) else {
@@ -1008,7 +1074,17 @@ pub fn form_entries<E>(
                     )?;
                 }
             }
-            _ if is("file") => out(&mut name.chars(), Value::File)?,
+            _ if is("file") => {
+                let mut files = (0..MAX_INPUT_FILES).map_while(|index| state.file(id, index));
+                match files.next() {
+                    None => out(&mut name.chars(), Value::File(None))?,
+                    Some(first) => {
+                        for file in core::iter::once(first).chain(files) {
+                            out(&mut name.chars(), Value::File(Some(file)))?;
+                        }
+                    }
+                }
+            }
             _ if is("hidden") => {
                 if name.eq_ignore_ascii_case("_charset_") && value.is_none_or(str::is_empty) {
                     out(&mut name.chars(), Value::Text(&mut "UTF-8".chars()))?;
@@ -1068,6 +1144,12 @@ pub fn implicit(tree: &Tree, form: NodeId) -> Option<Option<NodeId>> {
         blocking += usize::from(blocks);
     }
     (blocking <= 1).then_some(None)
+}
+
+/// `scalars` with every line break as CR LF, as an entry's text is: for
+/// a file's name, which an encoding sends as a pair's value.
+pub fn crlf<'a>(scalars: &'a mut dyn Iterator<Item = char>) -> impl Iterator<Item = char> + 'a {
+    Crlf::new(scalars)
 }
 
 /// Scalars with every line break, a lone CR, a lone LF or a CR LF, as
@@ -2374,11 +2456,17 @@ mod tests {
         let mut list = Vec::new();
         let form = node_by_id(tree, form);
         let submitter = submitter.map(|id| node_by_id(tree, id));
-        // No file as `<no file>`.
+        // A file as `file:` its name, type and bytes; no file as empty.
         let entries = form_entries(tree, form, submitter, state, &mut |name, value| {
             let value = match value {
                 Value::Text(text) => text.collect(),
-                Value::File => "<no file>".to_string(),
+                Value::File(None) => String::new(),
+                Value::File(Some(f)) => format!(
+                    "file:{} {} {}",
+                    f.name,
+                    f.media,
+                    String::from_utf8_lossy(f.bytes)
+                ),
             };
             list.push((name.collect(), value));
             Ok::<(), ()>(())
@@ -2437,7 +2525,7 @@ mod tests {
                 ("sig", "h1\r\nh2"),
                 ("t2", "a\r\nb"),
                 ("l", "Text"),
-                ("up", "<no file>"),
+                ("up", ""),
                 ("go", "Go"),
             ]
         );
@@ -2460,6 +2548,65 @@ mod tests {
             list.last().map(|(n, v)| (n.as_str(), v.as_str())),
             Some(("b", "B"))
         );
+    }
+
+    /// Files a caller holds for file input `node`: `count` of them.
+    #[derive(Debug)]
+    struct Files {
+        node: NodeId,
+        count: usize,
+    }
+    impl State for Files {
+        fn file(&self, node: NodeId, index: usize) -> Option<ChosenFile<'_>> {
+            const NAMES: &[&str] = &["a.txt", "b\nc.png"];
+            (node == self.node && index < self.count).then(|| ChosenFile {
+                name: NAMES.get(index).copied().unwrap_or("more"),
+                media: "text/plain",
+                bytes: b"x\ny",
+            })
+        }
+    }
+
+    /// A file input sends each file chosen, in order, as chosen (a name's
+    /// and the bytes' line breaks kept), else one entry of no file; at
+    /// most `MAX_INPUT_FILES` of them; and is shown by its first file's
+    /// name and its count.
+    #[test]
+    fn a_file_input_sends_each_file_chosen_else_none() {
+        let tree = tree_of(
+            "<form id=f><input type=file name=up id=up multiple>\
+             <input type=file name=other></form>",
+        );
+        let node = node_by_id(&tree, "up");
+        let two = Files { node, count: 2 };
+        let (list, _) = entries_of(&tree, "f", None, &two);
+        let pairs: Vec<(&str, &str)> = list.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        assert_eq!(
+            pairs,
+            [
+                ("up", "file:a.txt text/plain x\ny"),
+                ("up", "file:b\nc.png text/plain x\ny"),
+                ("other", ""),
+            ]
+        );
+        let all = Files {
+            node,
+            count: usize::MAX,
+        };
+        let (list, _) = entries_of(&tree, "f", None, &all);
+        assert_eq!(list.len(), MAX_INPUT_FILES + 1);
+        assert_eq!(
+            file_choice(&two, node),
+            Some(FileChoice {
+                count: 2,
+                name: "a.txt"
+            })
+        );
+        assert_eq!(
+            file_choice(&all, node).map(|c| c.count),
+            Some(MAX_INPUT_FILES)
+        );
+        assert_eq!(file_choice(&Files { node, count: 0 }, node), None);
     }
 
     /// A `multiple` select the person stepped sends their choice, not its
@@ -2657,6 +2804,28 @@ mod tests {
         assert_eq!(of("<input type=checkbox>", "input"), None);
         assert_eq!(of("<input type=radio>", "input"), None);
         assert_eq!(of("<textarea></textarea>", "textarea"), None);
+    }
+
+    /// A file input shows the one file's name, how many when more, else
+    /// that none is chosen.
+    #[test]
+    fn a_file_input_shows_a_name_a_count_or_none() {
+        let mut digits = [0u8; 32];
+        let choice = |count| {
+            Some(FileChoice {
+                count,
+                name: "a.txt",
+            })
+        };
+        assert_eq!(file_shown(None, &mut digits), NO_FILE);
+        assert_eq!(file_shown(choice(0), &mut digits), NO_FILE);
+        assert_eq!(file_shown(choice(1), &mut digits), "a.txt");
+        assert_eq!(file_shown(choice(2), &mut digits), "2 files");
+        assert_eq!(file_shown(choice(32), &mut digits), "32 files");
+        assert_eq!(
+            file_shown(choice(usize::MAX), &mut digits),
+            "18446744073709551615 files"
+        );
     }
 
     #[test]
