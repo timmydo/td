@@ -3654,6 +3654,11 @@ fn a_kill_leaves_temporaries_and_no_gap() {
     ]);
     assert!(!st.success() && out.is_empty(), "{out}");
     let child = f.start();
+    // The restarted archiver catches up under its own `seg.tmp`; once it
+    // has, nothing writes and neither name may exist.
+    until("the archive copies", || {
+        stat(&f, "archive_behind_bytes") == 0
+    });
     assert!(!archive.join("seg.tmp").exists());
     assert!(!archive.join("upload-3.tmp").exists());
     puts(&f, 5000, 10, 3);
