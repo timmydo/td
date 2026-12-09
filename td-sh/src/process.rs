@@ -2708,8 +2708,68 @@ mod thread_state {
 mod tests {
     use super::{exec, OpenKind, EEXIST, ENOENT, ENOTDIR};
 
+    /// External `echo` and `cat`, as `#!/bin/sh` scripts in an owned
+    /// directory: a host's `/bin` may hold nothing but `sh`. The captures
+    /// below need a command the shell must spawn, not a builtin.
+    struct Externals {
+        _dir: td_fs::TempDir,
+        echo: String,
+        cat: String,
+    }
+
+    fn externals() -> Externals {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = td_fs::TempDir::new("td-sh-externals").unwrap();
+        let tool = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // A child another test thread forks while the write is open
+            // holds a writable copy until it execs, and the kernel answers
+            // an exec of the script with ETXTBSY until then. One clean run
+            // here closes that window for good: no writer opens it again.
+            let mut tries = 0;
+            loop {
+                let run = std::process::Command::new(&path)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .status();
+                match run {
+                    Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 200 => {
+                        tries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    run => {
+                        let status =
+                            run.unwrap_or_else(|e| panic!("{name} fixture needs /bin/sh: {e}"));
+                        assert!(status.success(), "{name} fixture");
+                        break;
+                    }
+                }
+            }
+            // Quoted for the shell under test, which splits a bare word.
+            format!("'{}'", path.to_str().unwrap().replace('\'', r"'\''"))
+        };
+        let echo = tool("echo", "#!/bin/sh\nprintf '%s\\n' \"$*\"\n");
+        // A last line without a newline is still the file's: `read` fails at
+        // end of file but has already stored what it read.
+        let cat = tool(
+            "cat",
+            "#!/bin/sh\nif [ \"$#\" -gt 0 ]; then exec <\"$1\"; fi\n\
+             while IFS= read -r line; do printf '%s\\n' \"$line\"; done\n\
+             printf '%s' \"$line\"\n",
+        );
+        Externals {
+            _dir: dir,
+            echo,
+            cat,
+        }
+    }
+
     #[test]
     fn an_external_capture_returns_a_complete_value_or_an_error() {
+        let tools = externals();
+        let code = format!("{} word", tools.echo);
         let mut passed = false;
         for attempts in 0..64 {
             let mut sh = exec::Shell::new_for_test();
@@ -2717,7 +2777,7 @@ mod tests {
             sh.allowance = exec::ShellAllowance(Some(std::sync::Arc::new(
                 crate::allocation::Alloc::new(attempts),
             )));
-            let capture = super::capture_stdout(&mut sh, "/bin/echo word", 1, false);
+            let capture = super::capture_stdout(&mut sh, &code, 1, false);
             match capture {
                 Ok(s) => {
                     assert_eq!(s, "word\n", "allowance {attempts}");
@@ -2763,12 +2823,14 @@ mod tests {
 
     #[test]
     fn jobs_substitutions_and_exit_traps_refuse_partial_capture() {
+        let tools = externals();
         for body in [
-            "printf pre; { a=(more); printf done; } &",
-            "printf pre; /bin/cat <(a=(more); printf done)",
-            "trap 'a=(more); printf done' EXIT; printf pre",
-            "PS4='$(a=(more); printf trace)'; set -x; printf pre; printf done",
+            "printf pre; { a=(more); printf done; } &".to_owned(),
+            format!("printf pre; {} <(a=(more); printf done)", tools.cat),
+            "trap 'a=(more); printf done' EXIT; printf pre".to_owned(),
+            "PS4='$(a=(more); printf trace)'; set -x; printf pre; printf done".to_owned(),
         ] {
+            let body = body.as_str();
             let mut complete = false;
             for attempts in 0..160 {
                 let mut sh = exec::Shell::new_for_test();
@@ -2795,7 +2857,9 @@ mod tests {
 
     #[test]
     fn a_backtick_closer_preserves_heredoc_refusal() {
-        let body = "/bin/cat <<EOF; )\n${a[]}word\nEOF\n";
+        let tools = externals();
+        let body = format!("{} <<EOF; )\n${{a[]}}word\nEOF\n", tools.cat);
+        let body = body.as_str();
         let mut sh = exec::Shell::new_for_test();
         sh.fds.set(2, super::Fd::Null);
         sh.allowance =
@@ -2805,19 +2869,22 @@ mod tests {
         );
         sh.allowance = exec::ShellAllowance::default();
         assert!(crate::parser::parse_subst_body(&sh.allowance, body, &sh.aliases, 1, true).is_ok());
+        let code = format!("{} <<EOF; )\nword\nEOF\n", tools.cat);
         assert_eq!(
-            super::capture_stdout(&mut sh, "/bin/cat <<EOF; )\nword\nEOF\n", 1, true).unwrap(),
+            super::capture_stdout(&mut sh, &code, 1, true).unwrap(),
             "word\n"
         );
     }
 
     #[test]
     fn external_capture_refusal_never_publishes_partial_output() {
+        let tools = externals();
         for script in [
-            "value=$(/bin/echo word); result=yes",
-            "value=$(exec /bin/echo word); result=yes",
-            "value=$(printf '%s' word); result=yes",
+            format!("value=$({} word); result=yes", tools.echo),
+            format!("value=$(exec {} word); result=yes", tools.echo),
+            "value=$(printf '%s' word); result=yes".to_owned(),
         ] {
+            let script = script.as_str();
             let mut completed = false;
             for attempts in 0..96 {
                 let mut shell = exec::Shell::new_for_test();
