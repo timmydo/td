@@ -36,3 +36,7 @@ pub mod file_chooser;
     reason = "the shared keyboard profile is broader than one chooser"
 )]
 pub mod keyboard;
+// td-fs's fixture guard, for tests that own a directory.
+#[cfg(test)]
+#[path = "../../td-fs/src/temp_dir.rs"]
+mod temp_dir;

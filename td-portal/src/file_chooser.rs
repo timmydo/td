@@ -56,6 +56,7 @@ const MIN_HEIGHT: usize = FINDER_TOP + 5 * ROW;
 
 const O_DIRECTORY: i32 = 0x0001_0000;
 const O_NOFOLLOW: i32 = 0x0002_0000;
+const O_NONBLOCK: i32 = 0o4000;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileFilter {
@@ -150,6 +151,8 @@ pub struct Chooser {
     // the whole glyph table, so rebuilding it on every keystroke-driven frame
     // is wasted work. td-editor and td-setup cache it the same way.
     font: Font,
+    /// Dot-names are never listed: td-web's chooser.
+    hide_dots: bool,
 }
 
 impl Chooser {
@@ -159,7 +162,7 @@ impl Chooser {
         guest_root: &Path,
         mode: Mode,
     ) -> Result<Self, String> {
-        Self::open_with_options(title, host_root, guest_root, mode, None, None)
+        Self::open_with_options(title, host_root, guest_root, mode, None, None, false)
     }
 
     pub fn open_with_options(
@@ -169,6 +172,7 @@ impl Chooser {
         mode: Mode,
         accept_label: Option<String>,
         filter: Option<FileFilter>,
+        hide_dots: bool,
     ) -> Result<Self, String> {
         if title.len() > MAX_RENDERED_TITLE_BYTES || title.chars().any(char::is_control) {
             return Err(format!(
@@ -192,7 +196,7 @@ impl Chooser {
                 host_root.display()
             )
         })?;
-        let (entries, directory_truncated) = read_entries(&root)?;
+        let (entries, directory_truncated) = read_entries(&root, hide_dots)?;
         let chosen = BTreeSet::new();
         let listing = listing_of(
             guest_root,
@@ -227,6 +231,7 @@ impl Chooser {
             selection_limit_hit: false,
             finished: false,
             font: td_ui::font::pinned()?,
+            hide_dots,
         })
     }
 
@@ -513,7 +518,7 @@ impl Chooser {
             .directories
             .get(self.directories.len().saturating_sub(2))
             .ok_or_else(|| "file chooser parent descriptor is absent".to_string())?;
-        let (entries, truncated) = read_entries(target)?;
+        let (entries, truncated) = read_entries(target, self.hide_dots)?;
         let mut relative = self.relative.clone();
         let from = relative
             .file_name()
@@ -563,7 +568,7 @@ impl Chooser {
             .last()
             .ok_or_else(|| "file chooser current descriptor is absent".to_string())?;
         let directory = open_child_directory(current, &entry.name, entry.device, entry.inode)?;
-        let (entries, truncated) = read_entries(&directory)?;
+        let (entries, truncated) = read_entries(&directory, self.hide_dots)?;
         let listing = listing_of(
             &self.guest_root,
             &relative,
@@ -738,7 +743,7 @@ fn open_child_directory(
     Ok(directory)
 }
 
-fn read_entries(directory: &File) -> Result<(Vec<Entry>, bool), String> {
+fn read_entries(directory: &File, hide_dots: bool) -> Result<(Vec<Entry>, bool), String> {
     let path = descriptor_path(directory);
     let iterator = fs::read_dir(&path)
         .map_err(|error| format!("read chooser directory descriptor: {error}"))?;
@@ -754,6 +759,11 @@ fn read_entries(directory: &File) -> Result<(Vec<Entry>, bool), String> {
         }
         let item = result.map_err(|error| format!("read chooser entry: {error}"))?;
         let name = item.file_name();
+        // A dot-name is not offered to a caller whose chooser hides them
+        // (td-web's), at any depth: it is never listed, so never picked.
+        if hide_dots && name.as_bytes().starts_with(b".") {
+            continue;
+        }
         let next_names = names
             .checked_add(name.as_bytes().len())
             .ok_or_else(|| "file chooser directory name accounting overflow".to_string())?;
@@ -863,6 +873,113 @@ fn push_hex_escape(text: &mut String, byte: u8) {
 
 fn selection_key(relative: &Path, name: &OsStr) -> Vec<u8> {
     relative.join(name).as_os_str().as_bytes().to_vec()
+}
+
+/// The most bytes of a chosen file's name handed on: a Linux name's.
+pub const MAX_CHOSEN_NAME: usize = 255;
+
+/// A held directory's child's path: `/proc/self/fd/N/` and one name.
+const CHILD_PATH: usize = 32 + MAX_CHOSEN_NAME;
+
+/// `name`, one path element, below held `directory`, written into
+/// `buffer` as its descriptor path, so nothing is resolved by name above it.
+fn child<'a>(
+    directory: &File,
+    name: &[u8],
+    buffer: &'a mut [u8; CHILD_PATH],
+) -> Result<&'a Path, &'static str> {
+    use std::io::Write as _;
+    let mut cursor = &mut buffer[..];
+    write!(cursor, "/proc/self/fd/{}/", directory.as_raw_fd())
+        .and_then(|()| cursor.write_all(name))
+        .map_err(|_| "a chosen file's path element is past its bound")?;
+    let used = CHILD_PATH - cursor.len();
+    let path = buffer.get(..used).ok_or("a chosen file's path element")?;
+    Ok(Path::new(OsStr::from_bytes(path)))
+}
+
+/// The file a chooser result `uri` names below `root`, opened read-only
+/// for a caller that takes descriptors (td-web's): each path element
+/// resolved from the directory before it, held, without following a
+/// link, none empty or a dot-name (so neither `.` nor `..`); the last a
+/// regular file of at most `most` bytes, opened nonblocking so a planted
+/// FIFO cannot stall the open. Its last element's name is written into
+/// `name`, its length returned beside the file.
+pub fn chosen_file(
+    root: &Path,
+    uri: &str,
+    most: u64,
+    name: &mut [u8; MAX_CHOSEN_NAME],
+) -> Result<(File, usize), String> {
+    let encoded = uri
+        .strip_prefix("file://")
+        .ok_or("a chosen file's URI is not a file URI")?;
+    let mut path = [0u8; MAX_PATH_BYTES];
+    let mut length = 0usize;
+    let mut bytes = encoded.bytes();
+    while let Some(byte) = bytes.next() {
+        let byte = if byte == b'%' {
+            let mut hex = || {
+                bytes
+                    .next()
+                    .and_then(|digit| char::from(digit).to_digit(16))
+                    .ok_or("a chosen file's URI has a malformed escape")
+            };
+            let high = hex()?;
+            let low = hex()?;
+            u8::try_from(high * 16 + low).map_err(|_| "a chosen file's URI escape")?
+        } else {
+            byte
+        };
+        let slot = path
+            .get_mut(length)
+            .ok_or("a chosen file's path is past its bound")?;
+        *slot = byte;
+        length += 1;
+    }
+    let relative = path
+        .get(..length)
+        .and_then(|path| path.strip_prefix(root.as_os_str().as_bytes()))
+        .and_then(|rest| rest.strip_prefix(b"/"))
+        .ok_or("a chosen file lies outside the chooser's root")?;
+    let (directories, last) = match relative.iter().rposition(|&byte| byte == b'/') {
+        Some(at) => (relative.get(..at), relative.get(at + 1..)),
+        None => (Some(&b""[..]), Some(relative)),
+    };
+    let (Some(directories), Some(last)) = (directories, last) else {
+        return Err("a chosen file's path does not split".into());
+    };
+    let refused = |element: &[u8]| element.is_empty() || element.starts_with(b".");
+    if refused(last) || !directories.is_empty() && directories.split(|&b| b == b'/').any(refused) {
+        return Err("a chosen file's path holds an empty or dot element".into());
+    }
+    let mut directory = open_directory(root).map_err(|_| "the chooser root does not open")?;
+    let mut buffer = [0u8; CHILD_PATH];
+    if !directories.is_empty() {
+        for element in directories.split(|&byte| byte == b'/') {
+            directory = open_directory(child(&directory, element, &mut buffer)?)
+                .map_err(|_| "a chosen file's directory does not open")?;
+        }
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(child(&directory, last, &mut buffer)?)
+        .map_err(|_| "a chosen file does not open")?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "a chosen file cannot be inspected")?;
+    if !metadata.is_file() {
+        return Err("a chosen file is not a regular file".into());
+    }
+    if metadata.len() > most {
+        return Err("a chosen file is past its bound".into());
+    }
+    let to = name
+        .get_mut(..last.len())
+        .ok_or("a chosen file's name is past its bound")?;
+    to.copy_from_slice(last);
+    Ok((file, last.len()))
 }
 
 pub fn file_uri(path: &Path) -> Result<String, String> {
@@ -1121,6 +1238,7 @@ mod tests {
             Mode::OpenFile { multiple: false },
             Some("Select".into()),
             Some(filter),
+            false,
         )
         .unwrap();
         assert!(chooser.status_line().contains("APP FILTER=\"All Files\""));
@@ -1136,6 +1254,7 @@ mod tests {
             Mode::OpenFile { multiple: false },
             Some("x".repeat(MAX_ACCEPT_LABEL_BYTES + 1)),
             None,
+            false,
         )
         .is_err());
     }
@@ -1172,6 +1291,81 @@ mod tests {
             Outcome::Accepted(vec!["file:///home/td/Downloads/Alpha%20report.txt".into()])
         );
         assert!(chooser.apply(Action::Backspace).is_err());
+    }
+
+    #[test]
+    fn chosen_files_open_below_the_root_without_links_dots_or_more_than_their_bound() {
+        let dir = crate::temp_dir::TempDir::new("td-portal-chosen").unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("dir")).unwrap();
+        fs::create_dir(root.join(".ssh")).unwrap();
+        fs::write(root.join("dir").join("a b.txt"), b"abc").unwrap();
+        fs::write(root.join(".ssh").join("key"), b"secret").unwrap();
+        fs::write(root.join(".hidden"), b"h").unwrap();
+        fs::write(root.join("big"), vec![0u8; 9]).unwrap();
+        symlink(root.join("dir").join("a b.txt"), root.join("link")).unwrap();
+        symlink(root.join(".ssh"), root.join("keys")).unwrap();
+        let uri = |path: &str| file_uri(&root.join(path)).unwrap();
+        let mut name = [0u8; MAX_CHOSEN_NAME];
+        let (file, length) = chosen_file(root, &uri("dir/a b.txt"), 8, &mut name).unwrap();
+        assert_eq!(&name[..length], b"a b.txt");
+        assert_eq!(file.metadata().unwrap().len(), 3);
+        for refused in [
+            uri("link"),
+            uri("keys/key"),
+            uri(".ssh/key"),
+            uri(".hidden"),
+            uri("dir"),
+            uri("big"),
+            uri("missing"),
+            format!("{}/../dir/a%20b.txt", uri("dir")),
+            "file:///etc/passwd".to_string(),
+            format!("{}%2", uri("dir/a")),
+            "http://example.org/".to_string(),
+        ] {
+            assert!(
+                chosen_file(root, &refused, 8, &mut name).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    /// A chooser that hides dot-names lists none, at the root or below,
+    /// so one cannot be picked; another lists them.
+    #[test]
+    fn a_chooser_hiding_dot_names_lists_none_at_any_depth() {
+        let dir = crate::temp_dir::TempDir::new("td-portal-dots").unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("dir")).unwrap();
+        fs::create_dir(root.join(".ssh")).unwrap();
+        fs::write(root.join(".bashrc"), b"x").unwrap();
+        fs::write(root.join("dir").join(".env"), b"x").unwrap();
+        fs::write(root.join("dir").join("seen.txt"), b"x").unwrap();
+        let names = |chooser: &Chooser| -> Vec<String> {
+            chooser
+                .entries
+                .iter()
+                .map(|e| e.name.to_string_lossy().into_owned())
+                .collect()
+        };
+        let open = |hide| {
+            Chooser::open_with_options(
+                "Open",
+                root,
+                root,
+                Mode::OpenFile { multiple: false },
+                None,
+                None,
+                hide,
+            )
+            .unwrap()
+        };
+        let mut hiding = open(true);
+        assert_eq!(names(&hiding), ["dir"]);
+        assert_eq!(hiding.apply(Action::Activate).unwrap(), Outcome::Pending);
+        assert_eq!(names(&hiding), ["seen.txt"], "below the root too");
+        let showing = open(false);
+        assert_eq!(names(&showing), [".ssh", "dir", ".bashrc"]);
     }
 
     #[test]

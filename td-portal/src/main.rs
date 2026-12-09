@@ -185,6 +185,17 @@ const FILE_CHOOSER_SOCKET: &str = "/run/td-compositor/1000/td-portal-wayland-0";
 const FILE_CHOOSER_RUNTIME: &str = "/run/td-portal/1000";
 const FIREFOX_HOST_DOWNLOADS: &str = "/var/td-portal-files/1000/Downloads";
 const FIREFOX_GUEST_DOWNLOADS: &str = "/home/td/Downloads";
+/// The person's home as td-authd shows it to this portal: read-only, its
+/// top-level dot-directories covered (td-authd/DESIGN.md, "Portal file
+/// preparation"). td-web chooses there, and its paths never leave the
+/// portal: the files go as descriptors.
+const WEB_HOST_HOME: &str = "/var/td-portal-files/1000/home";
+/// The largest file handed to td-web, its own bound for a file.
+const MAX_WEB_FILE: u64 = 16 << 20;
+/// Where each chosen file's descriptor goes before the Request's
+/// `Response`: a signal on the Request's path, `(u index, s name, h file)`.
+const CHOSEN_INTERFACE: &str = "td.portal.Chosen";
+const CHOSEN_MEMBER: &str = "File";
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(20);
 const OWNER_MATCH: &str = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
 pub const READY_MARKER: &str = "TD-PORTAL-READY namespaces=2 settings=11 version=1";
@@ -1302,6 +1313,8 @@ struct PendingOpen {
     mode: file_chooser::Mode,
     accept_label: Option<String>,
     filter: Option<file_chooser::FileFilter>,
+    /// The caller asked for the files as descriptors (`td.descriptors`).
+    descriptors: bool,
 }
 
 #[derive(Debug)]
@@ -1312,6 +1325,9 @@ struct ActiveDialog {
     presented: bool,
     cancelled: bool,
     filter: Option<file_chooser::FileFilter>,
+    /// The files go to the caller as descriptors, one a message, not as
+    /// URIs: td-web's request.
+    descriptors: bool,
 }
 
 /// Starts an open-with request's worker, its notices reaching the service
@@ -1370,6 +1386,27 @@ struct ServiceState {
     /// The outline face, read once at startup; each dialog draws with its
     /// own copy.
     typeface: Option<td_ui::typeface::Typeface>,
+    /// Where each FileChooser caller chooses; a test names its own.
+    roots: ChooserRoots,
+}
+
+/// Firefox's Downloads view and its guest path, and the home view td-web
+/// chooses in.
+struct ChooserRoots {
+    downloads: (PathBuf, PathBuf),
+    home: PathBuf,
+}
+
+impl Default for ChooserRoots {
+    fn default() -> Self {
+        Self {
+            downloads: (
+                PathBuf::from(FIREFOX_HOST_DOWNLOADS),
+                PathBuf::from(FIREFOX_GUEST_DOWNLOADS),
+            ),
+            home: PathBuf::from(WEB_HOST_HOME),
+        }
+    }
 }
 
 fn consume_bus_frame(
@@ -1568,6 +1605,7 @@ fn begin_open_file(
             mode: parsed.mode,
             accept_label: parsed.accept_label,
             filter: parsed.filter,
+            descriptors: parsed.descriptors,
         },
     );
     connection.write_frame(&query)
@@ -1722,24 +1760,37 @@ fn consume_identity_reply(
             .map(|()| true);
         }
     };
-    if app_id.as_deref() != Some("firefox") {
-        return refuse_open_file_identity(
-            connection,
-            &pending,
-            "FileChooser currently admits only the authenticated Firefox grant",
-        )
-        .map(|()| true);
-    }
+    // Firefox chooses in its Downloads grant and takes URIs; td-web
+    // chooses in the person's home view and takes descriptors alone.
+    let (roots, unavailable) = match (app_id.as_deref(), pending.descriptors) {
+        (Some("firefox"), false) => (
+            (
+                PathBuf::from(&state.roots.downloads.0),
+                PathBuf::from(&state.roots.downloads.1),
+            ),
+            "FileChooser Downloads grant is unavailable",
+        ),
+        (Some("web"), true) => (
+            (
+                PathBuf::from(&state.roots.home),
+                PathBuf::from(&state.roots.home),
+            ),
+            "FileChooser home view is unavailable",
+        ),
+        _ => {
+            return refuse_open_file_identity(
+                connection,
+                &pending,
+                "FileChooser admits only the authenticated Firefox grant and td-web's descriptors",
+            )
+            .map(|()| true);
+        }
+    };
     if state.active.len() >= MAX_ACTIVE_FILE_CHOOSERS {
         return refuse_open_file_limit(connection, &pending).map(|()| true);
     }
-    if !download_grant_ready(Path::new(FIREFOX_HOST_DOWNLOADS), PORTAL_UID) {
-        return refuse_open_file_identity(
-            connection,
-            &pending,
-            "FileChooser Downloads grant is unavailable",
-        )
-        .map(|()| true);
+    if !download_grant_ready(&roots.0, PORTAL_UID) {
+        return refuse_open_file_identity(connection, &pending, unavailable).map(|()| true);
     }
     let path = match state
         .handles
@@ -1771,6 +1822,7 @@ fn consume_identity_reply(
             presented: false,
             cancelled: false,
             filter: pending.filter.clone(),
+            descriptors: pending.descriptors,
         },
     );
     let config = dialog::DialogConfig {
@@ -1779,11 +1831,12 @@ fn consume_identity_reply(
         title: pending.title,
         parent_handle: pending.parent_handle,
         app_id: app_id.unwrap_or_default(),
-        host_root: PathBuf::from(FIREFOX_HOST_DOWNLOADS),
-        guest_root: PathBuf::from(FIREFOX_GUEST_DOWNLOADS),
+        host_root: roots.0,
+        guest_root: roots.1,
         mode: pending.mode,
         accept_label: pending.accept_label,
         filter: pending.filter,
+        hide_dots: pending.descriptors,
         connector: state.connector.clone(),
         typeface: state.typeface.clone(),
     };
@@ -1875,6 +1928,9 @@ fn consume_dialog_notice(
                 return Err(io::Error::other(
                     "a completed FileChooser lost its Request handle",
                 ));
+            }
+            if active.descriptors {
+                return deliver_chosen(connection, path, &active, outcome, &state.roots.home);
             }
             let serial = connection.next_serial()?;
             let (frame, record) = file_chooser_completion(
@@ -2351,6 +2407,7 @@ struct ParsedOpen {
     mode: file_chooser::Mode,
     accept_label: Option<String>,
     filter: Option<file_chooser::FileFilter>,
+    descriptors: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2415,6 +2472,7 @@ fn parse_open_file(call: &Message<'_>) -> Result<ParsedOpen, PortalCallError> {
     let mut filters = None;
     let mut current_filter = None;
     let mut current_folder = false;
+    let mut descriptors = None;
     for entry in entries {
         let pair = entry
             .as_seq()
@@ -2503,10 +2561,26 @@ fn parse_open_file(call: &Message<'_>) -> Result<ParsedOpen, PortalCallError> {
                     "td FileChooser does not yet implement choices",
                 ));
             }
+            // td's own: the files as read-only descriptors, one a
+            // message, rather than URIs (applications/portals.md, "Caller
+            // authentication").
+            "td.descriptors" => {
+                if descriptors.is_some() {
+                    return Err(open_error(INVALID_OPEN, "td.descriptors appears twice"));
+                }
+                descriptors = Some(variant_bool(*value, "td.descriptors")?);
+            }
             _ => {}
         }
     }
     let filter = select_filter(filters, current_filter)?;
+    let descriptors = descriptors.unwrap_or(false);
+    if descriptors && directory == Some(true) {
+        return Err(open_error(
+            UNSUPPORTED_OPEN,
+            "td FileChooser hands a directory to no caller as a descriptor",
+        ));
+    }
     if modal == Some(false) {
         return Err(open_error(
             UNSUPPORTED_OPEN,
@@ -2532,6 +2606,7 @@ fn parse_open_file(call: &Message<'_>) -> Result<ParsedOpen, PortalCallError> {
         },
         accept_label,
         filter,
+        descriptors,
     })
 }
 
@@ -3116,6 +3191,144 @@ fn file_chooser_completion(
 
 fn file_chooser_completion_record(path: &str, response: u32) -> String {
     format!("TD-PORTAL-FILE-CHOOSER-COMPLETED path={path} response={response}")
+}
+
+/// td-web's answer to its Request at `path`. Every chosen file is opened
+/// read-only below `root`, the home view (`file_chooser::chosen_file`), so
+/// one that cannot be (gone, a link, a dot-name, not regular, past
+/// `MAX_WEB_FILE`) answers 2 with no descriptor sent. Then each file goes
+/// as its own `File` signal carrying its one descriptor, in the order
+/// chosen, and the `Response` follows, 0 with `td.files` their count; a
+/// cancel answers 1. The paths stay in the portal, and nothing logs a
+/// file's name.
+fn deliver_chosen(
+    connection: &mut Connection,
+    path: &str,
+    active: &ActiveDialog,
+    outcome: Result<file_chooser::Outcome, String>,
+    root: &Path,
+) -> io::Result<()> {
+    let mut opened: [Option<ChosenFile>; file_chooser::MAX_SELECTIONS] =
+        std::array::from_fn(|_| None);
+    // The dialog's errors and the opens' can name the person's files: a
+    // fixed line is logged, with the Request's path alone.
+    let failed = match outcome {
+        Ok(file_chooser::Outcome::Accepted(uris)) => open_chosen(&uris, root, &mut opened).is_err(),
+        Ok(file_chooser::Outcome::Cancelled) => false,
+        Ok(file_chooser::Outcome::Pending) | Err(_) => true,
+    };
+    let response = if failed {
+        eprintln!("td-portal: FileChooser {path}: td-web's files were not handed over");
+        opened = std::array::from_fn(|_| None);
+        2
+    } else if opened.iter().all(Option::is_none) {
+        1
+    } else {
+        0
+    };
+    let files = opened.iter().flatten().count();
+    for (index, (file, name, length)) in opened.iter().flatten().enumerate() {
+        let name = name.get(..*length).unwrap_or_default();
+        // A name that is not UTF-8 goes as `file`: td-web shows it, no more.
+        let name = core::str::from_utf8(name).unwrap_or("file");
+        let serial = connection.next_serial()?;
+        let frame = chosen_signal(active.endian, serial, path, &active.owner, index, name)?;
+        connection
+            .stream
+            .set_write_timeout(Some(EXCHANGE_TIMEOUT))?;
+        let fd = std::os::fd::AsRawFd::as_raw_fd(file);
+        let sent = sys::send_with_fd(&connection.stream, &frame, fd);
+        connection.stream.set_write_timeout(None)?;
+        sent?;
+    }
+    let serial = connection.next_serial()?;
+    let frame = descriptor_response(active.endian, serial, path, &active.owner, response, files)?;
+    connection.write_frame(&frame)?;
+    println!("{}", file_chooser_completion_record(path, response));
+    io::stdout().flush()
+}
+
+/// A chosen file opened for td-web: its descriptor's file, its name's
+/// bytes and their length.
+type ChosenFile = (fs::File, [u8; file_chooser::MAX_CHOSEN_NAME], usize);
+
+/// Every one of `uris` opened below `root` into `opened`, in order: the
+/// first that cannot be, or one past the chooser's selections, refuses
+/// the lot, which the caller then drops.
+fn open_chosen(
+    uris: &[String],
+    root: &Path,
+    opened: &mut [Option<ChosenFile>; file_chooser::MAX_SELECTIONS],
+) -> Result<(), String> {
+    if uris.len() > opened.len() {
+        return Err("more files than a choice holds".into());
+    }
+    for (slot, uri) in opened.iter_mut().zip(uris) {
+        let mut name = [0u8; file_chooser::MAX_CHOSEN_NAME];
+        let (file, length) = file_chooser::chosen_file(root, uri, MAX_WEB_FILE, &mut name)?;
+        *slot = Some((file, name, length));
+    }
+    Ok(())
+}
+
+/// One chosen file's signal to `destination`: its place in the choice,
+/// its name and its descriptor, the message's one.
+fn chosen_signal(
+    endian: Endian,
+    serial: u32,
+    path: &str,
+    destination: &str,
+    index: usize,
+    name: &str,
+) -> io::Result<Vec<u8>> {
+    let index = u32::try_from(index).map_err(|_| io::Error::other("a chosen file's index"))?;
+    message::Builder::signal(endian, path, CHOSEN_INTERFACE, CHOSEN_MEMBER)
+        .destination(destination)
+        .serial(serial)
+        .unix_fds(1)
+        .body("ush", |writer| {
+            writer.uint32(index);
+            writer.string(name)?;
+            writer.unix_fd(0);
+            Ok(())
+        })
+        .map_err(wire_error)?
+        .encode()
+        .map_err(message_error)
+}
+
+/// The `Response` of a Request answered with descriptors: `td.files`, how
+/// many `File` signals came before it, and no URI.
+fn descriptor_response(
+    endian: Endian,
+    serial: u32,
+    path: &str,
+    destination: &str,
+    response: u32,
+    files: usize,
+) -> io::Result<Vec<u8>> {
+    let files = u32::try_from(files).map_err(|_| io::Error::other("the chosen files' count"))?;
+    message::Builder::signal(endian, path, handles::REQUEST_INTERFACE, "Response")
+        .destination(destination)
+        .serial(serial)
+        .body("ua{sv}", |writer| {
+            writer.uint32(response);
+            writer.array("{sv}", |writer| {
+                if response != 0 {
+                    return Ok(());
+                }
+                writer.dict_entry(|writer| {
+                    writer.string("td.files")?;
+                    writer.variant("u", |writer| {
+                        writer.uint32(files);
+                        Ok(())
+                    })
+                })
+            })
+        })
+        .map_err(wire_error)?
+        .encode()
+        .map_err(message_error)
 }
 
 fn request_response(
@@ -4106,6 +4319,39 @@ mod tests {
         })
     }
 
+    /// `td.descriptors` is read once, a boolean, and refused beside
+    /// `directory`; without it a request takes URIs.
+    #[test]
+    fn td_descriptors_is_read_and_refused_for_a_directory() {
+        let parsed = |options: &[(&str, bool)]| {
+            let call = open_file_call(|writer| {
+                for (key, value) in options {
+                    writer.dict_entry(|writer| {
+                        writer.string(key)?;
+                        writer.variant("b", |writer| {
+                            writer.bool(*value);
+                            Ok(())
+                        })
+                    })?;
+                }
+                Ok(())
+            });
+            let (call, _) = message::decode(&call, 0).unwrap();
+            parse_open_file(&call).map(|open| open.descriptors)
+        };
+        assert!(parsed(&[("td.descriptors", true)]).unwrap());
+        assert!(!parsed(&[]).unwrap());
+        assert!(!parsed(&[("td.descriptors", false)]).unwrap());
+        assert!(parsed(&[("td.descriptors", true), ("td.descriptors", true)]).is_err());
+        assert!(parsed(&[("td.descriptors", true), ("directory", true)]).is_err());
+        assert!(parsed(&[("td.descriptors", true), ("multiple", true)]).unwrap());
+        // A descriptor caller's dialog hides dot-names: the spawn's wiring,
+        // which no test here reaches without a compositor.
+        let main = include_str!("main.rs");
+        let wiring = ["hide_dots", ": pending.descriptors,"].concat();
+        assert_eq!(main.matches(&wiring).count(), 1);
+    }
+
     fn write_file_filter(
         writer: &mut Writer,
         label: &str,
@@ -4176,6 +4422,7 @@ mod tests {
             mode: file_chooser::Mode::OpenFile { multiple: false },
             accept_label: None,
             filter: None,
+            descriptors: false,
         }
     }
 
@@ -4680,6 +4927,7 @@ mod tests {
                     presented: true,
                     cancelled: false,
                     filter: None,
+                    descriptors: false,
                 },
             );
             state.pending_audits.insert(1, path.into());
@@ -4736,6 +4984,7 @@ mod tests {
                     presented: true,
                     cancelled: false,
                     filter: None,
+                    descriptors: false,
                 },
             );
             let count = if global {
@@ -4847,6 +5096,171 @@ mod tests {
         }
     }
 
+    /// Firefox takes URIs from its Downloads grant and td-web descriptors
+    /// from the home view, each only as itself: Firefox asking for
+    /// descriptors, or td-web for URIs, is refused before any Request; a
+    /// missing view refuses td-web as a revoked grant refuses Firefox.
+    #[test]
+    fn td_web_alone_takes_descriptors_and_firefox_uris_alone() {
+        let only =
+            "FileChooser admits only the authenticated Firefox grant and td-web's descriptors";
+        for (uid, app_id, descriptors, refusal) in [
+            (65536, "firefox", true, only),
+            (65540, "web", false, only),
+            (65540, "web", true, "FileChooser home view is unavailable"),
+            (
+                65536,
+                "firefox",
+                false,
+                "FileChooser Downloads grant is unavailable",
+            ),
+        ] {
+            // Roots the test names, neither there.
+            let dir = crate::temp_dir::TempDir::new("td-portal-roots").unwrap();
+            let roots = ChooserRoots {
+                downloads: (dir.path().join("Downloads"), PathBuf::from("/home/td/x")),
+                home: dir.path().join("home"),
+            };
+            let (service_stream, mut caller_stream) = UnixStream::pair().unwrap();
+            caller_stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut connection = Connection {
+                stream: service_stream,
+                serial: 50,
+                unique: Some(":1.10".into()),
+                until: None,
+                setup_events: Vec::new(),
+            };
+            let mut state = service_state();
+            state.roots = roots;
+            let mut pending = pending_open(":1.9", "chosen");
+            pending.descriptors = descriptors;
+            state.pending.insert(41, pending);
+            let reply = credentials_reply(41, uid, Some(app_id));
+            let (reply, _) = message::decode(&reply, 0).unwrap();
+            let (events, _) = mpsc::sync_channel(MAX_QUEUED_SERVICE_EVENTS);
+            assert!(consume_identity_reply(&mut connection, &mut state, &events, &reply).unwrap());
+            let IncomingFrame::Message(error) = read_frame(&mut caller_stream).unwrap() else {
+                panic!("a refusal frame");
+            };
+            let (error, _) = message::decode(&error, 0).unwrap();
+            assert_eq!(
+                error.args(),
+                [Value::Str(refusal)],
+                "{app_id} {descriptors}"
+            );
+            assert!(state.active.is_empty() && state.handles.len() == 0);
+        }
+    }
+
+    /// td-web's chosen files go each as its own signal carrying its one
+    /// read-only descriptor, in the order chosen, its name beside it, then
+    /// the Response 0 with their count and no URI; one that cannot be
+    /// opened answers 2 with no descriptor sent, and a cancel 1.
+    #[test]
+    fn chosen_files_go_one_descriptor_a_signal_before_the_response() {
+        use std::io::Read as _;
+        let dir = crate::temp_dir::TempDir::new("td-portal-chosen").unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.txt"), b"one").unwrap();
+        fs::write(root.join("b c.txt"), b"two").unwrap();
+        let uri = |name: &str| file_chooser::file_uri(&root.join(name)).unwrap();
+        let path = "/org/freedesktop/portal/desktop/request/1_9/chosen";
+        let active = ActiveDialog {
+            owner: ":1.9".into(),
+            endian: Endian::Little,
+            cancel: None,
+            presented: true,
+            cancelled: false,
+            filter: None,
+            descriptors: true,
+        };
+        let deliver = |outcome| {
+            let (service_stream, caller_stream) = UnixStream::pair().unwrap();
+            caller_stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut connection = Connection {
+                stream: service_stream,
+                serial: 50,
+                unique: Some(":1.10".into()),
+                until: None,
+                setup_events: Vec::new(),
+            };
+            deliver_chosen(&mut connection, path, &active, outcome, root).unwrap();
+            drop(connection);
+            let mut reader = secret::DescriptorReader::new(caller_stream);
+            let mut frames = Vec::new();
+            while let Ok(frame) = read_frame(&mut reader) {
+                frames.push(reader.finish(frame).unwrap());
+            }
+            frames
+        };
+        let response = |frame: &IncomingFrame| {
+            let IncomingFrame::Message(bytes) = frame else {
+                panic!("the Response carries no descriptor");
+            };
+            let (message, _) = message::decode(bytes, 0).unwrap();
+            assert_eq!(message.fields.member, Some("Response"));
+            assert_eq!(message.fields.destination, Some(":1.9"));
+            let code = match message.args().first() {
+                Some(Value::Uint32(code)) => *code,
+                other => panic!("{other:?}"),
+            };
+            (code, String::from_utf8_lossy(bytes).into_owned())
+        };
+        let frames = deliver(Ok(file_chooser::Outcome::Accepted(vec![
+            uri("b c.txt"),
+            uri("a.txt"),
+        ])));
+        assert_eq!(frames.len(), 3);
+        for (index, (frame, (name, text))) in frames
+            .iter()
+            .zip([("b c.txt", "two"), ("a.txt", "one")])
+            .enumerate()
+        {
+            let IncomingFrame::Descriptors {
+                bytes,
+                count,
+                files,
+            } = frame
+            else {
+                panic!("a chosen file's signal carries its descriptor");
+            };
+            assert_eq!((*count, files.len()), (1, 1));
+            let (signal, _) = message::decode(bytes, 1).unwrap();
+            assert_eq!(signal.kind, MessageType::Signal);
+            assert_eq!(signal.fields.path, Some(path));
+            assert_eq!(signal.fields.interface, Some(CHOSEN_INTERFACE));
+            assert_eq!(signal.fields.member, Some(CHOSEN_MEMBER));
+            assert_eq!(signal.fields.destination, Some(":1.9"));
+            assert_eq!(
+                signal.args(),
+                [
+                    Value::Uint32(index as u32),
+                    Value::Str(name),
+                    Value::UnixFd(0)
+                ]
+            );
+            let mut read = String::new();
+            (&files[0]).read_to_string(&mut read).unwrap();
+            assert_eq!(read, text);
+        }
+        let accepted = response(&frames[2]);
+        assert!(accepted.0 == 0 && accepted.1.contains("td.files"));
+        assert!(!accepted.1.contains("uris") && !accepted.1.contains("a.txt"));
+        let frames = deliver(Ok(file_chooser::Outcome::Accepted(vec![
+            uri("a.txt"),
+            uri("gone.txt"),
+        ])));
+        assert_eq!(frames.len(), 1, "nothing sent before the refusal");
+        assert_eq!(response(&frames[0]).0, 2);
+        let frames = deliver(Ok(file_chooser::Outcome::Cancelled));
+        assert_eq!(frames.len(), 1);
+        assert_eq!(response(&frames[0]).0, 1);
+    }
+
     #[test]
     fn cancelled_connecting_worker_refuses_an_authenticated_second_dialog() {
         let (service_stream, mut caller_stream) = UnixStream::pair().unwrap();
@@ -4872,6 +5286,7 @@ mod tests {
                 presented: true,
                 cancelled: false,
                 filter: None,
+                descriptors: false,
             },
         );
         cancel_dialog(&mut state, first).unwrap();
@@ -4910,6 +5325,7 @@ mod tests {
                 presented: true,
                 cancelled: false,
                 filter: None,
+                descriptors: false,
             },
         );
         cancel_dialog(&mut state, path).unwrap();
@@ -4950,6 +5366,7 @@ mod tests {
                 presented: true,
                 cancelled: false,
                 filter: None,
+                descriptors: false,
             },
         );
         begin_active_audit(&mut connection, &mut state).unwrap();

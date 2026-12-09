@@ -1354,8 +1354,11 @@ clients use the public socket.
 
 The FileChooser reads only `/var/td-portal-files/1000/Downloads`, a
 root-created read-only idmapped view of the existing human Downloads
-directory. The fixed root helper and its syscall contract are specified
-in td-authd/DESIGN.md and `unsafe/td-authd.md`. The portal receives no writable
+directory, for Firefox, and `/var/td-portal-files/1000/home`, the
+person's home as td-authd shows it to the portal, for td-web
+(`applications/portals.md`, "Caller authentication"). The fixed root
+helper and its syscall contract are specified in td-authd/DESIGN.md
+and `unsafe/td-authd.md`. The portal receives no writable
 human-home grant, ACL fallback, or file ownership rewrite. Application
 views are separately specified in td-authd/DESIGN.md. The portal starts
 after grant preparation settles, even if preparation fails. FileChooser

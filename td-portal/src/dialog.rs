@@ -98,6 +98,8 @@ pub struct DialogConfig {
     pub mode: Mode,
     pub accept_label: Option<String>,
     pub filter: Option<FileFilter>,
+    /// Dot-names are never listed, at any depth: td-web's chooser.
+    pub hide_dots: bool,
     pub connector: Arc<AtomicBool>,
     /// The outline face the dialog draws its text in; `None` draws the
     /// bitmap face.
@@ -183,6 +185,7 @@ impl<'a, F: Fn(Notice) -> Result<()>> Dialog<'a, F> {
             config.mode,
             config.accept_label,
             config.filter,
+            config.hide_dots,
         )?;
         // Pool files live in the portal's runtime directory, where the private
         // compositor can read them; the shared client creates and unlinks them
@@ -823,6 +826,7 @@ mod tests {
             mode: Mode::OpenFile { multiple: false },
             accept_label: None,
             filter: None,
+            hide_dots: false,
             connector: Arc::new(AtomicBool::new(false)),
             typeface: None,
         }

@@ -330,7 +330,11 @@ what it was launched with. These standing-row revocation rules apply to
 applications and sandboxes; workspace views follow their active launch
 plans. A confined workload cannot grant itself anything. An application's
 FileChooser request goes through td-portal's existing view and copy rules
-(`applications/portals.md`); it does not create a standing grant.
+(`applications/portals.md`); it does not create a standing grant. td-web
+receives the files the person picks in the portal's trusted dialog as
+read-only descriptors of those files alone, for that request: no view,
+mount or path reaches its jail (`applications/portals.md`, "Caller
+authentication").
 
 There is no FUSE document portal: `CONFIG_FUSE_FS` stays off, and grants
 are mounts.

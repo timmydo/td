@@ -25,7 +25,9 @@ UID/GID 1000 to portal UID/GID 991 and requires read-only, nosuid, nodev and
 noexec mount attributes before publication. This lets FileChooser retain
 its bounded Downloads view when the portal stops sharing the human UID,
 including files created with mode 0600. It grants no access to the rest of
-the human home. FileChooser serves Firefox alone, so the view exists only
+the human home. Firefox alone chooses in this view (td-web chooses in a
+view of the person's home, `applications/portals.md`, "Caller
+authentication"), so it exists only
 while the workload grant table holds Firefox's `Downloads` row
 ("Workload grant table"): boot preparation and every Firefox launch
 release it when the row is revoked or its source is gone, keep a present
@@ -74,6 +76,23 @@ parent metadata refuses. The portal waits for this unit to settle but does
 not require its success.
 An unavailable grant refuses FileChooser requests; Settings and Secret
 remain available.
+
+**The home view.** td-web's chooser reads the person's whole home at
+`/var/td-portal-files/1000/home` (`applications/portals.md`, "Caller
+authentication"): one detached, nonrecursive idmapped bind of
+`/var/home/NAME`, mapping UID/GID 1000 to the portal's 991, read-only,
+nosuid, nodev and noexec, so none of the human's own mounts below the
+home shows in it and no device node, set-ID bit or program in it works
+through it. Each top-level dot-directory of the home present when the
+view is published (`.ssh`, `.td`, `.config` and every other whose name
+starts with `.`) is covered in the view by an empty read-only
+directory, so its name shows and its contents do not; one made after
+is not covered until the next publication, and rests, as every deeper
+dot-name does, on the portal's rule: it lists no dot-name at any depth
+and opens no path holding one. The view is published as the Downloads
+view is, under the same lock and checks, and released at shutdown. Its
+publication is not built: the view is absent, and FileChooser refuses
+td-web as unavailable.
 
 The internal `portal-file-namespace` child also requires root startup and
 has only the standard descriptors. Its parent clears the environment,

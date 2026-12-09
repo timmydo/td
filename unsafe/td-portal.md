@@ -29,7 +29,13 @@ send caller, whose exact provenance td-secret's record
 (`unsafe/td-secret.md`) details, and the bus reader's one receive with
 its one adoption call and one disposal call. The bus reader adopts each
 received descriptor at receipt, so OpenURI.OpenFile's descriptor has a
-single `File` owner until the frame's consumer drops it.
+single `File` owner until the frame's consumer drops it. The second send
+caller is FileChooser's delivery to td-web in `td-portal/src/main.rs`
+(`deliver_chosen`; `applications/portals.md`, "Caller authentication"):
+one borrowed descriptor of a `File` the portal itself opened read-only
+from the home view, one a message, its frame declaring one `UNIX_FDS`;
+the `File` stays the portal's and closes when the choice is answered.
+No received descriptor is forwarded.
 
 Every receive requests `MSG_CMSG_CLOEXEC`, parses at most 128 ancillary bytes,
 accepts only `SOL_SOCKET`/`SCM_RIGHTS`, and records a content or policy refusal

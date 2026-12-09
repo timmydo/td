@@ -712,7 +712,16 @@ mod tests {
             let other = other.split("#[cfg(test)]").next().unwrap();
             assert!(!other.contains("sys::take_received("), "{name}");
             assert!(!other.contains("from_raw_fd"), "{name}");
+            if name != "main.rs" {
+                assert!(!other.contains("sys::send_with_fd("), "{name}");
+            }
         }
+        // The FileChooser's one send, a chosen file's descriptor to td-web,
+        // one a message (applications/portals.md, "Caller authentication");
+        // main.rs's tests send none.
+        let main = include_str!("main.rs");
+        assert_eq!(main.matches("sys::send_with_fd(").count(), 1);
+        assert!(main.contains("let sent = sys::send_with_fd(&connection.stream, &frame, fd);"));
     }
     #[test]
     fn names_cannot_select_another_application() {

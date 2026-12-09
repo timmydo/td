@@ -434,6 +434,7 @@ fn round_trip(name: &str, resize_before_done: bool, expected: (usize, usize)) {
         mode: Mode::OpenFile { multiple: false },
         accept_label: None,
         filter: None,
+        hide_dots: false,
         connector: Arc::new(AtomicBool::new(false)),
         typeface: None,
     };

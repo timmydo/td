@@ -173,6 +173,7 @@ fn open_chooser(root: &Path) -> Chooser {
         Mode::OpenFile { multiple: false },
         None,
         None,
+        false,
     )
     .unwrap()
 }
