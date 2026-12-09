@@ -47,6 +47,8 @@ pub enum Control<'a> {
     Check { radio: bool, checked: bool },
     /// A button `input`: its label.
     Button { label: &'a str },
+    /// A file input: `CHOOSE_FILE`, then `NO_FILE`.
+    File,
     /// A drop-down list: the option it shows, if any.
     Select { chosen: Option<NodeId> },
     /// A text area: its text, else its placeholder, `cols` wide and
@@ -82,6 +84,13 @@ pub trait State: core::fmt::Debug {
         None
     }
 }
+
+/// A file input's button label, and what it shows with no file chosen.
+pub const CHOOSE_FILE: &str = "Choose file";
+pub const NO_FILE: &str = "No file chosen";
+/// The room a file input keeps after its button for what it shows, in
+/// the font's `0`s.
+pub const FILE_ROOM: u32 = 20;
 
 /// A text field being edited: its caret and the selection's other end,
 /// in scalar columns of its text, and whether a password's characters
@@ -745,10 +754,18 @@ pub fn step_option(
     (!forward && from.is_none()).then_some(previous).flatten()
 }
 
-/// Where a form's entries go: each a name's and a value's scalars, the
+/// Where a form's entries go: each a name's scalars and its value, the
 /// sink refusing one to stop the rest.
 pub type EntrySink<'a, E> =
-    dyn FnMut(&mut dyn Iterator<Item = char>, &mut dyn Iterator<Item = char>) -> Result<(), E> + 'a;
+    dyn FnMut(&mut dyn Iterator<Item = char>, Value<'_>) -> Result<(), E> + 'a;
+
+/// An entry's value (HTML's entry list): text, or a file input's: HTML's
+/// empty `File` of no name, typed `application/octet-stream`, which a
+/// file input holding no file chosen sends.
+pub enum Value<'a> {
+    Text(&'a mut dyn Iterator<Item = char>),
+    File,
+}
 
 /// What a form's entries held that a submission must say before it goes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -879,8 +896,9 @@ impl Iterator for Owned<'_> {
 /// check box or radio sends its `value` or `on`; a select its chosen
 /// option's `value` or text (the person's choice where they made one,
 /// else a `multiple` one each option its markup selects); an image
-/// button `x` and `y` of 0, prefixed by its name; a file input its name
-/// with no file; a hidden input named `_charset_` `UTF-8`; a text area
+/// button `x` and `y` of 0, prefixed by its name; a file input one entry
+/// of no file, since none is chosen (td-web/DESIGN.md, "Form controls");
+/// a hidden input named `_charset_` `UTF-8`; a text area
 /// the text the person left it, else its markup's; any other input its
 /// value as its editor holds it (`field_scalars`). Every name and value
 /// has its line breaks as CR LF. A form the tree does not rank sends
@@ -896,8 +914,9 @@ pub fn form_entries<E>(
     let mut entries = Entries::default();
     // Each entry's name and value with every line break as CR LF (HTML's
     // "create an entry").
-    let mut out = |name: &mut dyn Iterator<Item = char>, value: &mut dyn Iterator<Item = char>| {
-        sink(&mut Crlf::new(name), &mut Crlf::new(value))
+    let mut out = |name: &mut dyn Iterator<Item = char>, value: Value<'_>| match value {
+        Value::Text(value) => sink(&mut Crlf::new(name), Value::Text(&mut Crlf::new(value))),
+        Value::File => sink(&mut Crlf::new(name), Value::File),
     };
     for (id, barred) in owned(tree, form) {
         let Some(element) = document.node(id).and_then(|n| n.element()) else {
@@ -918,7 +937,7 @@ pub fn form_entries<E>(
                 for axis in ["x", "y"] {
                     let dot = if name.is_empty() { "" } else { "." };
                     let mut key = name.chars().chain(dot.chars()).chain(axis.chars());
-                    out(&mut key, &mut "0".chars())?;
+                    out(&mut key, Value::Text(&mut "0".chars()))?;
                 }
             }
             continue;
@@ -930,7 +949,10 @@ pub fn form_entries<E>(
         match tag {
             "button" => {
                 if submits && self::submits(document, id) {
-                    out(&mut name.chars(), &mut value.unwrap_or("").chars())?;
+                    out(
+                        &mut name.chars(),
+                        Value::Text(&mut value.unwrap_or("").chars()),
+                    )?;
                 }
             }
             "select" => {
@@ -945,13 +967,19 @@ pub fn form_entries<E>(
                             && !group
                             && !has(document, option, "disabled")
                         {
-                            out(&mut name.chars(), &mut option_value(document, option))?;
+                            out(
+                                &mut name.chars(),
+                                Value::Text(&mut option_value(document, option)),
+                            )?;
                         }
                     }
                 } else {
                     let chosen = person.or_else(|| chosen(document, id));
                     if let Some(option) = chosen.filter(|&o| !option_disabled(document, o)) {
-                        out(&mut name.chars(), &mut option_value(document, option))?;
+                        out(
+                            &mut name.chars(),
+                            Value::Text(&mut option_value(document, option)),
+                        )?;
                     }
                 }
             }
@@ -961,25 +989,34 @@ pub fn form_entries<E>(
                     .find_map(|(_, child)| child.text())
                     .unwrap_or("");
                 let text = state.typed(id).unwrap_or(markup);
-                out(&mut name.chars(), &mut text.chars())?;
+                out(&mut name.chars(), Value::Text(&mut text.chars()))?;
             }
             _ if is("submit") || is("reset") || is("button") => {
                 if submits && is("submit") {
-                    out(&mut name.chars(), &mut value.unwrap_or("").chars())?;
+                    out(
+                        &mut name.chars(),
+                        Value::Text(&mut value.unwrap_or("").chars()),
+                    )?;
                 }
             }
             _ if is("checkbox") || is("radio") => {
                 let markup = element.attribute("checked").is_some();
                 if state.checked(tree, id).unwrap_or(markup) {
-                    out(&mut name.chars(), &mut value.unwrap_or("on").chars())?;
+                    out(
+                        &mut name.chars(),
+                        Value::Text(&mut value.unwrap_or("on").chars()),
+                    )?;
                 }
             }
-            _ if is("file") => out(&mut name.chars(), &mut "".chars())?,
+            _ if is("file") => out(&mut name.chars(), Value::File)?,
             _ if is("hidden") => {
                 if name.eq_ignore_ascii_case("_charset_") && value.is_none_or(str::is_empty) {
-                    out(&mut name.chars(), &mut "UTF-8".chars())?;
+                    out(&mut name.chars(), Value::Text(&mut "UTF-8".chars()))?;
                 } else {
-                    out(&mut name.chars(), &mut value.unwrap_or("").chars())?;
+                    out(
+                        &mut name.chars(),
+                        Value::Text(&mut value.unwrap_or("").chars()),
+                    )?;
                 }
             }
             _ => {
@@ -987,7 +1024,7 @@ pub fn form_entries<E>(
                 if is("password") && field_scalars(text).next().is_some() {
                     entries.password = true;
                 }
-                out(&mut name.chars(), &mut field_scalars(text))?;
+                out(&mut name.chars(), Value::Text(&mut field_scalars(text)))?;
             }
         }
     }
@@ -1256,9 +1293,7 @@ pub fn control(document: &Document, node: NodeId) -> Option<Control<'_>> {
                         .unwrap_or("Submit"),
                 }
             } else if is("file") {
-                Control::Button {
-                    label: "Choose file",
-                }
+                Control::File
             } else if is("hidden") {
                 return None;
             } else {
@@ -1502,7 +1537,7 @@ pub fn own_baseline(
 ) -> Option<u32> {
     let padding = match control {
         Control::Field { .. } | Control::Select { .. } => FIELD_PADDING,
-        Control::Button { .. } => BUTTON_PADDING,
+        Control::Button { .. } | Control::File => BUTTON_PADDING,
         Control::Check { .. } | Control::Area { .. } => return None,
     };
     Some(units(BORDER + padding.1).saturating_add(measure.line(style).baseline))
@@ -1534,6 +1569,15 @@ pub fn intrinsic(
         Control::Button { label } => {
             framed(width(measure, style, label.chars()), line, BUTTON_PADDING)
         }
+        // Its button's label, a padding's gap either side of the rule
+        // between, and `FILE_ROOM` `0`s for what it shows.
+        Control::File => framed(
+            width(measure, style, CHOOSE_FILE.chars())
+                .saturating_add(units(2 * BUTTON_PADDING.0 + BORDER))
+                .saturating_add(digit.saturating_mul(FILE_ROOM)),
+            line,
+            BUTTON_PADDING,
+        ),
         Control::Select { .. } => {
             let widest = options(document, node)
                 .map(|(option, _)| width(measure, style, label(document, option)))
@@ -1638,7 +1682,7 @@ mod tests {
             of("<input type=image alt=Search>", "input"),
             button("Search")
         );
-        assert_eq!(of("<input type=file>", "input"), button("Choose file"));
+        assert_eq!(of("<input type=file>", "input"), Some("File".into()));
         assert_eq!(of("<input type=hidden value=x>", "input"), None);
         assert_eq!(of("<p>not one</p>", "p"), None);
     }
@@ -2330,8 +2374,13 @@ mod tests {
         let mut list = Vec::new();
         let form = node_by_id(tree, form);
         let submitter = submitter.map(|id| node_by_id(tree, id));
+        // No file as `<no file>`.
         let entries = form_entries(tree, form, submitter, state, &mut |name, value| {
-            list.push((name.collect(), value.collect()));
+            let value = match value {
+                Value::Text(text) => text.collect(),
+                Value::File => "<no file>".to_string(),
+            };
+            list.push((name.collect(), value));
             Ok::<(), ()>(())
         })
         .unwrap();
@@ -2388,7 +2437,7 @@ mod tests {
                 ("sig", "h1\r\nh2"),
                 ("t2", "a\r\nb"),
                 ("l", "Text"),
-                ("up", ""),
+                ("up", "<no file>"),
                 ("go", "Go"),
             ]
         );
@@ -2570,6 +2619,9 @@ mod tests {
         assert_eq!(size("<input size=10>", "input"), (86, 20));
         assert_eq!(size("<input type=checkbox>", "input"), (13, 13));
         assert_eq!(size("<input type=submit value=Go>", "input"), (30, 20));
+        // A file input: its label's 11 scalars, a padding either side of
+        // a 1 px rule, `FILE_ROOM` digits, and a button's padding.
+        assert_eq!(size("<input type=file>", "input"), (88 + 13 + 160 + 14, 20));
         // Its widest option, `three`, and the arrow's 16 px.
         assert_eq!(
             size("<select><option>a<option>three</select>", "select"),
@@ -2599,6 +2651,7 @@ mod tests {
         // Its 1 px border and 1 px padding, and the font's 12 px ascent.
         assert_eq!(of("<input>", "input"), Some(14));
         assert_eq!(of("<input type=submit>", "input"), Some(14));
+        assert_eq!(of("<input type=file>", "input"), Some(14));
         assert_eq!(of("<select><option>a</select>", "select"), Some(14));
         // Its bottom on the line's baseline, as a picture's.
         assert_eq!(of("<input type=checkbox>", "input"), None);

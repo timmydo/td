@@ -72,16 +72,21 @@ impl Ask {
     }
 }
 
-/// The content type a form's POST body is sent as.
-pub const FORM: &str = "application/x-www-form-urlencoded";
-
-/// A form's POST as a navigation sends it: its body, and whether its
-/// first hop is asked `public`, as a hop to another host was when it was
-/// first sent.
+/// A form's POST as a navigation sends it: its body and the content type
+/// its encoding names (`submit::Body`), and whether its first hop is
+/// asked `public`, as a hop to another host was when it was first sent.
 #[derive(Clone, Copy, Debug)]
 pub struct Post<'a> {
     pub body: &'a [u8],
+    pub media: &'a str,
     pub public: bool,
+}
+
+/// A POST's body as one hop sends it: its bytes and its content type.
+#[derive(Clone, Copy, Debug)]
+pub struct Body<'a> {
+    pub bytes: &'a [u8],
+    pub media: &'a str,
 }
 
 /// How the POST that answered a navigation went, which sending it again
@@ -100,8 +105,9 @@ pub struct Resent {
 pub trait Fetcher: Send + Sync {
     fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String>;
 
-    /// `body` POSTed as `FORM`, following no redirect, as `get` asks.
-    fn post(&self, url: &str, ask: Ask, cookie: &str, body: &[u8]) -> Result<Reply, String> {
+    /// `body` POSTed as `media`, its content type, following no
+    /// redirect, as `get` asks.
+    fn post(&self, url: &str, ask: Ask, cookie: &str, body: Body<'_>) -> Result<Reply, String> {
         let _ = (url, ask, cookie, body);
         Err("td-web's fetcher here sends no POST".into())
     }
@@ -141,11 +147,11 @@ impl Fetcher for Service {
 
     /// A form's POST: the service follows none of its redirects, and a
     /// `public` one is refused a host on the local network.
-    fn post(&self, url: &str, ask: Ask, cookie: &str, body: &[u8]) -> Result<Reply, String> {
+    fn post(&self, url: &str, ask: Ask, cookie: &str, body: Body<'_>) -> Result<Reply, String> {
         let all = [
             ("accept", ask.accept),
             ("user-agent", USER_AGENT),
-            ("content-type", FORM),
+            ("content-type", body.media),
             ("cookie", cookie),
         ];
         let headers = match all.split_last() {
@@ -153,9 +159,9 @@ impl Fetcher for Service {
             _ => &all,
         };
         reply_of(if ask.public {
-            td_fetch_client::post_public(url, headers, body, Some(ask.limit))
+            td_fetch_client::post_public(url, headers, body.bytes, Some(ask.limit))
         } else {
-            td_fetch_client::post(url, headers, body, Some(ask.limit))
+            td_fetch_client::post(url, headers, body.bytes, Some(ask.limit))
         })
     }
 }
@@ -219,7 +225,10 @@ pub fn navigate(
     let mut fragment = None;
     let mut public = post.is_some_and(|p| p.public);
     let mut context = context;
-    let mut post = post.map(|p| p.body);
+    let mut post = post.map(|p| Body {
+        bytes: p.body,
+        media: p.media,
+    });
     let mut hops = 0;
     // Refused past `cookies::FETCHES` at once: no cookie is sent.
     let mut header = cookies.header_buffer().ok();
@@ -438,6 +447,8 @@ pub mod tests {
         pub cookies: Mutex<Vec<(String, String)>>,
         /// Each POST's URL and body, in order.
         pub posts: Mutex<Vec<(String, Vec<u8>)>>,
+        /// Each POST's content type, in order.
+        pub posted_types: Mutex<Vec<String>>,
     }
 
     /// Runs one fetch and observes its thread. The last sender drops when
@@ -635,8 +646,12 @@ pub mod tests {
 
         /// A POST: kept with its body, answered by the reply for
         /// `POST url` where one is given, else as a GET of `url` is.
-        fn post(&self, url: &str, ask: Ask, cookie: &str, body: &[u8]) -> Result<Reply, String> {
-            self.posts.lock().unwrap().push((url.into(), body.into()));
+        fn post(&self, url: &str, ask: Ask, cookie: &str, body: Body<'_>) -> Result<Reply, String> {
+            self.posts
+                .lock()
+                .unwrap()
+                .push((url.into(), body.bytes.into()));
+            self.posted_types.lock().unwrap().push(body.media.into());
             let posted = format!("POST {url}");
             match self.answers.iter().find(|(known, _)| *known == posted) {
                 Some((_, reply)) => {
@@ -779,6 +794,7 @@ pub mod tests {
         let post = |body: &'static [u8]| {
             Some(Post {
                 body,
+                media: "application/x-www-form-urlencoded",
                 public: false,
             })
         };
@@ -913,6 +929,7 @@ pub mod tests {
         // Sent again as it went: a `public` POST's first hop asked so.
         let again = Some(Post {
             body: b"q=6",
+            media: "application/x-www-form-urlencoded",
             public: true,
         });
         navigate(

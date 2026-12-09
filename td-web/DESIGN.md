@@ -366,9 +366,10 @@ TLS trust beyond the service's compiled roots.
 Every byte td-web reads from the network comes through its fetch
 service (`td-fetch-client`), which holds TLS, name resolution, the
 timeouts and the body ceilings; td-web holds a unix socket. It speaks
-`http` and `https` only, and asks for GET but for a form's POST,
-its body `application/x-www-form-urlencoded` (§10, "Form controls"),
-through the client's `post`, or `post_public` for a hop asked `public`.
+`http` and `https` only, and asks for GET but for a form's POST, its
+body in its form's encoding and its `content-type` that encoding's
+("Form controls"), through the client's `post`, or `post_public`
+for a hop asked `public`.
 
 **Redirects are td-web's.** Every request asks the service to follow
 none (`redirects 0`), and td-web follows a `3xx` with a `location`
@@ -933,8 +934,8 @@ its URL, then ` - td-web`.
 | `Enter` (address) | navigate to it: a text with no scheme is taken as `https://` |
 | `Escape` (address) | restore the current URL and return to the page |
 | `Tab`, `Shift+Tab` | focus the next or previous link or form control, clearing the selection |
-| `Enter` (page) | follow the focused link; press a focused button, a submit button submitting its form by it; in a text field, submit its form as HTML's implicit submission does; in a text area, break its line |
-| `Space` (control) | toggle a focused check box, check a focused radio button (its group cleared), press a focused button |
+| `Enter` (page) | follow the focused link; press a focused button, a submit button submitting its form by it; in a text field, submit its form as HTML's implicit submission does; in a text area, break its line; on a file input, as `Space` |
+| `Space` (control) | toggle a focused check box, check a focused radio button (its group cleared), press a focused button; on a file input, ask to choose its files, which says no file chooser serves td-web |
 | typing (text field or area) | edit the focused text field or text area in place (an area's `Up`, `Down`, `Home` and `End` by the rows it shows, or its lines when not wrapped): letters, `Space` and `/` its text, the arrows, `Home`, `End`, `Backspace`, `Delete`, `Ctrl+A`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V` on it (§10, "Form controls") |
 | `Ctrl+Shift+H` (password) | show or mask the focused password's characters; masked again when the focus leaves |
 | `Up`, `Down` (control) | a focused select's option before or after, disabled ones passed by, not past its ends |
@@ -3194,6 +3195,9 @@ integer, a `+` taken; 20 if none or zero; at most 1,000) of the font's
 `0` wide and a line high, with 2 px and 1 px of padding; a text area
 `cols` by `rows` (20 by 2) the same way; a check box or radio button
 13 px square; a button `input` its label wide, with 6 px and 1 px; a
+file input its `Choose file` label, a 1 px rule with a button's
+padding either side and 20 of the font's `0`s wide, with a button's
+padding; a
 select its widest option's label and 16 px for its arrow. A page's CSS
 `width` and `height` size one as they size a picture; its `width` and
 `height` attributes do not, but an image button's. A select's options
@@ -3213,8 +3217,10 @@ colours, and a page's own colours, which a control does not take, as
 browsers' do not, never hide its text: a field on `PAPER` framed in
 `BORDER`, its text in `INK`, a placeholder in `LINE_NUMBER`; a submit,
 reset or plain button `input` on `CHROME`, its label centred (its
-`value`, else `Submit` or `Reset`; an image button its `alt`; a file
-chooser `Choose file`); a password's value as one bullet a scalar, a
+`value`, else `Submit` or `Reset`; an image button its `alt`); a file
+input on `CHROME`, `Choose file` from its left, a rule in `BORDER`,
+then `No file chosen` in `LINE_NUMBER`; a password's value as one
+bullet a scalar, a
 line break no scalar of it; a check box or radio button filled within
 3 px when `checked`; a select its chosen option's label, kept clear of
 its arrow's 16 px, and the arrow within its frame; a text area its
@@ -3267,6 +3273,11 @@ passing disabled ones, itself or by its group, and stopping at its
 ends. A click acts as `Space` does, and steps a select on, round from
 its last option to its first; it never follows a link the control is
 in. A control's `href` is no link's: neither shown nor followed.
+`Space`, `Enter` or a click on a file input is the person asking to
+choose its files. td-web reads no file of the human's itself and no
+file chooser serves it (td-portal's FileChooser admits Firefox alone,
+applications/portals.md, "Order"), so the status row says no file
+chooser serves td-web and nothing changes: a file input holds no file.
 
 What the person changed is held for the page shown, in its budget,
 and dropped with it or when a relayout steps down to another tree, a
@@ -3404,21 +3415,45 @@ list (td-page's `controls::form_entries`): the submittable controls it
 owns in
 tree order, each as the person left it (`forms.rs`) else as its markup
 gives it, a disabled or nameless one, an unchecked box or radio and a
-button not the submitter passed by. The method and action are the
-submitter's `formmethod` and `formaction` before the form's `method`
-and `action`; an empty or absent action is the page's URL (a blank one
+button not the submitter passed by; a file input is one entry of no
+file. The
+method, action and encoding are the
+submitter's `formmethod`, `formaction` and `formenctype` before the
+form's `method`, `action` and `enctype`; an empty or absent action is
+the page's URL (a blank one
 is a reference, resolved against the base), another
 resolved against the base, one not `http` or `https` refused. A GET
 goes to the action's URL with its query the entries urlencoded in
-UTF-8 (td-url's `form_urlencoded`, WHATWG URL §5.2) and the action's
+UTF-8 (td-url's `form_urlencoded`, WHATWG URL §5.2), whatever its
+encoding, and the action's
 fragment kept, as a link the page followed (its cookies so, §6),
 refused past `MAX_URL`. A POST goes to the action's URL with the same
-entries as its body (`application/x-www-form-urlencoded`, the fetch
-service's `content-type` header; no `content-length`, which the
-service sets), at most `MAX_FORM_BODY` (1 MiB), its first hop asked as
+entries as its body in the form's encoding (`submit.rs`), matched in
+any case, another or none urlencoded: `application/x-www-form-urlencoded`
+in UTF-8; `multipart/form-data` as HTML's "multipart/form-data
+encoding algorithm" writes RFC 7578's parts, each a
+`Content-Disposition` naming its entry, a name's LF, CR and `"`
+written `%0A`, `%0D` and `%22` and nothing else escaped, a file
+input's no file a part of an empty file name typed
+`application/octet-stream` and no bytes, the parts delimited by a
+boundary of
+`td-web-form-` and 16 hex digits of a hash (FNV-1a) of the entries and
+a salt, the next salt tried while the body holds the boundary
+anywhere but its delimiters, eight in all, then the form refused; or
+`text/plain` (HTML's "submit as entity body" names no charset), a
+line `name=value` an entry, nothing escaped. A file input of no file
+sends an empty value in a GET, an urlencoded and a plain body, as
+HTML's name-value pairs make it, its file's name being none. The
+body goes with its encoding's type as the fetch service's
+`content-type` header (no `content-length`, which the
+service sets), at most `MAX_FORM_BODY` (1 MiB), written into room of
+it made once, which is zeroed once the body is copied out at its
+length, its first hop asked as
 a link the page followed is and its cookies so (§6), its redirects as
-§4 says. Its answer's history entry keeps the body, in the window's
-budget, moved to it as the page is left: a reload of that answer, or
+"Network" says. Its answer's history entry keeps the body and its type, in
+the window's
+budget, moved to it as the page is left, and zeroes it when the last
+entry holding it goes: a reload of that answer, or
 a history step to it, sends the form again only once the person says
 so, its own prompt waiting on `Enter` as the password prompt does (any
 other key or act of the person's not sending it). Its answer is saved
@@ -3486,9 +3521,7 @@ zeroed as the check ends.
 Not shown, each a later amendment: script (§1); forms beyond
 focusing, checking, choosing, typing and submission (§10,
 "Form controls": a `pattern` checked, a date or time input checked,
-multipart or file upload, which is to come through td-portal's file
-chooser);
-positioning other than
+or a file chosen); positioning other than
 static and relative (td-css computes no other, so `absolute`, `fixed`
 and `sticky` stay in flow); flex layout's reversed lines and columns
 (`wrap-reverse` laid as `wrap`, `column-reverse` as `column`), a
@@ -3853,7 +3886,23 @@ order; each is its own design amendment when it starts:
   is sent again; §4, §6, §10 "Form controls"), and a text area edited
   by its lines and its lines wrapped at its box, and `button` elements
   in the focus ring, pressed by a key or a click, reset, the `form`
-  attribute, and constraint validation but `pattern`, all built.
+  attribute, and constraint validation but `pattern`, all built. File
+  upload, as the person decided: a file input's files are chosen in
+  td-portal's trusted file chooser, which shows the person's whole
+  home, and only the files the person picks there reach td-web, each
+  as a read-only descriptor the portal passes over the bus, for that
+  form's submission; a confinement change APPLICATIONS.md is to
+  state. td-web reads each into the page's budget, at most 16 MiB a
+  file and 24 MiB a form, zeroed, dropped with the page; a POST body
+  holding a file's bytes is not kept in history, a reload of its
+  answer saying its files must be chosen again. Built: a file input
+  shown and pressed, and a form's `multipart/form-data` and
+  `text/plain` encodings ("Form controls"). To come: the portal
+  reading the home (it reads only Firefox's Downloads view), the
+  portal admitting td-web and sending descriptors, td-web receiving
+  them, which its build, free of `unsafe` ("Trust and build"), does
+  not do, and the
+  files held and sent.
 - **Encodings.** Built (§5, "Encodings"): the XML declaration, read for
   XHTML, for XML shown as text and for HTML with no `<meta>`; Big5,
   EUC-JP and ISO-2022-JP in td-charset; and the person's choice of

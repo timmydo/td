@@ -1,13 +1,15 @@
-//! A form's submission (DESIGN.md §10, "Form controls"; §11, "Forms"):
-//! the method and action its submitter or it names, and, for a GET, the
-//! action's URL with its query the form's entries urlencoded in UTF-8
-//! (HTML §4.10.21.3, "mutate action URL"), and for a POST its body the
-//! same entries (HTML's "submit as entity body"), written into buffers of
+//! A form's submission (DESIGN.md, "Form controls"): the method, action
+//! and encoding its submitter or it names, and, for a GET, the action's
+//! URL with its query the form's entries urlencoded in UTF-8 (HTML's
+//! "mutate action URL"), and for a POST its body the same entries in the
+//! form's encoding, urlencoded, `multipart/form-data` (RFC 7578, as
+//! HTML's "multipart/form-data encoding algorithm" writes it) or
+//! `text/plain` (HTML's "submit as entity body"), written into buffers of
 //! the budget given, the window's: a POST's body outlives its page.
 
-use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString};
+use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec};
 use td_html::document::NodeId;
-use td_page::controls::{self, Entries, State};
+use td_page::controls::{self, Entries, State, Value};
 use td_page::tree::Tree;
 use td_url::{Reference, Url, MAX_URL};
 
@@ -15,15 +17,79 @@ use td_url::{Reference, Url, MAX_URL};
 /// upload (the fetch service takes 32 MiB, mail's attachments).
 pub const MAX_FORM_BODY: usize = 1 << 20;
 
+/// How a POST's entries are written: its submitter's `formenctype`,
+/// else its form's `enctype`, in any case; another or none is
+/// `Urlencoded` (HTML's invalid value default).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Enctype {
+    Urlencoded,
+    Multipart,
+    Plain,
+}
+
+/// A multipart body's boundary: `td-web-form-` and 16 hex digits of a
+/// hash of the entries and a salt, tried again with the next salt while
+/// the body holds it anywhere but its delimiters, `BOUNDARY_TRIES`
+/// times.
+const BOUNDARY_PREFIX: &str = "td-web-form-";
+const BOUNDARY: usize = BOUNDARY_PREFIX.len() + 16;
+const BOUNDARY_TRIES: u8 = 8;
+const MULTIPART: &str = "multipart/form-data; boundary=";
+/// The longest content type a body is sent as: a multipart one.
+const MAX_MEDIA: usize = MULTIPART.len() + BOUNDARY;
+
+/// A form's POST body, at most `MAX_FORM_BODY` bytes, and the content
+/// type it is sent as. Its bytes, a password's perhaps, are zeroed when
+/// it is dropped, best effort.
+#[derive(PartialEq, Eq)]
+pub struct Body {
+    bytes: BudgetVec<u8>,
+    media: [u8; MAX_MEDIA],
+    media_len: usize,
+}
+
+impl Body {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Its `content-type`.
+    pub fn content_type(&self) -> &str {
+        let media = self.media.get(..self.media_len).unwrap_or_default();
+        core::str::from_utf8(media).unwrap_or(FORM)
+    }
+}
+
+impl core::fmt::Debug for Body {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "Body({} bytes, {})",
+            self.bytes.len(),
+            self.content_type()
+        )
+    }
+}
+
+impl Drop for Body {
+    fn drop(&mut self) {
+        self.bytes.fill(0);
+        core::hint::black_box(self.bytes.as_slice());
+    }
+}
+
+/// The content types a body is sent as but a multipart one.
+const FORM: &str = "application/x-www-form-urlencoded";
+const PLAIN: &str = "text/plain";
+
 /// Where a form goes.
 #[derive(Debug)]
 pub enum Submission {
     /// To this reference, by GET, its entries as said.
     Get(Reference, Entries),
     /// To this reference's URL, the fragment its action named after, by
-    /// POST, its
-    /// body the entries urlencoded, in the budget given.
-    Post(Reference, BudgetShared<BudgetString>, Entries),
+    /// POST, its body the entries in its encoding, in the budget given.
+    Post(Reference, BudgetShared<Body>, Entries),
     /// Nowhere: a `dialog` form's method.
     Nowhere,
 }
@@ -37,6 +103,8 @@ pub enum Refusal {
     TooLong,
     /// Its entries make a body past `MAX_FORM_BODY`.
     TooLarge,
+    /// Its entries hold every multipart boundary tried.
+    Boundary,
     /// No memory for the URL or the body.
     Memory,
 }
@@ -47,6 +115,7 @@ impl Refusal {
             Refusal::Action => "the form is not sent: its action is not an http or https address",
             Refusal::TooLong => "the form is not sent: its data makes an address past 2 KiB",
             Refusal::TooLarge => "the form is not sent: its data is past 1 MiB",
+            Refusal::Boundary => "the form is not sent: its data holds every boundary tried",
             Refusal::Memory => "the form is not sent: no memory",
         }
     }
@@ -58,9 +127,10 @@ fn attribute<'a>(tree: &'a Tree, node: NodeId, name: &str) -> Option<&'a str> {
 }
 
 /// What submitting form `form` by `submitter` does, against `page`, the
-/// document's URL, and `base`, its base: the submitter's `formmethod`
-/// and `formaction` before the form's `method` and `action`, an empty or
-/// absent action the document's URL.
+/// document's URL, and `base`, its base: the submitter's `formmethod`,
+/// `formaction` and `formenctype` before the form's `method`, `action`
+/// and `enctype`, an empty or absent action the document's URL. A GET's
+/// entries are urlencoded whatever the encoding.
 pub fn submission(
     tree: &Tree,
     form: NodeId,
@@ -88,15 +158,19 @@ pub fn submission(
         },
     };
     if post {
-        // Written into room of the bound, then kept as a copy of its
-        // length, the room let go first: history holds it.
-        let mut scratch = td_alloc::BudgetString::with_capacity(budget, MAX_FORM_BODY)
-            .map_err(|_| Refusal::Memory)?;
-        let entries = write_entries(&mut scratch, tree, form, submitter, state)
-            .map_err(|_| Refusal::TooLarge)?;
-        let kept = BudgetString::copy(budget, &scratch).map_err(|_| Refusal::Memory)?;
-        drop(scratch);
-        let body = BudgetShared::new(budget, kept).map_err(|_| Refusal::Memory)?;
+        let enctype = match from("formenctype", "enctype") {
+            Some(e) if e.eq_ignore_ascii_case("multipart/form-data") => Enctype::Multipart,
+            Some(e) if e.eq_ignore_ascii_case("text/plain") => Enctype::Plain,
+            _ => Enctype::Urlencoded,
+        };
+        let written = Form {
+            tree,
+            form,
+            submitter,
+            state,
+        };
+        let (body, sent) = body(&written, enctype, budget)?;
+        let body = BudgetShared::new(budget, body).map_err(|_| Refusal::Memory)?;
         let url = match resolved {
             Some(url) => url,
             None => Url::parse(&page.text()).map_err(|_| Refusal::Action)?,
@@ -104,7 +178,7 @@ pub fn submission(
         return Ok(Submission::Post(
             Reference::Fetch { url, fragment },
             body,
-            entries,
+            sent,
         ));
     }
     let url = resolved.as_ref().unwrap_or(page);
@@ -114,6 +188,95 @@ pub fn submission(
         write_get(&mut text, url, tree, form, submitter, state).map_err(|_| Refusal::TooLong)?;
     let url = Url::parse(&text).map_err(|_| Refusal::TooLong)?;
     Ok(Submission::Get(Reference::Fetch { url, fragment }, entries))
+}
+
+/// A form to write: its tree, node, submitter and the person's changes.
+struct Form<'a> {
+    tree: &'a Tree,
+    form: NodeId,
+    submitter: Option<NodeId>,
+    state: &'a dyn State,
+}
+
+impl Form<'_> {
+    fn entries<E>(&self, sink: &mut controls::EntrySink<'_, E>) -> Result<Entries, E> {
+        controls::form_entries(self.tree, self.form, self.submitter, self.state, sink)
+    }
+}
+
+/// A body written into room made once, never grown, its bytes zeroed
+/// when dropped: what it held is copied out at its length first.
+struct Out {
+    bytes: BudgetVec<u8>,
+}
+
+impl Out {
+    fn put(&mut self, piece: &[u8]) -> Result<(), BudgetError> {
+        let room = self.bytes.capacity().saturating_sub(self.bytes.len());
+        if piece.len() > room {
+            return Err(BudgetError::Limit);
+        }
+        self.bytes.try_extend_from_slice(piece)
+    }
+
+    fn empty(&mut self) {
+        self.bytes.fill(0);
+        self.bytes.clear();
+    }
+}
+
+impl Drop for Out {
+    fn drop(&mut self) {
+        self.bytes.fill(0);
+        core::hint::black_box(self.bytes.as_slice());
+    }
+}
+
+/// Form `form`'s POST body in `enctype`, with its entries' facts.
+fn body(form: &Form<'_>, enctype: Enctype, budget: &Budget) -> Result<(Body, Entries), Refusal> {
+    let mut out = Out {
+        bytes: td_alloc::BudgetVec::with_capacity(budget, MAX_FORM_BODY)
+            .map_err(|_| Refusal::Memory)?,
+    };
+    let mut media = [0u8; MAX_MEDIA];
+    let mut media_len = 0;
+    let mut name = |piece: &str| {
+        if let Some(to) = media.get_mut(media_len..media_len + piece.len()) {
+            to.copy_from_slice(piece.as_bytes());
+            media_len += piece.len();
+        }
+    };
+    let entries = match enctype {
+        Enctype::Urlencoded => {
+            name(FORM);
+            urlencoded(form, &mut |piece| out.put(piece.as_bytes()))
+                .map_err(|_| Refusal::TooLarge)?
+        }
+        Enctype::Plain => {
+            name(PLAIN);
+            plain(&mut out, form).map_err(|_| Refusal::TooLarge)?
+        }
+        Enctype::Multipart => {
+            let (entries, boundary) = multipart(&mut out, form)?;
+            name(MULTIPART);
+            name(core::str::from_utf8(&boundary).unwrap_or(""));
+            entries
+        }
+    };
+    // Kept at its length, the room let go: history holds it.
+    let mut kept =
+        td_alloc::BudgetVec::with_capacity(budget, out.bytes.len()).map_err(|_| Refusal::Memory)?;
+    kept.try_extend_from_slice(&out.bytes)
+        .map_err(|_| Refusal::Memory)?;
+    drop(out);
+    Ok((
+        Body {
+            bytes: kept,
+            media,
+            media_len,
+        },
+        entries,
+    ))
 }
 
 /// `url` with its query the form's entries, into `text`'s room alone.
@@ -130,31 +293,44 @@ fn write_get(
     text.push_str_within_capacity(url.origin())?;
     text.push_str_within_capacity(path)?;
     text.push_str_within_capacity("?")?;
-    write_entries(text, tree, form, submitter, state)
+    let form = Form {
+        tree,
+        form,
+        submitter,
+        state,
+    };
+    urlencoded(&form, &mut |piece| text.push_str_within_capacity(piece))
 }
 
-/// The form's entries urlencoded, `&` between, into `text`'s room alone.
-fn write_entries(
-    text: &mut BudgetString,
-    tree: &Tree,
-    form: NodeId,
-    submitter: Option<NodeId>,
-    state: &dyn State,
+/// A value's scalars as a name-value pair's (HTML's "convert to a list
+/// of name-value pairs"): a file its name, which no file's is none.
+fn pair_value(
+    value: Value<'_>,
+    scalars: &mut dyn FnMut(&mut dyn Iterator<Item = char>) -> Result<(), BudgetError>,
+) -> Result<(), BudgetError> {
+    match value {
+        Value::Text(text) => scalars(text),
+        Value::File => scalars(&mut "".chars()),
+    }
+}
+
+/// The form's entries urlencoded (WHATWG URL's
+/// `application/x-www-form-urlencoded` serializer), `&` between, each
+/// piece to `put`.
+fn urlencoded(
+    form: &Form<'_>,
+    put: &mut dyn FnMut(&str) -> Result<(), BudgetError>,
 ) -> Result<Entries, BudgetError> {
     let mut first = true;
-    let mut put = |piece: &str| text.push_str_within_capacity(piece);
-    let mut encoded = |name: &mut dyn Iterator<Item = char>,
-                       value: &mut dyn Iterator<Item = char>|
-     -> Result<(), BudgetError> {
+    form.entries(&mut |name, value| {
         if !first {
             put("&")?;
         }
         first = false;
-        component(name, &mut put)?;
+        component(name, put)?;
         put("=")?;
-        component(value, &mut put)
-    };
-    controls::form_entries(tree, form, submitter, state, &mut encoded)
+        pair_value(value, &mut |scalars| component(scalars, put))
+    })
 }
 
 /// Scalars urlencoded, each through its UTF-8.
@@ -167,6 +343,158 @@ fn component(
         td_url::form_component(c.encode_utf8(&mut utf8), put)?;
     }
     Ok(())
+}
+
+/// Scalars as UTF-8, each into `out`.
+fn utf8(out: &mut Out, scalars: &mut dyn Iterator<Item = char>) -> Result<(), BudgetError> {
+    let mut utf8 = [0u8; 4];
+    for c in scalars {
+        out.put(c.encode_utf8(&mut utf8).as_bytes())?;
+    }
+    Ok(())
+}
+
+/// The form's entries as HTML's `text/plain` encoding writes them: each
+/// `name=value` and CR LF, nothing escaped.
+fn plain(out: &mut Out, form: &Form<'_>) -> Result<Entries, BudgetError> {
+    form.entries(&mut |name, value| {
+        utf8(out, name)?;
+        out.put(b"=")?;
+        pair_value(value, &mut |scalars| utf8(out, scalars))?;
+        out.put(b"\r\n")
+    })
+}
+
+/// A multipart body's name or file name as HTML escapes it: LF as
+/// `%0A`, CR as `%0D`, `"` as `%22`, nothing else.
+fn escaped(out: &mut Out, scalars: &mut dyn Iterator<Item = char>) -> Result<(), BudgetError> {
+    let mut utf8 = [0u8; 4];
+    for c in scalars {
+        out.put(match c {
+            '\n' => b"%0A",
+            '\r' => b"%0D",
+            '"' => b"%22",
+            _ => c.encode_utf8(&mut utf8).as_bytes(),
+        })?;
+    }
+    Ok(())
+}
+
+/// The form's entries as `multipart/form-data` parts between `boundary`'s
+/// delimiters, with the delimiters written: each part a
+/// `Content-Disposition` naming its entry, escaped, then its value's
+/// bytes; a file input's no file a part of an empty file name, typed
+/// `application/octet-stream`, and no bytes.
+fn write_multipart(
+    out: &mut Out,
+    form: &Form<'_>,
+    boundary: &[u8],
+) -> Result<(Entries, usize), BudgetError> {
+    let mut parts = 0usize;
+    let entries = form.entries(&mut |name, value| {
+        parts += 1;
+        out.put(b"--")?;
+        out.put(boundary)?;
+        out.put(b"\r\nContent-Disposition: form-data; name=\"")?;
+        escaped(out, name)?;
+        out.put(b"\"")?;
+        match value {
+            Value::Text(text) => {
+                out.put(b"\r\n\r\n")?;
+                utf8(out, text)?;
+            }
+            Value::File => {
+                out.put(b"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n")?;
+            }
+        }
+        out.put(b"\r\n")
+    })?;
+    out.put(b"--")?;
+    out.put(boundary)?;
+    out.put(b"--\r\n")?;
+    Ok((entries, parts + 1))
+}
+
+/// FNV-1a, 64 bits, of `bytes` from `hash`.
+fn fnv(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, &b| {
+        (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+const FNV_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// A hash of the form's entries, every name and value, for its
+/// boundary.
+fn entries_hash(form: &Form<'_>) -> u64 {
+    let mut hash = FNV_BASIS;
+    let scalars = |hash: &mut u64, scalars: &mut dyn Iterator<Item = char>| {
+        let mut utf8 = [0u8; 4];
+        for c in scalars {
+            *hash = fnv(*hash, c.encode_utf8(&mut utf8).as_bytes());
+        }
+    };
+    let _ = form.entries(&mut |name, value| {
+        scalars(&mut hash, name);
+        hash = fnv(hash, &[0xff]);
+        match value {
+            Value::Text(text) => scalars(&mut hash, text),
+            Value::File => hash = fnv(hash, &[0xfe]),
+        }
+        hash = fnv(hash, &[0xff]);
+        Ok::<(), core::convert::Infallible>(())
+    });
+    hash
+}
+
+/// The form's entries as a `multipart/form-data` body into `out`, and
+/// the boundary it is delimited by: one its parts do not hold, found by
+/// counting the boundary's every occurrence in the body written with it
+/// (a boundary holds no line break, so one in a part or a head is never
+/// one of a delimiter's).
+fn multipart(out: &mut Out, form: &Form<'_>) -> Result<(Entries, [u8; BOUNDARY]), Refusal> {
+    multipart_from(out, form, entries_hash(form))
+}
+
+/// The boundary `salt` makes of `seed`, a hash of the entries.
+fn boundary(seed: u64, salt: u8) -> [u8; BOUNDARY] {
+    let mut boundary = [0u8; BOUNDARY];
+    let hash = fnv(fnv(FNV_BASIS, &seed.to_le_bytes()), &[salt]);
+    for (at, byte) in boundary.iter_mut().enumerate() {
+        *byte = match BOUNDARY_PREFIX.as_bytes().get(at) {
+            Some(&b) => b,
+            None => {
+                let shift = 4 * (BOUNDARY - 1 - at);
+                b"0123456789abcdef"
+                    .get(((hash >> shift) & 0xf) as usize)
+                    .copied()
+                    .unwrap_or(b'0')
+            }
+        };
+    }
+    boundary
+}
+
+/// `multipart` from the boundaries `seed` makes.
+fn multipart_from(
+    out: &mut Out,
+    form: &Form<'_>,
+    seed: u64,
+) -> Result<(Entries, [u8; BOUNDARY]), Refusal> {
+    for salt in 0..BOUNDARY_TRIES {
+        let boundary = boundary(seed, salt);
+        out.empty();
+        let (entries, delimiters) =
+            write_multipart(out, form, &boundary).map_err(|_| Refusal::TooLarge)?;
+        let held = out
+            .bytes
+            .windows(BOUNDARY)
+            .filter(|window| *window == boundary)
+            .count();
+        if held == delimiters {
+            return Ok((entries, boundary));
+        }
+    }
+    Err(Refusal::Boundary)
 }
 
 /// Whether `url`'s host is this machine's: `localhost` itself,
@@ -206,6 +534,145 @@ mod tests {
 
     fn tree(html: &str, budget: &Budget) -> Tree {
         Tree::parse(html, td_page::tree::Source::Markup, budget).unwrap()
+    }
+
+    /// A POST's body as text, its bytes' every boundary written `B`, and
+    /// its content type so too.
+    fn posted(html: &str, submitter: Option<&str>) -> (String, String) {
+        match sent(html, submitter).unwrap() {
+            Submission::Post(_, body, _) => {
+                let media = body.content_type();
+                let boundary = media
+                    .strip_prefix(MULTIPART)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "\u{0}".into());
+                let text = String::from_utf8_lossy(body.bytes()).replace(&boundary, "B");
+                (text, media.replace(&boundary, "B"))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A POST's body in its form's encoding, the submitter's
+    /// `formenctype` before the form's `enctype`, in any case, another
+    /// or none urlencoded: `multipart/form-data` as HTML writes it (a
+    /// name's LF, CR and `"` escaped and nothing else, its line breaks
+    /// CR LF first, as every name's; a file input of no file a part of an
+    /// empty file name, typed `application/octet-stream`), `text/plain`
+    /// as `name=value` lines, nothing escaped, and urlencoded; a file
+    /// input of no file an empty value in each; a GET urlencoded whatever
+    /// the encoding.
+    #[test]
+    fn a_post_is_written_in_its_forms_encoding() {
+        let form = |enctype: &str| {
+            format!(
+                "<form id=f method=post enctype='{enctype}'><input name='a\"b' value='x'>\
+                 <input type=hidden name='c&#10;d&#13;e' value=y>\
+                 <input type=file name=up><textarea name=t>l1\nl2</textarea>\
+                 <input type=submit id=s formenctype=text/plain></form>"
+            )
+        };
+        let (body, media) = posted(&form("MULTIPART/form-data"), None);
+        assert_eq!(media, "multipart/form-data; boundary=B");
+        assert_eq!(
+            body,
+            "--B\r\nContent-Disposition: form-data; name=\"a%22b\"\r\n\r\nx\r\n\
+             --B\r\nContent-Disposition: form-data; name=\"c%0D%0Ad%0D%0Ae\"\r\n\r\ny\r\n\
+             --B\r\nContent-Disposition: form-data; name=\"up\"; filename=\"\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n\r\n\
+             --B\r\nContent-Disposition: form-data; name=\"t\"\r\n\r\nl1\r\nl2\r\n\
+             --B--\r\n"
+        );
+        let (body, media) = posted(&form("multipart/form-data"), Some("s"));
+        assert_eq!(media, "text/plain");
+        assert_eq!(body, "a\"b=x\r\nc\r\nd\r\ne=y\r\nup=\r\nt=l1\r\nl2\r\n");
+        for enctype in ["", "application/x-www-form-urlencoded", "text/html"] {
+            let (body, media) = posted(&form(enctype), None);
+            assert_eq!(media, "application/x-www-form-urlencoded", "{enctype:?}");
+            assert_eq!(body, "a%22b=x&c%0D%0Ad%0D%0Ae=y&up=&t=l1%0D%0Al2");
+        }
+        let get = form("multipart/form-data").replace("method=post", "method=get");
+        match sent(&get, None).unwrap() {
+            Submission::Get(Reference::Fetch { url, .. }, _) => assert_eq!(
+                url.text(),
+                "https://example.org/dir/page?a%22b=x&c%0D%0Ad%0D%0Ae=y&up=&t=l1%0D%0Al2"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A multipart body's boundary is one no part holds: a value holding
+    /// the first one tried is delimited by the next, which the body holds
+    /// only as its delimiters; a form holding every one tried is refused;
+    /// the boundary follows the entries.
+    #[test]
+    fn a_multipart_boundary_is_one_no_part_holds() {
+        let budget = Budget::new(1 << 22).unwrap();
+        let first = boundary(7, 0);
+        let first = core::str::from_utf8(&first).unwrap();
+        let write = |value: &str| {
+            let html =
+                format!("<form id=f><input name=a value='{value}'><input name=b value=c></form>");
+            let tree = tree(&html, &budget);
+            let form = Form {
+                tree: &tree,
+                form: by_id(&tree, "f"),
+                submitter: None,
+                state: &Unchanged,
+            };
+            let mut out = Out {
+                bytes: BudgetVec::with_capacity(&budget, MAX_FORM_BODY).unwrap(),
+            };
+            multipart_from(&mut out, &form, 7).map(|(_, used)| {
+                (
+                    String::from_utf8(used.to_vec()).unwrap(),
+                    out.bytes.to_vec(),
+                )
+            })
+        };
+        let (used, _) = write("plain").unwrap();
+        assert_eq!(used, first, "the first tried, held nowhere");
+        assert!(used.starts_with("td-web-form-") && used.len() == 28);
+        let (used, body) = write(&format!("x{first}y")).unwrap();
+        assert_ne!(used, first);
+        let held = body
+            .windows(used.len())
+            .filter(|w| *w == used.as_bytes())
+            .count();
+        assert_eq!(held, 3, "two parts' delimiters and the close");
+        let every: String = (0..BOUNDARY_TRIES)
+            .map(|salt| String::from_utf8(boundary(7, salt).to_vec()).unwrap())
+            .collect();
+        assert_eq!(write(&every).err(), Some(Refusal::Boundary));
+        // The entries' hash: a value changes it, the same entries do not.
+        let media = |value: &str| {
+            let html = format!(
+                "<form id=f method=post enctype=multipart/form-data>\
+                 <input name=a value='{value}'></form>"
+            );
+            match sent(&html, None).unwrap() {
+                Submission::Post(_, body, _) => body.content_type().to_string(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_ne!(media("one"), media("two"));
+        assert_eq!(media("one"), media("one"));
+    }
+
+    /// A body past `MAX_FORM_BODY` is refused in every encoding.
+    #[test]
+    fn a_body_past_its_bound_is_refused_in_every_encoding() {
+        let long = "x".repeat(MAX_FORM_BODY);
+        for enctype in ["multipart/form-data", "text/plain", ""] {
+            let html = format!(
+                "<form id=f method=post enctype='{enctype}'><textarea name=a>{long}</textarea></form>"
+            );
+            assert_eq!(
+                sent(&html, None).err(),
+                Some(Refusal::TooLarge),
+                "{enctype:?}"
+            );
+        }
     }
 
     fn by_id(tree: &Tree, id: &str) -> NodeId {
@@ -277,7 +744,8 @@ mod tests {
             Submission::Post(Reference::Fetch { url, fragment }, body, _) => {
                 assert_eq!(url.text(), "https://example.org/p?x=1");
                 assert_eq!(fragment.as_deref(), Some("here"));
-                assert_eq!(&**body, "q=a+b");
+                assert_eq!(body.bytes(), b"q=a+b");
+                assert_eq!(body.content_type(), "application/x-www-form-urlencoded");
             }
             other => panic!("{other:?}"),
         }

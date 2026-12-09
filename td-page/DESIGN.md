@@ -71,7 +71,9 @@ A page made, laid out and painted, and the places over it:
   moves in). A form's submission is
   read here, its sending td-web's: `controls::form_entries` streams
   HTML's entry list, each control as the caller's state holds it, to a
-  caller's sink, saying whether a password with a value is among them;
+  caller's sink, each value text or a file input's empty file
+  (`controls::Value`), saying whether a password with a value is
+  among them;
   `controls::implicit` says how `Enter` in a field submits a form;
   `controls::owned` walks the controls a form owns and
   `controls::form_owner` gives a control's form, a `form` attribute's

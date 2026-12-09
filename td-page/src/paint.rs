@@ -1438,7 +1438,7 @@ fn paint_control(
         scale
     };
     let face = match control {
-        Control::Button { .. } => BUTTON_FACE,
+        Control::Button { .. } | Control::File => BUTTON_FACE,
         _ => FIELD,
     };
     let ground = p.colour(face);
@@ -1459,7 +1459,7 @@ fn paint_control(
     let line = measure.line(style);
     let line_height = crate::page::px(line.height);
     let padding = match control {
-        Control::Button { .. } => BUTTON_PADDING,
+        Control::Button { .. } | Control::File => BUTTON_PADDING,
         _ => FIELD_PADDING,
     };
     let inset = (f64::from(EDGE + padding.0), f64::from(EDGE + padding.1));
@@ -1661,6 +1661,28 @@ fn paint_control(
             let width = crate::page::px(controls::width(measure, style, label.chars()));
             let x = r.x + ((r.width - width) / 2.0).max(inset.0);
             text(p, measure, &mut label.chars(), x, baseline, ink);
+        }
+        // Its button's label, a rule, then `NO_FILE` in the placeholder's
+        // grey.
+        Control::File => {
+            let label = controls::CHOOSE_FILE;
+            let shown = controls::NO_FILE;
+            // Both measured or drawn, a glyph's work a scalar.
+            if !p.work(label.chars().count() + shown.chars().count()) {
+                return;
+            }
+            text(p, measure, &mut label.chars(), left, baseline, ink);
+            let width = crate::page::px(controls::width(measure, style, label.chars()));
+            let rule_x = left + width + f64::from(BUTTON_PADDING.0);
+            // The rule down the text's band, within the padding as the
+            // text is.
+            if let (Some(rule), Some(inside)) = (frame.rect(rule_x, r.y, 1.0, r.height), inside) {
+                let colour = p.colour(CONTROL_FRAME);
+                p.fill(rule, colour, inside);
+            }
+            let grey = p.colour(PLACEHOLDER);
+            let x = rule_x + 1.0 + f64::from(BUTTON_PADDING.0);
+            text(p, measure, &mut shown.chars(), x, baseline, grey);
         }
         Control::Select { chosen } => {
             if let Some(option) = chosen {
@@ -3374,6 +3396,49 @@ mod tests {
             ..Marks::default()
         });
         assert!(!fills(&hovered).iter().any(|&(_, c)| c == SELECTED));
+    }
+
+    /// A file input shows its button's label in its ink, a rule in the
+    /// frame's colour, then `No file chosen` in the placeholder's grey.
+    #[test]
+    fn a_file_input_shows_its_label_and_no_file_chosen() {
+        let laid = laid("<body style=margin:0><p style=margin:0><input type=file>");
+        let paint_with = |marks: Marks<'_>| {
+            let memory = Budget::new(64 << 20).unwrap();
+            let mut scratch = Scratch::new(&memory);
+            let mut out = Vec::new();
+            paint(
+                &laid,
+                &mut measure(WANT),
+                &frame(),
+                frame().pane,
+                &marks,
+                &mut scratch,
+                &mut |d| out.push(d),
+            );
+            out
+        };
+        let ink_of = |out: &[Draw], wanted: char| {
+            glyph_draws(out)
+                .into_iter()
+                .filter(|&(c, ..)| c == wanted)
+                .map(|(.., ink)| ink)
+                .next_back()
+        };
+        let none = paint_with(Marks::default());
+        let text = glyphs(&none);
+        assert!(text.contains("Choose file"), "{text:?}");
+        assert!(text.contains("No file chosen"), "{text:?}");
+        assert_eq!(ink_of(&none, 'N'), Some(PLACEHOLDER));
+        assert_eq!(ink_of(&none, 'C'), Some(CONTROL_INK));
+        // The rule: the frame's colour, one px wide, inside the box.
+        assert!(
+            fills(&none)
+                .iter()
+                .any(|&(r, c)| c == CONTROL_FRAME && r.width == 1 && r.x > 1),
+            "{:?}",
+            fills(&none)
+        );
     }
 
     /// A control's text is td's ink on its ground whatever the page's

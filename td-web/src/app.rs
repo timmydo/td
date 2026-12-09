@@ -110,12 +110,12 @@ struct Entry {
     encoding: Option<td_charset::Encoding>,
 }
 
-/// A form's POST kept for its history entry: its urlencoded body, in
-/// the window's budget (history outlives the page that sent it), and
+/// A form's POST kept for its history entry: its body in its encoding,
+/// in the window's budget (history outlives the page that sent it), and
 /// how the POST that answered went, which sending it again keeps.
 #[derive(Debug, PartialEq)]
 struct Posted {
-    body: BudgetShared<td_alloc::BudgetString>,
+    body: BudgetShared<crate::submit::Body>,
     resent: fetch::Resent,
 }
 
@@ -131,7 +131,8 @@ impl Posted {
     /// As a navigation sends it.
     fn post(&self) -> fetch::Post<'_> {
         fetch::Post {
-            body: self.body.as_bytes(),
+            body: self.body.bytes(),
+            media: self.body.content_type(),
             public: self.resent.public,
         }
     }
@@ -187,7 +188,7 @@ enum Pending {
     Post(
         Url,
         Option<String>,
-        BudgetShared<td_alloc::BudgetString>,
+        BudgetShared<crate::submit::Body>,
         Context,
     ),
     /// A history step or reload that sends a form again.
@@ -214,7 +215,14 @@ enum ControlAct {
     Step(bool),
     /// A click: as Space, a select's next option, round at its end.
     Click,
+    /// Enter: a file input pressed, as Space and a click press it;
+    /// nothing to another control.
+    Enter,
 }
+
+/// What pressing a file input says: no chooser serves td-web
+/// (DESIGN.md, "Form controls").
+const NO_CHOOSER: &str = "no file chosen: td-portal's file chooser does not serve td-web";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Motion {
@@ -2880,6 +2888,14 @@ impl App {
         if controls::disabled(&page.tree, node) {
             return false;
         }
+        if control == Control::File {
+            if matches!(act, ControlAct::Step(_)) {
+                return false;
+            }
+            self.message = Some(Cow::Borrowed(NO_CHOOSER));
+            self.redraw = true;
+            return true;
+        }
         let forms = &mut current.forms;
         let changed = match (control.with(&page.tree, node, forms), act) {
             (
@@ -3496,6 +3512,7 @@ impl App {
             }
             let act = match chord {
                 "space" => Some(ControlAct::Toggle),
+                "Return" => Some(ControlAct::Enter),
                 "Up" => Some(ControlAct::Step(false)),
                 "Down" => Some(ControlAct::Step(true)),
                 _ => None,
@@ -4388,11 +4405,11 @@ const PAGE_KEYS: &[(&str, &str)] = &[
     ("Tab, Shift+Tab", "next or previous link or form control"),
     (
         "Return",
-        "follow the focused link, press a button, send a text field's form, or break a text area's line",
+        "follow the focused link, press a button, send a text field's form, break a text area's line, or press a file input",
     ),
     (
         "Space (control)",
-        "toggle the focused check box, check the radio button, press a button",
+        "toggle the focused check box, check the radio button, press a button or a file input",
     ),
     (
         "Up, Down (select)",
@@ -8549,6 +8566,79 @@ mod tests {
         assert_eq!(app.focused(), Some(g));
         key(&mut app, "5");
         assert_eq!(value(&app, g).as_deref(), Some("5"));
+    }
+
+    /// A file input pressed, by `Space`, `Enter` or a click, says no file
+    /// chooser serves td-web and changes nothing, the page not scrolled;
+    /// a `multipart/form-data` form is POSTed as one, its file input a
+    /// part of no file, and sent again as it was, its type with it.
+    #[test]
+    fn a_multipart_form_is_posted_as_one_and_a_file_input_says_why_none() {
+        let form = "<title>M</title><form method=post enctype=multipart/form-data action=/p>\
+                    <input name=x id=x><input type=file name=up id=up>\
+                    <input type=submit id=go></form><div style=height:3000px></div>";
+        let table = Arc::new(
+            site()
+                .page("https://example.org/m", "text/html", form)
+                .page(
+                    "POST https://example.org/p",
+                    "text/html",
+                    "<title>P</title>",
+                ),
+        );
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/m");
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(by_id(&app, "x")));
+        key(&mut app, "h");
+        key(&mut app, "i");
+        key(&mut app, "Tab");
+        let up = by_id(&app, "up");
+        assert_eq!(app.focused(), Some(up));
+        for chord in ["space", "Return"] {
+            app.message = None;
+            key(&mut app, chord);
+            assert_eq!(app.status_text(), NO_CHOOSER, "{chord}");
+            assert_eq!(app.current.view.y, 0, "{chord}: not scrolled");
+            assert!(table.posts.lock().unwrap().is_empty(), "{chord}: not sent");
+        }
+        app.message = None;
+        let at = on_control(&app, up);
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        assert_eq!(app.status_text(), NO_CHOOSER, "a click");
+        assert_eq!(app.focused(), Some(up));
+        key(&mut app, "Tab");
+        key(&mut app, "Return");
+        settle(&mut app);
+        assert_eq!(app.title(), "P - td-web");
+        let types = table.posted_types.lock().unwrap().clone();
+        let boundary = types[0]
+            .strip_prefix("multipart/form-data; boundary=")
+            .unwrap()
+            .to_string();
+        assert!(boundary.starts_with("td-web-form-"), "{boundary}");
+        let posts = || table.posts.lock().unwrap().clone();
+        let want = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nhi\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"up\"; filename=\"\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n\r\n--{boundary}--\r\n"
+        );
+        assert_eq!(
+            posts(),
+            [(
+                "https://example.org/p".to_string(),
+                want.clone().into_bytes()
+            )]
+        );
+        // Sent again, asked first, as it was: its body and its type.
+        key(&mut app, "C-r");
+        assert!(app.prompted());
+        key(&mut app, "Return");
+        settle(&mut app);
+        assert_eq!(posts().len(), 2);
+        assert_eq!(posts()[1].1, want.into_bytes());
+        assert_eq!(table.posted_types.lock().unwrap()[1], types[0]);
     }
 
     /// A POST is sent again only as it was first sent: a cross-site one,
