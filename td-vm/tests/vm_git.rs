@@ -14,8 +14,9 @@ const KEY_B: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgI
 const A: &str = "0123456789abcdef0123456789abcdef";
 const B: &str = "1123456789abcdef0123456789abcdef";
 
-// Only these permission fixtures need a mapped filesystem root. Other
-// td-vm host tests keep their existing network/QEMU environment.
+// These permission fixtures need a mapped filesystem root. The gate runs
+// the whole suite in one (trusted-test-root), and this wrapper, nested
+// inside it there, gives a bare cargo test the same.
 fn in_trusted_root(name: &str) -> Result<bool> {
     if std::env::var_os("TD_VM_GIT_TEST_INNER").as_deref() == Some(std::ffi::OsStr::new("1")) {
         return Ok(false);
