@@ -1426,7 +1426,7 @@ fn paint_control(
     let document = tree.document();
     // As the person changed it, else as its markup gives it.
     let control = &match marks.controls {
-        Some(state) => control.with(document, r.node, state),
+        Some(state) => control.with(tree, r.node, state),
         None => *control,
     };
     // Focused, its frame drawn in the selection's colour, twice as thick.
@@ -3291,7 +3291,7 @@ mod tests {
         chosen: NodeId,
     }
     impl crate::controls::State for Held {
-        fn checked(&self, _: &td_html::document::Document, _: NodeId) -> Option<bool> {
+        fn checked(&self, _: &crate::tree::Tree, _: NodeId) -> Option<bool> {
             Some(false)
         }
         fn chosen(&self, _: &td_html::document::Document, _: NodeId) -> Option<NodeId> {

@@ -16,6 +16,7 @@
 use td_alloc::{Budget, BudgetError, BudgetVec};
 use td_html::document::{Document, NodeId};
 use td_page::controls::{self, Editing, State};
+use td_page::tree::Tree;
 
 /// The most changes a page holds; one past it is refused.
 const MAX_CHANGED: usize = 4096;
@@ -157,15 +158,11 @@ impl Forms {
     /// Radio button `node` checked, its group's others cleared: the
     /// group's pick replaced, else one added; refused with nothing
     /// changed past the budget or `MAX_CHANGED`.
-    pub fn pick(
-        &mut self,
-        budget: &Budget,
-        document: &Document,
-        node: NodeId,
-    ) -> Result<(), BudgetError> {
+    pub fn pick(&mut self, budget: &Budget, tree: &Tree, node: NodeId) -> Result<(), BudgetError> {
         let full = self.count() >= MAX_CHANGED;
+        let document = tree.document();
         let name = controls::radio_name(document, node);
-        let owner = controls::form_owner(document, node);
+        let owner = controls::form_owner(tree, node);
         if self.picked.is_none() {
             self.picked = Some(BudgetVec::new(budget)?);
         }
@@ -242,8 +239,8 @@ impl Forms {
     /// owns let go, so each is as its markup gives it again; a typed
     /// text's buffer zeroed as it goes. Another form's changes, and one
     /// to a control in none, are kept.
-    pub fn reset(&mut self, document: &Document, form: NodeId) {
-        let owned = |node: NodeId| controls::form_owner(document, node) == Some(form);
+    pub fn reset(&mut self, tree: &Tree, form: NodeId) {
+        let owned = |node: NodeId| controls::form_owner(tree, node) == Some(form);
         if let Some(list) = self.changed.as_mut() {
             keep(list, |&(node, _)| !owned(node));
         }
@@ -294,7 +291,8 @@ fn keep<T>(list: &mut BudgetVec<T>, mut kept: impl FnMut(&T) -> bool) {
 }
 
 impl State for Forms {
-    fn checked(&self, document: &Document, node: NodeId) -> Option<bool> {
+    fn checked(&self, tree: &Tree, node: NodeId) -> Option<bool> {
+        let document = tree.document();
         if let Some(Changed::Checked(checked)) = self.find(node) {
             return Some(checked);
         }
@@ -303,7 +301,7 @@ impl State for Forms {
             return Some(true);
         }
         let name = controls::radio_name(document, node)?;
-        let owner = controls::form_owner(document, node);
+        let owner = controls::form_owner(tree, node);
         picks
             .iter()
             .any(|p| p.owner == owner && controls::radio_name(document, p.node) == Some(name))
@@ -335,6 +333,11 @@ impl State for Forms {
 mod tests {
     use super::*;
 
+    fn parsed(html: &str) -> Result<Tree, td_page::tree::Refusal> {
+        let page = Budget::new(1 << 24).unwrap();
+        Tree::parse(html, td_page::tree::Source::Markup, &page)
+    }
+
     fn by_id(document: &Document, id: &str) -> NodeId {
         document
             .nodes()
@@ -346,34 +349,28 @@ mod tests {
     #[test]
     fn a_change_is_held_and_replaced_and_the_rest_unchanged() {
         let budget = Budget::new(1 << 16).unwrap();
-        let document = td_html::document::parse(
-            "<input type=checkbox id=a><select id=b><option id=c></select>",
-        )
-        .unwrap();
+        let tree = parsed("<input type=checkbox id=a><select id=b><option id=c></select>").unwrap();
+        let document = tree.document();
         let (a, b, c) = (
-            by_id(&document, "a"),
-            by_id(&document, "b"),
-            by_id(&document, "c"),
+            by_id(document, "a"),
+            by_id(document, "b"),
+            by_id(document, "c"),
         );
         let mut forms = Forms::default();
-        assert_eq!(forms.checked(&document, a), None);
+        assert_eq!(forms.checked(&tree, a), None);
         forms.check(&budget, a, true).unwrap();
         forms.choose(&budget, b, c).unwrap();
-        assert_eq!(forms.checked(&document, a), Some(true));
-        assert_eq!(forms.chosen(&document, b), Some(c));
+        assert_eq!(forms.checked(&tree, a), Some(true));
+        assert_eq!(forms.chosen(document, b), Some(c));
         assert_eq!(
-            (forms.chosen(&document, a), forms.checked(&document, b)),
+            (forms.chosen(document, a), forms.checked(&tree, b)),
             (None, None)
         );
         forms.check(&budget, a, false).unwrap();
-        assert_eq!(
-            forms.checked(&document, a),
-            Some(false),
-            "replaced, not added"
-        );
+        assert_eq!(forms.checked(&tree, a), Some(false), "replaced, not added");
         assert_eq!(format!("{forms:?}"), "Forms(2 changed)");
         forms.clear();
-        assert_eq!(forms.checked(&document, a), None);
+        assert_eq!(forms.checked(&tree, a), None);
     }
 
     /// A pick is one change for its group, whatever its size: the picked
@@ -382,23 +379,24 @@ mod tests {
     #[test]
     fn a_picked_radio_clears_its_group_in_one_change() {
         let budget = Budget::new(1 << 16).unwrap();
-        let document = td_html::document::parse(
+        let tree = parsed(
             "<input type=radio name=r id=a checked><input type=radio name=r id=b>\
              <input type=radio name=r id=c disabled checked>\
              <input type=radio name=r id=d style=display:none checked>\
              <input type=radio name=s id=e checked>",
         )
         .unwrap();
-        let id = |name| by_id(&document, name);
+        let document = tree.document();
+        let id = |name| by_id(document, name);
         let mut forms = Forms::default();
-        forms.pick(&budget, &document, id("b")).unwrap();
-        let checked = |forms: &Forms, name| forms.checked(&document, id(name));
+        forms.pick(&budget, &tree, id("b")).unwrap();
+        let checked = |forms: &Forms, name| forms.checked(&tree, id(name));
         assert_eq!(checked(&forms, "b"), Some(true));
         for other in ["a", "c", "d"] {
             assert_eq!(checked(&forms, other), Some(false), "{other}");
         }
         assert_eq!(checked(&forms, "e"), None);
-        forms.pick(&budget, &document, id("a")).unwrap();
+        forms.pick(&budget, &tree, id("a")).unwrap();
         assert_eq!(
             (checked(&forms, "a"), checked(&forms, "b")),
             (Some(true), Some(false))
@@ -409,13 +407,15 @@ mod tests {
     #[test]
     fn past_its_budget_or_bound_a_change_is_refused_and_nothing_changed() {
         let budget = Budget::new(Budget::metadata_bytes()).unwrap();
-        let document = td_html::document::parse("<p>a").unwrap();
+        let tree = parsed("<p>a").unwrap();
+        let document = tree.document();
         let node = document.root();
         let mut forms = Forms::default();
         assert!(forms.check(&budget, node, true).is_err());
-        assert_eq!(forms.checked(&document, node), None);
+        assert_eq!(forms.checked(&tree, node), None);
         let budget = Budget::new(1 << 20).unwrap();
-        let document = td_html::document::parse(&"<i></i>".repeat(MAX_CHANGED + 1)).unwrap();
+        let tree = parsed(&"<i></i>".repeat(MAX_CHANGED + 1)).unwrap();
+        let document = tree.document();
         let nodes: Vec<NodeId> = document.nodes().map(|(id, _)| id).collect();
         let (option, past) = (nodes[0], nodes[MAX_CHANGED]);
         let mut forms = Forms::default();
@@ -423,18 +423,18 @@ mod tests {
             forms.choose(&budget, select, option).unwrap();
         }
         assert!(forms.choose(&budget, past, option).is_err());
-        assert_eq!(forms.chosen(&document, past), None);
+        assert_eq!(forms.chosen(document, past), None);
         // A change held is still replaced; a new one, a pick among them,
         // is not made.
-        assert!(forms.pick(&budget, &document, past).is_err());
-        assert_eq!(forms.checked(&document, past), None);
+        assert!(forms.pick(&budget, &tree, past).is_err());
+        assert_eq!(forms.checked(&tree, past), None);
         let first = nodes[0];
         forms.choose(&budget, first, past).unwrap();
-        assert_eq!(forms.chosen(&document, first), Some(past));
+        assert_eq!(forms.chosen(document, first), Some(past));
         // Kept by node: each found again after the rest went in around
         // it, the last first.
         let last = nodes[MAX_CHANGED - 1];
-        assert_eq!(forms.chosen(&document, last), Some(option));
+        assert_eq!(forms.chosen(document, last), Some(option));
     }
 
     /// Radios of one name in two forms, and in none, are three groups: a
@@ -442,17 +442,18 @@ mod tests {
     #[test]
     fn a_pick_clears_its_own_forms_group_alone() {
         let budget = Budget::new(1 << 16).unwrap();
-        let document = td_html::document::parse(
+        let tree = parsed(
             "<form><input type=radio name=r id=a checked><input type=radio name=r id=b></form>\
              <form><input type=radio name=r id=c checked><input type=radio name=r id=d></form>\
              <input type=radio name=r id=e checked><input type=radio name=r id=f>",
         )
         .unwrap();
-        let id = |name| by_id(&document, name);
+        let document = tree.document();
+        let id = |name| by_id(document, name);
         let mut forms = Forms::default();
-        forms.pick(&budget, &document, id("b")).unwrap();
-        forms.pick(&budget, &document, id("f")).unwrap();
-        let checked = |name| forms.checked(&document, id(name));
+        forms.pick(&budget, &tree, id("b")).unwrap();
+        forms.pick(&budget, &tree, id("f")).unwrap();
+        let checked = |name| forms.checked(&tree, id(name));
         assert_eq!((checked("a"), checked("b")), (Some(false), Some(true)));
         assert_eq!((checked("c"), checked("d")), (None, None), "another form");
         assert_eq!((checked("e"), checked("f")), (Some(false), Some(true)));
@@ -535,26 +536,27 @@ mod tests {
     #[test]
     fn a_reset_lets_go_of_its_forms_changes_alone() {
         let budget = Budget::new(1 << 18).unwrap();
-        let document = td_html::document::parse(
+        let tree = parsed(
             "<input id=o1><form id=f><input type=checkbox id=c><input type=radio name=r id=r>\
              <select id=s><option id=x></select><input id=t></form>\
              <form id=g><input type=checkbox id=gc><input type=radio name=r id=gr>\
              <input id=gt></form><input id=o2 type=checkbox>",
         )
         .unwrap();
-        let id = |name| by_id(&document, name);
+        let document = tree.document();
+        let id = |name| by_id(document, name);
         let mut forms = Forms::default();
         forms
             .write(&budget, id("o1"), "out", controls::MAX_FIELD)
             .unwrap();
         forms.check(&budget, id("c"), true).unwrap();
-        forms.pick(&budget, &document, id("r")).unwrap();
+        forms.pick(&budget, &tree, id("r")).unwrap();
         forms.choose(&budget, id("s"), id("x")).unwrap();
         forms
             .write(&budget, id("t"), "in", controls::MAX_FIELD)
             .unwrap();
         forms.check(&budget, id("gc"), true).unwrap();
-        forms.pick(&budget, &document, id("gr")).unwrap();
+        forms.pick(&budget, &tree, id("gr")).unwrap();
         forms
             .write(&budget, id("gt"), "kept", controls::MAX_FIELD)
             .unwrap();
@@ -565,22 +567,55 @@ mod tests {
             shown: false,
         };
         forms.edit(Some((id("t"), editing)));
-        forms.reset(&document, id("f"));
-        assert_eq!(forms.checked(&document, id("c")), None);
-        assert_eq!(forms.checked(&document, id("r")), None);
-        assert_eq!(forms.chosen(&document, id("s")), None);
+        forms.reset(&tree, id("f"));
+        assert_eq!(forms.checked(&tree, id("c")), None);
+        assert_eq!(forms.checked(&tree, id("r")), None);
+        assert_eq!(forms.chosen(document, id("s")), None);
         assert_eq!(forms.typed(id("t")), None);
         assert_eq!(forms.editing(id("t")), None);
         assert_eq!(forms.typed(id("o1")), Some("out"));
-        assert_eq!(forms.checked(&document, id("gc")), Some(true));
-        assert_eq!(forms.checked(&document, id("gr")), Some(true));
+        assert_eq!(forms.checked(&tree, id("gc")), Some(true));
+        assert_eq!(forms.checked(&tree, id("gr")), Some(true));
         assert_eq!(forms.typed(id("gt")), Some("kept"));
-        assert_eq!(forms.checked(&document, id("o2")), Some(true));
+        assert_eq!(forms.checked(&tree, id("o2")), Some(true));
         assert_eq!(format!("{forms:?}"), "Forms(5 changed)");
         // The editing of a field another form owns is kept.
         forms.edit(Some((id("gt"), editing)));
-        forms.reset(&document, id("f"));
+        forms.reset(&tree, id("f"));
         assert_eq!(forms.editing(id("gt")), Some(editing));
+    }
+
+    /// A `form` attribute places a control in the form it names: a reset
+    /// of that form reaches it wherever it lies, and a reset of the form
+    /// it lies in does not; its radio is in the named form's group.
+    #[test]
+    fn a_form_attribute_places_a_control_for_reset_and_groups() {
+        let budget = Budget::new(1 << 18).unwrap();
+        let tree = parsed(
+            "<form id=f><input id=away form=g><input type=radio name=r id=r1 checked></form>\
+             <form id=g><input id=in></form><input id=named form=f>\
+             <input type=radio name=r id=r2 form=f>",
+        )
+        .unwrap();
+        let document = tree.document();
+        let id = |name| by_id(document, name);
+        let mut forms = Forms::default();
+        for field in ["away", "in", "named"] {
+            forms
+                .write(&budget, id(field), field, controls::MAX_FIELD)
+                .unwrap();
+        }
+        forms.pick(&budget, &tree, id("r2")).unwrap();
+        assert_eq!(forms.checked(&tree, id("r1")), Some(false), "one group");
+        forms.reset(&tree, id("f"));
+        assert_eq!(forms.typed(id("named")), None);
+        assert_eq!(forms.checked(&tree, id("r1")), None);
+        assert_eq!(forms.typed(id("away")), Some("away"));
+        forms.reset(&tree, id("g"));
+        assert_eq!(
+            (forms.typed(id("away")), forms.typed(id("in"))),
+            (None, None)
+        );
     }
 
     /// `keep` keeps what it is asked to, in order, from any place.
@@ -602,7 +637,8 @@ mod tests {
     #[test]
     fn changes_made_out_of_order_are_each_found() {
         let budget = Budget::new(1 << 16).unwrap();
-        let document = td_html::document::parse(&"<i></i>".repeat(8)).unwrap();
+        let tree = parsed(&"<i></i>".repeat(8)).unwrap();
+        let document = tree.document();
         let nodes: Vec<NodeId> = document.nodes().map(|(id, _)| id).collect();
         let mut forms = Forms::default();
         for (at, &node) in nodes.iter().enumerate().rev().step_by(2) {
@@ -612,7 +648,7 @@ mod tests {
             forms.check(&budget, node, at % 3 == 0).unwrap();
         }
         for (at, &node) in nodes.iter().enumerate() {
-            assert_eq!(forms.checked(&document, node), Some(at % 3 == 0), "{at}");
+            assert_eq!(forms.checked(&tree, node), Some(at % 3 == 0), "{at}");
         }
     }
 }

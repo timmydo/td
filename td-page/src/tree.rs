@@ -49,6 +49,83 @@ pub struct Tree {
     past: usize,
     base: Option<NodeId>,
     title: BudgetString,
+    /// The form controls with a `form` attribute, in tree order, each
+    /// with the form it names (`Tree::named_owner`).
+    named: BudgetVec<Named>,
+}
+
+/// A form control with a `form` attribute (HTML §4.10.17.3): its form
+/// owner is the first element in tree order whose ID the attribute
+/// names when that is a `form`, else none, whatever form it lies in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Named {
+    pub rank: u32,
+    pub node: NodeId,
+    pub owner: Option<NodeId>,
+    /// It lies in a `datalist`, so is never submitted (HTML §4.10.21.4).
+    pub barred: bool,
+}
+
+/// The form controls a `form` attribute may place in a form other than
+/// the one they lie in.
+const NAMING: &[&str] = &["input", "button", "select", "textarea"];
+
+/// Gives each of `named` the form its `form` attribute names: the first
+/// element of the tree, in tree order, with that ID, when it is an HTML
+/// `form`. One walk of the tree, each ID looked up among the attributes
+/// sorted, made in `page` and let go after.
+fn resolve_owners(
+    document: &Document,
+    named: &mut [Named],
+    page: &Budget,
+) -> Result<(), BudgetError> {
+    let value = |n: &Named| {
+        document
+            .node(n.node)
+            .and_then(|node| node.element())
+            .and_then(|e| e.attribute("form"))
+            .unwrap_or("")
+    };
+    let mut sorted: BudgetVec<u32> = td_alloc::BudgetVec::with_capacity(page, named.len())?;
+    for at in 0..named.len() {
+        sorted.try_push(u32::try_from(at).unwrap_or(u32::MAX))?;
+    }
+    let of = |at: u32| named.get(at as usize).map_or("", value);
+    sorted.sort_unstable_by(|&a, &b| of(a).cmp(of(b)));
+    // Each one's form, once settled: an ID's first element settles all
+    // that name it.
+    let mut found: BudgetVec<Option<Option<NodeId>>> = BudgetVec::filled(page, named.len(), None)?;
+    let mut open = named.len();
+    let mut at = Some(document.root());
+    while let Some(id) = at {
+        at = next(document, id, false);
+        if open == 0 {
+            break;
+        }
+        let Some(element) = document.node(id).and_then(|n| n.element()) else {
+            continue;
+        };
+        // An ID is never empty, so `form=""` names nothing.
+        let Some(key) = element.attribute("id").filter(|key| !key.is_empty()) else {
+            continue;
+        };
+        let start = sorted.partition_point(|&i| of(i) < key);
+        let form =
+            (element.namespace == Namespace::Html && element.name.as_str() == "form").then_some(id);
+        for &i in sorted.get(start..).unwrap_or(&[]) {
+            if of(i) != key {
+                break;
+            }
+            if let Some(slot) = found.get_mut(i as usize).filter(|slot| slot.is_none()) {
+                *slot = Some(form);
+                open -= 1;
+            }
+        }
+    }
+    for (n, form) in named.iter_mut().zip(found.iter()) {
+        n.owner = form.flatten();
+    }
+    Ok(())
 }
 
 /// The name of the td-html limit a refusal met, for the status row.
@@ -365,6 +442,9 @@ impl Tree {
         // an element outside one that is not HTML starts one, and is an
         // inline drawing when it is an SVG `svg`.
         let mut foreign: Option<NodeId> = None;
+        // The last node of the outermost `datalist` the walk is in.
+        let mut datalist: Option<NodeId> = None;
+        let mut named = BudgetVec::new(page)?;
         while let Some(id) = at {
             if let Some(slot) = rank.get_mut(id.index()) {
                 *slot = order;
@@ -385,6 +465,17 @@ impl Tree {
             if let Some(element) = element.filter(|e| e.namespace == Namespace::Html) {
                 let name = element.name.as_str();
                 let href = element.attribute("href");
+                if NAMING.contains(&name) && element.attribute("form").is_some() {
+                    named.try_push(Named {
+                        rank: order.saturating_sub(1),
+                        node: id,
+                        owner: None,
+                        barred: datalist.is_some(),
+                    })?;
+                }
+                if name == "datalist" && datalist.is_none() {
+                    datalist = Some(last_within(&document, id));
+                }
                 match name {
                     "a" | "area" if href.is_some() => own = Some(id),
                     "base" if href.is_some() && base.is_none() => base = Some(id),
@@ -409,6 +500,9 @@ impl Tree {
             if foreign == Some(id) {
                 foreign = None;
             }
+            if datalist == Some(id) {
+                datalist = None;
+            }
             if let Some(parent) = node.and_then(|node| node.parent()) {
                 let off = fieldset_disabled(&document, &mut fieldset, parent, id);
                 if let Some(slot) = fieldset.get_mut(id.index()) {
@@ -429,6 +523,9 @@ impl Tree {
         if let Some(id) = title {
             collapsed(&document, id, &mut text)?;
         }
+        if !named.is_empty() {
+            resolve_owners(&document, &mut named, page)?;
+        }
         Ok(Self {
             document,
             source,
@@ -440,6 +537,7 @@ impl Tree {
             past,
             base,
             title: text,
+            named,
         })
     }
 
@@ -470,6 +568,19 @@ impl Tree {
     /// The link `id` lies in, itself included.
     pub fn link(&self, id: NodeId) -> Option<NodeId> {
         self.link.get(id.index()).copied().flatten()
+    }
+
+    /// The form control `id`'s `form` attribute places it in, if it has
+    /// one: `Some(None)` when that names no form.
+    pub fn named_owner(&self, id: NodeId) -> Option<Option<NodeId>> {
+        let rank = self.rank(id);
+        let at = self.named.binary_search_by_key(&rank, |n| n.rank).ok()?;
+        self.named.get(at).map(|n| n.owner)
+    }
+
+    /// The form controls with a `form` attribute, in tree order.
+    pub fn named(&self) -> &[Named] {
+        &self.named
     }
 
     /// Whether a disabled `fieldset` above `id` disables it: `id` lies

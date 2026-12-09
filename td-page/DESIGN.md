@@ -49,7 +49,7 @@ A page made, laid out and painted, and the places over it:
   within its clip, the last painted winning, through the box spans,
   `Laid::control_box_at`, and shown by it, `Laid::control_box`), one
   that does not its links alone; paint draws each control as the
-  caller's `controls::State` holds it, given the document, and frames
+  caller's `controls::State` holds it, given the tree, and frames
   `Marks::focus`. A fieldset's disabling is marked per node in the
   tree's one walk (`Tree::fieldset_disabled`), so layout and paint ask
   `controls::disabled` of every control in constant time. A link's
@@ -69,6 +69,11 @@ A page made, laid out and painted, and the places over it:
   HTML's entry list, each control as the caller's state holds it, to a
   caller's sink, saying whether a password with a value is among them;
   `controls::implicit` says how `Enter` in a field submits a form;
+  `controls::owned` walks the controls a form owns and
+  `controls::form_owner` gives a control's form, a `form` attribute's
+  read through the tree, which finds the form each one names in its
+  walk (`Tree::named`), so `State::checked` and `Control::with` take
+  the tree;
   `controls::submits` which controls are submit buttons and
   `controls::press` what pressing a button does. The ring holds a
   `button` element as a control (`controls::ringed`), pointed at,

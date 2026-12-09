@@ -66,7 +66,7 @@ pub enum Control<'a> {
 /// none by default.
 pub trait State: core::fmt::Debug {
     /// Whether check box or radio button `node` is checked, if changed.
-    fn checked(&self, _document: &Document, _node: NodeId) -> Option<bool> {
+    fn checked(&self, _tree: &Tree, _node: NodeId) -> Option<bool> {
         None
     }
     /// The option select `node` shows, if changed.
@@ -699,14 +699,14 @@ impl State for Unchanged {}
 
 impl Control<'_> {
     /// The control `node` as `state` holds it.
-    pub fn with(self, document: &Document, node: NodeId, state: &dyn State) -> Self {
+    pub fn with(self, tree: &Tree, node: NodeId, state: &dyn State) -> Self {
         match self {
             Control::Check { radio, checked } => Control::Check {
                 radio,
-                checked: state.checked(document, node).unwrap_or(checked),
+                checked: state.checked(tree, node).unwrap_or(checked),
             },
             Control::Select { chosen } => Control::Select {
-                chosen: state.chosen(document, node).or(chosen),
+                chosen: state.chosen(tree.document(), node).or(chosen),
             },
             other => other,
         }
@@ -757,23 +757,134 @@ pub struct Entries {
     pub password: bool,
 }
 
+/// The controls form `form` owns (HTML §4.10.17.3), in tree order, each
+/// with whether a `datalist` bars it from submission: an `input`,
+/// `button`, `select` or `textarea` it holds with no `form` attribute,
+/// a nested form's and any subtree not HTML passed by (nothing inside a
+/// drawing is the page's, td-page/DESIGN.md "An inline drawing written
+/// out"), and one
+/// anywhere whose `form` attribute names it (`Tree::named`). A form the
+/// tree does not rank (in a template's content) owns none. One walk of
+/// its subtree and one of the tree's named controls.
+pub fn owned(tree: &Tree, form: NodeId) -> Owned<'_> {
+    let ranked = tree.rank(form) != crate::tree::NONE;
+    Owned {
+        tree,
+        form,
+        at: tree.next(form, false).filter(|_| ranked),
+        last: tree.rank(tree.last_within(form)),
+        datalist: None,
+        named: if ranked { 0 } else { tree.named().len() },
+        held: None,
+    }
+}
+
+/// `owned`'s walk: its subtree's controls merged with the named ones by
+/// their place in tree order.
+pub struct Owned<'a> {
+    tree: &'a Tree,
+    form: NodeId,
+    /// The subtree walk's next node, and the rank its subtree ends at.
+    at: Option<NodeId>,
+    last: u32,
+    /// The rank the `datalist` the walk is in ends at.
+    datalist: Option<u32>,
+    /// The next of the tree's named controls to look at.
+    named: usize,
+    /// The subtree walk's next control, found and not yet given.
+    held: Option<(NodeId, bool)>,
+}
+
+impl Owned<'_> {
+    /// The subtree's next control that names no form.
+    fn walk(&mut self) -> Option<(NodeId, bool)> {
+        let tree = self.tree;
+        let document = tree.document();
+        while let Some(id) = self.at {
+            let rank = tree.rank(id);
+            if rank > self.last {
+                self.at = None;
+                break;
+            }
+            if self.datalist.is_some_and(|end| rank > end) {
+                self.datalist = None;
+            }
+            let Some(element) = document.node(id).and_then(|n| n.element()) else {
+                self.at = tree.next(id, false);
+                continue;
+            };
+            let tag = element.name.as_str();
+            if element.namespace != Namespace::Html || tag == "form" {
+                self.at = tree.next(id, true);
+                continue;
+            }
+            self.at = tree.next(id, false);
+            if tag == "datalist" && self.datalist.is_none() {
+                self.datalist = Some(tree.rank(tree.last_within(id)));
+            }
+            let control = matches!(tag, "input" | "button" | "select" | "textarea");
+            if control && tree.named_owner(id).is_none() {
+                return Some((id, self.datalist.is_some()));
+            }
+        }
+        None
+    }
+
+    /// The next named control the form owns, not taken.
+    fn named(&mut self) -> Option<crate::tree::Named> {
+        let named = self.tree.named();
+        while let Some(&n) = named.get(self.named) {
+            if n.owner == Some(self.form) {
+                return Some(n);
+            }
+            self.named += 1;
+        }
+        None
+    }
+}
+
+impl Iterator for Owned<'_> {
+    type Item = (NodeId, bool);
+
+    fn next(&mut self) -> Option<(NodeId, bool)> {
+        if self.held.is_none() {
+            self.held = self.walk();
+        }
+        let named = self.named();
+        match (self.held, named) {
+            (Some((id, _)), Some(n)) if n.rank < self.tree.rank(id) => {
+                self.named += 1;
+                Some((n.node, n.barred))
+            }
+            (Some(held), _) => {
+                self.held = None;
+                Some(held)
+            }
+            (None, Some(n)) => {
+                self.named += 1;
+                Some((n.node, n.barred))
+            }
+            (None, None) => None,
+        }
+    }
+}
+
 /// Form `form`'s entry list (HTML §4.10.21.4, "constructing the entry
 /// list"), each entry handed to `out` as a name and a value's scalars:
-/// the submittable elements it holds, in tree order, each as the person
-/// left it (`state`) else as its markup gives it. Passed by: a nested
-/// form's or a `datalist`'s subtree; a disabled control; one with no
-/// name, but an image button; a button other than `submitter`; a check
-/// box or radio not checked; an option disabled, itself or by its group;
-/// a subtree not HTML. A check box or radio sends its `value` or `on`; a
-/// select its chosen option's `value` or text (the person's choice where
-/// they made one, else a `multiple` one each option its markup selects);
-/// an image button `x` and `y` of 0, prefixed by its name; a file input
-/// its name with no file; a hidden input named `_charset_` `UTF-8`; a
-/// text area the text the person left it, else its markup's; any other
-/// input its value as its editor holds it
-/// (`field_scalars`). Every name and value has its line breaks as CR LF.
-/// A form the tree does not rank sends nothing. The form's controls
-/// owned by a `form` attribute are not read yet.
+/// the submittable elements it owns (`owned`), in tree order, each as
+/// the person left it (`state`) else as its markup gives it. Passed by:
+/// a control in a `datalist`; a disabled control; one with no name, but
+/// an image button; a button other than `submitter`; a check box or
+/// radio not checked; an option disabled, itself or by its group. A
+/// check box or radio sends its `value` or `on`; a select its chosen
+/// option's `value` or text (the person's choice where they made one,
+/// else a `multiple` one each option its markup selects); an image
+/// button `x` and `y` of 0, prefixed by its name; a file input its name
+/// with no file; a hidden input named `_charset_` `UTF-8`; a text area
+/// the text the person left it, else its markup's; any other input its
+/// value as its editor holds it (`field_scalars`). Every name and value
+/// has its line breaks as CR LF. A form the tree does not rank sends
+/// nothing.
 pub fn form_entries<E>(
     tree: &Tree,
     form: NodeId,
@@ -783,38 +894,17 @@ pub fn form_entries<E>(
 ) -> Result<Entries, E> {
     let document = tree.document();
     let mut entries = Entries::default();
-    // A form the tree does not rank (in a template's content) has none.
-    if tree.rank(form) == u32::MAX {
-        return Ok(entries);
-    }
-    let last = tree.rank(tree.last_within(form));
     // Each entry's name and value with every line break as CR LF (HTML's
     // "create an entry").
     let mut out = |name: &mut dyn Iterator<Item = char>, value: &mut dyn Iterator<Item = char>| {
         sink(&mut Crlf::new(name), &mut Crlf::new(value))
     };
-    let mut at = tree.next(form, false);
-    while let Some(id) = at {
-        if tree.rank(id) > last {
-            break;
-        }
+    for (id, barred) in owned(tree, form) {
         let Some(element) = document.node(id).and_then(|n| n.element()) else {
-            at = tree.next(id, false);
             continue;
         };
-        // Nothing inside a drawing, or any subtree not HTML, is the
-        // page's (td-page/DESIGN.md §6): passed by whole.
-        if element.namespace != Namespace::Html {
-            at = tree.next(id, true);
-            continue;
-        }
         let tag = element.name.as_str();
-        if matches!(tag, "form" | "datalist") {
-            at = tree.next(id, true);
-            continue;
-        }
-        at = tree.next(id, false);
-        if !matches!(tag, "input" | "button" | "select" | "textarea") || disabled(tree, id) {
+        if barred || disabled(tree, id) {
             continue;
         }
         let name = element.attribute("name").unwrap_or("");
@@ -880,7 +970,7 @@ pub fn form_entries<E>(
             }
             _ if is("checkbox") || is("radio") => {
                 let markup = element.attribute("checked").is_some();
-                if state.checked(document, id).unwrap_or(markup) {
+                if state.checked(tree, id).unwrap_or(markup) {
                     out(&mut name.chars(), &mut value.unwrap_or("on").chars())?;
                 }
             }
@@ -912,34 +1002,22 @@ pub fn submits(document: &Document, node: NodeId) -> bool {
 
 /// How `Enter` in a field of form `form` submits it (HTML §4.10.21.2,
 /// "implicit submission"): by its default button, the first submit
-/// button it holds in tree order, which, disabled, submits nothing;
-/// else by itself when it holds at most one field that blocks implicit
-/// submission (a text, search, URL, telephone, email, password, date,
-/// time or number input). None: `Enter` does nothing.
+/// button it owns (`owned`) in tree order, which, disabled, submits
+/// nothing; else by itself when it owns at most one field that blocks
+/// implicit submission (a text, search, URL, telephone, email,
+/// password, date, time or number input). None: `Enter` does nothing,
+/// as in a form the tree does not rank.
 pub fn implicit(tree: &Tree, form: NodeId) -> Option<Option<NodeId>> {
     let document = tree.document();
-    // A form the tree does not rank (in a template's content) submits
-    // nothing.
-    if tree.rank(form) == u32::MAX {
+    if tree.rank(form) == crate::tree::NONE {
         return None;
     }
-    let last = tree.rank(tree.last_within(form));
     let mut blocking = 0usize;
-    let mut at = tree.next(form, false);
-    while let Some(id) = at {
-        if tree.rank(id) > last {
-            break;
-        }
-        let element = document.node(id).and_then(|n| n.element());
-        // A nested form's subtree, and any not HTML, is not this form's.
-        if element.is_some_and(|e| e.namespace != Namespace::Html || e.name == "form") {
-            at = tree.next(id, true);
-            continue;
-        }
-        at = tree.next(id, false);
+    for (id, _) in owned(tree, form) {
         if submits(document, id) {
             return (!disabled(tree, id)).then_some(Some(id));
         }
+        let element = document.node(id).and_then(|n| n.element());
         let blocks = element.is_some_and(|e| {
             let kind = e.attribute("type").unwrap_or("");
             let is = |k: &str| kind.eq_ignore_ascii_case(k);
@@ -1023,9 +1101,15 @@ fn option_value(document: &Document, option: NodeId) -> impl Iterator<Item = cha
 /// The deepest a form owner is looked for above a control.
 const MAX_OWNER_DEPTH: usize = 1024;
 
-/// The form `node` belongs to: its nearest `form` ancestor, looked for at
-/// most `MAX_OWNER_DEPTH` up; none outside any.
-pub fn form_owner(document: &Document, node: NodeId) -> Option<NodeId> {
+/// The form `node` belongs to (HTML §4.10.17.3): the one its `form`
+/// attribute names, or none when that names no form (`Tree::named`);
+/// else its nearest `form` ancestor, looked for at most
+/// `MAX_OWNER_DEPTH` up; none outside any.
+pub fn form_owner(tree: &Tree, node: NodeId) -> Option<NodeId> {
+    if let Some(owner) = tree.named_owner(node) {
+        return owner;
+    }
+    let document = tree.document();
     let mut at = document.node(node)?.parent();
     for _ in 0..MAX_OWNER_DEPTH {
         let id = at?;
@@ -1115,9 +1199,10 @@ pub fn disabled(tree: &Tree, node: NodeId) -> bool {
 /// Whether radio buttons `a` and `b` are one group, so checking one
 /// clears the other: the same non-empty `name`, as written, and the same
 /// form, or none (HTML §4.10.5.1.16). A radio with no name is alone.
-pub fn same_group(document: &Document, a: NodeId, b: NodeId) -> bool {
+pub fn same_group(tree: &Tree, a: NodeId, b: NodeId) -> bool {
+    let document = tree.document();
     match (radio_name(document, a), radio_name(document, b)) {
-        (Some(x), Some(y)) => x == y && form_owner(document, a) == form_owner(document, b),
+        (Some(x), Some(y)) => x == y && form_owner(tree, a) == form_owner(tree, b),
         _ => false,
     }
 }
@@ -1476,6 +1561,17 @@ mod tests {
         (document, node)
     }
 
+    fn tree_first(html: &str, name: &str) -> (Tree, NodeId) {
+        let tree = tree_of(html);
+        let node = tree
+            .document()
+            .nodes()
+            .find(|(_, n)| n.element().is_some_and(|e| e.name == name))
+            .map(|(id, _)| id)
+            .unwrap();
+        (tree, node)
+    }
+
     fn of(html: &str, name: &str) -> Option<String> {
         let (document, node) = first(html, name);
         control(&document, node).map(|c| format!("{c:?}"))
@@ -1642,7 +1738,7 @@ mod tests {
     #[derive(Debug)]
     struct Changed(NodeId);
     impl State for Changed {
-        fn checked(&self, _: &Document, _: NodeId) -> Option<bool> {
+        fn checked(&self, _: &Tree, _: NodeId) -> Option<bool> {
             Some(false)
         }
         fn chosen(&self, _: &Document, _: NodeId) -> Option<NodeId> {
@@ -1652,28 +1748,30 @@ mod tests {
 
     #[test]
     fn a_control_is_as_its_state_holds_it_else_as_its_markup_gives_it() {
-        let (document, node) = first("<input type=checkbox checked>", "input");
-        let check = control(&document, node).unwrap();
+        let (tree, node) = tree_first("<input type=checkbox checked>", "input");
+        let document = tree.document();
+        let check = control(document, node).unwrap();
         assert_eq!(
-            check.with(&document, node, &Changed(node)),
+            check.with(&tree, node, &Changed(node)),
             Control::Check {
                 radio: false,
                 checked: false
             }
         );
-        assert_eq!(check.with(&document, node, &Unchanged), check);
-        let (document, node) = first("<select><option>a<option>b</select>", "select");
-        let select = control(&document, node).unwrap();
-        let b = step_option(&document, node, None, false).unwrap();
+        assert_eq!(check.with(&tree, node, &Unchanged), check);
+        let (tree, node) = tree_first("<select><option>a<option>b</select>", "select");
+        let document = tree.document();
+        let select = control(document, node).unwrap();
+        let b = step_option(document, node, None, false).unwrap();
         assert_eq!(
-            select.with(&document, node, &Changed(b)),
+            select.with(&tree, node, &Changed(b)),
             Control::Select { chosen: Some(b) }
         );
-        let field = control(&document, node)
+        let field = control(document, node)
             .map(|_| Control::Button { label: "x" })
             .unwrap();
         assert_eq!(
-            field.with(&document, node, &Changed(b)),
+            field.with(&tree, node, &Changed(b)),
             field,
             "nothing else changes"
         );
@@ -1774,13 +1872,14 @@ mod tests {
 
     #[test]
     fn radios_are_one_group_by_name_within_one_form() {
-        let html = "<form><input type=radio id=a name=n><input type=radio id=b name=n>\
+        let html = "<form id=one><input type=radio id=a name=n><input type=radio id=b name=n>\
                     <input type=radio id=c name=N><input type=radio id=d>\
-                    <input type=checkbox id=e name=n></form>\
+                    <input type=checkbox id=e name=n><input type=radio id=j name=n form=no></form>\
                     <form><input type=radio id=f name=n></form>\
                     <input type=radio id=g name=n><input type=radio id=h name=n>\
-                    <svg><input type=radio id=z name=n></input></svg>";
-        let document = td_html::document::parse(html).unwrap();
+                    <svg><input type=radio id=z name=n></input></svg><input type=radio id=i name=n form=one>";
+        let tree = tree_of(html);
+        let document = tree.document();
         let id = |name: &str| {
             document
                 .nodes()
@@ -1788,7 +1887,7 @@ mod tests {
                 .map(|(id, _)| id)
                 .unwrap()
         };
-        let same = |a: &str, b: &str| same_group(&document, id(a), id(b));
+        let same = |a: &str, b: &str| same_group(&tree, id(a), id(b));
         assert!(same("a", "b"));
         assert!(!same("a", "c"), "names compared as written");
         assert!(!same("d", "d"), "no name: alone");
@@ -1797,8 +1896,51 @@ mod tests {
         assert!(!same("a", "g"), "no form against a form");
         assert!(same("g", "h"), "both in no form");
         assert!(!same("g", "z"), "a foreign radio");
-        assert_eq!(form_owner(&document, id("g")), None);
-        assert!(form_owner(&document, id("a")).is_some());
+        assert_eq!(form_owner(&tree, id("g")), None);
+        assert!(form_owner(&tree, id("a")).is_some());
+        // A `form` attribute places a radio in the form it names, or in
+        // none, wherever it lies.
+        assert!(same("a", "i"), "outside, named into the form");
+        assert!(same("g", "j"), "inside, naming no form");
+        assert!(!same("a", "j"));
+    }
+
+    /// A `form` attribute names the first element in tree order with
+    /// that ID, a form or not; an empty one, or one naming no element,
+    /// names no form; a control in a template's content or a drawing has
+    /// none read.
+    #[test]
+    fn a_form_attribute_names_the_first_element_of_its_id() {
+        let tree = tree_of(
+            "<form id=''></form><p id=dup>first</p><form id=dup></form><form id=f></form>\
+             <input id=a form=f><input id=b form=dup><input id=c form=''>\
+             <input id=d form=missing><form id=outer><input id=e form=f>\
+             <select id=s form=f></select><textarea id=t form=f></textarea>\
+             <button id=bt form=f></button><output id=o form=f></output></form>\
+             <svg><foreignObject><input id=z form=f></foreignObject></svg>\
+             <template><input id=tm form=f></template>\
+             <input id=late form=f2><form id=f2></form>",
+        );
+        let id = |name: &str| node_by_id(&tree, name);
+        let f = Some(id("f"));
+        assert_eq!(tree.named_owner(id("a")), Some(f));
+        assert_eq!(tree.named_owner(id("b")), Some(None), "the first is a p");
+        assert_eq!(tree.named_owner(id("c")), Some(None));
+        assert_eq!(tree.named_owner(id("d")), Some(None));
+        for control in ["e", "s", "t", "bt"] {
+            assert_eq!(form_owner(&tree, id(control)), f, "{control}");
+        }
+        assert_eq!(tree.named_owner(id("o")), None, "not a control read");
+        assert_eq!(tree.named_owner(id("z")), None, "a drawing's");
+        assert_eq!(tree.named_owner(id("late")), Some(Some(id("f2"))));
+        let (tm, _) = tree
+            .document()
+            .nodes()
+            .find(|(_, n)| n.element().and_then(|e| e.attribute("id")) == Some("tm"))
+            .unwrap();
+        assert_eq!(tree.named_owner(tm), None, "a template's");
+        assert_eq!(form_owner(&tree, id("b")), None);
+        assert_eq!(tree.named().len(), 9);
     }
 
     #[test]
@@ -2152,7 +2294,7 @@ mod tests {
         chosen: Option<(NodeId, NodeId)>,
     }
     impl State for Person {
-        fn checked(&self, _: &Document, node: NodeId) -> Option<bool> {
+        fn checked(&self, _: &Tree, node: NodeId) -> Option<bool> {
             (self.cleared == Some(node)).then_some(false)
         }
         fn chosen(&self, _: &Document, node: NodeId) -> Option<NodeId> {
@@ -2288,7 +2430,7 @@ mod tests {
         );
         let inner = node_by_id(&tree, "inner");
         let f = node_by_id(&tree, "f");
-        let nested = form_owner(tree.document(), inner) == Some(f);
+        let nested = form_owner(&tree, inner) == Some(f);
         let person = Person {
             cleared: None,
             typed: None,
@@ -2331,6 +2473,51 @@ mod tests {
         );
         assert_eq!(of("d"), None, "a disabled default button: nothing");
         assert_eq!(of("e"), Some(Some(node_by_id(&tree, "img"))));
+    }
+
+    /// A form owns the controls it holds that name no form and those
+    /// anywhere naming it, in tree order: they are its entries, its
+    /// default button and its fields; one it holds naming another form,
+    /// or none, is not its own; one in a `datalist` is owned but never
+    /// sent.
+    #[test]
+    fn a_forms_controls_include_those_its_id_is_named_by() {
+        let tree = tree_of(
+            "<input name=before form=f value=1><input type=submit id=early form=f>\
+             <form id=f><input name=in value=2><input name=away form=g value=x>\
+             <input name=lost form=nothing value=y><input type=submit id=own></form>\
+             <form id=g><input name=fromg form=f value=3></form>\
+             <datalist><input name=listed form=f value=z id=listed></datalist>\
+             <p><select name=after form=f><option>5</select>\
+             <form id=h><input></form><input form=h><input form=h>",
+        );
+        let none = Person {
+            cleared: None,
+            typed: None,
+            chosen: None,
+        };
+        let (list, _) = entries_of(&tree, "f", None, &none);
+        let pairs: Vec<(&str, &str)> = list.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        assert_eq!(
+            pairs,
+            [("before", "1"), ("in", "2"), ("fromg", "3"), ("after", "5")]
+        );
+        let (list, _) = entries_of(&tree, "g", None, &none);
+        assert_eq!(list, [("away".to_string(), "x".to_string())]);
+        let f = node_by_id(&tree, "f");
+        let mine: Vec<NodeId> = owned(&tree, f).map(|(id, _)| id).collect();
+        assert_eq!(mine.len(), 7, "the listed one is the form's");
+        assert!(owned(&tree, f).any(|(id, barred)| id == node_by_id(&tree, "listed") && barred));
+        assert_eq!(
+            implicit(&tree, f),
+            Some(Some(node_by_id(&tree, "early"))),
+            "the first submit button in tree order, outside it"
+        );
+        assert_eq!(
+            implicit(&tree, node_by_id(&tree, "h")),
+            None,
+            "three fields, two of them outside"
+        );
     }
 
     /// HTML's rules for non-negative integers, and a field's scalars: no

@@ -2881,7 +2881,7 @@ impl App {
             return false;
         }
         let forms = &mut current.forms;
-        let changed = match (control.with(document, node, forms), act) {
+        let changed = match (control.with(&page.tree, node, forms), act) {
             (
                 Control::Check {
                     radio: false,
@@ -2892,7 +2892,7 @@ impl App {
             // A radio is checked, its group's others cleared, in one
             // change; checked, it stays so.
             (Control::Check { radio: true, .. }, ControlAct::Toggle | ControlAct::Click) => {
-                forms.pick(&page.budget, document, node)
+                forms.pick(&page.budget, &page.tree, node)
             }
             (Control::Select { chosen }, ControlAct::Step(forward)) => {
                 match controls::step_option(document, node, chosen, forward) {
@@ -3387,7 +3387,7 @@ impl App {
         if controls::disabled(&page.tree, node) {
             return true;
         }
-        let Some(form) = controls::form_owner(document, node) else {
+        let Some(form) = controls::form_owner(&page.tree, node) else {
             return true;
         };
         match press {
@@ -3406,7 +3406,7 @@ impl App {
         let Some(page) = self.current.doc.page() else {
             return;
         };
-        self.current.forms.reset(page.tree.document(), form);
+        self.current.forms.reset(&page.tree, form);
         self.redraw = true;
     }
 
@@ -3418,7 +3418,7 @@ impl App {
         let Some(page) = self.current.doc.page() else {
             return;
         };
-        let Some(form) = controls::form_owner(page.tree.document(), node) else {
+        let Some(form) = controls::form_owner(&page.tree, node) else {
             return;
         };
         if let Some(submitter) = controls::implicit(&page.tree, form) {
@@ -7857,7 +7857,7 @@ mod tests {
         assert_eq!(app.focused(), Some(c));
         let tree = app.current.doc.page().unwrap().tree.try_clone().unwrap();
         let document = tree.document();
-        let checked = |app: &App, node| app.current.forms.checked(document, node);
+        let checked = |app: &App, node| app.current.forms.checked(&tree, node);
         key(&mut app, "space");
         assert_eq!(checked(&app, c), Some(true));
         assert_eq!(app.current.view.y, 0, "Space taken, not scrolling");
@@ -7939,8 +7939,7 @@ mod tests {
         // A new page forgets it.
         typed(&mut app, "example.org/f");
         let tree = app.current.doc.page().unwrap().tree.try_clone().unwrap();
-        let document = tree.document();
-        assert_eq!(app.current.forms.checked(document, c), None);
+        assert_eq!(app.current.forms.checked(&tree, c), None);
     }
 
     /// The glyphs a frame of the window draws, in order.
@@ -8914,7 +8913,7 @@ mod tests {
         let change = |app: &mut App| {
             let (forms, budget) = (&mut app.current.forms, app.renderer.budget());
             forms.check(budget, c, true).unwrap();
-            forms.pick(budget, document, r2).unwrap();
+            forms.pick(budget, &tree, r2).unwrap();
             forms.choose(budget, s, two).unwrap();
             forms
                 .write(budget, t, "typed", td_page::controls::MAX_AREA)
@@ -8936,9 +8935,9 @@ mod tests {
         key(&mut app, "space");
         let forms = &app.current.forms;
         assert_eq!(forms.typed(q), None);
-        assert_eq!(forms.checked(document, c), None);
+        assert_eq!(forms.checked(&tree, c), None);
         assert_eq!(
-            (forms.checked(document, r1), forms.checked(document, r2)),
+            (forms.checked(&tree, r1), forms.checked(&tree, r2)),
             (None, None)
         );
         assert_eq!(forms.chosen(document, s), None);
@@ -8963,11 +8962,63 @@ mod tests {
         app.mouse(PointerPhase::Release, at, false);
         let forms = &app.current.forms;
         assert_eq!(forms.typed(q), None);
-        assert_eq!(forms.checked(document, c), None);
+        assert_eq!(forms.checked(&tree, c), None);
         assert_eq!(forms.typed(t), None);
         assert_eq!(forms.typed(other), Some("kept"));
         settle(&mut app);
         assert_eq!(table.urls().len(), asked, "nothing sent");
+    }
+
+    /// A control outside a form whose `form` attribute names it is that
+    /// form's: in the ring in tree order, `Enter` in it submits that form
+    /// as implicit submission does, a submit button so placed submits it
+    /// by itself, and its entries are the form's in tree order; one
+    /// inside naming another form is that one's.
+    #[test]
+    fn a_form_attribute_places_a_control_in_the_form_it_names() {
+        let page = "<title>F</title><input name=a id=a value=1 form=f>\
+                    <form id=f action=/s><input name=in value=2><input name=x form=g value=x></form>\
+                    <form id=g action=/g></form>\
+                    <button name=b value=out id=out form=f>Out</button>";
+        let table = Arc::new(
+            site()
+                .page("https://example.org/f", "text/html", page)
+                .page(
+                    "https://example.org/s?a=1z&in=2&b=out",
+                    "text/html",
+                    "<title>S</title>",
+                ),
+        );
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/f");
+        // `Enter` in the field before the form: by its default button,
+        // the one after it that names it.
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(by_id(&app, "a")));
+        key(&mut app, "z");
+        key(&mut app, "Return");
+        settle(&mut app);
+        assert_eq!(app.title(), "S - td-web", "{:?}", table.urls());
+        assert_eq!(
+            table.urls().last().map(String::as_str),
+            Some("https://example.org/s?a=1z&in=2&b=out")
+        );
+        // Back, and the button clicked: the form it names, by it.
+        key(&mut app, "M-Left");
+        settle(&mut app);
+        let asked = table.urls().len();
+        let budget = app.renderer.budget().try_clone().unwrap();
+        let a = by_id(&app, "a");
+        app.current
+            .forms
+            .write(&budget, a, "1z", td_page::controls::MAX_FIELD)
+            .unwrap();
+        let at = on_control(&app, by_id(&app, "out"));
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        settle(&mut app);
+        assert_eq!(table.urls().len(), asked + 1);
+        assert_eq!(app.title(), "S - td-web");
     }
 
     /// Each glyph a paint of the page draws: its pen, its scalar and

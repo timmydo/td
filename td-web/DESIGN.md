@@ -3261,7 +3261,7 @@ the selection's colour, twice as thick; a control is never held as
 hovered, so a focused link keeps its mark under the pointer. It takes
 its own keys before the page's: `Space` toggles a check box and
 checks a radio button, clearing the others of its group (the same
-non-empty `name` and the same form, its nearest `form` ancestor),
+non-empty `name` and the same form, its owner as below says),
 laid, shown, disabled or not; `Up` and `Down` step a select's option,
 passing disabled ones, itself or by its group, and stopping at its
 ends. A click acts as `Space` does, and steps a select on, round from
@@ -3278,7 +3278,22 @@ it, so a change is one write: refused for memory or past 4,096
 changes, it says so in the status row and changes nothing. The status
 row shows the hovered link's address, else the focused link's; a
 control has none. `Enter` on a check box, radio button or select does
-nothing; a control's `form` attribute naming its form is not read.
+nothing.
+
+A control's form, its owner (HTML §4.10.17.3, `controls::form_owner`),
+is the one its `form` attribute names, wherever the control lies: the
+first element in tree order with that ID when it is a `form`, else
+none, so `form=""`, an ID no element has, or a first one that is no
+form puts it in no form. A control with no `form` attribute is its
+nearest `form` ancestor's. The tree finds each named control's form
+in its one walk and, only on a page with one, one walk more, the
+attributes sorted (`Tree::named`). A form's controls
+(`controls::owned`) are those it holds that name no form, a nested
+form's passed by, and those anywhere that name it, in tree order:
+they are its entries, its default button, the fields that block its
+implicit submission and what its reset restores, and a radio's group
+is its form's. The focus ring keeps the page's tree order, a form's
+controls where they lie in it.
 
 A focused text field is edited in place, as browsers do: td-ui's
 `EntryModel`, the address row's editor, holds its text, caret and
@@ -3385,7 +3400,8 @@ one of its text fields, as HTML's implicit submission does: by the
 form's default button, its first submit button (which, disabled,
 submits nothing), else by the form itself when it holds at most one
 field that blocks implicit submission. Its entries are HTML's entry
-list (td-page's `controls::form_entries`): its submittable controls in
+list (td-page's `controls::form_entries`): the submittable controls it
+owns in
 tree order, each as the person left it (`forms.rs`) else as its markup
 gives it, a disabled or nameless one, an unchecked box or radio and a
 button not the submitter passed by. The method and action are the
@@ -3420,15 +3436,13 @@ wheel) lets it go unsent, and a key once the prompt is gone is the
 window's. Line breaks in every entry's name and value are CR LF,
 as HTML's "create an entry" makes them; an option disabled by its
 group is never sent; a `multiple` select sends the person's choice
-where they made one, and the markup's selected options else. A
-control's `form` attribute naming its form is not read.
+where they made one, and the markup's selected options else.
 
 ### Out, and the security posture
 
 Not shown, each a later amendment: script (§1); forms beyond
 focusing, checking, choosing, typing and submission (§10,
-"Form controls": no `form` attribute,
-multipart or file upload); positioning other than
+"Form controls": multipart or file upload); positioning other than
 static and relative (td-css computes no other, so `absolute`, `fixed`
 and `sticky` stay in flow); flex layout's reversed lines and columns
 (`wrap-reverse` laid as `wrap`, `column-reverse` as `column`), a
@@ -3792,7 +3806,8 @@ order; each is its own design amendment when it starts:
   its cross-site cookies, its history entry and the prompt before it
   is sent again; §4, §6, §10 "Form controls"), and a text area edited
   by its lines and its lines wrapped at its box, and `button` elements
-  in the focus ring, pressed by a key or a click, and reset, all built.
+  in the focus ring, pressed by a key or a click, reset, and the `form`
+  attribute, all built.
 - **Encodings.** Built (§5, "Encodings"): the XML declaration, read for
   XHTML, for XML shown as text and for HTML with no `<meta>`; Big5,
   EUC-JP and ISO-2022-JP in td-charset; and the person's choice of
