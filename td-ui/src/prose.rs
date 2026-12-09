@@ -522,12 +522,7 @@ impl Metrics {
             .as_ref()
             .and_then(|bytes| bytes.mono.as_ref())
             .and_then(|mono| Font::parse(&mono.regular).ok())
-            .and_then(|font| {
-                ['0', 'M'].into_iter().find_map(|scalar| {
-                    let units = font.advance(font.glyph(scalar)?)?;
-                    Some((units, font.units_per_em()))
-                })
-            });
+            .and_then(|font| Some((font.cell_advance()?, font.units_per_em())));
         Self {
             scale,
             bytes: line.and(bytes),

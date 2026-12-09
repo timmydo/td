@@ -124,7 +124,9 @@ impl Face {
         let font = Font::parse(&regular)?;
         let scale = size / f32::from(font.units_per_em());
         let pixels = |units: f32| (units * scale).round().max(0.0) as usize;
-        let width = pixels(f32::from(advance(&font)?));
+        let width = pixels(f32::from(
+            font.cell_advance().ok_or(Error::Missing("cell advance"))?,
+        ));
         let baseline = pixels(f32::from(font.ascender()));
         let height =
             baseline + pixels(-f32::from(font.descender())) + pixels(f32::from(font.line_gap()));
@@ -181,7 +183,7 @@ impl Face {
         }
         let font = Font::parse(&regular)?;
         let units_per_em = f64::from(font.units_per_em());
-        let advance = f64::from(advance(&font)?);
+        let advance = f64::from(font.cell_advance().ok_or(Error::Missing("cell advance"))?);
         if advance == 0.0 {
             return Err(Error::Malformed("cell metrics"));
         }
@@ -419,12 +421,4 @@ fn fitted(outline: &Outline, scale: f32) -> f32 {
 /// Pixels per font unit at `pixels_per_em` for the face in `bytes`.
 fn scale_of(bytes: &[u8], pixels_per_em: f32) -> Result<f32, Error> {
     Font::parse(bytes).map(|font| pixels_per_em / f32::from(font.units_per_em()))
-}
-
-/// The advance a cell is one of: that of `0`, else `M`.
-fn advance(font: &Font) -> Result<u16, Error> {
-    ['0', 'M']
-        .into_iter()
-        .find_map(|scalar| font.glyph(scalar).and_then(|glyph| font.advance(glyph)))
-        .ok_or(Error::Missing("cell advance"))
 }

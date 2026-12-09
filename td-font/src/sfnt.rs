@@ -595,6 +595,13 @@ impl<'a> Font<'a> {
         be_u16(self.hmtx, 4 * index)
     }
 
+    /// The advance of `0` in font units, falling back to `M`.
+    pub fn cell_advance(&self) -> Option<u16> {
+        ['0', 'M']
+            .into_iter()
+            .find_map(|scalar| self.advance(self.glyph(scalar)?))
+    }
+
     /// Decodes the glyph's outline into `into`, replacing what it held.
     /// An empty glyph (a space) leaves it empty.
     pub fn outline<P: Grow<Point>, E: Grow<usize>, F: Grow<u8>>(

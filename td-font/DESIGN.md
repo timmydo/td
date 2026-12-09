@@ -39,8 +39,9 @@ overlap flags (`OVERLAP_SIMPLE` on a simple glyph's first flag,
 
 Its surface: `Font` (`parse` over a caller's bytes, `units_per_em`,
 `ascender`, `descender`, `line_gap`, `y_min` and `y_max` (the `head`
-bounds of every glyph), `glyph_count`, `glyph` for a scalar, `advance`
-and `outline`); `Outline` (`new`, `with_storage`, `clear`, `is_empty`,
+bounds of every glyph), `glyph_count`, `glyph` for a scalar, `advance`,
+`cell_advance` (the advance of `0`, falling back to `M`) and `outline`);
+`Outline` (`new`, `with_storage`, `clear`, `is_empty`,
 `points`, `contours`, `push_contour`, and `overlap` with `set_overlap`
 for the font's overlap flags), the caller's storage, reused across
 glyphs so a steady state allocates nothing; `Point` in font units with

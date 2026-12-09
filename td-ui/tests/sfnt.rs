@@ -38,6 +38,20 @@ fn base() -> Builder {
 }
 
 #[test]
+fn cell_advance_keeps_zero_and_uses_m_only_when_needed() {
+    let advance = |glyphs: &[(char, Glyph, u16)]| {
+        let bytes = fonts::encoded(glyphs, 800, -200);
+        Font::parse(&bytes).unwrap().cell_advance()
+    };
+    assert_eq!(
+        advance(&[('0', Glyph::Empty, 0), ('M', Glyph::Empty, 900)]),
+        Some(0)
+    );
+    assert_eq!(advance(&[('M', Glyph::Empty, 900)]), Some(900));
+    assert_eq!(advance(&[('A', Glyph::Empty, 600)]), None);
+}
+
+#[test]
 fn metrics_and_both_character_map_formats() {
     let mut builder = base();
     builder.format4 = vec![
