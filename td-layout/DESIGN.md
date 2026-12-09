@@ -487,7 +487,9 @@ left-to-right boxes adjust the used right margin. Negative margins remain
 signed. Adjacent block sibling margins collapse by largest positive plus
 most negative; parent/child and empty-through margin collapse are deferred
 and their margins add. Block relative offsets move visual geometry, not the space reserved
-in flow. Overflow is reported geometrically; clipping,
+in flow. A box whose `position` is `absolute` or `fixed` is laid in
+flow where a static box would be, as is a `sticky` one: no
+box is laid out of flow. Overflow is reported geometrically; clipping,
 scroll containers and stacking contexts are consumer/future work.
 
 Tables are laid as grids (below, "Tables"). Inline-blocks are laid
@@ -830,13 +832,11 @@ item, td-css blockifying it under a flex or grid container; and the
 clearfix `::after`, an empty block or table that clears, holds its
 element's floats ("Floats"). `content: normal` or `none`, a
 pseudo-element no rule selects, and `display: none` generate nothing,
-`content: ""` an empty box. Absolutely and fixed positioned boxes are
-laid nowhere in td, so such a pseudo-element generates nothing either,
+`content: ""` an empty box. td-layout lays no box out of flow, so an
+absolutely or fixed positioned pseudo-element generates nothing either,
 rather than be laid in flow where the page puts it out of flow (a CSS
 tooltip, `[aria-label]::after { content: attr(aria-label); position:
-absolute; opacity: 0 }`, would show inline); td-css computes those two
-positions for a pseudo-element alone (td-css/DESIGN.md, "Generated
-content"). An `img`, an inline drawing, a form control and a `br`
+absolute; opacity: 0 }`, would show inline). An `img`, an inline drawing, a form control and a `br`
 have no pseudo-element boxes, nor have the elements browsers replace
 by what they embed (`iframe`, `object`, `embed`, `video`, `audio`,
 `canvas`), which td lays as boxes of their fallback content, nor has

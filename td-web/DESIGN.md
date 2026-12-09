@@ -4242,9 +4242,10 @@ zeroed as the check ends.
 Not shown, each a later amendment: script (§1); forms beyond
 focusing, checking, choosing, typing and submission (§10,
 "Form controls": a `pattern` checked, and a date or time input checked);
-positioning other than
-static and relative (td-css computes no other, so `absolute`, `fixed`
-and `sticky` stay in flow); flex layout's reversed lines and columns
+positioning other than static and relative (td-css computes
+`absolute`, `fixed` and `sticky`, and td-layout lays every box in flow
+where a static one would be, td-layout/DESIGN.md §5); flex layout's
+reversed lines and columns
 (`wrap-reverse` laid as `wrap`, `column-reverse` as `column`), a
 column's wrapping and shrinking, `order` in a row wrapping onto
 lines or a column

@@ -84,6 +84,7 @@ pub enum Property {
     Right,
     Bottom,
     Left,
+    ZIndex,
     TableLayout,
     FlexDirection,
     FlexWrap,
@@ -183,6 +184,7 @@ impl Property {
         Self::Right,
         Self::Bottom,
         Self::Left,
+        Self::ZIndex,
         Self::TableLayout,
         Self::FlexDirection,
         Self::FlexWrap,
@@ -279,6 +281,7 @@ impl Property {
             Self::Right => "right",
             Self::Bottom => "bottom",
             Self::Left => "left",
+            Self::ZIndex => "z-index",
             Self::ListStylePosition => "list-style-position",
             Self::BorderCollapse => "border-collapse",
             Self::BorderSpacing => "border-spacing",
@@ -485,7 +488,8 @@ impl Property {
             | Self::GridRowEnd
             | Self::GridColumnStart
             | Self::GridColumnEnd
-            | Self::JustifySelf => ComputedValue::Keyword("auto"),
+            | Self::JustifySelf
+            | Self::ZIndex => ComputedValue::Keyword("auto"),
             Self::GridTemplateColumns | Self::GridTemplateRows | Self::GridTemplateAreas => {
                 ComputedValue::Keyword("none")
             }
@@ -977,7 +981,6 @@ impl Specified {
             Self::RelativeWeight(v) => Self::RelativeWeight(*v),
             Self::Spacing(axes) => Self::Spacing(axes.try_clone()?),
             Self::Tracks(list) => Self::Tracks(list.try_clone()?),
-            Self::Positioned(word) => Self::Positioned(word),
             Self::Shadows(list) => Self::Shadows(list.try_clone()?),
             Self::Images(written) => Self::Images(written.try_clone()?),
             Self::Placed(written) => Self::Placed(written.try_clone()?),
@@ -1051,17 +1054,6 @@ pub(crate) enum Specified {
     /// A background layer longhand's list that needs its element, kept to
     /// compute.
     Placed(BudgetShared<background::Written>),
-    /// `position: absolute` or `fixed`: only a pseudo-element's cascade
-    /// takes it, computing the keyword; an element's drops it as the
-    /// invalid value it is to every other caller (DESIGN.md, "Generated
-    /// content").
-    Positioned(&'static str),
-}
-impl Specified {
-    /// Whether an element's own cascade drops it.
-    pub(crate) fn positioned(&self) -> bool {
-        matches!(self, Self::Positioned(_))
-    }
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Axis {
@@ -1147,6 +1139,14 @@ const BORDERS: &[Property] = &[
     Property::BorderRightWidth,
     Property::BorderBottomWidth,
     Property::BorderLeftWidth,
+];
+/// Positioned Layout 3's `inset`: the four insets, one to four values in
+/// TRBL order as `margin` takes them.
+const INSETS: &[Property] = &[
+    Property::Top,
+    Property::Right,
+    Property::Bottom,
+    Property::Left,
 ];
 const FAMILIES: &[&str] = &[
     "serif",
@@ -1254,6 +1254,7 @@ fn parse_named(
     let sides = match name {
         "margin" => Some(MARGINS),
         "padding" => Some(PADDINGS),
+        "inset" => Some(INSETS),
         "border-width" => Some(BORDERS),
         "border-style" => Some(layout::BORDER_STYLES),
         "border-color" => Some(layout::BORDER_COLORS),
@@ -1784,7 +1785,6 @@ pub(crate) fn compute_value(
             }
         }
         Specified::Ready(value) => value.try_clone()?,
-        Specified::Positioned(word) => ComputedValue::Keyword(word),
         Specified::CurrentColor => ComputedValue::Color(if property == Property::Color {
             parent.map(ComputedStyle::color).unwrap_or(Color::BLACK)
         } else {

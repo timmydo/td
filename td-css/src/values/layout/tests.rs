@@ -87,6 +87,7 @@ fn each_added_longhand_has_a_typed_value() {
         (Float, "left", ComputedValue::Keyword("left")),
         (Clear, "both", ComputedValue::Keyword("both")),
         (Position, "relative", ComputedValue::Keyword("relative")),
+        (ZIndex, "-2", ComputedValue::Number(-2.0)),
         (
             BoxSizing,
             "border-box",
@@ -206,7 +207,7 @@ fn each_added_longhand_has_a_typed_value() {
         ),
     ];
     assert_eq!(cases.len() + 25, Property::ALL.len());
-    assert_eq!(Property::ALL.len(), 95);
+    assert_eq!(Property::ALL.len(), 96);
     for (p, value, want) in cases {
         assert_eq!(
             child(&format!("{}:{value}", p.name())).get(p),
@@ -357,10 +358,14 @@ fn overflow_pair_computation_and_display_blockification() {
         ("float:left;display:inline-table", "table"),
         ("float:left;display:none", "none"),
         ("position:relative;display:inline", "inline"),
+        ("position:sticky;display:inline-block", "inline-block"),
+        ("position:absolute", "inline"),
+        ("position:fixed;float:left", "block"),
     ] {
         assert_eq!(
             child(input).get(Display),
-            Some(&ComputedValue::Keyword(display))
+            Some(&ComputedValue::Keyword(display)),
+            "{input}"
         );
     }
     assert_eq!(
@@ -368,6 +373,94 @@ fn overflow_pair_computation_and_display_blockification() {
         Some(&ComputedValue::Keyword("block"))
     );
 }
+/// `inset` sets the four insets as `margin` sets its sides: one to four
+/// lengths, percentages, `auto` or calc()s in TRBL order; anything else
+/// leaves them as they were.
+#[test]
+fn inset_shorthand_sets_the_four_insets() {
+    let px = |n| ComputedValue::Length(Length::Px(n));
+    let auto = || ComputedValue::Length(Length::Auto);
+    let percent = |n| ComputedValue::Length(Length::Percent(n));
+    let calc = || {
+        ComputedValue::Length(Length::Calc {
+            px: -4.0,
+            percent: 50.0,
+            non_negative: false,
+        })
+    };
+    for (input, want) in [
+        ("inset:0", [px(0.0), px(0.0), px(0.0), px(0.0)]),
+        ("inset:1px 2px", [px(1.0), px(2.0), px(1.0), px(2.0)]),
+        (
+            "inset:auto 10% -3px",
+            [auto(), percent(10.0), px(-3.0), percent(10.0)],
+        ),
+        (
+            "inset:1px 2px 3px 1em",
+            [px(1.0), px(2.0), px(3.0), px(16.0)],
+        ),
+        (
+            "inset:calc(50% - 4px) auto",
+            [calc(), auto(), calc(), auto()],
+        ),
+        (
+            "--i:5px;inset:var(--i) 0",
+            [px(5.0), px(0.0), px(5.0), px(0.0)],
+        ),
+        (
+            "top:9px;inset:1px 2px 3px 4px 5px",
+            [px(9.0), auto(), auto(), auto()],
+        ),
+        ("top:9px;inset:red", [px(9.0), auto(), auto(), auto()]),
+        (
+            "top:9px;inset:1px inherit",
+            [px(9.0), auto(), auto(), auto()],
+        ),
+        ("top:9px;inset:initial", [auto(), auto(), auto(), auto()]),
+        ("inset:0;left:auto", [px(0.0), px(0.0), px(0.0), auto()]),
+    ] {
+        let s = child(input);
+        for (property, value) in [Top, Right, Bottom, Left].into_iter().zip(want) {
+            assert_eq!(s.get(property), Some(&value), "{input} {property:?}");
+        }
+    }
+}
+
+/// `z-index` is `auto` or an integer, clamped to 32 bits, and is not
+/// inherited.
+#[test]
+fn z_index_is_auto_or_an_integer() {
+    for (input, want) in [
+        ("", ComputedValue::Keyword("auto")),
+        ("z-index:4;z-index:AUTO", ComputedValue::Keyword("auto")),
+        ("z-index:-3", ComputedValue::Number(-3.0)),
+        ("z-index:+12", ComputedValue::Number(12.0)),
+        (
+            "z-index:99999999999",
+            ComputedValue::Number(f64::from(i32::MAX)),
+        ),
+        (
+            "z-index:-99999999999",
+            ComputedValue::Number(f64::from(i32::MIN)),
+        ),
+        ("z-index:4;z-index:2.5", ComputedValue::Number(4.0)),
+        ("z-index:4;z-index:2px", ComputedValue::Number(4.0)),
+        ("z-index:4;z-index:none", ComputedValue::Number(4.0)),
+        ("--z:7;z-index:var(--z)", ComputedValue::Number(7.0)),
+    ] {
+        assert_eq!(child(input).get(ZIndex), Some(&want), "{input}");
+    }
+    let parent = child("z-index:5");
+    assert_eq!(
+        style("", Some(&parent)).get(ZIndex),
+        Some(&ComputedValue::Keyword("auto"))
+    );
+    assert_eq!(
+        style("z-index:inherit", Some(&parent)).get(ZIndex),
+        Some(&ComputedValue::Number(5.0))
+    );
+}
+
 #[test]
 fn list_style_shorthand_sets_type_and_position_and_drops_an_image() {
     let parent = child("list-style-type:square;list-style-position:inside");

@@ -436,8 +436,11 @@ property range.
 | list-style-type | none, disc, circle, square, decimal, decimal-leading-zero, lower-roman, upper-roman, lower-alpha, upper-alpha, lower-latin, upper-latin | disc; yes |
 | text-align | start, end, left, right, center, justify | start; yes |
 
-`margin`, `padding`, `border-width`, `border-style` and `border-color`
-accept one to four values in TRBL order. `border` and each border-side
+`margin`, `padding`, `border-width`, `border-style` and `border-color`,
+and `inset` ([Positioned Layout 3
+§3.1](https://www.w3.org/TR/css-position-3/#inset-shorthands)) for
+`top`, `right`, `bottom` and `left`, accept one to four values in TRBL
+order. `border` and each border-side
 shorthand accept up to one width, style and color in any order, resetting
 omitted components to their initials. Border-image is outside this subset.
 `border-radius` takes one to four horizontal radii, then optionally `/`
@@ -475,8 +478,8 @@ here is the line-set subset, without style, color or thickness. Its propagation 
 descendants is a layout/painting concern, not inheritance. Border widths
 compute to zero for none/hidden styles. Border colors default to the
 computed color and resolve currentcolor after color. Display blockifies
-for the root (absent parent style), floats, and flex and grid items,
-the children of a box whose computed display is flex, inline-flex
+for the root (absent parent style), floats, and flex and grid
+items, the children of a box whose computed display is flex, inline-flex
 (Flexbox 1 §4), grid or inline-grid (Grid 2 §6.1): inline/inline-block
 and table-internal displays become block, inline-table becomes table,
 inline-flex becomes flex and inline-grid becomes grid. None, list-item,
@@ -486,8 +489,9 @@ one (td-layout/DESIGN.md §5, "Flex", "Grid"); the root's `float` is its
 own. After blockification, an element the host lays as an inline-block
 (`Element::inline_as_block`, HTML's `button`; the Element boundary
 above) computes a remaining `inline` to `inline-block`; its
-pseudo-elements, which are not it, keep theirs. Unsupported
-positioning modes are deferred.
+pseudo-elements, which are not it, keep theirs. An absolutely
+positioned box is not blockified, nor its `float` made none: td-layout
+lays every box in flow (td-layout/DESIGN.md §5).
 Overflow visible/clip computes to auto/hidden when the opposite axis is
 neither visible nor clip. No scrolling or box generation occurs here.
 Font keyword sizes are 9, 10, 13, 16,
@@ -667,8 +671,9 @@ no layout reads yet (below, "Grid").
 | overflow-x, overflow-y | visible, hidden, clip, scroll, auto | visible; no |
 | float | none, left, right | none; no |
 | clear | none, left, right, both | none; no |
-| position | static, relative; absolute and fixed for a pseudo-element alone (below, "Generated content") | static; no |
+| position | static, relative, absolute, fixed, sticky | static; no |
 | top, right, bottom, left | signed length/percentage, auto | auto; no |
+| z-index | auto, integer | auto; no |
 | box-sizing | content-box, border-box | content-box; no |
 | min-width, min-height | auto, nonnegative length/percentage | auto; no |
 | max-width, max-height | nonnegative length/percentage, none | none; no |
@@ -717,14 +722,16 @@ item's main axis, where it is the automatic minimum (td-layout/DESIGN.md
 
 The flex and alignment longhands compute to keywords, numbers and
 lengths only: no td-css computation depends on them but blockification
-on a parent's `display`. With `clear`, `opacity`, the four offsets,
-`table-layout` and the grid longhands (below), they are the rare group
+on a parent's `display`. With `clear`, `opacity`, the four insets,
+`z-index`, `table-layout` and the grid longhands (below), they are the rare group
 a style shares until a rule sets one ("Computed-style sharing"). td-layout lays rows, wrapping rows and
 columns (td-layout/DESIGN.md §5, "Flex"), `wrap-reverse` as `wrap` and
 `column-reverse` as `column`, and reads `order` to place the items of a
 row laid on one line (td-layout/DESIGN.md §5, "Order"). A flex factor
 clamps to MAX_ABSOLUTE_VALUE and
-`order`, an integer token, to the 32-bit range browsers keep it in.
+`order` and `z-index`, integer tokens, to the 32-bit range browsers
+keep them in; `z-index` is that integer or the keyword `auto`, and a
+calc() is not an integer here.
 `flex-basis: content` is a keyword, auto and a length-percentage are
 lengths, as width's are; a gap's `normal` stays a keyword. Box Alignment
 3's `first baseline` computes to `baseline` and `last baseline` stays
@@ -745,8 +752,10 @@ Accepting these grammars changes what `@supports` reports for them, and
 `min-width: auto`, which was invalid and dropped, now wins its cascade
 and lays as 0 (Vector 2022's `.skin--responsive .mw-page-container`
 below 300 px, which the earlier `min-width: 18.75em` held before).
-Relative offsets retain auto and percentages: choosing the containing
-block, resolving opposing offsets and applying position are layout work.
+The insets retain auto, percentages and calc(): choosing the containing
+block, resolving opposing insets and positioning the box are layout work
+(td-layout/DESIGN.md §5), as are stacking by `z-index`
+and what `sticky` does on scrolling.
 Text-transform is a keyword, not an operation on strings. Visibility,
 overflow, float, clear, box-sizing and opacity likewise compute values
 without painting, formatting, clipping or compositing.
@@ -1010,18 +1019,6 @@ any element, the pseudo-elements' alone among them showing it: on an
 ordinary element td-layout ignores it, where a browser would replace
 the element's content by an image.
 
-`position: absolute` and `position: fixed` are taken by a
-pseudo-element's cascade alone, which computes the keyword so td-layout
-can leave such a pseudo-element ungenerated rather than lay it in flow
-(td-layout/DESIGN.md, "Generated content"). To everything else they
-are invalid values: an element's cascade drops them, so
-an earlier `position` stands; a `var()` substituting one is invalid at
-computed-value time, so `position` is unset; and `@supports` of either
-is false. A sheet's still count, as parsed declarations, toward
-MAX_DECLARATIONS and toward an element's `ComputeStats::declarations`
-when a rule holding one matches it, though its cascade then drops
-them; an inline style's are dropped before they are counted.
-
 ## 5. Bounds and failure
 
 Syntax and work limits are compiled constants. Caller-supplied memory
@@ -1227,8 +1224,8 @@ td-css does not give yet. `conditions::source_size` and
 `ComputeStats` and `HTML_UA_CSS`; these and
 `values::{ComputedStyle, ComputedValue, Property}` are re-exported at the
 crate root. `Property::ALL`, `name`, `inherited` and `initial` describe
-the fixed 95-longhand roster, in declaration order: the 52 a style holds
-itself, then the 43 of its shared rare group ("Computed-style
+the fixed 96-longhand roster, in declaration order: the 52 a style holds
+itself, then the 44 of its shared rare group ("Computed-style
 sharing"), which no caller sees but in that order. `initial` supplies context-free seeds; border
 colors, border widths, overflow and display also undergo the contextual
 computation above. `ComputedStyle::new(&Budget)` fallibly builds initial values with invisible
@@ -1562,17 +1559,18 @@ collided bucket is bounded by MAX_STYLE_COMPARISONS and MAX_POOL_WORK,
 and equality, not the key, decides sharing.
 
 A style holds its 52 common longhands itself and shares a group of
-the 43 rarely set ones, the roster's last (`Property::FIRST_RARE` on):
-`clear`, `opacity`, `top`, `right`, `bottom`, `left`, `table-layout`,
-the twelve flex and alignment longhands, the twelve grid ones
-("Grid"), `content` ("Generated content"), and the four corner radii,
-`box-shadow` and `background-image` ("Computed property set"). None
-inherits, and most elements set none: the corpus ("Corpus evidence")
-lists `opacity` (328 declarations over eight sites) among its frequent
-properties but neither `clear` nor the offsets, which only positioned
-boxes read, only tables, flex and grid boxes set the next, `content`
-matters on a pseudo-element alone, and only rounded, shadowed or
-imaged boxes set the decoration. No common longhand's
+the 44 rarely set ones, the roster's last (`Property::FIRST_RARE` on):
+`clear`, `opacity`, `top`, `right`, `bottom`, `left`, `z-index`,
+`table-layout`, the twelve flex and alignment longhands, the twelve
+grid ones ("Grid"), `content` ("Generated content"), and the four
+corner radii, `box-shadow`, `background-image` and the five
+background layer longhands ("Computed property set"). None inherits,
+and most elements set none: the corpus ("Corpus evidence") lists
+`opacity` (328 declarations over eight sites) among its frequent
+properties but neither `clear` nor the insets nor `z-index`, which
+only positioned boxes read, only tables, flex and grid boxes set the
+next, `content` matters on a pseudo-element alone, and only rounded,
+shadowed or imaged boxes set the decoration. No common longhand's
 computation reads one, nor does `finish`; the one
 rare value read from a parent is `justify-items`' legacy position (§4,
 "Grid"), and only from a parent whose group is not the initial one.
@@ -1583,7 +1581,7 @@ declaration is substituted and computed as any is, after the common
 longhands and so with the element's own font size; `inherit` reads
 the parent's group and `initial` and `unset` the initial values. The
 first value that differs from the initial group's copies the group
-(43 values, a grid, `content`, shadow, image or layer list's storage shared
+(44 values, a grid, `content`, shadow, image or layer list's storage shared
 by its handle, not copied)
 and writes the copy; one that computes to the initial value copies
 nothing. A group marks, in a 64-bit `set`, the slots whose value is not
@@ -1615,7 +1613,7 @@ up, and compared with its bucket's
 each against
 MAX_STYLE_COMPARISONS), then either replaced by its canonical equal or
 retained, charged once: 128 bytes for its index entry and its doubled
-storage, 2,208 bytes in all, and its grid, `content`, shadow, image and
+storage, 2,256 bytes in all, and its grid, `content`, shadow, image and
 layer list values' own storage, doubled as a style's font families are: a
 track list's, an areas value's or a `content` list's owner and its
 arrays at their capacity, each name or string twice its heap capacity
@@ -1639,9 +1637,10 @@ signed zeros alike gave a group's 2,048 variants one bucket a page
 could fill without the key (1,500 elements over them, or 10,000 over
 256, were refused MAX_STYLE_COMPARISONS; both are now admitted, three
 styles, with each variant retained). Each variant is charged its
-2,208 bytes though its style merges, so a page of tens of thousands
+2,256 bytes though its style merges, so a page of tens of thousands
 of distinct signed-zero combinations (64,000 elements over 64 `order`
-classes and 1,024 variants, about 2.0 MB) is refused MAX_POOL_BYTES.
+classes and 1,024 variants, whose groups alone are charged 1,024 times
+2,256 bytes, about 2.3 MB) is refused MAX_POOL_BYTES.
 The one
 pass over its marked slots also gives a second fingerprint that hashes
 signed zeros alike and passes over a slot `==` its initial value (the
@@ -1735,10 +1734,10 @@ every process and with fixed keys):
 | an 8,000-property map and 2,000 children adding one each | `MAX_POOL_BYTES` at 100 | |
 
 A style is charged 9,728 bytes with its 52 common longhands and its
-group's handle, and each distinct rare group 2,208 bytes once and its
+group's handle, and each distinct rare group 2,256 bytes once and its
 grid, `content`, shadow, image and layer list values' storage, so MAX_POOL_BYTES
 admits some 6,900 distinct styles (6,896 of `<p style="width:Npx">`,
-each distinct), 5,620 that each bring a group of their own as well
+each distinct), 5,597 that each bring a group of their own as well
 (`<p style="order:N">`), and some 5,500 elements each with its own
 custom map (5,495 of `<p style="--x:N">`). Each figure is a page of
 such paragraphs through td-layout's StyledDocument at default limits,

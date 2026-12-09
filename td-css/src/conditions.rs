@@ -344,10 +344,7 @@ fn atom(v: &Component, env: Option<&Environment>, memory: &Budget) -> Result<Opt
     let [d] = parsed.value().as_slice() else {
         return Ok(Some(Truth::False));
     };
-    // A value only a pseudo-element's cascade takes is not supported.
-    let declarations = values::parse_declaration(d, None, memory)?;
-    let supported =
-        !declarations.is_empty() && !declarations.as_slice().iter().any(|v| v.value.positioned());
+    let supported = !values::parse_declaration(d, None, memory)?.is_empty();
     Ok(Some(Truth::from(
         crate::variables::parse(d, memory)?.is_some() || supported,
     )))

@@ -267,6 +267,7 @@ pub(super) fn extra(p: Property) -> bool {
             | Right
             | Bottom
             | Left
+            | ZIndex
             | ListStyleType
             | ListStylePosition
             | BorderCollapse
@@ -334,7 +335,7 @@ pub(super) fn parse(
         OverflowX | OverflowY => keyword(v, OVERFLOW),
         Float => keyword(v, &["none", "left", "right"]),
         Clear => keyword(v, &["none", "left", "right", "both"]),
-        Position => keyword(v, &["static", "relative"]).or_else(|| positioned(v)),
+        Position => keyword(v, &["static", "relative", "absolute", "fixed", "sticky"]),
         BoxSizing => keyword(v, &["content-box", "border-box"]),
         ListStyleType => keyword(v, LIST_STYLE_TYPES),
         ListStylePosition => keyword(v, LIST_STYLE_POSITIONS),
@@ -349,13 +350,8 @@ pub(super) fn parse(
                 .map(|n| Specified::Ready(ComputedValue::Number(n.min(MAX_ABSOLUTE_VALUE)))),
             _ => None,
         },
-        // An integer, clamped to the range browsers keep it in.
-        Order => match v {
-            [Component::Token(Token::Number(n))] if n.integer => number(&n.representation)
-                .map(|n| n.clamp(f64::from(i32::MIN), f64::from(i32::MAX)))
-                .map(|n| Specified::Ready(ComputedValue::Number(n))),
-            _ => None,
-        },
+        ZIndex => keyword(v, &["auto"]).or_else(|| integer(v)),
+        Order => integer(v),
         FlexBasis => keyword(v, &["content"]).or(parse_length(p, v, memory)?),
         JustifyContent | AlignItems | AlignSelf | AlignContent | JustifyItems | JustifySelf => {
             alignment(p, v)
@@ -892,12 +888,15 @@ fn font(
     Ok(Some(output))
 }
 
-/// `position: absolute` or `fixed`, which no layout td has places: kept
-/// apart so only a pseudo-element's cascade takes it (DESIGN.md,
-/// "Generated content"); an element's drops it as invalid.
-fn positioned(v: &[Component]) -> Option<Specified> {
-    let name = single_ident(v)?;
-    syntax::keyword(name, &["absolute", "fixed"]).map(Specified::Positioned)
+/// An integer token, clamped to the 32-bit range browsers keep `order`
+/// and `z-index` in.
+fn integer(v: &[Component]) -> Option<Specified> {
+    match v {
+        [Component::Token(Token::Number(n))] if n.integer => number(&n.representation)
+            .map(|n| n.clamp(f64::from(i32::MIN), f64::from(i32::MAX)))
+            .map(|n| Specified::Ready(ComputedValue::Number(n))),
+        _ => None,
+    }
 }
 
 fn word(style: &ComputedStyle, p: Property) -> Option<&'static str> {

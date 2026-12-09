@@ -506,10 +506,6 @@ impl StyleSet {
                     .saturating_add(rule.custom.len());
                 for declaration in &rule.declarations {
                     content |= declaration.property == Property::Content;
-                    // An element drops what only a pseudo-element takes.
-                    if target.is_none() && declaration.value.positioned() {
-                        continue;
-                    }
                     choose(
                         &mut winners,
                         declaration,
@@ -564,9 +560,6 @@ impl StyleSet {
                 continue;
             }
             for value in values::parse_declaration(declaration, None, &memory)? {
-                if value.value.positioned() {
-                    continue;
-                }
                 if count == MAX_DECLARATIONS {
                     return Err(Error::Limit("MAX_DECLARATIONS"));
                 }
@@ -647,12 +640,6 @@ impl StyleSet {
                 &mut work.substitution,
                 &mut work.stats.grid_items,
             )?;
-            // A `var()` giving what only a pseudo-element takes is invalid
-            // at computed-value time on an element.
-            let resolved = match resolved {
-                Some(value) if target.is_none() && value.positioned() => Some(Specified::Unset),
-                other => other,
-            };
             let value = values::compute_value(
                 property,
                 resolved.as_ref().unwrap_or(specified),
@@ -1237,12 +1224,11 @@ mod pseudo_tests {
         assert!(!only_after.has_pseudo_rules(Before) && only_after.has_pseudo_rules(After));
     }
 
-    /// `position: absolute` and `fixed` are taken by a pseudo-element's
-    /// cascade alone, which td-layout then leaves ungenerated: an
-    /// element's drops them as invalid, an earlier `relative` standing,
-    /// a `var()` giving one is unset, and `@supports` says no.
+    /// Every positioning scheme computes, on an element and on a
+    /// pseudo-element alike, through a rule, an inline style and a
+    /// `var()`, and `@supports` says so.
     #[test]
-    fn only_a_pseudo_element_takes_absolute_or_fixed_position() {
+    fn every_positioning_scheme_computes_for_elements_and_pseudo_elements() {
         let nodes = tree();
         let p = Handle {
             nodes: &nodes,
@@ -1250,7 +1236,7 @@ mod pseudo_tests {
         };
         let css = "p { position:relative } p { position:absolute } \
                    p::before { content:'a'; position:fixed } \
-                   p::after { content:'b'; position:relative; position:ABSOLUTE }";
+                   p::after { content:'b'; position:relative; position:STICKY }";
         let set = StyleSet::new(&[(Origin::Author, css)]).unwrap();
         let position = |style: &ComputedStyle| {
             style
@@ -1258,21 +1244,30 @@ mod pseudo_tests {
                 .map(|v| v.try_clone().unwrap())
         };
         let own = set.compute(&p, None, 16.0, "").unwrap();
-        assert_eq!(position(&own), Some(V::Keyword("relative")));
+        assert_eq!(position(&own), Some(V::Keyword("absolute")));
         let inline = set.compute(&p, None, 16.0, "position:fixed").unwrap();
-        assert_eq!(position(&inline), Some(V::Keyword("relative")));
+        assert_eq!(position(&inline), Some(V::Keyword("fixed")));
         let pending = set
-            .compute(&p, None, 16.0, "--p:absolute; position:var(--p)")
+            .compute(&p, None, 16.0, "--p:sticky; position:var(--p)")
             .unwrap();
-        assert_eq!(position(&pending), Some(V::Keyword("static")));
-        for (pseudo, want) in [(Before, "fixed"), (After, "absolute")] {
+        assert_eq!(position(&pending), Some(V::Keyword("sticky")));
+        let bad = set
+            .compute(&p, None, 16.0, "position:static; position:floating")
+            .unwrap();
+        assert_eq!(position(&bad), Some(V::Keyword("static")));
+        for (pseudo, want) in [(Before, "fixed"), (After, "sticky")] {
             let style = set.compute_pseudo(&p, pseudo, &own, 16.0).unwrap().unwrap();
             assert_eq!(position(&style), Some(V::Keyword(want)));
         }
         for (query, want) in [
-            ("(position: absolute)", false),
-            ("(position: fixed)", false),
+            ("(position: absolute)", true),
+            ("(position: fixed)", true),
+            ("(position: sticky)", true),
             ("(position: relative)", true),
+            ("(position: floating)", false),
+            ("(inset: 0)", true),
+            ("(z-index: 2)", true),
+            ("(z-index: 2.5)", false),
         ] {
             assert_eq!(
                 crate::conditions::supports_matches(query),
