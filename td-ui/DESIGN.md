@@ -3944,7 +3944,9 @@ number links anew.
 
 ### Pictures
 
-The toolkit re-exports td-pixels as `picture`. Its storage and resampling
+The toolkit re-exports td-pixels as `picture` and its device-pixel
+rectangle as `raster::Rect`. Layout and drawing use the same half-open
+containment and intersection operations. Its storage and resampling
 use only core, td-std and td-alloc in production.
 
 A section may show a picture (`Message::picture`): a

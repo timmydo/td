@@ -131,44 +131,7 @@ impl GlyphStyle {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Rect {
-    pub x: i64,
-    pub y: i64,
-    pub width: u32,
-    pub height: u32,
-}
-
-impl Rect {
-    pub fn contains(self, x: i64, y: i64) -> bool {
-        x >= self.x
-            && y >= self.y
-            && x < self.x.saturating_add(i64::from(self.width))
-            && y < self.y.saturating_add(i64::from(self.height))
-    }
-
-    pub fn intersection(self, other: Self) -> Option<Self> {
-        let left = self.x.max(other.x);
-        let top = self.y.max(other.y);
-        let right = self
-            .x
-            .saturating_add(i64::from(self.width))
-            .min(other.x.saturating_add(i64::from(other.width)));
-        let bottom = self
-            .y
-            .saturating_add(i64::from(self.height))
-            .min(other.y.saturating_add(i64::from(other.height)));
-        if right <= left || bottom <= top {
-            return None;
-        }
-        Some(Self {
-            x: left,
-            y: top,
-            width: u32::try_from(right.checked_sub(left)?).ok()?,
-            height: u32::try_from(bottom.checked_sub(top)?).ok()?,
-        })
-    }
-}
+pub use td_pixels::Rect;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Primitive {

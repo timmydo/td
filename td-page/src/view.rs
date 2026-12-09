@@ -10,7 +10,7 @@ use crate::search::Hit;
 use crate::text::{self, Item, Piece, Place};
 use td_alloc::BudgetVec;
 use td_html::document::NodeId;
-use td_ui::raster::Rect;
+use td_pixels::Rect;
 
 /// The page's pane in the window: its rectangle, the inset each side and
 /// the scale.
