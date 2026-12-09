@@ -10,6 +10,41 @@ pub enum Body {
     None,
     /// A body of exactly this many octets, sent as `content-length`.
     Length(u64),
+    /// A body of a length not known in advance, sent as
+    /// `transfer-encoding: chunked`: each piece framed by `chunk_size`, its
+    /// data and `CHUNK_END`, the body ended by `LAST_CHUNK`.
+    Chunked,
+}
+
+/// The most octets one chunk `chunk_size` frames carries.
+pub const MAX_CHUNK: usize = 1 << 20;
+
+/// What follows a chunk's data.
+pub const CHUNK_END: &[u8] = b"\r\n";
+
+/// The last chunk and the empty trailer section that end a chunked body.
+pub const LAST_CHUNK: &[u8] = b"0\r\n\r\n";
+
+/// Write the size line of a chunk of `len` octets, 1 to `MAX_CHUNK`, into
+/// `out` as lower-case hex and CRLF, returning the octets written. An empty
+/// chunk would end the body, so it is `LAST_CHUNK`'s alone.
+pub fn chunk_size(len: usize, out: &mut [u8; 8]) -> Result<usize, Error> {
+    if len == 0 || len > MAX_CHUNK {
+        return Err(Error::Field("a chunk is empty or larger than MAX_CHUNK"));
+    }
+    let digits = (usize::BITS - len.leading_zeros()).div_ceil(4) as usize;
+    let mut at = 0;
+    for shift in (0..digits).rev() {
+        let nibble = (len >> (shift * 4)) & 0xf;
+        let digit = b"0123456789abcdef".get(nibble).copied().unwrap_or(b'0');
+        *out.get_mut(at).ok_or(Error::TooSmall)? = digit;
+        at += 1;
+    }
+    for &byte in b"\r\n" {
+        *out.get_mut(at).ok_or(Error::TooSmall)? = byte;
+        at += 1;
+    }
+    Ok(at)
 }
 
 /// One request head. `fields` must not carry `host`, `content-length`,
@@ -198,7 +233,7 @@ pub fn write(head: &Head<'_>, out: &mut [u8]) -> Result<usize, Error> {
     let length = match head.body {
         Body::Length(length) => Some(length),
         Body::None if CONTENT_METHODS.contains(&head.method) => Some(0),
-        Body::None => None,
+        Body::None | Body::Chunked => None,
     };
     if out.len() < bound(head) {
         return Err(Error::TooSmall);
@@ -219,6 +254,9 @@ pub fn write(head: &Head<'_>, out: &mut [u8]) -> Result<usize, Error> {
         let mut digits = [0u8; 20];
         let text = decimal(length, &mut digits);
         cursor.put(&[b"content-length: ", text, b"\r\n"])?;
+    }
+    if head.body == Body::Chunked {
+        cursor.put(&[b"transfer-encoding: chunked\r\n"])?;
     }
     if head.close {
         cursor.put(&[b"connection: close\r\n"])?;
@@ -341,6 +379,52 @@ mod tests {
             };
             assert!(written(&ok).is_ok(), "{method:?} {target:?} {host:?}");
         }
+    }
+
+    #[test]
+    fn chunked_request_bodies_are_framed_for_the_decoder() {
+        let post = Head {
+            method: b"POST",
+            ..head(&[], Body::Chunked)
+        };
+        let text = written(&post).unwrap();
+        assert!(
+            text.ends_with("transfer-encoding: chunked\r\n\r\n"),
+            "{text}"
+        );
+        assert!(!text.contains("content-length"), "{text}");
+        let mut line = [0u8; 8];
+        for (len, size) in [
+            (1, &b"1\r\n"[..]),
+            (0xabc, b"abc\r\n"),
+            (0x10, b"10\r\n"),
+            (MAX_CHUNK, b"100000\r\n"),
+        ] {
+            let n = chunk_size(len, &mut line).unwrap();
+            assert_eq!(&line[..n], size, "{len}");
+        }
+        for len in [0, MAX_CHUNK + 1] {
+            assert!(chunk_size(len, &mut line).is_err(), "{len}");
+        }
+        // What the writer frames, td-h1's decoder reads back whole.
+        let data: Vec<u8> = (0..70_000u32).map(|i| (i % 253) as u8).collect();
+        let mut wire = Vec::new();
+        for piece in data.chunks(16_384) {
+            let n = chunk_size(piece.len(), &mut line).unwrap();
+            wire.extend_from_slice(&line[..n]);
+            wire.extend_from_slice(piece);
+            wire.extend_from_slice(CHUNK_END);
+        }
+        wire.extend_from_slice(LAST_CHUNK);
+        let mut decoder = crate::chunked::Decoder::new(crate::chunked::Limits {
+            max_line: 16,
+            max_trailers: 16,
+        });
+        let mut out = vec![0u8; data.len()];
+        let (used, made) = decoder.decode(&wire, &mut out).unwrap();
+        assert!(decoder.is_done());
+        assert_eq!((used, made), (wire.len(), data.len()));
+        assert!(out == data);
     }
 
     #[test]

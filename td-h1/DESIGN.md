@@ -30,6 +30,13 @@ that would reframe the message (`host`, `content-length`,
 `transfer-encoding`, `connection`): nothing a caller passes can add a
 line or change the framing.
 
+A body of a length not known in advance is sent chunked: the head says
+`transfer-encoding: chunked` (`Body::Chunked`), each piece of 1 to
+`request::MAX_CHUNK` (1 MiB) octets goes after the size line
+`request::chunk_size` writes and before `CHUNK_END`, and `LAST_CHUNK`
+ends the body with no trailers. An empty piece is refused, since it
+would end the body.
+
 ## Response heads
 
 `response::parse` takes the bytes received so far and the kind of
@@ -85,4 +92,6 @@ most `Limits::max_trailers` octets in all and dropped. A size line
 without digits, data longer than its size and a CR not followed by LF
 are refused, and so is a lone LF ending any line of the framing: RFC
 9112 takes one only in start and field lines, and the chunked framing's
-lines end in CRLF.
+lines end in CRLF. Chunk-size parsing is strict: whitespace after a size
+is taken only before a `;` (RFC 9112's BWS), so a size padded with
+spaces and no extension (`5 `) is refused.
