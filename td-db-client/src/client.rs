@@ -486,7 +486,9 @@ impl<'s, T: Transport> Client<'s, T> {
         })
     }
 
-    /// The store clock.
+    /// The store clock now, in milliseconds: the server's wall clock,
+    /// never behind the `now()` of the last commit a read can see, so
+    /// the base for a transaction's `expires_ms`.
     pub fn now(&mut self) -> Result<u64, Error> {
         self.simple(wire::Request::Now, |a| match a {
             Answer::Time(t) => Ok(t),

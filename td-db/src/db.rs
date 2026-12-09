@@ -214,6 +214,14 @@ impl<S: Storage, C: Clock> Db<S, C> {
         Ok(*self.log.lock().map_err(|_| Error::Poisoned)?)
     }
 
+    /// The store clock (DESIGN.md §16): the wall clock, never behind
+    /// the published `now_ms`, so never behind a `now()` a snapshot can
+    /// read.
+    pub fn store_now_ms(&self) -> Result<i64, Error> {
+        let floor = self.lock()?.published.now_ms;
+        Ok(self.clock.wall_ms().max(floor))
+    }
+
     /// Change the log's places and tell whoever waits.
     pub(crate) fn update_log(&self, f: impl FnOnce(&mut LogState)) -> Result<(), Error> {
         f(&mut *self.log.lock().map_err(|_| Error::Poisoned)?);

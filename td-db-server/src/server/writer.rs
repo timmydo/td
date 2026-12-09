@@ -13,7 +13,7 @@ use super::admin::{self as adm, Body};
 use super::answer;
 use super::serve::SCHEMA_BYTES;
 use super::{encode, lock, End, Gen, Hold, HoldKind, Hub, SEngine, Slot, TICK};
-use crate::catalog::{Activation, Begin, Cancel, Pending, Prepared, ADMIN_ROLE};
+use crate::catalog::{Activation, Begin, Cancel, Pending, Prepared, SourceError, ADMIN_ROLE};
 use crate::exec::{
     Builder, Call, Executor, Maintain, Upload, Work, BUILD_SLICE, MERGE_SLICE, VACUUM_SLICE,
 };
@@ -339,13 +339,27 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
         let Ok(sb) = self.budget.child(SCHEMA_BYTES.saturating_sub(src.len())) else {
             return fail(self, "the server's memory");
         };
+        // A refusal names the step, kind, place and message.
+        let mut text = [0u8; 255];
         let s2 = match Schema::parse(src, &sb) {
             Ok(s) => s,
-            Err(_) => return fail(self, "the source does not parse within 32 MiB"),
+            Err(e) => {
+                let e = SourceError::Parse(e);
+                return fail(
+                    self,
+                    adm::message(&mut text, format_args!("the source {e}")),
+                );
+            }
         };
         let p2 = match Plans::new(&s2, &sb) {
             Ok(p) => p,
-            Err(_) => return fail(self, "the source does not plan within 32 MiB"),
+            Err(e) => {
+                let e = SourceError::Plan(e);
+                return fail(
+                    self,
+                    adm::message(&mut text, format_args!("the source {e}")),
+                );
+            }
         };
         let next = match (self.gen.cat, &pending) {
             (None, _) => Prepared::first(&s2, &sb),
@@ -354,7 +368,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
         };
         let next = match next {
             Ok(n) => n,
-            Err(_) => return fail(self, "the migration is refused"),
+            Err(e) => return fail(self, adm::message(&mut text, format_args!("{e}"))),
         };
         // Its executor must fit the pool's share, or the server could
         // not start once it activates.

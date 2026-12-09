@@ -212,10 +212,17 @@ fn each_refused_difference_names_itself() {
             "",
         ),
         (
-            "the version",
+            "a version past the next",
             &v2(T1, STATEMENTS).replace("version 2", "version 3"),
             Lineage,
-            "a migration declares the next version",
+            "a version past the next: declare the next",
+            "",
+        ),
+        (
+            "the active version",
+            &v2(T1, STATEMENTS).replace("version 2", "version 1"),
+            Lineage,
+            "the active version again: declare the next",
             "",
         ),
         (
@@ -320,6 +327,19 @@ fn each_refused_difference_names_itself() {
             "trigram index bw",
         ),
     ];
+    // An older version: the active one is 3 here.
+    let e = refused(
+        &V1.replace("version 1", "version 3"),
+        None,
+        &v2(T1, STATEMENTS),
+    );
+    assert_eq!(
+        (e.kind, e.message),
+        (
+            Lineage,
+            "an older version than the active one: declare the next"
+        )
+    );
     for (what, src, kind, message, near) in cases {
         let e = refused(V1, None, src);
         assert_eq!((e.kind, e.message), (*kind, *message), "{what}");

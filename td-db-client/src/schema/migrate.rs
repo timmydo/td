@@ -351,7 +351,12 @@ pub fn classify(
         return Err(cx.refuse(Refusal::Lineage, 0, "another store's schema"));
     }
     if old.version().checked_add(1) != Some(new.version()) {
-        return Err(cx.refuse(Refusal::Lineage, 0, "a migration declares the next version"));
+        let message = match new.version().cmp(&old.version()) {
+            core::cmp::Ordering::Less => "an older version than the active one: declare the next",
+            core::cmp::Ordering::Equal => "the active version again: declare the next",
+            core::cmp::Ordering::Greater => "a version past the next: declare the next",
+        };
+        return Err(cx.refuse(Refusal::Lineage, 0, message));
     }
     tables.fill(NEW);
     indexes.fill(NEW);

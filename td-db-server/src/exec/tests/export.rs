@@ -1432,7 +1432,11 @@ fn a_target_is_refused_before_anything_is_made() {
     let older = wide(1);
     let cases: [(Option<&[u8]>, &str, &str); 3] = [
         (Some(older.as_bytes()), "", "a version before the export's"),
-        (Some(b"not a schema"), "", "does not validate"),
+        (
+            Some(b"not a schema"),
+            "",
+            "the target schema: does not validate at 1:1 (Syntax): ",
+        ),
         (None, "notes.nothing", "--drop notes.nothing: names nothing"),
     ];
     for (schema, drop, what) in cases {
@@ -1459,6 +1463,30 @@ fn a_target_is_refused_before_anything_is_made() {
     }
     mode(0o700).unwrap();
     assert_eq!(std::fs::read_dir(&ro).unwrap().count(), 0);
+}
+
+/// An import's target schema the catalog step refuses says what failed,
+/// as `create` says it of its source (DESIGN.md §16, §17).
+#[test]
+fn an_imports_first_version_is_refused_as_creates() {
+    use crate::catalog::{CatalogError, SourceError};
+    let src = wide(1);
+    let s = schema(&src);
+    // Every reservation refused.
+    let none = td_alloc::Budget::with_reservation_limit(1 << 20, 0).unwrap();
+    let e = logical::first_version(&s, &[], &[], &none).map(|_| ());
+    let e = e.unwrap_err();
+    assert!(
+        matches!(
+            e,
+            FileError::Import(Refusal::Source(SourceError::Catalog(CatalogError::Alloc)))
+        ),
+        "{e}"
+    );
+    assert_eq!(
+        e.to_string(),
+        "the target schema: the catalog does not fit a schema's memory"
+    );
 }
 
 /// `wide(1)` at version 2 with a migration program: a note filled.

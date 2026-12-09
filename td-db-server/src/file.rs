@@ -6,7 +6,7 @@
 //! receives the opened `File`.
 
 use crate::audit::{self, Verified, VerifyError};
-use crate::catalog::{Activation, Catalog, CatalogError, Prepared, ADMIN_ROLE};
+use crate::catalog::{Activation, Catalog, CatalogError, Prepared, SourceError, ADMIN_ROLE};
 use crate::exec::{Executor, AUDIT_EXTRA};
 use crate::nocow_sys::{self, BTRFS_SUPER_MAGIC, FS_NOCOW_FL};
 use std::fs::{File, OpenOptions, TryLockError};
@@ -42,6 +42,8 @@ pub enum FileError {
     Store(Error),
     /// The first schema does not parse, plan or activate.
     Schema(&'static str),
+    /// The first schema's source, refused where and as it says.
+    Source(SourceError),
     /// A backup stream refused.
     Stream(StreamError),
     /// A verify that did not finish.
@@ -68,6 +70,7 @@ impl std::fmt::Display for FileError {
             FileError::Locked => f.write_str("another process holds the store"),
             FileError::Store(e) => write!(f, "store: {e}"),
             FileError::Schema(m) => write!(f, "schema: {m}"),
+            FileError::Source(e) => write!(f, "schema: {e}"),
             FileError::Stream(e) => write!(f, "{e}"),
             FileError::Verify(e) => write!(f, "verify: {e}"),
             FileError::Findings(n) => write!(f, "verify found {n} things wrong"),
@@ -229,9 +232,10 @@ pub(crate) fn bootstrap<S: Storage + Copy, C: Clock>(
     source: &[u8],
     budget: &Budget,
 ) -> Result<(), FileError> {
-    let s = Schema::parse(source, budget).map_err(|_| FileError::Schema("does not validate"))?;
-    Plans::new(&s, budget).map_err(|_| FileError::Schema("does not plan"))?;
-    let first = Prepared::first(&s, budget).map_err(|_| FileError::Schema("no catalog"))?;
+    let s = Schema::parse(source, budget).map_err(|e| FileError::Source(SourceError::Parse(e)))?;
+    Plans::new(&s, budget).map_err(|e| FileError::Source(SourceError::Plan(e)))?;
+    let first =
+        Prepared::first(&s, budget).map_err(|e| FileError::Source(SourceError::Catalog(e)))?;
     activate_first(engine, &s, &first)
 }
 

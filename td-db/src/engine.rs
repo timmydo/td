@@ -5569,6 +5569,7 @@ mod tests {
         run(&mut e, &[t(1, vec![O::New(16, 0)])]).unwrap();
         // The superblock's floor holds against a wall clock behind it.
         assert_eq!(e.published().now_ms, 60_000);
+        assert_eq!(db.store_now_ms().unwrap(), 60_000);
         assert_eq!(e.clock_gap_ms(), 10_000);
         clock.set_wall_ms(70_000);
         run(&mut e, &[t(2, vec![O::Put(16, b"a".to_vec(), vec![])])]).unwrap();
@@ -5576,12 +5577,15 @@ mod tests {
         clock.set_wall_ms(65_000);
         run(&mut e, &[t(3, vec![O::Put(16, b"b".to_vec(), vec![])])]).unwrap();
         assert_eq!(e.published().now_ms, 70_000);
+        // `Now` answers the floor a snapshot reads, not the wall.
+        assert_eq!(db.store_now_ms().unwrap(), 70_000);
         drop(e);
         // Replay restores the floor from the log.
         let (mut e, _) = Engine::open(&db).unwrap();
         assert_eq!(e.published().now_ms, 70_000);
         assert_eq!(e.superblock().now_ms, 70_000);
         clock.set_wall_ms(80_000);
+        assert_eq!(db.store_now_ms().unwrap(), 80_000);
         run(&mut e, &[t(4, vec![O::Put(16, b"c".to_vec(), vec![])])]).unwrap();
         assert_eq!(e.published().now_ms, 80_000);
         assert_eq!(e.clock_gap_ms(), 0);

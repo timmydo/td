@@ -3002,28 +3002,34 @@ writer parse, plan and classify the whole source against the active
 catalog (`Prepared::next`, or `Prepared::first` on a store without one)
 and answer `0 begun:u8 version:u64` then the sixteen `Changes` counts as
 `u32`, `begun` 1 when it must be begun before it activates. The writer
-takes admin requests one at a time. A later `Prepare` replaces a
-prepared migration not yet begun and is refused while the store has one
-pending; a source refused, or abandoned before its last frame by any
-other request, is dropped, and a `Prepare` frame the writer's queue does
-not take (`Busy` at a swap) is sent again from its first. `Activate`'s
-`op` is 1 to begin it, 0 to activate it (refused, naming why, until its
-builds and program are done), 2 to cancel it; each runs as the admin's
-transaction with the given operation id. A `Begin` that commits and
-whose builder cannot then be made is cancelled at once and answered so,
-rather than left pending with every write `Busy`. Cancel and the pending
-state are the store's record's, not this process's: a server that starts
-on a store with a migration pending resumes it (`Prepared::resume`), and
-if it cannot it logs why, `Stats` says `migration failed`, writes are
-`Busy`, and the admin's cancel ends it. A `Prepare` is refused whose
-schema, plans and catalog with its source do not fit the 32 MiB a
-generation gives them, or whose executor does not fit its 8 MiB, both
-charged to the server's budget (section 10). `Verify`, `Backup` and
-`Export` have the writer checkpoint and hold that checkpoint (section
-17), then the connection's thread streams from the hold while the
-writer goes on; one of them runs at a time: the connection takes the
-generation's audit memory before it queues the request and holds it
-until the stream ends, and another is refused while it does.
+takes admin requests one at a time. A refused source's message names the
+step that refused it, parse, plan or classification (section 15), with
+its kind, line and column, and message: a source past a schema's memory
+names only the step, a catalog refusal says only what failed, and a
+lineage refusal of the whole source (offset 0) has no place. `create`
+and `import --schema` say the same of their source. A later `Prepare`
+replaces a prepared migration not yet begun and is refused while the
+store has one pending; a source refused, or abandoned before its last
+frame by any other request, is dropped, and a `Prepare` frame the
+writer's queue does not take (`Busy` at a swap) is sent again from its
+first. `Activate`'s `op` is 1 to begin it, 0 to activate it (refused,
+naming why, until its builds and program are done), 2 to cancel it; each
+runs as the admin's transaction with the given operation id. A `Begin`
+that commits and whose builder cannot then be made is cancelled at once
+and answered so, rather than left pending with every write `Busy`.
+Cancel and the pending state are the store's record's, not this
+process's: a server that starts on a store with a migration pending
+resumes it (`Prepared::resume`), and if it cannot it logs why, `Stats`
+says `migration failed`, writes are `Busy`, and the admin's cancel ends
+it. A `Prepare` is refused whose schema, plans and catalog with its
+source do not fit the 32 MiB a generation gives them, or whose executor
+does not fit its 8 MiB, both charged to the server's budget (section
+10). `Verify`, `Backup` and `Export` have the writer checkpoint and hold
+that checkpoint (section 17), then the connection's thread streams from
+the hold while the writer goes on; one of them runs at a time: the
+connection takes the generation's audit memory before it queues the
+request and holds it until the stream ends, and another is refused while
+it does.
 `SetBarrier`
 checkpoints with the barrier bit set or cleared, then serves
 accordingly. `Follow` is answered `Denied` (section 17), and `Grow`,
@@ -3283,7 +3289,11 @@ the superblock's `now_ms`, and recorded in the log entry. Lease and
 expiry columns compare against `now()`, so every client sees one
 monotone clock regardless of its own. Deadlines and snapshot ages use
 `Instant`. A wall clock that is behind the floor leaves `now_ms`
-stationary until it catches up, and `Stats` reports the gap.
+stationary until it catches up, and `Stats` reports the gap. `Now`
+answers the store clock as a group would read it then: the wall clock,
+at least the published `now_ms`, so never behind a `now()` a snapshot
+can read or a commit already answered, and `Fatal` when the server
+cannot read it; it is the client's base for a `Txn`'s `expires_ms`.
 
 `Stats` returns, per tree: rows, pages, bytes; per blob store: count,
 bytes, reserved; per slot: role, state, snapshot age, current
@@ -3864,7 +3874,8 @@ its primary key probe and needs no order.
    makes nothing.
 2. The target schema is `--schema`'s source or the export's own, and
    everything that can refuse it is checked before anything is made, in
-   the caller's budget: it must validate, name the export's store and be
+   the caller's budget (a source refused as `create`'s is, section 16):
+   it must validate, name the export's store and be
    of its version or a later one; of its version it must be its source
    byte for byte. It is planned. Each of the export's tables is mapped
    onto it as step 4 says, each `--drop` must name something, and it is

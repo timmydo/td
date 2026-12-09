@@ -28,7 +28,7 @@
 //! own file.
 
 use crate::audit::Hex;
-use crate::catalog::{self, Catalog, LedgerRow, Prepared, ADMIN_ROLE};
+use crate::catalog::{self, Catalog, LedgerRow, Prepared, SourceError, ADMIN_ROLE};
 use crate::exec::{
     self, ColumnFrom, ExecError, Executor, ExportOf, Exported, RowRefusal, Shown, Upload, Why,
     BUSY_TRIGRAM, EXPORT_EXTRA, IMPORT_ROWS, MERGE_SLICE,
@@ -140,6 +140,18 @@ impl fmt::Debug for Name {
     }
 }
 
+/// The target schema prepared as an import's first version, refused as
+/// `create` refuses its source (DESIGN.md §16, §17).
+pub(crate) fn first_version(
+    s: &Schema<'_>,
+    formats: &[u16],
+    since: &[u16],
+    budget: &Budget,
+) -> Result<Prepared, FileError> {
+    Prepared::imported(s, formats, since, budget)
+        .map_err(|e| refused(Refusal::Source(SourceError::Catalog(e))))
+}
+
 /// Why an import refused (DESIGN.md §17). The table, column or row it
 /// names is said in a line first: a name does not fit an error kept
 /// small.
@@ -147,6 +159,8 @@ impl fmt::Debug for Name {
 pub enum Refusal {
     /// The target schema does not take the export.
     Schema(&'static str),
+    /// The target schema's source is refused, where and why.
+    Source(SourceError),
     /// A table the export holds and the target lacks, not dropped.
     NoTable,
     /// A column the export holds and the target's table lacks, not
@@ -197,6 +211,7 @@ impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Refusal::Schema(m) => write!(f, "the target schema: {m}"),
+            Refusal::Source(e) => write!(f, "the target schema: {e}"),
             Refusal::NoTable => f.write_str("a table the target schema lacks, not dropped"),
             Refusal::NoColumn => f.write_str("a column the target schema lacks, not dropped"),
             Refusal::Type => f.write_str("a column of another type in the target schema"),
@@ -1003,7 +1018,8 @@ pub fn admit<'a>(
     let old = export_schema(x, budget)?;
     let own = match target {
         Some(t) => Some(
-            Schema::parse(t, budget).map_err(|_| refused(Refusal::Schema("does not validate")))?,
+            Schema::parse(t, budget)
+                .map_err(|e| refused(Refusal::Source(SourceError::Parse(e))))?,
         ),
         None => None,
     };
@@ -1052,7 +1068,8 @@ pub fn admit<'a>(
                 "a migration program that has not run",
             )));
         }
-        let plans = Plans::new(s, budget).map_err(|_| refused(Refusal::Schema("does not plan")))?;
+        let plans =
+            Plans::new(s, budget).map_err(|e| refused(Refusal::Source(SourceError::Plan(e))))?;
         let mem = |_| FileError::Schema("memory");
         let mut formats = BudgetVec::filled(budget, s.tables().len(), 0u16).map_err(mem)?;
         let mut since = BudgetVec::filled(budget, s.columns().len(), 0u16).map_err(mem)?;
@@ -1084,8 +1101,7 @@ pub fn admit<'a>(
             line(format_args!("--drop {n}: names nothing the export holds"));
             return Err(refused(Refusal::Drop));
         }
-        let first = Prepared::imported(s, &formats, &since, budget)
-            .map_err(|_| refused(Refusal::Schema("not a store's first version")))?;
+        let first = first_version(s, &formats, &since, budget)?;
         (plans, first, same)
     };
     a.plans = Some(plans);

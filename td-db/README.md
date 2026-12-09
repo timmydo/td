@@ -748,11 +748,12 @@ all or none.
 
 ### Checking a schema before you use it
 
-`create --schema` and the online `prepare` say only that a schema does
-not validate or plan, not where (see "Troubleshooting"). To find out
-where, parse and plan it yourself with the same code. This program
-prints the first error with its line and column, or every statement's
-plan:
+`create --schema` and the online `prepare` refuse a schema with its
+first error: the step (validate, plan, or for `prepare` the migration),
+the kind of rule, the line and column, and the message. To check a
+draft without a store, and to see every statement's plan and bounds,
+parse and plan it yourself with the same code. This program prints the
+first error with its line and column, or every statement's plan:
 
 ```rust
 use td_alloc::Budget;
@@ -785,6 +786,13 @@ $ schema-check draft1.tdb
 Error: "draft1.tdb:50:5: a command's statement over 65,535 row visits"
 $ schema-check draft2.tdb
 Error: "draft2.tdb:50:5: over 64 blob changes"
+```
+
+`create` says the same of the first draft, naming the kind of rule:
+
+```text
+$ td-db-server create --store mail.store --size 256M --schema draft1.tdb
+td-db-server: mail.store: schema: does not plan at 50:5 (Bounds): a command's statement over 65,535 row visits
 ```
 
 A transaction may change at most 64 blob references, and each cascaded
@@ -923,9 +931,9 @@ transaction. The `TxnHead` holds:
 - `epoch`: `Ready::store_epoch`. A restore, recovery or import gives a
   store a new epoch, and an old one aborts `EpochChanged`.
 - `expires_ms`: when the operation stops being valid, on the store
-  clock, at most 24 hours ahead; `Client::now()` plus a margin is the
-  usual base ("Waiting for changes" says how the two clocks differ). A
-  resend carries the original's.
+  clock, at most 24 hours ahead; `Client::now()`, which reads the store
+  clock, plus a margin is the usual base. A resend carries the
+  original's.
 - `deadline_ms`: 1 to 10,000 ms, queueing included.
 
 The answer is an `Outcome`, and `outcome.class(resend)` says what to do
@@ -988,14 +996,16 @@ Counters start at a random value each time the server starts, so a
 restart reads as a wake-up. They are hints: poll on your own period as
 well.
 
-`Client::now()` returns the server's wall clock in milliseconds; its
-doc comment calls it "the store clock", but it is not. The store clock
-is what `now()` reads inside a statement: the wall clock read once per
-commit group, recorded in the log and never behind an earlier group's,
-even when the wall clock steps back (§16 "Wake hints, clock,
-observation"). `stats` reports how far the wall clock is behind it as
-`clock_gap_ms`. Compare leases and expiries in statements, against
-`now()` there, not against `Client::now()`.
+`Client::now()` returns the store clock in milliseconds. That is what
+`now()` reads inside a statement: the wall clock read once per commit
+group, recorded in the log and never behind an earlier group's, even
+when the wall clock steps back (§16 "Wake hints, clock, observation").
+`Client::now()` answers it as a group would read it at that moment:
+never behind the `now()` of the last commit a read can see, so never
+behind a commit already answered; `stats` reports how far the
+wall clock is behind it as `clock_gap_ms`. Compare leases and expiries
+in statements, against `now()` there, which is one value for the whole
+transaction.
 
 ### Refusals and what to do
 
@@ -1045,7 +1055,7 @@ store with some mail in it (`RUN` is its run directory):
 
 ```text
 $ td-db-server prepare --run $RUN --schema mail-v2.tdb
-prepared version 2, to begin; changes 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 0
+prepared version 2, to begin; changes: indexes built 1, statements added 1
 $ td-db-server activate --run $RUN
 td-db-server: refused: begin it first
 $ td-db-server begin --run $RUN
@@ -1059,13 +1069,12 @@ activate: commit 8 version 2
 ```
 
 `prepare` validates and plans the new source against the active one
-and prints sixteen counts, in this order: tables added, columns added,
-indexes added with new tables, indexes built, indexes removed, checks
-validated, checks removed, foreign keys validated, foreign keys
-removed, statements added, statements removed, roles added, roles
-removed, channels added, channels removed, and migration commands. Here
-one index is built and one statement added. "to begin" means it has
-builds. While a migration is begun, writes keep the new index up to
+and prints what it changes, each count that is not zero by name (any
+of tables added, columns added, indexes of new tables, indexes built,
+indexes removed, checks validated, checks removed, foreign keys
+validated, foreign keys removed, statements added, statements removed,
+roles added, roles removed, channels added, channels removed and
+migration commands), or `none`. "to begin" means it has builds. While a migration is begun, writes keep the new index up to
 date, and `stats` shows `migration begun`, then `ready` once the builds
 are done.
 
@@ -1076,19 +1085,27 @@ only adds a query, with nothing to build, activated straight after
 
 ```text
 $ td-db-server prepare --run $RUN --schema mail-v3b.tdb
-prepared version 3, to begin; changes 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0 0
+prepared version 3, to begin; changes: indexes built 1
 $ td-db-server begin --run $RUN
 begin: commit 13 version 3
 $ td-db-server cancel --run $RUN
 cancel: commit 15 version 2
 $ td-db-server prepare --run $RUN --schema mail-v3c.tdb
-prepared version 3; changes 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0
+prepared version 3; changes: statements added 1
 $ td-db-server activate --run $RUN
 activate: commit 16 version 3
 ```
 
 A `prepare` replaces a prepared migration not yet begun, and is refused
-while one is begun.
+while one is begun. A refused one says why, as `create` does, or which
+change cannot be made online:
+
+```text
+$ td-db-server prepare --run $RUN --schema mail-v2-nocol.tdb
+td-db-server: refused: the migration is refused at 18:1 (Offline): removing a column is not online
+$ td-db-server prepare --run $RUN --schema mail-v1-again.tdb
+td-db-server: refused: the migration is refused (Lineage): the active version again: declare the next
+```
 
 At activation every connection that said `Hello` with the old digest is
 answered `SchemaChanged` from then on (the server logs
@@ -1573,9 +1590,14 @@ Messages are as the programs print them.
 
 | Message | Meaning |
 | --- | --- |
-| `schema: does not validate` / `schema: does not plan` (from `create`) | The schema has an error; `create` does not say where. Run a schema check ("Checking a schema"). |
-| `refused: the source does not parse within 32 MiB` / `refused: the source does not plan within 32 MiB` (from `prepare`) | The source does not validate, or does not plan. The messages name memory, but any parse, validation or planning error gives them; run a schema check. |
-| `refused: the migration is refused` (from `prepare`) | The new version is not the next number, names another store, or makes a change that cannot be made online. `prepare` does not say which. |
+| `schema: does not validate at L:C (KIND): ...` / `schema: does not plan at L:C (KIND): ...` (from `create`), `the target schema: does not validate at ...` / `does not plan at ...` (from `import --schema`), `refused: the source does not validate at ...` / `does not plan at ...` (from `prepare`) | The schema's first error, at line L, column C, with the kind of rule it broke (§13). |
+| `... does not fit a schema's memory to validate` / `... to plan` | The source is too large for the memory a schema is given (32 MiB on a server): split long statements or drop unused ones. |
+| `refused: the migration is refused at L:C (KIND): ...` / `refused: the migration is refused (Lineage): ...` (from `prepare`) | `Lineage`: not the next version, or another store's (of the whole source, so no place); `Offline`: a change that cannot be made online ("Changing the schema"); `Build`: an index it cannot build; `Program`: a migration command of the last version declared again. |
+| `the catalog does not fit a schema's memory` (from `prepare`, `create` or `import --schema`) | The new version's catalog does not fit the memory a schema is given (32 MiB on a server): shrink the schema. |
+| `its trees pass the 4,093 a store holds` | The schema's tables and indexes need more trees than a store holds: shrink the schema. |
+| `role ids` / `statement ids` / `row formats` / `tree ids past u32` (from `prepare`) | The store has used up a kind of persistent id over its migrations: export it and import it into a new store. |
+| `a store's first version declares no migration command` (from `create`) | A store's first version declares its migration commands only in a later version. |
+| `refused: the catalog: ...` / `a catalog of unknown format N` (from `prepare`) | The server could not read the store's own catalog: a damaged store, or one a newer server wrote. Run `verify`. |
 | `refused: begin it first` / `refused: its builds are not done` | The prepared migration has builds: run `begin`, then wait for `migration ready` in `stats`. |
 | `another process holds the store` | A server (or another command) has the store open. Stop it and wait for it to exit. |
 | `another process holds the archive` | `prune-archive` while the server runs. Stop it first. |

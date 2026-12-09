@@ -1208,3 +1208,56 @@ fn a_snapshot_expired_mid_blob_read_ends_with_its_busy() {
         assert_eq!(found, 1);
     });
 }
+
+/// `Now` answers the store clock, not the wall clock: on a store whose
+/// clock stands a day ahead of the wall's, as an import's floor can,
+/// it answers at least that, and a transaction whose expiry it based
+/// commits instead of aborting `Expired` (DESIGN.md §16).
+#[test]
+fn now_answers_the_store_clock_ahead_of_the_wall() {
+    use std::os::unix::fs::OpenOptionsExt;
+    use td_db::io::Clock;
+    let _serial = super::hooks();
+    let dir = td_fs::TempDir::new_in(&short_root().unwrap(), "tdnw").unwrap();
+    let store = dir.path().join("store");
+    let run = dir.path().join("run");
+    std::fs::create_dir(&run).unwrap();
+    let clock = td_db::io::SystemClock::new();
+    let ahead = clock.wall_ms() + 86_400_000;
+    {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&store)
+            .unwrap();
+        file::prepare_new(&f).unwrap();
+        let disk = td_db::io::FileStorage::new(f).unwrap();
+        let budget = Budget::new(file::SCHEMA_BUDGET).unwrap();
+        let cache = td_db::cache::Cache::new(&budget, &disk, td_db::cache::MIN_FRAMES).unwrap();
+        let db = td_db::db::Db::new(cache, clock, &Default::default()).unwrap();
+        let opts = td_db::store::CreateOptions {
+            size: 64 << 20,
+            log_bytes: file::default_log(64 << 20),
+            store_id: [1; 16],
+            store_epoch: [2; 16],
+            now_ms: ahead,
+        };
+        let mut e = td_db::engine::Engine::create(&db, &opts).unwrap();
+        file::bootstrap(&mut e, V1.as_bytes(), &budget).unwrap();
+        e.checkpoint().unwrap();
+    }
+    served(&store, &run, || {
+        let b = Budget::new(16 << 20).unwrap();
+        let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+        let stream = UnixStream::connect(run.join("app/socket")).unwrap();
+        let mut c = Client::new(Sock(stream), &s, &b).unwrap();
+        let now = c.now().unwrap();
+        assert!(now >= u64::try_from(ahead).unwrap(), "{now} < {ahead}");
+        assert!(put(&run, 1));
+        // A served commit with the wall behind keeps the floor.
+        let after = c.now().unwrap();
+        assert!(after >= now, "{after} < {now}");
+    });
+}

@@ -146,6 +146,26 @@ pub const CANCEL: u8 = 2;
 /// `Checkpoint`'s body asking the server to stop once it is durable.
 pub const STOP: u8 = 1;
 
+/// What each of [`changes_words`] counts, in its order.
+pub const CHANGE_NAMES: &[&str] = &[
+    "tables added",
+    "columns added",
+    "indexes of new tables",
+    "indexes built",
+    "indexes removed",
+    "checks validated",
+    "checks removed",
+    "foreign keys validated",
+    "foreign keys removed",
+    "statements added",
+    "statements removed",
+    "roles added",
+    "roles removed",
+    "channels added",
+    "channels removed",
+    "migration commands",
+];
+
 /// The changes a prepared migration makes, in their declared order.
 pub fn changes_words(c: &Changes) -> [u32; 16] {
     [
@@ -182,6 +202,36 @@ pub fn refused(out: &mut [u8], message: &str) -> usize {
         d.copy_from_slice(s);
     }
     2 + n
+}
+
+/// `args` formatted into `buf` as a refusal's message: cut at a
+/// character boundary to the 255 bytes a message holds, and nothing
+/// after the cut.
+pub fn message<'b>(buf: &'b mut [u8], args: std::fmt::Arguments<'_>) -> &'b str {
+    struct Cut<'b>(&'b mut [u8], usize, bool);
+    impl std::fmt::Write for Cut<'_> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            if self.2 {
+                return Ok(());
+            }
+            let room = self.0.len().min(255).saturating_sub(self.1);
+            let mut n = s.len().min(room);
+            while !s.is_char_boundary(n) {
+                n -= 1;
+            }
+            self.2 = n < s.len();
+            let end = self.1 + n;
+            if let (Some(d), Some(b)) = (self.0.get_mut(self.1..end), s.as_bytes().get(..n)) {
+                d.copy_from_slice(b);
+                self.1 = end;
+            }
+            Ok(())
+        }
+    }
+    let mut w = Cut(buf, 0, false);
+    let _ = std::fmt::Write::write_fmt(&mut w, args);
+    let n = w.1;
+    std::str::from_utf8(buf.get(..n).unwrap_or_default()).unwrap_or_default()
 }
 
 /// A writer of an ok `Status` body.
@@ -296,5 +346,19 @@ mod tests {
         // Nothing written back: the send's error.
         let r = call(&mut Closed(&[]), Admin::Stats, &[], &mut buf, &mut |_| {});
         assert!(matches!(r, Err(CallError::Io(_))), "{r:?}");
+    }
+
+    #[test]
+    fn a_message_cut_mid_character_takes_nothing_after_it() {
+        let mut buf = [0u8; 512];
+        let (e, y) = (std::hint::black_box("é"), std::hint::black_box("y"));
+        let pad = "x".repeat(254);
+        // "é" is two bytes at 254 and 255: past the 255 a message holds.
+        let m = message(&mut buf, format_args!("{pad}{e}{y}"));
+        assert_eq!(m, pad);
+        let fits = "x".repeat(253);
+        let m = message(&mut buf, format_args!("{fits}{e}{y}"));
+        assert_eq!(m.len(), 255);
+        assert!(m.ends_with('é'));
     }
 }

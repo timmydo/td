@@ -764,7 +764,7 @@ fn admin(admission: &td_alloc::Alloc, cmd: &str, f: &Flags) -> ExitCode {
     match r {
         Ok(Reply::Status(n)) => match adm::status(buf.get(..n).unwrap_or_default()) {
             Ok(fields) => {
-                let mut line = [0u8; 512];
+                let mut line = [0u8; LINE];
                 let k = describe(cmd, fields, &mut line);
                 out(line.get(..k).unwrap_or_default());
                 match adm::u64_at(fields, 0) {
@@ -906,6 +906,9 @@ fn prepare(
     Err(adm::CallError::Wire)
 }
 
+/// The longest line `describe` writes, every change count at its most.
+const LINE: usize = 1024;
+
 /// A line saying what an ok status reports.
 fn describe(cmd: &str, fields: &[u8], out: &mut [u8]) -> usize {
     use std::fmt::Write as _;
@@ -950,12 +953,21 @@ fn describe(cmd: &str, fields: &[u8], out: &mut [u8]) -> usize {
             let begun = fields.first().copied().unwrap_or(0);
             let _ = write!(
                 w,
-                "prepared version {}{}; changes",
+                "prepared version {}{}; changes:",
                 adm::u64_at(fields, 1).unwrap_or(0),
                 if begun == 1 { ", to begin" } else { "" }
             );
-            for i in 0..16 {
-                let _ = write!(w, " {}", adm::u32_at(fields, 9 + 4 * i).unwrap_or(0));
+            // The counts that are not zero, each by what it counts.
+            let mut sep = " ";
+            for (i, name) in adm::CHANGE_NAMES.iter().enumerate() {
+                let n = adm::u32_at(fields, 9 + 4 * i).unwrap_or(0);
+                if n > 0 {
+                    let _ = write!(w, "{sep}{name} {n}");
+                    sep = ", ";
+                }
+            }
+            if sep == " " {
+                let _ = write!(w, " none");
             }
             writeln!(w)
         }
@@ -973,6 +985,26 @@ fn describe(cmd: &str, fields: &[u8], out: &mut [u8]) -> usize {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::{admitted, COMMANDS, FLAG_BITS, USAGE};
+
+    #[test]
+    fn prepare_says_none_or_each_count_in_full() {
+        use super::{adm, describe, LINE};
+        let mut line = [0u8; LINE];
+        let mut fields = [0u8; 9 + 4 * 16];
+        fields[1] = 2;
+        let k = describe("prepare", &fields, &mut line);
+        assert_eq!(&line[..k], b"prepared version 2; changes: none\n");
+        // The worst case: begun, the largest version, every count at its
+        // most, whole and ended.
+        fields.fill(0xff);
+        fields[0] = 1;
+        let k = describe("prepare", &fields, &mut line);
+        let s = std::str::from_utf8(&line[..k]).unwrap();
+        assert!(s.ends_with("migration commands 4294967295\n"), "{s}");
+        for name in adm::CHANGE_NAMES {
+            assert!(s.contains(&format!("{name} 4294967295")), "{s}");
+        }
+    }
 
     #[test]
     fn admin_reserves_the_frame_before_opening_the_socket() {

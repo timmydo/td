@@ -142,6 +142,65 @@ impl From<Error> for CatalogError {
     }
 }
 
+impl core::fmt::Display for CatalogError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            CatalogError::Absent => f.write_str("the store holds no catalog"),
+            CatalogError::NoLedger => f.write_str("the store holds no schema ledger"),
+            CatalogError::Trees => f.write_str("its trees pass the 4,093 a store holds"),
+            CatalogError::Format(n) => write!(f, "a catalog of unknown format {n}"),
+            CatalogError::Corrupt(m) => write!(f, "the catalog: {m}"),
+            CatalogError::Mismatch(m) | CatalogError::Ids(m) => f.write_str(m),
+            // A lineage refusal at offset 0 is of the whole source.
+            CatalogError::Refused(r) if r.kind == migrate::Refusal::Lineage && r.offset == 0 => {
+                write!(f, "the migration is refused ({:?}): {}", r.kind, r.message)
+            }
+            CatalogError::Refused(r) => write!(
+                f,
+                "the migration is refused at {}:{} ({:?}): {}",
+                r.line, r.column, r.kind, r.message
+            ),
+            CatalogError::Alloc => f.write_str("the catalog does not fit a schema's memory"),
+            CatalogError::Store(e) => write!(f, "store: {e}"),
+        }
+    }
+}
+
+/// Why a schema source was refused, by the step that refused it, each
+/// with its kind, place and message (DESIGN.md §15, §16).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceError {
+    Parse(td_db_client::schema::Error),
+    Plan(td_db_plan::Error),
+    Catalog(CatalogError),
+}
+
+impl core::fmt::Display for SourceError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use td_db_client::schema::ErrorKind as P;
+        use td_db_plan::ErrorKind as Q;
+        match self {
+            SourceError::Parse(e) if e.kind == P::Alloc => {
+                f.write_str("does not fit a schema's memory to validate")
+            }
+            SourceError::Parse(e) => write!(
+                f,
+                "does not validate at {}:{} ({:?}): {}",
+                e.line, e.column, e.kind, e.message
+            ),
+            SourceError::Plan(e) if e.kind == Q::Alloc => {
+                f.write_str("does not fit a schema's memory to plan")
+            }
+            SourceError::Plan(e) => write!(
+                f,
+                "does not plan at {}:{} ({:?}): {}",
+                e.line, e.column, e.kind, e.message
+            ),
+            SourceError::Catalog(e) => write!(f, "{e}"),
+        }
+    }
+}
+
 const ALLOC: CatalogError = CatalogError::Alloc;
 
 fn filled<T: Copy>(b: &Budget, n: usize, v: T) -> Result<BudgetVec<T>, CatalogError> {

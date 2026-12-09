@@ -477,8 +477,13 @@ fn refused_differences_name_themselves_and_change_nothing() {
             );
             let s2 = schema(&src);
             match Prepared::next(&c1, &s1, &s2, &budget()) {
-                Err(CatalogError::Refused(r)) => {
-                    assert_eq!((r.kind, r.message), (*kind, *message), "{table}")
+                Err(e @ CatalogError::Refused(r)) => {
+                    assert_eq!((r.kind, r.message), (*kind, *message), "{table}");
+                    let said = format!(
+                        "the migration is refused at {}:{} ({kind:?}): {message}",
+                        r.line, r.column
+                    );
+                    assert_eq!(e.to_string(), said);
                 }
                 Err(x) => panic!("{table}: {x:?}"),
                 Ok(_) => panic!("{table}: accepted"),
@@ -487,13 +492,43 @@ fn refused_differences_name_themselves_and_change_nothing() {
         // Not the next version.
         let v3 = IDS_V1.replace("version 1", "version 3");
         let s3 = schema(&v3);
-        let Err(CatalogError::Refused(r)) = Prepared::next(&c1, &s1, &s3, &budget()) else {
+        let Err(err @ CatalogError::Refused(r)) = Prepared::next(&c1, &s1, &s3, &budget()) else {
             panic!()
         };
         assert_eq!(r.kind, Refusal::Lineage);
+        // Of the whole source: no place.
+        assert_eq!(
+            err.to_string(),
+            "the migration is refused (Lineage): a version past the next: declare the next"
+        );
         same(&stored(e, &s1), &c1);
         assert_eq!(ledger(e, 2), None);
     });
+}
+
+/// A source past a schema's memory names the step that ran out, with
+/// no place to name (DESIGN.md §16).
+#[test]
+fn a_source_past_a_schemas_memory_names_its_step() {
+    use crate::catalog::SourceError;
+    // Every reservation refused.
+    let none = td_alloc::Budget::with_reservation_limit(1 << 20, 0).unwrap();
+    let e = Schema::parse(IDS_V1.as_bytes(), &none).map(|_| ());
+    assert_eq!(
+        SourceError::Parse(e.unwrap_err()).to_string(),
+        "does not fit a schema's memory to validate"
+    );
+    let s1 = schema(IDS_V1);
+    let e = Plans::new(&s1, &none).map(|_| ());
+    assert_eq!(
+        SourceError::Plan(e.unwrap_err()).to_string(),
+        "does not fit a schema's memory to plan"
+    );
+    let e = Prepared::first(&s1, &none).map(|_| ());
+    assert_eq!(
+        SourceError::Catalog(e.unwrap_err()).to_string(),
+        "the catalog does not fit a schema's memory"
+    );
 }
 
 /// An activation made from a catalog that is no longer the store's

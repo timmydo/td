@@ -907,6 +907,119 @@ fn a_store_without_a_schema_takes_its_first_online() {
     assert!(f.stop(child).success());
 }
 
+/// `V1` as version 2 with a query no bound holds.
+fn unbounded() -> String {
+    V1.replace("version 1", "version 2") + "query every() for app { select id from t }\n"
+}
+
+/// `prepare --run` of `src`, written beside the fixture's store.
+fn prepare_cli(f: &Fixture, src: &str) -> std::process::Output {
+    let p = f._dir.path().join("next.tdb");
+    std::fs::write(&p, src).unwrap();
+    cli(&[
+        os("prepare"),
+        os("--run"),
+        f.run.as_os_str(),
+        os("--schema"),
+        p.as_os_str(),
+    ])
+}
+
+/// `create --schema` says why a source is refused: its step, the kind
+/// of rule, its line and column, and the message.
+#[test]
+fn create_names_where_and_why_a_schema_is_refused() {
+    let dir = TempDir::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")), "s").unwrap();
+    let create = |name: &str, src: &str| {
+        let p = dir.path().join(name);
+        std::fs::write(&p, src).unwrap();
+        let o = Command::new(bin())
+            .args(["create", "--size", "8M", "--store"])
+            .arg(dir.path().join(format!("{name}.store")))
+            .arg("--schema")
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(1));
+        String::from_utf8_lossy(&o.stderr).into_owned()
+    };
+    let err = create("bad", "store x version 1; table");
+    assert!(
+        err.contains("schema: does not validate at 1:25 (Syntax): expected a table name"),
+        "{err}"
+    );
+    let err = create("unbounded", &unbounded());
+    assert!(
+        err.contains(
+            "schema: does not plan at 11:40 (Unbounded): a lookup that is not a full \
+             unique key needs `limit N`"
+        ),
+        "{err}"
+    );
+    // One the catalog refuses says why, with no place to name.
+    let program =
+        format!("{V1}command fill() for migration {{ update t set v = 1 where id = 1; }}\n");
+    let err = create("program", &program);
+    assert!(
+        err.contains("schema: a store's first version declares no migration command"),
+        "{err}"
+    );
+}
+
+/// `prepare` says why a source is refused as `create` does, and which
+/// difference a classification refuses (DESIGN.md §15, §16).
+#[test]
+fn prepare_names_where_and_why_a_migration_is_refused() {
+    let f = Fixture::new(Some(V1), &config(""));
+    let child = f.start();
+    let refused = |src: &str, said: &str| {
+        let o = prepare_cli(&f, src);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(1), "{err}");
+        assert!(err.contains(said), "{said}: {err}");
+    };
+    refused(
+        "store p version 2; table",
+        "refused: the source does not validate at 1:25 (Syntax): expected a table name",
+    );
+    refused(
+        &unbounded(),
+        "refused: the source does not plan at 11:40 (Unbounded): a lookup that is not a \
+         full unique key needs `limit N`",
+    );
+    let dropped: String = V1
+        .replace("version 1", "version 2")
+        .replace(" b blob?,", "")
+        .lines()
+        .filter(|l| !l.contains("putb") && !l.contains("blobs"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    refused(
+        &dropped,
+        "refused: the migration is refused at 5:1 (Offline): removing a column is not online",
+    );
+    refused(
+        &format!("{V1}-- again\n"),
+        "refused: the migration is refused (Lineage): the active version again: \
+         declare the next",
+    );
+    assert!(f.stop(child).success());
+}
+
+/// `prepare` names each count of what a migration changes.
+#[test]
+fn prepare_names_its_changes() {
+    let f = Fixture::new(Some(V1), &config(""));
+    let child = f.start();
+    let o = prepare_cli(&f, &v2());
+    assert!(o.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        "prepared version 2, to begin; changes: indexes built 1, statements added 1\n"
+    );
+    assert!(f.stop(child).success());
+}
+
 #[test]
 fn the_command_line_refuses_what_it_cannot_do() {
     let dir = TempDir::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")), "c").unwrap();

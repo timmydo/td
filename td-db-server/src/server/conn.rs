@@ -19,7 +19,6 @@ use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use td_db::error::Error;
-use td_db::io::Clock;
 use td_db_client::schema::SOURCE_MAX;
 use td_db_client::wire::{
     encode_woken, AbortReason, Admin, Answer, Head, Kind, Limits, Ready, Request, Rows, Shape,
@@ -626,10 +625,10 @@ fn request<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, frame: &[u8], st: &mut St
             }
             admin_request(hub, gen, st, a, body)
         }
-        Request::Now => {
-            let now = u64::try_from(hub.db.clock().wall_ms()).unwrap_or(0);
-            send(st, &Answer::Time(now))
-        }
+        Request::Now => match hub.db.store_now_ms() {
+            Ok(now) => send(st, &Answer::Time(u64::try_from(now).unwrap_or(0))),
+            Err(e) => send(st, &answer::store_error(&e)),
+        },
         Request::Wait {
             channels,
             timeout_ms,
