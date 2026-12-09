@@ -750,6 +750,10 @@ pub fn recipe() -> Recipe {
     //    /dev/fb0 only as its fallback on a machine without one. The VT/fbcon
     //    console shows until the compositor takes the card and again after it
     //    exits (drm_lastclose); ttyS0 remains /dev/console.
+    //    DMA_SHARED_BUFFER and SYNC_FILE are selected by the pinned DRM and
+    //    guarded, not written: client GPU buffers reach the compositor as
+    //    dmabufs whose fences it exports as sync files
+    //    (applications/hardware-rendering.md, "Kernel").
     //
     //    FIRMWARE FRAMEBUFFER (td-install/ENCRYPTION.md "Keyboard console"):
     //    SYSFB_SIMPLEFB offers a UEFI GOP framebuffer as a simple-framebuffer
@@ -1624,6 +1628,8 @@ mod tests {
         ("CONFIG_MITIGATION_ITS=y", "its upstream default did not survive resolution, or this kernel renamed it"),
         ("CONFIG_MITIGATION_TSA=y", "its upstream default did not survive resolution, or this kernel renamed it"),
         ("CONFIG_MITIGATION_VMSCAPE=y", "its upstream default did not survive resolution, or this kernel renamed it"),
+        ("CONFIG_DMA_SHARED_BUFFER=y", "DMA_SHARED_BUFFER off — no dmabuf, so no client GPU buffer can reach the compositor (applications/hardware-rendering.md)"),
+        ("CONFIG_SYNC_FILE=y", "SYNC_FILE off — no sync file can be exported from a client dmabuf, so the compositor would have to wait on client fences (applications/hardware-rendering.md)"),
     ];
 
     /// What the resolved lock must not turn on, and why.

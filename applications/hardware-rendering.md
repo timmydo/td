@@ -902,9 +902,10 @@ application's grant waits for a bound. On the compositor side,
 `DRM`, `DRM_AMDGPU` and `DRM_AMD_DC` are built in, and both machines'
 firmware is pinned.
 
-- **Already on, not yet pinned.** `DMA_SHARED_BUFFER` and `SYNC_FILE`
-  are on only because DRM and amdgpu select them. The landing that first
-  relies on them pins them.
+- **Guarded.** `DMA_SHARED_BUFFER` and `SYNC_FILE` are selected by the
+  pinned `DRM`. They are guarded in the resolved lock (`HELD`) with a
+  named reason, so applying a lock diff that drops one fails with why
+  it matters.
 - **New: `UDMABUF`.** It lets a QEMU test client make linear dmabufs from
   memfd without a GPU. It adds `/dev/udmabuf` to the shipped kernel.
 - **New: `DRM_VGEM`.** It is the hostile-fence source.
@@ -950,8 +951,8 @@ QEMU runs without VirGL, so no GPU-rendering claim rests on QEMU.
 
 Each increment is independently landable and green:
 
-1. Pin the kernel symbols. Migrate to atomic KMS and enumerate planes,
-   proven on every driven machine.
+1. Guard the kernel symbols. Enumerate planes and their properties.
+   Migrate to atomic KMS, proven on every driven machine.
 2. Add the `Dmabuf` variant, the fence-waiter thread, pending commits,
    the leases and the `device_bytes` ceilings, with nothing advertised.
 3. Add the copy helper, `wl_surface.set_opaque_region` and
