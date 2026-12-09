@@ -2203,9 +2203,8 @@ Btrfs formatting, installation inside the guest and installed deployments.
 PID 1 runs td-install format, which publishes the deployment through
 a loop over its own claim, on an exclusively created target. Pinned OVMF boots both optical and read-only raw
 media on td-vmm, installs to 512-byte and 4Kn virtio and NVMe disks and
-512-byte AHCI disks and cold-boots the results; td-vmm also boots the
-AHCI and NVMe cases from USB storage. QEMU runs those cases from SATA
-optical and USB media. Both runners use the same ISO format. After installation, the host detaches media and cold-boots only
+512-byte AHCI disks and cold-boots the results. Like QEMU, td-vmm boots
+the AHCI and NVMe cases from a SATA optical drive and from USB storage. Both runners use the same ISO format. After installation, the host detaches media and cold-boots only
 the destination, requiring verified selector kexec, a read from the
 installed EROFS payload, persistent Btrfs state across two boots, and
 successful deployment acknowledgement. Before layout, the live fixture
@@ -2258,8 +2257,8 @@ detached verified boots on 4Kn media; it is not a physical-device or
 512e performance claim. Refusal and interruption cases remain at 512
 bytes. Four positive boots per media attachment exercise AHCI targets at
 512-byte geometry, including duplicate identity refusal and reordered
-detached boots on that same bus: eight on QEMU through optical and USB
-media and twelve on td-vmm, which adds raw virtio media. The small matrix
+detached boots on that same bus: eight on QEMU through SATA optical and
+USB media and twelve on td-vmm, which adds raw virtio media. The small matrix
 runs the same four boots for NVMe at 512-byte and 4Kn geometry: sixteen
 on QEMU and twenty-four on td-vmm. Each NVMe controller has one namespace; the
 second detached boot must move from nvme0n1p2 to nvme1n1p2. The kernel

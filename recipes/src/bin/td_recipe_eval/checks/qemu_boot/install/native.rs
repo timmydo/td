@@ -3,6 +3,18 @@ use super::super::native_console::{boot_to_marker, error, AfterMarker};
 use super::*;
 use td_engine::allocation::Alloc;
 
+/// The td-vmm arguments, before the image path, that attach an installer
+/// source medium.
+fn source_args(attachment: FirmwareAttachment) -> Option<&'static [&'static str]> {
+    match attachment {
+        FirmwareAttachment::Optical => Some(&["--cdrom-ro"]),
+        FirmwareAttachment::SataOptical => Some(&["--cdrom-bus", "ahci", "--cdrom-ro"]),
+        FirmwareAttachment::Usb => Some(&["--usb-ro"]),
+        FirmwareAttachment::NativeRawSource => Some(&["--install-source-ro"]),
+        _ => None,
+    }
+}
+
 pub(super) fn boot(
     admission: &Alloc,
     vmm: &Path,
@@ -30,6 +42,7 @@ pub(super) fn boot(
     let (sector_size, bus) = match (attachment, installation_target) {
         (
             FirmwareAttachment::Optical
+            | FirmwareAttachment::SataOptical
             | FirmwareAttachment::NativeRawSource
             | FirmwareAttachment::Usb,
             Some(target),
@@ -41,14 +54,11 @@ pub(super) fn boot(
                     "expected read-only source media",
                 ));
             }
-            let medium = match attachment {
-                FirmwareAttachment::Optical => "--cdrom-ro",
-                FirmwareAttachment::Usb => "--usb-ro",
-                FirmwareAttachment::NativeRawSource => "--install-source-ro",
-                _ => return Err(error(admission, "native-install", "unsupported medium")),
+            let Some(medium) = source_args(attachment) else {
+                return Err(error(admission, "native-install", "unsupported medium"));
             };
             command
-                .arg(medium)
+                .args(medium)
                 .arg(disk.path)
                 .arg(if target.read_only {
                     "--install-target-ro"
@@ -149,4 +159,25 @@ pub(super) fn boot_writable_source(
         timeout,
         AfterMarker::RequirePowerCut,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_source_medium_has_its_td_vmm_attachment() {
+        let args = |attachment| source_args(attachment).map(<[&str]>::to_vec);
+        assert_eq!(args(FirmwareAttachment::Optical), Some(vec!["--cdrom-ro"]));
+        assert_eq!(
+            args(FirmwareAttachment::SataOptical),
+            Some(vec!["--cdrom-bus", "ahci", "--cdrom-ro"])
+        );
+        assert_eq!(args(FirmwareAttachment::Usb), Some(vec!["--usb-ro"]));
+        assert_eq!(
+            args(FirmwareAttachment::NativeRawSource),
+            Some(vec!["--install-source-ro"])
+        );
+        assert_eq!(args(FirmwareAttachment::InstalledFixture), None);
+    }
 }

@@ -378,6 +378,31 @@ pub(crate) fn run_native(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
     run_fixture(runner, FixtureMachine::Native(vmm))
 }
 
+type Medium = (&'static str, FirmwareAttachment, &'static str);
+
+/// The installer media for a target bus: case name, attachment and the
+/// source device the guest sees. Both runners boot AHCI and NVMe targets
+/// from a SATA CD-ROM and USB storage; td-vmm adds a raw virtio source,
+/// and boots its virtio targets from the virtio-scsi CD-ROM.
+fn installer_media(native: bool, bus: DiskBus) -> [Option<Medium>; 3] {
+    let usb = match bus {
+        DiskBus::Virtio => None,
+        DiskBus::Ahci => Some(("usb", FirmwareAttachment::Usb, "/dev/sdb")),
+        DiskBus::Nvme => Some(("usb", FirmwareAttachment::Usb, "/dev/sda")),
+    };
+    if !native && usb.is_none() {
+        return [None, None, None];
+    }
+    // QEMU's optical drive is q35's SATA CD-ROM.
+    let optical = if native && usb.is_some() {
+        ("sata", FirmwareAttachment::SataOptical, "/dev/sr0")
+    } else {
+        ("optical", FirmwareAttachment::Optical, "/dev/sr0")
+    };
+    let raw = native.then_some(("raw", FirmwareAttachment::NativeRawSource, "/dev/vda"));
+    [Some(optical), raw, usb]
+}
+
 fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Result<(), String> {
     use super::release_delivery::fixture_temp::TempDir;
     let scratch = TempDir::new_in(runner.scratch_dir(), "install").map_err(|e| {
@@ -457,19 +482,8 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
         (DiskBus::Nvme, SectorSize::Bytes512),
         (DiskBus::Nvme, SectorSize::Bytes4096),
     ] {
-        // USB media attach beside AHCI and NVMe targets; QEMU keeps its
-        // SATA-optical cases for those buses.
-        let usb = match bus {
-            DiskBus::Virtio => None,
-            DiskBus::Ahci => Some(("usb", FirmwareAttachment::Usb, "/dev/sdb")),
-            DiskBus::Nvme => Some(("usb", FirmwareAttachment::Usb, "/dev/sda")),
-        };
-        if !native && usb.is_none() {
-            continue;
-        }
-        let raw = native.then_some(("raw", FirmwareAttachment::NativeRawSource, "/dev/vda"));
-        let optical = Some(("optical", FirmwareAttachment::Optical, "/dev/sr0"));
-        for (name, attachment, source_device) in [optical, raw, usb].into_iter().flatten() {
+        for (name, attachment, source_device) in installer_media(native, bus).into_iter().flatten()
+        {
             let name = format!("{name}-{}-{}", bus.label(), sector_size.bytes());
             let mut target = TargetDisk::create(scratch.path(), &format!("{name}.img"))?;
             target.sector_size = sector_size;
@@ -4605,6 +4619,56 @@ mod tests {
         require_installation(&result, "uuid", "/dev/sdb", &target).unwrap();
         result.console = result.console.replace("/dev/sda2", "/dev/vda2");
         assert!(require_installation(&result, "uuid", "/dev/sdb", &target).is_err());
+    }
+
+    #[test]
+    fn each_runner_boots_each_target_bus_from_its_media() {
+        let names = |native, bus| -> Vec<(&str, &str)> {
+            installer_media(native, bus)
+                .into_iter()
+                .flatten()
+                .map(|(name, attachment, device)| {
+                    let expected = match name {
+                        "sata" => matches!(attachment, FirmwareAttachment::SataOptical),
+                        "optical" => matches!(attachment, FirmwareAttachment::Optical),
+                        "raw" => matches!(attachment, FirmwareAttachment::NativeRawSource),
+                        "usb" => matches!(attachment, FirmwareAttachment::Usb),
+                        _ => false,
+                    };
+                    assert!(expected, "{name}");
+                    (name, device)
+                })
+                .collect()
+        };
+        assert!(names(false, DiskBus::Virtio).is_empty());
+        assert_eq!(
+            names(false, DiskBus::Ahci),
+            [("optical", "/dev/sr0"), ("usb", "/dev/sdb")]
+        );
+        assert_eq!(
+            names(false, DiskBus::Nvme),
+            [("optical", "/dev/sr0"), ("usb", "/dev/sda")]
+        );
+        assert_eq!(
+            names(true, DiskBus::Virtio),
+            [("optical", "/dev/sr0"), ("raw", "/dev/vda")]
+        );
+        assert_eq!(
+            names(true, DiskBus::Ahci),
+            [
+                ("sata", "/dev/sr0"),
+                ("raw", "/dev/vda"),
+                ("usb", "/dev/sdb")
+            ]
+        );
+        assert_eq!(
+            names(true, DiskBus::Nvme),
+            [
+                ("sata", "/dev/sr0"),
+                ("raw", "/dev/vda"),
+                ("usb", "/dev/sda")
+            ]
+        );
     }
 
     #[test]

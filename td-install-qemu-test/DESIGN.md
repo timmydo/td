@@ -21,8 +21,9 @@ authorization mechanism. Firmware variables are private copies, networking is di
 and the host boot runner owns deadlines and guest teardown. Pinned OVMF
 boots the same hybrid image as optical media or a read-only virtio disk
 and installs to 512-byte and 4Kn virtio and NVMe destinations and
-512-byte AHCI destinations. The AHCI and NVMe cases also boot the image
-as read-only USB storage.
+512-byte AHCI destinations. For the AHCI and NVMe cases the optical
+medium is a SATA packet drive on its own AHCI adapter, as under QEMU, and
+they also boot the image as read-only USB storage.
 A second fresh optical 512-byte installation brings the native total to
 fourteen distinct volume UUIDs. At each geometry on each bus, the host
 boots the installed disk with a duplicate volume identity, alone and after
@@ -334,7 +335,7 @@ AHCI target on its own AHCI controller: ide-hd on ich9-ahci under QEMU, or
 td-vmm's AHCI adapter. It retains that bus through detached boots and
 gives the reordered decoy its own preceding AHCI controller. Live USB
 media is expected at /dev/sdb beside the AHCI target at /dev/sda on both
-runners; td-vmm's optical and raw virtio media stay sr0 and vda. Linux allocates SCSI disk names asynchronously;
+runners; td-vmm's SATA optical and raw virtio media stay sr0 and vda. Linux allocates SCSI disk names asynchronously;
 the oracle deliberately requires the planned order to prove changed-path
 discovery. A timing-dependent order mismatch fails this fixture and does
 not by itself demonstrate a UUID discovery defect. AHCI targets are
@@ -484,8 +485,8 @@ retain their independent evidence. The report supplies no device identity,
 destination eligibility, immutable plan or destructive consent.
 
 NVMe adds the positive four-boot sequence at both 512-byte and 4096-byte
-geometry through each media attachment. QEMU attaches optical and USB
-media, sixteen small-oracle boots; td-vmm attaches optical, USB and
+geometry through each media attachment. QEMU attaches SATA optical and USB
+media, sixteen small-oracle boots; td-vmm attaches SATA optical, USB and
 read-only raw virtio media, the last of which stays vda, twenty-four
 boots. Every disk gets its own NVMe controller and one namespace; logical and physical geometry follow
 that namespace into detached boots.

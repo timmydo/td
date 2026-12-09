@@ -5344,6 +5344,8 @@ enum FirmwareAttachment {
     /// A private decoy precedes the installed disk on the same bus.
     InstalledFixtureReordered,
     Optical,
+    /// td-vmm's SATA packet drive on its own AHCI adapter holds the medium.
+    SataOptical,
     Usb,
     NativeRawSource,
 }
@@ -5465,11 +5467,11 @@ fn boot_source(
     if matches!(
         source,
         BootSource::Firmware {
-            attachment: FirmwareAttachment::NativeRawSource,
+            attachment: FirmwareAttachment::NativeRawSource | FirmwareAttachment::SataOptical,
             ..
         }
     ) {
-        return Err("raw installer firmware boots require td-vmm".into());
+        return Err("raw and SATA packet installer media require td-vmm".into());
     }
     validate_boot_plan_tokens(plan.extra_append)?;
     let setup_input = plan
