@@ -1157,16 +1157,18 @@ the browser and a closed one failing the request.
 The handlers are a fixed set both the portal and the compositor
 compile in, each with the intake the portal calls: `firefox`, for any
 file, and `pdf`, td-pdf-view's application, for PDFs. A caller is the
-application the broker authenticates (`td.AppId`), or its uid when it
-has none, never a bus connection, of which one application may hold
-16; every per-caller bound below is keyed on it.
+application the broker authenticates (`td.AppId`), or, with none, the
+session's one uid, so every caller without one is one caller; never a
+bus connection, of which one application may hold 16; every
+per-caller bound below is keyed on it.
 
 1. **The request.** An application calls `OpenFile` with a descriptor,
    as td-open does. Before anything is shown, the portal requires a
    readable regular file of at most 64 MiB, captures its name once
    from the descriptor, and reads its head with a positioned read: a
    PDF by td-ui's `viewer::is_pdf` rule (`OpenFile` declares no type,
-   so its name ending `.pdf` and its signature) has both handlers;
+   so its name ending `.pdf` and its signature) has both handlers,
+   each while its handoff view is there to copy into;
    anything else has `firefox` alone, as every file has today. A
    caller's `td.handler` narrows the set to the handler it names
    (`firefox` or `pdf`). Naming `pdf` stands for the declared type a
@@ -1298,16 +1300,17 @@ What each part amends, in its own landing:
   chooser, captured name, head check and chooser wait; `td.handler`'s
   `pdf`; `applications/portals.md` (the `OpenURI` row, the service
   bounds and who draws the dialog) and `unsafe/td-portal.md` if the
-  connection carries a descriptor.
+  connection carries a descriptor. Built; the chooser connection
+  carries none.
 - **The caller.** td-open waits 200 seconds for an answer, step 6's
-  sum with a margin (built, for Firefox); its usage and `--with` gain
-  `pdf`, and td-mail names `pdf` for an attachment it knows is one
+  sum with a margin, and its usage and `--with` gain `pdf` (both
+  built); td-mail names `pdf` for an attachment it knows is one
   (`applications/updates.md#opening-links-and-attachments`).
 - **Handoff directories.** td-authd's `prepare-portal-handoff`, which
   admits Firefox alone, prepares td-pdf-view's `Opened` and its view
   for the portal at startup as Firefox's is (td-authd/DESIGN.md's
   portal handoff, `unsafe/td-authd.md`'s portal files), granted to the
-  viewer read-only; the 16 kept copies are counted across handlers. A
+  viewer read-only; each view keeps its own newest 16 copies. A
   compromised portal now writes every handler's `Opened` and calls
   every handler's intake, which `applications/privilege-separation.md`
   states beside Firefox's view.
@@ -1399,8 +1402,10 @@ Each a reviewed commit that passes on its own:
    increments: the compositor's chooser, the portal cut over to its
    protocol (built: td-compositor/DESIGN.md, "Open with"); `OpenFile`
    through it, starting a closed Firefox (built: applications/portals.md,
-   OpenURI); td-pdf-view as a td application; and PDFs routed to it,
-   with its handoff directory.
+   OpenURI); td-pdf-view as a td application (its intake built:
+   td-pdf-view/DESIGN.md); and PDFs routed to it (built, the portal's
+   side: applications/portals.md, OpenURI), with root's handoff
+   directory for it.
 7. Find, selection and copy, with td-web's bounds on a find's scratch
    and a copy's size as the model.
 8. Then, in order: the standard security handler from revisions 5 and

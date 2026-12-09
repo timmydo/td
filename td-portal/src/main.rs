@@ -1236,6 +1236,11 @@ fn serve(
         ..ServiceState::default()
     };
     state.chooser_events = Some(mpsc::SyncSender::clone(&sender));
+    // td-pdf-view's view is cleared too, where root has made it; where it
+    // has not, a PDF is offered to Firefox alone.
+    if let Err(why) = state.pdf_handoff.0.clear() {
+        eprintln!("td-portal: a PDF is offered to Firefox alone: {why}");
+    }
     if let Err(why) = state.handoff.clear() {
         eprintln!("td-portal: OpenFile is unavailable: {why}");
     }
@@ -1346,6 +1351,8 @@ struct ServiceState {
     open_uri_stale: BTreeMap<u32, String>,
     /// OpenFile's copies for Firefox.
     handoff: handoff::Handoff,
+    /// OpenFile's copies for td-pdf-view.
+    pdf_handoff: handoff::PdfHandoff,
     handles: Handles,
     pending: BTreeMap<u32, PendingOpen>,
     pending_audits: BTreeMap<u32, String>,
@@ -3980,9 +3987,14 @@ mod tests {
     pub(super) fn service_state() -> ServiceState {
         ServiceState {
             application_policy: Some(app_policy::Policy::from_tables(
-                "td-bus-applications-v2\t1000\nfirefox\tservice\torg.mozilla.firefox\nmail\tservice\t\nnews\tservice\t\nweb\tservice\t\n",
-                "td-accounts-v1\napplication\tfirefox\t65536\napplication\tmail\t65537\napplication\tnews\t65538\napplication\tweb\t65540\n",
+                "td-bus-applications-v2\t1000\nfirefox\tservice\torg.mozilla.firefox\nmail\tservice\t\nnews\tservice\t\npdf\tservice\t\nweb\tservice\t\n",
+                "td-accounts-v1\napplication\tfirefox\t65536\napplication\tmail\t65537\napplication\tnews\t65538\napplication\tpdf\t65541\napplication\tweb\t65540\n",
             ).unwrap()),
+            // No handoff view, whatever the host has: a test makes its own.
+            handoff: handoff::Handoff::at(std::path::PathBuf::from("/proc/self/td-no-handoff")),
+            pdf_handoff: handoff::PdfHandoff(handoff::Handoff::at(std::path::PathBuf::from(
+                "/proc/self/td-no-handoff",
+            ))),
             ..ServiceState::default()
         }
     }

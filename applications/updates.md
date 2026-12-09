@@ -418,10 +418,12 @@ application's UID, calls `OpenURI` with its own `handle_token`, waits up
 to 200 seconds for that Request's `Response`, the portal's bound on a
 file whose handler the person picks on the open-with card
 (`applications/portals.md`, OpenURI), and exits 0 only for
-response 0. `td-open --with firefox|web LINK` also sets the request's
+response 0. `td-open --with firefox|web|pdf` also sets the request's
 `td.handler` option, so a caller may ask for td-web link by link
 (`applications/portals.md`, OpenURI); `--with web` with a file is
-refused before any request, since td-web opens no file. The mail
+refused before any request, since td-web opens no file, and so is
+`--with pdf` with a link: `td-open --with pdf FILE` asks for td-pdf-view
+alone on the portal's card, the file's PDF signature still required. The mail
 manifest also sets `OTHER_BROWSER=/app/bin/td-open --with web`, the
 browser td-mail opens a page's link in with Shift held, so Return opens
 it in Firefox and Shift+Return in td-web unless td-mail's `browser` and

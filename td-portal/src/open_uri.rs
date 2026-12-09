@@ -1,9 +1,11 @@
 //! org.freedesktop.portal.OpenURI: an `http` or `https` link goes to the
 //! running browser the caller names, Firefox by default and td-web when
 //! the request's `td.handler` option is `web`; `file` and every other
-//! scheme are refused. `OpenFile`'s descriptor is copied into Firefox's
-//! handoff directory (`handoff.rs`) and Firefox is handed the copy the same
-//! way; td-web opens no file (applications/portals.md, OpenURI).
+//! scheme are refused. `OpenFile`'s descriptor is copied into its handler's
+//! handoff directory (`handoff.rs`) and the handler is handed the copy: a
+//! PDF goes to the open-with card at once, for the person to give it to
+//! td-pdf-view or Firefox, and another file to Firefox; td-web opens no
+//! file (applications/portals.md, OpenURI).
 //!
 //! The handler is found on the bus, not started: the portal lists the names
 //! under the handler's grant, `org.mozilla.firefox.*` or `org.td.web.*`,
@@ -46,13 +48,16 @@ const CHOOSER_COOLDOWN: Duration = Duration::from_secs(10);
 /// for unknown options lets another portal ignore.
 const HANDLER_OPTION: &str = "td.handler";
 
-/// The browser a link is handed to.
+/// The handler a link or a file is handed to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Handler {
     /// Firefox's remote control: `OpenURL(ay)` with its command line.
     Firefox,
     /// td-web's link intake (td-web/src/links.rs): `OpenURL(s)`.
     Web,
+    /// td-pdf-view's document intake (td-pdf-view/src/intake.rs):
+    /// `Open(ss)`, a copy's subdirectory and name in its handoff directory.
+    Pdf,
 }
 
 impl Handler {
@@ -61,6 +66,7 @@ impl Handler {
         match value {
             "firefox" => Some(Self::Firefox),
             "web" => Some(Self::Web),
+            "pdf" => Some(Self::Pdf),
             _ => None,
         }
     }
@@ -70,6 +76,7 @@ impl Handler {
         match self {
             Self::Firefox => "firefox",
             Self::Web => "web",
+            Self::Pdf => "pdf",
         }
     }
 
@@ -78,9 +85,23 @@ impl Handler {
         match self {
             Self::Firefox => "org.mozilla.firefox.",
             Self::Web => "org.td.web.",
+            Self::Pdf => "org.td.pdf.",
         }
     }
+
+    /// Whether it adds a document beside the ones it shows, as Firefox's
+    /// tab does, rather than replacing the one shown: only such a handler,
+    /// running alone in a file's set, is handed the file with no card, and
+    /// only a pick of one is joined (td-pdf/DESIGN.md §8.5, "Open with").
+    fn adds(self) -> bool {
+        matches!(self, Self::Firefox | Self::Web)
+    }
 }
+
+/// The handlers a file may go to, as the open-with card's request names
+/// them (td-compositor's `open_with::HANDLERS` order): a PDF's two, or a
+/// file's one.
+const PDF_HANDLERS: &str = "pdf firefox";
 
 /// Where a request is: each stage waits on one outstanding call.
 #[derive(Debug, PartialEq)]
@@ -94,8 +115,9 @@ enum Stage {
     Open {
         unique: String,
     },
-    /// The open-with card is up for an `OpenFile` no handler on the bus
-    /// could take; keyed by a serial never sent.
+    /// The open-with card is up for an `OpenFile`: one whose handlers the
+    /// person chooses from, or one no handler on the bus could take; keyed
+    /// by a serial never sent.
     Choosing,
     /// The person picked the handler; its name is awaited, by a name owner
     /// change or the owner audit.
@@ -120,6 +142,9 @@ pub(super) struct Pending {
     /// An `OpenFile`'s descriptor and the name captured from it, held
     /// until the handler is known and the copy is made.
     file: Option<FileJob>,
+    /// A copy's name in td-pdf-view's handoff, which its `Open` names
+    /// beside the subdirectory in `uri`; empty otherwise.
+    copy_name: String,
     /// Whether the person picked the handler on the open-with card.
     chosen: bool,
     /// Whether it joined another request's pick rather than its own card.
@@ -134,6 +159,24 @@ pub(super) struct FileJob {
     file: fs::File,
     /// The name the descriptor was opened by, captured once.
     name: String,
+    /// Its first bytes, read once: the type the person is shown a card
+    /// for, which the copy must still begin with.
+    head: [u8; td_ui::viewer::HEAD],
+    head_len: usize,
+    /// The handlers it may go to: `PDF_HANDLERS` for a PDF, else one.
+    handlers: &'static str,
+}
+
+impl FileJob {
+    fn head(&self) -> &[u8] {
+        self.head.get(..self.head_len).unwrap_or_default()
+    }
+
+    /// Whether the person must choose its handler on a card: a set of
+    /// more than one, or one handler that replaces what it shows.
+    fn chosen_on_a_card(&self, handler: Handler) -> bool {
+        self.handlers.contains(' ') || !handler.adds()
+    }
 }
 
 impl Drop for Pending {
@@ -171,7 +214,8 @@ struct Parsed<'a> {
 #[derive(Debug, PartialEq)]
 struct Options<'a> {
     token: Option<&'a str>,
-    handler: Handler,
+    /// The handler the caller named, if it named one.
+    handler: Option<Handler>,
 }
 
 /// Why a URI is not one this portal opens, as `(error, text)`.
@@ -227,7 +271,7 @@ fn parse<'a>(call: &'a Message<'a>) -> Result<Parsed<'a>, Refusal> {
         uri,
         https,
         token,
-        handler,
+        handler: handler.unwrap_or(Handler::Firefox),
     })
 }
 
@@ -277,7 +321,15 @@ fn command_line(uri: &str) -> Option<Vec<u8>> {
     Some(buffer)
 }
 
-fn open_call(serial: u32, unique: &str, handler: Handler, uri: &str) -> io::Result<Vec<u8>> {
+/// The call that hands `uri` to `handler`: a link or a file's URL, or for
+/// td-pdf-view the copy's subdirectory, with its `name`.
+fn open_call(
+    serial: u32,
+    unique: &str,
+    handler: Handler,
+    uri: &str,
+    name: &str,
+) -> io::Result<Vec<u8>> {
     let builder = match handler {
         Handler::Firefox => {
             let line = command_line(uri)
@@ -302,6 +354,13 @@ fn open_call(serial: u32, unique: &str, handler: Handler, uri: &str) -> io::Resu
             "OpenURL",
         )
         .body("s", |writer| writer.string(uri)),
+        Handler::Pdf => {
+            message::Builder::method_call(Endian::Little, "/org/td/pdf", Some("org.td.pdf"), "Open")
+                .body("ss", |writer| {
+                    writer.string(uri)?;
+                    writer.string(name)
+                })
+        }
     };
     builder
         .map_err(wire_error)?
@@ -380,10 +439,13 @@ fn read_options<'a>(options: &'a wire::Seq<'a>, file: bool) -> Result<Options<'a
             let (Some(Value::Str(text)), None) = (values.first(), handler) else {
                 return Err(refusal("td.handler must appear once as a string"));
             };
-            let named =
-                Handler::named(text).ok_or_else(|| refusal("td.handler names firefox or web"))?;
-            if file && named != Handler::Firefox {
+            let named = Handler::named(text)
+                .ok_or_else(|| refusal("td.handler names firefox, web or pdf"))?;
+            if file && named == Handler::Web {
                 return Err((UNSUPPORTED_OPEN, "td-web opens links, not files"));
+            }
+            if !file && named == Handler::Pdf {
+                return Err((UNSUPPORTED_OPEN, "td-pdf-view opens files, not links"));
             }
             handler = Some(named);
             continue;
@@ -411,14 +473,12 @@ fn read_options<'a>(options: &'a wire::Seq<'a>, file: bool) -> Result<Options<'a
         }
         token = Some(*text);
     }
-    Ok(Options {
-        token,
-        handler: handler.unwrap_or(Handler::Firefox),
-    })
+    Ok(Options { token, handler })
 }
 
-/// OpenFile: copies the one descriptor into Firefox's handoff directory,
-/// then opens the copy as OpenURI opens a link.
+/// OpenFile: takes the one descriptor and what it is, so the handler it
+/// goes to, chosen on the card for a PDF, is handed a copy in its own
+/// handoff directory.
 pub(super) fn begin_file(
     connection: &mut Connection,
     state: &mut ServiceState,
@@ -429,8 +489,8 @@ pub(super) fn begin_file(
         .fields
         .sender
         .ok_or_else(|| io::Error::other("OpenFile has no broker sender"))?;
-    let token = match parse_file(call) {
-        Ok(options) => options.token,
+    let (token, named) = match parse_file(call) {
+        Ok(options) => (options.token, options.handler),
         Err(why) => return refuse(connection, call, owner, why),
     };
     let (Some(file), true) = (files.pop(), files.is_empty()) else {
@@ -446,20 +506,50 @@ pub(super) fn begin_file(
     };
     // What can be refused is refused before any handler is found or any
     // card is shown; the copy waits for the handler.
-    if let Err(text) = handoff::admissible(&file) {
+    let refused = |state: &mut ServiceState, connection: &mut Connection, text| {
         state.handles.retire(&path);
-        eprintln!(
-            "TD-PORTAL-OPEN-URI app=- scheme=file handler=firefox response=- outcome=not-copied"
-        );
-        return refuse(connection, call, owner, (UNSUPPORTED_OPEN, text));
+        eprintln!("TD-PORTAL-OPEN-URI app=- scheme=file handler=- response=- outcome=not-copied");
+        refuse(connection, call, owner, (UNSUPPORTED_OPEN, text))
+    };
+    if let Err(text) = handoff::admissible(&file) {
+        return refused(state, connection, text);
     }
     let name = handoff::descriptor_name(&file);
+    let mut head = [0u8; td_ui::viewer::HEAD];
+    let head_len = handoff::head(&file, &mut head);
+    let first = head.get(..head_len).unwrap_or_default();
+    // A PDF by its name and its signature, or by the caller's word that it
+    // is one, the signature still required (td-ui's `viewer::is_pdf`).
+    let named_pdf = td_ui::viewer::is_pdf("application/octet-stream", Some(&name), first);
+    let signed = td_ui::viewer::is_pdf("application/pdf", None, first);
+    let (handler, handlers) = match named {
+        Some(Handler::Pdf) if !signed => {
+            return refused(state, connection, "td-pdf-view opens PDF documents alone");
+        }
+        Some(handler) => (handler, handler.app_id()),
+        // A PDF goes to either handler, the person's to choose; each is
+        // offered only while its handoff view is there to copy into.
+        None if named_pdf && state.pdf_handoff.0.available() => {
+            if state.handoff.available() {
+                (Handler::Firefox, PDF_HANDLERS)
+            } else {
+                (Handler::Pdf, Handler::Pdf.app_id())
+            }
+        }
+        None => (Handler::Firefox, Handler::Firefox.app_id()),
+    };
     let link = Link {
         uri: String::new(),
         scheme: "file",
-        handler: Handler::Firefox,
+        handler,
     };
-    let job = FileJob { file, name };
+    let job = FileJob {
+        file,
+        name,
+        head,
+        head_len,
+        handlers,
+    };
     start(connection, state, call, owner, path, link, Some(job))
 }
 
@@ -480,6 +570,19 @@ fn parse_file<'a>(call: &'a Message<'a>) -> Result<Options<'a>, Refusal> {
         return Err(refusal("the parent window handle is too long"));
     }
     read_options(options, true)
+}
+
+/// Whether the caller, now authenticated, already has `PER_OWNER`
+/// requests besides this one across its bus connections: an application
+/// by its name, and every caller without one, the session's own uid, as
+/// one. The bound per bus connection is the caller's before it is known.
+fn per_application_full(state: &ServiceState, app: Option<&str>) -> bool {
+    state
+        .open_uris
+        .values()
+        .filter(|other| other.stage != Stage::Caller && other.app.as_deref() == app)
+        .count()
+        >= PER_OWNER
 }
 
 /// Why a new request from `owner` is refused for the request bound, if it is.
@@ -615,6 +718,7 @@ fn start(
             impostor: false,
             file,
             chosen: false,
+            copy_name: String::new(),
             joined: false,
             chooser: None,
             deadline: Instant::now() + EXCHANGE_TIMEOUT,
@@ -720,11 +824,18 @@ fn choose(
     // between the pick and its handing on; a request that joined one is
     // never joined itself, and takes its deadline, so a pick that never
     // starts cannot be kept alive by joining.
+    // Only a file whose one handler adds a document is joined to a pick:
+    // a set the person chooses from has a card of its own.
+    let joinable = pending
+        .file
+        .as_ref()
+        .is_some_and(|job| !job.chosen_on_a_card(handler));
     let starting = state
         .open_uris
         .values()
         .filter(|other| {
-            other.chosen
+            joinable
+                && other.chosen
                 && !other.joined
                 && other.handler == handler
                 && matches!(
@@ -761,8 +872,14 @@ fn choose(
     if state.chooser_events.is_none() {
         return finish(connection, state, pending, FAILED, "chooser-unavailable");
     }
-    // A card whose pick could only end in a failed copy is not shown.
-    if !state.handoff.available() {
+    // A card whose pick could only end in a failed copy is not shown: each
+    // handler offered has its handoff view.
+    let handlers = pending.file.as_ref().map_or("", |job| job.handlers);
+    let viewable = handlers.split(' ').all(|name| match name {
+        "pdf" => state.pdf_handoff.0.available(),
+        _ => state.handoff.available(),
+    });
+    if !viewable {
         return finish(connection, state, pending, FAILED, "not-copied");
     }
     let Some(job) = pending.file.as_mut() else {
@@ -773,7 +890,7 @@ fn choose(
     // card gets its own copy of the name.
     let config = chooser::ChooserConfig {
         socket: FILE_CHOOSER_SOCKET,
-        handlers: handler.app_id(),
+        handlers,
         caller: pending.app.clone().unwrap_or_default(),
         file: std::mem::take(&mut job.name),
         connector: Arc::clone(&state.chooser_connector),
@@ -826,10 +943,21 @@ pub(super) fn chooser_notice(
             if let Some(job) = pending.file.as_mut() {
                 job.name = config.file;
             }
-            let picked = |name: &str| name == pending.handler.app_id();
+            // The handler picked, one of those the card offered.
+            let offered = pending.file.as_ref().map_or("", |job| job.handlers);
+            let picked = |name: &str| {
+                offered
+                    .split(' ')
+                    .any(|handler| handler == name)
+                    .then(|| Handler::named(name))
+                    .flatten()
+            };
             match answer {
-                Ok(chooser::Answer::Chosen(name)) if picked(&name) => {
+                Ok(chooser::Answer::Chosen(name)) if picked(&name).is_some() => {
                     let now = Instant::now();
+                    if let Some(handler) = picked(&name) {
+                        pending.handler = handler;
+                    }
                     pending.chosen = true;
                     pending.deadline = now.checked_add(CHOSEN_TIMEOUT).unwrap_or(now);
                     look_again(connection, state, pending)
@@ -945,6 +1073,20 @@ pub(super) fn reply(
                     .ok()
                     .flatten()
             };
+            // The request bound, per application now that it is known, so
+            // one application's many bus connections share one allowance.
+            if per_application_full(state, pending.app.as_deref()) {
+                return finish(connection, state, pending, FAILED, "too-many-requests");
+            }
+            // A file whose set the person must choose from goes to the
+            // card at once: no running handler stands in for the choice.
+            let card = pending
+                .file
+                .as_ref()
+                .is_some_and(|job| job.chosen_on_a_card(pending.handler));
+            if card {
+                return choose(connection, state, pending);
+            }
             let serial = connection.next_serial()?;
             (
                 Stage::Names,
@@ -990,14 +1132,29 @@ pub(super) fn reply(
             }
             let serial = connection.next_serial()?;
             // A file is copied only now, its handler found: into the
-            // handoff it reads, under the name captured at the request.
+            // handoff that handler reads, under the name captured at the
+            // request, still beginning with the bytes read then.
             if let Some(job) = pending.file.take() {
-                match state.handoff.copy(&job.file, &job.name) {
-                    Ok(copied) => pending.uri = copied.url,
+                let view = match pending.handler {
+                    Handler::Pdf => &mut state.pdf_handoff.0,
+                    Handler::Firefox | Handler::Web => &mut state.handoff,
+                };
+                match view.copy(&job.file, &job.name, job.head()) {
+                    Ok(copied) if pending.handler == Handler::Pdf => {
+                        pending.uri = copied.directory;
+                        pending.copy_name = job.name;
+                    }
+                    Ok(copied) => pending.uri = copied.url(&job.name),
                     Err(_) => return finish(connection, state, pending, FAILED, "not-copied"),
                 }
             }
-            let call = open_call(serial, &unique, pending.handler, &pending.uri)?;
+            let call = open_call(
+                serial,
+                &unique,
+                pending.handler,
+                &pending.uri,
+                &pending.copy_name,
+            )?;
             (Stage::Open { unique }, (serial, call))
         }
         // No call is sent under a choosing or waiting request's key.
@@ -1092,11 +1249,15 @@ fn finish(
 }
 
 fn record(pending: &Pending, response: u32, outcome: &str) -> String {
+    // A file offered to several handlers has none until the person picks.
+    let handler = match &pending.file {
+        Some(job) if job.handlers.contains(' ') && !pending.chosen => "-",
+        _ => pending.handler.app_id(),
+    };
     format!(
-        "TD-PORTAL-OPEN-URI app={} scheme={} handler={} response={response} outcome={outcome}",
+        "TD-PORTAL-OPEN-URI app={} scheme={} handler={handler} response={response} outcome={outcome}",
         pending.app.as_deref().unwrap_or("-"),
         pending.scheme,
-        pending.handler.app_id(),
     )
 }
 
@@ -1274,7 +1435,7 @@ mod tests {
         expected.extend_from_slice(&22i32.to_le_bytes());
         expected.extend_from_slice(b"/\0firefox\0https://e.example/\0");
         assert_eq!(line, expected);
-        let frame = open_call(5, ":1.9", Handler::Firefox, "https://e.example/").unwrap();
+        let frame = open_call(5, ":1.9", Handler::Firefox, "https://e.example/", "").unwrap();
         let (message, _) = message::decode(&frame, 0).unwrap();
         assert_eq!(message.fields.destination, Some(":1.9"));
         assert_eq!(message.fields.path, Some("/org/mozilla/firefox/Remote"));
@@ -1548,7 +1709,8 @@ mod tests {
             options("web"),
             Err((UNSUPPORTED_OPEN, "td-web opens links, not files"))
         );
-        assert_eq!(options("firefox"), Ok(Handler::Firefox));
+        assert_eq!(options("firefox"), Ok(Some(Handler::Firefox)));
+        assert_eq!(options("pdf"), Ok(Some(Handler::Pdf)));
     }
 
     /// A link for td-web goes to the first name under td-web's grant whose
@@ -1693,6 +1855,16 @@ mod tests {
             credentials(browser_uid, browser),
         );
         broker.next()
+    }
+
+    /// A Response's code, to whichever connection it went.
+    fn response_to(frame: &[u8]) -> u32 {
+        let (signal, _) = message::decode(frame, 0).unwrap();
+        assert_eq!(signal.fields.member, Some("Response"));
+        let [Value::Uint32(code), Value::Array(_)] = signal.args() else {
+            panic!("Response carries a code and results");
+        };
+        *code
     }
 
     fn response(frame: &[u8]) -> u32 {
@@ -2215,6 +2387,7 @@ mod tests {
             impostor: false,
             file: None,
             chosen: false,
+            copy_name: String::new(),
             joined: false,
             chooser: None,
             deadline: Instant::now(),
@@ -2231,6 +2404,27 @@ mod tests {
         assert_eq!(
             record(&for_web, 0, "opened"),
             "TD-PORTAL-OPEN-URI app=- scheme=https handler=web response=0 outcome=opened"
+        );
+        // A file offered to both handlers has none until the person picks.
+        let mut offered = for_web;
+        offered.scheme = "file";
+        offered.handler = Handler::Firefox;
+        offered.file = Some(FileJob {
+            file: fs::File::open("/dev/null").unwrap(),
+            name: "a.pdf".into(),
+            head: [0; td_ui::viewer::HEAD],
+            head_len: 0,
+            handlers: PDF_HANDLERS,
+        });
+        assert_eq!(
+            record(&offered, 2, "cancelled"),
+            "TD-PORTAL-OPEN-URI app=- scheme=file handler=- response=2 outcome=cancelled"
+        );
+        offered.handler = Handler::Pdf;
+        offered.chosen = true;
+        assert_eq!(
+            record(&offered, 0, "opened"),
+            "TD-PORTAL-OPEN-URI app=- scheme=file handler=pdf response=0 outcome=opened"
         );
     }
 
@@ -2530,6 +2724,7 @@ mod tests {
             impostor: false,
             file: None,
             chosen: false,
+            copy_name: String::new(),
             joined: false,
             chooser: None,
             deadline: Instant::now(),
@@ -2681,5 +2876,368 @@ mod tests {
         send_file(&mut c, &[]);
         assert_eq!(response(&c.broker.next()), FAILED);
         assert!(c.events.try_recv().is_err());
+    }
+
+    /// A file request whose td-pdf-view handoff view is there too: the
+    /// fixture's view for it, beside Firefox's.
+    fn choosing_pdf() -> (Choosing, PathBuf) {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut c = choosing();
+        let pdf_view = c.view.with_file_name("pdf-view");
+        fs::DirBuilder::new().mode(0o700).create(&pdf_view).unwrap();
+        c.broker.state.pdf_handoff = handoff::PdfHandoff(handoff::Handoff::at(pdf_view.clone()));
+        (c, pdf_view)
+    }
+
+    /// Sends `frame` with the fixture's file and answers the caller's
+    /// credentials as news's, expecting no listing: the card comes first.
+    fn send_to_card(c: &mut Choosing, frame: Vec<u8>) {
+        service_frame(
+            &mut c.broker,
+            IncomingFrame::Descriptors {
+                bytes: frame,
+                count: 1,
+                files: vec![fs::File::open(&c.source).unwrap()],
+            },
+        );
+        let _handle = c.broker.next();
+        let query = c.broker.next();
+        assert_eq!(member(&query).0, "GetConnectionCredentials");
+        c.broker.answer(
+            &query,
+            BUS_NAME,
+            false,
+            "a{sv}",
+            credentials(65538, Some("news")),
+        );
+    }
+
+    /// An OpenFile naming `handler` in `td.handler`.
+    fn open_file_for(handler: &str) -> Vec<u8> {
+        message::Builder::method_call(Endian::Little, PORTAL_PATH, Some(INTERFACE), "OpenFile")
+            .destination(PORTAL_NAME)
+            .sender(":1.7")
+            .serial(32)
+            .unix_fds(1)
+            .body("sha{sv}", |writer| {
+                writer.string("")?;
+                writer.unix_fd(0);
+                writer.array("{sv}", |writer| {
+                    writer.dict_entry(|writer| {
+                        writer.string("handle_token")?;
+                        writer.variant("s", |writer| writer.string("t1"))
+                    })?;
+                    writer.dict_entry(|writer| {
+                        writer.string(HANDLER_OPTION)?;
+                        writer.variant("s", |writer| writer.string(handler))
+                    })
+                })
+            })
+            .unwrap()
+            .encode()
+            .unwrap()
+    }
+
+    /// A PDF goes to the card at once, offering both handlers, whatever is
+    /// running; picked, td-pdf-view is found under its grant, the copy is
+    /// made in its own view, not Firefox's, and its intake is called with
+    /// the copy's subdirectory and name.
+    #[test]
+    fn a_pdf_is_offered_both_handlers_and_goes_to_the_viewer_picked() {
+        let (mut c, pdf_view) = choosing_pdf();
+        send_to_card(&mut c, open_file(None));
+        let (key, config) = card(&mut c);
+        assert_eq!(config.handlers, PDF_HANDLERS);
+        answer_card(&mut c, key, chooser::Answer::Chosen("pdf".into()), config);
+        list(&mut c, &[":1.9", "org.mozilla.firefox.p", "org.td.pdf.p42"]);
+        let owner = c.broker.next();
+        let (owner_call, _) = message::decode(&owner, 0).unwrap();
+        assert_eq!(owner_call.args(), vec![Value::Str("org.td.pdf.p42")]);
+        c.broker
+            .answer(&owner, BUS_NAME, false, "s", |writer| writer.string(":1.9"));
+        let identity = c.broker.next();
+        c.broker.answer(
+            &identity,
+            BUS_NAME,
+            false,
+            "a{sv}",
+            credentials(65541, Some("pdf")),
+        );
+        let open = c.broker.next();
+        let (open_call, _) = message::decode(&open, 0).unwrap();
+        assert_eq!(open_call.fields.path, Some("/org/td/pdf"));
+        assert_eq!(open_call.fields.member, Some("Open"));
+        let [Value::Str(directory), Value::Str(name)] = open_call.args()[..] else {
+            panic!("Open carries a subdirectory and a name");
+        };
+        assert_eq!(name, "report.pdf");
+        assert_eq!(
+            fs::read(pdf_view.join(directory).join(name)).unwrap(),
+            b"%PDF-1.7 attachment"
+        );
+        assert_eq!(
+            fs::read_dir(&c.view).unwrap().count(),
+            0,
+            "a copy in Firefox's view"
+        );
+        c.broker.answer(&open, ":1.9", false, "", |_| Ok(()));
+        assert_eq!(response(&c.broker.next()), 0);
+    }
+
+    /// A file no longer beginning as it did when it came is refused at the
+    /// copy, after the pick: the type the person was shown is the one
+    /// handed on.
+    #[test]
+    fn a_pdf_changed_while_the_person_chose_is_refused() {
+        let (mut c, pdf_view) = choosing_pdf();
+        send_to_card(&mut c, open_file(None));
+        let (key, config) = card(&mut c);
+        fs::write(&c.source, b"<html>no longer a PDF</html>").unwrap();
+        answer_card(&mut c, key, chooser::Answer::Chosen("pdf".into()), config);
+        list(&mut c, &[":1.9", "org.td.pdf.p42"]);
+        let owner = c.broker.next();
+        c.broker
+            .answer(&owner, BUS_NAME, false, "s", |writer| writer.string(":1.9"));
+        let identity = c.broker.next();
+        c.broker.answer(
+            &identity,
+            BUS_NAME,
+            false,
+            "a{sv}",
+            credentials(65541, Some("pdf")),
+        );
+        assert_eq!(response(&c.broker.next()), FAILED);
+        assert_eq!(fs::read_dir(&pdf_view).unwrap().count(), 0);
+    }
+
+    /// `td.handler=pdf` stands for a declared type: a file with the
+    /// signature but no `.pdf` name goes to a card offering td-pdf-view
+    /// alone, and one without the signature is refused before any card.
+    #[test]
+    fn naming_the_pdf_handler_declares_the_type_but_needs_the_signature() {
+        let (mut c, _pdf_view) = choosing_pdf();
+        let renamed = c.source.with_file_name("attachment");
+        fs::rename(&c.source, &renamed).unwrap();
+        c.source = renamed;
+        send_to_card(&mut c, open_file_for("pdf"));
+        let (_, config) = card(&mut c);
+        assert_eq!(config.handlers, "pdf");
+        let (mut c, _pdf_view) = choosing_pdf();
+        fs::write(&c.source, b"plain text").unwrap();
+        service_frame(
+            &mut c.broker,
+            IncomingFrame::Descriptors {
+                bytes: open_file_for("pdf"),
+                count: 1,
+                files: vec![fs::File::open(&c.source).unwrap()],
+            },
+        );
+        assert_eq!(error_name(&mut c.broker).as_deref(), Some(UNSUPPORTED_OPEN));
+        assert!(c.events.try_recv().is_err());
+    }
+
+    /// A file that is no PDF keeps Firefox alone, as before: a running
+    /// Firefox is handed it with no card.
+    #[test]
+    fn a_file_that_is_no_pdf_goes_to_firefox_alone() {
+        let (mut c, _pdf_view) = choosing_pdf();
+        fs::write(&c.source, b"<html>page</html>").unwrap();
+        send_file(&mut c, &[":1.9", "org.mozilla.firefox.p"]);
+        let owner = c.broker.next();
+        assert_eq!(member(&owner).0, "GetNameOwner");
+        assert!(
+            c.events.try_recv().is_err(),
+            "a card for one adding handler"
+        );
+    }
+
+    /// A request from the bus connection `sender`: an OpenFile, or a link.
+    fn request_from(sender: &str, link: bool) -> Vec<u8> {
+        let (member, signature) = if link {
+            ("OpenURI", "ssa{sv}")
+        } else {
+            ("OpenFile", "sha{sv}")
+        };
+        let builder =
+            message::Builder::method_call(Endian::Little, PORTAL_PATH, Some(INTERFACE), member)
+                .destination(PORTAL_NAME)
+                .sender(sender)
+                .serial(32);
+        let builder = if link { builder } else { builder.unix_fds(1) };
+        builder
+            .body(signature, |writer| {
+                writer.string("")?;
+                if link {
+                    writer.string("https://e.example/")?;
+                } else {
+                    writer.unix_fd(0);
+                }
+                writer.array("{sv}", |_| Ok(()))
+            })
+            .unwrap()
+            .encode()
+            .unwrap()
+    }
+
+    /// Sends a request from `sender`, answers its caller's credentials and
+    /// gives back what the portal does next.
+    fn ask_from(
+        c: &mut Choosing,
+        sender: &str,
+        link: bool,
+        uid: u32,
+        app: Option<&str>,
+    ) -> Vec<u8> {
+        let frame = request_from(sender, link);
+        let incoming = if link {
+            IncomingFrame::Message(frame)
+        } else {
+            IncomingFrame::Descriptors {
+                bytes: frame,
+                count: 1,
+                files: vec![fs::File::open(&c.source).unwrap()],
+            }
+        };
+        service_frame(&mut c.broker, incoming);
+        let _handle = c.broker.next();
+        let query = c.broker.next();
+        assert_eq!(member(&query).0, "GetConnectionCredentials");
+        c.broker
+            .answer(&query, BUS_NAME, false, "a{sv}", credentials(uid, app));
+        c.broker.next()
+    }
+
+    /// A caller's requests are bounded together once it is known, whatever
+    /// bus connection each came on, links and files alike: an application
+    /// by its name, and the callers with none as one. Another application
+    /// keeps its own allowance.
+    #[test]
+    fn a_callers_requests_are_bounded_across_its_connections() {
+        let mut c = choosing();
+        fs::write(&c.source, b"<html>page</html>").unwrap();
+        for sender in [":1.20", ":1.21", ":1.22", ":1.23"] {
+            let next = ask_from(&mut c, sender, false, 65538, Some("news"));
+            assert_eq!(member(&next).0, "ListNames", "{sender}");
+        }
+        let refused = ask_from(&mut c, ":1.24", true, 65538, Some("news"));
+        assert_eq!(response_to(&refused), FAILED);
+        let next = ask_from(&mut c, ":1.25", false, 65537, Some("mail"));
+        assert_eq!(member(&next).0, "ListNames");
+        for sender in [":1.30", ":1.31", ":1.32", ":1.33"] {
+            let next = ask_from(&mut c, sender, true, 1000, None);
+            assert_eq!(member(&next).0, "ListNames", "{sender}");
+        }
+        let refused = ask_from(&mut c, ":1.34", false, 1000, None);
+        assert_eq!(response_to(&refused), FAILED);
+        assert_eq!(c.broker.state.open_uris.len(), 9);
+    }
+
+    /// Firefox picked on a PDF's card is handed the copy in its own view,
+    /// as a file URL, and td-pdf-view's view stays empty.
+    #[test]
+    fn a_pdf_given_to_firefox_goes_into_firefoxs_view() {
+        let (mut c, pdf_view) = choosing_pdf();
+        send_to_card(&mut c, open_file(None));
+        let (key, config) = card(&mut c);
+        answer_card(
+            &mut c,
+            key,
+            chooser::Answer::Chosen("firefox".into()),
+            config,
+        );
+        list(&mut c, &[":1.9", "org.td.pdf.p42", "org.mozilla.firefox.p"]);
+        let owner = c.broker.next();
+        let (owner_call, _) = message::decode(&owner, 0).unwrap();
+        assert_eq!(owner_call.args(), vec![Value::Str("org.mozilla.firefox.p")]);
+        c.broker
+            .answer(&owner, BUS_NAME, false, "s", |writer| writer.string(":1.9"));
+        let identity = c.broker.next();
+        c.broker.answer(
+            &identity,
+            BUS_NAME,
+            false,
+            "a{sv}",
+            credentials(65536, Some("firefox")),
+        );
+        let opened = c.broker.next();
+        assert_eq!(member(&opened).0, "OpenURL");
+        let url = b"file:///home/td/Opened/";
+        assert!(opened.windows(url.len()).any(|w| w == url));
+        assert_eq!(fs::read_dir(&c.view).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&pdf_view).unwrap().count(), 0);
+    }
+
+    /// A pick must be one the card offered: anything else ends the request
+    /// with nothing copied and no handler looked for.
+    #[test]
+    fn a_pick_the_pdf_card_did_not_offer_fails() {
+        for (frame, offered) in [
+            (open_file(None), PDF_HANDLERS),
+            (open_file_for("pdf"), "pdf"),
+        ] {
+            let (mut c, pdf_view) = choosing_pdf();
+            send_to_card(&mut c, frame);
+            let (key, config) = card(&mut c);
+            assert_eq!(config.handlers, offered);
+            let wrong = if offered == "pdf" { "firefox" } else { "web" };
+            answer_card(&mut c, key, chooser::Answer::Chosen(wrong.into()), config);
+            assert_eq!(response(&c.broker.next()), FAILED, "{wrong}");
+            assert!(c.broker.state.open_uris.is_empty());
+            assert_eq!(fs::read_dir(&c.view).unwrap().count(), 0);
+            assert_eq!(fs::read_dir(&pdf_view).unwrap().count(), 0);
+        }
+    }
+
+    /// Each handler is offered a PDF only while its view is there: without
+    /// td-pdf-view's, a running Firefox is handed it with no card; without
+    /// Firefox's, the card offers td-pdf-view alone. `td.handler=firefox`
+    /// keeps a PDF from the card.
+    #[test]
+    fn a_pdf_is_offered_the_handlers_whose_views_are_there() {
+        let mut c = choosing();
+        send_file(&mut c, &[":1.9", "org.mozilla.firefox.p"]);
+        assert_eq!(member(&c.broker.next()).0, "GetNameOwner");
+        assert!(c.events.try_recv().is_err(), "a card without the viewer");
+        let (mut c, _pdf_view) = choosing_pdf();
+        c.broker.state.handoff = handoff::Handoff::at(c.view.join("absent"));
+        send_to_card(&mut c, open_file(None));
+        assert_eq!(card(&mut c).1.handlers, "pdf");
+        let (mut c, _pdf_view) = choosing_pdf();
+        send_to_card(&mut c, open_file_for("firefox"));
+        list(&mut c, &[":1.9", "org.mozilla.firefox.p"]);
+        assert_eq!(member(&c.broker.next()).0, "GetNameOwner");
+        assert!(c.events.try_recv().is_err(), "a card for a named Firefox");
+    }
+
+    /// A PDF never joins another request's pick: with Firefox picked for a
+    /// page and still starting, a PDF raises its own card for both.
+    #[test]
+    fn a_pdf_never_joins_another_requests_pick() {
+        let (mut c, _pdf_view) = choosing_pdf();
+        let page = c.source.with_file_name("page.html");
+        fs::write(&page, b"<html>page</html>").unwrap();
+        let pdf = std::mem::replace(&mut c.source, page);
+        send_file(&mut c, &[]);
+        let (key, config) = card(&mut c);
+        assert_eq!(config.handlers, "firefox");
+        answer_card(
+            &mut c,
+            key,
+            chooser::Answer::Chosen("firefox".into()),
+            config,
+        );
+        assert_eq!(member(&c.broker.next()).0, "ListNames");
+        c.source = pdf;
+        let mut second = open_file(None);
+        let at = second.windows(2).position(|w| w == b"t1").unwrap();
+        second[at + 1] = b'2';
+        send_to_card(&mut c, second);
+        assert_eq!(card(&mut c).1.handlers, PDF_HANDLERS);
+        assert!(!c
+            .broker
+            .state
+            .open_uris
+            .values()
+            .any(|pending| pending.joined));
     }
 }

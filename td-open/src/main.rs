@@ -15,9 +15,10 @@
 //! it as `$BROWSER` and `$OPENER`: td-ui's opener runs it with a link or a `file://` URL, and
 //! td-mail's attachment opener with a path. A link goes to `OpenURI`; a file is opened here, in the
 //! application's own view, and its descriptor goes to `OpenFile`, which copies it for the browser.
-//! `--with firefox` or `--with web` asks for that browser by the request's `td.handler` option;
-//! without it the portal's default, Firefox, opens it. The portal, not this program, decides what
-//! is opened and by whom.
+//! `--with firefox`, `--with web` (links) or `--with pdf` (files) asks for that handler by the
+//! request's `td.handler` option; without it the portal decides, offering a PDF to td-pdf-view
+//! and Firefox for the person to choose. The portal, not this program, decides what is opened and
+//! by whom.
 
 // The bus address, bounded connect and SASL opening every td client shares.
 #[path = "../../td-busd/src/bus_client.rs"]
@@ -63,7 +64,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use wire::{Endian, Value};
 
-const USAGE: &str = "usage: td-open [--with firefox|web] LINK|FILE-URL|PATH";
+const USAGE: &str = "usage: td-open [--with firefox|web|pdf] LINK|FILE-URL|PATH";
 /// The portal's option naming the browser (td-portal/src/open_uri.rs).
 const HANDLER_OPTION: &str = "td.handler";
 const BUS: &str = "org.freedesktop.DBus";
@@ -188,6 +189,7 @@ fn arguments(arguments: &[OsString]) -> Result<(Option<&'static str>, &OsString)
             let handler = match handler.to_str() {
                 Some("firefox") => "firefox",
                 Some("web") => "web",
+                Some("pdf") => "pdf",
                 _ => return Err(USAGE.into()),
             };
             Ok((Some(handler), argument))
@@ -201,6 +203,9 @@ fn run(arguments: Vec<OsString>) -> Result<(), String> {
     let target = target(argument)?;
     if matches!(target, Target::File(_)) && handler == Some("web") {
         return Err("td-web opens links, not files".into());
+    }
+    if !matches!(target, Target::File(_)) && handler == Some("pdf") {
+        return Err("td-pdf-view opens files, not links".into());
     }
     let address = std::env::var("DBUS_SESSION_BUS_ADDRESS")
         .map_err(|_| "no session bus in this environment")?;
@@ -595,6 +600,14 @@ mod tests {
         let path = std::env::current_exe().unwrap();
         let given = vec!["--with".into(), "web".into(), path.into_os_string()];
         assert_eq!(run(given).unwrap_err(), "td-web opens links, not files");
+        // td-pdf-view opens no link.
+        let given = list(&["--with", "pdf", "https://e.example/a.pdf"]);
+        assert_eq!(
+            run(given).unwrap_err(),
+            "td-pdf-view opens files, not links"
+        );
+        let given = list(&["--with", "pdf", "/tmp/a.pdf"]);
+        assert_eq!(arguments(&given).unwrap().0, Some("pdf"));
     }
 
     /// `--with` names the browser in the request's `td.handler` option, beside
