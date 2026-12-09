@@ -2688,7 +2688,9 @@ mod tests {
             });
             sweep(|n| manager(n)?.stop("guest"));
             responder.join().unwrap();
-            assert!(sweep(|n| manager(n)?.status("guest")).contains("stopped"));
+            assert!(freed(
+                || sweep(|n| manager(n)?.status("guest")).contains("stopped")
+            ));
             sweep(|n| {
                 let result = manager(n).and_then(|m| m.delete("guest"));
                 if result.is_err() {
@@ -2713,13 +2715,33 @@ mod tests {
             }
             result
         });
-        assert!(!stage.exists());
+        // A lease a sibling's fork still holds is skipped, not removed.
+        assert!(freed(|| {
+            Manager::existing(limited(usize::MAX), &root)
+                .and_then(|m| m.prune())
+                .unwrap();
+            !stage.exists()
+        }));
         sweep(|n| run(limited(n), std::iter::once("--help".into())));
         assert!(status_or_error(Err(String::new())).is_err());
         assert_eq!(
             status_or_error(Err("ordinary diagnostic".into())).unwrap(),
             "ordinary diagnostic"
         );
+    }
+
+    /// A dropped lock is free once no process holds its open file
+    /// description, and a child another test is spawning shares each of
+    /// ours until its exec.
+    fn freed(mut free: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !free() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        true
     }
 
     #[test]
@@ -2737,7 +2759,7 @@ mod tests {
             manager.lock("run-guest").unwrap(),
         );
         drop(worker);
-        assert!(!manager.active("guest").unwrap());
+        assert!(freed(|| !manager.active("guest").unwrap()));
         assert!(!dir.join("provisioning").exists());
         assert_eq!(fs::read(disk).unwrap(), [0xa5; 512]);
     }
@@ -2831,10 +2853,7 @@ mod tests {
             .unwrap()
             .starts_with("Waiting for"));
         drop(worker);
-        while manager.active("worker").unwrap() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(!manager.active("worker").unwrap());
+        assert!(freed(|| !manager.active("worker").unwrap()));
     }
 
     struct Scratch(PathBuf);
@@ -2952,9 +2971,9 @@ mod tests {
         let lifetime = manager.lock("run-pending").unwrap();
         assert!(manager.active("pending").unwrap());
         drop(lifetime);
-        assert!(!manager.active("pending").unwrap());
+        assert!(freed(|| !manager.active("pending").unwrap()));
         drop(lock);
-        assert!(manager.lock("instance-one").is_ok());
+        assert!(freed(|| manager.lock("instance-one").is_ok()));
         symlink(&scratch.0, scratch.0.join("alias")).unwrap();
         assert!(Manager::new(
             td_alloc::Budget::new(usize::MAX).unwrap(),
@@ -3368,8 +3387,10 @@ mod tests {
         manager.templates().unwrap();
         drop(catalog);
         drop(guard);
-        manager.prune().unwrap();
-        assert!(!staging.exists());
+        assert!(freed(|| {
+            manager.prune().unwrap();
+            !staging.exists()
+        }));
         assert!(!fs::read_dir(manager.root.join("locks"))
             .unwrap()
             .any(|entry| entry

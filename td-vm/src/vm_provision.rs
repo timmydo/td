@@ -320,7 +320,15 @@ mod tests {
         assert!(finished.load(Ordering::Relaxed));
         assert!(Instant::now() < deadline);
         assert!(!crate::vm_git_profile::tests::still_running(&record));
-        assert!(File::open(root.join("lease")).unwrap().try_lock().is_ok());
+        // A child another test is spawning shares our lease's description
+        // until its exec; wait that out.
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut free = false;
+        while !free && Instant::now() < until {
+            free = File::open(root.join("lease")).unwrap().try_lock().is_ok();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(free);
         drop(listener);
         fs::remove_dir_all(root).unwrap();
     }
