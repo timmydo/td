@@ -1,7 +1,9 @@
-//! AHCI 1.3 SATA host bus adapter with one 512-byte disk port.
+//! AHCI 1.3 SATA host bus adapter with one port: a 512-byte disk or an
+//! ATAPI optical drive.
 use crate::{
     block::Block,
     invalid,
+    optical::{Drive, Reply},
     virtio::{checked, read_at, store, value},
 };
 use std::{fs::File, io, os::unix::fs::FileExt};
@@ -29,8 +31,14 @@ const FRE: u32 = 1 << 4;
 const FR: u32 = 1 << 14;
 const CR: u32 = 1 << 15;
 const SIGNATURE: u32 = 0x101;
+const PACKET_SIGNATURE: u32 = 0xeb14_0101;
 // Device present with an active Gen1 link.
 const LINK_UP: u32 = 0x113;
+
+enum Attached {
+    Disk(Block),
+    Optical(Drive),
+}
 
 #[derive(Default)]
 struct Port {
@@ -52,7 +60,9 @@ struct Port {
 }
 
 pub(super) struct Controller {
-    disk: Block,
+    device: Attached,
+    /// The sense key and code of the last failed packet command.
+    sense: (u8, u8),
     low_end: usize,
     command: u16,
     bar: u32,
@@ -106,10 +116,45 @@ fn word(words: &mut [u8], at: usize, value: u16) -> io::Result<()> {
     store(words, at * 2, &value.to_le_bytes())
 }
 
+/// IDENTIFY PACKET DEVICE for a removable CD-ROM with 12-byte packets.
+fn packet_identity(page: &mut [u8]) -> io::Result<()> {
+    word(page, 0, 0x85c0)?;
+    text(page, 10, 10, b"td-vmm-cdrom")?;
+    text(page, 23, 4, b"1.0")?;
+    text(page, 27, 20, b"td-vmm SATA CD-ROM")?;
+    // LBA, DMA and IORDY.
+    word(page, 49, 0x0b00)?;
+    word(page, 53, 0x0006)?;
+    word(page, 63, 0x0007)?;
+    word(page, 64, 0x0003)?;
+    for at in 65..=68 {
+        word(page, at, 120)?;
+    }
+    word(page, 76, 0x0002)?;
+    word(page, 80, 0x01f0)?;
+    // The PACKET feature set; words 83, 84 and 87 mark 82 to 87 valid.
+    word(page, 82, 0x0010)?;
+    word(page, 83, 0x4000)?;
+    word(page, 84, 0x4000)?;
+    word(page, 85, 0x0010)?;
+    word(page, 87, 0x4000)?;
+    word(page, 88, 0x203f)
+}
+
 impl Controller {
     pub(super) fn new(disk: Block, low_end: usize, bar: u32) -> Self {
+        Self::attach(Attached::Disk(disk), low_end, bar)
+    }
+
+    /// An ATAPI optical drive in place of the disk.
+    pub(super) fn optical(drive: Drive, low_end: usize, bar: u32) -> Self {
+        Self::attach(Attached::Optical(drive), low_end, bar)
+    }
+
+    fn attach(device: Attached, low_end: usize, bar: u32) -> Self {
         let mut controller = Self {
-            disk,
+            device,
+            sense: (0, 0),
             low_end,
             command: 0,
             bar,
@@ -138,6 +183,7 @@ impl Controller {
         self.port.tfd = BUSY;
         self.port.sig = u32::MAX;
         self.port.greeting = true;
+        self.sense = (0, 0);
     }
 
     pub(super) fn interrupt(&self) -> bool {
@@ -145,7 +191,18 @@ impl Controller {
     }
 
     fn flush(&self) -> bool {
-        !self.disk.writable() || self.disk.image().sync_data().is_ok()
+        match &self.device {
+            Attached::Disk(disk) => !disk.writable() || disk.image().sync_data().is_ok(),
+            Attached::Optical(_) => true,
+        }
+    }
+
+    /// The register FIS values a device of this kind signs with.
+    fn signature(&self) -> (u64, u32) {
+        match self.device {
+            Attached::Disk(_) => (1, SIGNATURE),
+            Attached::Optical(_) => (0xeb_1401, PACKET_SIGNATURE),
+        }
     }
 
     pub(super) fn config(&mut self, offset: usize, data: &mut [u8], read: bool) -> io::Result<()> {
@@ -311,9 +368,10 @@ impl Controller {
         if !self.port.greeting || self.port.cmd & FRE == 0 || self.port.ssts != LINK_UP {
             return Ok(());
         }
-        if self.register(mem, READY, 1, 1, 1)? {
+        let (lba, signature) = self.signature();
+        if self.register(mem, READY, 1, lba, 1)? {
             self.port.greeting = false;
-            self.port.sig = SIGNATURE;
+            self.port.sig = signature;
         }
         Ok(())
     }
@@ -409,7 +467,9 @@ impl Controller {
             // signature.
             mem.write_all_at(&0u32.to_le_bytes(), header_at + 4)?;
             if byte(15) & 4 == 0 {
-                return self.register(mem, READY, 1, 1, 1).map(drop);
+                self.sense = (0, 0);
+                let (lba, _) = self.signature();
+                return self.register(mem, READY, 1, lba, 1).map(drop);
             }
             return Ok(());
         }
@@ -429,6 +489,10 @@ impl Controller {
             entries,
             ram,
         };
+        if matches!(self.device, Attached::Optical(_)) {
+            let (outcome, lba, count) = self.packet(mem, prd, byte(2), byte(3))?;
+            return self.finish(mem, header_at, outcome, lba, count);
+        }
         let outcome = match byte(2) {
             0xec => {
                 let mut page = [0; SECTOR as usize];
@@ -493,6 +557,140 @@ impl Controller {
             0xe1 | 0x95 | 0xe5 | 0x40 | 0x42 | 0x91 | 0xc6 => Outcome::done(0),
             _ => Outcome::aborted(),
         };
+        // CHECK POWER MODE reports an active device in the count.
+        let count = if byte(2) == 0xe5 { 0xff } else { 0 };
+        self.finish(mem, header_at, outcome, 0, count)
+    }
+
+    /// An ATAPI device's command: the ATA commands a packet device takes,
+    /// and SCSI packets for the optical drive. Returns the outcome and the
+    /// LBA and count registers to report.
+    fn packet(
+        &mut self,
+        mem: &File,
+        prd: Prd,
+        command: u8,
+        features: u8,
+    ) -> io::Result<(Outcome, u64, u16)> {
+        let (lba, signed) = self.signature();
+        let mut outcome = match command {
+            // IDENTIFY DEVICE aborts, and DEVICE RESET answers, with the
+            // packet signature.
+            0xec => return Ok((Outcome::aborted(), lba, 1)),
+            0x08 => {
+                self.sense = (0, 0);
+                self.port.sig = signed;
+                return Ok((Outcome::done(0), lba, 1));
+            }
+            0xa1 => {
+                let mut page = [0; SECTOR as usize];
+                packet_identity(&mut page)?;
+                let mut outcome = self.copy_out(mem, prd, &page)?;
+                outcome.pio_in = true;
+                return Ok((outcome, 0, 0));
+            }
+            0xa0 => Outcome::done(0),
+            // CHECK POWER MODE reports an active device.
+            0xe5 => return Ok((Outcome::done(0), 0, 0xff)),
+            0xef | 0xe1 | 0x95 => return Ok((Outcome::done(0), 0, 0)),
+            _ => return Ok((Outcome::aborted(), 0, 0)),
+        };
+        // The packet follows the command FIS in the command table.
+        let mut cdb = [0; 32];
+        let packet: [u8; 16] = read_at(mem, prd.table + 0x40)?;
+        cdb.get_mut(..16)
+            .ok_or_else(|| invalid("packet"))?
+            .copy_from_slice(&packet);
+        let mut data = [0; 64];
+        // Sense data describes only the command before REQUEST SENSE.
+        let previous = std::mem::take(&mut self.sense);
+        // A transfer the host's PRD table cannot hold is an aborted command.
+        let host_fault = (0x0b, 0);
+        let failure = if cdb.first() == Some(&0x03) {
+            let (key, asc) = previous;
+            let sense = [0x70, 0, key, 0, 0, 0, 0, 10, 0, 0, 0, 0, asc, 0, 0, 0, 0, 0];
+            let length = usize::from(cdb.get(4).copied().unwrap_or_default()).min(18);
+            outcome = self.copy_out(mem, prd, sense.get(..length).unwrap_or_default())?;
+            if outcome.status != READY {
+                self.sense = previous;
+            }
+            None
+        } else {
+            let Attached::Optical(drive) = &self.device else {
+                return Ok((Outcome::aborted(), 0, 0));
+            };
+            match drive.command(&cdb, &mut data)? {
+                Reply::Data(n) => {
+                    outcome = self.copy_out(mem, prd, data.get(..n).unwrap_or_default())?;
+                    (outcome.status != READY).then_some(host_fault)
+                }
+                Reply::Read { block, count } => {
+                    let sector = u64::from(crate::optical::SECTOR);
+                    // A packet drive cannot advertise a transfer limit, so
+                    // only a byte count past the 32-bit PRDBC is refused.
+                    if u64::from(count) * sector > u64::from(u32::MAX) {
+                        Some((5, 0x24))
+                    } else if block
+                        .checked_add(count)
+                        .is_none_or(|end| end > drive.blocks())
+                    {
+                        Some((5, 0x21))
+                    } else {
+                        let mut offset = u64::from(block) * sector;
+                        let mut chunk = [0; CHUNK];
+                        let mut unreadable = false;
+                        let moved = prd.walk(mem, u64::from(count) * sector, |addr, n| {
+                            let mut at = 0;
+                            while at < n {
+                                let len = (n - at).min(CHUNK);
+                                let part = chunk.get_mut(..len).ok_or_else(|| invalid("chunk"))?;
+                                if drive.read(part, offset).is_err() {
+                                    unreadable = true;
+                                    return Ok(false);
+                                }
+                                mem.write_all_at(part, addr + at as u64)?;
+                                offset += len as u64;
+                                at += len;
+                            }
+                            Ok(true)
+                        })?;
+                        match moved {
+                            Some(bytes) => {
+                                outcome = Outcome::done(bytes);
+                                None
+                            }
+                            None if unreadable => Some((3, 0x11)),
+                            None => Some(host_fault),
+                        }
+                    }
+                }
+                Reply::Sense(key, asc) => Some((key, asc)),
+            }
+        };
+        if let Some((key, asc)) = failure {
+            self.sense = (key, asc);
+            outcome = Outcome {
+                status: FAILED,
+                error: key << 4 | ABORTED,
+                bytes: 0,
+                pio_in: false,
+            };
+        }
+        outcome.pio_in = features & 1 == 0 && outcome.bytes > 0;
+        // The interrupt reason: input, command complete.
+        Ok((outcome, 0, 3))
+    }
+
+    /// Record the bytes moved, post any PIO setup FIS and the ending
+    /// register FIS with these LBA and count values.
+    fn finish(
+        &mut self,
+        mem: &File,
+        header_at: u64,
+        outcome: Outcome,
+        lba: u64,
+        count: u16,
+    ) -> io::Result<()> {
         mem.write_all_at(&outcome.bytes.to_le_bytes(), header_at + 4)?;
         if outcome.pio_in && outcome.status == READY {
             let mut setup = [0; 20];
@@ -508,20 +706,21 @@ impl Controller {
             }
             self.port.is |= PSS;
         }
-        // CHECK POWER MODE reports an active device in the count.
-        let count = if byte(2) == 0xe5 { 0xff } else { 0 };
-        self.register(mem, outcome.status, outcome.error, 0, count)
+        self.register(mem, outcome.status, outcome.error, lba, count)
             .map(drop)
     }
 
     fn identify(&self, page: &mut [u8]) -> io::Result<()> {
-        let sectors = self.disk.bytes() / SECTOR;
+        let Attached::Disk(disk) = &self.device else {
+            return Ok(());
+        };
+        let sectors = disk.bytes() / SECTOR;
         // A fixed, non-removable ATA device.
         word(page, 0, 0x0040)?;
         word(page, 1, 16383)?;
         word(page, 3, 16)?;
         word(page, 6, 63)?;
-        text(page, 10, 10, self.disk.serial())?;
+        text(page, 10, 10, disk.serial())?;
         text(page, 23, 4, b"1.0")?;
         text(page, 27, 20, b"td-vmm SATA disk")?;
         word(page, 47, 0x8000)?;
@@ -581,11 +780,14 @@ impl Controller {
         count: u64,
         write: bool,
     ) -> io::Result<Outcome> {
-        let blocks = self.disk.bytes() / SECTOR;
-        if lba.checked_add(count).is_none_or(|end| end > blocks) || write && !self.disk.writable() {
+        let Attached::Disk(disk) = &self.device else {
+            return Ok(Outcome::aborted());
+        };
+        let blocks = disk.bytes() / SECTOR;
+        if lba.checked_add(count).is_none_or(|end| end > blocks) || write && !disk.writable() {
             return Ok(Outcome::aborted());
         }
-        let disk = self.disk.image();
+        let disk = disk.image();
         let mut offset = lba * SECTOR;
         let mut chunk = [0; CHUNK];
         let moved = prd.walk(mem, count * SECTOR, |addr, n| {
@@ -683,20 +885,41 @@ mod tests {
 
     impl Rig {
         fn new(bytes: usize, writable: bool) -> io::Result<Self> {
+            Self::build(&vec![0xee; bytes], |image| {
+                Ok(Controller::new(
+                    Block::install_target(image, writable)?,
+                    0x10_0000,
+                    BAR as u32,
+                ))
+            })
+        }
+
+        /// A packet drive holding `blocks` numbered 2048-byte sectors.
+        fn optical(blocks: usize) -> io::Result<Self> {
+            let medium: Vec<u8> = (0..blocks * 2048).map(|n| (n / 2048) as u8).collect();
+            Self::build(&medium, |image| {
+                Ok(Controller::optical(
+                    Drive::open(image)?,
+                    0x10_0000,
+                    BAR as u32,
+                ))
+            })
+        }
+
+        fn build(
+            bytes: &[u8],
+            make: impl FnOnce(&std::path::Path) -> io::Result<Controller>,
+        ) -> io::Result<Self> {
             let dir = td_fs::TempDir::new("td-vmm-ahci")?;
             let image = dir.path().join("disk");
-            fs::write(&image, vec![0xee; bytes])?;
+            fs::write(&image, bytes)?;
             let mem = File::options()
                 .read(true)
                 .write(true)
                 .create_new(true)
                 .open(dir.path().join("ram"))?;
             mem.set_len(1 << 20)?;
-            let mut hba = Controller::new(
-                Block::install_target(&image, writable)?,
-                0x10_0000,
-                BAR as u32,
-            );
+            let mut hba = make(&image)?;
             hba.config(4, &mut 6u16.to_le_bytes(), false)?;
             let mut rig = Self {
                 _dir: dir,
@@ -929,6 +1152,89 @@ mod tests {
         assert_eq!(rig.read(0x128)?, 4);
         rig.write(0x12c, 0)?;
         assert_eq!((rig.read(0x128)?, rig.read(0x124)?), (LINK_UP, SIGNATURE));
+        Ok(())
+    }
+
+    #[test]
+    fn a_packet_drive_signs_identifies_and_reads_by_scsi_packets() -> io::Result<()> {
+        let mut rig = Rig::optical(4)?;
+        assert_eq!(rig.read(0x124)?, PACKET_SIGNATURE);
+        // IDENTIFY DEVICE aborts and repeats the packet signature.
+        rig.issue(&[0x27, 0x80, 0xec], &[(DATA, 512)])?;
+        assert_eq!(rig.read(0x120)?, 0x451);
+        assert_eq!(read_at::<4>(&rig.mem, FB + 0x44)?, [1, 0x14, 0xeb, 0]);
+        rig.restart()?;
+        rig.issue(&[0x27, 0x80, 0xa1], &[(DATA, 512)])?;
+        assert_eq!(rig.read(0x120)?, u32::from(READY));
+        assert_eq!(read_at::<2>(&rig.mem, DATA)?, [0xc0, 0x85]);
+
+        let packet = |rig: &mut Rig, cdb: &[u8], dma: bool, regions: &[(u64, u32)]| {
+            let mut bytes = [0; 16];
+            bytes[..cdb.len()].copy_from_slice(cdb);
+            rig.mem.write_all_at(&bytes, TABLE + 0x40)?;
+            rig.issue(&[0x27, 0x80, 0xa0, u8::from(dma)], regions)
+        };
+        // A PIO INQUIRY ends with a PIO setup FIS; a DMA read does not.
+        rig.write(0x110, u32::MAX)?;
+        packet(&mut rig, &[0x12, 0, 0, 0, 36, 0], false, &[(DATA, 36)])?;
+        assert_eq!(rig.read(0x110)?, DHRS | PSS);
+        assert_eq!(read_at::<1>(&rig.mem, DATA)?, [5]);
+        rig.write(0x110, u32::MAX)?;
+        let read = [0x28, 0, 0, 0, 0, 1, 0, 0, 2, 0];
+        packet(&mut rig, &read, true, &[(0x9000, 2048), (0xb000, 2048)])?;
+        assert_eq!((rig.read(0x110)?, rig.transferred()?), (DHRS, 4096));
+        assert_eq!(read_at::<1>(&rig.mem, 0x9000)?, [1]);
+        assert_eq!(read_at::<1>(&rig.mem, 0xb7ff)?, [2]);
+
+        // A read past the medium fails with its sense key, which REQUEST
+        // SENSE then reports once.
+        let past = [0x28, 0, 0, 0, 0, 3, 0, 0, 2, 0];
+        packet(&mut rig, &past, true, &[(0x9000, 4096)])?;
+        assert_eq!(rig.read(0x120)?, 0x5451);
+        rig.restart()?;
+        packet(&mut rig, &[0x03, 0, 0, 0, 18, 0], false, &[(DATA, 18)])?;
+        assert_eq!(read_at::<13>(&rig.mem, DATA)?[2], 5);
+        assert_eq!(read_at::<13>(&rig.mem, DATA)?[12], 0x21);
+        packet(&mut rig, &[0x03, 0, 0, 0, 18, 0], false, &[(DATA, 18)])?;
+        assert_eq!(read_at::<13>(&rig.mem, DATA)?[2], 0);
+        packet(
+            &mut rig,
+            &[0x2a, 0, 0, 0, 0, 0, 0, 0, 1, 0],
+            true,
+            &[(DATA, 2048)],
+        )?;
+        assert_eq!(rig.read(0x120)?, 0x7451);
+        // A later command, here TEST UNIT READY, replaces the sense data.
+        rig.restart()?;
+        rig.write(0x110, u32::MAX)?;
+        packet(&mut rig, &[0], false, &[])?;
+        assert_eq!(rig.read(0x110)? & PSS, 0);
+        packet(&mut rig, &[0x03, 0, 0, 0, 18, 0], false, &[(DATA, 18)])?;
+        assert_eq!(read_at::<13>(&rig.mem, DATA)?[2], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn packet_device_resets_power_queries_and_long_reads() -> io::Result<()> {
+        let mut rig = Rig::optical(600)?;
+        rig.issue(&[0x27, 0x80, 0xe5], &[])?;
+        assert_eq!(read_at::<1>(&rig.mem, FB + 0x40 + 12)?, [0xff]);
+        rig.issue(&[0x27, 0x80, 0x08], &[])?;
+        assert_eq!(read_at::<4>(&rig.mem, FB + 0x44)?, [1, 0x14, 0xeb, 0]);
+        assert_eq!(rig.read(0x124)?, PACKET_SIGNATURE);
+        let read = |rig: &mut Rig, cdb: &[u8]| -> io::Result<u32> {
+            let mut bytes = [0; 16];
+            bytes[..cdb.len()].copy_from_slice(cdb);
+            rig.mem.write_all_at(&bytes, TABLE + 0x40)?;
+            rig.restart()?;
+            rig.issue(&[0x27, 0x80, 0xa0, 1], &[(DATA, 4096)])?;
+            rig.read(0x120)
+        };
+        // A long READ proceeds; only the host's short table aborts it.
+        assert_eq!(read(&mut rig, &[0x28, 0, 0, 0, 0, 0, 0, 2, 8, 0])?, 0xb451);
+        // A READ(12) past 4 GiB cannot report its byte count.
+        let huge = [0xa8, 0, 0, 0, 0, 0, 0, 0x20, 0, 0, 0, 0];
+        assert_eq!(read(&mut rig, &huge)?, 0x5451);
         Ok(())
     }
 

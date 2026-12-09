@@ -1,4 +1,5 @@
-//! Single read-only optical LUN on the virtio-scsi request queue.
+//! A read-only optical drive: its SCSI commands answer the virtio-scsi
+//! request queue and the AHCI packet port.
 use crate::{
     block::open_image,
     invalid,
@@ -6,7 +7,7 @@ use crate::{
 };
 use std::{fs::File, io, os::unix::fs::FileExt, path::Path};
 
-const SECTOR: u32 = 2048;
+pub(super) const SECTOR: u32 = 2048;
 pub(super) const MAX_SECTORS: u32 = 2048; // virtio-scsi counts 512-byte sectors
 
 pub(super) struct Drive {
@@ -14,13 +15,21 @@ pub(super) struct Drive {
     blocks: u32,
 }
 
-enum Reply {
+pub(super) enum Reply {
     Data(usize),
     Read { block: u32, count: u32 },
     Sense(u8, u8),
 }
 
 impl Drive {
+    pub(super) fn blocks(&self) -> u32 {
+        self.blocks
+    }
+
+    pub(super) fn read(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        self.image.read_exact_at(buf, offset)
+    }
+
     pub(super) fn open(path: &Path) -> io::Result<Self> {
         let (image, bytes) = open_image(path, false, SECTOR.into())?;
         let blocks = u32::try_from(bytes / u64::from(SECTOR))
@@ -28,7 +37,7 @@ impl Drive {
         Ok(Self { image, blocks })
     }
 
-    fn command(&self, cdb: &[u8; 32], data: &mut [u8; 64]) -> io::Result<Reply> {
+    pub(super) fn command(&self, cdb: &[u8; 32], data: &mut [u8; 64]) -> io::Result<Reply> {
         let &[op, flags, page, _, allocation, _, track, _, _, format, ..] = cdb;
         let allocation16 = usize::from(u16::from_be_bytes(part(cdb, 7)?));
         Ok(match op {

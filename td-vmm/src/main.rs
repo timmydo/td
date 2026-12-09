@@ -87,7 +87,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|pair-server|pair-client|feed-guest|feed-server] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--memory-mib 256..4096]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|pair-server|pair-client|feed-guest|feed-server] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--memory-mib 256..4096]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -97,6 +97,7 @@ fn run() -> io::Result<()> {
     let mut companion = None;
     let mut install_sector_size = None;
     let mut bus_choice = None;
+    let mut sata_cdrom = false;
     let mut nic = None;
     let mut cloud = None;
     let mut endpoint_dir = None;
@@ -124,6 +125,11 @@ fn run() -> io::Result<()> {
             medium = Some(virtio::Medium::Optical(optical::Drive::open(
                 path.as_ref(),
             )?));
+        } else if flag == "--cdrom-bus" && !sata_cdrom {
+            sata_cdrom = match path.to_str() {
+                Some("ahci") => true,
+                _ => return Err(usage()),
+            };
         } else if flag == "--usb-ro" && medium.is_none() {
             medium = Some(virtio::Medium::Usb(block::Block::open(
                 path.as_ref(),
@@ -229,6 +235,12 @@ fn run() -> io::Result<()> {
         ));
     }
     let bytes = memory_mib.unwrap_or(256) << 20;
+    if sata_cdrom {
+        let Some(virtio::Medium::Optical(drive)) = medium.take() else {
+            return Err(invalid("--cdrom-bus requires --cdrom-ro"));
+        };
+        medium = Some(virtio::Medium::SataOptical(drive));
+    }
     let interface = bus_choice.flatten();
     if matches!(interface, Some(virtio::Interface::Ahci)) && install_sector_size == Some(4096) {
         return Err(invalid("AHCI installer disks have 512-byte sectors"));

@@ -229,6 +229,24 @@ guest RAM is a host bus fatal error. The image holds every completed write
 after FLUSH CACHE, standby, disabling the write cache, or any write while
 it is disabled.
 
+With `--cdrom-bus ahci`, the `--cdrom-ro` medium is an ATAPI drive on
+such an adapter in PCI slot 2 instead of the virtio-scsi CD-ROM, and an
+installer target takes the secondary slot, staying virtio (`/dev/vda`)
+unless `--install-bus` says otherwise. The firmware boot order names
+the slot as `/pci@i0cf8/sata@2`, which OVMF translates generically, so the
+packet drive's boot option under that slot matches. The port signs as a
+packet device. IDENTIFY DEVICE aborts and DEVICE RESET completes with
+that signature, and IDENTIFY PACKET DEVICE describes a removable CD-ROM
+with 12-byte packets. PACKET carries the SCSI command block from the
+command table to the same read-only optical drive as the virtio-scsi
+CD-ROM, in DMA or PIO form. A packet drive cannot advertise a transfer
+limit, so a READ is refused only when its byte count would not fit the
+32-bit transfer count. A failed packet reports its sense key in the error
+register: an unreadable image is a medium error, and a PRD table that
+cannot hold the data is an aborted command. REQUEST SENSE returns the
+sense of the packet before it; any reset clears it. Linux names the drive
+`sr0`.
+
 With a primary disk attached, `--seed-ro IMAGE` adds a second raw disk on
 `/dev/vdb`. It has a read-only descriptor, shared lock and read-only
 virtio feature. Each disk has a separate PCI slot, I/O BAR, device ID and

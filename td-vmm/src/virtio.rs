@@ -10,6 +10,8 @@ pub(super) enum Medium {
     Optical(crate::optical::Drive),
     /// A USB storage device on its own xHCI controller.
     Usb(Block),
+    /// An ATAPI drive on its own AHCI adapter.
+    SataOptical(crate::optical::Drive),
 }
 pub(super) enum Companion {
     Seed(std::ffi::OsString),
@@ -127,6 +129,7 @@ impl Bus {
         Self::with_storage(primary, companion, nic, None, 256 << 20)
     }
 
+    /// A SATA optical medium sits on an AHCI adapter in the primary slot.
     /// With `storage`, the installer target and a raw disk ahead of it are
     /// NVMe or AHCI controllers in their PCI slots. Memory BARs below
     /// `low_end`, the end of low guest RAM, are ignored.
@@ -164,6 +167,10 @@ impl Bus {
                     boot_order = Some(crate::firmware::OPTICAL);
                     Some(target)
                 }
+                Some(Medium::SataOptical(_)) => {
+                    boot_order = Some(crate::firmware::SATA_OPTICAL);
+                    Some(target)
+                }
                 Some(Medium::Usb(_)) => {
                     boot_order = Some(crate::firmware::USB);
                     Some(target)
@@ -176,6 +183,15 @@ impl Bus {
         };
         let mut controllers = [None, None];
         let [first, second] = &mut controllers;
+        if let Some(Medium::SataOptical(drive)) =
+            primary.take_if(|m| matches!(m, Medium::SataOptical(_)))
+        {
+            *first = Some(Storage::Ahci(crate::ahci::Controller::optical(
+                drive,
+                low_end,
+                0xe000_c000,
+            )));
+        }
         let usb = match primary.take_if(|m| matches!(m, Medium::Usb(_))) {
             Some(Medium::Usb(disk)) => Some(crate::xhci::Controller::new(
                 crate::usb_storage::Storage::new(disk),
@@ -218,7 +234,7 @@ impl Bus {
                         match medium {
                             Medium::Disk(b) | Medium::InstallSource(b) => Backend::Disk(b),
                             Medium::Optical(d) => Backend::Optical(d),
-                            Medium::Usb(_) => return None,
+                            Medium::Usb(_) | Medium::SataOptical(_) => return None,
                         },
                         0xc001,
                     ))
@@ -931,6 +947,14 @@ mod tests {
             drop(bus);
             let mut bus = attach(Some(Medium::Optical(crate::optical::Drive::open(&iso)?)))?;
             assert_eq!(bus.boot_order, Some(crate::firmware::OPTICAL));
+            assert_eq!(class(&mut bus, 3)?, code);
+            drop(bus);
+            // A SATA CD-ROM keeps its adapter in slot 2 beside the target.
+            let mut bus = attach(Some(Medium::SataOptical(crate::optical::Drive::open(
+                &iso,
+            )?)))?;
+            assert_eq!(bus.boot_order, Some(crate::firmware::SATA_OPTICAL));
+            assert_eq!(class(&mut bus, 2)?, 0x0106_0102);
             assert_eq!(class(&mut bus, 3)?, code);
             drop(bus);
             assert!(Bus::with_storage(

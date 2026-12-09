@@ -162,6 +162,9 @@ pub(super) const NVME_PRIMARY: &BootOrder =
     &BootOrder::new(b"/pci@i0cf8/pci8086,5845@2/namespace@1,0\n\0");
 pub(super) const NVME_SECONDARY: &BootOrder =
     &BootOrder::new(b"/pci@i0cf8/pci8086,5845@3/namespace@1,0\n\0");
+// A packet device's boot option sits under its adapter's PCI slot, which
+// OVMF translates generically for an unrecognized node name.
+pub(super) const SATA_OPTICAL: &BootOrder = &BootOrder::new(b"/pci@i0cf8/sata@2\n\0");
 // OVMF matches a USB device by its controller's PCI slot.
 pub(super) const USB: &BootOrder =
     &BootOrder::new(b"/pci@i0cf8/usb@9/storage@1/channel@0/disk@0,0\n\0");
@@ -359,6 +362,7 @@ mod tests {
             Some(AHCI_PRIMARY),
             Some(AHCI_SECONDARY),
             Some(USB),
+            Some(SATA_OPTICAL),
         ] {
             let mut pc = Platform::new(2048 << 20, expected);
             let mut read = |selector: u16, bytes: &mut [u8]| {
