@@ -89,12 +89,15 @@ pub(super) fn boot(
         DiskBus::Nvme => {
             command.args(["--install-bus", "nvme"]);
         }
-        DiskBus::Ahci => {
+        DiskBus::Ahci if matches!(sector_size, SectorSize::Bytes4096) => {
             return Err(error(
                 admission,
                 "native-install",
-                "td-vmm has no AHCI controller",
+                "AHCI targets have 512-byte sectors",
             ))
+        }
+        DiskBus::Ahci => {
+            command.args(["--install-bus", "ahci"]);
         }
     }
     let _endpoints = if keyboard_console {

@@ -20,16 +20,17 @@ destination. This is test identification, not a real installer
 authorization mechanism. Firmware variables are private copies, networking is disabled,
 and the host boot runner owns deadlines and guest teardown. Pinned OVMF
 boots the same hybrid image as optical media or a read-only virtio disk
-and installs to 512-byte and 4Kn virtio and NVMe destinations.
+and installs to 512-byte and 4Kn virtio and NVMe destinations and
+512-byte AHCI destinations.
 A second fresh optical 512-byte installation brings the native total to
-nine distinct volume UUIDs. At both sector sizes on each bus, the host
+eleven distinct volume UUIDs. At each geometry on each bus, the host
 boots the installed disk with a duplicate volume identity, alone and after
 a blank disk of matching geometry. The optical interrupted-publication, refusal
 and reinstallation sequence also runs on td-vmm, as do the optical
 undersized-target, read-only-target, scratch-exhaustion and corrupt-payload
 cases. A writable virtio source exercises mounted-media exclusion on td-vmm.
-QEMU runs the USB interruption and refusal cases, the AHCI installations
-and NVMe installations from SATA optical and USB media. The full-system
+QEMU runs the USB interruption and refusal cases and the AHCI and NVMe
+installations from SATA optical and USB media. The full-system
 matrix boots optical and raw-disk media on td-vmm.
 Each fixture boot defaults to 180 seconds. A positive
 TD_QEMU_BOOT_TIMEOUT_SECS overrides that limit.
@@ -328,15 +329,16 @@ geometry.
 Both detached boots retain the installed target's sector size, so firmware
 must interpret the GPT and ESP actually written for that geometry.
 The positive four-boot sequence also runs at 512-byte geometry with an
-AHCI target, attached as ide-hd on its own ich9-ahci controller. It retains
-that bus through detached boots and gives the reordered decoy its own
-preceding AHCI controller. Live USB media is expected at /dev/sdb beside
-the AHCI target at /dev/sda. Linux allocates SCSI disk names asynchronously;
+AHCI target on its own AHCI controller: ide-hd on ich9-ahci under QEMU, or
+td-vmm's AHCI adapter. It retains that bus through detached boots and
+gives the reordered decoy its own preceding AHCI controller. QEMU's live
+USB media is expected at /dev/sdb beside the AHCI target at /dev/sda;
+td-vmm's optical and raw virtio media stay sr0 and vda. Linux allocates SCSI disk names asynchronously;
 the oracle deliberately requires the planned order to prove changed-path
 discovery. A timing-dependent order mismatch fails this fixture and does
 not by itself demonstrate a UUID discovery defect. AHCI targets are
-restricted to 512-byte logical sectors before constructing QEMU arguments;
-QEMU ide-hd does not support the virtio 4Kn case.
+restricted to 512-byte logical sectors, refused before either runner
+boots: neither QEMU ide-hd nor td-vmm's adapter supports a 4Kn target.
 The same ISO bytes serve all target buses.
 Every firmware boot uses fresh private firmware variables. Interruption and refusal cases retain virtio/512-byte geometry;
 the full-system diagnostic installs through both media attachments onto

@@ -457,9 +457,9 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
         (DiskBus::Nvme, SectorSize::Bytes512),
         (DiskBus::Nvme, SectorSize::Bytes4096),
     ] {
-        // td-vmm has no AHCI; QEMU keeps the AHCI, NVMe and USB cases.
+        // QEMU keeps its SATA-optical and USB AHCI and NVMe cases.
         let raw_medium = match (native, bus) {
-            (true, DiskBus::Ahci) | (false, DiskBus::Virtio) => continue,
+            (false, DiskBus::Virtio) => continue,
             (true, _) => ("raw", FirmwareAttachment::NativeRawSource, "/dev/vda"),
             (false, DiskBus::Ahci) => ("usb", FirmwareAttachment::Usb, "/dev/sdb"),
             (false, DiskBus::Nvme) => ("usb", FirmwareAttachment::Usb, "/dev/sda"),
@@ -586,8 +586,8 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
             }
         }
     }
-    if native && volume_ids.len() != 9 {
-        return Err("native-install requires nine independent volume identities".into());
+    if native && volume_ids.len() != 11 {
+        return Err("native-install requires eleven independent volume identities".into());
     }
     let interrupted_live = scratch.path().join("interrupted.cpio");
     write(
@@ -861,7 +861,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
         None,
     )?;
     println!(
-        "PASS: native optical and raw disk installation on 512-byte and 4Kn virtio and NVMe disks, UUID binding, persistent reordered boots, interruption recovery and refusals. The mounted writable source refused all formatters and released its claim after unmount. Both disks retained their contents."
+        "PASS: native optical and raw disk installation on 512-byte and 4Kn virtio and NVMe disks and 512-byte AHCI disks, UUID binding, persistent reordered boots, interruption recovery and refusals. The mounted writable source refused all formatters and released its claim after unmount. Both disks retained their contents."
     );
     Ok(())
 }

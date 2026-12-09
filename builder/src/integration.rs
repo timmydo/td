@@ -65,7 +65,7 @@ const STEPS: &[Step] = &[
     Step {
         name: NATIVE_INSTALL,
         argv: &[],
-        proves: "the optical and raw-disk installer boots write 512-byte-sector and 4Kn virtio and NVMe destinations, refuses duplicate volume identities and boots the same deployment twice across disk reordering on KVM; an interrupted publication refuses to boot until reinstallation, rejected installs preserve the entire destination, and the formatter refuses the mounted writable source until unmount",
+        proves: "the optical and raw-disk installer boots write 512-byte-sector and 4Kn virtio and NVMe destinations and 512-byte AHCI destinations, refuses duplicate volume identities and boots the same deployment twice across disk reordering on KVM; an interrupted publication refuses to boot until reinstallation, rejected installs preserve the entire destination, and the formatter refuses the mounted writable source until unmount",
     },
     Step {
         name: NATIVE_ROLLBACK,

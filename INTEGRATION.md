@@ -65,12 +65,13 @@ diagnostic initramfs. Run it directly with
 
 The `native-install` step boots the hybrid installer as an optical or read-only
 raw disk on td-vmm,
-installs to private virtio and NVMe disks with 512-byte and 4096-byte sectors,
+installs to private virtio and NVMe disks with 512-byte and 4096-byte sectors
+and to AHCI disks with 512-byte sectors,
 checks duplicate-UUID refusal and boots each installed deployment twice
 with the installation media detached.
 The second boot must find the same state after the disk moves to
-`/dev/vdb` or `/dev/nvme1n1`; Linux probes NVMe controllers
-asynchronously, so that name is an accepted ordering risk. On another
+`/dev/vdb`, `/dev/nvme1n1` or `/dev/sdb`; Linux probes NVMe and SATA
+disks asynchronously, so those names are an accepted ordering risk. On another
 disk, the installer interrupts publication while the staged kernel is
 incomplete. After a power cut the detached disk must
 refuse to select a deployment. Reinstalling from the original ISO must
