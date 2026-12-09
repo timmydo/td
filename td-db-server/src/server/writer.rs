@@ -6,13 +6,19 @@
 //! work, receipts past their horizon, then each trigram index's merge
 //! before its vacuum. A step aborted `Budget` runs again with half its
 //! slice; one that fails at its smallest backs off. Admin requests run
-//! here one at a time: a checkpoint, the last `Prepare` frame, and
-//! `Activate`'s begin, cancel and activation.
+//! here one at a time: a checkpoint, the last `Prepare` frame,
+//! `Activate`'s begin, cancel and activation, and `Grow`. Before each
+//! maintenance step it calls the engine's growth step and logs what
+//! the growth did (DESIGN.md §16, "Growth").
 
 use super::admin::{self as adm, Body};
 use super::answer;
+use super::growlog::{left, pack, unpack, Left, Say, Seen};
 use super::serve::SCHEMA_BYTES;
-use super::{encode, lock, End, Gen, Hold, HoldKind, Hub, SEngine, Slot, TICK};
+use super::{
+    encode, lock, End, Gen, Hold, HoldKind, Hub, SEngine, Slot, GROW_AT_MAX, GROW_FILLING,
+    GROW_IDLE, GROW_OFF, GROW_WAITING, TICK,
+};
 use crate::catalog::{Activation, Begin, Cancel, Pending, Prepared, SourceError, ADMIN_ROLE};
 use crate::exec::{
     Builder, Call, Executor, Maintain, Upload, Work, BUILD_SLICE, MERGE_SLICE, VACUUM_SLICE,
@@ -23,9 +29,12 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use td_alloc::{Budget, BudgetVec};
 use td_db::blob::MAX_UPLOADS;
-use td_db::engine::{Abort, Outcome, Request, ResolveRequest, TxnRequest};
+use td_db::engine::{
+    Abort, Grow, GrowState, Lacked, Outcome, Request, ResolveRequest, TxnRequest, Why,
+};
 use td_db::error::Error;
 use td_db::io::Clock;
+use td_db::layout::BLOCK64;
 use td_db::superblock::FLAG_BARRIER;
 use td_db::txn::{Program, Stop, Tx};
 use td_db_client::schema::{IndexKind, Schema};
@@ -103,6 +112,40 @@ pub(crate) struct Writer<'a, 'c, 'd, 's> {
     /// Migration work, and trigram work, that could not progress.
     build_backoff: Option<Instant>,
     trigram_backoff: Option<Instant>,
+}
+
+/// The growth as `Stats` names it: its state and target, in blocks.
+fn growth_state(hub: &Hub<'_>, engine: &SEngine<'_>) -> (u8, u64) {
+    let published = engine.superblock().block_count;
+    match engine.grow_state() {
+        _ if hub.cfg.max_size == 0 => (GROW_OFF, 0),
+        GrowState::Filling { target } => (GROW_FILLING, target),
+        GrowState::Waiting { target, .. } => (GROW_WAITING, target.unwrap_or(0)),
+        GrowState::Idle
+            if published.saturating_add(engine.least_growth()) > engine.max_blocks() =>
+        {
+            (GROW_AT_MAX, 0)
+        }
+        GrowState::Idle => (GROW_IDLE, 0),
+    }
+}
+
+/// Publish the growth's figures for `Stats`: the maximum, the state,
+/// the target and the bytes filled, from which `Stats` takes what is
+/// past its own reading of the size.
+pub(super) fn observe(hub: &Hub<'_>, engine: &SEngine<'_>) {
+    let o = &hub.engine;
+    let r = Ordering::Relaxed;
+    let (state, target) = growth_state(hub, engine);
+    let filled = engine
+        .superblock()
+        .block_count
+        .saturating_add(engine.unpublished().unwrap_or(0));
+    o.size_max
+        .store(engine.max_blocks().saturating_mul(BLOCK64), r);
+    // Release: a reading of this state finds `grows` counted before it.
+    o.growth.store(pack(state, target), Ordering::Release);
+    o.grow_filled.store(filled.saturating_mul(BLOCK64), r);
 }
 
 /// The decoded request of a queued slot.
@@ -435,7 +478,11 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
             }
             let building = pend.as_ref().is_some_and(|p| p.builder.is_some());
             let room = if building { 1 } else { GROUP };
-            let wait = if self.due { Duration::ZERO } else { TICK };
+            let wait = if self.due {
+                Duration::ZERO
+            } else {
+                self.grow_wait()
+            };
             let n = self
                 .hub
                 .queue
@@ -457,6 +504,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                     self.group(ms, pend.as_deref_mut());
                 }
             }
+            self.grow();
             if let Err(e) = self.maintain(pend.as_deref_mut(), n == 0) {
                 self.hub.log.line(format_args!("maintenance: {e}"));
             }
@@ -464,13 +512,210 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
         }
     }
 
-    /// An orderly stop's last checkpoint.
+    /// An orderly stop's last checkpoint. A growth under way is ended
+    /// first, at what it filled, so that the checkpoint publishes all of
+    /// it rather than keep a remainder short of the least growth to
+    /// fill; what it still leaves stays a tail. Either is said.
     fn stop(&mut self) -> End {
-        match self.engine.checkpoint() {
+        let target = match self.engine.grow_state() {
+            GrowState::Filling { target }
+            | GrowState::Waiting {
+                target: Some(target),
+                ..
+            } => Some(target),
+            _ => None,
+        };
+        if target.is_some() {
+            let filled = self
+                .engine
+                .superblock()
+                .block_count
+                .saturating_add(self.engine.unpublished().unwrap_or(0));
+            if let Err(e) = self.engine.grow_to(filled) {
+                self.hub.log.line(format_args!("growth at the stop: {e}"));
+            }
+        }
+        let r = self.engine.checkpoint();
+        self.publish();
+        let published = self.engine.superblock().block_count;
+        let filled = published.saturating_add(self.engine.unpublished().unwrap_or(0));
+        match left(published, filled, target) {
+            Some(Left::Short {
+                target,
+                filled,
+                unpublished: 0,
+            }) => self.hub.log.line(format_args!(
+                "stopping: growth to {} left at {}",
+                target.saturating_mul(BLOCK64),
+                filled.saturating_mul(BLOCK64)
+            )),
+            Some(Left::Short {
+                target,
+                filled,
+                unpublished,
+            }) => self.hub.log.line(format_args!(
+                "stopping: growth to {} left at {}, {} bytes of it past the store's size \
+                 unpublished",
+                target.saturating_mul(BLOCK64),
+                filled.saturating_mul(BLOCK64),
+                unpublished.saturating_mul(BLOCK64)
+            )),
+            Some(Left::Unpublished { blocks }) => self.hub.log.line(format_args!(
+                "stopping: {} bytes filled past the store's size left unpublished",
+                blocks.saturating_mul(BLOCK64)
+            )),
+            None => {}
+        }
+        match r {
             Ok(()) => End::Stop,
             Err(e) => {
                 self.hub.log.line(format_args!("the last checkpoint: {e}"));
                 End::Failed
+            }
+        }
+    }
+
+    /// How long the loop may wait for work: a tick, cut to when the
+    /// growth's step is next due.
+    fn grow_wait(&self) -> Duration {
+        match self.engine.grow_due_ns() {
+            Some(due) => {
+                let now = self.hub.db.clock().monotonic_ns();
+                TICK.min(Duration::from_nanos(due.saturating_sub(now)))
+            }
+            None => TICK,
+        }
+    }
+
+    /// The engine's growth step, between groups, and its line.
+    fn grow(&mut self) {
+        match self.engine.grow_step() {
+            Ok(g) => self.grew(g),
+            Err(e) => self.hub.log.line(format_args!("growth: {e}")),
+        }
+    }
+
+    /// Say what a growth step, or the admin's `Grow`, did (DESIGN.md
+    /// §16, "Growth"): a start and why, and a fill the filesystem
+    /// refused, at once and then at most once a minute.
+    fn grew(&self, g: Grow) {
+        let hub = self.hub;
+        match g {
+            Grow::Started { from, target, why } => {
+                lock(&hub.grow).started(target, Instant::now());
+                let mut text = [0u8; 64];
+                let why = match (why, self.engine.lacked()) {
+                    (Why::Threshold, _) => "under grow-below",
+                    (Why::Admin, _) => "the admin's request",
+                    (Why::Need, Some(Lacked { blocks, waited })) => {
+                        let bytes = blocks.saturating_mul(BLOCK64);
+                        if waited {
+                            adm::message(
+                                &mut text,
+                                format_args!("{bytes} still lacking after a checkpoint"),
+                            )
+                        } else {
+                            adm::message(&mut text, format_args!("a request lacked {bytes}"))
+                        }
+                    }
+                    (Why::Need, None) => "a request lacked room",
+                };
+                hub.log.line(format_args!(
+                    "growing from {} to {} bytes: {why}",
+                    from.saturating_mul(BLOCK64),
+                    target.saturating_mul(BLOCK64)
+                ));
+            }
+            Grow::NoSpace {
+                filled,
+                target,
+                retry_ns,
+            } => {
+                hub.engine.grow_failures.fetch_add(1, Ordering::Relaxed);
+                if lock(&hub.grow).refused(Instant::now()) {
+                    hub.log.line(format_args!(
+                        "growth stopped at {} of {} bytes: no space on the filesystem; again \
+                         in {} s",
+                        filled.saturating_mul(BLOCK64),
+                        target.saturating_mul(BLOCK64),
+                        retry_ns.div_ceil(1_000_000_000)
+                    ));
+                }
+            }
+            Grow::Idle | Grow::Slice | Grow::Filled | Grow::Resumed => {}
+        }
+    }
+
+    /// What the pass's end sees of the growth, for its lines.
+    fn seen(&self) -> Seen {
+        let hub = self.hub;
+        let (state, target) = growth_state(hub, self.engine);
+        let (usable, low) = match hub.db.space() {
+            Ok(sp) => {
+                // The threshold automatic growth starts under.
+                let below = (hub.cfg.grow_below / BLOCK64).min(sp.size / 4);
+                (sp.usable(), below.max(self.engine.space_reserve()))
+            }
+            Err(_) => (u64::MAX, 0),
+        };
+        Seen {
+            published: self.engine.superblock().block_count,
+            unpublished: self.engine.unpublished().unwrap_or(0),
+            least: self.engine.least_growth(),
+            state,
+            target,
+            max: self.engine.max_blocks(),
+            automatic: hub.cfg.grow_step != 0,
+            usable,
+            low,
+            refusals: hub.engine.space_refusals.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Publish the growth for `Stats` and say what the pass changed
+    /// (DESIGN.md §16, "Growth"): a growth published or raised, the
+    /// store at its maximum, and space low or a refusal for space while
+    /// it cannot grow. `grows` is counted before the state is
+    /// published, so a reading that sees a store idle at its new size
+    /// counts its growth.
+    fn watch(&self) {
+        let hub = self.hub;
+        let seen = self.seen();
+        let says = lock(&hub.grow).seen(&seen, Instant::now());
+        if matches!(says.first(), Some(Some(Say::Grew { .. }))) {
+            hub.engine.grows.fetch_add(1, Ordering::Relaxed);
+        }
+        observe(hub, self.engine);
+        let b = |blocks: u64| blocks.saturating_mul(BLOCK64);
+        for say in says.into_iter().flatten() {
+            match say {
+                Say::Grew { size, ms: Some(ms) } => hub
+                    .log
+                    .line(format_args!("grew to {} bytes in {ms} ms", b(size))),
+                Say::Grew { size, ms: None } => {
+                    hub.log.line(format_args!("grew to {} bytes", b(size)))
+                }
+                Say::Raised { target } => hub
+                    .log
+                    .line(format_args!("growth raised to {} bytes", b(target))),
+                Say::AtMax { max, size } if size >= max => hub.log.line(format_args!(
+                    "at max-size {}: the store will not grow again",
+                    b(max)
+                )),
+                Say::AtMax { max, size } => hub.log.line(format_args!(
+                    "within the least growth of max-size {}, at {}: the store will not grow \
+                     again",
+                    b(max),
+                    b(size)
+                )),
+                Say::Low { usable, size } => hub.log.line(format_args!(
+                    "space is low: {} bytes usable of {}; the store cannot grow",
+                    b(usable),
+                    b(size)
+                )),
+                Say::Full { refusals } => hub.log.line(format_args!(
+                    "the store is full: a request was refused for space ({refusals} since start)"
+                )),
             }
         }
     }
@@ -484,6 +729,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
             .store(self.engine.log_capacity(), Ordering::Relaxed);
         o.clock_gap_ms
             .store(self.engine.clock_gap_ms(), Ordering::Relaxed);
+        self.watch();
     }
 
     /// Run one admin transaction under the admin's role.
@@ -607,6 +853,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                     }
                 }
             }
+            Some(Admin::Grow) => step = self.grow_to(&mut g, body),
             _ => reply(&mut g, &Answer::Fatal("not the writer's")),
         }
         drop(g);
@@ -617,6 +864,95 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
         }
         self.post(i);
         step
+    }
+
+    /// The admin's `Grow` (DESIGN.md §16, "Admin requests"): set the
+    /// growth's target, answered at once with the size, the target, the
+    /// maximum and whether it ended a growth; progress is `Stats`'.
+    fn grow_to(&mut self, g: &mut Slot<'_, '_>, body: &[u8]) -> Option<Step> {
+        let Some(to) = body
+            .get(..8)
+            .and_then(|b| <[u8; 8]>::try_from(b).ok())
+            .map(u64::from_le_bytes)
+        else {
+            refuse(g, "a grow body is to:u64");
+            return None;
+        };
+        if self.hub.cfg.max_size == 0 {
+            refuse(g, "growth is off: max-size 0");
+            return None;
+        }
+        if to % BLOCK64 != 0 {
+            refuse(g, "a size in whole 8 KiB blocks");
+            return None;
+        }
+        let max = self.engine.max_blocks();
+        let mut text = [0u8; 128];
+        let under_way = matches!(
+            self.engine.grow_state(),
+            GrowState::Filling { .. }
+                | GrowState::Waiting {
+                    target: Some(_),
+                    ..
+                }
+        );
+        match self.engine.grow_to(to / BLOCK64) {
+            Ok(grow) => {
+                let ended = under_way && grow == Grow::Filled;
+                if ended {
+                    lock(&self.hub.grow).ended();
+                    let filled = self
+                        .engine
+                        .superblock()
+                        .block_count
+                        .saturating_add(self.engine.unpublished().unwrap_or(0));
+                    self.hub.log.line(format_args!(
+                        "growth ended at {} bytes by the admin's request",
+                        filled.saturating_mul(BLOCK64)
+                    ));
+                }
+                self.grew(grow);
+                observe(self.hub, self.engine);
+                let o = &self.hub.engine;
+                let mut b = [0u8; 32];
+                let mut w = Body::ok(&mut b);
+                w.u64(self.engine.superblock().block_count.saturating_mul(BLOCK64))
+                    .u64(unpack(o.growth.load(Ordering::Relaxed)).1)
+                    .u64(max.saturating_mul(BLOCK64))
+                    .u8(u8::from(ended));
+                let n = w.len();
+                status(g, b.get(..n).unwrap_or_default());
+                None
+            }
+            Err(Error::Invalid(_)) if to / BLOCK64 > max => {
+                let m = adm::message(
+                    &mut text,
+                    format_args!("past the maximum, {} bytes", max.saturating_mul(BLOCK64)),
+                );
+                refuse(g, m);
+                None
+            }
+            Err(Error::Invalid(_)) => {
+                let least = self
+                    .engine
+                    .superblock()
+                    .block_count
+                    .saturating_add(self.engine.least_growth());
+                let m = adm::message(
+                    &mut text,
+                    format_args!(
+                        "less than the least growth: at least {} bytes",
+                        least.saturating_mul(BLOCK64)
+                    ),
+                );
+                refuse(g, m);
+                None
+            }
+            Err(e) => {
+                reply(g, &answer::store_error(&e));
+                self.engine.failed().then_some(Step::End(End::Failed))
+            }
+        }
     }
 
     /// Cancel the store's pending migration `digest`. Its `Begin` took

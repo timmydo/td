@@ -236,8 +236,10 @@ to three times, the first of which may only reclaim release-queue room
 the least growth past it (`MIN_GROW`, section 6) is refused against
 the selected superblock before the store is recovered, and `restore`
 and `recover` refuse such a `--size`, or one past the ceiling, at the
-backup's superblock frame, before anything is copied. The admin socket's `Grow` is
-answered `Denied`. Shrinking is export and import. Sizes: 4 MiB to
+backup's superblock frame, before anything is copied. A served store
+grows online by the same two phases, between the writer's groups
+(section 16, "Growth"); the admin socket's `Grow` sets that growth's
+target. Shrinking is export and import. Sizes: 4 MiB to
 128 GiB, default 8 GiB; log area 1 MiB to 4 GiB, an even number of
 blocks and at most a quarter of the file at creation, default 256 MiB;
 the ring's capacity is half the area. The small minimums serve tests
@@ -1261,8 +1263,10 @@ two images, write order and five bitmaps.
 
 `max_blocks` is the larger of the engine's maximum
 (`DbConfig::max_blocks`) and the store's size, in blocks: the server
-opens a store for its own size, an offline growth for its target. The
-six bitmaps come to 96 KiB a GiB of it: 768 KiB for an 8 GiB store.
+opens a store for its `max-size`, 64 GiB by default (its own size under
+`max-size 0`), an offline growth for its target. The
+six bitmaps come to 96 KiB a GiB of it: 768 KiB for an 8 GiB store,
+6 MiB for the server's default maximum.
 Capacity past the store's size is reserved at open and untouched until
 growth uses it. Tests state a small maximum.
 
@@ -2922,7 +2926,8 @@ would retry. The writer takes up to 64 queued slots at once, client
 requests or one admin request alone, and runs the client ones as one
 engine call on its own executor; while a migration is begun each group
 is one request, whose program runs through the builder's hook (section
-15). Between groups it runs one maintenance step, in this order: a
+15). Between groups it calls the engine's growth step ("Growth",
+below) and runs one maintenance step, in this order: a
 checkpoint when due; the pending migration's next work (a pending
 trigram merge, a build step, a program command); receipts past their
 horizon and those of roles the catalog no longer names (section 12);
@@ -3030,9 +3035,15 @@ write-timeout-ms 10000
 admin-idle-ms 600000
 backup-max-ms 3600000      # 1 to 86,400,000: a backup's hold
 archive DIR                # absolute, plain, one word, <= 512 bytes
+max-size 64G               # 0, or 4 MiB to 128 GiB; 0: never grows
+grow-step 1G               # 0, or 8 MiB to 128 GiB; 0: only by `Grow`
+grow-below 1G              # 0 to 128 GiB; default the step
 role NAME group GID [reserve N] [quota N] [idle-ms N] [uploads N]
      [executors N] [executor-reserve N]                  # one line
 ```
+
+Sizes are bytes or take a `K`, `M`, `G` or `T` suffix; `max-size`,
+`grow-step` and `grow-below` are whole 8 KiB blocks.
 
 A role is named as the schema declares it, by the grammar's rule for a
 role's name (section 13: case-sensitive, neither reserved nor
@@ -3079,7 +3090,11 @@ checks each as its clients do, and only then takes up the archive
 its sockets, removes the socket directories it made, and leaves the
 archive as it was. SIGTERM keeps its default action: catching it
 needs a signal syscall surface, and recovery makes a stop by signal as
-safe as a crash. The orderly stop is the admin's `Checkpoint` with
+safe as a crash. Nor is `SIGXFSZ` caught: a fill past the process's
+file-size limit kills the server, which is safe as a crash is; a death
+that left bytes past the store's size makes the next start wait before
+growing again ("Growth", below). A service runs without such a limit,
+or with `max-size` under it. The orderly stop is the admin's `Checkpoint` with
 body `[1]` (`td-db-server stop --run DIR`): the writer checkpoints,
 answers, the archiver copies what the log holds and a checkpoint
 records it, and the server closes its sockets and exits 0. It keeps
@@ -3122,8 +3137,46 @@ caller that never calls the step leaves the engine idle, and the engine
 then does what it did without growth, but for the one checkpoint
 before a hold is revoked for space (section 6). `DbConfig` carries the
 growth's figures, in blocks: `grow_step`, what one automatic growth
-adds, 0 for none; `grow_below`, the threshold; and `tail`, below. The
-server serves with none yet: its stores grow offline (section 3).
+adds, 0 for none; `grow_below`, the threshold; and `tail`, below.
+
+The server grows its store up to its maximum: the larger of
+`max-size`, 64 GiB by default, and the store's size. The free set and
+the checkpoint's floor are sized for that maximum at start (sections
+6, 10). A store created larger than `max-size` serves and does not
+grow, said once at start: as a `max-size` under the store's size
+when a line names it, as a store past the default when none does. `max-size 0` fixes the store at its
+size: `Grow` is refused and `Stats` says `grow_state off`. `grow-step`,
+1 GiB by default, is what one automatic growth adds, and `grow-below`,
+by default the step, the threshold; the engine cuts the step to the
+store's size and the threshold to a quarter of it (below), so a 16 MiB store
+grows by 16 MiB when under 4 MiB is left. `grow-step 0` leaves growth
+to `Grow`. The configuration refuses a `grow-step` or `grow-below`
+other than 0 beside `max-size 0`, `grow-below` beside `grow-step 0`,
+and either past `max-size`. The writer calls the step once a pass, before its
+maintenance step, so a growth filled is published by that pass's
+checkpoint, and cuts its wait for work to `grow_due_ns`. It logs
+within the log's rate ("Process"): a growth started, and
+why; a target raised; each publish that raised the size, and how long
+since the growth started, which a checkpoint during a fill can make
+more than one per growth; a growth `Grow` ended; a fill the filesystem
+refused, at once and then at most once a minute; the store at its
+maximum, or within `MIN_GROW` of it, once; space low (usable under the
+threshold) while the store cannot grow (off, at its maximum, waiting,
+or with `grow-step 0` and no growth filling), once until usable has
+been over twice the threshold; a refusal for space while it cannot
+grow, at most once a minute; and, at the orderly stop, a growth it
+leaves short of its target, or filled bytes it leaves unpublished.
+The orderly stop ends a growth under way at what it filled
+(`grow_to`) before its last checkpoint, so that checkpoint publishes
+all of it, which the rule below that keeps `MIN_GROW` for a fill's end
+would otherwise withhold, as much as a step, leaving it a tail and
+the next start a 60 s wait. Filled past the count by under `MIN_GROW`,
+which no checkpoint publishes, stays a tail, and the stop line says
+how much: with the target not reached, or alone.
+What it has said is the server's (`growlog.rs`), kept across
+generations as the engine's growth is, and each decision is a function
+of that, what a pass's end sees and the time. At start it logs bytes
+past the store's size, saying whether growth waits.
 
 The engine can grow while `grow_step` is not 0, the store is at least
 `MIN_GROW` (section 6) under its maximum, and it is not waiting. Then
@@ -3248,6 +3301,7 @@ the server, its command line and tests):
 | `Backup` | empty | `Stream` (the backup stream), `Status` `commit_seq:u64 frames:u64 blocks:u64` |
 | `Export` | empty | `Stream` (the export stream), `Status` `commit_seq:u64 frames:u64 bytes:u64 state[32] sha256[32]` |
 | `SetBarrier` | `set:u8`, 0 or 1 | `Status` `commit_seq:u64` |
+| `Grow` | `to:u64` (bytes) | `Status` `size:u64 target:u64 max:u64 ended:u8` |
 
 A `Status` body is `0` and its fields, or `1`, `len:u8` and a message.
 `Prepare`'s source exceeds a frame, so it comes in frames, each with
@@ -3286,10 +3340,26 @@ request and holds it until the stream ends, and another is refused while
 it does.
 `SetBarrier`
 checkpoints with the barrier bit set or cleared, then serves
-accordingly. `Follow` is answered `Denied` (section 17), and `Grow`,
-which runs offline (section 3). The command line's `prepare`, `begin`,
+accordingly. `Grow` sets the growth's target and is answered at
+once, with the store's size, the target (0 when there is none) and the
+maximum, in bytes, and `ended` 1 when it ended a growth under way;
+`Stats` reports the growth. A `to` at or under what is filled ends a
+growth there, though a trigger that still holds starts another:
+`grow-step 0` is what stops automatic growth. With no growth under way
+such a `to` changes nothing: `grow --run` says the size when it is at
+least `to`, and otherwise that `to` is filled and awaits a checkpoint,
+which `--wait` waits for; a checkpoint publishes only once `MIN_GROW`
+is filled past the size, so under it `--wait` ends short. One less
+than `MIN_GROW` past the size, past the maximum, off a block, or under
+`max-size 0` is refused, saying which. `Follow` is answered `Denied`
+(section 17). The command line's `prepare`, `begin`,
 `activate`, `cancel`, `stats`, `stop`, `checkpoint`, `verify --run`, `backup`,
-`export --run` and `barrier` send these; `archive-enable`,
+`export --run`, `barrier` and `grow --run` send these; `grow --run
+--wait` then reads `Stats` each second until the size reaches `to`, or
+the growth is waiting, off, at its maximum or ended short of it (idle
+with nothing filled at two readings in a row, since one can fall
+between the answer and the writer's next pass, or idle and unchanged
+for 30); it returns at once when nothing is under way; `archive-enable`,
 `archive-disable`, `verify-archive`, `prune-archive` and `recover` run
 offline (section 17). One table names each command's forms and the
 flags each takes (`main.rs`, `COMMANDS`): a command runs only when one
@@ -3560,10 +3630,10 @@ state. As built it is `name value` text lines: the schema version,
 commit sequence, log use and capacity, clock gap, checkpoints, groups
 and maintenance steps run, the migration's state, snapshots held,
 cache frames and dirty ones, uptime, the holds in force, a revoked one
-not counted (`holds`, section 17) and the barrier, the space lines
-below, each role's connections, and per occupied slot its role,
+not counted (`holds`, section 17) and the barrier, the space and
+growth lines below, each role's connections, and per occupied slot its role,
 requests and snapshot age; the per-tree and blob counts are `verify`'s
-report (section 17). With an archive, after the space lines: its epoch
+report (section 17). With an archive, after the growth lines: its epoch
 directory (one word, as its `DIR` is, so one token on its line),
 `archive_start_lsn` (where its history starts), `archived_lsn`,
 `archive_behind_bytes` (the durable log end less the archived LSN),
@@ -3574,7 +3644,8 @@ The space lines are bytes, in this order:
 
 ```text
 size_bytes        the store's size
-size_max_bytes    its largest: its size, as a store grows only offline
+size_max_bytes    its largest: the larger of `max-size` and the size,
+                  or the size under `max-size 0`
 prefix_bytes      the superblocks and the log area, before the grid
 used_bytes        grid blocks live in the newest state
 pending_bytes     released, until a checkpoint, snapshot or hold ends
@@ -3584,7 +3655,26 @@ reserve_bytes     the free bytes under which inserts are refused
 usable_bytes      free less reserve, 0 at least
 space_refusals    transactions aborted `Space` and uploads refused
                   `Space`, since start
+grow_state        off, idle, filling, waiting or at-max
+grow_target_bytes the growth's target, 0 when none
+grow_filled_bytes appended past size_bytes, not yet published
+grows             publishes that raised size_bytes since start
+grow_failures     fills the filesystem refused since start
 ```
+
+The growth lines are the engine's state as the writer last published
+it, between groups: `off` under `max-size 0`; `at-max` once the store
+is less than `MIN_GROW` under its maximum; `waiting` after a refused
+fill or at a start that found bytes past the store's size, its target
+0 for the latter; `filling`; else `idle`. The state and target are
+one word, so a reading pairs them. The writer publishes the bytes
+filled, published or not, and `Stats` subtracts its own reading of
+`size_bytes`, so a publish between the two cannot count bytes twice.
+The writer counts `grows` when it sees a publish, at the end of the
+pass that made it, and before it stores the state, so a reading of a
+state stored after the publish has its count; `size_bytes` is read at
+the request, and can show a publish that `grows` and the state do not
+show yet.
 
 `size = prefix + used + pending + upload + free`, exactly: the store's
 blocks, as bytes, in one reading of the free set under its mutex, the
@@ -4455,6 +4545,8 @@ before it was set keep their binding.
 | --- | --- |
 | Block / log sector | 8,192 / 4,096 bytes |
 | Store file | 4 MiB – 128 GiB, default 8 GiB |
+| Growth | to `max-size`, default 64 GiB, 0 for none; step default 1 GiB, at most the store's size, published by any checkpoint during its fill that can publish `MIN_GROW` and leave `MIN_GROW` to its end; slices of 8 MiB; an increment at least `need` in whole slices, 8 MiB by default; wait 1 s to 60 s, 60 s at a start that found an unfinished growth |
+| Checkpoint's floor | a block and a release slot for each free-set page at the maximum: 131 at 64 GiB, 260 at 128 GiB |
 | Log area | 1 MiB – 4 GiB, even blocks, at most a quarter of the file; default 256 MiB |
 | Log ring capacity | half the area: two copies; the largest group needs 8 MiB + 4 KiB |
 | Tree height | 8 |

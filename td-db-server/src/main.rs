@@ -5,6 +5,7 @@
 //! td-db-server create --store FILE [--size N] [--log N] [--schema FILE]
 //! td-db-server serve --store FILE --run DIR --config FILE
 //! td-db-server grow --store FILE --to N
+//! td-db-server grow --run DIR --to N [--wait]
 //! td-db-server verify --store FILE
 //! td-db-server restore --in FILE --store NEW [--size N]
 //! td-db-server verify-backup --in FILE
@@ -41,7 +42,10 @@
 //! into a new store and replays the archive's log to commit `N`, to wall
 //! time `MS` in milliseconds, or to its end (DESIGN.md §17).
 //!
-//! Sizes are bytes, or with a `K`, `M` or `G` suffix. Exit status: 0
+//! `grow --store` grows a stopped store; `grow --run` asks the serving
+//! one to grow to `N` and, with `--wait`, waits until it has.
+//!
+//! Sizes are bytes, or with a `K`, `M`, `G` or `T` suffix. Exit status: 0
 //! done (for `serve`, an orderly stop), 1 a failure of the store or
 //! the request, 2 a usage or configuration error.
 
@@ -55,7 +59,7 @@ use std::time::Duration;
 use td_db_client::schema::SOURCE_MAX;
 use td_db_client::wire::{Admin, BUF};
 use td_db_server::audit::Hex;
-use td_db_server::config::{Config, ADMIN, FILE_MAX};
+use td_db_server::config::{size, Config, ADMIN, FILE_MAX};
 use td_db_server::file::{self, NewStore, DEFAULT_SIZE};
 use td_db_server::logical;
 
@@ -65,6 +69,7 @@ use td_db_server::server::{self, Exit, FixedPath, Options};
 const USAGE: &str = "usage: td-db-server create --store FILE [--size N] [--log N] [--schema FILE]
        td-db-server serve --store FILE --run DIR --config FILE
        td-db-server grow --store FILE --to N
+       td-db-server grow --run DIR --to N [--wait]
        td-db-server verify --store FILE
        td-db-server restore --in FILE --store NEW [--size N]
        td-db-server verify-backup --in FILE
@@ -94,20 +99,6 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
-/// `N`, `NK`, `NM` or `NG` bytes.
-fn size(v: &str) -> Option<u64> {
-    let (digits, shift) = match v.as_bytes().last()? {
-        b'K' | b'k' => (v.get(..v.len() - 1)?, 10),
-        b'M' | b'm' => (v.get(..v.len() - 1)?, 20),
-        b'G' | b'g' => (v.get(..v.len() - 1)?, 30),
-        _ => (v, 0),
-    };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse::<u64>().ok()?.checked_mul(1 << shift)
-}
-
 // Each flag, a bit of `Flags::given`.
 const STORE: u32 = 1 << 0;
 const RUN: u32 = 1 << 1;
@@ -126,6 +117,7 @@ const TO_COMMIT: u32 = 1 << 13;
 const TO_TIME: u32 = 1 << 14;
 const BEFORE: u32 = 1 << 15;
 const BARRIER: u32 = 1 << 16;
+const WAIT: u32 = 1 << 17;
 
 /// Each flag by name, its bit.
 const FLAG_BITS: &[(&str, u32)] = &[
@@ -147,6 +139,7 @@ const FLAG_BITS: &[(&str, u32)] = &[
     ("--before", BEFORE),
     ("--clear", BARRIER),
     ("--set", BARRIER),
+    ("--wait", WAIT),
 ];
 
 /// Each command's forms and the flags each takes: a command is run only
@@ -156,6 +149,7 @@ const COMMANDS: &[(&str, u32)] = &[
     ("create", STORE | SIZE | LOG | SCHEMA),
     ("serve", STORE | RUN | CONFIG),
     ("grow", STORE | TO),
+    ("grow", RUN | TO | WAIT),
     ("verify", STORE),
     ("verify", RUN),
     ("restore", IN | STORE | SIZE),
@@ -213,6 +207,8 @@ struct Flags {
     before: Option<String>,
     /// `--clear` or `--set`: the barrier's.
     barrier: Option<bool>,
+    /// `--wait`: `grow --run`'s.
+    wait: bool,
 }
 
 impl Flags {
@@ -231,6 +227,14 @@ fn flags(mut it: impl Iterator<Item = std::ffi::OsString>) -> Option<Flags> {
             .iter()
             .find(|&&(n, _)| Some(n) == k.to_str())
             .map(|&(_, b)| b)?;
+        if bit == WAIT {
+            if f.wait {
+                return None;
+            }
+            f.wait = true;
+            f.given |= bit;
+            continue;
+        }
         f.given |= bit;
         let flag = match k.to_str()? {
             "--clear" => Some(false),
@@ -286,7 +290,7 @@ fn main() -> ExitCode {
     match cmd.to_str() {
         Some("create") => create(&f),
         Some("serve") => serve(&f),
-        Some("grow") => grow(&f),
+        Some("grow") if f.store.is_some() => grow(&f),
         Some("verify") if f.store.is_some() => verify(&f),
         Some("restore") => restore(&f),
         Some("verify-backup") => verify_backup(&f),
@@ -300,7 +304,7 @@ fn main() -> ExitCode {
         Some("recover") => recover(&f),
         Some(
             c @ ("stats" | "stop" | "checkpoint" | "prepare" | "begin" | "activate" | "cancel"
-            | "verify" | "backup" | "export" | "barrier"),
+            | "verify" | "backup" | "export" | "barrier" | "grow"),
         ) => {
             let admission = td_alloc::Alloc::UNLIMITED;
             admin(&admission, c, &f)
@@ -762,6 +766,12 @@ fn admin(admission: &td_alloc::Alloc, cmd: &str, f: &Flags) -> ExitCode {
             adm::call(&mut s, Admin::Activate, &op_id, &mut buf, &mut out)
         }
         "prepare" => prepare(&mut s, &source, &mut buf, &mut out),
+        "grow" => {
+            let Some(to) = f.to.as_deref().and_then(size) else {
+                return usage();
+            };
+            adm::call(&mut s, Admin::Grow, &to.to_le_bytes(), &mut buf, &mut out)
+        }
         _ => return usage(),
     };
     match r {
@@ -779,6 +789,15 @@ fn admin(admission: &td_alloc::Alloc, cmd: &str, f: &Flags) -> ExitCode {
                     );
                 }
                 let mut line = [0u8; LINE];
+                if cmd == "grow" {
+                    let to = f.to.as_deref().and_then(size).unwrap_or(0);
+                    let (k, under_way) = grow_line(to, fields, &mut line);
+                    out(line.get(..k).unwrap_or_default());
+                    if f.wait && under_way {
+                        return wait_grown(&mut s, to, &mut buf);
+                    }
+                    return ExitCode::SUCCESS;
+                }
                 let k = describe(cmd, fields, &mut line);
                 out(line.get(..k).unwrap_or_default());
                 match adm::u64_at(fields, 0) {
@@ -793,6 +812,196 @@ fn admin(admission: &td_alloc::Alloc, cmd: &str, f: &Flags) -> ExitCode {
             fail(1, format_args!("{kind:?}: {m}"))
         }
         Err(e) => fail(1, format_args!("{e}")),
+    }
+}
+
+/// What `grow --wait` reads of each `Stats`.
+#[derive(Default)]
+struct Growing {
+    size: u64,
+    filled: u64,
+    /// `grow_state`'s value, at most its longest.
+    state: [u8; 8],
+    seen: u8,
+}
+
+impl Growing {
+    /// Take the `Stats` lines `grow --wait` needs from `text`.
+    fn read(&mut self, text: &[u8]) {
+        for line in text.split(|&b| b == b'\n') {
+            let mut words = line.splitn(2, |&b| b == b' ');
+            let (Some(k), Some(v)) = (words.next(), words.next()) else {
+                continue;
+            };
+            let n = || std::str::from_utf8(v).ok().and_then(|v| v.parse().ok());
+            match k {
+                b"size_bytes" => {
+                    self.size = n().unwrap_or(0);
+                    self.seen |= 1;
+                }
+                b"grow_filled_bytes" => {
+                    self.filled = n().unwrap_or(0);
+                    self.seen |= 2;
+                }
+                b"grow_state" => {
+                    self.state = [0; 8];
+                    let k = v.len().min(8);
+                    if let (Some(d), Some(s)) = (self.state.get_mut(..k), v.get(..k)) {
+                        d.copy_from_slice(s);
+                    }
+                    self.seen |= 4;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn state(&self) -> &[u8] {
+        let n = self.state.iter().position(|&b| b == 0).unwrap_or(8);
+        self.state.get(..n).unwrap_or_default()
+    }
+}
+
+/// What `grow --wait` makes of a reading of `Stats`.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    /// The size reached the one asked for.
+    Grown,
+    Wait,
+    /// The growth will not take the store there: why.
+    Short(&'static str),
+}
+
+/// What `grow --wait` remembers across readings.
+#[derive(Default)]
+struct Polls {
+    /// Readings in a row idle with nothing filled.
+    idle_short: u32,
+    /// Readings in a row idle with the size and the filled bytes as
+    /// the last.
+    still: u32,
+    last: Option<(u64, u64)>,
+}
+
+/// Readings, a second apart, after which an idle growth whose filled
+/// bytes no checkpoint publishes is given up: under the least growth,
+/// they wait for a later growth. Idle with the least growth or more
+/// filled, a checkpoint is due and the size moves. A waiting growth
+/// holding filled bytes, up to twice the least growth short of its
+/// target, is judged by its state.
+const STILL_POLLS: u32 = 30;
+
+/// The verdict on reading `g` when `to` was asked for: grown; short
+/// once the growth is waiting on the filesystem, off or at its
+/// maximum; short once two readings in a row find it idle with nothing
+/// filled, or [`STILL_POLLS`] find it idle and unchanged; else wait.
+fn verdict(g: &Growing, to: u64, p: &mut Polls) -> Verdict {
+    if g.size >= to {
+        return Verdict::Grown;
+    }
+    let now = (g.size, g.filled);
+    let moved = p.last != Some(now);
+    p.last = Some(now);
+    let idle = g.state() == b"idle";
+    p.idle_short = if idle && g.filled == 0 {
+        p.idle_short + 1
+    } else {
+        0
+    };
+    p.still = if idle && !moved { p.still + 1 } else { 0 };
+    match g.state() {
+        b"waiting" => Verdict::Short("the growth waits: no space on the filesystem"),
+        b"off" => Verdict::Short("growth is off: max-size 0"),
+        b"at-max" => Verdict::Short("the store is at its maximum"),
+        _ if p.idle_short >= 2 => Verdict::Short("the growth ended"),
+        _ if p.still >= STILL_POLLS => {
+            Verdict::Short("the growth ended, what it filled not published")
+        }
+        _ => Verdict::Wait,
+    }
+}
+
+/// `grow --wait`: `Stats` each second until [`verdict`] says.
+fn wait_grown(s: &mut UnixStream, to: u64, buf: &mut [u8]) -> ExitCode {
+    let mut polls = Polls::default();
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let mut g = Growing::default();
+        match adm::call(s, Admin::Stats, &[], buf, &mut |t| g.read(t)) {
+            Ok(Reply::Status(_)) if g.seen == 7 => {}
+            Ok(Reply::Status(_)) => return fail(1, format_args!("stats without the growth")),
+            Ok(Reply::Other(kind, n)) => {
+                let m = std::str::from_utf8(buf.get(..n).unwrap_or_default()).unwrap_or("");
+                return fail(1, format_args!("{kind:?}: {m}"));
+            }
+            Err(e) => return fail(1, format_args!("{e}")),
+        }
+        match verdict(&g, to, &mut polls) {
+            Verdict::Grown => {
+                print(format_args!("grew to {} bytes", g.size));
+                return ExitCode::SUCCESS;
+            }
+            Verdict::Wait => {}
+            Verdict::Short(why) => {
+                return fail(
+                    1,
+                    format_args!("{why}, at {} bytes of the {to} asked for", g.size),
+                )
+            }
+        }
+    }
+}
+
+/// `grow --run`'s line for its answer, `size target max ended`, when
+/// `to` was asked for, and whether a growth is under way for `--wait`
+/// to wait on.
+fn grow_line(to: u64, fields: &[u8], out: &mut [u8]) -> (usize, bool) {
+    use std::fmt::Write as _;
+    let (size, target, max) = (
+        adm::u64_at(fields, 0).unwrap_or(0),
+        adm::u64_at(fields, 8).unwrap_or(0),
+        adm::u64_at(fields, 16).unwrap_or(0),
+    );
+    let ended = fields.get(24) == Some(&1);
+    let mut w = Out(out, 0);
+    let under_way = if target > 0 {
+        let _ = writeln!(w, "growing from {size} to {target} bytes, at most {max}");
+        true
+    } else if ended {
+        let _ = writeln!(
+            w,
+            "the growth under way ended at what it filled, {to} bytes or more; the store \
+             is {size} bytes until a checkpoint publishes it, at most {max}; automatic \
+             growth starts again while a trigger holds (grow-step 0 stops it)"
+        );
+        size < to
+    } else if size >= to {
+        let _ = writeln!(w, "already {size} bytes, at most {max}");
+        false
+    } else {
+        // Filled past `to`, not yet published.
+        let _ = writeln!(
+            w,
+            "filled to {to} bytes or more; the store is {size} bytes until a checkpoint \
+             publishes it, once the least growth is filled, at most {max}"
+        );
+        true
+    };
+    (w.1, under_way)
+}
+
+/// A fixed buffer `write!` fills.
+struct Out<'b>(&'b mut [u8], usize);
+
+impl std::fmt::Write for Out<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self.1 + s.len();
+        self.0
+            .get_mut(self.1..end)
+            .ok_or(std::fmt::Error)?
+            .copy_from_slice(s.as_bytes());
+        self.1 = end;
+        Ok(())
     }
 }
 
@@ -1028,6 +1237,106 @@ fn describe(cmd: &str, fields: &[u8], out: &mut [u8]) -> usize {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::{admitted, COMMANDS, FLAG_BITS, USAGE};
+
+    fn reading(size: u64, filled: u64, state: &str) -> super::Growing {
+        let mut g = super::Growing::default();
+        g.read(
+            format!(
+                "barrier 0\nsize_bytes {size}\ngrow_state {state}\ngrow_filled_bytes {filled}\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(g.seen, 7);
+        g
+    }
+
+    /// `grow --wait`'s verdicts: grown at the size; short at once when
+    /// waiting, off or at its maximum; short after two idle readings in
+    /// a row with nothing filled, not one, which a reading between the
+    /// answer and the writer's next pass could give; and after
+    /// `STILL_POLLS` idle readings with filled bytes that do not move.
+    #[test]
+    fn grow_wait_says_grown_short_or_wait() {
+        use super::{verdict, Polls, Verdict, STILL_POLLS};
+        let to = 100;
+        let mut p = Polls::default();
+        assert_eq!(
+            verdict(&reading(100, 0, "idle"), to, &mut p),
+            Verdict::Grown
+        );
+        assert_eq!(
+            verdict(&reading(120, 0, "at-max"), to, &mut p),
+            Verdict::Grown
+        );
+        for (state, why) in [
+            ("waiting", "the growth waits: no space on the filesystem"),
+            ("off", "growth is off: max-size 0"),
+            ("at-max", "the store is at its maximum"),
+        ] {
+            let mut p = Polls::default();
+            assert_eq!(
+                verdict(&reading(50, 0, state), to, &mut p),
+                Verdict::Short(why)
+            );
+        }
+        let mut p = Polls::default();
+        assert_eq!(verdict(&reading(50, 0, "idle"), to, &mut p), Verdict::Wait);
+        assert_eq!(
+            verdict(&reading(50, 8, "filling"), to, &mut p),
+            Verdict::Wait
+        );
+        assert_eq!(verdict(&reading(50, 0, "idle"), to, &mut p), Verdict::Wait);
+        assert_eq!(
+            verdict(&reading(50, 0, "idle"), to, &mut p),
+            Verdict::Short("the growth ended")
+        );
+        // Filled and idle, as before a checkpoint publishes it: waits
+        // while it moves, gives up once it stays still.
+        let mut p = Polls::default();
+        for filled in [8, 16, 24] {
+            assert_eq!(
+                verdict(&reading(50, filled, "idle"), to, &mut p),
+                Verdict::Wait
+            );
+        }
+        for _ in 1..STILL_POLLS {
+            assert_eq!(verdict(&reading(50, 24, "idle"), to, &mut p), Verdict::Wait);
+        }
+        assert_eq!(
+            verdict(&reading(50, 24, "idle"), to, &mut p),
+            Verdict::Short("the growth ended, what it filled not published")
+        );
+    }
+
+    /// The line for each answer of `Grow`, and whether `--wait` waits.
+    #[test]
+    fn grow_says_growing_ended_or_already() {
+        use super::{grow_line, LINE};
+        let answer = |size: u64, target: u64, max: u64, ended: u8| {
+            let mut f = Vec::new();
+            for v in [size, target, max] {
+                f.extend_from_slice(&v.to_le_bytes());
+            }
+            f.push(ended);
+            f
+        };
+        let mut line = [0u8; LINE];
+        let (k, wait) = grow_line(48, &answer(16, 48, 64, 0), &mut line);
+        assert_eq!(&line[..k], b"growing from 16 to 48 bytes, at most 64\n");
+        assert!(wait);
+        let (k, wait) = grow_line(16, &answer(32, 0, 64, 0), &mut line);
+        assert_eq!(&line[..k], b"already 32 bytes, at most 64\n");
+        assert!(!wait);
+        let (k, wait) = grow_line(24, &answer(16, 0, 64, 0), &mut line);
+        let said = std::str::from_utf8(&line[..k]).unwrap();
+        assert!(said.starts_with("filled to 24 bytes or more; the store is 16 bytes"));
+        assert!(wait);
+        let (k, wait) = grow_line(24, &answer(16, 0, 64, 1), &mut line);
+        let said = std::str::from_utf8(&line[..k]).unwrap();
+        assert!(said.starts_with("the growth under way ended"), "{said}");
+        assert!(said.contains("grow-step 0 stops it"), "{said}");
+        assert!(wait);
+    }
 
     #[test]
     fn prepare_says_none_or_each_count_in_full() {

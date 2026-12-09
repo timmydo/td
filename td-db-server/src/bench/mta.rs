@@ -275,7 +275,11 @@ impl Server {
             .map_err(|e| Fail::Io("/proc/self", e))?
             .gid();
         let mut text = Line::new();
-        let _ = write!(text, "connections {connections}\nrole mta group {gid}\n");
+        // A fixed store, as the recorded runs measured (DESIGN.md §20).
+        let _ = write!(
+            text,
+            "connections {connections}\nmax-size 0\nrole mta group {gid}\n"
+        );
         let config = Config::parse(text.as_str()).map_err(|_| Fail::Msg("the server config"))?;
         std::fs::write(conf, text.as_str()).map_err(|e| Fail::Io("the server config", e))?;
         let (mut sz, mut lg) = (Line::new(), Line::new());

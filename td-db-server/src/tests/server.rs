@@ -203,7 +203,12 @@ fn served(store: &Path, run: &Path, f: impl FnOnce()) {
 /// [`served`], `extra` added to the configuration.
 fn served_with(store: &Path, run: &Path, extra: &str, f: impl FnOnce()) {
     let g = std::fs::metadata("/proc/self").unwrap().gid();
-    let config = Config::parse(&format!("connections 4\nrole app group {g}\n{extra}")).unwrap();
+    // Room to grow: twice the store.
+    let max = 2 * std::fs::metadata(store).unwrap().len();
+    let config = Config::parse(&format!(
+        "connections 4\nmax-size {max}\nrole app group {g}\n{extra}"
+    ))
+    .unwrap();
     let opts = Options { store, run, config };
     let (exit, ()) = serving(&opts, || {
         f();
@@ -291,7 +296,7 @@ fn the_recovered_store_admits_its_generations_on_the_service_root() {
         store: &store,
         run: &run,
         config: Config::parse(&format!(
-            "connections 2\nexecutors 1\nrole app group {gid}\n"
+            "connections 2\nexecutors 1\nmax-size 128M\nrole app group {gid}\n"
         ))
         .unwrap(),
     };
@@ -1080,7 +1085,7 @@ fn upload_open_at_the_end(failed: bool, paused: bool) {
     };
     let g = std::fs::metadata("/proc/self").unwrap().gid();
     let config = Config::parse(&format!(
-        "connections 4\nrole app group {g}\narchive {}\n",
+        "connections 4\nmax-size 128M\nrole app group {g}\narchive {}\n",
         parent.display()
     ))
     .unwrap();
@@ -1232,7 +1237,10 @@ fn a_server_running_as_root_is_refused() {
     let opts = Options {
         store: &store,
         run: &run,
-        config: Config::parse(&format!("connections 2\nrole app group {g}\n")).unwrap(),
+        config: Config::parse(&format!(
+            "connections 2\nmax-size 128M\nrole app group {g}\n"
+        ))
+        .unwrap(),
     };
     let _root = Hook::armed(&crate::server::AS_ROOT);
     let e = serve(&opts).unwrap_err().to_string();

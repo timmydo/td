@@ -7,9 +7,10 @@
 
 use super::admin::{self as adm, Body};
 use super::answer;
+use super::growlog::unpack;
 use super::{
-    encode, lock, Conn, Gen, Held, Hub, Refused, SSnap, Slot, St, Uploading, DONE_AT, HANDLES,
-    SNAPSHOT_IDLE, TICK,
+    encode, lock, Conn, Gen, Held, Hub, Refused, SSnap, Slot, St, Uploading, DONE_AT, GROW_AT_MAX,
+    GROW_FILLING, GROW_OFF, GROW_WAITING, HANDLES, SNAPSHOT_IDLE, TICK,
 };
 use crate::exec::{Call, ExecError, Executor};
 use std::fmt::Write as _;
@@ -1273,7 +1274,10 @@ fn admin_request(hub: &Hub<'_>, gen: &Gen<'_>, st: &mut St<'_>, a: Admin, body: 
             _ => refuse(st, "a barrier body is set:u8, 0 or 1"),
         },
         Admin::Follow => send(st, &Answer::Denied("not built yet: section 17's steps")),
-        Admin::Grow => send(st, &Answer::Denied("offline: td-db-server grow")),
+        Admin::Grow => match body.len() {
+            8 => Next::Queue,
+            _ => refuse(st, "a grow body is to:u64"),
+        },
     }
 }
 
@@ -1304,18 +1308,31 @@ fn archive_stats(hub: &Hub<'_>, t: &mut Text<'_>) {
 }
 
 /// Where the store's space is, in bytes, from one reading of the free
-/// set: the size is the prefix, used, pending, upload and free bytes
-/// (DESIGN.md §16). Until the store can grow its maximum is its size.
+/// set: the size is the prefix, used, pending, upload and free bytes;
+/// then the growth, as the writer last published it (DESIGN.md §16).
 fn space_stats(hub: &Hub<'_>, t: &mut Text<'_>) {
     let s = hub.db.space().unwrap_or_default();
     let bytes = |blocks: u64| blocks.saturating_mul(BLOCK64);
+    let e = &hub.engine;
+    let r = Ordering::Relaxed;
+    // Acquire: the `grows` the writer counted before this state, which
+    // is one word with its target.
+    let (state, target) = unpack(e.growth.load(Ordering::Acquire));
+    let state = match state {
+        GROW_OFF => "off",
+        GROW_FILLING => "filling",
+        GROW_WAITING => "waiting",
+        GROW_AT_MAX => "at-max",
+        _ => "idle",
+    };
     let _ = write!(
         t,
         "size_bytes {}\nsize_max_bytes {}\nprefix_bytes {}\nused_bytes {}\n\
          pending_bytes {}\nupload_bytes {}\nfree_bytes {}\nreserve_bytes {}\n\
-         usable_bytes {}\nspace_refusals {}\n",
+         usable_bytes {}\nspace_refusals {}\ngrow_state {state}\ngrow_target_bytes {}\n\
+         grow_filled_bytes {}\ngrows {}\ngrow_failures {}\n",
         bytes(s.size),
-        bytes(s.size),
+        e.size_max.load(r).max(bytes(s.size)),
         bytes(s.prefix),
         bytes(s.used),
         bytes(s.pending),
@@ -1323,7 +1340,11 @@ fn space_stats(hub: &Hub<'_>, t: &mut Text<'_>) {
         bytes(s.free),
         bytes(s.reserve),
         bytes(s.usable()),
-        hub.engine.space_refusals.load(Ordering::Relaxed),
+        e.space_refusals.load(r),
+        target,
+        e.grow_filled.load(r).saturating_sub(bytes(s.size)),
+        e.grows.load(r),
+        e.grow_failures.load(r),
     );
 }
 

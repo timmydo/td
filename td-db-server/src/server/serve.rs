@@ -7,7 +7,7 @@ use super::wake::Wake;
 use super::writer::EXEC_BYTES;
 use super::{
     conn, encode, hub_parts, writer, Audit, Conn, End, EngineObs, ExecGate, FixedPath, Gen,
-    Handoff, Hub, Queue, Quota, SDb, SEngine, Slot, Stoppers, SLOT_BYTES, TICK,
+    GrowLog, Handoff, Hub, Queue, Quota, SDb, SEngine, Slot, Stoppers, SLOT_BYTES, TICK,
 };
 use crate::catalog::{Catalog, CatalogError, Pending};
 use crate::config::{Config, ADMIN, ADMIN_SLOTS, CONNECTIONS_MAX, ROLES_MAX};
@@ -24,8 +24,9 @@ use std::time::{Duration, Instant};
 use td_alloc::{Budget, BudgetVec};
 use td_db::cache::Cache;
 use td_db::db::{Db, DbConfig, MAX_READERS};
-use td_db::engine::Engine;
+use td_db::engine::{Engine, GrowState};
 use td_db::io::SystemClock;
+use td_db::layout::BLOCK64;
 use td_db::superblock::{FLAG_ARCHIVE, FLAG_BARRIER};
 use td_db::types::Type;
 use td_db_client::schema::{Body, IndexKind, Schema, Ty, SOURCE_MAX};
@@ -565,13 +566,17 @@ fn serve_opened(
     let b = budget.as_ref().ok_or(MEMORY)?;
     let cache = Cache::new(b, &opened.storage, cfg.cache_frames as usize)
         .map_err(|e| Fail::Store("the cache", e))?;
+    // The configuration's sizes are whole blocks; `max-size 0` leaves
+    // the maximum the store's size, which no growth passes.
     let dbc = DbConfig {
         readers: (cfg.slots() * READERS_PER_SLOT + EXTRA_READERS).min(MAX_READERS),
         snapshot_max_ms: u64::from(cfg.snapshot_max_ms),
         blob_max: cfg.blob_max,
-        max_blocks: 0,
+        max_blocks: cfg.max_size / BLOCK64,
         expect_blocks: Some(opened.blocks),
-        ..DbConfig::default()
+        grow_step: cfg.grow_step / BLOCK64,
+        grow_below: cfg.grow_below / BLOCK64,
+        tail: opened.tail > 0,
     };
     let db = Db::new(cache, SystemClock::new(), &dbc).map_err(|e| Fail::Store("open", e))?;
     let (engine, report) = Engine::open_retrying(&db).map_err(|e| Fail::Store("recovery", e))?;
@@ -637,6 +642,10 @@ fn serve_recovered<'d>(
         }),
         obs,
         engine: EngineObs::default(),
+        grow: Mutex::new(GrowLog::new(
+            sb.block_count,
+            cfg.max_size > 0 && cfg.max_size < sb.block_count.saturating_mul(BLOCK64),
+        )),
         log: Log::new(),
         start: Instant::now(),
         uploads: std::array::from_fn(|_| AtomicU32::new(0)),
@@ -658,13 +667,34 @@ fn serve_recovered<'d>(
             ""
         }
     ));
+    let size = sb.block_count.saturating_mul(BLOCK64);
     if tail > 0 {
+        // The engine waits only when it can grow (DESIGN.md §16).
+        let waits = matches!(engine.grow_state(), GrowState::Waiting { .. });
         hub.log.line(format_args!(
-            "the store file holds {tail} bytes past the store's {} bytes, left by a growth \
-             that did not finish: not read, and written over by the next",
-            sb.block_count.saturating_mul(td_db::layout::BLOCK64)
+            "{tail} bytes past the store's size, {size}: a growth did not finish; {}",
+            if waits {
+                "growth waits 60 s"
+            } else {
+                "not read, and written over by the next growth"
+            }
         ));
     }
+    if cfg.max_size > 0 && cfg.max_size < size {
+        if cfg.max_size_named {
+            hub.log.line(format_args!(
+                "max-size {} is under the store's {size}: the store will not grow",
+                cfg.max_size
+            ));
+        } else {
+            hub.log.line(format_args!(
+                "the store's {size} bytes are past the default max-size, {}: it will not grow \
+                 unless a max-size line names more",
+                cfg.max_size
+            ));
+        }
+    }
+    writer::observe(&hub, &engine);
     // Everything a start checks comes before what it changes: the run
     // directory (checked before the store opened) and the archive's are
     // checked and the sockets bound, then checked as clients check them

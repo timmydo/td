@@ -213,7 +213,12 @@ fn store_of(dir: &Path, size: u64, src: &str) -> (std::path::PathBuf, std::path:
 /// then stop it orderly.
 fn serve_then_stop(store: &Path, run: &Path, role: &str, f: impl FnOnce()) {
     let g = std::fs::metadata("/proc/self").unwrap().gid();
-    let config = Config::parse(&format!("connections 4\nrole app group {g} {role}\n")).unwrap();
+    // Room to grow: twice the store.
+    let max = 2 * std::fs::metadata(store).unwrap().len();
+    let config = Config::parse(&format!(
+        "connections 4\nmax-size {max}\nrole app group {g} {role}\n"
+    ))
+    .unwrap();
     let opts = Options { store, run, config };
     let (exit, ()) = serving(&opts, || {
         f();

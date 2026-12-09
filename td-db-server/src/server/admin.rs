@@ -18,12 +18,14 @@
 //!                                        ok commit_seq:u64 frames:u64
 //!                                        blocks:u64
 //! SetBarrier  set:u8, 0 or 1             Status ok commit_seq:u64
+//! Grow        to:u64, bytes              Status ok size:u64 target:u64
+//!                                        max:u64 ended:u8
 //! ```
 //!
 //! A `Status` body is `code:u8`: 0 ok and its fields, 1 refused and a
-//! message (`len:u8` and UTF-8). `Follow` and `Grow` are answered
-//! `Denied`: section 17's later step builds the first, and a store
-//! grows offline.
+//! message (`len:u8` and UTF-8). `Follow` is answered `Denied`: section
+//! 17's later step builds it. `Grow`'s target is 0 when it ended a
+//! growth rather than set one.
 
 use std::io::{Read, Write};
 use td_db_client::schema::migrate::Changes;

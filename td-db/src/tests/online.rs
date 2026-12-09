@@ -192,8 +192,12 @@ fn a_refused_upload_starts_a_growth_that_lets_it_pass() {
         }
         let (from, target, why) = started(first);
         assert_eq!((from, why), (BLOCKS, Why::Need));
-        // More than the threshold's growth: what it lacked.
+        // More than the threshold's growth: what it lacked, which the
+        // engine reports for the caller's log line.
         assert!(target > BLOCKS + SLICE, "{target}");
+        let lacked = e.lacked().unwrap();
+        assert!(!lacked.waited && lacked.blocks > 0, "{lacked:?}");
+        assert!(target - from >= lacked.blocks, "{lacked:?} {target}");
         drive(&mut e);
         assert_eq!(e.superblock().block_count, target);
         let t = upload(&d, &data).unwrap();

@@ -609,6 +609,15 @@ pub enum Why {
     Admin,
 }
 
+/// What a need that started a growth lacked: the free blocks it had
+/// to find past those it found, and whether it had waited for a
+/// checkpoint that did not free them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lacked {
+    pub blocks: u64,
+    pub waited: bool,
+}
+
 /// What one [`Engine::grow_step`] or [`Engine::grow_to`] did: at most
 /// one transition or one slice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -800,6 +809,8 @@ pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     grow_step: u64,
     grow_below: u64,
     wanted: Option<Wanted>,
+    /// What the need that last started a growth lacked.
+    lacked: Option<Lacked>,
     next_slice_ns: u64,
     backoff_ns: u64,
     /// When the growth last started, resumed or filled a slice: holds
@@ -990,6 +1001,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             grow_step,
             grow_below,
             wanted: None,
+            lacked: None,
             next_slice_ns: now,
             backoff_ns: BACKOFF_MIN_NS,
             grow_moved_ns: now,
@@ -3477,6 +3489,12 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         self.grow
     }
 
+    /// What the need that last started a growth ([`Why::Need`]) lacked,
+    /// for the caller's log line.
+    pub fn lacked(&self) -> Option<Lacked> {
+        self.lacked
+    }
+
     /// The need the engine holds, if any: its free blocks with the
     /// reserve now, whether it waits for a checkpoint, and whether one
     /// has completed since it was noted. For the simulator's oracles.
@@ -3616,6 +3634,10 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             if !w.need.waiting {
                 target = target.max(self.threshold_target());
             }
+            self.lacked = Some(Lacked {
+                blocks: w.need.blocks(self.reserve).saturating_sub(available),
+                waited: w.need.waiting,
+            });
             self.wanted = None;
             return Ok(self.start(target, Why::Need, now));
         }

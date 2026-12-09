@@ -4,6 +4,8 @@
 //! range refused with their line. Parsed without allocating.
 
 use td_db::blob::MAX_UPLOADS;
+use td_db::db::SLICE_BLOCKS;
+use td_db::layout::{BLOCK64, MAX_STORE, MIN_STORE};
 
 /// Roles a configuration may name: the schema's limit (DESIGN.md §18).
 pub const ROLES_MAX: usize = 16;
@@ -74,6 +76,42 @@ const EMPTY_ROLE: Role = Role {
 
 /// A role setting `check` defaults.
 const UNSET: u32 = u32::MAX;
+
+/// The largest a store grows to while served, by default; a store
+/// larger serves at its size (DESIGN.md §16, "Growth").
+pub const MAX_SIZE_DEFAULT: u64 = 64 << 30;
+/// What one automatic growth adds, by default.
+pub const GROW_STEP_DEFAULT: u64 = 1 << 30;
+/// The least `grow-step` but 0: one slice.
+pub const GROW_STEP_MIN: u64 = SLICE_BLOCKS * BLOCK64;
+// The refusals below name the ceiling and the least sizes.
+const _: () = assert!(MAX_STORE == 128 << 30 && MIN_STORE == 4 << 20);
+const _: () = assert!(GROW_STEP_MIN == 8 << 20);
+
+/// `N`, or `N` with a `K`, `M`, `G` or `T` suffix, in bytes: the
+/// command line's sizes and the configuration's.
+pub fn size(v: &str) -> Option<u64> {
+    let (digits, shift) = match v.as_bytes().last()? {
+        b'K' | b'k' => (v.get(..v.len() - 1)?, 10),
+        b'M' | b'm' => (v.get(..v.len() - 1)?, 20),
+        b'G' | b'g' => (v.get(..v.len() - 1)?, 30),
+        b'T' | b't' => (v.get(..v.len() - 1)?, 40),
+        _ => (v, 0),
+    };
+    if digits.is_empty() || digits.len() > 20 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()?.checked_mul(1 << shift)
+}
+
+/// A size setting: 0, or `lo` to the ceiling, in whole blocks.
+fn size_setting(v: Option<&str>, lo: u64, what: &'static str) -> Result<u64, &'static str> {
+    let n = v.and_then(size).ok_or(what)?;
+    if n % BLOCK64 != 0 || n > MAX_STORE || (n != 0 && n < lo) {
+        return Err(what);
+    }
+    Ok(n)
+}
 
 /// The longest directory path a setting names.
 pub const DIR_MAX: usize = 512;
@@ -152,6 +190,18 @@ pub struct Config {
     /// The directory of the log archive's epoch directories (DESIGN.md
     /// §17): named exactly when the store's archive flag is set.
     pub archive: Option<Dir>,
+    /// The largest the store may grow to while served, in bytes, or 0
+    /// to keep it at its size; a store larger serves at its size
+    /// (DESIGN.md §16, "Growth").
+    pub max_size: u64,
+    /// What one automatic growth adds, in bytes; 0 for none, leaving
+    /// growth to the admin's `Grow`.
+    pub grow_step: u64,
+    /// Automatic growth starts when the room ordinary writes can take
+    /// falls under this, in bytes: by default the step.
+    pub grow_below: u64,
+    /// A `max-size` line named the maximum: not the default.
+    pub max_size_named: bool,
 }
 
 /// A refused configuration: the line and why.
@@ -184,6 +234,10 @@ impl Default for Config {
             admin_idle_ms: 600_000,
             backup_max_ms: 3_600_000,
             archive: None,
+            max_size: MAX_SIZE_DEFAULT,
+            grow_step: GROW_STEP_DEFAULT,
+            grow_below: GROW_STEP_DEFAULT,
+            max_size_named: false,
         }
     }
 }
@@ -210,6 +264,11 @@ fn valid_name(n: &str) -> bool {
 }
 
 const UPLOADS: u32 = MAX_UPLOADS as u32;
+
+/// The growth keys' bits among those `Config::parse` has seen.
+const MAX_SIZE_KEY: u32 = 4096;
+const GROW_STEP_KEY: u32 = 8192;
+const GROW_BELOW_KEY: u32 = 16384;
 
 impl Config {
     pub fn roles(&self) -> &[Role] {
@@ -256,6 +315,9 @@ impl Config {
                 "uploads-per-connection" => 512,
                 "backup-max-ms" => 1024,
                 "archive" => 2048,
+                "max-size" => MAX_SIZE_KEY,
+                "grow-step" => GROW_STEP_KEY,
+                "grow-below" => GROW_BELOW_KEY,
                 "role" => 0,
                 _ => return Err(err("unknown key")),
             };
@@ -312,14 +374,71 @@ impl Config {
                     let what = "archive: an absolute directory path, at most 512 bytes";
                     c.archive = Some(v.and_then(Dir::of).ok_or(err(what))?);
                 }
+                "max-size" => {
+                    c.max_size = size_setting(
+                        v,
+                        MIN_STORE,
+                        "max-size: 0, or 4M to 128G, in whole 8K blocks",
+                    )
+                    .map_err(err)?
+                }
+                "grow-step" => {
+                    c.grow_step = size_setting(
+                        v,
+                        GROW_STEP_MIN,
+                        "grow-step: 0, or 8M to 128G, in whole 8K blocks",
+                    )
+                    .map_err(err)?
+                }
+                "grow-below" => {
+                    c.grow_below = size_setting(v, 0, "grow-below: 0 to 128G, in whole 8K blocks")
+                        .map_err(err)?
+                }
                 _ => c.role_line(v, &mut words).map_err(err)?,
             }
             if key != "role" && words.next().is_some() {
                 return Err(err("words after the value"));
             }
         }
+        c.growth(seen)
+            .map_err(|what| ConfigError { line: 0, what })?;
         c.check().map_err(|what| ConfigError { line: 0, what })?;
         Ok(c)
+    }
+
+    /// The growth settings as a whole, `given` the keys named: the
+    /// below defaults to the step, and a combination that cannot mean
+    /// anything is refused. A default the maximum cuts is no refusal;
+    /// the engine cuts the step and the threshold to the store's size.
+    fn growth(&mut self, given: u32) -> Result<(), &'static str> {
+        let named = |k: u32| given & k != 0;
+        self.max_size_named = named(MAX_SIZE_KEY);
+        if !named(GROW_BELOW_KEY) {
+            self.grow_below = self.grow_step;
+        }
+        if self.max_size == 0 {
+            // A step or threshold that would grow it is a contradiction;
+            // zeros say what max-size 0 does.
+            if self.grow_step != 0 && named(GROW_STEP_KEY)
+                || self.grow_below != 0 && named(GROW_BELOW_KEY)
+            {
+                return Err(
+                    "max-size 0 keeps the store at its size: a grow-step or grow-below \
+                     but 0 contradicts it",
+                );
+            }
+            return Ok(());
+        }
+        if self.grow_step == 0 && named(GROW_BELOW_KEY) && self.grow_below != 0 {
+            return Err("grow-below with grow-step 0: nothing grows by itself");
+        }
+        if named(GROW_STEP_KEY) && self.grow_step > self.max_size {
+            return Err("grow-step past max-size");
+        }
+        if named(GROW_BELOW_KEY) && self.grow_below > self.max_size {
+            return Err("grow-below past max-size");
+        }
+        Ok(())
     }
 
     /// `role NAME group GID [reserve N] [quota N] [idle-ms N]
@@ -540,6 +659,159 @@ mod tests {
         }
         let many: String = (0..17).map(|i| format!("role r{i} group 1\n")).collect();
         assert_eq!(Config::parse(&many).unwrap_err().line, 17);
+    }
+
+    /// The growth keys (DESIGN.md §16, "Growth"): their defaults, the
+    /// below following the step, sizes with suffixes, and each range
+    /// and combination refused with its line.
+    #[test]
+    fn the_growth_keys_parse_and_each_rule_refuses() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(
+            (c.max_size, c.grow_step, c.grow_below),
+            (64 << 30, 1 << 30, 1 << 30)
+        );
+        let c = Config::parse("max-size 0\n").unwrap();
+        assert_eq!((c.max_size, c.max_size_named), (0, true));
+        assert!(!Config::parse("").unwrap().max_size_named);
+        // Zeros beside max-size 0 say what it does.
+        let c = Config::parse("max-size 0\ngrow-step 0\ngrow-below 0\n").unwrap();
+        assert_eq!((c.max_size, c.grow_step, c.grow_below), (0, 0, 0));
+        let c = Config::parse("max-size 2T\n").unwrap_err();
+        assert_eq!(c.line, 1);
+        let c = Config::parse("max-size 16M\ngrow-step 8M\n").unwrap();
+        assert_eq!(
+            (c.max_size, c.grow_step, c.grow_below),
+            (16 << 20, 8 << 20, 8 << 20)
+        );
+        let c = Config::parse("max-size 1g\ngrow-step 64m\ngrow-below 4096k\n").unwrap();
+        assert_eq!(
+            (c.max_size, c.grow_step, c.grow_below),
+            (1 << 30, 64 << 20, 4 << 20)
+        );
+        // A default the maximum cuts is no refusal.
+        let c = Config::parse("max-size 4M\n").unwrap();
+        assert_eq!((c.max_size, c.grow_step), (4 << 20, 1 << 30));
+        let c = Config::parse("max-size 128G\ngrow-step 0\n").unwrap();
+        assert_eq!((c.grow_step, c.grow_below), (0, 0));
+        assert_eq!(Config::parse("grow-below 0\n").unwrap().grow_below, 0);
+        assert_eq!(
+            Config::parse("max-size 8192\ngrow-step 0\ngrow-below 0\n")
+                .unwrap_err()
+                .line,
+            1
+        );
+        for (text, line, what) in [
+            ("max-size 4M\nmax-size 8M", 2, "a key given twice"),
+            (
+                "max-size",
+                1,
+                "max-size: 0, or 4M to 128G, in whole 8K blocks",
+            ),
+            (
+                "max-size 4095K",
+                1,
+                "max-size: 0, or 4M to 128G, in whole 8K blocks",
+            ),
+            (
+                "max-size 129G",
+                1,
+                "max-size: 0, or 4M to 128G, in whole 8K blocks",
+            ),
+            (
+                "max-size 4194305",
+                1,
+                "max-size: 0, or 4M to 128G, in whole 8K blocks",
+            ),
+            (
+                "max-size 4MB",
+                1,
+                "max-size: 0, or 4M to 128G, in whole 8K blocks",
+            ),
+            (
+                "max-size -1",
+                1,
+                "max-size: 0, or 4M to 128G, in whole 8K blocks",
+            ),
+            (
+                "max-size 99999999999999999999G",
+                1,
+                "max-size: 0, or 4M to 128G, in whole 8K blocks",
+            ),
+            ("max-size 8M 9M", 1, "words after the value"),
+            (
+                "grow-step 4M",
+                1,
+                "grow-step: 0, or 8M to 128G, in whole 8K blocks",
+            ),
+            (
+                "grow-step 8M1",
+                1,
+                "grow-step: 0, or 8M to 128G, in whole 8K blocks",
+            ),
+            (
+                "grow-step 129G",
+                1,
+                "grow-step: 0, or 8M to 128G, in whole 8K blocks",
+            ),
+            (
+                "grow-below 1K",
+                1,
+                "grow-below: 0 to 128G, in whole 8K blocks",
+            ),
+            (
+                "grow-below 1T",
+                1,
+                "grow-below: 0 to 128G, in whole 8K blocks",
+            ),
+            (
+                "max-size 0\ngrow-step 8M",
+                0,
+                "max-size 0 keeps the store at its size: a grow-step or grow-below but 0 contradicts it",
+            ),
+            (
+                "max-size 0\ngrow-below 8M",
+                0,
+                "max-size 0 keeps the store at its size: a grow-step or grow-below but 0 contradicts it",
+            ),
+            (
+                "grow-step 0\ngrow-below 8M",
+                0,
+                "grow-below with grow-step 0: nothing grows by itself",
+            ),
+            ("max-size 16M\ngrow-step 24M", 0, "grow-step past max-size"),
+            (
+                "max-size 16M\ngrow-below 24M",
+                0,
+                "grow-below past max-size",
+            ),
+        ] {
+            let e = Config::parse(text).unwrap_err();
+            assert_eq!((e.line, e.what), (line, what), "{text}");
+        }
+    }
+
+    #[test]
+    fn sizes_take_a_suffix() {
+        assert_eq!(size("0"), Some(0));
+        assert_eq!(size("12"), Some(12));
+        assert_eq!(size("3K"), Some(3 << 10));
+        assert_eq!(size("3m"), Some(3 << 20));
+        assert_eq!(size("3G"), Some(3 << 30));
+        assert_eq!(size("3t"), Some(3 << 40));
+        for bad in [
+            "",
+            "K",
+            "1.5G",
+            "1 G",
+            "-1",
+            "1P",
+            "1KB",
+            "18446744073709551616",
+            "16777216T",
+        ] {
+            assert_eq!(size(bad), None, "{bad}");
+        }
     }
 
     /// A role is named as the schema's grammar names one: a name the

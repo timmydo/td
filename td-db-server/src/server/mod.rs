@@ -16,6 +16,7 @@ pub mod admin;
 pub mod answer;
 mod archiver;
 mod conn;
+mod growlog;
 mod hold;
 mod log;
 mod serve;
@@ -44,6 +45,7 @@ pub(crate) use writer::{FAIL_BUILDER, FAIL_GENERATION};
 use crate::catalog::Catalog;
 use crate::config::{Config, Role, ADMIN_SLOTS, ROLES_MAX};
 use crate::exec::Executor;
+pub(crate) use growlog::{GrowLog, GROW_AT_MAX, GROW_FILLING, GROW_IDLE, GROW_OFF, GROW_WAITING};
 use log::Log;
 use std::io;
 use std::os::unix::net::UnixStream;
@@ -361,6 +363,21 @@ pub(crate) struct EngineObs {
     /// the writer; uploads answered `Aborted(Space)`, by their
     /// connection.
     pub space_refusals: AtomicU64,
+    /// The store's effective maximum, in bytes: the larger of
+    /// `max-size` and its size, or its size under `max-size 0`.
+    pub size_max: AtomicU64,
+    /// The growth's state, one of `growlog`'s `GROW_*`, and its target
+    /// in bytes, 0 when there is none, as one word (`growlog::pack`).
+    pub growth: AtomicU64,
+    /// The bytes filled, published or not: the storage's size. `Stats`
+    /// reads what is past the store's size from it and its own reading
+    /// of the size, so the two agree.
+    pub grow_filled: AtomicU64,
+    /// Publishes that raised the store's size since start: one at the
+    /// end of each growth, and one at any checkpoint during its fill.
+    pub grows: AtomicU64,
+    /// Fills the filesystem refused for space since start.
+    pub grow_failures: AtomicU64,
 }
 
 /// Admission by role (DESIGN.md §16): a role holds at most its quota,
@@ -432,6 +449,8 @@ pub(crate) struct Hub<'d> {
     quota: Mutex<Quota>,
     pub obs: Vec<Obs>,
     pub engine: EngineObs,
+    /// The writer's alone; held across generations.
+    pub grow: Mutex<GrowLog>,
     pub log: Log,
     pub start: Instant,
     /// Uploads and unlinked tickets each role's connections hold.

@@ -54,8 +54,9 @@ td-db trades generality for bounds. Compared with PostgreSQL:
   authentication. There are no passwords, no network listener and no
   per-table grants: a role may call exactly the statements that name
   it.
-- **One store, one file, one process.** The file has a fixed size,
-  grows only offline, and never shrinks (export and import instead).
+- **One store, one file, one process.** The file grows while it is
+  served, up to `max-size` (64 GiB by default), and never shrinks
+  (export and import instead).
 
 DESIGN §1 "Scope" lists the non-goals: ad-hoc SQL, a query optimizer,
 interactive write transactions, multiple writers, network transports,
@@ -194,8 +195,9 @@ $ ls -l mail.store
 ```
 
 `create` writes the whole file (zero-filled; the default `--size` is
-8 GiB), sets btrfs's no-copy-on-write flag when the file lies on btrfs,
-and activates the schema as version 1. Without `--schema` the store has
+8 GiB, and the server grows it as it fills, "Disk full and growing"),
+sets btrfs's no-copy-on-write flag when the file lies on btrfs, and
+activates the schema as version 1. Without `--schema` the store has
 no schema until the admin prepares one online ("Changing the schema").
 It prints nothing on success.
 
@@ -551,6 +553,9 @@ file, naming the line, and `serve` exits 2.
 | `admin-idle-ms` | 600000 | 1 to 86,400,000 | How long an admin connection may idle. |
 | `backup-max-ms` | 3600000 | 1 to 86,400,000 | The longest a backup, export or online verify holds its checkpoint. |
 | `archive` | none | an absolute path, at most 512 bytes, one word | The log archive's directory. Named exactly when the store's archive is enabled ("Log archive"). |
+| `max-size` | 64G | 0, or 4M to 128G, in whole 8 KiB blocks | The largest the server grows the store to. A store already larger serves at its size and does not grow. 0: the store keeps its size. |
+| `grow-step` | 1G | 0, or 8M to 128G, in whole 8 KiB blocks | What one growth adds, at most the store's size. 0: the store grows only when the admin asks (`grow --run`). |
+| `grow-below` | the step | 0 to 128G, in whole 8 KiB blocks | The store grows when what ordinary writes can still take falls under this, or under a quarter of the store's size if that is less. |
 | `role` | | at most 16 | One role's socket and shares; below. |
 
 A `role` line is
@@ -567,10 +572,15 @@ A `role` line is
 | `executors` | the pool less the other roles' reserves | 1 to 508 | The most executors the role's queries hold at once. |
 | `executor-reserve` | 1 when the pool has one per role, else 0 | 0 to 508 | Executors held for this role. |
 
+Sizes are bytes, or take a `K`, `M`, `G` or `T` suffix.
+
 The file is also checked as a whole, refused with "configuration line
 0": `executors` past `connections`, a role's `reserve` past its
 `quota`, the reserves past `connections`, the executor reserves past
-`executors`, and a role's `executors` below its `executor-reserve`.
+`executors`, a role's `executors` below its `executor-reserve`,
+a `grow-step` or `grow-below` other than 0 beside `max-size 0`,
+`grow-below` beside `grow-step 0`, and `grow-step` or `grow-below` past
+`max-size`.
 
 Things to know:
 
@@ -1031,8 +1041,10 @@ Any request may be refused. `Error::Refused(r)` carries a `Refusal`;
 `Error::Aborted(reason)` from a query is `Budget`, `Invalid` (a
 continuation not this call's) or `Constraint`; from `blob_begin` it is
 `Space`, the store has no room for the upload and nothing would free
-it, which sending it again does not change: the store needs growing
-("Disk full and growing"). Room a commit in progress holds, room
+it. On a store that can grow, the refusal has started a growth of what
+it lacked, and the same call sent again once the store has grown
+succeeds; at its maximum, or with growth off, sending it again does
+not help ("Disk full and growing"). Room a commit in progress holds, room
 uploads hold (your own unlinked uploads and tickets among them), or
 room deletes free at the next checkpoint is `Busy` ("a commit holds the
 room", "the uploads hold the room", "space awaits a checkpoint")
@@ -1169,7 +1181,7 @@ $ td-db-server serve --store mail.store --run /tmp/tdx-open/run --config td-db.c
 td-db-server: /tmp/tdx-open/run: clients would refuse it: every directory above the run directory must be root's or the server's, and written by no group or other: a directory above is not root's or the server's, or a group or others may write it
 ```
 
-Sizes accept `K`, `M` and `G` suffixes. Exit status is 0 on success, 1
+Sizes accept `K`, `M`, `G` and `T` suffixes. Exit status is 0 on success, 1
 when the store or request failed, 2 for a usage or configuration error.
 
 ### Running it as a service user
@@ -1218,6 +1230,12 @@ user in its role's group. With roles `delivery` and `reader`, as root:
 # runuser -u tddb -- td-db-server stats --run /run/td-db
 ```
 
+Give the server no file-size limit (`ulimit -f`, systemd's
+`LimitFSIZE=`), or one above `max-size`: a growth that writes past it
+gets `SIGXFSZ`, which the server does not catch, and dies, as safely as
+a crash and to be restarted, but every time the store grows that far.
+Give the filesystem room for `max-size`, and for an archive beside it.
+
 The server refuses to start as root ("the server must not run as root:
 every client refuses a socket root owns; run it as a user of its
 own"): its sockets would be root's, and every client that checks the
@@ -1252,7 +1270,7 @@ memory_bytes 83238616
 holds 0
 barrier 0
 size_bytes 67108864
-size_max_bytes 67108864
+size_max_bytes 68719476736
 prefix_bytes 16809984
 used_bytes 229376
 pending_bytes 49152
@@ -1261,6 +1279,11 @@ free_bytes 50020352
 reserve_bytes 3440640
 usable_bytes 46579712
 space_refusals 0
+grow_state idle
+grow_target_bytes 0
+grow_filled_bytes 0
+grows 0
+grow_failures 0
 archive /.../archive/4ac4152a4840eef4f41c22a129d5b876-d12ca9802e04ae842c57c7243678f386
 archive_start_lsn 36864
 archived_lsn 36864
@@ -1284,9 +1307,10 @@ past the configured roles), its request count and its snapshot's age.
 
 The space lines are in bytes:
 
-- `size_bytes`: the store file's size.
-- `size_max_bytes`: the largest it can be. It is the size today, since
-  a store grows only while stopped ("Disk full and growing").
+- `size_bytes`: the store's size. The file can be longer while a
+  growth fills it.
+- `size_max_bytes`: the largest the server grows it to: `max-size`, or
+  the store's size if that is larger or `max-size` is 0.
 - `prefix_bytes`: the superblocks and the log area, ahead of the data.
 - `used_bytes`: holding the newest state: rows, indexes, blobs.
 - `pending_bytes`: freed by writes, and free again after a checkpoint,
@@ -1303,7 +1327,24 @@ The space lines are in bytes:
 `prefix_bytes`, `used_bytes`, `pending_bytes`, `upload_bytes` and
 `free_bytes` add up to `size_bytes` exactly.
 
-To see fullness coming: `usable_bytes` falling toward 0. Once
+Then the growth ("Disk full and growing"):
+
+- `grow_state`: `idle`; `filling` while a growth appends to the file;
+  `waiting` after the filesystem refused a fill, or after a start that
+  found a growth unfinished; `at-max` once the store is within 8 MiB
+  (the least growth) of `size_max_bytes`; `off` under `max-size 0`.
+- `grow_target_bytes`: the size a growth fills toward, 0 when none.
+- `grow_filled_bytes`: appended past `size_bytes` and not yet the
+  store's; a checkpoint makes it so.
+- `grows`: publishes that raised `size_bytes` since start. A growth is
+  published at its end, and in part by any checkpoint during its fill
+  that can publish 8 MiB or more and leave 8 MiB for the end, so one
+  growth can count more than once. It is counted when the server sees
+  the publish, which can be a moment after `size_bytes` shows it.
+- `grow_failures`: fills the filesystem refused since start.
+
+To see fullness coming: `usable_bytes` falling toward 0, against
+`size_max_bytes` less `size_bytes` for what growth can still add. Once
 `free_bytes` is under `reserve_bytes`, so that `usable_bytes` is 0,
 every insert is refused. Some are refused a little sooner: a
 transaction with a receipt, as every client's is, or one the server
@@ -1313,7 +1354,8 @@ changed.
 `pending_bytes` high while `holds` or `snapshots` is not 0 says a
 reader is keeping space from being reused.
 
-`space_refusals` rising says the store is full. It counts only the
+`space_refusals` rising says the store is full, or was until a growth
+it started. It counts only the
 refusals that `Space` answers. A refusal for room that a checkpoint
 or a reader's end would give back is answered `Busy` and not counted:
 for that, watch `usable_bytes` at 0 while `pending_bytes` is high.
@@ -1534,30 +1576,158 @@ its checksum) is refused as `Corrupt` rather than guessed at; repair is
 restore or point-in-time recovery. Any failed write or sync is fatal:
 the store stops writing, answers every client `Fatal`, and the server
 exits 1 for its supervisor to restart. SIGTERM is not caught; it is as
-safe as a crash.
+safe as a crash, and so is a stop in the middle of a growth.
 
 ### Disk full and growing
 
-The store file never grows by itself. A transaction that needs room
-the store does not have aborts `Space`, and so does an upload's
-`blob_begin` (`Error::Aborted(Space)`). Room that a checkpoint will
-free, or that other uploads hold, is `Busy` instead; a refusal for
-room a checkpoint frees makes the server checkpoint at once, so the
-same request sent again shortly after finds it. A test program
-delivering 1 MiB messages into an 8 MiB store, and sending a `Busy`
-`blob_begin` again every 100 ms, got this:
+A served store grows by itself, up to `max-size` (64 GiB by default).
+When the room ordinary writes can still take falls under `grow-below`
+(1 GiB by default, at most a quarter of the store), the server appends
+`grow-step` of zeros to the file (1 GiB by default, at most the
+store's size) and makes them the store's with a checkpoint. So the
+default 8 GiB store grows a GiB at a time to 64 GiB, and a 16 MiB one
+by 16 MiB whenever under 4 MiB is left. Room that a checkpoint or a
+reader's end will give back counts as room here: deleting and writing
+as much again does not grow the store.
+
+A request refused for space starts a growth too. A transaction aborted
+`Space`, or a `blob_begin` aborted `Space`, starts one of what it
+lacked, and at least a step; the refused request stays refused, and
+the same request sent again once the store has grown succeeds. A
+refusal for room a checkpoint will free (`Busy`, "space awaits a
+checkpoint") makes the server checkpoint at once; if a snapshot,
+backup or export keeps that room from coming back, the store grows by
+what is still lacking, rather than end a backup for space. No client
+waits on a growth. A test delivering half-MiB blobs into an 8 MiB store
+with `max-size 32M` logged:
 
 ```text
-message 4: blob_begin: Busy, space awaits a checkpoint
-message 4: begun after 100 ms
-message 5: blob_begin: Aborted(Space)
+td-db-server: growing from 8388608 to 16777216 bytes: under grow-below
+td-db-server: grew to 16777216 bytes in 41 ms
+td-db-server: growing from 16777216 to 33554432 bytes: under grow-below
+td-db-server: grew to 33554432 bytes in 86 ms
+td-db-server: at max-size 33554432: the store will not grow again
+td-db-server: space is low: 8380416 bytes usable of 33554432; the store cannot grow
+td-db-server: the store is full: a request was refused for space (1 since start)
 ```
 
-To add room, stop the server and grow the file (4 MiB to 128 GiB, by
-at least 8 MiB, in whole 8 KiB blocks; `restore` and `recover` with a
-larger `--size` grow the same way, and refuse a `--size` that growth
-would refuse before they copy anything). After this the same program
-delivered seven more:
+The server appends 8 MiB at a time between commit groups, each slice
+written and synced, and starts the next slice only once as long as the
+last one took has passed, so a growth takes at most half the writer's
+time and a commit waits behind at most one slice (DESIGN §20 measured
+a commit's median unchanged and its p99 at 65 ms beside a fill). Any
+checkpoint during a fill, such as a busy writer's, publishes what is
+filled up to 8 MiB short of the target, once that is 8 MiB or more,
+so a growth can be published in parts, each a "grew to" line naming
+the size so far. `stats` shows a
+growth: `grow_state` `filling`, `grow_target_bytes`, and
+`grow_filled_bytes` appended and not yet the store's. A request that
+lacks more than the growth under way will give raises its target, and
+the log says "growth raised to N bytes".
+
+To grow now, or past what the triggers would, ask the server:
+
+```text
+$ td-db-server grow --run $RUN --to 48M --wait
+growing from 16777216 to 50331648 bytes, at most 68719476736
+grew to 50331648 bytes
+```
+
+Without `--wait` it returns at once; with it, it reads `stats` each
+second until the size is reached (exit 0), or exits 1 saying why not:
+the growth waits for the filesystem, growth is off, the store is at
+its maximum, or the growth ended short (idle with nothing filled at
+two readings in a row, or idle and unchanged for 30 s). A store
+filled to `--to` but not yet published says that, and `--wait` waits
+for the checkpoint, which publishes once at least 8 MiB is filled past
+the size (otherwise `--wait` ends saying the growth ended short). A
+store already at least `--to` with no growth under way says so, and
+`--wait` returns at once:
+
+```text
+$ td-db-server grow --run $RUN --to 8M --wait
+already 16777216 bytes, at most 33554432
+```
+
+`--to` at or under what is already filled ends a growth under way
+there, and the log says "growth ended at N bytes by the admin's
+request". It does not stop automatic growth, which starts again while
+its trigger holds. Here a growth waited on a full filesystem:
+
+```text
+$ td-db-server grow --run $RUN --to 16M
+the growth under way ended at what it filled, 16777216 bytes or more; the store is 16777216 bytes until a checkpoint publishes it, at most 33554432; automatic growth starts again while a trigger holds (grow-step 0 stops it)
+```
+
+`--to` past the maximum, less than 8 MiB past the store's size, not in
+whole 8 KiB blocks, or under `max-size 0` is refused, saying which.
+
+To turn growth off, set `max-size 0` and restart: the store keeps its
+size, `grow_state` says `off`, and a full store refuses with `Space`
+and nothing more. `grow-step 0` stops automatic growth and leaves
+`grow --run`. A `max-size` under the store's size serves the store at
+its size, and the start says so:
+
+```text
+td-db-server: max-size 4194304 is under the store's 8388608: the store will not grow
+```
+
+With no `max-size` line, a store created past the default 64 GiB says
+instead `the store's N bytes are past the default max-size,
+68719476736: it will not grow unless a max-size line names more`. A
+store that grows to within 8 MiB of `max-size` without reaching it
+stays there, and says `within the least growth of max-size N, at M`.
+
+When the filesystem is full, a slice it refuses (`ENOSPC`, `EDQUOT` or
+`EFBIG`) leaves the store serving at its size. The growth waits 1 s,
+then 2, doubling to 60 s, and tries again toward the same target, so
+it takes space as you free it. What it filled is published up to
+8 MiB short of the target, if that amounts to 8 MiB; an orderly stop
+ends the growth and publishes all it filled, but for less than 8 MiB,
+which stays past the store's size and the stop line says. A failed
+sync is fatal, as any failed sync is. Here a
+file-size limit stood in for a full filesystem, at 20 MiB under a
+16 MiB store:
+
+```text
+$ td-db-server grow --run $RUN --to 32M --wait
+growing from 16777216 to 33554432 bytes, at most 67108864
+td-db-server: the growth waits: no space on the filesystem, at 16777216 bytes of the 33554432 asked for
+$ td-db-server stop --run $RUN
+the store is free at commit 0
+$ cat td-db.log
+...
+td-db-server: growing from 16777216 to 33554432 bytes: the admin's request
+td-db-server: growth stopped at 16777216 of 33554432 bytes: no space on the filesystem; again in 1 s
+td-db-server: stopping: growth to 33554432 left at 16777216
+td-db-server: stopped
+```
+
+An orderly stop publishes what a growth filled, whole slices, and says
+the target it did not reach. A growth that did not finish, refused
+or killed part way, leaves bytes past the store's size in the file. They are never read.
+The next start logs their length and waits 60 s before growing again,
+in case what stopped the growth would stop it again at once; `grow
+--run` ends the wait, and the next growth writes over them. Nothing
+shortens the file:
+
+```text
+td-db-server: 4194304 bytes past the store's size, 16777216: a growth did not finish; growth waits 60 s
+td-db-server: ready: 2 role sockets and the admin's
+$ td-db-server grow --run $RUN --to 32M --wait
+growing from 16777216 to 33554432 bytes, at most 67108864
+grew to 33554432 bytes
+```
+
+A growth that kills the server every time, such as one past a
+file-size limit ("Running it as a service user"), restarts and waits a
+minute each time; set `max-size 0` or `grow-step 0` until it is fixed.
+
+To grow past `max-size`, raise it and restart, or stop the server and
+grow the file offline (4 MiB to 128 GiB, by at least 8 MiB, in whole
+8 KiB blocks; `restore` and `recover` with a larger `--size` grow the
+same way, and refuse a `--size` that growth would refuse before they
+copy anything):
 
 ```text
 $ td-db-server stop --run $RUN
@@ -1565,17 +1735,10 @@ the store is free at commit 5
 $ td-db-server grow --store small.store --to 16M
 ```
 
-`grow` appends zeros to the file 8 MiB at a time, each slice synced,
-and makes the new size the store's with a checkpoint every 1 GiB and
-at the end; until that checkpoint the added bytes are not the store's.
-Short writes near a full filesystem are continued. If the filesystem
-runs out of room part way (`ENOSPC`, `EDQUOT` or `EFBIG`), `grow`
-stops with an error naming the size the store kept, and the store
-serves at that size; a failed sync of the added bytes is fatal, as any
-failed sync is. A growth that did not finish, refused or killed, leaves bytes
-past the store's size in the file: they are never read, a start logs
-their length, and the next `grow` writes over them. Nothing shortens
-the file.
+The offline `grow` appends 8 MiB at a time with no pause and makes the
+new size the store's with a checkpoint every 1 GiB and at the end. If
+the filesystem runs out of room part way, `grow` stops with an error
+naming the size the store kept, and the store serves at that size.
 
 The store keeps a reserve (at least 2% of the store, more for a small
 one) that ordinary writes never take and receipt-less deletes and
@@ -1591,6 +1754,9 @@ schema it was 154,736,935 bytes (resident 229 MiB, 136 threads); with
 the quick start's 32 connections and 2,048 cache frames, 74,823,463.
 The main levers are `connections` (each slot has about 821 KiB of
 buffers and a 1 MiB thread stack) and `cache-frames` (8,280 bytes each).
+The free set is sized at start for `max-size`: 96 KiB for each GiB of
+it, 6 MiB at the default 64 GiB, of which the part past the store's
+size is touched only as the store grows into it.
 An exhausted arena answers `Busy`, `Budget` or `TooLarge`; nothing grows
 under load.
 
@@ -1606,6 +1772,33 @@ td-db-server: ready: 2 role sockets and the admin's
 td-db-server: activated version 2
 td-db-server: stopped
 ```
+
+Growth logs each start and why, each growth published, and what goes
+wrong ("Disk full and growing" has them in context):
+
+```text
+td-db-server: growing from 8388608 to 16777216 bytes: under grow-below
+td-db-server: growing from 8388608 to 16777216 bytes: a request lacked 1916928
+td-db-server: growing from 16777216 to 25165824 bytes: 4276224 still lacking after a checkpoint
+td-db-server: growing from 16777216 to 50331648 bytes: the admin's request
+td-db-server: grew to 50331648 bytes in 183 ms
+td-db-server: growth stopped at 16777216 of 33554432 bytes: no space on the filesystem; again in 1 s
+td-db-server: growth raised to 41943040 bytes
+td-db-server: growth ended at 16777216 bytes by the admin's request
+td-db-server: at max-size 33554432: the store will not grow again
+td-db-server: within the least growth of max-size 33554432, at 29360128: the store will not grow again
+td-db-server: space is low: 8380416 bytes usable of 33554432; the store cannot grow
+td-db-server: the store is full: a request was refused for space (1 since start)
+td-db-server: stopping: growth to 33554432 left at 16777216
+td-db-server: stopping: 8388608 bytes filled past the store's size left unpublished
+td-db-server: 4194304 bytes past the store's size, 16777216: a growth did not finish; growth waits 60 s
+td-db-server: max-size 4194304 is under the store's 8388608: the store will not grow
+```
+
+"Growth stopped" is said at the first refusal of a growth and then at
+most once a minute; "space is low" once, and again only after usable
+space has been over twice the threshold; "the store is full" at most
+once a minute.
 
 A failed start says what failed and exits 1 (2 for configuration
 errors); see "Troubleshooting".
@@ -1721,7 +1914,12 @@ Messages are as the programs print them.
 | `Refused(Denied)`, `a role the schema does not declare` | The configuration names a role the schema lacks. |
 | `Refused(Denied)`, `not granted` | The role is not in the statement's `for` list. |
 | `Refused(Barrier)` | At `Hello`: the store was restored, recovered or imported, or the operator ran `barrier --set`; clear it with `barrier --clear`. |
-| `Aborted(Space)` from `blob_begin`, or a transaction aborted `Space` | The store is full: grow it. For `blob_begin`, nothing held or awaiting a checkpoint would free room either; a transaction's `Space` does not count room uploads hold, so dropping your own unlinked uploads, or letting them expire, may let it fit (linking does not free room). |
+| `Aborted(Space)` from `blob_begin`, or a transaction aborted `Space` | The store is full. If it can grow, the refusal started a growth and the same request sent again once `size_bytes` has risen succeeds; if `grow_state` is `off` or `at-max`, raise `max-size` and restart, or grow it offline ("Disk full and growing"). For `blob_begin`, nothing held or awaiting a checkpoint would free room either; a transaction's `Space` does not count room uploads hold, so dropping your own unlinked uploads, or letting them expire, may let it fit (linking does not free room). |
+| `refused: growth is off: max-size 0` / `refused: past the maximum, N bytes` / `refused: less than the least growth: at least N bytes` / `refused: a size in whole 8 KiB blocks` (from `grow --run`) | The `--to` the server cannot grow to: raise `max-size` and restart for the first two, or give a size at least the one named, in whole 8 KiB blocks. |
+| `the growth waits: no space on the filesystem, ...` (from `grow --run --wait`), `growth stopped at ... no space on the filesystem` (log) | The filesystem refused the fill. Free space or grow the filesystem: the growth tries again by itself, within a minute. |
+| `N bytes past the store's size, ...: a growth did not finish; growth waits 60 s` (log) | A growth was stopped, killed or refused part way. Nothing is lost; the store grows again after a minute, or at once with `grow --run`. If it recurs at every start, look for a file-size limit or a filesystem that fails writes ("Running it as a service user"). |
+| `max-size N is under the store's M: the store will not grow`, `the store's M bytes are past the default max-size, ...` (log) | The store is larger than `max-size`; it serves at its size. Name a larger `max-size` to let it grow. |
+| `configuration line 0: grow-step past max-size` and the other growth rules | See "Configuration reference": `max-size 0` takes no `grow-step` or `grow-below`, and neither may pass `max-size`. |
 | `Busy: a commit holds the room` (from `blob_begin`) | A commit in progress counted on the room; it is back when the commit ends. Send it again after a pause. |
 | `Busy: the uploads hold the room` (from `blob_begin`) | Uploads and tickets not yet linked hold the room, your own among them. Link or drop yours, or send it again after a pause. |
 | `Busy: space awaits a checkpoint` (from `blob_begin` or a transaction) | Deletes freed the room and the checkpoint the refusal starts will reclaim it. Send it again after a pause. |
