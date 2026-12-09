@@ -5198,6 +5198,11 @@ mod tests {
     use std::sync::Mutex;
     use td_alloc::Budget;
 
+    /// How long a wait on another thread is given: a bound on a hang,
+    /// never on lateness. A debug build on a loaded host's checks takes
+    /// seconds for what an idle one does in milliseconds.
+    pub(super) const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
     #[test]
     fn failed_picture_fit_is_remembered_until_reset() {
         let mut cache = PictureFit::Empty;
@@ -5320,7 +5325,7 @@ mod tests {
     /// than a count, since a large page made in a debug build under a
     /// loaded host's checks takes seconds.
     pub(super) fn settle(app: &mut App) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + WAIT;
         while std::time::Instant::now() < deadline {
             app.poll(0);
             if app.loading.is_none() {
@@ -5333,7 +5338,7 @@ mod tests {
 
     /// Waits for the relayouts asked to come and takes them.
     pub(super) fn relaid(app: &mut App) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + WAIT;
         while std::time::Instant::now() < deadline {
             app.poll(0);
             if app.current.relayout.is_none() && !app.current.again {
@@ -5352,7 +5357,7 @@ mod tests {
 
     /// Waits for every worker to end.
     fn idle(app: &App) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + WAIT;
         while std::time::Instant::now() < deadline {
             if app.workers.load(Ordering::SeqCst) == 0 {
                 return;
@@ -5788,8 +5793,11 @@ mod tests {
     }
 
     /// Waits for the save out to answer; what the status row then says.
+    /// A deadline on a hang rather than a count of polls: the save's
+    /// write and syncs share a loaded host's disk with its checks.
     fn save_done(app: &mut App) -> String {
-        for _ in 0..1000 {
+        let deadline = std::time::Instant::now() + WAIT;
+        while std::time::Instant::now() < deadline {
             app.poll(0);
             if app.saving.is_none() {
                 return app.status_text().into_owned();
@@ -5854,7 +5862,7 @@ mod tests {
 
     /// Waits for every viewer `Ctrl+O` started to end, then polls.
     fn viewers_done(app: &mut App) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + WAIT;
         while app.viewers.running.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline
         {
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -6943,7 +6951,7 @@ mod tests {
         });
         assert!(posted.is_ok());
         // The render thread takes it and waits; the lane fills behind it.
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        crate::document::tests::held_begun();
         let mut filled = 0;
         while app
             .renderer
@@ -6961,7 +6969,8 @@ mod tests {
         }
         assert!(app.renderer.holding());
         drop(held);
-        for _ in 0..2000 {
+        let deadline = std::time::Instant::now() + WAIT;
+        while std::time::Instant::now() < deadline {
             app.poll(0);
             if !app.renderer.holding() {
                 break;
@@ -6969,9 +6978,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         for _ in 0..8 {
-            let thread = dropped
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap();
+            let thread = dropped.recv_timeout(WAIT).unwrap();
             assert_ne!(thread, std::thread::current().id());
         }
         assert!(!app.renderer.holding());
@@ -7050,7 +7057,7 @@ mod tests {
             // `settle`'s first half alone: the room made and answered, the
             // picture made again behind it never taken here, which a poll
             // could take in the same call and so pass this state by.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let deadline = std::time::Instant::now() + WAIT;
             while std::time::Instant::now() < deadline {
                 let asked = app
                     .loading
@@ -7168,7 +7175,7 @@ mod tests {
             answer,
         });
         assert!(posted.is_ok());
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        crate::document::tests::held_begun();
         while app
             .renderer
             .post(Lane::Drop(Dropped::Document(Document::blank())))
@@ -7181,11 +7188,16 @@ mod tests {
         app.poll(0);
         assert!(given.try_recv().is_err());
         drop(held);
-        let answered = (0..2000).find_map(|_| {
-            app.poll(0);
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            given.try_recv().ok()
-        });
+        let deadline = std::time::Instant::now() + WAIT;
+        let answered = std::iter::from_fn(|| {
+            (std::time::Instant::now() < deadline).then(|| {
+                app.poll(0);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                given.try_recv().ok()
+            })
+        })
+        .flatten()
+        .next();
         assert_eq!(answered, Some(true));
         assert!(!app.renderer.holding());
 
@@ -7249,7 +7261,7 @@ mod tests {
         type_address(&mut app2, "example.org/a");
         let loading = app2.loading.as_ref().unwrap();
         let answer = loading.answer.as_ref().unwrap();
-        let arrived = answer.recv_timeout(std::time::Duration::from_secs(5));
+        let arrived = answer.recv_timeout(WAIT);
         let Ok(Some((mut doc, fragment))) = arrived else {
             panic!("no answer");
         };
@@ -7280,9 +7292,7 @@ mod tests {
         );
         resize(&mut app, 500);
         idle(&app);
-        let thread = dropped
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
+        let thread = dropped.recv_timeout(WAIT).unwrap();
         assert_ne!(thread, std::thread::current().id());
     }
 
@@ -7437,9 +7447,7 @@ mod tests {
         let mut doc = Document::blank();
         doc.recorder = Some(told);
         renderer.let_go(Dropped::Document(doc));
-        let thread = dropped
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
+        let thread = dropped.recv_timeout(WAIT).unwrap();
         assert_ne!(thread, std::thread::current().id());
     }
 
@@ -11307,7 +11315,8 @@ mod tests {
 
     /// Waits for every subresource fetch to end.
     fn slots_free(app: &App) {
-        for _ in 0..1000 {
+        let deadline = std::time::Instant::now() + WAIT;
+        while std::time::Instant::now() < deadline {
             if app.slots.out() == 0 {
                 return;
             }
@@ -11529,12 +11538,16 @@ mod tests {
             .sheet("https://example.org/slow.css", ".s{display:none}");
         let (gate, release) = gate(table, &["https://example.org/slow.css"]);
         let mut app = app_over(gate.clone());
-        app.style_wait = std::time::Duration::from_millis(150);
+        // The gate, not the wait, makes the sheet late or in time: the
+        // wait is long enough for a loaded host's debug build to see the
+        // status row within it and to fetch the reload's sheet within it.
+        app.style_wait = std::time::Duration::from_secs(3);
         type_address(&mut app, "example.org");
         // The page shown meanwhile is the one before, the status row
         // saying the styles are loading.
         let mut said = false;
-        for _ in 0..1000 {
+        let deadline = std::time::Instant::now() + WAIT;
+        while std::time::Instant::now() < deadline && app.loading.is_some() {
             app.poll(0);
             if app.status_text() == "loading styles of https://example.org/" {
                 said = true;
@@ -11706,7 +11719,7 @@ mod tests {
         let mut app = app_over(service.clone());
         app.style_wait = std::time::Duration::from_millis(1500);
         type_address(&mut app, "example.org/t");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + WAIT;
         let tarpits = |service: &Service| {
             let served = service.served.lock().unwrap();
             served
@@ -11766,9 +11779,7 @@ mod tests {
         asked(&mut app, &gate, "https://next-hop.example/r0.css");
         key(&mut app, "Escape");
         // Within a tick the page is let go and its fetch told.
-        dropped
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .unwrap();
+        dropped.recv_timeout(WAIT).unwrap();
         // The service answers the hop out with a redirect: not followed.
         release.send(()).unwrap();
         slots_free(&app);
@@ -11778,7 +11789,7 @@ mod tests {
 
     /// Waits for `gate` to have started `url`, polling the window.
     fn asked(app: &mut App, gate: &Gate, url: &str) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + WAIT;
         while !started(gate).iter().any(|started| started == url) {
             assert!(std::time::Instant::now() < deadline, "{url} not asked");
             app.poll(0);
@@ -11801,9 +11812,7 @@ mod tests {
         asked(&mut app, &gate, "https://drop-waiting.example/w.css");
         let stopped = std::time::Instant::now();
         key(&mut app, "Escape");
-        let name = dropped
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .unwrap();
+        let name = dropped.recv_timeout(WAIT).unwrap();
         assert_eq!(name.as_deref(), Some("td-web render"));
         assert!(
             stopped.elapsed() < subresource::TICK * 25,
@@ -11829,16 +11838,14 @@ mod tests {
         type_address(&mut app, "drop-between.example");
         asked(&mut app, &gate, "https://drop-between.example/b.css");
         // a's slot is given back once the render thread has taken it.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + WAIT;
         while app.slots.out() > 1 {
             assert!(std::time::Instant::now() < deadline);
             app.poll(0);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         key(&mut app, "Escape");
-        let name = dropped
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .unwrap();
+        let name = dropped.recv_timeout(WAIT).unwrap();
         assert_eq!(name.as_deref(), Some("td-web render"));
         release.send(()).unwrap();
         slots_free(&app);
@@ -11899,7 +11906,7 @@ mod tests {
     /// Polls until `done`, within a long wait: none of these is about
     /// lateness.
     fn until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = std::time::Instant::now() + WAIT;
         while !done(app) {
             assert!(std::time::Instant::now() < deadline, "{what}");
             app.poll(0);
@@ -12751,15 +12758,14 @@ mod tests {
         assert!(told.try_iter().all(|(what, _)| what != "inline"));
         resized(&mut app, surface(700));
         let inline =
-            std::iter::from_fn(|| told.recv_timeout(std::time::Duration::from_secs(20)).ok())
-                .find(|(what, _)| *what == "inline");
+            std::iter::from_fn(|| told.recv_timeout(WAIT).ok()).find(|(what, _)| *what == "inline");
         assert_eq!(inline, Some(("inline", true)));
         let mut fresh = app_of(table.clone(), 700);
         typed(&mut fresh, "replaced.example/f");
         pictured(&mut fresh);
         let held = |app: &App| app.current.pictures.as_ref().unwrap().term().used();
         let want = held(&fresh);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + WAIT;
         while held(&app) != want {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -12783,7 +12789,7 @@ mod tests {
 
     /// `pictured`, the held clock moved on `PICTURE_SETTLE` each poll.
     fn pictured_ticking(app: &mut App) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = std::time::Instant::now() + WAIT;
         while app.current.pictures.as_ref().is_some_and(Pictures::busy)
             || app.current.relayout.is_some()
             || app.current.again
@@ -13743,7 +13749,7 @@ mod tests {
         asked(&mut app, &gate, l);
         apart.remove(0).send(()).unwrap();
         // Its refusal put, the window not polled.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + WAIT;
         while pictures::tests::ready(app.current.pictures.as_ref().unwrap()) == 0 {
             assert!(std::time::Instant::now() < deadline, "l was not answered");
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -15152,7 +15158,7 @@ mod tests {
         // Laid at 40 by 650, painted again: hidden at 500 while it is out.
         app.input(Input::Resize(surface(650)), &mut Board::default());
         relaid(&mut app);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = std::time::Instant::now() + WAIT;
         while !shown(&app).repainting() {
             assert!(std::time::Instant::now() < deadline, "not painted again");
             tick(&mut app, LOADING_WAIT_MS);
@@ -15407,7 +15413,7 @@ mod tests {
 
     /// Polls with the clock held until `done`, or panics naming `what`.
     fn held_until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + WAIT;
         while !done(app) {
             assert!(std::time::Instant::now() < deadline, "{what}");
             app.poll(0);
@@ -15581,15 +15587,13 @@ mod tests {
                 .iter()
                 .any(|url| url.ends_with("wide.svg"))
         };
-        for _ in 0..200 {
-            if asked(&gate) {
-                break;
-            }
+        let deadline = std::time::Instant::now() + WAIT;
+        while !asked(&gate) {
+            assert!(std::time::Instant::now() < deadline, "wide.svg not asked");
             tick(&mut app, pictures::REPAINT_SETTLE);
             app.poll(0);
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        assert!(asked(&gate));
         shown(&app).set_svg_work(held);
         release.send(()).unwrap();
         pictured_ticking(&mut app);
@@ -15943,7 +15947,7 @@ mod tests {
         app.clock.fixed = Some(1_000);
         SETS.with(|sets| sets.set(0));
         typed(&mut app, "example.org/i");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = std::time::Instant::now() + WAIT;
         while app.current.pictures.is_none()
             || fits(&app).len() < DRAWINGS
             || app.current.relayout.is_some()
@@ -16492,7 +16496,7 @@ mod tests {
         let (_, width, height) = fits(&app)[0];
         assert_ne!(first, Some((width, height)));
         // Posted for the box shown, then the window resized at once.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + WAIT;
         while !shown(&app).repainting() {
             assert!(std::time::Instant::now() < deadline, "none was posted");
             let now = app.clock.fixed.unwrap_or(0) + pictures::REPAINT_SETTLE;
@@ -16890,9 +16894,13 @@ mod tests {
         assert_eq!(fits(&app).len(), 1);
         // At PICTURE_SETTLE, one relayout lays both.
         app.clock.fixed = Some(1_000 + pictures::PICTURE_SETTLE);
+        // Counted where it is asked: the render thread may have made it
+        // and this same poll taken it before the poll returns.
+        SETS.with(|sets| sets.set(0));
         app.poll(0);
-        assert!(app.current.relayout.is_some());
+        assert_eq!(SETS.with(std::cell::Cell::get), 1, "the settle asked one");
         relaid(&mut app);
+        assert_eq!(SETS.with(std::cell::Cell::get), 1, "and no other");
         assert_eq!(fits(&app).len(), 3);
         assert!(!app.current.pictures.as_ref().unwrap().busy());
         assert_eq!(top(&app).place, before.place);
@@ -17235,7 +17243,7 @@ mod tests {
                 answer,
             })
             .is_ok());
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        crate::document::tests::held_begun();
         held
     }
 
@@ -17285,7 +17293,7 @@ mod tests {
         release.send(()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(100));
         drop(held);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + WAIT;
         while pictures::tests::ready(app.current.pictures.as_ref().unwrap()) < 2 {
             assert!(std::time::Instant::now() < deadline, "not decoded");
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -17549,7 +17557,7 @@ mod tests {
         app.input(Input::Resize(surface(700)), &mut Board::default());
         drop(held);
         // Both done on the render thread, neither taken by the window.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + WAIT;
         loop {
             let answered = app
                 .current

@@ -1442,6 +1442,10 @@ pub(crate) mod tests {
     pub(crate) static HOLD: AtomicBool = AtomicBool::new(false);
     /// Held by a test that raises `HOLD`, so no other test's lowers it.
     static HOLDING: Mutex<()> = Mutex::new(());
+    /// How many `WAITS` relayouts a render thread has begun since the
+    /// last `hold`: only a holder posts one, and each holder waits for
+    /// its own to begin, so one counted is the holder's.
+    static BEGUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     /// `HOLD` raised until the guard goes, a failed assertion's unwinding
     /// included, so a held render thread is let go before it is joined.
@@ -1453,8 +1457,23 @@ pub(crate) mod tests {
             }
         }
         let one = HOLDING.lock().unwrap_or_else(PoisonError::into_inner);
+        BEGUN.store(0, Ordering::SeqCst);
         HOLD.store(true, Ordering::SeqCst);
         Held(one)
+    }
+
+    /// Waits, under a `hold`, for the render thread to have taken the
+    /// `WAITS` relayout posted and to be waiting in it, so the lane
+    /// behind it fills.
+    pub(crate) fn held_begun() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while BEGUN.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the render thread did not take the held relayout"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     /// What the lane does for a relayout of one of the widths above.
@@ -1463,6 +1482,7 @@ pub(crate) mod tests {
             panic!("a relayout's job panics");
         }
         if width == WAITS {
+            BEGUN.fetch_add(1, Ordering::SeqCst);
             while HOLD.load(Ordering::SeqCst) {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
