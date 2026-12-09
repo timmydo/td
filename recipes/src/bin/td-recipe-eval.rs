@@ -473,12 +473,6 @@ fn main() {
                 die_runner(&e);
             }
         }
-        Some("qemu-boot-session") => {
-            let rest = args.get(2..).unwrap_or(&[]);
-            if let Err(e) = check_runner::qemu_boot_session_cli(&admission, rest) {
-                die_runner(&e);
-            }
-        }
         Some("qemu-boot-net") => {
             let rest = args.get(2..).unwrap_or(&[]);
             if let Err(e) = check_runner::qemu_boot_net_cli(&admission, rest) {

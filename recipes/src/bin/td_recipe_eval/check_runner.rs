@@ -1068,24 +1068,6 @@ pub fn native_boot_cli(
     run(&runner, Path::new(vmm))
 }
 
-/// One offline graphical session, with the full system boot evidence contract.
-/// Host-side only: the gate sandbox does not supply a QEMU executable.
-pub fn qemu_boot_session_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
-    const STEM: &str = "system-x86-64";
-    if args.len() > 1 || args.first().is_some_and(|stem| stem != STEM) {
-        return Err(format!("usage: qemu-boot-session [{STEM}]"));
-    }
-    let targets = [STEM, "td-btrfs", "td-jail-seccomp-probe"];
-    crate::checks::accel::headless_from_env()?;
-    ensure_targets_provenance(&targets)?;
-    let root = env::current_dir().map_err(|error| format!("current dir: {error}"))?;
-    let name = scratch_name("qemu-boot", &[STEM]);
-    let runner = RecipeCheckRunner::new(admission, root, &name)?.with_streamed_progress();
-    warm_operator_inputs(&runner, &targets);
-    let _lock = lock_ladder_for_run(&runner)?;
-    crate::checks::qemu_boot::run_session(&runner)
-}
-
 /// `td-recipe-eval qemu-boot-net [system-x86-64]` — the networking proof. It
 /// creates the same persistent volume and selector/kexec boot as the system
 /// oracle, adds a user-mode NIC, and asserts td-netd's DHCP, DNS, and TCP markers,
@@ -10062,7 +10044,6 @@ chmod 755 '{}'
         for harness in [
             "qemu_kernel_cli",
             "native_boot_cli",
-            "qemu_boot_session_cli",
             "qemu_boot_net_cli",
             "run_cli",
             "server_image_cli",
@@ -11501,7 +11482,6 @@ chmod 755 '{}'
             "parse_bundle_args",
             "qemu_boot_encrypted_cli",
             "qemu_boot_net_cli",
-            "qemu_boot_session_cli",
             "native_boot_cli",
             "qemu_admin_update_cli",
             "qemu_remote_desktop_cli",
@@ -11718,7 +11698,7 @@ chmod 755 '{}'
             }
             seen += 1;
         }
-        assert!(seen >= 10, "{seen} boot commands");
+        assert!(seen >= 9, "{seen} boot commands");
     }
 
     /// A nested build counts once, at the outermost call; the phases print

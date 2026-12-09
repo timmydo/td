@@ -2377,18 +2377,16 @@ exercise formatter refusal; this is not the wizard's sequencing.
 
 ## Session validation
 
-For one-boot session validation, run `td-recipe-eval qemu-boot-session`
-(optionally followed by `system-x86-64`). It builds a fresh disposable
-system volume and boots it under headless QEMU with networking disabled, on
-KVM alone; without it the boot is a host gap, and `TD_QEMU_ACCEL=tcg`
-emulates on purpose.
-The full system validator requires firstboot identity, immutable deployment
+Session validation is the first boot of `td-recipe-eval
+native-boot-system /absolute/path/to/td-vmm` (`INTEGRATION.md`). It
+builds a fresh disposable system volume and boots it on KVM. Its full
+system validator requires firstboot identity, immutable deployment
 configuration, owned writable state, component health, the compositor and
-terminal, application workspace placement and browser support. The check
-also requires clean shutdown and an offline Btrfs check. It does not
-request the physical-input or audio-capture oracles.
-Use `native-install-system` for the optical and raw-disk installation matrix and
-`qemu-boot-system` for the longer install, update and recovery sequence.
+terminal, application workspace placement and browser support, clean
+shutdown and an offline Btrfs check. That boot also carries the
+installation, physical-input and audio-capture oracles; the later boots
+of the step add update, rollback and recovery. Use
+`native-install-system` for the optical and raw-disk installation matrix.
 
 ## Installer-oracle failure diagnostics
 

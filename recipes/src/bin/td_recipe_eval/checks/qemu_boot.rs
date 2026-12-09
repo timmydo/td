@@ -2974,59 +2974,6 @@ fn validate_persistent_shutdown(result: &BootResult, context: &str) -> Result<()
     Ok(())
 }
 
-/// One session boot, with a user-mode NIC for the host's feed, using the full
-/// system evidence contract.
-pub(crate) fn run_session(runner: &RecipeCheckRunner) -> Result<(), String> {
-    let qemu = find_qemu()?;
-    let (bzimage, init_cpio, disk, btrfs) = build_persistent_system(runner)?;
-    let wait_token = autotest_wait_token(boot_timeout());
-    let tokens = format!("{AUTOTEST_CMDLINE_TOKEN} {wait_token}");
-    println!(
-        "   [qemu-boot-session] {qemu} boots one fresh system session\n              kernel:        {}\n              initramfs:     {}\n              Btrfs volume:  {}",
-        bzimage.display(), init_cpio.display(), disk.display()
-    );
-    let result = boot(
-        runner.admission,
-        &qemu,
-        &bzimage,
-        &init_cpio,
-        BootPlan {
-            disk: Some(BootDisk::new(&disk, false)),
-            mem: SYSTEM_GUEST_MEMORY_MIB,
-            target_marker: GREETER_MARKER,
-            kill_on_marker: false,
-            extra_append: &tokens,
-            user_net: false,
-            audio: true,
-            physical_input: None,
-            capture_firefox_audio: false,
-            audio_switch: None,
-            tpm_socket: None,
-            side_channel: None,
-            answers: None,
-            cut: false,
-            keep_console: None,
-            screens: None,
-            devices: Devices::ALL,
-            screen: None,
-            shell: None,
-        },
-        runner.scratch_dir(),
-    )?;
-    println!(
-        "   [qemu-boot-session] elapsed: {:.2}s",
-        result.elapsed.as_secs_f64()
-    );
-    validate_session_boot(runner.admission, &result)?;
-    check_persistent_volume(&btrfs, &disk)?;
-    println!(
-        "PASS: one system session proves firstboot identity, immutable root, \
-        owned state, component health, compositor/terminal readiness, application placement, \
-        browser support and clean shutdown"
-    );
-    Ok(())
-}
-
 /// How long `td-audio play` plays, and when the shell switches outputs.
 const SWITCH_TONE_MS: u64 = 4_000;
 const SWITCH_AFTER_SECS: u64 = 1;
@@ -3499,26 +3446,6 @@ pub(crate) fn run_audio_hotplug(runner: &RecipeCheckRunner, vmm: &Path) -> Resul
          peak)",
         primary.evidence.active_ms, secondary.evidence.active_ms
     );
-    Ok(())
-}
-
-fn validate_session_boot(admission: &Alloc, result: &BootResult) -> Result<(), String> {
-    validate_system_boot(
-        admission,
-        "virtio_gpu",
-        result,
-        PersistencePhase::None,
-        IdentityPhase::Fresh,
-        "session",
-        SelectionExpectation::Current,
-    )?;
-    if result.evidence.attempt_consumed || result.evidence.attempts_exhausted {
-        return Err(format!(
-            "the fresh session unexpectedly consumed or exhausted a boot-attempt budget. \
-             Last serial output:\n{}",
-            tail(&result.console, 80)
-        ));
-    }
     Ok(())
 }
 
@@ -13421,8 +13348,20 @@ mod tests {
         );
     }
 
+    fn validate_fresh_boot(result: &BootResult) -> Result<(), String> {
+        validate_system_boot(
+            &TEST_ADMISSION,
+            "virtio_gpu",
+            result,
+            PersistencePhase::None,
+            IdentityPhase::Fresh,
+            "first",
+            SelectionExpectation::Current,
+        )
+    }
+
     #[test]
-    fn fresh_session_rejects_boot_attempt_bookkeeping() {
+    fn a_fresh_boot_requires_exactly_the_expected_primary_account() {
         let mut result = BootResult {
             evidence: healthy_evidence(),
             exited_clean: true,
@@ -13434,24 +13373,17 @@ mod tests {
         };
         result.evidence.shutdown = true;
         result.console = "TD-PRIMARY-PROFILE-READY tester\n".into();
-        assert_eq!(validate_session_boot(&TEST_ADMISSION, &result), Ok(()));
+        assert_eq!(validate_fresh_boot(&result), Ok(()));
         for console in [
             "",
             "TD-PRIMARY-PROFILE-READY alice\n",
             "TD-PRIMARY-PROFILE-READY tester\nTD-PRIMARY-PROFILE-READY tester\n",
         ] {
             let original = std::mem::replace(&mut result.console, console.into());
-            assert!(validate_session_boot(&TEST_ADMISSION, &result)
+            assert!(validate_fresh_boot(&result)
                 .unwrap_err()
                 .contains("expected primary account"));
             result.console = original;
-        }
-        for (consumed, exhausted) in [(true, false), (false, true)] {
-            result.evidence.attempt_consumed = consumed;
-            result.evidence.attempts_exhausted = exhausted;
-            assert!(validate_session_boot(&TEST_ADMISSION, &result)
-                .unwrap_err()
-                .contains("boot-attempt budget"));
         }
     }
 
@@ -13468,9 +13400,9 @@ mod tests {
             firefox_audio: FirefoxAudioCapture::NotRequested,
         };
         result.evidence.shutdown = true;
-        assert_eq!(validate_session_boot(&TEST_ADMISSION, &result), Ok(()));
+        assert_eq!(validate_fresh_boot(&result), Ok(()));
         result.evidence.initramfs_freed = false;
-        let refused = validate_session_boot(&TEST_ADMISSION, &result).unwrap_err();
+        let refused = validate_fresh_boot(&result).unwrap_err();
         assert!(refused.contains(INITRAMFS_FREED_MARKER), "{refused}");
     }
 
