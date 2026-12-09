@@ -237,7 +237,7 @@ fn cookie_sites() -> (Vec<super::mock_fetch::Page>, Vec<super::mock_fetch::Heade
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
 fn cookies_go_through_the_service_as_the_window_chose() {
-    let server = Directory::new("td-web-process");
+    let server = Directory::in_memory("td-web-process");
     let compositor = Compositor::start(
         &server.0,
         Controls {
@@ -245,7 +245,7 @@ fn cookies_go_through_the_service_as_the_window_chose() {
             clipboard: false,
         },
     );
-    let runtime = Directory::new("td-web-process");
+    let runtime = Directory::in_memory("td-web-process");
     let (pages, headers) = cookie_sites();
     let service = MockFetch::start_with(&runtime.0, pages, headers);
     let web = Web::start(&runtime, &compositor.display(), "https://example.org/");
@@ -338,7 +338,7 @@ fn shown(compositor: &Compositor, web: &Web, place: &td_test_compositor::Placeme
 #[ignore = "ready supplies the disposable native compositor"]
 fn the_window_at_each_measured_output() {
     for &(width, height) in OUTPUTS {
-        let server = Directory::new("td-web-process");
+        let server = Directory::in_memory("td-web-process");
         let mut compositor = Compositor::start_sized(
             &server.0,
             Controls {
@@ -349,7 +349,7 @@ fn the_window_at_each_measured_output() {
             height,
         );
         assert_eq!(compositor.size(), (width, height));
-        let runtime = Directory::new("td-web-process");
+        let runtime = Directory::in_memory("td-web-process");
         let service = MockFetch::start(&runtime.0, site());
         let started = Instant::now();
         let web = Web::start(&runtime, &compositor.display(), "https://example.org/");

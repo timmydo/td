@@ -181,7 +181,7 @@ fn open_chooser(root: &Path) -> Chooser {
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
 fn chooser_presents_over_the_native_compositor() {
-    let compositor_directory = Directory::new("td-portal-process");
+    let compositor_directory = Directory::in_memory("td-portal-process");
     let mut compositor = Compositor::start(
         &compositor_directory.0,
         Controls {
@@ -190,7 +190,7 @@ fn chooser_presents_over_the_native_compositor() {
         },
     );
 
-    let client_directory = Directory::new("td-portal-process");
+    let client_directory = Directory::in_memory("td-portal-process");
     let root = chooser_root(&client_directory);
     let socket = compositor.display();
     let stop = Arc::new(AtomicBool::new(false));

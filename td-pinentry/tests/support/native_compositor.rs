@@ -119,9 +119,9 @@ impl Drop for Prompt {
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
 fn askpass_writes_the_typed_passphrase() {
-    let compositor_directory = Directory::new("td-pinentry-process");
+    let compositor_directory = Directory::in_memory("td-pinentry-process");
     let mut compositor = Compositor::start(&compositor_directory.0, Controls::default());
-    let client = Directory::new("td-pinentry-process");
+    let client = Directory::in_memory("td-pinentry-process");
     let mut prompt = Prompt::start(
         &client,
         &compositor.display(),
@@ -141,9 +141,9 @@ fn askpass_writes_the_typed_passphrase() {
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
 fn askpass_escape_answers_nothing() {
-    let compositor_directory = Directory::new("td-pinentry-process");
+    let compositor_directory = Directory::in_memory("td-pinentry-process");
     let mut compositor = Compositor::start(&compositor_directory.0, Controls::default());
-    let client = Directory::new("td-pinentry-process");
+    let client = Directory::in_memory("td-pinentry-process");
     let mut prompt = Prompt::start(&client, &compositor.display(), &["Password: "]);
     if prompt.mapped(&compositor) {
         type_secret(&mut compositor);
@@ -160,9 +160,9 @@ fn askpass_escape_answers_nothing() {
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
 fn pinentry_returns_the_passphrase_to_the_agent() {
-    let compositor_directory = Directory::new("td-pinentry-process");
+    let compositor_directory = Directory::in_memory("td-pinentry-process");
     let mut compositor = Compositor::start(&compositor_directory.0, Controls::default());
-    let client = Directory::new("td-pinentry-process");
+    let client = Directory::in_memory("td-pinentry-process");
     let mut prompt = Prompt::start(&client, &compositor.display(), &["--display", ":0"]);
     let mut stdin = prompt.child.stdin.take().unwrap();
     stdin

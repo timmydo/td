@@ -54,11 +54,32 @@ pub struct Directory(pub PathBuf);
 impl Directory {
     /// `/tmp/<prefix>-<pid>-<n>`, mode 0700 whatever the umask.
     pub fn new(prefix: &str) -> Self {
+        Self::under(Path::new("/tmp"), prefix)
+    }
+
+    /// `/dev/shm/<prefix>-<pid>-<n>`, on a memory filesystem as a
+    /// session's runtime directory is, for a compositor session or a
+    /// client's runtime, scratch and files. A window's turn loop creates
+    /// its Wayland pool files and writes its own files synchronously, and
+    /// on a disk filesystem a loaded host's writeback holds such a write
+    /// for seconds, past the five-second whole-request deadline of the
+    /// window's and the compositor's control sockets. `/dev/shm` may be
+    /// mounted noexec, so a program a case runs goes in a `new` one.
+    pub fn in_memory(prefix: &str) -> Self {
+        let root = Path::new("/dev/shm");
+        assert!(
+            root.is_dir(),
+            "native compositor cases need /dev/shm, a memory filesystem"
+        );
+        Self::under(root, prefix)
+    }
+
+    fn under(root: &Path, prefix: &str) -> Self {
         // Concurrent hosted checks run in their own PID namespaces, so the
         // pid alone can repeat: only a directory this call created is ours.
         let mut taken = 0;
         loop {
-            let path = Path::new("/tmp").join(format!(
+            let path = root.join(format!(
                 "{prefix}-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)

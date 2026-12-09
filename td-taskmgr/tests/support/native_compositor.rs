@@ -137,7 +137,7 @@ pub(super) fn chord(client: &TaskProcess, key: &str) {
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
 fn physical_f12_moves_keeps_and_paints_the_theme() {
-    let server_directory = Directory::new("td-taskmgr-process");
+    let server_directory = Directory::in_memory("td-taskmgr-process");
     let mut compositor = Compositor::start(
         &server_directory.0,
         Controls {
@@ -145,7 +145,7 @@ fn physical_f12_moves_keeps_and_paints_the_theme() {
             clipboard: false,
         },
     );
-    let client_directory = Directory::new("td-taskmgr-process");
+    let client_directory = Directory::in_memory("td-taskmgr-process");
     let client = TaskProcess::start(&client_directory, &compositor.display());
     let file = client_directory.0.join("config/td-taskmgr/theme");
     let deadline = Instant::now() + TIMEOUT;
@@ -206,7 +206,7 @@ fn physical_f12_moves_keeps_and_paints_the_theme() {
 #[ignore = "ready supplies the disposable native compositor"]
 fn physical_f1_shows_the_key_list_until_escape_and_keeps_the_state() {
     use td_ui::raster::{Scale, Surface, SELECTED};
-    let server_directory = Directory::new("td-taskmgr-process");
+    let server_directory = Directory::in_memory("td-taskmgr-process");
     let mut compositor = Compositor::start(
         &server_directory.0,
         Controls {
@@ -214,7 +214,7 @@ fn physical_f1_shows_the_key_list_until_escape_and_keeps_the_state() {
             clipboard: false,
         },
     );
-    let client_directory = Directory::new("td-taskmgr-process");
+    let client_directory = Directory::in_memory("td-taskmgr-process");
     let client = TaskProcess::start(&client_directory, &compositor.display());
     let deadline = Instant::now() + TIMEOUT;
     let place = loop {
@@ -289,7 +289,7 @@ fn physical_f1_shows_the_key_list_until_escape_and_keeps_the_state() {
 #[ignore = "ready supplies the disposable native compositor"]
 fn physical_help_click_shows_the_key_list_and_a_click_closes_it() {
     use td_ui::raster::{Scale, Surface, SELECTED};
-    let server_directory = Directory::new("td-taskmgr-process");
+    let server_directory = Directory::in_memory("td-taskmgr-process");
     let mut compositor = Compositor::start(
         &server_directory.0,
         Controls {
@@ -297,7 +297,7 @@ fn physical_help_click_shows_the_key_list_and_a_click_closes_it() {
             clipboard: false,
         },
     );
-    let client_directory = Directory::new("td-taskmgr-process");
+    let client_directory = Directory::in_memory("td-taskmgr-process");
     let client = TaskProcess::start(&client_directory, &compositor.display());
     let deadline = Instant::now() + TIMEOUT;
     let place = loop {
@@ -368,7 +368,7 @@ fn physical_help_click_shows_the_key_list_and_a_click_closes_it() {
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
 fn live_history_graph_tree_and_hidden_window_collection() {
-    let server_directory = Directory::new("td-taskmgr-process");
+    let server_directory = Directory::in_memory("td-taskmgr-process");
     let mut compositor = Compositor::start(
         &server_directory.0,
         Controls {
@@ -376,7 +376,7 @@ fn live_history_graph_tree_and_hidden_window_collection() {
             clipboard: false,
         },
     );
-    let client_directory = Directory::new("td-taskmgr-process");
+    let client_directory = Directory::in_memory("td-taskmgr-process");
     let client = TaskProcess::start(&client_directory, &compositor.display());
     let deadline = Instant::now() + TIMEOUT;
     let place = loop {
@@ -463,7 +463,7 @@ fn live_history_graph_tree_and_hidden_window_collection() {
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
 fn physical_submenus_confirm_owned_stop_and_resume() {
-    let directory = Directory::new("td-taskmgr-process");
+    let directory = Directory::in_memory("td-taskmgr-process");
     let compositor = std::cell::RefCell::new(Compositor::start(
         &directory.0,
         Controls {
@@ -471,7 +471,7 @@ fn physical_submenus_confirm_owned_stop_and_resume() {
             clipboard: false,
         },
     ));
-    let client_directory = Directory::new("td-taskmgr-process");
+    let client_directory = Directory::in_memory("td-taskmgr-process");
     let client = TaskProcess::start(&client_directory, &compositor.borrow().display());
     let deadline = Instant::now() + TIMEOUT;
     let place = loop {
@@ -573,7 +573,7 @@ fn physical_double_click_opens_history_and_back_restores_the_ranked_list() {
         raster::{Rect, Surface},
         split,
     };
-    let directory = Directory::new("td-taskmgr-process");
+    let directory = Directory::in_memory("td-taskmgr-process");
     let mut compositor = Compositor::start(
         &directory.0,
         Controls {
@@ -581,7 +581,7 @@ fn physical_double_click_opens_history_and_back_restores_the_ranked_list() {
             clipboard: false,
         },
     );
-    let client_directory = Directory::new("td-taskmgr-process");
+    let client_directory = Directory::in_memory("td-taskmgr-process");
     let client = TaskProcess::start(&client_directory, &compositor.display());
     let deadline = Instant::now() + TIMEOUT;
     let place = loop {

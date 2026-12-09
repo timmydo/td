@@ -52,7 +52,7 @@ impl Drop for SetupProcess {
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
 fn installer_navigation_presents_over_the_native_compositor() {
-    let compositor_directory = Directory::new("td-setup-process");
+    let compositor_directory = Directory::in_memory("td-setup-process");
     let mut compositor = Compositor::start(
         &compositor_directory.0,
         Controls {
@@ -60,7 +60,7 @@ fn installer_navigation_presents_over_the_native_compositor() {
             clipboard: false,
         },
     );
-    let client_directory = Directory::new("td-setup-process");
+    let client_directory = Directory::in_memory("td-setup-process");
     let client = SetupProcess::start(&client_directory, &compositor.display());
 
     // Wait for the client to bind, set its app id, and map its one toplevel;
@@ -144,7 +144,7 @@ fn installer_navigation_presents_over_the_native_compositor() {
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
 fn f12_on_the_seat_paints_welcome_in_the_next_theme_and_keeps_it() {
-    let compositor_directory = Directory::new("td-setup-process");
+    let compositor_directory = Directory::in_memory("td-setup-process");
     let mut compositor = Compositor::start(
         &compositor_directory.0,
         Controls {
@@ -152,7 +152,7 @@ fn f12_on_the_seat_paints_welcome_in_the_next_theme_and_keeps_it() {
             clipboard: false,
         },
     );
-    let client_directory = Directory::new("td-setup-process");
+    let client_directory = Directory::in_memory("td-setup-process");
     let client = SetupProcess::start(&client_directory, &compositor.display());
     let file = client_directory.0.join("config/td-setup/theme");
     let deadline = Instant::now() + TIMEOUT;
@@ -206,7 +206,7 @@ fn f12_on_the_seat_paints_welcome_in_the_next_theme_and_keeps_it() {
 #[ignore = "ready supplies the disposable native compositor"]
 fn f1_on_the_seat_shows_the_key_list_over_welcome_until_escape() {
     use td_ui::raster::{Scale, Surface, SELECTED};
-    let compositor_directory = Directory::new("td-setup-process");
+    let compositor_directory = Directory::in_memory("td-setup-process");
     let mut compositor = Compositor::start(
         &compositor_directory.0,
         Controls {
@@ -214,7 +214,7 @@ fn f1_on_the_seat_shows_the_key_list_over_welcome_until_escape() {
             clipboard: false,
         },
     );
-    let client_directory = Directory::new("td-setup-process");
+    let client_directory = Directory::in_memory("td-setup-process");
     let client = SetupProcess::start(&client_directory, &compositor.display());
     let deadline = Instant::now() + TIMEOUT;
     let place = loop {

@@ -259,6 +259,16 @@ still honor the gate's target directory. Ambient cross-target configuration
 that does not produce the expected host binary fails, never reuses an old
 binary. This is host test preparation, not a target artifact input.
 
+A case keeps the compositor session and its client's runtime, TMPDIR
+and files in `Directory::in_memory` directories under `/dev/shm`, as a
+session's runtime directory is a memory filesystem: a window's turn
+loop creates its Wayland pool files and writes its files
+synchronously, and on a disk filesystem a loaded host's writeback can
+hold such a write past the five-second whole-request deadline of the
+window's and the compositor's control sockets. `/dev/shm` may be
+mounted noexec, so a program a case runs lives in a `Directory::new`
+one under `/tmp`.
+
 The wrapper requires successful Cargo exit and a final, exact, nonzero
 passing libtest summary from this invocation. Embedded diagnostic markers
 do not count; a later zero or malformed summary retires earlier evidence.

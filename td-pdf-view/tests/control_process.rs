@@ -87,7 +87,7 @@ mod native_compositor {
     #[test]
     #[ignore = "ready supplies the disposable native compositor"]
     fn the_window_shows_the_page_as_the_view_lays_it_out() {
-        let compositor_directory = Directory::new("td-pdf-view-process");
+        let compositor_directory = Directory::in_memory("td-pdf-view-process");
         let compositor = Compositor::start(
             &compositor_directory.0,
             Controls {
@@ -95,7 +95,7 @@ mod native_compositor {
                 clipboard: false,
             },
         );
-        let client_directory = Directory::new("td-pdf-view-process");
+        let client_directory = Directory::in_memory("td-pdf-view-process");
         let path = client_directory.0.join("page.pdf");
         std::fs::write(&path, document()).unwrap();
         let viewer = Viewer::start(&client_directory, &compositor.display(), &path);

@@ -253,13 +253,12 @@ fn wait<T>(agent: &AgentProcess, what: &str, mut ready: impl FnMut() -> Option<T
 #[ignore = "ready supplies the disposable native compositor"]
 fn a_window_over_ssh_works_on_the_far_side_and_comes_back_when_its_link_fails() {
     use std::os::unix::fs::PermissionsExt;
-    let compositor_directory = Directory::new("td-agent-process");
+    let compositor_directory = Directory::in_memory("td-agent-process");
     let mut compositor = Compositor::start(&compositor_directory.0, Controls::default());
-    let client_directory = Directory::new("td-agent-process");
-    let (far, bin) = (
-        client_directory.0.join("far"),
-        client_directory.0.join("bin"),
-    );
+    let client_directory = Directory::in_memory("td-agent-process");
+    // The stub runs, and /dev/shm may be noexec.
+    let programs = Directory::new("td-agent-process");
+    let (far, bin) = (client_directory.0.join("far"), programs.0.join("bin"));
     std::fs::create_dir_all(&far).unwrap();
     std::fs::create_dir_all(&bin).unwrap();
     let down = far.join("down");
@@ -630,9 +629,9 @@ fn a_window_over_ssh_works_on_the_far_side_and_comes_back_when_its_link_fails() 
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
 fn messages_typed_into_the_window_land_in_each_conversations_log() {
-    let compositor_directory = Directory::new("td-agent-process");
+    let compositor_directory = Directory::in_memory("td-agent-process");
     let mut compositor = Compositor::start(&compositor_directory.0, Controls::default());
-    let client_directory = Directory::new("td-agent-process");
+    let client_directory = Directory::in_memory("td-agent-process");
     let agent = AgentProcess::launch(&client_directory, &compositor.display(), true, &[]);
     wait(&agent, "the td-agent window maps with the keyboard", || {
         compositor.focused("td-agent").then_some(())
@@ -728,9 +727,9 @@ fn messages_typed_into_the_window_land_in_each_conversations_log() {
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
 fn the_file_menu_opens_a_masked_key_dialog() {
-    let compositor_directory = Directory::new("td-agent-process");
+    let compositor_directory = Directory::in_memory("td-agent-process");
     let mut compositor = Compositor::start(&compositor_directory.0, Controls::default());
-    let client_directory = Directory::new("td-agent-process");
+    let client_directory = Directory::in_memory("td-agent-process");
     let agent = AgentProcess::launch(&client_directory, &compositor.display(), true, &[]);
     wait(&agent, "the td-agent window maps with the keyboard", || {
         compositor.focused("td-agent").then_some(())
@@ -786,9 +785,9 @@ fn the_file_menu_opens_a_masked_key_dialog() {
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
 fn the_conversation_menu_chooses_a_model_the_conversation_logs() {
-    let compositor_directory = Directory::new("td-agent-process");
+    let compositor_directory = Directory::in_memory("td-agent-process");
     let mut compositor = Compositor::start(&compositor_directory.0, Controls::default());
-    let client_directory = Directory::new("td-agent-process");
+    let client_directory = Directory::in_memory("td-agent-process");
     // The models list as the window would have cached it.
     let state = td_agent::store::StateDir::at(client_directory.0.join("home/state/td-agent"));
     state.ensure().unwrap();
@@ -891,12 +890,12 @@ mod fixture {
     #[test]
     #[ignore = "ready supplies the disposable native compositor"]
     fn a_key_saved_from_the_dialog_is_stored_0600_and_used() {
-        let compositor_directory = Directory::new("td-agent-process");
+        let compositor_directory = Directory::in_memory("td-agent-process");
         let mut compositor = Compositor::start(&compositor_directory.0, Controls::default());
-        let client_directory = Directory::new("td-agent-process");
+        let client_directory = Directory::in_memory("td-agent-process");
         // The configuration home, which the dialog does not make.
         let config = client_directory.0.join("home/config");
-        // Canonical, so a linked `/tmp` cannot leave the walk checking
+        // Canonical, so a linked `/dev/shm` cannot leave the walk checking
         // nothing above the root it is given.
         let root = std::fs::canonicalize(&client_directory.0).unwrap();
         let agent = AgentProcess::launch(

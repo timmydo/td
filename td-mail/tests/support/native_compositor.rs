@@ -154,9 +154,9 @@ fn wait<T>(mail: &MailProcess, what: &str, mut ready: impl FnMut() -> Option<T>)
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
 fn a_file_chosen_in_the_finder_is_attached_to_the_draft() {
-    let compositor_directory = Directory::new("td-mail-process");
+    let compositor_directory = Directory::in_memory("td-mail-process");
     let mut compositor = Compositor::start(&compositor_directory.0, Controls::default());
-    let client_directory = Directory::new("td-mail-process");
+    let client_directory = Directory::in_memory("td-mail-process");
     let mail = MailProcess::start(&client_directory, &compositor.display());
     std::fs::write(mail.home.join("report.pdf"), b"%PDF-1.4 native").unwrap();
     std::fs::write(mail.home.join("notes.txt"), b"not this one").unwrap();
@@ -244,13 +244,13 @@ fn an_attached_photo_is_shown_below_its_message() {
     let server = mock_jmap::MockJmapServer::start();
     let png = td_png::encode_rgb8(160, 120, &PHOTO.repeat(160 * 120)).unwrap();
     server.seed_picture("Trip photo", "photo.png", png.clone());
-    let compositor_directory = Directory::new("td-mail-process");
+    let compositor_directory = Directory::in_memory("td-mail-process");
     let controls = Controls {
         capture: true,
         clipboard: false,
     };
     let mut compositor = Compositor::start(&compositor_directory.0, controls);
-    let client_directory = Directory::new("td-mail-process");
+    let client_directory = Directory::in_memory("td-mail-process");
     let fetch = mock_fetch::MockFetchSocket::start(&client_directory.0);
     let mail = MailProcess::online(&client_directory, &compositor.display(), &server.url());
     wait(&mail, "the td-mail window maps with the keyboard", || {

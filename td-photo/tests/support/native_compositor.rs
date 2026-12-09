@@ -149,7 +149,7 @@ fn preview(directory: &Directory, width: usize, height: usize, roll: &Path) -> V
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
 fn the_window_presents_the_roll_and_answers_the_socket_over_the_native_compositor() {
-    let compositor_directory = Directory::new("td-photo-process");
+    let compositor_directory = Directory::in_memory("td-photo-process");
     let mut compositor = Compositor::start(
         &compositor_directory.0,
         Controls {
@@ -157,7 +157,7 @@ fn the_window_presents_the_roll_and_answers_the_socket_over_the_native_composito
             clipboard: false,
         },
     );
-    let client_directory = Directory::new("td-photo-process");
+    let client_directory = Directory::in_memory("td-photo-process");
     // Three originals no decoder accepts, so every thumbnail box keeps its
     // placeholder and the frame is the scene's alone: the same in the
     // window and in `--preview`. The second is a reject already.
@@ -305,7 +305,7 @@ fn the_window_presents_the_roll_and_answers_the_socket_over_the_native_composito
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
 fn f12_on_the_seat_paints_and_keeps_the_next_theme() {
-    let compositor_directory = Directory::new("td-photo-process");
+    let compositor_directory = Directory::in_memory("td-photo-process");
     let mut compositor = Compositor::start(
         &compositor_directory.0,
         Controls {
@@ -313,7 +313,7 @@ fn f12_on_the_seat_paints_and_keeps_the_next_theme() {
             clipboard: false,
         },
     );
-    let client_directory = Directory::new("td-photo-process");
+    let client_directory = Directory::in_memory("td-photo-process");
     let roll = client_directory.0.join("roll");
     std::fs::create_dir(&roll).unwrap();
     std::fs::write(roll.join("DSC_0001.NEF"), b"not really a nef").unwrap();
@@ -381,7 +381,7 @@ fn f1_on_the_seat_shows_the_key_list_over_the_frame() {
     const KEY_P: u32 = 25;
     const KEY_F1: u32 = 59;
     const KEY_DOWN: u32 = 108;
-    let compositor_directory = Directory::new("td-photo-process");
+    let compositor_directory = Directory::in_memory("td-photo-process");
     let mut compositor = Compositor::start(
         &compositor_directory.0,
         Controls {
@@ -389,7 +389,7 @@ fn f1_on_the_seat_shows_the_key_list_over_the_frame() {
             clipboard: false,
         },
     );
-    let client_directory = Directory::new("td-photo-process");
+    let client_directory = Directory::in_memory("td-photo-process");
     let roll = client_directory.0.join("roll");
     std::fs::create_dir(&roll).unwrap();
     // Rows of photos, so a held Down that reached the session would move
@@ -560,7 +560,7 @@ fn shows(text: &str, full: &str, note: &str) {
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
 fn the_window_develops_the_cursor_photo_over_the_native_compositor() {
-    let compositor_directory = Directory::new("td-photo-process");
+    let compositor_directory = Directory::in_memory("td-photo-process");
     let mut compositor = Compositor::start(
         &compositor_directory.0,
         Controls {
@@ -568,7 +568,7 @@ fn the_window_develops_the_cursor_photo_over_the_native_compositor() {
             clipboard: false,
         },
     );
-    let client_directory = Directory::new("td-photo-process");
+    let client_directory = Directory::in_memory("td-photo-process");
     // One decodable synthetic NEF, a gradient so the developed frame is not
     // uniform, so the develop box carries an image the placeholder is not;
     // its embedded preview a flat JPEG, so the filmstrip's box carries a

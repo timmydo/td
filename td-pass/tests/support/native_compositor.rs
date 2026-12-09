@@ -129,7 +129,7 @@ fn wait<T>(pass: &Pass, what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
 fn the_window_maps_takes_the_keyboard_and_closes_on_ctrl_q() {
-    let compositor_directory = Directory::new("td-pass-process");
+    let compositor_directory = Directory::in_memory("td-pass-process");
     let mut compositor = Compositor::start(
         &compositor_directory.0,
         Controls {
@@ -137,7 +137,7 @@ fn the_window_maps_takes_the_keyboard_and_closes_on_ctrl_q() {
             clipboard: true,
         },
     );
-    let client = Directory::new("td-pass-process");
+    let client = Directory::in_memory("td-pass-process");
     let mut pass = Pass::start(&client, &compositor.display(), None);
     let deadline = Instant::now() + TIMEOUT;
     let place = loop {
@@ -268,7 +268,7 @@ mod fixture {
         /// td-pass over a fresh test vault whose one-shot `controls` are
         /// set before it opens, mapped with the keyboard.
         fn launch(controls: &[&str]) -> Self {
-            let session = Directory::new("td-pass-process");
+            let session = Directory::in_memory("td-pass-process");
             let compositor = Compositor::start(
                 &session.0,
                 Controls {
@@ -276,8 +276,8 @@ mod fixture {
                     clipboard: true,
                 },
             );
-            let client = Directory::new("td-pass-process");
-            let vault = Directory::new("td-pass-process");
+            let client = Directory::in_memory("td-pass-process");
+            let vault = Directory::in_memory("td-pass-process");
             for control in controls {
                 std::fs::write(vault.0.join(control), b"").unwrap();
             }
