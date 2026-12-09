@@ -223,8 +223,10 @@ the costliest at its limits), so td-web refuses none this way.
 
 ## Boundaries
 
-`std`, td-alloc's budgets and `Resident` charge, td-pixels' buffers,
-td-layout's painted dimensions, td-svg-paint's painter, td-svg's reader
-and the five decoders. No `unsafe`.
+The production library builds `no_std`. It uses td-std for the JPEG
+output vector and td-math for device-pixel rounding and square root.
+The picture path uses td-alloc's budgets and `Resident` charge,
+td-pixels' buffers, td-layout's painted dimensions, td-svg-paint's
+painter, td-svg's reader and the five decoders. No `unsafe`.
 New production growth goes through td-alloc (td-alloc/DESIGN.md); the
 JPEG RGB-to-RGBA expansion is the one recorded debt row.

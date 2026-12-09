@@ -25,8 +25,10 @@ td-avif = { path = "../td-avif" }
 td-gif = { path = "../td-gif" }
 td-jpeg = { path = "../td-jpeg" }
 td-layout = { path = "../td-layout" }
+td-math = { path = "../td-math" }
 td-pixels = { path = "../td-pixels" }
 td-png = { path = "../td-png" }
+td-std = { path = "../td-std" }
 td-svg = { path = "../td-svg" }
 td-svg-paint = { path = "../td-svg-paint" }
 td-webp = { path = "../td-webp" }

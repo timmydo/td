@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 //! The bounded picture path td's page readers share: a body's format, read
 //! from its type or its bytes; its header read before any pixel, refused
@@ -10,10 +11,13 @@
 //! most one decoding may hold. The memory rules this reckons with are
 //! td-web/DESIGN.md §10's.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use td_alloc::Resident;
+use td_math::f64::{ceil, floor, round, sqrt};
 use td_pixels::{Fitted, Picture, MAX_PICTURE_AXIS, MAX_PICTURE_PIXELS};
+use td_std::vec::Vec;
 
 /// What a picture's body is, sniffed as browsers sniff an image (MIME
 /// Sniffing, "Sniffing in an image context"): by its signature, whatever
@@ -169,8 +173,8 @@ impl Cause {
         )
     }
 }
-impl std::fmt::Display for Cause {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Cause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Png(e) => e.fmt(f),
             Self::Jpeg(e) => e.fmt(f),
@@ -195,8 +199,8 @@ impl Error {
         matches!(self, Self::Svg(td_svg::Error::Limit(td_svg::Limit::Work)))
     }
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Resources | Self::Room => {
                 f.write_str("There is not the memory to show this picture.")
@@ -805,8 +809,8 @@ fn natural(intrinsic: td_svg::Intrinsic) -> ((f64, f64), bool) {
 fn device((width, height): (f64, f64), scale: f64, snap: bool) -> ((usize, usize), (f64, f64)) {
     let axis = MAX_PICTURE_AXIS as f64;
     let whole = |v: f64| {
-        if snap && (v - v.round()).abs() < 1e-6 {
-            v.round()
+        if snap && (v - round(v)).abs() < 1e-6 {
+            round(v)
         } else {
             v
         }
@@ -815,17 +819,17 @@ fn device((width, height): (f64, f64), scale: f64, snap: bool) -> ((usize, usize
     let shrink = 1f64
         .min(axis / w.max(1.0))
         .min(axis / h.max(1.0))
-        .min((MAX_PICTURE_PIXELS as f64 / (w.max(1.0) * h.max(1.0))).sqrt());
+        .min(sqrt(MAX_PICTURE_PIXELS as f64 / (w.max(1.0) * h.max(1.0))));
     let (w, h) = (w * shrink, h * shrink);
     // `as` saturates; each is within the axis bound but for rounding.
-    let up = (w.ceil() as usize, h.ceil() as usize);
+    let up = (ceil(w) as usize, ceil(h) as usize);
     let pixels = if fits(up.0, up.1) {
         up
     } else {
         // Reached only where rounding up passes the bounds, which a side
         // under a pixel never makes the other do: it is then at most the
         // axis, and the two within the pixel bound.
-        (w.floor() as usize, h.floor() as usize)
+        (floor(w) as usize, floor(h) as usize)
     };
     (pixels, (w, h))
 }
@@ -864,7 +868,7 @@ pub fn paint_inline(
         return Err(Error::Input(Format::Svg));
     }
     let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
-    let markup = std::str::from_utf8(body).map_err(|_| Error::Text)?;
+    let markup = core::str::from_utf8(body).map_err(|_| Error::Text)?;
     let Paint {
         scale: asked,
         least,
