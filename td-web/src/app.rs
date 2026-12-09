@@ -10027,6 +10027,87 @@ mod tests {
         assert!(ink, "the first line is drawn");
     }
 
+    fn layout_matches_window(mut faces: Option<Faces>) {
+        let table = site().page(
+            "https://example.org/geometry",
+            "text/html",
+            "<p style='font-size:19px;line-height:normal'>Wide words with iiii and mmmm wrap across the narrower page at scale two.</p>",
+        );
+        let proportional = faces.is_some();
+        let mut app = App::new(
+            Arc::new(table),
+            surface(800),
+            faces.as_ref().map(Faces::data).cloned(),
+        )
+        .unwrap();
+        typed(&mut app, "example.org/geometry");
+        let font = td_ui::font::pinned().unwrap();
+        for zoom in [1, 2] {
+            let surface = Surface::new(
+                if zoom == 1 { 800 } else { 420 },
+                600,
+                Scale::new(zoom).unwrap(),
+            )
+            .unwrap();
+            if zoom == 2 {
+                app.input(Input::Resize(surface), &mut Board::default());
+                relaid(&mut app);
+            }
+            let mut pixels = vec![0; surface.width * surface.height * 4];
+            let mut raster = Raster::new(&mut pixels, &font, surface, surface.width * 4)
+                .unwrap()
+                .with_prose(faces.as_mut());
+            let (laid, replay) =
+                measure_of(&app.current.doc, &mut app.current.measure, &app.renderer).unwrap();
+            assert_eq!(laid.want.scale, zoom);
+            if zoom == 1 {
+                assert_eq!(laid.lines().len(), 1);
+            } else {
+                assert!(laid.lines().len() > 1);
+            }
+            let size = td_page::fonts::size(19.0, surface.scale);
+            let scale = surface.scale.value() as f64;
+            let metrics = raster.metrics();
+            assert_eq!(metrics.proportional(), proportional);
+            assert_eq!(app.metrics.proportional(), proportional);
+            let ink_line = metrics.line_at(size);
+            for line in laid.lines() {
+                assert_eq!(line.height * scale, f64::from(ink_line.height));
+                assert_eq!(line.baseline * scale, f64::from(ink_line.baseline));
+                for fragment in line.fragments.iter() {
+                    let mut pen = fragment.x;
+                    assert!(text::extents(&laid, replay, line, fragment, |e| {
+                        assert_eq!(e.x, pen);
+                        let device = metrics.advance_at(
+                            size,
+                            TextFamily::Sans,
+                            td_ui::atlas::Style::Regular,
+                            e.shown,
+                        );
+                        let width = (f64::from(device) / scale).round() / 64.0;
+                        assert_eq!(e.width, width);
+                        pen += width;
+                    }));
+                    assert_eq!(pen, fragment.x + fragment.width);
+                }
+            }
+            app.paint(&mut raster, surface).unwrap();
+        }
+    }
+
+    #[test]
+    fn bitmap_layout_and_relayout_match_window_geometry() {
+        layout_matches_window(None);
+    }
+
+    #[test]
+    #[ignore = "needs the pinned faces: ./install-fonts, or XDG_DATA_HOME at an install"]
+    fn pinned_layout_and_relayout_match_window_geometry() {
+        use td_ui::face_file::Family;
+        let faces = td_ui::pinned_face::prose_in(&pinned(Family::SANS)).unwrap();
+        layout_matches_window(Some(faces));
+    }
+
     // Stylesheets (DESIGN.md §10, "Subresources"), through the injected
     // fetcher.
 
