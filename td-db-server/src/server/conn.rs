@@ -19,6 +19,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use td_db::error::Error;
+use td_db::layout::BLOCK64;
 use td_db_client::schema::SOURCE_MAX;
 use td_db_client::wire::{
     encode_woken, AbortReason, Admin, Answer, Head, Kind, Limits, Ready, Request, Rows, Shape,
@@ -831,13 +832,16 @@ fn request<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, frame: &[u8], st: &mut St
                         // Nothing held would free room: a retry finds
                         // none until the store is grown. Room held is
                         // the engine's `Busy` (DESIGN.md §6, §11, §16).
-                        Error::Space => send(
-                            st,
-                            &Answer::Aborted {
-                                reason: AbortReason::Space,
-                                call: 0,
-                            },
-                        ),
+                        Error::Space => {
+                            hub.engine.space_refusals.fetch_add(1, Ordering::Relaxed);
+                            send(
+                                st,
+                                &Answer::Aborted {
+                                    reason: AbortReason::Space,
+                                    call: 0,
+                                },
+                            )
+                        }
                         Error::Invalid(m) => send(st, &Answer::Denied(m)),
                         e => send(st, &answer::store_error(&e)),
                     }
@@ -1299,6 +1303,30 @@ fn archive_stats(hub: &Hub<'_>, t: &mut Text<'_>) {
     }
 }
 
+/// Where the store's space is, in bytes, from one reading of the free
+/// set: the size is the prefix, used, pending, upload and free bytes
+/// (DESIGN.md §16). Until the store can grow its maximum is its size.
+fn space_stats(hub: &Hub<'_>, t: &mut Text<'_>) {
+    let s = hub.db.space().unwrap_or_default();
+    let bytes = |blocks: u64| blocks.saturating_mul(BLOCK64);
+    let _ = write!(
+        t,
+        "size_bytes {}\nsize_max_bytes {}\nprefix_bytes {}\nused_bytes {}\n\
+         pending_bytes {}\nupload_bytes {}\nfree_bytes {}\nreserve_bytes {}\n\
+         usable_bytes {}\nspace_refusals {}\n",
+        bytes(s.size),
+        bytes(s.size),
+        bytes(s.prefix),
+        bytes(s.used),
+        bytes(s.pending),
+        bytes(s.upload),
+        bytes(s.free),
+        bytes(s.reserve),
+        bytes(s.usable()),
+        hub.engine.space_refusals.load(Ordering::Relaxed),
+    );
+}
+
 /// `Stats`: `name value` lines in a `Stream` frame, then `Status`.
 fn stats(hub: &Hub<'_>, gen: &Gen<'_>, st: &mut St<'_>) -> Next {
     let e = &hub.engine;
@@ -1338,6 +1366,7 @@ fn stats(hub: &Hub<'_>, gen: &Gen<'_>, st: &mut St<'_>) -> Next {
         hub.db.holds(),
         u8::from(hub.barrier.load(Ordering::SeqCst)),
     );
+    space_stats(hub, &mut t);
     archive_stats(hub, &mut t);
     let now = hub.ms();
     for (k, role) in hub.cfg.roles().iter().enumerate() {

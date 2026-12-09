@@ -488,7 +488,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
 
     /// Run one admin transaction under the admin's role.
     fn admin_txn(&mut self, p: &dyn Program, op_id: [u8; 16], request: &[u8]) -> Outcome {
-        match run_admin(self.engine, self.hub, self.gen, p, op_id, request) {
+        let o = match run_admin(self.engine, self.hub, self.gen, p, op_id, request) {
             Ok(o) => {
                 if matches!(o, Outcome::Committed(_)) {
                     self.due = true;
@@ -496,7 +496,15 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                 o
             }
             Err(e) => Outcome::Rejected(e),
+        };
+        // The admin is told "no space": a refusal like a client's.
+        if o == Outcome::Rejected(Error::Space) {
+            self.hub
+                .engine
+                .space_refusals
+                .fetch_add(1, Ordering::Relaxed);
         }
+        o
     }
 
     /// An admin request: answered into its slot and posted. A step the
@@ -1025,6 +1033,9 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                                     }
                                 }
                             }
+                        }
+                        if txn && out == Outcome::Rejected(Error::Space) {
+                            hub.engine.space_refusals.fetch_add(1, Ordering::Relaxed);
                         }
                         let a = if txn {
                             answer::txn(&out, res)

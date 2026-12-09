@@ -118,6 +118,38 @@ pub struct Reclaimable {
     pub pinned: bool,
 }
 
+/// Where a store's blocks are, read in one hold of the free-set mutex
+/// (DESIGN.md §16, `Stats`): `size = prefix + used + pending + upload +
+/// free` exactly, as every block is in one of those states.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Space {
+    /// The store's blocks.
+    pub size: u64,
+    /// The blocks before the grid: the superblocks and the log area.
+    pub prefix: u64,
+    /// Grid blocks live in the newest state, the free set's own pages
+    /// among them.
+    pub used: u64,
+    /// Released and still busy, until a checkpoint, a snapshot or a
+    /// hold lets them go: queued runs, both bulk generations, and runs
+    /// an open group gave back.
+    pub pending: u64,
+    /// Reserved by uploads in progress and tickets not yet linked.
+    pub upload: u64,
+    /// Not busy: what an allocation could take now.
+    pub free: u64,
+    /// The free blocks under which an ordinary write is refused, at most
+    /// `size`.
+    pub reserve: u64,
+}
+
+impl Space {
+    /// What ordinary writes can still take: `free` less `reserve`.
+    pub fn usable(&self) -> u64 {
+        self.free.saturating_sub(self.reserve)
+    }
+}
+
 /// The free set's position at the start of a writer group, to which
 /// [`FreeSet::rollback`] returns it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -368,6 +400,25 @@ impl FreeSet {
     /// Blocks an allocation could take now.
     pub fn available(&self) -> u64 {
         self.blocks - self.busy_count
+    }
+
+    /// Where the blocks are, `reserve` being the free blocks ordinary
+    /// writes must leave. A block is free (not busy), live (and busy),
+    /// reserved (busy, not live) or pending (busy, neither live nor
+    /// reserved); the prefix is live.
+    pub fn space(&self, reserve: u64) -> Space {
+        let busy = self.busy_count;
+        Space {
+            size: self.blocks,
+            prefix: self.grid_first,
+            used: self.live_count.saturating_sub(self.grid_first),
+            pending: busy
+                .saturating_sub(self.live_count)
+                .saturating_sub(self.reserved_count),
+            upload: self.reserved_count,
+            free: self.blocks.saturating_sub(busy),
+            reserve: reserve.min(self.blocks),
+        }
     }
 
     /// Releases waiting: queued runs, and each bulk generation as one.
@@ -1557,6 +1608,81 @@ mod tests {
         // Unmarked, a give-back frees at once.
         f.give_back(c, 4).unwrap();
         assert!(!f.is_busy(c) && f.reserved() == 0);
+    }
+
+    /// `space` against a block-by-block count: every block in exactly
+    /// one state, the prefix live, and the states adding up to the size.
+    #[allow(clippy::panic)]
+    fn partition(f: &FreeSet) -> Space {
+        let s = f.space(0);
+        let mut n = [0u64; 5];
+        for b in 0..f.blocks() {
+            let state = (f.is_busy(b), f.is_live(b), f.is_reserved(b));
+            let i = match state {
+                (true, true, false) if b < f.grid_first() => 0,
+                _ if b < f.grid_first() => panic!("prefix block {b}: {state:?}"),
+                (true, true, false) => 1,
+                (true, false, false) => 2,
+                (true, false, true) => 3,
+                (false, false, false) => 4,
+                _ => panic!("block {b}: {state:?}"),
+            };
+            n[i] += 1;
+        }
+        assert_eq!(n, [s.prefix, s.used, s.pending, s.upload, s.free], "{s:?}");
+        assert_eq!(n.iter().sum::<u64>(), s.size);
+        s
+    }
+
+    /// `space` partitions the blocks after every change a marked group
+    /// makes, and after its rollback and its end.
+    #[test]
+    fn space_partitions_the_blocks_inside_a_marked_group() {
+        let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, 100, 10).unwrap();
+        let kept: Vec<u64> = (0..6).map(|_| f.alloc_low().unwrap()).collect();
+        let (a, _) = f.reserve_high(4, u64::MAX).unwrap();
+        let (b, _) = f.reserve_high(4, u64::MAX).unwrap();
+        let start = partition(&f);
+        assert_eq!(
+            (
+                start.prefix,
+                start.used,
+                start.pending,
+                start.upload,
+                start.free
+            ),
+            (10, 6, 0, 8, 76)
+        );
+        let at = |s: Space| (s.used, s.pending, s.upload, s.free);
+        let mark = f.mark().unwrap();
+        assert_eq!(partition(&f), start);
+        let n = f.alloc_low().unwrap();
+        assert_eq!(at(partition(&f)), (7, 0, 8, 75));
+        f.link(a, 4).unwrap();
+        assert_eq!(at(partition(&f)), (11, 0, 4, 75));
+        // Given back in a group: busy until it ends.
+        f.give_back(b, 4).unwrap();
+        assert_eq!(at(partition(&f)), (11, 4, 0, 75));
+        f.release_bulk(kept[0], 1).unwrap();
+        assert_eq!(at(partition(&f)), (10, 5, 0, 75));
+        f.release(kept[1], 1, 1, 0).unwrap();
+        assert_eq!(at(partition(&f)), (9, 6, 0, 75));
+        f.free_unreferenced(n, 1).unwrap();
+        assert_eq!(at(partition(&f)), (8, 6, 0, 76));
+        f.rollback(mark, |_| {}).unwrap();
+        assert_eq!(partition(&f), start);
+        // The same group ended: the give-back is free, the releases
+        // pending.
+        f.mark().unwrap();
+        f.link(a, 4).unwrap();
+        f.give_back(b, 4).unwrap();
+        f.release_bulk(kept[0], 1).unwrap();
+        f.release(kept[1], 1, 1, 0).unwrap();
+        assert_eq!(at(partition(&f)), (8, 6, 0, 76));
+        f.unmark();
+        assert_eq!(at(partition(&f)), (8, 2, 0, 80));
+        f.reclaim(1, 1, Pins::NONE);
+        assert_eq!(at(partition(&f)), (8, 0, 0, 82));
     }
 
     #[test]

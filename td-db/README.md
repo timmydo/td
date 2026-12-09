@@ -1251,6 +1251,16 @@ uptime_ms 2820
 memory_bytes 83238616
 holds 0
 barrier 0
+size_bytes 67108864
+size_max_bytes 67108864
+prefix_bytes 16809984
+used_bytes 229376
+pending_bytes 49152
+upload_bytes 0
+free_bytes 50020352
+reserve_bytes 3440640
+usable_bytes 46579712
+space_refusals 0
 archive /.../archive/4ac4152a4840eef4f41c22a129d5b876-d12ca9802e04ae842c57c7243678f386
 archive_start_lsn 36864
 archived_lsn 36864
@@ -1271,6 +1281,42 @@ checkpoint; `barrier` is 1 while new connections are kept out. The
 `archive` lines appear only with an archive. Each occupied connection
 slot gets a `slot` line with its role's index (the admin's is the one
 past the configured roles), its request count and its snapshot's age.
+
+The space lines are in bytes:
+
+- `size_bytes`: the store file's size.
+- `size_max_bytes`: the largest it can be. It is the size today, since
+  a store grows only while stopped ("Disk full and growing").
+- `prefix_bytes`: the superblocks and the log area, ahead of the data.
+- `used_bytes`: holding the newest state: rows, indexes, blobs.
+- `pending_bytes`: freed by writes, and free again after a checkpoint,
+  or once the snapshot, backup or export that needs it ends.
+- `upload_bytes`: held by uploads in progress and tickets not yet used.
+- `free_bytes`: free now.
+- `reserve_bytes`: kept back from ordinary writes, for deletes,
+  maintenance and checkpoints.
+- `usable_bytes`: free less the reserve: what ordinary writes can
+  still take.
+- `space_refusals`: transactions and uploads refused `Space` since the
+  server started.
+
+`prefix_bytes`, `used_bytes`, `pending_bytes`, `upload_bytes` and
+`free_bytes` add up to `size_bytes` exactly.
+
+To see fullness coming: `usable_bytes` falling toward 0. Once
+`free_bytes` is under `reserve_bytes`, so that `usable_bytes` is 0,
+every insert is refused. Some are refused a little sooner: a
+transaction with a receipt, as every client's is, or one the server
+commits in a group after others, can be refused with about 17 blocks
+(136 KiB) usable for each table, index or receipt tree its group
+changed.
+`pending_bytes` high while `holds` or `snapshots` is not 0 says a
+reader is keeping space from being reused.
+
+`space_refusals` rising says the store is full. It counts only the
+refusals that `Space` answers. A refusal for room that a checkpoint
+or a reader's end would give back is answered `Busy` and not counted:
+for that, watch `usable_bytes` at 0 while `pending_bytes` is high.
 
 ### Verify
 

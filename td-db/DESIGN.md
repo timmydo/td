@@ -3354,14 +3354,57 @@ state. As built it is `name value` text lines: the schema version,
 commit sequence, log use and capacity, clock gap, checkpoints, groups
 and maintenance steps run, the migration's state, snapshots held,
 cache frames and dirty ones, uptime, the holds in force, a revoked one
-not counted (`holds`, section 17) and the barrier, each role's
-connections, and per occupied slot its role, requests and snapshot age;
-the per-tree and blob counts are `verify`'s report (section 17). With
-an archive: its epoch directory (one word, as its `DIR` is, so one
-token on its line), `archive_start_lsn` (where its history
-starts), `archived_lsn`, `archive_behind_bytes` (the durable log end
-less the archived LSN), `archive_segments` written since start, and
-`archive_stalled` (its last step failed).
+not counted (`holds`, section 17) and the barrier, the space lines
+below, each role's connections, and per occupied slot its role,
+requests and snapshot age; the per-tree and blob counts are `verify`'s
+report (section 17). With an archive, after the space lines: its epoch
+directory (one word, as its `DIR` is, so one token on its line),
+`archive_start_lsn` (where its history starts), `archived_lsn`,
+`archive_behind_bytes` (the durable log end less the archived LSN),
+`archive_segments` written since start, and `archive_stalled` (its
+last step failed).
+
+The space lines are bytes, in this order:
+
+```text
+size_bytes        the store's size
+size_max_bytes    its largest: its size, as a store grows only offline
+prefix_bytes      the superblocks and the log area, before the grid
+used_bytes        grid blocks live in the newest state
+pending_bytes     released, until a checkpoint, snapshot or hold ends
+upload_bytes      reserved by uploads and tickets not yet linked
+free_bytes        what an allocation could take now
+reserve_bytes     the free bytes under which inserts are refused
+usable_bytes      free less reserve, 0 at least
+space_refusals    transactions aborted `Space` and uploads refused
+                  `Space`, since start
+```
+
+`size = prefix + used + pending + upload + free`, exactly: the store's
+blocks, as bytes, in one reading of the free set under its mutex, the
+connection's thread taking it as an upload does. Every block is in one
+state: before the grid and live; free, not busy; live and busy (the
+free set's own pages among them); reserved and busy, not live; or
+pending, busy and neither, which counts queued runs, both bulk
+generations and runs an open group gave back. The reserve is the floor
+an upload must leave (section 6): `need`, 17 blocks for the insert's
+directory update and 17 for its own operation, and `R`. Free blocks
+under the reserve always mean an ordinary insert is refused, `Space`
+or `Busy("space awaits a checkpoint")`, wherever it stands in its
+group. A one-put transaction with no receipt, first in its group, is
+admitted exactly while they are at least the reserve: at
+the boundary, free equal to the reserve, `usable_bytes` reads 0 and
+that insert is still admitted. A later operation owes 17 more blocks
+for each tree the group has changed, each a directory update at the
+group's end, and finds the free blocks less what the group allocated
+before it; so an insert later in a group, or one with a receipt (whose
+receipt trees the transaction changes), can be refused while
+`usable_bytes` still shows up to 17 blocks per tree the group changed,
+plus that allocation. `space_refusals` is counted where each answer is
+decided: the writer's for a client's transaction answered
+`Aborted(Space)` and an admin's refused "no space", the connection's
+for a `BlobBegin` answered `Aborted(Space)`. A `Busy` refusal, room a
+checkpoint or a reader's end would return, is not counted.
 
 ## 17. Backup, shipping and export
 

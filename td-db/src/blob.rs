@@ -670,6 +670,12 @@ impl<S: Storage, C: Clock> Db<S, C> {
         Ok(up)
     }
 
+    /// The free blocks an upload must leave, `u64::MAX` while no engine
+    /// serves.
+    pub(crate) fn uploads_floor(&self) -> Result<u64, Error> {
+        Ok(self.uploads()?.floor)
+    }
+
     /// An engine serves: uploads may begin, leaving `floor` free blocks.
     pub(crate) fn uploads_open(&self, floor: u64) -> Result<(), Error> {
         let mut up = self.uploads_idle_table()?;

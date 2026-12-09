@@ -1242,6 +1242,251 @@ command del(id u32) for app { delete from t where id = $id; }
     assert!(f.stop(child).success());
 }
 
+/// A schema whose rows take 1000 bytes, with blobs beside them.
+const ROOM: &str = "store r version 1;
+role app;
+table t { id u32, v bytes(..1000), b blob?, primary key (id), }
+command put(id u32, v bytes(..1000)) for app { insert t (id, v) values ($id, $v); }
+command putb(id u32, v bytes(..1000), b blob) for app { insert t (id, v, b) values ($id, $v, $b); }
+";
+
+/// The `Stats` space lines, in their order after `barrier`.
+const SPACE_LINES: &[&str] = &[
+    "size_bytes",
+    "size_max_bytes",
+    "prefix_bytes",
+    "used_bytes",
+    "pending_bytes",
+    "upload_bytes",
+    "free_bytes",
+    "reserve_bytes",
+    "usable_bytes",
+    "space_refusals",
+];
+
+/// The space lines of a `Stats` report, checked to add up: the size is
+/// the prefix, used, pending, upload and free bytes, and what is usable
+/// the free bytes less the reserve.
+fn space(f: &Fixture) -> std::collections::BTreeMap<&'static str, u64> {
+    let text = stats(f);
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.starts_with("barrier "))
+        .unwrap_or_else(|| panic!("no barrier in {text}"));
+    let v: std::collections::BTreeMap<&'static str, u64> = SPACE_LINES
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| {
+            let line = lines.get(at + 1 + i).copied().unwrap_or_default();
+            let n = line
+                .strip_prefix(k)
+                .and_then(|r| r.strip_prefix(' '))
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| panic!("{k} after barrier in {text}"));
+            (k, n)
+        })
+        .collect();
+    assert_eq!(
+        v["size_bytes"],
+        v["prefix_bytes"]
+            + v["used_bytes"]
+            + v["pending_bytes"]
+            + v["upload_bytes"]
+            + v["free_bytes"],
+        "{text}"
+    );
+    assert_eq!(v["size_max_bytes"], v["size_bytes"], "{text}");
+    assert_eq!(
+        v["usable_bytes"],
+        v["free_bytes"].saturating_sub(v["reserve_bytes"]),
+        "{text}"
+    );
+    v
+}
+
+/// `ROOM`'s `put` of 1000-byte rows, `rows` calls from `id` in one
+/// transaction: its outcome.
+fn put_rows(c: &mut Client<'_, Sock>, epoch: [u8; 16], id: u32, rows: u32) -> Outcome<'static> {
+    let st = c.statement("put").unwrap();
+    let v = vec![5u8; 1000];
+    let args: Vec<[Arg<'_>; 2]> = (id..id + rows)
+        .map(|id| {
+            [
+                Arg::Value(Value::Uint(id.into())),
+                Arg::Value(Value::Bytes(&v)),
+            ]
+        })
+        .collect();
+    let calls: Vec<CallIn<'_>> = args
+        .iter()
+        .map(|a| CallIn {
+            statement: st,
+            args: a,
+        })
+        .collect();
+    let h = head(c, epoch, op_id(7));
+    match c.txn(&h, &calls) {
+        Outcome::Committed { commit_seq, .. } => Outcome::Committed {
+            commit_seq,
+            result: &[],
+        },
+        Outcome::Aborted { reason, call } => Outcome::Aborted { reason, call },
+        Outcome::Refused(r) => Outcome::Refused(r),
+        Outcome::NotSent(e) => Outcome::NotSent(e),
+        Outcome::Unknown(e) => Outcome::Unknown(e),
+    }
+}
+
+/// `Stats`'s space lines add up while uploads, some in progress and
+/// some linked, and commits run beside each other.
+#[test]
+fn the_stats_space_lines_add_up_under_uploads_and_commits() {
+    let g = gid();
+    let f = Fixture::with_args(
+        Some(ROOM),
+        &format!("connections 4\nrole app group {g}\n"),
+        &["--size", "8M"],
+    );
+    let child = f.start();
+    let dg = digest(ROOM.as_bytes());
+    let first = space(&f);
+    assert_eq!(first["size_bytes"], 8 << 20);
+    assert_eq!(first["space_refusals"], 0);
+    assert!(first["usable_bytes"] > 0, "{first:?}");
+    let done = AtomicU64::new(0);
+    let (mut reads, mut uploading, mut grew) = (0, false, false);
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            let b = budget();
+            let s = Schema::parse(ROOM.as_bytes(), &b).unwrap();
+            let mut c = connect(&f, "app", &s, &b);
+            let e = c.hello(&dg, "w").unwrap().store_epoch;
+            for id in 0..200 {
+                let o = put_rows(&mut c, e, id, 1);
+                assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
+            }
+            done.fetch_add(1, Ordering::SeqCst);
+        });
+        sc.spawn(|| {
+            let b = budget();
+            let s = Schema::parse(ROOM.as_bytes(), &b).unwrap();
+            let mut c = connect(&f, "app", &s, &b);
+            let e = c.hello(&dg, "u").unwrap().store_epoch;
+            let pb = c.statement("putb").unwrap();
+            let v = vec![6u8; 10];
+            for n in 0..6u32 {
+                let data: Vec<u8> = (0..256u32 << 10).map(|i| (i ^ n) as u8).collect();
+                c.blob_begin(data.len() as u64, &digest(&data), 60_000)
+                    .unwrap();
+                // Slowly, so that `Stats` finds it in progress.
+                for part in data.chunks(64 << 10) {
+                    c.blob_data(part).unwrap();
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                let id = c.blob_end().unwrap();
+                let args = [
+                    Arg::Value(Value::Uint((10_000 + n).into())),
+                    Arg::Value(Value::Bytes(&v)),
+                    Arg::Value(Value::Blob(&id)),
+                ];
+                let h = head(&mut c, e, op_id(8));
+                let o = c.txn(
+                    &h,
+                    &[CallIn {
+                        statement: pb,
+                        args: &args,
+                    }],
+                );
+                assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
+            }
+            done.fetch_add(1, Ordering::SeqCst);
+        });
+        while done.load(Ordering::SeqCst) < 2 {
+            let now = space(&f);
+            uploading |= now["upload_bytes"] > 0;
+            grew |= now["used_bytes"] > first["used_bytes"];
+            reads += 1;
+        }
+    });
+    let last = space(&f);
+    assert!(reads > 10 && uploading && grew, "{reads} reads, {last:?}");
+    // Six 256 KiB blobs and 200 rows are live; no upload is left.
+    assert!(
+        last["used_bytes"] >= first["used_bytes"] + (6 << 18),
+        "{last:?}"
+    );
+    assert_eq!(last["upload_bytes"], 0, "{last:?}");
+    assert_eq!(last["space_refusals"], 0, "{last:?}");
+    assert!(f.stop(child).success());
+}
+
+/// `space_refusals` counts each transaction aborted `Space` and each
+/// upload refused for space, once.
+#[test]
+fn space_refusals_rise_on_a_full_store() {
+    let g = gid();
+    let f = Fixture::with_args(
+        Some(ROOM),
+        &format!("connections 4\nrole app group {g}\n"),
+        &["--size", "4M"],
+    );
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(ROOM.as_bytes(), &b).unwrap();
+    let mut c = connect(&f, "app", &s, &b);
+    let e = c.hello(&digest(ROOM.as_bytes()), "c").unwrap().store_epoch;
+    assert_eq!(space(&f)["space_refusals"], 0);
+    assert_eq!(
+        c.blob_begin(4 << 20, &[4; 32], 60_000).err(),
+        Some(Error::Aborted(wire::AbortReason::Space))
+    );
+    assert_eq!(space(&f)["space_refusals"], 1);
+    // Rows until transactions are refused for space: sixteen at a time,
+    // then one; one refused for room a checkpoint frees is sent again.
+    let start = Instant::now();
+    let mut id = 0;
+    let mut refused = 0;
+    while refused < 2 {
+        assert!(start.elapsed() < Duration::from_secs(60), "never full");
+        let rows = if refused == 0 { 16 } else { 1 };
+        match put_rows(&mut c, e, id, rows) {
+            Outcome::Committed { .. } => id += rows,
+            Outcome::Refused(Refusal::Busy) => std::thread::sleep(Duration::from_millis(20)),
+            Outcome::Aborted {
+                reason: wire::AbortReason::Space,
+                ..
+            } => {
+                refused += 1;
+                let now = space(&f);
+                assert_eq!(now["space_refusals"], 1 + refused, "{now:?}");
+            }
+            o => panic!("{o:?}"),
+        }
+    }
+    assert!(id > 0);
+    // An admin's transaction refused for space counts too: an
+    // activation, whose catalog rows the full store has no room for.
+    let mut a = f.admin();
+    let src2 = ROOM.replace("version 1", "version 2")
+        + "query get(id u32) for app { select v from t where id = $id }\n";
+    prepare(&mut a, src2.as_bytes(), 1 << 16).unwrap();
+    let start = Instant::now();
+    loop {
+        match activate(&mut a, adm::ACTIVATE) {
+            Err(m) if m == "no space" => break,
+            Err(m) if m == "space awaits a checkpoint" => {
+                assert!(start.elapsed() < Duration::from_secs(20), "{m}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            r => panic!("{r:?}"),
+        }
+    }
+    assert_eq!(space(&f)["space_refusals"], 4);
+    drop((a, c));
+    assert!(f.stop(child).success());
+}
+
 #[test]
 fn uploads_are_bounded_by_grant_connection_and_role() {
     let g = gid();

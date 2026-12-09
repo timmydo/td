@@ -25,7 +25,7 @@ use crate::btree::{self, Budget, Cursor, Direction, Root, Start, Step};
 use crate::cache::Cache;
 use crate::engine::{dir_key, fatal, Published, TreeInfo, DIRECTORY};
 use crate::error::{Error, BUSY_HOLDS};
-use crate::freeset::{FreeSet, Layout};
+use crate::freeset::{FreeSet, Layout, Space};
 use crate::io::{Clock, Storage};
 use crate::layout::{Header, Kind, BLOCK, BLOCK64};
 use crate::receipt::{self, Head, RECEIPTS};
@@ -424,6 +424,16 @@ impl<S: Storage, C: Clock> Db<S, C> {
     /// Blocks an allocation could take now.
     pub fn available(&self) -> Result<u64, Error> {
         Ok(self.free_set()?.available())
+    }
+
+    /// Where the store's blocks are (DESIGN.md §16, `Stats`): one reading
+    /// of the free set under its mutex. Its reserve is the floor the
+    /// serving engine set for uploads, under which an ordinary insert is
+    /// refused too: a checkpoint's own need, the space reserve and one
+    /// insert's; all the store while no engine serves.
+    pub fn space(&self) -> Result<Space, Error> {
+        let reserve = self.uploads_floor()?;
+        Ok(self.free_set()?.space(reserve))
     }
 
     /// Holds in force: snapshots with their own age limit, not revoked

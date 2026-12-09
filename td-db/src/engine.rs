@@ -7014,6 +7014,234 @@ mod tests {
         }
     }
 
+    /// `Db::space`, checked against the bitmaps block by block: every
+    /// grid block is in exactly one of its states, and they add up to
+    /// the store.
+    fn space_of(e: &Sim<'_>) -> crate::freeset::Space {
+        let s = e.db().space().unwrap();
+        assert_eq!(
+            s.size,
+            s.prefix + s.used + s.pending + s.upload + s.free,
+            "{s:?}"
+        );
+        let free = e.free_set().unwrap();
+        let mut counts = [0u64; 4];
+        for b in 0..free.blocks() {
+            let state = (free.is_busy(b), free.is_live(b), free.is_reserved(b));
+            if b < free.grid_first() {
+                assert_eq!(state, (true, true, false), "prefix block {b}");
+                continue;
+            }
+            let i = match state {
+                (true, true, false) => 0,
+                (true, false, false) => 1,
+                (true, false, true) => 2,
+                (false, false, false) => 3,
+                other => panic!("block {b}: {other:?}"),
+            };
+            counts[i] += 1;
+        }
+        assert_eq!(free.grid_first(), s.prefix);
+        assert_eq!(counts, [s.used, s.pending, s.upload, s.free], "{s:?}");
+        assert!(free.bulk_pending() <= s.pending);
+        s
+    }
+
+    /// The figures `Stats` reports add up across commits, deletes,
+    /// checkpoints, an upload in progress and a hold that keeps
+    /// releases; the reserve is the floor the engine admits writes by.
+    #[test]
+    fn the_space_adds_up_through_writes_uploads_and_holds() {
+        let s = sim(45);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
+        let mut model = new_model();
+        let first = space_of(&e);
+        assert_eq!(first.size * BLOCK64, 4 << 20);
+        assert_eq!(
+            first.reserve,
+            e.checkpoint_need + e.space_reserve() + 2 * OP_BLOCKS
+        );
+        assert_eq!(first.upload, 0);
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        commit_one(&mut e, &mut model, puts(16, 0..40, 1000, 1));
+        let written = space_of(&e);
+        assert!(written.used > first.used, "{written:?}");
+        // Deletes release pages a checkpoint has yet to make durable.
+        commit_one(
+            &mut e,
+            &mut model,
+            (0..20).map(|k| O::Del(16, row_key(k))).collect(),
+        );
+        let deleted = space_of(&e);
+        assert!(deleted.pending > 0, "{deleted:?}");
+        e.checkpoint().unwrap();
+        e.checkpoint().unwrap();
+        let reclaimed = space_of(&e);
+        assert!(reclaimed.pending < deleted.pending, "{reclaimed:?}");
+        // An upload in progress holds its blocks reserved; given back,
+        // they are free again.
+        let up = db.begin_upload(100 * BLOCK64, &[3; 32], 60_000).unwrap();
+        let uploading = space_of(&e);
+        assert_eq!(uploading.upload, 100);
+        assert_eq!(uploading.free, reclaimed.free - 100);
+        // Commits beside it.
+        commit_one(&mut e, &mut model, puts(16, 40..60, 1000, 2));
+        assert_eq!(space_of(&e).upload, 100);
+        drop(up);
+        assert_eq!(space_of(&e).upload, 0);
+        // A hold keeps what is released after its checkpoint, however
+        // many checkpoints follow, and lets it go when it ends.
+        let (hold, _) = e.hold(60_000).unwrap();
+        commit_one(
+            &mut e,
+            &mut model,
+            (20..60).map(|k| O::Del(16, row_key(k))).collect(),
+        );
+        let released = space_of(&e).pending;
+        e.checkpoint().unwrap();
+        e.checkpoint().unwrap();
+        let held = space_of(&e);
+        assert!(held.pending >= released, "{held:?}, {released}");
+        drop(hold);
+        e.checkpoint().unwrap();
+        e.checkpoint().unwrap();
+        let after = space_of(&e);
+        assert!(after.pending < released, "{after:?}, {released}");
+        assert_eq!(dump(&e), model);
+        check_structure(&e);
+    }
+
+    /// The reserve is the floor a group's first insert is admitted by:
+    /// a one-put transaction with no receipt, alone in its group, is
+    /// admitted while the free blocks are at least the reserve and
+    /// refused, the refusal a checkpoint answers and the final `Space`
+    /// alike, once they are under it, where `usable` reads 0. At the
+    /// boundary, free equal to the reserve, `usable` reads 0 and one
+    /// insert is still admitted. A later insert of a group is refused
+    /// sooner (the next test).
+    #[test]
+    fn usable_is_zero_when_an_insert_is_first_refused() {
+        let s = sim(46);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
+        let mut model = new_model();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        let mut keys = 0;
+        let mut waits = 0;
+        loop {
+            let t = T {
+                tag: 1,
+                ops: puts(16, keys..keys + 1, 3000, 3),
+            };
+            let before = space_of(&e);
+            let o = run(&mut e, std::slice::from_ref(&t)).unwrap();
+            match &o.results()[0] {
+                Outcome::Committed(_) => {
+                    assert!(before.free >= before.reserve, "{before:?}");
+                    apply(&mut model, &t);
+                    keys += 1;
+                }
+                Outcome::Rejected(Error::Busy("space awaits a checkpoint")) => {
+                    assert!(before.free < before.reserve, "{before:?}");
+                    assert_eq!(before.usable(), 0, "{before:?}");
+                    assert!(before.pending > 0, "{before:?}");
+                    e.checkpoint().unwrap();
+                    waits += 1;
+                }
+                Outcome::Rejected(Error::Space) => {
+                    assert!(before.free < before.reserve, "{before:?}");
+                    assert_eq!(before.usable(), 0, "{before:?}");
+                    assert_eq!(space_of(&e), before);
+                    break;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(keys > 200 && waits > 0, "{keys} rows, {waits} waits");
+        assert_eq!(dump(&e), model);
+    }
+
+    /// In groups of two one-put transactions on one tree, the first is
+    /// admitted exactly while the free blocks are at least the reserve;
+    /// the second owes the directory update of the tree the first
+    /// changed, so it is admitted exactly while the free blocks it
+    /// finds, the first's allocations gone, are at least the reserve
+    /// plus 17. `Stats`, read before the group, can show it refused
+    /// with `usable` above 0, under 17 plus what the first allocated;
+    /// free under the reserve is always a refusal.
+    #[test]
+    fn a_later_insert_of_a_group_is_refused_sooner() {
+        let s = sim(46);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        // The free blocks each guarded operation's check finds.
+        let checks = std::sync::Mutex::new(Vec::new());
+        let hook = |_: u64| {
+            let free = db.free_set().unwrap().available();
+            checks.lock().unwrap().push(free);
+        };
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
+        let mut model = new_model();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        e.set_hook(&hook);
+        let refused = |o: &Outcome| {
+            matches!(
+                o,
+                Outcome::Rejected(Error::Space | Error::Busy("space awaits a checkpoint"))
+            )
+        };
+        let mut keys = 0;
+        let (mut groups, mut early) = (0, 0);
+        loop {
+            let ts: Vec<T> = (0..2)
+                .map(|i| T {
+                    tag: 1 + i as u8,
+                    ops: puts(16, keys + i..keys + i + 1, 3000, 3),
+                })
+                .collect();
+            let before = space_of(&e);
+            checks.lock().unwrap().clear();
+            let o = run(&mut e, &ts).unwrap();
+            let seen = checks.lock().unwrap().clone();
+            let [first, second] = seen[..] else {
+                panic!("{seen:?}");
+            };
+            let r = o.results();
+            assert_eq!(first, before.free);
+            assert_eq!(first >= before.reserve, !refused(&r[0]), "{before:?} {r:?}");
+            if refused(&r[0]) {
+                // Alone in its group again: the first's rule.
+                assert!(second < before.reserve && refused(&r[1]), "{r:?}");
+                assert_eq!(r[0], Outcome::Rejected(Error::Space));
+                break;
+            }
+            apply(&mut model, &ts[0]);
+            let floor = before.reserve + OP_BLOCKS;
+            assert_eq!(
+                second >= floor,
+                !refused(&r[1]),
+                "{before:?} {seen:?} {r:?}"
+            );
+            if refused(&r[1]) {
+                assert!(before.usable() < OP_BLOCKS + (first - second), "{before:?}");
+                if before.usable() > 0 {
+                    early += 1;
+                }
+                e.checkpoint().unwrap();
+            } else {
+                apply(&mut model, &ts[1]);
+            }
+            keys += 2;
+            groups += 1;
+        }
+        // Some second inserts were refused with `usable` above 0.
+        assert!(groups > 100 && early > 0, "{groups} groups, {early}");
+        assert_eq!(dump(&e), model);
+    }
+
     /// A reader's miss that evicts a dirty frame and fails to write it
     /// fails the whole store, and nothing is written after: a
     /// snapshot's, and the writer's own point reads.

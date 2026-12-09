@@ -356,6 +356,11 @@ pub(crate) struct EngineObs {
     pub memory: AtomicU64,
     /// 0 none, 1 prepared, 2 begun, 3 ready to activate, 4 failed.
     pub migration: AtomicU8,
+    /// Refusals for space since start: clients' transactions answered
+    /// `Aborted(Space)` and admin transactions refused "no space", by
+    /// the writer; uploads answered `Aborted(Space)`, by their
+    /// connection.
+    pub space_refusals: AtomicU64,
 }
 
 /// Admission by role (DESIGN.md §16): a role holds at most its quota,
