@@ -11,6 +11,8 @@
 //! most one decoding may hold. The memory rules this reckons with are
 //! td-web/DESIGN.md §10's.
 
+pub mod inline;
+
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
 

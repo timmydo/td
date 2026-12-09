@@ -33,6 +33,7 @@ td-charset = { path = "../td-charset" }
 td-css = { path = "../td-css" }
 td-html = { path = "../td-html" }
 td-layout = { path = "../td-layout" }
+td-pixels = { path = "../td-pixels" }
 td-picture = { path = "../td-picture" }
 td-svg-paint = { path = "../td-svg-paint" }
 td-ui = { path = "../td-ui" }

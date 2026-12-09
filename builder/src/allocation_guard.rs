@@ -291,7 +291,7 @@ const UI_STORAGE_SOURCES: &[&str] = &[
     "td-layout/src/fonts.rs",
     "td-page/src/fonts.rs",
     "td-page/src/gather.rs",
-    "td-page/src/inline.rs",
+    "td-picture/src/inline.rs",
     "td-page/src/memory.rs",
     "td-page/src/page.rs",
     "td-page/src/paint.rs",

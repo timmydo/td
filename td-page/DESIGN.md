@@ -24,7 +24,7 @@ A page made, laid out and painted, and the places over it:
 - `pipeline`, `page`, `fonts`: parsed, cascaded and laid out by
   td-layout over td-font’s validated font data, using the same CSS font
   adapter for measurement and paint, stepping down the cuts on refusal, and laid out again for a new viewport, scale, face or styles;
-- `inline`, `memory`: the pictures a layout lays, each at the density
+- `inline`, `memory`: the inline picture types from td-picture over td-pixels, each at the density
   its `Set` gives it (`Shown::at`: a `srcset` candidate's in the
   layout's environment, else the picture's own, an entry no larger
   than it was without one), and the terms a page is made in;
@@ -125,7 +125,7 @@ on the thread that dropped it; none is given in production.
 
 A standalone `td-*` roster crate (AGENTS.md "Rust code"): `std` and
 td's own crates by path (td-alloc, td-charset, td-css, td-html,
-td-layout, td-picture, td-svg-paint, td-ui, td-url), no external dependency, and
+td-layout, td-picture, td-pixels, td-svg-paint, td-ui, td-url), no external dependency, and
 `#![forbid(unsafe_code)]`. Its inputs are hostile: every parser it
 feeds is bounded by td-web/DESIGN.md §10's limits and the crates' own.
 Its storage is td-alloc's, budgeted, and its sources are guarded paths

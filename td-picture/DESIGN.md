@@ -3,7 +3,7 @@
 The bounded picture path td's page readers share: td-web's navigated
 and inline pictures (td-web/DESIGN.md §10), and the pictures a message
 carries for its `cid:` URLs in td-mail (td-mail/README.md, "HTML
-mail"), at td-mail's limits: a 2 MiB body, 24 MiB of decoding. It holds
+mail"), at td-mail's limits: a 2 MiB body, 24 MiB of decoding. The decoder holds
 no state, starts no thread and fetches nothing: a caller brings a body
 and its own `Limits`, and gets a td-pixels picture or a refusal.
 
@@ -31,6 +31,14 @@ and its own `Limits`, and gets a td-pixels picture or a refusal.
    0.99 of it).
 4. **Pixels.** Decoded, kept at its capacity under the charge taken for
    it (`decode_with_budget`, `decode_inline`).
+
+## Inline layout
+
+`inline` shares each decoded or painted picture and its budget charge
+with the layouts that display it. A process-wide counter gives each picture
+a serial so callers can identify the source of a fitted copy. A layout’s node-indexed set records
+the selected density and the budget for fitted copies. td-page
+re-exports these types for browser and mail callers.
 
 ## SVG pictures are painted
 

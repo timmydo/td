@@ -23,6 +23,7 @@ indexing_slicing = "deny"
 td-alloc = { path = "../td-alloc" }
 td-avif = { path = "../td-avif" }
 td-gif = { path = "../td-gif" }
+td-html = { path = "../td-html" }
 td-jpeg = { path = "../td-jpeg" }
 td-layout = { path = "../td-layout" }
 td-math = { path = "../td-math" }

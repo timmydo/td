@@ -18,7 +18,7 @@ use td_html::document::NodeId;
 use td_layout::block::{layout_with_budget, BoxGeometry, IntrinsicSize, Layout, Rect, Request};
 use td_layout::inline::{FontMetrics, Line, UNIT};
 use td_layout::{BoxKind, BoxNode, Error, Limits, StyleId, StyledDocument, TableRole};
-use td_ui::picture::Fitted;
+use td_pixels::Fitted;
 use td_ui::raster::TextFamily;
 
 /// Lines, boxes and markers an index by height spans together.
@@ -509,7 +509,7 @@ pub fn copy_factor(width: usize, height: usize, term: &Budget) -> usize {
 /// a copy, cut at its edge, each of its pixels `factor` on a side: soft,
 /// where its room is had, rather than its placeholder).
 fn within(width: usize, height: usize, most: usize) -> usize {
-    use td_ui::picture::{MAX_PICTURE_AXIS, MAX_PICTURE_PIXELS};
+    use td_pixels::{MAX_PICTURE_AXIS, MAX_PICTURE_PIXELS};
     let pixels = |k: usize| width.div_ceil(k).saturating_mul(height.div_ceil(k));
     if width <= MAX_PICTURE_AXIS && height <= MAX_PICTURE_AXIS && pixels(1) <= MAX_PICTURE_PIXELS {
         return 1;
@@ -1975,7 +1975,7 @@ pub(crate) mod tests {
     /// share, its copy covering the box.
     #[test]
     fn a_box_past_td_uis_bounds_is_copied_at_the_least_factor_within() {
-        use td_ui::picture::{MAX_PICTURE_AXIS, MAX_PICTURE_PIXELS};
+        use td_pixels::{MAX_PICTURE_AXIS, MAX_PICTURE_PIXELS};
         let all = MAX_PICTURE_PIXELS;
         assert_eq!(within(1, 1, 1), 1);
         // Within the bounds: whole, past the share.

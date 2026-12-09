@@ -108,6 +108,7 @@ dependencies = [
  "td-alloc",
  "td-avif",
  "td-gif",
+ "td-html",
  "td-jpeg",
  "td-layout",
  "td-math",

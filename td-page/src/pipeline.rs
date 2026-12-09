@@ -1644,7 +1644,7 @@ pub(crate) mod tests {
         use crate::inline::{Inline, Shown};
         use crate::memory::Resident;
         use td_alloc::BudgetVec;
-        use td_ui::picture::Fitted;
+        use td_pixels::Fitted;
         let root = Budget::new(512 << 20).unwrap();
         let made = made("<img src=/a.svg width=99 height=49>", WANT, &root).unwrap();
         let node = made.tree.pictures()[0];
@@ -1710,7 +1710,7 @@ pub(crate) mod tests {
         use crate::inline::{Inline, Shown};
         use crate::memory::Resident;
         use td_alloc::BudgetVec;
-        use td_ui::picture::Fitted;
+        use td_pixels::Fitted;
         let root = Budget::new(512 << 20).unwrap();
         let made = made("<img src=/a.svg width=20000 height=10>", WANT, &root).unwrap();
         let node = made.tree.pictures()[0];
@@ -1766,7 +1766,7 @@ pub(crate) mod tests {
         use crate::inline::{Inline, Shown};
         use crate::memory::Resident;
         use td_alloc::BudgetVec;
-        use td_ui::picture::Fitted;
+        use td_pixels::Fitted;
         let root = Budget::new(512 << 20).unwrap();
         let text = "<img src=/a.png width=30 height=9 style=display:block>\
                     <img src=/b.png width=31 height=9>";
@@ -1831,7 +1831,7 @@ pub(crate) mod tests {
         use crate::inline::{Inline, Shown};
         use crate::memory::Resident;
         use td_alloc::BudgetVec;
-        use td_ui::picture::Fitted;
+        use td_pixels::Fitted;
         let root = Budget::new(512 << 20).unwrap();
         let made = made("<img src=/a.png width=30 height=9>", WANT, &root).unwrap();
         let node = made.tree.pictures()[0];
