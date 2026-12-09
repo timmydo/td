@@ -10,6 +10,7 @@ use td_alloc::{Budget, BudgetError, BudgetShared, BudgetVec};
 use td_html::document::NodeId;
 pub use td_layout::block::painted_box_by_ratio as by_ratio;
 use td_layout::block::{painted_dimensions, IntrinsicSize};
+pub use td_picture::Blank;
 use td_ui::picture::Fitted;
 
 /// The most `img` elements a page lays a picture for.
@@ -107,19 +108,18 @@ enum Natural {
     Ratio,
 }
 
-/// What an `Inline` that is a clear pixel is (`Inline::with_blank`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Blank {
-    /// Measured only: an inline drawing not yet painted at the box it is
-    /// laid in, its box of no area, or its painting refused; painted
-    /// there next.
-    Measured,
-    /// Empty at any box: an image of a zero natural side, which draws
-    /// nothing whatever box it is laid in; never painted again.
-    Empty,
-}
-
 impl Inline {
+    /// Place a painted picture by its natural size or ratio, keeping its charge,
+    /// blank state and the caller's drop witness.
+    pub fn from_painted(painted: td_picture::Painted, witness: Option<Witness>) -> Self {
+        let inline = if painted.ratio_only {
+            Self::ratio(painted.picture, painted.natural, witness)
+        } else {
+            Self::painted(painted.picture, painted.natural, witness)
+        };
+        inline.with_blank(painted.blank)
+    }
+
     /// `picture`, of intrinsic size `natural`; told `inline` as it drops,
     /// and its fitted copies `fit`.
     pub fn new(
@@ -486,6 +486,37 @@ pub(crate) mod tests {
             .try_push(Shown::new(node, BudgetShared::new(term, inline).unwrap()))
             .unwrap();
         Set::new(shown, term, 32 << 20).unwrap()
+    }
+
+    #[test]
+    fn placing_a_painted_svg_keeps_its_charge_blank_state_and_sizing() {
+        let term = Budget::new(1024).unwrap();
+        let baseline = term.used();
+        for (ratio_only, blank, dimensions) in [
+            (true, Blank::Measured, (None, None)),
+            (false, Blank::Empty, (Some(128), Some(0))),
+        ] {
+            let fitted = Fitted::transparent(&term, 1, 1).unwrap();
+            let bytes = fitted.bgra.capacity();
+            let picture = Resident::new(fitted, term.charge(bytes).unwrap(), bytes).unwrap();
+            let painted = td_picture::Painted {
+                picture,
+                natural: if ratio_only { (2.0, 1.0) } else { (2.0, 0.0) },
+                ratio_only,
+                scale: 1.0,
+                short_of_room: false,
+                object: None,
+                blank: Some(blank),
+            };
+            let inline = Inline::from_painted(painted, None);
+            assert_eq!(inline.blank(), Some(blank));
+            let size = inline.intrinsic();
+            assert_eq!((size.width, size.height), dimensions);
+            assert_eq!(size.ratio, ratio_only.then_some((1 << 24, 1 << 23)));
+            assert_eq!(term.used(), baseline + bytes);
+            drop(inline);
+            assert_eq!(term.used(), baseline);
+        }
     }
 
     /// A set is ordered as it is made, so each picture is found by its

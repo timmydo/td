@@ -92,7 +92,9 @@ caller brings:
   read back with `is_foreign` when it fetches them;
 - the pictures: `inline::Inline` from pixels the caller decoded, and an
   `inline::Set` of them by node for a layout; td-picture is the decoding
-  td's callers share, each at its own limits;
+  td's callers share, each at its own limits. `Inline::from_painted` moves
+  a painted SVG's charged pixels and blank state into the page and selects
+  placement by its natural dimensions or its ratio alone;
 - a `page::Want` (viewport, scale, body face, styles, pictures) and a
   `fonts::Measure`.
 
@@ -107,7 +109,7 @@ on the thread that dropped it; none is given in production.
 
 A standalone `td-*` roster crate (AGENTS.md "Rust code"): `std` and
 td's own crates by path (td-alloc, td-charset, td-css, td-html,
-td-layout, td-svg-paint, td-ui, td-url), no external dependency, and
+td-layout, td-picture, td-svg-paint, td-ui, td-url), no external dependency, and
 `#![forbid(unsafe_code)]`. Its inputs are hostile: every parser it
 feeds is bounded by td-web/DESIGN.md §10's limits and the crates' own.
 Its storage is td-alloc's, budgeted, and its sources are guarded paths

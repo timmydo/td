@@ -10,6 +10,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-av1"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-std",
+]
+
+[[package]]
+name = "td-avif"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-av1",
+ "td-std",
+]
+
+[[package]]
 name = "td-charset"
 version = "0.1.0"
 dependencies = [
@@ -51,7 +68,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-gif"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-std",
+]
+
+[[package]]
 name = "td-html"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-std",
+]
+
+[[package]]
+name = "td-jpeg"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
@@ -83,13 +116,38 @@ dependencies = [
  "td-css",
  "td-html",
  "td-layout",
+ "td-picture",
  "td-svg-paint",
  "td-ui",
  "td-url",
 ]
 
 [[package]]
+name = "td-picture"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-avif",
+ "td-gif",
+ "td-jpeg",
+ "td-layout",
+ "td-pixels",
+ "td-png",
+ "td-svg",
+ "td-svg-paint",
+ "td-webp",
+]
+
+[[package]]
 name = "td-pixels"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-std",
+]
+
+[[package]]
+name = "td-png"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
@@ -135,5 +193,13 @@ dependencies = [
 name = "td-url"
 version = "0.1.0"
 dependencies = [
+ "td-std",
+]
+
+[[package]]
+name = "td-webp"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
  "td-std",
 ]

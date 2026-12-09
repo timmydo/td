@@ -2392,7 +2392,7 @@ fn painted_svg(
     drop(work);
     let read = painted.as_ref().ok().and_then(|painted| painted.object);
     Some((
-        painted.map(|painted| painted.into_inline(told.witness())),
+        painted.map(|painted| Inline::from_painted(painted, told.witness())),
         read,
     ))
 }
@@ -2759,8 +2759,7 @@ pub(crate) fn repaint(job: Repaint) {
         Err(why) => why.resources(),
     };
     let inline = painted.ok().and_then(|painted| {
-        let inline = painted
-            .into_inline(inbox.witness())
+        let inline = Inline::from_painted(painted, inbox.witness())
             .with_density(density)
             .with_box(laid);
         let inline = match &source {

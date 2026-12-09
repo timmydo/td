@@ -26,13 +26,14 @@ indexing_slicing = "deny"
 
 # td's own crates, by the one sibling-dependency spelling the lock guard
 # admits (AGENTS.md 'Rust code'): the HTML document tree, CSS and layout,
-# legacy text encodings, the SVG painter, the shared UI toolkit's faces, raster and rasterizer, and URLs.
+# legacy text encodings, picture decoding and the SVG painter, the shared UI toolkit's faces, raster and rasterizer, and URLs.
 [dependencies]
 td-alloc = { path = "../td-alloc" }
 td-charset = { path = "../td-charset" }
 td-css = { path = "../td-css" }
 td-html = { path = "../td-html" }
 td-layout = { path = "../td-layout" }
+td-picture = { path = "../td-picture" }
 td-svg-paint = { path = "../td-svg-paint" }
 td-ui = { path = "../td-ui" }
 td-url = { path = "../td-url" }

@@ -5,7 +5,7 @@ and inline pictures (td-web/DESIGN.md §10), and the pictures a message
 carries for its `cid:` URLs in td-mail (td-mail/README.md, "HTML
 mail"), at td-mail's limits: a 2 MiB body, 24 MiB of decoding. It holds
 no state, starts no thread and fetches nothing: a caller brings a body
-and its own `Limits`, and gets a td-ui picture or a refusal.
+and its own `Limits`, and gets a td-pixels picture or a refusal.
 
 ## The path
 
@@ -17,7 +17,7 @@ and its own `Limits`, and gets a td-ui picture or a refusal.
    whatever its type but XML's, SVG only as declared.
 2. **Plan.** The header read before any pixel (`plan`): refused for a
    body past `Limits::body`, a header that does not read, or a size
-   td-ui cannot hold at any scale (`td_ui::picture`'s axis and pixel
+   td-pixels cannot hold at any scale (`td_pixels`'s axis and pixel
    bounds); a JPEG, or a PNG that is not interlaced, too large at its
    own size, for those bounds or for the caller's `Limits::work`, is
    planned at the largest of td-jpeg's scales (a half, a quarter, an
@@ -39,7 +39,7 @@ and its own `Limits`, and gets a td-ui picture or a refusal.
 and a browser shows an SVG image only when it is declared one, so
 markup served as `text/xml`, as a raster's type or with none is never
 read as a drawing. The raster path refuses it (`Error::Vector`). A
-painted picture becomes what a layout lays by `Painted::into_inline`:
+painted picture becomes what a layout lays by `td_page::inline::Inline::from_painted`:
 an `Inline::painted` of its natural size, or an `Inline::ratio` of its
 ratio alone; its pixels move into it, charged where they were
 painted.
@@ -79,7 +79,7 @@ painted.
    `inline` into a box with one zero side and the other positive, as a
    page lays a drawing given a width alone before its ratio comes, it
    is painted at the box that side's ratio gives
-   (`td_page::inline::by_ratio`: the ratio as `Inline` keeps it and
+   (`td_layout::block::painted_box_by_ratio`: the ratio as `Inline` keeps it and
    td-layout's `by_ratio` derives the side, so the box is the one its
    layout lays it in once it comes, to the bit). Read once if its
    reading at the box asked read no box but through `fit`
@@ -101,13 +101,13 @@ painted.
    image refused its room stays refused for its resources, but one at
    the box its ratio gave is `Cancelled`, not measured.
    The box it was read for is `Painted::object`, and its clear pixel is
-   `Painted::blank`, the `td_page::inline::Blank` a layout fits no copy
+   `Painted::blank`, the `Blank` a layout fits no copy
    of: `Measured`, inline, for a box of no area or one its painting was
    refused, to be painted at its box; `Empty`, an image of a zero
    natural side, clear at any box and never painted again;
-4. paints it with td-page's painter (`td_page::vector::paint_onto`) into
+4. paints it with `td_svg_paint::paint_onto` into
    the box, else a box of its natural size, times `scale` (one not
-   positive and finite is 1), scaled down as one to td-ui's axis and
+   positive and finite is 1), scaled down as one to td-pixels' axis and
    pixel bounds, its pixels each side the box's rounded up (down where
    up passes the bounds), the box stretched onto them per axis so every
    pixel of it is painted; a box's side within a millionth of a whole
@@ -139,7 +139,7 @@ past those it has, so no halving paints it in no more than it has (a
 from `Paint::work`, all of them together at most `Paint::total`, each
 at most `Paint::each` and, unless it is the last, half of what is left,
 so the halvings after it have the rest. Each is first held to the
-pixels of the box its share pays to clear (td-page's `PIXEL_WORK` a
+pixels of the box its share pays to clear (td-svg-paint's `PIXEL_WORK` a
 pixel), shrinking its scale by sixteenths down to where the next
 begins, so a page nearly spent paints a small picture at once rather
 than wasting an attempt at full size. One painted for a box
@@ -223,8 +223,8 @@ the costliest at its limits), so td-web refuses none this way.
 
 ## Boundaries
 
-`std`, td-alloc's budgets, td-ui's picture, td-page's `Resident` (the
-charge a kept picture is held under) and painter, td-svg's reader and
-the five decoders. No `unsafe`.
+`std`, td-alloc's budgets and `Resident` charge, td-pixels' buffers,
+td-layout's painted dimensions, td-svg-paint's painter, td-svg's reader
+and the five decoders. No `unsafe`.
 New production growth goes through td-alloc (td-alloc/DESIGN.md); the
 JPEG RGB-to-RGBA expansion is the one recorded debt row.

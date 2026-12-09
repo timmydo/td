@@ -19,17 +19,14 @@ todo = "deny"
 unimplemented = "deny"
 indexing_slicing = "deny"
 
-# The PNG, JPEG, GIF, WebP and AVIF decoders; td-svg's reader, whose
-# drawing td-page's painter paints; td-ui's picture, which holds their
-# pixels within its bounds; td-page's resident charge a kept picture is
-# held under; td-alloc's budgets.
 [dependencies]
 td-alloc = { path = "../td-alloc" }
 td-avif = { path = "../td-avif" }
 td-gif = { path = "../td-gif" }
 td-jpeg = { path = "../td-jpeg" }
-td-page = { path = "../td-page" }
+td-layout = { path = "../td-layout" }
+td-pixels = { path = "../td-pixels" }
 td-png = { path = "../td-png" }
 td-svg = { path = "../td-svg" }
-td-ui = { path = "../td-ui" }
+td-svg-paint = { path = "../td-svg-paint" }
 td-webp = { path = "../td-webp" }

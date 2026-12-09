@@ -286,9 +286,8 @@ impl Decode {
                 bytes: None,
                 pixels: None,
             };
-            td_picture::paint_inline(&self.body, &self.term, LIMITS, paint)
-                .ok()?
-                .into_inline(None)
+            let painted = td_picture::paint_inline(&self.body, &self.term, LIMITS, paint).ok()?;
+            Inline::from_painted(painted, None)
         } else {
             let (picture, natural) = td_picture::decode_inline(
                 format,
@@ -408,7 +407,7 @@ impl Draw {
         let painted =
             td_picture::paint_inline(markup.as_bytes(), &self.term, LIMITS, paint).ok()?;
         drop(markup);
-        BudgetShared::new(&self.term, painted.into_inline(None)).ok()
+        BudgetShared::new(&self.term, Inline::from_painted(painted, None)).ok()
     }
 }
 

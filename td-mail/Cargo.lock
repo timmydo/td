@@ -185,6 +185,7 @@ dependencies = [
  "td-css",
  "td-html",
  "td-layout",
+ "td-picture",
  "td-svg-paint",
  "td-ui",
  "td-url",
@@ -198,10 +199,11 @@ dependencies = [
  "td-avif",
  "td-gif",
  "td-jpeg",
- "td-page",
+ "td-layout",
+ "td-pixels",
  "td-png",
  "td-svg",
- "td-ui",
+ "td-svg-paint",
  "td-webp",
 ]
 

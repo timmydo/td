@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 //! The bounded picture path td's page readers share: a body's format, read
 //! from its type or its bytes; its header read before any pixel, refused
-//! for a size td-ui cannot hold at any scale; the working peak its decoder
+//! for a size td-pixels cannot hold at any scale; the working peak its decoder
 //! reaches, reckoned before decoding so a caller charges it first; and its
-//! pixels, as a td-ui picture kept at its capacity. An SVG picture is
-//! read by td-svg and painted by td-page's painter instead (`paint_inline`).
+//! pixels, as a td-pixels picture kept at its capacity. An SVG picture is
+//! read by td-svg and painted by td-svg-paint instead (`paint_inline`).
 //! td-web shows a page's pictures through it, td-mail a message's own.
 //! Each caller states its own `Limits`: the largest body it reads and the
 //! most one decoding may hold. The memory rules this reckons with are
@@ -12,7 +12,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use td_ui::picture::{Picture, MAX_PICTURE_AXIS, MAX_PICTURE_PIXELS};
+use td_alloc::Resident;
+use td_pixels::{Fitted, Picture, MAX_PICTURE_AXIS, MAX_PICTURE_PIXELS};
 
 /// What a picture's body is, sniffed as browsers sniff an image (MIME
 /// Sniffing, "Sniffing in an image context"): by its signature, whatever
@@ -135,16 +136,16 @@ pub enum Error {
     Work(Format, usize),
     Read(Format, Cause),
     Decode(Format, Cause),
-    Picture(td_ui::picture::Error),
+    Picture(td_pixels::Error),
     /// An SVG asked of a raster path: it is painted (`paint_inline`).
     Vector,
     /// An SVG that is not UTF-8.
     Text,
     /// td-svg did not read it.
     Svg(td_svg::Error),
-    /// td-page's painter refused it: its work spent, its edges, its
+    /// td-svg-paint refused it: its work spent, its edges, its
     /// room, cancelled.
-    Paint(td_page::vector::Error),
+    Paint(td_svg_paint::Error),
 }
 #[derive(Debug)]
 pub enum Cause {
@@ -184,7 +185,7 @@ impl Error {
         match self {
             Self::Resources | Self::Room => true,
             Self::Read(_, c) | Self::Decode(_, c) => c.resources(),
-            Self::Svg(td_svg::Error::Memory) | Self::Paint(td_page::vector::Error::Memory) => true,
+            Self::Svg(td_svg::Error::Memory) | Self::Paint(td_svg_paint::Error::Memory) => true,
             _ => false,
         }
     }
@@ -237,7 +238,7 @@ pub fn decode_with_budget(
     body: &[u8],
     memory: &td_alloc::Budget,
     limits: Limits,
-) -> Result<td_page::memory::Resident<Picture>, Error> {
+) -> Result<Resident<Picture>, Error> {
     let charge = memory.charge(limits.work).map_err(|_| Error::Room)?;
     let (picture, capacity) = decoded(memory, format, body, limits)?;
     resident(picture, charge, capacity)
@@ -249,13 +250,13 @@ fn resident(
     picture: Picture,
     charge: td_alloc::Charge,
     capacity: usize,
-) -> Result<td_page::memory::Resident<Picture>, Error> {
-    td_page::memory::Resident::new(picture, charge, capacity).map_err(|_| Error::Resources)
+) -> Result<Resident<Picture>, Error> {
+    Resident::new(picture, charge, capacity).map_err(|_| Error::Resources)
 }
 
 /// What a picture is decoded as, read from its header before any of its
 /// pixels: its size as stored, and the scale it is decoded at, the
-/// largest of td-jpeg's within td-ui's bounds and the caller's
+/// largest of td-jpeg's within td-pixels' bounds and the caller's
 /// `Limits::work` (a JPEG's, or a PNG's that is not interlaced), else
 /// whole.
 #[derive(Clone, Copy, Debug)]
@@ -291,9 +292,9 @@ enum Shape {
 }
 
 /// `body` read as `format` up to its pixels: refused past
-/// `limits.body`, for a header that does not read, for a size td-ui
+/// `limits.body`, for a header that does not read, for a size td-pixels
 /// cannot hold at any scale, or for a reckoned peak past `limits.work`
-/// at every scale td-ui holds. A JPEG, or a PNG that is not interlaced,
+/// at every scale td-pixels holds. A JPEG, or a PNG that is not interlaced,
 /// is planned at the largest of
 /// td-jpeg's scales within both.
 pub fn plan(
@@ -363,7 +364,7 @@ pub fn plan(
     } else {
         &[td_jpeg::Scale::Full]
     };
-    // The largest scale td-ui holds whose reckoned peak is within the
+    // The largest scale td-pixels holds whose reckoned peak is within the
     // caller's cap; past it at every such scale, the least peak.
     let mut least = None;
     for &scale in scales {
@@ -563,21 +564,15 @@ pub fn decode_inline(
     body: &[u8],
     term: &td_alloc::Budget,
     limits: Limits,
-) -> Result<
-    (
-        td_page::memory::Resident<td_ui::picture::Fitted>,
-        (usize, usize),
-    ),
-    Error,
-> {
+) -> Result<(Resident<Fitted>, (usize, usize)), Error> {
     let plan = plan(term, format, body, limits)?;
     let natural = (plan.width, plan.height);
     let charge = term
         .charge(work(&plan, body.len()))
         .map_err(|_| Error::Room)?;
     let (picture, capacity) = decode_plan(term, plan, body)?;
-    let kept = td_page::memory::Resident::new(picture.into_fitted(), charge, capacity)
-        .map_err(|_| Error::Resources)?;
+    let kept =
+        Resident::new(picture.into_fitted(), charge, capacity).map_err(|_| Error::Resources)?;
     Ok((kept, natural))
 }
 
@@ -731,11 +726,23 @@ pub fn last_halving(least: f64) -> usize {
     halving
 }
 
+/// Why the painted result holds one clear pixel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Blank {
+    /// Measured only: an inline drawing not yet painted at the box it is
+    /// laid in, its box of no area, or its painting refused; painted
+    /// there next.
+    Measured,
+    /// Empty at any box: an image of a zero natural side, which draws
+    /// nothing whatever box it is laid in; never painted again.
+    Empty,
+}
+
 /// An SVG picture painted: its pixels, its natural size in CSS px, which
 /// it is laid at whatever its pixels, whether that is its ratio alone,
 /// and the device pixels to a CSS px it was painted at.
 pub struct Painted {
-    pub picture: td_page::memory::Resident<td_ui::picture::Fitted>,
+    pub picture: Resident<Fitted>,
     pub natural: (f64, f64),
     /// It has a natural ratio and no natural width or height (a viewBox
     /// alone): `natural` is the default object size's box of that ratio,
@@ -747,29 +754,10 @@ pub struct Painted {
     pub short_of_room: bool,
     /// The box in CSS px it was read and painted for, if one: the one
     /// asked, or, inline with one zero side, that box with the side its
-    /// ratio gives (`td_page::inline::by_ratio`).
+    /// ratio gives (`td_layout::block::painted_box_by_ratio`).
     pub object: Option<(f64, f64)>,
-    /// `picture` is a clear pixel beside `natural`, no painting
-    /// (`td_page::inline::Inline::with_blank`): `Measured`, inline, for a
-    /// box of no area or one its painting was refused, to be painted at
-    /// the box it is laid in; `Empty`, an image of a zero natural side,
-    /// clear at any box.
-    pub blank: Option<td_page::inline::Blank>,
-}
-
-impl Painted {
-    /// As a layout lays it, told `witness` as it drops: by its natural
-    /// size (`Inline::painted`), or by its ratio alone (`Inline::ratio`),
-    /// its `blank` with it. Its pixels move into it, charged where they
-    /// were painted.
-    pub fn into_inline(self, witness: Option<td_page::inline::Witness>) -> td_page::inline::Inline {
-        let inline = if self.ratio_only {
-            td_page::inline::Inline::ratio(self.picture, self.natural, witness)
-        } else {
-            td_page::inline::Inline::painted(self.picture, self.natural, witness)
-        };
-        inline.with_blank(self.blank)
-    }
+    /// The reason for a clear pixel beside the natural dimensions.
+    pub blank: Option<Blank>,
 }
 
 /// An SVG image's natural size in CSS px (CSS Images 3 §4.3, the default
@@ -808,7 +796,7 @@ fn natural(intrinsic: td_svg::Intrinsic) -> ((f64, f64), bool) {
 }
 
 /// `css` CSS px at `scale` pixels each: the box they make in device
-/// pixels, scaled down as one to td-ui's axis and pixel bounds, and the
+/// pixels, scaled down as one to td-pixels' axis and pixel bounds, and the
 /// whole pixels it is painted in, each side rounded up so the box is all
 /// painted, or down where that passes the bounds. With `snap`, a side
 /// within a millionth of a pixel of a whole one is that one, so a box
@@ -844,19 +832,17 @@ fn device((width, height): (f64, f64), scale: f64, snap: bool) -> ((usize, usize
 
 /// A picture of nothing: an SVG of a zero side, which draws nothing and
 /// is laid at its zero side.
-fn empty(
-    term: &td_alloc::Budget,
-) -> Result<td_page::memory::Resident<td_ui::picture::Fitted>, Error> {
+fn empty(term: &td_alloc::Budget) -> Result<Resident<Fitted>, Error> {
     let charge = term.charge(4).map_err(|_| Error::Room)?;
-    let picture = td_ui::picture::Fitted::transparent(term, 1, 1).ok_or(Error::Resources)?;
+    let picture = Fitted::transparent(term, 1, 1).ok_or(Error::Resources)?;
     let capacity = picture.bgra.capacity();
-    td_page::memory::Resident::new(picture, charge, capacity).map_err(|_| Error::Room)
+    Resident::new(picture, charge, capacity).map_err(|_| Error::Room)
 }
 
 /// An SVG picture (td-web/DESIGN.md §10, "SVG pictures"): `body` read by
 /// td-svg as an image, or as an inline drawing for `paint.inline`
 /// (`Paint::inline`), into `paint.object`, its drawing and scratch
-/// charged to `term`, and painted by td-page's painter at that box, else
+/// charged to `term`, and painted by td-svg-paint at that box, else
 /// its natural size (`natural`), times `paint.scale`, into pixels kept
 /// under `term`; the drawing let go
 /// before it returns. Each attempt spends at most `paint.each` from
@@ -948,12 +934,12 @@ pub fn paint_inline(
     // lay it at its own box, painted again for it.
     let resized = object
         .filter(|_| inline)
-        .and_then(|object| td_page::inline::by_ratio(natural, ratio_only, object))
+        .and_then(|object| td_layout::block::painted_box_by_ratio(natural, ratio_only, object))
         .map(|(w, h)| (w.min(most), h.min(most)));
     let measured = |natural: (f64, f64), ratio_only: bool| -> Result<Painted, Error> {
         // Stopped, it is stopped, not measured.
         if cancel.load(Ordering::SeqCst) {
-            return Err(Error::Paint(td_page::vector::Error::Cancelled));
+            return Err(Error::Paint(td_svg_paint::Error::Cancelled));
         }
         Ok(Painted {
             picture: empty(term)?,
@@ -962,7 +948,7 @@ pub fn paint_inline(
             scale: asked,
             short_of_room: false,
             object: asked_object,
-            blank: Some(td_page::inline::Blank::Measured),
+            blank: Some(Blank::Measured),
         })
     };
     let (drawing, natural, ratio_only, object) = match resized {
@@ -988,7 +974,7 @@ pub fn paint_inline(
     // Stopped before its painting, it is stopped: neither a clear pixel
     // nor attempts with no work, which reach no painter to see it.
     if cancel.load(Ordering::SeqCst) {
-        return Err(Error::Paint(td_page::vector::Error::Cancelled));
+        return Err(Error::Paint(td_svg_paint::Error::Cancelled));
     }
     let at = object.unwrap_or(natural);
     // Inline into a box, the box alone decides: its root's own size
@@ -1005,8 +991,8 @@ pub fn paint_inline(
             // An image of a zero natural side is clear at any box; one
             // whose box is yet to have an area, measured for it.
             blank: Some(match !inline && !sized {
-                true => td_page::inline::Blank::Empty,
-                false => td_page::inline::Blank::Measured,
+                true => Blank::Empty,
+                false => Blank::Measured,
             }),
         });
     }
@@ -1042,7 +1028,7 @@ pub fn paint_inline(
         let given = if last { have } else { have / 2 }.min(each);
         // No more pixels than its share pays to clear, down to where the
         // next attempt, or its least, begins.
-        let clear = given / td_page::vector::PIXEL_WORK;
+        let clear = given / td_svg_paint::PIXEL_WORK;
         let cleared = |scale: f64| {
             let ((w, h), _) = place(scale, halving);
             (w as u64).saturating_mul(h as u64) <= clear
@@ -1062,7 +1048,7 @@ pub fn paint_inline(
             // is stretched onto the pixels either way.
             let fitted = if inline { at } else { onto };
             let mut left = given;
-            let painted = td_page::vector::paint_onto(
+            let painted = td_svg_paint::paint_onto(
                 &drawing,
                 pixels,
                 (fitted.0 as f32, fitted.1 as f32),
@@ -1083,16 +1069,16 @@ pub fn paint_inline(
                 blank: None,
             })
         } else {
-            Err(td_page::vector::Error::Work)
+            Err(td_svg_paint::Error::Work)
         };
         match outcome {
             Ok(painted) => return Ok(painted),
-            Err(td_page::vector::Error::Memory) if !last => {
+            Err(td_svg_paint::Error::Memory) if !last => {
                 short_of_room = true;
                 scale /= 2.0;
                 halving = halving.saturating_mul(2);
             }
-            Err(td_page::vector::Error::Work) if !last => {
+            Err(td_svg_paint::Error::Work) if !last => {
                 scale /= 2.0;
                 halving = halving.saturating_mul(2);
             }
@@ -1110,7 +1096,7 @@ pub fn paint_inline(
                         scale: asked,
                         short_of_room,
                         object: asked_object,
-                        blank: Some(td_page::inline::Blank::Measured),
+                        blank: Some(Blank::Measured),
                     }),
                 };
             }
@@ -1122,13 +1108,13 @@ pub fn paint_inline(
 /// own refusal, or, at the box its ratio gave, measured (`None`), unless
 /// `stopped` since, as one stopped is never measured.
 fn last_refusal(
-    refused: td_page::vector::Error,
+    refused: td_svg_paint::Error,
     stopped: bool,
     ratio: bool,
-) -> Option<td_page::vector::Error> {
+) -> Option<td_svg_paint::Error> {
     match refused {
-        td_page::vector::Error::Cancelled => Some(refused),
-        _ if ratio && stopped => Some(td_page::vector::Error::Cancelled),
+        td_svg_paint::Error::Cancelled => Some(refused),
+        _ if ratio && stopped => Some(td_svg_paint::Error::Cancelled),
         _ if ratio => None,
         refused => Some(refused),
     }
@@ -1170,7 +1156,7 @@ mod tests {
         out
     }
 
-    /// A JPEG too wide for td-ui at its own size is decoded at a reduced
+    /// A JPEG too wide for td-pixels at its own size is decoded at a reduced
     /// scale and keeps its frame's size as its intrinsic size.
     #[test]
     fn a_reduced_jpeg_keeps_its_frames_size() {
@@ -1237,7 +1223,7 @@ mod tests {
             Err(Error::Work(Format::Jpeg, n)) if n == eighth
         ));
 
-        // Past td-ui's bounds at its own size and the cap at half, a JPEG
+        // Past td-pixels' bounds at its own size and the cap at half, a JPEG
         // is planned at a quarter.
         let wide = wide_jpeg();
         let unbounded = Limits {
@@ -1357,12 +1343,12 @@ mod tests {
         bytes
     }
 
-    /// A PNG past td-ui's axis is planned at the largest scale td-ui
+    /// A PNG past td-pixels' axis is planned at the largest scale td-pixels
     /// holds, its size reduced by td-png's factor, not clamped by
     /// td-jpeg's axis bound; interlaced, it has no smaller size and is
     /// refused by its size.
     #[test]
-    fn a_png_past_td_uis_bounds_is_planned_smaller() {
+    fn a_png_past_the_pixel_bounds_is_planned_smaller() {
         let unbounded = Limits {
             body: u64::MAX,
             work: usize::MAX,
@@ -1891,7 +1877,7 @@ mod tests {
         painted.picture.bgra.chunks(4).all(|p| p[3] == 255)
     }
 
-    fn alpha(picture: &td_ui::picture::Fitted, x: usize, y: usize) -> u8 {
+    fn alpha(picture: &Fitted, x: usize, y: usize) -> u8 {
         picture.bgra[(y * picture.width + x) * 4 + 3]
     }
 
@@ -1977,7 +1963,7 @@ mod tests {
     /// Its natural size: width and height; one of them and the viewBox's
     /// ratio; the ratio alone, within 300 by 150 and marked so, laid by
     /// it; neither, 300 by 150, a percentage none; a missing one the
-    /// default's. Past td-ui's bounds it is painted smaller, as one, its
+    /// default's. Past td-pixels' bounds it is painted smaller, as one, its
     /// natural size kept.
     #[test]
     fn an_svgs_natural_size_is_the_default_sizing_algorithms() {
@@ -2017,7 +2003,7 @@ mod tests {
             // A ratio alone is laid by it, not by the box it is painted in.
             assert_eq!(painted.ratio_only, root.starts_with("viewBox"), "{root}");
         }
-        // Its scale is what it was painted at, held by td-ui's bounds.
+        // Its scale is what it was painted at, held by td-pixels' bounds.
         let body = svg("width='40000' height='10'", "");
         let (out, ..) = painted(&body, 2.0, 1 << 26, 256 << 20, false);
         let scale = out.unwrap().scale;
@@ -2131,7 +2117,7 @@ mod tests {
 
     /// A fractional or sub-pixel natural size is kept, its pixels each
     /// rounded up and the drawing stretched onto them, every pixel of a
-    /// filled box painted; where rounding up passes td-ui's bounds, down.
+    /// filled box painted; where rounding up passes td-pixels' bounds, down.
     #[test]
     fn a_fractional_natural_size_is_painted_whole() {
         for (root, natural, pixels) in [
@@ -2162,7 +2148,7 @@ mod tests {
             );
             assert!(opaque(&painted), "{root}");
         }
-        // Rounded up past td-ui's pixel bound: down.
+        // Rounded up past td-pixels' pixel bound: down.
         let body = svg(
             "width='5000.3' height='4500.7'",
             "<rect width='100%' height='100%'/>",
@@ -2226,10 +2212,7 @@ mod tests {
         assert_eq!(after, before);
         // Asked at 16, it would need a sixteenth: refused, charges back.
         let (out, before, after, _) = painted_within(&costly, 16.0, (300_000, 1 << 30), 64 << 20);
-        assert!(matches!(
-            out,
-            Err(Error::Paint(td_page::vector::Error::Work))
-        ));
+        assert!(matches!(out, Err(Error::Paint(td_svg_paint::Error::Work))));
         assert_eq!(after, before);
         // Refused for its room, a layer as large again, at scale 2: at 1.
         let layered = svg(
@@ -2392,10 +2375,7 @@ mod tests {
         assert_eq!(left, 730 - 324);
         // With too little for its least share, refused unpainted.
         let (out, _, _, left) = painted_within(&body, 1.0, (10, 10), 64 << 20);
-        assert!(matches!(
-            out,
-            Err(Error::Paint(td_page::vector::Error::Work))
-        ));
+        assert!(matches!(out, Err(Error::Paint(td_svg_paint::Error::Work))));
         assert_eq!(left, 10);
     }
 
@@ -2405,10 +2385,7 @@ mod tests {
     fn the_last_attempt_is_held_to_its_least_share() {
         let body = svg("width='640' height='640'", "");
         let (out, _, _, left) = painted_within(&body, 1.0, (6000, 6000), 64 << 20);
-        assert!(matches!(
-            out,
-            Err(Error::Paint(td_page::vector::Error::Work))
-        ));
+        assert!(matches!(out, Err(Error::Paint(td_svg_paint::Error::Work))));
         assert_eq!(left, 6000);
         let (out, _, _, left) = painted_within(&body, 1.0, (6400, 6400), 64 << 20);
         assert_eq!(size(&out.unwrap()), (80, 80));
@@ -2469,7 +2446,7 @@ mod tests {
         for least in [1.0, 0.69, 0.3, 0.2] {
             let halving = last_halving(least);
             let pixels = (101usize.div_ceil(halving), 51usize.div_ceil(halving));
-            let work = (pixels.0 * pixels.1) as u64 * td_page::vector::PIXEL_WORK;
+            let work = (pixels.0 * pixels.1) as u64 * td_svg_paint::PIXEL_WORK;
             let term = td_alloc::Budget::new(64 << 20).unwrap();
             let mut left = work;
             let paint = Paint {
@@ -2519,10 +2496,7 @@ mod tests {
         let body = svg("width='64' height='64'", "<circle cx='32' cy='32' r='30'/>");
         let (out, before, after, _) = painted(&body, 1.0, 10, 64 << 20, false);
         let refused = out.err().unwrap();
-        assert!(matches!(
-            refused,
-            Error::Paint(td_page::vector::Error::Work)
-        ));
+        assert!(matches!(refused, Error::Paint(td_svg_paint::Error::Work)));
         assert!(!refused.resources());
         assert_eq!(after, before);
         let (out, before, after, _) = painted(&body, 1.0, 1 << 22, 64 << 10, false);
@@ -2539,7 +2513,7 @@ mod tests {
         let (out, before, after, _) = painted(&body, 1.0, 1 << 22, 64 << 20, true);
         assert!(matches!(
             out,
-            Err(Error::Paint(td_page::vector::Error::Cancelled))
+            Err(Error::Paint(td_svg_paint::Error::Cancelled))
         ));
         assert_eq!(after, before);
         let term = td_alloc::Budget::new(1 << 20).unwrap();
@@ -2973,7 +2947,7 @@ mod tests {
         let zero = svg("width='0' height='10'", "<rect width='10' height='10'/>");
         let sized = svg("width='10' height='10'", "<rect width='10' height='10'/>");
         let blank = |body: &str, inline: bool, object| drawn(body, BLACK, inline, object).blank;
-        use td_page::inline::Blank::{Empty, Measured};
+        use super::Blank::{Empty, Measured};
         assert_eq!(blank(&zero, false, None), Some(Empty));
         assert_eq!(blank(&zero, false, Some((40.0, 20.0))), Some(Empty));
         assert_eq!(blank(&sized, false, Some((0.0, 20.0))), Some(Measured));
@@ -2987,7 +2961,7 @@ mod tests {
     /// the box its ratio gave, is stopped instead.
     #[test]
     fn a_painters_own_refusal_is_kept_though_stopped_meanwhile() {
-        use td_page::vector::Error::{Cancelled, Memory, Work};
+        use td_svg_paint::Error::{Cancelled, Memory, Work};
         assert_eq!(last_refusal(Memory, true, false), Some(Memory));
         assert!(Error::Paint(Memory).resources());
         assert_eq!(last_refusal(Work, true, false), Some(Work));
@@ -3019,7 +2993,7 @@ mod tests {
         ] {
             let (out, ..) = inline_with(body, object, (u64::MAX, None), true, work);
             assert!(
-                matches!(out, Err(Error::Paint(td_page::vector::Error::Cancelled))),
+                matches!(out, Err(Error::Paint(td_svg_paint::Error::Cancelled))),
                 "{object:?} {work} {:?}",
                 out.map(|painted| painted.blank)
             );
@@ -3041,7 +3015,7 @@ mod tests {
         let length = body.len() as u64;
         // Its first reading's work, measured with no bytes to read again.
         let (out, left, _) = inline_into(&body, (40.0, 0.0), (u64::MAX, None), false);
-        assert_eq!(out.unwrap().blank, Some(td_page::inline::Blank::Measured));
+        assert_eq!(out.unwrap().blank, Some(Blank::Measured));
         let first = u64::MAX - left;
         let (out, _, bytes) = inline_into(
             &body,
