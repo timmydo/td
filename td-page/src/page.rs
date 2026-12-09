@@ -60,6 +60,17 @@ pub struct Styled {
     pub omitted: Omitted,
     /// The page's own sheets or attributes set a colour.
     pub coloured: bool,
+    /// Some box is less than opaque (`opacity`), so paint composes every
+    /// colour through the groups it lies in.
+    pub translucent: bool,
+}
+
+/// A style's `opacity` as an alpha: 255 opaque, 0 clear.
+pub(crate) fn opacity(style: &ComputedStyle) -> u8 {
+    match style.get(Property::Opacity) {
+        Some(ComputedValue::Number(n)) => (n.clamp(0.0, 1.0) * 255.0).round() as u8,
+        _ => 255,
+    }
 }
 
 /// Whether `style` is laid but not shown: `visibility: hidden` or
@@ -113,6 +124,7 @@ impl Styled {
         let mut node_box = BudgetVec::filled(page, tree.document().len(), NONE)?;
         let boxes = styled.boxes();
         let mut decorations = td_alloc::BudgetVec::with_capacity(page, boxes.len())?;
+        let mut translucent = false;
         for (index, b) in boxes.iter().enumerate() {
             if let Some(slot) = node_box.get_mut(b.node.index()) {
                 if *slot == NONE {
@@ -123,7 +135,9 @@ impl Styled {
                 .parent
                 .and_then(|parent| decorations.get(parent.index()).copied())
                 .unwrap_or(0);
-            decorations.try_push(inherited | decorations_of(styled.style(b.style)))?;
+            let style = styled.style(b.style);
+            translucent |= style.is_some_and(|s| opacity(s) < 255);
+            decorations.try_push(inherited | decorations_of(style))?;
         }
         Ok(Self {
             tree,
@@ -133,6 +147,7 @@ impl Styled {
             own,
             omitted,
             coloured,
+            translucent,
         })
     }
 

@@ -3066,15 +3066,37 @@ box's geometry by the box, not by the element it names), so the box's own
 box.
 
 `visibility: hidden` paints nothing of its box, and a hidden item's
-marker, drawn in its item's style, is not painted. `opacity` is not
-applied. td-ui's fills are opaque, so a colour with alpha is blended by
-td-web before it is drawn, over the colour of the nearest ancestor
-with an opaque background, else the canvas's, which the paint knows in
-tree order (a float's translucent background so over its ancestor's,
-not over an in-flow block it overlaps): a translucent tint shows as a
-tint, not as solid colour; a
-glyph's ink is blended so over the ground it is drawn on, and a colour
-whose alpha is zero draws nothing. Every draw is clipped to the pane
+marker, drawn in its item's style, is not painted. td-ui's fills are
+opaque, so a colour with alpha is blended by td-web before it is drawn,
+over the colour of the nearest ancestor with an opaque background, else
+the canvas's, which the paint knows in tree order (a float's
+translucent background so over its ancestor's, not over an in-flow
+block it overlaps): a translucent tint shows as a tint, not as solid
+colour; a glyph's ink is blended so over the ground it is drawn on, and
+a colour whose alpha is zero draws nothing.
+
+A box whose `opacity` is less than 1 is a group (CSS Color 4,
+"Transparency"): what it and its descendants draw shows as if drawn
+whole and then laid at its opacity over the ground outside it. Each
+colour is so composed by the paint: over the opaque background laid
+within its innermost group, if any, then that group at its opacity over
+the background within the next group out, and so out to the ground
+under them all; a glyph is blended over what so shows beneath it. Black
+text on a red box at half shows grey on pink, as browsers draw it, not
+darker pink. Groups nest however deep: each step of the composition is
+affine in the premultiplied colour drawn, so a ground is that map, a
+factor and two colours, kept in f64 and rounded once as a colour is
+shown; an inline background is laid in it as a box's is. An inline
+box's opacity fades its own text and backgrounds and its inline
+descendants', each colour laid at the opacities multiplied, not as one
+group. A picture and a form
+control are drawn as they are, not faded, and a group paints in the
+order its boxes do, not after the boxes around it as CSS's stacking
+puts it. The page reads opacity only when some box has it
+(`Styled::translucent`); on such a page every box's colour is composed
+through its ground, not only a translucent one's.
+
+Every draw is clipped to the pane
 and the damage; a box whose `overflow` is `hidden` or `clip` clips its
 descendants to its padding box, and `auto` and `scroll` draw as
 `visible`: there is no scroll container inside a page. A paint visits
@@ -3126,7 +3148,9 @@ the inline backgrounds behind a fragment, are kept down the path from
 the root to the last asked for, so a paint, asking in tree order (a
 pass more for each depth of floats), steps through each ancestor about
 once rather than once an item, and a box
-walks to its ground only for a translucent colour.
+walks to its ground only for a translucent colour or on a page with
+opacity. The path holds a ground for each of td-layout's `MAX_DEPTH`
+levels, about 18.1 KiB of the window thread's stack while it paints.
 
 Eight panes is room for what a page shows: a pane of text charges
 about two (ems overlap at their advances), the canvas and each nested

@@ -562,6 +562,110 @@ fn blend(c: td_css::values::Color, ground: u32) -> Option<u32> {
     }
 }
 
+/// `rgb` at `alpha`, as td-css computes a colour.
+#[cfg(test)]
+fn straight(rgb: u32, alpha: u8) -> td_css::values::Color {
+    td_css::values::Color {
+        red: (rgb >> 16) as u8,
+        green: (rgb >> 8) as u8,
+        blue: rgb as u8,
+        alpha,
+    }
+}
+
+/// Two alphas multiplied, rounded.
+fn times(a: u8, b: u8) -> u8 {
+    ((u32::from(a) * u32::from(b) + 127) / 255) as u8
+}
+
+/// What a box's content lies on, as paint composes it through the
+/// opacity groups it lies in (CSS Color 4, "Transparency"): a colour drawn
+/// within them is laid over the backgrounds laid in its group, and the
+/// group at its opacity over what lies outside it, so a group's content
+/// shows at its opacity whole, not each of its colours over the others at
+/// it. Every step is affine in the premultiplied colour drawn, so however
+/// deep the groups, what a colour `C` (premultiplied, 0 to 255) of alpha
+/// `a` (0 to 1) shows as is `alpha C + beta - gamma a`, each channel:
+/// `beta` is what shows where nothing is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Ground {
+    alpha: f64,
+    beta: [f64; 3],
+    gamma: [f64; 3],
+}
+
+/// `c`'s channels, red first.
+fn channels(c: u32) -> [f64; 3] {
+    [16, 8, 0].map(|shift| f64::from((c >> shift) & 255))
+}
+
+impl Ground {
+    fn of(base: u32) -> Self {
+        let base = channels(base);
+        Self {
+            alpha: 1.0,
+            beta: base,
+            gamma: base,
+        }
+    }
+    /// Within a box of `opacity`: a group opened, none for an opaque one.
+    fn enter(mut self, opacity: u8) -> Self {
+        if opacity == 255 {
+            return self;
+        }
+        let o = f64::from(opacity) / 255.0;
+        self.alpha *= o;
+        for g in self.gamma.iter_mut() {
+            *g *= o;
+        }
+        self
+    }
+    /// With a premultiplied colour `c` of alpha `a` laid in the innermost
+    /// group, beneath what is drawn after.
+    fn lay(self, c: [f64; 3], a: f64) -> Self {
+        let mut out = self;
+        for ((beta, gamma), c) in out.beta.iter_mut().zip(out.gamma.iter_mut()).zip(c) {
+            let laid = self.alpha * c;
+            *beta = laid + *beta - *gamma * a;
+            *gamma = laid + *gamma * (1.0 - a);
+        }
+        out
+    }
+    /// With an opaque `colour` laid in the innermost group.
+    fn on(self, colour: u32) -> Self {
+        self.lay(channels(colour), 1.0)
+    }
+    /// Whether it is an opaque colour and no group: what is drawn on it is
+    /// blended over that colour alone.
+    fn flat(&self) -> bool {
+        self.alpha == 1.0 && self.beta == self.gamma
+    }
+    /// A premultiplied colour `c` of alpha `a` as it shows; none where
+    /// nothing of it does.
+    fn shows(&self, c: [f64; 3], a: f64) -> Option<u32> {
+        if a <= 0.0 || self.alpha * a <= 1e-9 {
+            return None;
+        }
+        let mut out = 0u32;
+        for (((beta, gamma), c), shift) in self.beta.iter().zip(self.gamma).zip(c).zip([16, 8, 0]) {
+            let channel = self.alpha * c + beta - gamma * a;
+            out |= (channel.round().clamp(0.0, 255.0) as u32) << shift;
+        }
+        Some(out)
+    }
+    /// `c` drawn on this ground as it shows; none where nothing does.
+    fn shown(&self, c: td_css::values::Color) -> Option<u32> {
+        let a = f64::from(c.alpha) / 255.0;
+        self.shows(channels(rgb(c)).map(|channel| channel * a), a)
+    }
+    /// The colour showing where nothing more is drawn.
+    fn screen(&self) -> u32 {
+        self.beta.iter().zip([16, 8, 0]).fold(0, |out, (b, shift)| {
+            out | (b.round().clamp(0.0, 255.0) as u32) << shift
+        })
+    }
+}
+
 fn colour_of(style: &ComputedStyle, property: Property) -> Option<td_css::values::Color> {
     match style.get(property) {
         Some(ComputedValue::Color(c)) => Some(*c),
@@ -674,27 +778,44 @@ fn geometry_of_key(key: u64) -> u32 {
     u32::MAX - (key & u64::from(u32::MAX)) as u32
 }
 
-/// A geometry's background, if opaque.
-fn opaque(laid: &Laid, at: u32) -> Option<u32> {
+/// A geometry's opacity, read only on a page where some box has one
+/// (`Styled::translucent`).
+fn opacity_at(laid: &Laid, at: u32) -> u8 {
+    if !laid.styled().translucent {
+        return 255;
+    }
     laid.geometry(at)
+        .and_then(|g| laid.styled().style(g.style))
+        .map_or(255, crate::page::opacity)
+}
+
+/// A geometry's ground for what lies in it: `under`, its parent's,
+/// within its opacity, on its background if that is opaque.
+fn within(laid: &Laid, at: u32, under: Ground) -> Ground {
+    let ground = under.enter(opacity_at(laid, at));
+    match laid
+        .geometry(at)
         .and_then(|g| laid.styled().style(g.style))
         .and_then(|s| colour_of(s, Property::BackgroundColor))
         .filter(|c| c.alpha == 255)
-        .map(rgb)
+    {
+        Some(c) => ground.on(rgb(c)),
+        None => ground,
+    }
 }
 
-/// The opaque colour under a geometry: the nearest ancestor's, itself
-/// included, with an opaque background, else the canvas's. None once the
-/// walk cuts the paint.
+/// What a geometry's content lies on: the nearest ancestor's, itself
+/// included, with an opaque background, else the canvas's, within the
+/// opacity groups of those between. None once the walk cuts the paint.
 fn ground_of(
     p: &mut Painter,
-    grounds: &mut Chain<u32>,
+    grounds: &mut Chain<Ground>,
     laid: &Laid,
     at: Option<u32>,
     canvas: u32,
-) -> Option<u32> {
+) -> Option<Ground> {
     let Some(at) = at else {
-        return Some(canvas);
+        return Some(Ground::of(canvas));
     };
     grounds.value(
         p,
@@ -703,8 +824,8 @@ fn ground_of(
             laid.parent(geometry_of_key(key))
                 .map(|up| geometry_key(laid, up))
         },
-        |key, under| opaque(laid, geometry_of_key(key)).unwrap_or(under),
-        canvas,
+        |key, under| within(laid, geometry_of_key(key), under),
+        Ground::of(canvas),
     )
 }
 
@@ -754,7 +875,7 @@ const SIDES: &[(Property, Property)] = &[
 #[allow(clippy::too_many_arguments)]
 fn paint_box(
     p: &mut Painter,
-    grounds: &mut Chain<u32>,
+    grounds: &mut Chain<Ground>,
     laid: &Laid,
     measure: &mut Measure,
     frame: &Frame,
@@ -806,16 +927,19 @@ fn paint_box(
         }
         return;
     }
-    // The ground is walked to only for a translucent colour.
-    let mut under = None;
+    // The ground is walked to only for a translucent colour, or on a
+    // page with translucent boxes, which an opaque colour may lie in.
+    let translucent = laid.styled().translucent;
+    let mut under: Option<Ground> = None;
     let mut shown = |p: &mut Painter, c: td_css::values::Color| match c.alpha {
         0 => None,
-        255 => Some(rgb(c)),
+        255 if !translucent => Some(rgb(c)),
         _ => {
             if under.is_none() {
-                under = ground_of(p, grounds, laid, laid.parent(at), canvas);
+                under = ground_of(p, grounds, laid, laid.parent(at), canvas)
+                    .map(|g| g.enter(opacity_at(laid, at)));
             }
-            blend(c, under?)
+            under?.shown(c)
         }
     };
     if let Some(c) = colour_of(style, Property::BackgroundColor).and_then(|c| shown(p, c)) {
@@ -883,13 +1007,15 @@ fn paint_box(
     }
 }
 
-/// Backgrounds laid over one another as one, premultiplied.
+/// Backgrounds laid over one another as one, premultiplied, and the
+/// opacity of the inline boxes they lie in, multiplied.
 #[derive(Clone, Copy, Debug)]
 struct Tint {
     sum: [f64; 3],
     alpha: f64,
     /// Some background was not wholly transparent.
     found: bool,
+    opacity: u8,
 }
 
 impl Tint {
@@ -897,6 +1023,7 @@ impl Tint {
         sum: [0.0; 3],
         alpha: 0.0,
         found: false,
+        opacity: 255,
     };
     /// These with `c` laid over them.
     fn with(self, c: td_css::values::Color) -> Self {
@@ -909,9 +1036,11 @@ impl Tint {
             sum,
             alpha: share + (1.0 - share) * self.alpha,
             found: self.found || c.alpha > 0,
+            opacity: self.opacity,
         }
     }
     /// The tint over `ground` as one colour; none when nothing showed.
+    #[cfg(test)]
     fn over(self, ground: u32) -> Option<u32> {
         if !self.found {
             return None;
@@ -951,11 +1080,19 @@ fn inline_tint(
             let Some(b) = node(key).filter(|b| b.kind == td_layout::BoxKind::Inline) else {
                 return Tint::CLEAR;
             };
-            match styled
-                .style(b.style)
-                .and_then(|s| colour_of(s, Property::BackgroundColor))
-            {
-                Some(c) => under.with(c),
+            let style = styled.style(b.style);
+            let under = match style.filter(|_| styled.translucent) {
+                Some(s) => Tint {
+                    opacity: times(under.opacity, crate::page::opacity(s)),
+                    ..under
+                },
+                None => under,
+            };
+            match style.and_then(|s| colour_of(s, Property::BackgroundColor)) {
+                Some(c) => under.with(td_css::values::Color {
+                    alpha: times(c.alpha, under.opacity),
+                    ..c
+                }),
                 None => under,
             }
         },
@@ -998,7 +1135,7 @@ fn paint_text(
     line: &Line,
     f: &TextFragment,
     clip: Rect,
-    ground: u32,
+    ground: Ground,
     marks: &Marks,
     tints: &mut Chain<Tint>,
     stack: &mut Stack,
@@ -1030,23 +1167,38 @@ fn paint_text(
         styled.box_of(f.node)
     };
     let mut ground = ground;
+    let mut opacity = 255;
     if let Some(index) = box_index {
         let Some(tint) = inline_tint(p, tints, styled, index) else {
             return;
         };
-        if let Some(c) = tint.over(ground) {
-            if let Some(rect) = frame.rect(f.x, line.y, f.width, line.height) {
-                let color = p.colour(c);
+        opacity = tint.opacity;
+        // The tint is laid in the innermost group, the text's ground; on
+        // an opaque colour alone, as the one colour it shows as.
+        if tint.found {
+            let shown = ground.shows(tint.sum, tint.alpha);
+            if let (Some(rect), Some(shown)) =
+                (frame.rect(f.x, line.y, f.width, line.height), shown)
+            {
+                let color = p.colour(shown);
                 p.fill(rect, color, clip);
             }
-            ground = c;
+            ground = match shown {
+                Some(shown) if ground.flat() => ground.on(shown),
+                _ => ground.lay(tint.sum, tint.alpha),
+            };
         }
     }
-    let Some(ink) = blend(style.color(), ground) else {
+    let color = style.color();
+    let color = td_css::values::Color {
+        alpha: times(color.alpha, opacity),
+        ..color
+    };
+    let Some(ink) = ground.shown(color) else {
         return;
     };
     let ink = p.colour(ink);
-    let shown_ground = p.colour(ground);
+    let shown_ground = p.colour(ground.screen());
     let baseline = frame.y(line.y + line.baseline);
     let top = measure.metrics().top_at(font.size, baseline);
     let link = laid.tree().link(f.node);
@@ -1218,7 +1370,7 @@ fn paint_replaced(
     frame: &Frame,
     line: &Line,
     clip: Rect,
-    ground: u32,
+    ground: Ground,
     marks: &Marks,
 ) {
     for r in line.replaced.iter() {
@@ -1264,7 +1416,7 @@ fn paint_picture(
     frame: &Frame,
     r: &Placed,
     clip: Rect,
-    ground: u32,
+    ground: Ground,
     marks: &Marks,
 ) {
     let Some(style) = laid.styled().style(r.style) else {
@@ -1350,9 +1502,10 @@ fn paint_picture(
     }
     if let Some(alt) = laid.tree().alt(r.node).filter(|alt| !alt.is_empty()) {
         let font = measure.font(style);
-        let ink = blend(style.color(), ground).map_or(ground, |c| p.colour(c));
+        let screen = ground.screen();
+        let ink = ground.shown(style.color()).map_or(screen, |c| p.colour(c));
         let baseline = frame.y(r.baseline);
-        let ground = p.colour(ground);
+        let ground = p.colour(screen);
         paint_run(
             p,
             measure,
@@ -1854,7 +2007,7 @@ pub fn paint(
         scratch.glyphs.as_mut(),
     );
     let canvas = canvas(laid);
-    let mut grounds = Chain::new(canvas);
+    let mut grounds = Chain::new(Ground::of(canvas));
     let mut tints = Chain::new(Tint::CLEAR);
     let shown_canvas = p.colour(canvas);
     p.fill(frame.pane, shown_canvas, frame.pane);
@@ -1972,13 +2125,13 @@ pub fn paint(
             let Some(ground) = ground_of(&mut p, &mut grounds, laid, item, canvas) else {
                 break 'markers;
             };
-            let Some(ink) = blend(style.color(), ground) else {
+            let Some(ink) = ground.shown(style.color()) else {
                 continue;
             };
             let font = measure.font(style);
             let text = marker.text();
             let ink = p.colour(ink);
-            let ground = p.colour(ground);
+            let ground = p.colour(ground.screen());
             paint_run(
                 &mut p,
                 measure,
@@ -2614,7 +2767,7 @@ mod tests {
             line,
             &line.fragments[0],
             frame().pane,
-            PAPER,
+            Ground::of(PAPER),
             &Marks::default(),
             &mut tints,
             &mut stack,
@@ -2627,7 +2780,7 @@ mod tests {
             &far,
             line,
             frame().pane,
-            PAPER,
+            Ground::of(PAPER),
             &Marks::default(),
         );
         assert_eq!(p.worked, 3);
@@ -2653,7 +2806,7 @@ mod tests {
             &frame(),
             line,
             frame().pane,
-            PAPER,
+            Ground::of(PAPER),
             &Marks::default(),
         );
         // Its count, then the first run's start (column 0, no walk) and
@@ -3799,6 +3952,143 @@ mod tests {
         assert_eq!(colours.last(), Some(&over), "{colours:x?}");
     }
 
+    /// Each glyph's ink and the background it is blended over.
+    fn inks(draws: &[Draw]) -> Vec<(char, u32, u32)> {
+        draws
+            .iter()
+            .filter_map(|d| match d.primitive {
+                Primitive::Glyph { scalar, style, .. } if scalar != ' ' => {
+                    Some((scalar, style.ink, style.background))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A box of `opacity` shows with what lies in it as one group at its
+    /// opacity: its background over the ground outside, and its text
+    /// over its background, the two then over that ground, so black
+    /// text on red at half shows grey on pink, not darker pink.
+    #[test]
+    fn opacity_shows_a_box_and_its_content_as_one_group() {
+        const BASE: u32 = 0x204060;
+        let half = |c: u32| blend(straight(c, 128), BASE).unwrap();
+        let (out, _) = draws(
+            "<body style='margin:0;background:#204060'><div style='opacity:0.5;\
+             background:#ff0000;color:#000000;height:20px'>x</div>",
+            Marks::default(),
+        );
+        let colours: Vec<u32> = fills(&out).iter().map(|&(_, c)| c).collect();
+        assert_eq!(colours, [BASE, half(0xff0000)], "{colours:x?}");
+        assert_eq!(inks(&out), [('x', half(0), half(0xff0000))]);
+        // A border within the group shows at its opacity too.
+        let (out, _) = draws(
+            "<body style='margin:0;background:#204060'><div style='opacity:0.5;\
+             border:2px solid #00ff00;height:20px'></div>",
+            Marks::default(),
+        );
+        assert!(fills(&out).iter().any(|&(_, c)| c == half(0x00ff00)));
+        assert!(!fills(&out).iter().any(|&(_, c)| c == 0x00ff00));
+        // Nested groups multiply, the text over the page's ground.
+        let (out, _) = draws(
+            "<body style='margin:0;background:#204060'><div style=opacity:0.5>\
+             <div style=opacity:0.5><p style='margin:0;color:#ffffff'>y</div></div>",
+            Marks::default(),
+        );
+        let quarter = blend(straight(0xffffff, times(128, 128)), BASE).unwrap();
+        assert_eq!(inks(&out), [('y', quarter, BASE)]);
+        // An inline background within a group is laid in it: the text on
+        // it is over red, the two at half over the page.
+        let (out, _) = draws(
+            "<body style='margin:0;background:#204060'><div style=opacity:0.5>\
+             <p style='margin:0;color:#000000'><span style='background:#ff0000'>r</span>",
+            Marks::default(),
+        );
+        assert!(fills(&out).iter().any(|&(_, c)| c == half(0xff0000)));
+        assert_eq!(inks(&out), [('r', half(0), half(0xff0000))]);
+        // A translucent one too: the text covers it within the group.
+        let (out, _) = draws(
+            "<body style='margin:0;background:#204060'><div style=opacity:0.5>\
+             <p style='margin:0;color:#000000'>\
+             <span style='background:rgba(255,0,0,0.5)'>s</span>",
+            Marks::default(),
+        );
+        let o = 128.0 / 255.0;
+        let tinted = channels(BASE)
+            .iter()
+            .zip([(255.0, 16), (0.0, 8), (0.0, 0)])
+            .fold(0u32, |out, (b, (red, shift))| {
+                let a = 128.0 / 255.0 * o;
+                out | ((b * (1.0 - a) + red * a).round() as u32) << shift
+            });
+        assert_eq!(inks(&out), [('s', half(0), tinted)]);
+        // Wholly transparent, nothing of it is drawn.
+        let (out, _) = draws(
+            "<body style='margin:0;background:#204060'><div style='opacity:0;\
+             background:#ff0000;height:20px'>z</div>",
+            Marks::default(),
+        );
+        assert!(fills(&out).iter().all(|&(_, c)| c == BASE));
+        assert_eq!(glyphs(&out), "");
+    }
+
+    /// An inline box's opacity fades its text and its background; groups
+    /// nest however deep, each laid over the backgrounds within the one
+    /// outside it.
+    #[test]
+    fn inline_and_deep_opacity_still_fade() {
+        const BASE: u32 = 0x204060;
+        let (out, _) = draws(
+            "<body style='margin:0;background:#204060;color:#ffffff'><p style=margin:0>a\
+             <span style=opacity:0.5>b<span style='background:#000000'>c</span></span>",
+            Marks::default(),
+        );
+        let inks = inks(&out);
+        assert_eq!(inks.first(), Some(&('a', 0xffffff, BASE)));
+        let half = |c: u32| blend(straight(c, 128), BASE).unwrap();
+        assert_eq!(inks.get(1), Some(&('b', half(0xffffff), BASE)));
+        assert!(fills(&out).iter().any(|&(_, c)| c == half(0)));
+        // Five groups deep, a background in the fourth: the text is laid
+        // over it at the fifth's opacity, and the fourth over the page at
+        // the four outer ones', not the background faded with the text.
+        let (out, _) = draws(
+            "<body style='margin:0;background:#204060;color:#000000'>\
+             <div style=opacity:0.5><div style=opacity:0.5><div style=opacity:0.5>\
+             <div style='opacity:0.5;background:#ffffff'><div style=opacity:0.5>\
+             <p style=margin:0>d",
+            Marks::default(),
+        );
+        let o = 128.0 / 255.0;
+        let outer = o * o * o * o;
+        let mix = |inside: f64| {
+            channels(BASE)
+                .iter()
+                .zip([16, 8, 0])
+                .fold(0u32, |out, (b, shift)| {
+                    out | ((b * (1.0 - outer) + inside * outer).round() as u32) << shift
+                })
+        };
+        let grey = 255.0 * (1.0 - o);
+        assert_eq!(self::inks(&out), [('d', mix(grey), mix(255.0))]);
+        // Ten deep, with no background, the text at their product.
+        let (out, _) = draws(
+            &format!(
+                "<body style='margin:0;background:#204060;color:#ffffff'>{}<p>e",
+                "<div style=opacity:0.5>".repeat(10)
+            ),
+            Marks::default(),
+        );
+        let faint = o.powi(10);
+        let base = channels(BASE);
+        let ink = [0, 1, 2]
+            .iter()
+            .zip([16, 8, 0])
+            .fold(0u32, |out, (&i, shift)| {
+                out | ((base[i] * (1.0 - faint) + 255.0 * faint).round() as u32) << shift
+            });
+        assert_eq!(self::inks(&out), [('e', ink, BASE)]);
+    }
+
     /// Lines and markers are culled by their glyphs' ink, drawn from
     /// td-ui's `top_at` down its line box at their size, which a tight or
     /// overlapping `line-height` makes pass td-layout's line box: what a
@@ -4044,7 +4334,13 @@ mod tests {
         let walked = |at: u32| {
             let mut at = Some(at);
             while let Some(here) = at {
-                if let Some(c) = opaque(&laid, here) {
+                if let Some(c) = laid
+                    .geometry(here)
+                    .and_then(|g| laid.styled().style(g.style))
+                    .and_then(|s| colour_of(s, Property::BackgroundColor))
+                    .filter(|c| c.alpha == 255)
+                {
+                    let c = rgb(c);
                     return c;
                 }
                 at = laid.parent(here);
@@ -4053,19 +4349,19 @@ mod tests {
         };
         let mut sink = |_| {};
         let mut p = painter(&mut sink);
-        let mut grounds = Chain::new(canvas);
+        let mut grounds = Chain::new(Ground::of(canvas));
         let painted = laid.painted();
         assert!(painted.len() > 800);
         for &at in painted {
             let ground = ground_of(&mut p, &mut grounds, &laid, Some(at), canvas);
-            assert_eq!(ground, Some(walked(at)));
+            assert_eq!(ground, Some(Ground::of(walked(at))));
         }
         // Each a step to its parent, held.
         assert_eq!(p.worked, painted.len());
-        let mut grounds = Chain::new(canvas);
+        let mut grounds = Chain::new(Ground::of(canvas));
         for &at in painted.iter().rev() {
             let ground = ground_of(&mut p, &mut grounds, &laid, Some(at), canvas);
-            assert_eq!(ground, Some(walked(at)));
+            assert_eq!(ground, Some(Ground::of(walked(at))));
         }
         // 200 spans deep, translucent and opaque, each over a fragment.
         let mut page = String::from("<p style=margin:0>");
