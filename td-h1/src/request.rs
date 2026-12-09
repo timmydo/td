@@ -1,0 +1,408 @@
+//! Request heads (RFC 9112, "Request Line" and "Field Syntax").
+
+use crate::{is_forbidden_control, is_token, TooSmall};
+
+/// How the request's body is framed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Body {
+    /// No body: no `content-length`, but `content-length: 0` for POST,
+    /// PUT and PATCH.
+    None,
+    /// A body of exactly this many octets, sent as `content-length`.
+    Length(u64),
+}
+
+/// One request head. `fields` must not carry `host`, `content-length`,
+/// `transfer-encoding` or `connection`: the head writes the ones it needs.
+#[derive(Clone, Copy, Debug)]
+pub struct Head<'a> {
+    pub method: &'a [u8],
+    /// The request target: origin form (`/path?query`), absolute form for a
+    /// proxy, authority form (`host:port`) for CONNECT, or `*` for OPTIONS.
+    pub target: &'a [u8],
+    /// The `host` field's value: the URI's authority without userinfo.
+    pub host: &'a [u8],
+    pub fields: &'a [(&'a [u8], &'a [u8])],
+    pub body: Body,
+    /// Ask the server to close the connection after this response.
+    pub close: bool,
+}
+
+/// Why a head was not written.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// A part of the head that would change its meaning on the wire.
+    Field(&'static str),
+    TooSmall,
+}
+
+impl From<TooSmall> for Error {
+    fn from(_: TooSmall) -> Error {
+        Error::TooSmall
+    }
+}
+
+/// Fields the head writes itself, or that would reframe the message.
+const OWNED: &[&[u8]] = &[
+    b"host",
+    b"content-length",
+    b"transfer-encoding",
+    b"connection",
+];
+
+/// A visible ASCII octet but `#`: what a target is made of, a fragment
+/// never being sent.
+fn visible(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes
+            .iter()
+            .all(|&b| (0x21..=0x7e).contains(&b) && b != b'#')
+}
+
+/// `uri-host [ ":" port ]` (RFC 9110, "Host and :authority"): a name or
+/// address of unreserved, sub-delims and percent octets, or an IP literal
+/// in brackets, and an optional port of digits.
+fn host_ok(host: &[u8]) -> bool {
+    let (name, port) = match host.strip_prefix(b"[") {
+        Some(rest) => {
+            let Some(close) = rest.iter().position(|&b| b == b']') else {
+                return false;
+            };
+            let (literal, after) = rest.split_at(close);
+            let literal_ok = !literal.is_empty()
+                && literal
+                    .iter()
+                    .all(|&b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'));
+            if !literal_ok {
+                return false;
+            }
+            (&b"x"[..], after.get(1..).unwrap_or_default())
+        }
+        None => match host.iter().rposition(|&b| b == b':') {
+            Some(colon) => (
+                host.get(..colon).unwrap_or_default(),
+                host.get(colon..).unwrap_or_default(),
+            ),
+            None => (host, &b""[..]),
+        },
+    };
+    let name_ok = !name.is_empty()
+        && name.iter().all(|&b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'-' | b'.'
+                        | b'_'
+                        | b'~'
+                        | b'%'
+                        | b'!'
+                        | b'$'
+                        | b'&'
+                        | b'\''
+                        | b'('
+                        | b')'
+                        | b'*'
+                        | b'+'
+                        | b','
+                        | b';'
+                        | b'='
+                )
+        });
+    let port_ok = match port.strip_prefix(b":") {
+        Some(digits) => digits.iter().all(u8::is_ascii_digit),
+        None => port.is_empty(),
+    };
+    name_ok && port_ok
+}
+
+/// A request target in one of RFC 9112's forms ("Request Target"): origin
+/// form for most requests, absolute form for a proxy, authority form for
+/// CONNECT and asterisk form for OPTIONS.
+fn target_ok(method: &[u8], target: &[u8]) -> bool {
+    if method == b"CONNECT" {
+        // Authority form names the port, always, after an IP literal's
+        // closing bracket or a name.
+        let after_host = match target.iter().position(|&b| b == b']') {
+            Some(close) => target.get(close + 1..).unwrap_or_default(),
+            None => target,
+        };
+        let port = after_host.iter().rposition(|&b| b == b':');
+        return host_ok(target)
+            && port.is_some_and(|at| after_host.get(at + 1..).is_some_and(|d| !d.is_empty()));
+    }
+    let absolute = |scheme: &[u8]| {
+        target.len() > scheme.len()
+            && target
+                .get(..scheme.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+    };
+    visible(target)
+        && (target.starts_with(b"/")
+            || (method == b"OPTIONS" && target == b"*")
+            || absolute(b"http://")
+            || absolute(b"https://"))
+}
+
+/// A field value: no control octet but HTAB (RFC 9110, "Field Values"), so
+/// nothing ends or splits the line.
+fn value_ok(value: &[u8]) -> bool {
+    !value.iter().any(|&b| is_forbidden_control(b))
+}
+
+/// Methods whose request means something by its content (RFC 9110,
+/// "Content-Length"): without a body they send `content-length: 0`.
+const CONTENT_METHODS: &[&[u8]] = &[b"POST", b"PUT", b"PATCH"];
+
+/// The most octets `write` takes for `head`.
+#[must_use]
+pub fn bound(head: &Head<'_>) -> usize {
+    // Request line, host line, content-length line (20 digits), the
+    // connection line and the blank line, with their separators.
+    let fixed: usize = 16 + 8 + 40 + 21 + 2;
+    head.fields.iter().fold(
+        fixed
+            .saturating_add(head.method.len())
+            .saturating_add(head.target.len())
+            .saturating_add(head.host.len()),
+        |sum, (name, value)| {
+            sum.saturating_add(name.len())
+                .saturating_add(value.len())
+                .saturating_add(4)
+        },
+    )
+}
+
+/// Write `head` into `out`, returning the octets written. Every part is
+/// checked before anything is written.
+pub fn write(head: &Head<'_>, out: &mut [u8]) -> Result<usize, Error> {
+    if !is_token(head.method) {
+        return Err(Error::Field("method is not a token"));
+    }
+    if !target_ok(head.method, head.target) {
+        return Err(Error::Field("target is not in a request-target form"));
+    }
+    if !host_ok(head.host) {
+        return Err(Error::Field("host is not a host with an optional port"));
+    }
+    for (name, value) in head.fields {
+        if !is_token(name) {
+            return Err(Error::Field("field name is not a token"));
+        }
+        if OWNED.iter().any(|owned| owned.eq_ignore_ascii_case(name)) {
+            return Err(Error::Field("field the head writes itself"));
+        }
+        if !value_ok(value) {
+            return Err(Error::Field("control octet in a field value"));
+        }
+    }
+    let length = match head.body {
+        Body::Length(length) => Some(length),
+        Body::None if CONTENT_METHODS.contains(&head.method) => Some(0),
+        Body::None => None,
+    };
+    if out.len() < bound(head) {
+        return Err(Error::TooSmall);
+    }
+    let mut cursor = Cursor { out, at: 0 };
+    cursor.put(&[
+        head.method,
+        b" ",
+        head.target,
+        b" HTTP/1.1\r\nhost: ",
+        head.host,
+        b"\r\n",
+    ])?;
+    for (name, value) in head.fields {
+        cursor.put(&[name, b": ", value, b"\r\n"])?;
+    }
+    if let Some(length) = length {
+        let mut digits = [0u8; 20];
+        let text = decimal(length, &mut digits);
+        cursor.put(&[b"content-length: ", text, b"\r\n"])?;
+    }
+    if head.close {
+        cursor.put(&[b"connection: close\r\n"])?;
+    }
+    cursor.put(&[b"\r\n"])?;
+    Ok(cursor.at)
+}
+
+struct Cursor<'o> {
+    out: &'o mut [u8],
+    at: usize,
+}
+
+impl Cursor<'_> {
+    fn put(&mut self, parts: &[&[u8]]) -> Result<(), TooSmall> {
+        for part in parts {
+            let end = self.at.checked_add(part.len()).ok_or(TooSmall)?;
+            self.out
+                .get_mut(self.at..end)
+                .ok_or(TooSmall)?
+                .copy_from_slice(part);
+            self.at = end;
+        }
+        Ok(())
+    }
+}
+
+fn decimal(mut value: u64, digits: &mut [u8; 20]) -> &[u8] {
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        if let Some(slot) = digits.get_mut(start) {
+            *slot = b'0' + (value % 10) as u8;
+        }
+        value /= 10;
+        if value == 0 || start == 0 {
+            break;
+        }
+    }
+    digits.get(start..).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use super::*;
+
+    fn head<'a>(fields: &'a [(&'a [u8], &'a [u8])], body: Body) -> Head<'a> {
+        Head {
+            method: b"GET",
+            target: b"/index.html?q=1",
+            host: b"example.org:8443",
+            fields,
+            body,
+            close: false,
+        }
+    }
+
+    fn written(head: &Head<'_>) -> Result<String, Error> {
+        let mut out = vec![0u8; bound(head)];
+        let n = write(head, &mut out)?;
+        Ok(String::from_utf8(out[..n].to_vec()).unwrap())
+    }
+
+    #[test]
+    fn a_head_is_written_as_rfc_9112_frames_it() {
+        let fields: &[(&[u8], &[u8])] = &[(b"accept", b"*/*"), (b"user-agent", b"td-fetchd/1")];
+        assert_eq!(
+            written(&head(fields, Body::None)).unwrap(),
+            "GET /index.html?q=1 HTTP/1.1\r\nhost: example.org:8443\r\naccept: */*\r\nuser-agent: td-fetchd/1\r\n\r\n"
+        );
+        let post = Head {
+            method: b"POST",
+            close: true,
+            ..head(&[], Body::Length(18_446_744_073_709_551_615))
+        };
+        assert_eq!(
+            written(&post).unwrap(),
+            "POST /index.html?q=1 HTTP/1.1\r\nhost: example.org:8443\r\ncontent-length: 18446744073709551615\r\nconnection: close\r\n\r\n"
+        );
+        let zero = written(&head(&[], Body::Length(0))).unwrap();
+        assert!(zero.contains("content-length: 0\r\n"));
+        // A method that means something by its content says it has none.
+        for (method, length) in [
+            (&b"POST"[..], true),
+            (b"PUT", true),
+            (b"PATCH", true),
+            (b"GET", false),
+            (b"DELETE", false),
+        ] {
+            let empty = Head {
+                method,
+                ..head(&[], Body::None)
+            };
+            assert_eq!(
+                written(&empty).unwrap().contains("content-length: 0\r\n"),
+                length,
+                "{method:?}"
+            );
+        }
+        // Every request-target form, each with its method; a tab in a
+        // value is kept.
+        for (method, target, host) in [
+            (
+                &b"CONNECT"[..],
+                &b"example.org:443"[..],
+                &b"example.org:443"[..],
+            ),
+            (b"CONNECT", b"[2001:db8::1]:443", b"[2001:db8::1]:443"),
+            (b"OPTIONS", b"*", b"example.org"),
+            (b"GET", b"http://example.org/x", b"example.org"),
+            (b"GET", b"HTTPS://example.org/", b"example.org"),
+            (b"GET", b"/", b"192.0.2.1:8080"),
+        ] {
+            let ok = Head {
+                method,
+                target,
+                host,
+                ..head(&[(b"x", b"a\tb")], Body::None)
+            };
+            assert!(written(&ok).is_ok(), "{method:?} {target:?} {host:?}");
+        }
+    }
+
+    #[test]
+    fn a_head_that_would_change_meaning_is_refused() {
+        let bad: &[&[(&[u8], &[u8])]] = &[
+            &[(b"x", b"a\r\nevil: 1")],
+            &[(b"x", b"a\nb")],
+            &[(b"x", b"a\0b")],
+            &[(b"x", b"a\x0bb")],
+            &[(b"x", b"a\x7fb")],
+            &[(b"bad name", b"x")],
+            &[(b"", b"x")],
+            &[(b"Host", b"other")],
+            &[(b"content-length", b"5")],
+            &[(b"Transfer-Encoding", b"chunked")],
+            &[(b"connection", b"upgrade")],
+        ];
+        for fields in bad {
+            assert!(matches!(
+                written(&head(fields, Body::None)),
+                Err(Error::Field(_))
+            ));
+        }
+        let parts: &[(&[u8], &[u8], &[u8])] = &[
+            (b"GE T", b"/", b"h"),
+            (b"GET", b"/a b", b"h"),
+            (b"GET", b"", b"h"),
+            (b"GET", b"/\r\n", b"h"),
+            (b"GET", b"/", b"user@h"),
+            (b"GET", b"/", b"h h"),
+            (b"GET", b"/", b"h/x"),
+            (b"GET", b"/", b"h:8x"),
+            (b"GET", b"/", b"[::1"),
+            (b"GET", b"/", b"[::g]"),
+            (b"GET", b"/", b"[::1]x"),
+            (b"GET", b"/", b"h?"),
+            (b"GET", b"/", b""),
+            (b"GET", b"x", b"h"),
+            (b"GET", b"*", b"h"),
+            (b"GET", b"/a#frag", b"h"),
+            (b"GET", b"ftp://h/", b"h"),
+            (b"GET", b"http://", b"h"),
+            (b"CONNECT", b"/", b"h"),
+            (b"CONNECT", b"h:443/x", b"h"),
+            (b"CONNECT", b"h", b"h"),
+            (b"CONNECT", b"h:", b"h"),
+            (b"CONNECT", b"[::1]", b"h"),
+        ];
+        for &(method, target, host) in parts {
+            let head = Head {
+                method,
+                target,
+                host,
+                ..head(&[], Body::None)
+            };
+            assert!(matches!(written(&head), Err(Error::Field(_))));
+        }
+        let mut out = [0u8; 10];
+        assert_eq!(
+            write(&head(&[], Body::None), &mut out),
+            Err(Error::TooSmall)
+        );
+        assert_eq!(out, [0; 10]);
+    }
+}
