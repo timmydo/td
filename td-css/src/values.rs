@@ -5,6 +5,7 @@ use crate::{calc, variables, Error};
 use td_alloc::{Budget, BudgetMap, BudgetShared, BudgetString, BudgetVec};
 mod color;
 mod content;
+mod decoration;
 mod grid;
 mod layout;
 use color::parse_color;
@@ -104,6 +105,10 @@ pub enum Property {
     JustifyItems,
     JustifySelf,
     Content,
+    BorderTopLeftRadius,
+    BorderTopRightRadius,
+    BorderBottomRightRadius,
+    BorderBottomLeftRadius,
 }
 
 impl Property {
@@ -192,6 +197,10 @@ impl Property {
         Self::JustifyItems,
         Self::JustifySelf,
         Self::Content,
+        Self::BorderTopLeftRadius,
+        Self::BorderTopRightRadius,
+        Self::BorderBottomRightRadius,
+        Self::BorderBottomLeftRadius,
     ];
 
     pub fn name(self) -> &'static str {
@@ -280,6 +289,10 @@ impl Property {
             Self::JustifyItems => "justify-items",
             Self::JustifySelf => "justify-self",
             Self::Content => "content",
+            Self::BorderTopLeftRadius => "border-top-left-radius",
+            Self::BorderTopRightRadius => "border-top-right-radius",
+            Self::BorderBottomRightRadius => "border-bottom-right-radius",
+            Self::BorderBottomLeftRadius => "border-bottom-left-radius",
         }
     }
 
@@ -368,6 +381,16 @@ impl Property {
                 | Self::BorderLeftWidth
         )
     }
+    /// A corner's radii, `border-*-radius`.
+    pub(crate) fn corner(self) -> bool {
+        matches!(
+            self,
+            Self::BorderTopLeftRadius
+                | Self::BorderTopRightRadius
+                | Self::BorderBottomRightRadius
+                | Self::BorderBottomLeftRadius
+        )
+    }
 
     /// Context-free seed; complete computation also applies dependent properties.
     pub fn initial(self, memory: &Budget) -> Result<ComputedValue, Error> {
@@ -453,6 +476,7 @@ impl Property {
             }
             p if p.border_color() => ComputedValue::Color(Color::BLACK),
             property if property.border() => ComputedValue::Length(Length::Px(3.0)),
+            p if p.corner() => ComputedValue::Corner(Corner::SQUARE),
             _ => ComputedValue::Length(Length::Px(0.0)),
         })
     }
@@ -544,6 +568,49 @@ impl Length {
     }
 }
 
+/// One axis of a corner's radius: px and a percentage of the border
+/// box's side along that axis, as a calc() leaves one. Held in f32, ample
+/// for a radius, so a corner is no larger than the other values.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Radius {
+    pub px: f32,
+    pub percent: f32,
+}
+
+impl Radius {
+    /// Px against the border box's `side` along the axis, never negative.
+    pub fn resolve(self, side: f64) -> f64 {
+        let px = f64::from(self.px) + f64::from(self.percent) / 100.0 * side;
+        if px.is_finite() {
+            px.clamp(0.0, MAX_ABSOLUTE_VALUE)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// A corner's radii, `border-*-radius` (Backgrounds 3 §5.1): the
+/// horizontal one along the top or bottom side, the vertical along the
+/// left or right.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Corner {
+    pub horizontal: Radius,
+    pub vertical: Radius,
+}
+
+impl Corner {
+    pub const SQUARE: Self = Self {
+        horizontal: Radius {
+            px: 0.0,
+            percent: 0.0,
+        },
+        vertical: Radius {
+            px: 0.0,
+            percent: 0.0,
+        },
+    };
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Family {
     Generic(&'static str),
@@ -580,6 +647,8 @@ pub enum ComputedValue {
         horizontal: f64,
         vertical: f64,
     },
+    /// A `border-*-radius` longhand.
+    Corner(Corner),
 }
 
 /// The rare group's length: the longhands from `Property::FIRST_RARE` on.
@@ -757,6 +826,12 @@ impl ComputedValue {
                     vertical: d,
                 },
             ) => bits(*a, *c) && bits(*b, *d),
+            (Self::Corner(a), Self::Corner(b)) => {
+                let radius = |a: Radius, b: Radius| {
+                    a.px.to_bits() == b.px.to_bits() && a.percent.to_bits() == b.percent.to_bits()
+                };
+                radius(a.horizontal, b.horizontal) && radius(a.vertical, b.vertical)
+            }
             (Self::GridTracks(a), Self::GridTracks(b)) => BudgetShared::ptr_eq(a, b) || a.same(b),
             _ => self == other,
         }
@@ -783,6 +858,7 @@ impl ComputedValue {
                 horizontal: *horizontal,
                 vertical: *vertical,
             },
+            Self::Corner(v) => Self::Corner(*v),
         })
     }
     /// A plain value copied inline; one owning storage shares it.
@@ -876,7 +952,8 @@ pub(crate) enum Specified {
     /// A calc(), held apart: its coefficients are most of a value's size.
     Calculated(BudgetShared<calc::Linear>),
     RelativeWeight(bool),
-    /// `border-spacing`'s two axes, each a length or calc(), shared so
+    /// Two axes, each a length or calc(): `border-spacing`'s, or a
+    /// corner's radii; shared so
     /// every other value stays as small as it was.
     Spacing(BudgetShared<(Axis, Axis)>),
     /// A track list whose lengths need the element's font sizes; one
@@ -1643,6 +1720,9 @@ pub(crate) fn compute_value(
                 !property.signed_length(),
             ))
         }
+        Specified::Spacing(axes) if property.corner() => {
+            corner(axes, font_size, root_font_size, viewport)
+        }
         Specified::Spacing(axes) => spacing(axes, font_size, root_font_size, viewport),
         Specified::Tracks(list) => tracks(list, font_size, root_font_size, viewport, memory)?,
         Specified::Length(value, unit) => {
@@ -1697,6 +1777,38 @@ fn spacing(axes: &(Axis, Axis), em: f64, root_font_size: f64, viewport: Viewport
         horizontal: axis(&axes.0),
         vertical: axis(&axes.1),
     }
+}
+/// A corner's radii computed, out of line as `spacing`: px at the
+/// element's font sizes and the viewport, a percentage kept for the
+/// border box's side, never negative.
+#[inline(never)]
+fn corner(axes: &(Axis, Axis), em: f64, root_font_size: f64, viewport: Viewport) -> ComputedValue {
+    let clamp = |n: f64| n.clamp(0.0, MAX_ABSOLUTE_VALUE) as f32;
+    let axis = |axis: &Axis| match axis {
+        Axis::Length(value, Unit::Percent) => Radius {
+            px: 0.0,
+            percent: clamp(*value),
+        },
+        Axis::Length(value, unit) => Radius {
+            px: clamp(value * unit_px(*unit, em, root_font_size, viewport)),
+            percent: 0.0,
+        },
+        Axis::Calculated(value) => match value.compute(em, root_font_size, viewport, None, true) {
+            Length::Px(px) => Radius {
+                px: clamp(px),
+                percent: 0.0,
+            },
+            Length::Calc { px, percent, .. } => Radius {
+                px: px.clamp(-MAX_ABSOLUTE_VALUE, MAX_ABSOLUTE_VALUE) as f32,
+                percent: percent.clamp(-MAX_ABSOLUTE_VALUE, MAX_ABSOLUTE_VALUE) as f32,
+            },
+            _ => Radius::default(),
+        },
+    };
+    ComputedValue::Corner(Corner {
+        horizontal: axis(&axes.0),
+        vertical: axis(&axes.1),
+    })
 }
 /// Px in one `unit`; a percentage is of `em`, as font-size's is.
 fn unit_px(unit: Unit, em: f64, root_font_size: f64, viewport: Viewport) -> f64 {

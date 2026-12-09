@@ -855,6 +855,12 @@ fn hash_value(value: &ComputedValue, zero: Zero, hash: &mut impl Hasher) {
             hash_number(*horizontal, zero, hash);
             hash_number(*vertical, zero, hash);
         }
+        ComputedValue::Corner(corner) => {
+            for radius in [corner.horizontal, corner.vertical] {
+                hash_number(f64::from(radius.px), zero, hash);
+                hash_number(f64::from(radius.percent), zero, hash);
+            }
+        }
     }
 }
 
@@ -1723,9 +1729,9 @@ mod tests {
             works.push(pool.work() - work);
         }
         let group = 128 + 2 * size_of::<Rare>();
-        // 1,040 with 19 longhands: 48 bytes a rare longhand, a value staying
-        // 24, and 16 for the doubled mask of marked slots.
-        assert_eq!(group, 1_680);
+        // 48 bytes a rare longhand, a value staying 24, and 16 for the
+        // doubled mask of marked slots.
+        assert_eq!(group, 1_872);
         assert_eq!(size_of::<ComputedValue>(), 24);
         // The second shares the first's group: a style's charge alone.
         let [_, style, two, three, four]: [usize; 5] = charges.try_into().unwrap();
@@ -1741,12 +1747,12 @@ mod tests {
         );
         assert_eq!(style, 9_728);
         // The known group costs nothing; another is hashed (a visit and
-        // one a marked slot, not one each of the 32 values) and looked
+        // one a marked slot, not one each of the 36 values) and looked
         // up, then inserted (two operations) or compared once with its
         // equal (as many as hashing). The initial group marks none; the
         // second's marks `order`.
         assert_eq!(new - found, 1 + 2 + 4);
-        assert_eq!(crate::values::RARE, 32);
+        assert_eq!(crate::values::RARE, 36);
         assert_eq!(shared - found, 2 + 2 + 2);
         assert_eq!(pool.rare.len, 3);
     }

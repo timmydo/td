@@ -223,6 +223,7 @@ pub(super) fn targets(name: &str) -> Option<&'static [Property]> {
         "place-content" => Some(&[AlignContent, JustifyContent]),
         "place-items" => Some(&[AlignItems, JustifyItems]),
         "place-self" => Some(&[AlignSelf, JustifySelf]),
+        "border-radius" => Some(super::decoration::CORNERS),
         _ => None,
     }
 }
@@ -285,6 +286,10 @@ pub(super) fn extra(p: Property) -> bool {
             | JustifyItems
             | JustifySelf
             | Content
+            | BorderTopLeftRadius
+            | BorderTopRightRadius
+            | BorderBottomRightRadius
+            | BorderBottomLeftRadius
     )
 }
 pub(super) fn parse(
@@ -297,6 +302,10 @@ pub(super) fn parse(
             keyword(v, STYLES)
         }
         FontVariant => keyword(v, &["normal", "small-caps"]),
+        BorderTopLeftRadius
+        | BorderTopRightRadius
+        | BorderBottomRightRadius
+        | BorderBottomLeftRadius => super::decoration::corner(p, v, memory)?,
         TextTransform => keyword(v, &["none", "capitalize", "uppercase", "lowercase"]),
         Visibility => keyword(v, &["visible", "hidden", "collapse"]),
         OverflowX | OverflowY => keyword(v, OVERFLOW),
@@ -415,6 +424,7 @@ pub(super) fn shorthand(
         "grid" => super::grid::grid(v, memory)?,
         "grid-row" | "grid-column" | "grid-area" => super::grid::lines(targets, v, memory)?,
         "place-content" | "place-items" | "place-self" => place(targets, v, memory)?,
+        "border-radius" => super::decoration::radius(v, memory)?,
         _ => border(v, targets, memory)?,
     };
     if let Some(parsed) = parsed {

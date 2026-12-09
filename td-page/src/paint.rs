@@ -27,6 +27,8 @@ use td_ui::raster::{
 };
 use td_ui::theme::KEYS;
 
+mod rounded;
+
 /// The most fills and glyphs one paint draws, and boxes, lines and
 /// markers meeting the damage it visits; the rest is skipped and the
 /// status row says so. A visit counts so that boxes, lines or markers
@@ -872,6 +874,128 @@ const SIDES: &[(Property, Property)] = &[
     (Property::BorderLeftStyle, Property::BorderLeftColor),
 ];
 
+/// A box's corner radii in device pixels, fitted to its border box of
+/// `width` by `height` CSS px; none when every corner is square.
+fn radii_of(
+    style: &ComputedStyle,
+    frame: &Frame,
+    width: f64,
+    height: f64,
+) -> Option<rounded::Radii> {
+    // Top left, top right, bottom right, bottom left: read by position.
+    const CORNERS: [Property; 4] = [
+        Property::BorderTopLeftRadius,
+        Property::BorderTopRightRadius,
+        Property::BorderBottomRightRadius,
+        Property::BorderBottomLeftRadius,
+    ];
+    let scale = frame.scale.max(1) as f64;
+    let mut radii = [(0.0, 0.0); 4];
+    let mut round = false;
+    for (slot, property) in radii.iter_mut().zip(CORNERS) {
+        if let Some(ComputedValue::Corner(c)) = style.get(property) {
+            *slot = (
+                c.horizontal.resolve(width) * scale,
+                c.vertical.resolve(height) * scale,
+            );
+            round |= slot.0 > 0.0 && slot.1 > 0.0;
+        }
+    }
+    round.then_some(radii)
+}
+
+/// The shape of a box with rounded corners, to paint: its background
+/// within its rounded border edge and its border's sides between that
+/// and its rounded padding edge, over its ground. None for no box shown,
+/// or once a walk to its ground cuts the paint.
+#[allow(clippy::too_many_arguments)]
+fn rounded_box(
+    p: &mut Painter,
+    grounds: &mut Chain<Ground>,
+    laid: &Laid,
+    frame: &Frame,
+    at: u32,
+    g: &BoxGeometry,
+    style: &ComputedStyle,
+    radii: rounded::Radii,
+    canvas: u32,
+) -> Option<rounded::Rounded<'static>> {
+    let (b, w) = (g.border, g.border_widths);
+    let rect = frame.rect(b.x, b.y, b.width, b.height)?;
+    let under = ground_of(p, grounds, laid, laid.parent(at), canvas)?;
+    let under = under.enter(opacity_at(laid, at));
+    let outer = [
+        rect.x as f64,
+        rect.y as f64,
+        rect.x.saturating_add(i64::from(rect.width)) as f64,
+        rect.y.saturating_add(i64::from(rect.height)) as f64,
+    ];
+    // A side not drawn is no width; the inner edges on whole device
+    // pixels, as a square box's sides are filled.
+    let drawn = |style_of: Property, width: f64| {
+        width > 0.0
+            && !matches!(
+                style.get(style_of),
+                None | Some(ComputedValue::Keyword("none" | "hidden"))
+            )
+    };
+    let width_of = |side: usize, width: f64| {
+        if SIDES
+            .get(side)
+            .is_some_and(|&(style_of, _)| drawn(style_of, width))
+        {
+            width
+        } else {
+            0.0
+        }
+    };
+    let (top, right, bottom, left) = (
+        width_of(0, w.top),
+        width_of(1, w.right),
+        width_of(2, w.bottom),
+        width_of(3, w.left),
+    );
+    let inner = [
+        frame.x(b.x + left) as f64,
+        frame.y(b.y + top) as f64,
+        frame.x(b.x + b.width - right) as f64,
+        frame.y(b.y + b.height - bottom) as f64,
+    ];
+    let [ol, ot, or, ob] = outer;
+    let [il, it, ir, ib] = inner;
+    let radii = rounded::fitted(radii, or - ol, ob - ot);
+    let ground = under.screen();
+    let background = colour_of(style, Property::BackgroundColor).filter(|c| c.alpha > 0);
+    let shown_background = background.and_then(|c| under.shown(c));
+    // A side is laid over an opaque background.
+    let over = match background {
+        Some(c) if c.alpha == 255 => under.on(rgb(c)),
+        _ => under,
+    };
+    let fill = shown_background.unwrap_or(ground);
+    let widths = [top, right, bottom, left];
+    let mut sides = [fill; 4];
+    for ((slot, &(_, colour)), width) in sides.iter_mut().zip(SIDES).zip(widths) {
+        if width > 0.0 {
+            let c = colour_of(style, colour).unwrap_or_else(|| style.color());
+            *slot = over.shown(c).unwrap_or(fill);
+        }
+    }
+    Some(rounded::Rounded {
+        outer,
+        radii,
+        inner,
+        inner_radii: rounded::inside(radii, [il - ol, it - ot, or - ir, ob - ib]),
+        ground,
+        background: fill,
+        filled: shown_background.is_some(),
+        sides,
+        parted: sides.iter().any(|&s| Some(&s) != sides.first()),
+        picture: None,
+        beneath: None,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_box(
     p: &mut Painter,
@@ -909,6 +1033,7 @@ fn paint_box(
             width: b.width,
             height: b.height,
             baseline: b.y,
+            border: [b.x, b.y, b.width, b.height],
         };
         let rect = frame.rect(b.x, b.y, b.width, b.height);
         if let Some((rect, inner)) = rect.and_then(|rect| Some((rect, rect.intersection(clip)?))) {
@@ -927,49 +1052,56 @@ fn paint_box(
         }
         return;
     }
-    // The ground is walked to only for a translucent colour, or on a
-    // page with translucent boxes, which an opaque colour may lie in.
-    let translucent = laid.styled().translucent;
-    let mut under: Option<Ground> = None;
-    let mut shown = |p: &mut Painter, c: td_css::values::Color| match c.alpha {
-        0 => None,
-        255 if !translucent => Some(rgb(c)),
-        _ => {
-            if under.is_none() {
-                under = ground_of(p, grounds, laid, laid.parent(at), canvas)
-                    .map(|g| g.enter(opacity_at(laid, at)));
+    let radii = radii_of(style, frame, b.width, b.height);
+    let shape =
+        radii.and_then(|radii| rounded_box(p, grounds, laid, frame, at, g, style, radii, canvas));
+    if let Some(shape) = &shape {
+        rounded::paint(p, shape, clip);
+    } else if radii.is_none() {
+        // The ground is walked to only for a translucent colour, or on a
+        // page with translucent boxes, which an opaque colour may lie in.
+        let translucent = laid.styled().translucent;
+        let mut under: Option<Ground> = None;
+        let mut shown = |p: &mut Painter, c: td_css::values::Color| match c.alpha {
+            0 => None,
+            255 if !translucent => Some(rgb(c)),
+            _ => {
+                if under.is_none() {
+                    under = ground_of(p, grounds, laid, laid.parent(at), canvas)
+                        .map(|g| g.enter(opacity_at(laid, at)));
+                }
+                under?.shown(c)
             }
-            under?.shown(c)
+        };
+        if let Some(c) = colour_of(style, Property::BackgroundColor).and_then(|c| shown(p, c)) {
+            if let Some(rect) = frame.rect(b.x, b.y, b.width, b.height) {
+                let color = p.colour(c);
+                p.fill(rect, color, clip);
+            }
         }
-    };
-    if let Some(c) = colour_of(style, Property::BackgroundColor).and_then(|c| shown(p, c)) {
-        if let Some(rect) = frame.rect(b.x, b.y, b.width, b.height) {
-            let color = p.colour(c);
-            p.fill(rect, color, clip);
-        }
-    }
-    let w = g.border_widths;
-    let sides = [
-        (b.x, b.y, b.width, w.top),
-        (b.x + b.width - w.right, b.y, w.right, b.height),
-        (b.x, b.y + b.height - w.bottom, b.width, w.bottom),
-        (b.x, b.y, w.left, b.height),
-    ];
-    for (&(style_of, colour), &(x, y, width, height)) in SIDES.iter().zip(sides.iter()) {
-        if width <= 0.0 || height <= 0.0 {
-            continue;
-        }
-        let drawn = !matches!(
-            style.get(style_of),
-            None | Some(ComputedValue::Keyword("none" | "hidden"))
-        );
-        if !drawn {
-            continue;
-        }
-        let c = colour_of(style, colour).unwrap_or_else(|| style.color());
-        if let (Some(c), Some(rect)) = (shown(p, c), frame.rect(x, y, width, height)) {
-            let color = p.colour(c);
-            p.fill(rect, color, clip);
+        let w = g.border_widths;
+        let sides = [
+            (b.x, b.y, b.width, w.top),
+            (b.x + b.width - w.right, b.y, w.right, b.height),
+            (b.x, b.y + b.height - w.bottom, b.width, w.bottom),
+            (b.x, b.y, w.left, b.height),
+        ];
+        for (&(style_of, colour), &(x, y, width, height)) in SIDES.iter().zip(sides.iter()) {
+            if width <= 0.0 || height <= 0.0 {
+                continue;
+            }
+            let drawn = !matches!(
+                style.get(style_of),
+                None | Some(ComputedValue::Keyword("none" | "hidden"))
+            );
+            if !drawn {
+                continue;
+            }
+            let c = colour_of(style, colour).unwrap_or_else(|| style.color());
+            if let (Some(c), Some(rect)) = (shown(p, c), frame.rect(x, y, width, height)) {
+                let color = p.colour(c);
+                p.fill(rect, color, clip);
+            }
         }
     }
     // A focused `button` element is framed as a focused control is, over
@@ -999,12 +1131,28 @@ fn paint_box(
             width: c.width,
             height: c.height,
             baseline: c.y + f64::from(line.baseline) / f64::from(UNIT),
+            border: [b.x, b.y, b.width, b.height],
         };
+        // A picture's rounded corners show what the box drew there.
         let Some(ground) = ground_of(p, grounds, laid, Some(at), canvas) else {
             return;
         };
-        paint_picture(p, laid, measure, frame, &place, clip, ground, marks);
+        let corners = Corners {
+            beneath: shape.as_ref(),
+            ground: ground.screen(),
+        };
+        paint_picture(
+            p, laid, measure, frame, &place, clip, ground, corners, marks,
+        );
     }
+}
+
+/// What shows in the corners a box's radii cut from its picture: the
+/// box's own paint, when it is rounded, else the ground.
+#[derive(Clone, Copy)]
+struct Corners<'a> {
+    beneath: Option<&'a rounded::Rounded<'a>>,
+    ground: u32,
 }
 
 /// Backgrounds laid over one another as one, premultiplied, and the
@@ -1388,8 +1536,22 @@ fn paint_replaced(
             width: r.width,
             height: r.height,
             baseline: line.y + line.baseline,
+            border: [r.x, r.y, r.width, r.height],
         };
-        paint_picture(p, laid, measure, frame, &place, clip, ground, marks);
+        paint_picture(
+            p,
+            laid,
+            measure,
+            frame,
+            &place,
+            clip,
+            ground,
+            Corners {
+                beneath: None,
+                ground: ground.screen(),
+            },
+            marks,
+        );
     }
 }
 
@@ -1403,6 +1565,78 @@ struct Placed {
     width: f64,
     height: f64,
     baseline: f64,
+    /// Its border box: x, y, width and height, whose corners cut it.
+    border: [f64; 4],
+}
+
+/// A picture `id` drawn at `rect` in a box with rounded corners: what
+/// the box drew beneath its corners (`corners`: its own rounded paint,
+/// else the ground) laid over them, the pixels the curve crosses mixed
+/// from that and the picture.
+/// The radii are the border box's, less the edges between it and the
+/// picture's box, as a padding or content edge's are (Backgrounds 3
+/// §5.3).
+#[allow(clippy::too_many_arguments)]
+fn cut_corners(
+    p: &mut Painter,
+    laid: &Laid,
+    frame: &Frame,
+    style: &ComputedStyle,
+    r: &Placed,
+    rect: Rect,
+    clip: Rect,
+    id: u64,
+    corners: Corners<'_>,
+) {
+    let [x, y, width, height] = r.border;
+    let Some(radii) = radii_of(style, frame, width, height) else {
+        return;
+    };
+    let (Some(border), Some((fitted, factor))) =
+        (frame.rect(x, y, width, height), laid.fitted_by(id))
+    else {
+        return;
+    };
+    let edges = |r: Rect| {
+        [
+            r.x as f64,
+            r.y as f64,
+            r.x.saturating_add(i64::from(r.width)) as f64,
+            r.y.saturating_add(i64::from(r.height)) as f64,
+        ]
+    };
+    let (outer, drawn) = (edges(border), edges(rect));
+    let [bl, bt, br, bb] = outer;
+    let [dl, dt, dr, db] = drawn;
+    let radii = rounded::fitted(radii, br - bl, bb - bt);
+    let radii = rounded::inside(
+        radii,
+        [
+            (dl - bl).max(0.0),
+            (dt - bt).max(0.0),
+            (br - dr).max(0.0),
+            (bb - db).max(0.0),
+        ],
+    );
+    let shape = rounded::Rounded {
+        outer: drawn,
+        radii,
+        inner: drawn,
+        inner_radii: radii,
+        ground: corners.ground,
+        background: corners.ground,
+        filled: false,
+        sides: [corners.ground; 4],
+        parted: false,
+        picture: Some(rounded::Picture {
+            fitted,
+            x: rect.x,
+            y: rect.y,
+            factor,
+        }),
+        beneath: corners.beneath,
+    };
+    rounded::paint(p, &shape, clip);
 }
 
 /// A replaced box: its picture fitted to it, once it has come and been
@@ -1417,6 +1651,7 @@ fn paint_picture(
     r: &Placed,
     clip: Rect,
     ground: Ground,
+    corners: Corners<'_>,
     marks: &Marks,
 ) {
     let Some(style) = laid.styled().style(r.style) else {
@@ -1453,6 +1688,7 @@ fn paint_picture(
     let fitted = laid.fitted(r.node);
     if let Some(id) = fitted {
         p.image(rect, inner, id, laid.opaque(id));
+        cut_corners(p, laid, frame, style, r, rect, inner, id, corners);
         if !selected {
             return;
         }
@@ -4587,5 +4823,283 @@ mod tests {
         let mut tints = Chain::new(Tint::CLEAR);
         let tint = inline_tint(&mut p, &mut tints, plain.styled(), index).unwrap();
         assert_eq!(tint.over(0x123456), None);
+    }
+
+    /// The colour a paint leaves at pixel (`x`, `y`): the last fill
+    /// over it.
+    fn pixel(draws: &[Draw], x: i64, y: i64) -> Option<u32> {
+        fills(draws)
+            .iter()
+            .rev()
+            .find(|(clip, _)| clip.contains(x, y))
+            .map(|&(_, c)| c)
+    }
+
+    /// Whether `c` lies between `a` and `b` in each channel.
+    fn between(c: u32, a: u32, b: u32) -> bool {
+        [16, 8, 0].iter().all(|&shift| {
+            let (c, a, b) = ((c >> shift) & 255, (a >> shift) & 255, (b >> shift) & 255);
+            c >= a.min(b) && c <= a.max(b)
+        })
+    }
+
+    /// A rounded box's background fills its rounded border edge: its
+    /// corners show the ground, the pixels its curves cross are mixed
+    /// between the two, and its inside and straight edges are its colour.
+    #[test]
+    fn a_rounded_background_is_cut_to_its_corners() {
+        const BASE: u32 = 0x204060;
+        const RED: u32 = 0xff0000;
+        let (out, painted) = draws(
+            "<body style='margin:0;background:#204060'><div style='width:40px;\
+             height:20px;background:#ff0000;border-radius:10px'></div>",
+            Marks::default(),
+        );
+        assert!(!painted.cut);
+        // The corner pixels lie outside the circle, its centre (10, 10).
+        for (x, y) in [(0, 0), (39, 0), (0, 19), (39, 19)] {
+            assert_eq!(pixel(&out, x, y), Some(BASE), "({x}, {y})");
+        }
+        for (x, y) in [(5, 5), (10, 0), (20, 10), (1, 10), (38, 10), (34, 14)] {
+            assert_eq!(pixel(&out, x, y), Some(RED), "({x}, {y})");
+        }
+        // The curve crosses (3, 2): partly covered, mixed.
+        let mixed = pixel(&out, 3, 2).unwrap();
+        assert!(mixed != RED && mixed != BASE && between(mixed, BASE, RED));
+        // The row of (3, 2) mixes each pixel the curve crosses and fills
+        // what lies within it at once.
+        let row: Vec<_> = fills(&out)
+            .into_iter()
+            .filter(|(clip, _)| clip.y == 2 && clip.height == 1)
+            .collect();
+        assert!(row.iter().any(|&(clip, c)| c == RED && clip.width >= 20));
+        // 50% of a 40 by 20 box is an ellipse: its top centre is filled,
+        // the pixels well inside its corners are not.
+        let (out, _) = draws(
+            "<body style='margin:0;background:#204060'><div style='width:40px;\
+             height:20px;background:#ff0000;border-radius:50%'></div>",
+            Marks::default(),
+        );
+        assert_eq!(pixel(&out, 20, 0), Some(RED));
+        assert_eq!(pixel(&out, 20, 10), Some(RED));
+        assert_eq!(pixel(&out, 2, 2), Some(BASE));
+        assert_eq!(pixel(&out, 37, 17), Some(BASE));
+    }
+
+    /// A rounded border fills the ring between its rounded edges, each
+    /// side in its colour, joined at a corner's diagonal; without a
+    /// background its inside is not filled.
+    #[test]
+    fn a_rounded_border_is_a_ring_of_its_sides() {
+        const BASE: u32 = 0x204060;
+        let (out, _) = draws(
+            "<body style='margin:0;background:#204060'><div style='width:32px;\
+             height:32px;border:4px solid;border-color:#00ff00 #0000ff #ff00ff #ffff00;\
+             border-radius:12px'></div>",
+            Marks::default(),
+        );
+        // Each side in its colour.
+        assert_eq!(pixel(&out, 20, 1), Some(0x00ff00));
+        assert_eq!(pixel(&out, 38, 20), Some(0x0000ff));
+        assert_eq!(pixel(&out, 20, 38), Some(0xff00ff));
+        assert_eq!(pixel(&out, 1, 20), Some(0xffff00));
+        // Inside the padding edge only the page's ground: no fill of
+        // the box's.
+        assert_eq!(pixel(&out, 20, 20), Some(BASE));
+        assert!(!fills(&out)
+            .iter()
+            .any(|&(clip, c)| c == BASE && clip.contains(20, 20) && clip.width < 400));
+        assert_eq!(pixel(&out, 0, 0), Some(BASE));
+        // The inner corner is rounded too, its radius 8: the pixel just
+        // inside the inner box's corner is border, mixed or whole.
+        let inner = pixel(&out, 5, 5).unwrap();
+        assert_ne!(inner, BASE);
+        // In a corner each side takes the ring on its side of the line
+        // from the outer corner through the inner one, its curved part
+        // too.
+        assert_eq!(pixel(&out, 7, 3), Some(0x00ff00));
+        assert_eq!(pixel(&out, 3, 7), Some(0xffff00));
+        assert_eq!(pixel(&out, 6, 4), Some(0x00ff00));
+        assert_eq!(pixel(&out, 4, 6), Some(0xffff00));
+        assert_eq!(pixel(&out, 33, 4), Some(0x00ff00));
+        assert_eq!(pixel(&out, 35, 6), Some(0x0000ff));
+        assert_eq!(pixel(&out, 35, 33), Some(0x0000ff));
+        assert_eq!(pixel(&out, 33, 35), Some(0xff00ff));
+    }
+
+    /// A rounded box's rows are each charged the spans they sample, and
+    /// one that draws nothing is not painted at all.
+    #[test]
+    fn rounded_rows_are_charged_their_spans() {
+        let shape = |filled, side| rounded::Rounded {
+            outer: [0.0, 0.0, 100.0, 200.0],
+            radii: [(50.0, 100.0); 4],
+            inner: [2.0, 2.0, 98.0, 198.0],
+            inner_radii: [(48.0, 98.0); 4],
+            ground: 0x204060,
+            background: 0xff0000,
+            filled,
+            sides: [side; 4],
+            parted: false,
+            picture: None,
+            beneath: None,
+        };
+        let worked = |shape: &rounded::Rounded| {
+            let mut sink = |_| {};
+            let mut p = painter(&mut sink);
+            rounded::paint(&mut p, shape, frame().pane);
+            p.worked
+        };
+        // 200 rows, each in a corner: 33 units a row, its 32 spans.
+        let filled = worked(&shape(true, 0x00ff00));
+        assert!(filled >= 200 * 33, "{filled}");
+        assert_eq!(worked(&shape(false, 0x204060)), 0);
+        assert!(worked(&shape(false, 0x00ff00)) >= 200 * 33);
+    }
+
+    /// A rounded box is painted a row at a time only where its corners
+    /// are: between them its rows are one fill each part, and rows past
+    /// the pane are not visited, however tall the box.
+    #[test]
+    fn a_tall_rounded_box_paints_only_the_rows_shown() {
+        let (out, painted) = draws(
+            "<body style='margin:0;background:#204060'><div style='width:40px;\
+             height:100000px;background:#ff0000;border:2px solid #00ff00;\
+             border-radius:6px'></div>",
+            Marks::default(),
+        );
+        assert!(!painted.cut);
+        // Rows 0 to 6 a few fills each, then one band of three.
+        assert!(fills(&out).len() < 120, "{}", fills(&out).len());
+        assert!(fills(&out)
+            .iter()
+            .any(|&(clip, c)| c == 0xff0000 && clip.height > 200));
+    }
+
+    /// A picture in a box with rounded corners is cut to them: what lies
+    /// outside the box covers its corners, the pixels the curve crosses
+    /// mixing the two, and its inside is left to the picture, block-level
+    /// or in a line alike.
+    /// `markup`'s draws, its one `img` given a 20 px square opaque green
+    /// picture, from the picture's draw on, and the picture's box.
+    fn picture_draws(markup: &str) -> (Vec<Draw>, Rect) {
+        use crate::inline::{Inline, Set, Shown};
+        use crate::memory::Resident;
+        use crate::page::Want;
+        use crate::pipeline::tests::{again_of, made, relaid};
+        use crate::pipeline::Rung;
+        use td_alloc::{BudgetShared, BudgetVec};
+        use td_ui::picture::Fitted;
+        let root = Budget::new(512 << 20).unwrap();
+        let made = made(markup, WANT, &root).unwrap();
+        let node = made.tree.pictures()[0];
+        let term = Budget::new(16 << 20).unwrap();
+        let bgra = [0u8, 255, 0, 255].repeat(400);
+        let charge = term.charge(bgra.len()).unwrap();
+        let capacity = bgra.capacity();
+        let fitted = Fitted {
+            width: 20,
+            height: 20,
+            bgra,
+        };
+        let picture = Resident::new(fitted, charge, capacity).unwrap();
+        let inline = Inline::new(picture, (20, 20), None);
+        let mut shown = BudgetVec::new(&term).unwrap();
+        shown
+            .try_push(Shown::new(node, BudgetShared::new(&term, inline).unwrap()))
+            .unwrap();
+        let want = Want {
+            pictures: 1,
+            ..WANT
+        };
+        let page = relaid(crate::pipeline::Again {
+            pictures: Some(Set::new(shown, &term, 32 << 20).unwrap()),
+            ..again_of(&made, Rung::Own, None, false, want, &root)
+        })
+        .unwrap();
+        let laid = page.laid.as_ref().unwrap();
+        let mut out = Vec::new();
+        paint(
+            laid,
+            &mut measure(want),
+            &frame(),
+            frame().pane,
+            &Marks::default(),
+            &mut Scratch::new_empty(),
+            &mut |d| out.push(d),
+        );
+        let image = out
+            .iter()
+            .position(|d| matches!(d.primitive, Primitive::Image { .. }))
+            .unwrap();
+        let Primitive::Image { rect, .. } = out[image].primitive else {
+            panic!("not a picture")
+        };
+        (out.split_off(image), rect)
+    }
+
+    /// A picture in a box with rounded corners and a border, or padding
+    /// on a background, shows the box's own paint in its corners: the
+    /// ring of its border, its background, and the ground only past them.
+    #[test]
+    fn a_pictures_corners_show_its_box() {
+        const BASE: u32 = 0x204060;
+        let (after, rect) = picture_draws(
+            "<body style='margin:0;background:#204060'><img src=/a.png \
+             style='display:block;width:20px;height:20px;border:3px solid #cc0000;\
+             border-radius:50%'>",
+        );
+        assert_eq!((rect.x, rect.y), (3, 3));
+        let corner = pixel(&after, 3, 3).unwrap();
+        assert!(
+            corner != BASE && between(corner, BASE, 0xcc0000),
+            "{corner:06x}"
+        );
+        assert_eq!(pixel(&after, 4, 5), Some(0xcc0000));
+        assert_eq!(pixel(&after, 6, 3), Some(0xcc0000));
+        assert_eq!(pixel(&after, 13, 13), None);
+        let (after, rect) = picture_draws(
+            "<body style='margin:0;background:#204060'><img src=/a.png \
+             style='display:block;width:20px;height:20px;padding:4px;background:#0000ff;\
+             border-radius:50%'>",
+        );
+        assert_eq!((rect.x, rect.y), (4, 4));
+        let corner = pixel(&after, 4, 4).unwrap();
+        assert!(
+            corner != BASE && between(corner, BASE, 0x0000ff),
+            "{corner:06x}"
+        );
+        assert_eq!(pixel(&after, 5, 6), Some(0x0000ff));
+        assert_eq!(pixel(&after, 14, 14), None);
+    }
+
+    #[test]
+    fn a_picture_is_cut_to_its_rounded_corners() {
+        const BASE: u32 = 0x204060;
+        const GREEN: u32 = 0x00ff00;
+        for markup in [
+            "<body style='margin:0;background:#204060'><img src=/a.png \
+             style='display:block;width:20px;height:20px;border-radius:50%'>",
+            "<body style='margin:0;background:#204060'><p style=margin:0><img \
+             src=/a.png style='width:20px;height:20px;border-radius:10px'>",
+        ] {
+            let (after, rect) = picture_draws(markup);
+            let after = &after[..];
+            let at = |x: i64, y: i64| pixel(after, rect.x + x, rect.y + y);
+            // The corners show the page's ground over the picture.
+            for (x, y) in [(0, 0), (19, 0), (0, 19), (19, 19)] {
+                assert_eq!(at(x, y), Some(BASE), "{markup} ({x}, {y})");
+            }
+            // Inside, nothing is laid over the picture.
+            for (x, y) in [(10, 10), (10, 1), (1, 10), (5, 5)] {
+                assert_eq!(at(x, y), None, "{markup} ({x}, {y})");
+            }
+            // Where the curve crosses a pixel, the two are mixed.
+            let mixed = at(3, 2).unwrap();
+            assert!(
+                mixed != BASE && mixed != GREEN && between(mixed, BASE, GREEN),
+                "{markup} {mixed:06x}"
+            );
+        }
     }
 }

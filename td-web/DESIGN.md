@@ -2995,7 +2995,8 @@ order, then every glyph.
    2.2 §14.2), else `PAPER`, over the whole pane.
 2. Each box in tree order: its background colour over its border box,
    then each border side as a fill of its width, every style but `none`
-   and `hidden` drawn solid. On a page with floats, inline-blocks or
+   and `hidden` drawn solid; one with rounded corners as below,
+   "Rounded corners". On a page with floats, inline-blocks or
    flex or grid containers, boxes are ordered by how many floats,
    inline-blocks and flex and grid items (`StyledDocument::is_float`,
    `is_inline_block`, and a box whose nearest ancestor with geometry
@@ -3096,6 +3097,41 @@ puts it. The page reads opacity only when some box has it
 (`Styled::translucent`); on such a page every box's colour is composed
 through its ground, not only a translucent one's.
 
+**Rounded corners.** A box whose corners have radii (td-css's
+`border-*-radius`, each resolved against its border box's side and
+scaled down together where two would overlap, Backgrounds 3 §5.5) has
+its background filled within its rounded border edge and its border
+between that and its rounded padding edge, whose radii are the outer
+ones less the border's widths. td-ui draws no curve, so td-page covers
+the pixels (`paint/rounded.rs`): a device row at a time, each pixel
+an edge crosses filled with what shows over it mixed by the share each
+covers, sampled at 16 heights a row and exactly across, over the
+ground outside the box; a run of pixels wholly in one part is one
+fill, and the rows between the corners, outer and inner, are one fill
+each part. Where the sides' colours differ, a corner's pixels take
+the side on their side of the line from the outer corner to the inner
+one. A box with no background fills nothing within its padding edge.
+A picture in a box with rounded corners (an `img`, inline or
+block-level) is drawn whole, then what the box drew beneath its
+corners is laid over them: a block-level one's own rounded border and
+background where they reach, the ground past them, and an inline
+one's ground, as an inline picture's box draws no border or
+background; each pixel a curve crosses is mixed from that and the
+picture's own pixel over it, so a round avatar shows round within its
+ring. The picture's radii are the border box's less the edges between
+it and the picture's box. Each row visited costs its spans in
+`MAX_PAINT_WORK` (below, "Paint work"), and each pixel an edge crosses
+a unit (two beneath a picture; at most 512 a row an edge, the rest of
+a longer crossing filled as its first pixel past them: a circle's top
+row crosses about the square root of twice its radius, a flat
+ellipse's far more, so a wide pill can reach it), and only the rows
+within the clip and the damage are visited, so a box's height costs
+nothing past the pane. A rounded box with no background, picture or
+border that shows is not painted. A box's corners so cost about their
+curves' length in fills, and a few fills a row more; the rows between
+them a few fills in all. An inline box's background and a box's
+`overflow` clip are not rounded.
+
 Every draw is clipped to the pane
 and the damage; a box whose `overflow` is `hidden` or `clip` clips its
 descendants to its padding box, and `auto` and `scroll` draw as
@@ -3151,6 +3187,20 @@ once rather than once an item, and a box
 walks to its ground only for a translucent colour or on a page with
 opacity. The path holds a ground for each of td-layout's `MAX_DEPTH`
 levels, about 18.1 KiB of the window thread's stack while it paints.
+
+**Paint work.** A unit of `MAX_PAINT_WORK` stands for about 20 ns of
+the window thread's arithmetic, and decoration is charged by what it
+computes, before it computes it: a span of a rounded edge across a
+row (its corners' square roots and divisions) a unit, and a crossed
+pixel's shares of its row's spans a unit. A rounded box's row
+samples its outer and inner edges at 16 heights, 33 units with the
+row's own, 65 for a picture's box and the box beneath it. A shape
+that draws nothing is skipped before any of it. The work bound so
+holds decoration to about 20 ms of arithmetic, besides the fills it
+draws, which `MAX_PAINT` and the pixel bound hold: 360 boxes 100,000
+px tall, rounded to pills, a border and a background each, laid on
+one another at 1920x1200, are cut at the bound in 27 ms, within the
+worst paint below.
 
 Eight panes is room for what a page shows: a pane of text charges
 about two (ems overlap at their advances), the canvas and each nested
@@ -3628,8 +3678,8 @@ td-layout's automatic one (increment 6); of generated content
 hidden rather than showing inline); and a pseudo-element's inline
 margins, borders and padding, as any inline box's; presentational
 attributes; web fonts
-(`@font-face` is skipped); background images, border radii, shadows
-and transforms (td-css computes none); SVG and MathML,
+(`@font-face` is skipped); background images, shadows and
+transforms (td-css computes none); SVG and MathML,
 outside td-dom's projection; frames, `object`, `embed`, `video` and
 `audio`; and `:visited`, which td-css never matches.
 

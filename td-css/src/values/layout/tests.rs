@@ -28,6 +28,12 @@ pub(super) fn child(input: &str) -> ComputedStyle {
 }
 #[test]
 fn each_added_longhand_has_a_typed_value() {
+    let radii = |h, hp, v, vp| {
+        ComputedValue::Corner(Corner {
+            horizontal: Radius { px: h, percent: hp },
+            vertical: Radius { px: v, percent: vp },
+        })
+    };
     let cases = [
         (LineHeight, "1.5", ComputedValue::Number(1.5)),
         (
@@ -166,9 +172,21 @@ fn each_added_longhand_has_a_typed_value() {
         ),
         (JustifySelf, "left", ComputedValue::Keyword("left")),
         (Content, "none", ComputedValue::Keyword("none")),
+        (BorderTopLeftRadius, "4px", radii(4.0, 0.0, 4.0, 0.0)),
+        (BorderTopRightRadius, "4px 50%", radii(4.0, 0.0, 0.0, 50.0)),
+        (
+            BorderBottomRightRadius,
+            "1em 2px",
+            radii(16.0, 0.0, 2.0, 0.0),
+        ),
+        (
+            BorderBottomLeftRadius,
+            "calc(10% + 1px) 0",
+            radii(1.0, 10.0, 0.0, 0.0),
+        ),
     ];
     assert_eq!(cases.len() + 25, Property::ALL.len());
-    assert_eq!(Property::ALL.len(), 84);
+    assert_eq!(Property::ALL.len(), 88);
     for (p, value, want) in cases {
         assert_eq!(
             child(&format!("{}:{value}", p.name())).get(p),
