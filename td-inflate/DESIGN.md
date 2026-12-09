@@ -13,7 +13,9 @@ checksums, refuse trailing data and stop before exceeding the supplied
 output limit. Gzip checks each member's CRC, size and optional header CRC.
 Zlib checks its method, window declaration, header check and Adler-32;
 preset dictionaries are unsupported. Raw decoding reports its consumed
-prefix or requires an exact size and complete input.
+prefix or requires an exact size and complete input. `adler32`, the
+checksum zlib framing ends with, is public for a caller that frames
+raw streams itself, as td-woff does a WOFF table's (td-woff/DESIGN.md).
 
 `decompress_raw_prefix_checked` uses allocation-free `RawError` values.
 `decompress_raw_prefix_preallocated_checked` first reserves the caller's

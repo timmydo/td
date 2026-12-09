@@ -11,6 +11,7 @@
 pub use td_alloc as allocation;
 #[path = "../../engine/src/crc32.rs"]
 mod crc32;
+pub use crc32::adler32;
 mod gzip;
 pub use gzip::*;
 
