@@ -15,7 +15,7 @@ use td_alloc::{Budget, BudgetVec};
 use td_css::values::Length;
 use td_css::{ComputedStyle, ComputedValue, Property};
 use td_html::document::{Namespace, NodeId};
-use td_math::f64::{ceil, floor};
+use td_math::f64::{ceil, floor, round};
 
 #[cfg(test)]
 mod ends;
@@ -2245,6 +2245,39 @@ fn replaced(
 fn bound(v: f64) -> f64 {
     v.clamp(0.0, MAX_VIEWPORT)
 }
+/// The dimensions of a painted image in 1/64 CSS px. For a ratio alone,
+/// normalize the larger side to 2²⁴ and retain at least one unit for
+/// either positive side. An invalid ratio is represented by (0, 0).
+pub fn painted_dimensions((width, height): (f64, f64), ratio_only: bool) -> (u32, u32) {
+    if !ratio_only {
+        let units = |v| round(v * 64.0) as u32;
+        return (units(width), units(height));
+    }
+    let most = width.max(height);
+    if width > 0.0 && height > 0.0 && most.is_finite() {
+        const RATIO_SIDE: f64 = (1u32 << 24) as f64;
+        let side = |v| (round(v / most * RATIO_SIDE) as u32).max(1);
+        (side(width), side(height))
+    } else {
+        (0, 0)
+    }
+}
+
+/// Complete a painted image's box when exactly one side is zero. Use
+/// the same retained ratio and viewport bound as replaced layout.
+pub fn painted_box_by_ratio(
+    natural: (f64, f64),
+    ratio_only: bool,
+    object: (f64, f64),
+) -> Option<(f64, f64)> {
+    let ratio = ratio_of(painted_dimensions(natural, ratio_only))?;
+    match object {
+        (w, 0.0) if w > 0.0 => Some((w, by_ratio(w, ratio, true))),
+        (0.0, h) if h > 0.0 => Some((by_ratio(h, ratio, false), h)),
+        _ => None,
+    }
+}
+
 /// An `IntrinsicSize` ratio as a layout reads it, width over height;
 /// none unless both are positive.
 pub fn ratio_of((width, height): (u32, u32)) -> Option<f64> {

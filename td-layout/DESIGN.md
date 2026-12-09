@@ -529,6 +529,12 @@ picture would. Zero is a size: an image given 0 by 0 takes no space
 beyond its margins, borders and padding. An answer of None, or no
 lookup, gives no intrinsic width, height or ratio.
 
+For a painted image, `painted_dimensions` rounds CSS dimensions to
+sixty-fourths. For a ratio alone it scales the larger side to 2²⁴ and
+keeps at least one unit on each positive side. `painted_box_by_ratio`
+uses that retained pair to complete a box with one zero side, applying
+the same viewport limit as replaced layout.
+
 The ratio is the natural one, else the attributes' when both are
 positive (HTML maps them to `aspect-ratio: auto w / h`), and is used
 only when finite and positive. The used size follows CSS 2.2 §10.3.2

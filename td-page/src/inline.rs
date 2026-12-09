@@ -8,7 +8,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::memory::Resident;
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetVec};
 use td_html::document::NodeId;
-use td_layout::block::IntrinsicSize;
+pub use td_layout::block::painted_box_by_ratio as by_ratio;
+use td_layout::block::{painted_dimensions, IntrinsicSize};
 use td_ui::picture::Fitted;
 
 /// The most `img` elements a page lays a picture for.
@@ -116,50 +117,6 @@ pub enum Blank {
     /// Empty at any box: an image of a zero natural side, which draws
     /// nothing whatever box it is laid in; never painted again.
     Empty,
-}
-
-/// The larger side of a ratio as an `Inline` keeps it.
-const RATIO_SIDE: f64 = (1u32 << 24) as f64;
-
-/// What a painted drawing's `Inline` keeps of its natural size in CSS
-/// px: each side in 1/64 CSS px, rounded and saturated (not a number is
-/// 0); or, `ratio_only`, its ratio, the larger side `RATIO_SIDE`, each at
-/// least 1 so a thin one keeps a ratio, none (0, 0) unless both are
-/// positive and finite.
-fn kept(natural: (f64, f64), ratio_only: bool) -> (u32, u32) {
-    let (width, height) = natural;
-    if !ratio_only {
-        // `as` saturates, and takes NaN to 0.
-        let sixty_fourths = |n: f64| (n * 64.0).round() as u32;
-        return (sixty_fourths(width), sixty_fourths(height));
-    }
-    let most = width.max(height);
-    if width > 0.0 && height > 0.0 && most.is_finite() {
-        let side = |n: f64| ((n / most * RATIO_SIDE).round() as u32).max(1);
-        (side(width), side(height))
-    } else {
-        (0, 0)
-    }
-}
-
-/// The box a drawing of natural size `natural`, its ratio alone when
-/// `ratio_only`, laid inline in `object` with one side zero and the
-/// other positive, is laid in once it comes, as `Inline` keeps its ratio
-/// and a layout lays a box sized on one side by it (td-layout's
-/// `by_ratio`): the box, its zero side given by that ratio. None for a
-/// box with no zero side, or none positive, or a drawing with no ratio.
-/// A zero side the page set, `height: 0`, is taken for one it left auto.
-pub fn by_ratio(natural: (f64, f64), ratio_only: bool, object: (f64, f64)) -> Option<(f64, f64)> {
-    let ratio = td_layout::block::ratio_of(kept(natural, ratio_only))?;
-    match object {
-        (width, height) if width > 0.0 && height == 0.0 => {
-            Some((width, td_layout::block::by_ratio(width, ratio, true)))
-        }
-        (width, height) if width == 0.0 && height > 0.0 => {
-            Some((td_layout::block::by_ratio(height, ratio, false), height))
-        }
-        _ => None,
-    }
 }
 
 impl Inline {
@@ -272,7 +229,7 @@ impl Inline {
         witness: Option<Witness>,
     ) -> Self {
         Self {
-            natural: kept(natural, false),
+            natural: painted_dimensions(natural, false),
             kind: Natural::Painted,
             ..Self::new(picture, (0, 0), witness)
         }
@@ -282,11 +239,11 @@ impl Inline {
     /// width to its height, and no natural width or height: a layout lays
     /// it by the ratio alone, filling the width it has (td-layout's ratio
     /// alone), whatever pixels it was painted in and its density. Kept to
-    /// one part in `RATIO_SIDE`; one not positive and finite is no ratio,
+    /// one part in 2²⁴; one not positive and finite is no ratio,
     /// laid as a picture of no natural size is.
     pub fn ratio(picture: Resident<Fitted>, ratio: (f64, f64), witness: Option<Witness>) -> Self {
         Self {
-            natural: kept(ratio, true),
+            natural: painted_dimensions(ratio, true),
             kind: Natural::Ratio,
             ..Self::new(picture, (0, 0), witness)
         }
@@ -344,7 +301,7 @@ impl Inline {
 
     /// Its natural size as stored: its pixels, a decoded picture's; a
     /// painted one's in 1/64 CSS px (`Inline::painted`); or a painted
-    /// one's ratio alone, its larger side `RATIO_SIDE` (`Inline::ratio`).
+    /// one's ratio alone, its larger side 2²⁴ (`Inline::ratio`).
     pub fn natural(&self) -> (usize, usize) {
         let widen = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
         (widen(self.natural.0), widen(self.natural.1))
