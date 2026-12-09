@@ -6982,9 +6982,13 @@ to read as files, and are not listed.
 runs, not the tool host: it fetches through the fetch service, whose
 socket no jail holds (§2). The URL is taken only as `http` or `https` of
 printable ASCII, with no user or password, backslash or
-percent-encoding in its authority, and a host that is a DNS name whose
-last label is not a number, an IPv4 address or a bracketed IPv6 address
-(the allowlist's own rule, §10); it is rebuilt from those parts, its
+percent-encoding in its authority, and a host that is a DNS name of
+letters, digits and hyphens whose last label is not a number, an IPv4
+address or a bracketed IPv6 address (the allowlist's own rule, §10).
+td-url's URLs also take underscores in a host; `web_fetch` refuses
+such a host, first asked or redirected to, since no network rule,
+allowlist entry or card could name it. The URL is rebuilt from those
+parts, its
 fragment dropped and its path's `.` and `..` segments (and their
 `%2e` spellings) taken away as the service's parser takes them, so the
 host judged is the host every parser reads, the fetch service's

@@ -1363,7 +1363,7 @@ pub fn parse_offered(
         Tool::WebFetch => {
             let m = members(tool_name, &value, &["url", "offset", "max_bytes"])?;
             Args::WebFetch {
-                url: crate::web::Url::parse(required(m, "url")?)?,
+                url: crate::web::parse(required(m, "url")?)?,
                 offset: number(m, "offset", 0, u64::MAX)?.unwrap_or(0),
                 max_bytes: number(m, "max_bytes", 1, MAX_READ_BYTES as u64)?
                     .map_or(READ_BYTES, |n| n as usize),
@@ -2927,6 +2927,7 @@ mod tests {
         for (args, why) in [
             (r#"{"url":"file:///etc/passwd"}"#, "scheme"),
             (r#"{"url":"https://u@example.org/"}"#, "user"),
+            (r#"{"url":"https://a_b.example.org/"}"#, "network rule"),
             (r#"{}"#, "url"),
             (
                 r#"{"url":"https://example.org/","max_bytes":0}"#,

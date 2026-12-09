@@ -33,9 +33,10 @@
 //       v2 request, /chunked answers in chunks, /trickle answers a byte at a
 //       time, /short ends before its Content-Length, /short-chunks before its
 //       last chunk, /unframed gives no length, /odd-encoding has a coding that
-//       only looks chunked, and /bad-location redirects to a name that is not
-//       ASCII. `--auth` asks for Basic everywhere but /moved. `--log` records each
-//       request's line and what it carried. git-remote-https's and td-curl's
+//       only looks chunked, /bad-location redirects to a name that is not
+//       ASCII, and /two-locations redirects with two Location fields. `--auth`
+//       asks for Basic everywhere but /moved. `--log` records each request's
+//       line and what it carried, its Host among it. git-remote-https's and td-curl's
 //       tests run against this.
 //
 // It is a fixture, not a web server: no keep-alive, no ranges, no
@@ -389,7 +390,7 @@ fn bit_string(bytes: &[u8]) -> Vec<u8> {
 }
 
 fn pem(label: &str, der: &[u8]) -> Vec<u8> {
-    let text = crate::git_remote::base64(der);
+    let text = crate::base64::encode(der);
     let mut out = format!("-----BEGIN {label}-----\n").into_bytes();
     for line in text.as_bytes().chunks(64) {
         out.extend_from_slice(line);
@@ -702,9 +703,8 @@ fn parse_serve_git(args: &[String]) -> Result<ServeGit, String> {
         config: serve.config,
         site: Arc::new(GitSite {
             root: serve.root,
-            authorization: auth.map(|pair: String| {
-                format!("Basic {}", crate::git_remote::base64(pair.as_bytes()))
-            }),
+            authorization: auth
+                .map(|pair: String| format!("Basic {}", crate::base64::encode(pair.as_bytes()))),
             elsewhere,
             log: log.map(PathBuf::from),
         }),
@@ -940,7 +940,7 @@ impl GitSite {
             return;
         };
         let line = format!(
-            "{} {}?{} auth={} chunked={} protocol={} agent={} accept={} bytes={}\n",
+            "{} {}?{} auth={} chunked={} protocol={} agent={} host={} accept={} bytes={}\n",
             request.method,
             request.path,
             request.query,
@@ -948,6 +948,7 @@ impl GitSite {
             request.chunked(),
             request.header("git-protocol").unwrap_or("none"),
             request.header("user-agent").unwrap_or("none"),
+            request.header("host").unwrap_or("none"),
             request
                 .headers
                 .iter()
@@ -1012,6 +1013,13 @@ impl GitSite {
         }
         if path.starts_with("/bad-location/") {
             return GitResponse::redirect("/caf\u{e9}".to_string());
+        }
+        if let Some(rest) = path.strip_prefix("/two-locations/") {
+            let mut response = GitResponse::redirect(format!("/{rest}{query}"));
+            response
+                .headers
+                .push(("Location", format!("/moved/{rest}{query}")));
+            return response;
         }
         if path.starts_with("/trickle/") {
             return GitResponse {

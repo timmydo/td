@@ -182,7 +182,7 @@ pub fn recipe() -> Recipe {
                      grep -Fq 'td-curl (not curl): option -k is not supported' curl-refused.log || { cat curl-refused.log >&2; exit 1; }; \
                      SSL_CERT_FILE=mint/ca.pem '{root}/http/'$name -fsS https://127.0.0.1:9/ >curl-down.log 2>&1; \
                      test $? = 1 || { echo \"$name did not fail on the unreachable server\" >&2; cat curl-down.log >&2; exit 1; }; \
-                     grep -Fq 'td-curl (not curl): (1) io:' curl-down.log || { echo \"$name did not reach the network layer:\" >&2; cat curl-down.log >&2; exit 1; }; \
+                     grep -Fq 'td-curl (not curl): (1) connect:' curl-down.log || { echo \"$name did not reach the network layer:\" >&2; cat curl-down.log >&2; exit 1; }; \
                  done; \
                  cd repo || exit 1; \
                  build=$(git version --build-options) || exit 1; \

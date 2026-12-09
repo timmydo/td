@@ -8,9 +8,9 @@
 // refuses https to http, and sends `-H` headers only to the origin that was named.
 // A URL may not carry credentials; `-H` sends them, under that same rule.
 //
-// A response that can carry a body has to show how long it is. ureq reads a connection's end, reset and
-// a missing TLS close_notify included, as the end of a body with no length, so a
-// download cut short there would look whole: `curl URL | sh` running half a script.
+// A response that can carry a body has to show how long it is. A body read until
+// the connection ends cannot tell that end from a reset, so a download cut short
+// there would look whole: `curl URL | sh` running half a script.
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -23,14 +23,16 @@
 use std::io::{self, IsTerminal, Read, Write};
 use std::time::{Duration, Instant};
 
-use ureq::config::AutoHeaderValue;
-use ureq::Agent;
+use crate::transport;
 
 use crate::client;
 
 /// What every message starts with.
 pub(crate) const NAME: &str = "td-curl (not curl)";
 const MAX_REDIRECTS: u32 = 10;
+/// The longest URL taken, a redirect's target included: a download is often
+/// redirected to a CDN that signs its URL in the query.
+const MAX_URL_BYTES: usize = 8 * 1024;
 /// A year: past any real timeout, and short of what an Instant can add.
 const MAX_SECONDS: f64 = 31_536_000.0;
 /// These take their value as the next argument, as curl's do.
@@ -285,6 +287,16 @@ fn parse_header(text: &str) -> Result<(String, String), String> {
     if holds_control(value) {
         return Err("-H: a header value may not hold a control character".to_string());
     }
+    // These frame the message, which td-curl writes itself; a Host is sent
+    // as the request's host, and only to the origin asked for.
+    if ["connection", "content-length", "transfer-encoding"]
+        .iter()
+        .any(|owned| name.eq_ignore_ascii_case(owned))
+    {
+        return Err(format!(
+            "-H: td-curl sets {name} itself, and does not take it from -H"
+        ));
+    }
     Ok((name.to_string(), value.to_string()))
 }
 
@@ -311,10 +323,17 @@ fn write_failed(what: &str, error: &io::Error) -> Failure {
     Failure { code: 23, message }
 }
 
-fn transport_failed(error: ureq::Error) -> Failure {
+/// A socket's timeout, as Linux reports one (`EAGAIN`) or as std names it.
+fn timed_out(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
+fn transport_failed(error: transport::Error) -> Failure {
     let code = match &error {
-        ureq::Error::Timeout(_) => 28,
-        ureq::Error::Io(error) if error.kind() == io::ErrorKind::TimedOut => 28,
+        transport::Error::Timeout(_) => 28,
         _ => 1,
     };
     Failure {
@@ -323,15 +342,10 @@ fn transport_failed(error: ureq::Error) -> Failure {
     }
 }
 
-/// A body's read error, where ureq wraps its own timeout in an io::Error.
+/// A body's read error: a stalled or overdue read is curl's 28.
 fn read_failed(error: &io::Error) -> Failure {
-    let timed_out = error.kind() == io::ErrorKind::TimedOut
-        || error
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<ureq::Error>())
-            .is_some_and(|inner| matches!(inner, ureq::Error::Timeout(_)));
     Failure {
-        code: if timed_out { 28 } else { 1 },
+        code: if timed_out(error) { 28 } else { 1 },
         message: format!("the transfer did not finish: {error}"),
     }
 }
@@ -346,33 +360,36 @@ struct Url {
     https: bool,
     host: String,
     origin: String,
+    /// What td-url read, and what is sent.
+    url: td_url::Url,
 }
 
 impl Url {
+    /// As td-url reads it, up to `MAX_URL_BYTES`: the host in lower case,
+    /// the scheme's own port and dot segments taken away.
     fn parse(text: &str) -> Result<Self, String> {
         // The server is not told a fragment, and curl does not send it either.
         let text = text.split('#').next().unwrap_or(text);
-        let uri: ureq::http::Uri = text.parse().map_err(|_| "not a valid URL".to_string())?;
-        let https = match uri.scheme_str() {
-            Some("https") => true,
-            Some("http") => false,
-            _ => return Err("td-curl speaks only http:// and https://".to_string()),
-        };
-        let authority = uri
-            .authority()
-            .ok_or_else(|| "no host in the URL".to_string())?;
-        if authority.as_str().contains('@') {
+        let (scheme, rest) = text
+            .split_once("://")
+            .ok_or_else(|| "td-curl speaks only http:// and https://".to_string())?;
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return Err("td-curl speaks only http:// and https://".to_string());
+        }
+        let authority = rest.split(['/', '?']).next().unwrap_or(rest);
+        if authority.contains('@') {
             return Err("a URL may not hold credentials; use -H".to_string());
         }
-        let scheme = if https { "https" } else { "http" };
-        let origin = format!("{scheme}://{}", authority.as_str());
-        let query = uri.query().map(|q| format!("?{q}")).unwrap_or_default();
+        let url = td_url::Url::parse_within(text, MAX_URL_BYTES)
+            .map_err(|why| format!("not a valid URL: {why}"))?;
+        let path = url.path_and_query();
         Ok(Self {
-            text: format!("{origin}{}{query}", uri.path()),
-            path: uri.path().to_string(),
-            https,
-            host: authority.host().to_string(),
-            origin,
+            text: url.text(),
+            path: path.split('?').next().unwrap_or(path).to_string(),
+            https: url.https,
+            host: url.destination.host.clone(),
+            origin: url.origin().to_string(),
+            url,
         })
     }
 
@@ -412,64 +429,36 @@ fn named_bundle(options: &Options, lookup: &dyn Fn(&str) -> Option<String>) -> O
         .or_else(|| lookup("SSL_CERT_FILE").filter(|value| !value.is_empty()))
 }
 
-/// Whether a response says where its body ends, so that a connection's end
-/// short of it is an error rather than the end of the body. Chunked is what ureq
-/// itself takes to be chunked, and it reads 1xx, 204 and 3xx with neither header
-/// as having no body at all.
-fn says_its_length(response: &ureq::http::Response<ureq::Body>) -> bool {
-    let headers = response.headers();
-    let chunked = response.version() != ureq::http::Version::HTTP_10
-        && headers
-            .get("transfer-encoding")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| {
-                value
-                    .split(',')
-                    .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
-            });
-    chunked
-        || headers.contains_key("content-length")
-        || matches!(response.status().as_u16(), 100..=199 | 204 | 300..=399)
-}
-
-fn agent_for(
+/// One hop's client: the proxy the environment names for its origin, the
+/// trust store, `--connect-timeout` for the name lookup (at most
+/// RESOLVE_TIMEOUT), the connect and the handshake, and the user agent.
+fn client_for(
     options: &Options,
     url: &Url,
     bundle: &str,
-    remaining: Option<Duration>,
     lookup: &dyn Fn(&str) -> Option<String>,
-) -> Result<Agent, Failure> {
+) -> Result<transport::Client, Failure> {
     let proxy = client::select_proxy(url.https, &url.host, None, lookup)
         .as_deref()
         .map(client::usable_proxy)
         .transpose()
         .map_err(failed)?;
-    let tls = client::load_tls(bundle, url.https).map_err(failed)?;
+    let tls = client::load_tls(
+        bundle,
+        url.https || proxy.as_ref().is_some_and(|proxy| proxy.https),
+    )
+    .map_err(failed)?;
     let connect = options.connect_timeout.unwrap_or(client::CONNECT_TIMEOUT);
-    let user_agent: AutoHeaderValue = match options.user_agent.as_deref() {
-        Some("") => AutoHeaderValue::None,
-        Some(text) => text.into(),
-        None => format!("td-curl/{}", env!("CARGO_PKG_VERSION"))
-            .as_str()
-            .into(),
+    let user_agent = match options.user_agent.as_deref() {
+        Some("") => None,
+        Some(text) => Some(text.to_string()),
+        None => Some(format!("td-curl/{}", env!("CARGO_PKG_VERSION"))),
     };
-    Ok(Agent::new_with_config(
-        Agent::config_builder()
-            .proxy(proxy)
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .max_redirects_will_error(false)
-            .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
-            .accept_encoding(AutoHeaderValue::None)
-            .user_agent(user_agent)
-            .tls_config(tls)
-            .timeout_resolve(Some(connect.min(client::RESOLVE_TIMEOUT)))
-            .timeout_connect(Some(connect))
-            .timeout_per_read(Some(client::STALL_TIMEOUT))
-            .timeout_per_write(Some(client::STALL_TIMEOUT))
-            .timeout_global(remaining)
-            .build(),
-    ))
+    Ok(transport::Client::new(tls, connect)
+        .with_max_url(MAX_URL_BYTES)
+        .with_proxy(proxy)
+        .with_resolve(connect.min(client::RESOLVE_TIMEOUT))
+        .with_user_agent(user_agent))
 }
 
 fn fetch(options: &Options, lookup: &dyn Fn(&str) -> Option<String>) -> Result<(), Failure> {
@@ -512,19 +501,35 @@ fn fetch(options: &Options, lookup: &dyn Fn(&str) -> Option<String>) -> Result<(
                 }
             },
         };
-        let agent = agent_for(options, &url, &bundle, remaining, lookup)?;
-        let mut request = agent.get(&url.text);
-        if url.origin_key() == home {
-            for (name, value) in &options.headers {
-                request = request.header(name, value);
-            }
-        }
-        let response = request.call().map_err(transport_failed)?;
-        let status = response.status().as_u16();
-        let location = response.headers().get("location");
+        let client = client_for(options, &url, &bundle, lookup)?;
+        let fields: Vec<(&str, &str)> = if url.origin_key() == home {
+            options
+                .headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let response = client
+            .send(
+                transport::Request {
+                    method: "GET",
+                    url: &url.url,
+                    fields: &fields,
+                    body: None,
+                },
+                transport::Timing {
+                    deadline: remaining.and_then(|left| Instant::now().checked_add(left)),
+                    read: Some(client::STALL_TIMEOUT),
+                    write: Some(client::STALL_TIMEOUT),
+                },
+            )
+            .map_err(transport_failed)?;
+        let status = response.status;
+        let located = response.header_values("location").next().is_some();
         // 300 may be an answer in itself; the others have nothing else to give.
-        let moved =
-            matches!(status, 301 | 302 | 303 | 307 | 308) || (status == 300 && location.is_some());
+        let moved = matches!(status, 301 | 302 | 303 | 307 | 308) || (status == 300 && located);
         if !options.location || !moved {
             break response;
         }
@@ -532,26 +537,30 @@ fn fetch(options: &Options, lookup: &dyn Fn(&str) -> Option<String>) -> Result<(
         if hops > MAX_REDIRECTS {
             return Err(failed("too many redirects"));
         }
-        // Stopping here would hand the redirect's own page over as the download.
-        let location = location
-            .and_then(|value| value.to_str().ok())
+        // Stopping here would hand the redirect's own page over as the
+        // download; several locations are refused, parsers differing on
+        // which to follow.
+        let location = response
+            .location()
             .ok_or_else(|| failed("the server redirected, and td-curl cannot read where to"))?;
         url = url.redirected(location).map_err(failed)?;
     };
-    let status = response.status().as_u16();
+    let status = response.status;
     if options.fail && status >= 400 {
         return Err(Failure {
             code: 22,
             message: format!("The requested URL returned error: {status}"),
         });
     }
-    if !says_its_length(&response) {
+    // Whatever its status, a body read until the connection ends could be
+    // cut short unseen; refused before any output is opened.
+    if !response.delimited() {
         return Err(failed(
             "the server did not say how long its answer is, so a whole one could not be \
              told from one cut short",
         ));
     }
-    let mut body = response.into_body().into_reader();
+    let mut body = response.into_body();
     match output.as_deref() {
         None | Some("-") => {
             let mut out = io::stdout();
@@ -686,6 +695,9 @@ mod tests {
             &["-H", "Removed:", "https://a.test/"][..],
             &["-H", "bad name: x", "https://a.test/"][..],
             &["-H", "A: b\r\nC: d", "https://a.test/"][..],
+            &["-H", "Connection: close", "https://a.test/"][..],
+            &["-H", "content-length: 1", "https://a.test/"][..],
+            &["-H", "Transfer-Encoding: chunked", "https://a.test/"][..],
             &["-o"][..],
             &["-s"][..],
         ] {
@@ -791,6 +803,109 @@ mod tests {
         assert!(plain.redirected("https://a.test/f").unwrap().https);
     }
 
+    /// A redirect not followed is the answer, and its body, read until the
+    /// connection ends, could be cut short unseen: refused before -o opens
+    /// the file, which keeps what it held.
+    #[test]
+    fn an_unframed_redirect_is_refused_and_leaves_the_file_alone() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for status in ["302 Found", "300 Multiple Choices"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut scratch = [0u8; 1024];
+                let _ = stream.read(&mut scratch);
+                // Neither a length nor chunked: a body until the close.
+                let _ = stream.write_all(
+                    format!("HTTP/1.1 {status}\r\nLocation: /x\r\n\r\na body").as_bytes(),
+                );
+            }
+        });
+        let dir = crate::test_temp::TempDir::new("td-curl-redirect").unwrap();
+        let out = dir.join("out");
+        std::fs::write(&out, b"from before").unwrap();
+        let options = fetching(&[
+            "-o",
+            out.to_str().unwrap(),
+            &format!("http://127.0.0.1:{port}/"),
+        ])
+        .unwrap();
+        for _ in 0..2 {
+            let failure = fetch(&options, &|_| None).unwrap_err();
+            assert_eq!(failure.code, 1);
+            assert!(
+                failure.message.contains("did not say how long"),
+                "{}",
+                failure.message
+            );
+            assert_eq!(std::fs::read(&out).unwrap(), b"from before");
+        }
+        server.join().unwrap();
+    }
+
+    /// `build.` and `build` are two origins: -H headers go to the one named
+    /// and not across a redirect to the other. A proxy stands in for both,
+    /// so neither name is looked up; each tunnel names its host as written.
+    #[test]
+    fn headers_stay_with_an_absolute_name_and_not_its_relative_one() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let read_head = |stream: &mut std::net::TcpStream| {
+            let mut head = Vec::new();
+            let mut byte = [0u8];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap() == 1 {
+                head.push(byte[0]);
+            }
+            String::from_utf8(head).unwrap().to_ascii_lowercase()
+        };
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for answer in [
+                "HTTP/1.1 302 Found\r\nLocation: http://build/x\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let connect = read_head(&mut stream);
+                stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                let request = read_head(&mut stream);
+                stream.write_all(answer.as_bytes()).unwrap();
+                seen.push((connect, request));
+            }
+            seen
+        });
+        let dir = crate::test_temp::TempDir::new("td-curl-absolute").unwrap();
+        let out = dir.join("out");
+        let options = fetching(&[
+            "-L",
+            "-H",
+            "X-Secret: s3cret",
+            "-o",
+            out.to_str().unwrap(),
+            "http://build./",
+        ])
+        .unwrap();
+        let proxy = format!("http://127.0.0.1:{port}");
+        fetch(&options, &|name: &str| {
+            (name == "http_proxy").then(|| proxy.clone())
+        })
+        .map_err(|failure| failure.message)
+        .unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"ok");
+        let seen = server.join().unwrap();
+        assert!(seen[0].0.starts_with("connect build.:80 "), "{:?}", seen[0]);
+        assert!(seen[0].1.contains("\r\nhost: build.\r\n"), "{:?}", seen[0]);
+        assert!(
+            seen[0].1.contains("\r\nx-secret: s3cret\r\n"),
+            "{:?}",
+            seen[0]
+        );
+        assert!(seen[1].0.starts_with("connect build:80 "), "{:?}", seen[1]);
+        assert!(seen[1].1.contains("\r\nhost: build\r\n"), "{:?}", seen[1]);
+        assert!(!seen[1].1.contains("x-secret"), "{:?}", seen[1]);
+    }
+
     #[test]
     fn the_bundle_and_the_environment_choose_in_order() {
         let none = |_: &str| None;
@@ -820,6 +935,18 @@ mod tests {
         let options = fetching(&["--proto", "=https", "http://a.test/"]).unwrap();
         let error = fetch(&options, &none).unwrap_err();
         assert!(error.message.contains("--proto"), "{error:?}");
+
+        // A plain origin needs no trust store, unless an https proxy is
+        // reached on the way, which does.
+        let options = fetching(&["http://a.test/"]).unwrap();
+        let url = Url::parse("http://a.test/").unwrap();
+        assert!(client_for(&options, &url, "/no/such", &none).is_ok());
+        let proxied =
+            |name: &str| (name == "http_proxy").then(|| "https://p.test:3128".to_string());
+        let error = client_for(&options, &url, "/no/such", &proxied)
+            .err()
+            .unwrap();
+        assert!(error.message.contains("/no/such"), "{error:?}");
     }
 
     #[test]

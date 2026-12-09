@@ -23,6 +23,7 @@ use td_h1::response::{Asked, Framing, Parsed};
 
 mod conn;
 
+pub(crate) use conn::Family;
 use conn::{Conn, Deadline};
 
 /// The longest response head taken, status line through blank line.
@@ -59,6 +60,8 @@ pub(crate) enum Error {
     /// A redirect not followed: past the count, without a usable
     /// location, or one that would send a body again.
     Redirect(String),
+    /// The proxy would not open a tunnel to the origin.
+    Proxy(String),
     /// The origin's answer is not HTTP/1.1 td-h1 reads one way.
     Protocol(String),
 }
@@ -75,7 +78,25 @@ impl fmt::Display for Error {
             Error::Protocol(why) => write!(f, "protocol: {why}"),
             Error::Request(why) => write!(f, "request: {why}"),
             Error::Redirect(why) => write!(f, "redirect: {why}"),
+            Error::Proxy(why) => write!(f, "proxy: {why}"),
         }
+    }
+}
+
+/// td-h1's reason a request head was not written, as text.
+fn unwritten(error: td_h1::request::Error) -> Error {
+    Error::Request(match error {
+        td_h1::request::Error::Field(why) => format!("the request head was refused: {why}"),
+        td_h1::request::Error::TooSmall => "the request head did not fit its buffer".into(),
+    })
+}
+
+/// td-h1's reason a response, or a part of one, was refused, as text.
+fn unread(error: td_h1::Error) -> String {
+    match error {
+        td_h1::Error::Malformed(why) => format!("malformed: {why}"),
+        td_h1::Error::TooLarge(why) => format!("too large: {why}"),
+        td_h1::Error::Refused(why) => format!("refused: {why}"),
     }
 }
 
@@ -107,13 +128,24 @@ pub(crate) fn with_roots(roots: rustls::RootCertStore) -> Result<Arc<ClientConfi
     Ok(Arc::new(config))
 }
 
-/// What every exchange of one client shares.
+/// What every exchange of one client shares; a clone shares its TLS
+/// configuration, so session resumption spans the clones.
+#[derive(Clone)]
 pub(crate) struct Client {
     tls: Arc<ClientConfig>,
     /// TCP connect and the TLS handshake, within the deadline.
     connect: Duration,
     /// The longest URL taken (td-url's bound).
     max_url: usize,
+    /// The HTTP proxy every exchange tunnels through, if any.
+    proxy: Option<td_url::Proxy>,
+    family: conn::Family,
+    /// How a name is looked up: the platform's resolver.
+    lookup: conn::Lookup,
+    /// The longest a name lookup may take, within the deadline.
+    resolve: Option<Duration>,
+    /// The default `user-agent`, or none sent.
+    user_agent: Option<String>,
 }
 
 impl Client {
@@ -122,7 +154,18 @@ impl Client {
             tls,
             connect,
             max_url: td_url::MAX_URL,
+            proxy: None,
+            family: conn::Family::Any,
+            lookup: conn::platform_lookup,
+            resolve: None,
+            user_agent: Some(USER_AGENT.to_string()),
         }
+    }
+
+    /// This client looking names up by `lookup` in place of the platform.
+    #[cfg(test)]
+    fn with_lookup(self, lookup: conn::Lookup) -> Client {
+        Client { lookup, ..self }
     }
 
     /// This client with URLs, redirect targets included, of at most `max`
@@ -134,6 +177,30 @@ impl Client {
         }
     }
 
+    /// This client reaching every origin through `proxy`'s CONNECT tunnel.
+    pub(crate) fn with_proxy(self, proxy: Option<td_url::Proxy>) -> Client {
+        Client { proxy, ..self }
+    }
+
+    /// This client connecting only to addresses of `family`, the proxy's
+    /// included.
+    pub(crate) fn with_family(self, family: Family) -> Client {
+        Client { family, ..self }
+    }
+
+    /// This client giving up on a name lookup after `bound`.
+    pub(crate) fn with_resolve(self, bound: Duration) -> Client {
+        Client {
+            resolve: Some(bound),
+            ..self
+        }
+    }
+
+    /// This client's default `user-agent`, or `None` to send none.
+    pub(crate) fn with_user_agent(self, user_agent: Option<String>) -> Client {
+        Client { user_agent, ..self }
+    }
+
     /// `send`, following redirects as `redirects` says, as ureq did: every
     /// 3xx but 304 is one, its `location` joined against the URL that
     /// answered (td-url's `join_within`); a 3xx with several `location`
@@ -141,8 +208,9 @@ impl Client {
     /// or 308 keeps the method but
     /// is not followed for POST, PUT, PATCH or DELETE; any other turns all
     /// but GET and HEAD into a GET without a body. `authorization` and
-    /// `cookie` are dropped at the first hop whatever its origin. Every hop
-    /// is within the one `timing`.
+    /// `cookie` are dropped at the first hop whatever its origin, and a
+    /// `host` the caller named, which names the first origin. Every hop is
+    /// within the one `timing`.
     pub(crate) fn send_following(
         &self,
         request: Request<'_>,
@@ -151,13 +219,16 @@ impl Client {
     ) -> Result<Response, Error> {
         let mut method = request.method;
         let mut current = request.url.clone();
-        // What crosses a redirect: no credential, and never the body again.
+        // What crosses a redirect: no credential, no host named for the
+        // first origin, and never the body again.
         let carried: Vec<(&str, &str)> = request
             .fields
             .iter()
             .copied()
             .filter(|(name, _)| {
-                !name.eq_ignore_ascii_case("authorization") && !name.eq_ignore_ascii_case("cookie")
+                !["authorization", "cookie", "host"]
+                    .iter()
+                    .any(|dropped| name.eq_ignore_ascii_case(dropped))
             })
             .collect();
         let mut response = self.send(request, timing)?;
@@ -177,15 +248,8 @@ impl Client {
                     Ok(response)
                 };
             }
-            // One location, or none is taken: parsers differ on which of
-            // several to follow.
             let next = {
-                let mut locations = response.header_values("location");
-                let location = match (locations.next(), locations.next()) {
-                    (Some(location), None) => header_text(location),
-                    _ => None,
-                }
-                .ok_or_else(|| {
+                let location = response.location().ok_or_else(|| {
                     Error::Redirect(format!("a {status} without one usable location"))
                 })?;
                 current
@@ -255,49 +319,51 @@ impl Client {
         } = request;
         let deadline = Deadline(timing.deadline);
         deadline.left()?;
-        let host = url.destination.host.as_str();
-        let addresses = conn::resolve(host, url.destination.port, deadline)?;
-        // One budget for the connect and the TLS handshake together, from
-        // here, within the deadline.
-        let connect_until = Instant::now() + self.connect;
-        let socket = conn::connect(&addresses, deadline.or_sooner(connect_until))?;
-        let mut conn = if url.https {
-            Conn::tls(socket, Arc::clone(&self.tls), host, connect_until, deadline)?
-        } else {
-            Conn::plain(socket, deadline)
-        };
-        conn.set_idle(timing.read, timing.write)?;
-        // The caller's fields, then the defaults it did not name.
+        // The caller's fields, a `host` among them sent as the head's host,
+        // then the defaults it did not name.
+        let mut host = None;
         let mut head_fields: Vec<(&[u8], &[u8])> = Vec::with_capacity(fields.len() + 2);
         for (name, value) in fields {
-            head_fields.push((name.as_bytes(), value.as_bytes()));
+            if !name.eq_ignore_ascii_case("host") {
+                head_fields.push((name.as_bytes(), value.as_bytes()));
+            } else if host.replace(*value).is_some() {
+                return Err(Error::Request("more than one host field".into()));
+            }
         }
-        for (name, value) in [("user-agent", USER_AGENT), ("accept", "*/*")] {
-            if !fields
+        let defaults = [
+            ("user-agent", self.user_agent.as_deref()),
+            ("accept", Some("*/*")),
+        ];
+        for (name, value) in defaults {
+            let named = fields
                 .iter()
-                .any(|(given, _)| given.eq_ignore_ascii_case(name))
-            {
+                .any(|(given, _)| given.eq_ignore_ascii_case(name));
+            if let (false, Some(value)) = (named, value) {
                 head_fields.push((name.as_bytes(), value.as_bytes()));
             }
         }
         let head = td_h1::request::Head {
             method: method.as_bytes(),
             target: url.path_and_query().as_bytes(),
-            host: authority(url).as_bytes(),
+            host: host.unwrap_or_else(|| authority(url)).as_bytes(),
             fields: &head_fields,
             body: match &body {
-                Some((_, length)) => td_h1::request::Body::Length(*length),
+                Some((_, Some(length))) => td_h1::request::Body::Length(*length),
+                Some((_, None)) => td_h1::request::Body::Chunked,
                 None => td_h1::request::Body::None,
             },
             close: true,
         };
+        // Written before connecting, so a head td-h1 refuses costs nothing.
         let mut out = vec![0u8; td_h1::request::bound(&head)];
-        let written = td_h1::request::write(&head, &mut out)
-            .map_err(|error| Error::Request(format!("{error:?}")))?;
+        let written = td_h1::request::write(&head, &mut out).map_err(unwritten)?;
+        let mut conn = self.open(url, deadline, timing)?;
         conn.write_all(out.get(..written).unwrap_or_default())
             .map_err(|error| io_error(error, "sending the request"))?;
-        if let Some((reader, length)) = body {
-            send_body(&mut conn, reader, length)?;
+        match body {
+            Some((reader, Some(length))) => send_body(&mut conn, reader, length)?,
+            Some((reader, None)) => send_chunked(&mut conn, reader)?,
+            None => {}
         }
         conn.flush()
             .map_err(|error| io_error(error, "sending the request"))?;
@@ -307,6 +373,137 @@ impl Client {
             Asked::Other
         };
         read_response(conn, asked)
+    }
+
+    /// A connection to `url`'s origin: straight there, or through the
+    /// proxy's tunnel (over TLS to an `https` proxy); TLS to the origin over
+    /// either for `https`. One connect budget, started after the lookup,
+    /// covers the connect, the proxy's handshake and CONNECT and the
+    /// origin's handshake, within the deadline; each raw read and write of
+    /// them is also held to the exchange's own read and write bounds.
+    fn open(&self, url: &td_url::Url, deadline: Deadline, timing: Timing) -> Result<Conn, Error> {
+        let reach = self
+            .proxy
+            .as_ref()
+            .map_or(&url.destination, |p| &p.destination);
+        let addresses = conn::resolve(
+            &reach.host,
+            reach.port,
+            self.family,
+            self.lookup,
+            self.resolve,
+            deadline,
+        )?;
+        let setup_until =
+            deadline.or_sooner(Instant::now().checked_add(self.connect).ok_or_else(|| {
+                Error::Connect(io::Error::other("the connect budget is too long"))
+            })?);
+        let socket = conn::connect(&addresses, setup_until)?;
+        let mut conn = Conn::plain(
+            socket,
+            conn::Bounds {
+                until: Some(setup_until),
+                read: timing.read,
+                write: timing.write,
+            },
+        );
+        if let Some(proxy) = &self.proxy {
+            if proxy.https {
+                conn = conn.tls(Arc::clone(&self.tls), &proxy.destination.host)?;
+            }
+            self.tunnel(&mut conn, url, proxy)?;
+        }
+        if url.https {
+            conn = conn.tls(Arc::clone(&self.tls), &url.destination.host)?;
+        }
+        conn.set_until(deadline.0)?;
+        Ok(conn)
+    }
+
+    /// Ask `proxy` over `tunnel` for a tunnel to `url`'s origin, as ureq
+    /// asked: `CONNECT host:port`, the client's `user-agent`, Basic
+    /// `proxy-authorization` when the proxy URL named a user, and nothing but
+    /// a 200 taken. The answer's head is read an octet at a time, so nothing
+    /// of the tunnel is read with it.
+    fn tunnel(
+        &self,
+        tunnel: &mut Conn,
+        url: &td_url::Url,
+        proxy: &td_url::Proxy,
+    ) -> Result<(), Error> {
+        let authority = url.authority_form().to_string();
+        let credential = proxy.userinfo.as_ref().map(|userinfo| {
+            let pair = format!(
+                "{}:{}",
+                userinfo.user,
+                userinfo.password.as_deref().unwrap_or_default()
+            );
+            format!("Basic {}", crate::base64::encode(pair.as_bytes()))
+        });
+        let mut fields: Vec<(&[u8], &[u8])> = Vec::with_capacity(2);
+        if let Some(agent) = &self.user_agent {
+            fields.push((b"user-agent", agent.as_bytes()));
+        }
+        if let Some(credential) = &credential {
+            fields.push((b"proxy-authorization", credential.as_bytes()));
+        }
+        let head = td_h1::request::Head {
+            method: b"CONNECT",
+            target: authority.as_bytes(),
+            host: authority.as_bytes(),
+            fields: &fields,
+            body: td_h1::request::Body::None,
+            close: false,
+        };
+        let mut out = vec![0u8; td_h1::request::bound(&head)];
+        let written = td_h1::request::write(&head, &mut out).map_err(unwritten)?;
+        tunnel
+            .write_all(out.get(..written).unwrap_or_default())
+            .and_then(|()| tunnel.flush())
+            .map_err(|error| io_error(error, "asking the proxy for a tunnel"))?;
+        let limits = td_h1::response::Limits {
+            max_head: MAX_HEAD,
+            max_fields: MAX_FIELDS,
+        };
+        let mut input: Vec<u8> = Vec::new();
+        let mut byte = [0u8];
+        let mut interims = 0usize;
+        loop {
+            let n = tunnel
+                .read(&mut byte)
+                .map_err(|error| io_error(error, "the proxy's answer"))?;
+            if n == 0 {
+                return Err(Error::Proxy("the proxy closed the connection".into()));
+            }
+            input.extend_from_slice(&byte);
+            if input.len() > MAX_HEAD {
+                return Err(Error::Proxy("the proxy's answer is too long".into()));
+            }
+            if byte != *b"\n" {
+                continue;
+            }
+            match td_h1::response::parse(&input, Asked::Connect, limits, |_, _| Ok(()))
+                .map_err(|error| Error::Proxy(unread(error)))?
+            {
+                Parsed::Incomplete => {}
+                Parsed::Interim { .. } => {
+                    interims += 1;
+                    if interims > MAX_INTERIM {
+                        return Err(Error::Proxy(format!(
+                            "more than {MAX_INTERIM} informational heads"
+                        )));
+                    }
+                    input.clear();
+                }
+                Parsed::Final { response, .. } if response.status == 200 => return Ok(()),
+                Parsed::Final { response, .. } => {
+                    return Err(Error::Proxy(format!(
+                        "the proxy answered {}",
+                        response.status
+                    )))
+                }
+            }
+        }
     }
 }
 
@@ -335,23 +532,54 @@ fn send_body(conn: &mut Conn, reader: &mut dyn Read, length: u64) -> Result<(), 
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(Error::Request(format!("reading the request body: {error}"))),
         };
-        conn.write_all(room.get(..n).unwrap_or_default())
+        let read = room.get(..n).ok_or_else(overread)?;
+        conn.write_all(read)
             .map_err(|error| io_error(error, "sending the request body"))?;
         left = left.saturating_sub(n as u64);
     }
     Ok(())
 }
 
+/// A reader that said it read more than it was given room for.
+fn overread() -> Error {
+    Error::Request("the request body's reader read past its buffer".into())
+}
+
+/// All of `reader` to `conn` in td-h1's chunked framing, each read of at
+/// most `SEND_SIZE` octets one chunk, then the last chunk.
+fn send_chunked(conn: &mut Conn, reader: &mut dyn Read) -> Result<(), Error> {
+    let mut buf = [0u8; SEND_SIZE];
+    let mut line = [0u8; 8];
+    let sending = |error| io_error(error, "sending the request body");
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(Error::Request(format!("reading the request body: {error}"))),
+        };
+        let read = buf.get(..n).ok_or_else(overread)?;
+        let size = td_h1::request::chunk_size(n, &mut line).map_err(unwritten)?;
+        conn.write_all(line.get(..size).unwrap_or_default())
+            .and_then(|()| conn.write_all(read))
+            .and_then(|()| conn.write_all(td_h1::request::CHUNK_END))
+            .map_err(sending)?;
+    }
+    conn.write_all(td_h1::request::LAST_CHUNK).map_err(sending)
+}
+
 /// One request: its method (a token; HEAD's response has no body), URL,
-/// fields, and a body of known length read from the caller. `fields` may
-/// not name `host`, `content-length`, `transfer-encoding` or `connection`,
-/// which td-h1 writes itself; `user-agent` and `accept` default to
-/// `td-net/1` and `*/*`.
+/// fields, and a body read from the caller, of a known length or sent
+/// chunked. `fields` may not name `content-length`, `transfer-encoding`
+/// or `connection`, which td-h1 writes itself; a `host` among them, at
+/// most one, is sent as the head's host in place of the URL's authority;
+/// `user-agent` and `accept` default to `td-net/1` and `*/*`.
 pub(crate) struct Request<'a> {
     pub(crate) method: &'a str,
     pub(crate) url: &'a td_url::Url,
     pub(crate) fields: &'a [(&'a str, &'a str)],
-    pub(crate) body: Option<(&'a mut dyn Read, u64)>,
+    /// The body and its length, or `None` for one sent chunked.
+    pub(crate) body: Option<(&'a mut dyn Read, Option<u64>)>,
 }
 
 /// How one exchange is timed: a deadline over the whole of it, and a bound
@@ -391,6 +619,25 @@ impl Response {
             .map(|(_, value)| value.as_slice())
     }
 
+    /// The one `location` field's value as text, or `None` for none, one
+    /// that is not text, or several: parsers differ on which of several a
+    /// redirect goes to.
+    pub(crate) fn location(&self) -> Option<&str> {
+        let mut locations = self.header_values("location");
+        match (locations.next(), locations.next()) {
+            (Some(location), None) => header_text(location),
+            _ => None,
+        }
+    }
+
+    /// Whether the body says where it ends (a length, chunked, or none at
+    /// all), so that a connection's end short of it is an error; a body
+    /// read until the connection closes cannot tell a whole one from one
+    /// cut short.
+    pub(crate) fn delimited(&self) -> bool {
+        !matches!(self.body.state, State::UntilClose)
+    }
+
     pub(crate) fn into_body(self) -> Body {
         self.body
     }
@@ -422,7 +669,7 @@ fn read_response(mut conn: Conn, asked: Asked) -> Result<Response, Error> {
             headers.push((name.to_ascii_lowercase(), value.to_vec()));
             Ok(())
         })
-        .map_err(|error| Error::Protocol(format!("{error:?}")))?;
+        .map_err(|error| Error::Protocol(unread(error)))?;
         match parsed {
             Parsed::Incomplete => {
                 let room = MAX_HEAD.saturating_sub(input.len()).clamp(1, READ_SIZE);
@@ -550,9 +797,9 @@ impl Read for Body {
                 let State::Chunked(decoder) = &mut self.state else {
                     return Ok(0);
                 };
-                let (used, made) = decoder.decode(&self.buffered, buf).map_err(|error| {
-                    io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}"))
-                })?;
+                let (used, made) = decoder
+                    .decode(&self.buffered, buf)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, unread(error)))?;
                 let done = decoder.is_done();
                 self.buffered.drain(..used.min(self.buffered.len()));
                 if done {

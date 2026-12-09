@@ -4278,6 +4278,44 @@ fn a_web_fetch_is_refused_by_off_bounded_in_redirects_and_interrupted() {
     );
     assert_eq!(gets(&h).len(), 6);
 
+    // A redirect to a host no network rule can name is not followed.
+    let mut h = Harness::new_in(
+        "web-unnamed",
+        Role::Conversation,
+        Some("scratch"),
+        false,
+        vec![
+            Reply::sse("stream-tool-web-fetch.sse"),
+            Reply::Http {
+                status: 302,
+                headers: vec![("location".into(), "https://a_b.example.org/".into())],
+                body: Vec::new(),
+            },
+            Reply::sse("stream-sonnet.sse"),
+            Reply::ok("title.json"),
+        ],
+    );
+    h.setup(Client::default());
+    let allow = format!(
+        "[conversation {}]\nallow network docs.example.org\n",
+        h.id.as_str()
+    );
+    h.down(&Down::Policy {
+        version: 1,
+        rules: Ok(allow),
+        mode: td_agent::config::Mode::Ask,
+    });
+    h.say("Read the install guide.");
+    let (events, _, _) = h.turn();
+    let said = results(&events);
+    assert!(
+        said[0]
+            .1
+            .contains("redirected to https://a_b.example.org/, which is not fetched: its host \"a_b.example.org\" is not one a network rule can name"),
+        "{said:?}"
+    );
+    assert_eq!(gets(&h).len(), 1);
+
     let mut h = Harness::new_in(
         "web-stop",
         Role::Conversation,

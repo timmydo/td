@@ -41,8 +41,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ureq::config::AutoHeaderValue;
-use ureq::{Agent, SendBody};
+use crate::transport;
 
 use crate::client::{
     self, load_tls, printable, select_proxy, usable_proxy, CONNECT_TIMEOUT, DEFAULT_CA_BUNDLE,
@@ -58,6 +57,8 @@ const MAX_ERROR_BODY: u64 = 64 * 1024;
 const POST_BUFFER: usize = 1024 * 1024;
 const MAX_PACKET: usize = 65520;
 const MAX_REDIRECTS: u32 = 5;
+/// The longest remote URL taken, a redirect's target included.
+const MAX_URL_BYTES: usize = 8 * 1024;
 
 /// Environment that asks for something this transport does not do.
 const REFUSED_ENVIRONMENT: &[&str] = &[
@@ -257,37 +258,28 @@ impl Target {
         if url.contains('#') {
             return Err("an HTTP remote URL may not hold a fragment".to_string());
         }
-        let uri: ureq::http::Uri = url
-            .parse()
+        let scheme = url.split_once("://").map(|(scheme, _)| scheme);
+        if !scheme
+            .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+        {
+            return Err("the remote URL is neither http:// nor https://".to_string());
+        }
+        // td-url's errors name at most the host, never what came before `@`.
+        let (parsed, userinfo) = td_url::Url::parse_with_userinfo(url, MAX_URL_BYTES)
             .map_err(|_| "the remote URL is not a valid HTTP URL".to_string())?;
-        let https = match uri.scheme_str() {
-            Some("https") => true,
-            Some("http") => false,
-            _ => return Err("the remote URL is neither http:// nor https://".to_string()),
-        };
-        if uri.query().is_some() {
+        let target = parsed.path_and_query();
+        if target.contains('?') {
             return Err("td's HTTP transport does not take a URL with a query".to_string());
         }
-        let authority = uri
-            .authority()
-            .ok_or_else(|| "the remote URL names no host".to_string())?;
-        let (user, password, hostport) = match authority.as_str().rsplit_once('@') {
-            None => (None, None, authority.as_str()),
-            Some((userinfo, hostport)) => {
-                let (user, password) = match userinfo.split_once(':') {
-                    Some((user, password)) => (user, Some(percent_decode(password)?)),
-                    None => (userinfo, None),
-                };
-                (Some(percent_decode(user)?), password, hostport)
-            }
+        let (user, password) = match userinfo {
+            Some(userinfo) => (Some(userinfo.user), userinfo.password),
+            None => (None, None),
         };
-        let path = uri.path();
-        let slash = if path.ends_with('/') { "" } else { "/" };
-        let scheme = if https { "https" } else { "http" };
+        let slash = if target.ends_with('/') { "" } else { "/" };
         Ok(Self {
-            base: format!("{scheme}://{hostport}{path}{slash}"),
-            https,
-            host: authority.host().to_string(),
+            base: format!("{}{target}{slash}", parsed.origin()),
+            https: parsed.https,
+            host: parsed.destination.host.clone(),
             user,
             password,
         })
@@ -339,31 +331,6 @@ impl Target {
         }
         Ok(next)
     }
-}
-
-fn percent_decode(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while let Some(&byte) = bytes.get(at) {
-        if byte != b'%' {
-            out.push(byte);
-            at += 1;
-            continue;
-        }
-        let high = bytes.get(at + 1).and_then(|b| hex_value(*b));
-        let low = bytes.get(at + 2).and_then(|b| hex_value(*b));
-        let (Some(high), Some(low)) = (high, low) else {
-            return Err("the remote URL's credentials hold a bad percent escape".to_string());
-        };
-        out.push(high << 4 | low);
-        at += 3;
-    }
-    let text = String::from_utf8(out).map_err(|_| "the remote URL's credentials are not UTF-8")?;
-    if text.bytes().any(|b| b == b'\n' || b == 0) {
-        return Err("the remote URL's credentials hold a newline or NUL".to_string());
-    }
-    Ok(text)
 }
 
 fn hex_value(byte: u8) -> Option<u8> {
@@ -438,7 +405,7 @@ struct Settings {
     low_speed: Option<LowSpeed>,
     post_buffer: usize,
     user_agent: Option<String>,
-    family: ureq::config::IpFamily,
+    family: transport::Family,
 }
 
 impl Settings {
@@ -523,7 +490,7 @@ impl Settings {
         if let Some(value) = lookup("GIT_HTTP_USER_AGENT") {
             user_agent = Some(value);
         }
-        // ureq unwraps this into a header value, and CONNECT would carry it raw.
+        // It becomes a field value, of the request and of a CONNECT to a proxy.
         if user_agent
             .as_deref()
             .is_some_and(|text| text.bytes().any(|b| b.is_ascii_control() && b != b'\t'))
@@ -542,7 +509,7 @@ impl Settings {
             low_speed,
             post_buffer,
             user_agent,
-            family: ureq::config::IpFamily::Any,
+            family: transport::Family::Any,
         })
     }
 }
@@ -730,9 +697,9 @@ impl Options {
             },
             "family" => {
                 settings.family = match value {
-                    "ipv4" => ureq::config::IpFamily::Ipv4Only,
-                    "ipv6" => ureq::config::IpFamily::Ipv6Only,
-                    "all" => ureq::config::IpFamily::Any,
+                    "ipv4" => transport::Family::Ipv4Only,
+                    "ipv6" => transport::Family::Ipv6Only,
+                    "all" => transport::Family::Any,
                     _ => return INVALID,
                 }
             }
@@ -1153,26 +1120,8 @@ struct Credential {
 impl Credential {
     fn header(&self) -> String {
         let pair = format!("{}:{}", self.user, self.password);
-        format!("Basic {}", base64(pair.as_bytes()))
+        format!("Basic {}", crate::base64::encode(pair.as_bytes()))
     }
-}
-
-pub(crate) fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let byte = |i: usize| chunk.get(i).copied().unwrap_or(0);
-        let word = u32::from(byte(0)) << 16 | u32::from(byte(1)) << 8 | u32::from(byte(2));
-        for (position, shift) in [18, 12, 6, 0].into_iter().enumerate() {
-            if position <= chunk.len() {
-                let index = (word >> shift & 0x3f) as usize;
-                out.push(char::from(ALPHABET.get(index).copied().unwrap_or(b'=')));
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }
 
 /// One `git credential` conversation; its stderr and prompt are Git's own.
@@ -1212,13 +1161,13 @@ fn describe_credential(base: &str, user: Option<&str>, password: Option<&str>) -
 
 // ---- the client ------------------------------------------------------------
 
-type Response = ureq::http::Response<ureq::Body>;
+type Response = transport::Response;
 
 fn content_type(response: &Response) -> String {
     response
-        .headers()
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
+        .header_values("content-type")
+        .next()
+        .and_then(transport::header_text)
         .and_then(|value| value.split(';').next())
         .map(|value| value.trim().to_ascii_lowercase())
         .unwrap_or_default()
@@ -1226,10 +1175,8 @@ fn content_type(response: &Response) -> String {
 
 fn offers_basic(response: &Response) -> bool {
     response
-        .headers()
-        .get_all("www-authenticate")
-        .iter()
-        .filter_map(|value| value.to_str().ok())
+        .header_values("www-authenticate")
+        .filter_map(transport::header_text)
         .flat_map(|value| value.split(','))
         .any(|part| {
             part.trim_start()
@@ -1244,7 +1191,7 @@ fn show_message(response: Response, low_speed: Option<LowSpeed>) {
         return;
     }
     let mut body = Vec::new();
-    if Paced::new(response.into_body().into_reader(), low_speed)
+    if Paced::new(response.into_body(), low_speed)
         .take(MAX_ERROR_BODY)
         .read_to_end(&mut body)
         .is_err()
@@ -1271,7 +1218,7 @@ fn printable_lines(body: &[u8]) -> Vec<String> {
 struct Client {
     target: Target,
     settings: Settings,
-    agent: Option<Agent>,
+    agent: Option<transport::Client>,
     credential: Option<Credential>,
     approved: bool,
     discovery: Option<Discovery>,
@@ -1290,7 +1237,7 @@ impl Client {
     }
 
     /// Built on first use, after Git has said `option family`.
-    fn agent(&mut self) -> Result<Agent, String> {
+    fn agent(&mut self) -> Result<transport::Client, String> {
         if let Some(agent) = &self.agent {
             return Ok(agent.clone());
         }
@@ -1300,33 +1247,61 @@ impl Client {
             .as_deref()
             .map(usable_proxy)
             .transpose()?;
-        let tls = load_tls(&self.settings.ca_bundle, self.target.https)?;
-        let user_agent = self.user_agent();
+        let tls = load_tls(
+            &self.settings.ca_bundle,
+            self.target.https || proxy.as_ref().is_some_and(|proxy| proxy.https),
+        )?;
+        let agent = transport::Client::new(tls, CONNECT_TIMEOUT)
+            .with_max_url(MAX_URL_BYTES)
+            .with_proxy(proxy)
+            .with_family(self.settings.family)
+            .with_resolve(RESOLVE_TIMEOUT)
+            .with_user_agent(Some(self.user_agent()));
+        self.agent = Some(agent.clone());
+        Ok(agent)
+    }
+
+    /// Each read and write may wait the stall bound, or the low-speed time
+    /// when one is set; the exchange as a whole may take as long as it takes.
+    fn timing(&self) -> transport::Timing {
         let stall = self
             .settings
             .low_speed
             .map_or(STALL_TIMEOUT, |low_speed| low_speed.time);
-        let agent = Agent::new_with_config(
-            Agent::config_builder()
-                .proxy(proxy)
-                .http_status_as_error(false)
-                .max_redirects(0)
-                .max_redirects_will_error(false)
-                .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
-                .accept_encoding(AutoHeaderValue::None)
-                .user_agent(user_agent.as_str())
-                .tls_config(tls)
-                .ip_family(self.settings.family)
-                .max_idle_connections(0)
-                .max_idle_connections_per_host(0)
-                .timeout_resolve(Some(RESOLVE_TIMEOUT))
-                .timeout_connect(Some(CONNECT_TIMEOUT))
-                .timeout_per_read(Some(stall))
-                .timeout_per_write(Some(stall))
-                .build(),
-        );
-        self.agent = Some(agent.clone());
-        Ok(agent)
+        transport::Timing {
+            deadline: None,
+            read: Some(stall),
+            write: Some(stall),
+        }
+    }
+
+    /// GET or POST `url` with `fields`, and a body, through `agent`.
+    fn send(
+        &self,
+        agent: &transport::Client,
+        method: &str,
+        url: &str,
+        fields: &[(String, String)],
+        body: Option<(&mut dyn Read, Option<u64>)>,
+    ) -> Result<Response, String> {
+        let url = td_url::Url::parse_within(url, MAX_URL_BYTES).map_err(|e| self.unable(e))?;
+        let fields: Vec<(&str, &str)> = fields
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        // The reader's borrow shortened to this exchange's.
+        let body = body.map(|(reader, length)| (reader as &mut dyn Read, length));
+        agent
+            .send(
+                transport::Request {
+                    method,
+                    url: &url,
+                    fields: &fields,
+                    body,
+                },
+                self.timing(),
+            )
+            .map_err(|e| self.unable(e))
     }
 
     /// `git/VERSION`, which servers key behavior on, unless one was set.
@@ -1437,24 +1412,24 @@ impl Client {
         loop {
             let agent = self.agent()?;
             let url = format!("{}{tail}", self.target.base);
-            let mut request = agent
-                .get(&url)
-                .header("Accept", "*/*")
-                .header("Pragma", "no-cache");
+            let mut fields = vec![
+                ("Accept".to_string(), "*/*".to_string()),
+                ("Pragma".to_string(), "no-cache".to_string()),
+            ];
             if service == "git-upload-pack" {
-                request = request.header("Git-Protocol", "version=2");
+                fields.push(("Git-Protocol".to_string(), "version=2".to_string()));
             }
             if let Some(authorization) = self.authorization() {
-                request = request.header("Authorization", &authorization);
+                fields.push(("Authorization".to_string(), authorization));
             }
-            let response = request.call().map_err(|e| self.unable(e))?;
-            let status = response.status().as_u16();
+            let response = self.send(&agent, "GET", &url, &fields, None)?;
+            let status = response.status;
             match status {
                 200..=299 => {
                     self.approve();
                     let kind = content_type(&response);
                     let mut body = Vec::new();
-                    Paced::new(response.into_body().into_reader(), self.settings.low_speed)
+                    Paced::new(response.into_body(), self.settings.low_speed)
                         .take(MAX_ADVERTISEMENT + 1)
                         .read_to_end(&mut body)
                         .map_err(|e| self.unable(e))?;
@@ -1472,10 +1447,8 @@ impl Client {
                         return Err(self.unable("too many redirects"));
                     }
                     let location = response
-                        .headers()
-                        .get("location")
-                        .and_then(|value| value.to_str().ok())
-                        .ok_or_else(|| self.unable("a redirect with no location"))?
+                        .location()
+                        .ok_or_else(|| self.unable("a redirect without one usable location"))?
                         .to_string();
                     let next = self.target.redirected(&url, &location, &tail)?;
                     if next.origin_key() != self.target.origin_key() {
@@ -1605,18 +1578,17 @@ impl Client {
                 framed,
                 ended: false,
             };
-            let builder = self.post_builder(&agent, service, &url, framed);
-            let response = builder
-                .send(SendBody::from_reader(&mut stream))
-                .map_err(|e| self.unable(e))?;
-            let status = response.status().as_u16();
+            // Of a length not known until it is sent: chunked, as Git sends it.
+            let fields = self.post_fields(service, framed);
+            let response = self.send(&agent, "POST", &url, &fields, Some((&mut stream, None)))?;
+            let status = response.status;
             if !(200..300).contains(&status) {
                 return Err(format!("RPC failed; HTTP {status}"));
             }
             response
         };
         self.approve();
-        let mut reader = Paced::new(response.into_body().into_reader(), self.settings.low_speed);
+        let mut reader = Paced::new(response.into_body(), self.settings.low_speed);
         let mut buffer = vec![0_u8; 64 * 1024];
         let mut wrote = false;
         loop {
@@ -1637,24 +1609,24 @@ impl Client {
         Ok(())
     }
 
-    fn post_builder(
-        &self,
-        agent: &Agent,
-        service: &str,
-        url: &str,
-        framed: bool,
-    ) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
-        let mut builder = agent
-            .post(url)
-            .header("Content-Type", &format!("application/x-{service}-request"))
-            .header("Accept", &format!("application/x-{service}-result"));
+    fn post_fields(&self, service: &str, framed: bool) -> Vec<(String, String)> {
+        let mut fields = vec![
+            (
+                "Content-Type".to_string(),
+                format!("application/x-{service}-request"),
+            ),
+            (
+                "Accept".to_string(),
+                format!("application/x-{service}-result"),
+            ),
+        ];
         if framed {
-            builder = builder.header("Git-Protocol", "version=2");
+            fields.push(("Git-Protocol".to_string(), "version=2".to_string()));
         }
         if let Some(authorization) = self.authorization() {
-            builder = builder.header("Authorization", &authorization);
+            fields.push(("Authorization".to_string(), authorization));
         }
-        builder
+        fields
     }
 
     fn post_buffered(
@@ -1666,11 +1638,17 @@ impl Client {
     ) -> Result<Response, String> {
         loop {
             let agent = self.agent()?;
-            let response = self
-                .post_builder(&agent, service, url, framed)
-                .send(body)
-                .map_err(|e| self.unable(e))?;
-            let status = response.status().as_u16();
+            let fields = self.post_fields(service, framed);
+            let mut reader = body;
+            let length = body.len() as u64;
+            let response = self.send(
+                &agent,
+                "POST",
+                url,
+                &fields,
+                Some((&mut reader, Some(length))),
+            )?;
+            let status = response.status;
             if status == 401 {
                 self.reauthenticate(offers_basic(&response))?;
                 continue;
@@ -1911,6 +1889,23 @@ mod tests {
         Settings::new(&target, &config, &[], &no_env)
     }
 
+    /// A plain remote needs no trust store unless an https proxy is
+    /// reached on the way, which does.
+    #[test]
+    fn an_https_proxy_needs_the_trust_store_for_a_plain_remote() {
+        let target = Target::parse("http://a.test/r.git").unwrap();
+        let unreadable = || {
+            let mut settings = Settings::new(&target, &[], &[], &no_env).unwrap();
+            settings.ca_bundle = "/no/such".to_string();
+            settings
+        };
+        assert!(Client::new(target.clone(), unreadable()).agent().is_ok());
+        let mut settings = unreadable();
+        settings.proxy = Some("https://p.test:3128".to_string());
+        let error = Client::new(target, settings).agent().err().unwrap();
+        assert!(error.contains("/no/such"), "{error}");
+    }
+
     #[test]
     fn a_setting_it_cannot_honor_is_refused_by_name() {
         for key in [
@@ -2122,6 +2117,17 @@ mod tests {
             assert_eq!(next.user, None, "{elsewhere}");
             assert_eq!(next.password, None, "{elsewhere}");
         }
+        // An absolute name and its relative one are two origins, either way.
+        for (from, to) in [("build.", "build"), ("build", "build.")] {
+            let target = Target::parse(&format!("https://me:pw@{from}/r")).unwrap();
+            let requested = format!("{}{tail}", target.base);
+            let next = target
+                .redirected(&requested, &format!("https://{to}/r.git/{tail}"), tail)
+                .unwrap();
+            assert_eq!(next.base, format!("https://{to}/r.git/"));
+            assert_eq!(next.user, None, "{from} to {to}");
+            assert_eq!(next.password, None, "{from} to {to}");
+        }
         let plain = Target::parse("http://me:pw@a.test/r").unwrap();
         let requested = format!("{}{tail}", plain.base);
         let next = plain
@@ -2195,6 +2201,11 @@ mod tests {
         assert!(!client::no_proxy_matches("a.test", "bad-a.test"));
         assert!(!client::no_proxy_matches("", "a.test"));
         assert!(!client::no_proxy_matches(",,", "a.test"));
+        // A trailing dot on either is ignored, as curl ignores it.
+        assert!(client::no_proxy_matches("build", "build."));
+        assert!(client::no_proxy_matches("build.", "build"));
+        assert!(client::no_proxy_matches(".a.test.", "sub.a.test."));
+        assert!(!client::no_proxy_matches("build.", "rebuild"));
     }
 
     #[test]
@@ -2229,7 +2240,7 @@ mod tests {
         assert_eq!(options.signed, Some("--signed=if-asked"));
         assert_eq!(options.push_options, ["a\tb"]);
         assert_eq!(options.leases, ["--force-with-lease=refs/heads/a:\""]);
-        assert_eq!(held.family, ureq::config::IpFamily::Ipv4Only);
+        assert_eq!(held.family, transport::Family::Ipv4Only);
         assert_eq!(options.set("dry-run false", &mut held), "ok\n");
         assert!(!options.dry_run);
     }
@@ -2462,21 +2473,6 @@ mod tests {
         assert!(check.finish().is_err());
         for bad in ["zzzz", "0002", "0003", "fff5"] {
             assert!(FrameCheck::default().feed(bad.as_bytes()).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn base64_matches_the_rfc_vectors() {
-        for (plain, encoded) in [
-            ("", ""),
-            ("f", "Zg=="),
-            ("fo", "Zm8="),
-            ("foo", "Zm9v"),
-            ("foob", "Zm9vYg=="),
-            ("fooba", "Zm9vYmE="),
-            ("foobar", "Zm9vYmFy"),
-        ] {
-            assert_eq!(base64(plain.as_bytes()), encoded);
         }
     }
 

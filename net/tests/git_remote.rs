@@ -739,6 +739,14 @@ fn redirects_move_the_base_keep_credentials_home_and_never_downgrade() {
         .unwrap();
     expect_failure(&output, "from https to plain http");
 
+    // Two locations, which parsers read differently: refused.
+    let output = site
+        .trusting()
+        .args(["ls-remote", &open.url("two-locations/r.git")])
+        .output()
+        .unwrap();
+    expect_failure(&output, "without one usable location");
+
     // Redirects turned off.
     let output = site
         .trusting()

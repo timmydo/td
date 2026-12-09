@@ -45,45 +45,82 @@ fn left_until(at: Option<Instant>) -> Option<Option<Duration>> {
     }
 }
 
-/// The addresses `host` names on `port`, at most `MAX_ADDRESSES`. An
-/// address literal is taken as it is; a name is looked up on the
-/// platform's blocking resolver, in a thread of its own when there is a
-/// deadline, which stops waiting for it at the deadline.
-pub(super) fn resolve(host: &str, port: u16, deadline: Deadline) -> Result<Vec<SocketAddr>, Error> {
+/// Which address families a name may resolve to, as ureq's `IpFamily`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Family {
+    #[default]
+    Any,
+    Ipv4Only,
+    Ipv6Only,
+}
+
+impl Family {
+    fn wants(self, address: &SocketAddr) -> bool {
+        match self {
+            Family::Any => true,
+            Family::Ipv4Only => address.is_ipv4(),
+            Family::Ipv6Only => address.is_ipv6(),
+        }
+    }
+}
+
+/// How a `host:port` is looked up: the platform's resolver
+/// (`platform_lookup`), or in tests one that never answers.
+pub(super) type Lookup = fn(&str) -> io::Result<Vec<SocketAddr>>;
+
+/// The platform's blocking resolver.
+pub(super) fn platform_lookup(netloc: &str) -> io::Result<Vec<SocketAddr>> {
+    netloc.to_socket_addrs().map(|found| found.collect())
+}
+
+/// The addresses `host` names on `port` in `family`, at most
+/// `MAX_ADDRESSES`. An address literal is taken as it is; a name is looked
+/// up by `lookup`, a blocking resolver, in a thread of its own when the
+/// lookup is bounded (by `bound` or the deadline), which stops waiting for
+/// it at the bound; a thread the system refuses is a lookup failure.
+pub(super) fn resolve(
+    host: &str,
+    port: u16,
+    family: Family,
+    lookup: Lookup,
+    bound: Option<Duration>,
+    deadline: Deadline,
+) -> Result<Vec<SocketAddr>, Error> {
     let literal = host
         .strip_prefix('[')
         .and_then(|inner| inner.strip_suffix(']'))
         .unwrap_or(host);
-    if let Ok(ip) = literal.parse::<IpAddr>() {
-        return Ok(vec![SocketAddr::new(ip, port)]);
-    }
-    let netloc = format!("{host}:{port}");
-    let found: Vec<SocketAddr> = match deadline.left()? {
-        None => netloc.to_socket_addrs().map_err(Error::Resolve)?.collect(),
-        Some(left) => {
-            let (send, receive) = mpsc::sync_channel(1);
-            std::thread::Builder::new()
-                .name("td-net-resolve".into())
-                .spawn(move || {
-                    let _ = send.send(
-                        netloc
-                            .to_socket_addrs()
-                            .map(|found| found.collect::<Vec<_>>()),
-                    );
-                })
-                .map_err(Error::Resolve)?;
-            match receive.recv_timeout(left) {
-                Ok(found) => found.map_err(Error::Resolve)?,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(Error::Timeout("the name lookup"))
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(Error::Resolve(io::Error::other("the lookup ended")))
+    let found: Vec<SocketAddr> = if let Ok(ip) = literal.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        let netloc = format!("{host}:{port}");
+        match sooner(deadline.left()?, bound) {
+            None => lookup(&netloc).map_err(Error::Resolve)?,
+            Some(wait) => {
+                let (send, receive) = mpsc::sync_channel(1);
+                std::thread::Builder::new()
+                    .name("td-net-resolve".into())
+                    .spawn(move || {
+                        let _ = send.send(lookup(&netloc));
+                    })
+                    .map_err(Error::Resolve)?;
+                match receive.recv_timeout(wait) {
+                    Ok(found) => found.map_err(Error::Resolve)?,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        return Err(Error::Timeout("the name lookup"))
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(Error::Resolve(io::Error::other("the lookup ended")))
+                    }
                 }
             }
         }
     };
-    let found: Vec<SocketAddr> = found.into_iter().take(MAX_ADDRESSES).collect();
+    let found: Vec<SocketAddr> = found
+        .into_iter()
+        .filter(|address| family.wants(address))
+        .take(MAX_ADDRESSES)
+        .collect();
     if found.is_empty() {
         return Err(Error::Resolve(io::Error::other("no address")));
     }
@@ -140,13 +177,13 @@ pub(super) fn connect(addresses: &[SocketAddr], until: Instant) -> Result<TcpStr
 
 /// What every raw read and write on a connection's socket is held to:
 /// the instant it must finish by, if any (the exchange's deadline, or the
-/// sooner end of the connect budget while the TLS handshake runs), and the
-/// longest one read or one write may wait within it.
+/// sooner end of the connect budget while the connection is set up), and
+/// the longest one read or one write may wait within it.
 #[derive(Clone, Copy, Debug, Default)]
-struct Bounds {
-    until: Option<Instant>,
-    read: Option<Duration>,
-    write: Option<Duration>,
+pub(super) struct Bounds {
+    pub(super) until: Option<Instant>,
+    pub(super) read: Option<Duration>,
+    pub(super) write: Option<Duration>,
 }
 
 type Shared = Arc<Mutex<Bounds>>;
@@ -159,7 +196,8 @@ fn sooner(left: Option<Duration>, bound: Option<Duration>) -> Option<Duration> {
     }
 }
 
-/// The socket, each raw read and write armed from its bounds first.
+/// The socket, each raw read and write armed from its bounds first, so a
+/// peer dripping bytes into one TLS record cannot stretch a read past them.
 pub(super) struct Armed {
     socket: TcpStream,
     bounds: Shared,
@@ -201,24 +239,22 @@ impl Write for Armed {
     }
 }
 
-/// A byte stream a connection is made of: the armed socket, or TLS over it.
+/// A byte stream a connection is made of: the armed socket, TLS over it,
+/// or TLS over TLS to a proxy.
 pub(super) trait Io: Read + Write + Send {}
 impl<T: Read + Write + Send> Io for T {}
 
-/// One connection, plain or TLS, whose every raw read and write is held
-/// to what is left of its deadline and to its own bound.
+/// One connection, in layers over one armed socket, whose every raw read
+/// and write is held to its bounds.
 pub(super) struct Conn {
     io: Box<dyn Io>,
     bounds: Shared,
 }
 
 impl Conn {
-    /// `socket` plain, every raw operation held to `deadline`.
-    pub(super) fn plain(socket: TcpStream, deadline: Deadline) -> Conn {
-        let bounds: Shared = Arc::new(Mutex::new(Bounds {
-            until: deadline.0,
-            ..Bounds::default()
-        }));
+    /// `socket` plain, every raw operation held to `bounds`.
+    pub(super) fn plain(socket: TcpStream, bounds: Bounds) -> Conn {
+        let bounds: Shared = Arc::new(Mutex::new(bounds));
         Conn {
             io: Box::new(Armed {
                 socket,
@@ -228,17 +264,10 @@ impl Conn {
         }
     }
 
-    /// TLS over `socket` to `host` (a name, or an address literal in its
-    /// brackets). The handshake's raw operations are held to the sooner of
-    /// `connect_until` (the connect budget, which the connect itself
-    /// started) and the deadline; the exchange's then to the deadline.
-    pub(super) fn tls(
-        socket: TcpStream,
-        config: Arc<ClientConfig>,
-        host: &str,
-        connect_until: Instant,
-        deadline: Deadline,
-    ) -> Result<Conn, Error> {
+    /// TLS to `host` (a name, or an address literal in its brackets) over
+    /// this connection, the handshake's raw operations held to its bounds
+    /// as they stand.
+    pub(super) fn tls(self, config: Arc<ClientConfig>, host: &str) -> Result<Conn, Error> {
         let bare = host
             .strip_prefix('[')
             .and_then(|inner| inner.strip_suffix(']'))
@@ -247,8 +276,7 @@ impl Conn {
             .map_err(|_| Error::Tls(format!("{host} is not a name TLS can verify")))?;
         let connection =
             ClientConnection::new(config, name).map_err(|error| Error::Tls(error.to_string()))?;
-        let conn = Conn::plain(socket, Deadline(Some(deadline.or_sooner(connect_until))));
-        let mut stream = StreamOwned::new(connection, conn.io);
+        let mut stream = StreamOwned::new(connection, self.io);
         while stream.conn.is_handshaking() {
             stream
                 .conn
@@ -261,12 +289,10 @@ impl Conn {
                     _ => Error::Io(error),
                 })?;
         }
-        let tls = Conn {
+        Ok(Conn {
             io: Box::new(stream),
-            bounds: conn.bounds,
-        };
-        tls.set(|bounds| bounds.until = deadline.0)?;
-        Ok(tls)
+            bounds: self.bounds,
+        })
     }
 
     fn set(&self, change: impl FnOnce(&mut Bounds)) -> Result<(), Error> {
@@ -278,17 +304,9 @@ impl Conn {
         Ok(())
     }
 
-    /// Bound each read by `read` and each write by `write`, within the
-    /// deadline.
-    pub(super) fn set_idle(
-        &self,
-        read: Option<Duration>,
-        write: Option<Duration>,
-    ) -> Result<(), Error> {
-        self.set(|bounds| {
-            bounds.read = read;
-            bounds.write = write;
-        })
+    /// Hold every raw operation from here on to `until`.
+    pub(super) fn set_until(&self, until: Option<Instant>) -> Result<(), Error> {
+        self.set(|bounds| bounds.until = until)
     }
 }
 

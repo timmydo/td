@@ -1,9 +1,34 @@
 //! `web_fetch`'s URLs and pages (DESIGN.md §12): a URL the model wrote,
-//! taken only in a form whose host every parser reads alike, so the
-//! destination judged is the one the fetch service connects to; a
-//! redirect's `location` joined against it; and a response as text.
+//! taken only in a form whose host every parser reads alike and a network
+//! rule can name, so the destination judged is the one the fetch service
+//! connects to; a redirect's `location` joined against it; and a response
+//! as text.
 
 pub use td_url::Url;
+
+/// `text` as `web_fetch` takes a URL: td-url's form, its host then held
+/// to the allowlist's rule (`Destination::parse`), which is stricter than
+/// a URL's: a host no network rule can name (`_dmarc.example`) is
+/// refused, since no rule, allowlist entry or card could let it through.
+pub fn parse(text: &str) -> Result<Url, String> {
+    nameable(Url::parse(text)?)
+}
+
+/// Where a redirect from `url` to `location` goes, held as `parse` holds
+/// a URL.
+pub fn join(url: &Url, location: &str) -> Result<Url, String> {
+    nameable(url.join(location)?)
+}
+
+fn nameable(url: Url) -> Result<Url, String> {
+    match crate::config::Destination::parse(&url.destination.text()) {
+        Ok(_) => Ok(url),
+        Err(_) => Err(format!(
+            "its host {:?} is not one a network rule can name, of letters, digits and hyphens",
+            url.destination.host
+        )),
+    }
+}
 
 /// The most redirects one call follows.
 pub const MAX_REDIRECTS: usize = 5;
@@ -134,6 +159,37 @@ pub fn page(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// A host td-url takes but no network rule can name is refused, first
+    /// asked or redirected to, so every destination judged reads back as
+    /// the rule a card offers.
+    #[test]
+    fn a_url_is_taken_only_with_a_host_a_rule_can_name() {
+        for text in ["https://a_b.example/", "http://_dmarc.example:8080/x"] {
+            assert!(Url::parse(text).is_ok(), "{text}");
+            let why = parse(text).unwrap_err();
+            assert!(why.contains("network rule"), "{why}");
+        }
+        for text in [
+            "https://a-b.example/",
+            "http://10.0.0.1:8080/",
+            "https://[::1]/",
+        ] {
+            let url = parse(text).unwrap();
+            let named = crate::config::Destination::parse(&url.destination.text()).unwrap();
+            assert_eq!(named, url.destination, "{text}");
+        }
+        let from = parse("https://example.org/a/b").unwrap();
+        assert_eq!(join(&from, "c").unwrap().text(), "https://example.org/a/c");
+        assert!(Url::parse("https://example.org/")
+            .unwrap()
+            .join("https://a_b.example/")
+            .is_ok());
+        let why = join(&from, "https://a_b.example/").unwrap_err();
+        assert!(why.contains("network rule"), "{why}");
+        let why = join(&from, "//x_y.example.org/").unwrap_err();
+        assert!(why.contains("network rule"), "{why}");
+    }
 
     #[test]
     fn a_page_is_text_and_anything_else_refused_by_its_type() {

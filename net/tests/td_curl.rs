@@ -270,9 +270,14 @@ fn a_body_that_may_be_cut_short_is_a_failure() {
     );
     expect(&output, 1, "did not say how long");
     assert!(!site.path("out").exists());
-    for path in ["unframed/x", "odd-encoding/x"] {
+    // A transfer coding td-h1 does not decode is refused with the head,
+    // before any of the body: no length can be read from it either.
+    for (path, why) in [
+        ("unframed/x", "did not say how long"),
+        ("odd-encoding/x", "a transfer coding other than chunked"),
+    ] {
         let output = run(&mut site.curl(), &[&origin.url(path)]);
-        expect(&output, 1, "did not say how long");
+        expect(&output, 1, why);
         assert_eq!(stdout(&output), "");
     }
 }
@@ -391,6 +396,25 @@ fn redirects_are_asked_for_keep_headers_home_and_never_downgrade() {
     );
     expect(&output, 1, "cannot read where to");
     assert!(!site.path("out").exists());
+    // Nor one with two locations, which parsers read differently.
+    let output = run(
+        &mut site.curl(),
+        &["-fL", "-o", "out", &near.url("two-locations/dumb/x")],
+    );
+    expect(&output, 1, "cannot read where to");
+    assert!(!site.path("out").exists());
+
+    // A Host given with -H is the request's host, sent once.
+    let output = run(
+        &mut site.curl(),
+        &["-f", "-H", "Host: named.example", &near.url("dumb/host")],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let heard = std::fs::read_to_string(&near_log).unwrap();
+    assert!(
+        heard.contains("GET /dumb/host? ") && heard.contains(" host=named.example accept="),
+        "{heard}"
+    );
 
     let far_enough = format!("{}dumb/x", "moved/".repeat(10));
     let output = run(&mut site.curl(), &["-fL", &near.url(&far_enough)]);

@@ -13,7 +13,6 @@ use std::io::Read;
 use std::time::Duration;
 
 use rustls::pki_types::{pem::PemObject, CertificateDer};
-use ureq::{Proxy, ProxyProtocol};
 
 pub(crate) const DEFAULT_CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 const MAX_CA_BUNDLE: u64 = 16 * 1024 * 1024;
@@ -112,17 +111,20 @@ pub(crate) fn select_proxy(
 }
 
 /// A host matches an entry it equals or is a subdomain of; `*` matches all.
+/// A trailing dot on either is ignored, as curl ignores it: `build.` is
+/// bypassed by `build`, and `build` by `build.`.
 pub(crate) fn no_proxy_matches(list: &str, host: &str) -> bool {
-    let host = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
     list.split(',').any(|entry| {
         let entry = entry
             .trim()
             .trim_start_matches('.')
             .trim_start_matches('[')
-            .trim_end_matches(']')
+            .trim_end_matches(']');
+        let entry = entry
+            .strip_suffix('.')
+            .unwrap_or(entry)
             .to_ascii_lowercase();
         !entry.is_empty()
             && (entry == "*"
@@ -149,48 +151,49 @@ pub(crate) fn printable(bytes: &[u8]) -> String {
 
 /// A proxy this client can use, or why not. The value may hold a password, so
 /// no error says what it was.
-pub(crate) fn usable_proxy(value: &str) -> Result<Proxy, String> {
-    let proxy = Proxy::new(value)
-        .map_err(|_| "the configured HTTP proxy is not a valid proxy URL".to_string())?;
-    if !matches!(proxy.protocol(), ProxyProtocol::Http | ProxyProtocol::Https) {
+pub(crate) fn usable_proxy(value: &str) -> Result<td_url::Proxy, String> {
+    let scheme = value.split_once("://").map_or("", |(scheme, _)| scheme);
+    if scheme.to_ascii_lowercase().starts_with("socks") {
         return Err("td's HTTP transport does not support a SOCKS proxy".to_string());
     }
-    // Curl and this client's defaults differ, so saying one is the only safe way.
-    if proxy.uri().port_u16().is_none() {
-        return Err("the configured HTTP proxy names no port".to_string());
-    }
-    Ok(proxy)
+    // Curl and this client's defaults differ, so saying a port is the only
+    // safe way; td-url's errors never repeat the value.
+    td_url::Proxy::parse(value).map_err(|why| {
+        if why.contains("no port") {
+            "the configured HTTP proxy names no port".to_string()
+        } else {
+            "the configured HTTP proxy is not a valid proxy URL".to_string()
+        }
+    })
 }
 
-pub(crate) fn load_tls(bundle: &str, required: bool) -> Result<ureq::tls::TlsConfig, String> {
+pub(crate) fn load_tls(
+    bundle: &str,
+    required: bool,
+) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
     let bytes = match read_bundle(bundle) {
         Ok(bytes) => bytes,
-        // A plain http remote has no use for the store. A redirect to https is
-        // another origin, so it comes back here as required.
+        // A plain http remote reached straight or through a plain proxy has
+        // no use for the store; an https proxy needs it, so its callers ask
+        // for it as required. A redirect to https is another origin, so it
+        // comes back here as required.
         Err(_) if !required => {
-            return Ok(crate::fetchd::tls(
-                ureq::tls::RootCerts::new_with_certs(&[]),
-            ))
+            return crate::transport::with_roots(rustls::RootCertStore::empty())
+                .map_err(|e| e.to_string())
         }
         Err(error) => return Err(error),
     };
-    let mut roots = Vec::new();
-    let mut check = rustls::RootCertStore::empty();
+    let mut roots = rustls::RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(&bytes) {
         let cert = cert.map_err(|e| format!("CA bundle {bundle}: {e}"))?;
         // One root rustls cannot parse is one root not trusted; the rest of a
         // pinned store stands, and an all-unusable one fails below.
-        let der = ureq::tls::Certificate::from_der(cert.as_ref()).to_owned();
-        if check.add(cert).is_ok() {
-            roots.push(der);
-        }
+        let _ = roots.add(cert);
     }
     if roots.is_empty() {
         return Err(format!("CA bundle {bundle} holds no usable certificate"));
     }
-    Ok(crate::fetchd::tls(ureq::tls::RootCerts::new_with_certs(
-        &roots,
-    )))
+    crate::transport::with_roots(roots).map_err(|e| e.to_string())
 }
 
 fn read_bundle(path: &str) -> Result<Vec<u8>, String> {

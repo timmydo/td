@@ -115,8 +115,9 @@ HTTP/1.1 client (`net/src/transport`: td-url reads the URL, td-h1 frames the
 exchange, rustls over `td-tls-provider` with webpki-roots' public roots
 carries HTTPS) with `user-agent: td-net/1`; requests are sequential. The
 repository URL is held to td-url's rules (at most 2,048 bytes, a host that
-is a DNS name of letters, digits and hyphens or an IP address, nothing
-percent-encoded in the authority). The absolute acquisition budget is
+is a DNS name of letters, digits, hyphens and underscores, its last label
+not a number, or an IP address, nothing percent-encoded in the
+authority). The absolute acquisition budget is
 one hour: the name lookup, and every raw read and write on the socket (the
 TLS handshake's and those within one TLS record included) are held to
 what is left of it; the connect and the handshake share 30 s within it.

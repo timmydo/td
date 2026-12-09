@@ -1,15 +1,29 @@
 //! URLs as td fetches them, no_std over td-std's heap types
-//! (td-std/DESIGN.md): the strict form td-agent's
-//! `web_fetch` judges a destination by (`Url`, `Destination`), and the
-//! browser's references on top of it (`resolve`, `address`), which take
-//! what a document or a person wrote and either reduce it to that strict
-//! form or say why not. A reference is never read one way here and
-//! another by the fetch service: everything this crate hands back parses
-//! again through `Url::parse`. A client that sends credentials takes a
+//! (td-std/DESIGN.md): the strict form td's clients fetch (`Url`), an
+//! allowlist's destination (`Destination`), and the browser's references
+//! on top of them (`resolve`, `address`), which take what a document or a
+//! person wrote and either reduce it to that strict form or say why not.
+//! A reference is never read one way here and another by the fetch
+//! service: everything this crate hands back parses again through
+//! `Url::parse`. A URL's host may hold underscores, a destination's may
+//! not: a URL whose `destination` must be named by an allowlist or a rule
+//! (td-agent's `web_fetch`) is also held to `Destination::parse`, which
+//! refuses such a host. A client that sends credentials takes a
 //! URL's user and password apart from it (`Url::parse_with_userinfo`),
 //! one that goes through a proxy reads it as `Proxy` and names each
 //! origin to it in `Url::authority_form`, and each caller may bound a
 //! URL's length itself (`Url::parse_within`, `Url::join_within`).
+//!
+//! A DNS name ending in a dot is absolute (`build.`): a resolver looks
+//! it up as written, never under a search suffix, so it may name another
+//! host than `build`. The forms a client fetching over the network reads
+//! a URL by (`Url::parse_within`, `Url::join_within`,
+//! `Url::parse_with_userinfo`, `Proxy::parse`) keep that dot, so
+//! `http://build./` is another origin than `http://build/`. `Url::parse`,
+//! `Url::join` and the references (`resolve`, `address`) drop it, as a
+//! destination does, for callers that judge a host by a name written
+//! without it: an allowlist, a blocklist, a cookie jar (td-web,
+//! td-agent, td-mail, td-page).
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
@@ -28,8 +42,12 @@ pub struct Destination {
 
 impl Destination {
     /// `host`, `host:port`, `[v6]` or `[v6]:port`; 443 when no port is
-    /// named.
+    /// named. A name is held to `dns_or_v4`, as an allowlist names one.
     pub fn parse(text: &str) -> Result<Self, String> {
+        Self::parse_with(text, Names::Strict)
+    }
+
+    fn parse_with(text: &str, names: Names) -> Result<Self, String> {
         let wrong = || format!("{text:?} is not a host with an optional port");
         let (host, port) = if let Some(rest) = text.strip_prefix('[') {
             let (inner, after) = rest.split_once(']').ok_or_else(wrong)?;
@@ -44,7 +62,7 @@ impl Destination {
                 Some((host, port)) => (host, Some(port)),
                 None => (text, None),
             };
-            (dns_or_v4(host).ok_or_else(wrong)?, port)
+            (name_or_v4(host, names).ok_or_else(wrong)?, port)
         };
         let port = match port {
             None => 443,
@@ -68,13 +86,31 @@ impl Destination {
     }
 }
 
+/// Which names a host may be: a destination's (an allowlist's, the egress
+/// relay's), a URL's, which may also hold underscores, or a URL's as a
+/// fetching client reads it, which also keeps an absolute name's
+/// trailing dot.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Names {
+    Strict,
+    Url,
+    Absolute,
+}
+
 /// `host` as a destination names it: an IPv4 address, or a DNS name of
-/// letters, digits and hyphens, in lower case, a trailing dot dropped,
-/// whose last label is not a number, decimal or `0x` hexadecimal, since
-/// the resolver reads such a name (`10.1`, `0x7f.1`, `2130706433`) as an
-/// address. The egress relay's `parse_host` (net/src/egress.rs) holds
-/// the same rule.
+/// letters, digits and hyphens, in lower case, a trailing dot dropped, no
+/// label beginning or ending in a hyphen, whose last label is not a
+/// number, decimal or `0x` hexadecimal, since the resolver reads such a
+/// name (`10.1`, `0x7f.1`, `2130706433`) as an address. The egress
+/// relay's `parse_host` (net/src/egress.rs) holds the same rule. A URL's
+/// host may also hold underscores, as WHATWG's URL standard takes them
+/// and some hosts' names do; such a host is never a destination an
+/// allowlist names.
 pub fn dns_or_v4(host: &str) -> Option<String> {
+    name_or_v4(host, Names::Strict)
+}
+
+fn name_or_v4(host: &str, names: Names) -> Option<String> {
     if host.parse::<core::net::Ipv4Addr>().is_ok() {
         return Some(host.to_string());
     }
@@ -84,9 +120,9 @@ pub fn dns_or_v4(host: &str) -> Option<String> {
             && label.len() <= 63
             && !label.starts_with('-')
             && !label.ends_with('-')
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && label.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || b == b'-' || (names != Names::Strict && b == b'_')
+            })
     };
     let numeric = name.rsplit('.').next().is_some_and(|last| {
         let hex = last
@@ -96,8 +132,9 @@ pub fn dns_or_v4(host: &str) -> Option<String> {
         last.bytes().all(|b| b.is_ascii_digit())
             || hex.is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
     });
+    let kept = if names == Names::Absolute { host } else { name };
     (!name.is_empty() && name.len() <= 253 && name.split('.').all(label_ok) && !numeric)
-        .then(|| name.to_ascii_lowercase())
+        .then(|| kept.to_ascii_lowercase())
 }
 
 /// A URL as it is fetched: its origin, `scheme://host[:port]` with the
@@ -116,19 +153,17 @@ impl Url {
     /// DNS name, an IPv4 address or a bracketed IPv6 address, with no user,
     /// password or percent-encoding in its authority, at most `MAX_URL`
     /// bytes; anything else is refused rather than read the way one parser
-    /// might and another not.
+    /// might and another not. A name's trailing dot is dropped (the crate
+    /// doc says for whom).
     pub fn parse(text: &str) -> Result<Self, String> {
-        Self::parse_within(text, MAX_URL)
+        without_userinfo(parse_parts(text, MAX_URL, Names::Url)?)
     }
 
-    /// `parse` with the caller's bound on the URL's length in place of
-    /// `MAX_URL`.
+    /// `parse` as a fetching client reads a URL: the caller's bound on its
+    /// length in place of `MAX_URL`, and an absolute name's trailing dot
+    /// kept, so it is looked up as written and is its own origin.
     pub fn parse_within(text: &str, max: usize) -> Result<Self, String> {
-        let parts = parse_parts(text, max)?;
-        if parts.userinfo.is_some() {
-            return Err("the URL names a user or a password, which are not sent".into());
-        }
-        Ok(parts.url)
+        without_userinfo(parse_parts(text, max, Names::Absolute)?)
     }
 
     /// `parse_within`, but a user, or a user and a password, before the
@@ -137,7 +172,7 @@ impl Url {
     /// give UTF-8 without NUL, CR or LF. Only a client that sends them as
     /// credentials takes this form; the URL it returns carries neither.
     pub fn parse_with_userinfo(text: &str, max: usize) -> Result<(Self, Option<Userinfo>), String> {
-        let parts = parse_parts(text, max)?;
+        let parts = parse_parts(text, max, Names::Absolute)?;
         Ok((parts.url, parts.userinfo))
     }
 
@@ -157,12 +192,17 @@ impl Url {
     /// without its scheme, a path, a query or a path relative to this
     /// one's directory; then taken as `parse` takes any.
     pub fn join(&self, location: &str) -> Result<Self, String> {
-        self.join_within(location, MAX_URL)
+        Self::parse(&self.joined(location)?)
     }
 
-    /// `join` with the caller's bound on the joined URL's length in place
-    /// of `MAX_URL`.
+    /// `join`, the result taken as `parse_within` takes any: up to `max`
+    /// bytes, an absolute name's trailing dot kept.
     pub fn join_within(&self, location: &str, max: usize) -> Result<Self, String> {
+        Self::parse_within(&self.joined(location)?, max)
+    }
+
+    /// `location` joined against this URL, as text.
+    fn joined(&self, location: &str) -> Result<String, String> {
         let location = location.trim();
         // `http:/x` or `https:x` is read differently by each parser; only
         // a scheme followed by `//` is taken as one.
@@ -203,8 +243,16 @@ impl Url {
             let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
             format!("{}{directory}/{location}", self.origin)
         };
-        Self::parse_within(&joined, max)
+        Ok(joined)
     }
+}
+
+/// The URL of `parts`, refused when it named a user or a password.
+fn without_userinfo(parts: Parts) -> Result<Url, String> {
+    if parts.userinfo.is_some() {
+        return Err("the URL names a user or a password, which are not sent".into());
+    }
+    Ok(parts.url)
 }
 
 /// `Url::authority_form`, written by `Display`.
@@ -253,17 +301,17 @@ fn scheme_is_https(scheme: &str) -> Result<bool, String> {
     }
 }
 
-fn parse_parts(text: &str, max: usize) -> Result<Parts, String> {
+fn parse_parts(text: &str, max: usize, names: Names) -> Result<Parts, String> {
     check_text(text, max)?;
     let (scheme, rest) = text
         .split_once("://")
         .ok_or("the URL has no scheme; it begins http:// or https://")?;
-    parse_after_scheme(scheme_is_https(scheme)?, rest)
+    parse_after_scheme(scheme_is_https(scheme)?, rest, names)
 }
 
 /// The authority, path and query after `scheme://`, already checked as
 /// `check_text` checks them.
-fn parse_after_scheme(https: bool, rest: &str) -> Result<Parts, String> {
+fn parse_after_scheme(https: bool, rest: &str, names: Names) -> Result<Parts, String> {
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest
         .split_at_checked(end)
@@ -289,7 +337,7 @@ fn parse_after_scheme(https: bool, rest: &str) -> Result<Parts, String> {
         None if authority.contains(':') => (authority.to_string(), true),
         None => (format!("{authority}:{default}"), false),
     };
-    let destination = Destination::parse(&with_port)
+    let destination = Destination::parse_with(&with_port, names)
         .map_err(|_| format!("{authority:?} is not a host with an optional port"))?;
     let port = if destination.port == default {
         String::new()
@@ -388,9 +436,11 @@ fn percent_decode(text: &str) -> Result<String, String> {
 /// An HTTP proxy as a client is configured with one:
 /// `[http://|https://][user[:password]@]host:port[/]`, `http` when no
 /// scheme is named. The port must be named, since clients' defaults
-/// differ; any other scheme, a path, a query and a fragment are refused.
+/// differ; a path is ignored, and any other scheme, a query and a
+/// fragment are refused.
 /// The proxy is asked for a tunnel to each origin by `CONNECT`, naming it
-/// in `Url::authority_form`.
+/// in `Url::authority_form`. An absolute name keeps its trailing dot, as
+/// `Url::parse_within` keeps it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Proxy {
     /// Whether the proxy itself is reached over TLS.
@@ -408,13 +458,14 @@ impl Proxy {
             Some((scheme, rest)) => (scheme_is_https(scheme).map_err(not_a_proxy)?, rest),
             None => (false, text),
         };
-        let parts = parse_after_scheme(https, rest).map_err(not_a_proxy)?;
+        let parts = parse_after_scheme(https, rest, Names::Absolute).map_err(not_a_proxy)?;
         if !parts.named_port {
             return Err("the proxy names no port".into());
         }
-        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        if !matches!(rest.get(end..), Some("" | "/")) {
-            return Err("the proxy URL has a path, a query or a fragment".into());
+        // A path names nothing of a proxy and is ignored; a query or a
+        // fragment is refused.
+        if rest.contains(['?', '#']) {
+            return Err("the proxy URL has a query or a fragment".into());
         }
         Ok(Self {
             https: parts.url.https,
@@ -856,6 +907,16 @@ mod tests {
             Url::parse("http://203.0.113.34/").unwrap().text(),
             "http://203.0.113.34/"
         );
+        // An underscore in a label is a host's, as WHATWG's URL takes it.
+        assert_eq!(
+            Url::parse("https://_dmarc.Host_Name.example/")
+                .unwrap()
+                .text(),
+            "https://_dmarc.host_name.example/"
+        );
+        // An allowlist's destination keeps the relay's names.
+        assert!(Destination::parse("host_name.example").is_err());
+        assert!(dns_or_v4("host_name.example").is_none());
         // Dot segments go as the service's parser takes them away.
         for (url, text) in [
             ("https://h/a/b/..", "https://h/a/"),
@@ -878,6 +939,8 @@ mod tests {
             ("https://exämple.org/", "outside ASCII"),
             ("https://0x7f.1/", "not a host"),
             ("https://2130706433/", "not a host"),
+            ("https://host_name.10/", "not a host"),
+            ("https://-dash.example.org/", "not a host"),
             ("https://example.org:0/", "not a host"),
             ("https://example.org:99999/", "not a host"),
             ("https://[::1/", "not a host"),
@@ -909,6 +972,58 @@ mod tests {
             path
         );
         assert!(base.join_within(&path, 4000).is_err());
+    }
+
+    /// A fetching client's forms keep an absolute name's trailing dot, so
+    /// it reaches the resolver and is its own origin; `parse`, `join` and
+    /// a destination drop it.
+    #[test]
+    fn an_absolute_name_keeps_its_dot_where_a_client_fetches() {
+        let url = Url::parse_within("http://Build./x", MAX_URL).unwrap();
+        assert_eq!(url.destination.host, "build.");
+        assert_eq!(url.origin(), "http://build.");
+        assert_eq!(url.text(), "http://build./x");
+        assert_eq!(url.authority_form().to_string(), "build.:80");
+        assert_ne!(
+            url.origin(),
+            Url::parse_within("http://build/x", MAX_URL)
+                .unwrap()
+                .origin()
+        );
+        let (url, _) = Url::parse_with_userinfo("https://u@build.example.:8443/", MAX_URL).unwrap();
+        assert_eq!(url.origin(), "https://build.example.:8443");
+        let proxy = Proxy::parse("proxy.:3128").unwrap();
+        assert_eq!(proxy.destination.text(), "proxy.:3128");
+        let base = Url::parse_within("http://build./a/b", MAX_URL).unwrap();
+        assert_eq!(
+            base.join_within("c", MAX_URL).unwrap().text(),
+            "http://build./a/c"
+        );
+        assert_eq!(
+            base.join_within("http://other./", MAX_URL)
+                .unwrap()
+                .origin(),
+            "http://other."
+        );
+        // `parse`, `join` and a destination drop it.
+        assert_eq!(
+            Url::parse("http://build./").unwrap().text(),
+            "http://build/"
+        );
+        assert_eq!(
+            base.join("http://other./").unwrap().origin(),
+            "http://other"
+        );
+        assert_eq!(Destination::parse("build.").unwrap().host, "build");
+        // A dot does not make a numeric last label, or an empty one, a name.
+        for text in [
+            "http://10.1./",
+            "http://0x7f.1./",
+            "http://build../",
+            "http://./",
+        ] {
+            assert!(Url::parse_within(text, MAX_URL).is_err(), "{text}");
+        }
     }
 
     /// A user and a password are handed back apart and decoded, the last
@@ -979,13 +1094,19 @@ mod tests {
         assert!(proxy.https);
         assert_eq!(proxy.destination.text(), "[::1]:8443");
         assert_eq!(proxy.userinfo.unwrap().password.as_deref(), Some("s:cret"));
+        // A path names nothing of a proxy and is ignored.
+        let proxy = Proxy::parse("http://proxy.example:3128/some/path").unwrap();
+        assert_eq!(proxy.destination.text(), "proxy.example:3128");
         for (text, why) in [
             ("http://u:secret@proxy.example", "no port"),
             ("proxy.example", "no port"),
             ("socks5://u:secret@proxy.example:1080", "not an http"),
-            ("http://u:secret@proxy.example:3128/path", "a path"),
-            ("http://u:secret@proxy.example:3128?q", "a path"),
-            ("http://u:secret@proxy.example:3128/#f", "a path"),
+            ("http://u:secret@proxy.example:3128/path?q", "a query"),
+            ("http://u:secret@proxy.example:3128?q", "a query"),
+            (
+                "http://u:secret@proxy.example:3128/#f",
+                "a query or a fragment",
+            ),
             ("http://u:secret@pro xy:3128", "not an http"),
         ] {
             let err = Proxy::parse(text).unwrap_err();

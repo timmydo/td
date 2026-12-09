@@ -6438,7 +6438,7 @@ impl Session {
                         crate::web::MAX_REDIRECTS
                     )));
                 }
-                url = match url.join(location) {
+                url = match crate::web::join(&url, location) {
                     Ok(next) => next,
                     Err(why) => {
                         return Ok(Err(format!(

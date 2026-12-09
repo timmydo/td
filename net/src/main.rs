@@ -32,6 +32,7 @@
 // `td-net subst`. Invoking a bare
 // `td-net` with no applet selector is a usage error (exit 2) by design.
 mod app;
+mod base64;
 mod client;
 mod egress;
 mod feed;
