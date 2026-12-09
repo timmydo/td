@@ -13,8 +13,8 @@
 
 use td_alloc::Budget;
 pub(crate) use td_font::metrics::pixels;
-pub use td_font::metrics::UNIT;
-use td_font::metrics::{advance, subpixels};
+use td_font::metrics::{advance, Vertical};
+pub use td_font::metrics::{LineBox, UNIT};
 mod cache;
 mod items;
 mod pages;
@@ -453,28 +453,12 @@ impl AtSize {
     }
 }
 
-/// A prose line's box: its height and its baseline below its top, in
-/// pixels.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LineBox {
-    pub height: u32,
-    pub baseline: u32,
-}
-
 /// How far a glyph's ink may reach past its line box, in pixels: above
 /// its top and below its bottom.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Reach {
     pub above: u32,
     pub below: u32,
-}
-
-/// A family's regular style's vertical metrics in its own units.
-#[derive(Clone, Copy, Debug)]
-struct Vertical {
-    ascender: i16,
-    descender: i16,
-    units_per_em: u16,
 }
 
 /// What a prose consumer measures with at one scale: each scalar's
@@ -522,14 +506,13 @@ impl Metrics {
         };
         let vertical = bytes.as_ref().map_or([None, None], |bytes| {
             [&bytes.sans, &bytes.serif].map(|styles| {
-                Font::parse(&styles.regular).ok().map(|font| Vertical {
-                    ascender: font.ascender(),
-                    descender: font.descender(),
-                    units_per_em: font.units_per_em(),
-                })
+                Font::parse(&styles.regular)
+                    .ok()
+                    .as_ref()
+                    .map(Vertical::from)
             })
         });
-        let line = line_of(&vertical, default_pixels(scale));
+        let line = LineBox::from_faces(vertical.into_iter().flatten(), default_pixels(scale));
         let per_em = bytes.as_ref().map_or([[0; 4]; 2], |bytes| {
             [&bytes.sans, &bytes.serif].map(|styles| STYLES.map(|style| styles.per_em(style)))
         });
@@ -588,7 +571,10 @@ impl Metrics {
     /// without proportional faces.
     pub fn line_at(&self, size: Size) -> LineBox {
         match (&self.bytes, size.fixed()) {
-            (Some(_), Some(pixels)) => line_of(&self.vertical, pixels).unwrap_or(self.line),
+            (Some(_), Some(pixels)) => {
+                LineBox::from_faces(self.vertical.into_iter().flatten(), pixels)
+                    .unwrap_or(self.line)
+            }
             _ => self.line,
         }
     }
@@ -781,33 +767,6 @@ impl Metrics {
         self.measures.insert(key, measured);
         measured
     }
-}
-
-/// The line box at `pixels` per em over the families' vertical metrics:
-/// the higher ascender to the lower descender, each in `UNIT`s, rounded
-/// once; none when neither family parsed.
-fn line_of(vertical: &[Option<Vertical>; 2], pixels: u16) -> Option<LineBox> {
-    vertical
-        .iter()
-        .flatten()
-        .map(|metrics| {
-            let units =
-                |metric: i16| subpixels(i32::from(metric), metrics.units_per_em, pixels).max(0);
-            (
-                units(metrics.ascender),
-                units(metrics.descender.saturating_neg()),
-            )
-        })
-        .reduce(|(a, d), (b, e)| (a.max(b), d.max(e)))
-        .map(|(ascent, descent)| LineBox {
-            height: pixels_of(ascent.saturating_add(descent)).max(1),
-            baseline: pixels_of(ascent),
-        })
-}
-
-/// Non-negative `UNIT`s rounded to the nearest pixel.
-fn pixels_of(units: i64) -> u32 {
-    pixels(u64::try_from(units).unwrap_or(0))
 }
 
 /// The four styles, in the order a style's index names.

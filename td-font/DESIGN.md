@@ -214,6 +214,11 @@ Half subpixels round toward positive infinity. Horizontal advances saturate
 at `u32::MAX`. A caller sums advances in subpixels and rounds the pen once
 for its device position, as td-ui does for wrapping and drawing.
 
+A `Vertical` copies a parsed face's ascender, descender and units per em.
+`LineBox::from_faces` takes the greatest scaled ascent and descent across
+those faces before rounding the baseline and total height to pixels. An
+empty iterator has no line box, so the caller can supply a bitmap cell.
+
 ## 2. How it is consumed
 
 - **td-ui** depends on td-font and re-exports the module as

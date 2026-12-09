@@ -4536,6 +4536,8 @@ consumer draws.
 
 td-font’s `metrics` module scales font units to subpixels and rounds the
 accumulated pen. Prose wrapping and raster placement use the same units.
+It also computes the line shared by the Sans and Serif faces. td-ui supplies
+the bitmap line when neither face is available.
 
 ### The faces
 
