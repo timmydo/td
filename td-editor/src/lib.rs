@@ -29,6 +29,8 @@ pub mod spelling;
 mod sys;
 #[cfg(feature = "test-file-barrier")]
 mod test_file_barrier;
+#[cfg(test)]
+mod test_wait;
 pub mod transfer;
 pub mod wayland;
 pub(crate) use td_ui::wire;

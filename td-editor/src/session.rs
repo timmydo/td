@@ -1374,15 +1374,12 @@ mod tests {
         // Sending may find it gone already, so the save is set up by hand.
         let (point, _bytes) = ui.editor().save_snapshot(tab).unwrap();
         files.pending = Some(Pending::Save { tab, point });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        let done = loop {
-            if let Some(done) = files.poll(&mut ui) {
-                break done;
-            }
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        };
-        assert!(done.is_err());
+        let mut done = None;
+        crate::test_wait::until("worker loss", || {
+            done = files.poll(&mut ui);
+            done.is_some()
+        });
+        assert!(done.unwrap().is_err());
         let revision = ui.editor().document(tab).unwrap().revision();
         ui.dispatch(Event::Edit {
             tab,
@@ -1420,14 +1417,12 @@ mod tests {
     }
 
     fn finish_worker(session: &mut Session, ui: &mut Controller) -> Result<String> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if let Some(result) = session.poll(ui) {
-                return result.map_err(|error| error.detail);
-            }
-            assert!(std::time::Instant::now() < deadline, "file worker timeout");
-            std::thread::yield_now();
-        }
+        let mut done = None;
+        crate::test_wait::until("file worker", || {
+            done = session.poll(ui);
+            done.is_some()
+        });
+        done.unwrap().map_err(|error| error.detail)
     }
 
     #[test]

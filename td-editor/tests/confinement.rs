@@ -60,6 +60,7 @@ fn source_inventory_and_allowances_are_closed() {
         "spelling.rs",
         "sys.rs",
         "test_file_barrier.rs",
+        "test_wait.rs",
         "transfer.rs",
         "wayland.rs",
     ]

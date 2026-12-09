@@ -5444,7 +5444,7 @@ mod tests {
     fn fixture() -> (Window, UnixStream) {
         let (a, b) = UnixStream::pair().unwrap();
         b.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
-        let mut window = Window::new(a, std::env::temp_dir()).unwrap();
+        let mut window = Window::new(a, shm()).unwrap();
         for event in [
             global(30, "wl_compositor", 6),
             global(20, "wl_shm", 1),
@@ -5477,7 +5477,7 @@ mod tests {
     fn seat_fixture() -> (Window, UnixStream, u32) {
         let (a, b) = UnixStream::pair().unwrap();
         b.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
-        let mut w = Window::new(a, std::env::temp_dir()).unwrap();
+        let mut w = Window::new(a, shm()).unwrap();
         for event in [
             global(1, "wl_compositor", 4),
             global(2, "wl_shm", 1),
@@ -5516,9 +5516,18 @@ mod tests {
         (w, b, device)
     }
 
+    /// Pool and keymap files live on tmpfs: creating or releasing one on
+    /// a loaded disk filesystem can stall a turn for seconds, past the
+    /// control socket's five-second conversation deadline.
+    fn shm() -> PathBuf {
+        let path = PathBuf::from("/dev/shm");
+        assert!(path.is_dir(), "the tests need a tmpfs /dev/shm");
+        path
+    }
+
     fn map_file() -> File {
         let source = include_str!("../../td-ui/tests/fixtures/us.xkb");
-        let file = backing_file(&std::env::temp_dir(), source.len() + 1).unwrap();
+        let file = backing_file(&shm(), source.len() + 1).unwrap();
         file.write_all_at(source.as_bytes(), 0).unwrap();
         file
     }
@@ -6719,7 +6728,7 @@ mod tests {
         let (a, peer) = UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(Duration::from_millis(10)))
             .unwrap();
-        let mut w = Window::new(a, std::env::temp_dir()).unwrap();
+        let mut w = Window::new(a, shm()).unwrap();
         for event in [
             global(1, "wl_compositor", 4),
             global(2, "wl_shm", 1),
@@ -7614,12 +7623,7 @@ mod tests {
                 Some("File operation pending; wait before closing tabs.")
             );
             w.event(message(device, 3, &[0, 0, 48, 1])).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while w.files.as_ref().unwrap().busy() {
-                assert!(Instant::now() < deadline, "file worker completion timeout");
-                w.tick(w.clock + 1, false).unwrap();
-                std::thread::yield_now();
-            }
+            finish_file(&mut w);
             assert_eq!(std::fs::read(&path).unwrap(), b"a");
             assert_eq!(w.ui.editor().document(tab).unwrap().text(), "ab");
             assert!(w.client.repeat(w.clock + 1000).unwrap().is_some());
@@ -9730,7 +9734,7 @@ mod tests {
         advance_turn: bool,
     ) -> String {
         drain(peer);
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + crate::test_wait::LIVENESS;
         let mut decoder = crate::control::Decoder::default();
         let mut bytes = [0; 4096];
         loop {
@@ -13200,7 +13204,7 @@ mod tests {
     }
 
     fn hold_frame_waits(w: &mut Window, peer: &UnixStream, count: usize) {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + crate::test_wait::LIVENESS;
         while w.frame_waiters.len() != count {
             assert!(Instant::now() < deadline, "frame wait admission");
             w.control_tick();
@@ -13309,7 +13313,7 @@ mod tests {
         let before = crate::control::state(&w.ui).unwrap();
         let mut client = control_client(&path, format!("1\t1\twait-frame\t{target}").as_bytes());
         hold_frame_waits(&mut w, &peer, 1);
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + crate::test_wait::LIVENESS;
         while !w.frame_waiters.is_empty() {
             assert!(Instant::now() < deadline, "expired frame wait retained");
             w.control_tick();
@@ -13317,7 +13321,7 @@ mod tests {
         }
         client.set_nonblocking(false).unwrap();
         client
-            .set_read_timeout(Some(Duration::from_secs(1)))
+            .set_read_timeout(Some(crate::test_wait::LIVENESS))
             .unwrap();
         assert_eq!(client.read(&mut [0]).unwrap(), 0);
         assert_eq!(crate::control::state(&w.ui).unwrap(), before);
@@ -13397,7 +13401,9 @@ mod tests {
         assert!(control_answer(&mut w, &mut sentinel, &peer).starts_with("1\t21\tok\t"));
         let start = Instant::now();
         drop(w);
-        assert!(start.elapsed() < Duration::from_secs(1));
+        // Just under the worker's 5 s conversation deadline, which the
+        // peers opened moments ago: a shutdown that waited them out fails.
+        assert!(start.elapsed() < Duration::from_millis(4500));
         assert!(!path.exists());
         assert!(UnixStream::connect(&path).is_err());
     }
@@ -13869,12 +13875,13 @@ mod tests {
     }
 
     fn finish_file(w: &mut Window) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while w.files.as_ref().unwrap().busy() {
-            assert!(Instant::now() < deadline, "file completion timeout");
+        crate::test_wait::until("file completion", || {
+            if !w.files.as_ref().unwrap().busy() {
+                return true;
+            }
             w.tick(w.clock + 1, false).unwrap();
-            std::thread::yield_now();
-        }
+            false
+        });
     }
 
     fn path_text(w: &mut Window, path: &Path) {
@@ -13885,16 +13892,17 @@ mod tests {
     }
 
     fn finish_completion(w: &mut Window) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while w
-            .path_completion
-            .as_ref()
-            .is_some_and(|worker| worker.pending())
-        {
-            assert!(Instant::now() < deadline, "completion deadline");
+        crate::test_wait::until("path completion", || {
+            if !w
+                .path_completion
+                .as_ref()
+                .is_some_and(|worker| worker.pending())
+            {
+                return true;
+            }
             w.tick(w.clock + 1, false).unwrap();
-            std::thread::yield_now();
-        }
+            false
+        });
     }
 
     #[test]
@@ -15053,7 +15061,7 @@ mod tests {
             let (client, peer) = UnixStream::pair().unwrap();
             peer.set_read_timeout(Some(Duration::from_millis(10)))
                 .unwrap();
-            let mut w = Window::new(client, std::env::temp_dir()).unwrap();
+            let mut w = Window::new(client, shm()).unwrap();
             w.files = Some(crate::session::Session::start().unwrap());
             for event in [
                 global(1, "wl_compositor", 4),
@@ -15135,12 +15143,13 @@ mod tests {
             w.client.input_mut().timing(1000, 0, w.clock).unwrap();
             // No event-loop tick between submission and this held physical press.
             w.event(message(device, 3, &[0, 0, 30, 1])).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while w.files.as_ref().unwrap().busy() {
-                assert!(Instant::now() < deadline, "Open completion timeout");
+            crate::test_wait::until("Open completion", || {
+                if !w.files.as_ref().unwrap().busy() {
+                    return true;
+                }
                 w.tick(w.clock + 1, true).unwrap();
-                std::thread::yield_now();
-            }
+                false
+            });
             let new = w.ui.editor().active().unwrap();
             assert_ne!(new, old);
             assert_eq!(w.ui.editor().document(new).unwrap().text(), "");
@@ -15164,7 +15173,7 @@ mod tests {
         w.event(message(device, 3, &[0, 0, 30, 1])).unwrap();
         let tab = w.ui.editor().active().unwrap();
         let text = w.ui.editor().document(tab).unwrap().text().to_owned();
-        let invalid = backing_file(&std::env::temp_dir(), 4).unwrap();
+        let invalid = backing_file(&shm(), 4).unwrap();
         send_map(&mut w, &peer, device, &invalid);
         assert!(w.client.input().map.is_none());
         assert!(!w.ui.focused());
@@ -15352,7 +15361,7 @@ mod tests {
         let text = w.ui.editor().document(tab).unwrap().text().to_owned();
         w.close();
         assert!(w.close_notice().contains("Ctrl+D: Discard and quit"));
-        let invalid = backing_file(&std::env::temp_dir(), 4).unwrap();
+        let invalid = backing_file(&shm(), 4).unwrap();
         send_map(&mut w, &peer, device, &invalid);
         assert!(w.close_notice().contains("keyboard unavailable"));
         assert!(w.close_notice().contains("loses ALL scratch text"));
@@ -15379,9 +15388,10 @@ mod tests {
     #[test]
     fn full_loop_waits_for_rights_sent_after_the_complete_keymap_event() {
         let (client, mut peer) = UnixStream::pair().unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        peer.set_read_timeout(Some(crate::test_wait::LIVENESS))
+            .unwrap();
         let worker = std::thread::spawn(move || {
-            let mut w = Window::new(client, std::env::temp_dir()).unwrap();
+            let mut w = Window::new(client, shm()).unwrap();
             let result = run(&mut w);
             (result, w)
         });
@@ -15405,7 +15415,7 @@ mod tests {
         }
         let start = Instant::now();
         let seat = loop {
-            assert!(start.elapsed() < Duration::from_secs(2));
+            assert!(start.elapsed() < crate::test_wait::LIVENESS);
             let (messages, _) = drain(&peer);
             if let Some(id) = messages.iter().find_map(|m| {
                 if m.object != REGISTRY {
@@ -15424,7 +15434,7 @@ mod tests {
         };
         sender.words(seat, 0, &[2]).unwrap();
         let device = loop {
-            assert!(start.elapsed() < Duration::from_secs(2));
+            assert!(start.elapsed() < crate::test_wait::LIVENESS);
             let (messages, _) = drain(&peer);
             if let Some(m) = messages.iter().find(|m| m.object == seat && m.opcode == 1) {
                 break Cursor::new(&m.payload).u32().unwrap();
@@ -15492,7 +15502,7 @@ mod tests {
         let (stream, peer) = UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(Duration::from_millis(10)))
             .unwrap();
-        let mut w = Window::new(stream, std::env::temp_dir()).unwrap();
+        let mut w = Window::new(stream, shm()).unwrap();
         for event in [
             global(1, "wl_compositor", 4),
             global(2, "wl_shm", 1),

@@ -2854,7 +2854,6 @@ mod tests {
     #[test]
     fn prepared_reload_can_wait_for_the_next_job_before_commit_or_cancel() {
         use std::sync::mpsc;
-        use std::time::Duration;
         for accept in [false, true] {
             let directory = Directory::new();
             let path = directory.write("file", b"old");
@@ -2869,7 +2868,7 @@ mod tests {
                 completion
                     .send((replacement, candidate.bytes().to_vec()))
                     .unwrap();
-                let keep = jobs.recv_timeout(Duration::from_secs(5)).unwrap();
+                let keep = jobs.recv_timeout(crate::test_wait::LIVENESS).unwrap();
                 if keep == replacement {
                     candidate.commit();
                 } else {
@@ -2879,12 +2878,12 @@ mod tests {
                     .send((keep, files.bytes(keep).unwrap().to_vec()))
                     .unwrap();
             });
-            let (replacement, bytes) = results.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (replacement, bytes) = results.recv_timeout(crate::test_wait::LIVENESS).unwrap();
             assert_eq!(bytes, b"candidate");
             // The UI can finish admission or reject before sending another job.
             let keep = if accept { replacement } else { original };
             submit.send(keep).unwrap();
-            let (id, baseline) = results.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (id, baseline) = results.recv_timeout(crate::test_wait::LIVENESS).unwrap();
             assert_eq!(id, keep);
             assert_eq!(
                 baseline,
@@ -3643,9 +3642,7 @@ mod tests {
             let _ = sender.send(result.map(|_| ()).map_err(|e| e.kind));
         });
         assert_eq!(
-            receiver
-                .recv_timeout(std::time::Duration::from_secs(2))
-                .unwrap(),
+            receiver.recv_timeout(crate::test_wait::LIVENESS).unwrap(),
             Err(Kind::Conflict)
         );
         worker.join().unwrap();

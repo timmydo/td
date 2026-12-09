@@ -467,16 +467,14 @@ mod tests {
         let mut worker = Worker::start().unwrap();
         worker.request(7, directory.prefix("fi"), false).unwrap();
         assert!(worker.request(8, directory.prefix("fi"), false).is_err());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if let Some((id, result)) = worker.poll() {
-                assert_eq!(id, 7);
-                assert_eq!(result.unwrap().prefix(), directory.prefix("file"));
-                break;
-            }
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        let mut done = None;
+        crate::test_wait::until("completion worker", || {
+            done = worker.poll();
+            done.is_some()
+        });
+        let (id, result) = done.unwrap();
+        assert_eq!(id, 7);
+        assert_eq!(result.unwrap().prefix(), directory.prefix("file"));
         assert!(!worker.pending());
         assert!(worker.poll().is_none());
     }
