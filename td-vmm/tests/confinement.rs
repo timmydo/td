@@ -144,6 +144,7 @@ fn only_the_kvm_module_owns_raw_resources() {
             "main.rs",
             "modern.rs",
             "network.rs",
+            "nvme.rs",
             "optical.rs",
             "pcie.rs",
             "pointer.rs",

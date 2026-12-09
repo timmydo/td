@@ -83,6 +83,18 @@ impl Block {
     pub(super) fn sectors(&self) -> u64 {
         self.size / 512
     }
+    pub(super) fn bytes(&self) -> u64 {
+        self.size
+    }
+    pub(super) fn writable(&self) -> bool {
+        self.writable
+    }
+    pub(super) fn serial(&self) -> &[u8; 20] {
+        self.id
+    }
+    pub(super) fn image(&self) -> &File {
+        &self.disk
+    }
     pub(super) fn set_seed_id(&mut self) {
         self.id = b"td-vmm-disk000000001";
     }

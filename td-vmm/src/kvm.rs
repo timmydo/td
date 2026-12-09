@@ -822,6 +822,7 @@ fn run_cpu(
                     let before = bus.irq();
                     let deadline = bus.sound_deadline();
                     bus.sound_access(addr, data, write != 0, mem)?;
+                    bus.storage_access(addr, data, write != 0, mem)?;
                     if let Some(pointer) = &mut bus.pointer {
                         pointer.access(addr, data, write != 0, mem)?;
                         if write != 0 {

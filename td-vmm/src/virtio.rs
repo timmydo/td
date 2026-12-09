@@ -49,16 +49,30 @@ pub(super) struct Bus {
     pub(super) pointer: Option<crate::pointer::Device>,
     pub(super) port_slot: Option<crate::pcie::Port>,
     pub(super) sound: [Option<crate::sound::Device>; 2],
+    nvme: [Option<crate::nvme::Controller>; 2],
 }
 
 impl Bus {
+    #[cfg(test)]
     pub(super) fn new(
-        mut primary: Option<Medium>,
+        primary: Option<Medium>,
         companion: Option<Companion>,
         nic: Option<network::Nic>,
     ) -> io::Result<Self> {
+        Self::with_storage(primary, companion, nic, None)
+    }
+
+    /// With `nvme` (the end of low guest RAM), the installer target and a
+    /// raw disk ahead of it are NVMe controllers in their PCI slots.
+    pub(super) fn with_storage(
+        mut primary: Option<Medium>,
+        companion: Option<Companion>,
+        nic: Option<network::Nic>,
+        nvme: Option<usize>,
+    ) -> io::Result<Self> {
         let mut boot_order = None;
-        let secondary = match companion {
+        let installing = matches!(companion, Some(Companion::InstallTarget(_)));
+        let mut secondary = match companion {
             Some(Companion::Seed(path)) if matches!(primary, Some(Medium::Disk(_))) => {
                 let mut disk = Block::open(Path::new(&path), false)?;
                 disk.set_seed_id();
@@ -89,7 +103,27 @@ impl Bus {
             }
             None => None,
         };
+        let mut controllers = [None, None];
+        let [first, second] = &mut controllers;
+        if let Some(low_end) = nvme {
+            if !installing {
+                return Err(invalid("--install-bus nvme requires an installer target"));
+            }
+            if let Some(Medium::Disk(disk)) = primary.take_if(|m| matches!(m, Medium::Disk(_))) {
+                *first = Some(crate::nvme::Controller::new(disk, low_end, 0xe000_4000));
+                if boot_order == Some(crate::firmware::PRIMARY_DISK) {
+                    boot_order = Some(crate::firmware::NVME_PRIMARY);
+                }
+            }
+            if let Some(target) = secondary.take() {
+                *second = Some(crate::nvme::Controller::new(target, low_end, 0xe000_8000));
+                if boot_order == Some(crate::firmware::SECONDARY_DISK) {
+                    boot_order = Some(crate::firmware::NVME_SECONDARY);
+                }
+            }
+        }
         Ok(Self {
+            nvme: controllers,
             sound: [None, None],
             pointer: None,
             port_slot: None,
@@ -205,6 +239,19 @@ impl Bus {
         Ok(())
     }
 
+    pub(super) fn storage_access(
+        &mut self,
+        addr: u64,
+        data: &mut [u8],
+        write: bool,
+        mem: &File,
+    ) -> io::Result<()> {
+        for controller in self.nvme.iter_mut().flatten() {
+            controller.access(addr, data, write, mem)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn slot_irq(&self) -> [u32; 2] {
         [
             crate::pcie::IRQ,
@@ -222,7 +269,8 @@ impl Bus {
             u32::from(
                 asserted
                     || self.pointer.as_ref().is_some_and(|p| p.interrupt())
-                    || self.sound.iter().flatten().any(|s| s.interrupt()),
+                    || self.sound.iter().flatten().any(|s| s.interrupt())
+                    || self.nvme.iter().flatten().any(|c| c.interrupt()),
             ),
         ]
     }
@@ -238,6 +286,7 @@ impl Bus {
         if self.slots.iter().all(Option::is_none)
             && self.sound.iter().all(Option::is_none)
             && self.pointer.is_none()
+            && self.nvme.iter().all(Option::is_none)
         {
             return Ok(());
         }
@@ -265,7 +314,9 @@ impl Bus {
                     let Some(index) = (((slot >> 11) & 0x1f) as usize).checked_sub(first) else {
                         return Ok(());
                     };
-                    if let Some(Some(device)) = self.slots.get_mut(index) {
+                    if let Some(Some(controller)) = self.nvme.get_mut(index) {
+                        controller.config(offset, word, read)?;
+                    } else if let Some(Some(device)) = self.slots.get_mut(index) {
                         device.config(offset, word, read)?;
                     }
                 }
@@ -620,7 +671,7 @@ pub(super) struct Descriptor {
     pub(super) flags: u16,
 }
 
-fn checked(ram_size: u64, addr: u64, n: usize) -> io::Result<()> {
+pub(super) fn checked(ram_size: u64, addr: u64, n: usize) -> io::Result<()> {
     if addr.checked_add(n as u64).is_none_or(|end| {
         end > ram_size
             || (end > crate::boot::LOW_LIMIT as u64 && addr < crate::boot::HIGH_BASE as u64)
@@ -730,6 +781,68 @@ mod tests {
         ] {
             assert!(checked(end, address, count).is_err());
         }
+    }
+
+    #[test]
+    fn nvme_installer_disks_keep_their_slots_and_firmware_boot_entries() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("td-vmm-nvme-slots")?;
+        let mem = File::create_new(dir.path().join("ram"))?;
+        let (decoy, target, iso) = (
+            dir.path().join("decoy"),
+            dir.path().join("target"),
+            dir.path().join("iso"),
+        );
+        fs::write(&decoy, [0; 512])?;
+        fs::write(&target, [0; 512])?;
+        fs::write(&iso, [0; 2048])?;
+        let class = |bus: &mut Bus, slot: u32| -> io::Result<u32> {
+            bus.port(
+                0xcf8,
+                &mut (0x80000008 | slot << 11).to_le_bytes(),
+                false,
+                &mem,
+            )?;
+            let mut word = [0; 4];
+            bus.port(0xcfc, &mut word, true, &mem)?;
+            Ok(u32::from_le_bytes(word))
+        };
+        let attach = |primary: Option<Medium>| -> io::Result<Bus> {
+            let mut bus = Bus::with_storage(
+                primary,
+                Some(Companion::InstallTarget(Block::install_target(
+                    &target, true,
+                )?)),
+                None,
+                Some(256 << 20),
+            )?;
+            bus.enable_firmware_chipset();
+            Ok(bus)
+        };
+        let mut bus = attach(None)?;
+        assert_eq!(bus.boot_order, Some(crate::firmware::NVME_PRIMARY));
+        assert_eq!(class(&mut bus, 2)?, 0x0108_0200);
+        drop(bus);
+        let mut bus = attach(Some(Medium::Disk(Block::open(&decoy, false)?)))?;
+        assert_eq!(bus.boot_order, Some(crate::firmware::NVME_SECONDARY));
+        assert_eq!(class(&mut bus, 2)?, 0x0108_0200);
+        assert_eq!(class(&mut bus, 3)?, 0x0108_0200);
+        drop(bus);
+        let mut bus = attach(Some(Medium::InstallSource(Block::open(&decoy, false)?)))?;
+        assert_eq!(bus.boot_order, Some(crate::firmware::PRIMARY_DISK));
+        assert_eq!(class(&mut bus, 2)?, 0x0100_0000);
+        assert_eq!(class(&mut bus, 3)?, 0x0108_0200);
+        drop(bus);
+        let mut bus = attach(Some(Medium::Optical(crate::optical::Drive::open(&iso)?)))?;
+        assert_eq!(bus.boot_order, Some(crate::firmware::OPTICAL));
+        assert_eq!(class(&mut bus, 3)?, 0x0108_0200);
+        assert!(Bus::with_storage(
+            Some(Medium::Disk(Block::open(&decoy, true)?)),
+            None,
+            None,
+            Some(256 << 20)
+        )
+        .is_err());
+        Ok(())
     }
 
     #[test]

@@ -157,6 +157,11 @@ pub(super) fn bridge_config(pm: bool) -> [u8; 256] {
 pub(super) const PRIMARY_DISK: &BootOrder = &BootOrder::new(b"/pci@i0cf8/scsi@2/disk@0,0\n\0");
 pub(super) const SECONDARY_DISK: &BootOrder = &BootOrder::new(b"/pci@i0cf8/scsi@3/disk@0,0\n\0");
 pub(super) const OPTICAL: &BootOrder = &BootOrder::new(b"/pci@i0cf8/scsi@2/channel@0/disk@0,0\n\0");
+// OVMF names an NVMe controller by QEMU's legacy identity, whatever its ID.
+pub(super) const NVME_PRIMARY: &BootOrder =
+    &BootOrder::new(b"/pci@i0cf8/pci8086,5845@2/namespace@1,0\n\0");
+pub(super) const NVME_SECONDARY: &BootOrder =
+    &BootOrder::new(b"/pci@i0cf8/pci8086,5845@3/namespace@1,0\n\0");
 const ORDER_ITEM: u16 = 0x20;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -341,6 +346,8 @@ mod tests {
             Some(PRIMARY_DISK),
             Some(SECONDARY_DISK),
             Some(OPTICAL),
+            Some(NVME_PRIMARY),
+            Some(NVME_SECONDARY),
         ] {
             let mut pc = Platform::new(2048 << 20, expected);
             let mut read = |selector: u16, bytes: &mut [u8]| {

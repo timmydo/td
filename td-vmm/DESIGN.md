@@ -168,6 +168,37 @@ Virtio capacity and request offsets still count 512-byte sectors. Reads
 and writes must start and end on a logical sector boundary.
 The optical drive retains its own geometry.
 
+`--install-bus nvme` presents the installer target, and a `--disk-ro` or
+`--disk-rw` disk ahead of it, as NVMe controllers in the same PCI slots.
+A virtio installation source stays virtio. Linux probes NVMe controllers
+asynchronously, so the slot order normally but not certainly gives
+`nvme0n1` and `nvme1n1`; identify a disk by its serial. The firmware
+boot order names the target's slot as
+`/pci@i0cf8/pci8086,5845@N/namespace@1,0`, the form OVMF translates for
+NVMe whatever the controller's PCI ID.
+Each controller has the NVM Express class code, PCI ID 1b36:0010,
+subsystem 1af4:1100, a 16 KiB memory BAR and the shared INTx line on
+IRQ 11. It implements the
+[NVMe 1.4](https://nvmexpress.org/specifications/) registers, pin-based
+interrupt masking and one namespace. Identify reports the disk serial
+space-padded, a subsystem NQN and namespace UUID derived from it, and
+the selected logical block size. A read-only target sets the
+write-protected namespace attribute and refuses writes. The admin queue
+and up to eight I/O queue pairs hold 2 to 256 entries in contiguous
+guest RAM, checked when created. Doorbell writes run commands
+synchronously while the vCPU is stopped. A full completion queue holds
+further submissions until the host advances its head, which may pass
+only posted entries. Read, write and flush use PRP data pointers and
+PRP lists, at most 512 KiB per command. There are no SGLs, fused
+operations, metadata or namespace management. A PRP outside guest RAM
+fails that command with a data transfer error; a failed write may have
+written its earlier pages. The image holds every write the host
+completed after a flush, a forced-unit-access write, any write while the
+volatile write cache is disabled, disabling that cache or a shutdown
+notification. A controller reset also flushes, but cannot report a
+failure. Asynchronous event requests stay
+pending, up to four. Disabling the controller discards every queue.
+
 With a primary disk attached, `--seed-ro IMAGE` adds a second raw disk on
 `/dev/vdb`. It has a read-only descriptor, shared lock and read-only
 virtio feature. Each disk has a separate PCI slot, I/O BAR, device ID and
@@ -346,7 +377,7 @@ created descriptor, or borrow a mapping as bytes. It opens the fixed
 device 10:232 and API 12, and passes only value-pinned requests. Only the vCPU thread enters the vCPU. The audio clock and the link, PCIe slot, keyboard, pointer and serial receivers can set their respective VM IRQ levels. The registered RAM mapping outlives
 both descriptors. Userspace borrows RAM before registration and the
 vCPU run page between synchronous runs. All exit-data ranges are checked
-against the mapping. The optional disk is an explicitly named regular file. Virtio uses
+against the mapping. The optional disk is an explicitly named regular file. Virtio and NVMe use
 positioned reads and writes on the memory file. The playback timer serves
 the transmit queue and the pointer receiver serves the event queue
 concurrently with guest execution. Other queues run on vCPU exits. The
