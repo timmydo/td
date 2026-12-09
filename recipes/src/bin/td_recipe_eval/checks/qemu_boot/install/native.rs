@@ -28,7 +28,12 @@ pub(super) fn boot(
         .arg(vars)
         .args(["--memory-mib", plan.mem]);
     let (sector_size, bus) = match (attachment, installation_target) {
-        (FirmwareAttachment::Optical | FirmwareAttachment::NativeRawSource, Some(target)) => {
+        (
+            FirmwareAttachment::Optical
+            | FirmwareAttachment::NativeRawSource
+            | FirmwareAttachment::Usb,
+            Some(target),
+        ) => {
             if !disk.read_only {
                 return Err(error(
                     admission,
@@ -36,10 +41,11 @@ pub(super) fn boot(
                     "expected read-only source media",
                 ));
             }
-            let medium = if matches!(attachment, FirmwareAttachment::Optical) {
-                "--cdrom-ro"
-            } else {
-                "--install-source-ro"
+            let medium = match attachment {
+                FirmwareAttachment::Optical => "--cdrom-ro",
+                FirmwareAttachment::Usb => "--usb-ro",
+                FirmwareAttachment::NativeRawSource => "--install-source-ro",
+                _ => return Err(error(admission, "native-install", "unsupported medium")),
             };
             command
                 .arg(medium)

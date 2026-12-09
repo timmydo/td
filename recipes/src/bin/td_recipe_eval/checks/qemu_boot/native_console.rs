@@ -281,14 +281,21 @@ fn capture(
         let remaining = timeout
             .checked_sub(start.elapsed())
             .filter(|d| !d.is_zero())
-            .ok_or_else(|| {
-                allocation::string_in(admission, "guest timed out").unwrap_or_default()
-            })?;
+            .ok_or_else(|| error(admission, "guest timed out waiting for", marker))?;
         serial
             .set_read_timeout(Some(remaining))
             .map_err(|e| error(admission, "serial timeout", e))?;
         let n = match serial.read(chunk.get_mut(..count).ok_or_else(String::new)?) {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            // The receive timeout expired at the boot deadline.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(error(admission, "guest timed out waiting for", marker));
+            }
             other => other.map_err(|e| error(admission, "read serial", e))?,
         };
         if n == 0 {
@@ -355,6 +362,25 @@ mod tests {
             reader.read_exact(&mut tail).unwrap();
             assert_eq!(tail[0], if count == 5 { b'X' } else { b'\n' });
         }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_silent_guest_times_out_naming_its_marker() {
+        let (mut reader, _writer) = UnixStream::pair().unwrap();
+        let mut bytes = Vec::with_capacity(64);
+        let result = capture(
+            &Alloc::new(4096),
+            &mut reader,
+            &mut bytes,
+            64,
+            "DONE",
+            Instant::now(),
+            Duration::from_millis(50),
+        );
+        let reason = result.unwrap_err();
+        assert!(reason.contains("guest timed out waiting for"), "{reason}");
+        assert!(reason.contains("DONE"), "{reason}");
     }
 
     #[test]

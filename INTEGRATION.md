@@ -66,7 +66,8 @@ diagnostic initramfs. Run it directly with
 The `native-install` step boots the hybrid installer as an optical or read-only
 raw disk on td-vmm,
 installs to private virtio and NVMe disks with 512-byte and 4096-byte sectors
-and to AHCI disks with 512-byte sectors,
+and to AHCI disks with 512-byte sectors, the NVMe and AHCI ones also from
+read-only USB storage,
 checks duplicate-UUID refusal and boots each installed deployment twice
 with the installation media detached.
 The second boot must find the same state after the disk moves to

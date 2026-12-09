@@ -21,9 +21,10 @@ authorization mechanism. Firmware variables are private copies, networking is di
 and the host boot runner owns deadlines and guest teardown. Pinned OVMF
 boots the same hybrid image as optical media or a read-only virtio disk
 and installs to 512-byte and 4Kn virtio and NVMe destinations and
-512-byte AHCI destinations.
+512-byte AHCI destinations. The AHCI and NVMe cases also boot the image
+as read-only USB storage.
 A second fresh optical 512-byte installation brings the native total to
-eleven distinct volume UUIDs. At each geometry on each bus, the host
+fourteen distinct volume UUIDs. At each geometry on each bus, the host
 boots the installed disk with a duplicate volume identity, alone and after
 a blank disk of matching geometry. The optical interrupted-publication, refusal
 and reinstallation sequence also runs on td-vmm, as do the optical
@@ -331,9 +332,9 @@ must interpret the GPT and ESP actually written for that geometry.
 The positive four-boot sequence also runs at 512-byte geometry with an
 AHCI target on its own AHCI controller: ide-hd on ich9-ahci under QEMU, or
 td-vmm's AHCI adapter. It retains that bus through detached boots and
-gives the reordered decoy its own preceding AHCI controller. QEMU's live
-USB media is expected at /dev/sdb beside the AHCI target at /dev/sda;
-td-vmm's optical and raw virtio media stay sr0 and vda. Linux allocates SCSI disk names asynchronously;
+gives the reordered decoy its own preceding AHCI controller. Live USB
+media is expected at /dev/sdb beside the AHCI target at /dev/sda on both
+runners; td-vmm's optical and raw virtio media stay sr0 and vda. Linux allocates SCSI disk names asynchronously;
 the oracle deliberately requires the planned order to prove changed-path
 discovery. A timing-dependent order mismatch fails this fixture and does
 not by itself demonstrate a UUID discovery defect. AHCI targets are
@@ -476,17 +477,17 @@ capacity and all fields of the two ordered partitions against the private
 attached disk and GPT boundaries. Malformed, truncated, duplicate, deeply
 nested or oversized reports refuse. As with inventory, trailing console
 text outside a complete frame is ignored; internal interleaving refuses.
-These checks run on both media attachments, virtio/NVMe 512-byte/4Kn targets,
+These checks run on every media attachment, virtio/NVMe 512-byte/4Kn targets,
 AHCI 512-byte targets and the full-system installations without adding
 boots. Partition inventory, actual formatting and detached firmware boots
 retain their independent evidence. The report supplies no device identity,
 destination eligibility, immutable plan or destructive consent.
 
 NVMe adds the positive four-boot sequence at both 512-byte and 4096-byte
-geometry through each media attachment: sixteen small-oracle boots on
-each runner. QEMU attaches optical and USB media; td-vmm attaches optical
-and read-only raw virtio media, which stays vda. Every disk gets its own
-NVMe controller and one namespace; logical and physical geometry follow
+geometry through each media attachment. QEMU attaches optical and USB
+media, sixteen small-oracle boots; td-vmm attaches optical, USB and
+read-only raw virtio media, the last of which stays vda, twenty-four
+boots. Every disk gets its own NVMe controller and one namespace; logical and physical geometry follow
 that namespace into detached boots.
 The reordered disk must move from nvme0n1p2 to nvme1n1p2 while retaining
 its configured volume UUID. Inventory partition naming also inserts the

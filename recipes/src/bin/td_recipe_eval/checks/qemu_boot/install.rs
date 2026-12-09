@@ -457,17 +457,19 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
         (DiskBus::Nvme, SectorSize::Bytes512),
         (DiskBus::Nvme, SectorSize::Bytes4096),
     ] {
-        // QEMU keeps its SATA-optical and USB AHCI and NVMe cases.
-        let raw_medium = match (native, bus) {
-            (false, DiskBus::Virtio) => continue,
-            (true, _) => ("raw", FirmwareAttachment::NativeRawSource, "/dev/vda"),
-            (false, DiskBus::Ahci) => ("usb", FirmwareAttachment::Usb, "/dev/sdb"),
-            (false, DiskBus::Nvme) => ("usb", FirmwareAttachment::Usb, "/dev/sda"),
+        // USB media attach beside AHCI and NVMe targets; QEMU keeps its
+        // SATA-optical cases for those buses.
+        let usb = match bus {
+            DiskBus::Virtio => None,
+            DiskBus::Ahci => Some(("usb", FirmwareAttachment::Usb, "/dev/sdb")),
+            DiskBus::Nvme => Some(("usb", FirmwareAttachment::Usb, "/dev/sda")),
         };
-        for (name, attachment, source_device) in [
-            ("optical", FirmwareAttachment::Optical, "/dev/sr0"),
-            raw_medium,
-        ] {
+        if !native && usb.is_none() {
+            continue;
+        }
+        let raw = native.then_some(("raw", FirmwareAttachment::NativeRawSource, "/dev/vda"));
+        let optical = Some(("optical", FirmwareAttachment::Optical, "/dev/sr0"));
+        for (name, attachment, source_device) in [optical, raw, usb].into_iter().flatten() {
             let name = format!("{name}-{}-{}", bus.label(), sector_size.bytes());
             let mut target = TargetDisk::create(scratch.path(), &format!("{name}.img"))?;
             target.sector_size = sector_size;
@@ -586,8 +588,8 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
             }
         }
     }
-    if native && volume_ids.len() != 11 {
-        return Err("native-install requires eleven independent volume identities".into());
+    if native && volume_ids.len() != 14 {
+        return Err("native-install requires fourteen independent volume identities".into());
     }
     let interrupted_live = scratch.path().join("interrupted.cpio");
     write(
@@ -861,7 +863,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
         None,
     )?;
     println!(
-        "PASS: native optical and raw disk installation on 512-byte and 4Kn virtio and NVMe disks and 512-byte AHCI disks, UUID binding, persistent reordered boots, interruption recovery and refusals. The mounted writable source refused all formatters and released its claim after unmount. Both disks retained their contents."
+        "PASS: native optical and raw disk installation on 512-byte and 4Kn virtio and NVMe disks and 512-byte AHCI disks, also from USB storage, UUID binding, persistent reordered boots, interruption recovery and refusals. The mounted writable source refused all formatters and released its claim after unmount. Both disks retained their contents."
     );
     Ok(())
 }
