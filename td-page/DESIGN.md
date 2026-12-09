@@ -55,7 +55,9 @@ A page made, laid out and painted, and the places over it:
   joined against (`sheets::SheetBase`: the document's, or a gathered
   sheet's, `Sheets::answered`), for the caller to fetch;
 - `view` and `paint` share td-layout's scrolled frame and clipping geometry.
-  `paint` emits td-draw commands under its paint budget for a td-ui raster;
+  `paint`, with `stack`, emits td-draw commands under its paint budget
+  for a td-ui raster, in paint layers by stacking (`Laid::layer_count`,
+  `layer_boxes`, `layer_lines`, `layer_markers`, `layer_at`);
 - `vector`: a td-svg drawing painted into a picture at a device size,
   bounded (§5); `tree`'s `Tree::svg_markup` appends an inline drawing's
   markup for td-svg to read (§6);

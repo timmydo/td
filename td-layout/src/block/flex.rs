@@ -492,6 +492,11 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
             let Some((id, c)) = child else {
                 break;
             };
+            if element && self.styled.box_is_absolute(id.0) {
+                // Out of flow, no item: it contributes nothing.
+                next = c.next_sibling;
+                continue;
+            }
             if element {
                 let role = self.role(&c)?;
                 let item = self.styled.style(c.style).ok_or(Error::Invalid)?;
@@ -1036,6 +1041,12 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         while let Some(first) = *next {
             self.counters.step(1)?;
             let c = *self.styled.box_node(first).ok_or(Error::Invalid)?;
+            // An absolutely positioned child is no item: its container
+            // lays it out of flow once laid (DESIGN.md §5, "Positioning").
+            if self.styled.box_is_absolute(first.0) {
+                *next = c.next_sibling;
+                continue;
+            }
             if element(&c) {
                 *next = c.next_sibling;
                 let style = self.styled.style(c.style).ok_or(Error::Invalid)?;
@@ -1545,6 +1556,9 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         self.lines.truncate(lines);
         self.boxes.truncate(boxes);
         self.markers.truncate(markers);
+        if self.styled.has_absolutes() {
+            self.drop_waiting(boxes);
+        }
         let (counted, fragments, indents) = mark.counted;
         (
             self.counters.lines,

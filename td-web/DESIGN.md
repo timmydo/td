@@ -3379,7 +3379,8 @@ The window thread paints from the page and its layout. td-ui gives the
 raster: opaque fills, prose glyphs in Sans, Serif and Mono at a style
 and a size, fitted pictures (`Image`), a clip on every draw, and the
 theme's map. td-web decides what is drawn: every fill first, in this
-order, then every glyph.
+order, then every glyph, in each paint layer in turn (below,
+"Stacking").
 
 1. The canvas: the background of the root element where its computed
    `background-color` is not transparent or its `background-image` not
@@ -3387,7 +3388,10 @@ order, then every glyph.
    or `frameset` child (CSS 2.2 §14.2, Backgrounds 3 §2.11.2): its
    colour, else `PAPER`, over the whole pane, its gradients over that
    in its padding box (below, "Gradients"), and its background
-   pictures over them (below, "Background pictures").
+   pictures over them (below, "Background pictures"), all before the
+   first paint layer, so beneath the root's negative layers
+   ("Stacking"). The box whose background it is (`Laid::canvas`)
+   paints no colour, gradients or pictures of its own.
 2. Each box in tree order: its outer shadows (below, "Shadows"), then
    its background colour over its border box,
    then each border side as a fill of its width, every style but `none`
@@ -3467,6 +3471,67 @@ box's geometry by the box, not by the element it names), so the box's own
 `overflow`, and every enclosing one, clip that text as they clip the
 box.
 
+**Stacking.** A page whose boxes are neither positioned nor
+translucent is one paint layer, drawn as above. Otherwise its geometry
+is painted in layers, each whole (its boxes in the order of step 2,
+then its lines' content and markers, its glyphs drawn before the next
+layer's fills), as CSS 2.2 appendix E stacks them: a box whose
+`position` is not `static` makes a layer of its own content, and a
+stacking context too where its `z-index` is an integer, where it is
+fixed or sticky (Positioned Layout 3 §4.1), or where its `opacity` is
+below 1; in a context its own box (background and borders) comes
+first, then its negative `z-index` children (by `z-index`, then tree
+order), then its own content, then its positioned descendants that
+make no context, its `z-index: 0` and translucent children in tree
+order, then its positive children by `z-index`, then tree order. So a
+positioned box, a modal or a dropdown, paints over the in-flow content
+around it, its text included. A button's `::before { z-index: -1 }`
+paints over the button's ground and under its label where the button
+makes a stacking context (positioned with an integer `z-index`, say);
+in a button that makes none it is a negative child of the context the
+button is in, under the button's ground. The root context's
+background is the canvas's, under every layer: the root's background,
+or a body background propagated to it, is painted there alone, so the
+root's negative children lie over it, while a body background the
+root's own keeps apart is the body's, painted as an in-flow block's
+over them. Only the background is the canvas's: the root element's
+borders are painted with its in-flow boxes, over its negative children
+("Out"). td-page's
+`stack` finds each geometry's layers once a layout is taken, its box's
+and its content's, a context's children ordered with no recursion; a
+line's layer is its block's content's, a marker's its item's, and each
+kind is kept by layer, with spans of its own, so a paint visits each
+layer's entries meeting the damage as it visits one layer's. A
+positioned inline, which has no geometry, makes no layer: its text is
+its block's. `z-index` on a flex or grid item that is not positioned is
+not read. `opacity: 0` paints nothing of its box or of what it holds,
+as CSS has it, a tooltip hidden so staying hidden; an `opacity` between
+0 and 1 orders its box as a context and its colours are composed as a
+group (below), over the ground its ancestors lay, not over what a lower
+layer paints beneath it, as a higher layer's translucent colours and
+shadows are ("Out").
+
+**Pointing.** A point over a box of a higher layer that paints a
+ground there (its background colour, its gradients within its padding
+box, or a border side the point is on,
+shown, not faded, and within the clip it is drawn in) points at that
+layer's lines and none it covers (`Laid::layer_at`), so a link under a
+modal is not reached through it; a box that paints no ground there
+covers nothing, nor does the canvas's background (its box's colour
+and gradients included), nor a border off the band it draws, nor a
+background picture, which may be translucent, lie in a corner of its
+box or not have come. A block-level control or a `button` under such a
+box takes no point either (`Laid::control_box_at`), but for a box
+within it, as a badge positioned in a button. A point on a
+pseudo-element's box that no box over it covers (`Laid::pseudo_at`)
+points at its element's link, or at none where its element is in no
+link, where it is on no line's piece or the box lies in a layer above
+that line's: a card's link stretched over it by an empty `::after {
+position: absolute; inset: 0; z-index: 1 }` is under the point
+anywhere on the card, its title and text too. `Laid::bytes` counts
+the layers' tables, 13 bytes a geometry and 8 a line and a marker
+beside their spans.
+
 `visibility: hidden` paints nothing of its box, and a hidden item's
 marker, drawn in its item's style, is not painted. td-ui's fills are
 opaque, so a colour with alpha is blended by td-web before it is drawn,
@@ -3493,8 +3558,8 @@ box's opacity fades its own text and backgrounds and its inline
 descendants', each colour laid at the opacities multiplied, not as one
 group. A picture and a form
 control are drawn as they are, not faded, and a group paints in the
-order its boxes do, not after the boxes around it as CSS's stacking
-puts it. The page reads opacity only when some box has it
+layer of the stacking context its opacity makes ("Stacking"). The page
+reads opacity only when some box has it
 (`Styled::translucent`); on such a page every box's colour is composed
 through its ground, not only a translucent one's.
 
@@ -3688,7 +3753,9 @@ with the page.
 
 Every draw is clipped to the pane
 and the damage; a box whose `overflow` is `hidden` or `clip` clips its
-descendants to its padding box, and `auto` and `scroll` draw as
+descendants to its padding box, but an absolutely positioned one, which
+its containing block's clip holds, and what lies in it (CSS 2.2
+§11.1.1; a fixed one none), and `auto` and `scroll` draw as
 `visible`: there is no scroll container inside a page. A paint visits
 only the boxes, lines and markers meeting the damage, through an index
 by height made with each layout and charged with it: each run of 64
@@ -4241,11 +4308,29 @@ zeroed as the check ends.
 
 Not shown, each a later amendment: script (§1); forms beyond
 focusing, checking, choosing, typing and submission (§10,
-"Form controls": a `pattern` checked, and a date or time input checked);
-positioning other than static and relative (td-css computes
-`absolute`, `fixed` and `sticky`, and td-layout lays every box in flow
-where a static one would be, td-layout/DESIGN.md §5); flex layout's
-reversed lines and columns
+"Form controls": a `pattern` checked, and a date or time input
+checked); of positioning
+(td-layout/DESIGN.md §5, "Positioning"), `sticky` sticking as its
+scrollport scrolls (it is laid where a static box would be), a fixed
+box staying put as the page scrolls (it is laid against the viewport at
+the page's top and scrolls with the page), a positioned inline's own
+containing block (its block's is taken) and layer, `z-index` on a
+flex or grid item that is not positioned, a point on a box with a
+ground positioned within a link (a thumbnail's `inset: 0` overlay)
+reaching the link (the box covers the link's lines and is no link
+itself, so the point reaches none), the root element's borders
+under its negative children (they are painted over them, its
+background alone being the canvas's), and a group of `opacity`, a translucent
+colour and a shadow of a higher layer composed over what a lower layer
+paints beneath them rather than over their ancestors' ground
+("Stacking"): td-ui's fills are opaque, so each is laid over that
+ground and hides what lies under it (a fixed or sticky header's
+`box-shadow` blanks a band of the content below it, a visible
+`position: fixed; inset: 0` translucent backdrop the page) until
+td-ui composes a fill over what is drawn; content a page hides with
+`opacity: 0` for its script to fade in stays hidden, as td runs no
+script: honouring `opacity: 0` keeps tooltips and menus hidden at
+that cost; flex layout's reversed lines and columns
 (`wrap-reverse` laid as `wrap`, `column-reverse` as `column`), a
 column's wrapping and shrinking, `order` in a row wrapping onto
 lines or a column
@@ -4265,13 +4350,14 @@ td-layout's automatic one (increment 6); of generated content
 `content`; the `quotes` property, which td does not compute, so every
 `open-quote` and `close-quote` shows the English marks and a page's
 `q { quotes: none }` is not honoured; `::marker`, `::first-line` and
-`::first-letter`; an absolutely or fixed positioned pseudo-element
-(not generated at all, as td lays no such box, so a CSS tooltip stays
-hidden rather than showing inline); and a pseudo-element's inline
+`::first-letter`; and a pseudo-element's inline
 margins, borders and padding, as any inline box's; presentational
 attributes; web fonts
 (`@font-face` is skipped); an inline box's background picture and
-`background-attachment: fixed` (below, "Background pictures"); and
+`background-attachment: fixed` (below, "Background pictures"), and
+leaving out the pictures of a box of `opacity: 0`, which paints
+nothing but whose pictures are still named, fetched and laid, counted
+against `MAX_BACKGROUNDS` and `MAX_TILES`; and
 transforms, which td-css does not compute;
 SVG and MathML,
 outside td-dom's projection; frames, `object`, `embed`, `video` and

@@ -244,7 +244,8 @@ impl<'e> Walk<'e> {
                             Event::Inline(id)
                             | Event::Block(id)
                             | Event::Float(id)
-                            | Event::Atomic(id) => *id,
+                            | Event::Atomic(id)
+                            | Event::Absolute(id) => *id,
                         })
                     } else {
                         None
@@ -409,9 +410,11 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         let mut next = end;
         while let Some(event) = events.get(next).copied() {
             let b = match event {
-                Event::Block(id) | Event::Inline(id) | Event::Float(id) | Event::Atomic(id) => {
-                    *self.styled.box_node(id).ok_or(Error::Invalid)?
-                }
+                Event::Block(id)
+                | Event::Inline(id)
+                | Event::Float(id)
+                | Event::Atomic(id)
+                | Event::Absolute(id) => *self.styled.box_node(id).ok_or(Error::Invalid)?,
             };
             if matches!(self.role(&b)?, Some(r) if r != TableRole::Table) {
                 next += 1;
@@ -2171,8 +2174,18 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
     }
     /// Keeps, of what the outermost table laid since it last filtered, the
     /// lines and markers the window meets, as a layout that never held
-    /// them would.
+    /// them would; on a page with absolutely positioned boxes, which
+    /// keeps every line until it is laid whole, nothing yet (§5,
+    /// "Positioning").
     pub(super) fn keep_window(&mut self) -> Result<(), Error> {
+        if self.styled.has_absolutes() {
+            return Ok(());
+        }
+        self.filter_window()
+    }
+    /// Keeps, of what was laid since `filtered`, the lines and markers the
+    /// window meets.
+    pub(super) fn filter_window(&mut self) -> Result<(), Error> {
         let (lines, markers) = self.filtered;
         let Some(window) = self.request.window.as_ref() else {
             return Ok(());

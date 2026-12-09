@@ -21,6 +21,7 @@ pub mod pipeline;
 pub mod search;
 pub mod sheets;
 pub mod sources;
+mod stack;
 pub mod text;
 pub mod tree;
 pub mod validity;

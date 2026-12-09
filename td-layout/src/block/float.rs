@@ -111,10 +111,14 @@ pub(crate) enum Kind {
     /// An inline-block (DESIGN.md §5, "Inline-blocks"): its baseline from
     /// its margin box's top. Its border box is its last box's.
     Inline { baseline: f64 },
+    /// An absolutely or fixed positioned box (DESIGN.md §5,
+    /// "Positioning"), of no size in its line: its plan's index.
+    Absolute { plan: u32 },
 }
 
-/// A box laid apart where its inline sequence starts (a float or an
-/// inline-block, of its `kind`): its margin box `width` (negative where
+/// A box laid apart where its inline sequence starts (a float, an
+/// inline-block or an absolutely positioned box, of its `kind`): its
+/// margin box `width` (negative where
 /// its margins are) by `height` (a float's no less than 0) with its top
 /// left at `laid`, to be placed and its output, the ranges here, moved
 /// there, its lines after the `anchor`th line of its sequence. Kept

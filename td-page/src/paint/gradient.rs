@@ -51,7 +51,7 @@ fn resolve(offset: Offset, basis: f64, scale: f64) -> f64 {
 
 /// Whether `images` lists a gradient: a list of URLs and `none` alone
 /// paints as `none` does, making nothing.
-pub(super) fn any(images: &Images) -> bool {
+pub(crate) fn any(images: &Images) -> bool {
     images
         .layers()
         .iter()

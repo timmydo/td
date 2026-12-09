@@ -7,7 +7,7 @@
 //! was cut.
 
 use crate::fonts::{Font, Measure};
-use crate::page::{marker_box, meeting, Laid, Styled, CHUNK, LINE_THROUGH, OVERLINE, UNDERLINE};
+use crate::page::{marker_box, Laid, Styled, LINE_THROUGH, OVERLINE, UNDERLINE};
 use crate::search::Hit;
 use crate::text::{self, Place};
 use core::ops::ControlFlow;
@@ -24,6 +24,7 @@ use td_layout::StyleId;
 use td_math::f64 as math;
 
 mod gradient;
+pub(crate) use gradient::any as lists_gradient;
 mod rounded;
 mod shadow;
 
@@ -455,10 +456,11 @@ impl<'s, 'k> Painter<'s, 'k> {
         list.push_within_capacity(waiting).is_ok()
     }
     /// Draws what is held and waiting, the glyphs by family, size, then
-    /// the order they came in.
-    fn finish(mut self) -> Painted {
+    /// the order they came in: a paint layer ends, whose ink lies under
+    /// the next's fills.
+    fn flush(&mut self) {
         self.release();
-        if let Some(glyphs) = self.waiting.take() {
+        if let Some(glyphs) = self.waiting.as_deref_mut() {
             glyphs.sort_unstable_by_key(|w| w.key);
             for w in glyphs.iter() {
                 self.drawn += 1;
@@ -466,6 +468,10 @@ impl<'s, 'k> Painter<'s, 'k> {
             }
             glyphs.clear();
         }
+    }
+    /// Draws what is held and waiting.
+    fn finish(mut self) -> Painted {
+        self.flush();
         Painted {
             drawn: self.drawn,
             pixels: self.pixels,
@@ -1145,7 +1151,7 @@ fn rounded_box<'a>(
     let [il, it, ir, ib] = inner;
     let radii = rounded::fitted(radii, or - ol, ob - ot);
     let ground = under.screen();
-    // The canvas's box drew its colour over the whole pane.
+    // The canvas's box's colour is the canvas's (`paint_box`).
     let background = colour_of(style, Property::BackgroundColor)
         .filter(|c| c.alpha > 0 && laid.canvas() != Some(at));
     let shown_background = background.and_then(|c| under.shown(c));
@@ -1197,10 +1203,7 @@ fn paint_box(
     if hidden(style) {
         return;
     }
-    let clip = laid
-        .parent(at)
-        .map_or(Some(frame.pane), |parent| frame.clip(laid.clip(parent)));
-    let Some(clip) = clip else {
+    let Some(clip) = frame.clip(laid.outer_clip(at)) else {
         return;
     };
     let b = g.border;
@@ -1278,6 +1281,9 @@ fn paint_box(
                 under?.shown(c)
             }
         };
+        // The canvas's box's colour is the canvas's alone, under every
+        // layer: drawn again here, it would hide the root context's
+        // negative layers.
         let colour = colour_of(style, Property::BackgroundColor).filter(|_| own);
         if let Some(c) = colour.and_then(|c| shown(p, c)) {
             if let Some(rect) = frame.rect(b.x, b.y, b.width, b.height) {
@@ -2512,143 +2518,135 @@ pub fn paint(
     let scale = frame.scale.max(1) as f64;
     let top = (damage.y - frame.y) as f64 / scale;
     let bottom = (damage.y + i64::from(damage.height) - frame.y) as f64 / scale;
-    // Boxes in tree order, floats and what lies in them after the rest.
-    // Only what meets the damage is visited: what a chunk holds beside it
-    // is passed by as work.
-    let painted = laid.painted();
-    let spans = laid.box_spans();
-    'boxes: for chunk in meeting(spans, top, bottom) {
-        let Some(&span) = spans.get(chunk) else {
-            break;
-        };
-        let from = chunk * CHUNK;
-        for &at in painted
-            .get(from..(from + CHUNK).min(painted.len()))
-            .unwrap_or(&[])
-        {
-            // A box's shadows reach past it at most as far as its
-            // chunk's.
-            let g = laid.geometry(at);
-            let meets = g.is_some_and(|g| {
-                span.reaches(g.border.y, g.border.y + g.border.height, top, bottom)
-            });
-            if !p.pass(meets) {
-                break 'boxes;
+    // Each paint layer whole, lowest first: its boxes in tree order,
+    // floats and what lies in them after the rest, then its lines' content
+    // and its markers, its glyphs drawn before the next layer's fills. Only
+    // what meets the damage is visited: what a chunk holds beside it is
+    // passed by as work.
+    let markers = &laid.layout.markers;
+    let lines = laid.lines();
+    'layers: for layer in 0..laid.layer_count() {
+        let boxes = laid.layer_boxes(layer);
+        for (chunk, span) in boxes.meeting(top, bottom) {
+            for at in boxes.entries(chunk) {
+                let at = u32::try_from(at).unwrap_or(u32::MAX);
+                // A box's shadows reach past it at most as far as its
+                // chunk's.
+                let g = laid.geometry(at).filter(|_| !laid.faded(at));
+                let meets = g.is_some_and(|g| {
+                    span.reaches(g.border.y, g.border.y + g.border.height, top, bottom)
+                });
+                if !p.pass(meets) {
+                    break 'layers;
+                }
+                if let Some(g) = g.filter(|_| meets) {
+                    paint_box(
+                        &mut p,
+                        &mut grounds,
+                        laid,
+                        measure,
+                        frame,
+                        at,
+                        g,
+                        canvas,
+                        marks,
+                    );
+                }
             }
-            if let Some(g) = g.filter(|_| meets) {
-                paint_box(
+        }
+        // Each line's content.
+        let run = laid.layer_lines(layer);
+        for (chunk, span) in run.meeting(top, bottom) {
+            for at in run.entries(chunk) {
+                let Some(line) = lines.get(at) else {
+                    continue;
+                };
+                // A line's ink reaches past its box at most as far as its
+                // chunk's.
+                let meets = span.reaches(line.y, line.y + line.height, top, bottom);
+                if !p.pass(meets) {
+                    break 'layers;
+                }
+                if !meets {
+                    continue;
+                }
+                let block = laid.line_geometry(line);
+                if block.is_some_and(|at| laid.faded(at)) {
+                    continue;
+                }
+                let Some(clip) = frame.clip(laid.line_clip(line)) else {
+                    continue;
+                };
+                let Some(ground) = ground_of(&mut p, &mut grounds, laid, block, canvas) else {
+                    break 'layers;
+                };
+                // At most MAX_STACKED glyphs at a pen, across the fragments
+                // td-layout splits a run into.
+                let mut stack = Stack::NEW;
+                for f in line.fragments.iter() {
+                    if p.cut {
+                        break 'layers;
+                    }
+                    paint_text(
+                        &mut p, laid, measure, frame, line, f, clip, ground, marks, &mut tints,
+                        &mut stack,
+                    );
+                }
+                paint_replaced(&mut p, laid, measure, frame, line, clip, ground, marks);
+            }
+        }
+        // List markers, in their items' style.
+        let run = laid.layer_markers(layer);
+        for (chunk, span) in run.meeting(top, bottom) {
+            for at in run.entries(chunk) {
+                let Some(marker) = markers.get(at) else {
+                    continue;
+                };
+                let (box_top, box_bottom) = marker_box(marker);
+                let meets = span.reaches(box_top, box_bottom, top, bottom);
+                if !p.pass(meets) {
+                    break 'layers;
+                }
+                if !meets {
+                    continue;
+                }
+                let Some(style) = styled.style(marker.style) else {
+                    continue;
+                };
+                let item = laid.geometry_of(marker.item);
+                if hidden(style) || item.is_some_and(|at| laid.faded(at)) {
+                    continue;
+                }
+                let clip = item.map_or(Some(frame.pane), |at| frame.clip(laid.outer_clip(at)));
+                let Some(clip) = clip else {
+                    continue;
+                };
+                let Some(ground) = ground_of(&mut p, &mut grounds, laid, item, canvas) else {
+                    break 'layers;
+                };
+                let Some(ink) = ground.shown(style.color()) else {
+                    continue;
+                };
+                let font = measure.font(style);
+                let text = marker.text();
+                let ink = p.colour(ink);
+                let ground = p.colour(ground.screen());
+                paint_run(
                     &mut p,
-                    &mut grounds,
-                    laid,
                     measure,
                     frame,
-                    at,
-                    g,
-                    canvas,
-                    marks,
+                    font,
+                    text.as_str().chars(),
+                    marker.x,
+                    frame.y(marker.baseline),
+                    ink,
+                    ground,
+                    clip,
                 );
             }
         }
-    }
-    // Each line's content.
-    let lines = laid.lines();
-    let spans = laid.line_spans();
-    'lines: for chunk in meeting(spans, top, bottom) {
-        let Some(&span) = spans.get(chunk) else {
-            break;
-        };
-        let from = chunk * CHUNK;
-        for line in lines
-            .get(from..(from + CHUNK).min(lines.len()))
-            .unwrap_or(&[])
-        {
-            // A line's ink reaches past its box at most as far as its
-            // chunk's.
-            let meets = span.reaches(line.y, line.y + line.height, top, bottom);
-            if !p.pass(meets) {
-                break 'lines;
-            }
-            if !meets {
-                continue;
-            }
-            let Some(clip) = frame.clip(laid.line_clip(line)) else {
-                continue;
-            };
-            let block = laid.line_geometry(line);
-            let Some(ground) = ground_of(&mut p, &mut grounds, laid, block, canvas) else {
-                break 'lines;
-            };
-            // At most MAX_STACKED glyphs at a pen, across the fragments
-            // td-layout splits a run into.
-            let mut stack = Stack::NEW;
-            for f in line.fragments.iter() {
-                if p.cut {
-                    break 'lines;
-                }
-                paint_text(
-                    &mut p, laid, measure, frame, line, f, clip, ground, marks, &mut tints,
-                    &mut stack,
-                );
-            }
-            paint_replaced(&mut p, laid, measure, frame, line, clip, ground, marks);
-        }
-    }
-    // List markers, in their items' style.
-    let markers = &laid.layout.markers;
-    let spans = laid.marker_spans();
-    'markers: for chunk in meeting(spans, top, bottom) {
-        let Some(&span) = spans.get(chunk) else {
-            break;
-        };
-        let from = chunk * CHUNK;
-        for marker in markers
-            .get(from..(from + CHUNK).min(markers.len()))
-            .unwrap_or(&[])
-        {
-            let (box_top, box_bottom) = marker_box(marker);
-            let meets = span.reaches(box_top, box_bottom, top, bottom);
-            if !p.pass(meets) {
-                break 'markers;
-            }
-            if !meets {
-                continue;
-            }
-            let Some(style) = styled.style(marker.style) else {
-                continue;
-            };
-            if hidden(style) {
-                continue;
-            }
-            let item = laid.geometry_of(marker.item);
-            let clip = item
-                .and_then(|at| laid.parent(at))
-                .map_or(Some(frame.pane), |parent| frame.clip(laid.clip(parent)));
-            let Some(clip) = clip else {
-                continue;
-            };
-            let Some(ground) = ground_of(&mut p, &mut grounds, laid, item, canvas) else {
-                break 'markers;
-            };
-            let Some(ink) = ground.shown(style.color()) else {
-                continue;
-            };
-            let font = measure.font(style);
-            let text = marker.text();
-            let ink = p.colour(ink);
-            let ground = p.colour(ground.screen());
-            paint_run(
-                &mut p,
-                measure,
-                frame,
-                font,
-                text.as_str().chars(),
-                marker.x,
-                frame.y(marker.baseline),
-                ink,
-                ground,
-                clip,
-            );
-        }
+        // What this layer drew lies under the next's fills.
+        p.flush();
     }
     p.finish()
 }
@@ -4819,6 +4817,17 @@ mod tests {
     /// once; inline tints the same.
     #[test]
     fn grounds_and_tints_are_walked_once_a_paint_in_tree_order() {
+        // A debug build's frames laying 200 nested blocks want more than
+        // a test thread's stack.
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(grounds_and_tints_walked)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn grounds_and_tints_walked() {
         let mut page = String::from("<style>*{margin:0}</style>");
         for n in 0..200 {
             page.push_str(match n % 7 {
@@ -6316,5 +6325,181 @@ mod tests {
             inks(&out).first().map(|&(_, _, ground)| ground),
             Some(0xff0000)
         );
+    }
+
+    /// The draw of the first fill of `color`, or of glyph `scalar`.
+    fn fill_at(out: &[Draw], color: u32) -> usize {
+        out.iter()
+            .position(|d| matches!(d.primitive, Primitive::Fill { color: c, .. } if c == color))
+            .unwrap_or_else(|| panic!("no fill {color:06x}"))
+    }
+    fn glyph_at(out: &[Draw], scalar: char) -> usize {
+        out.iter()
+            .position(|d| matches!(d.primitive, Primitive::Glyph { scalar: s, .. } if s == scalar))
+            .unwrap_or_else(|| panic!("no glyph {scalar}"))
+    }
+
+    /// A positioned box paints after the in-flow content of its context,
+    /// that content's glyphs included; `z-index` orders positioned boxes,
+    /// a negative one beneath the in-flow blocks, and a translucent box
+    /// stacks as `z-index: 0` (CSS 2.2 appendix E).
+    #[test]
+    fn positioned_boxes_paint_in_stacking_order() {
+        let (out, _) = draws(
+            "<body style=margin:0><p style=margin:0>under</p>\
+             <div style='position:absolute;top:0;left:0;width:20px;height:10px;\
+             background:#ff0000'>Q</div>",
+            Marks::default(),
+        );
+        assert!(glyph_at(&out, 'u') < fill_at(&out, 0xff0000));
+        assert!(fill_at(&out, 0xff0000) < glyph_at(&out, 'Q'));
+        // A positioned list's markers paint in its layer, over its ground.
+        let (out, _) = draws(
+            "<body style=margin:0><ul style='position:relative;margin:0;background:#ff0000'>\
+             <li>x</ul>",
+            Marks::default(),
+        );
+        assert!(fill_at(&out, 0xff0000) < glyph_at(&out, '\u{2022}'));
+        let (out, _) = draws(
+            "<body style=margin:0>\
+             <div style='position:relative;z-index:-1;width:50px;height:10px;\
+             background:#ff0000'></div>\
+             <div style='margin-top:-10px;width:30px;height:10px;background:#ffff00'></div>\
+             <div style='position:absolute;z-index:2;top:20px;width:30px;height:10px;\
+             background:#0000ff'></div>\
+             <div style='position:absolute;z-index:1;top:20px;width:40px;height:10px;\
+             background:#00ff00'></div>\
+             <div style='position:relative;width:60px;height:10px;background:#00ffff'></div>\
+             <div style='opacity:0.5;width:70px;height:10px;margin-top:-10px;\
+             background:#ff00ff'></div>",
+            Marks::default(),
+        );
+        // The translucent box's colour is composed as a group: found by
+        // its width alone.
+        let translucent = out
+            .iter()
+            .position(|d| matches!(d.primitive, Primitive::Fill { .. }) && d.clip.width == 70)
+            .unwrap();
+        let order = [0xff0000, 0xffff00, 0x00ffff, 0, 0x00ff00, 0x0000ff].map(|color| {
+            if color == 0 {
+                translucent
+            } else {
+                fill_at(&out, color)
+            }
+        });
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+        // A context's negative child lies over the context's own ground
+        // and under its content (appendix E steps 1 to 3, then 7).
+        let (out, _) = draws(
+            "<style>.b::before{content:'';position:absolute;inset:0;z-index:-1;\
+             background:#0000ff}</style><body style=margin:0>\
+             <p style='margin:0;background:#00ff00;height:5px'></p>\
+             <div class=b style='position:relative;z-index:1;width:40px;margin-top:-5px;\
+             background:#ffffff'>Go</div>",
+            Marks::default(),
+        );
+        let order = [
+            fill_at(&out, 0x00ff00),
+            fill_at(&out, 0xffffff),
+            fill_at(&out, 0x0000ff),
+            glyph_at(&out, 'G'),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+        // A fixed box makes a context with `z-index: auto`.
+        let (out, _) = draws(
+            "<style>.b::before{content:'';position:absolute;inset:0;z-index:-1;\
+             background:#0000ff}</style><body style=margin:0>\
+             <div class=b style='position:fixed;top:0;width:40px;height:10px;\
+             background:#ffffff'></div>",
+            Marks::default(),
+        );
+        assert!(fill_at(&out, 0xffffff) < fill_at(&out, 0x0000ff));
+    }
+
+    /// The body's background, propagated to the canvas, is painted once,
+    /// under the root context's negative layers (CSS 2.2 §14.2); one the
+    /// root's own background keeps on the body is the body's, painted
+    /// over them as an in-flow block's (appendix E, step 4).
+    #[test]
+    fn the_canvas_lies_under_the_roots_negative_layers() {
+        let page = |root: &str| {
+            draws(
+                &format!(
+                    "<html style='{root}'><body style='background:#ffffff;margin:0;height:100px'>\
+                     <div style='position:absolute;z-index:-1;top:0;width:20px;\
+                     height:10px;background:#ff0000'>Q</div>"
+                ),
+                Marks::default(),
+            )
+            .0
+        };
+        let out = page("");
+        let white: Vec<usize> = (0..out.len())
+            .filter(|&at| {
+                matches!(
+                    out[at].primitive,
+                    Primitive::Fill {
+                        color: 0xffffff,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(white, [0], "the canvas alone");
+        assert!(fill_at(&out, 0xff0000) < glyph_at(&out, 'Q'));
+        let out = page("background:#00ff00");
+        assert_eq!(fill_at(&out, 0x00ff00), 0);
+        assert!(fill_at(&out, 0xff0000) < fill_at(&out, 0xffffff));
+    }
+
+    /// `opacity: 0` paints nothing of a box or what it holds, as a tooltip
+    /// hidden so; a positioned box is clipped by its containing block's
+    /// overflow, not by the boxes between.
+    #[test]
+    fn a_faded_box_paints_nothing_and_clips_follow_the_containing_block() {
+        let (out, _) = draws(
+            "<body style=margin:0><p>seen<span style='position:absolute;opacity:0;\
+             background:#ff0000'>tip <b>more</b></span>",
+            Marks::default(),
+        );
+        assert_eq!(glyphs(&out), "seen");
+        assert!(!fills(&out).iter().any(|&(_, c)| c == 0xff0000));
+        // Nor a faded item's marker.
+        let (out, _) = draws(
+            "<body style=margin:0><ul style=opacity:0><li>x</ul><p>y",
+            Marks::default(),
+        );
+        assert_eq!(glyphs(&out), "y");
+        let height = |outer: &str, position: &str| {
+            let (out, _) = draws(
+                &format!(
+                    "<body style=margin:0><div style='overflow:hidden;height:10px;{outer}'>\
+                     <div><div style='position:{position};top:0;width:50px;height:50px;\
+                     background:#ff0000'></div></div></div>"
+                ),
+                Marks::default(),
+            );
+            fills(&out)
+                .iter()
+                .find(|&&(_, c)| c == 0xff0000)
+                .map(|(r, _)| r.height)
+                .unwrap()
+        };
+        assert_eq!(height("", "absolute"), 50);
+        assert_eq!(height("position:relative", "absolute"), 10);
+        assert_eq!(height("", "relative"), 10);
+        // A fixed box is clipped by none.
+        assert_eq!(height("position:relative", "fixed"), 50);
+        // A positioned table cell is no containing block, as td-layout
+        // takes none: the next is.
+        let (out, _) = draws(
+            "<body style=margin:0><table style=border-spacing:0><tr>\
+             <td style='position:relative;overflow:hidden;height:10px;padding:0'>\
+             <div style='position:absolute;top:0;width:50px;height:50px;\
+             background:#ff0000'></div></td></tr></table>",
+            Marks::default(),
+        );
+        let red = fills(&out).into_iter().find(|&(_, c)| c == 0xff0000);
+        assert_eq!(red.map(|(r, _)| r.height), Some(50));
     }
 }

@@ -445,6 +445,70 @@ mod cases {
         }
     }
 
+    /// Every draw a paint makes, in order: an image as `None`, a fill as
+    /// its colour.
+    fn draws(laid: &Laid) -> Vec<Option<u32>> {
+        let mut out = Vec::new();
+        let memory = Budget::new(64 << 20).unwrap();
+        paint(
+            laid,
+            &mut measure(WANT),
+            &frame(),
+            frame().pane,
+            &Marks::default(),
+            &mut Scratch::new(&memory),
+            &mut |d: Draw| match d.primitive {
+                Primitive::Image { .. } => out.push(None),
+                Primitive::Fill { color, .. } => out.push(Some(color)),
+                _ => {}
+            },
+        );
+        out
+    }
+
+    /// The canvas's gradients and pictures lie beneath the root
+    /// context's negative layers, and a negative layer's pictures
+    /// beneath the in-flow boxes over them.
+    #[test]
+    fn background_pictures_are_painted_in_their_layers() {
+        let term = Budget::new(16 << 20).unwrap();
+        let set = set(
+            &term,
+            vec![("a.png", picture(&term, 10, 10, [9, 9, 9, 255]))],
+        );
+        let laid = laid_with(
+            "<body style='margin:0;height:100px;\
+             background:linear-gradient(#ff0000, #ff0000), url(a.png)'>\
+             <div style='position:absolute;z-index:-1;top:0;left:0;width:50px;\
+             height:50px;background:#00ff00'></div>",
+            Source::Markup,
+            WANT,
+            Some(&set),
+            None,
+        );
+        let out = draws(&laid);
+        let at = |want: Option<u32>| out.iter().position(|&d| d == want).unwrap();
+        let green = at(Some(0x00ff00));
+        // The canvas colour, the gradient's middle, then the gradient:
+        // every red fill before the negative layer's.
+        let red = out.iter().filter(|&&d| d == Some(0xff0000)).count();
+        let last_red = out.iter().rposition(|&d| d == Some(0xff0000)).unwrap();
+        assert!(red >= 2 && last_red < green, "{out:?}");
+        assert!(at(None) < green, "{out:?}");
+        let laid = laid_with(
+            "<body style=margin:0><div style='position:absolute;z-index:-1;top:0;\
+             left:0;width:50px;height:50px;background:url(a.png)'></div>\
+             <div style='height:50px;background:#0000ff'></div>",
+            Source::Markup,
+            WANT,
+            Some(&set),
+            None,
+        );
+        let out = draws(&laid);
+        let at = |want: Option<u32>| out.iter().position(|&d| d == want).unwrap();
+        assert!(at(None) < at(Some(0x0000ff)), "{out:?}");
+    }
+
     /// The canvas's box gives the canvas its pictures though it is laid
     /// but not shown: they are the canvas's, not its own box's
     /// (Backgrounds 3 §2.11.2).

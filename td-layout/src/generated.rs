@@ -26,19 +26,17 @@ pub(crate) struct Pending {
 
 /// Whether a pseudo-element of this computed style generates a box: its
 /// `content` is a list, not `normal` or `none` (CSS Generated Content 3
-/// §1), its display is not `none`, and its position is not `absolute`
-/// or `fixed`, which td lays out nowhere: laid in flow, a CSS tooltip
-/// would show inline (DESIGN.md, "Generated content").
+/// §1), and its display is not `none`. An absolutely or fixed positioned
+/// one is laid out of flow, as any such box is (DESIGN.md, "Generated
+/// content", §5 "Positioning").
 pub(crate) fn generates(style: &ComputedStyle) -> bool {
-    let word = |p| match style.get(p) {
-        Some(ComputedValue::Keyword(w)) => Some(*w),
-        _ => None,
-    };
     matches!(
         style.get(Property::Content),
         Some(ComputedValue::Content(_))
-    ) && word(Property::Display) != Some("none")
-        && !matches!(word(Property::Position), Some("absolute" | "fixed"))
+    ) && !matches!(
+        style.get(Property::Display),
+        Some(ComputedValue::Keyword("none"))
+    )
 }
 
 /// The pseudo-elements found while cascading, sorted by element and

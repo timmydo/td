@@ -381,6 +381,9 @@ pub struct StyledDocument<'d> {
     /// Whether any block box is a grid container (`grid_container`);
     /// layout lays grids only then.
     grid: bool,
+    /// Whether any box is absolutely positioned (`absolute`); layout lays
+    /// boxes out of flow only then.
+    absolutes: bool,
     /// The pseudo-elements' text, each generated text box's bytes in
     /// turn, and those boxes' records, in box order.
     generated_text: BudgetString,
@@ -628,6 +631,7 @@ impl<'d> StyledDocument<'d> {
             inline_blocks: false,
             flex: false,
             grid: false,
+            absolutes: false,
             generated_text: BudgetString::new(memory)?,
             generated: BudgetVec::new(memory)?,
         };
@@ -804,6 +808,7 @@ impl<'d> StyledDocument<'d> {
         self.inline_blocks |= child && inline_block(computed, kind);
         self.flex |= flex_container(computed, kind);
         self.grid |= grid_container(computed, kind);
+        self.absolutes |= child && absolute(computed, kind);
         Ok(())
     }
     /// Room for one more box, `depth` deep.
@@ -1062,10 +1067,28 @@ impl<'d> StyledDocument<'d> {
     pub fn has_inline_blocks(&self) -> bool {
         self.inline_blocks
     }
-    /// Whether any line may lie within another: a float's or an
-    /// inline-block's lines lie within the line holding it.
+    /// Whether any line may lie within another: a float's, an
+    /// inline-block's or an absolutely positioned box's lines lie within
+    /// the line holding it.
     pub fn has_nested_lines(&self) -> bool {
-        self.floats || self.inline_blocks
+        self.floats || self.inline_blocks || self.absolutes
+    }
+    /// Whether any box is absolutely positioned (DESIGN.md §5,
+    /// "Positioning").
+    pub fn has_absolutes(&self) -> bool {
+        self.absolutes
+    }
+    /// Whether box `index` of `boxes` is laid out of flow, absolutely or
+    /// fixed positioned: never the root.
+    pub fn box_is_absolute(&self, index: usize) -> bool {
+        let Some(b) = self.boxes.get(index) else {
+            return false;
+        };
+        self.absolutes
+            && b.parent.is_some()
+            && self
+                .style(b.style)
+                .is_some_and(|style| absolute(style, b.kind))
     }
     /// Whether any box is a flex container (DESIGN.md §5, "Flex").
     pub fn has_flex(&self) -> bool {
@@ -1108,6 +1131,7 @@ impl StyledDocument<'static> {
             inline_blocks,
             flex,
             grid,
+            absolutes,
             generated_text,
             generated,
             ..
@@ -1130,6 +1154,7 @@ impl StyledDocument<'static> {
             inline_blocks,
             flex,
             grid,
+            absolutes,
             generated_text,
             generated,
         })
@@ -1241,6 +1266,20 @@ pub(crate) fn flex_container(style: &ComputedStyle, kind: BoxKind) -> bool {
 /// (DESIGN.md §5, "Grid").
 pub(crate) fn grid_container(style: &ComputedStyle, kind: BoxKind) -> bool {
     kind == BoxKind::Block && matches!(keyword(style, Property::Display), "grid" | "inline-grid")
+}
+/// Whether a box of `kind` is absolutely positioned: a block, or an
+/// image laid as a block, whose `position` is `absolute` or `fixed`,
+/// which td-css blockifies (DESIGN.md §5, "Positioning"). The root never
+/// is one; its caller sees to that.
+pub(crate) fn absolute(style: &ComputedStyle, kind: BoxKind) -> bool {
+    let block = kind == BoxKind::Block
+        || (kind == BoxKind::Image && !inline_picture(keyword(style, Property::Display)));
+    block && matches!(keyword(style, Property::Position), "absolute" | "fixed")
+}
+/// Whether a box establishes a containing block for its absolutely
+/// positioned descendants: its `position` is not `static`.
+pub(crate) fn positioned(style: &ComputedStyle) -> bool {
+    !matches!(keyword(style, Property::Position), "static" | "")
 }
 /// The side a float is on, or a clear applies to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

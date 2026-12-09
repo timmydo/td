@@ -287,12 +287,28 @@ impl View {
         let Some(item) = spot.and_then(|(_, item)| item) else {
             // Generated text is no piece, but its link is pointed at
             // through it, as an icon a `::before` draws in a link.
+            // Nor is a pseudo-element's box, but its link is pointed at
+            // over it.
             let (px, py) = self.point(pane, x, y);
-            let node = text::generated_at(laid, px, py)?;
-            return self.index_of(laid, laid.tree().link(node)?);
+            let link = match text::generated_at(laid, px, py) {
+                Some(node) => laid.tree().link(node),
+                None => laid.pseudo_at(px, py).and_then(|at| laid.link_of(at)),
+            };
+            return self.index_of(laid, link?);
         };
         let line = laid.lines().get(text::line_of(laid, item.start))?;
-        let (_, py) = self.point(pane, x, y);
+        let (px, py) = self.point(pane, x, y);
+        // A pseudo-element's box painted over the line takes the point
+        // from it, as a link stretched over its card from the card's
+        // text: its link, or none.
+        if laid.layer_count() > 1 {
+            let under = laid
+                .line_geometry(line)
+                .map_or(0, |at| laid.inner_layer(at));
+            if let Some(at) = laid.pseudo_at(px, py).filter(|&at| laid.layer(at) > under) {
+                return self.index_of(laid, laid.link_of(at)?);
+            }
+        }
         let (node, drawn) = match item.piece {
             Piece::Text(i) => line.fragments.get(i).map(|f| (f.node, false)),
             Piece::Replaced(i) => line
@@ -709,6 +725,160 @@ mod tests {
         let second = &laid.lines()[1];
         let (x, y) = at(&second.fragments[0], second);
         assert_eq!(view.link_at(&laid, &mut m, &pane, x, y), Some(1));
+    }
+
+    /// A link stretched over its card by an empty positioned `::after`
+    /// is under a point on its own text and anywhere on the card; a
+    /// modal with a ground covers a link under it, a hidden one none.
+    #[test]
+    fn a_stretched_link_is_pointed_at_over_its_card_and_a_modal_covers() {
+        let pane = pane();
+        let mut m = measure(WANT);
+        let view = View::default();
+        let at = |x: f64, y: f64| (pane.rect.x + pane.inset + x as i64, pane.rect.y + y as i64);
+        let card = laid(
+            "<style>.s::after{content:'';position:absolute;inset:0;z-index:1}</style>\
+             <body style=margin:0><div style='position:relative;height:100px'>\
+             <a class=s href=/x>Go</a> card text</div>",
+        );
+        let (x, y) = at(2.0, 5.0);
+        assert_eq!(view.link_at(&card, &mut m, &pane, x, y), Some(0));
+        let (x, y) = at(150.0, 60.0);
+        assert_eq!(view.link_at(&card, &mut m, &pane, x, y), Some(0));
+        // Over the card's own text too, which its `::after` lies over.
+        let titled = laid(
+            "<style>.s::after{content:'';position:absolute;inset:0;z-index:1}</style>\
+             <body style=margin:0><div style='position:relative;height:100px'>\
+             <h5 style=margin:0>Card title</h5><p style=margin:0>Some text</p>\
+             <a class=s href=/x>Go</a></div>",
+        );
+        for (x, y) in [at(2.0, 5.0), at(10.0, titled.lines()[1].y + 4.0)] {
+            assert_eq!(view.link_at(&titled, &mut m, &pane, x, y), Some(0));
+        }
+        let modal = |extra: &str| {
+            laid(&format!(
+                "<body style=margin:0><p style=margin:0><a href=/x>link text</a>\
+                 <div style='position:absolute;top:0;left:0;width:300px;height:40px;\
+                 background:#fff;{extra}'></div>"
+            ))
+        };
+        let (x, y) = at(2.0, 5.0);
+        assert_eq!(view.link_at(&modal(""), &mut m, &pane, x, y), None);
+        assert_eq!(
+            view.link_at(&modal("visibility:hidden"), &mut m, &pane, x, y),
+            Some(0)
+        );
+        // A box drawing no ground covers nothing.
+        assert_eq!(
+            view.link_at(&modal("background:transparent"), &mut m, &pane, x, y),
+            Some(0)
+        );
+        // A border alone covers its band, not the box it rings.
+        let ring = modal("background:transparent;border:2px solid #000");
+        assert_eq!(view.link_at(&ring, &mut m, &pane, x, y), Some(0));
+        let (x, y) = at(1.0, 5.0);
+        assert_eq!(view.link_at(&ring, &mut m, &pane, x, y), None);
+    }
+
+    /// A link in the root context's negative layer is pointed at over the
+    /// body's background, which is the canvas's; under a body background
+    /// of its own, the root's set apart, it is covered.
+    #[test]
+    fn a_negative_layer_over_the_canvas_is_pointed_at() {
+        let pane = pane();
+        let mut m = measure(WANT);
+        let view = View::default();
+        let page = |root: &str| {
+            laid(&format!(
+                "<html style='{root}'><body style='background:#fff;margin:0;height:100px'>\
+                 <div style='position:absolute;z-index:-1;top:0;left:0'>\
+                 <a href=/x>deco</a></div>"
+            ))
+        };
+        let (x, y) = (pane.rect.x + pane.inset + 2, pane.rect.y + 5);
+        assert_eq!(view.link_at(&page(""), &mut m, &pane, x, y), Some(0));
+        let own = page("background:#000");
+        assert_eq!(view.link_at(&own, &mut m, &pane, x, y), None);
+    }
+
+    /// The canvas's box's gradients are the canvas's, painted beneath the
+    /// root context's negative layers: a link there is pointed at over a
+    /// body whose gradient is the canvas's.
+    #[test]
+    fn a_negative_layer_over_a_canvas_gradient_is_pointed_at() {
+        let pane = pane();
+        let mut m = measure(WANT);
+        let view = View::default();
+        let laid = laid(
+            "<body style='background:linear-gradient(#fff, #eee);margin:0;height:100px'>\
+             <div style='position:absolute;z-index:-1;top:0;left:0'>\
+             <a href=/x>deco</a></div>",
+        );
+        let (x, y) = (pane.rect.x + pane.inset + 2, pane.rect.y + 5);
+        assert_eq!(view.link_at(&laid, &mut m, &pane, x, y), Some(0));
+    }
+
+    /// A block-level control under a modal painting a ground takes no
+    /// point: the modal's link and its ground do.
+    #[test]
+    fn a_modal_covers_a_block_level_control() {
+        let laid = laid(
+            "<body style=margin:0>\
+             <input style='display:block;width:200px;height:30px;margin:0'>\
+             <div style='position:absolute;top:0;left:0;width:300px;height:40px;\
+             background:#fff'><a href=/m>modal</a></div>",
+        );
+        let pane = pane();
+        let mut m = measure(WANT);
+        let view = View {
+            controls: true,
+            ..View::default()
+        };
+        let at = |x: i64, y: i64| (pane.rect.x + pane.inset + x, pane.rect.y + y);
+        assert_eq!(view.ring(&laid).len(), 2);
+        let (x, y) = at(2, 5);
+        assert_eq!(view.link_at(&laid, &mut m, &pane, x, y), Some(1));
+        let (x, y) = at(150, 10);
+        assert_eq!(view.link_at(&laid, &mut m, &pane, x, y), None);
+        assert_eq!(view.control_at(&laid, &mut m, &pane, x, y), None);
+        // Uncovered, it is pointed at.
+        let bare = crate::page::tests::laid(
+            "<body style=margin:0>\
+             <input style='display:block;width:200px;height:30px;margin:0'>",
+        );
+        assert_eq!(view.link_at(&bare, &mut m, &pane, x, y), Some(0));
+    }
+
+    /// What a `button` holds does not cover it: a badge positioned in it,
+    /// or a grounded child of a button making a context, is the button's.
+    #[test]
+    fn a_buttons_own_badge_does_not_cover_it() {
+        let pane = pane();
+        let mut m = measure(WANT);
+        let view = View {
+            controls: true,
+            ..View::default()
+        };
+        for markup in [
+            "<body style=margin:0><button style='position:relative;margin:0;\
+             padding:10px 40px 10px 10px'>Inbox<span style='position:absolute;top:0;\
+             right:0;background:#f00'>99+</span></button>",
+            "<body style=margin:0><button style='position:relative;z-index:1;margin:0;\
+             padding:0'><div style='background:#eee;padding:10px 40px'>Inbox</div>\
+             </button>",
+        ] {
+            let laid = laid(markup);
+            let &(button, _) = laid.focusables().first().unwrap();
+            let b = laid.control_box(button).unwrap();
+            let (x, y) = (b.x + b.width - 3.0, b.y + 3.0);
+            assert!(laid.layer_at(x, y) > 0, "{markup}: covered");
+            let (x, y) = (pane.rect.x + pane.inset + x as i64, pane.rect.y + y as i64);
+            assert_eq!(
+                view.link_at(&laid, &mut m, &pane, x, y),
+                Some(0),
+                "{markup}"
+            );
+        }
     }
 
     /// A page whose last line lays nothing, after a `br`: its last text

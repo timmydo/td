@@ -143,7 +143,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                         self.block_intrinsic(id, b, role, depth + 1)?
                     }
                 }
-                Event::Inline(_) | Event::Float(_) | Event::Atomic(_) => {
+                Event::Inline(_) | Event::Float(_) | Event::Atomic(_) | Event::Absolute(_) => {
                     let start = at;
                     while events.get(at).is_some_and(|e| e.flows()) {
                         at += 1;
@@ -365,6 +365,9 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         for index in range {
             let id = match events.get(index).copied() {
                 Some(Event::Inline(id)) => id,
+                // Out of flow: it takes no room in its line (§5,
+                // "Positioning").
+                Some(Event::Absolute(_)) => continue,
                 // A float: no wrap opportunity, as laid; its own least a
                 // piece of its own, and its widest beside its line's
                 // and the space before it, which the line's pen holds

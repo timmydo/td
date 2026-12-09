@@ -1667,6 +1667,16 @@ pub fn line_at(laid: &Laid, x: f64, y: f64) -> Option<usize> {
 fn line_near(laid: &Laid, x: f64, y: f64, keep: impl Fn(&Line) -> bool) -> Option<usize> {
     let lines = laid.lines();
     let spans = laid.line_spans();
+    // Lines of a paint layer below the topmost box under the point lie
+    // under it, and faded lines are not painted: neither is pointed at
+    // (td-web/DESIGN.md §10, "Painting").
+    let floor = laid.layer_at(x, y);
+    let keep = |line: &Line| {
+        let block = laid.line_geometry(line);
+        keep(line)
+            && block.map_or(0, |at| laid.inner_layer(at)) >= floor
+            && !block.is_some_and(|at| laid.faded(at))
+    };
     // How many lines a line lies within.
     let depth = |mut line: usize| {
         let mut depth = 0usize;

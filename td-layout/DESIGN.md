@@ -487,9 +487,9 @@ left-to-right boxes adjust the used right margin. Negative margins remain
 signed. Adjacent block sibling margins collapse by largest positive plus
 most negative; parent/child and empty-through margin collapse are deferred
 and their margins add. Block relative offsets move visual geometry, not the space reserved
-in flow. A box whose `position` is `absolute` or `fixed` is laid in
-flow where a static box would be, as is a `sticky` one: no
-box is laid out of flow. Overflow is reported geometrically; clipping,
+in flow. A box whose `position` is `absolute` or `fixed` is laid out of
+flow (below, "Positioning"), and a `sticky` one where a static one would
+be. Overflow is reported geometrically; clipping,
 scroll containers and stacking contexts are consumer/future work.
 
 Tables are laid as grids (below, "Tables"). Inline-blocks are laid
@@ -832,11 +832,10 @@ item, td-css blockifying it under a flex or grid container; and the
 clearfix `::after`, an empty block or table that clears, holds its
 element's floats ("Floats"). `content: normal` or `none`, a
 pseudo-element no rule selects, and `display: none` generate nothing,
-`content: ""` an empty box. td-layout lays no box out of flow, so an
-absolutely or fixed positioned pseudo-element generates nothing either,
-rather than be laid in flow where the page puts it out of flow (a CSS
-tooltip, `[aria-label]::after { content: attr(aria-label); position:
-absolute; opacity: 0 }`, would show inline). An `img`, an inline drawing, a form control and a `br`
+`content: ""` an empty box. An absolutely or fixed positioned
+pseudo-element is laid out of flow as any such box is ("Positioning"):
+a badge, `.b::after { content: "3"; position: absolute; top: -4px;
+right: -4px }`, sits on its element's corner. An `img`, an inline drawing, a form control and a `br`
 have no pseudo-element boxes, nor have the elements browsers replace
 by what they embed (`iframe`, `object`, `embed`, `video`, `audio`,
 `canvas`), which td lays as boxes of their fallback content, nor has
@@ -881,9 +880,8 @@ U+2019 ([CSS Generated Content 3
 §3](https://www.w3.org/TR/css-content-3/#quotes)), the depth one
 count over the page's pseudo-elements in tree order, those that
 generate a box alone: a quote keyword in a pseudo-element left
-ungenerated, `display: none` or absolutely or fixed positioned
-(`q::before { content: open-quote; position: absolute }`), does not
-step it. A `content` value's strings are bounded by td-css's
+ungenerated (`q::before { content: open-quote; display: none }`) does
+not step it, and one laid out of flow does. A `content` value's strings are bounded by td-css's
 MAX_CONTENT_BYTES, but an `attr()`'s text is the attribute's, as long
 as td-html let it be: it is bounded only by the page's byte limit,
 against which all generated text is charged. The text's capacity is
@@ -1262,6 +1260,136 @@ a painter can paint it after the in-flow boxes around it, as CSS 2.2
 appendix E paints an
 inline-block with the inline content after the blocks' backgrounds
 (td-web/DESIGN.md §10, "Painting").
+
+### Positioning
+
+A box is **absolutely positioned** when it is a block, or an image laid
+as a block, not the root, whose computed `position` is `absolute` or
+`fixed`; td-css blockifies it and computes its `float` to none
+(td-css/DESIGN.md §4). `StyledDocument::has_absolutes` says whether any
+box is one, set while boxes are generated, so a page without one takes
+none of what follows: its geometry, lines, work and charges are those
+of a layout without positioning. `box_is_absolute` says whether a box
+is one. The
+references are CSS 2.2 [§9.6][abs], §10.3.7, §10.3.8, §10.6.4 and
+§10.6.5, and [Positioned Layout 3][pos] for `inset` and `sticky`.
+
+[abs]: https://www.w3.org/TR/CSS22/visuren.html#absolute-positioning
+[pos]: https://www.w3.org/TR/css-position-3/
+
+A relatively positioned box is laid in flow and moved by its offsets
+(above). A `sticky` box is laid where a static one would be, moved by
+nothing, as it stands until its scrollport scrolls it to its inset,
+which td-layout, laying a page once whatever is scrolled, does not
+know: it is positioned only as a containing block (below).
+
+**Out of flow.** An absolutely positioned box takes no room: in its
+line it is no piece and no wrap opportunity, between blocks it divides
+no inline sequence and collapses no margin, its parent's auto height
+and the widths a float, an inline-block, a table cell or a flex or
+grid container measures (§5, "Tables", "Widths") leave it out, and a
+flex or grid container makes it no item (Flexbox 1 §4.1, Grid 2 §9).
+It roots a block formatting context of its own, which holds its
+floats, and its own overflow counts toward the layout's.
+
+**Containing block.** A fixed box's is the initial containing block:
+the viewport's width and height at the page's origin. An absolute
+box's is the padding box, where its relative offset puts it, of its
+nearest ancestor whose `position` is not `static` and that is a block
+being laid (the root, a block, a float, an inline-block, a flex or grid
+item or container, a box laid out of flow; a table cell, row or group
+is none, and the next is taken), else the initial containing block.
+Where that ancestor is an inline, CSS takes the box its fragments span;
+td takes the padding box of the nearest block holding the inline, so a
+badge on a positioned link sits on its paragraph's corner. Layout
+keeps the blocks being laid in a stack, one entry a block on a page
+with absolutely positioned boxes, so an absolute box finds its
+containing block by walking its ancestors and the stack together, a
+unit of work an ancestor.
+
+**Static position.** An absolutely positioned box met in an inline
+sequence is laid where the sequence starts, apart, as a float is
+("Floats", "Placement"), and placed when the sequence meets it: its
+static position is the pen there, from its block's content edge (or a
+left float's), before text-align moves the line, and the line's top;
+between blocks, it is where the next block's top margin edge would be
+and its block's content edge. A flex or grid container's absolutely
+positioned children are laid once its content is, their static
+position its content box's top left, where CSS takes the box as its
+container's sole item aligned in it. Its lines follow the line of the
+sequence holding what came before it, as a float's do, so lines stay
+in the tree order of their starts.
+
+**Size and place.** Horizontally (CSS 2.2 §10.3.7), with `left`,
+`width` and `right` all set, auto margins share what is left, the left
+none below 0, else the one auto margin takes it, else `right` is
+ignored; otherwise auto margins are 0, an auto width fills what both
+insets leave where both are set, else shrinks to fit (min(max(min-
+content, room), max-content), as a float's, in the room the set insets
+leave, an auto one taken as 0), within its min and max widths, and an
+auto `left` is solved from `right` or, both auto, taken from the static
+position. A width both insets leave that a min or max width changes is
+taken as set and the rules applied again (§10.4), so auto margins
+centre it: `position: fixed; left: 0; right: 0; margin: auto;
+max-width: 500px` in 800 px is 500 px at 150. A picture takes its
+replaced width (§10.3.8). Vertically (§10.6.4, §10.7) the same with
+`top`, `height` and `bottom`, an auto height its content's, both
+margins auto centring it, and over-constrained `bottom` ignored; a
+picture its replaced height (§10.6.5). Percentages of insets, widths and
+margins are of the containing block's width, of `top`, `bottom` and
+heights of its height. So `position: fixed; inset: 0; margin: auto`
+with a width and height centres a box in the viewport.
+
+**Waiting for a height.** A containing block's width is known when its
+descendants are laid, its height, where auto, only once they are. A
+box whose place or size needs that height (a percentage `top`,
+`bottom` under an auto `top`, a percentage height or bound, or both
+insets about an auto height or an auto vertical margin) is placed as at
+a height of 0 and waits; when the block's height is known (before its
+own geometry is kept, so geometry stays in postorder) each such box is
+moved by the difference, its boxes by their range, its lines and the
+markers on them by the box subtree their block lies in, among the
+block's lines, a marker of an item in it that laid no line by its
+item's box among those moved, and its own box made as tall as its
+insets make it. Its content is not laid again: a percentage height
+within a box stretched so stays auto. A dropdown, `top: 100%` in a
+relative parent of auto height, so hangs below the parent wherever its
+lines end. A re-lay of a flex item drops what of it waited.
+
+**Windows.** An absolute box may move its lines into a window once its
+block's height is known, so a windowed layout of a page with
+absolutely positioned boxes keeps every line until it is laid whole,
+then keeps the window's (§6): its output equals the filtered whole
+layout's, and its work and peak charge are the whole layout's.
+
+**Departures.** Boxes are moved, not laid again, wherever a float, an
+inline-block, a table cell, a flex item or an absolutely positioned
+box they lie in is moved: an absolute box in one whose containing block
+lies outside it, and a fixed box in any, moves with it, where CSS
+places it by its containing block alone. The static position does not
+follow text-align, and is on the line where the box was met whatever
+its display before td-css blockified it: an originally block-level box
+met after inline content (`<li><a>Menu</a><ul style="position:
+absolute">`) stands on that line, where CSS puts it below; telling the
+two apart needs td-css to keep the outer display it blockified. A
+shrink-to-fit width's room takes an auto `left` as 0, where CSS takes
+the static position. `z-index` is not read here; the painter stacks
+(td-web/DESIGN.md §10, "Painting").
+
+**Bounds.** The stack of open blocks, the plans of the absolute boxes
+of the sequences being laid and the boxes waiting for a height are
+budgeted lists charged as the layout's output grows. A box placed is a
+unit, the walk to its containing block a unit an ancestor, its shrink
+to fit a measure of its content (so absolute boxes of auto width nested
+d deep measure the innermost d times, as floats do), and a wait settled
+a unit for each box, line and marker it moves plus the block's lines
+and markers it looks through and, for a marker of a lineless item, the
+boxes moved it looks through for its item. Each block whose height
+settles waits looks through every box waiting on any block, a unit
+each: w boxes waiting on blocks nested d deep cost about d·w, and
+absolute boxes waiting on blocks nested d deep each of n lines look
+through about d·n lines; all are charged and refused by name past
+`MAX_LAYOUT_WORK`.
 
 ### Tables
 
@@ -2505,7 +2633,9 @@ to the consumer.
 
 Line boxes can be emitted lazily for a half-open vertical window: measure
 the whole flow, retain block geometry, emit only intersecting logical line
-boxes. Empty windows emit none. This is line-box intersection, not a glyph
+boxes. Empty windows emit none; on a page with absolutely positioned
+boxes every line is kept until the layout ends, then the window's (§5,
+"Positioning"). This is line-box intersection, not a glyph
 ink query; a painter must account for overhang in its overscan.
 Every line is measured for overflow even when not retained. Bounds include
 signed image margins and fractional replaced geometry, rounded outward to
@@ -3251,7 +3381,11 @@ shortened, `clear`, contexts' roots holding their floats and moving
 beside others, and a float laid first and moved where its line places
 it, are §5's "Floats". Inline-blocks and inline tables, laid apart as
 floats are and placed whole in their lines at their baselines, are
-§5's "Inline-blocks". The input
+§5's "Inline-blocks". Absolutely and fixed positioned boxes, pseudo-
+elements among them, laid apart as floats are and placed out of flow
+against their containing blocks, those waiting for a block's height
+moved once it is known, are §5's "Positioning"; `sticky` laid where
+static is, and scrolling it, are open. The input
 limit a caller sets, the
 cascade without style attributes and the byte limit per layout request
 are §6's "Caller-set limits"; each line's block and end (`Line::block`,

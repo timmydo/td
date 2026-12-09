@@ -260,7 +260,18 @@ mod cases {
             ),
             ["[\u{201c}]xy"]
         );
-        // An open quote in a pseudo-element left ungenerated steps nothing.
+        // An open quote in a pseudo-element left ungenerated steps nothing;
+        // one laid out of flow does, its line before the line it was met
+        // at the start of.
+        assert_eq!(
+            lay(
+                "<p><i>x</i><b>y</b>",
+                "i::before{content:open-quote;display:none} \
+                 b::after{content:close-quote 'e'}",
+                400.0
+            ),
+            ["xy[e]"]
+        );
         assert_eq!(
             lay(
                 "<p><i>x</i><b>y</b>",
@@ -268,7 +279,7 @@ mod cases {
                  b::after{content:close-quote 'e'}",
                 400.0
             ),
-            ["xy[e]"]
+            ["[\u{201c}]", "xy[\u{201d}e]"]
         );
     }
 
@@ -288,8 +299,6 @@ mod cases {
             "p::before{content:normal}",
             "p::before{color:red}",
             "p::before{content:'a';display:none}",
-            "p::before{content:'a';position:absolute}",
-            "p::after{content:'a';position:fixed}",
             "p{content:'a'}",
         ] {
             assert_eq!(count("<p>x</p>", css), [], "{css}");
@@ -298,11 +307,22 @@ mod cases {
             count("<p>x</p>", "p::before{content:''}"),
             [BoxKind::Inline]
         );
-        // Relatively positioned, it is laid in flow as any box is.
+        // Relatively positioned, it is laid in flow as any box is;
+        // absolutely or fixed, out of flow, blockified, as any box is.
         assert_eq!(
             count("<p>x</p>", "p::before{content:'';position:relative}"),
             [BoxKind::Inline]
         );
+        for css in [
+            "p::before{content:'a';position:absolute}",
+            "p::after{content:'a';position:fixed}",
+        ] {
+            assert_eq!(
+                count("<p>x</p>", css),
+                [BoxKind::Block, BoxKind::Generated],
+                "{css}"
+            );
+        }
         assert_eq!(
             count(
                 "<p><img src=a><br><input><select></select><textarea></textarea></p>",

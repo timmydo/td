@@ -5,8 +5,8 @@ use crate::inline::{
 };
 use crate::list::{MarkerFragment, MarkerKind};
 use crate::{
-    float_side, inline_block, inline_picture, keyword, BoxId, BoxKind, BoxNode, Error, StyleId,
-    StyledDocument, TableRole, MAX_PAGE_BYTES,
+    absolute, float_side, inline_block, inline_picture, keyword, BoxId, BoxKind, BoxNode, Error,
+    StyleId, StyledDocument, TableRole, MAX_PAGE_BYTES,
 };
 use core::ops::Range;
 use core::sync::atomic::AtomicBool;
@@ -37,6 +37,9 @@ mod inline_grid_tests;
 #[cfg(test)]
 mod inline_table_tests;
 mod intrinsic;
+mod position;
+#[cfg(test)]
+mod position_tests;
 #[cfg(test)]
 mod relay_tests;
 mod table;
@@ -307,6 +310,9 @@ pub fn layout_with_budget(
         grid_known: BudgetVec::new(memory)?,
         inner: (0.0, 0.0, 0.0, 0.0),
         grid_measured: BudgetVec::new(memory)?,
+        frames: BudgetVec::new(memory)?,
+        plans: BudgetVec::new(memory)?,
+        waiting_absolutes: BudgetVec::new(memory)?,
         left: 0.0,
         top: 0.0,
         right: request.width,
@@ -335,6 +341,13 @@ pub fn layout_with_budget(
     } else {
         0.0
     };
+    if styled.has_absolutes() {
+        // Every line was kept, as an absolutely positioned box may move
+        // its lines into the window once its block's height is known:
+        // the window's now (§5, "Positioning").
+        engine.filtered = (0, 0);
+        engine.filter_window()?;
+    }
     Ok(Layout {
         boxes: engine.boxes,
         lines: engine.lines,
@@ -462,6 +475,14 @@ struct Engine<'s, 'd, 'm, 'r, M> {
     /// reached before its own border box was taken in: what a grid item
     /// stretched to another height overflows (§5, "Grid", "Alignment").
     inner: (f64, f64, f64, f64),
+    /// On a page with absolutely positioned boxes: the block boxes being
+    /// laid, innermost last, the containing blocks they may be; the
+    /// plans of such boxes laid apart in the sequences being laid; and
+    /// those placed against a block whose height is not yet known (§5,
+    /// "Positioning").
+    frames: BudgetVec<position::Frame>,
+    plans: BudgetVec<position::Plan>,
+    waiting_absolutes: BudgetVec<position::Waiting>,
     left: f64,
     top: f64,
     right: f64,
@@ -483,12 +504,19 @@ enum Event {
     /// An inline-block, laid whole in its line (DESIGN.md §5,
     /// "Inline-blocks").
     Atomic(BoxId),
+    /// An absolutely or fixed positioned box, laid out of flow where an
+    /// inline sequence met it, which it does not divide (DESIGN.md §5,
+    /// "Positioning").
+    Absolute(BoxId),
 }
 impl Event {
-    /// Inline content, a float or an inline-block, which an inline
-    /// sequence holds.
+    /// Inline content, a float, an inline-block or an absolutely
+    /// positioned box, which an inline sequence holds.
     fn flows(self) -> bool {
-        matches!(self, Self::Inline(_) | Self::Float(_) | Self::Atomic(_))
+        matches!(
+            self,
+            Self::Inline(_) | Self::Float(_) | Self::Atomic(_) | Self::Absolute(_)
+        )
     }
 }
 struct Events {
@@ -561,6 +589,8 @@ impl<'r, M> Engine<'_, '_, '_, 'r, M> {
     fn window(&self) -> Keep<'r> {
         match self.request.window.as_ref() {
             None => Keep::All,
+            // Filtered once laid whole (§5, "Positioning").
+            Some(_) if self.styled.has_absolutes() => Keep::All,
             Some(window) if self.retain > 0 => Keep::Above(window),
             Some(window) => Keep::Window(window),
         }
@@ -635,8 +665,12 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                 let atomic = self.styled.has_inline_blocks()
                     && b.parent.is_some()
                     && inline_block(style, b.kind);
+                let out =
+                    self.styled.has_absolutes() && b.parent.is_some() && absolute(style, b.kind);
                 events.add(
-                    if floats {
+                    if out {
+                        Event::Absolute(id)
+                    } else if floats {
                         Event::Float(id)
                     } else if atomic {
                         Event::Atomic(id)
@@ -721,7 +755,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                     run.previous_margin = Some(dims.margin.bottom);
                     at += 1;
                 }
-                Event::Inline(_) | Event::Float(_) | Event::Atomic(_) => {
+                Event::Inline(_) | Event::Float(_) | Event::Atomic(_) | Event::Absolute(_) => {
                     let start = at;
                     while events.get(at).is_some_and(|e| e.flows()) {
                         at += 1;
@@ -745,10 +779,11 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         Ok(height)
     }
     /// One inline sequence, the `range` of `events`, led by an inside
-    /// marker when it is its list item's first. Its floats and
-    /// inline-blocks are laid first, where it starts, then placed as its
-    /// lines meet them and moved there, their lines kept whatever the
-    /// window until then (§5, "Floats", "Inline-blocks").
+    /// marker when it is its list item's first. Its floats, inline-blocks
+    /// and absolutely positioned boxes are laid first, where it starts,
+    /// then placed as its lines meet them and moved there, their lines
+    /// kept whatever the window until then (§5, "Floats",
+    /// "Inline-blocks", "Positioning").
     fn inline_run(
         &mut self,
         events: &Events,
@@ -768,12 +803,17 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         let run_y = run.y + run.previous_margin.unwrap_or(0.0);
         let floating = self.styled.has_floats()
             && (range.start..range.end).any(|at| matches!(events.get(at), Some(Event::Float(_))));
+        let absolutes = self.styled.has_absolutes()
+            && (range.start..range.end)
+                .any(|at| matches!(events.get(at), Some(Event::Absolute(_))));
         let nesting = floating
+            || absolutes
             || (self.styled.has_inline_blocks()
                 && (range.start..range.end)
                     .any(|at| matches!(events.get(at), Some(Event::Atomic(_)))));
         let outermost = nesting && self.retain == 0;
         let base = self.nested.len();
+        let plans = self.plans.len();
         if nesting {
             self.lay_nested(events, &range, place, run_y, outermost, depth)?;
         }
@@ -829,6 +869,11 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                 Event::Inline(id) => id,
                 Event::Float(_) => {
                     flow.float(next_item, &mut self.counters)?;
+                    next_item += 1;
+                    continue;
+                }
+                Event::Absolute(_) => {
+                    flow.absolute(next_item, container.x, &mut self.counters)?;
                     next_item += 1;
                     continue;
                 }
@@ -921,9 +966,13 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         if self.styled.has_inline_blocks() && flow.baseline.is_some() {
             self.last_baseline = flow.baseline;
         }
+        if absolutes {
+            self.place_absolutes(base, offset)?;
+        }
         if nesting {
             self.place_nested(base, sequence, outermost)?;
         }
+        self.plans.truncate(plans);
         if self.counters.lines != before {
             run.y = end_y;
             run.previous_margin = None;
@@ -941,6 +990,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         Ok(b.kind == BoxKind::Block
             && (b.parent.is_none()
                 || float_side(style, b.kind).is_some()
+                || (self.styled.has_absolutes() && absolute(style, b.kind))
                 || matches!(
                     keyword(style, Property::Display),
                     "table-caption" | "inline-block"
@@ -1079,6 +1129,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
             match events.get(at).copied() {
                 Some(Event::Float(id)) => self.lay_float(id, place, y, depth)?,
                 Some(Event::Atomic(id)) => self.lay_inline_block(id, place, y, depth)?,
+                Some(Event::Absolute(id)) => self.lay_absolute(id, place, y, depth)?,
                 _ => {}
             }
         }
@@ -1568,6 +1619,10 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         let mut offset = offset;
         offset.0 += dims.relative.0;
         offset.1 += dims.relative.1;
+        let frame = self.styled.has_absolutes() && b.kind == BoxKind::Block;
+        if frame {
+            self.open_frame(id, &b, &dims, (x + offset.0, y + offset.1))?;
+        }
         let mut inside = None;
         if let Some((marker, is_inside)) = self.marker(id, &b)? {
             if is_inside {
@@ -1667,6 +1722,10 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
             .unwrap_or(natural)
             .min(dims.max_height)
             .max(dims.min_height);
+        if frame {
+            let content = (content_x + offset.0, content_y + offset.1);
+            self.frame_laid(id, &b, &dims, height, content, depth)?;
+        }
         let geometry = BoxGeometry {
             node: b.node,
             pseudo: b.pseudo,
@@ -1694,6 +1753,9 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         self.bounds(geometry.border)?;
         self.counters.admit_growth(&mut self.boxes)?;
         self.boxes.try_push(geometry)?;
+        if frame {
+            self.close_frame(id)?;
+        }
         Ok(height + decor.vertical())
     }
     /// A marker with no line: within the bounds, and kept where the window

@@ -11,6 +11,7 @@ use td_math::f64 as math;
 use crate::backdrop;
 use crate::inline::{Blank, FitCopy, Inline, Set};
 use crate::sheets::{Bases, Omitted, SheetBase};
+use crate::stack::keyword;
 use crate::tree::{Tree, NONE};
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetVec};
 use td_css::selectors::PseudoElement;
@@ -103,6 +104,27 @@ pub(crate) fn invisible(styled: &Styled, style: StyleId) -> bool {
             .style(style)
             .and_then(|s| s.get(Property::Visibility)),
         Some(ComputedValue::Keyword("hidden" | "collapse"))
+    )
+}
+
+/// Whether `style`'s background colour draws anything.
+fn background_shown(style: &ComputedStyle) -> bool {
+    match style.get(Property::BackgroundColor) {
+        Some(ComputedValue::Color(c)) => c.alpha != 0,
+        Some(ComputedValue::Keyword(k)) if k.eq_ignore_ascii_case("currentcolor") => {
+            style.color().alpha != 0
+        }
+        _ => false,
+    }
+}
+
+/// Whether `style`'s background image lists a gradient, which paints
+/// over its padding box. Its URL layers do not count: a picture may be
+/// translucent, lie in a corner, or not have come.
+fn background_gradient(style: &ComputedStyle) -> bool {
+    matches!(
+        style.get(Property::BackgroundImage),
+        Some(ComputedValue::Images(images)) if crate::paint::lists_gradient(images)
     )
 }
 
@@ -315,6 +337,46 @@ fn chunks<T>(
     Ok(out)
 }
 
+/// A line's box, where its fills fall, and its glyphs' ink.
+fn line_extent<M: BorrowMut<Metrics>>(
+    styled: &Styled,
+    measure: &mut Measure<M>,
+    scale: f64,
+    line: &Line,
+) -> Extent {
+    let (mut top, mut bottom) = (line.y, line.y + line.height);
+    let baseline = line.y + line.baseline;
+    for fragment in line.fragments.iter() {
+        if let Some(style) = styled.style(fragment.style) {
+            let (above, below) = glyph_ink(measure, style, baseline, scale);
+            top = top.min(above);
+            bottom = bottom.max(below);
+        }
+    }
+    for replaced in line.replaced.iter() {
+        top = top.min(replaced.y);
+        bottom = bottom.max(replaced.y + replaced.height);
+    }
+    Extent::over(top, bottom, line.y, line.y + line.height)
+}
+
+/// A marker's box and its glyphs' ink.
+fn marker_extent<M: BorrowMut<Metrics>>(
+    styled: &Styled,
+    measure: &mut Measure<M>,
+    scale: f64,
+    marker: &td_layout::list::MarkerFragment,
+) -> Extent {
+    let (from, to) = marker_box(marker);
+    let (mut top, mut bottom) = (from, to);
+    if let Some(style) = styled.style(marker.style) {
+        let (above, below) = glyph_ink(measure, style, marker.baseline, scale);
+        top = top.min(above);
+        bottom = bottom.max(below);
+    }
+    Extent::over(top, bottom, from, to)
+}
+
 /// A marker's box down the page, its ink's span widened from it.
 pub fn marker_box(marker: &td_layout::list::MarkerFragment) -> (f64, f64) {
     (marker.y, marker.y + marker.height.max(1.0))
@@ -347,6 +409,9 @@ pub struct Laid {
     /// nearest ancestor with one has (`NONE` for the root).
     clips: BudgetVec<Clip>,
     parents: BudgetVec<u32>,
+    /// The clip each absolutely or fixed positioned geometry is drawn in,
+    /// its containing block's, by geometry index.
+    outer_clips: BudgetVec<(u32, Clip)>,
     /// Each node's geometry, by node index.
     node_geometry: BudgetVec<u32>,
     /// Each block-level pseudo-element's geometry, sorted by its element
@@ -366,6 +431,9 @@ pub struct Laid {
     /// on a page with floats or inline-blocks, whose lines can lie between
     /// two of a paragraph's (`text::joined_before`).
     joins: BudgetVec<(u32, u32)>,
+    /// Its paint layers by stacking, on a page with a positioned or
+    /// translucent box (`stack`).
+    stacked: Option<Stacked>,
     /// Each inline picture laid, fitted to its box, by node index.
     fits: BudgetVec<Fit>,
     /// The pictures whose copy was refused, for room or for `FIT_WORK`,
@@ -380,6 +448,120 @@ pub struct Laid {
     canvas: Option<backdrop::Canvas>,
 }
 
+/// Where layer `layer` starts in `starts`, past the last its end.
+fn start(starts: &[u32], layer: usize) -> usize {
+    starts.get(layer).map_or(0, |&at| at as usize)
+}
+
+/// A layered page's paint order: each geometry's layer and fading, where
+/// each layer starts in `painted`, and the lines and markers by layer,
+/// with their spans and where each layer starts among them.
+struct Stacked {
+    layers: crate::stack::Layers,
+    boxes: BudgetVec<u32>,
+    lines: BudgetVec<u32>,
+    line_starts: BudgetVec<u32>,
+    line_spans: BudgetVec<Span>,
+    markers: BudgetVec<u32>,
+    marker_starts: BudgetVec<u32>,
+    marker_spans: BudgetVec<Span>,
+}
+
+impl Stacked {
+    fn new<M: BorrowMut<Metrics>>(
+        laid: &Laid,
+        layers: crate::stack::Layers,
+        measure: &mut Measure<M>,
+        scale: f64,
+        memory: &Budget,
+    ) -> Result<Self, BudgetError> {
+        let count = layers.count;
+        let layer = |at: Option<u32>| {
+            at.and_then(|at| layers.layer.get(at as usize))
+                .copied()
+                .unwrap_or(0)
+        };
+        let inner = |at: Option<u32>| {
+            at.and_then(|at| layers.inner.get(at as usize))
+                .copied()
+                .unwrap_or(0)
+        };
+        let boxes = crate::stack::starts(&laid.painted, count, memory, |&at| layer(Some(at)))?;
+        let lines = &laid.layout.lines;
+        let (line_order, line_starts) = crate::stack::by_layer(lines.len(), count, memory, |i| {
+            inner(lines.get(i).and_then(|line| laid.line_geometry(line)))
+        })?;
+        let styled = laid.styled();
+        let line_spans = chunks(&line_order, memory, |&i| {
+            let line = lines.get(i as usize)?;
+            Some(line_extent(styled, measure, scale, line))
+        })?;
+        let markers = &laid.layout.markers;
+        let (marker_order, marker_starts) =
+            crate::stack::by_layer(markers.len(), count, memory, |i| {
+                inner(markers.get(i).and_then(|m| laid.geometry_of(m.item)))
+            })?;
+        let marker_spans = chunks(&marker_order, memory, |&i| {
+            let marker = markers.get(i as usize)?;
+            Some(marker_extent(styled, measure, scale, marker))
+        })?;
+        Ok(Self {
+            layers,
+            boxes,
+            lines: line_order,
+            line_starts,
+            line_spans,
+            markers: marker_order,
+            marker_starts,
+            marker_spans,
+        })
+    }
+    fn bytes(&self) -> usize {
+        (self.layers.layer.capacity()
+            + self.layers.inner.capacity()
+            + self.boxes.capacity()
+            + self.lines.capacity()
+            + self.line_starts.capacity()
+            + self.markers.capacity()
+            + self.marker_starts.capacity())
+            * 4
+            + self.layers.faded.capacity()
+            + (self.line_spans.capacity() + self.marker_spans.capacity())
+                * core::mem::size_of::<Span>()
+    }
+}
+
+/// A run of an index painted in a layer: the entries' order (None for
+/// the index's own), the spans of its chunks of `CHUNK`, and the range
+/// of that order the layer holds.
+pub struct Run<'l> {
+    pub order: Option<&'l [u32]>,
+    pub spans: &'l [Span],
+    pub range: core::ops::Range<usize>,
+}
+
+impl Run<'_> {
+    /// The ranges of the run's chunks meeting `top..bottom`.
+    pub fn meeting(&self, top: f64, bottom: f64) -> impl Iterator<Item = (usize, Span)> + '_ {
+        let (from, to) = (self.range.start, self.range.end);
+        let first = from / CHUNK;
+        let last = to.div_ceil(CHUNK);
+        (first..last).filter_map(move |chunk| {
+            let span = *self.spans.get(chunk)?;
+            span.meets(top, bottom).then_some((chunk, span))
+        })
+    }
+    /// The entries of chunk `chunk` the run holds, as indexes.
+    pub fn entries(&self, chunk: usize) -> impl Iterator<Item = usize> + '_ {
+        let from = (chunk * CHUNK).max(self.range.start);
+        let to = ((chunk + 1) * CHUNK).min(self.range.end);
+        (from..to).map(move |at| match self.order {
+            Some(order) => order.get(at).map_or(usize::MAX, |&i| i as usize),
+            None => at,
+        })
+    }
+}
+
 /// A picture whose copy was refused: its node's index, its box in device
 /// pixels, and in CSS px (`Laid::laid_size`).
 type Short = (usize, usize, usize, (f32, f32));
@@ -391,12 +573,14 @@ type Short = (usize, usize, usize, (f32, f32));
 /// another after it (CSS 2.2 appendix E paints an inline-block as an
 /// inline, after the blocks' backgrounds; Flexbox 1 §5.4 and Grid 2 §9
 /// paint a flex or grid item as an inline-block). A parent stays before
-/// its children, as it lies in no more of them than they.
+/// its children, as it lies in no more of them than they. With `layers`,
+/// each geometry's paint layer (`stack`) orders first.
 fn floats_last(
     layout: &Layout,
     styled: &StyledDocument<'static>,
     keys: &[TreeKey],
     parents: &[u32],
+    layers: Option<&[u32]>,
     painted: &mut [u32],
     memory: &Budget,
 ) -> Result<(), BudgetError> {
@@ -423,7 +607,11 @@ fn floats_last(
     painted.sort_unstable_by_key(|&at| {
         let key = keys.get(at as usize).copied().unwrap_or((NONE, 0, 0));
         let depth = depth.get(at as usize).copied().unwrap_or(0);
-        (depth, key)
+        let layer = layers
+            .and_then(|l| l.get(at as usize))
+            .copied()
+            .unwrap_or(0);
+        (layer, depth, key)
     });
     Ok(())
 }
@@ -770,6 +958,7 @@ struct Ancestry {
     pseudo_geometry: BudgetVec<PseudoGeometry>,
     clips: BudgetVec<Clip>,
     parents: BudgetVec<u32>,
+    outer_clips: BudgetVec<(u32, Clip)>,
 }
 
 /// A pseudo-element's geometry: its element's node index, 0 for
@@ -797,6 +986,7 @@ fn ancestry(
     let mut pseudo_geometry = BudgetVec::new(memory)?;
     let mut clips = BudgetVec::filled(memory, count, Clip::NONE)?;
     let mut parents = BudgetVec::filled(memory, count, NONE)?;
+    let mut outer_clips = BudgetVec::new(memory)?;
     let mut steps = 0usize;
     let mut tick = || {
         let read = steps.is_multiple_of(WALK_INTERVAL);
@@ -844,7 +1034,59 @@ fn ancestry(
                 pseudo_geometry.try_push((node, which, at))?;
             }
         }
-        let outer = clips.get(parent as usize).copied().unwrap_or(Clip::NONE);
+        // An absolutely positioned box is clipped as its containing
+        // block's content, not by the boxes between (CSS 2.2 §11.1.1); a
+        // fixed one by none (td-layout/DESIGN.md §5, "Positioning").
+        let position = styled
+            .style(geometry.style)
+            .map_or("static", |s| keyword(s, Property::Position));
+        let outer = match position {
+            "fixed" => Clip::NONE,
+            "absolute" => {
+                let mut up = if geometry.pseudo.is_some() {
+                    Some(geometry.node)
+                } else {
+                    tree.document().node(geometry.node).and_then(|n| n.parent())
+                };
+                let mut inline = false;
+                let mut found = Clip::NONE;
+                while let Some(node) = up {
+                    tick()?;
+                    let at = node_geometry.get(node.index()).copied().unwrap_or(NONE);
+                    let style = match at {
+                        NONE => styled
+                            .box_of(node)
+                            .and_then(|b| styled.node_of(b))
+                            .and_then(|b| styled.style(b.style)),
+                        at => layout
+                            .boxes
+                            .get(at as usize)
+                            .and_then(|g| styled.style(g.style)),
+                    };
+                    // A table cell, row or group is no containing block
+                    // in td-layout, which takes the next.
+                    let part = styled
+                        .box_of(node)
+                        .and_then(|b| styled.table_role(b))
+                        .is_some_and(|r| {
+                            matches!(r, TableRole::Cell | TableRole::Row | TableRole::RowGroup)
+                        });
+                    let positioned =
+                        !part && style.is_some_and(|s| keyword(s, Property::Position) != "static");
+                    if at != NONE && (positioned || inline) {
+                        found = clips.get(at as usize).copied().unwrap_or(Clip::NONE);
+                        break;
+                    }
+                    inline |= at == NONE && positioned;
+                    up = tree.document().node(node).and_then(|n| n.parent());
+                }
+                found
+            }
+            _ => clips.get(parent as usize).copied().unwrap_or(Clip::NONE),
+        };
+        if matches!(position, "absolute" | "fixed") {
+            outer_clips.try_push((at, outer))?;
+        }
         let own = styled
             .style(geometry.style)
             .is_some_and(overflow_clips)
@@ -866,11 +1108,13 @@ fn ancestry(
         }
     }
     pseudo_geometry.sort_unstable();
+    outer_clips.sort_unstable_by_key(|&(at, _)| at);
     Ok(Ancestry {
         node_geometry,
         pseudo_geometry,
         clips,
         parents,
+        outer_clips,
     })
 }
 
@@ -922,31 +1166,10 @@ impl Laid {
             return Err(Error::Cancelled);
         }
         let line_spans = chunks(&layout.lines, memory, |line: &Line| {
-            // The line's box, where its fills fall, and its glyphs' ink.
-            let (mut top, mut bottom) = (line.y, line.y + line.height);
-            let baseline = line.y + line.baseline;
-            for fragment in line.fragments.iter() {
-                if let Some(style) = styled.style(fragment.style) {
-                    let (above, below) = glyph_ink(measure, style, baseline, scale);
-                    top = top.min(above);
-                    bottom = bottom.max(below);
-                }
-            }
-            for replaced in line.replaced.iter() {
-                top = top.min(replaced.y);
-                bottom = bottom.max(replaced.y + replaced.height);
-            }
-            Some(Extent::over(top, bottom, line.y, line.y + line.height))
+            Some(line_extent(&styled, measure, scale, line))
         })?;
         let marker_spans = chunks(&layout.markers, memory, |marker| {
-            let (from, to) = marker_box(marker);
-            let (mut top, mut bottom) = (from, to);
-            if let Some(style) = styled.style(marker.style) {
-                let (above, below) = glyph_ink(measure, style, marker.baseline, scale);
-                top = top.min(above);
-                bottom = bottom.max(below);
-            }
-            Some(Extent::over(top, bottom, from, to))
+            Some(marker_extent(&styled, measure, scale, marker))
         })?;
         let tree = styled.tree();
         let count = layout.boxes.len();
@@ -964,6 +1187,7 @@ impl Laid {
             pseudo_geometry,
             clips,
             parents,
+            outer_clips,
         } = ancestry(
             &layout,
             &styled,
@@ -971,15 +1195,18 @@ impl Laid {
             || cancel.load(Ordering::SeqCst),
             memory,
         )?;
+        let layers = crate::stack::layers(&layout, &styled, &painted, &parents, memory)?;
         if styled.styled().has_nested_lines()
             || styled.styled().has_flex()
             || styled.styled().has_grid()
+            || layers.is_some()
         {
             floats_last(
                 &layout,
                 styled.styled(),
                 &keys,
                 &parents,
+                layers.as_ref().map(|l| l.layer.as_slice()),
                 &mut painted,
                 memory,
             )?;
@@ -1087,6 +1314,7 @@ impl Laid {
             marker_spans,
             clips,
             parents,
+            outer_clips,
             node_geometry,
             pseudo_geometry,
             links,
@@ -1098,9 +1326,13 @@ impl Laid {
             tiles,
             made,
             canvas,
+            stacked: None,
         };
         if laid.styled.styled().has_nested_lines() {
             (laid.outer, laid.joins) = crate::text::nesting(&laid, memory)?;
+        }
+        if let Some(layers) = layers {
+            laid.stacked = Some(Stacked::new(&laid, layers, measure, scale, memory)?);
         }
         Ok(laid)
     }
@@ -1343,8 +1575,12 @@ impl Laid {
         }
     }
 
-    /// The geometry whose background the canvas takes (Backgrounds 3
-    /// §2.11.2): the root's where it has one, else the HTML body's.
+    /// The geometry whose background the canvas takes (CSS 2.2 §14.2,
+    /// Backgrounds 3 §2.11.2): the root's where its computed background
+    /// colour is not transparent or its image not `none`, else the HTML
+    /// body's (`backdrop::canvas_source`). Its box paints no colour,
+    /// gradients or pictures of its own: the canvas, under every layer,
+    /// shows them; it draws its shadows and borders alone.
     pub(crate) fn canvas(&self) -> Option<u32> {
         self.canvas.map(|canvas| canvas.from)
     }
@@ -1437,9 +1673,238 @@ impl Laid {
         self.layout.boxes.get(at as usize)
     }
 
+    /// How many paint layers it has: one, but on a page with a
+    /// positioned or translucent box (td-web/DESIGN.md §10, "Painting").
+    pub fn layer_count(&self) -> usize {
+        self.stacked.as_ref().map_or(1, |s| s.layers.count as usize)
+    }
+
+    /// Layer `layer`'s geometry, in `painted` order.
+    pub fn layer_boxes(&self, layer: usize) -> Run<'_> {
+        let range = match &self.stacked {
+            Some(s) => start(&s.boxes, layer)..start(&s.boxes, layer + 1),
+            None => 0..self.painted.len(),
+        };
+        Run {
+            order: Some(&self.painted),
+            spans: &self.box_spans,
+            range,
+        }
+    }
+
+    /// Layer `layer`'s lines, by line index.
+    pub fn layer_lines(&self, layer: usize) -> Run<'_> {
+        match &self.stacked {
+            Some(s) => Run {
+                order: Some(&s.lines),
+                spans: &s.line_spans,
+                range: start(&s.line_starts, layer)..start(&s.line_starts, layer + 1),
+            },
+            None => Run {
+                order: None,
+                spans: &self.line_spans,
+                range: 0..self.layout.lines.len(),
+            },
+        }
+    }
+
+    /// Layer `layer`'s markers, by marker index.
+    pub fn layer_markers(&self, layer: usize) -> Run<'_> {
+        match &self.stacked {
+            Some(s) => Run {
+                order: Some(&s.markers),
+                spans: &s.marker_spans,
+                range: start(&s.marker_starts, layer)..start(&s.marker_starts, layer + 1),
+            },
+            None => Run {
+                order: None,
+                spans: &self.marker_spans,
+                range: 0..self.layout.markers.len(),
+            },
+        }
+    }
+
+    /// A geometry's paint layer.
+    pub fn layer(&self, at: u32) -> usize {
+        self.stacked
+            .as_ref()
+            .and_then(|s| s.layers.layer.get(at as usize))
+            .map_or(0, |&l| l as usize)
+    }
+
+    /// The paint layer of the lines and markers a geometry lays: a
+    /// stacking context's content lies over its own box.
+    pub fn inner_layer(&self, at: u32) -> usize {
+        self.stacked
+            .as_ref()
+            .and_then(|s| s.layers.inner.get(at as usize))
+            .map_or(0, |&l| l as usize)
+    }
+
+    /// Whether `opacity: 0` on a geometry or an ancestor hides it.
+    pub fn faded(&self, at: u32) -> bool {
+        self.stacked
+            .as_ref()
+            .and_then(|s| s.layers.faded.get(at as usize))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// The topmost pseudo-element box under a point in CSS px that no box
+    /// painted over it covers there, shown and not faded: a hit on a
+    /// `::before` or `::after` box is its element's, as a link stretched
+    /// over its card by an empty `::after` is pointed at anywhere on the
+    /// card, its text included where the box lies in a layer above it.
+    pub fn pseudo_at(&self, x: f64, y: f64) -> Option<u32> {
+        let chunks = self.box_spans.len();
+        for chunk in (0..chunks).rev() {
+            if !self
+                .box_spans
+                .get(chunk)
+                .is_some_and(|span| span.meets(y, y + f64::MIN_POSITIVE))
+            {
+                continue;
+            }
+            let from = chunk * CHUNK;
+            let to = (from + CHUNK).min(self.painted.len());
+            for &at in self.painted.get(from..to).unwrap_or(&[]).iter().rev() {
+                let Some(g) = self.geometry(at) else {
+                    continue;
+                };
+                let b = g.border;
+                let inside = x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height;
+                let shown = self
+                    .styled
+                    .style(g.style)
+                    .is_some_and(|s| !crate::stack::hidden(s));
+                if g.pseudo.is_some() && inside && shown && !self.faded(at) {
+                    return Some(at);
+                }
+                if self.covers(at, x, y) {
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    /// The link holding geometry `at`'s element, a pseudo-element's its
+    /// originating element's.
+    pub fn link_of(&self, at: u32) -> Option<NodeId> {
+        self.tree().link(self.geometry(at)?.node)
+    }
+
+    /// Whether geometry `at` paints a ground at a point in CSS px: shown,
+    /// not faded, its background colour drawn, its gradients drawn with
+    /// the point within its padding box, or the point on a border side
+    /// drawn, and the point within its border box and the clip it is
+    /// drawn in. The canvas's box draws neither its colour nor its
+    /// gradients, which are the canvas's; no box's background pictures
+    /// count (`background_gradient`).
+    fn covers(&self, at: u32, x: f64, y: f64) -> bool {
+        let Some(g) = self.geometry(at) else {
+            return false;
+        };
+        let Some(style) = self.styled.style(g.style) else {
+            return false;
+        };
+        let b = g.border;
+        let c = self.outer_clip(at);
+        let inside = x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height;
+        let clipped = x < f64::from(c.left)
+            || x >= f64::from(c.right)
+            || y < f64::from(c.top)
+            || y >= f64::from(c.bottom);
+        let colour = |p| match style.get(p) {
+            Some(ComputedValue::Color(c)) => c.alpha != 0,
+            _ => false,
+        };
+        // A border covers its own band alone, not the box it rings.
+        let w = g.border_widths;
+        let bordered = (y < b.y + w.top && colour(Property::BorderTopColor))
+            || (x >= b.x + b.width - w.right && colour(Property::BorderRightColor))
+            || (y >= b.y + b.height - w.bottom && colour(Property::BorderBottomColor))
+            || (x < b.x + w.left && colour(Property::BorderLeftColor));
+        // The canvas's box's colour and gradients are the canvas's.
+        let own = self.canvas() != Some(at);
+        // Its gradients are painted within its padding edge alone.
+        let padded = x >= b.x + w.left
+            && x < b.x + b.width - w.right
+            && y >= b.y + w.top
+            && y < b.y + b.height - w.bottom;
+        inside
+            && !clipped
+            && !self.faded(at)
+            && !crate::stack::hidden(style)
+            && ((own && background_shown(style))
+                || (own && padded && background_gradient(style))
+                || bordered)
+    }
+
+    /// The layer of the topmost box painting a ground under a point in
+    /// CSS px (`covers`): what lies in a lower layer is covered there. A
+    /// box drawing nothing, as a link stretched by an empty
+    /// pseudo-element over its card, covers nothing. 0 on a page of one
+    /// layer.
+    pub fn layer_at(&self, x: f64, y: f64) -> usize {
+        self.layer_over(x, y, None)
+    }
+
+    /// `layer_at` among the boxes not within geometry `own`, if given:
+    /// what covers a box but for its own descendants.
+    fn layer_over(&self, x: f64, y: f64, own: Option<u32>) -> usize {
+        if self.stacked.is_none() {
+            return 0;
+        }
+        let mut top = 0;
+        for (chunk, span) in self.box_spans.iter().enumerate() {
+            if !span.meets(y, y + f64::MIN_POSITIVE) {
+                continue;
+            }
+            let from = chunk * CHUNK;
+            let to = (from + CHUNK).min(self.painted.len());
+            for &at in self.painted.get(from..to).unwrap_or(&[]) {
+                let layer = self.layer(at);
+                if layer > top
+                    && self.covers(at, x, y)
+                    && !own.is_some_and(|own| self.lies_in(at, own))
+                {
+                    top = layer;
+                }
+            }
+        }
+        top
+    }
+
+    /// Whether geometry `at` is `outer` or lies within it.
+    fn lies_in(&self, mut at: u32, outer: u32) -> bool {
+        loop {
+            if at == outer {
+                return true;
+            }
+            match self.parent(at) {
+                Some(up) => at = up,
+                None => return false,
+            }
+        }
+    }
+
     /// The clip a geometry's content is drawn in.
     pub fn clip(&self, at: u32) -> Clip {
         self.clips.get(at as usize).copied().unwrap_or(Clip::NONE)
+    }
+
+    /// The clip a geometry itself is drawn in: its parent's for its
+    /// content, but an absolutely or fixed positioned one's, its
+    /// containing block's (none for a fixed one).
+    pub fn outer_clip(&self, at: u32) -> Clip {
+        let found = self.outer_clips.binary_search_by_key(&at, |&(g, _)| g);
+        match found.ok().and_then(|i| self.outer_clips.get(i)) {
+            Some(&(_, clip)) => clip,
+            None => self
+                .parent(at)
+                .map_or(Clip::NONE, |parent| self.clip(parent)),
+        }
     }
 
     /// The geometry of the nearest ancestor that has one.
@@ -1526,7 +1991,9 @@ impl Laid {
 
     /// The block-level control or `button` element drawn at a point of the
     /// layout: its border box, within the clip paint draws it in, holds
-    /// the point; the last painted where they overlap. Only the chunks of
+    /// the point; the last painted where they overlap, and none under a
+    /// box of a higher layer painting a ground there (`layer_over`) but
+    /// its own, as a badge positioned in a button. Only the chunks of
     /// boxes reaching the point's row are looked through.
     pub fn control_box_at(&self, x: f64, y: f64) -> Option<NodeId> {
         let document = self.tree().document();
@@ -1537,9 +2004,7 @@ impl Laid {
                 return None;
             }
             let b = g.border;
-            let clip = self
-                .parent(at)
-                .map_or(Clip::NONE, |parent| self.clip(parent));
+            let clip = self.outer_clip(at);
             let inside = x >= b.x
                 && x < b.x + b.width
                 && y >= b.y
@@ -1548,7 +2013,8 @@ impl Laid {
                 && x < f64::from(clip.right)
                 && y >= f64::from(clip.top)
                 && y < f64::from(clip.bottom);
-            inside.then_some(g.node)
+            let shown = inside && self.layer(at) >= self.layer_over(x, y, Some(at));
+            shown.then_some(g.node)
         };
         let mut found = None;
         for chunk in meeting(&self.box_spans, y, y + 1e-6) {
@@ -1575,6 +2041,7 @@ impl Laid {
                 (self.painted.capacity() + self.parents.capacity() + self.node_geometry.capacity())
                     * 4
                     + self.clips.capacity() * core::mem::size_of::<Clip>()
+                    + self.outer_clips.capacity() * core::mem::size_of::<(u32, Clip)>()
                     + self.pseudo_geometry.capacity() * core::mem::size_of::<PseudoGeometry>()
                     + (self.links.capacity() + self.focusables.capacity())
                         * core::mem::size_of::<(NodeId, u32)>()
@@ -1583,7 +2050,8 @@ impl Laid {
                     + self.fits.capacity() * core::mem::size_of::<Fit>()
                     + self.short.capacity() * core::mem::size_of::<Short>()
                     + self.tiles.capacity() * core::mem::size_of::<backdrop::Tile>()
-                    + self.made.capacity() * core::mem::size_of::<backdrop::Made>(),
+                    + self.made.capacity() * core::mem::size_of::<backdrop::Made>()
+                    + self.stacked.as_ref().map_or(0, Stacked::bytes),
             )
     }
 }
@@ -1712,6 +2180,72 @@ pub(crate) mod tests {
                 (width.max(height) / 10.0 + 1.0, width.min(height) / 10.0)
             );
         }
+    }
+
+    /// A point over a positioned box points at its lines, not at those of
+    /// a lower layer it covers; over a faded one, through it.
+    #[test]
+    fn a_point_over_a_positioned_box_takes_its_lines_not_those_it_covers() {
+        let page = |fade: &str| {
+            laid(&format!(
+                "<body style=margin:0><p style=margin:0>base text here</p>\
+                 <div style='position:absolute;top:0;left:0;width:300px;height:40px;{fade}'>\
+                 top</div>"
+            ))
+        };
+        let text = |laid: &Laid, x: f64, y: f64| {
+            let at = crate::text::line_at(laid, x, y).unwrap();
+            let line = &laid.lines()[at];
+            line.fragments
+                .iter()
+                .map(|f| laid.styled().styled().fragment_text(f).unwrap())
+                .collect::<String>()
+        };
+        let shown = page("background:#fff");
+        assert!(shown.layer_count() > 1);
+        assert_eq!(text(&shown, 2.0, 5.0), "top");
+        assert_eq!(text(&shown, 100.0, 5.0), "top");
+        // A faded box covers nothing, and its lines are not pointed at.
+        let faded = page("background:#fff;opacity:0");
+        assert_eq!(text(&faded, 100.0, 5.0), "base text here");
+        assert_eq!(text(&faded, 2.0, 5.0), "base text here");
+        let beside = laid(
+            "<body style=margin:0><p style=margin:0>base text here</p>\
+             <div style='position:absolute;top:0;left:300px;opacity:0'>top</div>",
+        );
+        assert_eq!(text(&beside, 305.0, 5.0), "base text here");
+        // Nor does a hidden box, or one its containing block clips away.
+        let hidden = page("background:#fff;visibility:hidden");
+        assert_eq!(text(&hidden, 100.0, 5.0), "base text here");
+        let clipped = laid(
+            "<body style=margin:0><p style=margin:0>base text here</p>\
+             <div style='position:relative;overflow:hidden;height:0'>\
+             <div style='position:absolute;top:-30px;width:300px;height:40px;\
+             background:#fff'></div></div>",
+        );
+        assert_eq!(text(&clipped, 100.0, 5.0), "base text here");
+        // A gradient covers its padding box, not a transparent border
+        // band around it.
+        let ringed = laid(
+            "<body style=margin:0><p style=margin:0>base text here</p>\
+             <div style='position:absolute;top:0;left:0;width:300px;height:40px;\
+             border:20px solid transparent;background:linear-gradient(#fff, #fff)'>\
+             top</div>",
+        );
+        assert_eq!(ringed.layer_at(5.0, 5.0), 0);
+        assert!(ringed.layer_at(100.0, 50.0) > 0);
+        assert_eq!(text(&ringed, 100.0, 5.0), "base text here");
+        // A background picture covers nothing, whether or not it has
+        // come: it may be translucent or lie in a corner.
+        let pictured = laid(
+            "<body style=margin:0><p style=margin:0>base text here</p>\
+             <div style='position:absolute;top:0;left:0;width:300px;height:40px;\
+             background:url(icon.png) no-repeat'>top</div>",
+        );
+        assert_eq!(pictured.layer_at(100.0, 30.0), 0);
+        assert_eq!(text(&pictured, 100.0, 5.0), "base text here");
+        // Without one, the page is one layer.
+        assert_eq!(laid("<p>a").layer_count(), 1);
     }
 
     /// A float's box, and those in it, paint after the in-flow boxes

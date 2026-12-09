@@ -774,6 +774,35 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
         waiting.try_push(index)?;
         Ok(())
     }
+    /// An absolutely positioned box met in the sequence after its
+    /// `emitted` lines, laid as `items[index]`: placed at once at its
+    /// static position (CSS 2.2 §10.3.7, §10.6.4), the pen on this line
+    /// from `x`, its block's content edge, before any text-align moves
+    /// the line, and the line's top. Its lines go after the line holding
+    /// what came before it, as a float's do.
+    #[cold]
+    #[inline(never)]
+    pub fn absolute(&mut self, index: usize, x: f64, counters: &mut Counters) -> Result<(), Error> {
+        counters.step(1)?;
+        let content = match self.pending.first() {
+            Some(p) if matches!(p.atomic, Some(Atomic::Marker(..))) => self.pending.len() > 1,
+            first => first.is_some(),
+        };
+        if content {
+            if self.unsettled.is_none() {
+                self.unsettled = Some(BudgetVec::new(self.memory)?);
+            }
+            let unsettled = self.unsettled.as_mut().ok_or(Error::Invalid)?;
+            counters.admit_growth(unsettled)?;
+            unsettled.try_push((index, self.pending.len()))?;
+        }
+        let at = (x + self.inset + self.pen as f64 / 64.0, self.y);
+        let items = self.items.as_mut().ok_or(Error::Invalid)?;
+        let item = items.get_mut(index).ok_or(Error::Invalid)?;
+        item.anchor = self.emitted;
+        item.place(at);
+        Ok(())
+    }
     /// `items[index]` placed at `at`, and the line's room again.
     fn put(&mut self, index: usize, at: (f64, f64), counters: &mut Counters) -> Result<(), Error> {
         let items = self.items.as_mut().ok_or(Error::Invalid)?;

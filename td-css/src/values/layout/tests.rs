@@ -359,12 +359,29 @@ fn overflow_pair_computation_and_display_blockification() {
         ("float:left;display:none", "none"),
         ("position:relative;display:inline", "inline"),
         ("position:sticky;display:inline-block", "inline-block"),
-        ("position:absolute", "inline"),
-        ("position:fixed;float:left", "block"),
+        ("position:absolute", "block"),
+        ("position:fixed;display:inline-table", "table"),
+        ("position:absolute;display:inline-flex", "flex"),
+        ("position:fixed;display:table-cell", "block"),
+        ("position:absolute;display:none", "none"),
     ] {
         assert_eq!(
             child(input).get(Display),
             Some(&ComputedValue::Keyword(display)),
+            "{input}"
+        );
+    }
+    // An absolutely positioned box does not float (CSS 2.2 §9.7); a
+    // relatively or sticky positioned one does.
+    for (input, float) in [
+        ("position:absolute;float:left", "none"),
+        ("position:fixed;float:right", "none"),
+        ("position:relative;float:left", "left"),
+        ("position:sticky;float:right", "right"),
+    ] {
+        assert_eq!(
+            child(input).get(Float),
+            Some(&ComputedValue::Keyword(float)),
             "{input}"
         );
     }

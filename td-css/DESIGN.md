@@ -478,7 +478,8 @@ here is the line-set subset, without style, color or thickness. Its propagation 
 descendants is a layout/painting concern, not inheritance. Border widths
 compute to zero for none/hidden styles. Border colors default to the
 computed color and resolve currentcolor after color. Display blockifies
-for the root (absent parent style), floats, and flex and grid
+for the root (absent parent style), floats, absolutely positioned boxes
+(`position: absolute` or `fixed`, CSS 2.2 §9.7), and flex and grid
 items, the children of a box whose computed display is flex, inline-flex
 (Flexbox 1 §4), grid or inline-grid (Grid 2 §6.1): inline/inline-block
 and table-internal displays become block, inline-table becomes table,
@@ -486,12 +487,12 @@ inline-flex becomes flex and inline-grid becomes grid. None, list-item,
 table, block, flex and grid remain. A flex or grid item's `float` computes to none, so no item
 floats, and `clear` is left as it is, which td-layout does not read for
 one (td-layout/DESIGN.md §5, "Flex", "Grid"); the root's `float` is its
-own. After blockification, an element the host lays as an inline-block
+own. An absolutely positioned box's `float` computes to none too (CSS
+2.2 §9.7); a relatively or sticky positioned one floats as it says.
+After blockification, an element the host lays as an inline-block
 (`Element::inline_as_block`, HTML's `button`; the Element boundary
 above) computes a remaining `inline` to `inline-block`; its
-pseudo-elements, which are not it, keep theirs. An absolutely
-positioned box is not blockified, nor its `float` made none: td-layout
-lays every box in flow (td-layout/DESIGN.md §5).
+pseudo-elements, which are not it, keep theirs.
 Overflow visible/clip computes to auto/hidden when the opposite axis is
 neither visible nor clip. No scrolling or box generation occurs here.
 Font keyword sizes are 9, 10, 13, 16,
@@ -754,7 +755,7 @@ and lays as 0 (Vector 2022's `.skin--responsive .mw-page-container`
 below 300 px, which the earlier `min-width: 18.75em` held before).
 The insets retain auto, percentages and calc(): choosing the containing
 block, resolving opposing insets and positioning the box are layout work
-(td-layout/DESIGN.md §5), as are stacking by `z-index`
+(td-layout/DESIGN.md §5, "Positioning"), as are stacking by `z-index`
 and what `sticky` does on scrolling.
 Text-transform is a keyword, not an operation on strings. Visibility,
 overflow, float, clear, box-sizing and opacity likewise compute values
