@@ -233,6 +233,8 @@ style tries only itself. Regular is the fallback for every request.
 `Style::find_glyph` tries the scalar in the resolved style, then regular.
 If both fail, it tries the supplied stand-in in the same order. The
 caller decides whether a candidate has usable metrics or coverage.
+`style::stand_in` supplies the single-cell substitutions for status marks
+and spinner frames used by the outline and bitmap faces.
 td-ui re-exports the type as `atlas::Style`. The compositor and the
 recipe evaluator mount the same allocation-free `style.rs`.
 

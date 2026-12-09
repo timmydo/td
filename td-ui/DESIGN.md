@@ -4391,8 +4391,8 @@ wide, and the single-width import drops those glyphs. JetBrains Mono
 Nerd Font lacks them too. A coding agent's `⏵⏵` mode line, `⏺` and
 `⏸` marks and `✢ ✳ ✶ ✻ ✽` spinner are examples.
 
-`font::stand_in` maps each such scalar to a glyph of like shape, for
-example `⏵` to `▸`, `⏺` to `●`, `⏸` to `‖` and `✔` to `✓`. The spinner
+td-font's `style::stand_in`, re-exported as `font::stand_in`, maps each such
+scalar to a glyph of like shape, for example `⏵` to `▸`, `⏺` to `●`, `⏸` to `‖` and `✔` to `✓`. The spinner
 frames map to `+ * ⋆ * ⊛`, so neighbouring frames stay distinct.
 
 `Face::glyph` tries the scalar in its style and then in regular before

@@ -26,9 +26,9 @@ pub use wrap::{wrap, wrap_at_most, Line, Piece, Placed};
 
 use crate::atlas::{Atlas, Slot, Style, PAGE_HEIGHT, PAGE_WIDTH};
 use crate::face::Face;
-use crate::font::stand_in;
 use crate::raster::{Draw, GlyphStyle, Primitive, Rect, Scale, TextFamily};
 use crate::sfnt::{Error, Font};
+use crate::style::stand_in;
 use crate::typeface::Typeface;
 use crate::{CELL_HEIGHT, CELL_WIDTH};
 

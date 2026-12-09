@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use crate::atlas::{Atlas, Slot, Style};
 use crate::coverage::{Mask, Rasterizer, MAX_MASK_AXIS};
-use crate::font::stand_in;
 use crate::sfnt::{Error, Font, Outline};
+use crate::style::stand_in;
 
 pub const MIN_PIXELS_PER_EM: u16 = 6;
 pub const MAX_PIXELS_PER_EM: u16 = 256;
@@ -318,7 +318,7 @@ impl Face {
     /// The scalar's slot in `style`, as `style` resolves it from what the
     /// face has, covering it on a miss. A scalar a style lacks is covered
     /// from the regular one, and one the face lacks from its
-    /// `font::stand_in`; one neither covers, or whose glyph it refuses,
+    /// `style::stand_in`; one neither covers, or whose glyph it refuses,
     /// is recorded missing so the caller's fallback answers without another
     /// parse. A placed entry is valid until the atlas's next reset, which
     /// any later miss may cause: a caller holding entries across lookups

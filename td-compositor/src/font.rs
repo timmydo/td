@@ -4,6 +4,8 @@
 
 use std::collections::BTreeMap;
 
+pub use crate::style::stand_in;
+
 /// The committed face, decoded from the generated hex module. Hex text rather
 /// than a binary beside the sources because the target recipe stages modules
 /// through `Step::WriteFile`, whose content is a `String`; an `include_bytes!`
@@ -41,37 +43,6 @@ const MAX_GLYPHS: usize = 1 << 20;
 /// silently drew nothing would misreport its own contents.
 const REPLACEMENT: char = '\u{fffd}';
 const BLANK: char = ' ';
-
-/// Single-cell status marks and spinner frames TUIs print that the pinned
-/// Unifont lacks -- it draws them 16 pixels wide, which the single-width
-/// import drops -- each with a glyph of like shape drawn in place of the
-/// replacement box. JetBrains Mono Nerd Font was probed to lack the keys
-/// too and to carry every value.
-const STAND_INS: [(char, char); 14] = [
-    ('\u{23f4}', '\u{25c2}'), // ⏴ ◂
-    ('\u{23f5}', '\u{25b8}'), // ⏵ ▸
-    ('\u{23f6}', '\u{25b4}'), // ⏶ ▴
-    ('\u{23f7}', '\u{25be}'), // ⏷ ▾
-    ('\u{23f8}', '\u{2016}'), // ⏸ ‖
-    ('\u{23f9}', '\u{25a0}'), // ⏹ ■
-    ('\u{23fa}', '\u{25cf}'), // ⏺ ●
-    ('\u{2714}', '\u{2713}'), // ✔ ✓
-    ('\u{2718}', '\u{2717}'), // ✘ ✗
-    // Spinner frames: neighbours in the cycle stay distinct.
-    ('\u{2722}', '+'),        // ✢
-    ('\u{2733}', '*'),        // ✳
-    ('\u{2736}', '\u{22c6}'), // ✶ ⋆
-    ('\u{273b}', '*'),        // ✻
-    ('\u{273d}', '\u{229b}'), // ✽ ⊛
-];
-
-/// The scalar drawn in place of one a face lacks, if it has a stand-in.
-pub fn stand_in(scalar: char) -> Option<char> {
-    STAND_INS
-        .iter()
-        .find(|&&(missing, _)| missing == scalar)
-        .map(|&(_, drawn)| drawn)
-}
 
 #[derive(Debug)]
 pub struct Font {
@@ -301,6 +272,7 @@ fn parse_table(table: &[u8], count: usize) -> Result<BTreeMap<char, usize>, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::style::STAND_INS;
 
     fn unifont() -> Font {
         pinned().unwrap()
@@ -343,7 +315,7 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), STAND_INS.len(), "a duplicate key is dead");
-        for &(missing, drawn) in &STAND_INS {
+        for &(missing, drawn) in STAND_INS {
             // A key the face covered would never reach its stand-in, and a
             // stand-in it lacked, or one that is itself a key, would draw the
             // replacement box anyway.

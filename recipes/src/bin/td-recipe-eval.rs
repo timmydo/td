@@ -119,8 +119,8 @@ mod warm;
 // td-ui's outline face and td-compositor's Unifont, so a screen check draws
 // the compositor's chrome text as td-compositor/src/text.rs draws it
 // (qemu_boot/update.rs, `BarText`). Each sits at the root, where its
-// `crate::` paths look: `face` asks `font` for a stand-in, `font` reads
-// `font_data`, and `coverage` grows its scratch through `allocation`,
+// `crate::` paths look: `face` and `font` get stand-ins from `style`,
+// `font` reads `font_data`, and `coverage` grows its scratch through `allocation`,
 // td-engine's mount of td-alloc, and rounds and roots through `math`.
 #[allow(dead_code, reason = "shared td-ui outline face")]
 #[path = "../../../td-ui/src/atlas.rs"]
