@@ -152,8 +152,10 @@ fn only_the_kvm_module_owns_raw_resources() {
             "screen.rs",
             "serial.rs",
             "sound.rs",
+            "usb_storage.rs",
             "vbe.rs",
-            "virtio.rs"
+            "virtio.rs",
+            "xhci.rs"
         ]
         .map(String::from)
         .into()

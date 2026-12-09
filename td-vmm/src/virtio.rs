@@ -8,6 +8,8 @@ pub(super) enum Medium {
     Disk(Block),
     InstallSource(Block),
     Optical(crate::optical::Drive),
+    /// A USB storage device on its own xHCI controller.
+    Usb(Block),
 }
 pub(super) enum Companion {
     Seed(std::ffi::OsString),
@@ -50,6 +52,7 @@ pub(super) struct Bus {
     pub(super) port_slot: Option<crate::pcie::Port>,
     pub(super) sound: [Option<crate::sound::Device>; 2],
     storage: [Option<Storage>; 2],
+    usb: Option<crate::xhci::Controller>,
 }
 
 /// The controller presenting the installer target and a raw disk ahead
@@ -121,17 +124,18 @@ impl Bus {
         companion: Option<Companion>,
         nic: Option<network::Nic>,
     ) -> io::Result<Self> {
-        Self::with_storage(primary, companion, nic, None)
+        Self::with_storage(primary, companion, nic, None, 256 << 20)
     }
 
-    /// With `storage` (an interface and the end of low guest RAM), the
-    /// installer target and a raw disk ahead of it are NVMe or AHCI
-    /// controllers in their PCI slots.
+    /// With `storage`, the installer target and a raw disk ahead of it are
+    /// NVMe or AHCI controllers in their PCI slots. Memory BARs below
+    /// `low_end`, the end of low guest RAM, are ignored.
     pub(super) fn with_storage(
         mut primary: Option<Medium>,
         companion: Option<Companion>,
         nic: Option<network::Nic>,
-        storage: Option<(Interface, usize)>,
+        storage: Option<Interface>,
+        low_end: usize,
     ) -> io::Result<Self> {
         let mut boot_order = None;
         let installing = matches!(companion, Some(Companion::InstallTarget(_)));
@@ -160,6 +164,10 @@ impl Bus {
                     boot_order = Some(crate::firmware::OPTICAL);
                     Some(target)
                 }
+                Some(Medium::Usb(_)) => {
+                    boot_order = Some(crate::firmware::USB);
+                    Some(target)
+                }
             },
             None if matches!(primary, Some(Medium::InstallSource(_))) => {
                 return Err(invalid("--install-source-ro requires an installer target"));
@@ -168,7 +176,15 @@ impl Bus {
         };
         let mut controllers = [None, None];
         let [first, second] = &mut controllers;
-        if let Some((interface, low_end)) = storage {
+        let usb = match primary.take_if(|m| matches!(m, Medium::Usb(_))) {
+            Some(Medium::Usb(disk)) => Some(crate::xhci::Controller::new(
+                crate::usb_storage::Storage::new(disk),
+                low_end,
+                0xe001_0000,
+            )),
+            _ => None,
+        };
+        if let Some(interface) = storage {
             if !installing {
                 return Err(invalid("--install-bus requires an installer target"));
             }
@@ -187,6 +203,7 @@ impl Bus {
         }
         Ok(Self {
             storage: controllers,
+            usb,
             sound: [None, None],
             pointer: None,
             port_slot: None,
@@ -196,14 +213,15 @@ impl Bus {
             incoming: [0; network::MAX_PACKET],
             pending: 0,
             slots: [
-                primary.map(|medium| {
-                    Device::new(
+                primary.and_then(|medium| {
+                    Some(Device::new(
                         match medium {
                             Medium::Disk(b) | Medium::InstallSource(b) => Backend::Disk(b),
                             Medium::Optical(d) => Backend::Optical(d),
+                            Medium::Usb(_) => return None,
                         },
                         0xc001,
-                    )
+                    ))
                 }),
                 secondary.map(|b| Device::new(Backend::Disk(b), 0xc041)),
                 nic.map(|n| Device::new(Backend::Network(n), 0xc081)),
@@ -312,6 +330,9 @@ impl Bus {
         for controller in self.storage.iter_mut().flatten() {
             controller.access(addr, data, write, mem)?;
         }
+        if let Some(usb) = &mut self.usb {
+            usb.access(addr, data, write, mem)?;
+        }
         Ok(())
     }
 
@@ -333,7 +354,8 @@ impl Bus {
                 asserted
                     || self.pointer.as_ref().is_some_and(|p| p.interrupt())
                     || self.sound.iter().flatten().any(|s| s.interrupt())
-                    || self.storage.iter().flatten().any(|c| c.interrupt()),
+                    || self.storage.iter().flatten().any(|c| c.interrupt())
+                    || self.usb.as_ref().is_some_and(|c| c.interrupt()),
             ),
         ]
     }
@@ -350,6 +372,7 @@ impl Bus {
             && self.sound.iter().all(Option::is_none)
             && self.pointer.is_none()
             && self.storage.iter().all(Option::is_none)
+            && self.usb.is_none()
         {
             return Ok(());
         }
@@ -381,6 +404,11 @@ impl Bus {
                         controller.config(offset, word, read)?;
                     } else if let Some(Some(device)) = self.slots.get_mut(index) {
                         device.config(offset, word, read)?;
+                    }
+                }
+                0x80004800 => {
+                    if let Some(usb) = &mut self.usb {
+                        usb.config(offset, word, read)?;
                     }
                 }
                 0x80004000 => {
@@ -881,7 +909,8 @@ mod tests {
                         &target, true,
                     )?)),
                     None,
-                    Some((interface, 256 << 20)),
+                    Some(interface),
+                    256 << 20,
                 )?;
                 bus.enable_firmware_chipset();
                 Ok(bus)
@@ -908,7 +937,8 @@ mod tests {
                 Some(Medium::Disk(Block::open(&decoy, true)?)),
                 None,
                 None,
-                Some((interface, 256 << 20))
+                Some(interface),
+                256 << 20
             )
             .is_err());
         }

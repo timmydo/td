@@ -18,8 +18,10 @@ mod pointer;
 mod screen;
 mod serial;
 mod sound;
+mod usb_storage;
 mod vbe;
 mod virtio;
+mod xhci;
 
 use std::{
     env, fs::File, io, os::fd::AsFd, os::unix::ffi::OsStrExt, os::unix::fs::PermissionsExt,
@@ -85,7 +87,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|pair-server|pair-client|feed-guest|feed-server] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--memory-mib 256..4096]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|pair-server|pair-client|feed-guest|feed-server] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--memory-mib 256..4096]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -121,6 +123,11 @@ fn run() -> io::Result<()> {
         } else if flag == "--cdrom-ro" && first == "--ovmf" && medium.is_none() {
             medium = Some(virtio::Medium::Optical(optical::Drive::open(
                 path.as_ref(),
+            )?));
+        } else if flag == "--usb-ro" && medium.is_none() {
+            medium = Some(virtio::Medium::Usb(block::Block::open(
+                path.as_ref(),
+                false,
             )?));
         } else if flag == "--net" && nic.is_none() {
             nic = Some(match path.to_str() {
@@ -230,7 +237,8 @@ fn run() -> io::Result<()> {
         medium,
         companion,
         nic,
-        interface.map(|interface| (interface, bytes.min(boot::LOW_LIMIT))),
+        interface,
+        bytes.min(boot::LOW_LIMIT),
     )?;
     if pointer.is_some() {
         bus.pointer = Some(modern::Function::with_backend(

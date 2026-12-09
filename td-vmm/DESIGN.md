@@ -242,6 +242,61 @@ after the kernel mounts the attached image and td-util reads its expected
 sentinel. Its device interface is specified by
 [Virtio 1.2](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html).
 
+## USB storage
+
+`--usb-ro IMAGE` attaches a read-only raw image as a USB 2.0 high-speed
+mass storage device on an xHCI controller in PCI slot 9, in place of a
+primary medium. An installer target then takes the secondary slot, and the
+firmware boot order names the controller as
+`/pci@i0cf8/usb@9/storage@1/channel@0/disk@0,0`, which OVMF matches by its
+PCI slot. Linux sees a removable SCSI disk, normally `sda` beside a virtio
+or NVMe target and `sdb` beside an AHCI one; SCSI disks probe
+asynchronously.
+
+The controller has QEMU's xHCI identity (1b36:000d), a 16 KiB memory BAR
+and the shared INTx line. It reports interface version 1.0 and implements
+the
+[xHCI](https://www.intel.com/content/www/us/en/products/docs/io/universal-serial-bus/extensible-host-controler-interface-usb-xhci.html)
+capability, operational, runtime and doorbell registers with 64-bit
+addressing, four device slots, one interrupter with a single event ring
+segment and one USB 2.0 root port described by a supported protocol
+capability. Byte and word reads of a register return its part. The device
+is attached from power-on. Starting the controller reports the
+connection; a port reset enables the port in U0 and resets the device.
+Doorbells run the command or transfer ring synchronously on the vCPU exit,
+up to 256 commands or 64 transfer descriptors of at most 512 TRBs a ring;
+the rest wait for the next doorbell. Enable Slot, Disable Slot, Address
+Device with or without the block-set-address flag, Configure Endpoint,
+Evaluate Context, Reset Endpoint, Stop Endpoint, Set TR Dequeue Pointer,
+Reset Device and No Op are implemented; the output device context carries
+the slot state, address and endpoint states and dequeue pointers. Stop
+Endpoint refuses a halted endpoint, and Set TR Dequeue Pointer requires a
+stopped one. Transfer rings follow link TRBs and complete Setup, Data,
+Status and chained Normal TRBs, with events on interrupt-on-completion and
+on short packets where asked. A stopped ring runs again when its own
+doorbell rings. Command ring stop and abort report a stopped ring and keep
+its address. A command or transfer ring outside guest RAM, four link TRBs
+in a row or a longer descriptor is a host system error that halts the
+controller. A context outside guest RAM fails its command with a
+parameter error, a data buffer outside it stalls the endpoint, and an
+event ring outside it leaves events undelivered. A full event ring drops
+the event.
+
+The device has one configuration with a bulk-only SCSI interface on bulk
+endpoints 1 IN and 2 OUT. It answers the standard descriptor (including
+the device qualifier), address, configuration, interface, status and
+feature requests, GET MAX LUN and the bulk-only reset; other requests
+stall. A command block wrapper of the wrong size or signature, or naming
+another LUN or block length, stalls the IN endpoint until that reset. The
+SCSI disk answers TEST UNIT READY, REQUEST SENSE, INQUIRY with the serial
+VPD page, MODE SENSE with the write-protect bit, READ CAPACITY (10 and 16),
+READ and WRITE (6, 10 and 16), SYNCHRONIZE CACHE, START STOP UNIT and
+PREVENT ALLOW MEDIUM REMOVAL. A range past the image, a write to the
+read-only image or an unknown command fails with sense data; the failed
+command moves no data, and a data-out phase is consumed and discarded. A
+transfer direction that disagrees with the command is a phase error that
+moves no data.
+
 ## Sound
 
 `--sound silent` adds a modern virtio PCI sound device. Linux uses its
@@ -407,7 +462,7 @@ created descriptor, or borrow a mapping as bytes. It opens the fixed
 device 10:232 and API 12, and passes only value-pinned requests. Only the vCPU thread enters the vCPU. The audio clock and the link, PCIe slot, keyboard, pointer and serial receivers can set their respective VM IRQ levels. The registered RAM mapping outlives
 both descriptors. Userspace borrows RAM before registration and the
 vCPU run page between synchronous runs. All exit-data ranges are checked
-against the mapping. The optional disk is an explicitly named regular file. Virtio and NVMe use
+against the mapping. The optional disk is an explicitly named regular file. Virtio, NVMe, AHCI and USB storage use
 positioned reads and writes on the memory file. The playback timer serves
 the transmit queue and the pointer receiver serves the event queue
 concurrently with guest execution. Other queues run on vCPU exits. The
