@@ -3269,8 +3269,9 @@ its last option to its first; it never follows a link the control is
 in. A control's `href` is no link's: neither shown nor followed.
 
 What the person changed is held for the page shown, in its budget,
-and dropped with it or when a relayout steps down to another tree
-(`forms.rs`); td-page paints each control as it holds it
+and dropped with it or when a relayout steps down to another tree, a
+form's own when it is reset (`forms.rs`); td-page paints each control
+as it holds it
 (`controls::State`), else as its markup gives it. A radio checked is
 one change for its whole group, the others read as cleared through
 it, so a change is one write: refused for memory or past 4,096
@@ -3372,8 +3373,12 @@ A button pressed, clicked or given `Space` or `Enter` while focused
 (an enabled one, inside a form), does as its type says
 (`controls::press`): a submit button, an `input` of type `submit` or
 `image` or a `button` element whose type is `submit`, none or
-unknown, submits its form by itself; a plain one (`type=button`) and
-a reset button do nothing. A key a button takes is not the page's, so
+unknown, submits its form by itself; a reset button resets its form,
+sending nothing: each change the person made to a control the form
+owns let go (`Forms::reset`, a typed text's buffer zeroed as it
+goes), so each is as its markup gives it again, and a field focused
+after takes its markup's text; a plain one (`type=button`) does
+nothing. A key a button takes is not the page's, so
 `Space` on one never scrolls. A form is submitted by a submit button
 so pressed, or by `Enter` in
 one of its text fields, as HTML's implicit submission does: by the
@@ -3423,7 +3428,7 @@ control's `form` attribute naming its form is not read.
 Not shown, each a later amendment: script (§1); forms beyond
 focusing, checking, choosing, typing and submission (§10,
 "Form controls": no `form` attribute,
-reset, multipart or file upload); positioning other than
+multipart or file upload); positioning other than
 static and relative (td-css computes no other, so `absolute`, `fixed`
 and `sticky` stay in flow); flex layout's reversed lines and columns
 (`wrap-reverse` laid as `wrap`, `column-reverse` as `column`), a
@@ -3787,7 +3792,7 @@ order; each is its own design amendment when it starts:
   its cross-site cookies, its history entry and the prompt before it
   is sent again; §4, §6, §10 "Form controls"), and a text area edited
   by its lines and its lines wrapped at its box, and `button` elements
-  in the focus ring, pressed by a key or a click, all built.
+  in the focus ring, pressed by a key or a click, and reset, all built.
 - **Encodings.** Built (§5, "Encodings"): the XML declaration, read for
   XHTML, for XML shown as text and for HTML with no `<meta>`; Big5,
   EUC-JP and ISO-2022-JP in td-charset; and the person's choice of

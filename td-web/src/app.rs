@@ -3392,9 +3392,22 @@ impl App {
         };
         match press {
             Press::Submit => self.submit_form(form, Some(node)),
-            Press::Reset | Press::Nothing => {}
+            Press::Reset => self.reset_form(form),
+            Press::Nothing => {}
         }
         true
+    }
+
+    /// Resets form `form`: each control it owns as its markup gives it
+    /// again. The reset button pressed has the focus, so no field's
+    /// editor holds a text the reset let go; one focused later is made
+    /// from the markup.
+    fn reset_form(&mut self, form: NodeId) {
+        let Some(page) = self.current.doc.page() else {
+            return;
+        };
+        self.current.forms.reset(page.tree.document(), form);
+        self.redraw = true;
     }
 
     /// Submits the form control `node` is in as `Enter` does: by its
@@ -8864,6 +8877,97 @@ mod tests {
                 "{press}"
             );
         }
+    }
+
+    /// A reset button, an `input` given `Space` or a `button` clicked,
+    /// puts each control of its form as its markup gives it, a field
+    /// focused being edited taking its markup's text again; another
+    /// form's changes are kept, and nothing is sent.
+    #[test]
+    fn a_reset_button_restores_its_forms_controls() {
+        let form = "<title>F</title><form action=/s>\
+                    <input name=q id=q value=a><input type=checkbox id=c>\
+                    <input type=radio name=r id=r1 checked><input type=radio name=r id=r2>\
+                    <select id=s><option>one<option id=two>two</select>\
+                    <textarea id=t>markup</textarea>\
+                    <input type=reset id=reset><button type=reset id=again>Again</button></form>\
+                    <form><input id=other value=o></form>";
+        let table = Arc::new(site().page("https://example.org/f", "text/html", form));
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/f");
+        let asked = table.urls().len();
+        let tree = app.current.doc.page().unwrap().tree.try_clone().unwrap();
+        let document = tree.document();
+        let id = |name| by_id(&app, name);
+        let (q, c, r1, r2, s, t, other, two, reset, again) = (
+            id("q"),
+            id("c"),
+            id("r1"),
+            id("r2"),
+            id("s"),
+            id("t"),
+            id("other"),
+            id("two"),
+            id("reset"),
+            id("again"),
+        );
+        let change = |app: &mut App| {
+            let (forms, budget) = (&mut app.current.forms, app.renderer.budget());
+            forms.check(budget, c, true).unwrap();
+            forms.pick(budget, document, r2).unwrap();
+            forms.choose(budget, s, two).unwrap();
+            forms
+                .write(budget, t, "typed", td_page::controls::MAX_AREA)
+                .unwrap();
+            forms
+                .write(budget, other, "kept", td_page::controls::MAX_FIELD)
+                .unwrap();
+        };
+        change(&mut app);
+        // The field focused and typed in, then the reset pressed by a key.
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(q));
+        key(&mut app, "b");
+        assert_eq!(app.current.forms.typed(q), Some("ab"));
+        for _ in 0..6 {
+            key(&mut app, "Tab");
+        }
+        assert_eq!(app.focused(), Some(reset));
+        key(&mut app, "space");
+        let forms = &app.current.forms;
+        assert_eq!(forms.typed(q), None);
+        assert_eq!(forms.checked(document, c), None);
+        assert_eq!(
+            (forms.checked(document, r1), forms.checked(document, r2)),
+            (None, None)
+        );
+        assert_eq!(forms.chosen(document, s), None);
+        assert_eq!(forms.typed(t), None);
+        assert_eq!(forms.typed(other), Some("kept"), "another form's");
+        // Focused on the field again, its editor holds the markup's.
+        key(&mut app, "S-Tab");
+        key(&mut app, "S-Tab");
+        key(&mut app, "S-Tab");
+        key(&mut app, "S-Tab");
+        key(&mut app, "S-Tab");
+        key(&mut app, "S-Tab");
+        assert_eq!(app.focused(), Some(q));
+        key(&mut app, "x");
+        assert_eq!(app.current.forms.typed(q), Some("ax"));
+        // A reset `button` clicked while the field is focused and being
+        // edited: the click moves the focus first and lets the editor go
+        // unwritten, so the reset leaves no typed text behind.
+        change(&mut app);
+        let at = on_control(&app, again);
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        let forms = &app.current.forms;
+        assert_eq!(forms.typed(q), None);
+        assert_eq!(forms.checked(document, c), None);
+        assert_eq!(forms.typed(t), None);
+        assert_eq!(forms.typed(other), Some("kept"));
+        settle(&mut app);
+        assert_eq!(table.urls().len(), asked, "nothing sent");
     }
 
     /// Each glyph a paint of the page draws: its pen, its scalar and

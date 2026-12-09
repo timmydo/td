@@ -1,7 +1,7 @@
 //! What the person changed of a page's form controls (DESIGN.md §10,
 //! "Form controls"): a box checked or cleared, a radio button picked, an
 //! option chosen, a text field typed and its caret, held for the page
-//! shown and dropped with it, in the
+//! shown and dropped with it, a form's own when it is reset, in the
 //! page's own budget. td-page paints each control as this holds it
 //! (`controls::State`), else as its markup gives it.
 //!
@@ -238,6 +238,26 @@ impl Forms {
         self.editing = editing;
     }
 
+    /// Form `form` reset (HTML §4.10.21.5): each change to a control it
+    /// owns let go, so each is as its markup gives it again; a typed
+    /// text's buffer zeroed as it goes. Another form's changes, and one
+    /// to a control in none, are kept.
+    pub fn reset(&mut self, document: &Document, form: NodeId) {
+        let owned = |node: NodeId| controls::form_owner(document, node) == Some(form);
+        if let Some(list) = self.changed.as_mut() {
+            keep(list, |&(node, _)| !owned(node));
+        }
+        if let Some(list) = self.picked.as_mut() {
+            keep(list, |p| p.owner != Some(form));
+        }
+        if let Some(list) = self.typed.as_mut() {
+            keep(list, |(node, _)| !owned(*node));
+        }
+        if self.editing.is_some_and(|(node, _)| owned(node)) {
+            self.editing = None;
+        }
+    }
+
     /// Forgets every change: the tree they were of is let go.
     pub fn clear(&mut self) {
         self.changed = None;
@@ -251,6 +271,26 @@ impl Forms {
         let at = list.binary_search_by_key(&node, |&(at, _)| at).ok()?;
         list.get(at).map(|&(_, changed)| changed)
     }
+}
+
+/// `list` with only what `kept` keeps, in its order, the rest dropped:
+/// one pass of swaps, no allocation.
+fn keep<T>(list: &mut BudgetVec<T>, mut kept: impl FnMut(&T) -> bool) {
+    let mut count = 0usize;
+    for at in 0..list.len() {
+        if !list.get(at).is_some_and(&mut kept) {
+            continue;
+        }
+        // What lies between was dropped: the kept one moves down to
+        // `count`, after those kept before it.
+        if let Some((last, rest)) = list.get_mut(count..=at).and_then(|s| s.split_last_mut()) {
+            if let Some(first) = rest.first_mut() {
+                core::mem::swap(first, last);
+            }
+        }
+        count += 1;
+    }
+    list.truncate(count);
 }
 
 impl State for Forms {
@@ -487,6 +527,75 @@ mod tests {
         forms.edit(None);
         assert_eq!(forms.editing(a), None);
         assert_eq!(format!("{forms:?}"), "Forms(3 changed)");
+    }
+
+    /// A reset lets go of each change to a control its form owns, a box,
+    /// a pick, a choice, a typed text and the editing, and keeps another
+    /// form's and those of controls in none, each still found in order.
+    #[test]
+    fn a_reset_lets_go_of_its_forms_changes_alone() {
+        let budget = Budget::new(1 << 18).unwrap();
+        let document = td_html::document::parse(
+            "<input id=o1><form id=f><input type=checkbox id=c><input type=radio name=r id=r>\
+             <select id=s><option id=x></select><input id=t></form>\
+             <form id=g><input type=checkbox id=gc><input type=radio name=r id=gr>\
+             <input id=gt></form><input id=o2 type=checkbox>",
+        )
+        .unwrap();
+        let id = |name| by_id(&document, name);
+        let mut forms = Forms::default();
+        forms
+            .write(&budget, id("o1"), "out", controls::MAX_FIELD)
+            .unwrap();
+        forms.check(&budget, id("c"), true).unwrap();
+        forms.pick(&budget, &document, id("r")).unwrap();
+        forms.choose(&budget, id("s"), id("x")).unwrap();
+        forms
+            .write(&budget, id("t"), "in", controls::MAX_FIELD)
+            .unwrap();
+        forms.check(&budget, id("gc"), true).unwrap();
+        forms.pick(&budget, &document, id("gr")).unwrap();
+        forms
+            .write(&budget, id("gt"), "kept", controls::MAX_FIELD)
+            .unwrap();
+        forms.check(&budget, id("o2"), true).unwrap();
+        let editing = Editing {
+            caret: 0,
+            anchor: None,
+            shown: false,
+        };
+        forms.edit(Some((id("t"), editing)));
+        forms.reset(&document, id("f"));
+        assert_eq!(forms.checked(&document, id("c")), None);
+        assert_eq!(forms.checked(&document, id("r")), None);
+        assert_eq!(forms.chosen(&document, id("s")), None);
+        assert_eq!(forms.typed(id("t")), None);
+        assert_eq!(forms.editing(id("t")), None);
+        assert_eq!(forms.typed(id("o1")), Some("out"));
+        assert_eq!(forms.checked(&document, id("gc")), Some(true));
+        assert_eq!(forms.checked(&document, id("gr")), Some(true));
+        assert_eq!(forms.typed(id("gt")), Some("kept"));
+        assert_eq!(forms.checked(&document, id("o2")), Some(true));
+        assert_eq!(format!("{forms:?}"), "Forms(5 changed)");
+        // The editing of a field another form owns is kept.
+        forms.edit(Some((id("gt"), editing)));
+        forms.reset(&document, id("f"));
+        assert_eq!(forms.editing(id("gt")), Some(editing));
+    }
+
+    /// `keep` keeps what it is asked to, in order, from any place.
+    #[test]
+    fn keep_keeps_in_order() {
+        let budget = Budget::new(1 << 12).unwrap();
+        for mask in 0u32..64 {
+            let mut list = BudgetVec::new(&budget).unwrap();
+            for n in 0..6u32 {
+                list.try_push(n).unwrap();
+            }
+            keep(&mut list, |&n| mask & (1 << n) != 0);
+            let want: Vec<u32> = (0..6).filter(|n| mask & (1 << n) != 0).collect();
+            assert_eq!(list.as_slice(), want.as_slice(), "{mask:b}");
+        }
     }
 
     /// Changes made out of node order are each found.
