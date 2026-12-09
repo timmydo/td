@@ -12,6 +12,9 @@
 //! pinned ones).
 
 use td_alloc::Budget;
+pub(crate) use td_font::metrics::pixels;
+pub use td_font::metrics::UNIT;
+use td_font::metrics::{advance, subpixels};
 mod cache;
 mod items;
 mod pages;
@@ -67,8 +70,6 @@ pub const ATLAS: usize = PAGES * PAGE_BYTES + SCRATCH;
 /// The bitmap face's baseline below its cell's top: Unifont's 16 rows hold
 /// 14 above it and 2 below.
 pub const CELL_BASELINE: usize = 14;
-/// Subpixels per pixel in which advances are summed.
-pub const UNIT: u32 = 64;
 /// How far left of its pen a glyph's ink may hang and still be drawn by
 /// `draw`: one em of the prose size at the largest scale. A glyph of
 /// another `Size` hangs as far as `overhang` says.
@@ -660,12 +661,12 @@ impl Metrics {
         style: Style,
         scalar: char,
     ) -> u32 {
-        let (source, measured, units, advance) = self.measure(family, style, scalar);
+        let (source, measured, units, default_advance) = self.measure(family, style, scalar);
         let Some(pixels) = size.fixed() else {
-            return advance;
+            return default_advance;
         };
         if pixels == default_pixels(self.scale) {
-            return advance;
+            return default_advance;
         }
         match source {
             Source::Cell => (CELL_WIDTH * self.scale.value()) as u32 * UNIT,
@@ -677,10 +678,10 @@ impl Metrics {
                     .and_then(|styles| styles.get(style_index(measured)))
                     .copied()
                     .unwrap_or(0);
-                units_at(units, per_em, i64::from(pixels))
+                advance(units, per_em, pixels)
             }
             Source::Mono => self.mono.map_or(0, |(units, units_per_em)| {
-                units_at(units, units_per_em, i64::from(pixels))
+                advance(units, units_per_em, pixels)
             }),
             Source::Bitmap => (CELL_WIDTH * bitmap_scale(pixels)) as u32 * UNIT,
         }
@@ -763,17 +764,17 @@ impl Metrics {
                     })
             })
         };
-        let size = i64::from(default_pixels(self.scale));
+        let size = default_pixels(self.scale);
         let measured = match in_family {
             Some((style, units, per_em)) => {
-                (Source::Family, style, units, units_at(units, per_em, size))
+                (Source::Family, style, units, advance(units, per_em, size))
             }
             None if in_mono() => (
                 Source::Mono,
                 Style::Regular,
                 0,
                 self.mono
-                    .map_or(0, |(units, per_em)| units_at(units, per_em, size)),
+                    .map_or(0, |(units, per_em)| advance(units, per_em, size)),
             ),
             None => (Source::Bitmap, Style::Regular, 0, cell),
         };
@@ -786,15 +787,12 @@ impl Metrics {
 /// the higher ascender to the lower descender, each in `UNIT`s, rounded
 /// once; none when neither family parsed.
 fn line_of(vertical: &[Option<Vertical>; 2], pixels: u16) -> Option<LineBox> {
-    let size = i64::from(pixels);
     vertical
         .iter()
         .flatten()
         .map(|metrics| {
-            let units_per_em = i64::from(metrics.units_per_em);
-            let units = |metric: i16| {
-                round_div(i64::from(metric) * size * i64::from(UNIT), units_per_em).max(0)
-            };
+            let units =
+                |metric: i16| subpixels(i32::from(metric), metrics.units_per_em, pixels).max(0);
             (
                 units(metrics.ascender),
                 units(metrics.descender.saturating_neg()),
@@ -828,26 +826,6 @@ fn style_index(style: Style) -> usize {
         Style::Italic => 2,
         Style::BoldItalic => 3,
     }
-}
-
-/// `numerator / denominator` rounded half up, for a positive denominator.
-fn round_div(numerator: i64, denominator: i64) -> i64 {
-    numerator
-        .saturating_mul(2)
-        .saturating_add(denominator)
-        .div_euclid(denominator.max(1).saturating_mul(2))
-}
-
-/// `units` of a face with `upem` units per em at `size` pixels per em, in
-/// `UNIT`s of a pixel, rounded.
-fn units_at(units: u16, upem: u16, size: i64) -> u32 {
-    let scaled = i64::from(units) * size * i64::from(UNIT);
-    round_div(scaled, i64::from(upem)).clamp(0, i64::from(u32::MAX)) as u32
-}
-
-/// `UNIT`s rounded to the nearest pixel.
-pub(crate) fn pixels(units: u64) -> u32 {
-    u32::try_from(units.saturating_add(u64::from(UNIT / 2)) / u64::from(UNIT)).unwrap_or(u32::MAX)
 }
 
 /// The scalar prose shows for `scalar`: a tab is a space, another control

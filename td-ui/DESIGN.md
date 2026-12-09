@@ -4534,6 +4534,9 @@ beside the monospace one, a way to measure and wrap text in them, and
 the glyph semantics that draw it. Nothing here changes how a cell
 consumer draws.
 
+td-font’s `metrics` module scales font units to subpixels and rounds the
+accumulated pen. Prose wrapping and raster placement use the same units.
+
 ### The faces
 
 Noto Sans and Noto Serif, release 2.015, the static unhinted TrueType

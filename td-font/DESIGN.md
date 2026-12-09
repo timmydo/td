@@ -207,6 +207,13 @@ and operands its run took, subroutines' included, whether it read or
 not: the work a caller charges for it. `cff.rs` is
 no mounter's: only `lib.rs` names it.
 
+### Device measurements
+
+`metrics` scales font units to 1/64 device pixels with integer arithmetic.
+Half subpixels round toward positive infinity. Horizontal advances saturate
+at `u32::MAX`. A caller sums advances in subpixels and rounds the pen once
+for its device position, as td-ui does for wrapping and drawing.
+
 ## 2. How it is consumed
 
 - **td-ui** depends on td-font and re-exports the module as
