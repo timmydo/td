@@ -1,6 +1,6 @@
 //! Ordered origin/importance cascade over immutable compiled stylesheets.
 use crate::conditions::{self, Environment};
-use crate::selectors::{Element, MatchBudget, SelectorList, Specificity};
+use crate::selectors::{Element, MatchBudget, PseudoElement, SelectorList, Specificity};
 use crate::syntax;
 use crate::values::{
     self, ComputedStyle, Property, Specified, ValueDeclaration, MAX_ABSOLUTE_VALUE,
@@ -370,6 +370,64 @@ impl StyleSet {
         result
     }
 
+    /// Whether any rule selects a `pseudo`-element: without one, no
+    /// element's `compute_pseudo` can answer a style.
+    pub fn has_pseudo_rules(&self, pseudo: PseudoElement) -> bool {
+        self.index.selects(Some(pseudo))
+    }
+
+    /// The style of `element`'s `pseudo`-element, whose originating
+    /// element's computed style is `parent` (DESIGN.md,
+    /// "Pseudo-elements"): None, computing nothing, when no rule declaring
+    /// `content` selects it, as its `content` is then `normal` and it
+    /// generates no box.
+    pub fn compute_pseudo<E: Element>(
+        &self,
+        element: &E,
+        pseudo: PseudoElement,
+        parent: &ComputedStyle,
+        root_font_size: f64,
+    ) -> Result<Option<ComputedStyle>, Error> {
+        self.compute_pseudo_with_stats_and_budget(
+            element,
+            pseudo,
+            parent,
+            root_font_size,
+            &mut ComputeStats::default(),
+            self.rules.budget(),
+        )
+    }
+
+    /// `compute_pseudo` with the counters and budget of
+    /// `compute_with_stats_and_budget`; a refusal is a refusal of the
+    /// whole call, as there.
+    pub fn compute_pseudo_with_stats_and_budget<E: Element>(
+        &self,
+        element: &E,
+        pseudo: PseudoElement,
+        parent: &ComputedStyle,
+        root_font_size: f64,
+        stats: &mut ComputeStats,
+        memory: &Budget,
+    ) -> Result<Option<ComputedStyle>, Error> {
+        let mut work = Work::new(memory)?;
+        let result = self.compute_for(
+            element,
+            Some(pseudo),
+            Some(parent),
+            root_font_size,
+            "",
+            &mut work,
+        );
+        work.stats.match_steps = work.budget.used();
+        work.stats.match_bytes = work.budget.bytes();
+        work.stats.substitution_components = work.substitution.components;
+        work.stats.substitution_bytes = work.substitution.bytes;
+        work.stats.custom_copies = work.substitution.copies;
+        *stats = work.stats;
+        result
+    }
+
     fn compute_inner<E: Element>(
         &self,
         element: &E,
@@ -378,6 +436,21 @@ impl StyleSet {
         inline: &str,
         work: &mut Work,
     ) -> Result<ComputedStyle, Error> {
+        self.compute_for(element, None, parent, root_font_size, inline, work)?
+            .ok_or(Error::InvalidContext)
+    }
+
+    /// The style of `element`, or of its `target` pseudo-element: None
+    /// only for a pseudo-element no rule declaring `content` selects.
+    fn compute_for<E: Element>(
+        &self,
+        element: &E,
+        target: Option<PseudoElement>,
+        parent: Option<&ComputedStyle>,
+        root_font_size: f64,
+        inline: &str,
+        work: &mut Work,
+    ) -> Result<Option<ComputedStyle>, Error> {
         if !root_font_size.is_finite() || !(0.0..=MAX_ABSOLUTE_VALUE).contains(&root_font_size) {
             return Err(Error::InvalidContext);
         }
@@ -388,7 +461,9 @@ impl StyleSet {
         let mut inline_custom = td_alloc::BudgetVec::new(&memory)?;
         let mut custom_candidates = td_alloc::BudgetVec::new(&memory)?;
         #[cfg(not(test))]
-        let candidates = self.index.candidates(element, &mut work.budget, &memory)?;
+        let candidates = self
+            .index
+            .candidates(element, target, &mut work.budget, &memory)?;
         #[cfg(test)]
         let candidates = if work.unindexed {
             {
@@ -399,15 +474,20 @@ impl StyleSet {
                 all
             }
         } else {
-            self.index.candidates(element, &mut work.budget, &memory)?
+            self.index
+                .candidates(element, target, &mut work.budget, &memory)?
         };
         work.stats.candidate_rules = candidates.len();
         let mut order = 0usize;
+        // Whether a matched rule declares `content`.
+        let mut content = false;
         for index in candidates {
             let Some(rule) = self.rules.get(index) else {
                 continue;
             };
-            let specificity = rule.selectors.matches_with(element, &mut work.budget)?;
+            let specificity = rule
+                .selectors
+                .matches_with(element, target, &mut work.budget)?;
             if let Some(specificity) = specificity {
                 work.stats.matched_rules += 1;
                 work.stats.declarations = work
@@ -416,6 +496,7 @@ impl StyleSet {
                     .saturating_add(rule.declarations.len())
                     .saturating_add(rule.custom.len());
                 for declaration in &rule.declarations {
+                    content |= declaration.property == Property::Content;
                     choose(
                         &mut winners,
                         declaration,
@@ -441,6 +522,14 @@ impl StyleSet {
                     order += 1;
                 }
             }
+        }
+        // A pseudo-element no rule declaring `content` selects keeps the
+        // initial `normal`, as `content` does not inherit, and generates
+        // nothing: its style is not computed. So `*::before { box-sizing:
+        // border-box }`, a common reset, costs each element a match, not
+        // a cascade.
+        if target.is_some() && !content {
+            return Ok(None);
         }
         let inline = syntax::parse_declarations_with_budget(inline, &memory)?;
         let mut count = 0usize;
@@ -627,7 +716,7 @@ impl StyleSet {
             style.rare = BudgetShared::new(&memory, rare)?;
         }
         values::finish(&mut style, parent)?;
-        Ok(style)
+        Ok(Some(style))
     }
 }
 
@@ -934,5 +1023,148 @@ mod winner_tests {
         };
         assert_eq!(link("p", wide()), link("p", Vec::new()));
         assert_eq!(link("a", wide()) - link("a", Vec::new()), 64);
+    }
+}
+// Inline, as above, so its built fixtures stay outside the scanned file.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+mod pseudo_tests {
+    use super::*;
+    use crate::selectors::PseudoElement::{After, Before};
+    use crate::test_tree::{tree, Handle};
+    use crate::values::{Color, ComputedValue as V, ContentItem, Length};
+    use crate::values::{MAX_CONTENT_BYTES, MAX_CONTENT_ITEMS};
+
+    fn rgb(red: u8, blue: u8) -> V {
+        V::Color(Color {
+            red,
+            green: 0,
+            blue,
+            alpha: 255,
+        })
+    }
+
+    /// A pseudo-element's style cascades the rules selecting it alone,
+    /// and inherits from its originating element's style; with no rule
+    /// selecting it there is no style, and its candidates come from
+    /// buckets of its own.
+    #[test]
+    fn pseudo_elements_cascade_their_own_rules_and_inherit_from_their_element() {
+        let nodes = tree();
+        let p = Handle {
+            nodes: &nodes,
+            index: 3,
+        };
+        let css = "p { color:red; font-size:20px; display:flex } \
+                   .hot::before { color:blue; content:'a' } \
+                   p::before { color:red; margin-left:1em } \
+                   #target::after { content:'z' } p::after { color:blue }";
+        let set = StyleSet::new(&[(Origin::Author, css)]).unwrap();
+        assert!(set.has_pseudo_rules(Before) && set.has_pseudo_rules(After));
+        let root = ComputedStyle::new(&crate::memory().unwrap()).unwrap();
+        let mut stats = ComputeStats::default();
+        let own = set
+            .compute_with_stats(&p, Some(&root), 16.0, "", &mut stats)
+            .unwrap();
+        // Only `p` is gathered for the element itself.
+        assert_eq!((stats.candidate_rules, stats.matched_rules), (1, 1));
+        assert_eq!(own.get(Property::Color), Some(&rgb(255, 0)));
+        let memory = crate::memory().unwrap();
+        let before = set
+            .compute_pseudo_with_stats_and_budget(&p, Before, &own, 16.0, &mut stats, &memory)
+            .unwrap()
+            .unwrap();
+        assert_eq!((stats.candidate_rules, stats.matched_rules), (2, 2));
+        // `.hot::before` (0,1,2) outranks `p::before` (0,0,2).
+        assert_eq!(before.get(Property::Color), Some(&rgb(0, 255)));
+        // Inherited from the `p`, and its em is its own size, the `p`'s.
+        assert_eq!(before.font_size(), 20.0);
+        assert_eq!(
+            before.get(Property::MarginLeft),
+            Some(&V::Length(Length::Px(20.0)))
+        );
+        // A child of a flex container is blockified, a pseudo-element too.
+        assert_eq!(before.get(Property::Display), Some(&V::Keyword("block")));
+        let Some(V::Content(content)) = before.get(Property::Content) else {
+            panic!("{:?}", before.get(Property::Content));
+        };
+        assert!(matches!(content.items(), [ContentItem::Text(t)] if &**t == "a"));
+        // Only `p::after { color:blue }` selects the `p`'s ::after, and it
+        // declares no `content`: nothing is computed.
+        let after = set
+            .compute_pseudo_with_stats_and_budget(&p, After, &own, 16.0, &mut stats, &memory)
+            .unwrap();
+        assert!(after.is_none());
+        assert_eq!((stats.candidate_rules, stats.matched_rules), (1, 1));
+        assert_eq!(own.get(Property::Content), Some(&V::Keyword("normal")));
+        let plain =
+            StyleSet::new(&[(Origin::Author, "p { content:'a' } p:hover { color:red }")]).unwrap();
+        assert!(!plain.has_pseudo_rules(Before) && !plain.has_pseudo_rules(After));
+        let only_after = StyleSet::new(&[(Origin::Author, "p:after { content:'a' }")]).unwrap();
+        assert!(!only_after.has_pseudo_rules(Before) && only_after.has_pseudo_rules(After));
+    }
+
+    /// `content` is `normal`, `none` or strings, with an optional `/` and
+    /// alternative text that is checked and dropped; it does not inherit.
+    #[test]
+    fn content_takes_strings_with_bounds_and_does_not_inherit() {
+        let nodes = tree();
+        let at = |index| Handle {
+            nodes: &nodes,
+            index,
+        };
+        let texts = |value: &str| -> Vec<String> {
+            let set =
+                StyleSet::new(&[(Origin::Author, &format!("p {{ content: {value} }}"))]).unwrap();
+            let style = set.compute(&at(3), None, 16.0, "").unwrap();
+            match style.get(Property::Content) {
+                Some(V::Content(content)) => content
+                    .items()
+                    .iter()
+                    .map(|ContentItem::Text(t)| t.to_string())
+                    .collect(),
+                Some(V::Keyword(word)) => vec![format!("<{word}>")],
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(texts("none"), ["<none>"]);
+        assert_eq!(texts("NORMAL"), ["<normal>"]);
+        assert_eq!(texts("'a' \"b\"'c'"), ["a", "b", "c"]);
+        assert_eq!(texts("'★' / 'star'"), ["★"]);
+        // An escape takes one white space after it, as anywhere.
+        assert_eq!(texts("'\\2014  x'"), ["\u{2014} x"]);
+        // Invalid, so the initial `normal` stands.
+        for invalid in [
+            "a",
+            "'a' b",
+            "'a' / b",
+            "'a' / ",
+            "/ 'a'",
+            "'a' / 'b' / 'c'",
+            "none 'a'",
+            "url(x.png)",
+            "counter(x)",
+            "attr(title)",
+            "open-quote",
+            "",
+        ] {
+            assert_eq!(texts(invalid), ["<normal>"], "{invalid}");
+        }
+        let many = vec!["'x'"; MAX_CONTENT_ITEMS].join(" ");
+        assert_eq!(texts(&many).len(), MAX_CONTENT_ITEMS);
+        assert_eq!(texts(&format!("{many} 'x'")), ["<normal>"]);
+        let long = "y".repeat(MAX_CONTENT_BYTES / 2);
+        assert_eq!(texts(&format!("'{long}' '{long}'")).len(), 2);
+        assert_eq!(texts(&format!("'{long}' '{long}' 'y'")), ["<normal>"]);
+        // Not inherited: a child keeps `normal` unless it says `inherit`.
+        let set = StyleSet::new(&[(Origin::Author, "div { content:'d' }")]).unwrap();
+        let div = set.compute(&at(2), None, 16.0, "").unwrap();
+        assert!(matches!(div.get(Property::Content), Some(V::Content(_))));
+        let p = set.compute(&at(3), Some(&div), 16.0, "").unwrap();
+        assert_eq!(p.get(Property::Content), Some(&V::Keyword("normal")));
+        let p = set
+            .compute(&at(3), Some(&div), 16.0, "content:inherit")
+            .unwrap();
+        assert_eq!(p.get(Property::Content), div.get(Property::Content));
     }
 }

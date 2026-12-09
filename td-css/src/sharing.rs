@@ -1,8 +1,8 @@
 //! Document-local interning, including independently shared custom maps.
 use crate::syntax::{Component, Token};
 use crate::values::{
-    Breadth, ComputedStyle, ComputedValue, Family, GridArea, GridAreas, GridLine, Length, Rare,
-    Repeat, TrackItem, TrackList, TrackSize,
+    Breadth, ComputedStyle, ComputedValue, Content, ContentItem, Family, GridArea, GridAreas,
+    GridLine, Length, Rare, Repeat, TrackItem, TrackList, TrackSize,
 };
 use crate::variables::CustomProperties;
 use crate::Error;
@@ -535,9 +535,16 @@ fn value_work(value: &ComputedValue) -> usize {
         ComputedValue::FontFamily(_)
         | ComputedValue::GridTracks(_)
         | ComputedValue::GridAreas(_)
-        | ComputedValue::GridLine(_) => owned_work(value),
+        | ComputedValue::GridLine(_)
+        | ComputedValue::Content(_) => owned_work(value),
         _ => 0,
     }
+}
+/// A `content` list's strings, which are all it holds.
+fn content_texts(content: &Content) -> impl Iterator<Item = &crate::syntax::Text> {
+    content.items().iter().map(|item| match item {
+        ContentItem::Text(text) => text,
+    })
 }
 /// A group's visits: one, and its marked slots', which alone its
 /// fingerprints and comparisons read.
@@ -547,8 +554,9 @@ fn group_work(group: &Rare) -> usize {
         .map(|(_, value)| value_work(value))
         .sum::<usize>()
 }
-/// A family list's name bytes, or a grid value's items and name bytes:
-/// out of line, as few values own storage.
+/// A family list's name bytes, a grid value's items and name bytes, or
+/// a `content` list's items and string bytes: out of line, as few
+/// values own storage.
 #[inline(never)]
 fn owned_work(value: &ComputedValue) -> usize {
     match value {
@@ -564,11 +572,12 @@ fn owned_work(value: &ComputedValue) -> usize {
         }
         ComputedValue::GridAreas(areas) => areas.areas().iter().map(|a| a.name.len() + 1).sum(),
         ComputedValue::GridLine(line) => line.name.as_ref().map_or(0, |n| n.len()),
+        ComputedValue::Content(content) => content_texts(content).map(|t| t.len() + 1).sum(),
         _ => 0,
     }
 }
 /// What a rare value's own storage is charged: doubled, as a style's
-/// font families, each name as a family's.
+/// font families, each name or string as a family's.
 fn owned_charge(value: &ComputedValue) -> usize {
     let name = |text: &crate::syntax::Text| 2 * text.heap_capacity() + 32;
     match value {
@@ -585,6 +594,11 @@ fn owned_charge(value: &ComputedValue) -> usize {
         }
         ComputedValue::GridLine(line) => {
             2 * size_of::<GridLine>() + line.name.as_ref().map_or(0, name)
+        }
+        ComputedValue::Content(content) => {
+            2 * size_of::<Content>()
+                + 2 * content.items.capacity() * size_of::<ContentItem>()
+                + content_texts(content).map(name).sum::<usize>()
         }
         _ => 0,
     }
@@ -753,7 +767,8 @@ fn hash_breadth(breadth: &Breadth, zero: Zero, hash: &mut impl Hasher) {
         Breadth::Auto | Breadth::MinContent | Breadth::MaxContent => {}
     }
 }
-/// A grid value's contents: out of line, as no common value is one.
+/// A grid or `content` value's contents: out of line, as no common
+/// value is one.
 #[inline(never)]
 fn hash_grid(value: &ComputedValue, zero: Zero, hash: &mut impl Hasher) {
     match value {
@@ -769,6 +784,12 @@ fn hash_grid(value: &ComputedValue, zero: Zero, hash: &mut impl Hasher) {
         ComputedValue::GridLine(line) => {
             (line.span, line.integer).hash(hash);
             line.name.hash(hash);
+        }
+        ComputedValue::Content(content) => {
+            content.items().len().hash(hash);
+            for text in content_texts(content) {
+                text.hash(hash);
+            }
         }
         _ => {}
     }
@@ -811,9 +832,10 @@ fn hash_value(value: &ComputedValue, zero: Zero, hash: &mut impl Hasher) {
         ComputedValue::Keyword(s) => s.hash(hash),
         ComputedValue::Color(c) => (c.red, c.green, c.blue, c.alpha).hash(hash),
         ComputedValue::Length(length) => hash_length(length, zero, hash),
-        ComputedValue::GridTracks(_) | ComputedValue::GridAreas(_) | ComputedValue::GridLine(_) => {
-            hash_grid(value, zero, hash)
-        }
+        ComputedValue::GridTracks(_)
+        | ComputedValue::GridAreas(_)
+        | ComputedValue::GridLine(_)
+        | ComputedValue::Content(_) => hash_grid(value, zero, hash),
         ComputedValue::FontFamily(families) => {
             for family in families.iter() {
                 core::mem::discriminant(family).hash(hash);
@@ -1702,7 +1724,7 @@ mod tests {
         let group = 128 + 2 * size_of::<Rare>();
         // 1,040 with 19 longhands: 48 bytes a rare longhand, a value staying
         // 24, and 16 for the doubled mask of marked slots.
-        assert_eq!(group, 1_632);
+        assert_eq!(group, 1_680);
         assert_eq!(size_of::<ComputedValue>(), 24);
         // The second shares the first's group: a style's charge alone.
         let [_, style, two, three, four]: [usize; 5] = charges.try_into().unwrap();
@@ -1718,12 +1740,12 @@ mod tests {
         );
         assert_eq!(style, 9_728);
         // The known group costs nothing; another is hashed (a visit and
-        // one a marked slot, not one each of the 31 values) and looked
+        // one a marked slot, not one each of the 32 values) and looked
         // up, then inserted (two operations) or compared once with its
         // equal (as many as hashing). The initial group marks none; the
         // second's marks `order`.
         assert_eq!(new - found, 1 + 2 + 4);
-        assert_eq!(crate::values::RARE, 31);
+        assert_eq!(crate::values::RARE, 32);
         assert_eq!(shared - found, 2 + 2 + 2);
         assert_eq!(pool.rare.len, 3);
     }
@@ -1977,6 +1999,49 @@ mod tests {
         // A name past 62 bytes has storage of its own, doubled.
         assert!(owned[4] >= 2 * size_of::<GridLine>() + 2 * 72 + 32);
         assert!(owned[5] >= 2 * size_of::<GridAreas>() + 2 * 4 * size_of::<GridArea>() + 4 * 32);
+    }
+    /// A `content` list is fingerprinted, compared and charged by its
+    /// strings: equal lists from separate declarations are one style, a
+    /// different one is not, and a long string is charged its storage.
+    #[test]
+    #[allow(clippy::indexing_slicing)]
+    fn content_values_share_and_are_charged_by_their_strings() {
+        let long = "z".repeat(100);
+        let declarations: Vec<String> = vec![
+            "content:'a' 'b'".into(),
+            "content:'a' 'b'".into(),
+            "content:'a' 'c'".into(),
+            "content:'ab'".into(),
+            format!("content:'{long}'"),
+        ];
+        let source = styles(&declarations);
+        let owned: Vec<usize> = source
+            .iter()
+            .map(|s| s.rare.values.iter().map(owned_charge).sum())
+            .collect();
+        let mut pool = StylePool::new(PoolLimits::default()).unwrap();
+        let ids: Vec<StyleId> = source
+            .into_iter()
+            .map(|style| pool.intern(style).unwrap())
+            .collect();
+        assert_eq!(ids[0], ids[1]);
+        assert_ne!(ids[0], ids[2]);
+        assert_ne!(ids[0], ids[3]);
+        assert_eq!(pool.rare.len, 4);
+        let item = size_of::<ContentItem>();
+        assert!(owned[0] >= 2 * size_of::<Content>() + 2 * 2 * item + 2 * 32);
+        // Past 62 bytes a string has storage of its own, doubled.
+        assert!(owned[4] >= 2 * size_of::<Content>() + 2 * item + 2 * 100 + 32);
+        let content = |style: &ComputedStyle| match style.get(crate::Property::Content) {
+            Some(value) => owned_work(value),
+            None => 0,
+        };
+        let work: Vec<usize> = styles(&declarations).iter().map(content).collect();
+        assert_eq!(work, [4, 4, 4, 3, 101]);
+        // Lists apart by a string alone are apart by their fingerprint.
+        let distinct: Vec<String> = (0..300).map(|i| format!("content:'{i}'")).collect();
+        let (_, comparisons) = interned(&distinct);
+        assert!(comparisons < 300 + 16, "{comparisons}");
     }
     #[test]
     fn huge_distinct_track_lists_are_refused_by_their_charge() {

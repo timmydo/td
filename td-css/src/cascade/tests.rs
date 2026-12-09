@@ -921,9 +921,10 @@ fn realistic_class_rule_fanout_avoids_unrelated_work() {
 fn conditional_variables_do_not_masquerade_as_supported_coverage() {
     let css = ":root { --ink:blue } @media screen { p { color:blue } } \
                p { color:red; color:var(--ink); width:calc(100% - 2px) } \
-               p:hover { color:blue } p::before { color:blue }";
+               p:hover { color:blue } p::before { color:blue } p::marker { color:blue }";
     let set = StyleSet::new(&[(Origin::Author, css)]).unwrap();
-    assert_eq!(set.rules.len(), 4);
+    // `::marker` is unsupported; `::before` compiles but colours no `p`.
+    assert_eq!(set.rules.len(), 5);
     assert_eq!(
         compute(css, "").get(Property::Color),
         Some(&V::Color(Color::BLACK))

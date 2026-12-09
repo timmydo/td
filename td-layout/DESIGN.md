@@ -2905,7 +2905,7 @@ audit:
 | dependency graph, cycle detection, resolved values (`variables::compute`, `cycles`) | quadratic in names, by visiting order | indexed by position |
 | the element's custom winners (`compute_inner`) | quadratic in names, descending | collected, sorted, last per name |
 | the element's custom map, merged with the parent's | linear, appends | one ordered merge, copies charged |
-| winning declarations, computed values, `font` prefix | by property | bounded by the 83-longhand roster |
+| winning declarations, computed values, `font` prefix | by property | bounded by the 84-longhand roster |
 | candidate rules (`RuleIndex::candidates`) | none: sorted and deduplicated once | charged per candidate, more past 2,048 |
 | style pool buckets, custom buckets, map and token identities | a shift of the index's length per new key | charged that length against `MAX_POOL_WORK` |
 

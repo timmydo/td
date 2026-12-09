@@ -195,7 +195,8 @@ fn invalid_selectors_do_not_get_repaired_into_other_selectors() {
         "[a=]",
         "[a=1]",
         "[a=b q]",
-        "::before",
+        "::marker",
+        "p::first-line",
         ":lang(en)",
         ":has(p)",
         ":active",
@@ -209,6 +210,70 @@ fn invalid_selectors_do_not_get_repaired_into_other_selectors() {
     ] {
         assert!(SelectorList::parse(input).is_err(), "{input}");
     }
+}
+
+/// `::before` and `::after`, or `:before` and `:after`, end a selector
+/// and select a pseudo-element of the element its parts match, never the
+/// element; they count as a type, and nothing may follow them or hold
+/// them (Selectors 4 §3.6, §17).
+#[test]
+fn before_and_after_select_pseudo_elements_and_end_their_selector() {
+    let nodes = tree();
+    let at = |index| Handle {
+        nodes: &nodes,
+        index,
+    };
+    let pseudo = |input: &str, index, which| {
+        SelectorList::parse(input)
+            .unwrap()
+            .matching_pseudo_specificity(&at(index), which)
+            .unwrap()
+    };
+    let types = |ids, classes, types| {
+        Some(Specificity {
+            ids,
+            classes,
+            types,
+        })
+    };
+    use PseudoElement::{After, Before};
+    // Node 3 is a `p.hot`; node 6 an `a#target`.
+    assert_eq!(pseudo("p.hot::before", 3, Before), types(0, 1, 2));
+    assert_eq!(pseudo("p.hot::before", 3, After), None);
+    assert_eq!(pseudo("p:AFTER", 3, After), types(0, 0, 2));
+    assert_eq!(pseudo("p:before", 3, Before), types(0, 0, 2));
+    assert_eq!(pseudo("::after", 6, After), types(0, 0, 1));
+    assert_eq!(pseudo("#target::after", 6, After), types(1, 0, 1));
+    assert_eq!(pseudo("div p::before", 3, Before), types(0, 0, 3));
+    // A list's members each choose their target.
+    assert_eq!(pseudo("p, a::after", 3, After), None);
+    assert_eq!(pseudo("p, a::after", 6, After), types(0, 0, 2));
+    // The element itself matches only members without one.
+    let own = |input: &str, index| {
+        SelectorList::parse(input)
+            .unwrap()
+            .matching_specificity(&at(index))
+            .unwrap()
+    };
+    assert_eq!(own("p::before", 3), None);
+    assert_eq!(own("p::before, .hot", 3), types(0, 1, 0));
+    for input in [
+        "p::before::after",
+        "p::before:hover",
+        "p::before.hot",
+        "p::before span",
+        "p::before > span",
+        "p:before p",
+        "::before()",
+        ":not(::before)",
+        ":not(p:after)",
+        "p :: before",
+    ] {
+        assert!(SelectorList::parse(input).is_err(), "{input}");
+    }
+    // A forgiving list drops a member holding one, as any invalid member.
+    assert_eq!(own(":is(p::before, .hot)", 3), types(0, 1, 0));
+    assert_eq!(pseudo(":is(p::before)::before", 3, Before), None);
 }
 
 #[test]

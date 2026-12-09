@@ -284,6 +284,7 @@ pub(super) fn extra(p: Property) -> bool {
             | GridColumnEnd
             | JustifyItems
             | JustifySelf
+            | Content
     )
 }
 pub(super) fn parse(
@@ -330,6 +331,7 @@ pub(super) fn parse(
         GridTemplateColumns | GridTemplateRows | GridTemplateAreas | GridAutoColumns
         | GridAutoRows | GridAutoFlow | GridRowStart | GridRowEnd | GridColumnStart
         | GridColumnEnd => super::grid::parse(p, v, memory)?,
+        Content => super::content::parse(v, memory)?,
         RowGap | ColumnGap => keyword(v, &["normal"]).or(parse_length(p, v)?),
         LineHeight => {
             if let Some(v) = keyword(v, &["normal"]) {

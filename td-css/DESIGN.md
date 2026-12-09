@@ -58,7 +58,10 @@ that fetches, as td-web does, reads a sheet's imports itself and gives
 the sheets they name to the set (`StyleSet::from_sheets`, below). Custom properties and `var()` follow the bounded
 [CSS Variables Level 1 subset](https://www.w3.org/TR/2022/CR-css-variables-1-20220616/)
 in §3. Length arithmetic uses the bounded calc() subset in §4; animations,
-transitions, counters and generated content are outside this contract. Unsupported selectors invalidate their rule, unsupported
+transitions and counters are outside this contract. Generated content
+is the `::before` and `::after` pseudo-elements ("Pseudo-elements", below)
+and the strings of their `content` ("Generated content", below); td-css
+computes their styles and the caller generates their boxes. Unsupported selectors invalidate their rule, unsupported
 properties or values only their declaration.
 
 ## 2. Selectors and the element boundary
@@ -68,8 +71,10 @@ and attribute names compare ASCII-insensitively; IDs, classes and
 attribute values are case-sensitive unless an explicit `i` flag requests
 ASCII-insensitive matching (`s` explicitly requests sensitive matching).
 Host-language enumerated attribute-value folding is not implemented.
-There are no namespace selectors, pseudo-elements, language selectors
-or shadow trees. :hover, :focus and :checked use caller-reported state.
+There are no namespace selectors, language selectors or shadow trees,
+and of the pseudo-elements only `::before` and `::after` (below,
+"Pseudo-elements"). :hover, :focus and :checked use caller-reported
+state.
 
 Supported forms are the universal and type selectors, ID and class,
 attribute presence and `=`, `~=`, `|=`, `^=`, `$=`, `*=`, descendant,
@@ -125,6 +130,27 @@ Callbacks must return promptly; td-css cannot bound time spent inside a
 caller callback beyond what `attribute_count` and `link_attribute_count`
 report. Traversal is budgeted even if a faulty tree cycles.
 
+### Pseudo-elements
+
+A complex selector may end in `::before` or `::after`, or their CSS 2.2
+one-colon forms `:before` and `:after`, ASCII case-insensitive
+([Selectors 4 §3.6](https://www.w3.org/TR/2026/WD-selectors-4-20260122/#pseudo-elements)).
+It selects that `PseudoElement` of the element its compounds match, never
+the element itself: `matching_specificity` tests only members without
+one, and `matching_pseudo_specificity(element, pseudo)` only those
+ending in that one, each list member choosing its own, so `p, a::after`
+selects a `p` and an `a`'s `::after`. The pseudo-element counts as a
+type in specificity, and one alone stands for `*` (`::before` is
+`*::before`, 0,0,1). It ends its selector: anything after it, a
+pseudo-class (`::before:hover`), another pseudo-element or a
+combinator, and one inside `:is()`, `:where()` or `:not()`, makes the
+member invalid, so a strict list is dropped and a forgiving one loses
+that member. Selectors 4 lets user-action pseudo-classes follow a
+pseudo-element (`::before:hover`); td does not, as it reports no
+pseudo-element's hover, so such a member is invalid. Every other
+pseudo-element (`::marker`, `::first-line`, `::selection`,
+`::placeholder` and the rest) is unsupported and invalidates its rule.
+
 ## 3. Cascade
 
 Sheets have an explicit `Origin`: user-agent, user or author. The order
@@ -147,6 +173,26 @@ Candidate rule numbers are deduplicated and visited in original order.
 Index construction appends shared key/rule pairs, then sorts each key class
 once. Binary lookup finds its contiguous matching range. Construction is
 O(entries log entries), without quadratic sorted-map insertion.
+Each target has buckets of its own: an element's, its `::before`'s and
+its `::after`'s, each keyed by the members selecting that target alone,
+and MAX_INDEX_ENTRIES counts them together. So `.icon::before` is no
+candidate for an `.icon` element's own cascade, and a rule `p,
+a::after` is a candidate for both. A rule none of whose members selects
+a target is in none of its buckets.
+
+`compute_pseudo` computes the style of an element's `::before` or
+`::after` as `compute` computes an element's, with the element's own
+computed style as the parent it inherits from and blockifies under
+("Computed property set"), the rules of that pseudo-element's buckets as its candidates, the
+same caps and `ComputeStats`, and no inline style. When no rule
+declaring `content` selects it, it returns None once its candidates
+are matched: `content` does not inherit, so it would be the initial
+`normal`, which generates nothing ("Generated content"), and no
+style is computed. A reset such as `*, *::before, *::after {
+box-sizing: border-box }` so costs each element its match of the
+universal rule, not two more cascades. `has_pseudo_rules`
+tells whether any rule selects a pseudo-element at all, so a caller of
+a set with none asks no element.
 
 Ordinary invalid property values are discarded before the cascade. A
 syntactically valid var() value instead defers property grammar until
@@ -527,6 +573,7 @@ no layout reads yet (below, "Grid").
 | grid-row-start, grid-row-end, grid-column-start, grid-column-end | auto, a custom-ident, a nonzero integer and an optional custom-ident, or span with a positive integer, a custom-ident or both | auto; no |
 | justify-items | normal, stretch, baseline, first baseline, last baseline, legacy, legacy with left, right or center, and center, start, end, self-start, self-end, flex-start, flex-end, left, right, each after an optional safe or unsafe | legacy, computing to normal; no |
 | justify-self | auto and justify-items' values but the legacy ones | auto; no |
+| content | normal, none, or strings with optional `/` alternative text (below, "Generated content") | normal; no |
 
 Line-height numbers stay numbers through inheritance; lengths and
 percentages compute against the declaring element's font size and then
@@ -795,6 +842,28 @@ reparsed row of 1,000 descending names paid on every element (17.5 s
 to refusal, against 6.3 s ascending). Every rectangle is checked before
 any name is allocated, so an invalid value allocates none.
 
+### Generated content
+
+`content` follows [CSS Generated Content 3
+§1](https://www.w3.org/TR/css-content-3/#content-property)
+as far as strings go: `normal`, `none`, or one or more strings, each
+as its token decoded it (escapes included), then optionally a `/` and
+one or more strings of alternative text, which is checked and dropped,
+as nothing reads it. It computes to the keyword, or to
+`ComputedValue::Content`, a shared `Content` of `ContentItem::Text`
+items in order. It is not inherited and its initial value is `normal`;
+it is the rare group's last longhand ("Computed-style sharing"), so a
+style that sets it pays for a group of its own, and the pool
+fingerprints, compares and charges a list by its strings, each as a
+grid name is. Everything else the specification lists (`attr()`,
+`counter()` and `counters()`, the quotes, `url()` and other images,
+`contents`) makes the declaration invalid, so an earlier `content`
+stands; a list past MAX_CONTENT_ITEMS (64) items or MAX_CONTENT_BYTES
+(16 KiB) of strings is invalid too, not a refusal. td-css computes
+`content` on any element, the pseudo-elements' alone among them showing
+it: on an ordinary element td-layout ignores it, where a browser would
+replace the element's content by an image.
+
 ## 5. Bounds and failure
 
 Syntax and work limits are compiled constants. Caller-supplied memory
@@ -889,6 +958,8 @@ MAX_STYLE_BYTES.
 | MAX_GRID_TRACKS | 1,000 explicit tracks per track list, integer `repeat()`s expanded and an automatic repeat's tracks counted once; 1,000 line names per list as written; 1,000 rows and 1,000 columns per `grid-template-areas`; past it the declaration is invalid, not a refusal |
 | MAX_GRID_AREAS | 1,000 named areas per `grid-template-areas`; past it the declaration is invalid |
 | MAX_GRID_LINE | 10,000, the magnitude grid line integers and spans clamp to as parsed |
+| MAX_CONTENT_ITEMS | 64 items per `content` value; past it the declaration is invalid |
+| MAX_CONTENT_BYTES | 16 KiB of strings per `content` value, its items together; past it the declaration is invalid |
 | MAX_ABSOLUTE_VALUE | 1,000,000 for computed px, percentages and supplied root font size |
 
 Recovered syntax errors use a saturating counter. Tokenization and syntax
@@ -949,7 +1020,9 @@ custom-property counts and pool work bounds limit their construction.
 `parse_components` accept text and return owned, inspectable results.
 Syntax objects expose immutable views; parsing never accepts an arbitrary
 caller-constructed recursive AST. `selectors::SelectorList::parse` and
-`matching_specificity` return a parsed list and `Result<Option<Specificity>>`.
+`matching_specificity` return a parsed list and `Result<Option<Specificity>>`,
+and `matching_pseudo_specificity` that for a `selectors::PseudoElement`
+("Pseudo-elements").
 `StyleSet::new` compiles ordered `(Origin, &str)` sheets, and
 `from_sheets` ordered `Sheet`s (`Sheet::new(origin, text)`, then
 `with_media(lists)`; the type is non-exhaustive so later fields do not
@@ -967,7 +1040,10 @@ refusal. Candidate
 count is zero if gathering fails before completion; consumed steps
 exclude the charge that refused. td-layout sums them into its page-wide
 cascade ceiling (td-layout/DESIGN.md §6). `compute`
-uses the same implementation. The unindexed implementation is test-only.
+uses the same implementation, and `compute_pseudo` and
+`compute_pseudo_with_stats_and_budget` the same for a pseudo-element,
+answering None when no rule declaring `content` selects it ("Cascade"), beside
+`has_pseudo_rules`. The unindexed implementation is test-only.
 No filesystem, network, clock, global mutable state or thread is needed.
 td-web's styled pages (td-web/DESIGN.md §10) compile through
 `from_sheets`, and would use an answer to whether a changed environment
@@ -980,15 +1056,15 @@ td-css does not give yet. `conditions::source_size` and
 `ComputeStats` and `HTML_UA_CSS`; these and
 `values::{ComputedStyle, ComputedValue, Property}` are re-exported at the
 crate root. `Property::ALL`, `name`, `inherited` and `initial` describe
-the fixed 83-longhand roster, in declaration order: the 52 a style holds
-itself, then the 31 of its shared rare group ("Computed-style
+the fixed 84-longhand roster, in declaration order: the 52 a style holds
+itself, then the 32 of its shared rare group ("Computed-style
 sharing"), which no caller sees but in that order. `initial` supplies context-free seeds; border
 colors, border widths, overflow and display also undergo the contextual
 computation above. `ComputedStyle::new(&Budget)` fallibly builds initial values with invisible
 borders. `try_clone` replaces owned Clone, and `Property::initial(&Budget)`
 is fallible for owning values. `ComputedStyle::get` yields immutable typed
 values (keywords, RGBA colors, px/percentage/auto and unresolved calc() lengths, family lists,
-weights, scalar numbers, decoration flags, border spacing's px pair, and the grid track lists (`TrackList`), areas (`GridAreas`) and lines (`GridLine`) §4 describes, read through accessors); `font_size` and `color` are convenient
+weights, scalar numbers, decoration flags, border spacing's px pair, the grid track lists (`TrackList`), areas (`GridAreas`) and lines (`GridLine`) and the `content` lists (`Content`) §4 describes, read through accessors); `font_size` and `color` are convenient
 typed accessors. `custom_property(name)` exposes an immutable computed
 token slice, or None for missing/guaranteed-invalid values. A computed style owns its values and cannot be populated
 with caller-constructed non-finite values. The crate documentation has
@@ -1315,13 +1391,15 @@ collided bucket is bounded by MAX_STYLE_COMPARISONS and MAX_POOL_WORK,
 and equality, not the key, decides sharing.
 
 A style holds its 52 common longhands itself and shares a group of
-the 31 rarely set ones, the roster's last (`Property::FIRST_RARE` on):
+the 32 rarely set ones, the roster's last (`Property::FIRST_RARE` on):
 `clear`, `opacity`, `top`, `right`, `bottom`, `left`, `table-layout`,
-the twelve flex and alignment longhands and the twelve grid ones (§4,
-"Grid"). None inherits, and most elements set none: §8's corpus lists
+the twelve flex and alignment longhands, the twelve grid ones (§4,
+"Grid") and `content` ("Generated content"). None inherits, and
+most elements set none: §8's corpus lists
 `opacity` (328 declarations over eight sites) among its frequent
 properties but neither `clear` nor the offsets, which only positioned
-boxes read, and only tables, flex and grid boxes set the rest. No
+boxes read, only tables, flex and grid boxes set the next, and
+`content` matters on a pseudo-element alone. No
 common longhand's computation reads one, nor does `finish`; the one
 rare value read from a parent is `justify-items`' legacy position (§4,
 "Grid"), and only from a parent whose group is not the initial one.
@@ -1332,7 +1410,8 @@ declaration is substituted and computed as any is, after the common
 longhands and so with the element's own font size; `inherit` reads
 the parent's group and `initial` and `unset` the initial values. The
 first value that differs from the initial group's copies the group
-(31 values, a grid value's storage shared by its handle, not copied)
+(32 values, a grid or `content` value's storage shared by its handle,
+not copied)
 and writes the copy; one that computes to the initial value copies
 nothing. A group marks, in a 64-bit `set`, the slots whose value is not
 its initial one to the bit, kept by every write, so the pool's
@@ -1356,15 +1435,18 @@ digest a group carried would let a page search for collisions offline.
 Any other group is fingerprinted over its mark and its marked slots,
 each slot's number and value, a grid value by its contents (a track
 list's items and names, an areas value's names and ranges, a line's
-name), with the pool's key, looked up, and compared with its bucket's
-(a visit, and a visit a marked value and a track list's item or a name
-byte, as its work, and a comparison each against
+name) and a `content` list by its strings, with the pool's key, looked
+up, and compared with its bucket's
+(a visit, and a visit a marked value and a track list's item, a
+`content` item or a name or string byte, as its work, and a comparison
+each against
 MAX_STYLE_COMPARISONS), then either replaced by its canonical equal or
 retained, charged once: 128 bytes for its index entry and its doubled
-storage, 1,632 bytes in all (1,040 with 19 longhands and no mark), and
-its grid values' own storage, doubled as a style's font families are:
-a track list's or an areas value's owner and its arrays at their
-capacity, and each name twice its heap capacity and 32 bytes. A group
+storage, 1,680 bytes in all (1,040 with 19 longhands and no mark), and
+its grid and `content` values' own storage, doubled as a style's font
+families are: a track list's, an areas value's or a `content` list's
+owner and its arrays at their capacity, and each name or string twice
+its heap capacity and 32 bytes. A group
 holding a value is charged it however many groups share its handle, so
 two distinct groups with one track list are charged it twice. Nothing is
 looked up by a group's address, which a freed group's successor
@@ -1380,7 +1462,7 @@ signed zeros alike gave a group's 2,048 variants one bucket a page
 could fill without the key (1,500 elements over them, or 10,000 over
 256, were refused MAX_STYLE_COMPARISONS; both are now admitted, three
 styles, with each variant retained). Each variant is charged its
-1,632 bytes though its style merges, so a page of tens of thousands
+1,680 bytes though its style merges, so a page of tens of thousands
 of distinct signed-zero combinations (64,000 elements over 64 `order`
 classes and 1,024 variants, about 1.7 MB) is refused MAX_POOL_BYTES
 where a style holding every longhand admitted it in 6.5 MB. The one
@@ -1476,18 +1558,15 @@ every process and with fixed keys):
 | an 8,000-property map and 2,000 children adding one each | `MAX_POOL_BYTES` at 100 | |
 
 A style is charged 9,728 bytes with its 52 common longhands and its
-group's handle (13,056 when it held all 71, 10,944 with 59), and each
-distinct rare group 1,632 bytes once and its grid values' storage, so
-MAX_POOL_BYTES admits some 6,900 distinct styles (6,896 of `<p
-style="width:Npx">`, each distinct; 5,137 when a style held every
-longhand, some 6,100 before the flex longhands), 5,905 that each bring
-a group of their own as well (`<p style="order:N">`; 6,230 with 19
-rare longhands, 5,137 before the group), and some 5,500 elements each
-with its own custom map (5,495 of `<p style="--x:N">`, as with 19;
-4,317 before the group). Each figure is a page of such paragraphs
-through td-layout's StyledDocument at default limits, HTML_UA_CSS its
-sheet; a bare pool of the paragraphs' styles alone admits one or two
-more.
+group's handle, and each distinct rare group 1,680 bytes once and its
+grid and `content` values' storage, so MAX_POOL_BYTES admits some
+6,900 distinct styles (6,896 of `<p style="width:Npx">`, each
+distinct), 5,880 that each bring a group of their own as well (`<p
+style="order:N">`), and some 5,500 elements each with its own custom
+map (5,495 of `<p style="--x:N">`). Each figure is a page of such
+paragraphs through td-layout's StyledDocument at default limits,
+HTML_UA_CSS its sheet; a bare pool of the paragraphs' styles alone
+admits one or two more.
 Real pages hold a few hundred (*Germany* 466, The Guardian
 734). Each common longhand added lowers both by 176 bytes a style; a
 rare one adds 48 bytes to each distinct group alone, the grid ones 576

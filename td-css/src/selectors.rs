@@ -57,6 +57,14 @@ pub trait Element: Copy {
     }
 }
 
+/// The pseudo-elements a selector may end in (Selectors 4 §3.6, CSS 2.2
+/// §12.1): `::before` and `::after`, or their legacy one-colon forms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PseudoElement {
+    Before,
+    After,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Specificity {
     pub ids: u32,
@@ -83,6 +91,8 @@ pub struct SelectorList {
 struct Complex {
     parts: BudgetVec<Part>,
     specificity: Specificity,
+    /// The pseudo-element it selects, of the element its parts match.
+    pseudo: Option<PseudoElement>,
 }
 
 #[derive(Debug)]
@@ -292,11 +302,21 @@ impl SelectorList {
         }
         Ok(false)
     }
-    pub(crate) fn index_keys(&self) -> Result<BudgetVec<IndexKey<'_>>, Error> {
+    /// The keys of the members selecting `target`, an element itself or
+    /// one of its pseudo-elements; none when no member selects it.
+    pub(crate) fn index_keys(
+        &self,
+        target: Option<PseudoElement>,
+    ) -> Result<BudgetVec<IndexKey<'_>>, Error> {
         let mut keys = BudgetVec::new(self.selectors.budget())?;
-        if self.append_index_keys(&mut keys)? {
-            keys.clear();
-            keys.try_push(IndexKey::Universal)?;
+        for selector in self.selectors.iter().filter(|s| s.pseudo == target) {
+            if let Some(part) = selector.parts.last() {
+                if compound_keys(part, &mut keys)? {
+                    keys.clear();
+                    keys.try_push(IndexKey::Universal)?;
+                    return Ok(keys);
+                }
+            }
         }
         keys.sort_unstable();
         keys.dedup();
@@ -326,20 +346,34 @@ impl SelectorList {
         self.selectors.iter().map(|s| s.specificity)
     }
 
+    /// The greatest specificity of the members matching `element` itself;
+    /// a member ending in a pseudo-element selects no element.
     pub fn matching_specificity<E: Element>(
         &self,
         element: &E,
     ) -> Result<Option<Specificity>, Error> {
-        self.matches_with(element, &mut MatchBudget::new())
+        self.matches_with(element, None, &mut MatchBudget::new())
     }
 
+    /// The greatest specificity of the members selecting `element`'s
+    /// `pseudo`-element.
+    pub fn matching_pseudo_specificity<E: Element>(
+        &self,
+        element: &E,
+        pseudo: PseudoElement,
+    ) -> Result<Option<Specificity>, Error> {
+        self.matches_with(element, Some(pseudo), &mut MatchBudget::new())
+    }
+
+    /// Members selecting another target are passed over untested.
     pub(crate) fn matches_with<E: Element>(
         &self,
         element: &E,
+        target: Option<PseudoElement>,
         budget: &mut MatchBudget,
     ) -> Result<Option<Specificity>, Error> {
         let mut best = None;
-        for selector in &self.selectors {
+        for selector in self.selectors.iter().filter(|s| s.pseudo == target) {
             if matches_complex(&selector.parts, element, budget)? {
                 best = Some(best.map_or(selector.specificity, |old: Specificity| {
                     old.max(selector.specificity)
@@ -417,6 +451,7 @@ fn parse_complex(
     let mut parts = BudgetVec::new(&budget.memory)?;
     let mut specificity = Specificity::default();
     let mut relation = None;
+    let mut pseudo = None;
     loop {
         if parts.len() == MAX_COMPOUNDS {
             return Err(Error::Limit("MAX_COMPOUNDS"));
@@ -459,11 +494,29 @@ fn parse_complex(
                 Some(value) if value.delim(':') => {
                     budget.part()?;
                     let _ = cursor.take();
-                    pseudo(&mut cursor, depth, budget)?
+                    if let Some(element) = pseudo_element(&mut cursor)? {
+                        // Never inside a logical function's list.
+                        if depth > 0 {
+                            return Err(Error::InvalidSelector);
+                        }
+                        pseudo = Some(element);
+                        break;
+                    }
+                    pseudo_class(&mut cursor, depth, budget)?
                 }
                 _ => break,
             };
             simples.try_push(simple)?;
+        }
+        if pseudo.is_some() {
+            // `::before` alone is `*::before`; it counts as a type.
+            if simples.is_empty() {
+                simples.try_push(Simple::Universal)?;
+            }
+            specificity = specificity.add(Specificity {
+                types: 1,
+                ..Specificity::default()
+            });
         }
         if simples.is_empty() {
             return Err(Error::InvalidSelector);
@@ -475,6 +528,11 @@ fn parse_complex(
         let spaced = cursor.space();
         if cursor.end() {
             break;
+        }
+        // A pseudo-element ends its selector: td takes no pseudo-class after
+        // one, where Selectors 4 allows user-action ones (`::before:hover`).
+        if pseudo.is_some() {
+            return Err(Error::InvalidSelector);
         }
         relation = match cursor.peek() {
             Some(value) if value.delim('>') => Some(Combinator::Child),
@@ -489,7 +547,32 @@ fn parse_complex(
         }
         cursor.space();
     }
-    Ok(Complex { parts, specificity })
+    Ok(Complex {
+        parts,
+        specificity,
+        pseudo,
+    })
+}
+
+/// After a `:`, the pseudo-element named there, consumed: `::before` and
+/// `::after`, or `:before` and `:after`, ASCII case-insensitively. Any
+/// other `::` name is unsupported; any other one-colon name is left for
+/// the pseudo-classes.
+fn pseudo_element(cursor: &mut Cursor<'_>) -> Result<Option<PseudoElement>, Error> {
+    let double = cursor.peek().is_some_and(|v| v.delim(':'));
+    let at = if double { 1 } else { 0 };
+    let name = cursor.values.get(cursor.pos + at).and_then(|v| match v {
+        Component::Token(Token::Ident(name)) => Some(name.as_str()),
+        _ => None,
+    });
+    let element = match name.and_then(|n| syntax::keyword(n, &["before", "after"])) {
+        Some("before") => PseudoElement::Before,
+        Some("after") => PseudoElement::After,
+        _ if double => return Err(Error::InvalidSelector),
+        _ => return Ok(None),
+    };
+    cursor.pos += at + 1;
+    Ok(Some(element))
 }
 
 fn parse_attribute(values: &[Component], memory: &Budget) -> Result<Attribute, Error> {
@@ -557,7 +640,7 @@ fn parse_attribute(values: &[Component], memory: &Budget) -> Result<Attribute, E
     })
 }
 
-fn pseudo(
+fn pseudo_class(
     cursor: &mut Cursor<'_>,
     depth: usize,
     budget: &mut CompileBudget,
@@ -982,7 +1065,7 @@ fn matches_simple<E: Element>(
         Simple::Visited => false,
         Simple::State(state) => element.state(*state),
         Simple::Logical { kind, list } => {
-            let matches = list.matches_with(element, budget)?.is_some();
+            let matches = list.matches_with(element, None, budget)?.is_some();
             if matches!(kind, Logical::Not) {
                 !matches
             } else {

@@ -4,9 +4,11 @@ use crate::syntax::{Component, Declaration, Token};
 use crate::{calc, variables, Error};
 use td_alloc::{Budget, BudgetMap, BudgetShared, BudgetString, BudgetVec};
 mod color;
+mod content;
 mod grid;
 mod layout;
 use color::parse_color;
+pub use content::{Content, ContentItem, MAX_CONTENT_BYTES, MAX_CONTENT_ITEMS};
 pub use grid::{
     Breadth, GridArea, GridAreas, GridLine, Repeat, TrackItem, TrackList, TrackSize,
     MAX_GRID_AREAS, MAX_GRID_LINE, MAX_GRID_TRACKS,
@@ -101,6 +103,7 @@ pub enum Property {
     GridColumnEnd,
     JustifyItems,
     JustifySelf,
+    Content,
 }
 
 impl Property {
@@ -188,6 +191,7 @@ impl Property {
         Self::GridColumnEnd,
         Self::JustifyItems,
         Self::JustifySelf,
+        Self::Content,
     ];
 
     pub fn name(self) -> &'static str {
@@ -275,6 +279,7 @@ impl Property {
             Self::GridColumnEnd => "grid-column-end",
             Self::JustifyItems => "justify-items",
             Self::JustifySelf => "justify-self",
+            Self::Content => "content",
         }
     }
 
@@ -439,7 +444,8 @@ impl Property {
             | Self::AlignItems
             | Self::AlignContent
             | Self::RowGap
-            | Self::ColumnGap => ComputedValue::Keyword("normal"),
+            | Self::ColumnGap
+            | Self::Content => ComputedValue::Keyword("normal"),
             Self::FlexGrow | Self::Order => ComputedValue::Number(0.0),
             Self::Opacity | Self::FlexShrink => ComputedValue::Number(1.0),
             Self::Top | Self::Right | Self::Bottom | Self::Left => {
@@ -564,6 +570,9 @@ pub enum ComputedValue {
     GridAreas(BudgetShared<GridAreas>),
     /// A grid-placement longhand other than `auto`.
     GridLine(BudgetShared<GridLine>),
+    /// `content` other than `normal` and `none` (DESIGN.md, "Generated
+    /// content").
+    Content(BudgetShared<Content>),
     Weight(u16),
     Decoration(Decoration),
     /// `border-spacing`: horizontal then vertical, nonnegative px.
@@ -760,9 +769,11 @@ impl ComputedValue {
             Self::Keyword(v) => Self::Keyword(v),
             Self::Color(v) => Self::Color(*v),
             Self::Length(v) => Self::Length(*v),
-            Self::FontFamily(_) | Self::GridTracks(_) | Self::GridAreas(_) | Self::GridLine(_) => {
-                return None
-            }
+            Self::FontFamily(_)
+            | Self::GridTracks(_)
+            | Self::GridAreas(_)
+            | Self::GridLine(_)
+            | Self::Content(_) => return None,
             Self::Weight(v) => Self::Weight(*v),
             Self::Decoration(v) => Self::Decoration(*v),
             Self::Spacing {
@@ -789,6 +800,7 @@ impl ComputedValue {
             Self::GridTracks(v) => Self::GridTracks(v.try_clone()?),
             Self::GridAreas(v) => Self::GridAreas(v.try_clone()?),
             Self::GridLine(v) => Self::GridLine(v.try_clone()?),
+            Self::Content(v) => Self::Content(v.try_clone()?),
             plain => plain.plain().ok_or(Error::InvalidContext)?,
         })
     }
