@@ -17,6 +17,8 @@ pub const FILE_MAX: u64 = 64 << 10;
 pub const CONNECTIONS_MAX: u32 = 508;
 /// The admin's slots, beside the roles' (DESIGN.md §16).
 pub const ADMIN_SLOTS: u32 = 2;
+// Only an admin slot holds a checkpoint, one at a time (DESIGN.md §17).
+const _: () = assert!(ADMIN_SLOTS as usize <= td_db::db::MAX_HOLDS);
 /// The name of the admin's socket directory, which no role may take.
 pub const ADMIN: &str = "admin";
 /// Executors serving queries when the configuration names none: the

@@ -29,9 +29,9 @@
 //! not a forger.
 
 use crate::error::Error;
-use crate::freeset::{BITS_PER_PAGE, INDEX_SLOTS};
+use crate::freeset::{Layout, Reader, READER_BUFS};
 use crate::io::Storage;
-use crate::layout::{read_block, Block, Header, Kind, Pointer, BLOCK, BLOCK64, LOG_FIRST};
+use crate::layout::{Block, BLOCK, BLOCK64, LOG_FIRST};
 use crate::superblock::{self, Superblock, FLAG_ARCHIVE, FLAG_BARRIER};
 use std::fmt;
 use std::io::Read;
@@ -157,8 +157,9 @@ struct Open {
 }
 
 /// The stream of one checkpoint, produced a piece at a time into the
-/// caller's buffers: it reads the checkpoint's bitmap a page at a time
-/// and each block straight into the buffer, so it holds two blocks.
+/// caller's buffers: it reads the checkpoint's bitmap a page at a time,
+/// holding three blocks (the free set's root, an index page and a
+/// bitmap page), and each block straight into the caller's buffer.
 /// The checkpoint's blocks must keep their bytes while it runs: the
 /// caller holds the checkpoint ([`Engine::hold`]) and, after each
 /// [`Producer::fill`], checks the hold is still valid before it sends
@@ -168,9 +169,10 @@ struct Open {
 pub struct Producer<'s> {
     storage: &'s dyn Storage,
     sb: Superblock,
-    /// The bitmap index, and the bitmap page `page_no` names.
+    /// The free set's root, an index page and a bitmap page, which
+    /// `reader` reads.
     bufs: BudgetVec<Block>,
-    page_no: Option<u64>,
+    reader: Reader,
     /// The next block to look at for a run.
     next: u64,
     phase: Phase,
@@ -185,25 +187,28 @@ pub struct Producer<'s> {
 impl<'s> Producer<'s> {
     /// A stream of the checkpoint `sb` names in `storage`.
     pub fn new(storage: &'s dyn Storage, sb: &Superblock, budget: &Budget) -> Result<Self, Error> {
+        Self::in_layout(storage, sb, Layout::REAL, budget)
+    }
+
+    /// The same, of a store in free-set layout `layout`.
+    pub(crate) fn in_layout(
+        storage: &'s dyn Storage,
+        sb: &Superblock,
+        layout: Layout,
+        budget: &Budget,
+    ) -> Result<Self, Error> {
         let grid_first = LOG_FIRST
             .checked_add(sb.log_blocks)
             .filter(|&g| g < sb.block_count)
             .ok_or(Error::Invalid("a superblock's geometry"))?;
-        let mut bufs = BudgetVec::filled(budget, 2, [0u8; BLOCK]).map_err(|_| Error::Alloc)?;
-        let index = bufs.get_mut(0).ok_or(Error::Alloc)?;
-        let h = read_block(storage, sb.free_set_root, Kind::BitmapIndex, index)?;
-        let pages = sb.block_count.div_ceil(BITS_PER_PAGE);
-        if u64::from(h.count) != pages || pages > INDEX_SLOTS as u64 {
-            return Err(Error::corrupt(
-                "bitmap index count",
-                sb.free_set_root.address,
-            ));
-        }
+        let mut bufs =
+            BudgetVec::filled(budget, READER_BUFS, [0u8; BLOCK]).map_err(|_| Error::Alloc)?;
+        let reader = Reader::open(storage, layout, sb.free_set_root, sb.block_count, &mut bufs)?;
         Ok(Self {
             storage,
             sb: *sb,
             bufs,
-            page_no: None,
+            reader,
             next: grid_first,
             phase: Phase::Header,
             open: None,
@@ -228,27 +233,7 @@ impl<'s> Producer<'s> {
     /// Whether block `b` is marked in the checkpoint's bitmap, reading
     /// its page when it is not the one held.
     fn marked(&mut self, b: u64) -> Result<bool, Error> {
-        let p = b / BITS_PER_PAGE;
-        if self.page_no != Some(p) {
-            let ptr = {
-                let index = self.bufs.first().ok_or(Error::Alloc)?;
-                let at = usize::try_from(p).map_err(|_| Error::Alloc)?;
-                Pointer::decode(index, Header::LEN + Pointer::LEN * at).ok_or(Error::corrupt(
-                    "bitmap index",
-                    self.sb.free_set_root.address,
-                ))?
-            };
-            let page = self.bufs.get_mut(1).ok_or(Error::Alloc)?;
-            read_block(self.storage, ptr, Kind::Bitmap, page)?;
-            self.page_no = Some(p);
-        }
-        let page = self.bufs.get(1).ok_or(Error::Alloc)?;
-        let bit = b % BITS_PER_PAGE;
-        let byte = page
-            .get(Header::LEN + usize::try_from(bit / 8).map_err(|_| Error::Alloc)?)
-            .copied()
-            .unwrap_or(0);
-        Ok(byte & (1 << (bit % 8)) != 0)
+        self.reader.marked(self.storage, &mut self.bufs, b)
     }
 
     /// The next run from `self.next`: its start and length.

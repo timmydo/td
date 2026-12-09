@@ -66,6 +66,14 @@ impl Bits {
         }
     }
 
+    /// Set word `i`, bits `64 i` to `64 i + 63`, to `w`; the caller
+    /// sets none past the length.
+    pub(crate) fn set_word(&mut self, i: usize, w: u64) {
+        if let Some(word) = self.words.get_mut(i) {
+            *word = w;
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
         self.words.fill(0);
     }

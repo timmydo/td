@@ -809,7 +809,12 @@ fn a_failed_directory_sync_after_a_segments_rename_is_retried() {
                 args: &args,
             }];
             let o = c.txn(&h, &calls);
-            assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
+            let committed = match o {
+                Outcome::Committed { commit_seq, .. } => Some(commit_seq),
+                _ => None,
+            };
+            assert!(committed.is_some(), "{o:?}");
+            committed.unwrap_or_default()
         };
         put_on(1);
         let until = Instant::now() + Duration::from_secs(10);
@@ -835,8 +840,9 @@ fn a_failed_directory_sync_after_a_segments_rename_is_retried() {
             assert!(Instant::now() < until, "never copying again: {t}");
             std::thread::sleep(Duration::from_millis(20));
         }
-        put_on(3);
-        last = stat_of(&stats(&mut a), "commit_seq");
+        // The acknowledged commit: the stats publish it only after the
+        // writer's maintenance step that follows the reply.
+        last = put_on(3);
     });
     let r = crate::archive::verify_archive(on.dir.path(), &mut |_| true).unwrap();
     assert_eq!((r.findings, r.end.pos.seq), (0, last), "{r:?}");

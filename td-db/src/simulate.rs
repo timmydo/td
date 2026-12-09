@@ -38,6 +38,7 @@ use crate::engine::{
     Abort, Engine, Outcome, Request, TreeInfo, TxnRequest, DIRECTORY, MIN_ENGINE_FRAMES,
 };
 use crate::error::{Error, BUSY_LOG_FULL};
+use crate::freeset::Layout;
 use crate::io::{Clock, IoKind, IoOp, Storage};
 use crate::key::KEY_MAX;
 use crate::layout::{BLOCK64, LOG_FIRST, SECTOR};
@@ -59,6 +60,9 @@ pub const DEFAULT_STEPS: u64 = 400;
 /// The memory a run of [`DEFAULT_STEPS`] is given by `td-db-sim`; a
 /// run of any size stays far below it.
 pub const RUN_BUDGET: usize = 512 << 20;
+/// The free set's layout in every simulated store: scaled down, so a
+/// store of a few MiB has several index pages (DESIGN.md §19).
+const LAYOUT: Layout = Layout::SCALED;
 
 /// The role every simulated transaction runs as.
 const ROLE: u16 = 1;
@@ -1689,7 +1693,9 @@ impl<'b> Sim<'b> {
                 blob_max: BLOB_MAX,
                 ..DbConfig::default()
             };
-            let db = Db::new(cache, &clock, &config).map_err(|e| self.harness(e))?;
+            let db = Db::new(cache, &clock, &config)
+                .map_err(|e| self.harness(e))?
+                .with_layout(LAYOUT);
             let mut e = if first {
                 let opts = CreateOptions {
                     size: self.plan.store,
@@ -2512,7 +2518,7 @@ impl<'b> Sim<'b> {
             .child(bytes.saturating_add(1 << 20))
             .map_err(|err| self.harness(no_memory(err)))?;
         let mut findings = 0u64;
-        let report = crate::verify::store(storage, &sb, &child, &|| true, &mut |note| {
+        let report = crate::verify::store_in(storage, &sb, LAYOUT, &child, &|| true, &mut |note| {
             if matches!(note, crate::verify::Note::Finding(_)) {
                 findings += 1;
             }

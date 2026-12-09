@@ -1,5 +1,5 @@
 //! Free space: one bit per block, a release queue, and persistence as
-//! bitmap pages behind one index page (DESIGN.md §6).
+//! bitmap pages under index pages under one root (DESIGN.md §6).
 //!
 //! `live` holds the blocks reachable from the newest state, including
 //! the non-grid prefix and the free set's own pages; it is what a
@@ -16,20 +16,27 @@
 //! the closed one empty closes the open one, fixing the commit it waits
 //! for. Drops that keep coming therefore never postpone a generation
 //! already closed, and a pinned snapshot delays it only until it ends.
+//!
+//! Every store persists the same three levels, whatever its size: the
+//! superblock names a root page (`BitmapIndex`, level 1) naming the
+//! index pages (`BitmapIndex`, level 0), each naming up to a fan-out of
+//! bitmap pages. [`Reader`] is the one decoder of them, for `load`,
+//! backup and verify alike.
 
 use crate::bits::Bits;
 use crate::bytes::{put, u64_at};
+use crate::db::Pins;
 use crate::error::{Error, BUSY_GROUP_ALLOCS, BUSY_RELEASES};
 use crate::io::Storage;
 use crate::layout::{read_block, seal, write_block, Block, Header, Kind, Pointer, BLOCK};
 
 /// Blocks one bitmap page describes: 65,152.
 pub const BITS_PER_PAGE: u64 = ((BLOCK - Header::LEN) * 8) as u64;
-const WORDS_PER_PAGE: usize = (BLOCK - Header::LEN) / 8;
-/// Bitmap pages the index page can name: 339.
+/// Pointers an index page or the root holds: 339.
 pub const INDEX_SLOTS: usize = (BLOCK - Header::LEN) / Pointer::LEN;
-/// The largest store this format can describe, in blocks.
-pub const MAX_BLOCKS: u64 = BITS_PER_PAGE * INDEX_SLOTS as u64;
+/// The largest store this format can describe, in blocks: 339 × 339
+/// bitmap pages, 55.8 TiB.
+pub const MAX_BLOCKS: u64 = Layout::REAL.max_blocks();
 /// Release queue capacity, in runs.
 pub const RELEASE_RUNS: usize = 65_536;
 /// Blocks one marked writer group may allocate.
@@ -37,6 +44,61 @@ pub const GROUP_ALLOCS: usize = 65_536;
 /// Blob runs one marked group may link or give back: every run of
 /// every upload in progress (DESIGN.md §11, §18).
 pub const GROUP_BLOB_RUNS: usize = 1024;
+
+/// The persisted free set's geometry: the blocks a bitmap page
+/// describes and the pointers an index page or the root holds. Stores
+/// use [`Layout::REAL`]; tests scale it down so that a store of a few
+/// MiB has several index pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    /// A multiple of 64, at most [`BITS_PER_PAGE`].
+    bits: u64,
+    /// At least 2, at most [`INDEX_SLOTS`].
+    fanout: u64,
+}
+
+impl Layout {
+    /// The format's: every bit and every slot of a block.
+    pub const REAL: Layout = Layout {
+        bits: BITS_PER_PAGE,
+        fanout: INDEX_SLOTS as u64,
+    };
+
+    /// The simulator's and tests': a word a bitmap page and six
+    /// pointers an index page or root, so a 4 MiB store has two index
+    /// pages and the layout's bound is 2,304 blocks.
+    pub(crate) const SCALED: Layout = Layout {
+        bits: 64,
+        fanout: 6,
+    };
+
+    /// Bitmap pages describing `blocks`.
+    pub const fn pages(&self, blocks: u64) -> u64 {
+        blocks.div_ceil(self.bits)
+    }
+
+    /// Index pages naming the bitmap pages of `blocks`.
+    pub const fn index_pages(&self, blocks: u64) -> u64 {
+        self.pages(blocks).div_ceil(self.fanout)
+    }
+
+    /// The most blocks this layout describes.
+    pub const fn max_blocks(&self) -> u64 {
+        self.bits * self.fanout * self.fanout
+    }
+
+    /// The free-set pages a checkpoint of a store of `blocks` writes at
+    /// most, each taking a block and releasing one: every bitmap page,
+    /// every index page and the root.
+    pub const fn need(&self, blocks: u64) -> u64 {
+        self.pages(blocks) + self.index_pages(blocks) + 1
+    }
+
+    /// Words of a bitmap page that describe blocks.
+    const fn words(&self) -> usize {
+        (self.bits / 64) as usize
+    }
+}
 
 /// What a marked group did to a reserved blob run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,17 +127,45 @@ pub struct ReleaseMark {
 
 /// Blocks no longer in the newest state, freed once the durable
 /// checkpoint has a commit sequence of at least `after_commit` and a
-/// checkpoint sequence of at least `after_checkpoint`, and no snapshot
-/// older than `after_commit` is pinned.
+/// checkpoint sequence of at least `after_checkpoint`, no snapshot
+/// older than `after_commit` is pinned, and no hold can name them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Release {
     start: u64,
     blocks: u32,
+    /// One of the free set's own pages, written at checkpoint `born`.
+    own: bool,
     after_commit: u64,
     after_checkpoint: u64,
+    /// For a free-set page, the checkpoint that wrote it; 0 otherwise.
+    born: u64,
+}
+
+impl Release {
+    /// Whether a reclaim against a durable checkpoint of `commit` and
+    /// sequence `checkpoint`, under `pins`, frees it (DESIGN.md §6,
+    /// §17): once no hold names it, no hold at `H` with
+    /// `born <= H < after_checkpoint`. A release of no page has birth 0,
+    /// so every hold before its checkpoint keeps it.
+    fn ready(&self, commit: u64, checkpoint: u64, pins: Pins) -> bool {
+        self.after_commit <= commit
+            && self.after_commit <= pins.commit
+            && self.after_checkpoint <= checkpoint
+            && !pins.names(self.born, self.after_checkpoint)
+    }
+}
+
+/// A persisted free-set page: where it is, the checkpoint that wrote
+/// it, and, while a persist assigns blocks, the one it is given.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Page {
+    ptr: Pointer,
+    born: u64,
+    next: u64,
 }
 
 pub struct FreeSet {
+    layout: Layout,
     blocks: u64,
     grid_first: u64,
     live: Bits,
@@ -85,8 +175,10 @@ pub struct FreeSet {
     busy_count: u64,
     /// Bitmap pages whose `live` bits changed since they were persisted.
     dirty_pages: Bits,
-    pages: Vec<Pointer>,
-    index: Pointer,
+    /// The bitmap pages, the index pages and the root.
+    pages: Vec<Page>,
+    index: Vec<Page>,
+    root: Page,
     releases: Vec<Release>,
     /// No grid block below this is clear in `busy`.
     low: u64,
@@ -121,12 +213,8 @@ pub struct FreeSet {
     group_net: i64,
 }
 
-fn page_count(blocks: u64) -> u64 {
-    blocks.div_ceil(BITS_PER_PAGE)
-}
-
-fn page_of(block: u64) -> u64 {
-    block / BITS_PER_PAGE
+fn usize_of(n: u64) -> Result<usize, Error> {
+    usize::try_from(n).map_err(|_| Error::Alloc)
 }
 
 /// Exclusive access to the free set at the block count just reserved.
@@ -139,18 +227,17 @@ impl Growth<'_> {
     pub(crate) fn publish(self) -> Result<(), Error> {
         let Growth { free, blocks } = self;
         let old_pages = free.pages.len() as u64;
-        let pages = page_count(blocks);
+        let pages = free.layout.pages(blocks);
         for bits in free.block_maps() {
             bits.set_len(blocks)?;
         }
-        td_alloc::resize_in(
-            &td_alloc::Alloc::new(0),
-            &mut free.pages,
-            usize::try_from(pages).map_err(|_| Error::Alloc)?,
-            Pointer::NULL,
-        )?;
+        let none = td_alloc::Alloc::new(0);
+        td_alloc::resize_in(&none, &mut free.pages, usize_of(pages)?, Page::default())?;
+        let index = usize_of(free.layout.index_pages(blocks))?;
+        td_alloc::resize_in(&none, &mut free.index, index, Page::default())?;
         free.dirty_pages.set_len(pages)?;
-        // The old last page now describes more blocks.
+        // The old last page now describes more blocks; the index pages
+        // over it and the new ones follow it at the next persist.
         for p in old_pages.saturating_sub(1)..pages {
             free.dirty_pages.set(p, true);
         }
@@ -161,20 +248,21 @@ impl Growth<'_> {
 
 impl FreeSet {
     /// An empty free set for a new store: everything below `grid_first`
-    /// is live, the grid is free, and every bitmap page needs writing.
+    /// is live, the grid is free, and every page needs writing.
     pub fn new(
         admission: &(impl td_alloc::Reservations + ?Sized),
+        layout: Layout,
         blocks: u64,
         grid_first: u64,
     ) -> Result<Self, Error> {
-        let mut free = Self::empty(admission, blocks, grid_first)?;
+        let mut free = Self::empty(admission, layout, blocks, grid_first)?;
         for b in 0..grid_first {
             free.live.set(b, true);
             free.busy.set(b, true);
         }
         free.live_count = grid_first;
         free.busy_count = grid_first;
-        for p in 0..page_count(blocks) {
+        for p in 0..layout.pages(blocks) {
             free.dirty_pages.set(p, true);
         }
         Ok(free)
@@ -183,6 +271,7 @@ impl FreeSet {
     /// A free set of no store, held until one is created or opened.
     pub fn detached() -> Result<Self, Error> {
         Ok(Self {
+            layout: Layout::REAL,
             blocks: 0,
             grid_first: 0,
             live: Bits::default(),
@@ -192,7 +281,8 @@ impl FreeSet {
             busy_count: 0,
             dirty_pages: Bits::default(),
             pages: Vec::new(),
-            index: Pointer::NULL,
+            index: Vec::new(),
+            root: Page::default(),
             releases: Vec::new(),
             low: 0,
             allocs: Vec::new(),
@@ -216,23 +306,16 @@ impl FreeSet {
 
     fn empty(
         admission: &(impl td_alloc::Reservations + ?Sized),
+        layout: Layout,
         blocks: u64,
         grid_first: u64,
     ) -> Result<Self, Error> {
-        if blocks > MAX_BLOCKS || grid_first == 0 || grid_first >= blocks {
+        if blocks > layout.max_blocks() || grid_first == 0 || grid_first >= blocks {
             return Err(Error::Invalid("free set geometry"));
         }
-        let pages = page_count(blocks);
-        let mut pointers = td_alloc::with_capacity_in(admission, INDEX_SLOTS)?;
-        td_alloc::resize_in(
-            &td_alloc::Alloc::new(0),
-            &mut pointers,
-            usize::try_from(pages).map_err(|_| Error::Alloc)?,
-            Pointer::NULL,
-        )?;
-        let mut dirty_pages = Bits::new(admission, INDEX_SLOTS as u64)?;
-        dirty_pages.set_len(pages)?;
+        let pages = layout.pages(blocks);
         Ok(Self {
+            layout,
             blocks,
             grid_first,
             live: Bits::new(admission, blocks)?,
@@ -240,9 +323,14 @@ impl FreeSet {
             reserved: Bits::new(admission, blocks)?,
             live_count: 0,
             busy_count: 0,
-            dirty_pages,
-            pages: pointers,
-            index: Pointer::NULL,
+            dirty_pages: Bits::new(admission, pages)?,
+            pages: td_alloc::filled_vec(admission, usize_of(pages)?, Page::default())?,
+            index: td_alloc::filled_vec(
+                admission,
+                usize_of(layout.index_pages(blocks))?,
+                Page::default(),
+            )?,
+            root: Page::default(),
             releases: td_alloc::with_capacity_in(admission, RELEASE_RUNS)?,
             low: grid_first,
             allocs: td_alloc::with_capacity_in(admission, GROUP_ALLOCS)?,
@@ -292,8 +380,27 @@ impl FreeSet {
         self.bulk_count + self.closed_count
     }
 
-    pub fn index(&self) -> Pointer {
-        self.index
+    /// The root page the last persist wrote, null before the first.
+    pub fn root(&self) -> Pointer {
+        self.root.ptr
+    }
+
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+
+    /// Call `f` with each of the free set's own blocks as last
+    /// persisted: the root, the index pages and the bitmap pages.
+    pub fn own_blocks(&self, mut f: impl FnMut(u64)) {
+        for page in [&self.root]
+            .into_iter()
+            .chain(&self.index)
+            .chain(&self.pages)
+        {
+            if !page.ptr.is_null() {
+                f(page.ptr.address);
+            }
+        }
     }
 
     pub fn is_live(&self, block: u64) -> bool {
@@ -332,7 +439,7 @@ impl FreeSet {
             } else {
                 self.live_count -= 1;
             }
-            self.dirty_pages.set(page_of(block), true);
+            self.dirty_pages.set(block / self.layout.bits, true);
         }
     }
 
@@ -397,15 +504,14 @@ impl FreeSet {
         &self,
         durable_commit: u64,
         durable_checkpoint: u64,
-        oldest_pin: u64,
+        pins: Pins,
     ) -> Reclaimable {
-        let ready = |r: &&Release| {
-            r.after_commit <= durable_commit
-                && r.after_checkpoint <= durable_checkpoint
-                && r.after_commit <= oldest_pin
-        };
-        let bulk_ready = |after: u64| after <= durable_commit && after <= oldest_pin;
-        let runs = self.releases.iter().filter(ready).count();
+        let bulk_ready = |after: u64| after <= durable_commit && after <= pins.commit;
+        let runs = self
+            .releases
+            .iter()
+            .filter(|r| r.ready(durable_commit, durable_checkpoint, pins))
+            .count();
         let closed = self.closed_count > 0 && bulk_ready(self.closed_after);
         // The open generation closes, and may go too, once the closed
         // one has.
@@ -501,6 +607,7 @@ impl FreeSet {
         }
         if self.group_bulk_count > 0 {
             let FreeSet {
+                layout,
                 live,
                 live_count,
                 dirty_pages,
@@ -511,7 +618,7 @@ impl FreeSet {
                 if !live.get(b) {
                     live.set(b, true);
                     *live_count += 1;
-                    dirty_pages.set(page_of(b), true);
+                    dirty_pages.set(b / layout.bits, true);
                 }
             });
             self.group_bulk.clear();
@@ -678,25 +785,43 @@ impl FreeSet {
         after_commit: u64,
         after_checkpoint: u64,
     ) -> Result<(), Error> {
-        let end = self.run(start, blocks)?;
-        if (start..end).any(|b| !self.live.get(b)) {
+        self.queue(Release {
+            start,
+            blocks,
+            own: false,
+            after_commit,
+            after_checkpoint,
+            born: 0,
+        })
+    }
+
+    /// Release `page`, one of the free set's own, replaced by
+    /// checkpoint `checkpoint`; the release carries the page's birth.
+    fn release_own(&mut self, page: Page, checkpoint: u64) -> Result<(), Error> {
+        if page.ptr.is_null() {
+            return Ok(());
+        }
+        self.queue(Release {
+            start: page.ptr.address,
+            blocks: 1,
+            own: true,
+            after_commit: 0,
+            after_checkpoint: checkpoint,
+            born: page.born,
+        })
+    }
+
+    fn queue(&mut self, r: Release) -> Result<(), Error> {
+        let end = self.run(r.start, r.blocks)?;
+        if (r.start..end).any(|b| !self.live.get(b)) {
             return Err(Error::Invalid("release of a block not live"));
         }
         if self.releases.len() >= self.release_cap {
             return Err(Error::Busy(BUSY_RELEASES));
         }
         // The free set reserves every release slot when the store opens.
-        td_alloc::push_in(
-            &td_alloc::Alloc::new(0),
-            &mut self.releases,
-            Release {
-                start,
-                blocks,
-                after_commit,
-                after_checkpoint,
-            },
-        )?;
-        for b in start..end {
+        td_alloc::push_in(&td_alloc::Alloc::new(0), &mut self.releases, r)?;
+        for b in r.start..end {
             self.set_live(b, false);
         }
         Ok(())
@@ -742,34 +867,32 @@ impl FreeSet {
         Ok(())
     }
 
-    /// Free every queued run whose conditions now hold. `oldest_pin` is
-    /// the oldest pinned snapshot's commit sequence, `u64::MAX` if none.
-    /// Waits while a group is marked. Returns the blocks it freed.
-    pub fn reclaim(
-        &mut self,
-        durable_commit: u64,
-        durable_checkpoint: u64,
-        oldest_pin: u64,
-    ) -> u64 {
+    /// Free every release whose conditions now hold, against the durable
+    /// checkpoint's commit and checkpoint sequences and the oldest pinned
+    /// snapshot and every hold in `pins`. Waits while a group is marked.
+    /// Returns the data blocks it freed: runs and bulk generations, not
+    /// the free set's own replaced pages, which every checkpoint that
+    /// persisted the free set frees (DESIGN.md §6).
+    pub fn reclaim(&mut self, durable_commit: u64, durable_checkpoint: u64, pins: Pins) -> u64 {
         if self.marked.is_some() {
             return 0;
         }
         let before = self.busy_count;
-        let ready = |r: &Release| {
-            r.after_commit <= durable_commit
-                && r.after_checkpoint <= durable_checkpoint
-                && r.after_commit <= oldest_pin
-        };
+        let mut own = 0u64;
+        let ready = |r: &Release| r.ready(durable_commit, durable_checkpoint, pins);
         for i in 0..self.releases.len() {
             if let Some(r) = self.releases.get(i).copied().filter(ready) {
                 for b in r.start..r.start + u64::from(r.blocks) {
                     // A released block is never live again before reclaim.
                     self.set_busy(b, false);
                 }
+                if r.own {
+                    own += u64::from(r.blocks);
+                }
             }
         }
         self.releases.retain(|r| !ready(r));
-        let bulk_ready = |after: u64| after <= durable_commit && after <= oldest_pin;
+        let bulk_ready = |after: u64| after <= durable_commit && after <= pins.commit;
         if self.closed_count > 0 && bulk_ready(self.closed_after) {
             self.free_closed();
         }
@@ -783,7 +906,7 @@ impl FreeSet {
                 self.free_closed();
             }
         }
-        before.saturating_sub(self.busy_count)
+        before.saturating_sub(self.busy_count).saturating_sub(own)
     }
 
     fn free_closed(&mut self) {
@@ -806,9 +929,10 @@ impl FreeSet {
         self.closed_after = 0;
     }
 
-    /// Write every changed bitmap page and a new index page to fresh
-    /// blocks, releasing the ones they replace after checkpoint
-    /// `checkpoint`. Nothing is synced. Returns the new index pointer.
+    /// Write every changed bitmap page, the index pages over them and a
+    /// new root to fresh blocks, releasing the ones they replace after
+    /// checkpoint `checkpoint`, which they record as their birth.
+    /// Nothing is synced. Returns the new root pointer.
     pub fn persist(
         &mut self,
         storage: &dyn Storage,
@@ -818,45 +942,46 @@ impl FreeSet {
         if self.marked.is_some() {
             return Err(Error::Invalid("free set marked"));
         }
-        let pages = self.pages.len();
-        if !self.index.is_null() && self.dirty_pages.count() == 0 {
-            return Ok(self.index);
+        if !self.root.ptr.is_null() && self.dirty_pages.count() == 0 {
+            return Ok(self.root.ptr);
         }
-        // Refuse before changing anything: at most every page and the
-        // index take a block and release one.
-        let most = pages + 1;
+        // Refuse before changing anything: at most every page takes a
+        // block and releases one.
+        let most = self.pages.len() + self.index.len() + 1;
         if self.available() < most as u64 {
             return Err(Error::Space);
         }
-        if self.releases.len() + most > RELEASE_RUNS {
+        if self.releases.len() + most > self.release_cap {
             return Err(Error::Busy(BUSY_RELEASES));
         }
-        // Give every dirty page, and the index, a new block. Allocating
-        // and releasing blocks dirties more pages, so repeat until no
-        // page lacks one; each page is assigned at most once.
-        let mut assigned = [0u64; INDEX_SLOTS];
-        let mut index = 0;
+        for page in self.pages.iter_mut().chain(self.index.iter_mut()) {
+            page.next = 0;
+        }
+        self.root.next = 0;
+        // Give every dirty bitmap page, every index page over one given
+        // a block, and the root, a new block. Allocating and releasing
+        // dirties more bitmap pages, so repeat until no page lacks one;
+        // each page is given a block at most once.
         loop {
             let mut progress = false;
-            for p in 0..pages {
-                let slot = assigned.get(p).copied().unwrap_or(1);
-                if slot == 0 && self.dirty_pages.get(p as u64) {
-                    let block = self.alloc_low()?;
-                    if let Some(a) = assigned.get_mut(p) {
-                        *a = block;
-                    }
-                    let old = self.pages.get(p).copied().unwrap_or(Pointer::NULL);
-                    if !old.is_null() {
-                        self.release(old.address, 1, 0, checkpoint)?;
-                    }
+            for p in 0..self.pages.len() {
+                let page = self.pages.get(p).copied().unwrap_or_default();
+                if page.next == 0 && self.dirty_pages.get(p as u64) {
+                    self.renew(page, checkpoint, |free| free.pages.get_mut(p))?;
                     progress = true;
                 }
             }
-            if index == 0 {
-                index = self.alloc_low()?;
-                if !self.index.is_null() {
-                    self.release(self.index.address, 1, 0, checkpoint)?;
+            for i in 0..self.index.len() {
+                let page = self.index.get(i).copied().unwrap_or_default();
+                if page.next == 0
+                    && (page.ptr.is_null() || self.slots(i).iter().any(|p| p.next != 0))
+                {
+                    self.renew(page, checkpoint, |free| free.index.get_mut(i))?;
+                    progress = true;
                 }
+            }
+            if self.root.next == 0 {
+                self.renew(self.root, checkpoint, |free| Some(&mut free.root))?;
                 progress = true;
             }
             if !progress {
@@ -864,83 +989,140 @@ impl FreeSet {
             }
         }
         let mut block: Block = [0; BLOCK];
-        for (p, &address) in assigned.iter().enumerate().take(pages) {
-            if address == 0 {
+        let words = self.layout.words();
+        for p in 0..self.pages.len() {
+            let page = self.pages.get(p).copied().unwrap_or_default();
+            if page.next == 0 {
                 continue;
             }
             block.fill(0);
-            Header::new(Kind::Bitmap, address, birth_seq).encode(&mut block);
-            let first = p * WORDS_PER_PAGE;
-            let words = self.live.words();
-            for i in 0..WORDS_PER_PAGE {
-                let w = words.get(first + i).copied().unwrap_or(0);
+            Header::new(Kind::Bitmap, page.next, birth_seq).encode(&mut block);
+            let first = p * words;
+            for (i, &w) in self
+                .live
+                .words()
+                .get(first..)
+                .unwrap_or_default()
+                .iter()
+                .take(words)
+                .enumerate()
+            {
                 put(&mut block, Header::LEN + 8 * i, &w.to_le_bytes())
                     .ok_or(Error::Invalid("bitmap page"))?;
             }
-            let ptr = seal(&mut block);
-            write_block(storage, &block)?;
-            if let Some(slot) = self.pages.get_mut(p) {
-                *slot = ptr;
+            self.written(&mut block, storage, checkpoint, |free| {
+                free.pages.get_mut(p)
+            })?;
+        }
+        for i in 0..self.index.len() {
+            let page = self.index.get(i).copied().unwrap_or_default();
+            if page.next == 0 {
+                continue;
             }
+            encode_index(&mut block, page.next, 0, self.slots(i), birth_seq)?;
+            self.written(&mut block, storage, checkpoint, |free| {
+                free.index.get_mut(i)
+            })?;
         }
-        block.fill(0);
-        let mut header = Header::new(Kind::BitmapIndex, index, birth_seq);
-        header.count = u16::try_from(pages).map_err(|_| Error::Invalid("bitmap pages"))?;
-        header.encode(&mut block);
-        for (i, ptr) in self.pages.iter().enumerate() {
-            ptr.encode(&mut block, Header::LEN + Pointer::LEN * i)
-                .ok_or(Error::Invalid("bitmap index"))?;
-        }
-        self.index = seal(&mut block);
-        write_block(storage, &block)?;
+        encode_index(&mut block, self.root.next, 1, &self.index, birth_seq)?;
+        self.written(&mut block, storage, checkpoint, |free| Some(&mut free.root))?;
         self.dirty_pages.clear();
-        Ok(self.index)
+        Ok(self.root.ptr)
     }
 
-    /// Load a persisted free set and check it describes itself.
+    /// The bitmap pages index page `i` names.
+    fn slots(&self, i: usize) -> &[Page] {
+        let f = self.layout.fanout as usize;
+        let from = i.saturating_mul(f).min(self.pages.len());
+        let to = from.saturating_add(f).min(self.pages.len());
+        self.pages.get(from..to).unwrap_or_default()
+    }
+
+    /// Give `page`, which `at` reaches, a new block, releasing its old
+    /// one after `checkpoint`.
+    fn renew(
+        &mut self,
+        page: Page,
+        checkpoint: u64,
+        at: impl FnOnce(&mut Self) -> Option<&mut Page>,
+    ) -> Result<(), Error> {
+        let block = self.alloc_low()?;
+        self.release_own(page, checkpoint)?;
+        let slot = at(self).ok_or(Error::Invalid("free-set page"))?;
+        slot.next = block;
+        Ok(())
+    }
+
+    /// Seal and write `block`, the page `at` reaches, now born at
+    /// `checkpoint`.
+    fn written(
+        &mut self,
+        block: &mut Block,
+        storage: &dyn Storage,
+        checkpoint: u64,
+        at: impl FnOnce(&mut Self) -> Option<&mut Page>,
+    ) -> Result<(), Error> {
+        let ptr = seal(block);
+        write_block(storage, block)?;
+        let slot = at(self).ok_or(Error::Invalid("free-set page"))?;
+        *slot = Page {
+            ptr,
+            born: checkpoint,
+            next: 0,
+        };
+        Ok(())
+    }
+
+    /// Load the free set persisted under `root` by checkpoint
+    /// `sequence`, whose pages are taken as born there, and check it
+    /// describes itself.
     pub fn load(
         admission: &(impl td_alloc::Reservations + ?Sized),
         storage: &dyn Storage,
-        index: Pointer,
+        layout: Layout,
+        root: Pointer,
         blocks: u64,
         grid_first: u64,
+        sequence: u64,
     ) -> Result<Self, Error> {
-        let mut free = Self::empty(admission, blocks, grid_first)?;
-        let mut block: Block = [0; BLOCK];
-        let header = read_block(storage, index, Kind::BitmapIndex, &mut block)?;
-        if u64::from(header.count) != page_count(blocks) {
-            return Err(Error::corrupt("bitmap index count", index.address));
-        }
-        for (i, slot) in free.pages.iter_mut().enumerate() {
-            *slot = Pointer::decode(&block, Header::LEN + Pointer::LEN * i)
-                .ok_or(Error::corrupt("bitmap index", index.address))?;
-        }
-        let mut page: Block = [0; BLOCK];
-        for p in 0..free.pages.len() {
-            let ptr = free.pages.get(p).copied().unwrap_or(Pointer::NULL);
-            read_block(storage, ptr, Kind::Bitmap, &mut page)?;
-            for i in 0..WORDS_PER_PAGE {
-                let w = u64_at(&page, Header::LEN + 8 * i)
-                    .ok_or(Error::corrupt("bitmap page", ptr.address))?;
-                let at = (p * WORDS_PER_PAGE + i) as u64;
-                for bit in 0..64 {
-                    if w & (1 << bit) != 0 {
-                        if at * 64 + bit >= blocks {
-                            return Err(Error::corrupt("bitmap past the end", ptr.address));
-                        }
-                        free.live.set(at * 64 + bit, true);
-                    }
+        let mut free = Self::empty(admission, layout, blocks, grid_first)?;
+        let mut bufs: [Block; READER_BUFS] = [[0; BLOCK]; READER_BUFS];
+        let mut reader = Reader::open(storage, layout, root, blocks, &mut bufs)?;
+        let born = |ptr| Page {
+            ptr,
+            born: sequence,
+            next: 0,
+        };
+        let words = layout.words();
+        // Each index page is read once: its bitmap pages follow it.
+        for i in 0..reader.index_pages() {
+            let ptr = reader.read_index(storage, &mut bufs, i)?;
+            if let Some(slot) = free.index.get_mut(usize_of(i)?) {
+                *slot = born(ptr);
+            }
+            for p in reader.index_range(i) {
+                let ptr = reader.read_page(storage, &mut bufs, p)?;
+                if !reader.page_clean(&bufs) {
+                    return Err(Error::corrupt("bitmap past the end", ptr.address));
+                }
+                for w in 0..words {
+                    let at = usize_of(p)?.saturating_mul(words).saturating_add(w);
+                    free.live.set_word(at, reader.word(&bufs, w));
+                }
+                if let Some(slot) = free.pages.get_mut(usize_of(p)?) {
+                    *slot = born(ptr);
                 }
             }
         }
+        free.root = born(root);
         free.live_count = free.live.count();
         free.busy.copy_from(&free.live)?;
         free.busy_count = free.live_count;
-        let mut own = free.pages.iter().map(|p| p.address).chain([index.address]);
-        if (0..grid_first).any(|b| !free.live.get(b)) || own.any(|b| !free.live.get(b)) {
-            return Err(Error::corrupt("bitmap omits itself", index.address));
+        let mut omitted = (0..grid_first).any(|b| !free.live.get(b));
+        free.own_blocks(|b| omitted |= !free.live.get(b));
+        if omitted {
+            return Err(Error::corrupt("bitmap omits itself", root.address));
         }
-        free.index = index;
         Ok(free)
     }
 
@@ -972,19 +1154,25 @@ impl FreeSet {
         if self.marked.is_some() {
             return Err(Error::Invalid("free set marked"));
         }
-        if blocks < self.blocks || blocks > MAX_BLOCKS {
+        if blocks < self.blocks || blocks > self.layout.max_blocks() {
             return Err(Error::Invalid("free set growth"));
         }
         for bits in self.block_maps() {
             bits.make_room(admission, blocks)?;
         }
-        let pages = page_count(blocks);
+        let pages = self.layout.pages(blocks);
         self.dirty_pages.make_room(admission, pages)?;
-        let need = usize::try_from(pages)
-            .map_err(|_| Error::Alloc)?
-            .saturating_sub(self.pages.len());
+        let need = usize_of(pages)?.saturating_sub(self.pages.len());
         td_alloc::reserve_vec_exact(admission, &mut self.pages, need)?;
+        let need = usize_of(self.layout.index_pages(blocks))?.saturating_sub(self.index.len());
+        td_alloc::reserve_vec_exact(admission, &mut self.index, need)?;
         Ok(Growth { free: self, blocks })
+    }
+
+    /// Releases of the free set's own pages waiting.
+    #[cfg(test)]
+    pub(crate) fn own_pending(&self) -> u64 {
+        self.releases.iter().filter(|r| r.own).count() as u64
     }
 
     /// Whether `live` equals the reachable set `reachable` computed by
@@ -995,6 +1183,295 @@ impl FreeSet {
     }
 }
 
+/// Write an index page or the root at `address` into `block`: level 0
+/// naming bitmap pages, or 1 naming index pages.
+fn encode_index(
+    block: &mut Block,
+    address: u64,
+    level: u8,
+    slots: &[Page],
+    birth_seq: u64,
+) -> Result<(), Error> {
+    block.fill(0);
+    let mut header = Header::new(Kind::BitmapIndex, address, birth_seq);
+    header.level = level;
+    header.count = u16::try_from(slots.len()).map_err(|_| Error::Invalid("free-set index"))?;
+    header.encode(block);
+    for (i, page) in slots.iter().enumerate() {
+        page.ptr
+            .encode(block, Header::LEN + Pointer::LEN * i)
+            .ok_or(Error::Invalid("free-set index"))?;
+    }
+    Ok(())
+}
+
+/// Check an index page or root as read: its level, its count, and
+/// nothing past the pointers it counts.
+fn check_index(block: &Block, header: &Header, level: u8, count: u64) -> Result<(), &'static str> {
+    if header.level != level {
+        return Err("a free-set index page of another level");
+    }
+    if header.tree != 0 || header.prefix_len != 0 || header.cells_start != 0 {
+        return Err("a free-set index page header");
+    }
+    if u64::from(header.count) != count {
+        return Err("a free-set index page of another count");
+    }
+    let used = usize::try_from(count)
+        .ok()
+        .and_then(|c| c.checked_mul(Pointer::LEN))
+        .and_then(|n| n.checked_add(Header::LEN));
+    let rest = used.and_then(|u| block.get(u..));
+    if !rest.is_some_and(|r| r.iter().all(|&b| b == 0)) {
+        return Err("a free-set index page past its count");
+    }
+    Ok(())
+}
+
+/// Buffers a [`Reader`] reads into: the root, an index page and a
+/// bitmap page.
+pub const READER_BUFS: usize = 3;
+
+/// The one reader of a persisted free set (DESIGN.md §6), for `load`,
+/// backup's producer and verify: the root, then one index page, then
+/// one bitmap page, each read into the caller's buffers (at least
+/// [`READER_BUFS`] of them, the same at every call) and checked as it
+/// is read. A root not of level 1, an index page not of level 0, or a
+/// count other than the block count implies is `Corrupt`.
+pub struct Reader {
+    layout: Layout,
+    blocks: u64,
+    pages: u64,
+    index_pages: u64,
+    /// The index page and the bitmap page the buffers hold.
+    index: Option<u64>,
+    page: Option<u64>,
+}
+
+const ROOT_BUF: usize = 0;
+const INDEX_BUF: usize = 1;
+const PAGE_BUF: usize = 2;
+
+fn buf(bufs: &[Block], i: usize) -> Result<&Block, Error> {
+    bufs.get(i).ok_or(Error::Invalid("free-set reader buffers"))
+}
+
+fn buf_mut(bufs: &mut [Block], i: usize) -> Result<&mut Block, Error> {
+    bufs.get_mut(i)
+        .ok_or(Error::Invalid("free-set reader buffers"))
+}
+
+impl Reader {
+    /// Read the root `root` of a free set of `blocks` blocks.
+    pub fn open(
+        storage: &dyn Storage,
+        layout: Layout,
+        root: Pointer,
+        blocks: u64,
+        bufs: &mut [Block],
+    ) -> Result<Self, Error> {
+        if blocks > layout.max_blocks() {
+            return Err(Error::corrupt(
+                "a store past the free set's bound",
+                root.address,
+            ));
+        }
+        let index_pages = layout.index_pages(blocks);
+        let block = buf_mut(bufs, ROOT_BUF)?;
+        let header = read_block(storage, root, Kind::BitmapIndex, block)?;
+        check_index(block, &header, 1, index_pages).map_err(|w| Error::corrupt(w, root.address))?;
+        Ok(Self {
+            layout,
+            blocks,
+            pages: layout.pages(blocks),
+            index_pages,
+            index: None,
+            page: None,
+        })
+    }
+
+    /// Bitmap pages.
+    pub fn pages(&self) -> u64 {
+        self.pages
+    }
+
+    /// Index pages.
+    pub fn index_pages(&self) -> u64 {
+        self.index_pages
+    }
+
+    /// How many bitmap pages index page `i` names.
+    pub fn index_slots(&self, i: u64) -> u64 {
+        let first = i.saturating_mul(self.layout.fanout);
+        self.pages.saturating_sub(first).min(self.layout.fanout)
+    }
+
+    /// The bitmap pages index page `i` names.
+    pub fn index_range(&self, i: u64) -> std::ops::Range<u64> {
+        let first = i.saturating_mul(self.layout.fanout);
+        first..first.saturating_add(self.index_slots(i))
+    }
+
+    /// The first block bitmap page `p` describes.
+    pub fn first_block(&self, p: u64) -> u64 {
+        p.saturating_mul(self.layout.bits)
+    }
+
+    /// Words of a bitmap page that describe blocks.
+    pub fn words(&self) -> usize {
+        self.layout.words()
+    }
+
+    /// Index page `i`'s pointer, as the root names it.
+    pub fn index_pointer(&self, bufs: &[Block], i: u64) -> Result<Pointer, Error> {
+        if i >= self.index_pages {
+            return Err(Error::Invalid("free-set index page"));
+        }
+        slot(buf(bufs, ROOT_BUF)?, i)
+    }
+
+    /// Read index page `i`, unless its buffer holds it. Returns its
+    /// pointer.
+    pub fn read_index(
+        &mut self,
+        storage: &dyn Storage,
+        bufs: &mut [Block],
+        i: u64,
+    ) -> Result<Pointer, Error> {
+        let ptr = self.index_pointer(bufs, i)?;
+        if self.index == Some(i) {
+            return Ok(ptr);
+        }
+        self.index = None;
+        let count = self.index_slots(i);
+        let block = buf_mut(bufs, INDEX_BUF)?;
+        let header = read_block(storage, ptr, Kind::BitmapIndex, block)?;
+        check_index(block, &header, 0, count).map_err(|w| Error::corrupt(w, ptr.address))?;
+        self.index = Some(i);
+        Ok(ptr)
+    }
+
+    /// Bitmap page `p`'s pointer, reading its index page unless held.
+    pub fn page_pointer(
+        &mut self,
+        storage: &dyn Storage,
+        bufs: &mut [Block],
+        p: u64,
+    ) -> Result<Pointer, Error> {
+        if p >= self.pages {
+            return Err(Error::Invalid("free-set bitmap page"));
+        }
+        let f = self.layout.fanout;
+        self.read_index(storage, bufs, p / f)?;
+        slot(buf(bufs, INDEX_BUF)?, p % f)
+    }
+
+    /// Read bitmap page `p`, unless its buffer holds it. Returns its
+    /// pointer.
+    pub fn read_page(
+        &mut self,
+        storage: &dyn Storage,
+        bufs: &mut [Block],
+        p: u64,
+    ) -> Result<Pointer, Error> {
+        let ptr = self.page_pointer(storage, bufs, p)?;
+        if self.page == Some(p) {
+            return Ok(ptr);
+        }
+        self.page = None;
+        read_block(storage, ptr, Kind::Bitmap, buf_mut(bufs, PAGE_BUF)?)?;
+        self.page = Some(p);
+        Ok(ptr)
+    }
+
+    /// Word `i` of the bitmap page held, of those that describe blocks.
+    pub fn word(&self, bufs: &[Block], i: usize) -> u64 {
+        if i >= self.layout.words() {
+            return 0;
+        }
+        bufs.get(PAGE_BUF)
+            .and_then(|b| u64_at(b, Header::LEN + 8 * i))
+            .unwrap_or(0)
+    }
+
+    /// Whether the bitmap page held marks no block past the store's end
+    /// and holds nothing past the blocks it describes.
+    pub fn page_clean(&self, bufs: &[Block]) -> bool {
+        let (Some(p), Some(block)) = (self.page, bufs.get(PAGE_BUF)) else {
+            return false;
+        };
+        let words = self.layout.words();
+        let tail = block.get(Header::LEN + 8 * words..).unwrap_or_default();
+        if tail.iter().any(|&b| b != 0) {
+            return false;
+        }
+        let first = p.saturating_mul(self.layout.bits);
+        (0..words).all(|i| {
+            let base = first.saturating_add(64 * i as u64);
+            let past = match self.blocks.checked_sub(base) {
+                Some(n) if n >= 64 => 0,
+                Some(n) => !0u64 << n,
+                None => !0,
+            };
+            self.word(bufs, i) & past == 0
+        })
+    }
+
+    /// Whether block `b` is marked, reading its pages unless held.
+    pub fn marked(
+        &mut self,
+        storage: &dyn Storage,
+        bufs: &mut [Block],
+        b: u64,
+    ) -> Result<bool, Error> {
+        let bits = self.layout.bits;
+        self.read_page(storage, bufs, b / bits)?;
+        let at = b % bits;
+        let word = self.word(bufs, usize::try_from(at / 64).map_err(|_| Error::Alloc)?);
+        Ok(word & (1 << (at % 64)) != 0)
+    }
+}
+
+/// Change bitmap page `p` of the free set under `root` by `f`, and
+/// reseal it, the index page over it and the root in place: a lie only
+/// reachability can tell, for tests. Returns the root's new pointer.
+#[cfg(test)]
+pub(crate) fn rewrite_page(
+    storage: &dyn Storage,
+    layout: Layout,
+    root: Pointer,
+    blocks: u64,
+    p: u64,
+    f: impl FnOnce(&mut Block),
+) -> Result<Pointer, Error> {
+    let mut bufs = [[0u8; BLOCK]; READER_BUFS];
+    let mut reader = Reader::open(storage, layout, root, blocks, &mut bufs)?;
+    reader.read_page(storage, &mut bufs, p)?;
+    let [top, index, page] = &mut bufs;
+    f(page);
+    let at = |slot: u64| Header::LEN + Pointer::LEN * slot as usize;
+    let ptr = seal(page);
+    write_block(storage, page)?;
+    ptr.encode(index, at(p % layout.fanout))
+        .ok_or(Error::Invalid("slot"))?;
+    let ptr = seal(index);
+    write_block(storage, index)?;
+    ptr.encode(top, at(p / layout.fanout))
+        .ok_or(Error::Invalid("slot"))?;
+    let ptr = seal(top);
+    write_block(storage, top)?;
+    Ok(ptr)
+}
+
+/// Pointer `i` of an index page or the root.
+fn slot(block: &Block, i: u64) -> Result<Pointer, Error> {
+    usize::try_from(i)
+        .ok()
+        .and_then(|i| i.checked_mul(Pointer::LEN))
+        .and_then(|at| Pointer::decode(block, Header::LEN + at))
+        .ok_or(Error::Invalid("free-set index slot"))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
@@ -1003,13 +1480,27 @@ mod tests {
     use crate::layout::BLOCK64;
     use crate::sim::SimStorage;
 
+    /// Pins of a snapshot at `commit` and no hold.
+    fn pin(commit: u64) -> Pins {
+        Pins::snapshot(commit)
+    }
+
+    /// Pins of holds at `holds` and no snapshot.
+    fn holding(holds: &[u64]) -> Pins {
+        let mut p = Pins::NONE;
+        for &h in holds {
+            p.hold(h);
+        }
+        p
+    }
+
     fn store(blocks: u64) -> SimStorage {
         SimStorage::new(blocks * BLOCK64, blocks * BLOCK64, 5).unwrap()
     }
 
     #[test]
     fn allocation_order_and_reservation() {
-        let mut f = FreeSet::new(&UNLIMITED, 100, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, 100, 10).unwrap();
         assert_eq!((f.used(), f.available()), (10, 90));
         assert_eq!(f.alloc_low().unwrap(), 10);
         assert_eq!(f.alloc_low().unwrap(), 11);
@@ -1037,7 +1528,7 @@ mod tests {
     /// undone.
     #[test]
     fn blob_runs_roll_back_to_reserved() {
-        let mut f = FreeSet::new(&UNLIMITED, 100, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, 100, 10).unwrap();
         let (a, _) = f.reserve_high(4, u64::MAX).unwrap();
         let (b, _) = f.reserve_high(4, u64::MAX).unwrap();
         let (c, _) = f.reserve_high(4, u64::MAX).unwrap();
@@ -1070,19 +1561,19 @@ mod tests {
 
     #[test]
     fn allocation_is_lowest_first() {
-        let mut f = FreeSet::new(&UNLIMITED, 100, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, 100, 10).unwrap();
         let a = f.alloc_low().unwrap();
         let b = f.alloc_low().unwrap();
         f.free_unreferenced(a, 1).unwrap();
         assert_eq!(f.alloc_low().unwrap(), a);
         f.release(b, 1, 1, 1).unwrap();
-        f.reclaim(1, 1, u64::MAX);
+        f.reclaim(1, 1, Pins::NONE);
         assert_eq!(f.alloc_low().unwrap(), b);
     }
 
     #[test]
     fn released_runs_are_not_reservations() {
-        let mut f = FreeSet::new(&UNLIMITED, 100, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, 100, 10).unwrap();
         let a = f.alloc_low().unwrap();
         f.release(a, 1, 5, 5).unwrap();
         assert!(f.unreserve(a, 1).is_err());
@@ -1096,18 +1587,18 @@ mod tests {
 
     #[test]
     fn release_waits_for_checkpoint_and_pins() {
-        let mut f = FreeSet::new(&UNLIMITED, 100, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, 100, 10).unwrap();
         let a = f.alloc_low().unwrap();
         let b = f.alloc_low().unwrap();
         f.release(a, 1, 7, 0).unwrap();
         f.release(b, 1, 0, 3).unwrap();
         assert!(!f.is_live(a) && f.is_busy(a));
-        f.reclaim(6, 9, u64::MAX);
+        f.reclaim(6, 9, Pins::NONE);
         assert!(f.is_busy(a));
         assert!(!f.is_busy(b));
-        f.reclaim(7, 9, 6);
+        f.reclaim(7, 9, pin(6));
         assert!(f.is_busy(a), "a snapshot at 6 still reads it");
-        f.reclaim(7, 9, 7);
+        f.reclaim(7, 9, pin(7));
         assert!(!f.is_busy(a));
         assert_eq!(f.pending_releases(), 0);
         assert!(f.release(a, 1, 0, 0).is_err());
@@ -1115,11 +1606,11 @@ mod tests {
 
     #[test]
     fn what_a_pin_keeps_is_seen_in_the_queue_and_the_bulk_alike() {
-        let mut f = FreeSet::new(&UNLIMITED, 100, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, 100, 10).unwrap();
         let b: Vec<u64> = (0..6).map(|_| f.alloc_low().unwrap()).collect();
         // Bulk blocks alone, kept by a snapshot of commit 2.
         f.release_bulk(b[0], 3).unwrap();
-        let r = f.reclaimable(10, 10, 2);
+        let r = f.reclaimable(10, 10, pin(2));
         assert_eq!(
             r,
             Reclaimable {
@@ -1127,7 +1618,7 @@ mod tests {
                 pinned: true
             }
         );
-        let none = f.reclaimable(10, 10, u64::MAX);
+        let none = f.reclaimable(10, 10, Pins::NONE);
         assert_eq!(
             none,
             Reclaimable {
@@ -1137,13 +1628,13 @@ mod tests {
         );
         // Two bulk generations a pin at 4 lets go, beside two queued
         // runs it keeps.
-        f.reclaim(0, 0, u64::MAX);
+        f.reclaim(0, 0, Pins::NONE);
         f.release_bulk(b[1], 4).unwrap();
         f.release(b[2], 1, 5, 0).unwrap();
         f.release(b[3], 1, 5, 0).unwrap();
         assert_eq!(f.pending_releases(), 4);
         assert_eq!(
-            f.reclaimable(10, 10, 4),
+            f.reclaimable(10, 10, pin(4)),
             Reclaimable {
                 ready: 2,
                 pinned: true
@@ -1151,8 +1642,8 @@ mod tests {
         );
         // A checkpoint the hold keeps: the queue's runs wait for it.
         f.release(b[4], 1, 0, 7).unwrap();
-        assert!(f.reclaimable(10, 6, u64::MAX).pinned);
-        let all = f.reclaimable(10, 7, u64::MAX);
+        assert!(f.reclaimable(10, 6, Pins::NONE).pinned);
+        let all = f.reclaimable(10, 7, Pins::NONE);
         assert_eq!(
             all,
             Reclaimable {
@@ -1160,13 +1651,13 @@ mod tests {
                 pinned: false
             }
         );
-        let freed = f.reclaim(10, 7, u64::MAX);
+        let freed = f.reclaim(10, 7, Pins::NONE);
         assert_eq!((freed, f.pending_releases()), (5, 0));
     }
 
     #[test]
     fn bulk_release_takes_no_queue_room_and_rolls_back() {
-        let mut f = FreeSet::new(&UNLIMITED, 100, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, 100, 10).unwrap();
         let blocks: Vec<u64> = (0..20).map(|_| f.alloc_low().unwrap()).collect();
         f.cap_release_queue(2);
         // A marked group's bulk release is undone by its rollback.
@@ -1186,11 +1677,11 @@ mod tests {
         f.unmark();
         assert_eq!((f.bulk_pending(), f.pending_releases()), (20, 1));
         assert!(blocks.iter().all(|&b| !f.is_live(b) && f.is_busy(b)));
-        f.reclaim(5, 9, u64::MAX);
+        f.reclaim(5, 9, Pins::NONE);
         assert_eq!(f.bulk_pending(), 20);
-        f.reclaim(6, 9, 5);
+        f.reclaim(6, 9, pin(5));
         assert_eq!(f.bulk_pending(), 20, "a snapshot at 5 still reads them");
-        f.reclaim(6, 9, 6);
+        f.reclaim(6, 9, pin(6));
         assert_eq!((f.bulk_pending(), f.pending_releases()), (0, 0));
         assert!(blocks.iter().all(|&b| !f.is_busy(b)));
         assert_eq!(f.alloc_low().unwrap(), blocks[0]);
@@ -1198,7 +1689,7 @@ mod tests {
 
     #[test]
     fn drops_under_a_moving_pin_do_not_starve_the_bulk() {
-        let mut f = FreeSet::new(&UNLIMITED, 200, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, 200, 10).unwrap();
         let blocks: Vec<u64> = (0..100).map(|_| f.alloc_low().unwrap()).collect();
         // Each round drops at the next commit while the oldest snapshot
         // stays one commit behind it, as readers that keep renewing do.
@@ -1211,20 +1702,20 @@ mod tests {
                 f.release_bulk(b, seq).unwrap();
             }
             f.unmark();
-            f.reclaim(seq, 9, seq - 1);
+            f.reclaim(seq, 9, pin(seq - 1));
             freed = blocks.iter().filter(|&&b| !f.is_busy(b)).count();
             assert!(f.pending_releases() <= 2);
         }
         assert!(freed >= 80, "only {freed} freed");
         // The closed generation was fixed before the newest drop.
         assert!(blocks[..80].iter().all(|&b| !f.is_busy(b)));
-        f.reclaim(10, 9, u64::MAX);
+        f.reclaim(10, 9, Pins::NONE);
         assert_eq!((f.bulk_pending(), f.pending_releases()), (0, 0));
     }
 
     #[test]
     fn rollback_restores_a_marked_group() {
-        let mut f = FreeSet::new(&UNLIMITED, 100, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, 100, 10).unwrap();
         let kept: Vec<u64> = (0..5).map(|_| f.alloc_low().unwrap()).collect();
         f.release(kept[0], 1, 1, 0).unwrap();
         let before = (f.used(), f.available(), f.pending_releases());
@@ -1242,7 +1733,7 @@ mod tests {
         let s = store(200);
         assert!(f.persist(&s, 1, 1).is_err());
         assert!(f.grow(&UNLIMITED, 120).is_err());
-        f.reclaim(9, 9, u64::MAX);
+        f.reclaim(9, 9, Pins::NONE);
         assert_eq!(f.pending_releases(), 2);
         let mut freed = Vec::new();
         f.rollback(mark, |b| freed.push(b)).unwrap();
@@ -1258,13 +1749,13 @@ mod tests {
         f.mark().unwrap();
         f.alloc_low().unwrap();
         f.unmark();
-        f.reclaim(9, 9, u64::MAX);
+        f.reclaim(9, 9, Pins::NONE);
         assert_eq!(f.pending_releases(), 0);
     }
 
     #[test]
     fn release_queue_is_bounded() {
-        let mut f = FreeSet::new(&UNLIMITED, RELEASE_RUNS as u64 + 100, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, RELEASE_RUNS as u64 + 100, 10).unwrap();
         let slots = (f.releases.as_ptr(), f.releases.capacity());
         for _ in 0..RELEASE_RUNS {
             let b = f.alloc_low().unwrap();
@@ -1277,7 +1768,7 @@ mod tests {
             Err(Error::Busy("release queue full"))
         );
         assert!(f.is_live(b));
-        assert_eq!(f.reclaim(1, 1, u64::MAX), RELEASE_RUNS as u64);
+        assert_eq!(f.reclaim(1, 1, Pins::NONE), RELEASE_RUNS as u64);
         f.release(b, 1, 2, 2).unwrap();
         assert_eq!((f.releases.as_ptr(), f.releases.capacity()), slots);
     }
@@ -1289,7 +1780,7 @@ mod tests {
         // Pages are allocated lowest first, so storage need only hold
         // the low blocks.
         let s = store(400);
-        let mut f = FreeSet::new(&UNLIMITED, blocks, 20).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, blocks, 20).unwrap();
         for _ in 0..50 {
             f.alloc_low().unwrap();
         }
@@ -1297,36 +1788,41 @@ mod tests {
         assert_eq!(start, blocks - 30);
         f.link(start, n).unwrap();
         let root = f.persist(&s, 1, 1).unwrap();
-        let g = FreeSet::load(&UNLIMITED, &s, root, blocks, 20).unwrap();
+        let g = FreeSet::load(&UNLIMITED, &s, Layout::REAL, root, blocks, 20, 1).unwrap();
         assert!(g.live_equals(&f.live));
         assert_eq!(g.used(), f.used());
-        // 50 pages, 30 extent blocks, 3 bitmap pages and an index.
-        assert_eq!(g.used(), 20 + 50 + 30 + 4);
+        // 50 pages, 30 extent blocks, 3 bitmap pages, an index page
+        // and the root.
+        assert_eq!(g.used(), 20 + 50 + 30 + 5);
 
-        // Change one page's worth; only it and the index are rewritten,
-        // and the blocks they replace wait for checkpoint 2.
+        // Change one page's worth; only it, its index page and the root
+        // are rewritten, and the blocks they replace wait for
+        // checkpoint 2.
         let old_root = root;
         f.alloc_low().unwrap();
         let root2 = f.persist(&s, 2, 2).unwrap();
         assert_ne!(root2, old_root);
-        assert_eq!(f.pending_releases(), 2);
-        let g = FreeSet::load(&UNLIMITED, &s, root2, blocks, 20).unwrap();
+        assert_eq!(f.pending_releases(), 3);
+        let g = FreeSet::load(&UNLIMITED, &s, Layout::REAL, root2, blocks, 20, 1).unwrap();
         assert!(g.live_equals(&f.live));
         // The old checkpoint's free set is still intact on disk.
-        assert!(FreeSet::load(&UNLIMITED, &s, old_root, blocks, 20).is_ok());
+        assert!(FreeSet::load(&UNLIMITED, &s, Layout::REAL, old_root, blocks, 20, 1).is_ok());
         // Nothing changed: the same root, nothing written.
         assert_eq!(f.persist(&s, 3, 3).unwrap(), root2);
     }
 
     /// A sparse test storage, so a free set can describe blocks far
-    /// beyond what a dense simulation would hold.
+    /// beyond what a dense simulation would hold. It records the
+    /// blocks read.
     struct Sparse(
         std::sync::Mutex<std::collections::HashMap<u64, Vec<u8>>>,
         u64,
+        std::sync::Mutex<Vec<u64>>,
     );
 
     impl Storage for Sparse {
         fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<(), crate::io::IoError> {
+            self.2.lock().unwrap().push(offset / BLOCK64);
             let map = self.0.lock().unwrap();
             buf.copy_from_slice(&map.get(&offset).unwrap()[..buf.len()]);
             Ok(())
@@ -1353,18 +1849,18 @@ mod tests {
         // changed, and the blocks they replace sit on page 0.
         let blocks = 3 * BITS_PER_PAGE;
         let grid_first = BITS_PER_PAGE - 1;
-        let s = Sparse(Default::default(), blocks * BLOCK64);
-        let mut f = FreeSet::new(&UNLIMITED, blocks, grid_first).unwrap();
+        let s = sparse(blocks);
+        let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, blocks, grid_first).unwrap();
         let root = f.persist(&s, 1, 1).unwrap();
-        let g = FreeSet::load(&UNLIMITED, &s, root, blocks, grid_first).unwrap();
+        let g = FreeSet::load(&UNLIMITED, &s, Layout::REAL, root, blocks, grid_first, 1).unwrap();
         assert!(g.live_equals(&f.live));
         // Dirty only page 2; persisting then allocates on page 1, a
         // page nothing else changed, which a second pass picks up.
         let (start, n) = f.reserve_high(1, u64::MAX).unwrap();
         f.link(start, n).unwrap();
         f.persist(&s, 2, 2).unwrap();
-        let root = f.index();
-        let g = FreeSet::load(&UNLIMITED, &s, root, blocks, grid_first).unwrap();
+        let root = f.root();
+        let g = FreeSet::load(&UNLIMITED, &s, Layout::REAL, root, blocks, grid_first, 1).unwrap();
         assert!(g.live_equals(&f.live));
         assert_eq!(g.used(), f.used());
     }
@@ -1372,33 +1868,35 @@ mod tests {
     #[test]
     fn persist_refuses_before_changing_anything() {
         let s = store(100);
-        let mut f = FreeSet::new(&UNLIMITED, 40, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, 40, 10).unwrap();
         while f.available() > 1 {
             f.alloc_low().unwrap();
         }
         let (used, available) = (f.used(), f.available());
         assert_eq!(f.persist(&s, 1, 1), Err(Error::Space));
         assert_eq!((f.used(), f.available()), (used, available));
-        assert!(f.index().is_null());
+        assert!(f.root().is_null());
     }
 
     #[test]
     fn load_refuses_damage() {
         let s = store(4000);
-        let mut f = FreeSet::new(&UNLIMITED, 4000, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, 4000, 10).unwrap();
         let root = f.persist(&s, 1, 1).unwrap();
-        assert!(FreeSet::load(&UNLIMITED, &s, root, BITS_PER_PAGE + 1, 10).is_err());
-        let page = f.pages[0];
+        assert!(
+            FreeSet::load(&UNLIMITED, &s, Layout::REAL, root, BITS_PER_PAGE + 1, 10, 1).is_err()
+        );
+        let page = f.pages[0].ptr;
         s.rot(page.address * BLOCK64 + 200, 1).unwrap();
         assert!(matches!(
-            FreeSet::load(&UNLIMITED, &s, root, 4000, 10),
+            FreeSet::load(&UNLIMITED, &s, Layout::REAL, root, 4000, 10, 1),
             Err(Error::Corrupt(_))
         ));
     }
 
     #[test]
     fn a_detached_set_reserves_all_growth_before_publishing() {
-        for attempts in 0..8 {
+        for attempts in 0..9 {
             let mut free = FreeSet::detached().unwrap();
             assert_eq!(
                 free.grow(&td_alloc::Alloc::new(attempts), 128),
@@ -1406,7 +1904,7 @@ mod tests {
             );
             assert_eq!(free.blocks(), 0);
             assert!(free.pages.is_empty() && free.live.words().is_empty());
-            free.grow(&td_alloc::Alloc::new(8 - attempts), 128).unwrap();
+            free.grow(&td_alloc::Alloc::new(9 - attempts), 128).unwrap();
             assert_eq!(free.blocks(), 128);
         }
     }
@@ -1415,15 +1913,727 @@ mod tests {
     fn grow_dirties_the_tail() {
         let blocks = BITS_PER_PAGE + 10;
         let s = store(400);
-        let mut f = FreeSet::new(&UNLIMITED, blocks, 10).unwrap();
+        let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, blocks, 10).unwrap();
         f.persist(&s, 1, 1).unwrap();
         let larger = 2 * BITS_PER_PAGE + 5;
         assert_eq!(f.grow(&td_alloc::Alloc::new(3), larger), Err(Error::Alloc));
         assert_eq!(f.blocks(), blocks);
-        f.grow(&td_alloc::Alloc::new(3), larger).unwrap();
+        // The other three bitmaps and a third bitmap page's pointer.
+        assert_eq!(f.grow(&td_alloc::Alloc::new(3), larger), Err(Error::Alloc));
+        f.grow(&td_alloc::Alloc::new(1), larger).unwrap();
         let root = f.persist(&s, 2, 2).unwrap();
-        let g = FreeSet::load(&UNLIMITED, &s, root, 2 * BITS_PER_PAGE + 5, 10).unwrap();
+        let g = FreeSet::load(
+            &UNLIMITED,
+            &s,
+            Layout::REAL,
+            root,
+            2 * BITS_PER_PAGE + 5,
+            10,
+            1,
+        )
+        .unwrap();
         assert!(g.live_equals(&f.live));
         assert!(f.grow(&UNLIMITED, 10).is_err());
+    }
+
+    const SCALED: Layout = Layout::SCALED;
+
+    fn sparse(blocks: u64) -> Sparse {
+        Sparse(Default::default(), blocks * BLOCK64, Default::default())
+    }
+
+    /// Load what `f` last persisted, as checkpoint `sequence` opens it,
+    /// and check it is `f`'s bitmap.
+    fn reload(s: &dyn Storage, f: &FreeSet, sequence: u64) -> FreeSet {
+        let g = FreeSet::load(
+            &UNLIMITED,
+            s,
+            f.layout,
+            f.root(),
+            f.blocks,
+            f.grid_first,
+            sequence,
+        )
+        .unwrap();
+        assert!(g.live_equals(&f.live));
+        assert_eq!(g.used(), f.used());
+        g
+    }
+
+    /// Change the block `ptr` names by `f` and reseal it in place.
+    fn edit(s: &dyn Storage, ptr: Pointer, f: impl FnOnce(&mut Block)) -> Pointer {
+        let mut block: Block = [0; BLOCK];
+        s.read_at(&mut block, ptr.address * BLOCK64).unwrap();
+        f(&mut block);
+        let ptr = seal(&mut block);
+        write_block(s, &block).unwrap();
+        ptr
+    }
+
+    fn corrupt(r: Result<FreeSet, Error>, what: &str) {
+        let got = r.err();
+        assert!(
+            matches!(&got, Some(Error::Corrupt(c)) if c.what == what),
+            "{got:?}, not corrupt {what}"
+        );
+    }
+
+    /// Something live on every bitmap page, from each page's middle.
+    fn mark_every_page(f: &mut FreeSet) {
+        for p in 0..f.pages.len() as u64 {
+            let b = p * f.layout.bits + f.layout.bits / 2;
+            if b >= f.grid_first && b < f.blocks && !f.is_busy(b) {
+                f.reserve_run(b, 1).unwrap();
+                f.link(b, 1).unwrap();
+            }
+        }
+    }
+
+    /// Change every bitmap page: a block near each page's end made
+    /// live, or free again if the last call made it live.
+    fn touch_every_page(f: &mut FreeSet, mine: &mut std::collections::BTreeSet<u64>) {
+        for p in 0..f.pages.len() as u64 {
+            let b = (p + 1) * f.layout.bits - 1;
+            if b < f.grid_first || b >= f.blocks {
+                continue;
+            }
+            if mine.remove(&b) {
+                f.free_unreferenced(b, 1).unwrap();
+            } else if !f.is_busy(b) {
+                f.reserve_run(b, 1).unwrap();
+                f.link(b, 1).unwrap();
+                mine.insert(b);
+            }
+        }
+    }
+
+    /// Every store, whatever its size, persists a root of level 1
+    /// naming index pages of level 0 naming its bitmap pages, and the
+    /// bitmap marks all of them.
+    #[test]
+    fn every_store_has_a_root_index_pages_and_bitmap_pages() {
+        for (layout, blocks) in [
+            (Layout::REAL, 512),
+            (Layout::REAL, 3 * BITS_PER_PAGE),
+            (SCALED, 512),
+            (SCALED, 2304),
+        ] {
+            let s = sparse(blocks);
+            let mut f = FreeSet::new(&UNLIMITED, layout, blocks, 10).unwrap();
+            let root = f.persist(&s, 1, 1).unwrap();
+            let mut top: Block = [0; BLOCK];
+            let h = read_block(&s, root, Kind::BitmapIndex, &mut top).unwrap();
+            let indexes = layout.index_pages(blocks);
+            assert_eq!((h.level, u64::from(h.count)), (1, indexes));
+            let mut named = 0;
+            for i in 0..indexes {
+                let mut index: Block = [0; BLOCK];
+                let ptr = slot(&top, i).unwrap();
+                let h = read_block(&s, ptr, Kind::BitmapIndex, &mut index).unwrap();
+                assert_eq!(h.level, 0);
+                for j in 0..u64::from(h.count) {
+                    let page = slot(&index, j).unwrap();
+                    assert_eq!(page, f.pages[named].ptr);
+                    named += 1;
+                }
+            }
+            assert_eq!(named as u64, layout.pages(blocks));
+            assert_eq!(f.used(), 10 + layout.need(blocks));
+            let g = reload(&s, &f, 1);
+            g.own_blocks(|b| assert!(g.is_live(b)));
+        }
+    }
+
+    /// Persist and load in the scaled layout at every page count around
+    /// the fan-out and its square; a later persist writes the index
+    /// pages over a page it gave a block, the root, and no other.
+    #[test]
+    fn the_index_round_trips_around_the_fan_out_and_its_square() {
+        let f6 = SCALED.fanout;
+        let counts = [1, 2, f6 - 1, f6, f6 + 1, 2 * f6 + 1, f6 * f6 - 1, f6 * f6];
+        for pages in counts {
+            for blocks in [pages * 64 - 1, pages * 64] {
+                let s = sparse(blocks);
+                let mut f = FreeSet::new(&UNLIMITED, SCALED, blocks, 2).unwrap();
+                mark_every_page(&mut f);
+                f.persist(&s, 1, 1).unwrap();
+                assert_eq!(f.index.len() as u64, pages.div_ceil(f6), "{blocks}");
+                reload(&s, &f, 1);
+                let (index, bitmap) = (f.index.clone(), f.pages.clone());
+                let (start, n) = f.reserve_high(1, u64::MAX).unwrap();
+                f.link(start, n).unwrap();
+                f.persist(&s, 2, 2).unwrap();
+                for (i, page) in f.index.iter().enumerate() {
+                    let under = (i * f6 as usize..bitmap.len().min((i + 1) * f6 as usize))
+                        .any(|p| f.pages[p].ptr != bitmap[p].ptr);
+                    assert_eq!(page.ptr != index[i].ptr, under, "{blocks}: index page {i}");
+                }
+                reload(&s, &f, 2);
+            }
+        }
+        // Past the square, the layout describes nothing.
+        assert_eq!(
+            FreeSet::new(&UNLIMITED, SCALED, f6 * f6 * 64 + 1, 2).err(),
+            Some(Error::Invalid("free set geometry"))
+        );
+    }
+
+    /// The layout before this one: the superblock naming one index page
+    /// of bitmap pages. Every store's first index page is such a page,
+    /// and as a root it is refused, by load and by the reader backup
+    /// and verify use.
+    #[test]
+    fn a_one_level_free_set_is_corrupt() {
+        let blocks = 4000;
+        let s = sparse(blocks);
+        let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, blocks, 10).unwrap();
+        f.persist(&s, 1, 1).unwrap();
+        let one_level = f.index[0].ptr;
+        let level = "a free-set index page of another level";
+        corrupt(
+            FreeSet::load(&UNLIMITED, &s, Layout::REAL, one_level, blocks, 10, 1),
+            level,
+        );
+        let mut bufs = [[0u8; BLOCK]; READER_BUFS];
+        assert!(matches!(
+            Reader::open(&s, Layout::REAL, one_level, blocks, &mut bufs),
+            Err(Error::Corrupt(c)) if c.what == level
+        ));
+    }
+
+    /// A root or index page of the wrong level, count or kind, or with
+    /// bytes past its count, is `Corrupt`.
+    #[test]
+    fn a_root_or_index_page_of_another_shape_is_corrupt() {
+        let blocks = 13 * 64;
+        let level = |b: &mut Block, l: u8| b[37] = l;
+        let count = |b: &mut Block| b[38] += 1;
+        let past = |b: &mut Block| b[Header::LEN + Pointer::LEN * 6 + 3] = 1;
+        type Case = (&'static str, fn(&mut Block));
+        let cases: [Case; 3] = [
+            ("a free-set index page of another count", count),
+            ("a free-set index page past its count", past),
+            ("a free-set index page header", |b| b[33] = 1),
+        ];
+        let fresh = || {
+            let s = sparse(blocks);
+            let mut f = FreeSet::new(&UNLIMITED, SCALED, blocks, 2).unwrap();
+            f.persist(&s, 1, 1).unwrap();
+            (s, f)
+        };
+        let load = |s: &Sparse, root| FreeSet::load(&UNLIMITED, s, SCALED, root, blocks, 2, 1);
+        // The root.
+        let (s, f) = fresh();
+        let root = edit(&s, f.root(), |b| level(b, 0));
+        corrupt(load(&s, root), "a free-set index page of another level");
+        for (what, change) in cases {
+            let (s, f) = fresh();
+            let root = edit(&s, f.root(), change);
+            corrupt(load(&s, root), what);
+        }
+        corrupt(load(&s, f.pages[0].ptr), "block kind");
+        // An index page, the root resealed over it. The last of three
+        // names one bitmap page, so it has room past its count.
+        let index = |s: &Sparse, f: &FreeSet, change: &dyn Fn(&mut Block)| {
+            let ptr = edit(s, f.index[2].ptr, change);
+            edit(s, f.root(), |b| {
+                ptr.encode(b, Header::LEN + 2 * Pointer::LEN).unwrap();
+            })
+        };
+        let (s, f) = fresh();
+        let root = index(&s, &f, &|b| level(b, 1));
+        corrupt(load(&s, root), "a free-set index page of another level");
+        for (what, change) in cases {
+            let (s, f) = fresh();
+            let root = index(&s, &f, &change);
+            corrupt(load(&s, root), what);
+        }
+        let (s, f) = fresh();
+        let root = edit(&s, f.root(), |b| {
+            f.pages[0]
+                .ptr
+                .encode(b, Header::LEN + Pointer::LEN)
+                .unwrap();
+        });
+        corrupt(load(&s, root), "block kind");
+    }
+
+    /// Load requires the bitmap to mark the root and each index page as
+    /// it marks the bitmap pages.
+    #[test]
+    fn the_bitmap_marks_the_root_and_every_index_page() {
+        let blocks = 13 * 64;
+        for which in 0..=3 {
+            let s = sparse(blocks);
+            let mut f = FreeSet::new(&UNLIMITED, SCALED, blocks, 2).unwrap();
+            let root = f.persist(&s, 1, 1).unwrap();
+            reload(&s, &f, 1);
+            let own = match which {
+                0 => root.address,
+                i => f.index[i - 1].ptr.address,
+            };
+            let lie = rewrite_page(&s, SCALED, root, blocks, own / 64, |page| {
+                let byte = Header::LEN + (own % 64 / 8) as usize;
+                page[byte] &= !(1 << (own % 8));
+            })
+            .unwrap();
+            corrupt(
+                FreeSet::load(&UNLIMITED, &s, SCALED, lie, blocks, 2, 1),
+                "bitmap omits itself",
+            );
+        }
+    }
+
+    /// The pages a persist allocates can change a bitmap page under
+    /// another index page than any it had to write; the fixed point
+    /// writes that index page too.
+    #[test]
+    fn persist_fixpoint_reaches_index_pages_its_own_blocks_dirty() {
+        // Index page 0 names bitmap pages 0 to 5, blocks below 384. The
+        // grid starts just below page 6, under index page 1, so what
+        // persist allocates lands there.
+        let blocks = 18 * 64;
+        let grid_first = 6 * 64 - 1;
+        let s = sparse(blocks);
+        let mut f = FreeSet::new(&UNLIMITED, SCALED, blocks, grid_first).unwrap();
+        f.persist(&s, 1, 1).unwrap();
+        reload(&s, &f, 1);
+        let before = f.index.clone();
+        // Change only page 17, under index page 2.
+        let (start, n) = f.reserve_high(1, u64::MAX).unwrap();
+        assert_eq!(start / 64, 17);
+        f.link(start, n).unwrap();
+        f.persist(&s, 2, 2).unwrap();
+        assert_ne!(f.index[1].ptr, before[1].ptr);
+        reload(&s, &f, 2);
+    }
+
+    /// Growth across an index page's end, persisted and loaded.
+    #[test]
+    fn growth_adds_index_pages() {
+        let s = sparse(36 * 64);
+        let mut f = FreeSet::new(&UNLIMITED, SCALED, 6 * 64, 2).unwrap();
+        f.persist(&s, 1, 1).unwrap();
+        for (seq, blocks) in [(2, 6 * 64 + 1), (3, 13 * 64), (4, 36 * 64)] {
+            f.grow(&UNLIMITED, blocks).unwrap();
+            mark_every_page(&mut f);
+            f.persist(&s, seq, seq).unwrap();
+            assert_eq!(f.index.len() as u64, SCALED.index_pages(blocks));
+            reload(&s, &f, seq);
+        }
+        assert!(f.grow(&UNLIMITED, 36 * 64 + 1).is_err());
+    }
+
+    /// `persist` refuses by the release queue's capacity as the guards
+    /// read it, before changing anything.
+    #[test]
+    fn persist_refuses_past_the_release_cap_it_is_given() {
+        let blocks = 13 * 64;
+        let s = sparse(blocks);
+        let mut f = FreeSet::new(&UNLIMITED, SCALED, blocks, 2).unwrap();
+        f.persist(&s, 1, 1).unwrap();
+        let most = SCALED.need(blocks) as usize;
+        for _ in 0..2 {
+            let b = f.alloc_low().unwrap();
+            f.release(b, 1, 9, 0).unwrap();
+        }
+        f.cap_release_queue(most + 1);
+        let before = (f.used(), f.available(), f.root(), f.pending_releases());
+        assert_eq!(f.persist(&s, 2, 2), Err(Error::Busy(BUSY_RELEASES)));
+        assert_eq!(
+            (f.used(), f.available(), f.root(), f.pending_releases()),
+            before
+        );
+        f.cap_release_queue(most + 2);
+        f.persist(&s, 2, 2).unwrap();
+        reload(&s, &f, 2);
+    }
+
+    /// A page born at `b` and replaced at `x` is in the images of
+    /// checkpoints `b..x`: the one predicate frees it exactly when no
+    /// hold names it, for one, two and three holds at every boundary.
+    #[test]
+    fn a_hold_names_a_page_from_its_birth_to_its_replacement() {
+        let page = |born, x| Release {
+            start: 0,
+            blocks: 1,
+            own: true,
+            after_commit: 0,
+            after_checkpoint: x,
+            born,
+        };
+        let pins = holding;
+        let names = |born, x, h| born <= h && h < x;
+        for x in 1..8u64 {
+            for born in 0..x {
+                let r = page(born, x);
+                assert!(r.ready(0, x, Pins::NONE));
+                assert!(!r.ready(0, x - 1, Pins::NONE), "not yet durable");
+                for h1 in 0..9 {
+                    assert_eq!(r.ready(0, x, pins(&[h1])), !names(born, x, h1));
+                    for h2 in h1 + 1..9 {
+                        for h3 in [None, Some(h2 + 1), Some(8)] {
+                            let mut holds = vec![h1, h2];
+                            holds.extend(h3.filter(|&h| h < 9 && h > h2));
+                            let ready = r.ready(0, x, pins(&holds));
+                            let named = holds.iter().any(|&h| names(born, x, h));
+                            assert_eq!(ready, !named, "{born} {x} {holds:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // A tree page's release waits for its commit alone.
+        let tree = Release {
+            own: false,
+            born: 0,
+            after_commit: 5,
+            ..page(0, 0)
+        };
+        assert!(tree.ready(5, 0, pins(&[0, 3])));
+        assert!(!tree.ready(5, 0, pin(4)));
+    }
+
+    /// Births: 0 in a new free set, the writing checkpoint's for what a
+    /// persist writes, the opened checkpoint's for what a load reads;
+    /// an index page or root not written keeps its own, and a release
+    /// carries the birth of the page it replaces.
+    #[test]
+    fn births_are_the_writing_or_the_opened_checkpoints() {
+        let blocks = 13 * 64;
+        let s = sparse(blocks);
+        let all = |f: &FreeSet| -> Vec<u64> {
+            let mut v = vec![f.root.born];
+            v.extend(f.index.iter().chain(&f.pages).map(|p| p.born));
+            v
+        };
+        let mut f = FreeSet::new(&UNLIMITED, SCALED, blocks, 2).unwrap();
+        assert!(all(&f).iter().all(|&b| b == 0));
+        f.persist(&s, 4, 1).unwrap();
+        assert!(all(&f).iter().all(|&b| b == 4));
+        let mut g = reload(&s, &f, 7);
+        assert!(all(&g).iter().all(|&b| b == 7));
+        // Page 12, under index page 2, changes; persisting changes the
+        // low pages, under index page 0, as well.
+        let (start, n) = g.reserve_high(1, u64::MAX).unwrap();
+        g.link(start, n).unwrap();
+        let old = (g.index.clone(), g.pages.clone(), g.root);
+        g.persist(&s, 8, 2).unwrap();
+        assert_eq!(g.root.born, 8);
+        let pages = g.index.iter().zip(&old.0).chain(g.pages.iter().zip(&old.1));
+        for (now, was) in pages {
+            assert_eq!(now.born, if now.ptr == was.ptr { 7 } else { 8 });
+        }
+        assert_eq!(g.index[1].ptr, old.0[1].ptr, "index page 1 not written");
+        let own: Vec<_> = g.releases.iter().filter(|r| r.own).collect();
+        assert!(own.iter().all(|r| r.born == 7 && r.after_checkpoint == 8));
+        assert!(own.iter().any(|r| r.start == old.2.ptr.address));
+        g.reclaim(2, 8, Pins::NONE);
+        // Index page 1 replaced at 9 releases its birth, 7; the root
+        // its own, 8.
+        let b = 6 * 64 + 10;
+        g.reserve_run(b, 1).unwrap();
+        g.link(b, 1).unwrap();
+        let (index1, root) = (g.index[1], g.root);
+        g.persist(&s, 9, 3).unwrap();
+        let born = |address| {
+            g.releases
+                .iter()
+                .find(|r| r.start == address)
+                .map(|r| r.born)
+        };
+        assert_eq!(
+            (born(index1.ptr.address), born(root.ptr.address)),
+            (Some(7), Some(8))
+        );
+    }
+
+    /// A free set whose every checkpoint changes every bitmap page,
+    /// under holds, each its checkpoint, root and bitmap.
+    struct Churn {
+        s: Sparse,
+        f: FreeSet,
+        mine: std::collections::BTreeSet<u64>,
+        held: Vec<(u64, Pointer, Vec<u64>)>,
+        need: usize,
+    }
+
+    impl Churn {
+        fn new(blocks: u64) -> Self {
+            Churn {
+                s: sparse(blocks),
+                f: FreeSet::new(&UNLIMITED, SCALED, blocks, 2).unwrap(),
+                mine: Default::default(),
+                held: Vec::new(),
+                need: SCALED.need(blocks) as usize,
+            }
+        }
+
+        fn own(&self) -> usize {
+            self.f.releases.iter().filter(|r| r.own).count()
+        }
+
+        /// Checkpoint `seq` under the holds: what `reclaimable` counts,
+        /// `reclaim` frees; at most `need` of the free set's pages stay
+        /// queued for each hold; and every hold reads its own.
+        fn checkpoint(&mut self, seq: u64) {
+            let f = &mut self.f;
+            touch_every_page(f, &mut self.mine);
+            f.persist(&self.s, seq, seq).unwrap();
+            let seqs: Vec<u64> = self.held.iter().map(|h| h.0).collect();
+            let pins = holding(&seqs);
+            let would = f.reclaimable(seq, seq, pins);
+            let queued = f.releases.len();
+            f.reclaim(seq, seq, pins);
+            assert_eq!(queued - f.releases.len(), would.ready);
+            assert_eq!(would.pinned, !f.releases.is_empty());
+            let most = self.held.len() * self.need;
+            assert!(
+                self.own() <= most,
+                "{} queued at {seq} for holds {seqs:?}, of {most}",
+                self.own()
+            );
+            let blocks = self.f.blocks;
+            for (h, root, live) in &self.held {
+                let g = FreeSet::load(&UNLIMITED, &self.s, SCALED, *root, blocks, 2, *h).unwrap();
+                assert_eq!(g.live.words(), &live[..], "hold {h} at {seq}");
+            }
+        }
+
+        /// Hold checkpoint `seq`, the last one taken.
+        fn hold(&mut self, seq: u64) {
+            let f = &self.f;
+            self.held.push((seq, f.root(), f.live.words().to_vec()));
+        }
+
+        fn end(&mut self, seq: u64) {
+            self.held.retain(|h| h.0 != seq);
+        }
+    }
+
+    /// Over checkpoints that each change every bitmap page, a hold
+    /// keeps only the pages of its own checkpoint, at most `need` of
+    /// them, after every checkpoint; every hold, ended in any order, a
+    /// middle one first among them, still reads its own; what
+    /// `reclaimable` counts at each checkpoint, `reclaim` frees.
+    #[test]
+    fn a_hold_keeps_its_own_pages_alone() {
+        let holds: &[u64] = &[3, 6, 9];
+        let orders: &[[usize; 3]] = &[
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for n in 0..=holds.len() {
+            for order in orders.iter().take(if n == 3 { 6 } else { 1 }) {
+                let mut c = Churn::new(13 * 64);
+                for seq in 1..=30u64 {
+                    c.checkpoint(seq);
+                    if holds.get(..n).is_some_and(|h| h.contains(&seq)) {
+                        c.hold(seq);
+                    }
+                }
+                // After the last hold, what is queued stops growing.
+                let kept = c.own();
+                for seq in 31..=40 {
+                    c.checkpoint(seq);
+                    assert!(c.own() <= kept);
+                }
+                // End them in this order, each left still reading its
+                // own and keeping no more.
+                let mut seq = 40;
+                for &i in order.iter().filter(|&&i| i < n) {
+                    c.end(holds[i]);
+                    for _ in 0..3 {
+                        seq += 1;
+                        c.checkpoint(seq);
+                    }
+                }
+                assert_eq!(c.own(), 0);
+            }
+        }
+    }
+
+    /// One long hold and a newer one replaced every three checkpoints,
+    /// as a long backup overlapped by successive verifies: the free
+    /// set's pages queued stay within `need` a hold throughout, not
+    /// growing with the holds that came and went.
+    #[test]
+    fn rolling_holds_keep_their_own_alone() {
+        let mut c = Churn::new(13 * 64);
+        for seq in 1..=60u64 {
+            c.checkpoint(seq);
+            if seq == 3 {
+                c.hold(seq);
+            } else if seq > 3 && seq % 3 == 0 {
+                if let Some(&(newer, ..)) = c.held.get(1) {
+                    c.end(newer);
+                }
+                c.hold(seq);
+            }
+        }
+        assert_eq!(c.held.len(), 2);
+        assert!(c.own() <= 2 * c.need);
+    }
+
+    /// `reclaim` reports data blocks: runs and bulk generations, not
+    /// the free set's own pages, which every persist that changed
+    /// anything replaces.
+    #[test]
+    fn reclaim_counts_data_blocks_alone() {
+        let s = sparse(512);
+        let mut f = FreeSet::new(&UNLIMITED, SCALED, 512, 2).unwrap();
+        f.persist(&s, 1, 1).unwrap();
+        f.alloc_low().unwrap();
+        f.persist(&s, 2, 2).unwrap();
+        let available = f.available();
+        assert_eq!(f.reclaim(2, 2, Pins::NONE), 0);
+        assert!(
+            f.available() >= available + 3,
+            "the pages are free all the same"
+        );
+        let a = f.alloc_low().unwrap();
+        let b = f.alloc_low().unwrap();
+        f.release(a, 1, 3, 0).unwrap();
+        f.release_bulk(b, 3).unwrap();
+        f.persist(&s, 3, 3).unwrap();
+        assert_eq!(f.reclaim(3, 3, Pins::NONE), 2);
+        assert_eq!(f.pending_releases(), 0);
+    }
+
+    /// The real layout on sparse storage: a small store, and one index
+    /// page's end and a block past it, where a second index page
+    /// begins. Its sizes run one after another, each tens of MiB.
+    #[test]
+    fn the_index_at_the_real_scale() {
+        let end = BITS_PER_PAGE * INDEX_SLOTS as u64;
+        assert_eq!(end, 22_086_528);
+        for blocks in [512, end, end + 1] {
+            let s = sparse(blocks);
+            let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, blocks, 10).unwrap();
+            let (start, n) = f.reserve_high(3, u64::MAX).unwrap();
+            f.link(start, n).unwrap();
+            f.persist(&s, 1, 1).unwrap();
+            assert_eq!(f.index.len(), if blocks > end { 2 } else { 1 });
+            assert_eq!(f.used(), 10 + 3 + Layout::REAL.need(blocks));
+            reload(&s, &f, 1);
+        }
+    }
+
+    /// A bitmap page marking a block past the store, or holding a byte
+    /// past the blocks it describes, is refused: load copies whole
+    /// words, so this check alone keeps the counts true.
+    #[test]
+    fn a_bitmap_past_the_end_is_corrupt() {
+        type Lie = fn(&mut Block, u64);
+        // Bit `blocks`, at offset `off` of the last page.
+        let past: Lie = |page, off| page[Header::LEN + (off / 8) as usize] |= 1 << (off % 8);
+        // A byte after the word a scaled page describes.
+        let tail: Lie = |page, _| page[Header::LEN + 8] = 1;
+        for (layout, blocks, lie) in [
+            (Layout::REAL, 4000, past),
+            (SCALED, 5 * 64 + 10, past),
+            (SCALED, 5 * 64 + 10, tail),
+        ] {
+            let s = sparse(blocks);
+            let mut f = FreeSet::new(&UNLIMITED, layout, blocks, 2).unwrap();
+            let root = f.persist(&s, 1, 1).unwrap();
+            reload(&s, &f, 1);
+            let last = layout.pages(blocks) - 1;
+            let off = blocks - last * layout.bits;
+            let root = rewrite_page(&s, layout, root, blocks, last, |p| lie(p, off)).unwrap();
+            corrupt(
+                FreeSet::load(&UNLIMITED, &s, layout, root, blocks, 2, 1),
+                "bitmap past the end",
+            );
+        }
+    }
+
+    /// A read that fails leaves the reader holding nothing of it: the
+    /// pages read before are read again, not taken from a buffer the
+    /// failed read overwrote.
+    #[test]
+    fn a_failed_read_leaves_the_reader_holding_nothing() {
+        let blocks = 13 * 64;
+        // A damaged index page (page 6's), then a damaged bitmap page.
+        for damaged in [true, false] {
+            let s = store(blocks);
+            let mut f = FreeSet::new(&UNLIMITED, SCALED, blocks, 2).unwrap();
+            f.persist(&s, 1, 1).unwrap();
+            let mut bufs = [[0u8; BLOCK]; READER_BUFS];
+            let mut r = Reader::open(&s, SCALED, f.root(), blocks, &mut bufs).unwrap();
+            let word = |r: &mut Reader, bufs: &mut [Block], p: u64| {
+                let ptr = r.read_page(&s, bufs, p).unwrap();
+                (ptr, r.word(bufs, 0))
+            };
+            let first = word(&mut r, &mut bufs, 0);
+            assert_eq!(first.0, f.pages[0].ptr);
+            let (bad, p) = if damaged {
+                (f.index[1].ptr, 6)
+            } else {
+                (f.pages[12].ptr, 12)
+            };
+            s.rot(bad.address * BLOCK64 + 100, 1).unwrap();
+            assert!(r.read_page(&s, &mut bufs, p).is_err());
+            assert_eq!(word(&mut r, &mut bufs, 0), first, "index page {damaged}");
+            assert_eq!(word(&mut r, &mut bufs, 1).0, f.pages[1].ptr);
+        }
+    }
+
+    /// load reads each of the free set's pages once: every index page
+    /// before the bitmap pages it names.
+    #[test]
+    fn load_reads_each_page_once() {
+        let blocks = 13 * 64;
+        let s = sparse(blocks);
+        let mut f = FreeSet::new(&UNLIMITED, SCALED, blocks, 2).unwrap();
+        f.persist(&s, 1, 1).unwrap();
+        s.2.lock().unwrap().clear();
+        FreeSet::load(&UNLIMITED, &s, SCALED, f.root(), blocks, 2, 1).unwrap();
+        let mut read = std::mem::take(&mut *s.2.lock().unwrap());
+        let mut own = Vec::new();
+        f.own_blocks(|b| own.push(b));
+        read.sort_unstable();
+        own.sort_unstable();
+        assert_eq!(read, own);
+    }
+
+    /// One reader: no source of the crate but this one and the kinds'
+    /// own decodes an index page, so `load`, backup and verify read the
+    /// index alike (DESIGN.md §6).
+    #[test]
+    fn nothing_else_decodes_an_index_page() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut dirs = vec![src.clone()];
+        let mut files = 0;
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                if path.extension() != Some(std::ffi::OsStr::new("rs")) {
+                    continue;
+                }
+                files += 1;
+                let name = path
+                    .strip_prefix(&src)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                let text = std::fs::read_to_string(&path).unwrap();
+                if name != "freeset.rs" && name != "layout.rs" {
+                    for word in ["Kind::BitmapIndex", "INDEX_SLOTS"] {
+                        assert!(!text.contains(word), "{name} names {word}");
+                    }
+                }
+            }
+        }
+        assert!(files > 20, "{files} sources");
     }
 }

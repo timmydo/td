@@ -1230,6 +1230,8 @@ impl<'c, S: Storage> Writer<'c, S> {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use crate::db::Pins;
+    use crate::freeset::Layout;
     use crate::layout::{verify, BLOCK64};
     use crate::sim::{Rng, SimStorage};
     use std::collections::BTreeMap;
@@ -1414,7 +1416,13 @@ mod tests {
         let blocks = 1500;
         let s = storage(blocks);
         let cache = Cache::small(&s, 200).unwrap();
-        let mut free = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
+        let mut free = FreeSet::new(
+            &td_alloc::Alloc::new(usize::MAX),
+            Layout::REAL,
+            blocks,
+            GRID,
+        )
+        .unwrap();
         let mut w = Writer::new(&cache, 9).unwrap();
         let mut rng = Rng::new(42);
         let mut model = Model::new();
@@ -1456,7 +1464,7 @@ mod tests {
             check_scans(&cache, root, &model, &mut rng);
             // No snapshot outlives its group here.
             cache.flush_dirty().unwrap();
-            free.reclaim(group, 0, u64::MAX);
+            free.reclaim(group, 0, Pins::NONE);
         }
         assert!(max_height >= 2, "height {max_height}");
         // Delete the rest.
@@ -1470,7 +1478,7 @@ mod tests {
         root = seal(&mut w, &mut free, root);
         assert_eq!(root, Root::EMPTY);
         cache.flush_dirty().unwrap();
-        free.reclaim(61, 0, u64::MAX);
+        free.reclaim(61, 0, Pins::NONE);
         check_structure(&cache, &free, root);
         assert_eq!(free.used(), GRID);
     }
@@ -1480,7 +1488,13 @@ mod tests {
         let blocks = 1200;
         let s = storage(blocks);
         let cache = Cache::small(&s, 600).unwrap();
-        let mut free = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
+        let mut free = FreeSet::new(
+            &td_alloc::Alloc::new(usize::MAX),
+            Layout::REAL,
+            blocks,
+            GRID,
+        )
+        .unwrap();
         let mut w = Writer::new(&cache, 1).unwrap();
         let mut rng = Rng::new(7);
         let mut model = Model::new();
@@ -1509,7 +1523,7 @@ mod tests {
             heights.push(root.height);
             check_structure(&cache, &free, root);
             cache.flush_dirty().unwrap();
-            free.reclaim(group as u64 + 1, 0, u64::MAX);
+            free.reclaim(group as u64 + 1, 0, Pins::NONE);
         }
         let top = *heights.last().unwrap();
         assert_eq!(top, 4, "{heights:?}");
@@ -1544,7 +1558,7 @@ mod tests {
             check_structure(&cache, &free, root);
             check_gets(&cache, root, &model, &mut rng);
             cache.flush_dirty().unwrap();
-            free.reclaim(commit, 0, u64::MAX);
+            free.reclaim(commit, 0, Pins::NONE);
         }
         assert_eq!(root, Root::EMPTY);
         assert_eq!(free.used(), GRID);
@@ -1564,7 +1578,13 @@ mod tests {
         let blocks = 600;
         let s = storage(blocks);
         let cache = Cache::small(&s, 500).unwrap();
-        let mut free = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
+        let mut free = FreeSet::new(
+            &td_alloc::Alloc::new(usize::MAX),
+            Layout::REAL,
+            blocks,
+            GRID,
+        )
+        .unwrap();
         let mut w = Writer::new(&cache, 1).unwrap();
         let mut rng = Rng::new(3);
         let mut model = Model::new();
@@ -1612,7 +1632,13 @@ mod tests {
         let blocks = 1200;
         let s = storage(blocks);
         let cache = Cache::small(&s, 24).unwrap();
-        let mut free = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
+        let mut free = FreeSet::new(
+            &td_alloc::Alloc::new(usize::MAX),
+            Layout::REAL,
+            blocks,
+            GRID,
+        )
+        .unwrap();
         let mut w = Writer::new(&cache, 1).unwrap();
         let mut rng = Rng::new(17);
         let mut model = Model::new();
@@ -1627,7 +1653,7 @@ mod tests {
             }
             root = seal(&mut w, &mut free, root);
             cache.flush_dirty().unwrap();
-            free.reclaim(group, 0, u64::MAX);
+            free.reclaim(group, 0, Pins::NONE);
         }
         let pages = walk(&cache, root).len();
         assert!(pages > 3 * cache.frames(), "{pages} pages");
@@ -1658,7 +1684,13 @@ mod tests {
         // The writer pins its group: a group larger than the cache is
         // refused with Busy, not grown.
         let tiny = Cache::small(&s, 4).unwrap();
-        let mut free2 = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
+        let mut free2 = FreeSet::new(
+            &td_alloc::Alloc::new(usize::MAX),
+            Layout::REAL,
+            blocks,
+            GRID,
+        )
+        .unwrap();
         let mut w2 = Writer::new(&tiny, 2).unwrap();
         w2.begin(&mut free2, 1).unwrap();
         let mut r2 = Root::EMPTY;
@@ -1681,7 +1713,13 @@ mod tests {
         let blocks = 1500;
         let s = storage(blocks);
         let cache = Cache::small(&s, 64).unwrap();
-        let mut free = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
+        let mut free = FreeSet::new(
+            &td_alloc::Alloc::new(usize::MAX),
+            Layout::REAL,
+            blocks,
+            GRID,
+        )
+        .unwrap();
         let mut w = Writer::new(&cache, 1).unwrap();
         let mut rng = Rng::new(23);
         let mut model = Model::new();
@@ -1744,7 +1782,7 @@ mod tests {
                 root = seal(&mut w, &mut free, root);
                 cache.flush_dirty().unwrap();
                 let available = free.available();
-                free.reclaim(group, 0, 6);
+                free.reclaim(group, 0, Pins::snapshot(6));
                 reused_while_pinned += free.available() - available;
                 assert!(pinned.iter().all(|&a| free.is_busy(a)));
             }
@@ -1752,7 +1790,7 @@ mod tests {
         assert!(reused_while_pinned > 0);
         // Unpinned, the snapshot's blocks are reclaimed and reused.
         cache.flush_dirty().unwrap();
-        free.reclaim(40, 0, u64::MAX);
+        free.reclaim(40, 0, Pins::NONE);
         assert!(pinned.iter().any(|&a| !free.is_busy(a)));
     }
 
@@ -1763,7 +1801,7 @@ mod tests {
         let s = SimStorage::with_admission(bytes, bytes, 11, td_alloc::Alloc::new(7)).unwrap();
         let memory = crate::cache::tests::setup_budget();
         let cache = Cache::with_frames(&memory, &s, 48).unwrap();
-        let mut free = FreeSet::new(&memory, blocks, GRID).unwrap();
+        let mut free = FreeSet::new(&memory, Layout::REAL, blocks, GRID).unwrap();
         let mut w = Writer::new(&cache, 1).unwrap();
         let mut root = Root::EMPTY;
         crate::cache::tests::exhaust_setup(&memory);
@@ -1781,7 +1819,7 @@ mod tests {
             }
             root = seal(&mut w, &mut free, root);
             cache.flush_dirty().unwrap();
-            free.reclaim(group, 0, u64::MAX);
+            free.reclaim(group, 0, Pins::NONE);
         }
         cache.flush_dirty().unwrap();
         let mut c = Cursor::new(root, Direction::Reverse, Start::Edge).unwrap();
@@ -1849,7 +1887,13 @@ mod tests {
     fn errors_inside_reads_lose_no_rows() {
         let blocks = 500;
         let s = storage(blocks);
-        let mut free = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
+        let mut free = FreeSet::new(
+            &td_alloc::Alloc::new(usize::MAX),
+            Layout::REAL,
+            blocks,
+            GRID,
+        )
+        .unwrap();
         let (root, model) = written_tree(&s, &mut free);
         assert_eq!(root.height, 2);
         let mut rng = Rng::new(31);
@@ -1911,7 +1955,13 @@ mod tests {
     fn callbacks_run_with_no_lock_held() {
         let blocks = 500;
         let s = storage(blocks);
-        let mut free = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
+        let mut free = FreeSet::new(
+            &td_alloc::Alloc::new(usize::MAX),
+            Layout::REAL,
+            blocks,
+            GRID,
+        )
+        .unwrap();
         let (root, model) = written_tree(&s, &mut free);
         let cache = Cache::small(&s, 8).unwrap();
         // A callback that writes back, reads the same tree and evicts:
@@ -1987,7 +2037,13 @@ mod tests {
         let blocks = 1500;
         let s = storage(blocks);
         let cache = Cache::small(&s, 200).unwrap();
-        let mut free = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
+        let mut free = FreeSet::new(
+            &td_alloc::Alloc::new(usize::MAX),
+            Layout::REAL,
+            blocks,
+            GRID,
+        )
+        .unwrap();
         let mut w = Writer::new(&cache, 4).unwrap();
         let mut rng = Rng::new(77);
         let mut model = Model::new();
@@ -2042,7 +2098,7 @@ mod tests {
                 check_structure(&cache, &free, root);
             }
             cache.flush_dirty().unwrap();
-            free.reclaim(commit, 0, u64::MAX);
+            free.reclaim(commit, 0, Pins::NONE);
         }
         assert!(discarded > 50, "{discarded}");
         // A seal that stops partway: part of the group sealed (dirty,
@@ -2072,7 +2128,13 @@ mod tests {
         w.begin(&mut free, commit).unwrap();
         assert!(w.put(&mut free, root, &[0; KEY_MAX + 1], b"").is_err());
         assert!(!w.must_discard());
-        let mut unmarked = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
+        let mut unmarked = FreeSet::new(
+            &td_alloc::Alloc::new(usize::MAX),
+            Layout::REAL,
+            blocks,
+            GRID,
+        )
+        .unwrap();
         assert_eq!(
             w.put(&mut unmarked, root, b"k", b"v"),
             Err(Error::Invalid("no group"))
@@ -2087,7 +2149,13 @@ mod tests {
         let blocks = 400;
         let s = storage(blocks);
         let cache = Cache::small(&s, 100).unwrap();
-        let mut free = FreeSet::new(&td_alloc::Alloc::new(usize::MAX), blocks, GRID).unwrap();
+        let mut free = FreeSet::new(
+            &td_alloc::Alloc::new(usize::MAX),
+            Layout::REAL,
+            blocks,
+            GRID,
+        )
+        .unwrap();
         let mut w = Writer::new(&cache, 1).unwrap();
         let mut root = Root::EMPTY;
         w.begin(&mut free, 1).unwrap();

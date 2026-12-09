@@ -31,10 +31,9 @@
 
 use crate::blob::{self, Head as BlobHead, CHUNK, KEY_LEN, MAX_RUNS};
 use crate::btree::{Root, MAX_HEIGHT};
-use crate::bytes::u64_at;
 use crate::engine::{TreeInfo, BLOBS, DIRECTORY, FIRST_USER_TREE, MAX_TREES};
 use crate::error::Error;
-use crate::freeset::{BITS_PER_PAGE, INDEX_SLOTS};
+use crate::freeset::{Layout, Reader, READER_BUFS};
 use crate::io::Storage;
 use crate::key::KEY_MAX;
 use crate::layout::{read_block, Block, Header, Kind, Pointer, BLOCK, BLOCK64, LOG_FIRST};
@@ -184,7 +183,7 @@ pub fn budget_for(blocks: u64) -> usize {
     let words = usize::try_from(blocks.div_ceil(64)).unwrap_or(usize::MAX);
     words
         .saturating_mul(8)
-        .saturating_add((MAX_HEIGHT + 3) * BLOCK)
+        .saturating_add((MAX_HEIGHT + 1 + READER_BUFS) * BLOCK)
         .saturating_add(MAX_TREES as usize * std::mem::size_of::<(u32, TreeInfo)>())
         .saturating_add(64 << 10)
 }
@@ -586,6 +585,18 @@ pub fn store(
     alive: &dyn Fn() -> bool,
     sink: &mut dyn FnMut(Note<'_>) -> bool,
 ) -> Result<Report, Error> {
+    store_in(storage, sb, Layout::REAL, budget, alive, sink)
+}
+
+/// [`store`], of a store in free-set layout `layout`.
+pub(crate) fn store_in(
+    storage: &dyn Storage,
+    sb: &Superblock,
+    layout: Layout,
+    budget: &Budget,
+    alive: &dyn Fn() -> bool,
+    sink: &mut dyn FnMut(Note<'_>) -> bool,
+) -> Result<Report, Error> {
     let blocks = sb.block_count;
     let grid_first = LOG_FIRST
         .checked_add(sb.log_blocks)
@@ -617,7 +628,7 @@ pub fn store(
     }
     cx.report.reached = grid_first;
     let mut walker = Walker::new(budget)?;
-    let mut spare = BudgetVec::filled(budget, 2, [0u8; BLOCK]).map_err(alloc)?;
+    let mut spare = BudgetVec::filled(budget, READER_BUFS, [0u8; BLOCK]).map_err(alloc)?;
     let mut value = BudgetVec::filled(budget, INLINE_MAX, 0u8).map_err(alloc)?;
     let mut entries: BudgetVec<(u32, TreeInfo)> =
         td_alloc::BudgetVec::with_capacity(budget, MAX_TREES as usize).map_err(alloc)?;
@@ -706,7 +717,7 @@ pub fn store(
     }
     cx.report.trees = entries.len() as u64;
     receipts(&mut cx, &mut walker, &entries, &mut spare, &mut value);
-    free_set(&mut cx, sb, &mut spare)?;
+    free_set(&mut cx, sb, layout, &mut spare);
     if cx.stopped {
         return Err(Error::Invalid("verify stopped"));
     }
@@ -1114,72 +1125,94 @@ fn receipts(
     cx.quiet = false;
 }
 
-/// The checkpoint's free set against what was reached.
-fn free_set(cx: &mut Ctx<'_>, sb: &Superblock, spare: &mut [Block]) -> Result<(), Error> {
-    let (index, page) = match spare {
-        [a, b, ..] => (a, b),
-        _ => return Err(Error::Alloc),
-    };
-    let ix = sb.free_set_root;
-    let header = match read_block(cx.storage, ix, Kind::BitmapIndex, index) {
-        Ok(h) => h,
-        Err(_) => {
+/// What a finding says of a free-set page that did not read.
+fn unread(e: Error, otherwise: &'static str) -> &'static str {
+    match e {
+        Error::Corrupt(c) => c.what,
+        _ => otherwise,
+    }
+}
+
+/// The checkpoint's free set against what was reached, read through
+/// the free set's own reader. Its root, index pages and bitmap pages
+/// are reached first, then every bit is compared.
+fn free_set(cx: &mut Ctx<'_>, sb: &Superblock, layout: Layout, bufs: &mut [Block]) {
+    let root = sb.free_set_root;
+    let mut reader = match Reader::open(cx.storage, layout, root, cx.blocks, bufs) {
+        Ok(r) => r,
+        Err(e) => {
             cx.found(Finding::FreeSet {
-                address: ix.address,
-                what: "an index that does not verify",
+                address: root.address,
+                what: unread(e, "a root that does not read"),
             });
-            return Ok(());
+            return;
         }
     };
-    let pages = cx.blocks.div_ceil(BITS_PER_PAGE);
-    if u64::from(header.count) != pages || pages > INDEX_SLOTS as u64 {
-        cx.found(Finding::FreeSet {
-            address: ix.address,
-            what: "an index of another page count",
-        });
-        return Ok(());
-    }
-    cx.mark(u32::MAX, ix.address);
-    let ptr = |index: &Block, p: u64| {
-        Pointer::decode(index, Header::LEN + Pointer::LEN * usize::try_from(p).ok()?)
-    };
-    for p in 0..pages {
-        if let Some(ptr) = ptr(index, p) {
-            cx.mark(u32::MAX, ptr.address);
-        }
-    }
-    let words_per_page = (BLOCK - Header::LEN) / 8;
-    let mut used = 0u64;
-    for p in 0..pages {
+    cx.mark(u32::MAX, root.address);
+    for i in 0..reader.index_pages() {
         if !cx.live() {
-            return Ok(());
+            return;
         }
-        let Some(ptr) = ptr(index, p) else { continue };
-        if read_block(cx.storage, ptr, Kind::Bitmap, page).is_err() {
+        let Ok(ptr) = reader.index_pointer(bufs, i) else {
+            continue;
+        };
+        cx.mark(u32::MAX, ptr.address);
+        if let Err(e) = reader.read_index(cx.storage, bufs, i) {
             cx.found(Finding::FreeSet {
                 address: ptr.address,
-                what: "a bitmap page that does not verify",
+                what: unread(e, "an index page that does not read"),
             });
             continue;
         }
-        for i in 0..words_per_page {
-            let word = u64_at(page, Header::LEN + 8 * i).unwrap_or(0);
-            let first = (p * BITS_PER_PAGE) + 64 * i as u64;
-            for bit in 0..64u64 {
-                let b = first + bit;
-                let live = word & (1 << bit) != 0;
-                if b >= cx.blocks {
-                    if live {
-                        cx.found(Finding::FreeSet {
-                            address: ptr.address,
-                            what: "a bit past the store",
-                        });
-                    }
+        for p in reader.index_range(i) {
+            if let Ok(ptr) = reader.page_pointer(cx.storage, bufs, p) {
+                cx.mark(u32::MAX, ptr.address);
+            }
+        }
+    }
+    let words = reader.words();
+    let mut used = 0u64;
+    for i in 0..reader.index_pages() {
+        // An index page that did not read was found above.
+        if reader.read_index(cx.storage, bufs, i).is_err() {
+            continue;
+        }
+        for p in reader.index_range(i) {
+            if !cx.live() {
+                return;
+            }
+            let ptr = match reader.read_page(cx.storage, bufs, p) {
+                Ok(ptr) => ptr,
+                Err(e) => {
+                    let address = reader
+                        .page_pointer(cx.storage, bufs, p)
+                        .map_or(0, |ptr| ptr.address);
+                    cx.found(Finding::FreeSet {
+                        address,
+                        what: unread(e, "a bitmap page that does not read"),
+                    });
                     continue;
                 }
-                used += u64::from(live);
-                if live != cx.reached(b) {
-                    cx.found(Finding::Free { address: b, live });
+            };
+            if !reader.page_clean(bufs) {
+                cx.found(Finding::FreeSet {
+                    address: ptr.address,
+                    what: "a bitmap page marking past the store's end",
+                });
+            }
+            let first = reader.first_block(p);
+            for w in 0..words {
+                let word = reader.word(bufs, w);
+                for bit in 0..64u64 {
+                    let b = first + 64 * w as u64 + bit;
+                    if b >= cx.blocks {
+                        break;
+                    }
+                    let live = word & (1 << bit) != 0;
+                    used += u64::from(live);
+                    if live != cx.reached(b) {
+                        cx.found(Finding::Free { address: b, live });
+                    }
                 }
             }
         }
@@ -1192,5 +1225,4 @@ fn free_set(cx: &mut Ctx<'_>, sb: &Superblock, spare: &mut [Block]) -> Result<()
             found: used,
         });
     }
-    Ok(())
 }

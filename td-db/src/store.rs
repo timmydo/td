@@ -4,7 +4,7 @@
 use crate::checksum::H128;
 use crate::db::Pins;
 use crate::error::Error;
-use crate::freeset::{FreeSet, MAX_BLOCKS};
+use crate::freeset::{FreeSet, Layout};
 use crate::io::Storage;
 use crate::layout::{
     Pointer, BLOCK64, LOG_FIRST, MAX_LOG, MAX_STORE, MIN_LOG, MIN_STORE, SUPERBLOCKS,
@@ -70,7 +70,7 @@ fn blocks_of(bytes: u64, what: &'static str) -> Result<u64, Error> {
 }
 
 /// Check the geometry a superblock or creation asks for.
-fn geometry(size: u64, log_bytes: u64) -> Result<(u64, u64), Error> {
+fn geometry(size: u64, log_bytes: u64, layout: Layout) -> Result<(u64, u64), Error> {
     if !(MIN_STORE..=MAX_STORE).contains(&size) {
         return Err(Error::Invalid("store size"));
     }
@@ -83,7 +83,7 @@ fn geometry(size: u64, log_bytes: u64) -> Result<(u64, u64), Error> {
     if !log_blocks.is_multiple_of(2) {
         return Err(Error::Invalid("log size"));
     }
-    if blocks > MAX_BLOCKS {
+    if blocks > layout.max_blocks() {
         return Err(Error::Invalid("store size"));
     }
     Ok((blocks, log_blocks))
@@ -98,7 +98,7 @@ impl<S: Storage> Store<S> {
         storage: S,
         opts: &CreateOptions,
     ) -> Result<(Self, FreeSet), Error> {
-        let (mut store, mut free) = Self::prepare_creation(admission, storage, opts)?;
+        let (mut store, mut free) = Self::prepare_creation(admission, storage, opts, Layout::REAL)?;
         store.publish_creation(&mut free)?;
         Ok((store, free))
     }
@@ -107,13 +107,14 @@ impl<S: Storage> Store<S> {
         admission: &(impl td_alloc::Reservations + ?Sized),
         storage: S,
         opts: &CreateOptions,
+        layout: Layout,
     ) -> Result<(Self, FreeSet), Error> {
-        let (blocks, log_blocks) = geometry(opts.size, opts.log_bytes)?;
+        let (blocks, log_blocks) = geometry(opts.size, opts.log_bytes, layout)?;
         if storage.size()? != 0 {
             return Err(Error::Invalid("storage is not empty"));
         }
         let grid_first = LOG_FIRST + log_blocks;
-        let free = FreeSet::new(admission, blocks, grid_first)?;
+        let free = FreeSet::new(admission, layout, blocks, grid_first)?;
         let sb = Superblock {
             store_id: opts.store_id,
             store_epoch: opts.store_epoch,
@@ -166,7 +167,7 @@ impl<S: Storage> Store<S> {
         admission: &(impl td_alloc::Reservations + ?Sized),
         storage: S,
     ) -> Result<(Self, FreeSet, bool), Error> {
-        let (mut store, free, slot) = Self::prepare_open(admission, storage)?;
+        let (mut store, free, slot) = Self::prepare_open(admission, storage, Layout::REAL)?;
         let repaired = store.repair(slot)?;
         Ok((store, free, repaired))
     }
@@ -178,11 +179,13 @@ impl<S: Storage> Store<S> {
     pub(crate) fn prepare_open(
         admission: &(impl td_alloc::Reservations + ?Sized),
         storage: S,
+        layout: Layout,
     ) -> Result<(Self, FreeSet, Option<u32>), Error> {
         let (sb, slot) = superblock::choose(&storage)?;
         let (blocks, log_blocks) = geometry(
             sb.block_count.saturating_mul(BLOCK64),
             sb.log_blocks.saturating_mul(BLOCK64),
+            layout,
         )
         .map_err(|_| Error::corrupt("superblock geometry", 0))?;
         if sb.log_first != LOG_FIRST || blocks != sb.block_count || log_blocks != sb.log_blocks {
@@ -195,9 +198,11 @@ impl<S: Storage> Store<S> {
         let free = FreeSet::load(
             admission,
             &storage,
+            layout,
             sb.free_set_root,
             blocks,
             LOG_FIRST + log_blocks,
+            sb.sequence,
         )?;
         if free.used() != sb.blocks_used {
             return Err(Error::corrupt("superblock block count", 0));
@@ -271,11 +276,12 @@ impl<S: Storage> Store<S> {
     /// Make `next` durable as the following checkpoint: write the free
     /// set's changed pages, sync, then write and sync the next pair;
     /// then free the released runs it no longer needs, given the oldest
-    /// pinned snapshot and the oldest checkpoint a hold keeps
-    /// ([`Pins::NONE`] for none), and return the blocks freed. Every tree page `next`
-    /// reaches must already be written. A `next` with unknown flags, or
-    /// a commit sequence or log position behind the durable one, is
-    /// refused before anything is written.
+    /// pinned snapshot and every checkpoint a hold keeps
+    /// ([`Pins::NONE`] for none), and return the data blocks freed, the
+    /// free set's own pages not counted. Every tree page
+    /// `next` reaches must already be written. A `next` with unknown
+    /// flags, or a commit sequence or log position behind the durable
+    /// one, is refused before anything is written.
     pub fn checkpoint(
         &mut self,
         free: &mut FreeSet,
@@ -308,9 +314,9 @@ impl<S: Storage> Store<S> {
             };
             superblock::write_pair(&store.storage, &sb)?;
             store.superblock = sb;
-            // A hold keeps its checkpoint's free-set pages: their
-            // replacements release them after a later checkpoint.
-            Ok(free.reclaim(sb.commit_seq, sb.sequence.min(pins.checkpoint), pins.commit))
+            // A hold keeps the free-set pages of its checkpoint, and
+            // no others (DESIGN.md §17).
+            Ok(free.reclaim(sb.commit_seq, sb.sequence, pins))
         })
     }
 
@@ -328,7 +334,10 @@ impl<S: Storage> Store<S> {
     ) -> Result<(), Error> {
         self.check(next)?;
         let blocks = blocks_of(size, "store size")?;
-        if size > MAX_STORE || blocks > MAX_BLOCKS || blocks <= self.superblock.block_count {
+        if size > MAX_STORE
+            || blocks > free.layout().max_blocks()
+            || blocks <= self.superblock.block_count
+        {
             return Err(Error::Invalid("store size"));
         }
         let growth = free.reserve_growth(admission, blocks)?;
@@ -375,8 +384,8 @@ mod tests {
         let sb = *store.superblock();
         assert_eq!((sb.sequence, sb.block_count, sb.log_blocks), (0, 512, 128));
         assert_eq!(store.grid_first(), 132);
-        // Prefix, one bitmap page and the index.
-        assert_eq!(sb.blocks_used, 132 + 2);
+        // Prefix, one bitmap page, its index page and the root.
+        assert_eq!(sb.blocks_used, 132 + 3);
         s.crash_with(|_| Fate::Garbage).unwrap();
         let (store, free, repaired) = Store::open(&UNLIMITED, &s).unwrap();
         assert!(!repaired);
@@ -448,8 +457,9 @@ mod tests {
             }
             cut += 1;
         }
-        // Bitmap page, index, sync, two superblock copies, sync.
-        assert_eq!(cut, 6);
+        // Bitmap page, index page, root, sync, two superblock copies,
+        // sync.
+        assert_eq!(cut, 7);
     }
 
     #[test]
@@ -482,6 +492,25 @@ mod tests {
             let seq = store.superblock().commit_seq;
             assert!(seq == base || seq == base + 1);
         }
+    }
+
+    /// A checkpoint reports the data blocks it reclaimed: the free
+    /// set's own pages it replaced are freed and not counted.
+    #[test]
+    fn a_checkpoint_reports_data_blocks_reclaimed() {
+        let s = sim();
+        let (mut store, mut free) = Store::create(&UNLIMITED, &s, &options()).unwrap();
+        let mut next = Checkpoint::of(store.superblock());
+        let b = free.alloc_low().unwrap();
+        let available = free.available();
+        next.commit_seq = 1;
+        assert_eq!(store.checkpoint(&mut free, &next, Pins::NONE), Ok(0));
+        // A new bitmap page, index page and root took three blocks and
+        // gave back the three they replaced.
+        assert_eq!(free.available(), available);
+        free.release(b, 1, 1, 0).unwrap();
+        next.commit_seq = 2;
+        assert_eq!(store.checkpoint(&mut free, &next, Pins::NONE), Ok(1));
     }
 
     #[test]

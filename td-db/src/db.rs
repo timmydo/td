@@ -24,8 +24,8 @@ use crate::blob::{self, BlobReader, Uploads, BLOBS, DEFAULT_BLOB_MAX};
 use crate::btree::{self, Budget, Cursor, Direction, Root, Start, Step};
 use crate::cache::Cache;
 use crate::engine::{dir_key, fatal, Published, TreeInfo, DIRECTORY};
-use crate::error::Error;
-use crate::freeset::FreeSet;
+use crate::error::{Error, BUSY_HOLDS};
+use crate::freeset::{FreeSet, Layout};
 use crate::io::{Clock, Storage};
 use crate::layout::{Header, Kind, BLOCK, BLOCK64};
 use crate::receipt::{self, Head, RECEIPTS};
@@ -111,20 +111,69 @@ struct Slot {
     space: AtomicBool,
 }
 
+/// Holds a store keeps at once (DESIGN.md §17): every hold's checkpoint
+/// rides in [`Pins`], so their number is fixed. A further one is
+/// refused `Busy("holds")`.
+pub const MAX_HOLDS: usize = 8;
+
 /// What the checkpoint reclaims against (DESIGN.md §6, §17): the oldest
 /// commit sequence a snapshot pins and the oldest checkpoint sequence a
-/// hold keeps, `u64::MAX` each for none.
+/// hold keeps, `u64::MAX` each for none, and every hold's checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pins {
     pub commit: u64,
     pub checkpoint: u64,
+    /// The newest hold's checkpoint, 0 for none.
+    newest: u64,
+    /// The first [`MAX_HOLDS`] holds' checkpoints, in the order added.
+    held: [u64; MAX_HOLDS],
+    /// Holds added, past [`MAX_HOLDS`] if more were found than may be.
+    holds: usize,
 }
 
 impl Pins {
     pub const NONE: Pins = Pins {
         commit: u64::MAX,
         checkpoint: u64::MAX,
+        newest: 0,
+        held: [0; MAX_HOLDS],
+        holds: 0,
     };
+
+    /// No hold, and a snapshot at `commit`.
+    pub const fn snapshot(commit: u64) -> Pins {
+        Pins {
+            commit,
+            ..Pins::NONE
+        }
+    }
+
+    /// Add a hold of checkpoint `checkpoint`.
+    pub fn hold(&mut self, checkpoint: u64) {
+        self.checkpoint = self.checkpoint.min(checkpoint);
+        self.newest = self.newest.max(checkpoint);
+        if let Some(h) = self.held.get_mut(self.holds) {
+            *h = checkpoint;
+        }
+        self.holds = self.holds.saturating_add(1);
+    }
+
+    /// The holds' checkpoints.
+    pub fn held(&self) -> &[u64] {
+        self.held.get(..self.holds).unwrap_or(&self.held)
+    }
+
+    /// Whether a hold names a free-set page written at checkpoint
+    /// `born` and replaced at `replaced`: the page is in the images of
+    /// checkpoints `born..replaced` alone. Past [`MAX_HOLDS`], which
+    /// `Db::hold` never lets happen, every checkpoint from the oldest
+    /// hold's to the newest's counts as held.
+    pub fn names(&self, born: u64, replaced: u64) -> bool {
+        if self.holds > MAX_HOLDS {
+            return born <= self.newest && self.checkpoint < replaced;
+        }
+        self.held().iter().any(|&h| born <= h && h < replaced)
+    }
 }
 
 struct Shared {
@@ -162,6 +211,9 @@ pub struct Db<S: Storage, C: Clock> {
     log_moved: Condvar,
     /// This `Db` among the process's, which a [`Tree`] carries.
     id: u64,
+    /// The free-set layout its stores take: [`Layout::REAL`] but in
+    /// the simulator and tests.
+    layout: Layout,
 }
 
 /// The next [`Db`]'s id: a slot and word alone repeat across stores.
@@ -211,7 +263,20 @@ impl<S: Storage, C: Clock> Db<S, C> {
             log: Mutex::new(LogState::default()),
             log_moved: Condvar::new(),
             id: NEXT_DB.fetch_add(1, Ordering::Relaxed),
+            layout: Layout::REAL,
         })
+    }
+
+    /// Create and open stores in free-set layout `layout`: the
+    /// simulator's scaled one.
+    pub(crate) fn with_layout(mut self, layout: Layout) -> Self {
+        self.layout = layout;
+        self
+    }
+
+    /// The free-set layout of the stores it creates and opens.
+    pub(crate) fn layout(&self) -> Layout {
+        self.layout
     }
 
     /// The log's places as last published.
@@ -382,6 +447,10 @@ impl<S: Storage, C: Clock> Db<S, C> {
         if checkpoint == NO_PIN {
             return Err(Error::Invalid("hold checkpoint"));
         }
+        // Only the writer takes holds, so none begins meanwhile.
+        if self.holds() >= MAX_HOLDS {
+            return Err(Error::Busy(BUSY_HOLDS));
+        }
         self.pin(max_ns, checkpoint)
     }
 
@@ -529,10 +598,9 @@ impl<S: Storage, C: Clock> Db<S, C> {
         self.cache.stop();
     }
 
-    /// The oldest pinned commit sequence, and the oldest checkpoint a
-    /// hold keeps, `u64::MAX` each for none, for the checkpoint to
-    /// reclaim against. Slots past their age limit are revoked first,
-    /// and their pins ignored.
+    /// The oldest pinned commit sequence, and every hold's checkpoint,
+    /// for the checkpoint to reclaim against. Slots past their age
+    /// limit are revoked first, and their pins ignored.
     pub(crate) fn oldest_pin(&self) -> Result<Pins, Error> {
         self.pins(true)
     }
@@ -573,9 +641,10 @@ impl<S: Storage, C: Clock> Db<S, C> {
                 continue;
             }
             oldest.commit = oldest.commit.min(pin);
-            oldest.checkpoint = oldest
-                .checkpoint
-                .min(slot.checkpoint.load(Ordering::SeqCst));
+            let held = slot.checkpoint.load(Ordering::SeqCst);
+            if held != NO_PIN {
+                oldest.hold(held);
+            }
         }
         drop(shared);
         Ok(oldest)
@@ -1107,6 +1176,90 @@ mod tests {
         let fresh = d.snapshot().unwrap();
         assert_eq!(d.oldest_pin().unwrap().commit, 4);
         assert!(fresh.valid());
+    }
+
+    /// The pins name the oldest snapshot's commit, the oldest hold's
+    /// checkpoint and every hold's; a plain snapshot holds no
+    /// checkpoint.
+    #[test]
+    fn pins_name_every_hold() {
+        let s = SimStorage::new(0, 1 << 20, 1).unwrap();
+        let clock = SimClock::new(0);
+        let d = db(&s, &clock, 4);
+        let _held = d.attach().unwrap();
+        let state = |seq| Published {
+            commit_seq: seq,
+            ..Published::default()
+        };
+        d.publish(state(4)).unwrap();
+        d.serve().unwrap();
+        let plain = d.snapshot().unwrap();
+        assert_eq!(d.pins_now().unwrap(), Pins::snapshot(4));
+        let max = 1 << 40;
+        let a = d.hold(max, 3).unwrap();
+        d.publish(state(6)).unwrap();
+        let b = d.hold(max, 5).unwrap();
+        d.publish(state(9)).unwrap();
+        let c = d.hold(max, 8).unwrap();
+        let pins = |p: Pins| {
+            let mut held = p.held().to_vec();
+            held.sort_unstable();
+            (p.commit, p.checkpoint, held)
+        };
+        assert_eq!(pins(d.oldest_pin().unwrap()), (4, 3, vec![3, 5, 8]));
+        drop(b);
+        assert_eq!(pins(d.pins_now().unwrap()), (4, 3, vec![3, 8]));
+        drop(a);
+        assert_eq!(pins(d.pins_now().unwrap()), (4, 8, vec![8]));
+        drop(c);
+        assert_eq!(d.pins_now().unwrap(), Pins::snapshot(4));
+        drop(plain);
+        assert_eq!(d.pins_now().unwrap(), Pins::NONE);
+    }
+
+    /// At most [`MAX_HOLDS`] holds at once: one more is refused until
+    /// one ends.
+    #[test]
+    fn holds_are_bounded() {
+        let s = SimStorage::new(0, 1 << 20, 1).unwrap();
+        let clock = SimClock::new(0);
+        let d = db(&s, &clock, MAX_HOLDS + 2);
+        let _held = d.attach().unwrap();
+        d.publish(Published::default()).unwrap();
+        d.serve().unwrap();
+        let _plain = d.snapshot().unwrap();
+        let mut holds: Vec<_> = (0..MAX_HOLDS as u64)
+            .map(|c| d.hold(1 << 40, c).unwrap())
+            .collect();
+        assert_eq!(d.hold(1 << 40, 9).err(), Some(Error::Busy(BUSY_HOLDS)));
+        assert_eq!(d.pins_now().unwrap().held().len(), MAX_HOLDS);
+        holds.pop();
+        let _again = d.hold(1 << 40, 9).unwrap();
+    }
+
+    /// A page is named by a hold at `H` exactly when `born <= H <
+    /// replaced`; past [`MAX_HOLDS`] every checkpoint between the
+    /// oldest hold's and the newest's counts as held.
+    #[test]
+    fn pins_name_a_page_from_its_birth_to_its_replacement() {
+        let mut p = Pins::NONE;
+        for h in [3, 6, 9] {
+            p.hold(h);
+        }
+        for born in 0..12 {
+            for replaced in born + 1..12 {
+                let named = [3, 6, 9].iter().any(|&h| born <= h && h < replaced);
+                assert_eq!(p.names(born, replaced), named, "{born} {replaced}");
+            }
+        }
+        let mut over = Pins::NONE;
+        for h in (0..=MAX_HOLDS as u64).map(|i| 10 * i) {
+            over.hold(h);
+        }
+        assert_eq!(over.held().len(), MAX_HOLDS);
+        // Between holds 0 and 10, but past the bound: kept.
+        assert!(over.names(4, 6));
+        assert!(!over.names(81, 90));
     }
 
     /// A tree is its own store's: another `Db`'s snapshot with the

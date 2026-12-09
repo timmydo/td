@@ -5,14 +5,15 @@ use crate::backup::{self, StreamError, FRAME_MAX, HEAD, LINK};
 use crate::blob::{BlobChange, Ticket};
 use crate::cache::Cache;
 use crate::checksum::sha256;
-use crate::db::{Db, DbConfig, Snapshot};
+use crate::db::{Db, DbConfig, Pins, Snapshot};
 use crate::digest;
 use crate::engine::{Engine, Outcome, Request, TxnRequest, BLOBS, DIRECTORY};
+use crate::freeset::Layout;
 use crate::io::{Clock, Storage};
-use crate::layout::{read_block, seal, Block, Header, Kind, Pointer, BLOCK, BLOCK64};
+use crate::layout::{read_block, Block, Header, Kind, BLOCK, BLOCK64};
 use crate::log::Op;
 use crate::sim::{SimClock, SimStorage};
-use crate::store::CreateOptions;
+use crate::store::{Checkpoint, CreateOptions, Store};
 use crate::superblock::{self, Superblock, FLAG_BARRIER};
 use crate::txn::Ops;
 use crate::verify::{self, Finding, Note, Report};
@@ -272,31 +273,26 @@ fn verify_finds_each_physical_damage() {
     restore(&s);
     assert_eq!(report(&s, &sb).1, vec![]);
 
-    // A free-set lie: a free block marked used, its page and the index
-    // resealed, so that only reachability can tell.
-    let mut index: Block = [0; BLOCK];
-    read_block(&s, sb.free_set_root, Kind::BitmapIndex, &mut index).unwrap();
+    // A free-set lie: a free block marked used, its page, the index
+    // page and the root resealed, so that only reachability can tell.
     // The store is one bitmap page; the lie is its last free block.
     assert!(sb.block_count <= crate::freeset::BITS_PER_PAGE);
-    let p = 0;
-    let ptr = Pointer::decode(&index, Header::LEN).unwrap();
-    let mut page: Block = [0; BLOCK];
-    read_block(&s, ptr, Kind::Bitmap, &mut page).unwrap();
-    let is_set = |page: &Block, b: u64| page[Header::LEN + (b / 8) as usize] & (1 << (b % 8)) != 0;
-    let lie = (0..sb.block_count)
-        .rev()
-        .find(|&b| !is_set(&page, b))
-        .unwrap();
-    page[Header::LEN + (lie / 8) as usize] |= 1 << (lie % 8);
-    let new_ptr = seal(&mut page);
-    s.write_at(&page, ptr.address * BLOCK64).unwrap();
-    new_ptr
-        .encode(&mut index, Header::LEN + Pointer::LEN * p)
-        .unwrap();
-    let new_index = seal(&mut index);
-    s.write_at(&index, new_index.address * BLOCK64).unwrap();
+    let mut lie = 0;
+    let new_root = crate::freeset::rewrite_page(
+        &s,
+        crate::freeset::Layout::REAL,
+        sb.free_set_root,
+        sb.block_count,
+        0,
+        |page| {
+            let is_set = |b: u64| page[Header::LEN + (b / 8) as usize] & (1 << (b % 8)) != 0;
+            lie = (0..sb.block_count).rev().find(|&b| !is_set(b)).unwrap();
+            page[Header::LEN + (lie / 8) as usize] |= 1 << (lie % 8);
+        },
+    )
+    .unwrap();
     let lying = Superblock {
-        free_set_root: new_index,
+        free_set_root: new_root,
         blocks_used: sb.blocks_used + 1,
         ..sb
     };
@@ -912,4 +908,237 @@ fn every_lost_superblock_copy_is_a_finding() {
     let writes = s.stats().unwrap().writes;
     copies(&s);
     assert_eq!(s.stats().unwrap().writes, writes);
+}
+
+/// A `Db` whose stores take the scaled free-set layout: several index
+/// pages in a store of a few MiB.
+fn scaled_db<'a>(s: &'a SimStorage, clock: &'a SimClock) -> SimDb<'a> {
+    new_db(s, clock).with_layout(Layout::SCALED)
+}
+
+fn sized(size: u64) -> CreateOptions {
+    CreateOptions { size, ..opts() }
+}
+
+/// Verify and back up `sb`'s checkpoint of a scaled-layout store,
+/// through the free set's one reader, and what the backup restores.
+fn held_image(s: &SimStorage, sb: &Superblock) -> Dump {
+    let budget = Budget::new(verify::budget_for(sb.block_count)).unwrap();
+    let mut found = Vec::new();
+    verify::store_in(&s, sb, Layout::SCALED, &budget, &|| true, &mut |n| {
+        if let Note::Finding(f) = n {
+            found.push(*f);
+        }
+        true
+    })
+    .unwrap();
+    assert_eq!(found, vec![]);
+    let budget = Budget::new(4 * BLOCK).unwrap();
+    let mut p = backup::Producer::in_layout(&s, sb, Layout::SCALED, &budget).unwrap();
+    let mut bytes = Vec::new();
+    let mut buf = vec![0u8; 64 << 10];
+    while !p.done() {
+        let n = p.fill(&mut buf).unwrap();
+        bytes.extend_from_slice(&buf[..n]);
+    }
+    let (r, _) = restored(&bytes, sb.block_count * BLOCK64).unwrap();
+    let clock = SimClock::new(1_000_000);
+    let db = scaled_db(&r, &clock);
+    let (re, _) = Engine::open(&db).unwrap();
+    let snap = re.snapshot().unwrap();
+    dump(&snap)
+}
+
+/// A bitmap page marking a block past the store, or a byte past the
+/// blocks it describes, is a free-set finding of verify's: in the real
+/// layout bit `blocks`, in the scaled one a byte after a page's word.
+#[test]
+fn verify_finds_a_bitmap_past_the_end() {
+    for layout in [Layout::REAL, Layout::SCALED] {
+        let (s, clock) = (
+            SimStorage::new(0, 4 << 20, 4).unwrap(),
+            SimClock::new(1_000),
+        );
+        let db = new_db(&s, &clock).with_layout(layout);
+        let e = Engine::create(
+            &db,
+            &CreateOptions {
+                log_bytes: 1 << 20,
+                ..sized(4 << 20)
+            },
+        )
+        .unwrap();
+        drop(e);
+        let sb = current(&s);
+        let blocks = sb.block_count;
+        let last = layout.pages(blocks) - 1;
+        let root = crate::freeset::rewrite_page(&s, layout, sb.free_set_root, blocks, last, |p| {
+            if layout == Layout::REAL {
+                p[Header::LEN + (blocks / 8) as usize] |= 1 << (blocks % 8);
+            } else {
+                p[Header::LEN + 8] = 1;
+            }
+        })
+        .unwrap();
+        let lying = Superblock {
+            free_set_root: root,
+            ..sb
+        };
+        let budget = Budget::new(verify::budget_for(blocks)).unwrap();
+        let mut found = Vec::new();
+        verify::store_in(&s, &lying, layout, &budget, &|| true, &mut |n| {
+            if let Note::Finding(f) = n {
+                found.push(*f);
+            }
+            true
+        })
+        .unwrap();
+        assert!(
+            found.iter().any(|f| matches!(
+                f,
+                Finding::FreeSet {
+                    what: "a bitmap page marking past the store's end",
+                    ..
+                }
+            )),
+            "{layout:?}: {found:?}"
+        );
+    }
+}
+
+/// A checkpoint needs a block and a release for every free-set page:
+/// each bitmap page, each index page and the root, which a new store
+/// has all written.
+#[test]
+fn a_checkpoint_needs_every_free_set_page() {
+    for (layout, size, need) in [
+        (Layout::REAL, 4 << 20, 1 + 1 + 1),
+        (Layout::SCALED, 4 << 20, 8 + 2 + 1),
+        (Layout::SCALED, 16 << 20, 32 + 6 + 1),
+    ] {
+        let (s, clock) = (SimStorage::new(0, size, 4).unwrap(), SimClock::new(1_000));
+        let db = new_db(&s, &clock).with_layout(layout);
+        let e = Engine::create(
+            &db,
+            &CreateOptions {
+                log_bytes: 1 << 20,
+                ..sized(size)
+            },
+        )
+        .unwrap();
+        assert_eq!(e.checkpoint_need(), need);
+        let sb = e.superblock();
+        let grid_first = crate::layout::LOG_FIRST + sb.log_blocks;
+        assert_eq!(sb.blocks_used, grid_first + need);
+    }
+}
+
+/// Churn under a hold over checkpoints that rewrite much of the free
+/// set: it queues at most `need` of the free set's pages, and its
+/// verify and backup read its own checkpoint.
+fn churn_under_a_hold<'d>(e: &mut Sim<'d>, db: &'d SimDb<'d>) {
+    let (hold, sb) = e.hold(60_000).unwrap();
+    let state = dump(&hold);
+    let need = Layout::SCALED.need(sb.block_count);
+    assert!(Layout::SCALED.index_pages(sb.block_count) >= 3);
+    for round in 0..20u8 {
+        put(e, 0, 400, round);
+        e.checkpoint().unwrap();
+        assert!(hold.valid(), "round {round}");
+        let own = db.free_set().unwrap().own_pending();
+        assert!(
+            own <= need,
+            "{own} free-set pages queued for a hold of {need}"
+        );
+    }
+    assert_eq!(held_image(e.store().storage(), &sb), state);
+    drop(hold);
+    e.checkpoint().unwrap();
+    assert_eq!(db.free_set().unwrap().own_pending(), 0);
+}
+
+/// Holds over a store of several index pages read their own
+/// checkpoint: one begun on a created store, one begun straight after
+/// a restart, when every page's birth is the opened superblock's, and
+/// one after a growth that added an index page.
+#[test]
+fn holds_read_their_own_checkpoint_over_several_index_pages() {
+    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+    let s = SimStorage::new(0, 16 << 20, 4).unwrap();
+    let clock = SimClock::new(1_000);
+    {
+        let db = scaled_db(&s, &clock);
+        let mut e = Engine::create(&db, &sized(8 << 20)).unwrap();
+        populate(&mut e, &db);
+        churn_under_a_hold(&mut e, &db);
+    }
+    {
+        let db = scaled_db(&s, &clock);
+        let (mut e, _) = Engine::open(&db).unwrap();
+        churn_under_a_hold(&mut e, &db);
+    }
+    {
+        let (mut store, mut free, _) = Store::prepare_open(&UNLIMITED, &s, Layout::SCALED).unwrap();
+        let next = Checkpoint::of(store.superblock());
+        let before = Layout::SCALED.index_pages(store.superblock().block_count);
+        store
+            .grow(&UNLIMITED, &mut free, 10 << 20, &next, Pins::NONE)
+            .unwrap();
+        let after = Layout::SCALED.index_pages(store.superblock().block_count);
+        assert_eq!((before, after), (3, 4));
+    }
+    let db = scaled_db(&s, &clock);
+    let (mut e, _) = Engine::open(&db).unwrap();
+    churn_under_a_hold(&mut e, &db);
+}
+
+/// Three holds at different checkpoints, ended in every order: those
+/// left each still verify and back up their own checkpoint, and the
+/// queue keeps at most `need` free-set pages a live hold.
+#[test]
+fn three_holds_each_read_their_own_in_any_order() {
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let s = SimStorage::new(0, 8 << 20, 4).unwrap();
+        let clock = SimClock::new(1_000);
+        let db = scaled_db(&s, &clock);
+        let mut e = Engine::create(&db, &sized(8 << 20)).unwrap();
+        populate(&mut e, &db);
+        let need = Layout::SCALED.need(e.store().superblock().block_count);
+        // Each live hold keeps at most `need` of the free set's pages.
+        let bounded = |db: &SimDb<'_>, held: usize| {
+            let own = db.free_set().unwrap().own_pending();
+            let most = held as u64 * need;
+            assert!(own <= most, "{own} free-set pages queued for {held} holds");
+        };
+        let mut holds = Vec::new();
+        for round in 0..3u8 {
+            let (hold, sb) = e.hold(60_000).unwrap();
+            let state = dump(&hold);
+            holds.push(Some((hold, sb, state)));
+            put(&mut e, 0, 400, 10 + round);
+            e.checkpoint().unwrap();
+            bounded(&db, holds.iter().flatten().count());
+        }
+        let mut tag = 20;
+        for i in order {
+            holds[i] = None;
+            for _ in 0..2 {
+                tag += 1;
+                put(&mut e, 0, 400, tag);
+                e.checkpoint().unwrap();
+                bounded(&db, holds.iter().flatten().count());
+            }
+            for (hold, sb, state) in holds.iter().flatten() {
+                assert!(hold.valid());
+                assert_eq!(&held_image(&s, sb), state, "{order:?}");
+            }
+        }
+    }
 }

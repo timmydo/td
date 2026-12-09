@@ -70,6 +70,8 @@ pub const BUSY_TXN_CACHE: &str = "transaction exceeds the cache";
 pub const BUSY_RELEASES: &str = "release queue full";
 pub const BUSY_GROUP_ALLOCS: &str = "group allocations";
 pub const BUSY_SPACE_WAIT: &str = "space awaits a checkpoint";
+/// A hold past [`MAX_HOLDS`](crate::db::MAX_HOLDS) at once.
+pub const BUSY_HOLDS: &str = "holds";
 /// An upload's room is held by other uploads' reservations.
 pub const BUSY_UPLOAD_ROOM: &str = "the uploads hold the room";
 /// An upload's room is held by the open writer group's checks.

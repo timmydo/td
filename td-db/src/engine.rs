@@ -22,7 +22,7 @@ use crate::error::{
     Error, BUSY_CACHE, BUSY_CACHE_TABLE, BUSY_GROUP_ALLOCS, BUSY_GROUP_RETRY, BUSY_LOG_FULL,
     BUSY_RELEASES, BUSY_SPACE_WAIT, BUSY_TXN_CACHE, LOG_TOO_LARGE,
 };
-use crate::freeset::{FreeSet, BITS_PER_PAGE, GROUP_ALLOCS, RELEASE_RUNS};
+use crate::freeset::{FreeSet, GROUP_ALLOCS, RELEASE_RUNS};
 use crate::io::{Clock, IoOp, Storage};
 use crate::key::KEY_MAX;
 use crate::layout::{verify, Block, Header, Kind, Pointer, BLOCK, BLOCK64};
@@ -647,9 +647,9 @@ pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     /// written out as evictions would.
     #[cfg(test)]
     seal_fault: bool,
-    /// Blocks a checkpoint needs: every bitmap page and the index.
-    /// Derived from the block count at open: growing the store must
-    /// recompute it.
+    /// Blocks a checkpoint needs: every bitmap page, every index page
+    /// and the root. Derived from the block count at open: growing the
+    /// store must recompute it.
     checkpoint_need: u64,
     scratch: Vec<Block>,
     failed: bool,
@@ -666,7 +666,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             let attached = Self::attach(db)?;
             let cache = db.cache();
             let (store, mut free) =
-                Store::prepare_creation(cache.admission(), *cache.storage(), opts)?;
+                Store::prepare_creation(cache.admission(), *cache.storage(), opts, db.layout())?;
             let mut engine = Self::assemble(db, attached, store)?;
             db.synced(|| engine.store.publish_creation(&mut free))?;
             db.install_free(free)?;
@@ -689,8 +689,8 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         failing(db, || {
             let attached = Self::attach(db)?;
             let cache = db.cache();
-            let (store, free, slot) =
-                db.synced(|| Store::prepare_open(cache.admission(), *cache.storage()))?;
+            let (store, free, slot) = db
+                .synced(|| Store::prepare_open(cache.admission(), *cache.storage(), db.layout()))?;
             let mut engine = Self::assemble(db, attached, store)?;
             let mut sums = engine.log_sums()?;
             let repaired = db.synced(|| engine.store.repair(slot))?;
@@ -792,7 +792,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             guards: 0,
             #[cfg(test)]
             seal_fault: false,
-            checkpoint_need: sb.block_count.div_ceil(BITS_PER_PAGE) + 1,
+            checkpoint_need: db.layout().need(sb.block_count),
             scratch: td_alloc::filled_vec(admission, 1, [0; BLOCK])?,
             failed: false,
             last_checkpoint_ns: now,
@@ -987,11 +987,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         // Queued runs, against the queue's cap.
         let queued = free.release_cap().saturating_sub(free.release_room());
         let next = self.store.superblock().sequence.saturating_add(1);
-        let now = free.reclaimable(
-            self.published.commit_seq,
-            next.min(pins.checkpoint),
-            pins.commit,
-        );
+        let now = free.reclaimable(self.published.commit_seq, next, pins);
         let reclaimable = now.ready as u64;
         let grid = free.blocks().saturating_sub(free.grid_first());
         let available = free.available();
@@ -1033,8 +1029,9 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             || self.linked_bytes >= CHECKPOINT_BLOB_BYTES
     }
 
-    /// Blocks the last checkpoint reclaimed: none means that another at
-    /// once would reclaim none either, while what pins them stays.
+    /// Data blocks the last checkpoint reclaimed, the free set's own
+    /// replaced pages not counted: none means that another at once
+    /// would reclaim none either, while what pins them stays.
     pub fn reclaimed(&self) -> u64 {
         self.reclaimed
     }
@@ -4164,7 +4161,7 @@ pub(crate) fn count_rows<S: Storage>(cache: &Cache<S>, root: Root) -> Result<u32
 mod tests {
     use super::*;
     use crate::db::{DbConfig, Reader, DEFAULT_SNAPSHOT_MAX_MS};
-    use crate::layout::{read_block, LOG_FIRST};
+    use crate::layout::LOG_FIRST;
     use crate::log::TxnRecord;
 
     /// The log's scan, given a superblock no decode admits, at the end
@@ -4541,17 +4538,7 @@ mod tests {
                 }
             }
         }
-        let index = free.index();
-        let mut block = [0u8; BLOCK];
-        let h = read_block(*e.store().storage(), index, Kind::BitmapIndex, &mut block).unwrap();
-        mark(index.address);
-        for i in 0..usize::from(h.count) {
-            mark(
-                Pointer::decode(&block, Header::LEN + Pointer::LEN * i)
-                    .unwrap()
-                    .address,
-            );
-        }
+        free.own_blocks(&mut mark);
         for b in 0..free.blocks() {
             assert_eq!(free.is_live(b), reach[b as usize], "block {b}");
             assert!(!(free.is_live(b) && free.is_reserved(b)), "block {b}");
@@ -9912,7 +9899,8 @@ mod tests {
     ) -> (Result<RecoveryReport, Error>, Vec<u64>) {
         let attached = db.attach().unwrap();
         let cache = db.cache();
-        let (store, free, slot) = Store::prepare_open(cache.admission(), *cache.storage()).unwrap();
+        let (store, free, slot) =
+            Store::prepare_open(cache.admission(), *cache.storage(), db.layout()).unwrap();
         let mut engine = Engine::assemble(db, attached, store).unwrap();
         let mut sums = engine.log_sums().unwrap();
         let repaired = engine.store.repair(slot).unwrap();

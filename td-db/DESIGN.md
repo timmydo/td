@@ -226,7 +226,7 @@ off  len  field
 128  16   log_chain       checksum of the last entry up to commit_seq
 144  8    now_ms          clock floor (section 16)
 152  24   directory_root  pointer to the tree directory's root
-176  24   free_set_root   pointer to the free-set index page
+176  24   free_set_root   pointer to the free set's root page
 200  8    blocks_used
 208  8    flags           bit 0 barrier, bit 2 archive (section 17)
 216  8    archived_lsn    the LSN the archive has copied to; zero
@@ -445,10 +445,14 @@ allowance before extending the file. Refusal leaves the old block count
 and file size intact. A retry can use the capacity already reserved.
 
 The persisted free set is the live bitmap as of the checkpoint, in
-bitmap pages of 65,152 bits behind one index page of pointers. Only
-changed bitmap pages are rewritten. The index page bounds the file at
-128 GiB in this format. `verify` rebuilds the bitmap by reachability
-and requires equality.
+bitmap pages of 65,152 bits. Index pages of level 0 name them, up to
+339 each, and one root page of level 1, which the superblock names,
+names the index pages, up to 339: 55.8 TiB in this format, of which
+128 GiB is allowed. Every store has the three levels. Only changed
+bitmap pages, the index pages over them and the root are rewritten.
+The bitmap marks the root and the index pages as it marks its own
+pages, and load requires it. `verify` rebuilds the bitmap by
+reachability, these pages included, and requires equality.
 
 Rejected: a free list stored in the tree it describes (LMDB; reentrant
 and historically fragile); rebuilding by reachability at every open
@@ -466,10 +470,11 @@ it.
 A **space reserve** is withheld from ordinary transactions so that
 deletes, which also consume blocks under copy-on-write, and checkpoints
 always proceed. Every operation already requires a floor of free
-blocks: one per bitmap page plus the index page, which the next
-checkpoint writes; 17 per directory update the group owes, this
-operation's included, each a root-to-leaf path rewrite; and the
-operation's own 17. For a grid of `G` blocks the reserve beyond that
+blocks: `need`, one per bitmap page and index page and the root, which
+the next checkpoint writes, fixed at open and also the room every
+writer leaves in the release queue; 17 per directory update the group
+owes, this operation's included, each a root-to-leaf path rewrite; and
+the operation's own 17. For a grid of `G` blocks the reserve beyond that
 floor is
 
     R = max(floor(G / 50), min(1,024, floor(G / 16)), min(68, floor(G / 4)))
@@ -552,7 +557,9 @@ triggers it can see (`needs_checkpoint`) and checkpoints when told; it
 never starts one itself, and never inside a writer group. The server's
 writer, when a checkpoint it ran reclaimed nothing, runs the
 maintenance step that was due as well, so that what pins releases
-never leaves it checkpointing in place of maintaining.
+never leaves it checkpointing in place of maintaining. The free set's
+own replaced pages do not count as reclaimed: every checkpoint frees
+those.
 
 **Space pressure under a hold.** While a hold pins releases, the writer
 revokes every hold, rather than refusing writes, once free blocks fall
@@ -573,9 +580,9 @@ verify, which takes no hold, still runs).
    log position and chain checksum, and a copy of the live bitmap. The
    log position is the LSN after `C`'s entry, where replay starts.
 2. The checkpoint thread writes every page reachable from that root
-   that is not yet on disk, paced, then the changed bitmap pages and
-   the index page. Pages are sealed and immutable (section 8), so this
-   races nothing.
+   that is not yet on disk, paced, then the changed bitmap pages, the
+   index pages over them and the root. Pages are sealed and immutable
+   (section 8), so this races nothing.
 3. `sync_data`.
 4. It writes both copies of the next superblock pair, then `sync_data`.
 5. Blocks released at or before `C` and ring space before `log_lsn`
@@ -848,7 +855,8 @@ off  len  field
 32   4    tree
 36   1    kind         1 leaf, 2 internal, 3 overflow, 4 bitmap,
                        5 bitmap index, 6 blob manifest
-37   1    level        0 for a leaf
+37   1    level        0 for a leaf; a bitmap index 1 for the free
+                       set's root, 0 for an index page
 38   2    count        n
 40   2    prefix_len   p, bytes shared by every key in the node
 42   2    cells_start
@@ -1139,7 +1147,7 @@ two images, write order and four bitmaps.
 | Page frames | `cache_frames` × 8,280 B |
 | Connection slot | 768 KiB: request, response and execution arenas of 256 KiB |
 | Thread stacks | 1 MiB per connection thread |
-| Free set | 6 bitmaps of `block_count` / 8 B, 512 KiB group log |
+| Free set | 6 bitmaps of `block_count` / 8 B, 40 B a bitmap or index page of it, 512 KiB group log, 512 KiB of release births |
 | Reader slots | 24 B each |
 | Writer overlay and group buffer | 16 MiB + 8 MiB |
 | Recovery's entry checksums | 16 B per log sector while recovery runs: 512 KiB for the default ring, 8 MiB at most |
@@ -3370,27 +3378,37 @@ source size and a **new store epoch**, sets the barrier flag, and runs
 *The hold.* On the writer's thread, between groups, `Engine::hold`
 checkpoints and takes a reader slot whose age limit is `backup-max-ms`,
 not the store's snapshot limit, and which also records `C`'s checkpoint
-sequence. A checkpoint's reclaim takes the oldest pins over every slot:
-the oldest commit, which keeps every tree page and blob extent released
-after `C` (they are released at a later commit), and the oldest held
-checkpoint, which keeps the free set's own pages `C` wrote (they are
-released at the next checkpoint's sequence, and would otherwise be
-reused two checkpoints on whatever snapshot is open). So every block
-`C`'s bitmap marks keeps its bytes while the hold is valid: copy on
-write never rewrites them, and the cache writes only blocks allocated
-after `C`. Held blocks stay busy in the free set, so they count in space
-use. A hold's cost is what the writer releases while it lasts: every
-block a commit replaces after `C`, kept until the hold ends, at most
-`backup-max-ms`, and a release queue entry for each run of them, of the
-queue's 65,536. Neither may starve the writer: releases a hold pins do
-not trigger checkpoints (section 6), and under space pressure, free
-blocks under twice the reserve or the queue three quarters full, or a
-write refused for either, the writer revokes the hold and the next
-checkpoint reclaims what it kept; the backup or verify then ends
-refused, `revoked: space` with the blocks free (section 6 says what
-this costs a nearly full store). Past `backup-max-ms` the next checkpoint
-revokes the hold, as it revokes an old snapshot, and reclaims what it
-kept; the writer never waits on a reader.
+sequence. At most 8 holds are kept at once; a ninth is refused
+`Busy("holds")` (the server's two admin slots hold one each). A
+checkpoint's reclaim takes the pins over every slot: the oldest
+commit, which keeps every tree page and blob extent released after `C`
+(they are released at a later commit), and every held checkpoint,
+which keeps the free set's own pages in `C`'s image (they are released
+at the sequence of the checkpoint that replaced them, and would
+otherwise be reused two checkpoints on whatever snapshot is open). A
+release of a free-set page carries the checkpoint `b` that wrote the
+page, a page read at open counting as the opened checkpoint's. The
+page is in the images of checkpoints `b` up to the one `X` that
+replaced it, and of no other, so it is reclaimed once `X` is durable
+and no live hold at `H` has `b <= H < X`. So each hold keeps only
+pages of its own checkpoint, at most `need` of them (section 6),
+however many checkpoints follow and whichever holds came and went
+before: the queue holds at most `need` free-set pages a live hold.
+Every block `C`'s bitmap marks thus keeps its bytes while the hold is
+valid: copy on write never rewrites them, and the cache writes only
+blocks allocated after `C`. Held blocks stay busy in the free set, so
+they count in space use. A hold's cost is what the writer releases while
+it lasts: every block a commit replaces after `C`, kept until the hold
+ends, at most `backup-max-ms`, and a release queue entry for each run of
+them, of the queue's 65,536. Neither may starve the writer: releases a
+hold pins do not trigger checkpoints (section 6), and under space
+pressure, free blocks under twice the reserve or the queue three
+quarters full, or a write refused for either, the writer revokes the
+hold and the next checkpoint reclaims what it kept; the backup or verify
+then ends refused, `revoked: space` with the blocks free (section 6 says
+what this costs a nearly full store). Past `backup-max-ms` the next
+checkpoint revokes the hold, as it revokes an old snapshot, and reclaims
+what it kept; the writer never waits on a reader.
 
 *The stream* (`td_db::backup`), all integers little endian:
 
@@ -3423,8 +3441,9 @@ a piece read after the hold's revocation is never sent. The admin's
 `Backup` answer is those pieces as `Stream` bodies, whose concatenation
 is the stream, then `Status`. A generation's end or a stop fails the
 stream; a reader that stops reading loses the connection at the write
-limit, which drops the hold. Memory: two blocks beside the slot's
-buffers. `td-db-server backup --run DIR --out FILE` writes it to a new
+limit, which drops the hold. Memory: three blocks, the free set's
+root, an index page and a bitmap page, beside the slot's buffers.
+`td-db-server backup --run DIR --out FILE` writes it to a new
 0600 file, removed unless the stream ends in an ok `Status`;
 `verify-backup --in FILE` reads it whole and checks every frame, the
 order, the runs ascending, disjoint and within the grid, the superblock
@@ -4349,6 +4368,32 @@ answer.
   recovered state is the model's at some commit at or after the last
   acknowledgement; receipts agree with applied transactions.
 - **Structure**: `verify` passes after every recovery.
+- **Free-set index**: the free set takes its layout (bits a page,
+  index fan-out) as a parameter, and simulated stores take a scaled
+  one, a word a bitmap page and six pointers an index page, so a store
+  of a few MiB has several index pages. Persist and load round-trip at
+  every page count around the fan-out and its square in the scaled
+  layout, and in the real one at an index page's end and a block past
+  it; a growth across an index page's end persists and loads; verify
+  and backup read a store of several index pages; a root or index page
+  of the wrong level, count or kind, the one-level layout's index page
+  as a root among them, is `Corrupt`; the bitmap marks the root and
+  every index page; and no source but the free set's decodes an index
+  page.
+- **Holds**: a backup and verify held across many checkpoints that
+  rewrite much of the free set, on stores of several index pages,
+  equal the hold's checkpoint, and the release queue never holds more
+  than `need` free-set pages for the hold; the same begun straight
+  after a restart, when every page's birth is the opened superblock's,
+  and after a growth that added an index page. Three holds at
+  different checkpoints, ended in every order, a middle one first
+  among them, each still read their own, and after every checkpoint
+  the queue holds at most `need` free-set pages a live hold; so too
+  under one long hold and a newer one replaced every three
+  checkpoints. The one readiness predicate frees a page exactly when
+  no live hold names it, for one, two and three holds at every
+  boundary; a ninth hold is refused; `reclaimable` and `reclaim` agree
+  at every checkpoint: what the first counts, the second frees.
 - **Crash-point enumeration** (after ALICE): for recorded workloads
   that split and merge pages, evict dirty frames, reuse blocks two
   checkpoints reclaimed and wrap the ring, recover from every prefix of
