@@ -25,8 +25,8 @@ A page made, laid out and painted, and the places over it:
   td-layout over td-font’s validated font data, using the same CSS font
   adapter for measurement and paint. `Laid::new` takes td-layout's measure
   over td-font metrics. The painter can lend it the same measure it draws with.
-  The pipeline steps down the cuts on refusal and lays the page out again
-  for a new viewport, scale, face or styles;
+  The pipeline takes that layout measure through parsing, refusal fallbacks,
+  text fitting and relayout for a new viewport, scale, face or styles;
 - `inline`, `memory`: the inline picture types from td-picture over td-pixels, each at the density
   its `Set` gives it (`Shown::at`: a `srcset` candidate's in the
   layout's environment, else the picture's own, an entry no larger
@@ -116,8 +116,8 @@ caller brings:
   td's callers share, each at its own limits. `Inline::from_painted` moves
   a painted SVG's charged pixels and blank state into the page and selects
   placement by its natural dimensions or its ratio alone;
-- a `page::Want` (viewport, scale, body face, styles, pictures) and a
-  `fonts::Measure`.
+- a `page::Want` (viewport, scale, body face, styles, pictures) and
+  `td_layout::fonts::Measure` over the caller's prose metrics.
 
 It gives back a `pipeline::Page` and its `page::Laid`, which the caller
 paints, searches and scrolls on whatever thread it chooses. A page's
