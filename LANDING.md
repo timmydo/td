@@ -95,4 +95,6 @@ lock listing before `git worktree remove`, without force. This is
 maintenance of trusted local checkouts during a quiet period; an
 uncooperative writer can start after the last check. A Git lock is the
 way to reserve an otherwise idle tree. A repository-wide file lock
-prevents overlapping builder GC passes.
+prevents overlapping builder GC passes. A pass unlocks it before
+closing it: the lock belongs to the open file, and a child forked
+meanwhile holds a copy of that until it execs.

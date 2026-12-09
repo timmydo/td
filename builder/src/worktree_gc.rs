@@ -565,6 +565,31 @@ fn eligible(
     Ok(None)
 }
 
+/// The repository-wide GC lock, an flock held until drop. An flock
+/// belongs to the open file description, and a child another thread
+/// forks holds a copy of it until it execs, so drop unlocks before it
+/// closes: closing alone could leave the lock held after the sweep.
+struct GcLock(fs::File);
+
+impl GcLock {
+    fn take(common: &Path) -> io::Result<Self> {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(common.join("td-worktree-gc.lock"))?;
+        file.try_lock()
+            .map_err(|e| io::Error::other(format!("worktree GC already running: {e}")))?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for GcLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub fn sweep(repo: &Path, days: u64, dry: bool, fetch: bool) -> io::Result<()> {
     sweep_inner(repo, days, dry, fetch, Path::new("/proc"))
 }
@@ -577,13 +602,7 @@ fn sweep_inner(repo: &Path, days: u64, dry: bool, fetch: bool, proc: &Path) -> i
         repo,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?);
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(common.join("td-worktree-gc.lock"))?;
-    lock.try_lock()
-        .map_err(|e| io::Error::other(format!("worktree GC already running: {e}")))?;
+    let _lock = GcLock::take(&common)?;
     if fetch {
         git(
             repo,
@@ -1106,6 +1125,18 @@ mod tests {
             mapping_path("0-1 r--p 0 0:0 0 /tmp/tree\\012part\\012end/file"),
             &encoded
         ));
+    }
+
+    #[test]
+    fn a_dropped_gc_lock_is_free_while_a_copy_of_its_description_lives() {
+        let root = TempDir::new("td-worktree-gc-lock").unwrap();
+        let held = GcLock::take(root.path()).unwrap();
+        // What a child forked by another thread holds until it execs.
+        let copy = held.0.try_clone().unwrap();
+        assert!(GcLock::take(root.path()).is_err());
+        drop(held);
+        let again = GcLock::take(root.path()).unwrap();
+        drop((again, copy));
     }
 
     #[test]
