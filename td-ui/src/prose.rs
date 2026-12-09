@@ -214,16 +214,7 @@ impl Styles {
 
     /// The style a glyph is drawn in, as `Face::style` resolves it.
     fn resolve(&self, style: Style) -> Style {
-        let bold = matches!(style, Style::Bold | Style::BoldItalic);
-        let italic = matches!(style, Style::Italic | Style::BoldItalic);
-        [
-            (bold && italic, Style::BoldItalic),
-            (italic, Style::Italic),
-            (bold, Style::Bold),
-        ]
-        .into_iter()
-        .find(|&(asked, style)| asked && self.bytes(style).is_some())
-        .map_or(Style::Regular, |(_, style)| style)
+        style.resolve(|style| self.bytes(style).is_some())
     }
 
     /// Every style's bytes, the regular first.

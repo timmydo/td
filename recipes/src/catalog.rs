@@ -1184,6 +1184,7 @@ mod named_dirs_tests {
             "crate::face",
             "crate::font",
             "crate::sfnt",
+            "crate::style",
         ];
         let bin = manifest.join("src/bin");
         let mut pending = vec![bin];
@@ -1287,7 +1288,7 @@ mod named_dirs_tests {
             "the test modules' own embeds prove the spans: {in_tests}"
         );
         assert_eq!(
-            mounted, 12,
+            mounted, 13,
             "the fingerprinted face, its arithmetic, Unifont, server-account and fixture mounts"
         );
     }

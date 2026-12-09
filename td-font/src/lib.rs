@@ -8,6 +8,7 @@
 pub mod cff;
 pub mod metrics;
 pub mod sfnt;
+pub mod style;
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
@@ -187,7 +188,10 @@ mod tests {
             .collect();
         let mut files = files;
         files.sort();
-        assert_eq!(files, ["cff.rs", "lib.rs", "metrics.rs", "sfnt.rs"]);
+        assert_eq!(
+            files,
+            ["cff.rs", "lib.rs", "metrics.rs", "sfnt.rs", "style.rs"]
+        );
         // Cargo builds a build.rs it finds, named in the manifest or not.
         let build = concat!(env!("CARGO_MANIFEST_DIR"), "/build.rs");
         assert!(!std::path::Path::new(build).exists(), "no build script");

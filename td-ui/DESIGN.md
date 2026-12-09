@@ -274,7 +274,7 @@ and `td-compositor` because td-ui mounts the font and wire modules from
 it, beside its own tree. td-portal, td-setup and td-agent stage further
 siblings of their own. In the other direction the compositor's flat
 recipe stages td-ui's three outline-face modules, td-coverage's
-`coverage.rs` and `std_math.rs` and td-font's `sfnt.rs` beside its own,
+`coverage.rs` and `std_math.rs` and td-font's `sfnt.rs` and `style.rs` beside its own,
 since its chrome mounts them, and `tests/fonts/mod.rs` as
 `tests/fonts.rs` for its session-tests build, so an edit to that test
 encoder changes the compositor recipe too. A toolkit edit changes each
@@ -4452,10 +4452,10 @@ raster's.
 The terminal reports no pixel size through `TIOCSWINSZ`: its pixel
 fields are zero (td-pty's `grid_size`), whatever the cell.
 The compositor's chrome fits the outline face to the same cell, through
-`sfnt` (td-font's `src/sfnt.rs`), `coverage` (td-coverage's
+td-font's `sfnt` and `style`, `coverage` (td-coverage's
 `src/coverage.rs`, with its `src/std_math.rs` as `math`), `atlas`,
 `face` and `face_file` mounted by path (td-compositor/DESIGN.md, "Chrome
-text"); those six modules name only each other, `font` (the
+text"); those modules name only each other, `font` (the
 compositor's own, which td-ui mounts), `allocation`, `std` and, for
 `sfnt` and `coverage`, `core` and `td_std`'s `vec` (td-font/DESIGN.md
 §2, td-coverage/DESIGN.md §1). `allocation` is td-alloc at the crate

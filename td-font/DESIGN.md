@@ -225,6 +225,14 @@ empty iterator has no line box, so the caller can supply a bitmap cell.
 size with the caller's bitmap cell at the same baseline. It rounds each
 outline extent outward and allows one extra pixel for raster coverage.
 
+### Style selection
+
+`style::Style` resolves a requested style against the faces supplied by
+a family. Bold italic tries bold italic, italic, then bold. A single
+style tries only itself. Regular is the fallback for every request.
+td-ui re-exports the type as `atlas::Style`. The compositor and the
+recipe evaluator mount the same allocation-free `style.rs`.
+
 ## 2. How it is consumed
 
 - **td-ui** depends on td-font and re-exports the module as

@@ -117,6 +117,7 @@ pub mod viewer;
 // The reader lives in td-font, shared with td-pdf; its path here is
 // unchanged for every consumer and every mounted module that names it.
 pub use td_font::sfnt;
+use td_font::style;
 pub mod split;
 mod sys;
 pub mod text;

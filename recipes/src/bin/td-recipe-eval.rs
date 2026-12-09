@@ -146,6 +146,8 @@ mod math;
 #[allow(dead_code, reason = "shared td-ui outline face")]
 #[path = "../../../td-font/src/sfnt.rs"]
 mod sfnt;
+#[path = "../../../td-font/src/style.rs"]
+mod style;
 /// td-ui's test encoder: real sfnt bytes for the screen oracles' tests.
 #[cfg(test)]
 #[path = "../../../td-ui/tests/fonts/mod.rs"]

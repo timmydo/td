@@ -34,6 +34,8 @@ mod math;
 #[allow(dead_code, reason = "shared td-ui outline face")]
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-font/src/sfnt.rs")]
 mod sfnt;
+#[cfg_attr(not(feature = "target-recipe"), path = "../../td-font/src/style.rs")]
+mod style;
 
 // td-png's encoder for Print's picture, over td-util's DEFLATE encoder and
 // the engine's CRC, which it reaches as `crate::deflate` and `crate::crc32`
@@ -1300,6 +1302,7 @@ mod confinement {
         "scm.rs",
         "secret_memory.rs",
         "sfnt.rs",
+        "style.rs",
         "temp_dir.rs",
         "timezone.rs",
         "workload_accounts.rs",
@@ -1376,6 +1379,7 @@ mod confinement {
         ("scm.rs", SCM),
         ("sfnt.rs", include_str!("../../td-font/src/sfnt.rs")),
         ("socket.rs", include_str!("socket.rs")),
+        ("style.rs", include_str!("../../td-font/src/style.rs")),
         ("temp_dir.rs", include_str!("../../td-fs/src/temp_dir.rs")),
         ("text.rs", include_str!("text.rs")),
         ("timezone.rs", include_str!("../../td-civil/src/tzif.rs")),

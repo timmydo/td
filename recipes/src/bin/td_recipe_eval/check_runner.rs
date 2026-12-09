@@ -11412,6 +11412,7 @@ chmod 755 '{}'
             "font",
             "font_data",
             "sfnt",
+            "style",
         ];
         let ident = |c: char| c.is_alphanumeric() || c == '_';
         // Each whole-identifier `word` in `line`, with what precedes and

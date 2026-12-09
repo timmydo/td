@@ -301,15 +301,7 @@ impl Face {
     /// it, else bold italic falls to italic and then bold, and any style to
     /// regular.
     pub fn style(&self, bold: bool, italic: bool) -> Style {
-        let has = |style: Style| self.source(style).is_some();
-        [
-            (bold && italic, Style::BoldItalic),
-            (italic, Style::Italic),
-            (bold, Style::Bold),
-        ]
-        .into_iter()
-        .find(|&(asked, style)| asked && has(style))
-        .map_or(Style::Regular, |(_, style)| style)
+        Style::from_flags(bold, italic).resolve(|style| self.source(style).is_some())
     }
 
     /// A style's bytes and scale other than the regular one's.
@@ -340,9 +332,7 @@ impl Face {
 
     /// `glyph`, covering in `scratch` rather than the face's own.
     pub fn glyph_with(&mut self, scratch: &mut Scratch, style: Style, scalar: char) -> Slot {
-        let bold = matches!(style, Style::Bold | Style::BoldItalic);
-        let italic = matches!(style, Style::Italic | Style::BoldItalic);
-        let style = self.style(bold, italic);
+        let style = style.resolve(|style| self.source(style).is_some());
         if let Some(slot) = self.atlas.get(style, scalar) {
             return slot;
         }

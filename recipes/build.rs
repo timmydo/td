@@ -432,6 +432,7 @@ const HOST_CHECK_SOURCES: &[&str] = &[
     "td-ui/src/face.rs",
     "td-ui/src/face_file.rs",
     "td-font/src/sfnt.rs",
+    "td-font/src/style.rs",
     "td-compositor/src/font.rs",
     "td-compositor/src/font_data.rs",
 ];
@@ -808,6 +809,7 @@ fn evaluator_source_fingerprint(
         "td-ui/src/face.rs",
         "td-ui/src/face_file.rs",
         "td-font/src/sfnt.rs",
+        "td-font/src/style.rs",
         "td-compositor/src/font.rs",
         "td-compositor/src/font_data.rs",
     ]

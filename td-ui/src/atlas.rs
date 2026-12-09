@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 
 use crate::coverage::Mask;
+pub use crate::style::Style;
 
 pub const PAGE_WIDTH: usize = 1024;
 pub const PAGE_HEIGHT: usize = 1024;
@@ -19,15 +20,6 @@ pub const MAX_KEYS: usize = 8192;
 /// Blank pixels kept between neighbours, so a GPU sampler's filtering
 /// never reads into the next glyph.
 const GUTTER: usize = 1;
-
-/// Which of a face's styles a glyph is drawn from.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum Style {
-    Regular,
-    Bold,
-    Italic,
-    BoldItalic,
-}
 
 /// A glyph's rectangle on the page and its bearing: its left column
 /// `left` pixels right of the pen and its top row `top` above the
