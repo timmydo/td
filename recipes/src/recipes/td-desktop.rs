@@ -10,6 +10,7 @@ pub fn recipe() -> Recipe {
             "td-desktop-protocol",
             "td-fs",
             "td-remote",
+            "td-draw",
             "td-ui",
             "td-font",
             "td-coverage",

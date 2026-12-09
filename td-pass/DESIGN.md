@@ -513,11 +513,11 @@ td-secret's physical primary/backup and fresh-machine recovery evidence.
 `recipes/src/recipes/td-pass.rs` builds td-pass as a target Cargo recipe
 with td's Rust toolchain, from the checkout's own trees:
 td-pass, and the sibling trees its closure mounts by path (td-secret,
-td-ui, td-font, td-coverage, td-math, td-pixels, td-std, td-compositor, td-authd,
+td-ui, td-draw, td-font, td-coverage, td-math, td-pixels, td-std, td-compositor, td-authd,
 td-busd, td-firstboot and
 engine). Its
 lock names only td-pass, td-secret, td-tpm, td-fido, td-ui and td-ui's
-td-alloc, td-coverage, td-font, td-math, td-pixels and td-std, with the dev-only
+td-alloc, td-coverage, td-draw, td-font, td-math, td-pixels and td-std, with the dev-only
 td-fs and
 td-test-compositor, so the closure is std. The
 binary is static PIE with no interpreter, needed library or run path,

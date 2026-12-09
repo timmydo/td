@@ -80,6 +80,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-draw"
+version = "0.1.0"
+dependencies = [
+ "td-font",
+ "td-pixels",
+]
+
+[[package]]
 name = "td-fetch-client"
 version = "0.1.0"
 
@@ -224,6 +232,7 @@ version = "0.1.0"
 dependencies = [
  "td-alloc",
  "td-coverage",
+ "td-draw",
  "td-font",
  "td-pixels",
 ]

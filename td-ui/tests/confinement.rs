@@ -926,6 +926,7 @@ fn the_toolkit_declares_its_shared_libraries_and_gate() {
         code.contains("td-coverage = { path = \"../td-coverage\" }"),
         "the toolkit covers glyphs and paths through the shared rasterizer"
     );
+    assert!(code.contains("td-draw = { path = \"../td-draw\" }"));
     assert!(code.contains("td-pixels = { path = \"../td-pixels\" }"));
     assert!(code.contains("[workspace]"), "own workspace root");
     assert!(code.contains("[package.metadata.td-gate]"));
@@ -950,8 +951,8 @@ fn the_toolkit_declares_its_shared_libraries_and_gate() {
         lock.lines()
             .filter(|line| line.trim() == "[[package]]")
             .count(),
-        7,
-        "the toolkit lock lists itself, td-alloc, td-coverage, td-font, td-math, td-pixels, td-std"
+        8,
+        "the toolkit lock lists itself, td-alloc, td-coverage, td-draw, td-font, td-math, td-pixels, td-std"
     );
     assert!(!lock.contains("source ="));
 }

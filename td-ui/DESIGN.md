@@ -256,22 +256,22 @@ it, as a Cargo path dependency resolved offline from the checkout. It is not
 a runtime library, a plugin host or a general Wayland toolkit, and it does
 not claim third-party toolkit compatibility. Its themes are palettes
 compiled in, chosen by name; a user cannot define one. It carries
-no foreign payload and no external crate; its manifest names four td
-siblings, td-alloc, td-coverage, td-font and td-pixels, and its lock lists exactly
-its own package, those four and their td-math and td-std, which its
+no foreign payload and no external crate; its manifest names five td
+siblings, td-alloc, td-coverage, td-draw, td-font and td-pixels, and its lock lists exactly
+its own package, those five and their td-math and td-std, which its
 confinement tests pin.
 
 A consumer names it as `td-ui = { path = "../td-ui" }`. That is the one
 sibling-dependency spelling `builder/src/affected.rs` admits, and the
 consumer's lock then lists exactly its own package, td-ui and td-ui's
-own siblings (td-alloc, td-coverage, td-font, td-math, td-pixels, td-std), and any
+own siblings (td-alloc, td-coverage, td-draw, td-font, td-math, td-pixels, td-std), and any
 other td crate it names the same way (td-news, td-mail and td-agent also
 name td's shared library crates, td-json, td-toml and td-fetch-client
 among them). A program that depends on td-ui is built by a cargo recipe
 that stages sibling source trees (`local_source_trees`, the td-net
 shape); a flat-staged direct-rustc recipe cannot link a second crate.
 td-portal, td-taskmgr, td-editor, td-news, td-mail, td-review, td-agent,
-td-setup, td-mixer and td-term are built that way: each stages `td-ui`,
+td-setup, td-mixer and td-term are built that way: each stages `td-ui`, `td-draw` (its drawing commands),
 `td-pixels`, `td-font`, `td-coverage`, `td-math` and `td-std` (td-ui's pictures, TrueType
 reader, rasterizer and stroker, their arithmetic and its heap facade),
 and `td-compositor` because td-ui mounts the font and wire modules from
@@ -397,7 +397,7 @@ of its own files may name each module.
 - `sfnt`: td-font's TrueType reader, re-exported (`pub use
   td_font::sfnt`), its surface and contract td-font/DESIGN.md §1's. td-ui
   depends on td-font for it, on td-coverage for `coverage` and `stroke`,
-  on td-pixels for pictures, and on td-alloc.
+  on td-draw for drawing commands, on td-pixels for pictures, and on td-alloc.
 - `coverage`, re-exported from td-coverage (td-coverage/DESIGN.md):
   `Rasterizer` (`new`, `rasterize` an outline at a scale in
   pixels per font unit, `fill` a path and `fill_within` a clip

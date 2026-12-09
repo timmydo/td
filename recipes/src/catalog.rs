@@ -693,6 +693,7 @@ mod tests {
                 "td-desktop-protocol",
                 "td-disks",
                 "td-dom",
+                "td-draw",
                 "td-dua",
                 "td-editor",
                 "td-encoding",

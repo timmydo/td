@@ -5,6 +5,7 @@ pub fn recipe() -> Recipe {
         .local_source("td-taskmgr")
         .local_source_trees(&[
             "td-alloc",
+            "td-draw",
             "td-ui",
             "td-font",
             "td-coverage",
@@ -35,6 +36,7 @@ mod tests {
             r.local_source_trees,
             Some(vec![
                 "td-alloc".into(),
+                "td-draw".into(),
                 "td-ui".into(),
                 "td-font".into(),
                 "td-coverage".into(),

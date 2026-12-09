@@ -14,7 +14,7 @@ use crate::face::Face;
 use crate::font::Font;
 use crate::hint;
 use crate::picture::Fitted;
-use crate::prose::{bitmap_scale, AtSize, Faces, Metrics, Size, Source, CELL_BASELINE};
+use crate::prose::{bitmap_scale, AtSize, Faces, Metrics, Source, CELL_BASELINE};
 use crate::theme::{Theme, SAND};
 use crate::typeface::Typeface;
 use crate::{CELL_HEIGHT, CELL_WIDTH};
@@ -41,144 +41,18 @@ pub const BUBBLE: u32 = 0xdbe2d3;
 
 pub use td_font::prose::{GeometryError as Error, Scale};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Weight {
-    Regular,
-    Medium,
-}
+pub use td_draw::{fill, Draw, GlyphStyle, Primitive, Rect, TextFamily, Weight};
 
-pub use td_font::prose::TextFamily;
-
-/// Transparent glyph paint; the caller supplies the already-painted background.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct GlyphStyle {
-    pub ink: u32,
-    pub background: u32,
-    pub weight: Weight,
-    /// The outline face's style it draws in, as the face has it
-    /// (`Face::style`). The bitmap face draws a bold one with the column
-    /// right of each lit one lit too and an italic one with its top half a
-    /// pixel right, as td-term's bitmap cells do.
-    pub font_style: Style,
-    /// The faces it draws from: `Cell` unless a prose consumer names one.
-    pub family: TextFamily,
-    /// A prose glyph's size, the prose size unless a consumer names
-    /// another; a `Cell` glyph, and any without the prose faces, is the
-    /// cell's whatever it says.
-    pub size: Size,
-}
-
-impl GlyphStyle {
-    /// `ink` over `background` at the bitmap face's body weight, in the
-    /// regular font style, on the cell.
-    pub fn medium(ink: u32, background: u32) -> Self {
-        Self {
-            ink,
-            background,
-            weight: Weight::Medium,
-            font_style: Style::Regular,
-            family: TextFamily::Cell,
-            size: Size::DEFAULT,
-        }
+fn fringe(style: GlyphStyle) -> u32 {
+    // One-third ink, two-thirds background, independently per RGB channel.
+    // Explicit colors make partial/repeated repaints independent of old pixels.
+    let mut color = 0;
+    for shift in [0, 8, 16] {
+        let ink = (style.ink >> shift) & 255;
+        let background = (style.background >> shift) & 255;
+        color |= ((ink + 2 * background) / 3) << shift;
     }
-
-    /// `medium` at the regular weight, which has no fringe.
-    pub fn regular(ink: u32, background: u32) -> Self {
-        Self {
-            weight: Weight::Regular,
-            ..Self::medium(ink, background)
-        }
-    }
-
-    /// This style, bold.
-    pub fn bold(self) -> Self {
-        let font_style = match self.font_style {
-            Style::Italic | Style::BoldItalic => Style::BoldItalic,
-            Style::Regular | Style::Bold => Style::Bold,
-        };
-        Self { font_style, ..self }
-    }
-
-    /// This style, italic.
-    pub fn italic(self) -> Self {
-        let font_style = match self.font_style {
-            Style::Bold | Style::BoldItalic => Style::BoldItalic,
-            Style::Regular | Style::Italic => Style::Italic,
-        };
-        Self { font_style, ..self }
-    }
-
-    /// This style, drawn from `family`'s faces.
-    pub fn with_family(self, family: TextFamily) -> Self {
-        Self { family, ..self }
-    }
-
-    /// This style at `size`, when it is prose.
-    pub fn with_size(self, size: Size) -> Self {
-        Self { size, ..self }
-    }
-
-    fn fringe(self) -> u32 {
-        // One-third ink, two-thirds background, independently per RGB channel.
-        // Explicit colors make partial/repeated repaints independent of old pixels.
-        let mut color = 0;
-        for shift in [0, 8, 16] {
-            let ink = (self.ink >> shift) & 255;
-            let background = (self.background >> shift) & 255;
-            color |= ((ink + 2 * background) / 3) << shift;
-        }
-        color
-    }
-}
-
-pub use td_pixels::Rect;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Primitive {
-    Fill {
-        rect: Rect,
-        color: u32,
-    },
-    Glyph {
-        x: i64,
-        y: i64,
-        scalar: char,
-        style: GlyphStyle,
-    },
-    /// A scalar in the hint face (`hint`): `hint::WIDTH` by
-    /// `hint::HEIGHT` at the scale, ink only, over whatever the caller
-    /// painted.
-    Mark {
-        x: i64,
-        y: i64,
-        scalar: char,
-        ink: u32,
-    },
-    /// The fitted picture its composition names `id` (`Composition::
-    /// picture`), its top left at `rect`'s and as large as it, blended
-    /// over whatever the caller painted.
-    Image {
-        id: u64,
-        rect: Rect,
-    },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Draw {
-    pub clip: Rect,
-    pub primitive: Primitive,
-}
-
-/// Streams `rect` filled with `color`, clipped to `damage`; nothing when
-/// the two do not meet. The fill carries the whole rect and the clip
-/// carries where it meets the damage.
-pub fn fill(rect: Rect, color: u32, damage: Rect, sink: &mut dyn FnMut(Draw)) {
-    if let Some(clip) = rect.intersection(damage) {
-        sink(Draw {
-            clip,
-            primitive: Primitive::Fill { rect, color },
-        });
-    }
+    color
 }
 
 /// The surface a composition is laid out for and a raster paints: pixel
@@ -834,7 +708,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
                 Shape::Glyph {
                     index: self.font.index(scalar),
                     fringe: (style.weight == Weight::Medium)
-                        .then(|| (style.fringe() | 0xff000000).to_le_bytes()),
+                        .then(|| (fringe(style) | 0xff000000).to_le_bytes()),
                     bold: matches!(style.font_style, Style::Bold | Style::BoldItalic),
                     italic: matches!(style.font_style, Style::Italic | Style::BoldItalic),
                 },

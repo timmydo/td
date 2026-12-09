@@ -1,0 +1,27 @@
+[package]
+name = "td-draw"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clipped drawing commands for td scenes and rasters"
+
+[workspace]
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+
+[dependencies]
+td-font = { path = "../td-font" }
+td-pixels = { path = "../td-pixels" }

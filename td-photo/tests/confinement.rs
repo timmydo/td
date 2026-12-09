@@ -148,7 +148,7 @@ fn the_manifest_declares_the_calendar_the_decoder_and_the_toolkit_and_joins_the_
         assert!(manifest.contains(&format!("{lint} = \"deny\"")), "{lint}");
     }
     let lock = read("Cargo.lock");
-    assert_eq!(lock.matches("[[package]]").count(), 14);
+    assert_eq!(lock.matches("[[package]]").count(), 15);
     assert!(lock.contains("name = \"td-pixels\""));
     assert!(lock.contains("name = \"td-coverage\""));
     assert!(lock.contains("name = \"td-math\""));

@@ -188,6 +188,7 @@ fn the_manifest_names_the_calendar_the_json_writer_and_the_toolkit() {
             "td-calendar",
             "td-civil",
             "td-coverage",
+            "td-draw",
             "td-dua",
             "td-font",
             "td-json",
