@@ -5862,28 +5862,56 @@ mod tests {
     #[test]
     fn a_stalled_keyslot_test_is_killed_at_the_deadline_or_a_hangup() {
         let mut test = keyslot();
-        let pid = |test: &Keyslot| {
-            let pid = std::fs::read_to_string(test.bin.join("pid")).unwrap();
-            std::fs::remove_file(test.bin.join("pid")).unwrap();
-            PathBuf::from(format!("/proc/{}", pid.trim()))
+        // The stub's pid once it reached its stall, whole with its
+        // newline, taken so that the next run records afresh. A file
+        // still being written stays for the stub to finish.
+        let recorded = |bin: &Path| {
+            let pid = std::fs::read_to_string(bin.join("pid")).ok()?;
+            let pid = pid.strip_suffix('\n').filter(|pid| !pid.is_empty())?;
+            std::fs::remove_file(bin.join("pid")).unwrap();
+            Some(PathBuf::from(format!("/proc/{pid}")))
         };
-        let started = Instant::now();
-        let deadline = started + Duration::from_millis(500);
-        assert_eq!(test.test(0, b"stall", deadline), Ok(Tested::Expired));
-        assert!(started.elapsed() < Duration::from_secs(30));
-        assert!(!pid(&test).exists());
-        test.untouched();
+        // The deadline shows a stall only if it falls after the stub
+        // reached it, and a loaded host can take longer than any fixed
+        // span to start the stub: a run killed before then is killed at
+        // its deadline all the same, then goes again with twice the span.
+        let mut span = Duration::from_millis(500);
+        let pid = loop {
+            let started = Instant::now();
+            assert_eq!(test.test(0, b"stall", started + span), Ok(Tested::Expired));
+            assert!(started.elapsed() < span + Duration::from_secs(30));
+            test.untouched();
+            if let Some(pid) = recorded(&test.bin) {
+                break pid;
+            }
+            assert!(span < Duration::from_secs(16), "the stub never stalled");
+            span *= 2;
+        };
+        assert!(!pid.exists());
+        // Root hangs up once the stub has stalled, never before.
         let (authority, root) = UnixStream::pair().unwrap();
         test.host.machine.authority = Some(authority);
+        let bin = test.bin.clone();
         let hang = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
+            let given_up = Instant::now() + Duration::from_secs(60);
+            let pid = loop {
+                if let Some(pid) = recorded(&bin) {
+                    break Some(pid);
+                }
+                if Instant::now() > given_up {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
             drop(root);
+            (pid, Instant::now())
         });
-        let started = Instant::now();
         assert!(test.test(0, b"stall", later()).is_err());
-        assert!(started.elapsed() < Duration::from_secs(30));
-        hang.join().unwrap();
-        assert!(!pid(&test).exists());
+        let ended = Instant::now();
+        let (pid, hung_up) = hang.join().unwrap();
+        let pid = pid.expect("the stub never stalled");
+        assert!(ended.duration_since(hung_up) < Duration::from_secs(30));
+        assert!(!pid.exists());
         test.untouched();
         // A root still there abandons nothing.
         let (authority, root) = UnixStream::pair().unwrap();
@@ -6123,11 +6151,23 @@ mod tests {
             assert!(tested.is_err() && volume.is_none());
             test.untouched();
         }
-        let mut test = costed_keyslot();
-        let (tested, volume) = test.dump(b"stalled", Instant::now() + Duration::from_millis(300));
-        assert_eq!(tested, Ok(Tested::Expired));
-        assert!(volume.is_none() && test.bin.join("dump-argv").exists());
-        test.untouched();
+        // The deadline must fall in the dump, after the test before it,
+        // which a loaded host can stretch past any fixed span: a run
+        // whose deadline came first, killed all the same, goes again
+        // with twice the span.
+        let mut span = Duration::from_millis(300);
+        loop {
+            let mut test = costed_keyslot();
+            let (tested, volume) = test.dump(b"stalled", Instant::now() + span);
+            assert_eq!(tested, Ok(Tested::Expired));
+            assert!(volume.is_none());
+            test.untouched();
+            if test.bin.join("dump-argv").exists() {
+                break;
+            }
+            assert!(span < Duration::from_secs(16), "the dump never ran");
+            span *= 2;
+        }
         // A keyslot without a cost in the copied area: nothing runs.
         let mut test = keyslot();
         let (tested, volume) = test.dump(b"right", later());
