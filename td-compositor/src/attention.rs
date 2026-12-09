@@ -136,6 +136,8 @@ const MASK_ADVANCE: usize = 4;
 const OPERATION_SECONDS: u64 = 120;
 /// A prompt whose rows this output cannot hold whole: refused, not clipped.
 pub(crate) const PROMPT_TOO_TALL: &str = "output cannot hold every trusted prompt argument";
+/// A PIN step's prompt whose band cannot hold its field whole: refused.
+pub(crate) const FIELD_TOO_TALL: &str = "output cannot hold the PIN field beneath this prompt";
 
 /// Rasterize once, retaining the exact immutable description beside its pixels.
 #[derive(Debug)]
@@ -315,7 +317,7 @@ impl Prepared {
             if request.asks_pin()
                 && field_positions(width, height, foot, scale, cell_height).is_none()
             {
-                refusal = "output cannot hold the PIN field beneath this prompt";
+                refusal = FIELD_TOO_TALL;
                 continue;
             }
             chosen = Some((
@@ -2494,18 +2496,24 @@ mod tests {
         requests
     }
 
-    /// The prompt with its whole time line, the longest a login prompt shows.
+    /// The prompt with its whole time line, the longest a login prompt shows,
+    /// or none where the output refuses it as too tall for its rows or its
+    /// field. Any other error, a refused allocation among them, fails the
+    /// test rather than passing for a refusal.
     fn pin_prompt(request: &Request, width: usize, height: usize) -> Option<Prepared> {
         let ceiling = request.login_ceiling().unwrap().as_secs();
-        Prepared::with_time(
+        match Prepared::with_time(
             &UNLIMITED,
             request.clone(),
             width,
             height,
             width * 4,
             Some(ceiling),
-        )
-        .ok()
+        ) {
+            Ok(prompt) => Some(prompt),
+            Err(error) if error == PROMPT_TOO_TALL || error == FIELD_TOO_TALL => None,
+            Err(error) => panic!("{width}x{height} prompt failed: {error:?}"),
+        }
     }
 
     /// The field drawn independently of `paint_field`: the prompt's pixels,
@@ -2800,15 +2808,30 @@ mod tests {
             .iter()
             .all(|step| pin_prompt(step, 320, 200).is_none()));
         for (width, height) in [(320, 240), (1280, 800)] {
-            let prompts: Vec<Prepared> = steps
-                .iter()
-                .filter_map(|step| pin_prompt(step, width, height))
-                .collect();
-            assert!(prompts.iter().all(Prepared::holds_field));
-            if width == 1280 {
-                assert_eq!(prompts.len(), steps.len());
+            // One prompt at a time, keeping only the tallest: holding every
+            // 1280x800 prompt at once would take a third of the test
+            // binary's memory ceiling.
+            let mut shown = 0;
+            let mut tallest: Option<Prepared> = None;
+            for step in &steps {
+                let Some(prompt) = pin_prompt(step, width, height) else {
+                    continue;
+                };
+                assert!(prompt.holds_field());
+                // Each step's prompt with its widest field.
+                let mut painted = vec![0; width * 4 * height];
+                assert!(prompt.paint_field(&mut painted, width, height, width * 4, Field::Pin(63)));
+                assert!(painted == expected_field(&prompt, Field::Pin(63)));
+                shown += 1;
+                // The last of the tallest, as `max_by_key` picks.
+                if tallest.as_ref().is_none_or(|kept| prompt.foot >= kept.foot) {
+                    tallest = Some(prompt);
+                }
             }
-            let tallest = prompts.iter().max_by_key(|prompt| prompt.foot).unwrap();
+            if width == 1280 {
+                assert_eq!(shown, steps.len());
+            }
+            let tallest = &tallest.unwrap();
             let gap = 4 * tallest.scale;
             for field in (0..=63).map(Field::Pin).chain([Field::Touch]) {
                 let mut painted = vec![0; width * 4 * height];
@@ -2823,12 +2846,6 @@ mod tests {
                 let margin = height - gap;
                 assert!((margin..height).all(|y| (0..width).all(|x| !ink(x, y))));
                 assert!((0..height).all(|y| (width - 24..width).all(|x| !ink(x, y))));
-            }
-            // Each step's prompt with its widest field.
-            for prompt in &prompts {
-                let mut painted = vec![0; width * 4 * height];
-                assert!(prompt.paint_field(&mut painted, width, height, width * 4, Field::Pin(63)));
-                assert!(painted == expected_field(prompt, Field::Pin(63)));
             }
         }
         // At 320x240 the PIN steps shown leave a 32-pixel band, one more
