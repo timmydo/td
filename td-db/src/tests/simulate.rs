@@ -43,6 +43,12 @@ fn fixed(seeds: &[u64]) -> Summary {
         total.merges += s.merges;
         total.snapshots_expired += s.snapshots_expired;
         total.read_refusals += s.read_refusals;
+        total.online_growths += s.online_growths;
+        total.admin_growths += s.admin_growths;
+        total.slices += s.slices;
+        total.slice_refusals += s.slice_refusals;
+        total.tail_waits += s.tail_waits;
+        total.holds += s.holds;
         total.ring_wrapped |= s.ring_wrapped;
         total.damaged |= s.damaged;
     }
@@ -51,7 +57,7 @@ fn fixed(seeds: &[u64]) -> Summary {
 
 /// Each fixed set meets crashes with their recovery cut, failed syncs
 /// and writes, tolerated damage, a ring come round, splits and merges,
-/// blobs, and damage past tolerance.
+/// blobs, online growth, and damage past tolerance.
 fn covers(t: &Summary) {
     assert!(t.damaged, "{t:?}");
     assert!(
@@ -65,6 +71,11 @@ fn covers(t: &Summary) {
     );
     assert!(t.tolerated_damage > 0 && t.ring_wrapped, "{t:?}");
     assert!(t.splits > 0 && t.merges > 0 && t.blob_adds > 0, "{t:?}");
+    // Online growth by a trigger and by the admin's target, its slices
+    // refused for space, a tail's wait, and holds beside it.
+    assert!(t.online_growths > 0 && t.admin_growths > 0, "{t:?}");
+    assert!(t.slices > 0 && t.slice_refusals > 0, "{t:?}");
+    assert!(t.tail_waits > 0 && t.holds > 0, "{t:?}");
 }
 
 /// Fixed seeds, in three tests that run beside each other.

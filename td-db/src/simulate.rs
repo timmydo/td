@@ -29,15 +29,16 @@
 //! Memory is the caller's [`Budget`]: the model, the workload's batch
 //! and the run's scratch charge it.
 
-use crate::blob::{self, BlobChange, BLOBS, MAX_FRAME, MAX_READ};
+use crate::blob::{self, BlobChange, BLOBS, MAX_FRAME, MAX_READ, MAX_UPLOAD_MS};
 use crate::btree::{Budget as Pace, Direction, Start, Step};
 use crate::cache::Cache;
 use crate::checksum::sha256_parts;
 use crate::db::{Db, DbConfig, Pins, Snapshot, SnapshotCursor, DEFAULT_SNAPSHOT_MAX_MS};
 use crate::engine::{
-    Abort, Engine, Grown, Outcome, Request, TreeInfo, TxnRequest, DIRECTORY, MIN_ENGINE_FRAMES,
+    Abort, Engine, Grow, GrowState, Grown, Outcome, Request, TreeInfo, TxnRequest, Why,
+    BACKOFF_MAX_NS, BACKOFF_MIN_NS, DIRECTORY, MIN_ENGINE_FRAMES, TAIL_WAIT_NS,
 };
-use crate::error::{Error, BUSY_LOG_FULL};
+use crate::error::{Error, BUSY_LOG_FULL, BUSY_RELEASES, BUSY_SPACE_WAIT};
 use crate::freeset::Layout;
 use crate::io::{Clock, IoKind, IoOp, Storage};
 use crate::key::KEY_MAX;
@@ -81,7 +82,7 @@ const RECOVERY_CUTS: u32 = 3;
 /// Opens in a row that may meet a scheduled read error.
 const FLAKY_OPENS: u32 = 3;
 /// The largest blob a run's store takes (`DbConfig::blob_max`).
-const BLOB_MAX: u64 = 1 << 20;
+const BLOB_MAX: u64 = 4 << 20;
 /// A growth's slice in the simulator: 128 KiB, so a few MiB of growth
 /// is many slices.
 const SLICE: u64 = 16;
@@ -1252,6 +1253,18 @@ pub struct Summary {
     /// for space part way.
     pub growths: u64,
     pub growth_refusals: u64,
+    /// Online growths started (DESIGN.md §16, "Growth"): by a trigger,
+    /// of them by a need, and by `grow_to`; slices filled; slices the
+    /// filesystem refused; starts that found a tail and waited; holds
+    /// taken, and holds revoked for space.
+    pub online_growths: u64,
+    pub need_growths: u64,
+    pub admin_growths: u64,
+    pub slices: u64,
+    pub slice_refusals: u64,
+    pub tail_waits: u64,
+    pub holds: u64,
+    pub holds_revoked: u64,
     pub restarts: u64,
     pub crashes: u64,
     /// Opens cut by the power going off part way.
@@ -1287,7 +1300,9 @@ impl fmt::Display for Summary {
         write!(
             f,
             "seed {} steps {}: {} groups, {} commits, {} refused, {} checkpoints, \
-             {} growths ({} refused), {} restarts ({} crashes, {} recovery cuts), faults: {} power, {} sync, \
+             {} growths ({} refused), online {} growths ({} by need, {} admin), {} slices ({} refused), \
+             {} tail waits, {} holds ({} revoked), {} restarts ({} crashes, {} recovery cuts), \
+             faults: {} power, {} sync, \
              {} write, {} tolerated damage; {} queries, {} blobs, {} splits, {} merges{}",
             self.seed,
             self.steps,
@@ -1297,6 +1312,14 @@ impl fmt::Display for Summary {
             self.checkpoints,
             self.growths,
             self.growth_refusals,
+            self.online_growths,
+            self.need_growths,
+            self.admin_growths,
+            self.slices,
+            self.slice_refusals,
+            self.tail_waits,
+            self.holds,
+            self.holds_revoked,
             self.restarts,
             self.crashes,
             self.recovery_cuts,
@@ -1386,6 +1409,15 @@ struct Plan {
     /// would leave the pair unseen (two faults).
     sb_copy: Option<u64>,
     damage: Option<Damage>,
+    /// Online growth: the step, 0 for none, and the threshold, in
+    /// blocks; whether the writer calls the growth's step at all; the
+    /// simulated time an extension takes a block; whether a pin may be
+    /// a hold.
+    grow_step: u64,
+    grow_below: u64,
+    calls_step: bool,
+    extend_ns: u64,
+    holds: bool,
 }
 
 impl Plan {
@@ -1410,6 +1442,20 @@ impl Plan {
             _ => None,
         };
         let flaky_open = if rng.below(2) == 0 { 0 } else { rng.below(300) };
+        let grow_step = match rng.below(6) {
+            0 => 0,
+            1 | 2 => SLICE,
+            3 | 4 => SLICE * (1 + rng.below(8)),
+            _ => blocks / 2,
+        };
+        let grow_below = rng.below(blocks / 2);
+        let calls_step = rng.below(8) != 0;
+        let extend_ns = if rng.below(2) == 0 {
+            0
+        } else {
+            rng.below(500_000)
+        };
+        let holds = rng.below(2) == 0;
         Plan {
             store,
             max,
@@ -1424,6 +1470,11 @@ impl Plan {
             log_copy: (rng.below(3) != 0).then(|| rng.below(2)),
             sb_copy: (flaky_open == 0 && rng.below(2) == 0).then(|| rng.below(2)),
             damage,
+            grow_step,
+            grow_below,
+            calls_step,
+            extend_ns,
+            holds,
         }
     }
 }
@@ -1465,11 +1516,19 @@ enum Checkpointed {
 struct Pin<'d> {
     snap: SimSnap<'d>,
     digest: [u8; 32],
+    /// A hold (DESIGN.md §17), which space pressure may revoke.
+    hold: bool,
 }
 
 type SimDb<'a> = Db<&'a SimStorage, &'a SimClock>;
 type SimEngine<'a> = Engine<'a, &'a SimStorage, &'a SimClock>;
 type SimSnap<'a> = Snapshot<'a, &'a SimStorage, &'a SimClock>;
+type SimTicket<'a> = crate::blob::Ticket<'a, &'a SimStorage, &'a SimClock>;
+
+/// The largest blob a run holds unlinked.
+const HOARD_MAX: u64 = BLOB_MAX;
+/// Unlinked tickets a run holds at most.
+const HOARD: usize = 12;
 type SimCursor<'s, 'a> = SnapshotCursor<'s, 'a, &'a SimStorage, &'a SimClock>;
 
 struct Sim<'b> {
@@ -1501,6 +1560,19 @@ struct Sim<'b> {
     /// that withheld a growth of at least the least growth: the second
     /// such fails liveness (DESIGN.md §6).
     withheld_streak: u64,
+    /// The online growth as the harness saw it (DESIGN.md §16,
+    /// "Growth"): the last slice's end and duration, which the next
+    /// slice may not start before the end of again, and the wait the
+    /// next slice refused for space must report.
+    pace: Option<(u64, u64)>,
+    backoff: u64,
+    /// When the growth last started, resumed or filled a slice, by the
+    /// storage's clock: holds are spared for space while it fills only
+    /// within the longest wait of it.
+    moved: u64,
+    /// A write was refused for release-queue room since the last look
+    /// at the checkpoint triggers.
+    queue_refused: bool,
     /// Pages of each user tree at the last look.
     pages: [u64; VIEW_TREES],
     /// The run's steps are spent: recover once more, then the
@@ -1576,6 +1648,10 @@ impl<'b> Sim<'b> {
             needs_checkpoint: false,
             published: 0,
             withheld_streak: 0,
+            pace: None,
+            moved: 0,
+            backoff: BACKOFF_MIN_NS,
+            queue_refused: false,
             pages: [0; VIEW_TREES],
             finishing: false,
             damaged: false,
@@ -1714,7 +1790,11 @@ impl<'b> Sim<'b> {
     fn go(&mut self) -> Result<(), End> {
         let storage =
             SimStorage::new(0, self.plan.capacity, self.rng.next_u64()).map_err(|e| self.io(e))?;
-        let clock = SimClock::new(START_MS);
+        // The storage's own clock, which its extensions advance: a
+        // growth's slices take simulated time.
+        storage.set_extend_cost(self.plan.extend_ns);
+        let clock = storage.clock();
+        clock.set_wall_ms(START_MS);
         let mut first = true;
         let mut cuts = 0;
         let mut flakes = 0;
@@ -1727,17 +1807,36 @@ impl<'b> Sim<'b> {
             } else {
                 self.restart_at(&storage)?
             };
+            // Bytes past the count: a growth that did not finish.
+            let tail = match expect {
+                Some(count) => {
+                    storage.file_len().map_err(|e| self.io(e))? > count.saturating_mul(BLOCK64)
+                }
+                None => false,
+            };
             // A new engine, with nothing filled past its count.
             self.withheld_streak = 0;
+            self.pace = None;
+            self.backoff = BACKOFF_MIN_NS;
+            // Its maximum raised or lowered across restarts.
+            let max = match self.rng.below(10) {
+                0 => 0,
+                1 => crate::store::ceiling(LAYOUT),
+                _ => self.plan.max,
+            };
             let cache = Cache::with_frames(self.budget, &storage, self.plan.frames)
                 .map_err(|e| self.harness(e))?;
             let config = DbConfig {
                 blob_max: BLOB_MAX,
-                max_blocks: self.plan.max,
+                max_blocks: max,
                 expect_blocks: expect,
+                grow_step: self.plan.grow_step,
+                grow_below: self.plan.grow_below,
+                tail,
                 ..DbConfig::default()
             };
-            let db = Db::new(cache, &clock, &config)
+            let opened_ns = clock.monotonic_ns();
+            let db = Db::new(cache, clock, &config)
                 .map_err(|e| self.harness(e))?
                 .with_layout(LAYOUT)
                 .with_slice(SLICE);
@@ -1808,6 +1907,7 @@ impl<'b> Sim<'b> {
             };
             cuts = 0;
             flakes = 0;
+            self.tail_wait(&e, tail, opened_ns)?;
             if !first {
                 self.recovered(&storage, &db, &e)?;
                 if self.finishing {
@@ -1824,7 +1924,7 @@ impl<'b> Sim<'b> {
                 }
             }
             first = false;
-            let next = self.life(&storage, &clock, &db, &mut e)?;
+            let next = self.life(&storage, clock, &db, &mut e)?;
             drop(e);
             match next {
                 Next::Restart { crash } => self.restart(&storage, crash)?,
@@ -1926,7 +2026,12 @@ impl<'b> Sim<'b> {
                 .set_capacity(max.saturating_mul(BLOCK64))
                 .map_err(|err| self.io(err))?;
         }
-        let target = published + least + self.rng.below(max - published - least + 1);
+        // Half the time a few slices, leaving room to grow online.
+        let span = match self.rng.below(2) {
+            0 => (max - published - least).min(4 * SLICE),
+            _ => max - published - least,
+        };
+        let target = published + least + self.rng.below(span + 1);
         let step = match self.rng.below(3) {
             0 => 0,
             n => least
@@ -1988,6 +2093,331 @@ impl<'b> Sim<'b> {
             Err(err) if e.failed() && self.excused(storage, &err)? => Ok(false),
             Err(err) => Err(self.engine(Oracle::Engine, "a growth failed", err)),
         }
+    }
+
+    /// A start that found a tail waits 60 s before any automatic
+    /// growth, unless its engine cannot grow; any other starts idle
+    /// (DESIGN.md §16, "Growth").
+    fn tail_wait(&mut self, e: &SimEngine<'_>, tail: bool, opened_ns: u64) -> Result<(), End> {
+        let can = self.plan.grow_step != 0
+            && e.superblock().block_count.saturating_add(e.least_growth()) <= e.max_blocks();
+        let want = if tail && can {
+            self.summary.tail_waits += 1;
+            GrowState::Waiting {
+                target: None,
+                until_ns: opened_ns.saturating_add(TAIL_WAIT_NS),
+            }
+        } else {
+            GrowState::Idle
+        };
+        if e.grow_state() != want {
+            return Err(self.fail(Oracle::Engine, "a start's growth state is not its tail's"));
+        }
+        Ok(())
+    }
+
+    /// One step of the online growth, a fault armed or not, under the
+    /// state machine's oracles (DESIGN.md §16, "Growth"): no slice
+    /// before a wait ends or closer than the last one's duration, the
+    /// wait after a refusal 1 s doubling to 60 s and reset by a slice,
+    /// a wait resuming its own target, nothing past the maximum, and a
+    /// need a checkpoint has not met, or one never told to wait, unmet
+    /// by the free blocks starting a growth whenever the store can
+    /// grow. Returns whether the engine lives.
+    fn grow_step(
+        &mut self,
+        storage: &SimStorage,
+        db: &SimDb<'_>,
+        e: &mut SimEngine<'_>,
+    ) -> Result<bool, End> {
+        let state = e.grow_state();
+        let published = e.superblock().block_count;
+        let least = e.least_growth();
+        let max = e.max_blocks();
+        let size = storage.size().map_err(|err| self.io(err))? / BLOCK64;
+        // What the step takes first: the uploads' needs, and those
+        // their grants served.
+        e.take_uploads_needs().map_err(|err| self.harness(err))?;
+        let need = e.held_need();
+        let may = e.may_grow();
+        let available = db.free_set().map_err(|err| self.harness(err))?.available();
+        let armed = self.chance(self.plan.fault / 2);
+        self.arm(storage, armed, 4)?;
+        if self.chance(30) {
+            let fault = match self.rng.below(2) {
+                0 => ExtendFault::Short(1 + self.rng.below(4) as u32),
+                _ => ExtendFault::NoSpaceAfter(self.rng.below(SLICE * BLOCK64)),
+            };
+            storage
+                .fail_next_extend(fault)
+                .map_err(|err| self.io(err))?;
+        }
+        let clock = storage.clock();
+        let t0 = clock.monotonic_ns();
+        let r = e.grow_step();
+        let t1 = clock.monotonic_ns();
+        self.disarm(storage)?;
+        let g = match r {
+            Ok(g) => g,
+            Err(err) if e.failed() && self.excused(storage, &err)? => return Ok(false),
+            Err(err) => return Err(self.engine(Oracle::Engine, "a growth step failed", err)),
+        };
+        self.unscathed(
+            storage,
+            "a growth step succeeded over a failed write or sync",
+        )?;
+        let now = storage.size().map_err(|err| self.io(err))? / BLOCK64;
+        let sliced = now > size;
+        let after = e.grow_state();
+        let target = match after {
+            GrowState::Filling { target }
+            | GrowState::Waiting {
+                target: Some(target),
+                ..
+            } => target,
+            _ => 0,
+        };
+        if now > max || target > max {
+            return Err(self.fail_numbers(
+                Oracle::Engine,
+                "a growth past the maximum",
+                now.max(target),
+                max,
+            ));
+        }
+        if let GrowState::Waiting { until_ns, .. } = state {
+            if t0 < until_ns && (g != Grow::Idle || sliced || after != state) {
+                return Err(self.fail(Oracle::Engine, "a growth acted before its wait ended"));
+            }
+        }
+        match g {
+            Grow::Started { from, target, why } => {
+                if from != published || target < published.saturating_add(least) {
+                    return Err(self.fail_numbers(
+                        Oracle::Engine,
+                        "a growth started under the least growth",
+                        target,
+                        published.saturating_add(least),
+                    ));
+                }
+                // The pacing carries over from the last growth.
+                self.moved = t0;
+                self.summary.online_growths += 1;
+                self.summary.need_growths += u64::from(why == Why::Need);
+            }
+            Grow::Resumed => {
+                let GrowState::Waiting {
+                    target: Some(waited),
+                    ..
+                } = state
+                else {
+                    return Err(self.fail(Oracle::Engine, "a growth resumed no wait"));
+                };
+                if after != (GrowState::Filling { target: waited }) {
+                    return Err(self.fail(Oracle::Engine, "a wait resumed another target"));
+                }
+                self.moved = t0;
+            }
+            Grow::Slice | Grow::Filled if sliced => {
+                if let Some((end, took)) = self.pace {
+                    if t0 < end.saturating_add(took) {
+                        return Err(self.fail_numbers(
+                            Oracle::Engine,
+                            "a slice closer than the last one's duration",
+                            t0,
+                            end.saturating_add(took),
+                        ));
+                    }
+                }
+                self.pace = Some((t1, t1 - t0));
+                self.moved = t1;
+                self.backoff = BACKOFF_MIN_NS;
+                self.summary.slices += 1;
+            }
+            Grow::NoSpace { retry_ns, .. } => {
+                if retry_ns != self.backoff {
+                    return Err(self.fail_numbers(
+                        Oracle::Engine,
+                        "a refused slice's wait is not the backoff's",
+                        retry_ns,
+                        self.backoff,
+                    ));
+                }
+                self.backoff = self.backoff.saturating_mul(2).min(BACKOFF_MAX_NS);
+                self.pace = None;
+                self.summary.slice_refusals += 1;
+            }
+            _ => {}
+        }
+        // Review 3, M-A: whether space came back is read off the free
+        // blocks, never off what a checkpoint reclaimed.
+        if state == GrowState::Idle && may && size < published.saturating_add(least) {
+            if let Some((blocks, waiting, checkpointed)) = need {
+                let judged = !waiting || checkpointed;
+                let started = matches!(g, Grow::Started { why: Why::Need, .. });
+                if judged && available < blocks && !started {
+                    return Err(self.fail_numbers(
+                        Oracle::Engine,
+                        "an unmet need, judged, started no growth",
+                        available,
+                        blocks,
+                    ));
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// An upload refused for space, or told to wait for a checkpoint,
+    /// records its need for the engine (DESIGN.md §16, "Growth").
+    fn upload_noted(&mut self, db: &SimDb<'_>, err: &Error) -> Result<(), End> {
+        let space = matches!(err, Error::Space | Error::Busy(BUSY_SPACE_WAIT));
+        if space && !db.need_recorded() {
+            return Err(self.fail_with(Oracle::Engine, "an upload's refusal noted no need", *err));
+        }
+        Ok(())
+    }
+
+    /// Let the held tickets go, or take tickets for blobs up to the
+    /// largest, held unlinked, until one is refused: the store's room
+    /// spent, so that the threshold fires and a refusal for space notes
+    /// a need the next step grows by. Returns whether the engine lives.
+    fn hoard<'d>(
+        &mut self,
+        storage: &SimStorage,
+        db: &'d SimDb<'d>,
+        e: &SimEngine<'d>,
+        hoard: &mut [Option<SimTicket<'d>>; HOARD],
+    ) -> Result<bool, End> {
+        if self.rng.below(3) == 0 {
+            for slot in hoard.iter_mut() {
+                slot.take();
+            }
+            return Ok(true);
+        }
+        // Each refused size halved, down to a block.
+        let mut len = 1 + self.rng.below(HOARD_MAX);
+        for slot in hoard.iter_mut() {
+            if slot.is_some() {
+                continue;
+            }
+            let spec = BlobSpec::new(len, self.rng.next_u64());
+            match upload_for(db, &spec, &mut self.frame, MAX_UPLOAD_MS) {
+                Ok(t) => {
+                    self.unscathed(storage, "an upload succeeded over a failed write or sync")?;
+                    *slot = Some(t);
+                }
+                Err(err @ (Error::Busy(_) | Error::Space)) if !e.failed() && len > BLOCK64 => {
+                    self.upload_noted(db, &err)?;
+                    len /= 2;
+                }
+                Err(err @ (Error::Busy(_) | Error::Space)) if !e.failed() => {
+                    self.upload_noted(db, &err)?;
+                    break;
+                }
+                Err(err) if e.failed() && self.excused(storage, &err)? => return Ok(false),
+                Err(err) => return Err(self.engine(Oracle::Engine, "an upload failed", err)),
+            }
+        }
+        Ok(true)
+    }
+
+    /// The admin's growth to a drawn target: at or under what is
+    /// filled, which ends a growth, or between the least growth and
+    /// the maximum, or past it, refused.
+    fn grow_to(&mut self, storage: &SimStorage, e: &mut SimEngine<'_>) -> Result<(), End> {
+        let published = e.superblock().block_count;
+        let least = e.least_growth();
+        let max = e.max_blocks();
+        let filled = storage.size().map_err(|err| self.io(err))? / BLOCK64;
+        let target = match self.rng.below(4) {
+            0 => filled.saturating_sub(self.rng.below(SLICE)),
+            1 => max + 1 + self.rng.below(SLICE),
+            _ => {
+                let low = published.saturating_add(least);
+                low + self.rng.below(max.saturating_sub(low) + 1)
+            }
+        };
+        let r = e.grow_to(target);
+        let ok = match r {
+            Ok(Grow::Filled) => target <= filled && e.grow_state() == GrowState::Idle,
+            Ok(Grow::Started {
+                target: t,
+                why: Why::Admin,
+                ..
+            }) => {
+                self.backoff = BACKOFF_MIN_NS;
+                self.moved = storage.clock().monotonic_ns();
+                self.summary.admin_growths += 1;
+                t == target && target <= max && target >= published.saturating_add(least)
+            }
+            Err(Error::Invalid(_)) => {
+                target > max || (target > filled && target < published.saturating_add(least))
+            }
+            _ => false,
+        };
+        if !ok {
+            return Err(self.fail_numbers(
+                Oracle::Engine,
+                "grow_to answered other than its bounds say",
+                target,
+                max,
+            ));
+        }
+        Ok(())
+    }
+
+    /// The checkpoint triggers, under the revocation oracle (DESIGN.md
+    /// §6): no hold is revoked for space while the store fills and has
+    /// moved within the longest wait, or while a filled growth awaits
+    /// the checkpoint that publishes it, unless the release queue is
+    /// three quarters full or refused a write.
+    fn look(
+        &mut self,
+        storage: &SimStorage,
+        db: &SimDb<'_>,
+        e: &mut SimEngine<'_>,
+        pins: &[Option<Pin<'_>>; 2],
+    ) -> Result<bool, End> {
+        let state = e.grow_state();
+        let (queue_full, release_room) = {
+            let free = db.free_set().map_err(|err| self.harness(err))?;
+            let queued = free.release_cap().saturating_sub(free.release_room());
+            (
+                queued.saturating_mul(4) >= free.release_cap().saturating_mul(3),
+                free.release_room() as u64,
+            )
+        };
+        let now = storage.clock().monotonic_ns();
+        let filled = storage.size().map_err(|err| self.io(err))? / BLOCK64;
+        let published = e.superblock().block_count;
+        let growing = match state {
+            GrowState::Filling { .. } => now.saturating_sub(self.moved) <= BACKOFF_MAX_NS,
+            GrowState::Idle => {
+                filled >= published.saturating_add(e.least_growth())
+                    && release_room >= e.checkpoint_need()
+            }
+            GrowState::Waiting { .. } => false,
+        };
+        let queue_refused = std::mem::take(&mut self.queue_refused);
+        let valid = pins
+            .each_ref()
+            .map(|p| p.as_ref().is_some_and(|p| p.hold && p.snap.valid()));
+        let due = e.needs_checkpoint();
+        for (p, was) in pins.iter().zip(valid) {
+            let Some(p) = p else { continue };
+            if !was || !p.snap.revoked_for_space() {
+                continue;
+            }
+            self.summary.holds_revoked += 1;
+            if growing && !queue_full && !queue_refused {
+                return Err(self.fail(
+                    Oracle::Engine,
+                    "a hold was revoked for space while the store grew",
+                ));
+            }
+        }
+        Ok(due)
     }
 
     fn restart(&mut self, storage: &SimStorage, crash: bool) -> Result<(), End> {
@@ -2064,6 +2494,10 @@ impl<'b> Sim<'b> {
         e: &mut SimEngine<'d>,
     ) -> Result<Next, End> {
         let mut pins: [Option<Pin<'d>>; 2] = [None, None];
+        // Tickets held unlinked: reserved blocks that fill the store, so
+        // that writes and uploads are refused for space and the store
+        // grows by every trigger.
+        let mut hoard: [Option<SimTicket<'d>>; HOARD] = Default::default();
         loop {
             if self.step >= self.limit {
                 self.mark(storage)?;
@@ -2079,7 +2513,15 @@ impl<'b> Sim<'b> {
             self.summary.steps = self.step;
             self.mark(storage)?;
             clock.advance_ms(self.rng.below(40));
-            if self.needs_checkpoint || e.needs_checkpoint() {
+            // The writer's pass: the growth's step, then a checkpoint
+            // when due (DESIGN.md §16).
+            if self.plan.calls_step && !self.grow_step(storage, db, e)? {
+                self.release_all(&mut pins, e, storage)?;
+                let powered = storage.powered().map_err(|err| self.io(err))?;
+                let crash = !powered || self.rng.below(3) != 0;
+                return Ok(Next::Restart { crash });
+            }
+            if self.needs_checkpoint || self.look(storage, db, e, &pins)? {
                 match self.checkpoint(storage, e, false)? {
                     Checkpointed::Done => continue,
                     Checkpointed::Failed => {
@@ -2090,39 +2532,58 @@ impl<'b> Sim<'b> {
             }
             let roll = self.rng.below(1000);
             let alive = match roll {
-                0..=599 => self.group(storage, db, e)?,
-                600..=669 => {
+                0..=559 => self.group(storage, db, e)?,
+                560..=629 => {
                     let armed = self.chance(self.plan.fault);
                     self.checkpoint(storage, e, armed)? != Checkpointed::Failed
                 }
-                670..=694 => {
+                630..=654 => {
                     self.release_all(&mut pins, e, storage)?;
                     let crash = self.rng.below(3) != 0;
                     return Ok(Next::Restart { crash });
                 }
-                695..=814 => {
+                655..=774 => {
                     self.query(storage, e)?;
                     true
                 }
-                815..=874 => {
-                    self.pin(&mut pins, e, storage)?;
-                    true
-                }
-                875..=889 => {
+                775..=834 => self.pin(&mut pins, e, storage)?,
+                835..=849 => {
                     clock.advance_ms(DEFAULT_SNAPSHOT_MAX_MS + 1);
                     true
                 }
-                890..=909 => {
+                850..=869 => {
                     // Backwards, as a wall clock may step.
                     let now = clock.wall_ms();
                     clock.set_wall_ms(now.saturating_sub(self.rng.below(5_000) as i64));
                     true
                 }
-                910..=939 => {
+                870..=899 => {
                     self.tolerated_damage(storage, e)?;
                     true
                 }
-                940..=959 => self.grow(storage, e)?,
+                900..=907 => self.grow(storage, e)?,
+                908..=924 => {
+                    self.grow_to(storage, e)?;
+                    true
+                }
+                925..=934 => {
+                    // The filesystem's room tightens or loosens.
+                    let size = storage.size().map_err(|err| self.io(err))?;
+                    let top = e.max_blocks().saturating_mul(BLOCK64).max(size);
+                    let room = match self.rng.below(2) {
+                        0 => top,
+                        _ => size + self.rng.below(top - size + 1),
+                    };
+                    storage.set_capacity(room).map_err(|err| self.io(err))?;
+                    true
+                }
+                935..=954 => self.hoard(storage, db, e, &mut hoard)?,
+                955..=974 => {
+                    // Toward or past a refused slice's wait, or a tail's.
+                    let wait = TAIL_WAIT_NS / 1_000_000;
+                    clock.advance_ms(wait / 2 + self.rng.below(wait / 2 + 2));
+                    true
+                }
                 _ => self.group(storage, db, e)?,
             };
             if !alive {
@@ -2251,8 +2712,9 @@ impl<'b> Sim<'b> {
                     }
                     return Ok(false);
                 }
-                Err(Error::Busy(_) | Error::Space) if !e.failed() => {
+                Err(err @ (Error::Busy(_) | Error::Space)) if !e.failed() => {
                     self.unscathed(storage, "an upload refused over a failed write or sync")?;
+                    self.upload_noted(db, &err)?;
                     self.batch.skip(at)
                 }
                 Err(err) => return Err(self.engine(Oracle::Engine, "an upload failed", err)),
@@ -2314,9 +2776,26 @@ impl<'b> Sim<'b> {
                 Outcome::Rejected(Error::Busy(why)) => {
                     refused = true;
                     self.needs_checkpoint |= why == BUSY_LOG_FULL;
+                    self.queue_refused |= why == BUSY_RELEASES;
                     self.summary.refused_txns += 1;
+                    // Told to wait for a checkpoint: a need, judged
+                    // after one.
+                    if why == BUSY_SPACE_WAIT && e.held_need().is_none() {
+                        return Err(
+                            self.fail(Oracle::Engine, "a refusal to wait for space noted no need")
+                        );
+                    }
                 }
-                Outcome::Rejected(Error::Space) | Outcome::Aborted(Abort::Budget { .. }) => {
+                Outcome::Rejected(Error::Space) => {
+                    refused = true;
+                    self.needs_checkpoint = true;
+                    self.summary.refused_txns += 1;
+                    // A refusal for space asks for a growth.
+                    if e.held_need().is_none() {
+                        return Err(self.fail(Oracle::Engine, "a refusal for space noted no need"));
+                    }
+                }
+                Outcome::Aborted(Abort::Budget { .. }) => {
                     refused = true;
                     self.needs_checkpoint = true;
                     self.summary.refused_txns += 1;
@@ -2980,40 +3459,60 @@ impl<'b> Sim<'b> {
         Ok(())
     }
 
-    /// Hold a snapshot across steps, or let one go and check it read
-    /// the state it was taken at.
+    /// Hold a snapshot or, in a run that takes them, a hold across
+    /// steps, or let one go and check it read the state it was taken
+    /// at. Returns whether the engine lives.
     fn pin<'d>(
         &mut self,
         pins: &mut [Option<Pin<'d>>; 2],
-        e: &SimEngine<'d>,
+        e: &mut SimEngine<'d>,
         storage: &SimStorage,
-    ) -> Result<(), End> {
+    ) -> Result<bool, End> {
         let i = self.rng.below(2) as usize;
+        let hold = self.plan.holds && self.rng.below(2) == 0;
         let Some(slot) = pins.get_mut(i) else {
-            return Ok(());
+            return Ok(true);
         };
-        match slot.take() {
-            Some(p) => self.release(p, e, storage),
-            None => {
-                let snap = e
-                    .snapshot()
-                    .map_err(|err| self.engine(Oracle::Engine, "no snapshot", err))?;
-                if snap.commit_seq() != self.seq {
-                    return Err(self.fail_numbers(
-                        Oracle::Model,
-                        "a snapshot of another commit",
-                        snap.commit_seq(),
-                        self.seq,
-                    ));
-                }
-                self.summary.snapshots_held += 1;
-                *slot = Some(Pin {
-                    snap,
-                    digest: self.model.digest(),
-                });
-                Ok(())
-            }
+        if let Some(p) = slot.take() {
+            self.release(p, e, storage)?;
+            return Ok(true);
         }
+        let snap = if hold {
+            // A hold checkpoints first: the liveness oracle's.
+            let before = self.before_publish(e)?;
+            match e.hold(DEFAULT_SNAPSHOT_MAX_MS) {
+                Ok((snap, sb)) => {
+                    self.unscathed(storage, "a hold succeeded over a failed write or sync")?;
+                    self.publish_liveness(e, before)?;
+                    self.published = self.published.max(sb.block_count);
+                    self.preallocated(storage, e)?;
+                    self.summary.holds += 1;
+                    snap
+                }
+                Err(err) if e.failed() && self.excused(storage, &err)? => return Ok(false),
+                Err(err) => return Err(self.engine(Oracle::Engine, "a hold was refused", err)),
+            }
+        } else {
+            e.snapshot()
+                .map_err(|err| self.engine(Oracle::Engine, "no snapshot", err))?
+        };
+        if snap.commit_seq() != self.seq {
+            return Err(self.fail_numbers(
+                Oracle::Model,
+                "a snapshot of another commit",
+                snap.commit_seq(),
+                self.seq,
+            ));
+        }
+        self.summary.snapshots_held += 1;
+        if let Some(slot) = pins.get_mut(i) {
+            *slot = Some(Pin {
+                snap,
+                digest: self.model.digest(),
+                hold,
+            });
+        }
+        Ok(true)
     }
 
     fn release(&mut self, p: Pin<'_>, e: &SimEngine<'_>, storage: &SimStorage) -> Result<(), End> {
@@ -3168,7 +3667,17 @@ fn upload<'d>(
     spec: &BlobSpec,
     frame: &mut [u8],
 ) -> Result<crate::blob::Ticket<'d, &'d SimStorage, &'d SimClock>, Error> {
-    let mut u = db.begin_upload(spec.len, &spec.id, 60_000)?;
+    upload_for(db, spec, frame, 60_000)
+}
+
+/// [`upload`], its ticket given `timeout_ms`.
+fn upload_for<'d>(
+    db: &'d SimDb<'d>,
+    spec: &BlobSpec,
+    frame: &mut [u8],
+    timeout_ms: u64,
+) -> Result<crate::blob::Ticket<'d, &'d SimStorage, &'d SimClock>, Error> {
+    let mut u = db.begin_upload(spec.len, &spec.id, timeout_ms)?;
     let mut at = 0;
     while at < spec.len {
         let n = (spec.len - at).min(MAX_FRAME as u64) as usize;

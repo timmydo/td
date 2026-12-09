@@ -39,6 +39,10 @@ pub mod io;
 pub mod key;
 pub mod layout;
 pub mod log;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+#[path = "tests/online.rs"]
+mod online_tests;
 mod overlay;
 pub mod page;
 pub mod receipt;

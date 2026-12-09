@@ -571,6 +571,7 @@ fn serve_opened(
         blob_max: cfg.blob_max,
         max_blocks: 0,
         expect_blocks: Some(opened.blocks),
+        ..DbConfig::default()
     };
     let db = Db::new(cache, SystemClock::new(), &dbc).map_err(|e| Fail::Store("open", e))?;
     let (engine, report) = Engine::open_retrying(&db).map_err(|e| Fail::Store("recovery", e))?;

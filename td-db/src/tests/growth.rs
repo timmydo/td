@@ -19,12 +19,12 @@ use crate::txn::Ops;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Barrier;
 
-const TREE: u32 = 16;
+pub(crate) const TREE: u32 = 16;
 /// A small store: 512 blocks, a quarter of them log.
-const SIZE: u64 = 4 << 20;
-const SLICE: u64 = 64;
+pub(crate) const SIZE: u64 = 4 << 20;
+pub(crate) const SLICE: u64 = 64;
 
-fn opts() -> CreateOptions {
+pub(crate) fn opts() -> CreateOptions {
     CreateOptions {
         size: SIZE,
         log_bytes: 1 << 20,
@@ -36,7 +36,7 @@ fn opts() -> CreateOptions {
 
 /// A `Db` over `s` that may grow its store to `max` blocks, in slices
 /// of [`SLICE`], having made its storage for `expect`.
-fn db<S: Storage + Copy>(
+pub(crate) fn db<S: Storage + Copy>(
     s: S,
     clock: &SimClock,
     max: u64,
@@ -54,7 +54,7 @@ fn db<S: Storage + Copy>(
 
 /// A new process's open: the storage made at the selected superblock's
 /// count, as the server's file layer makes it.
-fn restart(s: &SimStorage) -> u64 {
+pub(crate) fn restart(s: &SimStorage) -> u64 {
     let count = superblock::select_read_only(&s)
         .unwrap()
         .superblock
@@ -63,7 +63,7 @@ fn restart(s: &SimStorage) -> u64 {
     count
 }
 
-fn commit<S: Storage + Copy, C: Clock>(
+pub(crate) fn commit<S: Storage + Copy, C: Clock>(
     e: &mut Engine<'_, S, C>,
     ops: &[Op<'_>],
     blobs: &[BlobChange],
@@ -87,7 +87,7 @@ fn commit<S: Storage + Copy, C: Clock>(
     e.run_group(&[Request::Txn(r)]).unwrap().results()[0]
 }
 
-fn tree<S: Storage + Copy, C: Clock>(e: &mut Engine<'_, S, C>) {
+pub(crate) fn tree<S: Storage + Copy, C: Clock>(e: &mut Engine<'_, S, C>) {
     let o = commit(
         e,
         &[Op::TreeNew {
@@ -100,7 +100,11 @@ fn tree<S: Storage + Copy, C: Clock>(e: &mut Engine<'_, S, C>) {
 }
 
 /// Put rows `from..to`, as far as they go: the outcome of the last.
-fn put<S: Storage + Copy, C: Clock>(e: &mut Engine<'_, S, C>, from: u32, to: u32) -> Outcome {
+pub(crate) fn put<S: Storage + Copy, C: Clock>(
+    e: &mut Engine<'_, S, C>,
+    from: u32,
+    to: u32,
+) -> Outcome {
     let mut last = Outcome::Absent;
     for i in from..to {
         let k = i.to_be_bytes();
@@ -121,7 +125,11 @@ fn put<S: Storage + Copy, C: Clock>(e: &mut Engine<'_, S, C>, from: u32, to: u32
     last
 }
 
-fn del<S: Storage + Copy, C: Clock>(e: &mut Engine<'_, S, C>, from: u32, to: u32) -> Outcome {
+pub(crate) fn del<S: Storage + Copy, C: Clock>(
+    e: &mut Engine<'_, S, C>,
+    from: u32,
+    to: u32,
+) -> Outcome {
     let mut last = Outcome::Absent;
     for i in from..to {
         let k = i.to_be_bytes();
@@ -140,7 +148,7 @@ fn del<S: Storage + Copy, C: Clock>(e: &mut Engine<'_, S, C>, from: u32, to: u32
     last
 }
 
-fn verified(s: &SimStorage) {
+pub(crate) fn verified(s: &SimStorage) {
     let sb = superblock::select_read_only(&s).unwrap().superblock;
     let budget = td_alloc::Budget::new(crate::verify::budget_for(sb.block_count)).unwrap();
     let r = crate::verify::store(&s, &sb, &budget, &|| true, &mut |_| true).unwrap();
@@ -543,13 +551,13 @@ fn a_floor_moved_before_serving_keeps_uploads_closed() {
     let s = SimStorage::new(0, 64 << 20, 1).unwrap();
     let clock = SimClock::new(1_000);
     let d = db(&s, &clock, 2048, None);
-    d.set_uploads_floor(5).unwrap();
+    d.set_uploads_floor(5, 0).unwrap();
     assert_eq!(
         d.begin_upload(1, &[0; 32], 1000).err(),
         Some(Error::Invalid("store not open"))
     );
     let e = Engine::create(&d, &opts()).unwrap();
-    d.set_uploads_floor(5).unwrap();
+    d.set_uploads_floor(5, 0).unwrap();
     assert!(d.begin_upload(1, &[0; 32], 1000).is_ok());
     drop(e);
 }

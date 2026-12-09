@@ -17,7 +17,7 @@ use crate::btree::{self, Budget, Cursor, Direction, Root, Start, Step, Writer, M
 use crate::bytes::{put, put_u64, u64_at};
 use crate::cache::{Cache, Reads};
 use crate::checksum::H128;
-use crate::db::{Attached, Db, LogState, Snapshot};
+use crate::db::{need_tag, Attached, Db, Leave, LogState, Need, Snapshot};
 use crate::error::{
     Error, BUSY_CACHE, BUSY_CACHE_TABLE, BUSY_GROUP_ALLOCS, BUSY_GROUP_RETRY, BUSY_LOG_FULL,
     BUSY_RELEASES, BUSY_SPACE_WAIT, BUSY_TXN_CACHE, LOG_TOO_LARGE,
@@ -554,19 +554,6 @@ fn visits(run: &mut RunState, n: u64) -> Result<(), Error> {
     Ok(())
 }
 
-/// The part of the space reserve `reserve` a transaction must leave
-/// (DESIGN.md §6): a reclaiming one may take it all without a receipt;
-/// with one, whose puts may take up to 17 KiB, it leaves half, and never
-/// less than [`RESERVE_MIN`], what one maintenance step needs, so that
-/// maintenance and receipt-less deletes always can run.
-fn reserve_left(reserve: u64, reclaiming: bool, receipt: bool) -> u64 {
-    match (reclaiming, receipt) {
-        (false, _) => reserve,
-        (true, true) => reserve.div_ceil(2).max(RESERVE_MIN).min(reserve),
-        (true, false) => 0,
-    }
-}
-
 /// Blocks filled and unpublished at which an offline growth publishes,
 /// by default: 1 GiB, so that a long growth cut short keeps all but
 /// one step of what it filled (DESIGN.md §3).
@@ -602,6 +589,111 @@ pub enum Grown {
     NoSpace,
 }
 
+/// The first wait after a slice the filesystem refused for space,
+/// doubling with each refusal to [`BACKOFF_MAX_NS`] and reset by a
+/// slice that succeeds (DESIGN.md §16, "Growth").
+pub const BACKOFF_MIN_NS: u64 = 1_000_000_000;
+pub const BACKOFF_MAX_NS: u64 = 60_000_000_000;
+/// How long automatic growth waits after an open that found a tail.
+pub const TAIL_WAIT_NS: u64 = 60_000_000_000;
+
+/// What started a growth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// The room ordinary writes can take fell under the threshold.
+    Threshold,
+    /// A request refused for space, or the free blocks under which a
+    /// hold is revoked, was still short.
+    Need,
+    /// [`Engine::grow_to`].
+    Admin,
+}
+
+/// What one [`Engine::grow_step`] or [`Engine::grow_to`] did: at most
+/// one transition or one slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grow {
+    /// Nothing to do now.
+    Idle,
+    /// A growth from the published count `from` toward `target` began.
+    Started { from: u64, target: u64, why: Why },
+    /// One slice filled, more to go.
+    Slice,
+    /// The target is filled; a checkpoint publishes it.
+    Filled,
+    /// The filesystem refused a slice for space: the store serves at
+    /// what is published, `filled` blocks are filled, and the growth
+    /// waits `retry_ns` before it fills toward `target` again.
+    NoSpace {
+        filled: u64,
+        target: u64,
+        retry_ns: u64,
+    },
+    /// A wait ended: the growth fills toward its target again.
+    Resumed,
+}
+
+/// The engine's growth (DESIGN.md §16, "Growth").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrowState {
+    Idle,
+    /// Filling toward `target` blocks.
+    Filling {
+        target: u64,
+    },
+    /// Waiting until `until_ns` on the engine's monotonic clock, after
+    /// a slice refused for space or an open that found a tail, then
+    /// filling toward `target`, or idle if there is none.
+    Waiting {
+        target: Option<u64>,
+        until_ns: u64,
+    },
+}
+
+/// What space pressure under a hold does (DESIGN.md §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpaceHold {
+    /// Revoke the holds.
+    Revoke,
+    /// Take a checkpoint first.
+    Checkpoint,
+    /// Nothing: the store is growing.
+    Keep,
+}
+
+/// The ops a transaction's write set applies at most: its blob
+/// changes, a link at most a manifest row per run and six more, a
+/// drop and a creation per tree and its directory update, its rows,
+/// and its receipt's, with the receipt trees' creation.
+fn txn_ops(ov: &Overlay, blobs: &[BlobChange], receipt: bool, result_len: usize) -> u64 {
+    let links = blobs
+        .iter()
+        .map(|b| match b {
+            BlobChange::Add(_) => MAX_RUNS as u64 + 6,
+            BlobChange::Remove(_) => 1,
+        })
+        .sum::<u64>();
+    let trees = (ov.trees().len() as u64).saturating_mul(3);
+    let rows = ov.rows().count() as u64;
+    let receipt = if receipt {
+        4 + (result_len as u64).div_ceil(1024)
+    } else {
+        0
+    };
+    links
+        .saturating_add(trees)
+        .saturating_add(rows)
+        .saturating_add(receipt)
+}
+
+/// A need the engine holds, and the checkpoint sequence it was noted
+/// at: a checkpoint has completed since once the sequence passes it.
+#[derive(Clone, Copy, Debug)]
+struct Wanted {
+    need: Need,
+    at: u64,
+}
+
 /// The single writer of one store.
 pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     store: Store<S>,
@@ -633,8 +725,13 @@ pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     reapplied: [H128; GROUP_MAX],
     /// The current transaction changed something the group must undo.
     txn_changed: bool,
-    /// Blocks of the space reserve the current transaction must leave.
-    txn_leaves: u64,
+    /// The part of the space reserve the current transaction must
+    /// leave (DESIGN.md §6): a reclaiming one may take it all without a
+    /// receipt; with one, whose puts may take up to 17 KiB, it leaves
+    /// half, and never less than [`RESERVE_MIN`], what one maintenance
+    /// step needs, so that maintenance and receipt-less deletes always
+    /// can run.
+    txn_leave: Leave,
     /// Releases pending when the current transaction began: only those
     /// can a checkpoint free, the transaction's own going if it fails.
     txn_pending: usize,
@@ -695,6 +792,26 @@ pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     withheld: u64,
     /// The largest block count the free set has room for.
     capacity: u64,
+    /// The growth (DESIGN.md §16, "Growth"): its state,
+    /// [`DbConfig::grow_step`](crate::db::DbConfig::grow_step) and
+    /// `grow_below`, the need it holds, when the next slice may run,
+    /// and the next wait after a refusal.
+    grow: GrowState,
+    grow_step: u64,
+    grow_below: u64,
+    wanted: Option<Wanted>,
+    next_slice_ns: u64,
+    backoff_ns: u64,
+    /// When the growth last started, resumed or filled a slice: holds
+    /// are spared for space while it fills only as long as it moves.
+    grow_moved_ns: u64,
+    /// The current transaction's ops at most, those its guard has
+    /// judged, what its group held when it began, and its tag
+    /// (DESIGN.md §16, "Growth").
+    txn_ops: u64,
+    txn_guarded: u64,
+    txn_held: u64,
+    txn_tag: u64,
     scratch: Vec<Block>,
     failed: bool,
     last_checkpoint_ns: u64,
@@ -791,6 +908,20 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         let ring = Ring::new(sb.log_first, sb.log_blocks)?;
         let admission = cache.admission();
         let now = db.clock().monotonic_ns();
+        let least_growth = min_grow(db.layout(), capacity, db.slice());
+        let (grow_step, grow_below, tail) = db.growth_config();
+        // A tail says a growth did not finish, perhaps of a failure that
+        // would recur at once: automatic growth waits, unless it cannot
+        // grow at all (DESIGN.md §16, "Growth").
+        let grow =
+            if tail && grow_step != 0 && sb.block_count.saturating_add(least_growth) <= capacity {
+                GrowState::Waiting {
+                    target: None,
+                    until_ns: now.saturating_add(TAIL_WAIT_NS),
+                }
+            } else {
+                GrowState::Idle
+            };
         Ok(Self {
             writer: Writer::new(cache, DIRECTORY)?,
             db,
@@ -823,7 +954,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             run: RunState::new(),
             reapplied: [H128::ZERO; GROUP_MAX],
             txn_changed: false,
-            txn_leaves: 0,
+            txn_leave: Leave::None,
             txn_pending: 0,
             engine_ops: false,
             digests: [[0; 32]; GROUP_MAX],
@@ -852,9 +983,20 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             #[cfg(test)]
             seal_fault: false,
             checkpoint_need: db.layout().need(capacity),
-            least_growth: min_grow(db.layout(), capacity, db.slice()),
+            least_growth,
             withheld: 0,
             capacity,
+            grow,
+            grow_step,
+            grow_below,
+            wanted: None,
+            next_slice_ns: now,
+            backoff_ns: BACKOFF_MIN_NS,
+            grow_moved_ns: now,
+            txn_ops: 0,
+            txn_guarded: 0,
+            txn_held: 0,
+            txn_tag: 0,
             scratch: td_alloc::filled_vec(admission, 1, [0; BLOCK])?,
             failed: false,
             last_checkpoint_ns: now,
@@ -931,7 +1073,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
 
     /// Let snapshots and uploads begin.
     fn serve(&self) -> Result<(), Error> {
-        self.db.uploads_open(self.uploads_floor())?;
+        self.db.uploads_open(self.uploads_floor(), self.reserve)?;
         self.db.serve()
     }
 
@@ -1056,16 +1198,29 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         let reclaimable = now.ready as u64;
         let grid = free.blocks().saturating_sub(free.grid_first());
         let available = free.available();
-        // The reserve a write must leave would soon be met, or pinned
-        // releases near the queue's cap.
-        let pressed = self.db.take_pressed();
-        let pressure = pressed
-            || available < self.reserve.saturating_mul(2)
-            || queued.saturating_mul(4) >= free.release_cap().saturating_mul(3);
+        let release_room = free.release_room() as u64;
+        // Pinned releases near the queue's cap, or the reserve a write
+        // must leave soon met.
+        let (pressed, queue_pressed) = self.db.take_presses();
+        let queue_pressure =
+            queue_pressed || queued.saturating_mul(4) >= free.release_cap().saturating_mul(3);
+        let space_pressure = pressed || available < self.reserve.saturating_mul(2);
         let held = pins.checkpoint != u64::MAX && now.pinned;
         drop(free);
-        if pressure && held && self.db.revoke_holds().unwrap_or(0) > 0 {
-            return true;
+        if held && (queue_pressure || space_pressure) {
+            // Short of space, a store that can grow first takes a
+            // checkpoint, then grows by what is still short, and
+            // revokes nothing while it fills or its fill awaits its
+            // publish (DESIGN.md §6).
+            let revoke = queue_pressure
+                || match self.space_hold(release_room) {
+                    SpaceHold::Revoke => true,
+                    SpaceHold::Checkpoint => return true,
+                    SpaceHold::Keep => false,
+                };
+            if revoke && self.db.revoke_holds().unwrap_or(0) > 0 {
+                return true;
+            }
         }
         let since = self
             .db
@@ -1092,6 +1247,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             || (reclaimable > 0 && (pressed || available.saturating_mul(4) < grid))
             || (behind && since >= CHECKPOINT_INTERVAL_NS)
             || self.linked_bytes >= CHECKPOINT_BLOB_BYTES
+            || self.publish_due(release_room)
     }
 
     /// Data blocks the last checkpoint reclaimed, the free set's own
@@ -1524,7 +1680,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 let Some(Request::Resolve(r)) = reqs.get(i) else {
                     return Err(Error::Invalid("group member"));
                 };
-                self.txn_leaves = self.reserve;
+                self.txn_leave = Leave::Full;
                 // Later than any original could expire.
                 let expires = now.saturating_add(DAY_MS);
                 let fenced = receipt::fence_digest(r.expires_ms);
@@ -1549,7 +1705,11 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         answers: &[u8],
     ) -> Result<(), Error> {
         let receipt = t.op_id != NO_OP_ID;
-        self.txn_leaves = reserve_left(self.reserve, reclaims(ov, blobs), receipt);
+        self.txn_leave = Leave::of_txn(reclaims(ov, blobs), receipt);
+        self.txn_tag = if receipt { need_tag(&t.op_id) } else { 0 };
+        self.txn_guarded = 0;
+        self.txn_ops = txn_ops(ov, blobs, receipt, self.run.result_len);
+        self.txn_held = self.db.free_set()?.group_held();
         self.apply_blobs(blobs, seq, guard)?;
         for st in ov.trees() {
             if self.tree_now(st.tree)?.is_some() {
@@ -1600,7 +1760,12 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             t.statements,
             len,
         )?;
-        self.write_receipt(t.role, &t.op_id, &head, result, guard)
+        self.write_receipt(t.role, &t.op_id, &head, result, guard)?;
+        // A need this request was refused for is served.
+        if self.txn_tag != 0 && self.wanted.is_some_and(|w| w.need.from == self.txn_tag) {
+            self.wanted = None;
+        }
+        Ok(())
     }
 
     /// Run request `i`'s program against the group's state on its first
@@ -2254,6 +2419,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             }
             self.guards += 1;
         }
+        self.txn_guarded = self.txn_guarded.saturating_add(1);
         let pinned = self.cache.unsealed() as u64;
         if pinned.saturating_add(blocks) > self.cache.frames() as u64 / 2 {
             return Err(Error::Busy(BUSY_TXN_CACHE));
@@ -2265,12 +2431,47 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             .checkpoint_need
             .saturating_add(owed.saturating_mul(OP_BLOCKS))
             .saturating_add(blocks)
-            .saturating_add(self.txn_leaves);
+            .saturating_add(self.txn_leave.of(self.reserve));
         let need_releases = self
             .checkpoint_need
             .saturating_add(owed.saturating_mul(OP_RELEASES))
             .saturating_add(releases);
-        self.keep_room(&free, need_blocks, need_releases)?;
+        if let Err(e) = self.keep_room(&free, need_blocks, need_releases) {
+            // What the group holds comes back with the refusal: the
+            // need is of free blocks before it, as a request sent again
+            // finds them (DESIGN.md §16, "Growth").
+            let held = free.group_held();
+            drop(free);
+            // A refusal for space asks for a growth of what it lacked,
+            // and of what the ops after this one may take: as much as
+            // each before it took, rounded up, at most an op's bound,
+            // so that the request passes when sent again.
+            if matches!(e, Error::Space | Error::Busy(BUSY_SPACE_WAIT)) {
+                let leave = self.txn_leave;
+                let before = self.txn_guarded.saturating_sub(1);
+                let per_op = match before {
+                    0 => 0,
+                    n => held
+                        .saturating_sub(self.txn_held)
+                        .div_ceil(n)
+                        .clamp(1, OP_BLOCKS),
+                };
+                let rest = self
+                    .txn_ops
+                    .saturating_sub(self.txn_guarded)
+                    .saturating_mul(per_op);
+                self.note_need(Need {
+                    base: need_blocks
+                        .saturating_sub(leave.of(self.reserve))
+                        .saturating_add(held)
+                        .saturating_add(rest),
+                    leave,
+                    waiting: e != Error::Space,
+                    from: self.txn_tag,
+                });
+            }
+            return Err(e);
+        }
         let allocs = owed.saturating_mul(OP_BLOCKS).saturating_add(blocks);
         if (free.group_alloc_room() as u64) < allocs {
             return Err(Error::Busy(BUSY_GROUP_ALLOCS));
@@ -2296,14 +2497,13 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             });
         }
         if (free.release_room() as u64) < releases {
-            self.db.press();
+            self.db.press_queue();
             return Err(Error::Busy(BUSY_RELEASES));
         }
         Ok(())
     }
 
     /// What a checkpoint needs of the free set, blocks and releases.
-    #[cfg(test)]
     pub(crate) fn checkpoint_need(&self) -> u64 {
         self.checkpoint_need
     }
@@ -2956,7 +3156,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     fn apply_maintenance(&mut self, guard: bool) -> Result<(), Error> {
         self.engine_ops = true;
         // Maintenance frees space: it may use all of the reserve.
-        self.txn_leaves = 0;
+        self.txn_leave = Leave::None;
         for i in 0..self.victims.len() {
             let Some(v) = self.victims.get(i).copied() else {
                 break;
@@ -3074,6 +3274,8 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     }
 
     fn checkpoint_inner(&mut self, flags: u64, archived: Option<u64>) -> Result<(), Error> {
+        // Needs recorded so far are judged after this checkpoint.
+        self.take_needs()?;
         self.cache.flush_dirty()?;
         let kept_from = self.log_kept_from();
         let next = Checkpoint {
@@ -3095,8 +3297,10 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         // checkpoint's, and every release it reclaims came at or before
         // it, so nothing such a snapshot reaches is reclaimed.
         let pins = self.db.oldest_pin()?;
+        // Mid-fill, or waiting to fill, at most what leaves the least
+        // growth to publish at the fill's end (DESIGN.md §16, "Growth").
         let publish = Publish {
-            filled: self.filled()?,
+            filled: self.publishable()?,
             least: self.least_growth,
             room: self.checkpoint_need,
         };
@@ -3124,7 +3328,8 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 .block_count
                 .saturating_sub(self.store.grid_first());
             self.reserve = space_reserve(grid);
-            self.db.set_uploads_floor(self.uploads_floor())?;
+            self.db
+                .set_uploads_floor(self.uploads_floor(), self.reserve)?;
         }
         // A refused write waits for a checkpoint that frees ring: one
         // that frees none leaves it waiting (DESIGN.md §6).
@@ -3189,7 +3394,8 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// it [`Grown::NoSpace`], the store live and what was filled before
     /// it published when it amounts to the least growth, after up to
     /// [`FINAL_CHECKPOINTS`] checkpoints. The end tries as many before
-    /// it reports [`Grown::Unpublished`].
+    /// it reports [`Grown::Unpublished`]. It ends an online growth
+    /// filling or waiting to (DESIGN.md §16, "Growth").
     pub fn grow_blocking(&mut self, target: u64, step: u64) -> Result<Grown, Error> {
         self.live()?;
         let published = self.store.superblock().block_count;
@@ -3199,6 +3405,18 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         }
         if target > filled && target < published.saturating_add(self.least_growth) {
             return Err(Error::Invalid("a growth of less than the least increment"));
+        }
+        // It supersedes an online growth, filling or waiting to: what
+        // that left to fill, its checkpoints would strand.
+        if matches!(
+            self.grow,
+            GrowState::Filling { .. }
+                | GrowState::Waiting {
+                    target: Some(_),
+                    ..
+                }
+        ) {
+            self.grow = GrowState::Idle;
         }
         let step = if step == 0 { PUBLISH_STEP } else { step }.max(self.least_growth);
         let slice = self.db.slice();
@@ -3251,6 +3469,414 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         match r {
             Err(e) if fatal(&e) => Err(self.fail(e)),
             r => r,
+        }
+    }
+
+    /// The growth's state.
+    pub fn grow_state(&self) -> GrowState {
+        self.grow
+    }
+
+    /// The need the engine holds, if any: its free blocks with the
+    /// reserve now, whether it waits for a checkpoint, and whether one
+    /// has completed since it was noted. For the simulator's oracles.
+    pub(crate) fn held_need(&self) -> Option<(u64, bool, bool)> {
+        self.wanted.map(|w| {
+            (
+                w.need.blocks(self.reserve),
+                w.need.waiting,
+                self.checkpointed_since(&w),
+            )
+        })
+    }
+
+    /// Whether automatic growth may start now.
+    pub(crate) fn may_grow(&self) -> bool {
+        self.can_grow()
+    }
+
+    /// Whether automatic growth may start: a step is configured, the
+    /// store is at least the least growth under its maximum, and no
+    /// wait is running.
+    fn can_grow(&self) -> bool {
+        self.grow_step != 0
+            && self
+                .store
+                .superblock()
+                .block_count
+                .saturating_add(self.least_growth)
+                <= self.capacity
+            && !matches!(self.grow, GrowState::Waiting { .. })
+    }
+
+    /// One step of the growth (DESIGN.md §16, "Growth"), by the
+    /// engine's own clock, on the writer's thread between groups: at
+    /// most one transition or one slice. From idle it starts a growth
+    /// when the room ordinary writes can take is under the threshold, or
+    /// a need recorded by a refusal for space is still unmet (one told
+    /// to wait for a checkpoint, once a checkpoint has completed since);
+    /// filling, it raises the target for a larger need, then fills one
+    /// slice once the last slice's own duration has passed since it
+    /// ended; a slice refused for space waits, 1 s doubling to 60 s,
+    /// then fills toward the same target again. A caller that never
+    /// calls it leaves the engine idle.
+    pub fn grow_step(&mut self) -> Result<Grow, Error> {
+        self.live()?;
+        self.take_needs()?;
+        let now = self.db.clock().monotonic_ns();
+        match self.grow {
+            GrowState::Waiting { until_ns, .. } if now < until_ns => Ok(Grow::Idle),
+            GrowState::Waiting {
+                target: Some(target),
+                ..
+            } => {
+                self.grow = GrowState::Filling { target };
+                self.grow_moved_ns = now;
+                Ok(Grow::Resumed)
+            }
+            GrowState::Waiting { target: None, .. } => {
+                self.grow = GrowState::Idle;
+                self.trigger(now)
+            }
+            GrowState::Filling { target } => self.fill_step(target, now),
+            GrowState::Idle => self.trigger(now),
+        }
+    }
+
+    /// When the next [`grow_step`](Self::grow_step) can do something,
+    /// on the engine's monotonic clock: the next slice, or the end of a
+    /// wait; `None` when idle, where only a write or a refusal starts
+    /// anything.
+    pub fn grow_due_ns(&self) -> Option<u64> {
+        match self.grow {
+            GrowState::Idle => None,
+            GrowState::Filling { .. } => Some(self.next_slice_ns),
+            GrowState::Waiting { until_ns, .. } => Some(until_ns),
+        }
+    }
+
+    /// The admin's growth: fill toward `blocks`, whatever the
+    /// threshold, the step or a wait, which it ends. A target past the
+    /// maximum, or under the published count plus the least growth
+    /// while past what is filled, is `Invalid`; one at or under what is
+    /// filled ends the growth there, for a checkpoint to publish
+    /// (DESIGN.md §16, "Growth").
+    pub fn grow_to(&mut self, blocks: u64) -> Result<Grow, Error> {
+        self.live()?;
+        if blocks > self.capacity {
+            return Err(Error::Invalid("a growth past the store's maximum"));
+        }
+        if blocks <= self.filled()? {
+            self.grow = GrowState::Idle;
+            return Ok(Grow::Filled);
+        }
+        let published = self.store.superblock().block_count;
+        if blocks < published.saturating_add(self.least_growth) {
+            return Err(Error::Invalid("a growth of less than the least increment"));
+        }
+        self.backoff_ns = BACKOFF_MIN_NS;
+        Ok(self.start(blocks, Why::Admin, self.db.clock().monotonic_ns()))
+    }
+
+    /// Start filling toward `target`; the pacing carries over from the
+    /// last growth's slices.
+    fn start(&mut self, target: u64, why: Why, now: u64) -> Grow {
+        self.grow = GrowState::Filling { target };
+        self.grow_moved_ns = now;
+        Grow::Started {
+            from: self.store.superblock().block_count,
+            target,
+            why,
+        }
+    }
+
+    /// From idle: start a growth if a trigger holds.
+    fn trigger(&mut self, now: u64) -> Result<Grow, Error> {
+        let (available, room) = {
+            let free = self.db.free_set()?;
+            // Blocks awaiting a checkpoint or a pin count as free: they
+            // come back without growing.
+            let room = free
+                .blocks()
+                .saturating_sub(free.used())
+                .saturating_sub(free.reserved())
+                .saturating_sub(self.reserve)
+                .saturating_sub(self.checkpoint_need);
+            (free.available(), room)
+        };
+        self.drop_met(available);
+        let published = self.store.superblock().block_count;
+        // A growth filled and not yet published waits for the
+        // checkpoint that publishes it, which is due.
+        if !self.can_grow() || self.filled()? >= published.saturating_add(self.least_growth) {
+            return Ok(Grow::Idle);
+        }
+        if let Some(w) = self.wanted.filter(|w| self.judged(w)) {
+            let mut target = self.need_target(w.need, available);
+            if !w.need.waiting {
+                target = target.max(self.threshold_target());
+            }
+            self.wanted = None;
+            return Ok(self.start(target, Why::Need, now));
+        }
+        let below = self.grow_below.min(published / 4);
+        if room < below.max(self.reserve) {
+            let target = self.threshold_target();
+            return Ok(self.start(target, Why::Threshold, now));
+        }
+        Ok(Grow::Idle)
+    }
+
+    /// Filling toward `target`: raise it for a larger need, then fill
+    /// one slice if the pacing lets it.
+    fn fill_step(&mut self, mut target: u64, now: u64) -> Result<Grow, Error> {
+        let available = self.db.free_set()?.available();
+        self.drop_met(available);
+        if let Some(w) = self.wanted.filter(|w| self.judged(w)) {
+            let wanted = self.need_target(w.need, available);
+            if wanted > target {
+                target = wanted;
+                self.grow = GrowState::Filling { target };
+                self.wanted = None;
+            }
+        }
+        let filled = self.filled()?;
+        if filled >= target {
+            self.grow = GrowState::Idle;
+            return Ok(Grow::Filled);
+        }
+        if now < self.next_slice_ns {
+            return Ok(Grow::Idle);
+        }
+        let to = filled.saturating_add(self.db.slice()).min(target);
+        let filled_slice = self.fill(to)?;
+        let end = self.db.clock().monotonic_ns();
+        if !filled_slice {
+            let retry_ns = self.backoff_ns;
+            self.backoff_ns = retry_ns.saturating_mul(2).min(BACKOFF_MAX_NS);
+            self.grow = GrowState::Waiting {
+                target: Some(target),
+                until_ns: end.saturating_add(retry_ns),
+            };
+            return Ok(Grow::NoSpace {
+                filled: self.filled()?,
+                target,
+                retry_ns,
+            });
+        }
+        self.backoff_ns = BACKOFF_MIN_NS;
+        self.grow_moved_ns = end;
+        // At most half the writer's time: the next slice after as long
+        // as this one took.
+        self.next_slice_ns = end.saturating_add(end.saturating_sub(now));
+        if to >= target {
+            self.grow = GrowState::Idle;
+            return Ok(Grow::Filled);
+        }
+        Ok(Grow::Slice)
+    }
+
+    /// Forget a need the free blocks now meet.
+    fn drop_met(&mut self, available: u64) {
+        if self
+            .wanted
+            .is_some_and(|w| available >= w.need.blocks(self.reserve))
+        {
+            self.wanted = None;
+        }
+    }
+
+    /// Whether a checkpoint has completed since `w` was noted.
+    fn checkpointed_since(&self, w: &Wanted) -> bool {
+        self.store.superblock().sequence > w.at
+    }
+
+    /// Whether growth acts on `w` now: at once, or, for a need told to
+    /// wait for a checkpoint, once one has completed.
+    fn judged(&self, w: &Wanted) -> bool {
+        !w.need.waiting || self.checkpointed_since(w)
+    }
+
+    /// Note an unmet need: the larger of it and the one held (DESIGN.md
+    /// §16, "Growth"). A larger one is noted anew, for a checkpoint of
+    /// its own.
+    fn note_need(&mut self, need: Need) {
+        let at = self.store.superblock().sequence;
+        self.wanted = Some(match self.wanted {
+            Some(w) => {
+                let merged = w.need.merge(need, self.reserve);
+                let kept = merged.base == w.need.base && merged.leave == w.need.leave;
+                Wanted {
+                    need: merged,
+                    at: if kept { w.at } else { at },
+                }
+            }
+            None => Wanted { need, at },
+        });
+    }
+
+    /// Take the uploads' need from the `Db`'s cell.
+    fn take_needs(&mut self) -> Result<(), Error> {
+        let served = self.db.take_served();
+        if served != 0 && self.wanted.is_some_and(|w| w.need.from == served) {
+            self.wanted = None;
+        }
+        if let Some(need) = self.db.take_need()? {
+            self.note_need(need);
+        }
+        Ok(())
+    }
+
+    /// Take the uploads' need and what they were granted, as the step
+    /// does first: for the simulator, before it reads the need held.
+    pub(crate) fn take_uploads_needs(&mut self) -> Result<(), Error> {
+        self.take_needs()
+    }
+
+    /// The threshold's target: the published count plus the step, at
+    /// most the store's size and at least the least growth, in whole
+    /// slices, at most the maximum.
+    fn threshold_target(&self) -> u64 {
+        let published = self.store.superblock().block_count;
+        let slice = self.db.slice();
+        let add = self.grow_step.min(published).max(self.least_growth);
+        let add = add.div_ceil(slice).saturating_mul(slice);
+        published.saturating_add(add).min(self.capacity)
+    }
+
+    /// The smallest count, the published one plus at least the least
+    /// growth in whole slices and at most the maximum, at which `need`
+    /// finds its blocks among the `available` free now, with the
+    /// reserve as it will be there, once the publishing checkpoint has
+    /// taken its own pages: at most every free-set page at that count,
+    /// each given a new block, the one it replaces held until the next
+    /// checkpoint. The maximum when none does.
+    fn need_target(&self, need: Need, available: u64) -> u64 {
+        let published = self.store.superblock().block_count;
+        let slice = self.db.slice();
+        let layout = self.db.layout();
+        let grid_first = self.store.grid_first();
+        let capacity = self.capacity;
+        let at = |k: u64| {
+            published
+                .saturating_add(k.saturating_mul(slice))
+                .min(capacity)
+        };
+        let fits = |t: u64| {
+            let reserve = space_reserve(t.saturating_sub(grid_first));
+            available.saturating_add(t.saturating_sub(published))
+                >= need.blocks(reserve).saturating_add(layout.need(t))
+        };
+        let mut lo = self.least_growth / slice;
+        let mut hi = capacity.saturating_sub(published).div_ceil(slice);
+        if !fits(at(hi)) {
+            return capacity;
+        }
+        // A slice adds more blocks than the reserve and the pages rise
+        // by, so the counts that fit are those from one on: bisect.
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fits(at(mid)) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        at(lo)
+    }
+
+    /// Whether a checkpoint is due to publish a growth: one would
+    /// publish at least the least growth ([`publishable`](Self::publishable),
+    /// `release_room` being the queue's room), and the fill has ended
+    /// or waits on the filesystem, or, filling, has a step of it to
+    /// publish or holds a request's need.
+    fn publish_due(&self, release_room: u64) -> bool {
+        let Ok(count) = self.publishable() else {
+            return false;
+        };
+        let published = self.store.superblock().block_count;
+        let unpublished = count.saturating_sub(published);
+        if unpublished < self.least_growth || release_room < self.checkpoint_need {
+            return false;
+        }
+        if !matches!(self.grow, GrowState::Filling { .. }) {
+            return true;
+        }
+        let step = if self.grow_step == 0 {
+            PUBLISH_STEP
+        } else {
+            self.grow_step
+        }
+        .max(self.least_growth);
+        self.wanted.is_some() || unpublished >= step
+    }
+
+    /// The count a checkpoint may publish now: what is filled, but
+    /// while a growth fills or waits to fill short of its target, at
+    /// most its target less the least growth, so that its end has the
+    /// least growth to publish and no remainder under it is stranded
+    /// (DESIGN.md §16, "Growth"). The storage past it is filled and
+    /// not counted, as during any fill.
+    fn publishable(&self) -> Result<u64, Error> {
+        let filled = self.filled()?;
+        Ok(match self.grow {
+            GrowState::Filling { target }
+            | GrowState::Waiting {
+                target: Some(target),
+                ..
+            } if filled < target => filled.min(target.saturating_sub(self.least_growth)),
+            _ => filled,
+        })
+    }
+
+    /// Whether a filled growth awaits the checkpoint that publishes
+    /// it, which is due: the least growth filled past the published
+    /// count, and room in the release queue (`release_room`).
+    fn awaits_publish(&self, release_room: u64) -> bool {
+        let published = self.store.superblock().block_count;
+        release_room >= self.checkpoint_need
+            && self
+                .filled()
+                .is_ok_and(|f| f >= published.saturating_add(self.least_growth))
+    }
+
+    /// What space pressure under a hold does (DESIGN.md §6): nothing
+    /// while the growth fills and has moved within the longest wait,
+    /// or while a filled growth awaits its publish; for a store that
+    /// can grow, a checkpoint, until one has completed since its need
+    /// was noted, noting one if none is; otherwise, waiting, unable to
+    /// grow, filling without moving, or with a need checkpointed and
+    /// still no growth, as when nothing calls the step, a revocation.
+    fn space_hold(&mut self, release_room: u64) -> SpaceHold {
+        let now = self.db.clock().monotonic_ns();
+        match self.grow {
+            GrowState::Filling { .. }
+                if now.saturating_sub(self.grow_moved_ns) <= BACKOFF_MAX_NS =>
+            {
+                SpaceHold::Keep
+            }
+            GrowState::Filling { .. } | GrowState::Waiting { .. } => SpaceHold::Revoke,
+            GrowState::Idle => {
+                if self.awaits_publish(release_room) {
+                    return SpaceHold::Keep;
+                }
+                if !self.can_grow() || self.take_needs().is_err() {
+                    return SpaceHold::Revoke;
+                }
+                match self.wanted {
+                    None => {
+                        self.note_need(Need {
+                            base: 0,
+                            leave: Leave::Twice,
+                            waiting: true,
+                            from: 0,
+                        });
+                        SpaceHold::Checkpoint
+                    }
+                    Some(w) if self.checkpointed_since(&w) => SpaceHold::Revoke,
+                    Some(_) => SpaceHold::Checkpoint,
+                }
+            }
         }
     }
 

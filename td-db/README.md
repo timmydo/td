@@ -1645,8 +1645,9 @@ td-db-bench all --dir DIR
 `--quick` runs every case a few times at small sizes and checks that
 each reports, in about a second; its figures mean nothing, and its
 extrapolated recovery targets print `MISSED`. A full run takes about 15
-minutes and 600 MiB of disk in `DIR`. Groups are `node`, `checksum`,
-`trigram`, `commit`, `recovery` and `mta`; `mta` starts a real server,
+minutes and 600 MiB of disk in `DIR` (`grow` a further 400 MiB at
+once). Groups are `node`, `checksum`, `trigram`, `commit`,
+`recovery`, `grow` and `mta`; `mta` starts a real server,
 so `--dir` must be short enough for its socket paths
 ("the server's socket paths pass 107 bytes: give a shorter --dir") and
 pass the server's run directory checks (`$XDG_RUNTIME_DIR` does,

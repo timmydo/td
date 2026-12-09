@@ -605,7 +605,11 @@ cache dirty; releases a checkpoint could
 reclaim now filling half the release queue; free blocks under a quarter
 of the grid, or after a write or an upload was refused for room, while
 any such release waits; 1 GiB of blob bytes linked;
-60 s since the last one with commits pending; admin request. A release
+60 s since the last one with commits pending; a growth to publish
+(below) whose fill has reached its target or has ended in a wait, or
+that leaves at least `MIN_GROW` to fill and has filled a step since
+the last publish or holds a request's need (section 16, "Growth");
+admin request. A release
 a snapshot or a hold (section 17) pins counts for neither release
 trigger: a checkpoint would reclaim none of it, and counting it made
 every commit under a backup's hold a checkpoint. A checkpoint may carry
@@ -618,20 +622,32 @@ never leaves it checkpointing in place of maintaining. The free set's
 own replaced pages do not count as reclaimed: every checkpoint frees
 those.
 
-**Space pressure under a hold.** While a hold pins releases, the writer
-revokes every hold, rather than refusing writes, once free blocks fall
-under twice the space reserve, the release queue is three quarters full,
-or an op or an upload was refused for space or queue room while releases
-waited (`Busy("space awaits a checkpoint")`, `Busy("release queue
-full")`). `needs_checkpoint` does this and then reports a checkpoint
-due, which reclaims what the holds kept; their backup or verify ends
+**Space pressure under a hold.** While a hold pins releases and the
+release queue is three quarters full, or an op was refused for queue
+room while releases waited (`Busy("release queue full")`), the writer
+revokes every hold rather than refuse writes. Once free blocks fall
+under twice the space reserve, or an op or an upload was refused for
+space while releases waited (`Busy("space awaits a checkpoint")`), a
+store that can grow first takes a checkpoint and then grows by what is
+still short (section 16, "Growth"), and no hold is revoked for space
+while it fills and a slice or its start is at most 60 s old, nor while
+a filled growth awaits the checkpoint that publishes it, with room in
+the release queue for one. Filling, the pressure makes no checkpoint
+due on its own. It revokes as before when the store cannot grow (at
+its maximum, or with no growth step), when a growth is waiting on the
+filesystem or has not moved for 60 s, as when `grow_to` started it and
+nothing calls the step, or when the checkpoint has been taken and no
+growth was started, as when nothing calls the growth's step.
+`needs_checkpoint` decides this and then reports a checkpoint due,
+which reclaims what revoked holds kept; their backup or verify ends
 refused, `revoked: space` with the blocks then free. The writer never
-waits on a reader. The cost falls on a nearly full store: with free
+waits on a reader.
+The cost falls on a nearly full store that cannot grow: with free
 blocks already under twice the reserve, about 4% of a large store's
-grid, the first commit under a hold revokes it, so such a store cannot
-be backed up or verified online while anything commits. The refusal
-names the free blocks; the remedy is to grow the store (an offline
-verify, which takes no hold, still runs).
+grid, the first commit under a hold revokes it. So a nearly full store
+is backed up and verified online while it has room to grow, and at its
+maximum as before: the refusal names the free blocks, and an offline
+verify, which takes no hold, still runs.
 
 1. At a group boundary the writer records commit `C`, its root, the
    log position and chain checksum, and a copy of the live bitmap. The
@@ -3088,6 +3104,103 @@ surface); a small worker pool with queued requests (a blob transfer or
 slow peer would hold a worker, so it degenerates to thread per
 connection plus a queue).
 
+### Growth
+
+The engine grows its store while it serves, by section 3's two
+phases, up to its maximum (section 10). Its growth is one state, idle,
+filling toward a target, or waiting until a time, and one step
+(`Engine::grow_step`) that makes at most one transition or fills one
+slice, by the engine's own monotonic clock, on the writer's thread
+between groups. `grow_due_ns` says when the step can next do
+something, so a writer's wait for work is cut to it; `grow_to` is the
+admin's: it fills toward a target whatever the threshold, the step or
+a wait, which it ends, a tail's or a refused slice's, restarting the
+backoff below at 1 s, refuses one past the maximum or under `MIN_GROW`
+past the size, and ends a growth at a target at or under what is
+filled. Nothing a client is answered depends on the state. A
+caller that never calls the step leaves the engine idle, and the engine
+then does what it did without growth, but for the one checkpoint
+before a hold is revoked for space (section 6). `DbConfig` carries the
+growth's figures, in blocks: `grow_step`, what one automatic growth
+adds, 0 for none; `grow_below`, the threshold; and `tail`, below. The
+server serves with none yet: its stores grow offline (section 3).
+
+The engine can grow while `grow_step` is not 0, the store is at least
+`MIN_GROW` (section 6) under its maximum, and it is not waiting. Then
+it starts a growth, once any growth filled and not yet published has
+been:
+
+- when the room ordinary writes can take falls under the larger of
+  the threshold and the reserve. The room counts blocks awaiting a
+  checkpoint or a pin as free, since they return without growing, so
+  churn of constant size under a backup does not grow the store. The
+  threshold is `grow_below`, at most a quarter of the store's size, and
+  the growth adds `grow_step`, at most the store's size and at least
+  `MIN_GROW`, in whole slices;
+- when a request's need of free blocks is unmet. A transaction or an
+  upload refused `Space` records its need, the free blocks it had to
+  find, with what its group held back counted, since a request sent
+  again finds them. A transaction refused at its first op asks for that
+  op alone, so it grows the store by at most what the op lacked; sent
+  again, it may be refused at a later op. A transaction refused at a
+  later op adds the ops after it, each at what those before it took,
+  rounded up, and at most an op's bound (`OP_BLOCKS`): an estimate, not
+  a bound, so a transaction whose later ops take more than its earlier
+  ones may be refused again and grow again. A transaction or upload
+  refused `Busy("space awaits a checkpoint")`, and the writer finding
+  free blocks under twice the reserve while a hold pins releases, record
+  theirs as waiting for a checkpoint. Uploads record in one cell of the
+  `Db`, which the engine takes at its step and before each checkpoint;
+  the larger need is kept, and it waits only if both did. Once a
+  checkpoint has completed since a waiting need was noted, or at once
+  otherwise, if the free blocks are still under the need, the store
+  grows to the smallest size, in whole slices past `MIN_GROW`, at which
+  they are not, with the reserve as it will be there and every free-set
+  page counted at that size, since the publishing checkpoint may give
+  each a new block and holds the one it replaces until the next. A need
+  never told to wait grows at least by the threshold's growth. What the
+  checkpoint reclaimed is not asked; the free blocks say. A need met is
+  forgotten, and so is one whose request is served: an upload of the
+  same blob granted, or a transaction of the same op id committed (a
+  need of more than one request names none). The `Db` keeps the last
+  upload granted between the engine's takes, so a second grant hides the
+  first, a need recorded after its own grant can be forgotten, and a
+  tag, 64 bits of a blob or op id, can match another's; the request
+  refused again records its need anew. A larger one raises a growth
+  already filling; one noted while waiting is judged when the wait ends;
+  a new engine starts with none. A refused request stays refused, and
+  succeeds when sent again.
+
+Never past the maximum. A refusal `Busy("free space too fragmented")`
+records nothing: the store has the blocks.
+
+A slice runs once the last slice's own duration has passed since it
+ended, the last growth's slice included: growth has at most half the
+writer's time, and a commit waits behind at most one slice's sync. A
+slice refused for space (section 3) leaves the store serving and the
+engine waiting, 1 s, doubling to 60 s and reset by a slice that
+succeeds; then it fills again toward the same target, and so takes space
+as the filesystem regains it. While a growth fills or waits to fill
+short of its target, a checkpoint, whatever runs it, publishes what is
+filled up to the target less `MIN_GROW`, and only when that is at least
+`MIN_GROW` past the count: the fill's end always has at least `MIN_GROW`
+to publish, none of it is stranded, and a wait on a full filesystem
+withholds less than twice `MIN_GROW` of what it filled. Such a
+checkpoint is due while the growth waits, and, filling, for each
+`grow_step` (at least `MIN_GROW`) it could publish, or while a request's
+need is held. An offline growth (`grow_blocking`) ends an online one
+filling or waiting to fill, whose remainder its checkpoints would
+otherwise strand.
+
+A store opened with bytes past its size (section 3) had a growth that
+did not finish, perhaps of a failure that would recur at once. The
+caller says so (`DbConfig::tail`), and automatic growth then starts in
+a 60 s wait, every time, unless the engine cannot grow, when there is
+nothing to wait for; a wait that ends with no target is idle, and
+`grow_to` ends it. Nothing durable records it: a process whose fill
+kills it, or whose growth is left unfinished again and again, cycles
+at most once a minute and serves in between.
+
 ### Roles
 
 The role is the socket. For each role the server binds
@@ -4532,9 +4645,14 @@ answer.
   every index page; and no source but the free set's decodes an index
   page.
 - **Growth**: the soak grows stores offline between groups, to targets
-  drawn up to a maximum, under a filesystem whose room sometimes stops
-  a fill part way and later rises, with power cuts, failed syncs and
-  short and refused appends armed. After every growth the content is
+  drawn up to a maximum, and online: the writer's pass calls the
+  growth's step, with a step and a threshold drawn, the admin's target
+  set at random, tickets held unlinked to spend the store's room so
+  that writes and uploads are refused for space, a filesystem whose
+  room tightens and loosens, slices that take simulated time, the
+  maximum raised and lowered across restarts, and holds beside it, all
+  under power cuts, failed syncs and short and refused appends; one
+  run in eight never calls the step. After every growth the content is
   the model's. After every recovery the superblock's count is at least
   the last a returned checkpoint or growth published, and the storage's
   size is exactly that count.
@@ -4561,6 +4679,68 @@ answer.
   `Unpublished` only when one pinned them and its checkpoints withheld
   it. A stepped growth whose last step would leave a remainder under
   `MIN_GROW` publishes the target whole.
+- **Online growth**: in the soak, no slice runs before a wait ends or
+  closer than the last one's duration, the last growth's included; a
+  refused slice's wait is 1 s
+  doubling to 60 s, reset by a slice; a wait resumes its own target;
+  nothing passes the maximum, and a growth starts at least `MIN_GROW`
+  past the size; a start finds the 60 s wait exactly when it found a
+  tail and can grow; a refusal for space, or to wait for a checkpoint,
+  notes a need, a transaction's in the engine and an upload's in the
+  `Db`; a need never
+  told to wait, or one a checkpoint has followed, that the free blocks
+  do not meet starts a growth at the next step whenever the store can
+  grow (review 3, M-A: nothing asks what the checkpoint reclaimed); and
+  no hold is revoked for space while the store fills and has moved
+  within 60 s, or while a filled growth awaits its publish with room in
+  the release queue, unless the queue is three quarters full or refused
+  a write. Whether a request passes after its growth is left to the
+  directed tests: in the soak other writers take the room. Directed:
+  an upload or a transaction refused `Space` starts a growth that lets
+  it pass, none with no step or at the maximum; a refusal `Busy("space
+  awaits a checkpoint")` starts none, and none after a checkpoint that
+  meets it, while with a second writer's deletes under a plain
+  snapshot the first checkpoint after it is followed by a growth; a
+  store driven under a hold to twice its reserve takes one checkpoint,
+  then grows by the shortfall and the hold reads its checkpoint
+  throughout, and at the maximum, with no step, waiting, or when the
+  step is never called (after that one checkpoint) the hold is
+  revoked; needs either side of a slice's edge and of a bitmap page's
+  end, on grids where the reserve is a sixteenth, with and without a
+  hold, pass after their one growth; pacing and backoff under a clock
+  that slices advance; a tail's wait, ended by `grow_to`, absent with
+  no tail or when the engine cannot grow, idle when it ends with no
+  target, and a fill that fails every time tried at most once a
+  simulated minute across restarts; a stale need starts no growth, a
+  larger one raises a filling target, one noted while waiting is judged
+  when it ends, and a new engine inherits none; a raised maximum whose
+  floor passes the free blocks refuses writes, deletes among them,
+  until a growth of `MIN_GROW`, and a lowered one lowers the floor; an
+  engine opened again in one process, on the same `Db`, a new `Db` and
+  new storage, finds what was filled or the count and is idle; growth to
+  the maximum with the reservation allowance exhausted after open.
+  Outside the simulator, threads: uploads end on three threads while
+  the writer fills, over storage whose sync fails once; whichever
+  thread takes the failure, no sync or extension follows it, so the
+  store failed before the gate opened, and the count a restart finds
+  is within what a successful extension covered. Review 4: a client
+  retrying its upload every pass while its growth fills under a hold,
+  for 130 sizes, keeps the hold to the upload's pass; a transaction
+  short by many slices passes after one growth; a need whose
+  transaction commits, or whose upload is granted, before the step
+  judges it starts none; a checkpoint is not due on every pass while a
+  growth fills under a hold, a growth the step does not move spares
+  the hold for 60 s and no more, and a growth after another is paced
+  from the other's last slice. Confirmation review: a transaction
+  refused at its first op, told to wait, asks for that op alone, and a
+  checkpoint that frees enough starts no growth; sent again, small rows
+  commit, and large ones, refused at a later op, grow the store once
+  and pass; a checkpoint forced on every pass of a fill under a hold
+  strands no remainder; a fill waiting on a full filesystem, its
+  remainder under `MIN_GROW` or past it under an admin's `grow_to`
+  with no step, publishes up to its target less `MIN_GROW` once when
+  that is `MIN_GROW` past the count, and nothing otherwise, and the
+  rest when it resumes and ends.
 - **Fallback**: a growth, a blob linked into the new blocks and
   acknowledged, then both copies of the newest pair unreadable: the
   start selects the older checkpoint and refuses `Corrupt`, the log
@@ -5481,7 +5661,17 @@ tails for:
   heartbeat; substring search over 33,000 rows, and over the received
   bodies; 256 readers against a steady writer;
 - recovery time against log volume; checkpoint, backup and export
-  throughput; resident memory against the section 10 formula.
+  throughput; resident memory against the section 10 formula;
+- a growth's fill (section 3) against its slice, 1 to 32 MiB, written
+  and synced and as paced (section 16, "Growth"), and a writer pass,
+  the growth's step and a one-put group, with no fill and beside a
+  paced fill at slices of 1, 8 and 32 MiB. They set the slice at
+  8 MiB: a slice costs a sync, so on the reference machine (btrfs,
+  NVMe) 1 MiB slices fill at 90 MiB/s written, 45 paced, and double a
+  pass's median; 8 MiB fills at 400 MiB/s, 210 paced, with the median
+  pass unchanged and its p99 38 ms against 10 with no fill; 32 MiB
+  gains 1.7 times the paced rate for a p99 of 113 ms. Each case beside
+  a fill runs at least 64 slices: 190 passes at 8 MiB, 627 at 32.
 
 Targets, each on its cases' median, as measured below and as
 `td-db-bench` checks them (its `TARGETS`, printed in each run's
@@ -5517,8 +5707,8 @@ td-db-server/target/release/td-db-bench all --dir DIR
 td-db-server/target/release/td-db-bench node trigram --quick
 ```
 
-Groups are `node`, `checksum`, `trigram`, `commit`, `recovery` and
-`mta`, or `all`; `--quick` runs each case once or a few times at small
+Groups are `node`, `checksum`, `trigram`, `commit`, `recovery`,
+`grow` and `mta`, or `all`; `--quick` runs each case once or a few times at small
 sizes. Each case prints its samples, median, p99 and, from 1,000
 samples, p99.9, then a note; a case with a target says `met` or
 `MISSED`, and a miss is never a failure. The header names the CPU, the

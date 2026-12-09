@@ -23,7 +23,7 @@
 use crate::blob::{self, BlobReader, Uploads, BLOBS, DEFAULT_BLOB_MAX};
 use crate::btree::{self, Budget, Cursor, Direction, Root, Start, Step};
 use crate::cache::Cache;
-use crate::engine::{dir_key, fatal, Published, TreeInfo, DIRECTORY};
+use crate::engine::{dir_key, fatal, Published, TreeInfo, DIRECTORY, RESERVE_MIN};
 use crate::error::{Error, BUSY_HOLDS};
 use crate::freeset::{FreeSet, Layout, Space};
 use crate::io::{Clock, Storage};
@@ -82,6 +82,18 @@ pub struct DbConfig {
     /// the open `Invalid` (`SUPERBLOCK_CHANGED`) before anything else.
     /// Every file-backed open states it (DESIGN.md §3).
     pub expect_blocks: Option<u64>,
+    /// Blocks one automatic growth adds, at most the store's size and
+    /// at least the least growth (DESIGN.md §16, "Growth"); 0, the
+    /// default, grows nothing by itself: only
+    /// [`Engine::grow_to`](crate::engine::Engine::grow_to) does.
+    pub grow_step: u64,
+    /// Automatic growth starts when the room ordinary writes can take
+    /// falls under this, at most a quarter of the store's size, or
+    /// under the space reserve.
+    pub grow_below: u64,
+    /// The caller found bytes past the selected superblock's count: a
+    /// growth did not finish, and automatic growth waits 60 s.
+    pub tail: bool,
 }
 
 impl Default for DbConfig {
@@ -92,12 +104,107 @@ impl Default for DbConfig {
             blob_max: DEFAULT_BLOB_MAX,
             max_blocks: 0,
             expect_blocks: None,
+            grow_step: 0,
+            grow_below: 0,
+            tail: false,
+        }
+    }
+}
+
+/// The part of the space reserve a request must leave besides the
+/// blocks it needs (DESIGN.md §6): judged with the reserve at the size
+/// a growth would reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Leave {
+    /// None of it: maintenance, and a receipt-less reclaiming
+    /// transaction.
+    None,
+    /// Half, at least [`RESERVE_MIN`], all of a smaller one: a
+    /// reclaiming transaction with a receipt.
+    Half,
+    /// All of it: an ordinary write or an upload.
+    Full,
+    /// Twice it: the free blocks under which a hold is revoked.
+    Twice,
+}
+
+impl Leave {
+    /// Of a transaction that reclaims or not, with a receipt or not.
+    pub(crate) fn of_txn(reclaiming: bool, receipt: bool) -> Leave {
+        match (reclaiming, receipt) {
+            (false, _) => Leave::Full,
+            (true, true) => Leave::Half,
+            (true, false) => Leave::None,
+        }
+    }
+
+    /// Its blocks, of the reserve `reserve`.
+    pub(crate) fn of(self, reserve: u64) -> u64 {
+        match self {
+            Leave::None => 0,
+            Leave::Half => reserve.div_ceil(2).max(RESERVE_MIN).min(reserve),
+            Leave::Full => reserve,
+            Leave::Twice => reserve.saturating_mul(2),
+        }
+    }
+}
+
+/// The free blocks a request refused for space had to find, as
+/// `base` and the part of the reserve it leaves, and whether it was
+/// told to wait for a checkpoint (DESIGN.md §16, "Growth").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Need {
+    pub base: u64,
+    pub leave: Leave,
+    pub waiting: bool,
+    /// The request it is of, when one can be told again: an upload's
+    /// blob or a transaction's op id, as [`need_tag`] makes it; 0 for
+    /// none, or for needs of more than one.
+    pub from: u64,
+}
+
+/// A request's tag for its need: never 0.
+pub(crate) fn need_tag(id: &[u8]) -> u64 {
+    let mut b = [0u8; 8];
+    for (d, s) in b.iter_mut().zip(id) {
+        *d = *s;
+    }
+    u64::from_le_bytes(b) | 1
+}
+
+impl Need {
+    /// Its free blocks, with the reserve `reserve`.
+    pub(crate) fn blocks(&self, reserve: u64) -> u64 {
+        self.base.saturating_add(self.leave.of(reserve))
+    }
+
+    /// The larger of two needs, with the reserve `reserve`: waiting for
+    /// a checkpoint only when both are, since a refusal no checkpoint
+    /// helps says the store is short now.
+    pub(crate) fn merge(self, other: Need, reserve: u64) -> Need {
+        let waiting = self.waiting && other.waiting;
+        let from = if self.from == other.from {
+            self.from
+        } else {
+            0
+        };
+        let larger = if other.blocks(reserve) > self.blocks(reserve) {
+            other
+        } else {
+            self
+        };
+        Need {
+            waiting,
+            from,
+            ..larger
         }
     }
 }
 
 /// Blocks a growth appends at a time, written and synced under the sync
-/// gate: 8 MiB (DESIGN.md §3).
+/// gate: 8 MiB (DESIGN.md §3). td-db-bench's `grow` group sets it: a
+/// slice costs a sync, so smaller slices fill slowly and hold commits
+/// behind more syncs, and larger ones hold a commit longer.
 pub const SLICE_BLOCKS: u64 = 1024;
 
 /// A slot's word is its generation, shifted, and its state.
@@ -222,6 +329,20 @@ pub struct Db<S: Storage, C: Clock> {
     /// the writer's next `needs_checkpoint` revokes any hold and, when a
     /// checkpoint would reclaim any, checkpoints.
     pressed: AtomicBool,
+    /// Of those refusals, one for release-queue room: what revokes a
+    /// hold whether or not the store can grow.
+    queue_pressed: AtomicBool,
+    /// The largest unmet need of free blocks an upload was refused
+    /// for since the engine last took it (DESIGN.md §16, "Growth").
+    /// A leaf: nothing is locked under it.
+    need: Mutex<Option<Need>>,
+    /// The tag of the last upload granted, for the engine to forget a
+    /// need it served (DESIGN.md §16, "Growth"); 0 for none. One slot:
+    /// a second grant before the engine takes it hides the first, a
+    /// need recorded after its own grant may be forgotten, and tags of
+    /// blobs and op ids may collide; a request refused again records
+    /// its need anew.
+    served: AtomicU64,
     /// The log's places (DESIGN.md §17), and its signal that they moved.
     log: Mutex<LogState>,
     log_moved: Condvar,
@@ -236,6 +357,11 @@ pub struct Db<S: Storage, C: Clock> {
     /// A growth's slice: [`SLICE_BLOCKS`] but in the simulator and
     /// tests.
     slice: u64,
+    /// [`DbConfig::grow_step`], [`DbConfig::grow_below`] and
+    /// [`DbConfig::tail`].
+    grow_step: u64,
+    grow_below: u64,
+    tail: bool,
 }
 
 /// The next [`Db`]'s id: a slot and word alone repeat across stores.
@@ -282,6 +408,9 @@ impl<S: Storage, C: Clock> Db<S, C> {
             snapshot_max_ns: config.snapshot_max_ms.saturating_mul(1_000_000),
             attached: AtomicBool::new(false),
             pressed: AtomicBool::new(false),
+            queue_pressed: AtomicBool::new(false),
+            need: Mutex::new(None),
+            served: AtomicU64::new(0),
             log: Mutex::new(LogState::default()),
             log_moved: Condvar::new(),
             id: NEXT_DB.fetch_add(1, Ordering::Relaxed),
@@ -289,6 +418,9 @@ impl<S: Storage, C: Clock> Db<S, C> {
             max_blocks: config.max_blocks,
             expect_blocks: config.expect_blocks,
             slice: SLICE_BLOCKS,
+            grow_step: config.grow_step,
+            grow_below: config.grow_below,
+            tail: config.tail,
         })
     }
 
@@ -304,8 +436,9 @@ impl<S: Storage, C: Clock> Db<S, C> {
         self.layout
     }
 
-    /// Grow in slices of `blocks`: the simulator's smaller ones.
-    pub(crate) fn with_slice(mut self, blocks: u64) -> Self {
+    /// Grow in slices of `blocks` in place of [`SLICE_BLOCKS`]: the
+    /// simulator's smaller ones, and the benchmark's of each size.
+    pub fn with_slice(mut self, blocks: u64) -> Self {
         self.slice = blocks.max(1);
         self
     }
@@ -326,6 +459,50 @@ impl<S: Storage, C: Clock> Db<S, C> {
         self.expect_blocks
     }
 
+    /// [`DbConfig::grow_step`], [`DbConfig::grow_below`] and
+    /// [`DbConfig::tail`].
+    pub(crate) fn growth_config(&self) -> (u64, u64, bool) {
+        (self.grow_step, self.grow_below, self.tail)
+    }
+
+    /// Record an upload's unmet need, kept if larger than the one held,
+    /// both judged with the space reserve `reserve`.
+    pub(crate) fn record_need(&self, need: Need, reserve: u64) -> Result<(), Error> {
+        let mut cell = self.need.lock().map_err(|_| Error::Poisoned)?;
+        *cell = Some(match *cell {
+            Some(held) => held.merge(need, reserve),
+            None => need,
+        });
+        Ok(())
+    }
+
+    /// The need recorded since the last call, taken.
+    pub(crate) fn take_need(&self) -> Result<Option<Need>, Error> {
+        Ok(self.need.lock().map_err(|_| Error::Poisoned)?.take())
+    }
+
+    /// An upload tagged `tag` was granted: a need recorded for it is
+    /// served, here and, when the engine next takes the cell, there.
+    pub(crate) fn serve_need(&self, tag: u64) -> Result<(), Error> {
+        let mut cell = self.need.lock().map_err(|_| Error::Poisoned)?;
+        if cell.is_some_and(|n| n.from == tag) {
+            *cell = None;
+        }
+        self.served.store(tag, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// The tag of the upload last granted since the last call, taken.
+    pub(crate) fn take_served(&self) -> u64 {
+        self.served.swap(0, Ordering::SeqCst)
+    }
+
+    /// Whether an upload's need is recorded and not yet taken: for the
+    /// simulator's oracles.
+    pub(crate) fn need_recorded(&self) -> bool {
+        self.need.lock().is_ok_and(|n| n.is_some())
+    }
+
     /// The log's places as last published.
     pub fn log_state(&self) -> Result<LogState, Error> {
         Ok(*self.log.lock().map_err(|_| Error::Poisoned)?)
@@ -344,9 +521,24 @@ impl<S: Storage, C: Clock> Db<S, C> {
         self.pressed.store(true, Ordering::SeqCst);
     }
 
+    /// A write was refused for release-queue room while releases
+    /// waited.
+    pub(crate) fn press_queue(&self) {
+        self.queue_pressed.store(true, Ordering::SeqCst);
+        self.press();
+    }
+
     /// Whether a refusal pressed since the last call.
+    #[cfg(test)]
     pub(crate) fn take_pressed(&self) -> bool {
-        self.pressed.swap(false, Ordering::SeqCst)
+        self.take_presses().0
+    }
+
+    /// Whether a refusal pressed since the last call, and whether one
+    /// of them was for queue room.
+    pub(crate) fn take_presses(&self) -> (bool, bool) {
+        let queue = self.queue_pressed.swap(false, Ordering::SeqCst);
+        (self.pressed.swap(false, Ordering::SeqCst) || queue, queue)
     }
 
     /// Change the log's places and tell whoever waits.
@@ -642,8 +834,10 @@ impl<S: Storage, C: Clock> Db<S, C> {
             return Err(Error::Invalid("cache holds unwritten pages"));
         }
         let attached = Attached { db: self };
-        // The new engine loads its own free set: no reservation carries.
+        // The new engine loads its own free set: no reservation carries,
+        // and no need (DESIGN.md §16, "Growth").
         self.uploads_reset()?;
+        self.take_need()?;
         let mut shared = self.lock()?;
         shared.open = false;
         self.revoke_active();
@@ -789,8 +983,9 @@ impl<S: Storage, C: Clock> Db<S, C> {
         // engine attaches; it loads its own free set.
         let _ = self.uploads_reset();
         // A press is its writer's: the next engine starts unpressed, and
-        // no upload presses after this.
-        self.take_pressed();
+        // no upload presses after this. So is a need (DESIGN.md §16).
+        self.take_presses();
+        let _ = self.take_need();
         self.attached.store(false, Ordering::SeqCst);
     }
 }

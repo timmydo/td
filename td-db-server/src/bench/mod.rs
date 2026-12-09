@@ -11,7 +11,8 @@
 //! trigram extraction and posting intersection), `commit` (engine
 //! commit latency and throughput against group size, sealing, device
 //! sync, writer stall from cache misses, checkpoint throughput),
-//! `recovery` (recovery time against log volume) and `mta` (td-mta's
+//! `recovery` (recovery time against log volume), `grow` (a growth's
+//! fill against its slice, and commits beside a fill) and `mta` (td-mta's
 //! shapes driven through a `td-db-server` process over its sockets with
 //! td-db-client, its backup and export throughput and its resident
 //! memory); `all` is every group. `--quick` runs each case a few times
@@ -42,7 +43,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use td_alloc::{Budget, BudgetError, BudgetVec};
 
 const USAGE: &str = "usage: td-db-bench [--quick] [--dir DIR] [--server PATH] GROUP...
-groups: node checksum trigram commit recovery mta all
+groups: node checksum trigram commit recovery grow mta all
   --quick   every case a few times at small sizes: a smoke run
   --dir     where the stores go, in a fresh directory removed at the
             end (default .); a full run needs about 600 MiB free there
@@ -53,7 +54,9 @@ about 630 MiB of data segment, inside run-capped's 1 GiB.
 ";
 
 /// The groups, in the order a run takes them.
-const GROUPS: &[&str] = &["node", "checksum", "trigram", "commit", "recovery", "mta"];
+const GROUPS: &[&str] = &[
+    "node", "checksum", "trigram", "commit", "recovery", "grow", "mta",
+];
 
 /// The memory the harness's own storage may take.
 const BUDGET: usize = 1536 << 20;
@@ -191,6 +194,7 @@ fn run(args: &Args) -> Result<(), Fail> {
             "trigram" => micro::trigram(&mut b)?,
             "commit" => store::commit(&mut b)?,
             "recovery" => store::recovery(&mut b)?,
+            "grow" => store::grow(&mut b)?,
             _ => mta::run(&mut b)?,
         }
         b.report

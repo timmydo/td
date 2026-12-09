@@ -19,7 +19,7 @@
 use crate::btree::{self, Root, OP_BLOCKS};
 use crate::bytes::{array, put, put_u64, u64_at};
 use crate::cache::Cache;
-use crate::db::{Db, Snapshot};
+use crate::db::{need_tag, Db, Leave, Need, Snapshot};
 use crate::error::{BlobDamage, Error, BUSY_GROUP_ROOM, BUSY_SPACE_WAIT, BUSY_UPLOAD_ROOM};
 use crate::freeset::FreeSet;
 use crate::io::{Clock, Storage};
@@ -306,6 +306,9 @@ pub(crate) struct Uploads {
     blob_max: u64,
     /// Free blocks an upload must leave, set by the engine at open.
     floor: u64,
+    /// Of `floor`, the space reserve: a need recorded for growth is
+    /// judged with the reserve at the size grown to.
+    reserve: u64,
     /// [`MAX_RESERVED`]; lower in tests.
     max_reserved: u64,
 }
@@ -351,6 +354,7 @@ impl Uploads {
             reserved: 0,
             blob_max,
             floor: u64::MAX,
+            reserve: 0,
             max_reserved: MAX_RESERVED,
         })
     }
@@ -551,7 +555,7 @@ impl<S: Storage, C: Clock> Db<S, C> {
             // What held room is judged against: the upload's own, the
             // claim being the group's.
             let base = blocks.saturating_add(own);
-            return Err(if leave.is_some() {
+            let e = if leave.is_some() {
                 Error::Space
             } else if free.available() >= base {
                 Error::Busy(BUSY_GROUP_ROOM)
@@ -562,7 +566,22 @@ impl<S: Storage, C: Clock> Db<S, C> {
                 Error::Busy(BUSY_SPACE_WAIT)
             } else {
                 Error::Space
-            });
+            };
+            drop(free);
+            // A client's refusal for space asks for a growth of what it
+            // lacked; one for releases, once a checkpoint has not
+            // helped (DESIGN.md §16, "Growth"). The cell is locked
+            // under nothing but the uploads' table.
+            if leave.is_none() && matches!(e, Error::Space | Error::Busy(BUSY_SPACE_WAIT)) {
+                let need = Need {
+                    base: base.saturating_sub(up.reserve),
+                    leave: Leave::Full,
+                    waiting: e != Error::Space,
+                    from: need_tag(id),
+                };
+                self.record_need(need, up.reserve)?;
+            }
+            return Err(e);
         }
         let deadline_ns = now.saturating_add(timeout_ms.saturating_mul(1_000_000));
         let Some(s) = up.slots.get_mut(i) else {
@@ -603,6 +622,9 @@ impl<S: Storage, C: Clock> Db<S, C> {
         let gen = s.gen;
         up.reserved += bytes;
         drop(up);
+        if leave.is_none() {
+            self.serve_need(need_tag(id))?;
+        }
         Ok(Upload {
             db: self,
             slot: i,
@@ -682,22 +704,25 @@ impl<S: Storage, C: Clock> Db<S, C> {
         Ok(self.uploads()?.floor)
     }
 
-    /// An engine serves: uploads may begin, leaving `floor` free blocks.
-    pub(crate) fn uploads_open(&self, floor: u64) -> Result<(), Error> {
+    /// An engine serves: uploads may begin, leaving `floor` free
+    /// blocks, the space reserve `reserve` among them.
+    pub(crate) fn uploads_open(&self, floor: u64, reserve: u64) -> Result<(), Error> {
         let mut up = self.uploads_idle_table()?;
         up.reset();
         up.floor = floor;
+        up.reserve = reserve;
         Ok(())
     }
 
-    /// Move the free blocks uploads leave to `floor`, keeping every
-    /// upload: after a checkpoint that published a growth. Uploads not
-    /// yet open keep their sentinel, which refuses every upload until
-    /// the engine serves.
-    pub(crate) fn set_uploads_floor(&self, floor: u64) -> Result<(), Error> {
+    /// Move the free blocks uploads leave to `floor`, the reserve
+    /// `reserve` among them, keeping every upload: after a checkpoint
+    /// that published a growth. Uploads not yet open keep their
+    /// sentinel, which refuses every upload until the engine serves.
+    pub(crate) fn set_uploads_floor(&self, floor: u64, reserve: u64) -> Result<(), Error> {
         let mut up = self.uploads()?;
         if up.floor != u64::MAX {
             up.floor = floor;
+            up.reserve = reserve;
         }
         Ok(())
     }

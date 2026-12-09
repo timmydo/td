@@ -710,6 +710,12 @@ impl FreeSet {
         self.claim.saturating_add_signed(-self.group_net)
     }
 
+    /// Blocks the open writer group holds: allocated, less those of
+    /// them it freed.
+    pub fn group_held(&self) -> u64 {
+        u64::try_from(self.group_net).unwrap_or(0)
+    }
+
     /// The open writer group's check counted on `blocks` free blocks.
     pub fn raise_claim(&mut self, blocks: u64) {
         self.claim = self.claim.max(blocks.saturating_add_signed(self.group_net));

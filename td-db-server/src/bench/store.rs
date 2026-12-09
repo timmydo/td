@@ -1,7 +1,8 @@
 //! The engine's cases, on store files of their own (DESIGN.md §20):
 //! commit latency and throughput against group size, what a group
 //! seals, device sync latency, the writer's stall from cache misses,
-//! checkpoint throughput, and recovery time against log volume.
+//! checkpoint throughput, recovery time against log volume, and a
+//! growth's fill against its slice and the commits beside it.
 
 use super::{at, per_second, ps, Bench, Fail, Ps, Rng, Samples, Summary};
 use crate::file::{self, NewStore};
@@ -9,8 +10,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use td_db::cache::{Cache, DEFAULT_FRAMES, MIN_FRAMES};
-use td_db::db::{Db, DbConfig};
-use td_db::engine::{Engine, GroupOutcome, Outcome, Request, TxnRequest};
+use td_db::db::{Db, DbConfig, SLICE_BLOCKS};
+use td_db::engine::{Engine, GroupOutcome, Grow, Outcome, Request, TxnRequest};
 use td_db::io::{Clock, FileStorage, IoError, Storage, SystemClock};
 use td_db::layout::BLOCK;
 use td_db::log::Op;
@@ -144,12 +145,27 @@ fn db<'m>(
     m: &'m Metered,
     frames: usize,
 ) -> Result<Db<&'m Metered, SystemClock>, Fail> {
+    growing(budget, m, frames, 0, SLICE_BLOCKS)
+}
+
+/// [`db`] for a store that may grow to `max` blocks in slices of
+/// `slice`.
+fn growing<'m>(
+    budget: &td_alloc::Budget,
+    m: &'m Metered,
+    frames: usize,
+    max: u64,
+    slice: u64,
+) -> Result<Db<&'m Metered, SystemClock>, Fail> {
     let cache = Cache::new(budget, m, frames).map_err(|e| Fail::Store("the cache", e))?;
     let config = DbConfig {
         expect_blocks: Some(m.blocks),
+        max_blocks: max,
         ..DbConfig::default()
     };
-    Db::new(cache, SystemClock::new(), &config).map_err(|e| Fail::Store("open", e))
+    Ok(Db::new(cache, SystemClock::new(), &config)
+        .map_err(|e| Fail::Store("open", e))?
+        .with_slice(slice))
 }
 
 fn open<'d>(db: &'d Db<&'d Metered, SystemClock>) -> Result<Eng<'d>, Fail> {
@@ -762,5 +778,148 @@ pub(crate) fn recovery(b: &mut Bench<'_>) -> Result<(), Fail> {
     ))?;
     drop(m);
     remove(path);
+    Ok(())
+}
+
+/// Slices a fill is measured at, in MiB.
+const SLICES_MIB: &[u64] = &[1, 2, 4, 8, 16, 32];
+/// Slices the commits beside a fill are measured at, in MiB.
+const BESIDE_MIB: &[u64] = &[1, 8, 32];
+const MIB_BLOCKS: u64 = (1 << 20) / BLOCK as u64;
+
+/// Wait until the growth's step can next act.
+fn until_due(e: &Eng<'_>) {
+    if let Some(due) = e.grow_due_ns() {
+        let now = e.db().clock().monotonic_ns();
+        std::thread::sleep(std::time::Duration::from_nanos(due.saturating_sub(now)));
+    }
+}
+
+/// The store's size in blocks.
+fn blocks(m: &Metered) -> Result<u64, Fail> {
+    Ok(m.size().map_err(|e| Fail::Store("size", e.into()))? / BLOCK as u64)
+}
+
+/// A growth's two costs (DESIGN.md §16, "Growth"): what a fill appends
+/// a second against its slice, each slice written and synced, and a
+/// commit's wait on the writer beside a paced fill, against none.
+pub(crate) fn grow(b: &mut Bench<'_>) -> Result<(), Fail> {
+    let path = at(b.dir, "grow")?;
+    let path = path.as_path();
+    let fill = b.pick(128u64 << 20, 2 << 20) / BLOCK as u64;
+    for &mib in SLICES_MIB {
+        let slice = mib * MIB_BLOCKS;
+        let m = new_store(path, b.pick(16 << 20, 4 << 20), 1 << 20)?;
+        // At least a slice: a growth is at least the least increment.
+        let fill = fill.max(slice);
+        let target = m.blocks + fill;
+        {
+            let db = growing(b.budget, &m, MIN_FRAMES, target, slice)?;
+            let mut e = open(&db)?;
+            let mut s = Samples::new(b.budget, fill.div_ceil(slice) as usize + 1)?;
+            e.grow_to(target).map_err(|e| Fail::Store("grow_to", e))?;
+            let t = Instant::now();
+            let mut spent = 0u64;
+            loop {
+                let before = blocks(&m)?;
+                let t = Instant::now();
+                let g = e.grow_step().map_err(|e| Fail::Store("a slice", e))?;
+                let took = ps(t.elapsed());
+                if blocks(&m)? > before {
+                    s.ps(took)?;
+                    spent += took;
+                }
+                match g {
+                    Grow::Filled => break,
+                    Grow::NoSpace { .. } => return Err(Fail::Msg("the filesystem is full")),
+                    _ => until_due(&e),
+                }
+            }
+            let wall = t.elapsed();
+            e.checkpoint().map_err(|e| Fail::Store("checkpoint", e))?;
+            if e.superblock().block_count != target {
+                return Err(Fail::Wrong("a fill not published"));
+            }
+            let mibs = (fill / MIB_BLOCKS) as f64;
+            let r = s.summary();
+            b.report.row(
+                format_args!("grow/fill, slice {mib} MiB"),
+                &r,
+                format_args!(
+                    "{:.0} MiB/s writing and syncing; {:.0} MiB/s paced",
+                    per_second(mibs, spent),
+                    mibs / wall.as_secs_f64().max(1e-9)
+                ),
+            )?;
+        }
+        drop(m);
+        remove(path);
+    }
+    beside(b, path)
+}
+
+/// One writer pass after another, each the growth's step and a group
+/// of one put, as the server's writer makes them: the time a commit
+/// that arrived as the pass began waits, with no fill, and beside a
+/// paced fill in slices of each size.
+fn beside(b: &mut Bench<'_>, path: &Path) -> Result<(), Fail> {
+    let rows = b.pick(20_000u64, 500);
+    let passes = b.pick(2000usize, 20);
+    let value = [0x64u8; 100];
+    let mut rng = Rng::new(7);
+    let room = b.pick(384u64 << 20, 4 << 20) / BLOCK as u64;
+    let mut none = 0u64;
+    for mib in std::iter::once(0).chain(BESIDE_MIB.iter().copied()) {
+        let m = new_store(path, b.pick(32 << 20, 8 << 20), b.pick(2 << 20, 1 << 20))?;
+        let slice = (mib * MIB_BLOCKS).max(1);
+        // At least 64 slices, so that the tail counts as many.
+        let max = m.blocks + room.max(b.pick(64, 2) * slice);
+        {
+            let db = growing(b.budget, &m, DEFAULT_FRAMES, max, slice)?;
+            let mut e = open(&db)?;
+            let mut ids = Ids(0);
+            populate(&mut e, &mut ids, rows, &value, true)?;
+            let mut s = Samples::new(b.budget, passes)?;
+            if mib > 0 {
+                e.grow_to(max).map_err(|e| Fail::Store("grow_to", e))?;
+            }
+            let mut slices = 0;
+            for _ in 0..passes {
+                let before = blocks(&m)?;
+                let t = Instant::now();
+                let g = e.grow_step().map_err(|e| Fail::Store("a slice", e))?;
+                let mut pick = || rng.below(rows);
+                group(&mut e, &mut ids, 1, 1, &value, &mut pick)?;
+                s.ps(ps(t.elapsed()))?;
+                slices += u64::from(blocks(&m)? > before);
+                if e.needs_checkpoint() {
+                    e.checkpoint().map_err(|e| Fail::Store("checkpoint", e))?;
+                }
+                if matches!(g, Grow::Filled | Grow::NoSpace { .. }) {
+                    break;
+                }
+            }
+            let r = s.summary();
+            if mib == 0 {
+                none = r.median;
+                b.report.row(
+                    format_args!("grow/commit, no fill"),
+                    &r,
+                    format_args!("a writer pass: the growth's step and one put"),
+                )?;
+            } else {
+                b.report.row(
+                    format_args!("grow/commit beside a fill, slice {mib} MiB"),
+                    &r,
+                    format_args!(
+                        "{slices} slices; median {:.1}x without",
+                        r.median as f64 / none.max(1) as f64
+                    ),
+                )?;
+            }
+        }
+        drop(m);
+        remove(path);
+    }
     Ok(())
 }

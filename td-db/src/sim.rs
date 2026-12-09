@@ -446,6 +446,11 @@ impl State {
 /// Simulated storage; see the module documentation for its fault model.
 pub struct SimStorage {
     state: Mutex<State>,
+    /// A clock an extension advances by [`Self::set_extend_cost`] a
+    /// block it writes, so that a growth's slices take simulated time:
+    /// a harness that gives it to the `Db` paces them by it.
+    clock: SimClock,
+    extend_ns: AtomicU64,
 }
 
 impl SimStorage {
@@ -493,7 +498,27 @@ impl SimStorage {
         st.preallocate_below(size);
         Ok(Self {
             state: Mutex::new(st),
+            clock: SimClock::new(0),
+            extend_ns: AtomicU64::new(0),
         })
+    }
+
+    /// The clock its extensions advance.
+    pub fn clock(&self) -> &SimClock {
+        &self.clock
+    }
+
+    /// Advance [`Self::clock`] by `ns` for each block an extension
+    /// writes from now on.
+    pub fn set_extend_cost(&self, ns: u64) {
+        self.extend_ns.store(ns, Ordering::Relaxed);
+    }
+
+    /// An extension wrote `bytes`: its time passes.
+    fn extended(&self, bytes: u64) {
+        let ns = self.extend_ns.load(Ordering::Relaxed);
+        self.clock
+            .advance_ns(ns.saturating_mul(bytes.div_ceil(crate::layout::BLOCK64)));
     }
 
     fn lock(&self, op: IoOp) -> Result<MutexGuard<'_, State>, IoError> {
@@ -907,6 +932,7 @@ impl Storage for SimStorage {
         if fault == Some(ExtendFault::Stuck) {
             let half = from + (stop - from) / 2;
             zero(&mut st, from, half)?;
+            self.extended(half - from);
             st.stats.failed_writes += 1;
             return Err(IoError::new(IoOp::Extend, IoKind::Short));
         }
@@ -915,6 +941,7 @@ impl Storage for SimStorage {
             st.stats.writes += u64::from(n);
         }
         zero(&mut st, from, stop)?;
+        self.extended(stop - from);
         if stop < new_size {
             st.stats.refused_extensions += 1;
             return Err(IoError::new(IoOp::Extend, IoKind::NoSpace));
@@ -960,6 +987,11 @@ impl SimClock {
     /// Monotonic readings taken so far.
     pub fn readings(&self) -> u64 {
         self.readings.load(Ordering::Relaxed)
+    }
+
+    /// Advance the monotonic clock alone.
+    pub fn advance_ns(&self, ns: u64) {
+        self.monotonic_ns.fetch_add(ns, Ordering::Relaxed);
     }
 
     /// Advance both clocks.
