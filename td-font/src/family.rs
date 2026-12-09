@@ -1,6 +1,6 @@
 //! Horizontal measurements from a family's borrowed TrueType bytes.
 
-use crate::metrics;
+use crate::metrics::{self, InkBounds, LineBox, Reach, Vertical};
 use crate::sfnt::Font;
 use crate::style::{stand_in, Style};
 
@@ -130,5 +130,49 @@ impl Measured {
             Self::Mono(cell) => cell.at(pixels_per_em),
             Self::Bitmap => bitmap_cell,
         }
+    }
+}
+
+/// The regular proportional faces set the line. Every supplied style can
+/// extend ink beyond it, including the monospace fallback.
+#[derive(Clone, Debug, Default)]
+pub struct FamilyLines {
+    regular: [Option<Vertical>; 2],
+    ink: [[Option<InkBounds>; 4]; 3],
+}
+
+impl FamilyLines {
+    pub fn new(sans: Family<'_>, serif: Family<'_>, mono: Option<Family<'_>>) -> Self {
+        let read = |family: Option<Family<'_>>| {
+            let regular = family.and_then(|f| Font::parse(f.regular).ok());
+            let bounds = |style| {
+                let font = Font::parse(family?.bytes(style)?).ok()?;
+                Some(InkBounds::from(&font))
+            };
+            (
+                regular.as_ref().map(Vertical::from),
+                [
+                    regular.as_ref().map(InkBounds::from),
+                    bounds(Style::Bold),
+                    bounds(Style::Italic),
+                    bounds(Style::BoldItalic),
+                ],
+            )
+        };
+        let [(sans, sans_ink), (serif, serif_ink), (_, mono_ink)] =
+            [Some(sans), Some(serif), mono].map(read);
+        Self {
+            regular: [sans, serif],
+            ink: [sans_ink, serif_ink, mono_ink],
+        }
+    }
+
+    /// No proportional line when neither regular face is available.
+    pub fn line_at(&self, pixels: u16) -> Option<LineBox> {
+        LineBox::from_faces(self.regular.into_iter().flatten(), pixels)
+    }
+
+    pub fn ink_reach(&self, line: LineBox, pixels: u16, bitmap: LineBox) -> Reach {
+        line.ink_reach(self.ink.iter().flatten().flatten().copied(), pixels, bitmap)
     }
 }

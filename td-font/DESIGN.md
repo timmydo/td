@@ -225,6 +225,11 @@ empty iterator has no line box, so the caller can supply a bitmap cell.
 size with the caller's bitmap cell at the same baseline. It rounds each
 outline extent outward and allows one extra pixel for raster coverage.
 
+`family::FamilyLines` collects the regular Sans and Serif vertical metrics
+and the ink bounds of every style in both families and the optional
+monospace fallback. It borrows bytes only during construction. Layout
+can reuse these metrics at each device size and supply its bitmap cell.
+
 ### Style selection
 
 `style::Style` resolves a requested style against the faces supplied by

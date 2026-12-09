@@ -12,9 +12,9 @@
 //! pinned ones).
 
 use td_alloc::Budget;
-use td_font::family::{Advance, Family, Measured, Monospace};
+use td_font::family::{Advance, Family, FamilyLines, Measured, Monospace};
+use td_font::metrics::advance;
 pub(crate) use td_font::metrics::pixels;
-use td_font::metrics::{advance, InkBounds, Vertical};
 pub use td_font::metrics::{LineBox, Reach, UNIT};
 mod cache;
 mod items;
@@ -205,11 +205,6 @@ impl Styles {
             italic: italic.as_deref(),
             bold_italic: bold_italic.as_deref(),
         }
-    }
-
-    /// Every style's bytes, the regular first.
-    fn each(&self) -> impl Iterator<Item = &Arc<[u8]>> {
-        std::iter::once(&self.regular).chain(self.others.iter().flatten())
     }
 
     /// A style's units per em, the regular's for a style it lacks.
@@ -450,8 +445,7 @@ impl AtSize {
 pub struct Metrics {
     scale: Scale,
     bytes: Option<FontData>,
-    /// Sans's and Serif's regular vertical metrics, each as it parses.
-    vertical: [Option<Vertical>; 2],
+    lines: FamilyLines,
     /// The line box at the prose size, or the cell's.
     line: LineBox,
     /// The monospace face's one advance and its units per em.
@@ -459,9 +453,6 @@ pub struct Metrics {
     /// Sans's and Serif's units per em in each style, as `STYLES` orders
     /// them.
     per_em: [[u16; 4]; 2],
-    /// Every style's lowest and highest reach as its `head` states them,
-    /// and its units per em: Sans's, Serif's and the monospace face's.
-    bounds: [Option<InkBounds>; 12],
     measures: cache::Cache,
 }
 
@@ -489,39 +480,27 @@ impl Metrics {
             height: (CELL_HEIGHT * scale.value()) as u32,
             baseline: (CELL_BASELINE * scale.value()) as u32,
         };
-        let vertical = bytes.map_or([None, None], |bytes| {
-            [&bytes.sans, &bytes.serif].map(|styles| {
-                Font::parse(&styles.regular)
-                    .ok()
-                    .as_ref()
-                    .map(Vertical::from)
-            })
+        let lines = bytes.map_or_else(FamilyLines::default, |bytes| {
+            FamilyLines::new(
+                bytes.sans.family(),
+                bytes.serif.family(),
+                bytes.mono.as_ref().map(Styles::family),
+            )
         });
-        let line = LineBox::from_faces(vertical.into_iter().flatten(), default_pixels(scale));
+        let line = lines.line_at(default_pixels(scale));
         let per_em = bytes.map_or([[0; 4]; 2], |bytes| {
             [&bytes.sans, &bytes.serif].map(|styles| STYLES.map(|style| styles.per_em(style)))
         });
-        let mut bounds = [None; 12];
-        if let Some(bytes) = bytes {
-            let styles = [&bytes.sans, &bytes.serif]
-                .into_iter()
-                .chain(bytes.mono.as_ref())
-                .flat_map(Styles::each);
-            for (bound, style) in bounds.iter_mut().zip(styles) {
-                *bound = Font::parse(style).ok().as_ref().map(InkBounds::from);
-            }
-        }
         let mono = bytes
             .and_then(|bytes| bytes.mono.as_ref())
             .and_then(|mono| mono.family().cell_advance());
         Self {
             scale,
             bytes: line.and(bytes).cloned(),
-            vertical,
+            lines,
             line: line.unwrap_or(cell),
             mono,
             per_em,
-            bounds,
             measures: cache::Cache::default(),
         }
     }
@@ -547,10 +526,7 @@ impl Metrics {
     /// without proportional faces.
     pub fn line_at(&self, size: Size) -> LineBox {
         match (&self.bytes, size.fixed()) {
-            (Some(_), Some(pixels)) => {
-                LineBox::from_faces(self.vertical.into_iter().flatten(), pixels)
-                    .unwrap_or(self.line)
-            }
+            (Some(_), Some(pixels)) => self.lines.line_at(pixels).unwrap_or(self.line),
             _ => self.line,
         }
     }
@@ -574,8 +550,8 @@ impl Metrics {
         }
         let pixels = size.pixels(self.scale);
         let bitmap = bitmap_scale(pixels);
-        self.line_at(size).ink_reach(
-            self.bounds.iter().flatten().copied(),
+        self.lines.ink_reach(
+            self.line_at(size),
             pixels,
             LineBox {
                 height: (CELL_HEIGHT * bitmap) as u32,

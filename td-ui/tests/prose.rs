@@ -1554,6 +1554,33 @@ fn reach_bounds_the_ink_past_the_line_box_at_each_size() {
 }
 
 #[test]
+fn slanted_and_monospace_ink_extend_the_regular_line() {
+    let face = |bounds| encoded_reaching(&[('0', Glyph::Empty, 600)], 800, -200, bounds);
+    let [regular, bold, _, both] = four(sans());
+    let mono = Typeface::new(face((-1100, 800)), None).unwrap();
+    let faces = Faces::new([regular, bold, face((-100, 1500)), both], four(serif()))
+        .unwrap()
+        .with_mono(&mono)
+        .unwrap();
+    let metrics = Metrics::new(Some(&faces), scale(1));
+    let size = Size::new(100).unwrap();
+    assert_eq!(
+        metrics.line_at(size),
+        LineBox {
+            height: 120,
+            baseline: 90
+        }
+    );
+    assert_eq!(
+        metrics.reach_at(size),
+        Reach {
+            above: 61,
+            below: 81
+        }
+    );
+}
+
+#[test]
 fn glyphs_of_several_sizes_share_a_baseline_at_their_tops() {
     let mut faces = faces();
     let surface = Surface::new(300, 200, scale(1)).unwrap();
