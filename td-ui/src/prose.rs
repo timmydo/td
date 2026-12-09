@@ -12,6 +12,7 @@
 //! pinned ones).
 
 use td_alloc::Budget;
+use td_font::family::{Advance, Family};
 pub(crate) use td_font::metrics::pixels;
 use td_font::metrics::{advance, InkBounds, Vertical};
 pub use td_font::metrics::{LineBox, Reach, UNIT};
@@ -28,7 +29,6 @@ use crate::atlas::{Atlas, Slot, Style, PAGE_HEIGHT, PAGE_WIDTH};
 use crate::face::Face;
 use crate::raster::{Draw, GlyphStyle, Primitive, Rect, Scale, TextFamily};
 use crate::sfnt::{Error, Font};
-use crate::style::stand_in;
 use crate::typeface::Typeface;
 use crate::{CELL_HEIGHT, CELL_WIDTH};
 
@@ -181,11 +181,7 @@ impl Styles {
             Style::Italic,
             Style::BoldItalic,
         ] {
-            let bytes = match style {
-                Style::Regular => Some(&styles.regular),
-                _ => styles.bytes(style),
-            };
-            if let Some(bytes) = bytes {
+            if let Some(bytes) = styles.family().bytes(style) {
                 Font::parse(bytes).map_err(|why| (style, why))?;
             }
         }
@@ -201,14 +197,13 @@ impl Styles {
         Ok(styles)
     }
 
-    /// A style's bytes other than the regular one's.
-    fn bytes(&self, style: Style) -> Option<&Arc<[u8]>> {
+    fn family(&self) -> Family<'_> {
         let [bold, italic, bold_italic] = &self.others;
-        match style {
-            Style::Regular => None,
-            Style::Bold => bold.as_ref(),
-            Style::Italic => italic.as_ref(),
-            Style::BoldItalic => bold_italic.as_ref(),
+        Family {
+            regular: &self.regular,
+            bold: bold.as_deref(),
+            italic: italic.as_deref(),
+            bold_italic: bold_italic.as_deref(),
         }
     }
 
@@ -217,23 +212,9 @@ impl Styles {
         std::iter::once(&self.regular).chain(self.others.iter().flatten())
     }
 
-    fn find_glyph<T>(
-        &self,
-        style: Style,
-        scalar: char,
-        stand_in: Option<char>,
-        mut accept: impl FnMut(Style, &Font<'_>, u16) -> Option<T>,
-    ) -> Option<T> {
-        let resolved = style.resolve(|style| self.bytes(style).is_some());
-        resolved.find_glyph(scalar, stand_in, |candidate, wanted| {
-            let font = Font::parse(self.bytes(candidate).unwrap_or(&self.regular)).ok()?;
-            accept(candidate, &font, font.glyph(wanted)?)
-        })
-    }
-
     /// A style's units per em, the regular's for a style it lacks.
     fn per_em(&self, style: Style) -> u16 {
-        Font::parse(self.bytes(style).unwrap_or(&self.regular))
+        Font::parse(self.family().bytes(style).unwrap_or(&self.regular))
             .map_or(0, |font| font.units_per_em())
     }
 
@@ -454,7 +435,7 @@ pub struct Metrics {
     /// The line box at the prose size, or the cell's.
     line: LineBox,
     /// The monospace face's one advance and its units per em.
-    mono: Option<(u16, u16)>,
+    mono: Option<Advance>,
     /// Sans's and Serif's units per em in each style, as `STYLES` orders
     /// them.
     per_em: [[u16; 4]; 2],
@@ -508,8 +489,7 @@ impl Metrics {
         let mono = bytes
             .as_ref()
             .and_then(|bytes| bytes.mono.as_ref())
-            .and_then(|mono| Font::parse(&mono.regular).ok())
-            .and_then(|font| Some((font.cell_advance()?, font.units_per_em())));
+            .and_then(|mono| mono.family().cell_advance());
         Self {
             scale,
             bytes: line.and(bytes),
@@ -619,9 +599,7 @@ impl Metrics {
                     .unwrap_or(0);
                 advance(units, per_em, pixels)
             }
-            Source::Mono => self.mono.map_or(0, |(units, units_per_em)| {
-                advance(units, units_per_em, pixels)
-            }),
+            Source::Mono => self.mono.map_or(0, |cell| cell.at(pixels)),
             Source::Bitmap => (CELL_WIDTH * bitmap_scale(pixels)) as u32 * UNIT,
         }
     }
@@ -686,29 +664,21 @@ impl Metrics {
             TextFamily::Serif => Some(&bytes.serif),
             TextFamily::Mono | TextFamily::Cell => None,
         };
-        let in_family = styles.and_then(|styles| {
-            styles.find_glyph(style, scalar, None, |style, font, glyph| {
-                let units = font.advance(glyph)?;
-                Some((style, units, font.units_per_em()))
-            })
-        });
+        let in_family = styles.and_then(|styles| styles.family().advance(style, scalar));
         let in_mono = || {
-            bytes.mono.as_ref().is_some_and(|mono| {
-                mono.find_glyph(style, scalar, stand_in(scalar), |_, _, _| Some(()))
-                    .is_some()
-            })
+            bytes
+                .mono
+                .as_ref()
+                .is_some_and(|mono| mono.family().covers_cell(style, scalar))
         };
         let size = default_pixels(self.scale);
         let measured = match in_family {
-            Some((style, units, per_em)) => {
-                (Source::Family, style, units, advance(units, per_em, size))
-            }
+            Some((style, width)) => (Source::Family, style, width.units, width.at(size)),
             None if in_mono() => (
                 Source::Mono,
                 Style::Regular,
                 0,
-                self.mono
-                    .map_or(0, |(units, per_em)| advance(units, per_em, size)),
+                self.mono.map_or(0, |cell| cell.at(size)),
             ),
             None => (Source::Bitmap, Style::Regular, 0, cell),
         };

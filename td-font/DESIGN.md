@@ -109,8 +109,8 @@ that refuses to grow is `Error::Refused`, naming it (`points`,
 `contours` or `flags`): `Font::outline` leaves the outline empty, as
 any refused glyph's is, and `push_contour` leaves the contours before
 it as they were, its points taken back (`Grow::truncate`) whichever
-store refused. `clear` empties all three stores. `Vec`'s growth, and
-the table directory's, are the allocation debt
+store refused. `clear` empties all three stores. The default stores' `Vec` growth
+is the allocation debt
 `builder/allocation-debt.tsv` records for `td-font/src/sfnt.rs`; `Grow`
 keeps `sfnt.rs` naming nothing but `td_std`, so every mounter (§2)
 compiles it as before.
@@ -237,6 +237,16 @@ caller decides whether a candidate has usable metrics or coverage.
 and spinner frames used by the outline and bitmap faces.
 td-ui re-exports the type as `atlas::Style`. The compositor and the
 recipe evaluator mount the same allocation-free `style.rs`.
+
+### Measuring a family
+
+`family::Family` borrows regular, bold, italic and bold italic TrueType
+bytes. The reader keeps the bounded table directory in fixed storage,
+so measurement needs no heap scratch. `advance` reports the actual style, advance and units per em
+of a mapped scalar. `covers_cell` also tries the single-cell stand-in.
+A missing mapping or unreadable face lets lookup continue. Monospace
+uses `cell_advance` from regular for all styles. `Advance::at` scales
+either width to subpixels.
 
 ## 2. How it is consumed
 

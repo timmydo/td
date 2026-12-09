@@ -306,7 +306,7 @@ impl<'a> Font<'a> {
         if count > MAX_TABLES {
             return Err(Error::Limit("tables"));
         }
-        let mut tables: Vec<([u8; 4], &[u8])> = Vec::with_capacity(count);
+        let mut tables: [([u8; 4], &[u8]); MAX_TABLES] = [([0; 4], &[]); MAX_TABLES];
         for index in 0..count {
             let record = 12 + 16 * index;
             let tag: [u8; 4] = data
@@ -320,14 +320,15 @@ impl<'a> Font<'a> {
                 .zip(usize::try_from(length).ok())
                 .and_then(|(offset, length)| data.get(offset..offset.checked_add(length)?))
                 .ok_or(Error::Truncated("table record"))?;
-            if tables.iter().any(|(seen, _)| *seen == tag) {
+            if tables.iter().take(index).any(|(seen, _)| *seen == tag) {
                 return Err(Error::Malformed("duplicate table"));
             }
-            tables.push((tag, table));
+            *tables.get_mut(index).ok_or(Error::Limit("tables"))? = (tag, table);
         }
         let find = |tag: &[u8; 4]| {
             tables
                 .iter()
+                .take(count)
                 .find(|(seen, _)| seen == tag)
                 .map(|(_, table)| *table)
         };

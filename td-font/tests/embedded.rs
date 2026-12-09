@@ -459,3 +459,46 @@ fn whether_post_names_glyphs_is_read_from_its_header() {
     }
     assert!(!Font::parse_program(&font(4, &[])).unwrap().names_glyphs());
 }
+
+fn face_for(scalar: char, width: u16) -> Vec<u8> {
+    let code = u32::from(scalar);
+    let mut hmtx = width.to_be_bytes().to_vec();
+    hmtx.extend_from_slice(&[0; 4]);
+    font(
+        2,
+        &[
+            (b"cmap", cmap(&[(3, 10, format12(code, code, 1))])),
+            (b"hhea", hhea(1)),
+            (b"hmtx", hmtx),
+        ],
+    )
+}
+
+#[test]
+fn borrowed_styles_measure_the_original_and_map_cell_stand_ins() {
+    use td_font::family::{Advance, Family};
+    use td_font::style::Style::{Bold, BoldItalic, Italic, Regular};
+
+    let regular = face_for('M', 650);
+    let italic = face_for('▸', 0);
+    let family = Family {
+        regular: &regular,
+        bold: Some(&[]),
+        italic: Some(&italic),
+        bold_italic: None,
+    };
+    let cell = Advance {
+        units: 650,
+        units_per_em: 1000,
+    };
+    assert_eq!(family.cell_advance(), Some(cell));
+    assert_eq!(family.advance(Bold, 'M'), Some((Regular, cell)));
+    let zero = Advance {
+        units: 0,
+        units_per_em: 1000,
+    };
+    assert_eq!(family.advance(BoldItalic, '▸'), Some((Italic, zero)));
+    assert_eq!(family.advance(Italic, '⏵'), None);
+    assert!(family.covers_cell(Italic, '⏵'));
+    assert!(!family.covers_cell(Regular, '⏵'));
+}

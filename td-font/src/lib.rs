@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cff;
+pub mod family;
 pub mod metrics;
 pub mod sfnt;
 pub mod style;
@@ -190,7 +191,14 @@ mod tests {
         files.sort();
         assert_eq!(
             files,
-            ["cff.rs", "lib.rs", "metrics.rs", "sfnt.rs", "style.rs"]
+            [
+                "cff.rs",
+                "family.rs",
+                "lib.rs",
+                "metrics.rs",
+                "sfnt.rs",
+                "style.rs"
+            ]
         );
         // Cargo builds a build.rs it finds, named in the manifest or not.
         let build = concat!(env!("CARGO_MANIFEST_DIR"), "/build.rs");
