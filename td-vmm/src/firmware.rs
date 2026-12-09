@@ -162,6 +162,11 @@ pub(super) const NVME_PRIMARY: &BootOrder =
     &BootOrder::new(b"/pci@i0cf8/pci8086,5845@2/namespace@1,0\n\0");
 pub(super) const NVME_SECONDARY: &BootOrder =
     &BootOrder::new(b"/pci@i0cf8/pci8086,5845@3/namespace@1,0\n\0");
+// OVMF translates the Q35 SATA form to the slot and port: Sata(0,0xFFFF,0).
+pub(super) const AHCI_PRIMARY: &BootOrder =
+    &BootOrder::new(b"/pci@i0cf8/pci8086,2922@2/drive@0/disk@0\n\0");
+pub(super) const AHCI_SECONDARY: &BootOrder =
+    &BootOrder::new(b"/pci@i0cf8/pci8086,2922@3/drive@0/disk@0\n\0");
 const ORDER_ITEM: u16 = 0x20;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -348,6 +353,8 @@ mod tests {
             Some(OPTICAL),
             Some(NVME_PRIMARY),
             Some(NVME_SECONDARY),
+            Some(AHCI_PRIMARY),
+            Some(AHCI_SECONDARY),
         ] {
             let mut pc = Platform::new(2048 << 20, expected);
             let mut read = |selector: u16, bytes: &mut [u8]| {

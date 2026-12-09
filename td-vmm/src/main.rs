@@ -2,6 +2,7 @@
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 compile_error!("td-vmm requires x86-64 Linux");
 
+mod ahci;
 mod block;
 mod boot;
 mod endpoint;
@@ -84,7 +85,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme] [--net isolated|pair-server|pair-client|feed-guest|feed-server] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--memory-mib 256..4096]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|pair-server|pair-client|feed-guest|feed-server] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--memory-mib 256..4096]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -93,7 +94,7 @@ fn run() -> io::Result<()> {
     let mut medium = None;
     let mut companion = None;
     let mut install_sector_size = None;
-    let mut nvme = None;
+    let mut bus_choice = None;
     let mut nic = None;
     let mut cloud = None;
     let mut endpoint_dir = None;
@@ -154,10 +155,11 @@ fn run() -> io::Result<()> {
                 Some("4096") => 4096,
                 _ => return Err(usage()),
             });
-        } else if flag == "--install-bus" && nvme.is_none() {
-            nvme = Some(match path.to_str() {
-                Some("virtio") => false,
-                Some("nvme") => true,
+        } else if flag == "--install-bus" && bus_choice.is_none() {
+            bus_choice = Some(match path.to_str() {
+                Some("virtio") => None,
+                Some("nvme") => Some(virtio::Interface::Nvme),
+                Some("ahci") => Some(virtio::Interface::Ahci),
                 _ => return Err(usage()),
             });
         } else if flag == "--serial-input" && serial_input.is_none() {
@@ -220,11 +222,15 @@ fn run() -> io::Result<()> {
         ));
     }
     let bytes = memory_mib.unwrap_or(256) << 20;
+    let interface = bus_choice.flatten();
+    if matches!(interface, Some(virtio::Interface::Ahci)) && install_sector_size == Some(4096) {
+        return Err(invalid("AHCI installer disks have 512-byte sectors"));
+    }
     let mut bus = virtio::Bus::with_storage(
         medium,
         companion,
         nic,
-        nvme.unwrap_or(false).then(|| bytes.min(boot::LOW_LIMIT)),
+        interface.map(|interface| (interface, bytes.min(boot::LOW_LIMIT))),
     )?;
     if pointer.is_some() {
         bus.pointer = Some(modern::Function::with_backend(

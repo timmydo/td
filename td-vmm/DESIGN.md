@@ -199,6 +199,36 @@ notification. A controller reset also flushes, but cannot report a
 failure. Asynchronous event requests stay
 pending, up to four. Disabling the controller discards every queue.
 
+`--install-bus ahci` places the same disks behind AHCI host bus adapters
+instead, one per PCI slot. Each has PCI ID 8086:2922 with the AHCI class
+code, a 4 KiB memory BAR at BAR 5 and the shared INTx line. It implements
+the [AHCI 1.3](https://www.intel.com/content/www/us/en/io/serial-ata/ahci.html)
+HBA and port registers with 64-bit addressing, 32 command slots and one
+port holding an ATA disk with 512-byte sectors; a 4096-byte installer
+sector size is refused. Linux names the disks `sda` and `sdb`, with the
+same asynchronous-probe caveat as NVMe. The firmware boot order names the
+slot as `/pci@i0cf8/pci8086,2922@N/drive@0/disk@0`, the Q35 SATA form
+OVMF translates to that slot's port 0. The link is up from power-on; the
+device sends its signature register FIS once the host enables FIS
+reception, and again after COMRESET or a released soft reset. PxSCTL.DET
+4 takes the PHY offline until DET returns to 0. A host bus adapter reset
+clears both enables. FISes are posted only while reception is enabled.
+Commands in issued slots run synchronously on the vCPU exit that sets
+them. IDENTIFY, 28- and 48-bit READ and WRITE in DMA and PIO form, FLUSH
+CACHE, SET FEATURES, the power-mode commands and READ LOG, which returns
+empty logs, are implemented. Identify reports the space-padded serial,
+LBA48 capacity and a non-rotating device without NCQ. PIO reads also post
+a PIO setup FIS with the ending status. Data follows the PRD table; a
+short table, a region outside guest RAM, a range past the disk or a write
+to a read-only disk aborts the command with ABRT and a task file error,
+and an aborted write may have written its earlier regions. After a task
+file error the port leaves the remaining issued slots until the host
+clears PxCMD.ST. READ VERIFY and unknown SET FEATURES subcommands succeed
+without effect. A command list, command table or received-FIS area outside
+guest RAM is a host bus fatal error. The image holds every completed write
+after FLUSH CACHE, standby, disabling the write cache, or any write while
+it is disabled.
+
 With a primary disk attached, `--seed-ro IMAGE` adds a second raw disk on
 `/dev/vdb`. It has a read-only descriptor, shared lock and read-only
 virtio feature. Each disk has a separate PCI slot, I/O BAR, device ID and
