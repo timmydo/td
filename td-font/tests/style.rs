@@ -32,3 +32,26 @@ fn requested_styles_resolve_against_each_available_family() {
         }
     }
 }
+
+#[test]
+fn glyph_lookup_stops_at_the_first_accepted_candidate() {
+    let candidates = [(Italic, 'x'), (Regular, 'x'), (Italic, '?'), (Regular, '?')];
+    for accepted in 0..=candidates.len() {
+        let mut tried = Vec::new();
+        let hit = Italic.find_glyph('x', Some('?'), |style, scalar| {
+            tried.push((style, scalar));
+            (tried.len() == accepted + 1).then_some(0)
+        });
+        assert!(tried
+            .into_iter()
+            .eq(candidates.into_iter().take(accepted + 1)));
+        assert_eq!(hit, (accepted < candidates.len()).then_some(0));
+    }
+    let mut tried = Vec::new();
+    let hit = Regular.find_glyph('x', None, |style, scalar| {
+        tried.push((style, scalar));
+        None::<()>
+    });
+    assert_eq!(hit, None);
+    assert_eq!(tried, [(Regular, 'x')]);
+}

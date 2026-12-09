@@ -4044,7 +4044,7 @@ td-ui/src/entry_model.rs	direct-reservation	1
 td-ui/src/entry_model.rs	heap-owner	1
 td-ui/src/entry_model.rs	unchecked-growth-or-clone	1
 td-ui/src/face.rs	heap-owner	1
-td-ui/src/face.rs	unchecked-growth-or-clone	4
+td-ui/src/face.rs	unchecked-growth-or-clone	2
 td-ui/src/face_file.rs	allocating-conversion	12
 td-ui/src/face_file.rs	allocation-macro	7
 td-ui/src/face_file.rs	unchecked-growth-or-clone	5

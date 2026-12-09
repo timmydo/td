@@ -338,33 +338,26 @@ impl Face {
         }
         let styled = self
             .source(style)
-            .map(|(bytes, scale)| (bytes.clone(), *scale));
-        let regular = (self.regular.clone(), self.scale);
-        let fonts = [styled.as_ref(), Some(&regular)].map(|source| {
-            source.and_then(|(bytes, scale)| Font::parse(bytes).ok().map(|font| (font, *scale)))
-        });
+            .and_then(|(bytes, scale)| Some((Font::parse(bytes).ok()?, *scale)));
+        let regular = Font::parse(&self.regular)
+            .ok()
+            .map(|font| (font, self.scale));
         let Scratch {
             rasterizer,
             outline,
             mask,
         } = scratch;
-        // The scalar from its style or regular before its stand-in.
-        let covered = [Some(scalar), stand_in(scalar)]
-            .into_iter()
-            .flatten()
-            .any(|wanted| {
-                fonts.iter().flatten().any(|(font, scale)| {
-                    font.glyph(wanted)
-                        .and_then(|glyph| {
-                            font.outline(glyph, outline).ok()?;
-                            rasterizer
-                                .rasterize(&GLYPH_ADMISSION, outline, fitted(outline, *scale), mask)
-                                .ok()
-                        })
-                        .is_some()
-                })
-            });
-        let covered = covered.then_some(());
+        let covered = style.find_glyph(scalar, stand_in(scalar), |candidate, wanted| {
+            let (font, scale) = if candidate == Style::Regular {
+                regular.as_ref()?
+            } else {
+                styled.as_ref()?
+            };
+            font.outline(font.glyph(wanted)?, outline).ok()?;
+            rasterizer
+                .rasterize(&GLYPH_ADMISSION, outline, fitted(outline, *scale), mask)
+                .ok()
+        });
         match covered {
             Some(()) => self.atlas.place(style, scalar, &scratch.mask),
             None => {

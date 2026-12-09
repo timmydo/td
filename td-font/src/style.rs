@@ -31,4 +31,25 @@ impl Style {
             .find(|style| has(*style))
             .unwrap_or(Self::Regular)
     }
+
+    /// Try a scalar in the resolved style and regular before its stand-in.
+    /// The caller accepts a candidate by returning its measurement or drawing result.
+    pub fn find_glyph<T>(
+        self,
+        scalar: char,
+        stand_in: Option<char>,
+        mut lookup: impl FnMut(Self, char) -> Option<T>,
+    ) -> Option<T> {
+        for wanted in [Some(scalar), stand_in].into_iter().flatten() {
+            if self != Self::Regular {
+                if let Some(hit) = lookup(self, wanted) {
+                    return Some(hit);
+                }
+            }
+            if let Some(hit) = lookup(Self::Regular, wanted) {
+                return Some(hit);
+            }
+        }
+        None
+    }
 }

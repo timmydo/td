@@ -212,27 +212,23 @@ impl Styles {
         }
     }
 
-    /// The style a glyph is drawn in, as `Face::style` resolves it.
-    fn resolve(&self, style: Style) -> Style {
-        style.resolve(|style| self.bytes(style).is_some())
-    }
-
     /// Every style's bytes, the regular first.
     fn each(&self) -> impl Iterator<Item = &Arc<[u8]>> {
         std::iter::once(&self.regular).chain(self.others.iter().flatten())
     }
 
-    /// The fonts a glyph in `style` is looked for in, in order, as
-    /// `Face::glyph` looks, each with its style: the resolved style, then
-    /// the regular.
-    fn fonts(&self, style: Style) -> impl Iterator<Item = (Style, Font<'_>)> {
-        let resolved = self.resolve(style);
-        [
-            (resolved, self.bytes(resolved)),
-            (Style::Regular, Some(&self.regular)),
-        ]
-        .into_iter()
-        .filter_map(|(style, bytes)| Font::parse(bytes?).ok().map(|font| (style, font)))
+    fn find_glyph<T>(
+        &self,
+        style: Style,
+        scalar: char,
+        stand_in: Option<char>,
+        mut accept: impl FnMut(Style, &Font<'_>, u16) -> Option<T>,
+    ) -> Option<T> {
+        let resolved = style.resolve(|style| self.bytes(style).is_some());
+        resolved.find_glyph(scalar, stand_in, |candidate, wanted| {
+            let font = Font::parse(self.bytes(candidate).unwrap_or(&self.regular)).ok()?;
+            accept(candidate, &font, font.glyph(wanted)?)
+        })
     }
 
     /// A style's units per em, the regular's for a style it lacks.
@@ -691,20 +687,15 @@ impl Metrics {
             TextFamily::Mono | TextFamily::Cell => None,
         };
         let in_family = styles.and_then(|styles| {
-            styles.fonts(style).find_map(|(style, font)| {
-                let units = font.advance(font.glyph(scalar)?)?;
+            styles.find_glyph(style, scalar, None, |style, font, glyph| {
+                let units = font.advance(glyph)?;
                 Some((style, units, font.units_per_em()))
             })
         });
         let in_mono = || {
             bytes.mono.as_ref().is_some_and(|mono| {
-                [Some(scalar), stand_in(scalar)]
-                    .into_iter()
-                    .flatten()
-                    .any(|wanted| {
-                        mono.fonts(style)
-                            .any(|(_, font)| font.glyph(wanted).is_some())
-                    })
+                mono.find_glyph(style, scalar, stand_in(scalar), |_, _, _| Some(()))
+                    .is_some()
             })
         };
         let size = default_pixels(self.scale);

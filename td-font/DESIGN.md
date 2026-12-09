@@ -230,6 +230,9 @@ outline extent outward and allows one extra pixel for raster coverage.
 `style::Style` resolves a requested style against the faces supplied by
 a family. Bold italic tries bold italic, italic, then bold. A single
 style tries only itself. Regular is the fallback for every request.
+`Style::find_glyph` tries the scalar in the resolved style, then regular.
+If both fail, it tries the supplied stand-in in the same order. The
+caller decides whether a candidate has usable metrics or coverage.
 td-ui re-exports the type as `atlas::Style`. The compositor and the
 recipe evaluator mount the same allocation-free `style.rs`.
 
