@@ -5,32 +5,13 @@
 
 use crate::fonts::Measure;
 use crate::page::{meeting, Laid, CHUNK};
-use crate::paint::Frame;
 use crate::search::Hit;
 use crate::text::{self, Item, Piece, Place};
 use td_alloc::BudgetVec;
 use td_html::document::NodeId;
-use td_pixels::Rect;
+use td_layout::viewport::Frame;
 
-/// The page's pane in the window: its rectangle, the inset each side and
-/// the scale.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Pane {
-    pub rect: Rect,
-    pub inset: i64,
-    pub scale: i64,
-    /// A body line, in device pixels: what `Up` and `Down` scroll.
-    pub line: i64,
-}
-
-impl Pane {
-    pub fn height(&self) -> i64 {
-        i64::from(self.rect.height)
-    }
-    pub fn width(&self) -> i64 {
-        i64::from(self.rect.width) - 2 * self.inset
-    }
-}
+pub use td_layout::viewport::Pane;
 
 /// Two places, the first where a selection began.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -118,12 +99,7 @@ impl View {
 
     /// The frame painting from this view puts the page in.
     pub fn frame(&self, pane: &Pane) -> Frame {
-        Frame {
-            pane: pane.rect,
-            x: pane.rect.x + pane.inset - self.x,
-            y: pane.rect.y - self.y,
-            scale: pane.scale,
-        }
+        pane.frame(self.x, self.y)
     }
 
     /// Scrolled into the page's extent.
@@ -552,6 +528,7 @@ mod tests {
     use super::*;
     use crate::page::tests::{laid, WANT};
     use crate::pipeline::tests::measure;
+    use td_pixels::Rect;
 
     fn pane() -> Pane {
         Pane {

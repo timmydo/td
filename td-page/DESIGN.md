@@ -41,7 +41,8 @@ A page made, laid out and painted, and the places over it:
   set only, an `img`'s set falling to its `src` unless the `src` names
   one of its candidates, and a `source`'s to nothing;
   parsing and choosing only;
-- `paint`: a layout painted into a td-ui raster, bounded;
+- `view` and `paint` share td-layout's scrolled frame and clipping geometry.
+  `paint` draws the layout into a td-ui raster under its paint budget;
 - `vector`: a td-svg drawing painted into a picture at a device size,
   bounded (§5); `tree`'s `Tree::svg_markup` appends an inline drawing's
   markup for td-svg to read (§6);

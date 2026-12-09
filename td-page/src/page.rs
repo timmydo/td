@@ -270,31 +270,7 @@ impl Extent {
     }
 }
 
-/// A rectangle in CSS px, held as f32: a clip.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Clip {
-    pub left: f32,
-    pub top: f32,
-    pub right: f32,
-    pub bottom: f32,
-}
-
-impl Clip {
-    pub const NONE: Self = Self {
-        left: f32::NEG_INFINITY,
-        top: f32::NEG_INFINITY,
-        right: f32::INFINITY,
-        bottom: f32::INFINITY,
-    };
-    fn meet(self, other: Self) -> Self {
-        Self {
-            left: self.left.max(other.left),
-            top: self.top.max(other.top),
-            right: self.right.min(other.right),
-            bottom: self.bottom.min(other.bottom),
-        }
-    }
-}
+pub use td_layout::viewport::Clip;
 
 /// Spans of `CHUNK` entries' ink, each from `span`.
 fn chunks<T>(

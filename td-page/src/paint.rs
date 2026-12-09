@@ -7,9 +7,7 @@
 //! was cut.
 
 use crate::fonts::{Font, Measure};
-use crate::page::{
-    marker_box, meeting, Clip, Laid, Styled, CHUNK, LINE_THROUGH, OVERLINE, UNDERLINE,
-};
+use crate::page::{marker_box, meeting, Laid, Styled, CHUNK, LINE_THROUGH, OVERLINE, UNDERLINE};
 use crate::search::Hit;
 use crate::text::{self, Place};
 use std::ops::ControlFlow;
@@ -71,76 +69,7 @@ pub const BLEND: u64 = 5;
 /// it undrawn; past this many the oldest is drawn.
 const HELD: usize = 16;
 
-/// Where the page lies in the window: its pane, and the device pixel the
-/// page's origin falls on.
-#[derive(Clone, Copy, Debug)]
-pub struct Frame {
-    pub pane: Rect,
-    pub x: i64,
-    pub y: i64,
-    pub scale: i64,
-}
-
-impl Frame {
-    fn x(&self, css: f64) -> i64 {
-        self.x
-            .saturating_add((css * self.scale as f64).round() as i64)
-    }
-    fn y(&self, css: f64) -> i64 {
-        self.y
-            .saturating_add((css * self.scale as f64).round() as i64)
-    }
-    fn rect(&self, x: f64, y: f64, width: f64, height: f64) -> Option<Rect> {
-        let left = self.x(x);
-        let top = self.y(y);
-        let right = self.x(x + width);
-        let bottom = self.y(y + height);
-        (right > left && bottom > top).then(|| Rect {
-            x: left,
-            y: top,
-            width: u32::try_from(right - left).unwrap_or(u32::MAX),
-            height: u32::try_from(bottom - top).unwrap_or(u32::MAX),
-        })
-    }
-    fn clip(&self, clip: Clip) -> Option<Rect> {
-        if clip == Clip::NONE {
-            return Some(self.pane);
-        }
-        let left = if clip.left.is_finite() {
-            self.x(f64::from(clip.left))
-        } else {
-            i64::MIN / 4
-        };
-        let top = if clip.top.is_finite() {
-            self.y(f64::from(clip.top))
-        } else {
-            i64::MIN / 4
-        };
-        let right = if clip.right.is_finite() {
-            self.x(f64::from(clip.right))
-        } else {
-            i64::MAX / 4
-        };
-        let bottom = if clip.bottom.is_finite() {
-            self.y(f64::from(clip.bottom))
-        } else {
-            i64::MAX / 4
-        };
-        if right <= left || bottom <= top {
-            return None;
-        }
-        Rect {
-            x: left,
-            y: top,
-            width: u32::try_from(right - left).unwrap_or(u32::MAX),
-            height: u32::try_from(bottom - top).unwrap_or(u32::MAX),
-        }
-        .intersection(self.pane)
-    }
-    fn surface_scale(&self) -> Scale {
-        Scale::new(u8::try_from(self.scale).unwrap_or(1)).unwrap_or_default()
-    }
-}
+pub use td_layout::viewport::Frame;
 
 /// What a paint marks over the page.
 #[derive(Clone, Copy, Debug, Default)]

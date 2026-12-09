@@ -8,6 +8,7 @@ pub mod inline;
 pub mod list;
 pub mod search;
 pub mod text;
+pub mod viewport;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, Ordering};
 use td_alloc::{Budget, BudgetShared, BudgetString, BudgetVec};

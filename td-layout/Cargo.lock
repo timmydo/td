@@ -51,12 +51,21 @@ dependencies = [
  "td-font",
  "td-html",
  "td-math",
+ "td-pixels",
  "td-svg",
 ]
 
 [[package]]
 name = "td-math"
 version = "0.1.0"
+
+[[package]]
+name = "td-pixels"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-std",
+]
 
 [[package]]
 name = "td-std"

@@ -102,6 +102,7 @@ dependencies = [
  "td-font",
  "td-html",
  "td-math",
+ "td-pixels",
  "td-svg",
 ]
 

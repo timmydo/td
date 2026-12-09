@@ -1,0 +1,197 @@
+//! Project CSS geometry into the scrolled pane's device pixels.
+
+use td_font::prose::Scale;
+use td_pixels::Rect;
+
+fn bounded(value: i128) -> i64 {
+    value.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+/// The page's pane in the window: its rectangle, the inset each side and
+/// the scale.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Pane {
+    pub rect: Rect,
+    pub inset: i64,
+    pub scale: i64,
+    /// A body line, in device pixels: what `Up` and `Down` scroll.
+    pub line: i64,
+}
+
+impl Pane {
+    /// Project the page origin after scrolling, in device pixels.
+    pub fn frame(&self, scroll_x: i64, scroll_y: i64) -> Frame {
+        Frame {
+            pane: self.rect,
+            x: bounded(i128::from(self.rect.x) + i128::from(self.inset) - i128::from(scroll_x)),
+            y: self.rect.y.saturating_sub(scroll_y),
+            scale: self.scale,
+        }
+    }
+    pub fn height(&self) -> i64 {
+        i64::from(self.rect.height)
+    }
+    pub fn width(&self) -> i64 {
+        bounded(i128::from(self.rect.width) - 2 * i128::from(self.inset))
+    }
+}
+
+/// A rectangle in CSS px, held as f32: a clip.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Clip {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl Clip {
+    pub const NONE: Self = Self {
+        left: f32::NEG_INFINITY,
+        top: f32::NEG_INFINITY,
+        right: f32::INFINITY,
+        bottom: f32::INFINITY,
+    };
+    pub fn meet(self, other: Self) -> Self {
+        Self {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
+        }
+    }
+}
+
+/// Where the page lies in the window: its pane, and the device pixel the
+/// page's origin falls on.
+#[derive(Clone, Copy, Debug)]
+pub struct Frame {
+    pub pane: Rect,
+    pub x: i64,
+    pub y: i64,
+    pub scale: i64,
+}
+
+impl Frame {
+    pub fn x(&self, css: f64) -> i64 {
+        self.x
+            .saturating_add(td_math::f64::round(css * self.scale as f64) as i64)
+    }
+    pub fn y(&self, css: f64) -> i64 {
+        self.y
+            .saturating_add(td_math::f64::round(css * self.scale as f64) as i64)
+    }
+    /// Project both edges before computing the device width and height.
+    pub fn rect(&self, x: f64, y: f64, width: f64, height: f64) -> Option<Rect> {
+        let left = self.x(x);
+        let top = self.y(y);
+        let right = self.x(x + width);
+        let bottom = self.y(y + height);
+        (right > left && bottom > top).then(|| Rect {
+            x: left,
+            y: top,
+            width: u32::try_from(right.saturating_sub(left)).unwrap_or(u32::MAX),
+            height: u32::try_from(bottom.saturating_sub(top)).unwrap_or(u32::MAX),
+        })
+    }
+    /// Intersect with the pane before narrowing a possibly unbounded clip.
+    pub fn clip(&self, clip: Clip) -> Option<Rect> {
+        if clip == Clip::NONE {
+            return Some(self.pane);
+        }
+        let pane = self.pane;
+        let mut left = pane.x;
+        let mut top = pane.y;
+        let mut right = left.saturating_add(i64::from(pane.width));
+        let mut bottom = top.saturating_add(i64::from(pane.height));
+        if clip.left.is_finite() {
+            left = left.max(self.x(f64::from(clip.left)));
+        }
+        if clip.top.is_finite() {
+            top = top.max(self.y(f64::from(clip.top)));
+        }
+        if clip.right.is_finite() {
+            right = right.min(self.x(f64::from(clip.right)));
+        }
+        if clip.bottom.is_finite() {
+            bottom = bottom.min(self.y(f64::from(clip.bottom)));
+        }
+        (right > left && bottom > top).then(|| Rect {
+            x: left,
+            y: top,
+            width: (right - left) as u32,
+            height: (bottom - top) as u32,
+        })
+    }
+
+    pub fn surface_scale(&self) -> Scale {
+        Scale::new(u8::try_from(self.scale).unwrap_or(1)).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clip_bounded_on_one_axis_reaches_the_scrolled_pane() {
+        let pane = Pane {
+            rect: Rect {
+                x: 100,
+                y: 30,
+                width: 80,
+                height: 60,
+            },
+            inset: 5,
+            scale: 2,
+            line: 20,
+        };
+        let frame = pane.frame(10, 8);
+        assert_eq!((frame.x(0.25), frame.y(-0.25)), (96, 21));
+        let columns = Clip {
+            left: 10.0,
+            right: 30.0,
+            ..Clip::NONE
+        };
+        let rows = Clip {
+            top: 6.0,
+            bottom: 12.0,
+            ..Clip::NONE
+        };
+        assert_eq!(
+            frame.clip(columns),
+            Some(Rect {
+                x: 115,
+                y: 30,
+                width: 40,
+                height: 60
+            })
+        );
+        assert_eq!(
+            frame.clip(rows),
+            Some(Rect {
+                x: 100,
+                y: 34,
+                width: 80,
+                height: 12
+            })
+        );
+        assert_eq!(
+            frame.clip(rows.meet(columns)),
+            Some(Rect {
+                x: 115,
+                y: 34,
+                width: 40,
+                height: 12
+            })
+        );
+        assert_eq!(frame.clip(Clip::NONE), Some(pane.rect));
+        assert_eq!(
+            frame.clip(Clip {
+                right: 2.0,
+                ..Clip::NONE
+            }),
+            None
+        );
+    }
+}
