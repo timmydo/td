@@ -3,8 +3,8 @@ use crate::types::{Recipe, Step};
 use td_engine::application_spec::dynamic_application_policy;
 use td_engine::launcher::LauncherDeclaration;
 use td_engine::permissions::{
-    BusAccess, FilesystemAccess, PermissionPolicy, PermissionSocket, DEFAULT_MEMORY_HIGH_BYTES,
-    DEFAULT_PIDS_MAX,
+    BusAccess, FilesystemAccess, PermissionPolicy, PermissionSocket, DEFAULT_CPU_PERIOD_USEC,
+    DEFAULT_MEMORY_HIGH_BYTES, DEFAULT_PIDS_MAX,
 };
 
 /// The runtime policy the declaration names; td-app holds the fetched
@@ -56,6 +56,9 @@ pub fn recipe() -> Recipe {
         .and_then(|value| value.with_memory_high(DEFAULT_MEMORY_HIGH_BYTES))
         .and_then(|value| value.with_memory_max(1792 * 1024 * 1024))
         .and_then(|value| value.with_pids_max(DEFAULT_PIDS_MAX))
+        // Four CPUs of bandwidth; why is in
+        // applications/packages.md#the-firefox-deploy-tree-proof.
+        .and_then(|value| value.with_cpu_max(4 * DEFAULT_CPU_PERIOD_USEC, DEFAULT_CPU_PERIOD_USEC))
     else {
         return invalid_recipe("permissions");
     };
@@ -106,14 +109,14 @@ mod tests {
     }
 
     #[test]
-    fn policy_is_wayland_pulse_network_handoff_bus_names_and_a_1_75_gib_ceiling() {
+    fn policy_is_wayland_pulse_network_handoff_bus_names_1_75_gib_and_four_cpus() {
         let policy = recipe()
             .application_permissions
             .expect("permission policy")
             .to_keyfile();
         assert_eq!(
             policy,
-            "format=1\n\n[Context]\nshared=network\nsockets=wayland;pulseaudio\n\n[Filesystem]\n~/Opened=ro\n\n[Session Bus Policy]\norg.mozilla.firefox=own\norg.mozilla.firefox.*=own\n\n[Resources]\nmemory-high=1073741824\nmemory-max=1879048192\npids-max=1024\n"
+            "format=2\n\n[Context]\nshared=network\nsockets=wayland;pulseaudio\n\n[Filesystem]\n~/Opened=ro\n\n[Session Bus Policy]\norg.mozilla.firefox=own\norg.mozilla.firefox.*=own\n\n[Resources]\nmemory-high=1073741824\nmemory-max=1879048192\npids-max=1024\ncpu-max=400000 100000\n"
         );
     }
 }

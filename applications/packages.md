@@ -614,10 +614,18 @@ of the instance and reaps that survivor, so the replacement cannot
 become the supervised application. Disabling only that automatic restart
 keeps the direct process as lifecycle authority; an explicit safe-mode
 launch remains available. The repeated-volume QEMU sequence below is the
-regression. Firefox's resource section keeps the baseline's 1 GiB high,
-1,024 tasks and one CPU, and raises max to 1.75 GiB on measured
-jailed-browser evidence. td-jail sets each process's `RLIMIT_DATA` to
-`memory-max` (`applications/resource-caps.md`). Under the baseline's
+regression. Firefox's resource section keeps the baseline's 1 GiB high
+and 1,024 tasks, and raises max to 1.75 GiB and the CPU bandwidth to
+four CPUs (`cpu-max=400000 100000`). The CPU raise rests on measured
+throttling: with no GPU in the jail, video decode and Software
+WebRender together exceed one CPU, and playback under the baseline
+stuttered while the leaf recorded throttled periods. Four is a chosen
+margin above that, not a measured demand. Firefox's leaf therefore has
+no CPU ceiling on a machine with four or fewer threads. There, under
+contention, the application delegation competes with the session's at
+the default equal `cpu.weight`, and that is the remaining bound. td-jail
+sets each process's `RLIMIT_DATA` to `memory-max`
+(`applications/resource-caps.md`). Under the baseline's
 1.25 GiB, the system boot's navigation soak failed: a mapping by one
 Firefox process's DOM Worker thread was refused at 1,439,047,680 and
 then 1,441,292,288 bytes of private writable mappings, and Firefox then
