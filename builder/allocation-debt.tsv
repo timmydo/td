@@ -3283,7 +3283,7 @@ td-portal/src/main.rs	unchecked-growth-or-clone	36
 td-portal/src/open_uri.rs	allocating-constructor	1
 td-portal/src/open_uri.rs	allocating-conversion	6
 td-portal/src/open_uri.rs	allocation-macro	2
-td-portal/src/open_uri.rs	unchecked-growth-or-clone	13
+td-portal/src/open_uri.rs	unchecked-growth-or-clone	12
 td-portal/src/secret.rs	allocating-conversion	12
 td-portal/src/secret.rs	allocation-macro	4
 td-portal/src/secret.rs	unchecked-growth-or-clone	10

@@ -32,6 +32,16 @@ const MAX_CANDIDATES: usize = 8;
 /// answer or a departure, so a hung browser must not exhaust the portal's.
 const MAX_BROWSER_CALLS: usize = 8;
 const FAILED: u32 = 2;
+/// The person cancelled the open-with card.
+const CANCELLED: u32 = 1;
+/// How long an open-with request may take: its connection's 20-second
+/// handshake and the 90 its worker waits for the compositor's answer.
+const CHOOSER_TIMEOUT: Duration = Duration::from_secs(110);
+/// How long a picked handler has to take its name and answer.
+const CHOSEN_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long after a caller's card closed without a pick before it may
+/// raise another.
+const CHOOSER_COOLDOWN: Duration = Duration::from_secs(10);
 /// The option naming the handler, a td extension the specification's rule
 /// for unknown options lets another portal ignore.
 const HANDLER_OPTION: &str = "td.handler";
@@ -78,8 +88,18 @@ enum Stage {
     Caller,
     Names,
     Owner,
-    Browser { unique: String },
-    Open { unique: String },
+    Browser {
+        unique: String,
+    },
+    Open {
+        unique: String,
+    },
+    /// The open-with card is up for an `OpenFile` no handler on the bus
+    /// could take; keyed by a serial never sent.
+    Choosing,
+    /// The person picked the handler; its name is awaited, by a name owner
+    /// change or the owner audit.
+    Waiting,
 }
 
 pub(super) struct Pending {
@@ -97,9 +117,33 @@ pub(super) struct Pending {
     candidates: Vec<String>,
     /// Whether a holder was passed over for failing authentication.
     impostor: bool,
+    /// An `OpenFile`'s descriptor and the name captured from it, held
+    /// until the handler is known and the copy is made.
+    file: Option<FileJob>,
+    /// Whether the person picked the handler on the open-with card.
+    chosen: bool,
+    /// Whether it joined another request's pick rather than its own card.
+    joined: bool,
+    /// The open-with request's connection; its shutdown withdraws the card.
+    chooser: Option<UnixStream>,
     deadline: Instant,
 }
 
+/// A file a request copies once its handler is known.
+pub(super) struct FileJob {
+    file: fs::File,
+    /// The name the descriptor was opened by, captured once.
+    name: String,
+}
+
+impl Drop for Pending {
+    /// A request that ends while its card is up withdraws the card.
+    fn drop(&mut self) {
+        if let Some(chooser) = &self.chooser {
+            let _ = chooser.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
 pub(super) fn is_call(call: &Message<'_>) -> bool {
     call.kind == MessageType::MethodCall
         && call.fields.path == Some(PORTAL_PATH)
@@ -379,7 +423,7 @@ pub(super) fn begin_file(
     connection: &mut Connection,
     state: &mut ServiceState,
     call: &Message<'_>,
-    files: Vec<fs::File>,
+    mut files: Vec<fs::File>,
 ) -> io::Result<()> {
     let owner = call
         .fields
@@ -389,34 +433,34 @@ pub(super) fn begin_file(
         Ok(options) => options.token,
         Err(why) => return refuse(connection, call, owner, why),
     };
-    let [file] = files.as_slice() else {
+    let (Some(file), true) = (files.pop(), files.is_empty()) else {
         return refuse_open_file(connection, call);
     };
     if let Some(why) = full(state, owner) {
         return refuse(connection, call, owner, why);
     }
-    // The handle is held before any bytes are copied, so a refused token
-    // costs no copy and evicts none.
+    // The handle is held before the file is looked at, so a refused token
+    // costs nothing.
     let Some(path) = reserve(connection, state, call, owner, token)? else {
         return Ok(());
     };
-    let name = handoff::descriptor_name(file);
-    let copied = match state.handoff.copy(file, &name) {
-        Ok(copied) => copied,
-        Err(text) => {
-            state.handles.retire(&path);
-            eprintln!(
-                "TD-PORTAL-OPEN-URI app=- scheme=file handler=firefox response=- outcome=not-copied"
-            );
-            return refuse(connection, call, owner, (UNSUPPORTED_OPEN, text));
-        }
-    };
+    // What can be refused is refused before any handler is found or any
+    // card is shown; the copy waits for the handler.
+    if let Err(text) = handoff::admissible(&file) {
+        state.handles.retire(&path);
+        eprintln!(
+            "TD-PORTAL-OPEN-URI app=- scheme=file handler=firefox response=- outcome=not-copied"
+        );
+        return refuse(connection, call, owner, (UNSUPPORTED_OPEN, text));
+    }
+    let name = handoff::descriptor_name(&file);
     let link = Link {
-        uri: copied.url,
+        uri: String::new(),
         scheme: "file",
         handler: Handler::Firefox,
     };
-    start(connection, state, call, owner, path, link)
+    let job = FileJob { file, name };
+    start(connection, state, call, owner, path, link, Some(job))
 }
 
 /// OpenFile's arguments: an empty or bounded parent, exactly one received
@@ -478,9 +522,16 @@ pub(super) fn begin(
         scheme,
         handler: parsed.handler,
     };
-    start(connection, state, call, owner, path, link)
+    start(connection, state, call, owner, path, link, None)
 }
 
+/// Files `pending` under `key`, the serial of the call it waits on or, for
+/// a card or a picked handler, a serial never sent. The map is bounded by
+/// `full`'s limits at the request; a request moves between keys, never
+/// adds to them.
+fn keep(state: &mut ServiceState, key: u32, pending: Pending) {
+    state.open_uris.insert(key, pending);
+}
 /// What a request hands a browser, and which browser.
 struct Link {
     uri: String,
@@ -528,6 +579,7 @@ fn start(
     owner: &str,
     path: String,
     link: Link,
+    file: Option<FileJob>,
 ) -> io::Result<()> {
     let Link {
         uri,
@@ -547,7 +599,8 @@ fn start(
     }
     let serial = connection.next_serial()?;
     let query = credentials_query(serial, owner)?;
-    state.open_uris.insert(
+    keep(
+        state,
         serial,
         Pending {
             owner: owner.to_string(),
@@ -560,6 +613,10 @@ fn start(
             stage: Stage::Caller,
             candidates: Vec::new(),
             impostor: false,
+            file,
+            chosen: false,
+            joined: false,
+            chooser: None,
             deadline: Instant::now() + EXCHANGE_TIMEOUT,
         },
     );
@@ -604,14 +661,24 @@ fn answers(connection: &Connection, pending: &Pending, reply: &Message<'_>) -> b
         && reply.fields.destination == connection.unique.as_deref()
 }
 
-/// Asks who holds the next candidate name, or fails the request when none
-/// is left.
+/// Asks who holds the next candidate name. With none left, a link fails;
+/// a file asks the person to choose its handler on the compositor's card,
+/// or, once they have, waits for the handler's name to appear.
 fn next_candidate(
     connection: &mut Connection,
     state: &mut ServiceState,
     mut pending: Pending,
 ) -> io::Result<bool> {
     let Some(name) = pending.candidates.pop() else {
+        if pending.file.is_some() && pending.chosen {
+            pending.stage = Stage::Waiting;
+            let key = connection.next_serial()?;
+            keep(state, key, pending);
+            return Ok(true);
+        }
+        if pending.file.is_some() {
+            return choose(connection, state, pending);
+        }
         let outcome = if pending.impostor {
             "unauthenticated-browser"
         } else {
@@ -622,9 +689,224 @@ fn next_candidate(
     let serial = connection.next_serial()?;
     let call = bus_call(serial, "GetNameOwner", "s", Some(&name))?;
     pending.stage = Stage::Owner;
-    state.open_uris.insert(serial, pending);
+    keep(state, serial, pending);
     connection.write_frame(&call)?;
     Ok(true)
+}
+
+/// A key for a caller's cooldown: its application, or no application.
+fn caller_key(app: Option<&str>) -> u64 {
+    app.unwrap_or("")
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+}
+
+/// Asks the compositor for the open-with card (td-pdf/DESIGN.md §8.5,
+/// "Open with"): one card at a time, none for a caller whose last card
+/// closed without a pick less than `CHOOSER_COOLDOWN` before, and none
+/// where the copy could not be made. A file for a handler the person
+/// already picked and that is still starting joins that wait instead. The
+/// request waits keyed by a serial never sent, for the card's answer.
+fn choose(
+    connection: &mut Connection,
+    state: &mut ServiceState,
+    mut pending: Pending,
+) -> io::Result<bool> {
+    let now = Instant::now();
+    let handler = pending.handler;
+    // A request the person picked this handler for on a card, anywhere
+    // between the pick and its handing on; a request that joined one is
+    // never joined itself, and takes its deadline, so a pick that never
+    // starts cannot be kept alive by joining.
+    let starting = state
+        .open_uris
+        .values()
+        .filter(|other| {
+            other.chosen
+                && !other.joined
+                && other.handler == handler
+                && matches!(
+                    other.stage,
+                    Stage::Names | Stage::Owner | Stage::Browser { .. } | Stage::Waiting
+                )
+        })
+        .map(|other| other.deadline)
+        .min();
+    if let Some(deadline) = starting {
+        pending.chosen = true;
+        pending.joined = true;
+        pending.stage = Stage::Waiting;
+        pending.deadline = deadline;
+        let key = connection.next_serial()?;
+        keep(state, key, pending);
+        return Ok(true);
+    }
+    let busy = state
+        .open_uris
+        .values()
+        .any(|other| other.stage == Stage::Choosing);
+    let caller = caller_key(pending.app.as_deref());
+    let cooling = state
+        .chooser_unpicked
+        .iter()
+        .flatten()
+        .any(|(key, closed)| {
+            *key == caller && now.saturating_duration_since(*closed) < CHOOSER_COOLDOWN
+        });
+    if busy || cooling {
+        return finish(connection, state, pending, FAILED, "chooser-busy");
+    }
+    if state.chooser_events.is_none() {
+        return finish(connection, state, pending, FAILED, "chooser-unavailable");
+    }
+    // A card whose pick could only end in a failed copy is not shown.
+    if !state.handoff.available() {
+        return finish(connection, state, pending, FAILED, "not-copied");
+    }
+    let Some(job) = pending.file.as_mut() else {
+        return finish(connection, state, pending, FAILED, "not-copied");
+    };
+    let key = connection.next_serial()?;
+    // The caller stays on the request for its record and its cooldown; the
+    // card gets its own copy of the name.
+    let config = chooser::ChooserConfig {
+        socket: FILE_CHOOSER_SOCKET,
+        handlers: handler.app_id(),
+        caller: pending.app.clone().unwrap_or_default(),
+        file: std::mem::take(&mut job.name),
+        connector: Arc::clone(&state.chooser_connector),
+    };
+    let started = match state.chooser_events.as_ref() {
+        Some(events) => (state.start_chooser.0)(config, key, events),
+        None => Err("the portal service is not running".into()),
+    };
+    if let Err(why) = started {
+        eprintln!("td-portal: open-with: {why}");
+        return finish(connection, state, pending, FAILED, "chooser-failed");
+    }
+    pending.stage = Stage::Choosing;
+    pending.deadline = now.checked_add(CHOOSER_TIMEOUT).unwrap_or(now);
+    keep(state, key, pending);
+    Ok(true)
+}
+
+/// The open-with request's progress, from its worker.
+pub(super) fn chooser_notice(
+    connection: &mut Connection,
+    state: &mut ServiceState,
+    key: u32,
+    notice: chooser::Notice,
+) -> io::Result<()> {
+    let live = state
+        .open_uris
+        .get(&key)
+        .is_some_and(|pending| pending.stage == Stage::Choosing);
+    match notice {
+        chooser::Notice::Connected(stream) => {
+            match state.open_uris.get_mut(&key).filter(|_| live) {
+                Some(pending) => pending.chooser = Some(stream),
+                // A request that ended before its card connected withdraws
+                // the card at once.
+                None => {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
+            }
+            Ok(())
+        }
+        chooser::Notice::Answered(answer, config) => {
+            if !live {
+                return Ok(());
+            }
+            let Some(mut pending) = state.open_uris.remove(&key) else {
+                return Ok(());
+            };
+            pending.chooser = None;
+            if let Some(job) = pending.file.as_mut() {
+                job.name = config.file;
+            }
+            let picked = |name: &str| name == pending.handler.app_id();
+            match answer {
+                Ok(chooser::Answer::Chosen(name)) if picked(&name) => {
+                    let now = Instant::now();
+                    pending.chosen = true;
+                    pending.deadline = now.checked_add(CHOSEN_TIMEOUT).unwrap_or(now);
+                    look_again(connection, state, pending)
+                }
+                Ok(chooser::Answer::Cancelled) => {
+                    unpicked(state, &pending);
+                    finish(connection, state, pending, CANCELLED, "cancelled").map(|_| ())
+                }
+                Ok(chooser::Answer::Chosen(_) | chooser::Answer::Refused) => {
+                    finish(connection, state, pending, FAILED, "not-chosen").map(|_| ())
+                }
+                Err(why) => {
+                    eprintln!("td-portal: open-with: {why}");
+                    unpicked(state, &pending);
+                    finish(connection, state, pending, FAILED, "chooser-failed").map(|_| ())
+                }
+            }
+        }
+    }
+}
+
+/// Records that `pending`'s card closed without a pick, for its caller's
+/// cooldown: in its caller's slot, or the oldest.
+fn unpicked(state: &mut ServiceState, pending: &Pending) {
+    let caller = caller_key(pending.app.as_deref());
+    let now = Instant::now();
+    let slots = &mut state.chooser_unpicked;
+    let at = slots
+        .iter()
+        .position(|slot| slot.is_some_and(|(key, _)| key == caller))
+        .or_else(|| slots.iter().position(Option::is_none))
+        .or_else(|| {
+            slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, slot)| slot.map(|(_, closed)| closed))
+                .map(|(at, _)| at)
+        });
+    if let Some(slot) = at.and_then(|at| slots.get_mut(at)) {
+        *slot = Some((caller, now));
+    }
+}
+
+/// Lists the bus names again for a request whose handler the person
+/// picked, so a handler that has taken its name is found.
+fn look_again(
+    connection: &mut Connection,
+    state: &mut ServiceState,
+    mut pending: Pending,
+) -> io::Result<()> {
+    let serial = connection.next_serial()?;
+    let call = bus_call(serial, "ListNames", "", None)?;
+    pending.stage = Stage::Names;
+    pending.impostor = false;
+    keep(state, serial, pending);
+    connection.write_frame(&call)
+}
+
+/// Looks again for every request waiting on a picked handler's name: on
+/// the owner audit, and when a name changes owner.
+pub(super) fn look_for_picked(
+    connection: &mut Connection,
+    state: &mut ServiceState,
+) -> io::Result<()> {
+    // Each found is put back under a sent serial in another stage, so the
+    // next search finds the next one.
+    while let Some(key) = state
+        .open_uris
+        .iter()
+        .find_map(|(key, pending)| (pending.stage == Stage::Waiting).then_some(*key))
+    {
+        let Some(pending) = state.open_uris.remove(&key) else {
+            break;
+        };
+        look_again(connection, state, pending)?;
+    }
+    Ok(())
 }
 
 pub(super) fn reply(
@@ -707,8 +989,22 @@ pub(super) fn reply(
                 return finish(connection, state, pending, FAILED, "browser-unresponsive");
             }
             let serial = connection.next_serial()?;
+            // A file is copied only now, its handler found: into the
+            // handoff it reads, under the name captured at the request.
+            if let Some(job) = pending.file.take() {
+                match state.handoff.copy(&job.file, &job.name) {
+                    Ok(copied) => pending.uri = copied.url,
+                    Err(_) => return finish(connection, state, pending, FAILED, "not-copied"),
+                }
+            }
             let call = open_call(serial, &unique, pending.handler, &pending.uri)?;
             (Stage::Open { unique }, (serial, call))
+        }
+        // No call is sent under a choosing or waiting request's key.
+        stage @ (Stage::Choosing | Stage::Waiting) => {
+            pending.stage = stage;
+            keep(state, serial, pending);
+            return Ok(true);
         }
         Stage::Open { .. } => {
             return if failed {
@@ -720,7 +1016,7 @@ pub(super) fn reply(
     };
     pending.stage = next;
     let (serial, frame) = call;
-    state.open_uris.insert(serial, pending);
+    keep(state, serial, pending);
     connection.write_frame(&frame)?;
     Ok(true)
 }
@@ -757,10 +1053,16 @@ fn abandon(
         .filter_map(|(serial, pending)| abandoned(pending).then_some(*serial))
         .collect::<Vec<_>>();
     for serial in serials {
-        if let Some(pending) = state.open_uris.remove(&serial) {
+        if let Some(mut pending) = state.open_uris.remove(&serial) {
             eprintln!("{}", record(&pending, response, outcome));
-            if let Stage::Open { unique } = pending.stage {
-                state.open_uri_stale.insert(serial, unique);
+            match std::mem::replace(&mut pending.stage, Stage::Caller) {
+                Stage::Open { unique } => {
+                    state.open_uri_stale.insert(serial, unique);
+                }
+                // A card withdrawn with its request counts for the
+                // caller's cooldown, as a cancel does.
+                Stage::Choosing => unpicked(state, &pending),
+                _ => {}
             }
         }
     }
@@ -841,6 +1143,9 @@ pub(super) fn expire(connection: &mut Connection, state: &mut ServiceState) -> i
         if let Some(pending) = state.open_uris.remove(&serial) {
             if let Stage::Open { unique } = &pending.stage {
                 state.open_uri_stale.insert(serial, unique.clone());
+            }
+            if pending.stage == Stage::Choosing {
+                unpicked(state, &pending);
             }
             finish(connection, state, pending, FAILED, "timed-out")?;
         }
@@ -1750,94 +2055,77 @@ mod tests {
 
     #[test]
     fn a_file_is_copied_and_its_copy_handed_to_the_browser() {
-        let view = handoff_view("open");
-        let source = view.join("..").join(format!(
-            "td-portal-openfile-{}-report.pdf",
-            std::process::id()
-        ));
-        fs::write(&source, b"%PDF-1.7 attachment").unwrap();
-        let mut broker = Broker::new();
-        broker.state.handoff = handoff::Handoff::at(view.clone());
-        service_frame(
-            &mut broker,
-            IncomingFrame::Descriptors {
-                bytes: open_file(Some(false)),
-                count: 1,
-                files: vec![fs::File::open(&source).unwrap()],
-            },
+        let mut c = choosing();
+        send_file(&mut c, &[":1.9", "org.mozilla.firefox.p"]);
+        // Nothing is copied until the browser is found and authenticated.
+        assert_eq!(fs::read_dir(&c.view).unwrap().count(), 0);
+        let owner = c.broker.next();
+        c.broker
+            .answer(&owner, BUS_NAME, false, "s", |writer| writer.string(":1.9"));
+        let identity = c.broker.next();
+        c.broker.answer(
+            &identity,
+            BUS_NAME,
+            false,
+            "a{sv}",
+            credentials(65536, Some("firefox")),
         );
-        let handle = broker.next();
-        let (handle, _) = message::decode(&handle, 0).unwrap();
+        let opened = c.broker.next();
         assert_eq!(
-            handle.args(),
-            vec![Value::ObjectPath(
-                "/org/freedesktop/portal/desktop/request/1_7/t1"
-            )]
+            member(&opened),
+            ("OpenURL".to_string(), Some(":1.9".to_string()))
         );
-        let copies = fs::read_dir(&view).unwrap().collect::<Vec<_>>();
+        let copies = fs::read_dir(&c.view).unwrap().collect::<Vec<_>>();
         assert_eq!(copies.len(), 1);
         let directory = copies[0].as_ref().unwrap().file_name();
         let directory = directory.to_str().unwrap();
-        let name = format!("td-portal-openfile-{}-report.pdf", std::process::id());
         assert_eq!(
-            fs::read(view.join(directory).join(&name)).unwrap(),
+            fs::read(c.view.join(directory).join("report.pdf")).unwrap(),
             b"%PDF-1.7 attachment"
         );
-        let query = broker.next();
-        assert_eq!(member(&query).0, "GetConnectionCredentials");
-        let pending = broker.state.open_uris.values().next().unwrap();
+        let pending = c.broker.state.open_uris.values().next().unwrap();
         assert_eq!(
             pending.uri,
-            format!("file:///home/td/Opened/{directory}/{name}")
+            format!("file:///home/td/Opened/{directory}/report.pdf")
         );
         assert_eq!(pending.scheme, "file");
-        let _ = fs::remove_file(&source);
-        let _ = fs::remove_dir_all(&view);
+        assert!(
+            c.events.try_recv().is_err(),
+            "a running browser needs no card"
+        );
     }
 
     #[test]
-    fn a_file_that_cannot_be_copied_or_written_is_refused() {
-        let view = handoff_view("refuse");
-        let mut broker = Broker::new();
-        broker.state.handoff = handoff::Handoff::at(view.join("absent"));
-        let source = view.join("source");
-        fs::write(&source, b"x").unwrap();
+    fn a_file_that_cannot_be_opened_or_written_is_refused() {
+        let mut c = choosing();
         service_frame(
-            &mut broker,
-            IncomingFrame::Descriptors {
-                bytes: open_file(None),
-                count: 1,
-                files: vec![fs::File::open(&source).unwrap()],
-            },
-        );
-        assert_eq!(error_name(&mut broker).as_deref(), Some(UNSUPPORTED_OPEN));
-        broker.state.handoff = handoff::Handoff::at(view.clone());
-        service_frame(
-            &mut broker,
+            &mut c.broker,
             IncomingFrame::Descriptors {
                 bytes: open_file(Some(true)),
                 count: 1,
-                files: vec![fs::File::open(&source).unwrap()],
+                files: vec![fs::File::open(&c.source).unwrap()],
             },
         );
-        assert_eq!(error_name(&mut broker).as_deref(), Some(UNSUPPORTED_OPEN));
-        // A directory is not a file to open.
+        assert_eq!(error_name(&mut c.broker).as_deref(), Some(UNSUPPORTED_OPEN));
+        // A directory is not a file to open: refused before any handler is
+        // looked for or any card shown.
         service_frame(
-            &mut broker,
+            &mut c.broker,
             IncomingFrame::Descriptors {
                 bytes: open_file(None),
                 count: 1,
-                files: vec![fs::File::open(&view).unwrap()],
+                files: vec![fs::File::open(&c.view).unwrap()],
             },
         );
-        assert_eq!(error_name(&mut broker).as_deref(), Some(UNSUPPORTED_OPEN));
-        assert!(broker.state.open_uris.is_empty());
-        assert!(broker
+        assert_eq!(error_name(&mut c.broker).as_deref(), Some(UNSUPPORTED_OPEN));
+        assert!(c.broker.state.open_uris.is_empty());
+        assert!(c.events.try_recv().is_err());
+        assert!(c
+            .broker
             .state
             .handles
             .lookup("/org/freedesktop/portal/desktop/request/1_7/t1", ":1.7")
             .is_err());
-        let _ = fs::remove_dir_all(&view);
     }
 
     #[test]
@@ -1925,6 +2213,10 @@ mod tests {
             },
             candidates: Vec::new(),
             impostor: false,
+            file: None,
+            chosen: false,
+            joined: false,
+            chooser: None,
             deadline: Instant::now(),
         };
         let line = record(&pending, 0, "opened");
@@ -1933,14 +2225,461 @@ mod tests {
             "TD-PORTAL-OPEN-URI app=news scheme=https handler=firefox response=0 outcome=opened"
         );
         assert!(!line.contains("secret"));
-        let for_web = Pending {
-            handler: Handler::Web,
-            app: None,
-            ..pending
-        };
+        let mut for_web = pending;
+        for_web.handler = Handler::Web;
+        for_web.app = None;
         assert_eq!(
             record(&for_web, 0, "opened"),
             "TD-PORTAL-OPEN-URI app=- scheme=https handler=web response=0 outcome=opened"
         );
+    }
+
+    /// A stand-in for the open-with worker: it hands its request straight
+    /// back on the service channel, for the test to answer as the
+    /// compositor would.
+    fn fake_chooser(
+        config: chooser::ChooserConfig,
+        key: u32,
+        events: &mpsc::SyncSender<ServiceEvent>,
+    ) -> Result<(), String> {
+        let notice = chooser::Notice::Answered(Ok(chooser::Answer::Refused), config);
+        events
+            .send(ServiceEvent::Chooser { key, notice })
+            .map_err(|_| "the test stopped".into())
+    }
+
+    /// A file request with a private handoff view and the open-with
+    /// worker played by the test.
+    struct Choosing {
+        broker: Broker,
+        events: mpsc::Receiver<ServiceEvent>,
+        view: PathBuf,
+        source: PathBuf,
+        _dir: crate::temp_dir::TempDir,
+    }
+
+    fn choosing() -> Choosing {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = crate::temp_dir::TempDir::new("td-portal-open-with").unwrap();
+        let view = dir.path().join("view");
+        fs::DirBuilder::new().mode(0o700).create(&view).unwrap();
+        let source = dir.path().join("report.pdf");
+        fs::write(&source, b"%PDF-1.7 attachment").unwrap();
+        let mut broker = Broker::new();
+        broker.state.handoff = handoff::Handoff::at(view.clone());
+        let (sender, events) = mpsc::sync_channel(4);
+        broker.state.chooser_events = Some(sender);
+        broker.state.start_chooser = ChooserStart(fake_chooser);
+        Choosing {
+            broker,
+            events,
+            view,
+            source,
+            _dir: dir,
+        }
+    }
+
+    /// Sends the file and answers the caller's credentials as news's and
+    /// the listing with `names`.
+    fn send_file(c: &mut Choosing, names: &[&str]) {
+        service_frame(
+            &mut c.broker,
+            IncomingFrame::Descriptors {
+                bytes: open_file(None),
+                count: 1,
+                files: vec![fs::File::open(&c.source).unwrap()],
+            },
+        );
+        let _handle = c.broker.next();
+        let query = c.broker.next();
+        assert_eq!(member(&query).0, "GetConnectionCredentials");
+        c.broker.answer(
+            &query,
+            BUS_NAME,
+            false,
+            "a{sv}",
+            credentials(65538, Some("news")),
+        );
+        list(c, names);
+    }
+
+    /// Answers the next listing with `names`.
+    fn list(c: &mut Choosing, names: &[&str]) {
+        let list = c.broker.next();
+        assert_eq!(member(&list).0, "ListNames");
+        c.broker.answer(&list, BUS_NAME, false, "as", |writer| {
+            writer.array("s", |writer| {
+                for name in names {
+                    writer.string(name)?;
+                }
+                Ok(())
+            })
+        });
+    }
+
+    /// The card the request asked for: its key and request.
+    fn card(c: &mut Choosing) -> (u32, chooser::ChooserConfig) {
+        match c.events.try_recv().unwrap() {
+            ServiceEvent::Chooser {
+                key,
+                notice: chooser::Notice::Answered(_, config),
+            } => (key, config),
+            _ => panic!("the request asked for no card"),
+        }
+    }
+
+    fn answer_card(
+        c: &mut Choosing,
+        key: u32,
+        answer: chooser::Answer,
+        config: chooser::ChooserConfig,
+    ) {
+        let notice = chooser::Notice::Answered(Ok(answer), config);
+        chooser_notice(&mut c.broker.connection, &mut c.broker.state, key, notice).unwrap();
+    }
+
+    /// With no browser on the bus, a file asks for the card, copying
+    /// nothing; once the person picks Firefox and it takes its name, the
+    /// file is copied under the name captured at the request and handed on.
+    #[test]
+    fn a_file_with_no_browser_asks_the_person_and_opens_once_picked() {
+        let mut c = choosing();
+        send_file(&mut c, &[":1.9"]);
+        let (key, config) = card(&mut c);
+        assert_eq!(config.handlers, "firefox");
+        assert_eq!(config.caller, "news");
+        assert_eq!(config.file, "report.pdf");
+        assert_eq!(
+            fs::read_dir(&c.view).unwrap().count(),
+            0,
+            "copied before a pick"
+        );
+        // The caller changing its file's name now changes nothing.
+        fs::rename(&c.source, c.source.with_file_name("report.html")).unwrap();
+        answer_card(
+            &mut c,
+            key,
+            chooser::Answer::Chosen("firefox".into()),
+            config,
+        );
+        // Firefox has not taken its name yet: the request waits for it.
+        list(&mut c, &[":1.9"]);
+        assert!(c
+            .broker
+            .state
+            .open_uris
+            .values()
+            .any(|pending| pending.stage == Stage::Waiting));
+        look_for_picked(&mut c.broker.connection, &mut c.broker.state).unwrap();
+        list(&mut c, &[":1.9", "org.mozilla.firefox.p"]);
+        let owner = c.broker.next();
+        c.broker
+            .answer(&owner, BUS_NAME, false, "s", |writer| writer.string(":1.9"));
+        let identity = c.broker.next();
+        c.broker.answer(
+            &identity,
+            BUS_NAME,
+            false,
+            "a{sv}",
+            credentials(65536, Some("firefox")),
+        );
+        let opened = c.broker.next();
+        assert_eq!(
+            member(&opened),
+            ("OpenURL".to_string(), Some(":1.9".to_string()))
+        );
+        let copies = fs::read_dir(&c.view).unwrap().collect::<Vec<_>>();
+        assert_eq!(copies.len(), 1);
+        let directory = copies[0].as_ref().unwrap().path();
+        assert_eq!(
+            fs::read(directory.join("report.pdf")).unwrap(),
+            b"%PDF-1.7 attachment"
+        );
+    }
+
+    /// A cancel answers the Request 1 and keeps that caller from raising
+    /// another card for a while; a refusal answers 2.
+    #[test]
+    fn a_cancelled_card_answers_one_and_cools_its_caller() {
+        let mut c = choosing();
+        send_file(&mut c, &[]);
+        let (key, config) = card(&mut c);
+        answer_card(&mut c, key, chooser::Answer::Cancelled, config);
+        assert_eq!(response(&c.broker.next()), 1);
+        assert!(c.broker.state.open_uris.is_empty());
+        send_file(&mut c, &[]);
+        assert_eq!(response(&c.broker.next()), FAILED);
+        assert!(c.events.try_recv().is_err(), "a card within the cooldown");
+        c.broker.state.chooser_unpicked = Default::default();
+        send_file(&mut c, &[]);
+        let (key, config) = card(&mut c);
+        answer_card(&mut c, key, chooser::Answer::Refused, config);
+        assert_eq!(response(&c.broker.next()), FAILED);
+    }
+
+    /// One card at a time: a second file while one is up fails.
+    #[test]
+    fn a_second_card_while_one_is_up_is_refused() {
+        let mut c = choosing();
+        send_file(&mut c, &[]);
+        let _first = card(&mut c);
+        let mut token = open_file(None);
+        // Another handle for the same caller.
+        let at = token.windows(2).position(|w| w == b"t1").unwrap();
+        token[at + 1] = b'2';
+        service_frame(
+            &mut c.broker,
+            IncomingFrame::Descriptors {
+                bytes: token,
+                count: 1,
+                files: vec![fs::File::open(&c.source).unwrap()],
+            },
+        );
+        let _handle = c.broker.next();
+        let query = c.broker.next();
+        c.broker.answer(
+            &query,
+            BUS_NAME,
+            false,
+            "a{sv}",
+            credentials(65538, Some("news")),
+        );
+        list(&mut c, &[]);
+        let refusal = c.broker.next();
+        let (signal, _) = message::decode(&refusal, 0).unwrap();
+        assert_eq!(signal.fields.member, Some("Response"));
+        assert!(c.events.try_recv().is_err());
+    }
+
+    /// A request closed while its card is up withdraws the card: the
+    /// connection the worker reported is shut down.
+    #[test]
+    fn closing_the_request_withdraws_its_card() {
+        let mut c = choosing();
+        send_file(&mut c, &[]);
+        let (key, _config) = card(&mut c);
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let notice = chooser::Notice::Connected(ours);
+        chooser_notice(&mut c.broker.connection, &mut c.broker.state, key, notice).unwrap();
+        close(
+            &mut c.broker.state,
+            "/org/freedesktop/portal/desktop/request/1_7/t1",
+        );
+        let mut byte = [0u8; 1];
+        theirs
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(std::io::Read::read(&mut &theirs, &mut byte).unwrap(), 0);
+        // The withdrawn card cools its caller, news, by name: its next file
+        // asks for no card.
+        let news = caller_key(Some("news"));
+        assert!(c
+            .broker
+            .state
+            .chooser_unpicked
+            .iter()
+            .flatten()
+            .any(|(key, _)| *key == news));
+        // The service retires a closed request's handle, as dispatch does.
+        c.broker
+            .state
+            .handles
+            .retire("/org/freedesktop/portal/desktop/request/1_7/t1");
+        send_file(&mut c, &[]);
+        assert_eq!(response(&c.broker.next()), FAILED);
+        assert!(c.events.try_recv().is_err());
+    }
+
+    /// A copy that fails once the browser is found fails the request: the
+    /// copy is made only then.
+    #[test]
+    fn a_copy_that_fails_once_the_browser_is_found_fails_the_request() {
+        let mut c = choosing();
+        c.broker.state.handoff = handoff::Handoff::at(c.view.join("absent"));
+        send_file(&mut c, &[":1.9", "org.mozilla.firefox.p"]);
+        let owner = c.broker.next();
+        c.broker
+            .answer(&owner, BUS_NAME, false, "s", |writer| writer.string(":1.9"));
+        let identity = c.broker.next();
+        c.broker.answer(
+            &identity,
+            BUS_NAME,
+            false,
+            "a{sv}",
+            credentials(65536, Some("firefox")),
+        );
+        assert_eq!(response(&c.broker.next()), FAILED);
+        assert!(
+            c.events.try_recv().is_err(),
+            "a running browser needs no card"
+        );
+    }
+
+    /// A request from `app`, for the cooldown's bookkeeping.
+    fn pending_of(app: Option<&str>) -> Pending {
+        Pending {
+            owner: ":1.7".into(),
+            path: "/org/freedesktop/portal/desktop/request/1_7/t".into(),
+            endian: Endian::Little,
+            uri: String::new(),
+            scheme: "file",
+            handler: Handler::Firefox,
+            app: app.map(Into::into),
+            stage: Stage::Choosing,
+            candidates: Vec::new(),
+            impostor: false,
+            file: None,
+            chosen: false,
+            joined: false,
+            chooser: None,
+            deadline: Instant::now(),
+        }
+    }
+
+    /// A card's request that expires, or whose caller leaves, ends; each
+    /// cools its caller as a cancel does.
+    #[test]
+    fn an_expired_or_departed_card_ends_and_cools_its_caller() {
+        let mut c = choosing();
+        send_file(&mut c, &[]);
+        let _card = card(&mut c);
+        for pending in c.broker.state.open_uris.values_mut() {
+            pending.deadline = Instant::now();
+        }
+        expire(&mut c.broker.connection, &mut c.broker.state).unwrap();
+        assert_eq!(response(&c.broker.next()), FAILED);
+        assert!(c.broker.state.open_uris.is_empty());
+        let news = caller_key(Some("news"));
+        let cooled = |c: &Choosing| {
+            c.broker
+                .state
+                .chooser_unpicked
+                .iter()
+                .flatten()
+                .any(|(key, _)| *key == news)
+        };
+        assert!(cooled(&c));
+        c.broker.state.chooser_unpicked = Default::default();
+        send_file(&mut c, &[]);
+        let _card = card(&mut c);
+        depart(&mut c.broker.state, ":1.7");
+        assert!(c.broker.state.open_uris.is_empty());
+        assert!(cooled(&c));
+    }
+
+    /// A worker that fails, or a pick of another handler than the one the
+    /// request named, fails the request; a worker's connection reported
+    /// after its request ended is shut at once.
+    #[test]
+    fn a_failed_or_foreign_answer_fails_and_a_late_connection_is_shut() {
+        let mut c = choosing();
+        send_file(&mut c, &[]);
+        let (key, config) = card(&mut c);
+        let notice = chooser::Notice::Answered(Err("stalled".into()), config);
+        chooser_notice(&mut c.broker.connection, &mut c.broker.state, key, notice).unwrap();
+        assert_eq!(response(&c.broker.next()), FAILED);
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let late = chooser::Notice::Connected(ours);
+        chooser_notice(&mut c.broker.connection, &mut c.broker.state, key, late).unwrap();
+        let mut byte = [0u8; 1];
+        theirs
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(std::io::Read::read(&mut &theirs, &mut byte).unwrap(), 0);
+        c.broker.state.chooser_unpicked = Default::default();
+        send_file(&mut c, &[]);
+        let (key, config) = card(&mut c);
+        answer_card(&mut c, key, chooser::Answer::Chosen("web".into()), config);
+        assert_eq!(response(&c.broker.next()), FAILED);
+    }
+
+    /// Two callers each cancelling a card are each cooled: the cooldown
+    /// remembers callers, not only the last.
+    #[test]
+    fn each_caller_keeps_its_own_cooldown() {
+        let mut c = choosing();
+        unpicked(&mut c.broker.state, &pending_of(Some("mail")));
+        send_file(&mut c, &[]);
+        let (key, config) = card(&mut c);
+        answer_card(&mut c, key, chooser::Answer::Cancelled, config);
+        assert_eq!(response(&c.broker.next()), CANCELLED);
+        let state = &c.broker.state;
+        for app in ["mail", "news"] {
+            let key = caller_key(Some(app));
+            assert!(state
+                .chooser_unpicked
+                .iter()
+                .flatten()
+                .any(|(k, _)| *k == key));
+        }
+    }
+
+    /// A second file for a handler the person already picked joins that
+    /// wait rather than raising a card, even in the moment after the pick,
+    /// and takes the pick's deadline rather than extending it.
+    #[test]
+    fn a_file_for_a_handler_already_starting_joins_its_wait() {
+        let mut c = choosing();
+        send_file(&mut c, &[]);
+        let (key, config) = card(&mut c);
+        answer_card(
+            &mut c,
+            key,
+            chooser::Answer::Chosen("firefox".into()),
+            config,
+        );
+        // The first request's look for Firefox is still out.
+        let first_look = c.broker.next();
+        assert_eq!(member(&first_look).0, "ListNames");
+        let picked = c
+            .broker
+            .state
+            .open_uris
+            .values()
+            .find(|pending| pending.chosen)
+            .map(|pending| pending.deadline)
+            .unwrap();
+        let mut second = open_file(None);
+        let at = second.windows(2).position(|w| w == b"t1").unwrap();
+        second[at + 1] = b'2';
+        service_frame(
+            &mut c.broker,
+            IncomingFrame::Descriptors {
+                bytes: second,
+                count: 1,
+                files: vec![fs::File::open(&c.source).unwrap()],
+            },
+        );
+        let _handle = c.broker.next();
+        let query = c.broker.next();
+        c.broker.answer(
+            &query,
+            BUS_NAME,
+            false,
+            "a{sv}",
+            credentials(65538, Some("news")),
+        );
+        list(&mut c, &[]);
+        assert!(c.events.try_recv().is_err(), "a second card");
+        let joined = c
+            .broker
+            .state
+            .open_uris
+            .values()
+            .find(|pending| pending.joined)
+            .unwrap();
+        assert_eq!(joined.stage, Stage::Waiting);
+        assert_eq!(joined.deadline, picked);
+    }
+
+    /// No card is asked for while the handoff view is missing: its pick
+    /// could only start a handler the copy then fails.
+    #[test]
+    fn no_card_while_the_handoff_view_is_unavailable() {
+        let mut c = choosing();
+        c.broker.state.handoff = handoff::Handoff::at(c.view.join("absent"));
+        send_file(&mut c, &[]);
+        assert_eq!(response(&c.broker.next()), FAILED);
+        assert!(c.events.try_recv().is_err());
     }
 }

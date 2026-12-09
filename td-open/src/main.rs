@@ -76,8 +76,11 @@ const TOKEN: &str = "td_open";
 const MAX_FRAME: usize = 64 * 1024;
 const MAX_AUTH_LINE: usize = 512;
 const MAX_UNRELATED: usize = 64;
-/// The portal fails a request after 20 seconds; this outlasts it.
-const DEADLINE: Duration = Duration::from_secs(30);
+/// The portal answers a request within 190 seconds: 20 to find a running
+/// handler, 110 for the open-with card and the start it picks, 30 for the
+/// picked handler to take its name and answer, each enforced on its
+/// 10-second audit. This outlasts that.
+const DEADLINE: Duration = Duration::from_secs(200);
 /// Opening a FIFO for reading would otherwise wait for a writer before the
 /// regular-file check could refuse it; a regular file's reads ignore it.
 const O_NONBLOCK: i32 = 0o4000;

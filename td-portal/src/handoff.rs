@@ -116,6 +116,22 @@ pub(super) fn file_name(name: &str) -> String {
     }
 }
 
+/// Whether `source` is a file the portal copies: a readable regular file
+/// of at most `MAX_FILE_BYTES`, checked before a handler is found or a
+/// card is shown, and again at the copy.
+pub(super) fn admissible(source: &File) -> Result<(), &'static str> {
+    let metadata = source
+        .metadata()
+        .map_err(|_| "the descriptor cannot be inspected")?;
+    if !metadata.is_file() {
+        return Err("OpenFile opens only a regular file");
+    }
+    if metadata.len() > MAX_FILE_BYTES {
+        return Err("the file is larger than the portal copies");
+    }
+    Ok(())
+}
+
 /// The name a received descriptor was opened by, as the kernel spells it.
 pub(super) fn descriptor_name(file: &File) -> String {
     fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
@@ -151,19 +167,18 @@ impl Handoff {
         Ok(())
     }
 
+    /// Whether the handoff view is there to copy into.
+    pub(super) fn available(&self) -> bool {
+        private_directory(&self.host).is_ok()
+    }
+
     /// Copies `source`, which must be a readable regular file of at most
     /// `MAX_FILE_BYTES`, as `name` into a fresh subdirectory, and keeps the
     /// newest `KEPT` copies.
     pub(super) fn copy(&mut self, source: &File, name: &str) -> Result<Copied, &'static str> {
-        let metadata = source
-            .metadata()
-            .map_err(|_| "the descriptor cannot be inspected")?;
-        if !metadata.is_file() {
-            return Err("OpenFile opens only a regular file");
-        }
-        if metadata.len() > MAX_FILE_BYTES {
-            return Err("the file is larger than the portal copies");
-        }
+        // Checked again at the copy: the caller may have changed its file
+        // while the person chose.
+        admissible(source)?;
         let root = private_directory(&self.host)?;
         self.sequence = self.sequence.wrapping_add(1);
         let stamp = std::time::SystemTime::now()

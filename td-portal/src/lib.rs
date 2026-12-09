@@ -27,6 +27,7 @@ mod scene {
     }
 }
 
+pub mod chooser;
 pub mod dialog;
 pub mod file_chooser;
 #[path = "../../td-compositor/src/keyboard.rs"]

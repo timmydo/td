@@ -42,7 +42,7 @@ type Result<T> = std::result::Result<T, String>;
 /// registry-name assignment (and so `Client::globals()`'s order) is not the
 /// announcement order. The shared client binds only the standard globals it
 /// knows; the exactness of the whole set is the portal's to assert.
-const EXPECTED_GLOBALS: [(&str, u32); 11] = [
+pub(crate) const EXPECTED_GLOBALS: [(&str, u32); 11] = [
     ("wl_compositor", 4),
     ("wl_subcompositor", 1),
     ("wl_shm", 1),
@@ -586,7 +586,7 @@ fn remaining(deadline: Instant) -> Result<Duration> {
 /// Run `operation` on a single worker lane, bounded by `deadline`. `connector`
 /// is the one-at-a-time lease: a second dialog cannot open a private
 /// connection while one is in flight.
-fn bounded_connect<F>(
+pub(crate) fn bounded_connect<F>(
     connector: Arc<AtomicBool>,
     deadline: Instant,
     operation: F,
@@ -615,7 +615,7 @@ where
     })?
 }
 
-fn connect_blocking_until(path: &Path, deadline: Instant) -> Result<UnixStream> {
+pub(crate) fn connect_blocking_until(path: &Path, deadline: Instant) -> Result<UnixStream> {
     let mut last = None;
     for attempt in 0..CONNECT_ATTEMPTS {
         match UnixStream::connect(path) {

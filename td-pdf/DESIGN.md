@@ -1178,7 +1178,11 @@ has none, never a bus connection, of which one application may hold
    nothing), is handed the file with no chooser, when that handler adds
    a document beside what it shows, as Firefox's tab does. Any other
    set, and any handler that would replace what the person is reading
-   (td-pdf-view, until it opens windows of its own), is chosen.
+   (td-pdf-view, until it opens windows of its own), is chosen; a
+   document for a handler that adds, which another document's pick is
+   still starting, joins that wait under that pick's deadline rather
+   than raising a card of its own, as it would be handed the handler a
+   moment later anyway.
 3. **The chooser.** The portal asks the compositor, on a
    `td_portal_manager_v1` connection of its own (version 2), to let the
    person choose among the handlers' names, naming the caller's
@@ -1256,13 +1260,18 @@ has none, never a bus connection, of which one application may hold
    a row that closed without one, to at most 60. The portal's open
    requests stay bounded at 16, 4 a caller, links included, beside its
    bound per bus connection before the caller is known. The person's
-   cancel is the Request's response 1; a refusal, an expiry or a
-   failed start is response 2.
+   cancel is the Request's response 1; a refusal, a failed start or
+   the portal's own deadline is response 2.
 
    Each phase has its own deadline, enforced on the portal's 10-second
    owner audit: finding a running handler 20 seconds, as today; the
-   chooser 60; from `chosen` to the intake's answer 30. A request is
-   answered within their sum and the audit, 120 seconds.
+   chooser 110, its connection's 20-second handshake and the 90 it waits
+   on the compositor (the card's 60, up to 3 for root's installed set,
+   the 15 a picked start has for root's answer); from `chosen` to the
+   intake's answer 30. Each is enforced on the audit, so a request is
+   answered within 190 seconds. A card the person leaves up is closed
+   by the compositor as cancelled, response 1, and cools its caller;
+   only the portal's own deadline answers 2.
 7. **No default.** Every start through a chooser is the person's pick;
    the compositor keeps no preference to remember one by (§8.8).
 
@@ -1288,9 +1297,9 @@ What each part amends, in its own landing:
   `pdf`; `applications/portals.md` (the `OpenURI` row, the service
   bounds and who draws the dialog) and `unsafe/td-portal.md` if the
   connection carries a descriptor.
-- **The caller.** td-open waits 30 seconds for an answer; it waits
-  120, step 6's sum, its usage and `--with` gain `pdf`, and td-mail
-  names `pdf` for an attachment it knows is one
+- **The caller.** td-open waits 200 seconds for an answer, step 6's
+  sum with a margin (built, for Firefox); its usage and `--with` gain
+  `pdf`, and td-mail names `pdf` for an attachment it knows is one
   (`applications/updates.md#opening-links-and-attachments`).
 - **Handoff directories.** td-authd's `prepare-portal-handoff`, which
   admits Firefox alone, prepares td-pdf-view's `Opened` and its view
@@ -1388,8 +1397,9 @@ Each a reviewed commit that passes on its own:
 6. The route on td, the "open with" route (§8.5), in its own
    increments: the compositor's chooser, the portal cut over to its
    protocol (built: td-compositor/DESIGN.md, "Open with"); `OpenFile`
-   through it, starting a closed Firefox; td-pdf-view as a td
-   application; and PDFs routed to it, with its handoff directory.
+   through it, starting a closed Firefox (built: applications/portals.md,
+   OpenURI); td-pdf-view as a td application; and PDFs routed to it,
+   with its handoff directory.
 7. Find, selection and copy, with td-web's bounds on a find's scratch
    and a copy's size as the model.
 8. Then, in order: the standard security handler from revisions 5 and

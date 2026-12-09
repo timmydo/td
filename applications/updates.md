@@ -415,7 +415,9 @@ built by its own recipe and copied with its debug companion into both
 the `mail` and `news` closures at `/app/bin/td-open`; both manifests set
 `BROWSER=/app/bin/td-open`. It authenticates to the session bus as the
 application's UID, calls `OpenURI` with its own `handle_token`, waits up
-to 30 seconds for that Request's `Response`, and exits 0 only for
+to 200 seconds for that Request's `Response`, the portal's bound on a
+file whose handler the person picks on the open-with card
+(`applications/portals.md`, OpenURI), and exits 0 only for
 response 0. `td-open --with firefox|web LINK` also sets the request's
 `td.handler` option, so a caller may ask for td-web link by link
 (`applications/portals.md`, OpenURI); `--with web` with a file is

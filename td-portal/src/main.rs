@@ -83,6 +83,10 @@ mod settings;
     reason = "the shared syscall surface is broader than the secret store's use"
 )]
 mod sys;
+// td-fs's fixture guard, for tests that own a directory.
+#[cfg(test)]
+#[path = "../../td-fs/src/temp_dir.rs"]
+mod temp_dir;
 #[path = "../../td-secret/src/tpm.rs"]
 #[allow(
     dead_code,
@@ -105,7 +109,7 @@ mod workload_accounts;
 
 // The file chooser and its private-Wayland dialog live in the crate library
 // (`lib.rs`), shared with the integration tests; the binary drives them.
-use td_portal::{dialog, file_chooser};
+use td_portal::{chooser, dialog, file_chooser};
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -172,6 +176,8 @@ const MAX_PENDING_IDENTITIES_PER_OWNER: usize = 4;
 const MAX_PENDING_OPENS: usize = 15;
 const MAX_PENDING_OPENS_PER_OWNER: usize = 3;
 const MAX_ACTIVE_FILE_CHOOSERS: usize = 1;
+/// Callers whose open-with cooldown is remembered at once.
+const CHOOSER_CALLERS: usize = 8;
 const MAX_QUEUED_SERVICE_EVENTS: usize = 32;
 const MAX_FILE_CHOOSER_TITLE_BYTES: usize = 256;
 const OWNER_AUDIT_INTERVAL: Duration = Duration::from_secs(10);
@@ -1229,6 +1235,7 @@ fn serve(
         ),
         ..ServiceState::default()
     };
+    state.chooser_events = Some(mpsc::SyncSender::clone(&sender));
     if let Err(why) = state.handoff.clear() {
         eprintln!("td-portal: OpenFile is unavailable: {why}");
     }
@@ -1244,7 +1251,12 @@ fn serve(
             ServiceEvent::Audit => {
                 secret::expire(connection, &mut state)?;
                 open_uri::expire(connection, &mut state)?;
+                open_uri::look_for_picked(connection, &mut state)?;
                 begin_active_audit(connection, &mut state)?;
+                continue;
+            }
+            ServiceEvent::Chooser { key, notice } => {
+                open_uri::chooser_notice(connection, &mut state, key, notice)?;
                 continue;
             }
             ServiceEvent::Dialog { path, notice } => {
@@ -1265,6 +1277,11 @@ enum ServiceEvent {
     Dialog {
         path: String,
         notice: dialog::Notice,
+    },
+    /// An open-with request's progress, keyed as `open_uri` keyed it.
+    Chooser {
+        key: u32,
+        notice: chooser::Notice,
     },
 }
 
@@ -1292,6 +1309,32 @@ struct ActiveDialog {
     filter: Option<file_chooser::FileFilter>,
 }
 
+/// Starts an open-with request's worker, its notices reaching the service
+/// loop under `key`.
+type ChooserStartFn =
+    fn(chooser::ChooserConfig, u32, &mpsc::SyncSender<ServiceEvent>) -> Result<(), String>;
+
+struct ChooserStart(ChooserStartFn);
+
+impl Default for ChooserStart {
+    fn default() -> Self {
+        Self(start_chooser)
+    }
+}
+
+fn start_chooser(
+    config: chooser::ChooserConfig,
+    key: u32,
+    events: &mpsc::SyncSender<ServiceEvent>,
+) -> Result<(), String> {
+    let events = mpsc::SyncSender::clone(events);
+    chooser::spawn(config, move |notice| {
+        events
+            .send(ServiceEvent::Chooser { key, notice })
+            .map_err(|_| "the portal service stopped".into())
+    })
+}
+
 #[derive(Default)]
 struct ServiceState {
     application_policy: Option<app_policy::Policy>,
@@ -1308,6 +1351,15 @@ struct ServiceState {
     pending_audits: BTreeMap<u32, String>,
     active: BTreeMap<String, ActiveDialog>,
     connector: Arc<AtomicBool>,
+    /// Where an open-with request's worker reports, once the service runs.
+    chooser_events: Option<mpsc::SyncSender<ServiceEvent>>,
+    /// The open-with requests' own connect lane, beside the dialog's.
+    chooser_connector: Arc<AtomicBool>,
+    /// Callers whose last card closed without a pick, and when: one slot
+    /// a caller, the oldest given up for a new one.
+    chooser_unpicked: [Option<(u64, Instant)>; CHOOSER_CALLERS],
+    /// What starts an open-with request's worker; a test plays it.
+    start_chooser: ChooserStart,
     /// The outline face, read once at startup; each dialog draws with its
     /// own copy.
     typeface: Option<td_ui::typeface::Typeface>,
@@ -1393,6 +1445,11 @@ fn consume_bus_frame(
     }
     if open_uri::is_open_file(&incoming) {
         return open_uri::refuse_open_file(connection, &incoming);
+    }
+    // A handler the person picked on the open-with card may have just
+    // taken its name.
+    if name_acquired(&incoming) {
+        open_uri::look_for_picked(connection, state)?;
     }
     let departed = owner_departure(&incoming)?.map(str::to_string);
     let outbound = dispatch(
@@ -2002,6 +2059,19 @@ fn consume_owner_departure(call: &Message<'_>, handles: &mut Handles) -> io::Res
     Ok(())
 }
 
+/// Whether `call` is the broker saying a well-known name has a new owner.
+fn name_acquired(call: &Message<'_>) -> bool {
+    let from_broker = call.fields.sender == Some(BUS_NAME)
+        && call.fields.path == Some(BUS_PATH)
+        && call.fields.interface == Some(BUS_NAME)
+        && call.fields.member == Some("NameOwnerChanged");
+    from_broker
+        && matches!(
+            call.args(),
+            [Value::Str(name), Value::Str(_), Value::Str(new)]
+                if !new.is_empty() && !name.starts_with(':')
+        )
+}
 fn owner_departure<'a>(call: &'a Message<'a>) -> io::Result<Option<&'a str>> {
     if call.fields.sender != Some(BUS_NAME)
         || call.fields.path != Some(BUS_PATH)
@@ -3711,6 +3781,7 @@ mod confinement {
         ("handles.rs", include_str!("handles.rs")),
         ("main.rs", include_str!("main.rs")),
         ("dialog.rs", include_str!("dialog.rs")),
+        ("chooser.rs", include_str!("chooser.rs")),
         ("lib.rs", include_str!("lib.rs")),
         ("settings.rs", include_str!("settings.rs")),
         ("secret.rs", include_str!("secret.rs")),
@@ -3836,10 +3907,11 @@ pub fn take_received(fd: RawFd) -> Result<File, String> {
     #[test]
     fn only_the_dialog_reaches_the_toolkit_transport() {
         // td-ui/DESIGN.md requires each consumer to pin which files may name
-        // the toolkit's transport and turn loop. Only `dialog.rs` is a Wayland
-        // client; `file_chooser.rs` renders over the raster and chrome bands
-        // and never reaches the client, so the chooser cannot quietly open a
-        // second connection or drive the loop.
+        // the toolkit's transport and turn loop. Only `dialog.rs` drives the
+        // client; `chooser.rs`, the open-with request, speaks the wire alone
+        // and draws nothing; `file_chooser.rs` renders over the raster and
+        // chrome bands and never reaches the client, so the chooser cannot
+        // quietly open a second connection or drive the loop.
         // Scan production code only, so this test's own mention of the module
         // paths (and any in a doc comment) is not mistaken for a use.
         for (name, source) in SOURCES {
@@ -3859,6 +3931,15 @@ pub fn take_received(fd: RawFd) -> Result<File, String> {
         assert!(prod("dialog.rs").contains("td_ui::client"));
         assert!(prod("file_chooser.rs").contains("td_ui::raster"));
         assert!(!prod("file_chooser.rs").contains("td_ui::client"));
+        let chooser = prod("chooser.rs");
+        assert!(chooser.contains("td_ui::wire"));
+        assert!(
+            chooser
+                .match_indices("td_ui::")
+                .all(|(at, _)| chooser[at..].starts_with("td_ui::wire")),
+            "chooser.rs names a td_ui module other than the wire"
+        );
+        assert!(!prod("file_chooser.rs").contains("td_ui::wire"));
     }
 
     #[test]
