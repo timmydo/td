@@ -5,7 +5,7 @@ use crate::backup::{self, StreamError, FRAME_MAX, HEAD, LINK};
 use crate::blob::{BlobChange, Ticket};
 use crate::cache::Cache;
 use crate::checksum::sha256;
-use crate::db::{Db, DbConfig, Pins, Snapshot};
+use crate::db::{Db, DbConfig, Snapshot};
 use crate::digest;
 use crate::engine::{Engine, Outcome, Request, TxnRequest, BLOBS, DIRECTORY};
 use crate::freeset::Layout;
@@ -13,7 +13,7 @@ use crate::io::{Clock, Storage};
 use crate::layout::{read_block, Block, Header, Kind, BLOCK, BLOCK64};
 use crate::log::Op;
 use crate::sim::{SimClock, SimStorage};
-use crate::store::{Checkpoint, CreateOptions, Store};
+use crate::store::CreateOptions;
 use crate::superblock::{self, Superblock, FLAG_BARRIER};
 use crate::txn::Ops;
 use crate::verify::{self, Finding, Note, Report};
@@ -602,6 +602,30 @@ fn a_size_under_the_source_is_refused_before_anything_is_written() {
         }
     );
     assert_eq!((r.size().unwrap(), r.stats().unwrap().writes), (0, 0));
+    // Review L7: a size the growth after the restore would refuse,
+    // under the least growth past the store or off a block, is refused
+    // as early.
+    let least = crate::engine::min_grow(
+        crate::freeset::Layout::REAL,
+        (size + BLOCK64) / BLOCK64,
+        crate::db::SLICE_BLOCKS,
+    ) * BLOCK64;
+    for asked in [size + BLOCK64, size + least - BLOCK64, size + least + 1] {
+        assert!(
+            matches!(
+                backup::restore(&r, &good[..], [1; 16], Some(asked)),
+                Err(StreamError::Growth { asked: a, store, .. }) if a == asked && store == size
+            ),
+            "{asked}"
+        );
+    }
+    // Confirmation L-b: a size past the ceiling is refused as early.
+    let most = crate::store::ceiling(crate::freeset::Layout::REAL) * BLOCK64;
+    assert!(matches!(
+        backup::restore(&r, &good[..], [1; 16], Some(most + BLOCK64)),
+        Err(StreamError::Ceiling { asked, most: m }) if asked == most + BLOCK64 && m == most
+    ));
+    assert_eq!((r.size().unwrap(), r.stats().unwrap().writes), (0, 0));
     backup::restore(&r, &good[..], [1; 16], Some(size)).unwrap();
 }
 
@@ -1063,7 +1087,6 @@ fn churn_under_a_hold<'d>(e: &mut Sim<'d>, db: &'d SimDb<'d>) {
 /// one after a growth that added an index page.
 #[test]
 fn holds_read_their_own_checkpoint_over_several_index_pages() {
-    static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     let s = SimStorage::new(0, 16 << 20, 4).unwrap();
     let clock = SimClock::new(1_000);
     {
@@ -1078,13 +1101,21 @@ fn holds_read_their_own_checkpoint_over_several_index_pages() {
         churn_under_a_hold(&mut e, &db);
     }
     {
-        let (mut store, mut free, _) = Store::prepare_open(&UNLIMITED, &s, Layout::SCALED).unwrap();
-        let next = Checkpoint::of(store.superblock());
-        let before = Layout::SCALED.index_pages(store.superblock().block_count);
-        store
-            .grow(&UNLIMITED, &mut free, 10 << 20, &next, Pins::NONE)
-            .unwrap();
-        let after = Layout::SCALED.index_pages(store.superblock().block_count);
+        let config = DbConfig {
+            max_blocks: (10 << 20) / BLOCK64,
+            ..DbConfig::default()
+        };
+        let db = Db::new(Cache::small(&s, 256).unwrap(), &clock, &config)
+            .unwrap()
+            .with_layout(Layout::SCALED)
+            .with_slice(16);
+        let (mut e, _) = Engine::open(&db).unwrap();
+        let before = Layout::SCALED.index_pages(e.superblock().block_count);
+        assert_eq!(
+            e.grow_blocking((10 << 20) / BLOCK64, 0),
+            Ok(crate::engine::Grown::Published)
+        );
+        let after = Layout::SCALED.index_pages(e.superblock().block_count);
         assert_eq!((before, after), (3, 4));
     }
     let db = scaled_db(&s, &clock);

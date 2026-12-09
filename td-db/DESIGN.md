@@ -65,7 +65,7 @@ JSON, analytic scans, automatic repair of damaged data.
 
 | Concern | Decision |
 | --- | --- |
-| File | One preallocated fixed-size file: superblocks, log ring, grid |
+| File | One preallocated file: superblocks, log ring, grid; it grows only by appended, synced zeros that a checkpoint then publishes |
 | Unit | 8,192-byte blocks; 4,096-byte log sectors |
 | Integrity | SHA-256 truncated to 128 bits on every block, log entry and pointer |
 | Tables, indexes | Copy-on-write B+trees of immutable sealed pages |
@@ -77,7 +77,7 @@ JSON, analytic scans, automatic repair of damaged data.
 | Blobs | Content-addressed refcounted extents in the grid, written before commit |
 | Queries | Declared, planned at migration, statically bounded |
 | Execution | Row-at-a-time over fixed arenas |
-| Memory | Everything allocated at open; nothing grows on a request path |
+| Memory | Everything allocated at open, the free set for the largest size the store may reach; nothing grows on a request path |
 | Server | Thread per connection slot; one socket directory per role |
 | Backup | Physical checkpoint image, log archive, canonical logical export |
 
@@ -114,8 +114,9 @@ Rejected as a whole:
 ## 3. The store file
 
 A store is one regular file, exclusively locked (`File::try_lock`) by the
-process that opens it. Its size is fixed at creation and changes only by
-the operator's `grow`. Layout, in blocks of 8,192 bytes:
+process that opens it. Its size is set at creation and changes only by
+growth: zeros appended and synced, then a checkpoint that publishes the
+larger block count. Layout, in blocks of 8,192 bytes:
 
 ```text
 block 0..3            superblock copies A0, B0, A1, B1
@@ -181,15 +182,66 @@ and the admin prepares and activates a first version online (section
 without an admin step; the online path is the same `Prepare` and
 `Activate` every later version takes.
 
-The file never grows on a request path and never shrinks. `grow --to`
-appends zeros, `sync_all`s, and publishes the new block count in the next
-superblock. It runs only on a store no process serves: `td-db-server
-grow --store FILE --to N` takes the lock, recovers and checkpoints the
-store, then grows it; the admin socket's `Grow` is answered `Denied`.
-Shrinking is export and import. Sizes: 4 MiB to 128 GiB, default 8 GiB;
-log area 1 MiB to 4 GiB, an even number of blocks and at most a quarter
-of the file, default 256 MiB; the ring's capacity is half the area.
-The small minimums serve tests and tiny stores.
+The file never grows on a request path, and a store never shrinks.
+Growth has two phases, both run by the engine on the writer's thread
+between groups. The fill appends zeros toward a target in slices of
+8 MiB: each written from the storage's size on, then `sync_all`ed under
+the sync gate (section 7), and only then counted in the size. The
+publish is a checkpoint whose superblock carries the larger block count
+(section 6). Nothing writes zeros over a range the store counts, and
+nothing in the engine or the server shortens the file.
+
+Two rules make this sound. Every byte a storage holds is preallocated:
+a storage's size is the selected superblock's block count, whatever the
+file's length, and rises only by zeros written past it and synced. The
+server's file layer reads the superblock copies, selects as an open
+selects, and makes the storage at that count; a file shorter than it is
+`Corrupt` ("store truncated"), and every open of the storage states the
+count, which the engine compares with the superblock it selects before
+anything else, so that a copy read for one and not the other is
+selected and opened again, never taken for damage. What a file holds
+past that size, left by a growth that did not finish, is not the
+store's: nothing reads it, a start logs its length, and the next growth
+writes zeros over it and syncs them like any other bytes it appends. It
+is never cut, so a start that selected an older checkpoint because a
+newer pair could not be read destroys nothing. And the free set's block
+count rises only inside the checkpoint that makes it durable, so
+nothing allocates, reserves or logs a block the durable superblock does
+not count. A crash before that checkpoint's pair is durable leaves the
+old count and a longer file; after it, the new count over bytes already
+synced. Growth is not logged (section 5).
+
+An append of zeros that the filesystem refuses for space (`ENOSPC`,
+`EDQUOT`, `EFBIG`) is the one storage failure that is not fatal: it
+lies past the storage's size, and the growth ends there with the store
+live: up to three checkpoints publish what was filled when it amounts
+to the least growth, and the rest is a tail for the next growth. A
+short append is not a verdict, since a filesystem near full shortens
+one too: appending goes on while each write makes progress, and the
+error that ends it decides, so space running out part way is the soft
+refusal above; a write of nothing that reports no error is a fatal
+`Short`. A fill's failed sync is fatal like any other (section 7). A
+write past
+the process's file-size limit is a signal that kills the process,
+which handles none; the store is as after any crash.
+
+`td-db-server grow --store FILE --to N` grows a store no process
+serves: it takes the lock, recovers the store, and grows it by the two
+phases, publishing every 1 GiB filled and at the end, so that a long
+growth cut short keeps all but one step of what it filled. A step
+publishes only when what remains of the target after it is at least
+`MIN_GROW`, so no remainder is left under it; the end checkpoints up
+to three times, the first of which may only reclaim release-queue room
+(section 6). A size not past the store's, off a block, or less than
+the least growth past it (`MIN_GROW`, section 6) is refused against
+the selected superblock before the store is recovered, and `restore`
+and `recover` refuse such a `--size`, or one past the ceiling, at the
+backup's superblock frame, before anything is copied. The admin socket's `Grow` is
+answered `Denied`. Shrinking is export and import. Sizes: 4 MiB to
+128 GiB, default 8 GiB; log area 1 MiB to 4 GiB, an even number of
+blocks and at most a quarter of the file at creation, default 256 MiB;
+the ring's capacity is half the area. The small minimums serve tests
+and tiny stores.
 
 All I/O is `FileExt::read_exact_at` and one `write_at` per write on
 whole sectors or blocks, `sync_data` for durability. A write that
@@ -391,7 +443,8 @@ log area of 16 MiB + 8 KiB, takes the largest group.
 
 ### Free set
 
-One bit per block, held in memory (1 MiB per 64 GiB), allocating lowest
+One bit per block, held in memory (16 KiB a GiB for each of six
+bitmaps, section 10), allocating lowest
 address first for pages and highest first for blob extents. An upload
 takes the top of the highest free run that holds it whole, else that
 whole run and the next below, at most 64 runs, each search starting
@@ -440,9 +493,9 @@ never postpone a closed generation, which frees once every snapshot
 older than its newest drop has ended. A group's bulk additions are kept
 apart until it ends and are live again if it is discarded.
 
-Offline growth reserves the larger free-set bitmaps against the caller's
-allowance before extending the file. Refusal leaves the old block count
-and file size intact. A retry can use the capacity already reserved.
+The bitmaps, the page pointers and the dirty-page bits are reserved at
+open for the largest block count the store may reach (section 10), and
+growth sets their length within that capacity under a zero allowance.
 
 The persisted free set is the live bitmap as of the checkpoint, in
 bitmap pages of 65,152 bits. Index pages of level 0 name them, up to
@@ -470,8 +523,9 @@ it.
 A **space reserve** is withheld from ordinary transactions so that
 deletes, which also consume blocks under copy-on-write, and checkpoints
 always proceed. Every operation already requires a floor of free
-blocks: `need`, one per bitmap page and index page and the root, which
-the next checkpoint writes, fixed at open and also the room every
+blocks: `need`, one per bitmap page and index page and the root at the
+largest block count the store may reach, which no checkpoint at any
+size it reaches exceeds; it is fixed at open and is also the room every
 writer leaves in the release queue; 17 per directory update the group
 owes, this operation's included, each a root-to-leaf path rewrite; and
 the operation's own 17. For a grid of `G` blocks the reserve beyond that
@@ -481,7 +535,10 @@ floor is
 
 2% of the grid, at least 1,024 blocks, or a sixteenth in a grid too
 small for that, and never under 68 blocks unless that is over a quarter
-of the grid. The 68 is what a one-receipt maintenance step needs beyond
+of the grid. `R` is that of the published block count: the engine
+derives it, and the uploads' floor, again after a checkpoint that
+raised the count. `need` does not change. The 68 is what a one-receipt
+maintenance step needs beyond
 the floor the last insert left: its last operation owes a directory
 update for each of the two receipt trees beyond an insert's one tree,
 and before it the step has copied a path in each, 4 × 17 blocks. So
@@ -588,6 +645,27 @@ verify, which takes no hold, still runs).
 5. Blocks released at or before `C` and ring space before `log_lsn`
    become reclaimable under the rules above.
 
+**Publishing a growth.** A checkpoint's superblock carries the
+storage's size in blocks, in place of the count before, when the size
+exceeds that count by at least `MIN_GROW`, `need` rounded up to whole
+slices (8 MiB at most maxima), and the release queue has room for
+`need` runs; the store decides under the free-set mutex. Otherwise it
+carries the count before and the growth waits for a later checkpoint;
+a queue that full is past the three quarters at which holds are
+revoked, so it does not wait long. The checkpoint lengthens the
+bitmaps under the free-set mutex and the sync gate and holds both
+until the pair is durable.
+
+No checkpoint is refused for a growth. One that does not publish finds
+what every writer left, `need` blocks and `need` queue slots, as
+before. One that publishes has at least the `MIN_GROW` blocks it adds,
+and checked the queue first; `need` covers its pages at any size. An
+error of any kind after the bitmaps begin to lengthen and before the
+pair is durable fails the store, before the free-set mutex is
+released (section 7): a free set longer than its superblock never
+serves, and no upload reserves in one, since an upload judges the
+store's failure again under that mutex.
+
 A crash anywhere leaves the previous superblock pair, its pages and its
 log intact. A dirty page may also be written to its own address early,
 at any time, to make its frame evictable: nothing durable references
@@ -618,7 +696,9 @@ groups and checkpoints.
 ### Recovery
 
 1. Select the superblock (section 3), checkpoint `N`. Load the free
-   set.
+   set. The storage's size is the selected superblock's block count: a
+   longer file's excess is not read (section 3), and a shorter file is
+   `Corrupt`.
 2. Before anything else is written, rewrite each copy of `N`'s pair
    with its own bytes, one at a time, each followed by `sync_data`.
 3. Pass one: from `log_lsn`, read entries. Ring room counts from where
@@ -761,7 +841,8 @@ can so take the report for the writer's dirty pages, and the writer's
 own sync then succeeds; the other way round, a writer's failed sync
 can take an upload's. So one **sync gate**, a mutex in `Db`, is held
 across every sync of the file (the group's, the checkpoint's whole
-write, recovery's, an upload's and an open's) and the failure it
+write, recovery's, an upload's, an open's and a fill slice's) and the
+failure it
 reports: the syncer that sees an error fails the store before the gate
 opens, and every syncer checks the store under the gate before and
 after its own sync, so none publishes, acknowledges or issues a ticket
@@ -800,9 +881,13 @@ clients; both are consistent with being committed.
 
 ### I/O failure
 
-Any error from a write or sync, and any short write, is fatal: the
-engine enters `Failed`, performs no further write or sync, answers every
-caller `Fatal`, and the server exits non-zero. It never retries, never
+Any error from a write or sync, and any short write, is fatal, with
+one exception: an append of zeros past the storage's size that the
+filesystem refuses for space (section 3). And one addition: any error
+in a checkpoint between lengthening the free set and its durable pair
+(section 6). Otherwise the engine enters `Failed`, performs no further
+write or sync, answers every caller `Fatal`, and the server exits
+non-zero. It never retries, never
 calls sync again, and never acknowledges a commit whose sync did not
 return success. A read error or checksum mismatch on a page fails that
 operation with `Corrupt` and marks the store degraded in `Stats`; it is
@@ -1139,15 +1224,15 @@ plans it there again (plans are not stored). An
 exhausted arena is a typed error (`Busy`, `Budget`, `TooLarge`), never
 growth. Steady-state tests share one finite setup allowance between the
 cache and execution machinery. They exhaust its remaining attempts before
-running the workload. Simulated storage has seven setup attempts for the
-two images, write order and four bitmaps.
+running the workload. Simulated storage has eight setup attempts for the
+two images, write order and five bitmaps.
 
 | Region | Size |
 | --- | --- |
 | Page frames | `cache_frames` × 8,280 B |
 | Connection slot | 768 KiB: request, response and execution arenas of 256 KiB |
 | Thread stacks | 1 MiB per connection thread |
-| Free set | 6 bitmaps of `block_count` / 8 B, 40 B a bitmap or index page of it, 512 KiB group log, 512 KiB of release births |
+| Free set | 6 bitmaps of `max_blocks` / 8 B, 40 B a bitmap or index page of it, 512 KiB group log, 512 KiB of release births |
 | Reader slots | 24 B each |
 | Writer overlay and group buffer | 16 MiB + 8 MiB |
 | Recovery's entry checksums | 16 B per log sector while recovery runs: 512 KiB for the default ring, 8 MiB at most |
@@ -1157,6 +1242,13 @@ two images, write order and four bitmaps.
 | Release queue, blob reservations | 2 MiB |
 | Upload trigram sets | 352 KiB per upload or ticket the roles may hold |
 | Answered results, maintenance | 1 MiB + 32 KiB |
+
+`max_blocks` is the larger of the engine's maximum
+(`DbConfig::max_blocks`) and the store's size, in blocks: the server
+opens a store for its own size, an offline growth for its target. The
+six bitmaps come to 96 KiB a GiB of it: 768 KiB for an 8 GiB store.
+Capacity past the store's size is reserved at open and untouched until
+growth uses it. Tests state a small maximum.
 
 With defaults (8,192 frames, 128 slots) that is about 280 MiB. The
 execution arena holds a statement's working memory, which planning
@@ -1206,7 +1298,8 @@ recovery needs a larger cache. The simulator uses its run allowance.
 The same allowance admits free-set bitmaps, group and transaction tables,
 maintenance scratch, the recovery log buffer and recovery's entry
 checksums. Creating a store admits
-these structures before extending empty storage. Reopening admits them
+these structures, the free set at its largest, before extending empty
+storage, and growth admits nothing. Reopening admits them
 before repairing a superblock twin or installing the free set. Group processing only
 writes within the capacities reserved at startup.
 An upload's copy into the archive takes no
@@ -3503,10 +3596,12 @@ and checked, then synced; only a whole stream gets `C`'s superblock,
 under a new random store epoch with the barrier bit set, written to
 both copies of its pair and synced with the directory. A refused stream
 leaves no superblock, and the file is removed. A `--size` under the
-source's is refused at the superblock frame, before any block is
-written. The store is then opened (recovery finds an empty ring and
-checkpoints; the file is the restore's own), grown to `--size` when
-larger, and verified; any finding removes it too.
+source's, or past it by less than `MIN_GROW` or not in whole blocks,
+which the growth after would refuse (section 3), is refused at the
+superblock frame, before any block is written. The store is then
+opened (recovery finds an empty ring and checkpoints; the file is the
+restore's own), grown to `--size` when larger, and verified; any
+finding removes it too.
 
 **Log archive**: each durable log entry of one store epoch byte for
 byte, in segments written once, with the blobs those entries link,
@@ -4368,7 +4463,7 @@ real threads.
 A simulated disk owns its reservation allowance. `SimStorage::new`
 allows unlimited attempts, and `with_admission` accepts the caller's
 allowance for construction and all later extensions. Both byte images,
-the write order and the four bitmaps reserve before the disk changes
+the write order and the five bitmaps reserve before the disk changes
 size or spends a scheduled operation. Refusal reports `NoSpace`.
 
 `SimStorage` keeps, per 512-byte unit, the durable bytes and the latest
@@ -4380,13 +4475,26 @@ unsynced writes read back as written, are not persisted by a later
 successful sync, and are decided at the crash like any other (the
 fsyncgate model), until rewritten; a write may fail, be short, be lost
 or land at another address; a durable unit may rot or return a read
-error, and a scheduled read fail once; an extension's size is durable
-only once its sync succeeds. Only a unit's latest unsynced bytes can
-survive, which matches the engine: it never rewrites a unit between
-syncs, and the simulation counts any rewrite so the oracles hold it to
-that, but a new process's first write of a unit the last one left
-unsynced (`reopen`, a restart without a crash), which that process
-cannot know was written. It counts every read, write and sync a
+error, and a scheduled read fail once; an extension's write past the
+capacity, or a scheduled one part way, is refused for space, its units
+unsynced, and reported apart from a failure of its sync; a scheduled
+one's writes are short several times and go on, or one makes no
+progress and is `Short`; the size is durable only once the
+extension's sync succeeds; at a restart a harness gives the disk the
+size the selected superblock counts, as the server's open does, and
+what lies past it stays as the crash left it; each unit carries whether
+it is preallocated, below the size the disk was made at or written as
+zeros past the size and synced by the extension that wrote them, a mark
+the disk keeps across restarts and never sets otherwise, and the disk
+counts any write to a unit that is not. So a restart sized past what
+synced extensions wrote, and any write the engine then makes there,
+are caught by the oracles rather than marked preallocated. Only a unit's latest
+unsynced bytes can survive, which matches the engine: it never
+rewrites a unit between syncs, and the simulation counts any rewrite so
+the oracles hold it to that, but a new process's first write of a unit
+the last one left unsynced (`reopen`, a restart without a crash), which
+that process cannot know was written, nor an appended unit past the
+storage's size. It counts every read, write and sync a
 transient injected fault (a drawn or scheduled one, or the power off)
 failed, and apart from them each read of a unit damaged for good, so a
 harness can tell an error it caused from any other. Faults that exceed
@@ -4423,6 +4531,42 @@ answer.
   as a root among them, is `Corrupt`; the bitmap marks the root and
   every index page; and no source but the free set's decodes an index
   page.
+- **Growth**: the soak grows stores offline between groups, to targets
+  drawn up to a maximum, under a filesystem whose room sometimes stops
+  a fill part way and later rises, with power cuts, failed syncs and
+  short and refused appends armed. After every growth the content is
+  the model's. After every recovery the superblock's count is at least
+  the last a returned checkpoint or growth published, and the storage's
+  size is exactly that count.
+- **Preallocation**: no write but an extension's zeros lands on a unit
+  that is not preallocated, and no superblock counts blocks past the
+  preallocated prefix, checked after every checkpoint, growth and
+  recovery; a tail of garbage reads zero once a growth counts it, and
+  is never read before (G1 and G2 as the disk sees them).
+- **Liveness**: a checkpoint between groups returns or fails the
+  engine, never `Space`, `Busy`, `Invalid` or an allocation refusal,
+  a growth filled or not. Directed: with the release queue driven to
+  its floor by churn under a pin and a growth filled and unpublished,
+  the checkpoint succeeds, at the old count when the queue is short of
+  `need`, and publishes within two checkpoints of the pin's end; the
+  same with the free blocks at their floor. An error after the length
+  change fails the store before the free set's mutex is released: an
+  upload waiting on it is refused `Failed`, and the next open is at the
+  old count. For every block count up to a maximum, in the real and the
+  scaled layout, the free-set pages a checkpoint writes are at most the
+  maximum's `need`. In the soak: with at least `MIN_GROW` filled past
+  the published count and no snapshot or hold pinning releases, the
+  second checkpoint has published it (the engine counts checkpoints
+  that withheld a growth for queue room); an offline growth reports
+  `Unpublished` only when one pinned them and its checkpoints withheld
+  it. A stepped growth whose last step would leave a remainder under
+  `MIN_GROW` publishes the target whole.
+- **Fallback**: a growth, a blob linked into the new blocks and
+  acknowledged, then both copies of the newest pair unreadable: the
+  start selects the older checkpoint and refuses `Corrupt`, the log
+  linking an extent past its count, and no byte of the file past the
+  old count changes; readable again, the next start finds the newer
+  checkpoint and the blob whole.
 - **Holds**: a backup and verify held across many checkpoints that
   rewrite much of the free set, on stores of several index pages,
   equal the hold's checkpoint, and the release queue never holds more

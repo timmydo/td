@@ -2541,7 +2541,9 @@ fn root_of_rows(store: &Path, rows: u64) -> u64 {
     use td_db::cache::{Cache, DEFAULT_FRAMES};
     use td_db::db::{Db, DbConfig};
     use td_db::io::{FileStorage, SystemClock};
-    let storage = FileStorage::new(std::fs::File::open(store).unwrap()).unwrap();
+    let file = std::fs::File::open(store).unwrap();
+    let len = file.metadata().unwrap().len();
+    let storage = FileStorage::with_size(file, len).unwrap();
     let sb = td_db::superblock::select_read_only(&storage)
         .unwrap()
         .superblock;
@@ -2604,7 +2606,9 @@ fn an_offline_verify_writes_nothing() {
     // physical pass runs first and finds it, and the schema's does not
     // run.
     let sb = {
-        let storage = td_db::io::FileStorage::new(std::fs::File::open(&f.store).unwrap()).unwrap();
+        let file = std::fs::File::open(&f.store).unwrap();
+        let len = file.metadata().unwrap().len();
+        let storage = td_db::io::FileStorage::with_size(file, len).unwrap();
         td_db::superblock::select_read_only(&storage)
             .unwrap()
             .superblock

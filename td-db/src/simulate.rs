@@ -33,9 +33,9 @@ use crate::blob::{self, BlobChange, BLOBS, MAX_FRAME, MAX_READ};
 use crate::btree::{Budget as Pace, Direction, Start, Step};
 use crate::cache::Cache;
 use crate::checksum::sha256_parts;
-use crate::db::{Db, DbConfig, Snapshot, SnapshotCursor, DEFAULT_SNAPSHOT_MAX_MS};
+use crate::db::{Db, DbConfig, Pins, Snapshot, SnapshotCursor, DEFAULT_SNAPSHOT_MAX_MS};
 use crate::engine::{
-    Abort, Engine, Outcome, Request, TreeInfo, TxnRequest, DIRECTORY, MIN_ENGINE_FRAMES,
+    Abort, Engine, Grown, Outcome, Request, TreeInfo, TxnRequest, DIRECTORY, MIN_ENGINE_FRAMES,
 };
 use crate::error::{Error, BUSY_LOG_FULL};
 use crate::freeset::Layout;
@@ -45,7 +45,7 @@ use crate::layout::{BLOCK64, LOG_FIRST, SECTOR};
 use crate::log::Op;
 use crate::page::INLINE_MAX;
 use crate::receipt::{self, Status, RECEIPTS, RECEIPT_EXPIRY};
-use crate::sim::{Fate, Faults, Rng, SimClock, SimStats, SimStorage};
+use crate::sim::{ExtendFault, Fate, Faults, Rng, SimClock, SimStats, SimStorage};
 use crate::store::CreateOptions;
 use crate::superblock::{self, pair_slots};
 use crate::txn::Ops;
@@ -82,6 +82,9 @@ const RECOVERY_CUTS: u32 = 3;
 const FLAKY_OPENS: u32 = 3;
 /// The largest blob a run's store takes (`DbConfig::blob_max`).
 const BLOB_MAX: u64 = 1 << 20;
+/// A growth's slice in the simulator: 128 KiB, so a few MiB of growth
+/// is many slices.
+const SLICE: u64 = 16;
 
 fn no_memory<T>(_: T) -> Error {
     Error::Alloc
@@ -1245,8 +1248,10 @@ pub struct Summary {
     /// full) or that followed one in their group.
     pub refused_txns: u64,
     pub checkpoints: u64,
-    /// Checkpoints the engine refused with `Space` or `Busy`.
-    pub checkpoint_refusals: u64,
+    /// Offline growths run, and those the simulated filesystem refused
+    /// for space part way.
+    pub growths: u64,
+    pub growth_refusals: u64,
     pub restarts: u64,
     pub crashes: u64,
     /// Opens cut by the power going off part way.
@@ -1281,8 +1286,8 @@ impl fmt::Display for Summary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "seed {} steps {}: {} groups, {} commits, {} refused, {} checkpoints \
-             ({} refused), {} restarts ({} crashes, {} recovery cuts), faults: {} power, {} sync, \
+            "seed {} steps {}: {} groups, {} commits, {} refused, {} checkpoints, \
+             {} growths ({} refused), {} restarts ({} crashes, {} recovery cuts), faults: {} power, {} sync, \
              {} write, {} tolerated damage; {} queries, {} blobs, {} splits, {} merges{}",
             self.seed,
             self.steps,
@@ -1290,7 +1295,8 @@ impl fmt::Display for Summary {
             self.commits,
             self.refused_txns,
             self.checkpoints,
-            self.checkpoint_refusals,
+            self.growths,
+            self.growth_refusals,
             self.restarts,
             self.crashes,
             self.recovery_cuts,
@@ -1358,6 +1364,10 @@ enum Damage {
 #[derive(Clone, Copy, Debug)]
 struct Plan {
     store: u64,
+    /// The largest block count the store may grow to, and the bytes the
+    /// simulated filesystem lets it reach, at first.
+    max: u64,
+    capacity: u64,
     log: u64,
     frames: usize,
     shape: Shape,
@@ -1388,6 +1398,10 @@ impl Plan {
         };
         let frames = MIN_ENGINE_FRAMES + rng.below(256) as usize;
         let shape = Shape::draw(rng, store - log);
+        let blocks = store / BLOCK64;
+        let top = crate::store::ceiling(LAYOUT);
+        let max = blocks + rng.below(top.saturating_sub(blocks) + 1);
+        let capacity = (blocks + rng.below(max - blocks + 1)) * BLOCK64;
         let damage = match rng.below(8) {
             0 => Some(Damage::GridRot),
             1 => Some(Damage::GridReads),
@@ -1398,6 +1412,8 @@ impl Plan {
         let flaky_open = if rng.below(2) == 0 { 0 } else { rng.below(300) };
         Plan {
             store,
+            max,
+            capacity,
             log,
             frames,
             shape,
@@ -1428,12 +1444,19 @@ enum Next {
     Done,
 }
 
+/// The engine before one or more checkpoints, for the publish's
+/// liveness.
+#[derive(Clone, Copy)]
+struct Before {
+    count: u64,
+    pinned: bool,
+    withheld: u64,
+}
+
 /// How a checkpoint went.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Checkpointed {
     Done,
-    /// `Space` or `Busy`: the engine lives and did not checkpoint.
-    Refused,
     /// A fault fired and failed the engine.
     Failed,
 }
@@ -1471,6 +1494,13 @@ struct Sim<'b> {
     txn: u64,
     /// The last checkpoint answered `Busy("log full")` or `Space`.
     needs_checkpoint: bool,
+    /// The largest block count a returned checkpoint published: no
+    /// recovery finds less (DESIGN.md §3).
+    published: u64,
+    /// Checkpoints in a row, with no snapshot or hold pinning releases,
+    /// that withheld a growth of at least the least growth: the second
+    /// such fails liveness (DESIGN.md §6).
+    withheld_streak: u64,
     /// Pages of each user tree at the last look.
     pages: [u64; VIEW_TREES],
     /// The run's steps are spent: recover once more, then the
@@ -1544,6 +1574,8 @@ impl<'b> Sim<'b> {
             seq: 0,
             txn: 0,
             needs_checkpoint: false,
+            published: 0,
+            withheld_streak: 0,
             pages: [0; VIEW_TREES],
             finishing: false,
             damaged: false,
@@ -1652,8 +1684,8 @@ impl<'b> Sim<'b> {
         Ok(match err {
             Error::Io(io) => match io.op {
                 IoOp::Read => reads && reported(io),
-                IoOp::Write => writes && (reported(io) || io.kind == IoKind::Short),
-                IoOp::Sync | IoOp::Extend => syncs && reported(io),
+                IoOp::Write | IoOp::Extend => writes && (reported(io) || io.kind == IoKind::Short),
+                IoOp::Sync => syncs && reported(io),
                 _ => off && io.kind == IoKind::Injected,
             },
             Error::Failed => writes || syncs || off,
@@ -1681,21 +1713,34 @@ impl<'b> Sim<'b> {
 
     fn go(&mut self) -> Result<(), End> {
         let storage =
-            SimStorage::new(0, self.plan.store, self.rng.next_u64()).map_err(|e| self.io(e))?;
+            SimStorage::new(0, self.plan.capacity, self.rng.next_u64()).map_err(|e| self.io(e))?;
         let clock = SimClock::new(START_MS);
         let mut first = true;
         let mut cuts = 0;
         let mut flakes = 0;
         loop {
+            // A new process makes its storage at the count of the
+            // superblock it selects, as the server's open does; one that
+            // selects none opens over the storage as it is, and refuses.
+            let expect = if first {
+                None
+            } else {
+                self.restart_at(&storage)?
+            };
+            // A new engine, with nothing filled past its count.
+            self.withheld_streak = 0;
             let cache = Cache::with_frames(self.budget, &storage, self.plan.frames)
                 .map_err(|e| self.harness(e))?;
             let config = DbConfig {
                 blob_max: BLOB_MAX,
+                max_blocks: self.plan.max,
+                expect_blocks: expect,
                 ..DbConfig::default()
             };
             let db = Db::new(cache, &clock, &config)
                 .map_err(|e| self.harness(e))?
-                .with_layout(LAYOUT);
+                .with_layout(LAYOUT)
+                .with_slice(SLICE);
             let mut e = if first {
                 let opts = CreateOptions {
                     size: self.plan.store,
@@ -1785,6 +1830,163 @@ impl<'b> Sim<'b> {
                 Next::Restart { crash } => self.restart(&storage, crash)?,
                 Next::Done => return Ok(()),
             }
+        }
+    }
+
+    /// Make the storage at the count of the superblock a new process
+    /// selects, the tail past it unread (DESIGN.md §3): the count, or
+    /// none when no superblock selects.
+    fn restart_at(&self, storage: &SimStorage) -> Result<Option<u64>, End> {
+        let Ok(sel) = superblock::select_read_only(&storage) else {
+            return Ok(None);
+        };
+        let count = sel.superblock.block_count;
+        match storage.restart_at(count.saturating_mul(BLOCK64)) {
+            Ok(()) => Ok(Some(count)),
+            // A count past the file: the open refuses it truncated.
+            Err(e) if e.kind == IoKind::OutOfRange => Ok(None),
+            Err(e) => Err(self.io(e)),
+        }
+    }
+
+    /// The preallocation oracle (DESIGN.md §3): no write but an
+    /// extension's zeros touched a unit not preallocated, and the
+    /// durable count lies within the preallocated prefix.
+    fn preallocated(&self, storage: &SimStorage, e: &SimEngine<'_>) -> Result<(), End> {
+        let stats = storage.stats().map_err(|err| self.io(err))?;
+        if stats.unpreallocated_writes != 0 {
+            return Err(self.fail_numbers(
+                Oracle::Structure,
+                "a write landed on a unit not preallocated",
+                stats.unpreallocated_writes,
+                0,
+            ));
+        }
+        let prefix = storage.preallocated().map_err(|err| self.io(err))?;
+        let counted = e.superblock().block_count.saturating_mul(BLOCK64);
+        if counted > prefix {
+            return Err(self.fail_numbers(
+                Oracle::Structure,
+                "a superblock counts blocks past the preallocated prefix",
+                counted,
+                prefix,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Grow the store offline by a target drawn up to its maximum, a
+    /// fault armed or not, the filesystem's room sometimes raised to
+    /// the maximum. Returns whether the engine lives.
+    /// What [`publish_liveness`](Self::publish_liveness) compares after
+    /// one or more checkpoints: the count, whether a snapshot or hold
+    /// pinned releases, and the engine's withheld checkpoints.
+    fn before_publish(&self, e: &SimEngine<'_>) -> Result<Before, End> {
+        let pins = e.db().pins_now().map_err(|err| self.harness(err))?;
+        Ok(Before {
+            count: e.superblock().block_count,
+            pinned: pins != Pins::NONE,
+            withheld: e.withheld(),
+        })
+    }
+
+    /// Liveness of a growth's publish (DESIGN.md §6): with nothing
+    /// pinning releases, a growth of at least the least growth filled
+    /// is published by the second checkpoint; the first may only
+    /// reclaim. A checkpoint that published, or ran pinned, ends the
+    /// streak.
+    fn publish_liveness(&mut self, e: &SimEngine<'_>, before: Before) -> Result<(), End> {
+        if before.pinned || e.superblock().block_count > before.count {
+            self.withheld_streak = 0;
+            return Ok(());
+        }
+        self.withheld_streak += e.withheld().saturating_sub(before.withheld);
+        if self.withheld_streak >= 2 {
+            let unpublished = e.unpublished().map_err(|err| self.harness(err))?;
+            return Err(self.fail_numbers(
+                Oracle::Engine,
+                "a growth stayed unpublished over two checkpoints that nothing pinned",
+                unpublished,
+                e.least_growth(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn grow(&mut self, storage: &SimStorage, e: &mut SimEngine<'_>) -> Result<bool, End> {
+        let before = self.before_publish(e)?;
+        let published = e.superblock().block_count;
+        let least = e.least_growth();
+        let max = e.max_blocks();
+        if published.saturating_add(least) > max {
+            return Ok(true);
+        }
+        if self.chance(300) {
+            storage
+                .set_capacity(max.saturating_mul(BLOCK64))
+                .map_err(|err| self.io(err))?;
+        }
+        let target = published + least + self.rng.below(max - published - least + 1);
+        let step = match self.rng.below(3) {
+            0 => 0,
+            n => least
+                .saturating_mul(n)
+                .saturating_mul(1 + self.rng.below(8)),
+        };
+        let armed = self.chance(self.plan.fault);
+        self.arm(storage, armed, 60)?;
+        if self.chance(100) {
+            let fault = match self.rng.below(3) {
+                0 => ExtendFault::Short(1 + self.rng.below(4) as u32),
+                1 => ExtendFault::Stuck,
+                _ => ExtendFault::NoSpaceAfter(self.rng.below(SLICE * BLOCK64)),
+            };
+            storage
+                .fail_next_extend(fault)
+                .map_err(|err| self.io(err))?;
+        }
+        // A target at or under what an earlier growth left filled only
+        // publishes that: the growth ends at the larger.
+        let start = storage.size().map_err(|err| self.io(err))? / BLOCK64;
+        let end = target.max(start);
+        let r = e.grow_blocking(target, step);
+        self.disarm(storage)?;
+        match r {
+            Ok(grown) => {
+                self.unscathed(storage, "a growth succeeded over a failed write or sync")?;
+                self.summary.growths += 1;
+                let count = e.superblock().block_count;
+                let filled = storage.size().map_err(|err| self.io(err))? / BLOCK64;
+                self.publish_liveness(e, before)?;
+                let withheld = e.withheld() > before.withheld;
+                let ok = match grown {
+                    Grown::Published => count == end,
+                    // What was filled is published unless it is under
+                    // the least growth or the queue was short.
+                    Grown::NoSpace => {
+                        self.summary.growth_refusals += 1;
+                        count == filled || filled.saturating_sub(count) < least || withheld
+                    }
+                    // Only a queue that snapshots or holds kept short.
+                    Grown::Unpublished => {
+                        filled == end && count < filled && before.pinned && withheld
+                    }
+                };
+                if !ok {
+                    return Err(self.fail_numbers(
+                        Oracle::Engine,
+                        "a growth published other than it reported",
+                        count,
+                        end,
+                    ));
+                }
+                self.published = self.published.max(count);
+                self.preallocated(storage, e)?;
+                self.check_content(e)?;
+                Ok(true)
+            }
+            Err(err) if e.failed() && self.excused(storage, &err)? => Ok(false),
+            Err(err) => Err(self.engine(Oracle::Engine, "a growth failed", err)),
         }
     }
 
@@ -1884,13 +2086,6 @@ impl<'b> Sim<'b> {
                         self.release_all(&mut pins, e, storage)?;
                         return Ok(Next::Restart { crash: true });
                     }
-                    // Held snapshots may keep what it would free: let
-                    // them go and take an ordinary step; the next asks
-                    // again only if the engine still needs one.
-                    Checkpointed::Refused => {
-                        self.needs_checkpoint = false;
-                        self.release_all(&mut pins, e, storage)?;
-                    }
                 }
             }
             let roll = self.rng.below(1000);
@@ -1927,6 +2122,7 @@ impl<'b> Sim<'b> {
                     self.tolerated_damage(storage, e)?;
                     true
                 }
+                940..=959 => self.grow(storage, e)?,
                 _ => self.group(storage, db, e)?,
             };
             if !alive {
@@ -1987,6 +2183,7 @@ impl<'b> Sim<'b> {
         e: &mut SimEngine<'_>,
         armed: bool,
     ) -> Result<Checkpointed, End> {
+        let before = self.before_publish(e)?;
         self.arm(storage, armed, 60)?;
         let r = e.checkpoint();
         self.disarm(storage)?;
@@ -1996,17 +2193,17 @@ impl<'b> Sim<'b> {
                     storage,
                     "a checkpoint succeeded over a failed write or sync",
                 )?;
+                self.publish_liveness(e, before)?;
                 self.summary.checkpoints += 1;
                 self.needs_checkpoint = false;
+                self.published = self.published.max(e.superblock().block_count);
+                self.preallocated(storage, e)?;
                 Ok(Checkpointed::Done)
             }
             Err(err) if e.failed() && self.excused(storage, &err)? => Ok(Checkpointed::Failed),
-            Err(Error::Space | Error::Busy(_)) if !e.failed() => {
-                self.unscathed(storage, "a checkpoint refused over a failed write or sync")?;
-                self.summary.checkpoint_refusals += 1;
-                Ok(Checkpointed::Refused)
-            }
-            Err(err) => Err(self.engine(Oracle::Engine, "a checkpoint failed", err)),
+            // Liveness (DESIGN.md §6): a checkpoint between groups is
+            // never refused, a growth filled or not.
+            Err(err) => Err(self.engine(Oracle::Engine, "a checkpoint was refused", err)),
         }
     }
 
@@ -2391,6 +2588,29 @@ impl<'b> Sim<'b> {
         self.check_content(e)?;
         self.check_receipts(e)?;
         self.verify(storage, e)?;
+        if !self.damaged {
+            // The count is one a checkpoint published, at least the last
+            // a returned one did, and the storage was made at it.
+            let count = e.superblock().block_count;
+            if count < self.published {
+                return Err(self.fail_numbers(
+                    Oracle::Durability,
+                    "recovery found a block count under one published",
+                    count,
+                    self.published,
+                ));
+            }
+            let size = storage.size().map_err(|err| self.io(err))?;
+            if size != count.saturating_mul(BLOCK64) {
+                return Err(self.fail_numbers(
+                    Oracle::Structure,
+                    "the storage's size is not the superblock's count",
+                    size,
+                    count.saturating_mul(BLOCK64),
+                ));
+            }
+            self.preallocated(storage, e)?;
+        }
         let reserved = db.free_set().map_err(|err| self.harness(err))?.reserved();
         if reserved != 0 {
             return Err(self.fail_numbers(

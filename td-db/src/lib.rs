@@ -31,6 +31,10 @@ pub mod export;
 #[path = "tests/export.rs"]
 mod export_tests;
 pub mod freeset;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[path = "tests/growth.rs"]
+mod growth_tests;
 pub mod io;
 pub mod key;
 pub mod layout;

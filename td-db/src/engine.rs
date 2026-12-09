@@ -22,7 +22,7 @@ use crate::error::{
     Error, BUSY_CACHE, BUSY_CACHE_TABLE, BUSY_GROUP_ALLOCS, BUSY_GROUP_RETRY, BUSY_LOG_FULL,
     BUSY_RELEASES, BUSY_SPACE_WAIT, BUSY_TXN_CACHE, LOG_TOO_LARGE,
 };
-use crate::freeset::{FreeSet, GROUP_ALLOCS, RELEASE_RUNS};
+use crate::freeset::{FreeSet, Layout, GROUP_ALLOCS, RELEASE_RUNS};
 use crate::io::{Clock, IoOp, Storage};
 use crate::key::KEY_MAX;
 use crate::layout::{verify, Block, Header, Kind, Pointer, BLOCK, BLOCK64};
@@ -36,7 +36,7 @@ use crate::receipt::{
     self, Head, Status, DAY_MS, GRACE_MS, MAINTENANCE_RECEIPTS, MAX_STATEMENTS, NO_OP_ID,
 };
 pub use crate::receipt::{RECEIPTS, RECEIPT_EXPIRY};
-use crate::store::{Checkpoint, CreateOptions, Store};
+use crate::store::{Checkpoint, CreateOptions, Publish, Store};
 use crate::superblock::{self, LogPos, Superblock, FLAG_ARCHIVE};
 use crate::txn::{
     Access, Program, Slot, Stop, Tx, TxCursor, Write, MAX_CURSORS, MAX_READS, MAX_ROW_WRITES,
@@ -567,6 +567,41 @@ fn reserve_left(reserve: u64, reclaiming: bool, receipt: bool) -> u64 {
     }
 }
 
+/// Blocks filled and unpublished at which an offline growth publishes,
+/// by default: 1 GiB, so that a long growth cut short keeps all but
+/// one step of what it filled (DESIGN.md §3).
+pub const PUBLISH_STEP: u64 = 131_072;
+
+/// The least growth a checkpoint publishes, `MIN_GROW`, for a store
+/// whose maximum is `capacity` blocks: the checkpoint's floor at that
+/// maximum, `need`, in whole slices of `slice` blocks (DESIGN.md §6).
+pub const fn min_grow(layout: Layout, capacity: u64, slice: u64) -> u64 {
+    layout.need(capacity).div_ceil(slice).saturating_mul(slice)
+}
+
+/// How many checkpoints at the end of [`Engine::grow_blocking`] try to
+/// publish a filled target: the first may find the release queue short
+/// of the floor and reclaim, the next publishes (DESIGN.md §6), and one
+/// more stands for a reclaim that a hold delayed.
+const FINAL_CHECKPOINTS: u32 = 3;
+
+/// How [`Engine::grow_blocking`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grown {
+    /// The target is filled and published.
+    Published,
+    /// The target is filled and not published: what is filled past the
+    /// published count was under the least growth (a target at or
+    /// under what an earlier call filled), or each of the last
+    /// checkpoints found the release queue without room for the floor,
+    /// which holds and snapshots that pin releases cause. A checkpoint
+    /// after they end publishes it; a restart first leaves it a tail.
+    Unpublished,
+    /// The filesystem refused a slice for space: the store serves at
+    /// what is published, the rest of the slice past its size.
+    NoSpace,
+}
+
 /// The single writer of one store.
 pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     store: Store<S>,
@@ -615,8 +650,8 @@ pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     /// horizon it records if it moves.
     victims: Vec<Victim>,
     new_horizon: Option<u64>,
-    /// Blocks withheld from ordinary transactions. Derived from the
-    /// grid at open: growing the store must recompute it.
+    /// Blocks withheld from ordinary transactions: the published
+    /// grid's, derived again after a checkpoint that grew it.
     reserve: u64,
     /// A ticket's chunk hashes, copied for its link: `blob_max`'s worth.
     link_hashes: Vec<u8>,
@@ -647,10 +682,19 @@ pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     /// written out as evictions would.
     #[cfg(test)]
     seal_fault: bool,
-    /// Blocks a checkpoint needs: every bitmap page, every index page
-    /// and the root. Derived from the block count at open: growing the
-    /// store must recompute it.
+    /// Blocks a checkpoint needs, and the release-queue room every
+    /// writer leaves: every bitmap page, every index page and the root
+    /// at `capacity`, which no checkpoint at a size it reaches exceeds.
+    /// Fixed at open (DESIGN.md §6).
     checkpoint_need: u64,
+    /// The least growth a checkpoint publishes: `checkpoint_need` in
+    /// whole slices, so that the growth pays for its own pages.
+    least_growth: u64,
+    /// Checkpoints that found a growth of at least the least growth
+    /// filled and did not publish it for want of release-queue room.
+    withheld: u64,
+    /// The largest block count the free set has room for.
+    capacity: u64,
     scratch: Vec<Block>,
     failed: bool,
     last_checkpoint_ns: u64,
@@ -665,9 +709,14 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         failing(db, || {
             let attached = Self::attach(db)?;
             let cache = db.cache();
-            let (store, mut free) =
-                Store::prepare_creation(cache.admission(), *cache.storage(), opts, db.layout())?;
-            let mut engine = Self::assemble(db, attached, store)?;
+            let (store, mut free) = Store::prepare_creation(
+                cache.admission(),
+                *cache.storage(),
+                opts,
+                db.layout(),
+                db.max_blocks(),
+            )?;
+            let mut engine = Self::assemble(db, attached, store, free.capacity())?;
             db.synced(|| engine.store.publish_creation(&mut free))?;
             db.install_free(free)?;
             engine.publish_log_start()?;
@@ -689,9 +738,16 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         failing(db, || {
             let attached = Self::attach(db)?;
             let cache = db.cache();
-            let (store, free, slot) = db
-                .synced(|| Store::prepare_open(cache.admission(), *cache.storage(), db.layout()))?;
-            let mut engine = Self::assemble(db, attached, store)?;
+            let (store, free, slot) = db.synced(|| {
+                Store::prepare_open(
+                    cache.admission(),
+                    *cache.storage(),
+                    db.layout(),
+                    db.max_blocks(),
+                    db.expect_blocks(),
+                )
+            })?;
+            let mut engine = Self::assemble(db, attached, store, free.capacity())?;
             let mut sums = engine.log_sums()?;
             let repaired = db.synced(|| engine.store.repair(slot))?;
             db.install_free(free)?;
@@ -721,11 +777,14 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         db.attach()
     }
 
-    /// Everything allocated at open.
+    /// Everything allocated at open, for a store that may reach
+    /// `capacity` blocks: the checkpoint's floor is that size's
+    /// (DESIGN.md §6).
     fn assemble(
         db: &'d Db<S, C>,
         attached: Attached<'d, S, C>,
         store: Store<S>,
+        capacity: u64,
     ) -> Result<Self, Error> {
         let cache = db.cache();
         let sb = *store.superblock();
@@ -792,7 +851,10 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             guards: 0,
             #[cfg(test)]
             seal_fault: false,
-            checkpoint_need: db.layout().need(sb.block_count),
+            checkpoint_need: db.layout().need(capacity),
+            least_growth: min_grow(db.layout(), capacity, db.slice()),
+            withheld: 0,
+            capacity,
             scratch: td_alloc::filled_vec(admission, 1, [0; BLOCK])?,
             failed: false,
             last_checkpoint_ns: now,
@@ -867,15 +929,18 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         self.guards = 0;
     }
 
-    /// Let snapshots and uploads begin. An upload must leave what a
-    /// checkpoint, the space reserve and one insert need.
+    /// Let snapshots and uploads begin.
     fn serve(&self) -> Result<(), Error> {
-        let floor = self
-            .checkpoint_need
-            .saturating_add(self.reserve)
-            .saturating_add(2 * OP_BLOCKS);
-        self.db.uploads_open(floor)?;
+        self.db.uploads_open(self.uploads_floor())?;
         self.db.serve()
+    }
+
+    /// What an upload must leave: what a checkpoint, the space reserve
+    /// and one insert need.
+    fn uploads_floor(&self) -> u64 {
+        self.checkpoint_need
+            .saturating_add(self.reserve)
+            .saturating_add(2 * OP_BLOCKS)
     }
 
     pub fn published(&self) -> Published {
@@ -3030,9 +3095,37 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         // checkpoint's, and every release it reclaims came at or before
         // it, so nothing such a snapshot reaches is reclaimed.
         let pins = self.db.oldest_pin()?;
+        let publish = Publish {
+            filled: self.filled()?,
+            least: self.least_growth,
+            room: self.checkpoint_need,
+        };
+        let before = self.store.superblock().block_count;
+        let ripe = publish.filled >= before.saturating_add(publish.least);
         let db = self.db;
         let store = &mut self.store;
-        self.reclaimed = db.synced(|| store.checkpoint(&mut *db.free_set()?, &next, pins))?;
+        // The free set is held, under the gate, until the store has
+        // failed on an error after a growth's length change (DESIGN.md
+        // §6): no upload reserves in a free set its superblock does not
+        // count.
+        self.reclaimed = db.synced_free(|free| {
+            let r = store.checkpoint_publishing(free, &next, pins, publish);
+            (r, store.failed())
+        })?;
+        if ripe && self.store.superblock().block_count == before {
+            self.withheld = self.withheld.saturating_add(1);
+        }
+        if self.store.superblock().block_count != before {
+            // The reserve and the uploads' floor are the published
+            // grid's; the checkpoint's floor is fixed.
+            let grid = self
+                .store
+                .superblock()
+                .block_count
+                .saturating_sub(self.store.grid_first());
+            self.reserve = space_reserve(grid);
+            self.db.set_uploads_floor(self.uploads_floor())?;
+        }
         // A refused write waits for a checkpoint that frees ring: one
         // that frees none leaves it waiting (DESIGN.md §6).
         if self.log_kept_from() > kept_from {
@@ -3041,6 +3134,124 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         self.last_checkpoint_ns = self.db.clock().monotonic_ns();
         self.linked_bytes = 0;
         Ok(())
+    }
+
+    // ---- growth ----
+
+    /// The storage's size in blocks: what is filled, published or not.
+    fn filled(&self) -> Result<u64, Error> {
+        Ok(self.store.storage().size()? / BLOCK64)
+    }
+
+    /// Fail the next publishing checkpoint once its free set is
+    /// persisted, as an error of no I/O.
+    #[cfg(test)]
+    pub(crate) fn fail_next_publish(&mut self) {
+        self.store.fail_next_publish();
+    }
+
+    /// The largest block count this engine may grow the store to.
+    pub fn max_blocks(&self) -> u64 {
+        self.capacity
+    }
+
+    /// The least growth a checkpoint publishes, in blocks: the
+    /// checkpoint's floor in whole slices (DESIGN.md §6).
+    pub fn least_growth(&self) -> u64 {
+        self.least_growth
+    }
+
+    /// Checkpoints that withheld a growth of at least the least growth
+    /// for want of release-queue room (DESIGN.md §6), since open.
+    pub fn withheld(&self) -> u64 {
+        self.withheld
+    }
+
+    /// Blocks filled past the published count.
+    pub fn unpublished(&self) -> Result<u64, Error> {
+        Ok(self
+            .filled()?
+            .saturating_sub(self.store.superblock().block_count))
+    }
+
+    /// Grow the store to `target` blocks in one call, on the writer's
+    /// thread between groups: the offline growth (DESIGN.md §3). It
+    /// fills slices of zeros past the storage's size, each written and
+    /// synced under the sync gate, and checkpoints whenever `step`
+    /// blocks are filled and unpublished (at least the least growth;
+    /// 0 for 1 GiB) and at the end, each checkpoint publishing what is
+    /// filled. A step's checkpoint runs only when what remains after it
+    /// is at least the least growth, so that no remainder is left under
+    /// it. A target past the maximum the engine was opened for,
+    /// or under the published count plus the least growth while past
+    /// what is filled, is `Invalid`; one at or under what is filled
+    /// only publishes it. A slice the filesystem refuses for space ends
+    /// it [`Grown::NoSpace`], the store live and what was filled before
+    /// it published when it amounts to the least growth, after up to
+    /// [`FINAL_CHECKPOINTS`] checkpoints. The end tries as many before
+    /// it reports [`Grown::Unpublished`].
+    pub fn grow_blocking(&mut self, target: u64, step: u64) -> Result<Grown, Error> {
+        self.live()?;
+        let published = self.store.superblock().block_count;
+        let mut filled = self.filled()?;
+        if target > self.capacity {
+            return Err(Error::Invalid("a growth past the store's maximum"));
+        }
+        if target > filled && target < published.saturating_add(self.least_growth) {
+            return Err(Error::Invalid("a growth of less than the least increment"));
+        }
+        let step = if step == 0 { PUBLISH_STEP } else { step }.max(self.least_growth);
+        let slice = self.db.slice();
+        while filled < target {
+            let to = filled.saturating_add(slice).min(target);
+            if !self.fill(to)? {
+                // As at the end: what was filled publishes if a few
+                // checkpoints find the release queue room for it.
+                for _ in 0..FINAL_CHECKPOINTS {
+                    self.checkpoint()?;
+                    if self.unpublished()? < self.least_growth {
+                        break;
+                    }
+                }
+                return Ok(Grown::NoSpace);
+            }
+            filled = to;
+            // The end publishes the last step; one here would leave a
+            // remainder under the least growth.
+            let rest = target.saturating_sub(filled);
+            if filled.saturating_sub(self.store.superblock().block_count) >= step
+                && rest >= self.least_growth
+            {
+                self.checkpoint()?;
+            }
+        }
+        for _ in 0..FINAL_CHECKPOINTS {
+            self.checkpoint()?;
+            if self.store.superblock().block_count >= filled {
+                return Ok(Grown::Published);
+            }
+        }
+        Ok(Grown::Unpublished)
+    }
+
+    /// Fill the storage to `blocks` with one extension under the sync
+    /// gate; false when the filesystem refused it for space, the soft
+    /// failure (DESIGN.md §3). Any other error fails the store.
+    fn fill(&mut self, blocks: u64) -> Result<bool, Error> {
+        self.live()?;
+        let bytes = blocks
+            .checked_mul(BLOCK64)
+            .ok_or(Error::Invalid("store size"))?;
+        let storage = self.store.storage();
+        let r = self.db.synced(|| match storage.extend_to(bytes) {
+            Ok(()) => Ok(true),
+            Err(e) if e.soft() => Ok(false),
+            Err(e) => Err(Error::Io(e)),
+        });
+        match r {
+            Err(e) if fatal(&e) => Err(self.fail(e)),
+            r => r,
+        }
     }
 
     // ---- recovery ----
@@ -5697,7 +5908,7 @@ mod tests {
 
     #[test]
     fn request_paths_do_not_allocate() {
-        let s = SimStorage::with_admission(0, 16 << 20, 12, td_alloc::Alloc::new(7)).unwrap();
+        let s = SimStorage::with_admission(0, 16 << 20, 12, td_alloc::Alloc::new(8)).unwrap();
         let clock = SimClock::new(1);
         let memory = crate::cache::tests::setup_budget();
         let db = new_db_in(&memory, &s, FRAMES, &clock);
@@ -7723,7 +7934,7 @@ mod tests {
     #[test]
     fn maintenance_deletes_in_expiry_order() {
         const N: u32 = 1600;
-        let s = SimStorage::with_admission(0, 16 << 20, 52, td_alloc::Alloc::new(7)).unwrap();
+        let s = SimStorage::with_admission(0, 16 << 20, 52, td_alloc::Alloc::new(8)).unwrap();
         let clock = SimClock::new(1);
         let memory = crate::cache::tests::setup_budget();
         let db = new_db_in(&memory, &s, FRAMES, &clock);
@@ -10127,9 +10338,15 @@ mod tests {
     ) -> (Result<RecoveryReport, Error>, Vec<u64>) {
         let attached = db.attach().unwrap();
         let cache = db.cache();
-        let (store, free, slot) =
-            Store::prepare_open(cache.admission(), *cache.storage(), db.layout()).unwrap();
-        let mut engine = Engine::assemble(db, attached, store).unwrap();
+        let (store, free, slot) = Store::prepare_open(
+            cache.admission(),
+            *cache.storage(),
+            db.layout(),
+            db.max_blocks(),
+            db.expect_blocks(),
+        )
+        .unwrap();
+        let mut engine = Engine::assemble(db, attached, store, free.capacity()).unwrap();
         let mut sums = engine.log_sums().unwrap();
         let repaired = engine.store.repair(slot).unwrap();
         db.install_free(free).unwrap();
@@ -10343,7 +10560,7 @@ mod tests {
     /// allocate nothing after open.
     #[test]
     fn blob_paths_do_not_allocate() {
-        let s = SimStorage::with_admission(0, 16 << 20, 68, td_alloc::Alloc::new(7)).unwrap();
+        let s = SimStorage::with_admission(0, 16 << 20, 68, td_alloc::Alloc::new(8)).unwrap();
         let clock = SimClock::new(1);
         let memory = crate::cache::tests::setup_budget();
         let db = new_db_in(&memory, &s, FRAMES, &clock);
@@ -12762,7 +12979,7 @@ mod tests {
     /// group discarded and re-applied, its programs run again.
     #[test]
     fn programs_allocate_nothing() {
-        let s = SimStorage::with_admission(0, 16 << 20, 91, td_alloc::Alloc::new(7)).unwrap();
+        let s = SimStorage::with_admission(0, 16 << 20, 91, td_alloc::Alloc::new(8)).unwrap();
         let clock = SimClock::new(1);
         let memory = crate::cache::tests::setup_budget();
         let db = new_db_in(&memory, &s, MIN_ENGINE_FRAMES, &clock);

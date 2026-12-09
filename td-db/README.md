@@ -1553,14 +1553,29 @@ message 4: begun after 100 ms
 message 5: blob_begin: Aborted(Space)
 ```
 
-To add room, stop the server and grow the file (4 MiB to 128 GiB).
-After this the same program delivered seven more:
+To add room, stop the server and grow the file (4 MiB to 128 GiB, by
+at least 8 MiB, in whole 8 KiB blocks; `restore` and `recover` with a
+larger `--size` grow the same way, and refuse a `--size` that growth
+would refuse before they copy anything). After this the same program
+delivered seven more:
 
 ```text
 $ td-db-server stop --run $RUN
 the store is free at commit 5
 $ td-db-server grow --store small.store --to 16M
 ```
+
+`grow` appends zeros to the file 8 MiB at a time, each slice synced,
+and makes the new size the store's with a checkpoint every 1 GiB and
+at the end; until that checkpoint the added bytes are not the store's.
+Short writes near a full filesystem are continued. If the filesystem
+runs out of room part way (`ENOSPC`, `EDQUOT` or `EFBIG`), `grow`
+stops with an error naming the size the store kept, and the store
+serves at that size; a failed sync of the added bytes is fatal, as any
+failed sync is. A growth that did not finish, refused or killed, leaves bytes
+past the store's size in the file: they are never read, a start logs
+their length, and the next `grow` writes over them. Nothing shortens
+the file.
 
 The store keeps a reserve (at least 2% of the store, more for a small
 one) that ordinary writes never take and receipt-less deletes and

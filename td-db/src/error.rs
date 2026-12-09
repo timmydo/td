@@ -85,6 +85,11 @@ pub const LOG_TOO_LARGE: &str = "transaction too large for the log";
 /// A group was abandoned after a re-applied member was refused: send
 /// its requests again.
 pub const BUSY_GROUP_RETRY: &str = "group abandoned, retry";
+/// `Invalid`: the engine selected a superblock of another block count
+/// than the one its storage was made for (DESIGN.md §3). The caller
+/// selects again and opens again, at most
+/// [`RECOVERY_RETRIES`](crate::engine::RECOVERY_RETRIES) times.
+pub const SUPERBLOCK_CHANGED: &str = "the store's superblock changed while it was opened";
 
 impl Error {
     pub(crate) const fn corrupt(what: &'static str, block: u64) -> Self {

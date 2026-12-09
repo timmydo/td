@@ -54,9 +54,10 @@ use td_db::export::{self, ExportError, Header, Item, Piece, Summary, BODY_MAX, N
 use td_db::export::SOURCE_MAX;
 use td_db::io::{Clock, FileStorage, Storage, SystemClock};
 use td_db::key::KEY_MAX;
+use td_db::layout::BLOCK64;
 use td_db::row::ROW_MAX;
 use td_db::store::CreateOptions;
-use td_db::superblock::{self, Superblock, FLAG_BARRIER};
+use td_db::superblock::{Superblock, FLAG_BARRIER};
 use td_db::txn::Program;
 use td_db::types::{Value, TABLE_COLUMNS};
 use td_db::verify;
@@ -1893,7 +1894,7 @@ fn import_into(
     budget: &Budget,
     line: &mut dyn FnMut(fmt::Arguments<'_>) -> bool,
 ) -> Result<Imported, FileError> {
-    let storage = FileStorage::new(f).map_err(Error::Io)?;
+    let storage = FileStorage::with_size(f, 0)?;
     let h = x.summary.header;
     let epoch = file::random16()?;
     let loaded = {
@@ -1915,7 +1916,8 @@ fn import_into(
     let verification = budget
         .child(file::VERIFY_BUDGET)
         .map_err(|_| FileError::Schema("memory"))?;
-    let v = file::verify_storage(&verification, &storage, line)?;
+    let blocks = storage.size().map_err(Error::Io)? / BLOCK64;
+    let v = file::verify_storage(&verification, &storage, blocks, line)?;
     if v.findings > 0 {
         return Err(FileError::Findings(v.findings));
     }
@@ -2035,11 +2037,7 @@ pub fn export_store(
     out: &Path,
     line: &mut dyn FnMut(fmt::Arguments<'_>) -> bool,
 ) -> Result<Exported, FileError> {
-    let ro = File::open(path).map_err(|e| FileError::Io("open", e))?;
-    file::lock(&ro)?;
-    file::check_open(&ro)?;
-    let reader = FileStorage::new(ro).map_err(Error::Io)?;
-    let sb = superblock::select_read_only(&reader)?.superblock;
+    let (reader, sb) = file::open_read_only(path)?;
     let budget = Budget::new(EXPORT_BUDGET).map_err(|_| FileError::Schema("memory"))?;
     let replay = match verify::log(&reader, &sb, &budget)? {
         verify::Log::Damaged(f) => {
@@ -2097,8 +2095,7 @@ fn write_store_export(
              which writes the store"
         ));
         drop(reader);
-        let storage = FileStorage::new(file::open(path)?).map_err(Error::Io)?;
-        file::with_recovered(budget, &storage, &DbConfig::default(), |engine| {
+        file::with_store(budget, path, &DbConfig::default(), |engine| {
             let (snap, sb) = engine.hold(u64::MAX / 2_000_000)?;
             write_export(&snap, &sb, budget, dst)
         })?

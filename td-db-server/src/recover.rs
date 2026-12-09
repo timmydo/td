@@ -36,6 +36,7 @@ use td_db::db::{Db, DbConfig};
 use td_db::engine::{Engine, REPLAY_FRAMES_MAX};
 use td_db::error::Error;
 use td_db::io::{FileStorage, Storage, SystemClock};
+use td_db::layout::BLOCK64;
 use td_db::log::{EntryHeader, MAX_ENTRY};
 use td_db::superblock::LogPos;
 
@@ -413,7 +414,7 @@ fn fill(
 ) -> Result<Recovered, FileError> {
     let admission = Budget::new(usize::MAX).map_err(|_| refused("memory"))?;
     let base = summary.superblock;
-    let storage = FileStorage::new(f).map_err(Error::Io)?;
+    let storage = FileStorage::with_size(f, 0)?;
     input
         .seek(SeekFrom::Start(0))
         .map_err(|e| FileError::Io("read the backup", e))?;
@@ -425,10 +426,13 @@ fn fill(
     }
     let have = storage.size().map_err(Error::Io)?;
     if let Some(n) = o.size.filter(|&n| n > have) {
-        file::grow_storage(&admission, &storage, n)?;
+        file::grow_storage(&admission, &storage, have / BLOCK64, n)?;
     }
+    // Every pass opens the storage this process made and grew, at the
+    // count it published.
     let config = DbConfig {
         blob_max: BLOB_MAX_CEILING,
+        expect_blocks: Some(storage.size().map_err(Error::Io)? / BLOCK64),
         ..DbConfig::default()
     };
     let mut progress = Progress {
@@ -478,7 +482,8 @@ fn fill(
     let verification = admission
         .child(file::VERIFY_BUDGET)
         .map_err(|_| refused("memory"))?;
-    let v = file::verify_storage(&verification, &storage, line).map_err(|e| match e {
+    let blocks = storage.size().map_err(Error::Io)? / BLOCK64;
+    let v = file::verify_storage(&verification, &storage, blocks, line).map_err(|e| match e {
         FileError::Verify(crate::audit::VerifyError::Gone) => {
             refused("standard output failed: nothing is made")
         }

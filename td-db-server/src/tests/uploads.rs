@@ -22,7 +22,7 @@ use td_db::btree::{Budget as Reads, Direction, Start};
 use td_db::cache::Cache;
 use td_db::db::{Db, DbConfig};
 use td_db::engine::Engine;
-use td_db::io::{FileStorage, SystemClock};
+use td_db::io::SystemClock;
 use td_db_client::client::{Class, Client, Continuation, Error, Outcome, Refusal};
 use td_db_client::schema::Schema;
 use td_db_client::wire::{Admin, Arg, CallIn, TxnHead};
@@ -232,7 +232,7 @@ fn served(store: &Path, run: &Path, role: &str, f: impl FnOnce(&mut App<'_>)) {
 
 /// Every row of `tree` in the stopped store at `path`.
 fn dump(path: &Path, tree: u32) -> BTreeMap<Vec<u8>, Vec<u8>> {
-    let storage = FileStorage::new(file::open(path).unwrap()).unwrap();
+    let storage = file::open_store(path).unwrap().storage;
     let db = Db::new(
         Cache::new(&Budget::new(usize::MAX).unwrap(), &storage, 1024).unwrap(),
         SystemClock::new(),

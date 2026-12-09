@@ -11,7 +11,6 @@ use std::time::Instant;
 use td_db::cache::{Cache, DEFAULT_FRAMES, MIN_FRAMES};
 use td_db::db::{Db, DbConfig};
 use td_db::engine::{Engine, GroupOutcome, Outcome, Request, TxnRequest};
-use td_db::error::Error;
 use td_db::io::{Clock, FileStorage, IoError, Storage, SystemClock};
 use td_db::layout::BLOCK;
 use td_db::log::Op;
@@ -28,6 +27,8 @@ const KEY: usize = 16;
 /// A store file's storage, counting and timing what passes through it.
 pub(crate) struct Metered {
     file: FileStorage,
+    /// The block count the file layer selected: what every open states.
+    blocks: u64,
     reads: AtomicU64,
     read_ns: AtomicU64,
     writes: AtomicU64,
@@ -123,10 +124,10 @@ fn new_store(path: &Path, size: u64, log: u64) -> Result<Metered, Fail> {
         schema: None,
     };
     file::create(path, &new).map_err(|e| Fail::File("create a store", e))?;
-    let f = file::open(path).map_err(|e| Fail::File("open a store", e))?;
-    let file = FileStorage::new(f).map_err(|e| Fail::Store("a store", Error::Io(e)))?;
+    let opened = file::open_store(path).map_err(|e| Fail::File("open a store", e))?;
     Ok(Metered {
-        file,
+        file: opened.storage,
+        blocks: opened.blocks,
         reads: AtomicU64::new(0),
         read_ns: AtomicU64::new(0),
         writes: AtomicU64::new(0),
@@ -144,13 +145,24 @@ fn db<'m>(
     frames: usize,
 ) -> Result<Db<&'m Metered, SystemClock>, Fail> {
     let cache = Cache::new(budget, m, frames).map_err(|e| Fail::Store("the cache", e))?;
-    Db::new(cache, SystemClock::new(), &DbConfig::default()).map_err(|e| Fail::Store("open", e))
+    let config = DbConfig {
+        expect_blocks: Some(m.blocks),
+        ..DbConfig::default()
+    };
+    Db::new(cache, SystemClock::new(), &config).map_err(|e| Fail::Store("open", e))
 }
 
 fn open<'d>(db: &'d Db<&'d Metered, SystemClock>) -> Result<Eng<'d>, Fail> {
-    Engine::open(db)
-        .map(|(e, _)| e)
-        .map_err(|e| Fail::Store("open", e))
+    recovered(db, "open").map(|(e, _)| e)
+}
+
+/// The bench's one open of a store, `db` made by [`db`], which states
+/// the count the file layer selected; a failure is `what`'s.
+fn recovered<'d>(
+    db: &'d Db<&'d Metered, SystemClock>,
+    what: &'static str,
+) -> Result<(Eng<'d>, td_db::engine::RecoveryReport), Fail> {
+    Engine::open(db).map_err(|e| Fail::Store(what, e))
 }
 
 /// Numbers at or past this make keys in their number's order, kept
@@ -684,7 +696,7 @@ pub(crate) fn recovery(b: &mut Bench<'_>) -> Result<(), Fail> {
             let db = db(b.budget, &m, frames)?;
             let before = m.now();
             let t = Instant::now();
-            let (_, report) = Engine::open(&db).map_err(|e| Fail::Store("recover", e))?;
+            let (_, report) = recovered(&db, "recover")?;
             let took = ps(t.elapsed());
             let io = m.now().since(before);
             if report.commit_seq != seq {

@@ -8,14 +8,19 @@ pub(crate) struct Bits {
 }
 
 impl Bits {
-    pub(crate) fn new(
+    /// `len` clear bits, with room to grow to `room` (DESIGN.md §10): a
+    /// later `set_len` to at most `room` cannot fail. One allocation.
+    pub(crate) fn with_room(
         admission: &(impl td_alloc::Reservations + ?Sized),
         len: u64,
+        room: u64,
     ) -> Result<Self, td_alloc::Error> {
-        Ok(Self {
-            words: td_alloc::filled_vec(admission, words(len)?, 0)?,
-            len,
-        })
+        let mut bits = Self {
+            words: td_alloc::with_capacity_in(admission, words(len.max(room))?)?,
+            len: 0,
+        };
+        bits.set_len(len)?;
+        Ok(bits)
     }
 
     /// Reserve room to grow to `len` bits, so a later `set_len` to at most
@@ -80,6 +85,12 @@ impl Bits {
 
     pub(crate) fn count(&self) -> u64 {
         self.words.iter().map(|w| u64::from(w.count_ones())).sum()
+    }
+
+    /// Words it has room for without allocating.
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.words.capacity()
     }
 
     pub(crate) fn words(&self) -> &[u64] {
@@ -179,7 +190,7 @@ mod tests {
 
     #[test]
     fn set_count_each() {
-        let mut b = Bits::new(&td_alloc::Alloc::new(1), 200).unwrap();
+        let mut b = Bits::with_room(&td_alloc::Alloc::new(1), 200, 0).unwrap();
         for i in [0, 3, 64, 130, 199] {
             b.set(i, true);
         }
@@ -192,7 +203,7 @@ mod tests {
 
     #[test]
     fn last_set_finds_the_top_of_a_run() {
-        let mut b = Bits::new(&td_alloc::Alloc::new(1), 200).unwrap();
+        let mut b = Bits::with_room(&td_alloc::Alloc::new(1), 200, 0).unwrap();
         assert_eq!(b.last_set(0, 200), None);
         for i in [3, 64, 130, 131] {
             b.set(i, true);
@@ -207,7 +218,7 @@ mod tests {
 
     #[test]
     fn search_both_ways() {
-        let mut b = Bits::new(&td_alloc::Alloc::new(1), 200).unwrap();
+        let mut b = Bits::with_room(&td_alloc::Alloc::new(1), 200, 0).unwrap();
         for i in 0..200 {
             b.set(i, true);
         }
@@ -229,7 +240,7 @@ mod tests {
 
     #[test]
     fn resize_clears_new_and_cut_bits() {
-        let mut b = Bits::new(&td_alloc::Alloc::new(1), 70).unwrap();
+        let mut b = Bits::with_room(&td_alloc::Alloc::new(1), 70, 0).unwrap();
         for i in 0..70 {
             b.set(i, true);
         }

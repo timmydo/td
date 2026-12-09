@@ -25,7 +25,7 @@ use td_alloc::{Budget, BudgetVec};
 use td_db::cache::Cache;
 use td_db::db::{Db, DbConfig, MAX_READERS};
 use td_db::engine::Engine;
-use td_db::io::{FileStorage, SystemClock};
+use td_db::io::SystemClock;
 use td_db::superblock::{FLAG_ARCHIVE, FLAG_BARRIER};
 use td_db::types::Type;
 use td_db_client::schema::{Body, IndexKind, Schema, Ty, SOURCE_MAX};
@@ -534,22 +534,51 @@ pub(crate) fn serve_with_budget(opts: &Options<'_>, budget: Budget) -> Result<Ex
     // store is opened, not when a generation builds its gate.
     super::exec_shares(cfg.roles(), cfg.executors).map_err(Fail::Msg)?;
     check_start(opts.run, &cfg)?;
-    let file = file::open(opts.store).map_err(Fail::File)?;
-    let storage =
-        FileStorage::new(file).map_err(|e| Fail::Store("the store", td_db::error::Error::Io(e)))?;
-    let cache = Cache::new(&budget, &storage, cfg.cache_frames as usize)
+    // The engine selects the superblock again: one other than the file
+    // layer's, after a copy read for one and not the other, is selected
+    // and opened again (DESIGN.md §3).
+    let mut budget = Some(budget);
+    let mut tries = 0;
+    loop {
+        match serve_opened(opts, &mut budget, &stoppers) {
+            Err(Fail::Store(_, e))
+                if file::reselect(&e)
+                    && budget.is_some()
+                    && tries < td_db::engine::RECOVERY_RETRIES =>
+            {
+                tries += 1;
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Open the store as storage of its selected superblock's size,
+/// recover it, and serve it, taking `budget` once recovered.
+fn serve_opened(
+    opts: &Options<'_>,
+    budget: &mut Option<Budget>,
+    stoppers: &Stoppers,
+) -> Result<Exit, Fail> {
+    let cfg = opts.config;
+    let opened = file::open_store(opts.store).map_err(Fail::File)?;
+    let b = budget.as_ref().ok_or(MEMORY)?;
+    let cache = Cache::new(b, &opened.storage, cfg.cache_frames as usize)
         .map_err(|e| Fail::Store("the cache", e))?;
     let dbc = DbConfig {
         readers: (cfg.slots() * READERS_PER_SLOT + EXTRA_READERS).min(MAX_READERS),
         snapshot_max_ms: u64::from(cfg.snapshot_max_ms),
         blob_max: cfg.blob_max,
+        max_blocks: 0,
+        expect_blocks: Some(opened.blocks),
     };
     let db = Db::new(cache, SystemClock::new(), &dbc).map_err(|e| Fail::Store("open", e))?;
     let (engine, report) = Engine::open_retrying(&db).map_err(|e| Fail::Store("recovery", e))?;
     // Before the slots, whose uploads and tickets hold its buffers.
-    let sets = Sets::new(&budget, upload_sets(&cfg))
+    let sets = Sets::new(b, upload_sets(&cfg))
         .ok_or_else(|| Fail::Io("memory", io::Error::other("the uploads' sets")))?;
-    serve_recovered(opts, engine, report, budget, &sets, &stoppers)
+    let budget = budget.take().ok_or(MEMORY)?;
+    serve_recovered(opts, engine, report, opened.tail, budget, &sets, stoppers)
 }
 
 /// Start the service and its generations after the storage engine has opened.
@@ -557,6 +586,7 @@ fn serve_recovered<'d>(
     opts: &Options<'_>,
     mut engine: SEngine<'d>,
     report: td_db::engine::RecoveryReport,
+    tail: u64,
     budget: Budget,
     sets: &'d Sets,
     stoppers: &'d Stoppers,
@@ -627,6 +657,13 @@ fn serve_recovered<'d>(
             ""
         }
     ));
+    if tail > 0 {
+        hub.log.line(format_args!(
+            "the store file holds {tail} bytes past the store's {} bytes, left by a growth \
+             that did not finish: not read, and written over by the next",
+            sb.block_count.saturating_mul(td_db::layout::BLOCK64)
+        ));
+    }
     // Everything a start checks comes before what it changes: the run
     // directory (checked before the store opened) and the archive's are
     // checked and the sockets bound, then checked as clients check them

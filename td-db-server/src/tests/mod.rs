@@ -4,6 +4,7 @@
 //! caller; and the kernel's answer on the test's own filesystem.
 
 mod archive;
+mod growth;
 mod server;
 mod uploads;
 

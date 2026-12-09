@@ -199,6 +199,8 @@ struct Page {
 pub struct FreeSet {
     layout: Layout,
     blocks: u64,
+    /// The block count every structure has room for, from open.
+    capacity: u64,
     grid_first: u64,
     live: Bits,
     busy: Bits,
@@ -233,6 +235,9 @@ pub struct FreeSet {
     group_bulk_after: u64,
     /// The release queue's capacity: [`RELEASE_RUNS`], lower in tests.
     release_cap: usize,
+    /// Fail the next growth after lengthening this many of its bitmaps.
+    #[cfg(test)]
+    growth_fault: Option<usize>,
     reserved_count: u64,
     /// While marked: the blob runs the group linked or gave back.
     group_runs: Vec<(u64, u32, BlobChange)>,
@@ -249,35 +254,6 @@ fn usize_of(n: u64) -> Result<usize, Error> {
     usize::try_from(n).map_err(|_| Error::Alloc)
 }
 
-/// Exclusive access to the free set at the block count just reserved.
-pub(crate) struct Growth<'a> {
-    free: &'a mut FreeSet,
-    blocks: u64,
-}
-
-impl Growth<'_> {
-    pub(crate) fn publish(self) -> Result<(), Error> {
-        let Growth { free, blocks } = self;
-        let old_pages = free.pages.len() as u64;
-        let pages = free.layout.pages(blocks);
-        for bits in free.block_maps() {
-            bits.set_len(blocks)?;
-        }
-        let none = td_alloc::Alloc::new(0);
-        td_alloc::resize_in(&none, &mut free.pages, usize_of(pages)?, Page::default())?;
-        let index = usize_of(free.layout.index_pages(blocks))?;
-        td_alloc::resize_in(&none, &mut free.index, index, Page::default())?;
-        free.dirty_pages.set_len(pages)?;
-        // The old last page now describes more blocks; the index pages
-        // over it and the new ones follow it at the next persist.
-        for p in old_pages.saturating_sub(1)..pages {
-            free.dirty_pages.set(p, true);
-        }
-        free.blocks = blocks;
-        Ok(())
-    }
-}
-
 impl FreeSet {
     /// An empty free set for a new store: everything below `grid_first`
     /// is live, the grid is free, and every page needs writing.
@@ -287,7 +263,19 @@ impl FreeSet {
         blocks: u64,
         grid_first: u64,
     ) -> Result<Self, Error> {
-        let mut free = Self::empty(admission, layout, blocks, grid_first)?;
+        Self::for_capacity(admission, layout, blocks, grid_first, blocks)
+    }
+
+    /// [`Self::new`], its memory admitted for `capacity` blocks, the
+    /// largest the store may reach (DESIGN.md §10).
+    pub fn for_capacity(
+        admission: &(impl td_alloc::Reservations + ?Sized),
+        layout: Layout,
+        blocks: u64,
+        grid_first: u64,
+        capacity: u64,
+    ) -> Result<Self, Error> {
+        let mut free = Self::empty(admission, layout, blocks, grid_first, capacity)?;
         for b in 0..grid_first {
             free.live.set(b, true);
             free.busy.set(b, true);
@@ -305,6 +293,7 @@ impl FreeSet {
         Ok(Self {
             layout: Layout::REAL,
             blocks: 0,
+            capacity: 0,
             grid_first: 0,
             live: Bits::default(),
             busy: Bits::default(),
@@ -329,6 +318,8 @@ impl FreeSet {
             group_bulk_count: 0,
             group_bulk_after: 0,
             release_cap: 0,
+            #[cfg(test)]
+            growth_fault: None,
             reserved_count: 0,
             group_runs: Vec::new(),
             claim: 0,
@@ -341,42 +332,50 @@ impl FreeSet {
         layout: Layout,
         blocks: u64,
         grid_first: u64,
+        capacity: u64,
     ) -> Result<Self, Error> {
-        if blocks > layout.max_blocks() || grid_first == 0 || grid_first >= blocks {
+        let capacity = capacity.max(blocks);
+        if capacity > layout.max_blocks() || grid_first == 0 || grid_first >= blocks {
             return Err(Error::Invalid("free set geometry"));
         }
         let pages = layout.pages(blocks);
+        let bits = || Bits::with_room(admission, blocks, capacity);
+        let room = |len: u64, room: u64| -> Result<Vec<Page>, Error> {
+            let mut v = td_alloc::with_capacity_in(admission, usize_of(room)?)?;
+            let none = td_alloc::Alloc::new(0);
+            td_alloc::resize_in(&none, &mut v, usize_of(len)?, Page::default())?;
+            Ok(v)
+        };
         Ok(Self {
             layout,
             blocks,
+            capacity,
             grid_first,
-            live: Bits::new(admission, blocks)?,
-            busy: Bits::new(admission, blocks)?,
-            reserved: Bits::new(admission, blocks)?,
+            live: bits()?,
+            busy: bits()?,
+            reserved: bits()?,
             live_count: 0,
             busy_count: 0,
-            dirty_pages: Bits::new(admission, pages)?,
-            pages: td_alloc::filled_vec(admission, usize_of(pages)?, Page::default())?,
-            index: td_alloc::filled_vec(
-                admission,
-                usize_of(layout.index_pages(blocks))?,
-                Page::default(),
-            )?,
+            dirty_pages: Bits::with_room(admission, pages, layout.pages(capacity))?,
+            pages: room(pages, layout.pages(capacity))?,
+            index: room(layout.index_pages(blocks), layout.index_pages(capacity))?,
             root: Page::default(),
             releases: td_alloc::with_capacity_in(admission, RELEASE_RUNS)?,
             low: grid_first,
             allocs: td_alloc::with_capacity_in(admission, GROUP_ALLOCS)?,
             marked: None,
-            bulk: Bits::new(admission, blocks)?,
+            bulk: bits()?,
             bulk_count: 0,
             bulk_after: 0,
-            closed: Bits::new(admission, blocks)?,
+            closed: bits()?,
             closed_count: 0,
             closed_after: 0,
-            group_bulk: Bits::new(admission, blocks)?,
+            group_bulk: bits()?,
             group_bulk_count: 0,
             group_bulk_after: 0,
             release_cap: RELEASE_RUNS,
+            #[cfg(test)]
+            growth_fault: None,
             reserved_count: 0,
             group_runs: td_alloc::with_capacity_in(admission, GROUP_BLOB_RUNS)?,
             claim: 0,
@@ -386,6 +385,12 @@ impl FreeSet {
 
     pub fn blocks(&self) -> u64 {
         self.blocks
+    }
+
+    /// The largest block count its memory was admitted for, which a
+    /// growth may publish (DESIGN.md §10).
+    pub fn capacity(&self) -> u64 {
+        self.capacity
     }
 
     pub fn grid_first(&self) -> u64 {
@@ -1136,7 +1141,25 @@ impl FreeSet {
         grid_first: u64,
         sequence: u64,
     ) -> Result<Self, Error> {
-        let mut free = Self::empty(admission, layout, blocks, grid_first)?;
+        Self::load_for_capacity(
+            admission, storage, layout, root, blocks, grid_first, sequence, blocks,
+        )
+    }
+
+    /// [`Self::load`], its memory admitted for `capacity` blocks, the
+    /// largest the store may reach (DESIGN.md §10).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_for_capacity(
+        admission: &(impl td_alloc::Reservations + ?Sized),
+        storage: &dyn Storage,
+        layout: Layout,
+        root: Pointer,
+        blocks: u64,
+        grid_first: u64,
+        sequence: u64,
+        capacity: u64,
+    ) -> Result<Self, Error> {
+        let mut free = Self::empty(admission, layout, blocks, grid_first, capacity)?;
         let mut bufs: [Block; READER_BUFS] = [[0; BLOCK]; READER_BUFS];
         let mut reader = Reader::open(storage, layout, root, blocks, &mut bufs)?;
         let born = |ptr| Page {
@@ -1177,15 +1200,6 @@ impl FreeSet {
         Ok(free)
     }
 
-    /// Grow to `blocks`; the new blocks are free and their pages dirty.
-    pub fn grow(
-        &mut self,
-        admission: &(impl td_alloc::Reservations + ?Sized),
-        blocks: u64,
-    ) -> Result<(), Error> {
-        self.reserve_growth(admission, blocks)?.publish()
-    }
-
     fn block_maps(&mut self) -> [&mut Bits; 6] {
         [
             &mut self.live,
@@ -1197,27 +1211,49 @@ impl FreeSet {
         ]
     }
 
-    pub(crate) fn reserve_growth(
-        &mut self,
-        admission: &(impl td_alloc::Reservations + ?Sized),
-        blocks: u64,
-    ) -> Result<Growth<'_>, Error> {
+    /// Lengthen the free set to `blocks`, within the capacity admitted
+    /// at open and under a zero allowance: the new blocks are free, and
+    /// the last bitmap page before them, every new one and the index
+    /// pages over them are dirty (DESIGN.md §6). Refused, nothing
+    /// changed, while a group is marked, below the block count or past
+    /// the capacity. A checkpoint that publishes the count calls it.
+    pub(crate) fn publish_growth(&mut self, blocks: u64) -> Result<(), Error> {
         if self.marked.is_some() {
             return Err(Error::Invalid("free set marked"));
         }
-        if blocks < self.blocks || blocks > self.layout.max_blocks() {
+        if blocks < self.blocks || blocks > self.capacity {
             return Err(Error::Invalid("free set growth"));
         }
-        for bits in self.block_maps() {
-            bits.make_room(admission, blocks)?;
-        }
+        let old_pages = self.pages.len() as u64;
         let pages = self.layout.pages(blocks);
-        self.dirty_pages.make_room(admission, pages)?;
-        let need = usize_of(pages)?.saturating_sub(self.pages.len());
-        td_alloc::reserve_vec_exact(admission, &mut self.pages, need)?;
-        let need = usize_of(self.layout.index_pages(blocks))?.saturating_sub(self.index.len());
-        td_alloc::reserve_vec_exact(admission, &mut self.index, need)?;
-        Ok(Growth { free: self, blocks })
+        #[cfg(test)]
+        let fault = self.growth_fault.take();
+        #[cfg(not(test))]
+        let fault: Option<usize> = None;
+        for (i, bits) in self.block_maps().into_iter().enumerate() {
+            if fault == Some(i) {
+                return Err(Error::Invalid("a growth stopped part way"));
+            }
+            bits.set_len(blocks)?;
+        }
+        let none = td_alloc::Alloc::new(0);
+        td_alloc::resize_in(&none, &mut self.pages, usize_of(pages)?, Page::default())?;
+        let index = usize_of(self.layout.index_pages(blocks))?;
+        td_alloc::resize_in(&none, &mut self.index, index, Page::default())?;
+        self.dirty_pages.set_len(pages)?;
+        // The old last page now describes more blocks; the index pages
+        // over it and the new ones follow it at the next persist.
+        for p in old_pages.saturating_sub(1)..pages {
+            self.dirty_pages.set(p, true);
+        }
+        self.blocks = blocks;
+        Ok(())
+    }
+
+    /// Fail the next growth after lengthening `bitmaps` of its six.
+    #[cfg(test)]
+    pub(crate) fn fail_growth_after(&mut self, bitmaps: usize) {
+        self.growth_fault = Some(bitmaps);
     }
 
     /// Releases of the free set's own pages waiting.
@@ -1858,7 +1894,10 @@ mod tests {
         // Marked: no persistence, growth or reclaim.
         let s = store(200);
         assert!(f.persist(&s, 1, 1).is_err());
-        assert!(f.grow(&UNLIMITED, 120).is_err());
+        assert_eq!(
+            f.publish_growth(100),
+            Err(Error::Invalid("free set marked"))
+        );
         f.reclaim(9, 9, Pins::NONE);
         assert_eq!(f.pending_releases(), 2);
         let mut freed = Vec::new();
@@ -2020,46 +2059,81 @@ mod tests {
         ));
     }
 
+    /// Every structure sized by the block count is admitted at creation
+    /// for the capacity, one allocation each, as section 2's formula
+    /// says; a growth to it then allocates nothing.
     #[test]
-    fn a_detached_set_reserves_all_growth_before_publishing() {
-        for attempts in 0..9 {
-            let mut free = FreeSet::detached().unwrap();
-            assert_eq!(
-                free.grow(&td_alloc::Alloc::new(attempts), 128),
-                Err(Error::Alloc)
-            );
-            assert_eq!(free.blocks(), 0);
-            assert!(free.pages.is_empty() && free.live.words().is_empty());
-            free.grow(&td_alloc::Alloc::new(9 - attempts), 128).unwrap();
-            assert_eq!(free.blocks(), 128);
+    fn the_capacity_is_admitted_at_creation_and_growth_allocates_nothing() {
+        let (blocks, capacity) = (BITS_PER_PAGE + 10, 3 * BITS_PER_PAGE + 5);
+        let mut attempts = 0;
+        let mut f = loop {
+            match FreeSet::for_capacity(
+                &td_alloc::Alloc::new(attempts),
+                Layout::REAL,
+                blocks,
+                10,
+                capacity,
+            ) {
+                Ok(f) => break f,
+                Err(e) => assert_eq!(e, Error::Alloc),
+            }
+            attempts += 1;
+        };
+        // Six bitmaps, the dirty bits, two page tables, the queue, the
+        // group's allocations and blob runs.
+        assert_eq!(attempts, 12);
+        let words = capacity.div_ceil(64) as usize;
+        for bits in f.block_maps() {
+            assert!(bits.words().len() < words);
+            assert_eq!(bits.words().len(), (blocks as usize).div_ceil(64));
+            assert_eq!(bits.capacity(), words);
         }
+        assert_eq!(f.pages.capacity(), 4);
+        assert_eq!(f.index.capacity(), 1);
+        assert_eq!(f.capacity(), capacity);
+        let s = store(400);
+        f.persist(&s, 1, 1).unwrap();
+        f.publish_growth(capacity).unwrap();
+        assert_eq!((f.blocks(), f.pages.len()), (capacity, 4));
+        assert_eq!(
+            f.publish_growth(capacity + 1),
+            Err(Error::Invalid("free set growth"))
+        );
+        assert_eq!(
+            f.publish_growth(capacity - 1),
+            Err(Error::Invalid("free set growth"))
+        );
+        // The capacity is never under the block count.
+        let g = FreeSet::for_capacity(&UNLIMITED, Layout::REAL, blocks, 10, 5).unwrap();
+        assert_eq!(g.capacity(), blocks);
     }
 
     #[test]
-    fn grow_dirties_the_tail() {
+    fn growth_dirties_the_tail() {
         let blocks = BITS_PER_PAGE + 10;
         let s = store(400);
-        let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, blocks, 10).unwrap();
-        f.persist(&s, 1, 1).unwrap();
         let larger = 2 * BITS_PER_PAGE + 5;
-        assert_eq!(f.grow(&td_alloc::Alloc::new(3), larger), Err(Error::Alloc));
-        assert_eq!(f.blocks(), blocks);
-        // The other three bitmaps and a third bitmap page's pointer.
-        assert_eq!(f.grow(&td_alloc::Alloc::new(3), larger), Err(Error::Alloc));
-        f.grow(&td_alloc::Alloc::new(1), larger).unwrap();
+        let mut f = FreeSet::for_capacity(&UNLIMITED, Layout::REAL, blocks, 10, larger).unwrap();
+        f.persist(&s, 1, 1).unwrap();
+        f.publish_growth(larger).unwrap();
+        assert!(!f.dirty_pages.get(0) && f.dirty_pages.get(1) && f.dirty_pages.get(2));
         let root = f.persist(&s, 2, 2).unwrap();
-        let g = FreeSet::load(
-            &UNLIMITED,
-            &s,
-            Layout::REAL,
-            root,
-            2 * BITS_PER_PAGE + 5,
-            10,
-            1,
-        )
-        .unwrap();
+        let g = FreeSet::load(&UNLIMITED, &s, Layout::REAL, root, larger, 10, 1).unwrap();
         assert!(g.live_equals(&f.live));
-        assert!(f.grow(&UNLIMITED, 10).is_err());
+    }
+
+    /// A growth stopped part way is reported; the checkpoint that made
+    /// it fails the store (DESIGN.md §6).
+    #[test]
+    fn a_growth_stopped_part_way_is_an_error() {
+        let mut f = FreeSet::for_capacity(&UNLIMITED, Layout::REAL, 100, 10, 200).unwrap();
+        f.fail_growth_after(3);
+        assert_eq!(
+            f.publish_growth(200),
+            Err(Error::Invalid("a growth stopped part way"))
+        );
+        f.publish_growth(200).unwrap();
+        assert_eq!(f.blocks(), 200);
     }
 
     const SCALED: Layout = Layout::SCALED;
@@ -2338,16 +2412,17 @@ mod tests {
     #[test]
     fn growth_adds_index_pages() {
         let s = sparse(36 * 64);
-        let mut f = FreeSet::new(&UNLIMITED, SCALED, 6 * 64, 2).unwrap();
+        let mut f = FreeSet::for_capacity(&UNLIMITED, SCALED, 6 * 64, 2, 36 * 64).unwrap();
         f.persist(&s, 1, 1).unwrap();
         for (seq, blocks) in [(2, 6 * 64 + 1), (3, 13 * 64), (4, 36 * 64)] {
-            f.grow(&UNLIMITED, blocks).unwrap();
+            f.publish_growth(blocks).unwrap();
             mark_every_page(&mut f);
             f.persist(&s, seq, seq).unwrap();
             assert_eq!(f.index.len() as u64, SCALED.index_pages(blocks));
             reload(&s, &f, seq);
         }
-        assert!(f.grow(&UNLIMITED, 36 * 64 + 1).is_err());
+        assert!(f.publish_growth(36 * 64 + 1).is_err());
+        assert!(FreeSet::for_capacity(&UNLIMITED, SCALED, 6 * 64, 2, 36 * 64 + 1).is_err());
     }
 
     /// `persist` refuses by the release queue's capacity as the guards

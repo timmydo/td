@@ -72,6 +72,16 @@ pub struct DbConfig {
     /// [`BLOB_MAX_CEILING`](crate::blob::BLOB_MAX_CEILING); its chunk
     /// hashes are preallocated for each of the 16 upload slots.
     pub blob_max: u64,
+    /// The largest block count the store may reach while this engine
+    /// serves it; 0 for its own size (DESIGN.md §10). The free set's
+    /// memory and the checkpoint's floor are those of the larger of it
+    /// and the store's size, fixed at open.
+    pub max_blocks: u64,
+    /// The block count the caller made its storage for, from the
+    /// superblock it selected: an engine that selects another refuses
+    /// the open `Invalid` (`SUPERBLOCK_CHANGED`) before anything else.
+    /// Every file-backed open states it (DESIGN.md §3).
+    pub expect_blocks: Option<u64>,
 }
 
 impl Default for DbConfig {
@@ -80,9 +90,15 @@ impl Default for DbConfig {
             readers: DEFAULT_READERS,
             snapshot_max_ms: DEFAULT_SNAPSHOT_MAX_MS,
             blob_max: DEFAULT_BLOB_MAX,
+            max_blocks: 0,
+            expect_blocks: None,
         }
     }
 }
+
+/// Blocks a growth appends at a time, written and synced under the sync
+/// gate: 8 MiB (DESIGN.md §3).
+pub const SLICE_BLOCKS: u64 = 1024;
 
 /// A slot's word is its generation, shifted, and its state.
 const FREE: u64 = 0;
@@ -214,6 +230,12 @@ pub struct Db<S: Storage, C: Clock> {
     /// The free-set layout its stores take: [`Layout::REAL`] but in
     /// the simulator and tests.
     layout: Layout,
+    /// [`DbConfig::max_blocks`] and [`DbConfig::expect_blocks`].
+    max_blocks: u64,
+    expect_blocks: Option<u64>,
+    /// A growth's slice: [`SLICE_BLOCKS`] but in the simulator and
+    /// tests.
+    slice: u64,
 }
 
 /// The next [`Db`]'s id: a slot and word alone repeat across stores.
@@ -264,6 +286,9 @@ impl<S: Storage, C: Clock> Db<S, C> {
             log_moved: Condvar::new(),
             id: NEXT_DB.fetch_add(1, Ordering::Relaxed),
             layout: Layout::REAL,
+            max_blocks: config.max_blocks,
+            expect_blocks: config.expect_blocks,
+            slice: SLICE_BLOCKS,
         })
     }
 
@@ -277,6 +302,28 @@ impl<S: Storage, C: Clock> Db<S, C> {
     /// The free-set layout of the stores it creates and opens.
     pub(crate) fn layout(&self) -> Layout {
         self.layout
+    }
+
+    /// Grow in slices of `blocks`: the simulator's smaller ones.
+    pub(crate) fn with_slice(mut self, blocks: u64) -> Self {
+        self.slice = blocks.max(1);
+        self
+    }
+
+    /// A growth's slice, in blocks.
+    pub(crate) fn slice(&self) -> u64 {
+        self.slice
+    }
+
+    /// The largest block count its engines may grow a store to; 0 for
+    /// the store's own size.
+    pub(crate) fn max_blocks(&self) -> u64 {
+        self.max_blocks
+    }
+
+    /// The block count its storage was made for, if stated.
+    pub(crate) fn expect_blocks(&self) -> Option<u64> {
+        self.expect_blocks
     }
 
     /// The log's places as last published.
@@ -401,6 +448,36 @@ impl<S: Storage, C: Clock> Db<S, C> {
             Ok(_) if self.failed() => return Err(Error::Failed),
             _ => {}
         }
+        drop(gate);
+        r
+    }
+
+    /// Run `f` on the free set under the sync gate, both taken here,
+    /// gate first, as every checkpoint's nesting is (DESIGN.md §6, §7).
+    /// `f` returns its result and whether it must fail the store: a
+    /// publishing checkpoint's error after its length change, of any
+    /// kind. That, or a fatal error, fails the store before the free set
+    /// and then the gate are released, so that no upload waiting on the
+    /// free set reserves in one longer than its superblock.
+    pub(crate) fn synced_free<T>(
+        &self,
+        f: impl FnOnce(&mut FreeSet) -> (Result<T, Error>, bool),
+    ) -> Result<T, Error> {
+        let gate = self.sync_gate.lock().map_err(|_| Error::Poisoned)?;
+        if self.failed() {
+            return Err(Error::Failed);
+        }
+        let mut free = self.free_set()?;
+        let (r, fail) = f(&mut free);
+        let r = match r {
+            Err(e) if fail || fatal(&e) => {
+                self.fail();
+                Err(e)
+            }
+            Ok(_) if self.failed() => Err(Error::Failed),
+            r => r,
+        };
+        drop(free);
         drop(gate);
         r
     }

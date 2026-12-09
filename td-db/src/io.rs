@@ -2,6 +2,8 @@
 //! storage I/O and two clocks. Production uses [`FileStorage`] and
 //! [`SystemClock`]; simulation uses `crate::sim`.
 
+use crate::error::Error;
+use crate::layout::BLOCK64;
 use std::fmt;
 use std::fs::File;
 use std::io;
@@ -28,7 +30,8 @@ pub enum IoKind {
     OutOfRange,
     /// Fewer bytes than requested were transferred.
     Short,
-    /// No space to extend or to write.
+    /// No space to extend or to write: the filesystem's, a quota's or a
+    /// file-size limit's refusal.
     NoSpace,
     /// A simulated fault, or the simulated power is off.
     Injected,
@@ -44,6 +47,12 @@ pub struct IoError {
     pub os: Option<i32>,
 }
 
+/// Linux's errnos for a refusal for space, for a toolchain that does
+/// not name their kinds.
+const EFBIG: i32 = 27;
+const ENOSPC: i32 = 28;
+const EDQUOT: i32 = 122;
+
 impl IoError {
     pub const fn new(op: IoOp, kind: IoKind) -> Self {
         Self { op, kind, os: None }
@@ -52,7 +61,10 @@ impl IoError {
     fn from_io(op: IoOp, e: &io::Error) -> Self {
         let kind = match e.kind() {
             io::ErrorKind::UnexpectedEof | io::ErrorKind::WriteZero => IoKind::Short,
-            io::ErrorKind::StorageFull => IoKind::NoSpace,
+            io::ErrorKind::StorageFull
+            | io::ErrorKind::QuotaExceeded
+            | io::ErrorKind::FileTooLarge => IoKind::NoSpace,
+            _ if matches!(e.raw_os_error(), Some(ENOSPC | EDQUOT | EFBIG)) => IoKind::NoSpace,
             _ => IoKind::Os,
         };
         Self {
@@ -60,6 +72,13 @@ impl IoError {
             kind,
             os: e.raw_os_error(),
         }
+    }
+
+    /// The one storage failure that is not fatal (DESIGN.md §3): an
+    /// extension's write of zeros past the storage's size that the
+    /// filesystem refused for space. A failed sync never is.
+    pub fn soft(&self) -> bool {
+        self.op == IoOp::Extend && self.kind == IoKind::NoSpace
     }
 }
 
@@ -77,19 +96,23 @@ impl std::error::Error for IoError {}
 
 /// Positioned, whole-buffer storage I/O. Every method either transfers
 /// all its bytes or fails; the engine treats any write or sync failure
-/// as fatal and never retries (DESIGN.md §7). Reads and writes lie
-/// within `size()`; one that does not is `OutOfRange`, and only
-/// `extend_to` changes the size.
+/// as fatal and never retries (DESIGN.md §7), but for an extension
+/// refused for space. Reads and writes lie within `size()`; one that
+/// does not is `OutOfRange`, and only `extend_to` changes the size.
 pub trait Storage: Send + Sync {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<(), IoError>;
     fn write_at(&self, buf: &[u8], offset: u64) -> Result<(), IoError>;
     /// Make every completed write durable (`fdatasync`).
     fn sync(&self) -> Result<(), IoError>;
     fn size(&self) -> Result<u64, IoError>;
-    /// Append zeros up to `new_size` and make the new size durable.
-    /// A smaller `new_size` is `OutOfRange`; the store never shrinks.
-    /// Making a newly created file's directory entry durable is the
-    /// creator's job.
+    /// Write zeros from the size up to `new_size`, over whatever the
+    /// medium holds there, sync them, and only then make `new_size` the
+    /// size (DESIGN.md §3). A write's error is op `Extend`, the sync's
+    /// op `Sync`; a short write is written once more and that write
+    /// decides. On any error the size is unchanged. A smaller
+    /// `new_size` is `OutOfRange`; the store never shrinks. Making a
+    /// newly created file's directory entry durable is the creator's
+    /// job.
     fn extend_to(&self, new_size: u64) -> Result<(), IoError>;
 }
 
@@ -132,23 +155,38 @@ impl<T: Clock + ?Sized> Clock for &T {
 static ZEROS: [u8; 1 << 20] = [0; 1 << 20];
 
 /// A regular file. The caller opens and locks it; this does only I/O.
-/// Its size is read once and then changed only by `extend_to`, so an
-/// addressing bug cannot silently grow the file.
+/// Its size is the caller's, never the file's length: an existing
+/// store's is its selected superblock's block count, and what the file
+/// holds past it, left by a growth that did not finish, is not read
+/// (DESIGN.md §3). Only `extend_to` changes the size, so an addressing
+/// bug cannot grow the file, and nothing here shortens it.
 pub struct FileStorage {
     file: File,
     size: AtomicU64,
 }
 
 impl FileStorage {
-    pub fn new(file: File) -> Result<Self, IoError> {
-        let size = file
+    /// The file as storage of `size` bytes: a new store's 0, an
+    /// existing one's its selected superblock's block count in bytes. A
+    /// file shorter than that is `Corrupt` ("store truncated"); a longer
+    /// one keeps its excess, unread.
+    pub fn with_size(file: File, size: u64) -> Result<Self, Error> {
+        let len = file
             .metadata()
             .map_err(|e| IoError::from_io(IoOp::Size, &e))?
             .len();
+        if len < size {
+            return Err(Error::corrupt("store truncated", size / BLOCK64));
+        }
         Ok(Self {
             file,
             size: AtomicU64::new(size),
         })
+    }
+
+    /// The file back, to make storage of another size of it.
+    pub fn into_file(self) -> File {
+        self.file
     }
 
     fn within(&self, offset: u64, len: usize, op: IoOp) -> Result<(), IoError> {
@@ -161,17 +199,22 @@ impl FileStorage {
     pub fn file(&self) -> &File {
         &self.file
     }
+}
 
-    /// One positioned write of all of `buf`: a short one is `Short`,
-    /// never continued, as the simulator's is (DESIGN.md §7). Only an
-    /// interrupted call, which wrote nothing, is made again.
-    fn write_once(&self, buf: &[u8], offset: u64, op: IoOp) -> Result<(), IoError> {
-        loop {
-            match self.file.write_at(buf, offset) {
-                Ok(n) => return whole(op, n, buf.len()),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(IoError::from_io(op, &e)),
-            }
+/// One positioned write of all of `buf` through `write`: a short one is
+/// `Short`, never continued, as the simulator's is (DESIGN.md §7). Only
+/// an interrupted call, which wrote nothing, is made again.
+fn write_whole(
+    mut write: impl FnMut(&[u8], u64) -> io::Result<usize>,
+    buf: &[u8],
+    offset: u64,
+    op: IoOp,
+) -> Result<(), IoError> {
+    loop {
+        match write(buf, offset) {
+            Ok(n) => return whole(op, n, buf.len()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(IoError::from_io(op, &e)),
         }
     }
 }
@@ -185,6 +228,40 @@ fn whole(op: IoOp, n: usize, len: usize) -> Result<(), IoError> {
     }
 }
 
+/// An extension's two phases through `write` and `sync` (DESIGN.md §3):
+/// zeros over `from..to`, 1 MiB a write, then the sync. A write's error
+/// is op `Extend`, the sync's op `Sync`. A short write is not a verdict,
+/// since a signal or a filesystem near full also shortens one: writing
+/// goes on while each write makes progress, and the error that ends it
+/// decides (`NoSpace` for `ENOSPC`, `EDQUOT` or `EFBIG`, which is soft).
+/// A write of nothing without an error is `Short`.
+fn append_zeros(
+    mut write: impl FnMut(&[u8], u64) -> io::Result<usize>,
+    sync: impl FnOnce() -> io::Result<()>,
+    from: u64,
+    to: u64,
+) -> Result<(), IoError> {
+    let mut at = from;
+    while at < to {
+        let n = usize::try_from(to - at)
+            .unwrap_or(usize::MAX)
+            .min(ZEROS.len());
+        let zeros = ZEROS.get(..n).unwrap_or_default();
+        let done = loop {
+            match write(zeros, at) {
+                Ok(done) => break done.min(n),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(IoError::from_io(IoOp::Extend, &e)),
+            }
+        };
+        if done == 0 {
+            return Err(IoError::new(IoOp::Extend, IoKind::Short));
+        }
+        at += done as u64;
+    }
+    sync().map_err(|e| IoError::from_io(IoOp::Sync, &e))
+}
+
 impl Storage for FileStorage {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<(), IoError> {
         self.within(offset, buf.len(), IoOp::Read)?;
@@ -195,7 +272,7 @@ impl Storage for FileStorage {
 
     fn write_at(&self, buf: &[u8], offset: u64) -> Result<(), IoError> {
         self.within(offset, buf.len(), IoOp::Write)?;
-        self.write_once(buf, offset, IoOp::Write)
+        write_whole(|b, at| self.file.write_at(b, at), buf, offset, IoOp::Write)
     }
 
     fn sync(&self) -> Result<(), IoError> {
@@ -210,21 +287,16 @@ impl Storage for FileStorage {
 
     /// Not concurrent with itself: the engine extends from one thread.
     fn extend_to(&self, new_size: u64) -> Result<(), IoError> {
-        let mut at = self.size.load(Ordering::Acquire);
+        let at = self.size.load(Ordering::Acquire);
         if new_size < at {
             return Err(IoError::new(IoOp::Extend, IoKind::OutOfRange));
         }
-        while at < new_size {
-            let n = usize::try_from(new_size - at)
-                .unwrap_or(usize::MAX)
-                .min(ZEROS.len());
-            let zeros = ZEROS.get(..n).unwrap_or_default();
-            self.write_once(zeros, at, IoOp::Extend)?;
-            at += n as u64;
-        }
-        self.file
-            .sync_all()
-            .map_err(|e| IoError::from_io(IoOp::Extend, &e))?;
+        append_zeros(
+            |b, at| self.file.write_at(b, at),
+            || self.file.sync_all(),
+            at,
+            new_size,
+        )?;
         self.size.store(new_size, Ordering::Release);
         Ok(())
     }
@@ -276,14 +348,17 @@ mod tests {
     use super::*;
     use std::fs::OpenOptions;
 
-    fn storage(dir: &td_fs::TempDir) -> FileStorage {
-        let file = OpenOptions::new()
+    fn file(dir: &td_fs::TempDir) -> File {
+        OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(dir.path().join("store"))
-            .unwrap();
-        FileStorage::new(file).unwrap()
+            .unwrap()
+    }
+
+    fn storage(dir: &td_fs::TempDir) -> FileStorage {
+        FileStorage::with_size(file(dir), 0).unwrap()
     }
 
     #[test]
@@ -318,13 +393,165 @@ mod tests {
         let e = s.write_at(&buf, 96).unwrap_err();
         assert_eq!((e.op, e.kind), (IoOp::Write, IoKind::OutOfRange));
         assert_eq!(s.file().metadata().unwrap().len(), 100);
-        // The size is read when the file is adopted.
-        let reopened = FileStorage::new(s.file().try_clone().unwrap()).unwrap();
-        assert_eq!(reopened.size().unwrap(), 100);
         let e = s.extend_to(50).unwrap_err();
         assert_eq!(e.kind, IoKind::OutOfRange);
         let e = s.write_at(&buf, u64::MAX - 3).unwrap_err();
         assert_eq!(e.kind, IoKind::OutOfRange);
+    }
+
+    /// The size is the caller's, never the file's length: bytes past it
+    /// are not read, the next extension writes zeros over them, and a
+    /// file shorter than the size is refused.
+    #[test]
+    fn the_size_is_the_callers_and_a_tail_is_written_over() {
+        let dir = td_fs::TempDir::new("td-db-io").unwrap();
+        let f = file(&dir);
+        f.write_all_at(&[7u8; 3 * 8192], 0).unwrap();
+        let s = FileStorage::with_size(f, 8192).unwrap();
+        assert_eq!(s.size().unwrap(), 8192);
+        let mut buf = [0u8; 8];
+        let e = s.read_at(&mut buf, 8192).unwrap_err();
+        assert_eq!((e.op, e.kind), (IoOp::Read, IoKind::OutOfRange));
+        s.extend_to(2 * 8192).unwrap();
+        let mut block = [1u8; 8192];
+        s.read_at(&mut block, 8192).unwrap();
+        assert!(block.iter().all(|&b| b == 0));
+        // Below the size and past the new one, untouched; the file is
+        // never shortened.
+        s.read_at(&mut block, 0).unwrap();
+        assert!(block.iter().all(|&b| b == 7));
+        assert_eq!(s.file().metadata().unwrap().len(), 3 * 8192);
+        let f = s.into_file();
+        let mut tail = [0u8; 8];
+        f.read_exact_at(&mut tail, 2 * 8192).unwrap();
+        assert_eq!(tail, [7; 8]);
+        assert_eq!(
+            FileStorage::with_size(f, 4 * 8192).err(),
+            Some(Error::corrupt("store truncated", 4))
+        );
+    }
+
+    /// An extension writes zeros from the size on and nowhere below it,
+    /// syncs, and counts no byte it did not write.
+    #[test]
+    fn an_extension_writes_from_the_size_and_then_syncs() {
+        let mut log = Vec::new();
+        let mut synced = false;
+        append_zeros(
+            |b, at| {
+                assert!(b.iter().all(|&x| x == 0));
+                log.push((at, b.len()));
+                Ok(b.len())
+            },
+            || {
+                synced = true;
+                Ok(())
+            },
+            8192,
+            8192 + (3 << 20) / 2,
+        )
+        .unwrap();
+        assert!(synced);
+        assert_eq!(log, [(8192, 1 << 20), (8192 + (1 << 20), 1 << 19)]);
+    }
+
+    /// Short writes go on from where each stopped while each makes
+    /// progress (review L6): several short ones and then whole ones
+    /// extend; the error that ends them decides, `NoSpace` soft; a
+    /// write of nothing without an error is `Short`.
+    #[test]
+    fn short_extension_writes_go_on_while_they_progress() {
+        let mut calls = Vec::new();
+        append_zeros(
+            |b, at| {
+                calls.push((at, b.len()));
+                Ok(if calls.len() <= 3 { 100 } else { b.len() })
+            },
+            || Ok(()),
+            0,
+            4096,
+        )
+        .unwrap();
+        assert_eq!(calls, [(0, 4096), (100, 3996), (200, 3896), (300, 3796)]);
+        let mut calls = 0;
+        let e = append_zeros(
+            |b, _| {
+                calls += 1;
+                Ok(if calls <= 4 { b.len() / 2 } else { 0 })
+            },
+            || Err(io::Error::other("no sync after a failed write")),
+            0,
+            4096,
+        )
+        .unwrap_err();
+        assert_eq!((e.op, e.kind, calls), (IoOp::Extend, IoKind::Short, 5));
+        // The error that ends the short writes is the verdict.
+        let mut calls = 0;
+        let e = append_zeros(
+            |b, _| {
+                calls += 1;
+                if calls <= 3 {
+                    Ok(b.len() / 2)
+                } else {
+                    Err(io::Error::from_raw_os_error(ENOSPC))
+                }
+            },
+            || Ok(()),
+            0,
+            4096,
+        )
+        .unwrap_err();
+        assert!(e.soft(), "{e:?}");
+        assert_eq!(calls, 4);
+    }
+
+    /// A write's error is op `Extend`, the sync's op `Sync`: only the
+    /// first can be soft.
+    #[test]
+    fn an_extension_reports_its_write_and_its_sync_apart() {
+        let e = append_zeros(
+            |_, _| Err(io::Error::from_raw_os_error(ENOSPC)),
+            || Ok(()),
+            0,
+            8,
+        )
+        .unwrap_err();
+        assert_eq!(
+            (e.op, e.kind, e.os),
+            (IoOp::Extend, IoKind::NoSpace, Some(28))
+        );
+        assert!(e.soft());
+        let e = append_zeros(
+            |b, _| Ok(b.len()),
+            || Err(io::Error::from_raw_os_error(ENOSPC)),
+            0,
+            8,
+        )
+        .unwrap_err();
+        assert_eq!((e.op, e.kind), (IoOp::Sync, IoKind::NoSpace));
+        assert!(!e.soft());
+        let e =
+            append_zeros(|_, _| Err(io::Error::from_raw_os_error(5)), || Ok(()), 0, 8).unwrap_err();
+        assert_eq!((e.op, e.kind), (IoOp::Extend, IoKind::Os));
+        assert!(!e.soft());
+    }
+
+    #[test]
+    fn refusals_for_space_map_to_no_space() {
+        for errno in [ENOSPC, EDQUOT, EFBIG] {
+            let e = IoError::from_io(IoOp::Extend, &io::Error::from_raw_os_error(errno));
+            assert_eq!((e.kind, e.os), (IoKind::NoSpace, Some(errno)), "{errno}");
+        }
+        for kind in [
+            io::ErrorKind::StorageFull,
+            io::ErrorKind::QuotaExceeded,
+            io::ErrorKind::FileTooLarge,
+        ] {
+            let e = IoError::from_io(IoOp::Write, &io::Error::from(kind));
+            assert_eq!(e.kind, IoKind::NoSpace, "{kind:?}");
+        }
+        let e = IoError::from_io(IoOp::Write, &io::Error::from_raw_os_error(5));
+        assert_eq!(e.kind, IoKind::Os);
     }
 
     #[test]
@@ -334,6 +561,18 @@ mod tests {
             let e = whole(op, n, if op == IoOp::Extend { 4096 } else { 8 }).unwrap_err();
             assert_eq!((e.op, e.kind), (op, IoKind::Short));
         }
+        let mut calls = 0;
+        let e = write_whole(
+            |b, _| {
+                calls += 1;
+                Ok(b.len() - 1)
+            },
+            &[0; 8],
+            0,
+            IoOp::Write,
+        )
+        .unwrap_err();
+        assert_eq!((e.kind, calls), (IoKind::Short, 1));
         // A whole write through the file goes through the same check.
         let dir = td_fs::TempDir::new("td-db-io").unwrap();
         let s = storage(&dir);

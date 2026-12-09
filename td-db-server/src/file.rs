@@ -1,5 +1,6 @@
 //! The store file (DESIGN.md §3): creating it no-copy-on-write on
-//! btrfs, opening it locked and checked, growing it offline, and the
+//! btrfs, opening it locked and checked as storage of its selected
+//! superblock's size, growing it offline through the engine, and the
 //! offline halves of section 17: verifying a store no process serves
 //! and restoring a backup into a new one. The raw flag calls are
 //! `nocow_sys`'s; this module is their only caller, and the engine
@@ -16,12 +17,16 @@ use std::path::Path;
 use td_alloc::{Budget, BudgetVec};
 use td_db::backup::{self, StreamError, Summary};
 use td_db::cache::{Cache, DEFAULT_FRAMES, MIN_FRAMES};
-use td_db::db::{Db, DbConfig};
-use td_db::engine::{Engine, Outcome, Request, TxnRequest, REPLAY_FRAMES_MAX};
-use td_db::error::{Error, BUSY_CACHE, BUSY_CACHE_TABLE};
+use td_db::db::{Db, DbConfig, SLICE_BLOCKS};
+use td_db::engine::{
+    min_grow, Engine, Grown, Outcome, Request, TxnRequest, RECOVERY_RETRIES, REPLAY_FRAMES_MAX,
+};
+use td_db::error::{Error, BUSY_CACHE, BUSY_CACHE_TABLE, SUPERBLOCK_CHANGED};
+use td_db::freeset::Layout;
 use td_db::io::{Clock, FileStorage, Storage, SystemClock};
-use td_db::layout::{BLOCK64, MAX_LOG, MIN_LOG};
-use td_db::store::{Checkpoint, CreateOptions, Store};
+use td_db::layout::{BLOCK64, MAX_LOG, MIN_LOG, SUPERBLOCKS};
+use td_db::store::CreateOptions;
+use td_db::superblock::Superblock;
 use td_db::{superblock, verify};
 use td_db_client::schema::Schema;
 use td_db_plan::Plans;
@@ -58,6 +63,8 @@ pub enum FileError {
     Archive(&'static str),
     /// An archive segment that does not read.
     Segment(td_db::archive::ArchiveError),
+    /// An offline growth that stopped short, and the store's size then.
+    Grow(&'static str, u64),
 }
 
 impl std::fmt::Display for FileError {
@@ -78,6 +85,7 @@ impl std::fmt::Display for FileError {
             FileError::Import(r) => write!(f, "{r}"),
             FileError::Archive(m) => write!(f, "the archive: {m}"),
             FileError::Segment(e) => write!(f, "{e}"),
+            FileError::Grow(why, size) => write!(f, "{why}: the store is {size} bytes"),
         }
     }
 }
@@ -131,7 +139,7 @@ pub(crate) fn lock(file: &File) -> Result<(), FileError> {
 
 /// Open an existing store file read-write, exclusively locked and
 /// checked (DESIGN.md §3).
-pub fn open(path: &Path) -> Result<File, FileError> {
+fn open(path: &Path) -> Result<File, FileError> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -140,6 +148,90 @@ pub fn open(path: &Path) -> Result<File, FileError> {
     lock(&file)?;
     check_open(&file)?;
     Ok(file)
+}
+
+/// A store file opened read-write as storage of its selected
+/// superblock's size (DESIGN.md §3).
+pub struct Opened {
+    pub storage: FileStorage,
+    /// The selected superblock's block count: what every open of the
+    /// storage states, as `DbConfig::expect_blocks`.
+    pub blocks: u64,
+    /// Bytes the file holds past the storage's size, left by a growth
+    /// that did not finish: never read, written over by the next.
+    pub tail: u64,
+}
+
+/// `file`, locked and checked, as storage of the size its selected
+/// superblock counts, whatever its length: the superblock copies read
+/// through storage of them alone, selected as an open selects, then the
+/// storage made at the count. A file shorter than that is `Corrupt`.
+/// Nothing is cut: what lies past the count is left as it is.
+fn sized(file: File) -> Result<(FileStorage, Superblock, u64), FileError> {
+    let len = file
+        .metadata()
+        .map_err(|e| FileError::Io("stat the store", e))?
+        .len();
+    let probe = FileStorage::with_size(file, len.min(SUPERBLOCKS * BLOCK64))?;
+    let sb = superblock::select_read_only(&probe)?.superblock;
+    let bytes = sb
+        .block_count
+        .checked_mul(BLOCK64)
+        .ok_or(FileError::Store(Error::Invalid("store size")))?;
+    let storage = FileStorage::with_size(probe.into_file(), bytes)?;
+    Ok((storage, sb, len.saturating_sub(bytes)))
+}
+
+/// Open the store at `path` read-write, locked and checked, as storage
+/// of its selected superblock's size (DESIGN.md §3): the one way a
+/// store file is opened to be written.
+pub fn open_store(path: &Path) -> Result<Opened, FileError> {
+    let (storage, sb, tail) = sized(open(path)?)?;
+    #[cfg(test)]
+    opened_hook(path);
+    Ok(Opened {
+        storage,
+        blocks: sb.block_count,
+        tail,
+    })
+}
+
+/// Open the store at `path` read-only, taking the lock every open
+/// takes, as storage of its selected superblock's size, and that
+/// superblock: what an offline verify or export reads without writing.
+pub(crate) fn open_read_only(path: &Path) -> Result<(FileStorage, Superblock), FileError> {
+    // flock(2) takes the exclusive lock on a read-only descriptor too,
+    // and a server's lock excludes it as it excludes a writable one.
+    let ro = File::open(path).map_err(|e| FileError::Io("open", e))?;
+    lock(&ro)?;
+    check_open(&ro)?;
+    let (storage, sb, _) = sized(ro)?;
+    Ok((storage, sb))
+}
+
+/// Whether `e` is the engine's refusal of a superblock other than the
+/// one its storage was made for: select again and open again.
+pub(crate) fn reselect(e: &Error) -> bool {
+    matches!(e, Error::Invalid(m) if *m == SUPERBLOCK_CHANGED)
+}
+
+/// Run between the file layer's selection and the engine's, once, for
+/// the store at its path: a test's way to change what the engine reads.
+#[cfg(test)]
+pub(crate) type OpenedHook = (std::path::PathBuf, Box<dyn FnOnce() + Send>);
+
+#[cfg(test)]
+pub(crate) static OPENED_HOOK: std::sync::Mutex<Option<OpenedHook>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn opened_hook(path: &Path) {
+    let mut h = OPENED_HOOK.lock().unwrap_or_else(|p| p.into_inner());
+    if h.as_ref().is_some_and(|(p, _)| p == path) {
+        if let Some((_, f)) = h.take() {
+            drop(h);
+            f();
+        }
+    }
 }
 
 /// The log area a store of `size` bytes takes by default: 256 MiB, at
@@ -200,7 +292,7 @@ pub(crate) fn random16() -> Result<[u8; 16], FileError> {
 }
 
 fn initialise(budget: &Budget, file: File, new: &NewStore<'_>) -> Result<(), FileError> {
-    let storage = FileStorage::new(file).map_err(Error::Io)?;
+    let storage = FileStorage::with_size(file, 0)?;
     let clock = SystemClock::new();
     let opts = CreateOptions {
         size: new.size,
@@ -279,30 +371,86 @@ pub(crate) fn activate_first<S: Storage + Copy, C: Clock>(
 }
 
 /// Grow the store at `path`, served by no process, to `size` bytes
-/// (DESIGN.md §3): recover it, so that its log is checkpointed, then
-/// append zeros, sync, and publish the new block count in the next
-/// superblock.
+/// (DESIGN.md §3): recover it, then grow it through its engine, which
+/// appends zeros in slices, each synced, and publishes the larger count
+/// in a checkpoint every gibibyte and at the end. A size not past the
+/// store's, off a block, past the ceiling or less than the least growth
+/// past it is refused, against the selected superblock before the
+/// store is recovered; one the filesystem refuses part way leaves the
+/// store at what was published.
 pub fn grow(path: &Path, size: u64) -> Result<(), FileError> {
     let budget = Budget::new(usize::MAX).map_err(|_| Error::Alloc)?;
-    let file = open(path)?;
-    let storage = FileStorage::new(file).map_err(Error::Io)?;
-    grow_storage(&budget, &storage, size)
+    let blocks = target(size)?;
+    let config = DbConfig {
+        max_blocks: blocks,
+        ..DbConfig::default()
+    };
+    with_store_checked(
+        &budget,
+        path,
+        &config,
+        |count| growth(count, blocks),
+        |engine| grown(engine, blocks),
+    )
 }
 
-/// Grow the store `storage` to `size` bytes: recovered and
-/// checkpointed, then grown by a checkpoint of its own.
+/// Whether a store of `count` blocks may grow to `blocks`: past it, by
+/// the least growth at least (DESIGN.md §6), as the engine judges.
+fn growth(count: u64, blocks: u64) -> Result<(), FileError> {
+    if blocks <= count {
+        return Err(FileError::Store(Error::Invalid("store size")));
+    }
+    if blocks < count.saturating_add(min_grow(Layout::REAL, blocks, SLICE_BLOCKS)) {
+        return Err(FileError::Store(Error::Invalid(
+            "a growth of less than the least increment",
+        )));
+    }
+    Ok(())
+}
+
+/// `size` in blocks, whole.
+fn target(size: u64) -> Result<u64, FileError> {
+    if !size.is_multiple_of(BLOCK64) {
+        return Err(FileError::Store(Error::Invalid("store size")));
+    }
+    Ok(size / BLOCK64)
+}
+
+/// Grow the store `storage`, of `blocks` blocks, which this process
+/// made, to `size` bytes: recovered, then grown through its engine.
 pub(crate) fn grow_storage(
     budget: &Budget,
     storage: &FileStorage,
+    blocks: u64,
     size: u64,
 ) -> Result<(), FileError> {
-    with_recovered(budget, storage, &DbConfig::default(), |engine| {
-        engine.checkpoint().map_err(FileError::Store)
-    })?;
-    let (mut store, mut free, _) = Store::open(budget, storage)?;
-    let next = Checkpoint::of(store.superblock());
-    store.grow(budget, &mut free, size, &next, td_db::db::Pins::NONE)?;
-    Ok(())
+    let to = target(size)?;
+    let config = DbConfig {
+        max_blocks: to,
+        ..DbConfig::default()
+    };
+    with_recovered(budget, storage, blocks, &config, |engine| grown(engine, to))
+}
+
+/// Grow `engine`'s store to `blocks`, offline.
+fn grown(engine: &mut Engine<'_, &FileStorage, SystemClock>, blocks: u64) -> Result<(), FileError> {
+    growth(engine.superblock().block_count, blocks)?;
+    let r = engine.grow_blocking(blocks, 0)?;
+    let size = engine.superblock().block_count.saturating_mul(BLOCK64);
+    match r {
+        Grown::Published => Ok(()),
+        Grown::NoSpace => Err(FileError::Grow(
+            "the filesystem refused space; what was filled past the store is a tail the next \
+             grow writes over",
+            size,
+        )),
+        // Offline nothing pins releases, so this is not expected; what
+        // was filled is a tail at the next open.
+        Grown::Unpublished => Err(FileError::Grow(
+            "filled and not published; what was filled is a tail the next grow writes over",
+            size,
+        )),
+    }
 }
 
 /// Whether `e` is the cache's own limit, which a larger cache lifts: its
@@ -312,8 +460,10 @@ pub(crate) fn needs_cache(e: &Error) -> bool {
     matches!(e, Error::Busy(BUSY_CACHE | BUSY_CACHE_TABLE))
 }
 
-/// The one offline open of a store (DESIGN.md §7, §16): `storage`
-/// recovered, as every open does, then `f` with its engine. Recovery
+/// The one offline open of a store (DESIGN.md §7, §16): `storage`, made
+/// for a superblock of `blocks` blocks, recovered as every open does,
+/// then `f` with its engine. The open states `blocks`, and an engine
+/// that selects another superblock refuses it (DESIGN.md §3). Recovery
 /// replays a group whole in the cache, and a primary with a larger cache
 /// may have committed one that the default does not hold: on the
 /// cache's own limit the open is tried again in a cache twice the size,
@@ -325,15 +475,20 @@ pub(crate) fn needs_cache(e: &Error) -> bool {
 pub(crate) fn with_recovered<R>(
     budget: &Budget,
     storage: &FileStorage,
+    blocks: u64,
     config: &DbConfig,
     f: impl FnOnce(&mut Engine<'_, &FileStorage, SystemClock>) -> Result<R, FileError>,
 ) -> Result<R, FileError> {
+    let config = DbConfig {
+        expect_blocks: Some(blocks),
+        ..*config
+    };
     let mut frames = DEFAULT_FRAMES;
     loop {
         let db = Db::new(
             Cache::new(budget, storage, frames)?,
             SystemClock::new(),
-            config,
+            &config,
         )?;
         let opened = Engine::open_retrying(&db);
         match opened {
@@ -342,6 +497,52 @@ pub(crate) fn with_recovered<R>(
                 frames = frames.saturating_mul(2).min(REPLAY_FRAMES_MAX);
             }
             Err(e) => return Err(FileError::Store(e)),
+        }
+    }
+}
+
+/// Open the store at `path` (`open_store`), recovered, and run `f` with
+/// its engine: [`with_recovered`], with the file selected and opened
+/// again when the engine selected another superblock than the file
+/// layer, at most [`RECOVERY_RETRIES`] times (DESIGN.md §3).
+pub(crate) fn with_store<R>(
+    budget: &Budget,
+    path: &Path,
+    config: &DbConfig,
+    f: impl FnOnce(&mut Engine<'_, &FileStorage, SystemClock>) -> Result<R, FileError>,
+) -> Result<R, FileError> {
+    with_store_checked(budget, path, config, |_| Ok(()), f)
+}
+
+/// [`with_store`], `check` judging each selected block count first,
+/// before the store is recovered or written.
+fn with_store_checked<R>(
+    budget: &Budget,
+    path: &Path,
+    config: &DbConfig,
+    check: impl Fn(u64) -> Result<(), FileError>,
+    f: impl FnOnce(&mut Engine<'_, &FileStorage, SystemClock>) -> Result<R, FileError>,
+) -> Result<R, FileError> {
+    let mut f = Some(f);
+    let mut tries = 0;
+    loop {
+        let opened = open_store(path)?;
+        check(opened.blocks)?;
+        let r = with_recovered(
+            budget,
+            &opened.storage,
+            opened.blocks,
+            config,
+            |engine| match f.take() {
+                Some(f) => f(engine),
+                None => Err(FileError::Store(Error::Invalid("an open run twice"))),
+            },
+        );
+        match r {
+            Err(FileError::Store(e)) if reselect(&e) && f.is_some() && tries < RECOVERY_RETRIES => {
+                tries += 1
+            }
+            r => return r,
         }
     }
 }
@@ -373,21 +574,33 @@ pub(crate) fn with_executor<S: Storage, C: Clock, R>(
     Ok(f(Some(&mut ex)))
 }
 
-/// Verify the store in `storage` (DESIGN.md §17): recover it, as every
-/// open does, checkpoint and hold that checkpoint, then run every check
-/// on it, each finding and the sums to `line`.
+/// Verify the store in `storage`, made for a superblock of `blocks`
+/// blocks (DESIGN.md §17): recover it, as every open does, checkpoint
+/// and hold that checkpoint, then run every check on it, each finding
+/// and the sums to `line`.
 pub(crate) fn verify_storage(
     budget: &Budget,
     storage: &FileStorage,
+    blocks: u64,
     line: &mut dyn FnMut(std::fmt::Arguments<'_>) -> bool,
 ) -> Result<Verified, FileError> {
-    with_recovered(budget, storage, &DbConfig::default(), |engine| {
-        let (snap, sb) = engine.hold(u64::MAX / 2_000_000)?;
-        let r = with_executor(&snap, budget, |ex| {
-            audit::run(storage, &snap, &sb, ex, budget, &|| true, line)
-        })?;
-        r.map_err(FileError::Verify)
+    with_recovered(budget, storage, blocks, &DbConfig::default(), |engine| {
+        verify_engine(budget, engine, line)
     })
+}
+
+/// Hold `engine`'s checkpoint and run every check on it.
+fn verify_engine(
+    budget: &Budget,
+    engine: &mut Engine<'_, &FileStorage, SystemClock>,
+    line: &mut dyn FnMut(std::fmt::Arguments<'_>) -> bool,
+) -> Result<Verified, FileError> {
+    let (snap, sb) = engine.hold(u64::MAX / 2_000_000)?;
+    let storage = *engine.store().storage();
+    let r = with_executor(&snap, budget, |ex| {
+        audit::run(storage, &snap, &sb, ex, budget, &|| true, line)
+    })?;
+    r.map_err(FileError::Verify)
 }
 
 /// Verify the store at `path`, served by no process (DESIGN.md §17),
@@ -406,13 +619,7 @@ pub fn verify(
     path: &Path,
     line: &mut dyn FnMut(std::fmt::Arguments<'_>) -> bool,
 ) -> Result<Verified, FileError> {
-    // flock(2) takes the exclusive lock on a read-only descriptor too,
-    // and a server's lock excludes it as it excludes a writable one.
-    let ro = File::open(path).map_err(|e| FileError::Io("open", e))?;
-    lock(&ro)?;
-    check_open(&ro)?;
-    let reader = FileStorage::new(ro).map_err(Error::Io)?;
-    let sb = superblock::select_read_only(&reader)?.superblock;
+    let (reader, sb) = open_read_only(path)?;
     let budget = Budget::new(VERIFY_BUDGET).map_err(|_| FileError::Schema("memory"))?;
     let mut findings = 0u64;
     verify::superblock_copies(&reader, &sb, &mut |f| {
@@ -446,8 +653,9 @@ pub fn verify(
              recovery, which writes the store"
         ));
         drop(reader);
-        let storage = FileStorage::new(open(path)?).map_err(Error::Io)?;
-        return verify_storage(&budget, &storage, line);
+        return with_store(&budget, path, &DbConfig::default(), |engine| {
+            verify_engine(&budget, engine, line)
+        });
     }
     let db = Db::new(
         Cache::new(&budget, &reader, DEFAULT_FRAMES)?,
@@ -506,15 +714,16 @@ fn restore_into(
     line: &mut dyn FnMut(std::fmt::Arguments<'_>) -> bool,
 ) -> Result<(Summary, Verified), FileError> {
     let budget = Budget::new(VERIFY_BUDGET).map_err(|_| FileError::Schema("memory"))?;
-    let storage = FileStorage::new(file).map_err(Error::Io)?;
+    let storage = FileStorage::with_size(file, 0)?;
     let (summary, _) =
         backup::restore(&storage, source, random16()?, size).map_err(FileError::Stream)?;
     sync_parent(path)?;
     let have = storage.size().map_err(Error::Io)?;
     if let Some(n) = size.filter(|&n| n > have) {
-        grow_storage(&budget, &storage, n)?;
+        grow_storage(&budget, &storage, have / BLOCK64, n)?;
     }
-    let v = verify_storage(&budget, &storage, line)?;
+    let blocks = storage.size().map_err(Error::Io)? / BLOCK64;
+    let v = verify_storage(&budget, &storage, blocks, line)?;
     if v.findings > 0 {
         return Err(FileError::Findings(v.findings));
     }

@@ -125,8 +125,8 @@ fn with_store_clock<R>(
     f: impl FnOnce(&SDb<'_>, &mut Eng<'_>, &SimClock) -> R,
 ) -> R {
     let _slot = Slot::take();
-    // Creating the store grows the simulator's seven backing buffers once.
-    let s = SimStorage::with_admission(0, 36 << 20, 1, td_alloc::Alloc::new(7)).unwrap();
+    // Creating the store grows the simulator's eight backing buffers once.
+    let s = SimStorage::with_admission(0, 36 << 20, 1, td_alloc::Alloc::new(8)).unwrap();
     let clock = SimClock::new(NOW);
     let db = Db::new(
         Cache::new(memory, &s, FRAMES).unwrap(),

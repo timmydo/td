@@ -1798,7 +1798,7 @@ mod tests {
     fn request_paths_do_not_allocate() {
         let blocks = 800;
         let bytes = blocks * BLOCK64;
-        let s = SimStorage::with_admission(bytes, bytes, 11, td_alloc::Alloc::new(7)).unwrap();
+        let s = SimStorage::with_admission(bytes, bytes, 11, td_alloc::Alloc::new(8)).unwrap();
         let memory = crate::cache::tests::setup_budget();
         let cache = Cache::with_frames(&memory, &s, 48).unwrap();
         let mut free = FreeSet::new(&memory, Layout::REAL, blocks, GRID).unwrap();

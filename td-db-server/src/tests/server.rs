@@ -301,7 +301,7 @@ fn the_recovered_store_admits_its_generations_on_the_service_root() {
     // sides of the handoff to the service with a single finite root.
     let engine_attempts = {
         let budget = root(8192);
-        let disk = td_db::io::FileStorage::new(file::open(&store).unwrap()).unwrap();
+        let disk = file::open_store(&store).unwrap().storage;
         let cache =
             td_db::cache::Cache::new(&budget, &disk, opts.config.cache_frames as usize).unwrap();
         let db =
@@ -349,40 +349,6 @@ fn the_recovered_store_admits_its_generations_on_the_service_root() {
     assert_eq!(exit, Exit::Stopped);
 }
 
-#[test]
-fn offline_growth_retries_after_a_caller_refusal() {
-    use td_db::io::{FileStorage, Storage};
-    let dir = td_fs::TempDir::new("db-grow-admission").unwrap();
-    let path = dir.path().join("store");
-    let size = 8 << 20;
-    let next = 2 * size;
-    file::create(
-        &path,
-        &NewStore {
-            size,
-            log_bytes: 1 << 20,
-            schema: None,
-        },
-    )
-    .unwrap();
-    let disk = FileStorage::new(file::open(&path).unwrap()).unwrap();
-    {
-        let denied = Budget::with_reservation_limit(usize::MAX, 0).unwrap();
-        assert!(matches!(
-            file::grow_storage(&denied, &disk, next),
-            Err(file::FileError::Store(td_db::error::Error::Alloc))
-        ));
-        assert_eq!(disk.size().unwrap(), size);
-        let admission = Budget::new(usize::MAX).unwrap();
-        file::grow_storage(&admission, &disk, next).unwrap();
-        let (store, _, _) = td_db::store::Store::open(&admission, &disk).unwrap();
-        assert_eq!(
-            store.superblock().block_count * td_db::layout::BLOCK64,
-            next
-        );
-    }
-}
-
 /// A failed assertion while served stops the server and comes out as
 /// the panic it was, rather than a scope waiting on the server: the
 /// store then serves again.
@@ -412,6 +378,35 @@ fn a_failed_assertion_while_served_stops_the_server() {
     });
     assert!(r.is_err());
     served(&store, &run, || assert!(put(&run, 2)));
+}
+
+/// Review L4: a start whose file layer could not read the newest
+/// superblock pair and whose engine then could selects and opens
+/// again, and serves the newer count (DESIGN.md §3).
+#[test]
+fn a_start_whose_engine_selects_another_superblock_opens_again() {
+    use super::growth::{between_selections, hook_ran, newest_pair_damaged, put_back};
+    let _serial = super::hooks();
+    let dir = td_fs::TempDir::new_in(&short_root().unwrap(), "tdsr").unwrap();
+    let store = dir.path().join("store");
+    let run = dir.path().join("run");
+    std::fs::create_dir(&run).unwrap();
+    file::create(
+        &store,
+        &NewStore {
+            size: 64 << 20,
+            log_bytes: file::default_log(64 << 20),
+            schema: Some(V1.as_bytes()),
+        },
+    )
+    .unwrap();
+    file::grow(&store, 72 << 20).unwrap();
+    let saved = newest_pair_damaged(&store);
+    let p = store.clone();
+    between_selections(&store, move || put_back(&p, &saved));
+    served(&store, &run, || assert!(put(&run, 1)));
+    assert!(hook_ran(&store));
+    assert_eq!(file::open_store(&store).unwrap().blocks, (72 << 20) / 8192);
 }
 
 #[test]
@@ -1284,7 +1279,7 @@ fn now_answers_the_store_clock_ahead_of_the_wall() {
             .open(&store)
             .unwrap();
         file::prepare_new(&f).unwrap();
-        let disk = td_db::io::FileStorage::new(f).unwrap();
+        let disk = td_db::io::FileStorage::with_size(f, 0).unwrap();
         let budget = Budget::new(file::SCHEMA_BUDGET).unwrap();
         let cache = td_db::cache::Cache::new(&budget, &disk, td_db::cache::MIN_FRAMES).unwrap();
         let db = td_db::db::Db::new(cache, clock, &Default::default()).unwrap();

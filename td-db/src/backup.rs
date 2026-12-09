@@ -28,6 +28,8 @@
 //! finds a damaged, dropped, repeated, reordered or truncated frame,
 //! not a forger.
 
+use crate::db::SLICE_BLOCKS;
+use crate::engine::min_grow;
 use crate::error::Error;
 use crate::freeset::{Layout, Reader, READER_BUFS};
 use crate::io::Storage;
@@ -94,6 +96,12 @@ pub enum StreamError {
     Store(Error),
     /// The size asked for, in bytes, is under the backup's store's.
     Size { asked: u64, store: u64 },
+    /// The size asked for is past the backup's store, by less than the
+    /// least growth `least` or not in whole blocks: the growth after
+    /// the restore would refuse it (DESIGN.md §3).
+    Growth { asked: u64, store: u64, least: u64 },
+    /// A size past the ceiling of `most` bytes (DESIGN.md §3).
+    Ceiling { asked: u64, most: u64 },
 }
 
 impl fmt::Display for StreamError {
@@ -108,6 +116,19 @@ impl fmt::Display for StreamError {
             StreamError::Size { asked, store } => write!(
                 f,
                 "a size of {asked} bytes under the backup's store of {store}"
+            ),
+            StreamError::Growth {
+                asked,
+                store,
+                least,
+            } => write!(
+                f,
+                "a size of {asked} bytes past the backup's store of {store} grows it by \\
+                 less than the least growth, {least} bytes, or not in whole blocks"
+            ),
+            StreamError::Ceiling { asked, most } => write!(
+                f,
+                "a size of {asked} bytes past the most a store may be, {most} bytes"
             ),
         }
     }
@@ -609,7 +630,9 @@ pub fn read<R: Read>(
 /// checkpoint's superblock under the new epoch `epoch` with the
 /// barrier set (DESIGN.md §17), its pair written and synced. Returns
 /// that superblock. A refused stream leaves no superblock, so the
-/// storage holds no store. A `size` in bytes under the source's store
+/// storage holds no store. A `size` in bytes under the source's store,
+/// or past it by less than the least growth, not in whole blocks or
+/// past the ceiling, which the growth after the restore would refuse,
 /// is refused at the superblock frame, before anything is written.
 pub fn restore<R: Read>(
     storage: &dyn Storage,
@@ -627,6 +650,23 @@ pub fn restore<R: Read>(
             if let Some(asked) = size.filter(|&s| s < need) {
                 under = Some(StreamError::Size { asked, store: need });
                 return Err(Error::Invalid("a size under the backup's store"));
+            }
+            if let Some(asked) = size.filter(|&s| s > need) {
+                let most = crate::store::ceiling(Layout::REAL).saturating_mul(BLOCK64);
+                if asked > most {
+                    under = Some(StreamError::Ceiling { asked, most });
+                    return Err(Error::Invalid("a size past the ceiling"));
+                }
+                let least =
+                    min_grow(Layout::REAL, asked / BLOCK64, SLICE_BLOCKS).saturating_mul(BLOCK64);
+                if !asked.is_multiple_of(BLOCK64) || asked < need.saturating_add(least) {
+                    under = Some(StreamError::Growth {
+                        asked,
+                        store: need,
+                        least,
+                    });
+                    return Err(Error::Invalid("a size the growth after would refuse"));
+                }
             }
             if storage.size()? < need {
                 storage.extend_to(need)?;

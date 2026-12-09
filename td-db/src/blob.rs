@@ -511,6 +511,12 @@ impl<S: Storage, C: Clock> Db<S, C> {
             return Err(Error::Invalid("store not open"));
         }
         let mut free = self.free_set()?;
+        // Judged again under the free set's mutex: a checkpoint that
+        // failed holding it, its growth half published, failed the
+        // store before releasing it (DESIGN.md §6).
+        if self.failed() {
+            return Err(Error::Failed);
+        }
         up.sweep(&mut free, now);
         let i = up
             .slots
@@ -681,6 +687,18 @@ impl<S: Storage, C: Clock> Db<S, C> {
         let mut up = self.uploads_idle_table()?;
         up.reset();
         up.floor = floor;
+        Ok(())
+    }
+
+    /// Move the free blocks uploads leave to `floor`, keeping every
+    /// upload: after a checkpoint that published a growth. Uploads not
+    /// yet open keep their sentinel, which refuses every upload until
+    /// the engine serves.
+    pub(crate) fn set_uploads_floor(&self, floor: u64) -> Result<(), Error> {
+        let mut up = self.uploads()?;
+        if up.floor != u64::MAX {
+            up.floor = floor;
+        }
         Ok(())
     }
 
