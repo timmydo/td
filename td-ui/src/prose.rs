@@ -192,11 +192,11 @@ impl Styles {
         }
         for scale in [1, MAX_SCALE] {
             let scale = Scale::new(scale).map_err(|_| (Style::Regular, Error::Limit("scale")))?;
-            Face::sized_cell(&styles.regular, f32::from(default_pixels(scale)))
+            crate::sfnt::Cell::sized(&styles.regular, f32::from(default_pixels(scale)))
                 .map_err(|why| (Style::Regular, why))?;
         }
         for pixels in [MIN_SIZE, MAX_SIZE] {
-            Face::sized_cell(&styles.regular, f32::from(pixels))
+            crate::sfnt::Cell::sized(&styles.regular, f32::from(pixels))
                 .map_err(|why| (Style::Regular, why))?;
         }
         Ok(styles)

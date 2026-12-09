@@ -210,6 +210,10 @@ no mounter's: only `lib.rs` names it.
 
 ### Device measurements
 
+`sfnt::Cell::sized` validates a fractional device em and returns the
+regular face’s bounded grid. It rounds the advance, ascent, descent and
+line gap individually, as the raster does when sizing its face.
+
 `metrics` scales font units to 1/64 device pixels with integer arithmetic.
 Half subpixels round toward positive infinity. Horizontal advances saturate
 at `u32::MAX`. A caller sums advances in subpixels and rounds the pen once

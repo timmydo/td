@@ -13,11 +13,9 @@ use crate::coverage::{Mask, Rasterizer, MAX_MASK_AXIS};
 use crate::sfnt::{Error, Font, Outline};
 use crate::style::stand_in;
 
-pub const MIN_PIXELS_PER_EM: u16 = 6;
-pub const MAX_PIXELS_PER_EM: u16 = 256;
-/// A cell's width and height, at most; a face whose metrics give more is
-/// refused.
-pub const MAX_CELL_AXIS: usize = 512;
+pub use crate::sfnt::{Cell, MAX_PIXELS_PER_EM, MIN_PIXELS_PER_EM};
+
+pub const MAX_CELL_AXIS: usize = crate::sfnt::MAX_CELL_AXIS;
 
 /// How a face is sized: fitted to a fixed grid cell (`Face::fit`), or at
 /// a size in pixels per em, possibly fractional, on the cell its own
@@ -26,27 +24,6 @@ pub const MAX_CELL_AXIS: usize = 512;
 pub enum Sizing {
     Cell { width: usize, height: usize },
     PixelsPerEm(f32),
-}
-
-/// The grid a face lays text on at its pixel size: the width of one
-/// advance, the height of one line, the baseline's distance from the
-/// cell's top, and the pen's from its left.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Cell {
-    pub width: usize,
-    pub height: usize,
-    pub baseline: usize,
-    pub pen: usize,
-}
-
-impl Cell {
-    fn bounded(self) -> Result<Self, Error> {
-        if self.width > MAX_CELL_AXIS || self.height > MAX_CELL_AXIS {
-            Err(Error::Limit("cell"))
-        } else {
-            Ok(self)
-        }
-    }
 }
 
 /// What covering a glyph uses between glyphs: the outline, the area
@@ -127,35 +104,8 @@ impl Face {
         bold: Option<Arc<[u8]>>,
         size: f32,
     ) -> Result<Self, Error> {
-        let cell = Self::sized_cell(&regular, size)?;
+        let cell = Cell::sized(&regular, size)?;
         Self::build(regular, bold, size, cell, atlas)
-    }
-
-    /// Validate the regular face's grid without creating a raster face.
-    pub(crate) fn sized_cell(regular: &[u8], size: f32) -> Result<Cell, Error> {
-        let range = f32::from(MIN_PIXELS_PER_EM)..=f32::from(MAX_PIXELS_PER_EM);
-        if !range.contains(&size) {
-            return Err(Error::Limit("pixels per em"));
-        }
-        let font = Font::parse(regular)?;
-        let scale = size / f32::from(font.units_per_em());
-        let pixels = |units: f32| (units * scale).round().max(0.0) as usize;
-        let width = pixels(f32::from(
-            font.cell_advance().ok_or(Error::Missing("cell advance"))?,
-        ));
-        let baseline = pixels(f32::from(font.ascender()));
-        let height =
-            baseline + pixels(-f32::from(font.descender())) + pixels(f32::from(font.line_gap()));
-        if width == 0 || height == 0 {
-            return Err(Error::Malformed("cell metrics"));
-        }
-        Cell {
-            width,
-            height,
-            baseline,
-            pen: 0,
-        }
-        .bounded()
     }
 
     /// `fit` or `sized`, as `sizing` asks.

@@ -19,6 +19,64 @@ pub const MAX_CONTOURS: usize = 1024;
 pub const MAX_COMPONENTS: usize = 256;
 pub const MAX_DEPTH: usize = 8;
 
+pub const MIN_PIXELS_PER_EM: u16 = 6;
+pub const MAX_PIXELS_PER_EM: u16 = 256;
+/// A cell's width and height, at most; a face whose metrics give more is
+/// refused.
+pub const MAX_CELL_AXIS: usize = 512;
+
+/// The grid a face lays text on at its pixel size: the width of one
+/// advance, the height of one line, the baseline's distance from the
+/// cell's top, and the pen's from its left.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Cell {
+    pub width: usize,
+    pub height: usize,
+    pub baseline: usize,
+    pub pen: usize,
+}
+
+impl Cell {
+    /// Validate the regular face's grid without creating a raster face.
+    pub fn sized(regular: &[u8], size: f32) -> Result<Cell, Error> {
+        let range = f32::from(MIN_PIXELS_PER_EM)..=f32::from(MAX_PIXELS_PER_EM);
+        if !range.contains(&size) {
+            return Err(Error::Limit("pixels per em"));
+        }
+        let font = Font::parse(regular)?;
+        let scale = size / f32::from(font.units_per_em());
+        let pixels = |units: f32| {
+            let value = units * scale;
+            // Widen before adding half so the largest float below a tie stays below.
+            (f64::from(value) + 0.5) as usize
+        };
+        let width = pixels(f32::from(
+            font.cell_advance().ok_or(Error::Missing("cell advance"))?,
+        ));
+        let baseline = pixels(f32::from(font.ascender()));
+        let height =
+            baseline + pixels(-f32::from(font.descender())) + pixels(f32::from(font.line_gap()));
+        if width == 0 || height == 0 {
+            return Err(Error::Malformed("cell metrics"));
+        }
+        Cell {
+            width,
+            height,
+            baseline,
+            pen: 0,
+        }
+        .bounded()
+    }
+
+    pub fn bounded(self) -> Result<Self, Error> {
+        if self.width > MAX_CELL_AXIS || self.height > MAX_CELL_AXIS {
+            Err(Error::Limit("cell"))
+        } else {
+            Ok(self)
+        }
+    }
+}
+
 /// What the reader refuses, naming the item.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
