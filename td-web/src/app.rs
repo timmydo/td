@@ -2862,7 +2862,7 @@ impl App {
     fn focused_control(&self) -> Option<NodeId> {
         let node = self.focused()?;
         let page = self.current.doc.page()?;
-        td_page::controls::is_control(page.tree.document(), node).then_some(node)
+        td_page::controls::ringed(page.tree.document(), node).then_some(node)
     }
 
     /// Acts on form control `node` as `act` asks (DESIGN.md §10, "Form
@@ -3372,21 +3372,27 @@ impl App {
         })
     }
 
-    /// Presses `node` if it is a submit button, an enabled one submitting
-    /// the form it is in by itself: whether it is one.
+    /// Presses `node` if it is a button, an enabled one in a form doing
+    /// what its type says (`controls::press`): a submit button submitting
+    /// that form by itself, a plain one nothing. Whether it is a button.
     fn press_button(&mut self, node: NodeId) -> bool {
-        use td_page::controls;
+        use td_page::controls::{self, Press};
         let Some(page) = self.current.doc.page() else {
             return false;
         };
         let document = page.tree.document();
-        if !controls::submits(document, node) {
+        let Some(press) = controls::press(document, node) else {
             return false;
+        };
+        if controls::disabled(&page.tree, node) {
+            return true;
         }
-        if !controls::disabled(&page.tree, node) {
-            if let Some(form) = controls::form_owner(document, node) {
-                self.submit_form(form, Some(node));
-            }
+        let Some(form) = controls::form_owner(document, node) else {
+            return true;
+        };
+        match press {
+            Press::Submit => self.submit_form(form, Some(node)),
+            Press::Reset | Press::Nothing => {}
         }
         true
     }
@@ -3413,7 +3419,7 @@ impl App {
             return;
         }
         // A focused control takes its own keys before the page's: a
-        // submit button `Space` and `Enter`.
+        // button `Space` and `Enter`.
         if let Some(node) = self.focused_control() {
             if matches!(chord, "space" | "Return") && self.press_button(node) {
                 return;
@@ -4021,7 +4027,7 @@ impl App {
                 let control = self.current.laid().and_then(|laid| {
                     let &(node, _) = self.current.view.ring(laid).get(link)?;
                     let document = laid.tree().document();
-                    td_page::controls::is_control(document, node).then_some(node)
+                    td_page::controls::ringed(document, node).then_some(node)
                 });
                 match control {
                     Some(node) => {
@@ -4307,11 +4313,11 @@ const PAGE_KEYS: &[(&str, &str)] = &[
     ("Tab, Shift+Tab", "next or previous link or form control"),
     (
         "Return",
-        "follow the focused link, press a submit button, send a text field's form, or break a text area's line",
+        "follow the focused link, press a button, send a text field's form, or break a text area's line",
     ),
     (
         "Space (control)",
-        "toggle the focused check box, check the radio button, press a submit button",
+        "toggle the focused check box, check the radio button, press a button",
     ),
     (
         "Up, Down (select)",
@@ -8791,6 +8797,73 @@ mod tests {
             table.urls().last().map(String::as_str),
             Some("http://example.org/in?p=pw")
         );
+    }
+
+    /// A `button` element is in the focus ring: `Space`, `Enter` and a
+    /// click press it, a submit one sending its form by it, its name and
+    /// value among the entries; a plain one does nothing, nor does a key
+    /// on it scroll; a disabled one is passed by.
+    #[test]
+    fn a_button_element_is_focused_and_pressed() {
+        let form = "<title>F</title><form action=/s><input name=q id=q value=a>\
+                    <button type=button id=plain>Plain</button>\
+                    <button disabled id=off name=b value=off>Off</button>\
+                    <button name=b value=go id=go><b>Go</b></button></form>\
+                    <div style=height:4000px></div>";
+        let table = Arc::new(
+            site()
+                .page("https://example.org/f", "text/html", form)
+                .page(
+                    "https://example.org/s?q=a&b=go",
+                    "text/html",
+                    "<title>S</title>",
+                ),
+        );
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/f");
+        let asked = table.urls().len();
+        key(&mut app, "Tab");
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(by_id(&app, "plain")));
+        for chord in ["space", "Return"] {
+            key(&mut app, chord);
+        }
+        settle(&mut app);
+        assert_eq!(table.urls().len(), asked, "a plain button sends nothing");
+        assert_eq!(app.current.view.y, 0, "nor scrolls");
+        key(&mut app, "Tab");
+        assert_eq!(
+            app.focused(),
+            Some(by_id(&app, "go")),
+            "the disabled passed"
+        );
+        for (press, how) in ["space", "Return", "click"].iter().zip(0..) {
+            if how > 0 {
+                key(&mut app, "M-Left");
+                settle(&mut app);
+                assert_eq!(app.title(), "F - td-web");
+            }
+            let asked = table.urls().len();
+            if *press == "click" {
+                let at = on_control(&app, by_id(&app, "go"));
+                app.mouse(PointerPhase::Press, at, false);
+                app.mouse(PointerPhase::Release, at, false);
+            } else {
+                key(&mut app, "Tab");
+                key(&mut app, "Tab");
+                key(&mut app, "Tab");
+                assert_eq!(app.focused(), Some(by_id(&app, "go")), "{press}");
+                key(&mut app, press);
+            }
+            settle(&mut app);
+            assert_eq!(app.title(), "S - td-web", "{press}");
+            assert_eq!(table.urls().len(), asked + 1, "{press}");
+            assert_eq!(
+                table.urls().last().map(String::as_str),
+                Some("https://example.org/s?q=a&b=go"),
+                "{press}"
+            );
+        }
     }
 
     /// Each glyph a paint of the page draws: its pen, its scalar and

@@ -490,7 +490,9 @@ HTML form control, `input` (a hidden one has no box), `select` and
 `textarea`: what it shows, a value, a box checked, an option chosen,
 is the caller's to size and paint (td-web/DESIGN.md §10, "Form
 controls"), so a select's options and a textarea's text are not laid;
-a `button` is not replaced, its content laid as its label.
+a `button` is not replaced, its content laid as its label, and one a
+page makes inline is an inline-block (td-css's
+`Element::inline_as_block`).
 Its content size comes from its CSS width and height, then its width
 and height attributes (an `img`'s, a drawing's and an image button's
 only), then the intrinsic size the caller supplies, then

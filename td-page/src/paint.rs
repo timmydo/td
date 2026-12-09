@@ -848,6 +848,20 @@ fn paint_box(
             p.fill(rect, color, clip);
         }
     }
+    // A focused `button` element is framed as a focused control is, over
+    // its own border box, not a pseudo-element's in it: the selection's
+    // colour, two CSS px thick.
+    if marks.focus == Some(g.node)
+        && g.pseudo.is_none()
+        && crate::controls::is_button(document, g.node)
+    {
+        if let Some(rect) = frame.rect(b.x, b.y, b.width, b.height) {
+            let one = u32::try_from(frame.scale.max(1))
+                .unwrap_or(1)
+                .saturating_mul(2);
+            frame_sides(p, rect, one, SELECTED, clip);
+        }
+    }
     // A block-level replaced box: its picture, else its placeholder, its
     // `alt` text on the first line's baseline in its own font.
     if g.replaced {
@@ -1365,6 +1379,32 @@ const CONTROL_FRAME: u32 = BORDER;
 const CONTROL_INK: u32 = INK;
 const PLACEHOLDER: u32 = td_ui::raster::LINE_NUMBER;
 
+/// A frame `one` device px thick along `rect`'s four sides, in `edge`.
+fn frame_sides(p: &mut Painter, rect: Rect, one: u32, edge: u32, clip: Rect) {
+    for side in [
+        Rect {
+            height: one.min(rect.height),
+            ..rect
+        },
+        Rect {
+            y: rect.y + i64::from(rect.height.saturating_sub(one)),
+            height: one.min(rect.height),
+            ..rect
+        },
+        Rect {
+            width: one.min(rect.width),
+            ..rect
+        },
+        Rect {
+            x: rect.x + i64::from(rect.width.saturating_sub(one)),
+            width: one.min(rect.width),
+            ..rect
+        },
+    ] {
+        p.fill(side, edge, clip);
+    }
+}
+
 /// A form control in the state its markup gives it (td-web/DESIGN.md
 /// §10, "Form controls"): its frame, then its value or placeholder, its
 /// check, its label or its option chosen, in its font, within its
@@ -1408,28 +1448,7 @@ fn paint_control(
     } else {
         p.colour(CONTROL_FRAME)
     };
-    for side in [
-        Rect {
-            height: one.min(rect.height),
-            ..rect
-        },
-        Rect {
-            y: rect.y + i64::from(rect.height.saturating_sub(one)),
-            height: one.min(rect.height),
-            ..rect
-        },
-        Rect {
-            width: one.min(rect.width),
-            ..rect
-        },
-        Rect {
-            x: rect.x + i64::from(rect.width.saturating_sub(one)),
-            width: one.min(rect.width),
-            ..rect
-        },
-    ] {
-        p.fill(side, edge, clip);
-    }
+    frame_sides(p, rect, one, edge, clip);
     // A disabled control's text and marks are greyed, as a placeholder's.
     let ink = if crate::controls::disabled(tree, r.node) {
         p.colour(PLACEHOLDER)
@@ -3400,6 +3419,48 @@ mod tests {
         }
         let tops: Vec<i64> = glyph_draws(&out).iter().map(|&(_, _, y, _)| y).collect();
         assert!(tops.windows(2).all(|w| w[0] == w[1]), "{tops:?}");
+        assert!(!fills(&out).iter().any(|&(_, c)| c == SELECTED));
+    }
+
+    /// A focused `button` element is framed over its border box in the
+    /// selection's colour, twice as thick, as a focused control is; the
+    /// boxes its pseudo-elements lay in it are not framed.
+    #[test]
+    fn a_focused_button_is_framed_as_a_control_is() {
+        let pseudo = "<style>button::before{content:'';display:block;height:3px} \
+                      button::after{content:'z';display:inline-block;padding:1px}</style>";
+        for head in ["", pseudo] {
+            let html = format!("{head}<body style=margin:0><p style=margin:0>a<button>b</button>c");
+            let laid = laid(&html);
+            let button = laid
+                .tree()
+                .document()
+                .nodes()
+                .find(|(_, n)| n.element().is_some_and(|e| e.name == "button"))
+                .map(|(id, _)| id)
+                .unwrap();
+            let border = laid.control_box(button).unwrap();
+            let (out, _) = draws(
+                &html,
+                Marks {
+                    focus: Some(button),
+                    ..Marks::default()
+                },
+            );
+            let frames: Vec<Rect> = fills(&out)
+                .iter()
+                .filter(|&&(_, c)| c == SELECTED)
+                .map(|&(r, _)| r)
+                .collect();
+            assert_eq!(frames.len(), 4, "its four sides: {frames:?} {head}");
+            assert!(frames.iter().all(|r| r.width.min(r.height) == 2));
+            let left = frames.iter().map(|r| r.x).min().unwrap();
+            let top = frames.iter().map(|r| r.y).min().unwrap();
+            assert_eq!(
+                (left, top),
+                (border.x.floor() as i64, border.y.floor() as i64)
+            );
+        }
     }
 
     #[test]

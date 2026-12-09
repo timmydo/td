@@ -55,7 +55,10 @@ come from the parser. `attribute` finds an HTML element's attribute by
 its name ASCII case-insensitively, td-html's names for one being
 lowercase, and a drawing's by its name exactly, as SVG's case keeps it
 (`viewBox`). An `a` or `area` with an href attribute is a link,
-even if the value is empty. No URL is fetched or validated here.
+even if the value is empty. No URL is fetched or validated here. An
+HTML `button` is laid as an inline-block where its display computes to
+`inline` (`Element::inline_as_block`; HTML's rendering of a button),
+so a page's `all: unset` leaves it a box of its own.
 
 The default state provider returns false for hover, focus and checked.
 A caller can supply those states through `StateProvider::state(NodeId,

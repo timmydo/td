@@ -933,8 +933,8 @@ its URL, then ` - td-web`.
 | `Enter` (address) | navigate to it: a text with no scheme is taken as `https://` |
 | `Escape` (address) | restore the current URL and return to the page |
 | `Tab`, `Shift+Tab` | focus the next or previous link or form control, clearing the selection |
-| `Enter` (page) | follow the focused link; on a focused submit button, submit its form by it; in a text field, submit its form as HTML's implicit submission does; in a text area, break its line |
-| `Space` (control) | toggle a focused check box, check a focused radio button (its group cleared), press a focused submit button |
+| `Enter` (page) | follow the focused link; press a focused button, a submit button submitting its form by it; in a text field, submit its form as HTML's implicit submission does; in a text area, break its line |
+| `Space` (control) | toggle a focused check box, check a focused radio button (its group cleared), press a focused button |
 | typing (text field or area) | edit the focused text field or text area in place (an area's `Up`, `Down`, `Home` and `End` by the rows it shows, or its lines when not wrapped): letters, `Space` and `/` its text, the arrows, `Home`, `End`, `Backspace`, `Delete`, `Ctrl+A`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V` on it (§10, "Form controls") |
 | `Ctrl+Shift+H` (password) | show or mask the focused password's characters; masked again when the focus leaves |
 | `Up`, `Down` (control) | a focused select's option before or after, disabled ones passed by, not past its ends |
@@ -3244,7 +3244,14 @@ on no line: it is pointed at by its border box within the clip paint
 draws it in, the last painted where two overlap, and `Tab` scrolls that box
 into the pane, down and across, its top and left first where it is
 taller or wider; with none
-focused `Tab` starts from the line at or below its top. A control
+focused `Tab` starts from the line at or below its top. A `button`
+element, which td-page's sheet lays as an inline-block, is in the
+ring as a control is (`controls::ringed`): pointed at and shown by
+its border box as a block-level control is, a point on its label or
+its padding its own before a link it is in, and framed over that box
+when focused; one the page's CSS makes inline (`all: unset`, say) is
+laid as an inline-block, as browsers lay a button, so it keeps a box
+and its place in the ring. A control
 taking no input is not in the ring: a disabled one (its own
 `disabled`, or a disabled `fieldset`'s outside that fieldset's first
 `legend`, which the tree marks in its one walk), drawn in the
@@ -3269,9 +3276,8 @@ one change for its whole group, the others read as cleared through
 it, so a change is one write: refused for memory or past 4,096
 changes, it says so in the status row and changes nothing. The status
 row shows the hovered link's address, else the focused link's; a
-control has none. `Enter` on a control does nothing, and nothing is
-submitted yet (§11, "Forms"); a control's `form` attribute naming its
-form is not read yet, nor is a `button` element in the ring.
+control has none. `Enter` on a check box, radio button or select does
+nothing; a control's `form` attribute naming its form is not read.
 
 A focused text field is edited in place, as browsers do: td-ui's
 `EntryModel`, the address row's editor, holds its text, caret and
@@ -3362,8 +3368,14 @@ its characters, on the page alone, until the focus leaves it, when it
 is masked again. A paste's first line goes in at the caret, over the
 selection; `Ctrl+V` asks the clipboard, whose answer comes as a paste.
 
-A form is submitted by a submit button, clicked or given `Space` or
-`Enter` while focused (an enabled one, inside a form), or by `Enter` in
+A button pressed, clicked or given `Space` or `Enter` while focused
+(an enabled one, inside a form), does as its type says
+(`controls::press`): a submit button, an `input` of type `submit` or
+`image` or a `button` element whose type is `submit`, none or
+unknown, submits its form by itself; a plain one (`type=button`) and
+a reset button do nothing. A key a button takes is not the page's, so
+`Space` on one never scrolls. A form is submitted by a submit button
+so pressed, or by `Enter` in
 one of its text fields, as HTML's implicit submission does: by the
 form's default button, its first submit button (which, disabled,
 submits nothing), else by the form itself when it holds at most one
@@ -3404,16 +3416,13 @@ window's. Line breaks in every entry's name and value are CR LF,
 as HTML's "create an entry" makes them; an option disabled by its
 group is never sent; a `multiple` select sends the person's choice
 where they made one, and the markup's selected options else. A
-control's `form`
-attribute naming its form is not read yet, and a `button` element,
-though the default button and a submitter's entry, is not yet in the
-focus ring nor clicked.
+control's `form` attribute naming its form is not read.
 
 ### Out, and the security posture
 
 Not shown, each a later amendment: script (§1); forms beyond
 focusing, checking, choosing, typing and submission (§10,
-"Form controls": no `form` attribute, `button` element in the ring,
+"Form controls": no `form` attribute,
 reset, multipart or file upload); positioning other than
 static and relative (td-css computes no other, so `absolute`, `fixed`
 and `sticky` stay in flow); flex layout's reversed lines and columns
@@ -3777,7 +3786,8 @@ order; each is its own design amendment when it starts:
   password's value, a GET submission and a POST one (its redirects,
   its cross-site cookies, its history entry and the prompt before it
   is sent again; §4, §6, §10 "Form controls"), and a text area edited
-  by its lines and its lines wrapped at its box, all built.
+  by its lines and its lines wrapped at its box, and `button` elements
+  in the focus ring, pressed by a key or a click, all built.
 - **Encodings.** Built (§5, "Encodings"): the XML declaration, read for
   XHTML, for XML shown as text and for HTML with no `<meta>`; Big5,
   EUC-JP and ISO-2022-JP in td-charset; and the person's choice of

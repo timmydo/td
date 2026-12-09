@@ -171,6 +171,34 @@ fn parse_and_cascade_ua_author_inline_and_inheritance() {
         Some(V::Keyword("list-item"))
     );
 }
+/// An HTML `button` is laid as an inline-block where a page makes it
+/// inline; nothing else is, an element of another namespace named
+/// `button` neither.
+#[test]
+fn an_html_button_is_laid_inline_as_an_inline_block() {
+    let doc = td_html::document::parse(
+        "<button id=b>x</button><span id=s></span><svg><button id=v></button></svg>",
+    )
+    .unwrap();
+    let tree = HtmlTree::new(&doc).unwrap();
+    assert!(subject(&tree, "b").inline_as_block());
+    assert!(!subject(&tree, "s").inline_as_block());
+    let (id, node) = doc
+        .nodes()
+        .find(|(_, n)| n.element().and_then(|e| e.attribute("id")) == Some("v"))
+        .unwrap();
+    let element = node.element().unwrap();
+    assert_eq!(
+        (element.namespace, element.name.as_str()),
+        (Namespace::Svg, "button")
+    );
+    let foreign = ElementRef {
+        tree: &tree,
+        id,
+        element,
+    };
+    assert!(!foreign.inline_as_block());
+}
 #[test]
 fn dynamic_states_are_caller_owned_and_visited_never_matches() {
     struct States {

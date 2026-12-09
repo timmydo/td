@@ -295,6 +295,11 @@ impl<'t, 'd> Element for ElementRef<'t, 'd> {
     fn state(&self, state: State) -> bool {
         self.tree.state.state(self.id, state)
     }
+    /// An HTML `button` is laid as an inline-block where it computes
+    /// inline (HTML §15.5.3).
+    fn inline_as_block(&self) -> bool {
+        self.element.namespace == Namespace::Html && self.element.name.as_str() == "button"
+    }
 }
 /// Whether `e`, reached by the walk, is an inline drawing.
 fn drawing(e: &td_html::document::Element) -> bool {

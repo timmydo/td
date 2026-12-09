@@ -907,20 +907,7 @@ pub fn form_entries<E>(
 /// Whether `node` is a submit button: an `input` of type `submit` or
 /// `image`, or a `button` whose type is `submit` or none or unknown.
 pub fn submits(document: &Document, node: NodeId) -> bool {
-    let Some(element) = document
-        .node(node)
-        .and_then(|n| n.element())
-        .filter(|e| e.namespace == Namespace::Html)
-    else {
-        return false;
-    };
-    let kind = element.attribute("type");
-    let is = |k: &str| kind.is_some_and(|t| t.eq_ignore_ascii_case(k));
-    match element.name.as_str() {
-        "input" => is("submit") || is("image"),
-        "button" => !is("reset") && !is("button"),
-        _ => false,
-    }
+    press(document, node) == Some(Press::Submit)
 }
 
 /// How `Enter` in a field of form `form` submits it (HTML §4.10.21.2,
@@ -1068,6 +1055,51 @@ pub fn is_control(document: &Document, node: NodeId) -> bool {
                     _ => false,
                 }
         })
+}
+
+/// Whether `node` is an HTML `button` element: td-page's sheet lays it as
+/// an inline-block, not replaced, but the focus ring holds it as it holds
+/// a control.
+pub fn is_button(document: &Document, node: NodeId) -> bool {
+    named(document, node, "button")
+}
+
+/// Whether `node` is one the focus ring holds as a control: a control
+/// `control` gives, or a `button` element.
+pub fn ringed(document: &Document, node: NodeId) -> bool {
+    is_control(document, node) || is_button(document, node)
+}
+
+/// What pressing a button does (HTML §4.10.6, §4.10.5.1.18–21).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Press {
+    /// Submits its form by it: a submit or image `input`, or a `button`
+    /// whose type is `submit`, none or unknown.
+    Submit,
+    /// Resets its form: a reset `input` or `button`.
+    Reset,
+    /// Nothing: a plain button `input` or a `button` of type `button`.
+    Nothing,
+}
+
+/// What pressing `node` does, if it is a button: none for any other
+/// element, a file chooser's among them.
+pub fn press(document: &Document, node: NodeId) -> Option<Press> {
+    let element = document
+        .node(node)?
+        .element()
+        .filter(|e| e.namespace == Namespace::Html)?;
+    let kind = element.attribute("type");
+    let is = |k: &str| kind.is_some_and(|t| t.eq_ignore_ascii_case(k));
+    match element.name.as_str() {
+        "input" if is("submit") || is("image") => Some(Press::Submit),
+        "input" if is("reset") => Some(Press::Reset),
+        "input" if is("button") => Some(Press::Nothing),
+        "button" if is("reset") => Some(Press::Reset),
+        "button" if is("button") => Some(Press::Nothing),
+        "button" => Some(Press::Submit),
+        _ => None,
+    }
 }
 
 /// Whether control `node` is disabled, so takes neither focus nor input
@@ -1703,6 +1735,41 @@ mod tests {
             controls += usize::from(is_control(&document, node));
         }
         assert_eq!(controls, 4);
+    }
+
+    /// The ring holds the controls and `button` elements, an SVG one not;
+    /// a button presses as its type says, a `button` element's unknown
+    /// type a submit.
+    #[test]
+    fn a_button_is_ringed_and_presses_as_its_type_says() {
+        let html = "<input id=i><button id=b>b</button><svg><button id=s></button></svg>\
+                    <input type=SUBMIT id=is><input type=image id=im><input type=Reset id=ir>\
+                    <input type=button id=ib><input type=file id=if>\
+                    <button type=reset id=br></button><button type=BUTTON id=bb></button>\
+                    <button type=whatever id=bw></button><p id=p>";
+        let document = td_html::document::parse(html).unwrap();
+        let id = |name: &str| {
+            document
+                .nodes()
+                .find(|(_, n)| n.element().and_then(|e| e.attribute("id")) == Some(name))
+                .map(|(id, _)| id)
+                .unwrap()
+        };
+        assert!(ringed(&document, id("i")) && ringed(&document, id("b")));
+        assert!(!ringed(&document, id("s")) && !ringed(&document, id("p")));
+        assert!(is_button(&document, id("b")) && !is_button(&document, id("is")));
+        let of = |name| press(&document, id(name));
+        assert_eq!(of("is"), Some(Press::Submit));
+        assert_eq!(of("im"), Some(Press::Submit));
+        assert_eq!(of("ir"), Some(Press::Reset));
+        assert_eq!(of("ib"), Some(Press::Nothing));
+        assert_eq!(of("if"), None);
+        assert_eq!(of("i"), None);
+        assert_eq!(of("b"), Some(Press::Submit));
+        assert_eq!(of("br"), Some(Press::Reset));
+        assert_eq!(of("bb"), Some(Press::Nothing));
+        assert_eq!(of("bw"), Some(Press::Submit));
+        assert_eq!(of("s"), None, "an SVG one");
     }
 
     #[test]

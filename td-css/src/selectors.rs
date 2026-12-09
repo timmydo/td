@@ -55,6 +55,12 @@ pub trait Element: Copy {
     fn state(&self, _state: State) -> bool {
         false
     }
+    /// Whether the host language lays this element as an inline-block
+    /// where its display computes to `inline` (HTML's `button`, HTML
+    /// §15.5.3); its other displays stand. None by default.
+    fn inline_as_block(&self) -> bool {
+        false
+    }
 }
 
 /// The pseudo-elements a selector may end in (Selectors 4 §3.6, CSS 2.2

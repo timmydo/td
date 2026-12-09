@@ -112,7 +112,10 @@ another's exactly (Selectors 4 §6.1; HTML, "Case-sensitivity of
 selectors"), so `[viewBox]` matches an SVG element's and `[viewbox]`
 does not. `empty`, by default no element child and no `has_text`, is
 what `:empty` matches, for an element whose children the caller leaves
-out of the tree.
+out of the tree. `inline_as_block`, by default false, names an element
+the host lays as an inline-block where its display computes to
+`inline` (HTML's `button`): after blockification such an element's
+`inline` computes to `inline-block`.
 `attribute_count`, zero by default, tells td-css how many attributes an
 `attribute` lookup may compare, and `link_attribute_count`, also zero
 by default, how many an `is_link` call may; each such lookup, the
@@ -449,7 +452,11 @@ inline-flex becomes flex and inline-grid becomes grid. None, list-item,
 table, block, flex and grid remain. A flex or grid item's `float` computes to none, so no item
 floats, and `clear` is left as it is, which td-layout does not read for
 one (td-layout/DESIGN.md §5, "Flex", "Grid"); the root's `float` is its
-own. Unsupported positioning modes are deferred.
+own. After blockification, an element the host lays as an inline-block
+(`Element::inline_as_block`, HTML's `button`; the Element boundary
+above) computes a remaining `inline` to `inline-block`; its
+pseudo-elements, which are not it, keep theirs. Unsupported
+positioning modes are deferred.
 Overflow visible/clip computes to auto/hidden when the opposite axis is
 neither visible nor clip. No scrolling or box generation occurs here.
 Font keyword sizes are 9, 10, 13, 16,

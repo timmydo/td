@@ -734,6 +734,19 @@ impl StyleSet {
             style.rare = BudgetShared::new(&memory, rare)?;
         }
         values::finish(&mut style, parent)?;
+        // An element the host lays as an inline-block where it is
+        // inline, after blockification left it so. Its pseudo-elements
+        // are not it: an inline `::before` stays inline.
+        let inline = matches!(
+            style.get(Property::Display),
+            Some(values::ComputedValue::Keyword("inline"))
+        );
+        if target.is_none() && inline && element.inline_as_block() {
+            style.set(
+                Property::Display,
+                values::ComputedValue::Keyword("inline-block"),
+            )?;
+        }
         Ok(Some(style))
     }
 }
@@ -948,6 +961,82 @@ mod tests;
 mod winner_tests {
     use super::*;
     use crate::test_tree::{tree, Handle};
+
+    /// An element the host lays as an inline-block (HTML's `button`)
+    /// computes `display: inline` as `inline-block`, a page's `all:
+    /// unset` among the ways to it; its other displays, a floated one's
+    /// blockification, and any other element's `inline` are kept.
+    #[test]
+    fn a_button_laid_inline_is_an_inline_block() {
+        let mut nodes = tree();
+        nodes[3].tag = "button";
+        let display = |nodes: &[crate::test_tree::Node], css: &str, inline: &str| {
+            let set = StyleSet::new(&[(Origin::Author, css)]).unwrap();
+            let style = set
+                .compute(&Handle { nodes, index: 3 }, None, 16.0, inline)
+                .unwrap();
+            match style.get(Property::Display) {
+                Some(values::ComputedValue::Keyword(k)) => *k,
+                _ => "",
+            }
+        };
+        let parent = |nodes: &[crate::test_tree::Node], css: &str| {
+            let set = StyleSet::new(&[(Origin::Author, css)]).unwrap();
+            let body = set
+                .compute(&Handle { nodes, index: 1 }, None, 16.0, "")
+                .unwrap();
+            let style = set
+                .compute(&Handle { nodes, index: 3 }, Some(&body), 16.0, "")
+                .unwrap();
+            match style.get(Property::Display) {
+                Some(values::ComputedValue::Keyword(k)) => *k,
+                _ => "",
+            }
+        };
+        assert_eq!(parent(&nodes, "button{all:unset}"), "inline-block");
+        assert_eq!(parent(&nodes, "button{display:inline}"), "inline-block");
+        assert_eq!(parent(&nodes, ""), "inline-block", "unstyled");
+        for kept in ["block", "none", "flex", "inline-flex"] {
+            let css = format!("button{{display:{kept}}}");
+            assert_eq!(parent(&nodes, &css), kept);
+        }
+        assert_eq!(parent(&nodes, "button{display:inline;float:left}"), "block");
+        assert_eq!(display(&nodes, "", "display:inline"), "block", "the root");
+        // A pseudo-element of a button is not the button: an inline one
+        // stays inline.
+        let set = StyleSet::new(&[(
+            Origin::Author,
+            "button::before{content:'a';display:inline} button::after{content:'b'}",
+        )])
+        .unwrap();
+        let [body, button] = [1, 3].map(|index| Handle {
+            nodes: &nodes,
+            index,
+        });
+        let body = set.compute(&body, None, 16.0, "").unwrap();
+        let own = set.compute(&button, Some(&body), 16.0, "").unwrap();
+        assert_eq!(
+            own.get(Property::Display),
+            Some(&values::ComputedValue::Keyword("inline-block"))
+        );
+        for pseudo in [PseudoElement::Before, PseudoElement::After] {
+            let style = set
+                .compute_pseudo(&button, pseudo, &own, 16.0)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                style.get(Property::Display),
+                Some(&values::ComputedValue::Keyword("inline")),
+                "{pseudo:?}"
+            );
+        }
+        nodes[3].html = false;
+        assert_eq!(parent(&nodes, "button{display:inline}"), "inline");
+        nodes[3].html = true;
+        nodes[3].tag = "span";
+        assert_eq!(parent(&nodes, "span{display:inline}"), "inline");
+    }
+
     #[test]
     fn custom_winners_are_sorted_once_and_attribute_scans_are_charged() {
         let nodes = tree();

@@ -73,6 +73,19 @@ pub(crate) fn invisible(styled: &Styled, style: StyleId) -> bool {
     )
 }
 
+/// Whether box `g` is a control's pointed at and shown by its box: a
+/// block-level replaced control's, or a `button` element's own, not one
+/// its `::before` or `::after` lays, whose geometry names it too.
+pub(crate) fn boxed_control(document: &td_html::document::Document, g: &BoxGeometry) -> bool {
+    if g.pseudo.is_some() {
+        false
+    } else if g.replaced {
+        crate::controls::is_control(document, g.node)
+    } else {
+        crate::controls::is_button(document, g.node)
+    }
+}
+
 fn decorations_of(style: Option<&ComputedStyle>) -> u8 {
     match style.and_then(|style| style.get(Property::TextDecoration)) {
         Some(ComputedValue::Decoration(d)) => {
@@ -980,21 +993,21 @@ impl Laid {
         // its links.
         let document = tree.document();
         let usable = |node: NodeId, style: StyleId| {
-            crate::controls::is_control(document, node)
-                && !crate::controls::disabled(tree, node)
-                && !invisible(&styled, style)
+            !crate::controls::disabled(tree, node) && !invisible(&styled, style)
         };
         let mut controls: BudgetVec<(NodeId, u32)> = BudgetVec::new(memory)?;
         for (index, line) in layout.lines.iter().enumerate() {
             let index = u32::try_from(index).unwrap_or(NONE);
             for r in line.replaced.iter().filter(|r| !r.atomic) {
-                if usable(r.node, r.style) {
+                if crate::controls::is_control(document, r.node) && usable(r.node, r.style) {
                     controls.try_push((r.node, index))?;
                 }
             }
         }
-        for g in layout.boxes.iter().filter(|g| g.replaced) {
-            if usable(g.node, g.style) {
+        // A `button` element is pointed at and shown by its box, as a
+        // block-level control is.
+        for g in layout.boxes.iter() {
+            if boxed_control(document, g) && usable(g.node, g.style) {
                 let below = layout.lines.partition_point(|line| line.y < g.border.y);
                 let index = u32::try_from(below).unwrap_or(NONE);
                 controls.try_push((g.node, index))?;
@@ -1355,12 +1368,12 @@ impl Laid {
         }
     }
 
-    /// The border box of block-level control `node`, in the layout's
-    /// pixels.
+    /// The border box of block-level control or `button` element `node`,
+    /// in the layout's pixels.
     pub fn control_box(&self, node: NodeId) -> Option<Rect> {
         let g = self.geometry(self.geometry_of(node)?)?;
         let document = self.tree().document();
-        (g.replaced && crate::controls::is_control(document, node)).then_some(g.border)
+        boxed_control(document, g).then_some(g.border)
     }
 
     /// A control's style and its box's width and height, in CSS px, laid
@@ -1380,19 +1393,16 @@ impl Laid {
             .map(|r| (r.style, r.width, r.height))
     }
 
-    /// The block-level control drawn at a point of the layout: its border
-    /// box, within the clip paint draws it in, holds the point; the last
-    /// painted where they overlap. Only the chunks of boxes reaching the
-    /// point's row are looked through.
+    /// The block-level control or `button` element drawn at a point of the
+    /// layout: its border box, within the clip paint draws it in, holds
+    /// the point; the last painted where they overlap. Only the chunks of
+    /// boxes reaching the point's row are looked through.
     pub fn control_box_at(&self, x: f64, y: f64) -> Option<NodeId> {
         let document = self.tree().document();
         let holds = |at: u32| {
             let g = self.geometry(at)?;
             // Drawn: a box not shown takes no point from what is under it.
-            if !g.replaced
-                || !crate::controls::is_control(document, g.node)
-                || invisible(&self.styled, g.style)
-            {
+            if !boxed_control(document, g) || invisible(&self.styled, g.style) {
                 return None;
             }
             let b = g.border;

@@ -69,7 +69,11 @@ A page made, laid out and painted, and the places over it:
   HTML's entry list, each control as the caller's state holds it, to a
   caller's sink, saying whether a password with a value is among them;
   `controls::implicit` says how `Enter` in a field submits a form;
-  `controls::submits` which controls are submit buttons.
+  `controls::submits` which controls are submit buttons and
+  `controls::press` what pressing a button does. The ring holds a
+  `button` element as a control (`controls::ringed`), pointed at,
+  shown and framed focused by its own box as a block-level control is,
+  not by the boxes its `::before` and `::after` lay in it.
 
 td-web/DESIGN.md is the contract for what these do: §10's "Pipeline
 and threads" (the steps; the threads are the caller's), "Memory" (a

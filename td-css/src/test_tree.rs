@@ -136,6 +136,10 @@ impl Element for Handle<'_> {
     fn is_link(&self) -> bool {
         self.tag_name() == "a" && self.attribute("href").is_some()
     }
+    fn inline_as_block(&self) -> bool {
+        let node = &self.nodes[self.index];
+        node.html && node.tag == "button"
+    }
 }
 
 pub(crate) fn owned_text(value: &str) -> crate::syntax::Text {

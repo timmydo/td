@@ -308,7 +308,8 @@ impl View {
         if !pane.rect.contains(x, y) {
             return None;
         }
-        // A block-level control is on no line: pointed at by its box.
+        // A block-level control is on no line, and a `button` element
+        // holds lines of its own: each pointed at by its box.
         if self.controls {
             let (px, py) = self.point(pane, x, y);
             if let Some(node) = laid.control_box_at(px, py) {
@@ -1010,6 +1011,116 @@ mod tests {
 
     fn view_ring(laid: &Laid) -> &[(NodeId, u32)] {
         laid.focusables()
+    }
+
+    /// A `button` element is in the ring in tree order, a disabled or
+    /// hidden one not, a page with buttons alone among its links ringing
+    /// them; a point on its label or its padding is it, before a link it
+    /// is in.
+    #[test]
+    fn a_button_element_is_ringed_and_pointed_at_by_its_box() {
+        let laid = laid(
+            "<body style=margin:0><p style=margin:0><a href=/a>first</a> \
+             <button id=b style=padding:6px>push me</button> \
+             <button id=off disabled>x</button> <button id=v style=visibility:hidden>y</button> \
+             <a href=/l><button id=in>in</button></a> <a href=/b>last</a>",
+        );
+        let document = laid.tree().document();
+        let named = |node: NodeId| {
+            let element = document.node(node).and_then(|n| n.element()).unwrap();
+            element
+                .attribute("id")
+                .or(element.attribute("href"))
+                .unwrap_or(&element.name)
+        };
+        let ring: Vec<&str> = laid.focusables().iter().map(|&(n, _)| named(n)).collect();
+        assert_eq!(ring, ["/a", "b", "/l", "in", "/b"]);
+        let pane = pane();
+        let mut m = measure(WANT);
+        let view = View {
+            controls: true,
+            ..View::default()
+        };
+        let window = |x: f64, y: f64| (pane.rect.x + pane.inset + x as i64, pane.rect.y + y as i64);
+        let by = |id: &str| {
+            document
+                .nodes()
+                .find(|(_, n)| n.element().and_then(|e| e.attribute("id")) == Some(id))
+                .map(|(id, _)| id)
+                .unwrap()
+        };
+        let b = laid.control_box(by("b")).unwrap();
+        for (dx, dy) in [(2.0, 2.0), (b.width / 2.0, b.height / 2.0)] {
+            let (x, y) = window(b.x + dx, b.y + dy);
+            assert_eq!(view.link_at(&laid, &mut m, &pane, x, y), Some(1), "{dx}");
+        }
+        let inner = laid.control_box(by("in")).unwrap();
+        let (x, y) = window(inner.x + inner.width / 2.0, inner.y + inner.height / 2.0);
+        assert_eq!(view.link_at(&laid, &mut m, &pane, x, y), Some(3));
+        let plain = crate::page::tests::laid("<p><button>alone</button>");
+        assert_eq!(plain.focusables().len(), 1);
+        // The boxes a button's pseudo-elements lay name it but are not
+        // it: it is ringed once and shown by its own box, which a point
+        // on theirs is in; a hidden button is not ringed by a shown one.
+        let sheet = "<style>button::before{content:'';display:block;height:9px} \
+                     button::after{content:'z';display:inline-block;padding:4px}</style>";
+        let generated =
+            crate::page::tests::laid(&format!("{sheet}<p><button style=padding:3px>own</button>"));
+        let ring = generated.focusables();
+        assert_eq!(ring.len(), 1, "{ring:?}");
+        let (button, _) = ring[0];
+        let own = generated.control_box(button).unwrap();
+        let mut pseudo = 0;
+        for g in generated.layout.boxes.iter().filter(|g| g.pseudo.is_some()) {
+            pseudo += 1;
+            assert_ne!(g.border, own);
+            let (x, y) = (g.border.x + 1.0, g.border.y + 1.0);
+            assert_eq!(generated.control_box_at(x, y), Some(button));
+        }
+        assert_eq!(pseudo, 2);
+        let hidden = crate::page::tests::laid(&format!(
+            "{sheet}<style>button::before{{visibility:visible}}</style>\
+             <p><a href=/a>a</a> <button style=visibility:hidden>own</button>"
+        ));
+        assert_eq!(hidden.focusables().len(), 1);
+        // A page's CSS making a button inline lays it an inline-block,
+        // as browsers do: boxed, ringed, pointed at.
+        for css in ["all:unset", "display:inline"] {
+            let html = format!("<p>a <button style={css}>unset</button> b");
+            let unset = crate::page::tests::laid(&html);
+            let &(button, _) = unset.focusables().first().unwrap();
+            let b = unset.control_box(button).unwrap();
+            assert!(b.width > 0.0, "{css}");
+            assert_eq!(
+                unset.control_box_at(b.x + 1.0, b.y + b.height / 2.0),
+                Some(button),
+                "{css}"
+            );
+            // In its line, between its neighbours: an inline-block, not
+            // a block.
+            let document = unset.tree().document();
+            let text_of = |node: NodeId| document.node(node).and_then(|n| n.text());
+            let (line, after) = unset
+                .lines()
+                .iter()
+                .find_map(|line| {
+                    let f = line
+                        .fragments
+                        .iter()
+                        .find(|f| text_of(f.node) == Some(" b"))?;
+                    Some((line, f.x))
+                })
+                .unwrap();
+            assert!(after >= b.x + b.width, "{css}: {after} {b:?}");
+            assert!(
+                line.y < b.y + b.height && b.y < line.y + line.height,
+                "{css}"
+            );
+            assert!(line
+                .fragments
+                .iter()
+                .any(|f| text_of(f.node) == Some("a ") && f.x < b.x));
+        }
     }
 
     /// Where two block-level controls overlap, the one painted last takes

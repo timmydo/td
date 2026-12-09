@@ -205,9 +205,24 @@ mod cases {
         for id in ["i", "s", "t"] {
             assert_eq!(kind_of(id), Some(crate::BoxKind::Image), "{id}");
         }
-        // Inline under td-css's sheet alone; td-page's makes it an
-        // inline-block.
-        assert_eq!(kind_of("b"), Some(crate::BoxKind::Inline));
+        // Its display, inline under td-css's sheet alone, computes to
+        // inline-block, as HTML lays a button: a block laid in its line.
+        assert_eq!(kind_of("b"), Some(crate::BoxKind::Block));
+        let button = styled
+            .boxes()
+            .iter()
+            .find(|b| {
+                doc.node(b.node)
+                    .and_then(|n| n.element())
+                    .and_then(|e| e.attribute("id"))
+                    == Some("b")
+            })
+            .and_then(|b| styled.style(b.style))
+            .unwrap();
+        assert_eq!(
+            button.get(td_css::values::Property::Display),
+            Some(&td_css::values::ComputedValue::Keyword("inline-block"))
+        );
         let texts: Vec<&str> = styled
             .boxes()
             .iter()
