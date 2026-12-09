@@ -25,7 +25,7 @@ use td_charset::Encoding;
 use td_page::charset::{self, Rules};
 #[cfg(test)]
 use td_ui::picture::{MAX_PICTURE_AXIS, MAX_PICTURE_PIXELS};
-use td_ui::prose::Faces;
+use td_ui::prose::FontData;
 use td_ui::raster::Scale;
 use td_url::Url;
 
@@ -124,11 +124,11 @@ enum Kind {
     Other,
 }
 
-/// A page's own measure on the render thread: the window's faces at the
+/// A page's own measure on the render thread: the window's font data at the
 /// page's scale and face, its caches charged to the page.
-fn measure_for(faces: Option<&Faces>, want: Want, memory: &Budget) -> Measure {
+fn measure_for(fonts: Option<&FontData>, want: Want, memory: &Budget) -> Measure {
     let scale = Scale::new(want.scale).unwrap_or_default();
-    Measure::from_data(faces.map(Faces::data), scale, want.body, memory)
+    Measure::from_data(fonts, scale, want.body, memory)
 }
 
 impl Document {
@@ -163,12 +163,12 @@ impl Document {
         status: u16,
         why: &str,
         want: Want,
-        faces: Option<&Faces>,
+        fonts: Option<&FontData>,
         root: &Budget,
     ) -> Self {
         let made = (|| {
             let memory = root.child(root.limit()).map_err(Refusal::from)?;
-            let mut measure = measure_for(faces, want, &memory);
+            let mut measure = measure_for(fonts, want, &memory);
             let never = AtomicBool::new(false);
             pipeline::own_page(why, want, &mut measure, &never, &memory)
         })();
@@ -186,7 +186,7 @@ impl Document {
         content_type: Option<&str>,
         body: Vec<u8>,
         want: Want,
-        faces: Option<&Faces>,
+        fonts: Option<&FontData>,
         stopped: &AtomicBool,
         root: &Budget,
     ) -> Option<Self> {
@@ -197,14 +197,14 @@ impl Document {
             (content_type, None),
             body,
             want,
-            faces,
+            fonts,
             stopped,
             root,
             None,
             None,
         )? {
             Ok(doc) => Some(doc),
-            Err(gathered) => gathered.styled(faces, stopped),
+            Err(gathered) => gathered.styled(fonts, stopped),
         }
     }
 
@@ -243,7 +243,7 @@ impl Document {
         (content_type, chosen): (Option<&str>, Option<Encoding>),
         body: Vec<u8>,
         want: Want,
-        faces: Option<&Faces>,
+        fonts: Option<&FontData>,
         stopped: &AtomicBool,
         root: &Budget,
         name: Option<&str>,
@@ -251,7 +251,7 @@ impl Document {
     ) -> Option<Result<Self, Gathered>> {
         if body.is_empty() && !(200..300).contains(&status) {
             let why = format!("The server answered {status} and sent nothing to show.");
-            return Some(Ok(Self::own(Some(url), status, &why, want, faces, root)));
+            return Some(Ok(Self::own(Some(url), status, &why, want, fonts, root)));
         }
         let media = content_type
             .and_then(|value| value.split(';').next())
@@ -293,7 +293,7 @@ impl Document {
                 };
                 let note = noted(&memory, decoded.encoding, decoded.read, size);
                 let encoding = decoded.encoding;
-                let mut measure = measure_for(faces, want, &memory);
+                let mut measure = measure_for(fonts, want, &memory);
                 let made = if kind == Kind::Text {
                     pipeline::text_page(&decoded.text, want, &mut measure, stopped, &memory)
                 } else {
@@ -326,7 +326,7 @@ impl Document {
                                 return Some(Err(gathered));
                             }
                             drop(measure);
-                            return gathered.styled(faces, stopped).map(Ok);
+                            return gathered.styled(fonts, stopped).map(Ok);
                         }
                         Err(refusal) => Err(refusal),
                     }
@@ -349,7 +349,7 @@ impl Document {
                 Err(why) if why.resources() => Some(Ok(Self::resources(Some(url), status))),
                 Err(why) => {
                     let why = format!("{why}");
-                    Some(Ok(Self::own(Some(url), status, &why, want, faces, root)))
+                    Some(Ok(Self::own(Some(url), status, &why, want, fonts, root)))
                 }
             },
             Kind::Other => {
@@ -393,7 +393,7 @@ impl Document {
                     }
                     None => None,
                 };
-                let mut doc = Self::own(Some(url), status, &said, want, faces, &memory);
+                let mut doc = Self::own(Some(url), status, &said, want, fonts, &memory);
                 doc.held = held;
                 doc.pdf = pdf;
                 Some(Ok(doc))
@@ -478,7 +478,7 @@ struct Reply {
     chosen: Option<Encoding>,
     body: Vec<u8>,
     want: Want,
-    faces: SharedFaces,
+    fonts: SharedFonts,
     stopped: Arc<AtomicBool>,
     /// The name the reply would be saved under (its `content-disposition`,
     /// else its URL's last segment), for whether it is a PDF.
@@ -529,7 +529,7 @@ pub struct Gathered {
 impl Gathered {
     /// The page styled with the sheets that came, the rest late, laid
     /// for its `want` on this thread; none once `stopped` is seen.
-    fn styled(self, faces: Option<&Faces>, stopped: &AtomicBool) -> Option<Document> {
+    fn styled(self, fonts: Option<&FontData>, stopped: &AtomicBool) -> Option<Document> {
         let Self {
             url,
             status,
@@ -542,7 +542,7 @@ impl Gathered {
             #[cfg(test)]
                 recorder: _recorder,
         } = self;
-        let mut measure = measure_for(faces, want, &budget);
+        let mut measure = measure_for(fonts, want, &budget);
         let sheets = sheets
             .map(|sheets| {
                 sheets.and_then(|mut sheets| {
@@ -595,7 +595,7 @@ impl Gathered {
 /// jobs: what it was parsed into and what it is laid with.
 pub struct Styling {
     gathered: Gathered,
-    faces: SharedFaces,
+    fonts: SharedFonts,
     stopped: Arc<AtomicBool>,
 }
 
@@ -736,10 +736,10 @@ fn render_styles(mut styling: Styling, arrived: Arrivals, finish: bool) -> Optio
     }
     let Styling {
         gathered,
-        faces,
+        fonts,
         stopped,
     } = styling;
-    let made = gathered.styled(faces.as_ref().as_ref(), &stopped)?;
+    let made = gathered.styled(fonts.as_ref().as_ref(), &stopped)?;
     if stopped.load(Ordering::SeqCst) {
         return None;
     }
@@ -754,7 +754,7 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
         chosen,
         body,
         want,
-        faces,
+        fonts,
         stopped,
         name,
         ask,
@@ -766,7 +766,7 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
         (kind.as_ref().map(ContentType::as_str), chosen),
         body,
         want,
-        faces.as_ref().as_ref(),
+        fonts.as_ref().as_ref(),
         &stopped,
         memory,
         name.as_deref(),
@@ -779,7 +779,7 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
         (Some(Ok(document)), _) => Some(Ok(Made::Document(document))),
         (Some(Err(gathered)), _) => Some(Ok(Made::Styles(Styling {
             gathered,
-            faces,
+            fonts,
             stopped,
         }))),
         (None, Some((url, body))) => Some(Err(Reply {
@@ -789,7 +789,7 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
             chosen,
             body,
             want,
-            faces,
+            fonts,
             stopped,
             name,
             ask: false,
@@ -802,8 +802,8 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
 pub type Answer = BudgetShared<Mutex<Option<Result<Page, Refusal>>>>;
 /// A relayout's cancel flag, the window's and the render thread's.
 pub type Cancel = BudgetShared<AtomicBool>;
-/// The faces both threads measure with, shared.
-pub type SharedFaces = BudgetShared<Option<Faces>>;
+/// The validated font data both threads measure with.
+pub type SharedFonts = BudgetShared<Option<FontData>>;
 
 /// What the window hands the render thread without waiting; the lane
 /// holds `LANE` of them by value.
@@ -815,7 +815,7 @@ pub enum Lane {
     /// A page laid out again, answered through `answer`.
     Again {
         again: Again,
-        faces: SharedFaces,
+        fonts: SharedFonts,
         cancel: Cancel,
         answer: Answer,
     },
@@ -871,7 +871,7 @@ fn lane(item: Lane, _: &Budget) {
         Lane::Repaint(job) => crate::pictures::repaint(job),
         Lane::Again {
             again,
-            faces,
+            fonts,
             cancel,
             answer,
         } => {
@@ -884,7 +884,7 @@ fn lane(item: Lane, _: &Budget) {
                 drop(again);
                 Err(Refusal::Cancelled)
             } else {
-                let mut measure = measure_for(faces.as_ref().as_ref(), again.want, &again.budget);
+                let mut measure = measure_for(fonts.as_ref().as_ref(), again.want, &again.budget);
                 pipeline::again(again, &mut measure, &cancel)
             };
             #[cfg(test)]
@@ -911,7 +911,7 @@ pub struct Renderer(BudgetShared<RenderState>);
 struct RenderState {
     thread: Mutex<Thread>,
     memory: Budget,
-    faces: SharedFaces,
+    fonts: SharedFonts,
     /// What `let_go` could not post yet, `release` posts.
     pending: Mutex<[Option<Dropped>; PENDING]>,
 }
@@ -945,29 +945,29 @@ fn render_thread(memory: &Budget) -> Result<Thread, ()> {
 }
 
 impl Renderer {
-    /// A renderer and its thread measuring with `faces`, or why the
+    /// A renderer and its thread measuring with `fonts`, or why the
     /// thread could not start.
-    pub fn start(faces: Option<Faces>) -> Result<Self, String> {
+    pub fn start(fonts: Option<FontData>) -> Result<Self, String> {
         let admission = td_alloc::Alloc::UNLIMITED;
         let memory = memory::root(usize::MAX).map_err(|_| {
             td_alloc::string_in(&admission, "no memory for page budgets").unwrap_or_default()
         })?;
-        Self::with_budget(&memory, faces)
+        Self::with_budget(&memory, fonts)
     }
-    pub fn with_budget(memory: &Budget, faces: Option<Faces>) -> Result<Self, String> {
+    pub fn with_budget(memory: &Budget, fonts: Option<FontData>) -> Result<Self, String> {
         let copied = memory.try_clone().map_err(|_| {
             td_alloc::string_in(memory, "no page budget handle").unwrap_or_default()
         })?;
         let thread = render_thread(memory).map_err(|_| {
             td_alloc::string_in(memory, "the render thread could not start").unwrap_or_default()
         })?;
-        let faces = BudgetShared::new(memory, faces).map_err(|_| {
-            td_alloc::string_in(memory, "no memory for the faces' handle").unwrap_or_default()
+        let fonts = BudgetShared::new(memory, fonts).map_err(|_| {
+            td_alloc::string_in(memory, "no memory for the font data handle").unwrap_or_default()
         })?;
         let state = RenderState {
             thread: Mutex::new(thread),
             memory: copied,
-            faces,
+            fonts,
             pending: Mutex::new(std::array::from_fn(|_| None)),
         };
         BudgetShared::new(memory, state).map(Self).map_err(|_| {
@@ -980,24 +980,24 @@ impl Renderer {
     pub fn budget(&self) -> &Budget {
         &self.0.memory
     }
-    pub fn faces(&self) -> Option<&Faces> {
-        self.0.faces.as_ref().as_ref()
+    pub fn fonts(&self) -> Option<&FontData> {
+        self.0.fonts.as_ref().as_ref()
     }
-    /// Share the renderer's faces and allocate the cancel flag and answer
+    /// Share the renderer's fonts and allocate the cancel flag and answer
     /// slot from the caller's handoff budget.
     pub fn relayout_parts(
         &self,
         handoff: &Budget,
-    ) -> Result<(SharedFaces, Cancel, Answer), BudgetError> {
+    ) -> Result<(SharedFonts, Cancel, Answer), BudgetError> {
         Ok((
-            self.0.faces.try_clone()?,
+            self.0.fonts.try_clone()?,
             BudgetShared::new(handoff, AtomicBool::new(false))?,
             BudgetShared::new(handoff, Mutex::new(None))?,
         ))
     }
     /// A page td-web writes, laid on the calling thread.
     pub fn error(&self, url: Option<Url>, why: &str, want: Want) -> Document {
-        Document::own(url, 0, why, want, self.faces(), self.budget())
+        Document::own(url, 0, why, want, self.fonts(), self.budget())
     }
 
     /// Claim a reusable slot, restarting a lost worker before retrying.
@@ -1178,7 +1178,7 @@ impl Renderer {
                 chosen,
                 body,
                 want,
-                faces: self.0.faces.try_clone()?,
+                fonts: self.0.fonts.try_clone()?,
                 name,
                 stopped: Arc::clone(stopped),
                 ask: true,
@@ -2578,14 +2578,14 @@ pub(crate) mod tests {
             )
             .unwrap();
         let page = doc.page().unwrap();
-        let (faces, cancel, answer) = renderer.relayout_parts(renderer.budget()).unwrap();
+        let (fonts, cancel, answer) = renderer.relayout_parts(renderer.budget()).unwrap();
         let want = Want {
             width: PANICS,
             ..WANT
         };
         let posted = renderer.post(Lane::Again {
             again: again_of(page, want),
-            faces,
+            fonts,
             cancel,
             answer: answer.try_clone().unwrap(),
         });
@@ -2614,14 +2614,14 @@ pub(crate) mod tests {
             )
             .unwrap();
         let page = doc.page().unwrap();
-        let (faces, cancel, answer) = renderer.relayout_parts(renderer.budget()).unwrap();
+        let (fonts, cancel, answer) = renderer.relayout_parts(renderer.budget()).unwrap();
         let want = Want {
             width: CANCELLED,
             ..WANT
         };
         let posted = renderer.post(Lane::Again {
             again: again_of(page, want),
-            faces,
+            fonts,
             cancel: cancel.try_clone().unwrap(),
             answer: answer.try_clone().unwrap(),
         });
@@ -2655,10 +2655,10 @@ pub(crate) mod tests {
             width: 160.0,
             ..WANT
         };
-        let (faces, cancel, answer) = renderer.relayout_parts(renderer.budget()).unwrap();
+        let (fonts, cancel, answer) = renderer.relayout_parts(renderer.budget()).unwrap();
         let posted = renderer.post(Lane::Again {
             again: again_of(page, narrow),
-            faces,
+            fonts,
             cancel,
             answer: answer.try_clone().unwrap(),
         });
@@ -2671,11 +2671,11 @@ pub(crate) mod tests {
         let old = page.laid.as_ref().unwrap();
         assert!(new.lines().len() > old.lines().len());
         assert_eq!(copy_of(new), copy_of(old));
-        let (faces, cancel, answer) = renderer.relayout_parts(renderer.budget()).unwrap();
+        let (fonts, cancel, answer) = renderer.relayout_parts(renderer.budget()).unwrap();
         cancel.store(true, Ordering::SeqCst);
         let posted = renderer.post(Lane::Again {
             again: again_of(page, narrow),
-            faces,
+            fonts,
             cancel,
             answer: answer.try_clone().unwrap(),
         });

@@ -28,7 +28,7 @@ use td_ui::driven::{self, Payload};
 use td_ui::entry_model::{Action, EntryModel, Outcome};
 use td_ui::keys::Section;
 use td_ui::picture::Fitted;
-use td_ui::prose::{Faces, Metrics};
+use td_ui::prose::{Faces, FontData, Metrics};
 use td_ui::raster::{
     fill, Draw, Primitive, Raster, Rect, Scale, Surface, TextFamily, CHROME, PAPER,
 };
@@ -610,7 +610,7 @@ fn measure_of<'m>(
     if !fits {
         let scale = Scale::new(want.scale).unwrap_or_default();
         *slot = Some(Measure::from_data(
-            renderer.faces().map(Faces::data),
+            renderer.fonts(),
             scale,
             want.body,
             renderer.budget(),
@@ -1089,9 +1089,9 @@ impl App {
     pub fn new(
         fetcher: fetch::Shared,
         surface: Surface,
-        faces: Option<Faces>,
+        fonts: Option<FontData>,
     ) -> Result<Self, String> {
-        Self::with_renderer(fetcher, surface, Renderer::start(faces)?)
+        Self::with_renderer(fetcher, surface, Renderer::start(fonts)?)
     }
 
     fn with_renderer(
@@ -1100,7 +1100,7 @@ impl App {
         renderer: Renderer,
     ) -> Result<Self, String> {
         let entry = |limit| EntryModel::new(limit).map_err(|why| format!("{why:?}"));
-        let metrics = Metrics::new(renderer.faces(), surface.scale);
+        let metrics = Metrics::from_data_in(renderer.fonts(), surface.scale, renderer.budget());
         let slots = Slots::new(renderer.budget()).map_err(|_| {
             td_alloc::string_in(renderer.budget(), "no memory for the subresource slots")
                 .unwrap_or_default()
@@ -2353,7 +2353,11 @@ impl App {
             self.current.relay_after = false;
         }
         if self.metrics.scale() != self.surface.scale {
-            self.metrics = Metrics::new(self.renderer.faces(), self.surface.scale);
+            self.metrics = Metrics::from_data_in(
+                self.renderer.fonts(),
+                self.surface.scale,
+                self.renderer.budget(),
+            );
         }
         let want = self.want();
         let focused = self.focused();
@@ -2402,7 +2406,7 @@ impl App {
         let Some(page) = self.current.doc.page_mut() else {
             return;
         };
-        let (Ok(tree), Ok(budget), Ok((faces, cancel, answer)), Ok(pictures)) = (
+        let (Ok(tree), Ok(budget), Ok((fonts, cancel, answer)), Ok(pictures)) = (
             page.tree.try_clone(),
             page.budget.try_clone(),
             parts,
@@ -2447,7 +2451,7 @@ impl App {
         };
         let item = Lane::Again {
             again,
-            faces,
+            fonts,
             cancel: theirs,
             answer: answered,
         };
@@ -4706,7 +4710,11 @@ fn run_window(start: Option<String>, control: Option<Control<Payload>>) -> Resul
     let setting = std::env::var_os(td_ui::pinned_face::SETTING);
     let typeface = td_ui::pinned_face::load_or_note("td-web", setting.as_deref());
     let prose = td_ui::pinned_face::prose_or_note("td-web", setting.as_deref(), typeface.as_ref());
-    let mut app = App::new(Arc::new(fetch::Service), surface, prose.clone())?;
+    let mut app = App::new(
+        Arc::new(fetch::Service),
+        surface,
+        prose.as_ref().map(Faces::data).cloned(),
+    )?;
     app.home = std::env::var_os("HOME").map(PathBuf::from);
     app.control = control;
     app.links = crate::links::start(
@@ -6471,10 +6479,10 @@ mod tests {
             ..app.want()
         };
         let again = again_of(page, want);
-        let (faces, cancel, answer) = app.renderer.relayout_parts(&app.window_budget).unwrap();
+        let (fonts, cancel, answer) = app.renderer.relayout_parts(&app.window_budget).unwrap();
         let posted = app.renderer.post(Lane::Again {
             again,
-            faces,
+            fonts,
             cancel,
             answer,
         });
@@ -6696,10 +6704,10 @@ mod tests {
             ..app.want()
         };
         let again = again_of(app.current.doc.page().unwrap(), want);
-        let (faces, cancel, answer) = app.renderer.relayout_parts(&app.window_budget).unwrap();
+        let (fonts, cancel, answer) = app.renderer.relayout_parts(&app.window_budget).unwrap();
         let posted = app.renderer.post(Lane::Again {
             again,
-            faces,
+            fonts,
             cancel,
             answer,
         });
@@ -9771,7 +9779,7 @@ mod tests {
             let surface = Surface::new(width, height, Scale::new(scale).unwrap()).unwrap();
             let mut pixels = vec![0u8; width * height * 4];
             for (n, (name, _)) in pages.iter().enumerate() {
-                let mut app = App::new(table.clone(), surface, Some(faces.clone())).unwrap();
+                let mut app = App::new(table.clone(), surface, Some(faces.data().clone())).unwrap();
                 if let Some(style_wait) = style_wait {
                     app.style_wait = style_wait;
                 }
@@ -9918,7 +9926,7 @@ mod tests {
             "text/html",
             "<p>iiii mmmm <a href=\"/a\">a link</a> after</p><pre>i  m\nmm i</pre>",
         );
-        let mut app = App::new(Arc::new(table), surface(800), Some(faces.clone())).unwrap();
+        let mut app = App::new(Arc::new(table), surface(800), Some(faces.data().clone())).unwrap();
         typed(&mut app, "example.org/p");
         assert!(app.metrics.proportional());
         assert_eq!(app.metrics.line().height, 22);
@@ -16010,12 +16018,12 @@ mod tests {
             ..app.want()
         };
         let again = again_of(page, want);
-        let (faces, cancel, answer) = app.renderer.relayout_parts(&app.window_budget).unwrap();
+        let (fonts, cancel, answer) = app.renderer.relayout_parts(&app.window_budget).unwrap();
         assert!(app
             .renderer
             .post(Lane::Again {
                 again,
-                faces,
+                fonts,
                 cancel,
                 answer,
             })

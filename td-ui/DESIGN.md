@@ -4681,7 +4681,7 @@ with, the ones its faces hold at its scale, whose remembered
 measurements last as long as those faces at that scale (the cell's
 without faces), so measurement and drawing agree and a paint measures
 without a copy; a consumer laying out outside a paint builds the same
-from its own clone of the faces it gave the window. A metrics remembers at most `MAX_MEASURES` family/style/scalar keys in a
+from the window's shared `FontData`. A metrics remembers at most `MAX_MEASURES` family/style/scalar keys in a
 fallible open-addressed cache and then starts again. Each slot retains
 the headless glyph measurement, including its own units per em, and its
 advance at the default size. Other sizes scale that same measurement. Its slot array grows
@@ -4892,8 +4892,8 @@ draw with 47 µs a glyph in mind; the order within a frame, not the
 number of sizes, decides what is remade.
 
 Measuring and drawing agree across threads. td-web's render thread
-measures with its own clone of the faces (`Metrics::new_in`), and the
-window thread draws with the window's. Both depend only on the same
+measures shared `FontData` with `Metrics::from_data_in`. The window
+thread draws with its raster faces. Both depend only on the same
 bytes, size and scale. The advance is integer arithmetic on the font's
 units, and the drawn face is covered from the same outlines at the same
 size. So faces made apart measure and draw identically at every size;

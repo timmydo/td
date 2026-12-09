@@ -1171,10 +1171,10 @@ that walk long.
 The viewport, in CSS pixels, is the page pane less a cell's inset each
 side, divided by the scale, and never narrower than `MIN_WRAP_EMS` ems;
 a narrower pane shows the page's left and scrolls across it. The
-render thread measures with its own clone of the faces the window
-draws with (td-ui/DESIGN.md, "Measuring and wrapping"), and the
-window thread replays advances with
-its own: the same faces at the same scale, so the two agree.
+render thread receives the validated font bytes and measures at the
+page's scale. The window replays advances from those bytes at the same
+scale and owns the raster faces used to paint them (td-ui/DESIGN.md,
+"Measuring and wrapping").
 
 A page then holds the tree; a markup page's decoded markup (step 1);
 its sheets' text, kept so a changed environment can compile them
@@ -1372,7 +1372,7 @@ through td-alloc as well. Any refusal follows "Cuts" below.
 
 The ceilings of page, sheets and pictures sum to `PAGES`, so a page
 alone is refused only by its own terms and what the root holds beside
-the pages: the render thread's reusable slots and lane, the faces'
+the pages: the render thread's reusable slots and lane, the shared font data
 handle, each relayout's cancel flag and answer slot, the paint order's
 scratch (4.5 MiB taken at the first paint, grown to at most 18 MiB by
 a paint that fills it, "Painting" below) and the window's measure

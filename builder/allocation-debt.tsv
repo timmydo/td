@@ -4293,7 +4293,7 @@ td-vm/src/vm_workspace.rs	unchecked-growth-or-clone	9
 td-web/src/app.rs	allocating-conversion	4
 td-web/src/app.rs	allocation-macro	9
 td-web/src/app.rs	heap-owner	4
-td-web/src/app.rs	unchecked-growth-or-clone	9
+td-web/src/app.rs	unchecked-growth-or-clone	8
 td-web/src/document.rs	allocating-conversion	1
 td-web/src/document.rs	allocation-macro	3
 td-web/src/document.rs	unchecked-growth-or-clone	1
