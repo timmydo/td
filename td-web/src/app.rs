@@ -3281,6 +3281,9 @@ impl App {
     /// followed; a password it carries to a host not this machine's over
     /// `http` waits for the person's `Enter`.
     fn submit_form(&mut self, form: NodeId, submitter: Option<NodeId>) {
+        if self.refuse_invalid(form, submitter) {
+            return;
+        }
         let (Some(page), Some(base), Some(url)) = (
             self.current.doc.page(),
             self.base(),
@@ -3337,6 +3340,60 @@ impl App {
             }
             Err(now) => self.do_pending(now),
         }
+    }
+
+    /// Whether form `form`, submitted by `submitter`, is not sent for a
+    /// control that does not satisfy its constraints (DESIGN.md "Form
+    /// controls"; td-page's `validity`): unless the form's
+    /// `novalidate` or the submitter's `formnovalidate` skips them, the
+    /// first such control is focused and shown and the status row says
+    /// why, as a browser's tooltip does.
+    fn refuse_invalid(&mut self, form: NodeId, submitter: Option<NodeId>) -> bool {
+        use td_page::validity;
+        let Some(page) = self.current.doc.page() else {
+            return false;
+        };
+        if validity::skips_validation(&page.tree, form, submitter) {
+            return false;
+        }
+        let found = validity::first_invalid(&page.tree, form, &self.current.forms, &page.budget);
+        let (node, message) = match found {
+            Ok(None) => return false,
+            Ok(Some((node, why))) => (
+                node,
+                status_message(
+                    self.renderer.budget(),
+                    format_args!("the form is not sent: {why}"),
+                    "the form is not sent: a field does not hold what it asks",
+                ),
+            ),
+            Err(_) => (form, Cow::Borrowed("the form is not sent: no memory")),
+        };
+        self.message = Some(message);
+        self.focus_control(node);
+        true
+    }
+
+    /// Focuses and shows ring entry `node`, if it is one, its field's
+    /// editor made.
+    fn focus_control(&mut self, node: NodeId) {
+        let pane = self.pane();
+        let Some((laid, measure)) =
+            measure_of(&self.current.doc, &mut self.current.measure, &self.renderer)
+        else {
+            return;
+        };
+        let Ok(laid) = laid.try_clone() else {
+            return;
+        };
+        let view = &mut self.current.view;
+        let Some(at) = view.index_of(&laid, node) else {
+            return;
+        };
+        view.selection = None;
+        view.focus_entry(&laid, measure, &pane, at);
+        self.track_field();
+        self.redraw = true;
     }
 
     /// Does what waited on the person.
@@ -4059,8 +4116,13 @@ impl App {
                             .as_ref()
                             .filter(|field| field.node == node)
                             .map_or(0, |field| field.entry.caret());
+                        // A submission refused focused another control,
+                        // perhaps scrolling: the click's point is not in it.
+                        let moved = self.focused() != Some(node);
                         self.track_field();
-                        self.place_in_field(x, y, painted);
+                        if !moved {
+                            self.place_in_field(x, y, painted);
+                        }
                     }
                     // A link clicked takes the focus as it is followed,
                     // so a field focused before leaves it.
@@ -9019,6 +9081,136 @@ mod tests {
         settle(&mut app);
         assert_eq!(table.urls().len(), asked + 1);
         assert_eq!(app.title(), "S - td-web");
+    }
+
+    /// A form whose control does not satisfy its constraints is not
+    /// sent: its first such control in tree order is focused, shown and
+    /// edited, and the status row says why; once it does, the form goes.
+    /// `formnovalidate` on the submitter and `novalidate` on the form
+    /// send it as it is.
+    #[test]
+    fn an_invalid_form_is_not_sent_and_its_control_focused() {
+        let page = "<title>F</title><form action=/s>\
+                    <input name=q id=q value=a><input type=number name=n id=n min=1>\
+                    <div style=height:4000px></div><input name=r id=r required>\
+                    <input type=submit id=go><input type=submit id=skip formnovalidate></form>\
+                    <form action=/s novalidate><input name=q id=q2 required>\
+                    <input type=submit id=plain></form>";
+        let table = Arc::new(
+            site()
+                .page("https://example.org/f", "text/html", page)
+                .page(
+                    "https://example.org/s?q=a&n=&r=yes",
+                    "text/html",
+                    "<title>S</title>",
+                )
+                .page(
+                    "https://example.org/s?q=a&n=&r=",
+                    "text/html",
+                    "<title>S</title>",
+                )
+                .page("https://example.org/s?q=", "text/html", "<title>S</title>"),
+        );
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/f");
+        let asked = table.urls().len();
+        // `Enter` in the first field: the required one below is focused,
+        // scrolled to and said.
+        key(&mut app, "Tab");
+        assert_eq!(app.focused(), Some(by_id(&app, "q")));
+        key(&mut app, "Return");
+        settle(&mut app);
+        assert_eq!(table.urls().len(), asked, "not sent");
+        assert_eq!(app.focused(), Some(by_id(&app, "r")));
+        assert_eq!(
+            app.status_text(),
+            "the form is not sent: fill out this field"
+        );
+        assert!(app.current.view.y > 0, "shown");
+        assert_eq!(
+            app.current.field.as_ref().map(|f| f.node),
+            Some(by_id(&app, "r")),
+            "edited"
+        );
+        // A number typed that is no number: that field, before.
+        key(&mut app, "S-Tab");
+        key(&mut app, "x");
+        assert_eq!(app.focused(), Some(by_id(&app, "n")));
+        key(&mut app, "Return");
+        assert_eq!(app.focused(), Some(by_id(&app, "n")));
+        assert_eq!(app.status_text(), "the form is not sent: enter a number");
+        key(&mut app, "Backspace");
+        // Filled in, the form goes.
+        key(&mut app, "Tab");
+        for chord in ["y", "e", "s", "Return"] {
+            key(&mut app, chord);
+        }
+        settle(&mut app);
+        assert_eq!(app.title(), "S - td-web");
+        assert_eq!(
+            table.urls().last().map(String::as_str),
+            Some("https://example.org/s?q=a&n=&r=yes")
+        );
+        // `formnovalidate`: sent as it is.
+        key(&mut app, "M-Left");
+        settle(&mut app);
+        let budget = app.renderer.budget().try_clone().unwrap();
+        let r = by_id(&app, "r");
+        app.current
+            .forms
+            .write(&budget, r, "", td_page::controls::MAX_FIELD)
+            .unwrap();
+        // Below the pane: focused and shown, then pressed.
+        app.focus_control(by_id(&app, "skip"));
+        key(&mut app, "space");
+        settle(&mut app);
+        assert_eq!(
+            table.urls().last().map(String::as_str),
+            Some("https://example.org/s?q=a&n=&r=")
+        );
+        // A `novalidate` form: sent as it is.
+        key(&mut app, "M-Left");
+        settle(&mut app);
+        app.focus_control(by_id(&app, "plain"));
+        key(&mut app, "space");
+        settle(&mut app);
+        assert_eq!(
+            table.urls().last().map(String::as_str),
+            Some("https://example.org/s?q=")
+        );
+    }
+
+    /// A click on a submit button refused focuses and scrolls to the
+    /// invalid control: the click's point, over that control now, does
+    /// not place its caret, which stands at its text's end.
+    #[test]
+    fn a_refused_click_places_no_caret() {
+        let page = "<title>F</title><body style=margin:0><form action=/s>\
+                    <input type=submit id=go><div style=height:3000px></div>\
+                    <textarea id=t name=t minlength=5 \
+                    style=display:block;height:2000px;width:400px>abc</textarea></form>";
+        let table = Arc::new(site().page("https://example.org/f", "text/html", page));
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/f");
+        let t = by_id(&app, "t");
+        let budget = app.renderer.budget().try_clone().unwrap();
+        app.current
+            .forms
+            .write(&budget, t, "abc", td_page::controls::MAX_AREA)
+            .unwrap();
+        let asked = table.urls().len();
+        let at = on_control(&app, by_id(&app, "go"));
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        assert_eq!(table.urls().len(), asked, "not sent");
+        assert_eq!(app.focused(), Some(t));
+        assert!(app.current.view.y > 0, "scrolled to it");
+        assert_eq!(
+            app.current.field.as_ref().map(|f| f.entry.caret()),
+            Some(3),
+            "{}",
+            app.status_text()
+        );
     }
 
     /// Each glyph a paint of the page draws: its pen, its scalar and

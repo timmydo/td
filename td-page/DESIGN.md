@@ -17,6 +17,10 @@ A page made, laid out and painted, and the places over it:
 - `controls`: a form control's state as its markup gives it, its
   intrinsic size and how it is painted (td-web/DESIGN.md §10, "Form
   controls");
+- `validity`: a form's constraints checked before it is sent, the
+  first control in tree order that does not satisfy them and why
+  (td-web/DESIGN.md "Form controls"); reading only, the focusing and
+  the refusal td-web's;
 - `pipeline`, `page`, `fonts`: parsed, cascaded and laid out by
   td-layout over td-ui's validated font data, stepping down the cuts' ladder on a
   refusal, and laid out again for a new viewport, scale, face or styles;

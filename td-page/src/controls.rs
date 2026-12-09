@@ -1084,7 +1084,7 @@ fn option_disabled(document: &Document, option: NodeId) -> bool {
 }
 
 /// An option's submitted value: its `value` attribute, else its text.
-fn option_value(document: &Document, option: NodeId) -> impl Iterator<Item = char> + '_ {
+pub(crate) fn option_value(document: &Document, option: NodeId) -> impl Iterator<Item = char> + '_ {
     let value = document
         .node(option)
         .and_then(|n| n.element())
@@ -1328,7 +1328,7 @@ fn named(document: &Document, id: NodeId, name: &str) -> bool {
 }
 
 /// Whether `id` has the attribute `name`.
-fn has(document: &Document, id: NodeId, name: &str) -> bool {
+pub(crate) fn has(document: &Document, id: NodeId, name: &str) -> bool {
     document
         .node(id)
         .and_then(|n| n.element())
@@ -1338,7 +1338,10 @@ fn has(document: &Document, id: NodeId, name: &str) -> bool {
 /// Each option of select `node`, its own and its groups', in order, with
 /// whether its group is disabled; at most `MAX_SELECT_NODES` nodes looked
 /// at, options or not.
-fn options(document: &Document, node: NodeId) -> impl Iterator<Item = (NodeId, bool)> + '_ {
+pub(crate) fn options(
+    document: &Document,
+    node: NodeId,
+) -> impl Iterator<Item = (NodeId, bool)> + '_ {
     document
         .children(node)
         .flat_map(move |(id, _)| {
@@ -1364,7 +1367,7 @@ fn options(document: &Document, node: NodeId) -> impl Iterator<Item = (NodeId, b
 /// The option a select shows: the last marked `selected`, else the first
 /// not disabled, itself or by its group (HTML §4.10.7's selectedness for
 /// a drop-down box), else none.
-fn chosen(document: &Document, node: NodeId) -> Option<NodeId> {
+pub(crate) fn chosen(document: &Document, node: NodeId) -> Option<NodeId> {
     let (mut selected, mut enabled) = (None, None);
     for (id, group) in options(document, node) {
         if has(document, id, "selected") {

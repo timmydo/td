@@ -415,8 +415,14 @@ impl View {
             (Some(at), true) => (at + 1) % count,
             (Some(at), false) => (at + count - 1) % count,
         };
-        self.focus = Some(next);
-        if let Some(&(link, line)) = links.get(next) {
+        self.focus_entry(laid, measure, pane, next);
+    }
+
+    /// Focuses ring entry `at`, showing it: a block-level control or a
+    /// `button` by its box, else its first place.
+    pub fn focus_entry(&mut self, laid: &Laid, measure: &mut Measure, pane: &Pane, at: usize) {
+        self.focus = Some(at);
+        if let Some(&(link, line)) = self.ring(laid).get(at) {
             if let Some(border) = laid.control_box(link) {
                 return self.show_box(laid, pane, border);
             }

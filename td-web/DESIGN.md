@@ -3438,11 +3438,57 @@ as HTML's "create an entry" makes them; an option disabled by its
 group is never sent; a `multiple` select sends the person's choice
 where they made one, and the markup's selected options else.
 
+Before a form is sent its constraints are checked (HTML §4.10.20,
+td-page's `validity::first_invalid`), unless the form has
+`novalidate` or its submitter `formnovalidate`: a form one of whose
+controls does not satisfy them is not sent, its first such control in
+tree order is focused and shown (a field given its editor), and the
+status row says why, as a browser's tooltip does (`the form is not
+sent: fill out this field`). Only a candidate is checked: a control
+the form owns that is neither disabled, in a `datalist`, read-only
+(but a check box or radio button), a hidden input nor a button; and,
+as the person left it, else as its markup gives it:
+
+- `required`: a field or text area empty (an email's or URL's ASCII
+  white space stripped first), a check box not checked, a select whose
+  chosen option is none or its placeholder (its first option, the
+  select's own child, with an empty value), or a `multiple` one or a
+  list box (`size` past 1) with none chosen; a radio group (the form's
+  radios of one non-empty name, a radio with none alone) of which one
+  is required and none checked, a disabled one counting, its first
+  candidate the one focused;
+- `minlength` and `maxlength`, on a text field's types and a text
+  area, in UTF-16 code units, on a text the person typed alone (a
+  markup's value past them is not theirs to mend);
+- a number field: a typed text that is no valid floating-point number
+  (`enter a number`), else as empty; its `min` and `max`, read by
+  HTML's rules for floating-point values and said as written; and its
+  `step` (`any` none, one not positive 1), from its `min`, else its
+  markup's `value`, else 0, within a rounding of 10⁻⁹ steps;
+- an email field: a valid email address, or with `multiple` a comma
+  list of them; a URL field, read leniently: a scheme and a `:`, and a
+  host after any slashes for `http`, `https`, `ws`, `wss` and `ftp`.
+
+Not checked, a form they would refuse going and its server answering:
+a `pattern`, which is a JavaScript regular expression td has no
+engine for, to be checked once td has one; a date or time input's
+syntax, `min`, `max` and `step`; and
+a required file input, td-web choosing no file. A radio group's
+members are kept, sorted by name, in the page's budget for the check;
+refused that, the form is not sent and the status row says so. A
+check leaves no copy of what the person typed: a password's text,
+and any other field's but an email's, a URL's and a number's, is read
+where it lies; those three are read through a copy on the stack,
+zeroed as the check ends.
+
 ### Out, and the security posture
 
 Not shown, each a later amendment: script (§1); forms beyond
 focusing, checking, choosing, typing and submission (§10,
-"Form controls": multipart or file upload); positioning other than
+"Form controls": a `pattern` checked, a date or time input checked,
+multipart or file upload, which is to come through td-portal's file
+chooser);
+positioning other than
 static and relative (td-css computes no other, so `absolute`, `fixed`
 and `sticky` stay in flow); flex layout's reversed lines and columns
 (`wrap-reverse` laid as `wrap`, `column-reverse` as `column`), a
@@ -3806,8 +3852,8 @@ order; each is its own design amendment when it starts:
   its cross-site cookies, its history entry and the prompt before it
   is sent again; §4, §6, §10 "Form controls"), and a text area edited
   by its lines and its lines wrapped at its box, and `button` elements
-  in the focus ring, pressed by a key or a click, reset, and the `form`
-  attribute, all built.
+  in the focus ring, pressed by a key or a click, reset, the `form`
+  attribute, and constraint validation but `pattern`, all built.
 - **Encodings.** Built (§5, "Encodings"): the XML declaration, read for
   XHTML, for XML shown as text and for HTML with no `<meta>`; Big5,
   EUC-JP and ISO-2022-JP in td-charset; and the person's choice of
