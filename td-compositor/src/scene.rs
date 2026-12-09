@@ -865,6 +865,9 @@ pub struct Scene {
     help: Help,
     /// Print's chooser card, which holds its capture while it is up.
     screenshot: crate::screenshot::Chooser,
+    /// The open-with card the portal asked for, while it is up
+    /// (open_with.rs).
+    open_with: Option<crate::open_with::Card>,
     attention: bool,
     attention_draining: bool,
     attention_request: Option<crate::attention::Prepared>,
@@ -937,6 +940,7 @@ impl Scene {
             launcher: Launcher::new(),
             help: Help::default(),
             screenshot: crate::screenshot::Chooser::default(),
+            open_with: None,
             attention: false,
             attention_draining: false,
             attention_request: None,
@@ -2293,9 +2297,14 @@ impl Scene {
 
     /// Refuses to open the launcher over the screenshot card, as the sheet
     /// refuses to rise over the launcher: one overlay at a time.
+    /// Opening it takes down the open-with card, as every other overlay
+    /// does: the card is the one that never rises over another.
     pub fn launcher(&mut self, action: LauncherAction) -> Option<LaunchRequest> {
         if action == LauncherAction::Open && self.screenshot.visible() {
             return None;
+        }
+        if action == LauncherAction::Open {
+            self.open_with = None;
         }
         self.launcher.apply(action)
     }
@@ -2317,6 +2326,9 @@ impl Scene {
     /// launcher, which is where "the two are never both up" now lives —
     /// before, that held only because nothing happened to call it.
     pub fn set_help(&mut self, visible: bool) -> bool {
+        if visible {
+            self.open_with = None;
+        }
         self.help
             .set(visible && !self.launcher.visible() && !self.screenshot.visible());
         self.help.visible()
@@ -2330,11 +2342,66 @@ impl Scene {
         capture: crate::screenshot::Capture,
         saves: bool,
     ) -> bool {
+        self.open_with = None;
         if self.modal() {
             return false;
         }
         self.screenshot.open(capture, saves);
         true
+    }
+
+    /// Put the open-with card up. Refused behind any other overlay or a
+    /// private screen: the card rises over none of them.
+    pub(crate) fn open_open_with(&mut self, card: crate::open_with::Card) -> bool {
+        if self.modal() {
+            return false;
+        }
+        self.open_with = Some(card);
+        true
+    }
+
+    /// Take the card down; whether it was up.
+    pub(crate) fn close_open_with(&mut self) -> bool {
+        self.open_with.take().is_some()
+    }
+
+    pub(crate) fn open_with_visible(&self) -> bool {
+        self.open_with.is_some()
+    }
+
+    pub(crate) fn open_with_row(&self, index: usize) -> Option<&'static str> {
+        self.open_with.as_ref()?.row(index)
+    }
+
+    pub(crate) fn open_with_shown(&self) -> Option<std::time::Instant> {
+        self.open_with.as_ref().map(crate::open_with::Card::shown)
+    }
+
+    /// What a key press asks of the card.
+    pub(crate) fn open_with_key(
+        &mut self,
+        code: u16,
+        now: std::time::Instant,
+    ) -> Option<crate::open_with::Answer> {
+        self.open_with.as_mut()?.key(code, now)
+    }
+
+    /// What a press asks of the card, where the pointer is: a left press
+    /// may answer; any other button only keeps it from settling.
+    pub(crate) fn open_with_press(
+        &mut self,
+        left: bool,
+        width: usize,
+        height: usize,
+        now: std::time::Instant,
+    ) -> Option<crate::open_with::Answer> {
+        let (x, y) = self.pointer_at_usize()?;
+        let card = self.open_with.as_mut()?;
+        if !left {
+            card.touch(now);
+            return None;
+        }
+        card.press_at(x, y, width, height, now)
     }
 
     /// The card's capture, closing it.
@@ -2401,6 +2468,7 @@ impl Scene {
             || self.launcher.visible()
             || self.help.visible()
             || self.screenshot.visible()
+            || self.open_with.is_some()
     }
 
     pub fn launcher_checkpoint(&self) -> Launcher {
@@ -3430,6 +3498,7 @@ impl Scene {
         self.launcher.apply(LauncherAction::Close);
         self.help.set(false);
         self.screenshot.close();
+        self.open_with = None;
     }
 
     /// The lock surface's rows from now on; whether they changed.
@@ -3471,6 +3540,7 @@ impl Scene {
             self.launcher.apply(LauncherAction::Close);
             self.help.set(false);
             self.screenshot.close();
+            self.open_with = None;
         }
     }
 
@@ -3896,6 +3966,10 @@ impl Scene {
         self.help.paint(frame, width, height, stride, &self.text);
         self.screenshot
             .paint(frame, width, height, stride, &self.text);
+        if let Some(card) = &self.open_with {
+            let label = |name: &str| self.launcher.label(name);
+            card.paint(frame, (width, height, stride), &self.text, label);
+        }
         self.paint_pointer(frame, width, height, stride);
     }
 

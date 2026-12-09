@@ -1387,9 +1387,9 @@ Each a reviewed commit that passes on its own:
    `Ctrl+O`).
 6. The route on td, the "open with" route (§8.5), in its own
    increments: the compositor's chooser, the portal cut over to its
-   protocol; `OpenFile` through it, starting a closed Firefox;
-   td-pdf-view as a td application; and PDFs routed to it, with its
-   handoff directory.
+   protocol (built: td-compositor/DESIGN.md, "Open with"); `OpenFile`
+   through it, starting a closed Firefox; td-pdf-view as a td
+   application; and PDFs routed to it, with its handoff directory.
 7. Find, selection and copy, with td-web's bounds on a find's scratch
    and a copy's size as the model.
 8. Then, in order: the standard security handler from revisions 5 and

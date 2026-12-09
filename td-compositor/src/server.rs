@@ -7,11 +7,11 @@ use crate::output::{Output, OutputDimensions};
 use crate::pointer::{PointerEvent, PointerSnapshot, RoutedPointerFrame};
 use crate::positioner::{Anchor, Gravity, Positioner, Rect as PositionerRect};
 use crate::runtime::{
-    ApplicationCursorEvidence, ApplicationEvidence, DataSourceIdentity, ForeignImportIdentity,
-    KeyboardDelivery, KeyboardSubscriptionStop, PopupRegistration, PopupRegistrations,
-    PortalDialogNotice, PortalManagerIdentity, Runtime, SelectionSource, SelectionUpdate,
-    SubscriptionStop, ToplevelParentError, MAX_APPLICATION_PIXEL_SCAN,
-    MIN_APPLICATION_CONTENT_PIXELS,
+    ApplicationCursorEvidence, ApplicationEvidence, ChoiceAnswer, ChoiceRequest,
+    DataSourceIdentity, ForeignImportIdentity, KeyboardDelivery, KeyboardSubscriptionStop,
+    PopupRegistration, PopupRegistrations, PortalChoiceIdentity, PortalDialogNotice,
+    PortalManagerIdentity, Runtime, SelectionSource, SelectionUpdate, SubscriptionStop,
+    ToplevelParentError, MAX_APPLICATION_PIXEL_SCAN, MIN_APPLICATION_CONTENT_PIXELS,
 };
 use crate::scene::{
     CursorRequest, InputRegion, PopupPlacement, SharedInputRegion, SurfaceKey, WindowGeometry,
@@ -113,6 +113,10 @@ const XDG_IMPORTED_DESTROYED: u16 = 0;
 const PORTAL_MANAGER_ERROR_INVALID_SURFACE: u32 = 0;
 const PORTAL_MANAGER_ERROR_INVALID_PARENT: u32 = 1;
 const PORTAL_MANAGER_ERROR_INVALID_FLAGS: u32 = 2;
+const PORTAL_MANAGER_ERROR_INVALID_CHOICE: u32 = 3;
+const PORTAL_CHOICE_CHOSEN: u16 = 0;
+const PORTAL_CHOICE_CANCELLED: u16 = 1;
+const PORTAL_CHOICE_REFUSED: u16 = 2;
 const PORTAL_DIALOG_STATE: u16 = 0;
 const PORTAL_DIALOG_STANDALONE: u32 = 0;
 const PORTAL_DIALOG_PARENTED: u32 = 1;
@@ -223,7 +227,7 @@ const PUBLIC_GLOBALS: [(u32, &str, u32); 10] = [
     (GLOBAL_XDG_IMPORTER, "zxdg_importer_v2", XDG_FOREIGN_VERSION),
     (GLOBAL_SEAT, "wl_seat", SEAT_VERSION),
 ];
-const PORTAL_MANAGER_GLOBAL: (u32, &str, u32) = (GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 1);
+const PORTAL_MANAGER_GLOBAL: (u32, &str, u32) = (GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 2);
 const MAX_FOREIGN_HANDLE_BYTES: usize = 128;
 const DND_ACTION_MASK: u32 = 1 | 2 | 4;
 
@@ -459,6 +463,9 @@ type SharedForeignImports = Arc<Mutex<BTreeMap<u32, u64>>>;
 struct PortalManagerState {
     managers: BTreeMap<u32, PortalManagerIdentity>,
     dialogs: BTreeMap<u32, (PortalManagerIdentity, u64)>,
+    /// The open-with choice object whose answer is awaited: one at a time,
+    /// a request while it lives being refused on its own object.
+    choice: Option<PortalChoiceIdentity>,
 }
 
 type SharedPortalManagers = Arc<Mutex<PortalManagerState>>;
@@ -639,6 +646,9 @@ enum Object {
         toplevel: u32,
     },
     PortalManager {
+        generation: u64,
+    },
+    PortalChoice {
         generation: u64,
     },
 }
@@ -1839,6 +1849,45 @@ fn send_foreign_destroyed(
     Ok(())
 }
 
+/// A poisoned lock's error, `what` naming the lock.
+fn poisoned<T>(what: &'static str) -> impl FnOnce(std::sync::PoisonError<T>) -> String {
+    move |_| what.into()
+}
+
+/// One open-with request's answer, sent only while its choice object is the
+/// one the answer is for and still unanswered: an id destroyed and reused
+/// before delivery receives nothing.
+fn send_portal_choice(
+    managers: &SharedPortalManagers,
+    outbound: &Arc<Mutex<Outbound>>,
+    identity: PortalChoiceIdentity,
+    answer: &ChoiceAnswer,
+) -> Result<(), String> {
+    let mut managers = managers
+        .lock()
+        .map_err(poisoned("portal-manager registration lock poisoned"))?;
+    if managers.choice != Some(identity) {
+        return Ok(());
+    }
+    managers.choice = None;
+    let mut event = wire::Builder::new();
+    let opcode = match answer {
+        ChoiceAnswer::Chosen(name) => {
+            event.string(name)?;
+            PORTAL_CHOICE_CHOSEN
+        }
+        ChoiceAnswer::Cancelled => PORTAL_CHOICE_CANCELLED,
+        ChoiceAnswer::Refused => PORTAL_CHOICE_REFUSED,
+    };
+    let message = event.message(identity.object, opcode)?;
+    // Under the registration gate, as a dialog's revocation is, so a
+    // concurrent destroy cannot interleave.
+    outbound
+        .lock()
+        .map_err(poisoned("Wayland outbound lock poisoned"))?
+        .send(&message)
+}
+
 fn send_portal_dialogs_standalone(
     managers: &SharedPortalManagers,
     outbound: &Arc<Mutex<Outbound>>,
@@ -1992,6 +2041,17 @@ fn seat_worker(
                 if outbound
                     .lock()
                     .map_err(|_| "Wayland outbound lock poisoned".to_string())?
+                    .disconnected
+                {
+                    return Ok(());
+                }
+                continue;
+            }
+            KeyboardDelivery::PortalChoice(identity, answer) => {
+                send_portal_choice(&portal_managers, &outbound, identity, &answer)?;
+                if outbound
+                    .lock()
+                    .map_err(poisoned("Wayland outbound lock poisoned"))?
                     .disconnected
                 {
                     return Ok(());
@@ -3764,6 +3824,79 @@ impl Client {
         Ok(())
     }
 
+    /// `choose_handler`: a new choice object, its request checked against
+    /// open_with.rs's rules before the runtime sees it. The portal is the
+    /// only client here, so a request outside them is a protocol error,
+    /// not a refusal: a compromised portal's text never reaches the card.
+    fn choose_handler(
+        &mut self,
+        manager: PortalManagerIdentity,
+        choice: u32,
+        names: String,
+        caller: String,
+        file: String,
+    ) -> Result<(), String> {
+        let handlers = crate::open_with::handlers(&names);
+        let caller_valid =
+            caller.is_empty() || crate::authority::consent::application_name(&caller);
+        let Some(handlers) =
+            handlers.filter(|_| caller_valid && crate::open_with::file_name(&file))
+        else {
+            return self.fail_protocol_on(
+                manager.object,
+                PORTAL_MANAGER_ERROR_INVALID_CHOICE,
+                "td_portal_manager_v1 choose_handler is outside its bounds",
+            );
+        };
+        let generation = NEXT_PORTAL_MANAGER.fetch_add(1, Ordering::Relaxed);
+        let identity = PortalChoiceIdentity {
+            client: self.id,
+            object: choice,
+            generation,
+        };
+        self.insert(choice, Object::PortalChoice { generation })?;
+        let mut managers = self
+            .portal_managers
+            .lock()
+            .map_err(poisoned("portal-manager registration lock poisoned"))?;
+        // A request while this connection's last is unanswered is refused
+        // here, the slot left to the one that lives, as the runtime would
+        // refuse it: its answer is never the older one's to lose.
+        if managers.choice.is_some() {
+            drop(managers);
+            return self.send(choice, PORTAL_CHOICE_REFUSED, wire::Builder::new());
+        }
+        managers.choice = Some(identity);
+        drop(managers);
+        self.runtime
+            .lock()
+            .map_err(poisoned("runtime lock poisoned"))?
+            .choose_handler(ChoiceRequest {
+                identity,
+                handlers,
+                caller,
+                file,
+            })
+    }
+
+    /// The portal destroyed a choice object: answered or not, it is gone,
+    /// and a card still up for it comes down unanswered.
+    fn destroy_portal_choice(&mut self, identity: PortalChoiceIdentity) -> Result<(), String> {
+        let mut managers = self
+            .portal_managers
+            .lock()
+            .map_err(poisoned("portal-manager registration lock poisoned"))?;
+        if managers.choice == Some(identity) {
+            managers.choice = None;
+        }
+        drop(managers);
+        self.runtime
+            .lock()
+            .map_err(poisoned("runtime lock poisoned"))?
+            .withdraw_choice(|live| live == identity)?;
+        self.remove_object(identity.object)
+    }
+
     fn destroy_portal_manager(&mut self, identity: PortalManagerIdentity) -> Result<(), String> {
         let mut managers = self
             .portal_managers
@@ -4083,7 +4216,7 @@ impl Client {
                 self.insert(id, Object::XdgImporter)
             }
             (GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1")
-                if self.access == ClientAccess::Portal && version == 1 =>
+                if self.access == ClientAccess::Portal && version == 2 =>
             {
                 self.create_portal_manager(id)
             }
@@ -6312,12 +6445,34 @@ impl Client {
                         args.finish()?;
                         self.destroy_portal_manager(identity)
                     }
+                    3 => {
+                        let choice = args.u32()?;
+                        let names = args.string()?;
+                        let caller = args.string()?;
+                        let file = args.string()?;
+                        args.finish()?;
+                        self.choose_handler(identity, choice, names, caller, file)
+                    }
                     _ => Err(format!(
                         "unsupported td_portal_manager_v1 request {}",
                         message.opcode
                     )),
                 }
             }
+            Object::PortalChoice { generation } => match message.opcode {
+                0 => {
+                    args.finish()?;
+                    self.destroy_portal_choice(PortalChoiceIdentity {
+                        client: self.id,
+                        object: message.object,
+                        generation,
+                    })
+                }
+                _ => self.fail_protocol(
+                    WL_DISPLAY_ERROR_IMPLEMENTATION,
+                    "unsupported td_portal_choice_v1 request",
+                ),
+            },
             Object::XdgWmBase => match message.opcode {
                 0 => {
                     args.finish()?;
@@ -11814,10 +11969,15 @@ mod tests {
         let mut payload = wire::Cursor::new(&manager.payload);
         assert_eq!(payload.u32().unwrap(), GLOBAL_PORTAL_MANAGER);
         assert_eq!(payload.string().unwrap(), "td_portal_manager_v1");
-        assert_eq!(payload.u32().unwrap(), 1);
+        assert_eq!(payload.u32().unwrap(), 2);
         payload.finish().unwrap();
+        // The portal ships with the compositor: only the version both
+        // speak binds.
+        assert!(portal
+            .bind_global(GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 1, 21)
+            .is_err());
         portal
-            .bind_global(GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 1, 20)
+            .bind_global(GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 2, 20)
             .unwrap();
         assert!(matches!(
             portal.objects.get(&20),
@@ -12079,6 +12239,127 @@ mod tests {
         let _ = fs::remove_file(framebuffer_path);
     }
 
+    /// An answer reaches only the choice object it is for, once: a
+    /// destroyed and reused id, or a second answer, sends nothing.
+    #[test]
+    fn a_choice_answer_reaches_only_its_live_object_once() {
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let live = PortalChoiceIdentity {
+            client: 89,
+            object: 21,
+            generation: 2,
+        };
+        let stale = PortalChoiceIdentity {
+            generation: 1,
+            ..live
+        };
+        let managers = Arc::new(Mutex::new(PortalManagerState {
+            choice: Some(live),
+            ..PortalManagerState::default()
+        }));
+        let outbound = Arc::new(Mutex::new(Outbound::for_test(server)));
+        send_portal_choice(&managers, &outbound, stale, &ChoiceAnswer::Cancelled).unwrap();
+        let chosen = ChoiceAnswer::Chosen("firefox");
+        send_portal_choice(&managers, &outbound, live, &chosen).unwrap();
+        send_portal_choice(&managers, &outbound, live, &ChoiceAnswer::Refused).unwrap();
+        let answers = receive_messages(&mut peer, 1);
+        let answer = answers.first().unwrap();
+        assert_eq!((answer.object, answer.opcode), (21, PORTAL_CHOICE_CHOSEN));
+        let mut payload = wire::Cursor::new(&answer.payload);
+        assert_eq!(payload.string().unwrap(), "firefox");
+        payload.finish().unwrap();
+        let mut rest = [0u8; 64];
+        assert!(peer.read(&mut rest).is_err(), "a second answer was sent");
+        assert!(managers.lock().unwrap().choice.is_none());
+    }
+
+    /// `choose_handler` is held to the card's bounds as a protocol error, so
+    /// a compromised portal's text never reaches the runtime, and a valid
+    /// one makes a choice object its destruction withdraws.
+    #[test]
+    fn choose_handler_admits_only_bounded_requests() {
+        let dir = crate::temp_dir::TempDir::new("td-server-open-with").unwrap();
+        let framebuffer =
+            Framebuffer::test_file(&dir.path().join("fb"), 120, 80 + BAR_HEIGHT, 120 * 4).unwrap();
+        let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
+        let choose = |names: &str, caller: &str, file: &str| {
+            let mut body = wire::Builder::new();
+            body.u32(21);
+            body.string(names).unwrap();
+            body.string(caller).unwrap();
+            body.string(file).unwrap();
+            request(20, 3, body).unwrap()
+        };
+        for (id, (names, caller, file)) in (100..).zip([
+            ("pdf firefox", "mail", "a b.pdf"),
+            ("pdf firefox", "mail", ".."),
+            ("pdf firefox", "Mail!", "a.pdf"),
+            ("", "mail", "a.pdf"),
+            ("a b c d e", "mail", "a.pdf"),
+        ]) {
+            let (stream, _peer) = UnixStream::pair().unwrap();
+            let mut portal =
+                Client::new_portal(id, stream, Arc::clone(&runtime), test_keymap()).unwrap();
+            portal
+                .bind_global(GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 2, 20)
+                .unwrap();
+            let refused = portal.dispatch(choose(names, caller, file), &mut VecDeque::new());
+            assert!(refused.is_err(), "{names:?} {caller:?} {file:?}");
+            assert_eq!(
+                portal.protocol_error_code,
+                PORTAL_MANAGER_ERROR_INVALID_CHOICE
+            );
+            assert!(portal.objects.get(&21).is_none());
+        }
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut portal =
+            Client::new_portal(89, stream, Arc::clone(&runtime), test_keymap()).unwrap();
+        portal
+            .bind_global(GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 2, 20)
+            .unwrap();
+        portal
+            .dispatch(choose("pdf firefox", "", "a.pdf"), &mut VecDeque::new())
+            .unwrap();
+        assert!(matches!(
+            portal.objects.get(&21),
+            Some(Object::PortalChoice { .. })
+        ));
+        // A second request while the first is unanswered is refused on its
+        // own object, and the first keeps its claim to an answer.
+        let live = portal.portal_managers.lock().unwrap().choice;
+        let mut second = wire::Builder::new();
+        second.u32(22);
+        second.string("firefox").unwrap();
+        second.string("").unwrap();
+        second.string("b.pdf").unwrap();
+        portal
+            .dispatch(request(20, 3, second).unwrap(), &mut VecDeque::new())
+            .unwrap();
+        let answers = receive_messages(&mut peer, 1);
+        let answer = answers.first().unwrap();
+        assert_eq!((answer.object, answer.opcode), (22, PORTAL_CHOICE_REFUSED));
+        assert_eq!(portal.portal_managers.lock().unwrap().choice, live);
+        assert_eq!(live.map(|identity| identity.object), Some(21));
+        portal
+            .dispatch(
+                request(22, 0, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        assert_eq!(portal.portal_managers.lock().unwrap().choice, live);
+        portal
+            .dispatch(
+                request(21, 0, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        assert!(portal.objects.get(&21).is_none());
+        assert!(portal.portal_managers.lock().unwrap().choice.is_none());
+    }
+
     #[test]
     fn portal_revocation_delivery_ignores_a_reused_manager_id() {
         let (server, mut peer) = UnixStream::pair().unwrap();
@@ -12095,6 +12376,7 @@ mod tests {
         let managers = Arc::new(Mutex::new(PortalManagerState {
             managers: BTreeMap::from([(20, live)]),
             dialogs: BTreeMap::from([(6, (live, 4))]),
+            choice: None,
         }));
         let outbound = Arc::new(Mutex::new(Outbound::for_test(server)));
         send_portal_dialogs_standalone(
@@ -12145,6 +12427,7 @@ mod tests {
         let managers = Arc::new(Mutex::new(PortalManagerState {
             managers: BTreeMap::from([(20, stale)]),
             dialogs: BTreeMap::from([(5, (stale, 3))]),
+            choice: None,
         }));
         let outbound = Arc::new(Mutex::new(Outbound::for_test(server)));
 

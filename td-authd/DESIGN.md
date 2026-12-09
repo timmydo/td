@@ -1336,7 +1336,11 @@ live table skips the application, and td-svc's `start` would run a
 skipped unit. There is no rate limit beyond one in flight: `0d` restarts
 a unit td-svc holds in backoff each time the last start finished. The
 compositor already owns the session's input, so it gains no more than
-repeating a click. The peer names an application root's immutable
+repeating a click. It sends one for a press on the launcher card and
+for a pick on the open-with card the portal asks it for
+(td-compositor/DESIGN.md, "Open with"), which is as much the person's
+click: the portal can ask for that card, never answer it, and so never
+causes a `0d` itself. The peer names an application root's immutable
 registry declares, never a unit outside it: no unit grants the human
 anything a launch does not, since the application runs as its own
 account, and a launch fetches nothing (td-software/DESIGN.md §4.1).

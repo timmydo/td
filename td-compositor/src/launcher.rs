@@ -458,6 +458,15 @@ impl Launcher {
         Ok(launcher)
     }
 
+    /// The card's label for the table application `name`, its display
+    /// name as the card shows it.
+    pub(crate) fn label(&self, name: &str) -> Option<&str> {
+        self.applications
+            .iter()
+            .find(|application| application.name == name)
+            .map(|application| application.label.as_str())
+    }
+
     /// Whether the desktop programs can be started: the paired authority
     /// is there.
     pub(crate) fn authority(&self) -> bool {
@@ -1102,6 +1111,11 @@ pub(crate) struct PendingLaunch {
 }
 
 impl PendingLaunch {
+    /// The worker's start count before this launch's request.
+    pub(crate) fn base(&self) -> u64 {
+        self.base
+    }
+
     /// `sent` says the request reached the worker's queue.
     pub(crate) fn begin(label: &str, base: u64, sent: bool, now: Instant) -> Self {
         Self {

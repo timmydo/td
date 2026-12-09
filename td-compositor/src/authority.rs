@@ -396,6 +396,19 @@ impl CacheAnswer {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Supervised {
     Start(String),
+    /// An open-with card's pick: one of the handlers the compositor
+    /// compiles in (open_with.rs), started as `Start` would start it.
+    Handler(&'static str),
+}
+
+impl Supervised {
+    /// The application whose unit the request starts.
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Start(name) => name,
+            Self::Handler(name) => name,
+        }
+    }
 }
 
 /// `0f`'s answer (td-authd/DESIGN.md, "Fixed program launch
@@ -464,6 +477,12 @@ impl Application {
             .outcome
     }
 
+    /// The outcome, when the last start root answered was `name`'s.
+    pub(crate) fn outcome_of(&self, name: &str) -> Option<StartOutcome> {
+        let shared = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        (shared.name.as_deref() == Some(name)).then_some(shared.outcome)
+    }
+
     /// The application to ask `0f` about, while watched.
     fn followed(&self) -> Option<String> {
         let shared = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -499,6 +518,12 @@ impl Application {
             self.read(UnitState::decode(&wire.exchange(&request)?)?);
         }
         Ok(())
+    }
+
+    /// Takes a start of `name` and its answer as the worker would.
+    #[cfg(test)]
+    pub(crate) fn answer_for(&self, name: &str, refused: bool) {
+        self.started(name, refused);
     }
 
     /// Takes a start and its outcome as the worker would.
@@ -1413,7 +1438,7 @@ impl Launcher {
 
     pub fn supervise(&self, request: Supervised) -> Result<(), String> {
         // Root ends the generation on a malformed name; refused here.
-        if matches!(&request, Supervised::Start(name) if !consent::application_name(name)) {
+        if !consent::application_name(request.name()) {
             return Err("invalid application name".into());
         }
         match self.send.try_send(Work::Supervised(request)) {
@@ -1785,7 +1810,7 @@ fn supervise(
     request: Supervised,
     application: &Application,
 ) -> Result<Option<&'static str>, String> {
-    let Supervised::Start(name) = &request;
+    let name = request.name();
     let bytes = [&[0x0d][..], name.as_bytes()].concat();
     let (refused, error) = match wire.exchange(&bytes)?.as_slice() {
         [0x84] => (false, None),

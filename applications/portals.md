@@ -440,7 +440,7 @@ the service.
 
 The private listener advertises the same exact ten globals as
 `/run/td-compositor/1000/wayland-0`, followed by private-only
-`td_portal_manager_v1` v1. Its current request surface is deliberately small:
+`td_portal_manager_v1` v2. Its current request surface is deliberately small:
 `get_dialog(wl_surface, parent_handle, flags)` accepts only an existing
 xdg-toplevel, a handle of at most 128 bytes, and zero flags; it returns a
 `dialog_state` of `parented` for a live mapped xdg-foreign handle or
@@ -458,7 +458,10 @@ retires it with that object, beneath the client's 512-object ceiling. The
 bounded per-client delivery path performs no socket I/O under the shared
 runtime lock. If unmapping discards a portal relationship rather than
 reparenting it to a mapped ancestor, the same exact revision receives a
-`standalone` notice.
+`standalone` notice. `choose_handler` asks for the compositor's open-with card
+(td-compositor/DESIGN.md, "Open with"; td-pdf/DESIGN.md §8.5): the person
+picks on it and the compositor starts the pick; `OpenFile` does not ask for
+it yet.
 
 Association also admits the toplevel to the portal dialog layer, including for
 a standalone handle. A mapped dialog leaves the tiling tree while retaining
@@ -505,11 +508,13 @@ the secure-attention screen and grants no token consent or elevation.
 
 ```
 td_portal_manager_v1
-  # v1 currently served
+  # v2 currently served
   get_dialog(wl_surface, parent_token, flags)   associate or standalone
   dismiss_dialog(wl_surface)
+  choose_handler(choice, names, caller, file)   the open-with card
+    # on the choice: chosen(name) | cancelled | refused; destroy withdraws
 
-  # future requests, not in v1's current wire surface
+  # future requests, not in v2's current wire surface
   capture_output(request, output, flags)        bounded screenshot bytes
   capture_toplevel(request, app_id, parent_token)
   create_idle_inhibitor(id, app_id, reason)

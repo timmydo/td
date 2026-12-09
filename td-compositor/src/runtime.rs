@@ -356,6 +356,10 @@ pub enum KeyboardDelivery {
     /// relationships. The manager generation prevents an object id destroyed
     /// and reused before delivery from receiving stale state.
     PortalDialogsStandalone(Vec<PortalDialogNotice>),
+    /// The answer to one open-with request (open_with.rs), addressed by
+    /// the choice object's identity, so a destroyed and reused id never
+    /// receives another request's answer.
+    PortalChoice(PortalChoiceIdentity, ChoiceAnswer),
     /// One menu already taken down: tell its client. Named BOTH ways, and
     /// both are needed. The wl_surface is what the registrations are keyed on
     /// and what the scene places a popup by; the xdg_popup is what the event
@@ -417,6 +421,63 @@ pub struct PortalDialogNotice {
     pub surface: u32,
     pub revision: u64,
 }
+
+/// One open-with request's choice object.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct PortalChoiceIdentity {
+    pub client: u64,
+    pub object: u32,
+    pub generation: u64,
+}
+
+/// What an open-with request comes to: the handler the person picked,
+/// once root accepted its start; the card cancelled, by the person or
+/// another overlay, or expired; or no card shown, or a start refused.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ChoiceAnswer {
+    Chosen(&'static str),
+    Cancelled,
+    Refused,
+}
+
+/// An open-with request as the server admitted it: the handlers, the caller
+/// and the file each already checked against open_with.rs's rules.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChoiceRequest {
+    pub identity: PortalChoiceIdentity,
+    pub handlers: crate::open_with::Handlers,
+    pub caller: String,
+    pub file: String,
+}
+
+/// Where the one live open-with request is.
+enum ChoiceStage {
+    /// Root has not said whether its handlers are installed.
+    Asking(ChoiceRequest, Instant),
+    /// The card is up.
+    Shown(PortalChoiceIdentity),
+    /// A handler was picked and its start sent; root's answer is awaited.
+    Starting {
+        identity: PortalChoiceIdentity,
+        name: &'static str,
+        base: u64,
+        since: Instant,
+    },
+}
+
+impl ChoiceStage {
+    fn identity(&self) -> PortalChoiceIdentity {
+        match self {
+            Self::Asking(request, _) => request.identity,
+            Self::Shown(identity) | Self::Starting { identity, .. } => *identity,
+        }
+    }
+}
+
+/// How long a request waits for root's installed set before it is refused.
+const CHOICE_ASKING: Duration = Duration::from_secs(3);
+/// How long a picked handler's start waits for root's answer.
+const CHOICE_STARTING: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum ToplevelParentError {
@@ -783,6 +844,14 @@ pub struct Runtime {
     /// A launch from the card waiting for its window: which application,
     /// and its state.
     launch: Option<(crate::launcher_table::Row, crate::launcher::PendingLaunch)>,
+    /// What starts a handler the open-with card's person picked: the
+    /// paired authority, none in the direct profile.
+    starter: Option<crate::authority::Launcher>,
+    /// The one open-with request, while it lives.
+    choice: Option<ChoiceStage>,
+    /// When the last card closed, and how many in a row closed without a
+    /// pick, which the gap before the next doubles with.
+    choice_closed: Option<(Instant, u32)>,
     backlight: Option<td_backlight::Panel>,
     /// xdg-foreign handles are compositor-wide bearer capabilities. The
     /// object maps stay on their owning client threads; this registry carries
@@ -1026,6 +1095,9 @@ impl Runtime {
             launcher_rows: Vec::new(),
             installed: None,
             launch: None,
+            starter: None,
+            choice: None,
+            choice_closed: None,
             backlight: None,
             foreign_exports: BTreeMap::new(),
             foreign_imports: BTreeMap::new(),
@@ -3752,6 +3824,268 @@ impl Runtime {
         self.scene.set_launch(text)
     }
 
+    /// What starts a handler picked on the open-with card.
+    pub(crate) fn set_application_starter(&mut self, starter: crate::authority::Launcher) {
+        self.starter = Some(starter);
+    }
+
+    /// The portal asks the person to choose a handler (DESIGN.md, "Open
+    /// with"). Refused, and answered so at once, while another request
+    /// lives, before the gap after the last card has passed, behind any
+    /// other overlay or private screen, without the authority that starts
+    /// a handler, or when none of the names is one of the compositor's
+    /// own handlers.
+    pub(crate) fn choose_handler(&mut self, request: ChoiceRequest) -> Result<(), String> {
+        let now = Instant::now();
+        if self.choice.is_some()
+            || !self.choice_gap_passed(now)
+            || self.scene.modal()
+            || self.starter.is_none()
+            || request.handlers.is_empty()
+        {
+            self.queue_choice_answer(request.identity, ChoiceAnswer::Refused);
+            return Ok(());
+        }
+        self.choice = Some(ChoiceStage::Asking(request, now));
+        self.advance_choice(now)
+    }
+
+    /// Whether the gap after the last card has passed: two seconds after
+    /// a pick, doubling with each card in a row closed without one, to
+    /// the card's own life.
+    fn choice_gap_passed(&self, now: Instant) -> bool {
+        let Some((closed, unpicked)) = self.choice_closed else {
+            return true;
+        };
+        let gap = crate::open_with::GAP
+            .saturating_mul(1u32 << unpicked.min(5))
+            .min(crate::open_with::LIFE);
+        now.saturating_duration_since(closed) >= gap
+    }
+
+    fn record_choice_closed(&mut self, picked: bool, now: Instant) {
+        let unpicked = match self.choice_closed {
+            Some((_, unpicked)) if !picked => unpicked.saturating_add(1),
+            _ if picked => 0,
+            _ => 1,
+        };
+        self.choice_closed = Some((now, unpicked));
+    }
+
+    fn queue_choice_answer(&mut self, identity: PortalChoiceIdentity, answer: ChoiceAnswer) {
+        let Some(sender) = self.keyboard_subscribers.get(&identity.client).cloned() else {
+            return;
+        };
+        if sender.try_send(KeyboardDelivery::PortalChoice(identity, answer))
+            == KeyboardQueueResult::Closed
+        {
+            self.keyboard_subscribers.remove(&identity.client);
+        }
+    }
+
+    /// Moves the live request on: shows its card once root's installed set
+    /// is known, ends a card another overlay took down or that outlived
+    /// its life, and answers a start once root has. The bar's one-second
+    /// tick calls it, as each request does.
+    fn advance_choice(&mut self, now: Instant) -> Result<(), String> {
+        match self.choice.take() {
+            None => Ok(()),
+            Some(ChoiceStage::Asking(request, since)) => self.ask_choice(request, since, now),
+            Some(ChoiceStage::Shown(identity)) => {
+                let Some(shown) = self.scene.open_with_shown() else {
+                    self.record_choice_closed(false, now);
+                    self.queue_choice_answer(identity, ChoiceAnswer::Cancelled);
+                    return Ok(());
+                };
+                if now.saturating_duration_since(shown) < crate::open_with::LIFE {
+                    self.choice = Some(ChoiceStage::Shown(identity));
+                    return Ok(());
+                }
+                self.end_card(identity, ChoiceAnswer::Cancelled, now)
+            }
+            Some(ChoiceStage::Starting {
+                identity,
+                name,
+                base,
+                since,
+            }) => {
+                // Root's answer is the handler's only when the last start
+                // it answered was this one: another application's start
+                // answered in between moves the count, not this request.
+                let outcome = self
+                    .application_outcome
+                    .as_ref()
+                    .map(crate::authority::Application::outcome)
+                    .unwrap_or_default();
+                let mine = self
+                    .application_outcome
+                    .as_ref()
+                    .and_then(|application| application.outcome_of(name))
+                    .filter(|_| outcome.sent != base);
+                if let Some(answered) = mine {
+                    let answer = if answered.refused {
+                        ChoiceAnswer::Refused
+                    } else {
+                        ChoiceAnswer::Chosen(name)
+                    };
+                    self.queue_choice_answer(identity, answer);
+                } else if now.saturating_duration_since(since) >= CHOICE_STARTING {
+                    self.queue_choice_answer(identity, ChoiceAnswer::Refused);
+                } else {
+                    self.choice = Some(ChoiceStage::Starting {
+                        identity,
+                        name,
+                        base: outcome.sent,
+                        since,
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The card's rows are the request's handlers that have a launcher row
+    /// and that root says are installed; until root has said, the request
+    /// waits, and a request with none, or still unanswered after
+    /// `CHOICE_ASKING`, is refused.
+    fn ask_choice(
+        &mut self,
+        request: ChoiceRequest,
+        since: Instant,
+        now: Instant,
+    ) -> Result<(), String> {
+        let listed = request
+            .handlers
+            .filter(|name| self.launcher_row(name).is_some());
+        let unknown = !listed
+            .filter(|name| self.application_installed(name).is_none())
+            .is_empty();
+        if unknown && now.saturating_duration_since(since) < CHOICE_ASKING {
+            self.choice = Some(ChoiceStage::Asking(request, since));
+            return Ok(());
+        }
+        let rows = listed.filter(|name| self.application_installed(name) == Some(Some(true)));
+        if rows.is_empty() || self.scene.modal() {
+            self.queue_choice_answer(request.identity, ChoiceAnswer::Refused);
+            return Ok(());
+        }
+        let card = crate::open_with::Card::new(request.file, request.caller, rows, now);
+        if !self.scene.open_open_with(card) {
+            self.queue_choice_answer(request.identity, ChoiceAnswer::Refused);
+            return Ok(());
+        }
+        self.choice = Some(ChoiceStage::Shown(request.identity));
+        self.cancel_drag_under_overlay();
+        self.repaint()?;
+        self.refresh_focus()
+    }
+
+    /// Takes the card down and answers its request.
+    fn end_card(
+        &mut self,
+        identity: PortalChoiceIdentity,
+        answer: ChoiceAnswer,
+        now: Instant,
+    ) -> Result<(), String> {
+        self.scene.close_open_with();
+        self.record_choice_closed(false, now);
+        self.queue_choice_answer(identity, answer);
+        self.repaint()?;
+        self.refresh_focus()
+    }
+
+    /// The card's answer to a key or a press: a pick starts that handler as
+    /// a launcher card's press does, with `0d` whether or not a window
+    /// claiming it is mapped, since a window's app id proves nothing.
+    fn answer_card(&mut self, answer: crate::open_with::Answer) -> Result<(), String> {
+        let now = Instant::now();
+        let Some(ChoiceStage::Shown(identity)) = self.choice.take() else {
+            return Ok(());
+        };
+        let crate::open_with::Answer::Pick(index) = answer else {
+            return self.end_card(identity, ChoiceAnswer::Cancelled, now);
+        };
+        let Some(name) = self.scene.open_with_row(index) else {
+            self.choice = Some(ChoiceStage::Shown(identity));
+            return Ok(());
+        };
+        self.scene.close_open_with();
+        self.record_choice_closed(true, now);
+        // Lent out for the start rather than cloned, and put back after.
+        let Some(starter) = self.starter.take() else {
+            self.queue_choice_answer(identity, ChoiceAnswer::Refused);
+            self.repaint()?;
+            return self.refresh_focus();
+        };
+        let base = self
+            .application_outcome
+            .as_ref()
+            .map_or(0, |outcome| outcome.outcome().sent);
+        let mut sent = None;
+        let launched = self.launch_application(name, || {
+            let request = crate::authority::Supervised::Handler(name);
+            let result = starter.supervise(request);
+            sent = Some(result.is_ok());
+            result
+        });
+        self.starter = Some(starter);
+        match (launched, sent) {
+            (_, Some(false)) | (Err(_), None) => {
+                self.queue_choice_answer(identity, ChoiceAnswer::Refused);
+            }
+            // A start of it already under way, which this one joins: its
+            // answer is awaited from that start's count, as root's is.
+            (Ok(()), None) => {
+                let joined = self
+                    .launch
+                    .as_ref()
+                    .map_or(base, |(_, launch)| launch.base());
+                self.choice = Some(ChoiceStage::Starting {
+                    identity,
+                    name,
+                    base: joined,
+                    since: now,
+                });
+            }
+            (_, Some(true)) => {
+                self.choice = Some(ChoiceStage::Starting {
+                    identity,
+                    name,
+                    base,
+                    since: now,
+                });
+            }
+        }
+        self.repaint()?;
+        self.refresh_focus()
+    }
+
+    /// The portal withdrew its request, by destroying its choice object or
+    /// with its connection: a card it showed comes down unanswered, and a
+    /// start already sent goes on.
+    pub(crate) fn withdraw_choice(
+        &mut self,
+        matches: impl Fn(PortalChoiceIdentity) -> bool,
+    ) -> Result<(), String> {
+        let Some(stage) = self.choice.take() else {
+            return Ok(());
+        };
+        if !matches(stage.identity()) {
+            self.choice = Some(stage);
+            return Ok(());
+        }
+        // A shown card counts toward the gap however it went: withdrawn
+        // here, or taken down by another overlay before the tick saw it.
+        if matches!(stage, ChoiceStage::Shown(_)) {
+            self.record_choice_closed(false, Instant::now());
+            if self.scene.close_open_with() {
+                self.repaint()?;
+                return self.refresh_focus();
+            }
+        }
+        Ok(())
+    }
+
     /// Activate a mapped toplevel of the table application `name`, by the
     /// app id its row gives. The compositor never owns the application
     /// process; a missing surface is reported to the caller rather than
@@ -3832,6 +4166,11 @@ impl Runtime {
         // and time on, and brings root's installed set to the card.
         let launch =
             self.refresh_launch() | self.refresh_installed() | self.scene.refresh_sandboxes();
+        // The tick also moves an open-with request on: its card's life, a
+        // card another overlay took down, and a picked handler's start.
+        if let Err(error) = self.advance_choice(Instant::now()) {
+            eprintln!("td-compositor: open-with card: {error}");
+        }
         let previous = self.scene.set_status(status);
         if previous.is_none() && !cleared && !launch {
             return Ok(());
@@ -4247,7 +4586,40 @@ impl Runtime {
         self.pointer_report(time, moved, buttons, scroll)
     }
 
+    /// A report's press on the open-with card is read while the card is
+    /// still up, so the report itself, modal, gives no client the press,
+    /// and answered once it is delivered.
     fn pointer_report(
+        &mut self,
+        time: u32,
+        moved: bool,
+        buttons: &[PointerButtonInput],
+        scroll: PointerScroll,
+    ) -> Result<(), String> {
+        let card = if self.scene.open_with_visible() {
+            let size = self.desktop_dimensions();
+            let now = Instant::now();
+            buttons
+                .iter()
+                .filter(|input| input.state == PointerButtonState::Pressed)
+                .fold(None, |answer, input| {
+                    let left = input.button == POINTER_BUTTON_LEFT;
+                    let pressed = self
+                        .scene
+                        .open_with_press(left, size.width, size.height, now);
+                    answer.or(pressed)
+                })
+        } else {
+            None
+        };
+        let report = self.deliver_pointer_report(time, moved, buttons, scroll);
+        match card {
+            Some(answer) => report.and(self.answer_card(answer)),
+            None => report,
+        }
+    }
+
+    fn deliver_pointer_report(
         &mut self,
         time: u32,
         moved: bool,
@@ -4886,6 +5258,16 @@ impl Runtime {
         }
         let down = input.state == crate::keyboard::KeyState::Pressed;
         crate::desktop::Seat::set(&mut self.desktop.physical_keys, input.key, down);
+        // Every press while the open-with card is up is the card's, those
+        // it ignores included; a release passes, reaching a client only for
+        // a press it was given before the card rose.
+        if down && self.scene.open_with_visible() {
+            let code = u16::try_from(input.key).unwrap_or(u16::MAX);
+            if let Some(answer) = self.scene.open_with_key(code, Instant::now()) {
+                self.answer_card(answer)?;
+            }
+            return Ok(());
+        }
         if crate::desktop::Seat::held(&self.desktop.remote_keys, input.key) {
             return Ok(());
         }
@@ -4925,6 +5307,7 @@ impl Runtime {
             && self.scene.portal_modal().is_none()
             && !self.scene.launcher_visible()
             && !self.scene.chooser_visible()
+            && !self.scene.open_with_visible()
             && !self.scene.help_visible()
             && !self.resume_withholds()
             && (!self.scene.locked()
@@ -6623,6 +7006,10 @@ impl Runtime {
         if let Some(sender) = self.keyboard_subscribers.remove(&id) {
             sender.close();
         }
+        // A portal connection that ends withdraws its open-with request.
+        if let Err(error) = self.withdraw_choice(|identity| identity.client == id) {
+            eprintln!("td-compositor: open-with card: {error}");
+        }
     }
 
     pub fn queue_keyboard_delete(&mut self, id: u64, object: u32) -> Result<bool, String> {
@@ -7222,7 +7609,8 @@ mod tests {
                 | KeyboardDelivery::DataSourceCancelled(_)
                 | KeyboardDelivery::DataSourceSend { .. }
                 | KeyboardDelivery::ForeignDestroyed(_)
-                | KeyboardDelivery::PortalDialogsStandalone(_),
+                | KeyboardDelivery::PortalDialogsStandalone(_)
+                | KeyboardDelivery::PortalChoice(..),
             ) => {
                 panic!("unexpected data-device delivery")
             }
@@ -7247,7 +7635,8 @@ mod tests {
             | KeyboardDelivery::DataSourceCancelled(_)
             | KeyboardDelivery::DataSourceSend { .. }
             | KeyboardDelivery::ForeignDestroyed(_)
-            | KeyboardDelivery::PortalDialogsStandalone(_) => {
+            | KeyboardDelivery::PortalDialogsStandalone(_)
+            | KeyboardDelivery::PortalChoice(..) => {
                 panic!("unexpected data-device delivery");
             }
         }
@@ -7276,7 +7665,8 @@ mod tests {
             | KeyboardDelivery::DataSourceCancelled(_)
             | KeyboardDelivery::DataSourceSend { .. }
             | KeyboardDelivery::ForeignDestroyed(_)
-            | KeyboardDelivery::PortalDialogsStandalone(_) => {
+            | KeyboardDelivery::PortalDialogsStandalone(_)
+            | KeyboardDelivery::PortalChoice(..) => {
                 panic!("unexpected data-device delivery");
             }
         }
@@ -17196,7 +17586,8 @@ mod tests {
                 | KeyboardDelivery::DataSourceCancelled(_)
                 | KeyboardDelivery::DataSourceSend { .. }
                 | KeyboardDelivery::ForeignDestroyed(_)
-                | KeyboardDelivery::PortalDialogsStandalone(_) => None,
+                | KeyboardDelivery::PortalDialogsStandalone(_)
+                | KeyboardDelivery::PortalChoice(..) => None,
             })
             .collect();
         assert_eq!(retained.len(), MAX_PENDING_KEYBOARD_DELIVERIES);
@@ -19468,5 +19859,303 @@ mod tests {
         let damaged = handle.current().unwrap();
         assert!(*frames.lock().unwrap().last().unwrap() == lock_surface(Some(&damaged)));
         assert_eq!(frames.lock().unwrap().len(), 2);
+    }
+}
+
+/// The open-with card's request, pick and answers (open_with.rs).
+#[cfg(test)]
+mod open_with_tests {
+    use super::*;
+    use crate::keyboard::{KeyInput, KeyState};
+
+    const PORTAL: u64 = 9;
+    const KEY_ESC: u32 = 1;
+    const KEY_1: u32 = 2;
+
+    struct Fixture {
+        runtime: Runtime,
+        deliveries: Receiver<KeyboardDelivery>,
+        queued: crate::authority::Queued,
+        launcher: crate::authority::Launcher,
+        _stop: KeyboardSubscriptionStop,
+        _dir: crate::temp_dir::TempDir,
+    }
+
+    /// A runtime with the image's launcher table, Firefox installed, the
+    /// paired authority's queue, and the portal's client subscribed.
+    fn fixture() -> Fixture {
+        let dir = crate::temp_dir::TempDir::new("td-runtime-open-with").unwrap();
+        let framebuffer =
+            Framebuffer::test_file(&dir.path().join("fb"), 640, 480, 640 * 4).unwrap();
+        let mut runtime = Runtime::new(framebuffer);
+        let (launcher, queued) = crate::authority::Queued::launcher();
+        let installed = crate::authority::Installed::default();
+        runtime.set_launcher_table(crate::launcher_table::tests::image());
+        runtime.set_installed(installed.clone());
+        installed.answer(b"\x88\x01\x01\x07firefox").unwrap();
+        runtime.set_application_outcome(launcher.application());
+        runtime.set_application_starter(launcher.clone());
+        let (deliveries, stop) = runtime.subscribe_keyboard(PORTAL).unwrap().split();
+        Fixture {
+            runtime,
+            deliveries,
+            queued,
+            launcher,
+            _stop: stop,
+            _dir: dir,
+        }
+    }
+
+    fn identity(object: u32) -> PortalChoiceIdentity {
+        PortalChoiceIdentity {
+            client: PORTAL,
+            object,
+            generation: u64::from(object),
+        }
+    }
+
+    fn request(object: u32, names: &str) -> ChoiceRequest {
+        ChoiceRequest {
+            identity: identity(object),
+            handlers: crate::open_with::handlers(names).unwrap(),
+            caller: "mail".into(),
+            file: "a.pdf".into(),
+        }
+    }
+
+    fn answer(deliveries: &Receiver<KeyboardDelivery>) -> (PortalChoiceIdentity, ChoiceAnswer) {
+        loop {
+            match deliveries.try_recv() {
+                Ok(KeyboardDelivery::PortalChoice(identity, answer)) => return (identity, answer),
+                Ok(_) => {}
+                Err(error) => panic!("no open-with answer: {error}"),
+            }
+        }
+    }
+
+    fn unanswered(deliveries: &Receiver<KeyboardDelivery>) -> bool {
+        deliveries
+            .try_iter()
+            .all(|delivery| !matches!(delivery, KeyboardDelivery::PortalChoice(..)))
+    }
+
+    fn press(runtime: &mut Runtime, key: u32) {
+        let input = |state| KeyInput {
+            time: 0,
+            key,
+            state,
+        };
+        runtime.key(input(KeyState::Pressed)).unwrap();
+        runtime.key(input(KeyState::Released)).unwrap();
+    }
+
+    fn settle() {
+        std::thread::sleep(crate::open_with::SETTLE + Duration::from_millis(50));
+    }
+
+    /// The card offers only the compositor's own handlers that root says
+    /// are installed; a number key, once it has settled, starts that one
+    /// with `0d` and the portal is told once root has accepted.
+    #[test]
+    fn a_pick_starts_the_handler_and_answers_once_root_accepts() {
+        let mut f = fixture();
+        f.runtime
+            .choose_handler(request(30, "pdf firefox mail"))
+            .unwrap();
+        assert!(f.runtime.scene.open_with_visible());
+        // pdf has no launcher row in this image, and mail is no handler.
+        assert_eq!(f.runtime.scene.open_with_row(0), Some("firefox"));
+        assert!(f.runtime.scene.open_with_row(1).is_none());
+        // A key before it settles picks nothing and reaches no client.
+        press(&mut f.runtime, KEY_1);
+        assert!(f.runtime.scene.open_with_visible());
+        assert_eq!(f.queued.supervised(), None);
+        settle();
+        press(&mut f.runtime, KEY_1);
+        assert!(!f.runtime.scene.open_with_visible());
+        assert_eq!(
+            f.queued.supervised(),
+            Some(crate::authority::Supervised::Handler("firefox"))
+        );
+        f.runtime.advance_choice(Instant::now()).unwrap();
+        assert!(unanswered(&f.deliveries), "answered before root did");
+        f.launcher.application().answer(false, None).unwrap();
+        f.runtime.advance_choice(Instant::now()).unwrap();
+        assert_eq!(
+            answer(&f.deliveries),
+            (identity(30), ChoiceAnswer::Chosen("firefox"))
+        );
+    }
+
+    /// Root's answer to another application's start, which moves the same
+    /// count, is not the handler's.
+    #[test]
+    fn another_applications_answer_is_not_the_handlers() {
+        let mut f = fixture();
+        f.runtime.choose_handler(request(37, "firefox")).unwrap();
+        settle();
+        press(&mut f.runtime, KEY_1);
+        f.launcher.application().answer_for("mail", true);
+        f.runtime.advance_choice(Instant::now()).unwrap();
+        assert!(unanswered(&f.deliveries));
+        f.launcher.application().answer_for("firefox", false);
+        f.runtime.advance_choice(Instant::now()).unwrap();
+        assert_eq!(
+            answer(&f.deliveries),
+            (identity(37), ChoiceAnswer::Chosen("firefox"))
+        );
+    }
+
+    #[test]
+    fn root_refusing_the_start_refuses_the_request() {
+        let mut f = fixture();
+        f.runtime.choose_handler(request(31, "firefox")).unwrap();
+        settle();
+        press(&mut f.runtime, KEY_1);
+        f.launcher.application().answer(true, None).unwrap();
+        f.runtime.advance_choice(Instant::now()).unwrap();
+        assert_eq!(answer(&f.deliveries), (identity(31), ChoiceAnswer::Refused));
+    }
+
+    /// No card while another lives, for names that are no handler, behind
+    /// another overlay, or without the authority that starts one.
+    #[test]
+    fn a_request_the_card_cannot_take_is_refused_at_once() {
+        let mut f = fixture();
+        f.runtime.choose_handler(request(32, "mail")).unwrap();
+        assert_eq!(answer(&f.deliveries), (identity(32), ChoiceAnswer::Refused));
+        f.runtime.choose_handler(request(33, "firefox")).unwrap();
+        f.runtime.choose_handler(request(34, "firefox")).unwrap();
+        assert_eq!(answer(&f.deliveries), (identity(34), ChoiceAnswer::Refused));
+        assert!(f.runtime.scene.open_with_visible());
+
+        let mut f = fixture();
+        f.runtime.launcher(LauncherAction::Open).unwrap();
+        f.runtime.choose_handler(request(35, "firefox")).unwrap();
+        assert_eq!(answer(&f.deliveries), (identity(35), ChoiceAnswer::Refused));
+
+        let mut f = fixture();
+        f.runtime.starter = None;
+        f.runtime.choose_handler(request(36, "firefox")).unwrap();
+        assert_eq!(answer(&f.deliveries), (identity(36), ChoiceAnswer::Refused));
+    }
+
+    /// Escape cancels; another overlay opening takes the card down and the
+    /// next tick answers it cancelled; and each card closed without a pick
+    /// doubles the gap before the next.
+    #[test]
+    fn a_card_closed_without_a_pick_is_cancelled_and_widens_the_gap() {
+        let mut f = fixture();
+        f.runtime.choose_handler(request(40, "firefox")).unwrap();
+        settle();
+        press(&mut f.runtime, KEY_ESC);
+        assert!(!f.runtime.scene.open_with_visible());
+        assert_eq!(
+            answer(&f.deliveries),
+            (identity(40), ChoiceAnswer::Cancelled)
+        );
+        assert_eq!(f.queued.supervised(), None);
+        // Within the gap, refused.
+        f.runtime.choose_handler(request(41, "firefox")).unwrap();
+        assert_eq!(answer(&f.deliveries), (identity(41), ChoiceAnswer::Refused));
+        let now = Instant::now();
+        assert!(!f.runtime.choice_gap_passed(now + Duration::from_secs(3)));
+        assert!(f.runtime.choice_gap_passed(now + Duration::from_secs(4)));
+        f.runtime.choice_closed = Some((now - Duration::from_secs(5), 1));
+        f.runtime.choose_handler(request(42, "firefox")).unwrap();
+        assert!(f.runtime.scene.open_with_visible());
+        f.runtime.launcher(LauncherAction::Open).unwrap();
+        assert!(!f.runtime.scene.open_with_visible());
+        f.runtime.advance_choice(Instant::now()).unwrap();
+        assert_eq!(
+            answer(&f.deliveries),
+            (identity(42), ChoiceAnswer::Cancelled)
+        );
+        let (_, unpicked) = f.runtime.choice_closed.unwrap();
+        assert_eq!(unpicked, 2);
+        assert!(!f
+            .runtime
+            .choice_gap_passed(Instant::now() + Duration::from_secs(7)));
+        // The gap never passes the card's own life.
+        f.runtime.choice_closed = Some((now, 30));
+        assert!(f.runtime.choice_gap_passed(now + crate::open_with::LIFE));
+    }
+
+    #[test]
+    fn a_card_left_unanswered_expires_cancelled() {
+        let mut f = fixture();
+        f.runtime.choose_handler(request(50, "firefox")).unwrap();
+        f.runtime.advance_choice(Instant::now()).unwrap();
+        assert!(f.runtime.scene.open_with_visible());
+        let later = Instant::now() + crate::open_with::LIFE;
+        f.runtime.advance_choice(later).unwrap();
+        assert!(!f.runtime.scene.open_with_visible());
+        assert_eq!(
+            answer(&f.deliveries),
+            (identity(50), ChoiceAnswer::Cancelled)
+        );
+    }
+
+    /// A withdrawn request's card comes down unanswered, by its object's
+    /// destruction or its connection's end; another's is left alone.
+    #[test]
+    fn a_withdrawn_request_takes_its_card_down_unanswered() {
+        let mut f = fixture();
+        f.runtime.choose_handler(request(60, "firefox")).unwrap();
+        f.runtime
+            .withdraw_choice(|live| live == identity(61))
+            .unwrap();
+        assert!(f.runtime.scene.open_with_visible());
+        f.runtime
+            .withdraw_choice(|live| live == identity(60))
+            .unwrap();
+        assert!(!f.runtime.scene.open_with_visible());
+        assert!(unanswered(&f.deliveries));
+        f.runtime.choice_closed = None;
+        f.runtime.choose_handler(request(62, "firefox")).unwrap();
+        assert!(f.runtime.scene.open_with_visible());
+        f.runtime.unsubscribe_keyboard(PORTAL);
+        assert!(!f.runtime.scene.open_with_visible());
+    }
+
+    /// Root's installed set decides the rows: a handler it says is not
+    /// installed is none, and a request waits for a set not yet known.
+    #[test]
+    fn the_rows_follow_roots_installed_set() {
+        let mut f = fixture();
+        let installed = crate::authority::Installed::default();
+        f.runtime.set_installed(installed.clone());
+        f.runtime.choose_handler(request(70, "firefox")).unwrap();
+        assert!(!f.runtime.scene.open_with_visible());
+        assert!(unanswered(&f.deliveries));
+        installed.answer(b"\x88\x01\x00\x07firefox").unwrap();
+        f.runtime.advance_choice(Instant::now()).unwrap();
+        assert_eq!(answer(&f.deliveries), (identity(70), ChoiceAnswer::Refused));
+    }
+
+    /// A press off the card, once settled, cancels it, and the press
+    /// reaches no client.
+    #[test]
+    fn a_press_off_the_card_cancels_it() {
+        let mut f = fixture();
+        f.runtime.choose_handler(request(80, "firefox")).unwrap();
+        settle();
+        let corner = Fraction {
+            numerator: 0,
+            denominator: 1,
+        };
+        let press = PointerButtonInput {
+            time: 0,
+            button: POINTER_BUTTON_LEFT,
+            state: PointerButtonState::Pressed,
+        };
+        f.runtime
+            .pointer_frame_at(0, corner, corner, &[press], PointerScroll::default())
+            .unwrap();
+        assert!(!f.runtime.scene.open_with_visible());
+        assert_eq!(
+            answer(&f.deliveries),
+            (identity(80), ChoiceAnswer::Cancelled)
+        );
     }
 }

@@ -661,10 +661,12 @@ modifier onto should do what it says rather than nothing — and it matches
 how the workspace and arrow bindings already treated Control and Alt. An
 overlay outranks all of it: while one is up it owns every non-modifier key,
 so `Super+t` behind it neither starts a second terminal nor types `t` into
-the query. The paired profile's `Super+l` alone is read before any
-overlay's capture, so a lock is never swallowed by one; locking closes
-them all, the screenshot card among them. The launcher outranks the
-sheet in turn, so the two can never both be up: `Scene::set_help`
+the query; the open-with card is the exception, taking only the keys a
+client would have had ("Open with"). The paired profile's `Super+l` alone
+is read before any overlay's capture, so a lock is never swallowed by one;
+locking closes them all, the screenshot card among them. The launcher
+outranks the sheet in turn, so the two can never both be up:
+`Scene::set_help`
 REFUSES to raise the sheet while the launcher is visible. That refusal
 is the invariant, not the fact that `/` is no character the launcher
 accepts — the dispatch already cannot ask for it, so
@@ -1326,6 +1328,72 @@ persistent error in a hot loop; the serial recovery console remains available.
 Launch and reap failures are contained inside the process adapter and leave
 the reader active so the launcher can be closed or retried.
 
+### Open with
+
+The open-with card is how the person chooses the application that opens
+a document an application asked the portal to open
+(td-pdf/DESIGN.md §8.5, "Open with"). The portal asks for it with
+`td_portal_manager_v1.choose_handler` and can do no more: the compositor
+draws the card, and only input it delivered to the card answers it. The
+card (`open_with.rs`) shows nothing the portal wrote but the file name,
+which must be the handoff's alphabet `[A-Za-z0-9._+-]`, 1 to 128 bytes;
+the request names one to four distinct application names and a caller
+that is one or none, and anything outside those bounds is a protocol
+error on the manager, so a compromised portal's text never reaches the
+screen. Its rows are the compositor's own handler set, `pdf` and
+`firefox` in that order, as named by the request, that have a launcher
+table row and that root's installed set says are installed (request
+`23`), each by its launcher label; the caller is shown by its launcher
+label, or `A PROGRAM` for none or one the table does not name. The
+request waits up to three seconds for root's set when it is not yet
+known. The card proves no caller to the person, and its pick is not
+elevation: it chooses which declared application starts, as a press on
+the launcher card does.
+
+A row is picked by its number key or a left press on it; Escape, the
+Cancel row or a press off the card cancels. No row is selected when it
+maps, Enter picks nothing, and the card takes no input until half a
+second has passed with none, each key or button press before then
+starting the half second again, so a person typing into another window
+as it maps picks nothing. Every key press a client would have received
+and every button press while it is up is the card's, ignored ones
+included: no client receives one, and a release reaches a client only
+for a press it was given before the card rose. The compositor's chords
+stay its own behind the card, `Super+l` and the attention chord among
+them; a digit under Super picks nothing. The card is modal as the
+screenshot card is, and the one overlay that never rises over another:
+it is refused while the launcher, the sheet, the screenshot card, the
+attention screen or the lock surface is up, and any of them opening
+takes it down, which the bar's next one-second tick answers as
+cancelled.
+
+A pick takes the card down and sends `0d` for the handler, whether or
+not a window claiming its app id is mapped, since any client may claim
+one; the bar shows the launch as it shows a card's, and a pick of a
+handler the card's own launch is already starting joins that start. The
+portal is answered on the request's choice object: `chosen(name)` once
+root accepts the start or joins one in flight (`84`, `ff 01`), read
+only from an answer root gave for that handler, `refused` when root
+refuses it, the worker cannot take it, or no answer comes in 15
+seconds, and `cancelled` for a cancel, a card taken down by another
+overlay, or one left up for 60 seconds. The worker keeps only root's last
+answer, read on the one-second tick, so another application's start
+answered in the same second as the handler's ends the request `refused`
+at 15 seconds though the handler starts: it fails closed, never a
+`chosen` that root did not give. A request is `refused` at once
+while another lives, within the gap after the last card, behind another
+overlay or a private screen, without the paired authority, or when it
+names no handler; one whose rows come to none is refused once root's
+installed set says so, within three seconds. A second request on a
+portal connection whose first is unanswered is refused on its own
+object. The compositor keeps its own gap between cards, whatever the
+portal does: two seconds after a pick, doubling with each card in a row
+closed without one, withdrawn ones included, to at most 60. Destroying
+the choice object withdraws its request, as the portal's connection
+ending does: a card still up comes down unanswered, and a start already
+sent goes on. An answer is sent only to the choice object it is for,
+once.
+
 ### Chrome text
 
 The chrome's text (title bands, the status bar, the launcher and the key
@@ -1422,16 +1490,20 @@ A document cannot notice when the code moves under it, and this list has been
 read as a state claim by work outside this crate.
 
 The private listener serves those ten globals followed by the private-only
-`td_portal_manager_v1` v1. Before a private connection consumes either of its
+`td_portal_manager_v1` v2, which binds at that version only: the portal ships
+with the compositor. Before a private connection consumes either of its
 reserved slots, the accept loop reads one exact 12-byte `SO_PEERCRED` result
-and accepts only uid 1000. The path remains the primary jail boundary; this
-credential check is defence in depth against a peer outside the target user.
-Guessing the manager's global name on the public connection is refused. Uid
-1000 is the fixed system UI identity and is cross-checked by the target QEMU
-channel proof.
+and accepts only uid 991, the portal's. The path remains the primary jail
+boundary; this credential check is defence in depth against a peer outside
+the portal's identity. Guessing the manager's global name on the public
+connection is refused. Uid 991 is the portal's fixed service identity and is
+cross-checked by the target QEMU channel proof.
 
-This first manager version carries only dialog parent association and
-dismissal. `get_dialog(wl_surface, parent_handle, flags)` requires an existing
+The manager carries dialog parent association and dismissal, and the
+open-with request: `choose_handler(new_id choice, names, caller, file)`
+makes a choice object whose events, `chosen(name)`, `cancelled` and
+`refused`, answer it once and whose `destroy` withdraws it ("Open with"
+above). `get_dialog(wl_surface, parent_handle, flags)` requires an existing
 xdg-toplevel surface, a handle no longer than 128 bytes, and flags zero. A live
 mapped xdg-foreign handle installs the same effective cross-client parent
 relationship described below and answers `dialog_state(parented)`. An empty,
@@ -3013,8 +3085,10 @@ necessary. Any client may claim an app id, so this is a window to raise,
 not a proof of who drew it. It never starts another process: with no
 mapped surface it asks the authority (request `0d` and the name) to have
 root start the application's supervised unit, which td-svc answers as
-already running if it is, and reports a refusal. The bar shows that
-launch until a window with its app id maps or the start fails (the
+already running if it is, and reports a refusal. An open-with card's
+pick is the one start that asks whatever is mapped ("Open with"). The
+bar shows that launch until a window with its app id maps or the start
+fails (the
 strip's LAUNCH cell above), and the card asks once per launch of an
 application; a launch of another application takes the cell. The image
 has no `/bin/<application>` route

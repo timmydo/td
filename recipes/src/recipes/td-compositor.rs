@@ -115,6 +115,10 @@ const MODULES: &[(&str, &str)] = &[
     ),
     ("math", include_str!("../../../td-coverage/src/std_math.rs")),
     (
+        "open_with",
+        include_str!("../../../td-compositor/src/open_with.rs"),
+    ),
+    (
         "output",
         include_str!("../../../td-compositor/src/output.rs"),
     ),

@@ -57,7 +57,7 @@ const GLOBALS: [(u32, &str, u32); 11] = [
     (9, "zxdg_exporter_v2", 1),
     (10, "zxdg_importer_v2", 1),
     (5, "wl_seat", 7),
-    (11, "td_portal_manager_v1", 1),
+    (11, "td_portal_manager_v1", 2),
 ];
 
 /// FNV-1a over the whole frame, the oracle for the checksum the dialog folds

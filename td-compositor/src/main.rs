@@ -109,6 +109,7 @@ mod keyboard;
 mod launcher;
 mod launcher_table;
 mod layout;
+mod open_with;
 mod output;
 mod pointer;
 mod positioner;
@@ -588,6 +589,9 @@ fn run_compositor(options: RunOptions) -> Result<(), String> {
         runtime.set_hostnames(authority.hostnames());
         runtime.set_application_outcome(authority.application());
         runtime.set_installed(authority.installed());
+        if let Some(starter) = launches.task_launcher() {
+            runtime.set_application_starter(starter);
+        }
     }
     if let Some((((path, app_id), content_rgb_a), content_rgb_b)) = options
         .application_ready_socket
@@ -1271,7 +1275,7 @@ mod confinement {
     const SYS: &str = include_str!("sys.rs");
     const SCM: &str = include_str!("../../td-secret/src/scm.rs");
     const DRM: &str = include_str!("drm.rs");
-    const AUTHORITY_FINGERPRINT: u64 = 0x0534cec6f50a94ad;
+    const AUTHORITY_FINGERPRINT: u64 = 0x46b4b0996fdc269d;
     const AUTH_SYS_FINGERPRINT: u64 = 0x586a2f9a37d9bcee;
     const AUTH_CHANNEL_FINGERPRINT: u64 = 0xdf20e4130b2d96e2;
     const AUTHORITY: &str = include_str!("authority.rs");
@@ -1351,6 +1355,7 @@ mod confinement {
         ("launcher.rs", include_str!("launcher.rs")),
         ("launcher_table.rs", include_str!("launcher_table.rs")),
         ("layout.rs", include_str!("layout.rs")),
+        ("open_with.rs", include_str!("open_with.rs")),
         ("output.rs", include_str!("output.rs")),
         ("png_encode.rs", include_str!("../../td-png/src/encode.rs")),
         ("pointer.rs", include_str!("pointer.rs")),

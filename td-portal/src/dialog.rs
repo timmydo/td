@@ -53,7 +53,7 @@ const EXPECTED_GLOBALS: [(&str, u32); 11] = [
     ("zxdg_exporter_v2", 1),
     ("zxdg_importer_v2", 1),
     ("wl_seat", 7),
-    ("td_portal_manager_v1", 1),
+    ("td_portal_manager_v1", 2),
 ];
 
 /// The manager reports the dialog was dismissed with this state; any higher
@@ -241,7 +241,7 @@ impl<'a, F: Fn(Notice) -> Result<()>> Dialog<'a, F> {
             ));
         }
         let manager = self.client.allocate(Object::Manager)?;
-        self.client.bind("td_portal_manager_v1", 1, manager)?;
+        self.client.bind("td_portal_manager_v1", 2, manager)?;
         self.manager = Some(manager);
         self.client.set_title(&self.window_title)?;
         // get_dialog(surface, parent_handle, flags): register this toplevel as
