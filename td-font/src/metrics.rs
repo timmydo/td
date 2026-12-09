@@ -42,6 +42,31 @@ impl From<&Font<'_>> for Vertical {
     }
 }
 
+/// Lowest and highest outline coordinates in a face's own units.
+#[derive(Clone, Copy, Debug)]
+pub struct InkBounds {
+    low: i16,
+    high: i16,
+    units_per_em: u16,
+}
+
+impl From<&Font<'_>> for InkBounds {
+    fn from(font: &Font<'_>) -> Self {
+        Self {
+            low: font.y_min(),
+            high: font.y_max(),
+            units_per_em: font.units_per_em(),
+        }
+    }
+}
+
+/// How far ink may extend above and below a line box, in device pixels.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Reach {
+    pub above: u32,
+    pub below: u32,
+}
+
 /// A line's height and baseline below its top, in device pixels.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LineBox {
@@ -72,11 +97,64 @@ impl LineBox {
             baseline: pixels(ascent),
         })
     }
+
+    /// Bound ink outside this line from the faces' outline bounds at the
+    /// requested size and the bitmap fallback's cell on the same baseline.
+    /// Outlines round outward with an extra pixel for raster coverage.
+    pub fn ink_reach(
+        self,
+        faces: impl IntoIterator<Item = InkBounds>,
+        pixels_per_em: u16,
+        bitmap: LineBox,
+    ) -> Reach {
+        let mut top = i64::from(bitmap.baseline);
+        let mut bottom = i64::from(bitmap.height) - top;
+        for bounds in faces {
+            let per_em = i64::from(bounds.units_per_em).max(1);
+            let outward =
+                |units: i64| (units * i64::from(pixels_per_em) + per_em - 1).div_euclid(per_em) + 1;
+            top = top.max(outward(i64::from(bounds.high)));
+            bottom = bottom.max(outward(-i64::from(bounds.low)));
+        }
+        let ascent = i64::from(self.baseline);
+        let descent = i64::from(self.height) - ascent;
+        let past = |distance: i64| u32::try_from(distance.max(0)).unwrap_or(u32::MAX);
+        Reach {
+            above: past(top - ascent),
+            below: past(bottom - descent),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ink_reach_includes_fractional_outlines_and_the_bitmap_cell() {
+        let line = LineBox {
+            height: 12,
+            baseline: 9,
+        };
+        let outline = InkBounds {
+            low: -6,
+            high: 17,
+            units_per_em: 16,
+        };
+        assert_eq!(
+            line.ink_reach([outline], 10, line),
+            Reach { above: 3, below: 2 }
+        );
+        let bitmap = LineBox {
+            height: 18,
+            baseline: 11,
+        };
+        assert_eq!(line.ink_reach([], 10, bitmap), Reach { above: 2, below: 4 });
+        assert_eq!(
+            line.ink_reach([outline], 10, bitmap),
+            Reach { above: 3, below: 4 }
+        );
+    }
 
     #[test]
     fn line_combines_ascent_and_descent_before_rounding_to_pixels() {

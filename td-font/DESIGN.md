@@ -219,6 +219,11 @@ A `Vertical` copies a parsed face's ascender, descender and units per em.
 those faces before rounding the baseline and total height to pixels. An
 empty iterator has no line box, so the caller can supply a bitmap cell.
 
+`InkBounds` takes the font-wide vertical bounds from a parsed face's
+`head` table. `LineBox::ink_reach` combines those bounds at the requested
+size with the caller's bitmap cell at the same baseline. It rounds each
+outline extent outward and allows one extra pixel for raster coverage.
+
 ## 2. How it is consumed
 
 - **td-ui** depends on td-font and re-exports the module as

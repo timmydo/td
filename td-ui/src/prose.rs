@@ -13,8 +13,8 @@
 
 use td_alloc::Budget;
 pub(crate) use td_font::metrics::pixels;
-use td_font::metrics::{advance, Vertical};
-pub use td_font::metrics::{LineBox, UNIT};
+use td_font::metrics::{advance, InkBounds, Vertical};
+pub use td_font::metrics::{LineBox, Reach, UNIT};
 mod cache;
 mod items;
 mod pages;
@@ -453,14 +453,6 @@ impl AtSize {
     }
 }
 
-/// How far a glyph's ink may reach past its line box, in pixels: above
-/// its top and below its bottom.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Reach {
-    pub above: u32,
-    pub below: u32,
-}
-
 /// What a prose consumer measures with at one scale: each scalar's
 /// advance in `UNIT`s of a pixel, from the face that draws it, and the
 /// line box, at the prose size or another `Size`. Built from the faces a
@@ -481,7 +473,7 @@ pub struct Metrics {
     per_em: [[u16; 4]; 2],
     /// Every style's lowest and highest reach as its `head` states them,
     /// and its units per em: Sans's, Serif's and the monospace face's.
-    bounds: [Option<(i16, i16, u16)>; 12],
+    bounds: [Option<InkBounds>; 12],
     measures: cache::Cache,
 }
 
@@ -523,9 +515,7 @@ impl Metrics {
                 .chain(bytes.mono.as_ref())
                 .flat_map(Styles::each);
             for (bound, style) in bounds.iter_mut().zip(styles) {
-                *bound = Font::parse(style)
-                    .ok()
-                    .map(|font| (font.y_min(), font.y_max(), font.units_per_em()));
+                *bound = Font::parse(style).ok().as_ref().map(InkBounds::from);
             }
         }
         let mono = bytes
@@ -597,34 +587,15 @@ impl Metrics {
             return Reach::default();
         }
         let pixels = size.pixels(self.scale);
-        let size_pixels = i64::from(pixels);
-        let up = |units: i64, per_em: u16| {
-            let per_em = i64::from(per_em).max(1);
-            (units.saturating_mul(size_pixels) + per_em - 1).div_euclid(per_em) + 1
-        };
-        let bitmap = bitmap_scale(pixels) as i64;
-        let (top, bottom) = self.bounds.iter().flatten().fold(
-            (
-                CELL_BASELINE as i64 * bitmap,
-                (CELL_HEIGHT - CELL_BASELINE) as i64 * bitmap,
-            ),
-            |(top, bottom), &(low, high, per_em)| {
-                (
-                    top.max(up(i64::from(high), per_em)),
-                    bottom.max(up(-i64::from(low), per_em)),
-                )
+        let bitmap = bitmap_scale(pixels);
+        self.line_at(size).ink_reach(
+            self.bounds.iter().flatten().copied(),
+            pixels,
+            LineBox {
+                height: (CELL_HEIGHT * bitmap) as u32,
+                baseline: (CELL_BASELINE * bitmap) as u32,
             },
-        );
-        let line = self.line_at(size);
-        let (ascent, descent) = (
-            i64::from(line.baseline),
-            i64::from(line.height) - i64::from(line.baseline),
-        );
-        let past = |reach: i64| u32::try_from(reach.max(0)).unwrap_or(u32::MAX);
-        Reach {
-            above: past(top - ascent),
-            below: past(bottom - descent),
-        }
+        )
     }
 
     /// `scalar`'s advance in `family` and `style`, in `UNIT`s of a pixel:
