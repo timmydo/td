@@ -138,40 +138,61 @@ pub(super) fn connect(addresses: &[SocketAddr], until: Instant) -> Result<TcpStr
     }
 }
 
-/// The instant every raw read and write on a connection's socket must
-/// finish by, if any: the exchange's deadline, or the sooner end of the
-/// connect budget while the TLS handshake runs.
-type Until = Arc<Mutex<Option<Instant>>>;
+/// What every raw read and write on a connection's socket is held to:
+/// the instant it must finish by, if any (the exchange's deadline, or the
+/// sooner end of the connect budget while the TLS handshake runs), and the
+/// longest one read or one write may wait within it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Bounds {
+    until: Option<Instant>,
+    read: Option<Duration>,
+    write: Option<Duration>,
+}
 
-/// The socket, each raw read and write armed from `until` first.
+type Shared = Arc<Mutex<Bounds>>;
+
+/// The sooner of what is left and an operation's own bound.
+fn sooner(left: Option<Duration>, bound: Option<Duration>) -> Option<Duration> {
+    match (left, bound) {
+        (Some(left), Some(bound)) => Some(left.min(bound)),
+        (left, bound) => left.or(bound),
+    }
+}
+
+/// The socket, each raw read and write armed from its bounds first.
 pub(super) struct Armed {
     socket: TcpStream,
-    until: Until,
+    bounds: Shared,
 }
 
 impl Armed {
-    fn arm(&self) -> io::Result<()> {
-        let until = *self
-            .until
+    fn bounds(&self) -> io::Result<Bounds> {
+        self.bounds
             .lock()
-            .map_err(|_| io::Error::other("the connection's deadline is unavailable"))?;
-        let left = left_until(until)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "the exchange's deadline"))?;
-        self.socket.set_read_timeout(left)?;
-        self.socket.set_write_timeout(left)
+            .map(|bounds| *bounds)
+            .map_err(|_| io::Error::other("the connection's bounds are unavailable"))
+    }
+
+    fn left(bounds: Bounds) -> io::Result<Option<Duration>> {
+        left_until(bounds.until)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "the exchange's deadline"))
     }
 }
 
 impl Read for Armed {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.arm()?;
+        let bounds = self.bounds()?;
+        let left = Self::left(bounds)?;
+        self.socket.set_read_timeout(sooner(left, bounds.read))?;
         self.socket.read(buf)
     }
 }
 
 impl Write for Armed {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.arm()?;
+        let bounds = self.bounds()?;
+        let left = Self::left(bounds)?;
+        self.socket.set_write_timeout(sooner(left, bounds.write))?;
         self.socket.write(buf)
     }
 
@@ -185,19 +206,25 @@ pub(super) trait Io: Read + Write + Send {}
 impl<T: Read + Write + Send> Io for T {}
 
 /// One connection, plain or TLS, whose every raw read and write is held
-/// to what is left of its deadline.
+/// to what is left of its deadline and to its own bound.
 pub(super) struct Conn {
     io: Box<dyn Io>,
+    bounds: Shared,
 }
 
 impl Conn {
     /// `socket` plain, every raw operation held to `deadline`.
     pub(super) fn plain(socket: TcpStream, deadline: Deadline) -> Conn {
+        let bounds: Shared = Arc::new(Mutex::new(Bounds {
+            until: deadline.0,
+            ..Bounds::default()
+        }));
         Conn {
             io: Box::new(Armed {
                 socket,
-                until: Arc::new(Mutex::new(deadline.0)),
+                bounds: Arc::clone(&bounds),
             }),
+            bounds,
         }
     }
 
@@ -220,12 +247,8 @@ impl Conn {
             .map_err(|_| Error::Tls(format!("{host} is not a name TLS can verify")))?;
         let connection =
             ClientConnection::new(config, name).map_err(|error| Error::Tls(error.to_string()))?;
-        let until: Until = Arc::new(Mutex::new(Some(deadline.or_sooner(connect_until))));
-        let armed = Armed {
-            socket,
-            until: Arc::clone(&until),
-        };
-        let mut stream = StreamOwned::new(connection, armed);
+        let conn = Conn::plain(socket, Deadline(Some(deadline.or_sooner(connect_until))));
+        let mut stream = StreamOwned::new(connection, conn.io);
         while stream.conn.is_handshaking() {
             stream
                 .conn
@@ -238,12 +261,33 @@ impl Conn {
                     _ => Error::Io(error),
                 })?;
         }
-        *until
-            .lock()
-            .map_err(|_| Error::Tls("the connection's deadline is unavailable".into()))? =
-            deadline.0;
-        Ok(Conn {
+        let tls = Conn {
             io: Box::new(stream),
+            bounds: conn.bounds,
+        };
+        tls.set(|bounds| bounds.until = deadline.0)?;
+        Ok(tls)
+    }
+
+    fn set(&self, change: impl FnOnce(&mut Bounds)) -> Result<(), Error> {
+        let mut bounds = self
+            .bounds
+            .lock()
+            .map_err(|_| Error::Io(io::Error::other("the connection's bounds are unavailable")))?;
+        change(&mut bounds);
+        Ok(())
+    }
+
+    /// Bound each read by `read` and each write by `write`, within the
+    /// deadline.
+    pub(super) fn set_idle(
+        &self,
+        read: Option<Duration>,
+        write: Option<Duration>,
+    ) -> Result<(), Error> {
+        self.set(|bounds| {
+            bounds.read = read;
+            bounds.write = write;
         })
     }
 }

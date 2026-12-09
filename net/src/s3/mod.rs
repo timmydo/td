@@ -32,6 +32,9 @@ pub(crate) const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 pub(crate) const NO_STORE: &str = "no-store";
 pub(crate) const MAX_FILE: u64 = 4 * 1024 * 1024 * 1024;
 const ATTEMPTS: usize = 3;
+/// The longest request URL taken: a listing carries the service's
+/// continuation token in its query.
+const MAX_URL_BYTES: usize = 8 * 1024;
 
 fn io<T>(value: std::io::Result<T>) -> Result<T> {
     value.map_err(|e| e.to_string())
@@ -224,11 +227,10 @@ fn key_path(bucket: &str, key: &str) -> Result<String> {
 
 pub(crate) struct Client {
     endpoint: String,
-    host: String,
     region: String,
     bucket: String,
     credentials: Credentials,
-    agent: ureq::Agent,
+    client: crate::transport::Client,
     deadline: Instant,
     pub(crate) uploaded: u64,
     pub(crate) reused: u64,
@@ -248,11 +250,10 @@ impl Client {
         profile: &str,
     ) -> Result<Self> {
         let endpoint = endpoint.trim_end_matches('/');
-        let uri: ureq::http::Uri = endpoint.parse().map_err(|_| "invalid S3 endpoint")?;
-        let loopback = matches!(uri.host(), Some("127.0.0.1") | Some("[::1]"));
-        if !(uri.scheme_str() == Some("https") || (uri.scheme_str() == Some("http") && loopback))
-            || uri.host().is_none()
-            || uri.path() != "/"
+        let url = td_url::Url::parse(endpoint).map_err(|_| "invalid S3 endpoint")?;
+        let loopback = matches!(url.destination.host.as_str(), "127.0.0.1" | "[::1]");
+        if !(url.https || loopback)
+            || url.path_and_query() != "/"
             || endpoint.contains(['@', '?', '#', '\\'])
         {
             return Err("S3 endpoint must be an HTTPS origin (numeric loopback HTTP is allowed for testing)".into());
@@ -277,13 +278,13 @@ impl Client {
             return Err("invalid S3 region (use auto for R2)".into());
         }
         let deadline = Instant::now() + Duration::from_secs(3600);
+        let tls = crate::transport::public_tls().map_err(|e| e.to_string())?;
         Ok(Self {
             endpoint: endpoint.into(),
-            host: uri.authority().ok_or("S3 host missing")?.to_string(),
             region: region.into(),
             bucket: bucket.into(),
             credentials: Credentials::load(credentials, profile)?,
-            agent: crate::http::agent_before(deadline, false)?,
+            client: crate::transport::Client::new(tls, crate::http::CONNECT_TIMEOUT),
             deadline,
             uploaded: 0,
             reused: 0,
@@ -305,7 +306,7 @@ impl Client {
         digest: &str,
         extra: &[(&str, &str)],
         body: Option<(&mut File, u64)>,
-    ) -> Result<ureq::http::Response<ureq::Body>> {
+    ) -> Result<crate::transport::Response> {
         self.request_query(method, key, "", digest, extra, body)
     }
     fn request_query(
@@ -316,26 +317,38 @@ impl Client {
         digest: &str,
         extra: &[(&str, &str)],
         mut body: Option<(&mut File, u64)>,
-    ) -> Result<ureq::http::Response<ureq::Body>> {
+    ) -> Result<crate::transport::Response> {
         let path = if key.is_empty() && !query.is_empty() {
             format!("/{}/", self.bucket)
         } else {
             key_path(&self.bucket, key)?
         };
-        let url = if query.is_empty() {
-            format!("{}{path}", self.endpoint)
+        let target = if query.is_empty() {
+            path.clone()
         } else {
-            format!("{}{path}?{query}", self.endpoint)
+            format!("{path}?{query}")
         };
+        // A listing's continuation token is the service's, of a length it chooses.
+        let url = td_url::Url::parse_within(&format!("{}{target}", self.endpoint), MAX_URL_BYTES)
+            .map_err(|_| "invalid S3 request URL")?;
+        // What is signed is what is sent: td-url's reading of the path.
+        if url.path_and_query() != target {
+            return Err("S3 request path is not sent as it is signed".into());
+        }
+        let host = crate::transport::authority(&url).to_string();
+        // A body goes only with PUT, and PUT only with a body.
+        if body.is_some() != (method == "PUT") {
+            return Err(format!("S3 {method} is not sent as asked"));
+        }
         for attempt in 0..ATTEMPTS {
-            let remaining = self.remaining()?;
+            self.remaining()?;
             let seconds = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(|_| "S3 clock before epoch")?
                 .as_secs();
             let stamp = timestamp(seconds)?;
             let mut headers = BTreeMap::from([
-                ("host".into(), self.host.clone()),
+                ("host".into(), host.clone()),
                 ("x-amz-date".into(), stamp.clone()),
                 ("x-amz-content-sha256".into(), digest.into()),
             ]);
@@ -370,48 +383,51 @@ impl Client {
                     digest,
                 )?
             };
-            // Do not format ureq errors: credentials and signed headers are private.
+            // td-h1 writes `host` and `content-length` itself, the same
+            // values signed above.
+            let mut fields: Vec<(&str, &str)> = headers
+                .iter()
+                .filter(|(name, _)| !matches!(name.as_str(), "host" | "content-length"))
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            fields.push(("authorization", &auth));
+            let mut timing = crate::transport::Timing {
+                deadline: Some(self.deadline),
+                read: Some(Duration::from_secs(60)),
+                write: None,
+            };
+            // Do not format transport errors: credentials and signed headers
+            // are private.
             let result = if let Some((file, size)) = body.as_mut() {
                 io(file.seek(SeekFrom::Start(0)))?;
-                let mut request = self.agent.put(&url);
-                for (name, value) in &headers {
-                    request = request.header(name, value);
-                }
                 let mut reader = file.take(*size);
-                request
-                    .header("authorization", &auth)
-                    .config()
-                    .timeout_global(Some(remaining))
-                    .timeout_per_write(Some(Duration::from_secs(30)))
-                    .timeout_per_read(Some(Duration::from_secs(60)))
-                    .build()
-                    .send(ureq::SendBody::from_reader(&mut reader))
+                timing.write = Some(Duration::from_secs(30));
+                self.client.send(
+                    crate::transport::Request {
+                        method: "PUT",
+                        url: &url,
+                        fields: &fields,
+                        body: Some((&mut reader, *size)),
+                    },
+                    timing,
+                )
             } else {
-                let mut request = if method == "HEAD" {
-                    self.agent.head(&url)
-                } else if method == "DELETE" {
-                    self.agent.delete(&url)
-                } else {
-                    self.agent.get(&url)
+                let method = match method {
+                    "HEAD" | "DELETE" | "GET" => method,
+                    _ => return Err(format!("S3 {method} without a body is not sent")),
                 };
-                for (name, value) in &headers {
-                    request = request.header(name, value);
-                }
-                request
-                    .header("authorization", &auth)
-                    .config()
-                    .timeout_global(Some(remaining))
-                    .timeout_per_read(Some(Duration::from_secs(60)))
-                    .build()
-                    .call()
+                self.client.send(
+                    crate::transport::Request {
+                        method,
+                        url: &url,
+                        fields: &fields,
+                        body: None,
+                    },
+                    timing,
+                )
             };
             match result {
-                Ok(response)
-                    if !matches!(
-                        response.status().as_u16(),
-                        408 | 429 | 500 | 502 | 503 | 504
-                    ) =>
-                {
+                Ok(response) if !matches!(response.status, 408 | 429 | 500 | 502 | 503 | 504) => {
                     return Ok(response)
                 }
                 _ if attempt + 1 < ATTEMPTS => std::thread::sleep(
@@ -423,18 +439,17 @@ impl Client {
         Err("S3 attempt limit reached".into())
     }
     pub(crate) fn get(&self, key: &str, limit: u64) -> Result<Option<Remote>> {
-        let mut response = self.request("GET", key, &hash(b""), &[], None)?;
-        if response.status().as_u16() == 404 {
+        let response = self.request("GET", key, &hash(b""), &[], None)?;
+        if response.status == 404 {
             return Ok(None);
         }
-        if response.status().as_u16() != 200 {
-            return Err(format!("S3 GET {key}: HTTP {}", response.status().as_u16()));
+        if response.status != 200 {
+            return Err(format!("S3 GET {key}: HTTP {}", response.status));
         }
         let etag = etag(&response)?;
         let mut bytes = Vec::new();
         response
-            .body_mut()
-            .as_reader()
+            .into_body()
             .take(limit + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| "S3 response body failed")?;
@@ -447,7 +462,7 @@ impl Client {
     /// cache policy; another object there refuses.
     pub(crate) fn matches(&self, key: &str, digest: &str, size: u64, cache: &str) -> Result<bool> {
         let response = self.request("HEAD", key, &hash(b""), &[], None)?;
-        match response.status().as_u16() {
+        match response.status {
             404 => Ok(false),
             200 => {
                 if header(&response, "content-length")?.and_then(|v| v.parse::<u64>().ok())
@@ -487,7 +502,7 @@ impl Client {
             ],
             Some((file, size)),
         )?;
-        match response.status().as_u16() {
+        match response.status {
             200 => {
                 self.uploaded += 1;
                 Ok(())
@@ -573,7 +588,7 @@ impl Client {
             ],
             Some((file, bytes.len() as u64)),
         )?;
-        match response.status().as_u16() {
+        match response.status {
             200 => Ok(()),
             409 | 412 if self.get(key, limit)?.is_some_and(|r| r.bytes == bytes) => Ok(()),
             code => Err(format!(
@@ -582,7 +597,7 @@ impl Client {
         }
     }
 }
-fn etag(response: &ureq::http::Response<ureq::Body>) -> Result<String> {
+fn etag(response: &crate::transport::Response) -> Result<String> {
     let value = header(response, "etag")?.ok_or("S3 response omitted ETag")?;
     if value.len() > 256
         || !value.starts_with('"')
@@ -593,16 +608,12 @@ fn etag(response: &ureq::http::Response<ureq::Body>) -> Result<String> {
     }
     Ok(value.to_string())
 }
-fn header<'a>(
-    response: &'a ureq::http::Response<ureq::Body>,
-    name: &str,
-) -> Result<Option<&'a str>> {
-    let mut values = response.headers().get_all(name).iter();
+fn header<'a>(response: &'a crate::transport::Response, name: &str) -> Result<Option<&'a str>> {
+    let mut values = response.header_values(name);
     let value = values
         .next()
         .map(|v| {
-            v.to_str()
-                .map_err(|_| "invalid S3 response header".to_string())
+            crate::transport::header_text(v).ok_or_else(|| "invalid S3 response header".to_string())
         })
         .transpose()?;
     if values.next().is_some() {

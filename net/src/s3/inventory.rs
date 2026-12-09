@@ -163,14 +163,13 @@ impl Client {
             if let Some(token) = &continuation {
                 query = format!("continuation-token={}&{query}", encode(token));
             }
-            let mut response = self.request_query("GET", "", &query, &hash(b""), &[], None)?;
-            if response.status().as_u16() != 200 {
-                return Err(format!("S3 inventory: HTTP {}", response.status().as_u16()));
+            let response = self.request_query("GET", "", &query, &hash(b""), &[], None)?;
+            if response.status != 200 {
+                return Err(format!("S3 inventory: HTTP {}", response.status));
             }
             let mut bytes = Vec::new();
             response
-                .body_mut()
-                .as_reader()
+                .into_body()
                 .take(2 * 1024 * 1024 + 1)
                 .read_to_end(&mut bytes)
                 .map_err(|_| "S3 inventory read failed")?;
@@ -212,10 +211,10 @@ impl Client {
             return Err("cleanup accepts only digest-named keys and retired ISO files".into());
         }
         let response = self.request("HEAD", key, &hash(b""), &[], None)?;
-        if response.status().as_u16() == 404 {
+        if response.status == 404 {
             return Ok(false);
         }
-        if response.status().as_u16() != 200
+        if response.status != 200
             || header(&response, "x-amz-meta-sha256")? != Some(digest)
             || size.is_some_and(|size| {
                 header(&response, "content-length")
@@ -241,11 +240,8 @@ impl Client {
         }
         if delete {
             let response = self.request("DELETE", key, &hash(b""), &[("if-match", &etag)], None)?;
-            if !matches!(response.status().as_u16(), 200 | 204 | 404) {
-                return Err(format!(
-                    "S3 cleanup {key}: HTTP {}",
-                    response.status().as_u16()
-                ));
+            if !matches!(response.status, 200 | 204 | 404) {
+                return Err(format!("S3 cleanup {key}: HTTP {}", response.status));
             }
         }
         Ok(true)

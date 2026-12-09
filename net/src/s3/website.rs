@@ -35,7 +35,7 @@ impl State {
 
 fn state(client: &Client, key: &str) -> Result<Option<State>> {
     let response = client.request("HEAD", key, &hash(b""), &[], None)?;
-    match response.status().as_u16() {
+    match response.status {
         404 => Ok(None),
         200 => Ok(Some(State {
             etag: etag(&response)?,
@@ -68,7 +68,7 @@ fn put(client: &mut Client, asset: &mut Asset, previous: Option<&State>) -> Resu
         ],
         Some((&mut asset.file, asset.size)),
     )?;
-    match response.status().as_u16() {
+    match response.status {
         200 => {
             client.uploaded += 1;
             Ok(())

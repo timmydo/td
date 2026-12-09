@@ -386,6 +386,33 @@ fn reply(
     }
 }
 
+/// A request URL past td-url's 2,048 bytes (a long key, as a listing's
+/// continuation token can be) is still sent; a method td-s3 does not send
+/// is refused before anything is signed, as is a body on anything but PUT.
+#[test]
+fn long_urls_are_sent_and_unknown_methods_refused() {
+    let dir = crate::test_temp::TempDir::new("s3-long").unwrap();
+    let cred = dir.join("credentials");
+    write_credentials(&cred);
+    let mock = Mock::new();
+    let client = mock.client(&cred);
+    assert!(client.get(&" ".repeat(1000), 10).unwrap().is_none());
+    let error = client
+        .request("POST", "k", &hash(b""), &[], None)
+        .err()
+        .unwrap();
+    assert!(error.contains("POST"), "{error}");
+    let path = dir.join("body");
+    fs::write(&path, b"x").unwrap();
+    let mut file = File::open(&path).unwrap();
+    let error = client
+        .request("GET", "k", &hash(b"x"), &[], Some((&mut file, 1)))
+        .err()
+        .unwrap();
+    assert!(error.contains("GET"), "{error}");
+    assert!(mock.store.lock().unwrap().requests.len() == 1);
+}
+
 #[test]
 fn immutable_upload_reuses_retries_and_refuses_conflicts() {
     let dir = crate::test_temp::TempDir::new("s3-upload").unwrap();

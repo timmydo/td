@@ -39,6 +39,8 @@ const READ_SIZE: usize = 16 * 1024;
 /// The most informational (1xx) heads skipped before the final one.
 const MAX_INTERIM: usize = 16;
 const USER_AGENT: &str = "td-net/1";
+/// Octets of a request body sent at a time.
+const SEND_SIZE: usize = 64 * 1024;
 
 /// Why an exchange failed.
 #[derive(Debug)]
@@ -51,6 +53,9 @@ pub(crate) enum Error {
     /// The deadline passed, during what is named.
     Timeout(&'static str),
     Io(io::Error),
+    /// The request could not be written: a head td-h1 refuses, or a body
+    /// that ends short of its length.
+    Request(String),
     /// The origin's answer is not HTTP/1.1 td-h1 reads one way.
     Protocol(String),
 }
@@ -65,6 +70,7 @@ impl fmt::Display for Error {
             Error::Timeout(what) => write!(f, "timed out: {what}"),
             Error::Io(error) => write!(f, "{error}"),
             Error::Protocol(why) => write!(f, "protocol: {why}"),
+            Error::Request(why) => write!(f, "request: {why}"),
         }
     }
 }
@@ -120,7 +126,32 @@ impl Client {
     /// the response.
     pub(crate) fn get(&self, url: &str, deadline: Option<Instant>) -> Result<Response, Error> {
         let url = td_url::Url::parse_within(url, self.max_url).map_err(Error::Url)?;
-        let deadline = Deadline(deadline);
+        let request = Request {
+            method: "GET",
+            url: &url,
+            fields: &[],
+            body: None,
+        };
+        self.send(
+            request,
+            Timing {
+                deadline,
+                ..Timing::default()
+            },
+        )
+    }
+
+    /// Send `request` and read its response's head, the exchange held to
+    /// `timing` from this call to the end of the response's body. A
+    /// redirect is not followed: its 3xx is the response.
+    pub(crate) fn send(&self, request: Request<'_>, timing: Timing) -> Result<Response, Error> {
+        let Request {
+            method,
+            url,
+            fields,
+            body,
+        } = request;
+        let deadline = Deadline(timing.deadline);
         deadline.left()?;
         let host = url.destination.host.as_str();
         let addresses = conn::resolve(host, url.destination.port, deadline)?;
@@ -133,38 +164,136 @@ impl Client {
         } else {
             Conn::plain(socket, deadline)
         };
-        let authority = url.origin().split_once("://").map_or("", |(_, rest)| rest);
-        let fields: &[(&[u8], &[u8])] =
-            &[(b"user-agent", USER_AGENT.as_bytes()), (b"accept", b"*/*")];
+        conn.set_idle(timing.read, timing.write)?;
+        // The caller's fields, then the defaults it did not name.
+        let mut head_fields: Vec<(&[u8], &[u8])> = Vec::with_capacity(fields.len() + 2);
+        for (name, value) in fields {
+            head_fields.push((name.as_bytes(), value.as_bytes()));
+        }
+        for (name, value) in [("user-agent", USER_AGENT), ("accept", "*/*")] {
+            if !fields
+                .iter()
+                .any(|(given, _)| given.eq_ignore_ascii_case(name))
+            {
+                head_fields.push((name.as_bytes(), value.as_bytes()));
+            }
+        }
         let head = td_h1::request::Head {
-            method: b"GET",
+            method: method.as_bytes(),
             target: url.path_and_query().as_bytes(),
-            host: authority.as_bytes(),
-            fields,
-            body: td_h1::request::Body::None,
+            host: authority(url).as_bytes(),
+            fields: &head_fields,
+            body: match &body {
+                Some((_, length)) => td_h1::request::Body::Length(*length),
+                None => td_h1::request::Body::None,
+            },
             close: true,
         };
         let mut out = vec![0u8; td_h1::request::bound(&head)];
         let written = td_h1::request::write(&head, &mut out)
-            .map_err(|error| Error::Url(format!("the request head: {error:?}")))?;
-        let request = out.get(..written).unwrap_or_default();
-        conn.write_all(request)
-            .and_then(|()| conn.flush())
+            .map_err(|error| Error::Request(format!("{error:?}")))?;
+        conn.write_all(out.get(..written).unwrap_or_default())
             .map_err(|error| io_error(error, "sending the request"))?;
-        read_response(conn, Asked::Other)
+        if let Some((reader, length)) = body {
+            send_body(&mut conn, reader, length)?;
+        }
+        conn.flush()
+            .map_err(|error| io_error(error, "sending the request"))?;
+        let asked = if method == "HEAD" {
+            Asked::Head
+        } else {
+            Asked::Other
+        };
+        read_response(conn, asked)
     }
 }
 
-/// A response's status and its body to read.
+/// The value of `host` an exchange with `url` sends: td-url's origin
+/// without its scheme, the port only when it is not the scheme's.
+pub(crate) fn authority(url: &td_url::Url) -> &str {
+    url.origin().split_once("://").map_or("", |(_, rest)| rest)
+}
+
+/// Exactly `length` octets of `reader` to `conn`, a bounded buffer at a
+/// time; a reader that ends sooner fails the exchange, since the head
+/// promised them.
+fn send_body(conn: &mut Conn, reader: &mut dyn Read, length: u64) -> Result<(), Error> {
+    let mut buf = [0u8; SEND_SIZE];
+    let mut left = length;
+    while left > 0 {
+        let want = usize::try_from(left).unwrap_or(SEND_SIZE).min(SEND_SIZE);
+        let room = buf.get_mut(..want).unwrap_or_default();
+        let n = match reader.read(room) {
+            Ok(0) => {
+                return Err(Error::Request(
+                    "the request body ended before its length".into(),
+                ))
+            }
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(Error::Request(format!("reading the request body: {error}"))),
+        };
+        conn.write_all(room.get(..n).unwrap_or_default())
+            .map_err(|error| io_error(error, "sending the request body"))?;
+        left = left.saturating_sub(n as u64);
+    }
+    Ok(())
+}
+
+/// One request: its method (a token; HEAD's response has no body), URL,
+/// fields, and a body of known length read from the caller. `fields` may
+/// not name `host`, `content-length`, `transfer-encoding` or `connection`,
+/// which td-h1 writes itself; `user-agent` and `accept` default to
+/// `td-net/1` and `*/*`.
+pub(crate) struct Request<'a> {
+    pub(crate) method: &'a str,
+    pub(crate) url: &'a td_url::Url,
+    pub(crate) fields: &'a [(&'a str, &'a str)],
+    pub(crate) body: Option<(&'a mut dyn Read, u64)>,
+}
+
+/// How one exchange is timed: a deadline over the whole of it, and a bound
+/// on each read and on each write within it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Timing {
+    pub(crate) deadline: Option<Instant>,
+    pub(crate) read: Option<Duration>,
+    pub(crate) write: Option<Duration>,
+}
+
+/// A response's status, its fields, and its body to read.
 pub(crate) struct Response {
     pub(crate) status: u16,
+    /// Each field line in order, its name in lower case.
+    headers: Vec<(String, Vec<u8>)>,
     body: Body,
 }
 
 impl Response {
+    /// The values of every `name` field, in order, as sent.
+    pub(crate) fn header_values<'a, 'n>(
+        &'a self,
+        name: &'n str,
+    ) -> impl Iterator<Item = &'a [u8]> + use<'a, 'n> {
+        self.headers
+            .iter()
+            .filter(move |(field, _)| field.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_slice())
+    }
+
     pub(crate) fn into_body(self) -> Body {
         self.body
     }
+}
+
+/// A field value as text: visible ASCII, spaces and tabs, as `http`'s
+/// `HeaderValue::to_str` took it.
+pub(crate) fn header_text(value: &[u8]) -> Option<&str> {
+    value
+        .iter()
+        .all(|&b| b == b'\t' || (0x20..0x7f).contains(&b))
+        .then(|| std::str::from_utf8(value).ok())
+        .flatten()
 }
 
 /// Read the response head from `conn`, skipping informational ones.
@@ -177,8 +306,13 @@ fn read_response(mut conn: Conn, asked: Asked) -> Result<Response, Error> {
     let mut chunk = [0u8; READ_SIZE];
     let mut interims = 0usize;
     loop {
-        let parsed = td_h1::response::parse(&input, asked, limits, |_, _| Ok(()))
-            .map_err(|error| Error::Protocol(format!("{error:?}")))?;
+        let mut headers = Vec::new();
+        let parsed = td_h1::response::parse(&input, asked, limits, |name, value| {
+            let name = std::str::from_utf8(name).map_err(|_| "a field name not ASCII")?;
+            headers.push((name.to_ascii_lowercase(), value.to_vec()));
+            Ok(())
+        })
+        .map_err(|error| Error::Protocol(format!("{error:?}")))?;
         match parsed {
             Parsed::Incomplete => {
                 let room = MAX_HEAD.saturating_sub(input.len()).clamp(1, READ_SIZE);
@@ -213,6 +347,7 @@ fn read_response(mut conn: Conn, asked: Asked) -> Result<Response, Error> {
                 };
                 return Ok(Response {
                     status: response.status,
+                    headers,
                     body: Body {
                         conn,
                         buffered: input,

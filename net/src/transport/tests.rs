@@ -413,3 +413,205 @@ fn a_dripping_tls_peer_is_held_to_the_deadline() {
     );
     drop(server.join());
 }
+
+/// A loopback origin that reads one request's head and `length` octets
+/// of its body, hands both back, then answers 200.
+fn receiver(length: usize) -> (u16, JoinHandle<(String, Vec<u8>)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let head = String::from_utf8(read_head(&mut stream)).unwrap();
+        let mut body = vec![0u8; length];
+        let _ = stream.read_exact(&mut body);
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        (head, body)
+    });
+    (port, worker)
+}
+
+fn url(port: u16, path: &str) -> td_url::Url {
+    td_url::Url::parse(&format!("http://127.0.0.1:{port}{path}")).unwrap()
+}
+
+/// A body of known length goes from the caller's reader whole, past one
+/// send buffer, after a head carrying its length and the caller's fields
+/// in order, the defaults only where the caller named none.
+#[test]
+fn a_body_is_sent_from_a_reader_in_bounded_pieces() {
+    let length = SEND_SIZE * 3 + 7;
+    let data: Vec<u8> = (0..length).map(|i| (i % 251) as u8).collect();
+    let (port, worker) = receiver(length);
+    let target = url(port, "/bucket/key");
+    let mut reader = &data[..];
+    let response = plain()
+        .send(
+            Request {
+                method: "PUT",
+                url: &target,
+                fields: &[("x-amz-meta-sha256", "abc"), ("user-agent", "s3-test")],
+                body: Some((&mut reader, length as u64)),
+            },
+            Timing {
+                deadline: soon(),
+                ..Timing::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(response.status, 200);
+    let (head, body) = worker.join().unwrap();
+    assert_eq!(
+        head,
+        format!(
+            "PUT /bucket/key HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nx-amz-meta-sha256: abc\r\nuser-agent: s3-test\r\naccept: */*\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n"
+        )
+    );
+    assert!(body == data, "the body arrived changed");
+}
+
+/// A reader that ends before the length the head promised fails the
+/// exchange rather than sending a body short of it; a field td-h1 owns is
+/// refused before anything is sent.
+#[test]
+fn a_short_reader_or_an_owned_field_fails_the_request() {
+    let (port, worker) = receiver(0);
+    let target = url(port, "/");
+    let mut reader = &b"four"[..];
+    let result = plain().send(
+        Request {
+            method: "PUT",
+            url: &target,
+            fields: &[],
+            body: Some((&mut reader, 10)),
+        },
+        Timing {
+            deadline: soon(),
+            ..Timing::default()
+        },
+    );
+    assert!(matches!(result, Err(Error::Request(_))));
+    drop(worker.join());
+    let (port, worker) = receiver(0);
+    let target = url(port, "/");
+    let result = plain().send(
+        Request {
+            method: "GET",
+            url: &target,
+            fields: &[("content-length", "5")],
+            body: None,
+        },
+        Timing::default(),
+    );
+    assert!(matches!(result, Err(Error::Request(_))));
+    drop(worker.join());
+}
+
+/// A HEAD's answer has no body whatever its length says, and its fields
+/// are read in order, repeated ones each kept, as text only when visible.
+#[test]
+fn a_head_answer_keeps_its_fields_and_has_no_body() {
+    let origin = Origin::start(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nETag: \"a\"\r\nX-Two: 1\r\nx-two: 2\r\nX-Bin: caf\xc3\xa9\r\n\r\n"
+            .to_vec(),
+        Duration::ZERO,
+    );
+    let target = td_url::Url::parse(&origin.url("/k")).unwrap();
+    let response = plain()
+        .send(
+            Request {
+                method: "HEAD",
+                url: &target,
+                fields: &[],
+                body: None,
+            },
+            Timing {
+                deadline: soon(),
+                ..Timing::default()
+            },
+        )
+        .unwrap();
+    assert!(origin.head().starts_with("HEAD /k HTTP/1.1\r\n"));
+    assert_eq!(
+        response.header_values("content-length").collect::<Vec<_>>(),
+        [b"12"]
+    );
+    assert_eq!(
+        response.header_values("X-TWO").collect::<Vec<_>>(),
+        [&b"1"[..], b"2"]
+    );
+    let etag = response.header_values("etag").next().unwrap();
+    assert_eq!(header_text(etag), Some("\"a\""));
+    let binary = response.header_values("x-bin").next().unwrap();
+    assert_eq!(header_text(binary), None);
+    assert_eq!(body_of(response).unwrap(), b"");
+}
+
+/// A read bound fails a stalled body long before the deadline, and a
+/// write bound a body the origin never reads.
+#[test]
+fn reads_and_writes_are_each_bounded_within_the_deadline() {
+    let origin = Origin::start(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npart".to_vec(),
+        Duration::from_secs(3),
+    );
+    let target = td_url::Url::parse(&origin.url("/")).unwrap();
+    let started = Instant::now();
+    let response = plain()
+        .send(
+            Request {
+                method: "GET",
+                url: &target,
+                fields: &[],
+                body: None,
+            },
+            Timing {
+                deadline: Some(Instant::now() + Duration::from_secs(30)),
+                read: Some(Duration::from_millis(300)),
+                write: None,
+            },
+        )
+        .unwrap();
+    let error = body_of(response).unwrap_err();
+    assert!(
+        matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ),
+        "{error}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // An origin that takes the connection and never reads it.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let holder = std::thread::spawn(move || {
+        let held = listener.accept();
+        std::thread::sleep(Duration::from_secs(4));
+        drop(held);
+    });
+    let target = url(port, "/");
+    let mut endless = io::repeat(7).take(1 << 30);
+    let started = Instant::now();
+    let result = plain().send(
+        Request {
+            method: "PUT",
+            url: &target,
+            fields: &[],
+            body: Some((&mut endless, 1 << 30)),
+        },
+        Timing {
+            deadline: Some(Instant::now() + Duration::from_secs(30)),
+            read: None,
+            write: Some(Duration::from_millis(300)),
+        },
+    );
+    assert!(
+        matches!(result, Err(Error::Timeout(_))),
+        "{:?}",
+        result.err()
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+    holder.join().unwrap();
+}
