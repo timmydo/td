@@ -39,6 +39,16 @@ pub struct Cell {
     pub pen: usize,
 }
 
+impl Cell {
+    fn bounded(self) -> Result<Self, Error> {
+        if self.width > MAX_CELL_AXIS || self.height > MAX_CELL_AXIS {
+            Err(Error::Limit("cell"))
+        } else {
+            Ok(self)
+        }
+    }
+}
+
 /// What covering a glyph uses between glyphs: the outline, the area
 /// accumulator and the mask, kept so a steady state allocates nothing.
 /// A face holds its own; faces covering in turn may share one
@@ -117,11 +127,17 @@ impl Face {
         bold: Option<Arc<[u8]>>,
         size: f32,
     ) -> Result<Self, Error> {
+        let cell = Self::sized_cell(&regular, size)?;
+        Self::build(regular, bold, size, cell, atlas)
+    }
+
+    /// Validate the regular face's grid without creating a raster face.
+    pub(crate) fn sized_cell(regular: &[u8], size: f32) -> Result<Cell, Error> {
         let range = f32::from(MIN_PIXELS_PER_EM)..=f32::from(MAX_PIXELS_PER_EM);
         if !range.contains(&size) {
             return Err(Error::Limit("pixels per em"));
         }
-        let font = Font::parse(&regular)?;
+        let font = Font::parse(regular)?;
         let scale = size / f32::from(font.units_per_em());
         let pixels = |units: f32| (units * scale).round().max(0.0) as usize;
         let width = pixels(f32::from(
@@ -133,13 +149,13 @@ impl Face {
         if width == 0 || height == 0 {
             return Err(Error::Malformed("cell metrics"));
         }
-        let cell = Cell {
+        Cell {
             width,
             height,
             baseline,
             pen: 0,
-        };
-        Self::build(regular, bold, size, cell, atlas)
+        }
+        .bounded()
     }
 
     /// `fit` or `sized`, as `sizing` asks.
@@ -202,7 +218,12 @@ impl Face {
             baseline: baseline as usize,
             pen: pen as usize,
         };
-        Self::build(regular, bold, pixels_per_em as f32, cell, Atlas::new())
+        let pixels_per_em = pixels_per_em as f32;
+        let range = f32::from(MIN_PIXELS_PER_EM)..=f32::from(MAX_PIXELS_PER_EM);
+        if !range.contains(&pixels_per_em) {
+            return Err(Error::Limit("pixels per em"));
+        }
+        Self::build(regular, bold, pixels_per_em, cell.bounded()?, Atlas::new())
     }
 
     fn build(
@@ -212,13 +233,6 @@ impl Face {
         cell: Cell,
         atlas: Atlas,
     ) -> Result<Self, Error> {
-        let range = f32::from(MIN_PIXELS_PER_EM)..=f32::from(MAX_PIXELS_PER_EM);
-        if !range.contains(&pixels_per_em) {
-            return Err(Error::Limit("pixels per em"));
-        }
-        if cell.width > MAX_CELL_AXIS || cell.height > MAX_CELL_AXIS {
-            return Err(Error::Limit("cell"));
-        }
         let scale = scale_of(&regular, pixels_per_em)?;
         let bold = bold
             .map(|bold| scale_of(&bold, pixels_per_em).map(|scale| (bold, scale)))

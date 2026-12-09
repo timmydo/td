@@ -187,12 +187,12 @@ impl Styles {
         }
         for scale in [1, MAX_SCALE] {
             let scale = Scale::new(scale).map_err(|_| (Style::Regular, Error::Limit("scale")))?;
-            styles
-                .face(default_pixels(scale))
+            Face::sized_cell(&styles.regular, f32::from(default_pixels(scale)))
                 .map_err(|why| (Style::Regular, why))?;
         }
         for pixels in [MIN_SIZE, MAX_SIZE] {
-            styles.face(pixels).map_err(|why| (Style::Regular, why))?;
+            Face::sized_cell(&styles.regular, f32::from(pixels))
+                .map_err(|why| (Style::Regular, why))?;
         }
         Ok(styles)
     }
@@ -231,8 +231,9 @@ impl Styles {
     }
 }
 
+/// Validated font bytes shared by measurement and raster faces.
 #[derive(Clone, Debug)]
-struct Bytes {
+pub struct FontData {
     sans: Styles,
     serif: Styles,
     mono: Option<Styles>,
@@ -263,7 +264,7 @@ impl std::error::Error for Refused {}
 /// its own.
 #[derive(Debug)]
 pub struct Faces {
-    bytes: Bytes,
+    bytes: FontData,
     /// The faces at the scale last asked for, or their refusal.
     at: Option<(usize, Option<AtSize>)>,
 }
@@ -277,13 +278,17 @@ impl Clone for Faces {
     }
 }
 
-impl Faces {
+impl FontData {
     /// Sans and Serif, each its regular, bold, italic and bold italic
     /// styles. A style that does not parse, or a family that does not
     /// size at `MIN_SIZE`, `MAX_SIZE` and the prose size at every scale,
     /// is refused by name.
-    pub fn new(sans: [Vec<u8>; 4], serif: [Vec<u8>; 4]) -> Result<Self, Refused> {
-        let family = |family: TextFamily, [regular, bold, italic, bold_italic]: [Vec<u8>; 4]| {
+    pub fn new(sans: [Arc<[u8]>; 4], serif: [Arc<[u8]>; 4]) -> Result<Self, Refused> {
+        Self::checked(sans, serif)
+    }
+
+    fn checked<T: Into<Arc<[u8]>>>(sans: [T; 4], serif: [T; 4]) -> Result<Self, Refused> {
+        let family = |family: TextFamily, [regular, bold, italic, bold_italic]: [T; 4]| {
             Styles::checked(
                 regular.into(),
                 [
@@ -299,12 +304,9 @@ impl Faces {
             })
         };
         Ok(Self {
-            bytes: Bytes {
-                sans: family(TextFamily::Sans, sans)?,
-                serif: family(TextFamily::Serif, serif)?,
-                mono: None,
-            },
-            at: None,
+            sans: family(TextFamily::Sans, sans)?,
+            serif: family(TextFamily::Serif, serif)?,
+            mono: None,
         })
     }
 
@@ -315,9 +317,27 @@ impl Faces {
     /// error.
     pub fn with_mono(mut self, typeface: &Typeface) -> Result<Self, Error> {
         let (regular, others) = typeface.styles();
-        self.bytes.mono = Some(Styles::checked(regular, others).map_err(|(_, why)| why)?);
-        self.at = None;
+        self.mono = Some(Styles::checked(regular, others).map_err(|(_, why)| why)?);
         Ok(self)
+    }
+}
+
+impl Faces {
+    /// Build raster faces over validated font data.
+    pub fn from_data(bytes: FontData) -> Self {
+        Self { bytes, at: None }
+    }
+
+    pub fn data(&self) -> &FontData {
+        &self.bytes
+    }
+
+    pub fn new(sans: [Vec<u8>; 4], serif: [Vec<u8>; 4]) -> Result<Self, Refused> {
+        FontData::checked(sans, serif).map(Self::from_data)
+    }
+
+    pub fn with_mono(self, typeface: &Typeface) -> Result<Self, Error> {
+        self.bytes.with_mono(typeface).map(Self::from_data)
     }
 
     /// Whether the monospace face is among them.
@@ -374,10 +394,10 @@ pub(crate) struct AtSize {
 }
 
 impl AtSize {
-    fn new(bytes: &Bytes, scale: Scale) -> Result<Self, Error> {
+    fn new(bytes: &FontData, scale: Scale) -> Result<Self, Error> {
         let pixels = default_pixels(scale);
         Ok(Self {
-            metrics: Metrics::of(Some(bytes.clone()), scale),
+            metrics: Metrics::from_data(Some(bytes), scale),
             sans: bytes.sans.face(pixels)?,
             serif: bytes.serif.face(pixels)?,
             mono: bytes
@@ -429,7 +449,7 @@ impl AtSize {
 #[derive(Clone, Debug)]
 pub struct Metrics {
     scale: Scale,
-    bytes: Option<Bytes>,
+    bytes: Option<FontData>,
     /// Sans's and Serif's regular vertical metrics, each as it parses.
     vertical: [Option<Vertical>; 2],
     /// The line box at the prose size, or the cell's.
@@ -448,23 +468,28 @@ pub struct Metrics {
 impl Metrics {
     /// The metrics of `faces` at `scale`, or of the cell without them.
     pub fn new(faces: Option<&Faces>, scale: Scale) -> Self {
-        Self::of(faces.map(|faces| faces.bytes.clone()), scale)
+        Self::from_data(faces.map(Faces::data), scale)
     }
 
     /// Measures using a caller's shared budget for the optional cache.
     /// Cache admission failure falls back to the same uncached measurements.
     pub fn new_in(faces: Option<&Faces>, scale: Scale, budget: &Budget) -> Self {
-        let mut out = Self::new(faces, scale);
+        Self::from_data_in(faces.map(Faces::data), scale, budget)
+    }
+
+    pub fn from_data_in(data: Option<&FontData>, scale: Scale, budget: &Budget) -> Self {
+        let mut out = Self::from_data(data, scale);
         out.measures = cache::Cache::new(budget);
         out
     }
 
-    fn of(bytes: Option<Bytes>, scale: Scale) -> Self {
+    /// Measure shared bytes without constructing a raster face.
+    fn from_data(bytes: Option<&FontData>, scale: Scale) -> Self {
         let cell = LineBox {
             height: (CELL_HEIGHT * scale.value()) as u32,
             baseline: (CELL_BASELINE * scale.value()) as u32,
         };
-        let vertical = bytes.as_ref().map_or([None, None], |bytes| {
+        let vertical = bytes.map_or([None, None], |bytes| {
             [&bytes.sans, &bytes.serif].map(|styles| {
                 Font::parse(&styles.regular)
                     .ok()
@@ -473,11 +498,11 @@ impl Metrics {
             })
         });
         let line = LineBox::from_faces(vertical.into_iter().flatten(), default_pixels(scale));
-        let per_em = bytes.as_ref().map_or([[0; 4]; 2], |bytes| {
+        let per_em = bytes.map_or([[0; 4]; 2], |bytes| {
             [&bytes.sans, &bytes.serif].map(|styles| STYLES.map(|style| styles.per_em(style)))
         });
         let mut bounds = [None; 12];
-        if let Some(bytes) = &bytes {
+        if let Some(bytes) = bytes {
             let styles = [&bytes.sans, &bytes.serif]
                 .into_iter()
                 .chain(bytes.mono.as_ref())
@@ -487,12 +512,11 @@ impl Metrics {
             }
         }
         let mono = bytes
-            .as_ref()
             .and_then(|bytes| bytes.mono.as_ref())
             .and_then(|mono| mono.family().cell_advance());
         Self {
             scale,
-            bytes: line.and(bytes),
+            bytes: line.and(bytes).cloned(),
             vertical,
             line: line.unwrap_or(cell),
             mono,

@@ -4534,6 +4534,11 @@ beside the monospace one, a way to measure and wrap text in them, and
 the glyph semantics that draw it. Nothing here changes how a cell
 consumer draws.
 
+`prose::FontData` owns validated, shared style bytes. Validation checks
+cell geometry without constructing a raster face. A renderer takes the
+data through `Faces::from_data`, and a layout takes the same data through
+`Metrics::from_data_in` with its cache budget.
+
 Prose uses td-font's borrowed `Family` and `Measured::lookup` to choose
 a glyph source on a measurement-cache miss. The fixed cell path and the
 cache belong to td-ui.
