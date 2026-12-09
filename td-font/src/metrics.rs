@@ -67,6 +67,37 @@ pub struct Reach {
     pub below: u32,
 }
 
+/// A bitmap cell at its native scale. One cell height is one em.
+#[derive(Clone, Copy, Debug)]
+pub struct BitmapCell {
+    pub width: u16,
+    pub height: u16,
+    pub baseline: u16,
+}
+
+impl BitmapCell {
+    /// Nearest whole zoom, at least one. An empty cell stays at native scale.
+    pub fn scale_at(self, pixels_per_em: u16) -> u32 {
+        let height = u32::from(self.height);
+        (u32::from(pixels_per_em) + height / 2)
+            .checked_div(height)
+            .unwrap_or(1)
+            .max(1)
+    }
+
+    pub fn advance_at(self, pixels_per_em: u16) -> u32 {
+        (u32::from(self.width) * self.scale_at(pixels_per_em)).saturating_mul(UNIT)
+    }
+
+    pub fn line_at(self, pixels_per_em: u16) -> LineBox {
+        let zoom = self.scale_at(pixels_per_em);
+        LineBox {
+            height: u32::from(self.height) * zoom,
+            baseline: u32::from(self.baseline) * zoom,
+        }
+    }
+}
+
 /// A line's height and baseline below its top, in device pixels.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LineBox {

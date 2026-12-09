@@ -230,6 +230,10 @@ and the ink bounds of every style in both families and the optional
 monospace fallback. It borrows bytes only during construction. Layout
 can reuse these metrics at each device size and supply its bitmap cell.
 
+`metrics::BitmapCell` scales the bitmap width, line height and baseline
+together at the nearest whole zoom for the requested device em, with
+one as the minimum zoom.
+
 ### Style selection
 
 `style::Style` resolves a requested style against the faces supplied by

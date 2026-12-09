@@ -1,18 +1,29 @@
 //! A bounded open-addressed measurement cache. Refusal disables further
 //! allocation attempts; existing storage remains usable and answers stay exact.
-use super::{Source, Style, TextFamily, MAX_MEASURES};
+use super::{Style, TextFamily, MAX_MEASURES};
 use td_alloc::{Budget, BudgetVec};
+use td_font::family::Measured;
 pub(super) type Key = (TextFamily, Style, char);
-/// The face that draws a scalar, from a family the style whose font
-/// measured it and its advance in that font's units, and its advance at
-/// the prose size: eight bytes, which keeps lookups as fast as when only
-/// the last was held.
-type Value = (Source, Style, u16, u32);
+/// The headless measurement and its width at the default prose size.
+pub(super) type Value = (Measured, u32);
 #[derive(Clone, Copy, Debug)]
 struct Entry {
-    key: Key,
-    value: Value,
+    scalar: char,
+    family: TextFamily,
+    style: Style,
+    glyph: Measured,
+    width: u32,
 }
+
+impl Entry {
+    fn key(self) -> Key {
+        (self.family, self.style, self.scalar)
+    }
+}
+
+// Cache capacity is charged in slots under the caller's budget.
+const _: () = assert!(core::mem::size_of::<Option<Entry>>() <= 16);
+
 #[derive(Debug, Default)]
 pub(super) struct Cache {
     slots: Option<BudgetVec<Option<Entry>>>,
@@ -60,8 +71,8 @@ impl Cache {
         let mut at = index(key, slots.len());
         for _ in 0..slots.len() {
             let entry = slots.get(at)?.as_ref()?;
-            if entry.key == key {
-                return Some(entry.value);
+            if entry.key() == key {
+                return Some((entry.glyph, entry.width));
             }
             at = (at + 1) & (slots.len() - 1);
         }
@@ -99,13 +110,24 @@ impl Cache {
             }
         }
         if !slots.is_empty() {
-            put(slots, Entry { key, value });
+            let (family, style, scalar) = key;
+            let (glyph, width) = value;
+            put(
+                slots,
+                Entry {
+                    family,
+                    style,
+                    scalar,
+                    glyph,
+                    width,
+                },
+            );
             self.used += 1;
         }
     }
 }
 fn put(slots: &mut [Option<Entry>], entry: Entry) {
-    let mut at = index(entry.key, slots.len());
+    let mut at = index(entry.key(), slots.len());
     for _ in 0..slots.len() {
         if let Some(slot) = slots.get_mut(at) {
             if slot.is_none() {
@@ -135,10 +157,19 @@ mod tests {
                     TextFamily::Serif
                 };
                 let key = (family, Style::Regular, scalar);
-                let value = (Source::Family, Style::Bold, (n + offset) as u16, n);
+                let value = (
+                    Measured::Family {
+                        style: Style::Bold,
+                        advance: td_font::family::Advance {
+                            units: (n + offset) as u16,
+                            units_per_em: 1000,
+                        },
+                    },
+                    n,
+                );
                 // Insert only on a miss, as Metrics does.
                 if let Some(found) = cache.get(key) {
-                    assert_eq!(found.2, (n + offset) as u16);
+                    assert_eq!(found, value);
                 } else {
                     cache.insert(key, value);
                 }

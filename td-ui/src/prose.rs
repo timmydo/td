@@ -13,8 +13,8 @@
 
 use td_alloc::Budget;
 use td_font::family::{Advance, Family, FamilyLines, Measured, Monospace};
-use td_font::metrics::advance;
 pub(crate) use td_font::metrics::pixels;
+use td_font::metrics::BitmapCell;
 pub use td_font::metrics::{LineBox, Reach, UNIT};
 mod cache;
 mod items;
@@ -70,6 +70,11 @@ pub const ATLAS: usize = PAGES * PAGE_BYTES + SCRATCH;
 /// The bitmap face's baseline below its cell's top: Unifont's 16 rows hold
 /// 14 above it and 2 below.
 pub const CELL_BASELINE: usize = 14;
+const BITMAP: BitmapCell = BitmapCell {
+    width: CELL_WIDTH as u16,
+    height: CELL_HEIGHT as u16,
+    baseline: CELL_BASELINE as u16,
+};
 /// How far left of its pen a glyph's ink may hang and still be drawn by
 /// `draw`: one em of the prose size at the largest scale. A glyph of
 /// another `Size` hangs as far as `overhang` says.
@@ -147,7 +152,7 @@ fn default_pixels(scale: Scale) -> u16 {
 /// em nearest the size, at least one; the surface's scale at the prose
 /// size.
 pub(crate) fn bitmap_scale(pixels: u16) -> usize {
-    usize::from(pixels.saturating_add(SIZE / 2) / SIZE).max(1)
+    BITMAP.scale_at(pixels) as usize
 }
 
 /// Which face draws a scalar: the cell (no prose faces, or a `Cell`
@@ -205,12 +210,6 @@ impl Styles {
             italic: italic.as_deref(),
             bold_italic: bold_italic.as_deref(),
         }
-    }
-
-    /// A style's units per em, the regular's for a style it lacks.
-    fn per_em(&self, style: Style) -> u16 {
-        Font::parse(self.family().bytes(style).unwrap_or(&self.regular))
-            .map_or(0, |font| font.units_per_em())
     }
 
     /// Every style as one face at `pixels` per em.
@@ -450,9 +449,6 @@ pub struct Metrics {
     line: LineBox,
     /// The monospace face's one advance and its units per em.
     mono: Option<Advance>,
-    /// Sans's and Serif's units per em in each style, as `STYLES` orders
-    /// them.
-    per_em: [[u16; 4]; 2],
     measures: cache::Cache,
 }
 
@@ -488,9 +484,6 @@ impl Metrics {
             )
         });
         let line = lines.line_at(default_pixels(scale));
-        let per_em = bytes.map_or([[0; 4]; 2], |bytes| {
-            [&bytes.sans, &bytes.serif].map(|styles| STYLES.map(|style| styles.per_em(style)))
-        });
         let mono = bytes
             .and_then(|bytes| bytes.mono.as_ref())
             .and_then(|mono| mono.family().cell_advance());
@@ -500,7 +493,6 @@ impl Metrics {
             lines,
             line: line.unwrap_or(cell),
             mono,
-            per_em,
             measures: cache::Cache::default(),
         }
     }
@@ -549,22 +541,16 @@ impl Metrics {
             return Reach::default();
         }
         let pixels = size.pixels(self.scale);
-        let bitmap = bitmap_scale(pixels);
-        self.lines.ink_reach(
-            self.line_at(size),
-            pixels,
-            LineBox {
-                height: (CELL_HEIGHT * bitmap) as u32,
-                baseline: (CELL_BASELINE * bitmap) as u32,
-            },
-        )
+        self.lines
+            .ink_reach(self.line_at(size), pixels, BITMAP.line_at(pixels))
     }
 
     /// `scalar`'s advance in `family` and `style`, in `UNIT`s of a pixel:
     /// that of the face that draws it, `CELL_WIDTH` at the scale for the
     /// cell and the bitmap face.
     pub fn advance(&mut self, family: TextFamily, style: Style, scalar: char) -> u32 {
-        self.measure(family, style, scalar).3
+        self.measure(family, style, scalar)
+            .map_or(self.cell_width(), |(_, width)| width)
     }
 
     /// `advance` at `size`: a family's advance in its units at the size's
@@ -580,28 +566,16 @@ impl Metrics {
         style: Style,
         scalar: char,
     ) -> u32 {
-        let (source, measured, units, default_advance) = self.measure(family, style, scalar);
+        let Some((glyph, default_advance)) = self.measure(family, style, scalar) else {
+            return self.cell_width();
+        };
         let Some(pixels) = size.fixed() else {
             return default_advance;
         };
         if pixels == default_pixels(self.scale) {
             return default_advance;
         }
-        match source {
-            Source::Cell => (CELL_WIDTH * self.scale.value()) as u32 * UNIT,
-            Source::Family => {
-                let family = usize::from(family == TextFamily::Serif);
-                let per_em = self
-                    .per_em
-                    .get(family)
-                    .and_then(|styles| styles.get(style_index(measured)))
-                    .copied()
-                    .unwrap_or(0);
-                advance(units, per_em, pixels)
-            }
-            Source::Mono => self.mono.map_or(0, |cell| cell.at(pixels)),
-            Source::Bitmap => (CELL_WIDTH * bitmap_scale(pixels)) as u32 * UNIT,
-        }
+        glyph.at(pixels, BITMAP.advance_at(pixels))
     }
 
     /// Which face draws `scalar` in `family` and `style`, at every size:
@@ -610,7 +584,12 @@ impl Metrics {
     /// `Mono` starts at the monospace face; a `Cell` glyph, or any without
     /// proportional faces, is the cell's.
     pub fn source(&mut self, family: TextFamily, style: Style, scalar: char) -> Source {
-        self.measure(family, style, scalar).0
+        match self.measure(family, style, scalar).map(|(glyph, _)| glyph) {
+            None => Source::Cell,
+            Some(Measured::Family { .. }) => Source::Family,
+            Some(Measured::Mono(_)) => Source::Mono,
+            Some(Measured::Bitmap) => Source::Bitmap,
+        }
     }
 
     /// The width in pixels of `text` set in one run from a pen at zero:
@@ -631,34 +610,32 @@ impl Metrics {
         pixels(total)
     }
 
-    /// Which face draws a scalar; from a family, the style whose font
-    /// measured it and its advance in that font's units, which every size
-    /// scales; and its advance at the prose size.
-    fn measure(
-        &mut self,
-        family: TextFamily,
-        style: Style,
-        scalar: char,
-    ) -> (Source, Style, u16, u32) {
-        if self.bytes.is_none() || family == TextFamily::Cell {
-            let cell = (CELL_WIDTH * self.scale.value()) as u32 * UNIT;
-            return (Source::Cell, Style::Regular, 0, cell);
-        }
-        let key = (family, style, scalar);
-        if let Some(measured) = self.measures.get(key) {
-            return measured;
-        }
-        self.measure_anew(key)
+    fn cell_width(&self) -> u32 {
+        (CELL_WIDTH * self.scale.value()) as u32 * UNIT
     }
 
-    /// `measure` of a key the cache does not hold, from the fonts.
+    fn measure(&mut self, family: TextFamily, style: Style, scalar: char) -> Option<cache::Value> {
+        if family == TextFamily::Cell {
+            return None;
+        }
+        let bytes = self.bytes.as_ref()?;
+        let key = (family, style, scalar);
+        if let Some(value) = self.measures.get(key) {
+            return Some(value);
+        }
+        let value = Self::measure_anew(bytes, self.mono, self.scale, key);
+        self.measures.insert(key, value);
+        Some(value)
+    }
+
     #[cold]
-    fn measure_anew(&mut self, key: cache::Key) -> (Source, Style, u16, u32) {
+    fn measure_anew(
+        bytes: &FontData,
+        mono: Option<Advance>,
+        scale: Scale,
+        key: cache::Key,
+    ) -> cache::Value {
         let (family, style, scalar) = key;
-        let cell = (CELL_WIDTH * self.scale.value()) as u32 * UNIT;
-        let Some(bytes) = &self.bytes else {
-            return (Source::Cell, Style::Regular, 0, cell);
-        };
         let styles = match family {
             TextFamily::Sans => Some(&bytes.sans),
             TextFamily::Serif => Some(&bytes.serif),
@@ -669,7 +646,7 @@ impl Metrics {
             bytes
                 .mono
                 .as_ref()
-                .zip(self.mono)
+                .zip(mono)
                 .map(|(styles, cell)| Monospace {
                     family: styles.family(),
                     cell,
@@ -677,32 +654,8 @@ impl Metrics {
             style,
             scalar,
         );
-        let width = glyph.at(default_pixels(self.scale), cell);
-        let measured = match glyph {
-            Measured::Family { style, advance } => (Source::Family, style, advance.units, width),
-            Measured::Mono(_) => (Source::Mono, Style::Regular, 0, width),
-            Measured::Bitmap => (Source::Bitmap, Style::Regular, 0, width),
-        };
-        self.measures.insert(key, measured);
-        measured
-    }
-}
-
-/// The four styles, in the order a style's index names.
-const STYLES: [Style; 4] = [
-    Style::Regular,
-    Style::Bold,
-    Style::Italic,
-    Style::BoldItalic,
-];
-
-/// `style`'s place in `STYLES`.
-fn style_index(style: Style) -> usize {
-    match style {
-        Style::Regular => 0,
-        Style::Bold => 1,
-        Style::Italic => 2,
-        Style::BoldItalic => 3,
+        let pixels = default_pixels(scale);
+        (glyph, glyph.at(pixels, BITMAP.advance_at(pixels)))
     }
 }
 
