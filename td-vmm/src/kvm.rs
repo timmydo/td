@@ -449,7 +449,7 @@ pub(super) fn execute(
     let has_sound = bus.sound.iter().any(Option::is_some);
     let firmware = match &mut boot {
         Boot::Ovmf(crate::firmware::Image { vars, .. }) => Some((
-            crate::firmware::Platform::new(ram.0.len, bus.boot_order),
+            crate::firmware::Platform::new(ram.0.len, bus.boot_order)?,
             vars,
         )),
         Boot::Linux(_) => None,
@@ -772,6 +772,10 @@ fn run_cpu(
                     }
                     if let Some((platform, _)) = &mut firmware {
                         platform.port(port, word, direction == 0);
+                        // ACPI soft-off ends the machine as a reset does.
+                        if platform.powered_off() {
+                            return console.flush();
+                        }
                     }
                     if let [value] = word {
                         match port {

@@ -29,7 +29,7 @@ them separately, and virtio rejects rings or descriptors in the PCI hole.
 The initramfs stays in low memory. Both input files
 are read only. The guest can address only its own memory. KVM supplies the PIC,
 IOAPIC, local APIC and PIT. A read-only CMOS clock supplies UTC. COM1 provides transmit and its IRQ on line
-4. The machine terminates on a guest keyboard-controller reset. A KVM
+4. The machine terminates on a guest keyboard-controller reset or, under UEFI, ACPI soft-off (see "UEFI boot"). A KVM
 shutdown exit, including a triple fault, is an error.
 
 The ABI follows the [Linux x86 boot protocol](https://docs.kernel.org/arch/x86/boot.html)
@@ -108,6 +108,27 @@ identity-map and TSS pages sit below the ROM. Firmware sees one bootstrap
 processor with APIC ID zero, low-memory sizing in CMOS, a read-only
 fw_cfg PIO interface and a PIIX power-management timer. Its ISA bridge
 occupies PCI slot 1, ahead of the primary disk, seed disk and NIC.
+
+The monitor describes the platform in ACPI tables. fw_cfg serves them
+in QEMU's linker/loader form: an RSDP blob, a tables blob and the
+`etc/table-loader` commands. OVMF allocates both blobs, adds their
+addresses to the pointer fields and stores each checksum. It installs
+only tables whose checksum then verifies, so the blobs leave every
+checksum byte zero. The FADT (revision 3) declares the PIIX PM1 event
+and control blocks at I/O 0xb000 and 0xb004, the PM timer at 0xb008 and
+SCI on IRQ 9. It has no SMI command port, so the platform is always in
+ACPI mode and PM1 control always reads SCI_EN set. It also declares
+legacy devices and an i8042 controller. No PM1 event ever latches. The
+DSDT's only sleep state is S5 with SLP_TYP 0, so a guest power-off, by
+Linux or by firmware ResetSystem, writes SLP_EN with that type and the
+monitor ends the machine as it does on a keyboard-controller reset.
+SLP_EN with another type is ignored. The DSDT's one PCI root bridge
+decodes buses 0–255 and I/O ports 0–0xcf7 and 0xd00–0xffff, holding
+back the configuration ports at 0xcf8. Its memory
+windows are the legacy VGA range and the hole from the end of low RAM to
+0xfebfffff. Its `_PRT` routes every slot's INTA through INTD to global
+line 11. There is no MADT, so Linux keeps the 8259 PIC and programs IRQ 11
+level-triggered from the routing table. Direct boot has no ACPI tables.
 With `--screen SOCKET`, PCI slot 5 presents a VBE linear framebuffer
 to the firmware's graphics output driver. BAR 0 maps 4 MiB of dedicated
 video memory in the guest PCI window. The firmware programs a packed

@@ -135,6 +135,7 @@ fn only_the_kvm_module_owns_raw_resources() {
     assert_eq!(
         sources,
         [
+            "acpi.rs",
             "ahci.rs",
             "block.rs",
             "boot.rs",

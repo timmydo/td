@@ -176,7 +176,7 @@ impl<B: Backend<N>, const N: usize> Function<B, N> {
             &(0x1af4u32 | (u32::from(B::ID) << 16)).to_le_bytes(),
         )?;
         store(&mut cfg, 0x34, &[0x40])?;
-        store(&mut cfg, 0x3c, &[11, 1])?;
+        store(&mut cfg, 0x3c, &[crate::virtio::IRQ, 1])?;
         for (at, next, size, kind, start, len) in [
             (0x40, 0x50, 16, 1, 0u32, 56u32),
             (0x50, 0x64, 20, 2, 0x80, 16),

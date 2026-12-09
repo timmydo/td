@@ -143,7 +143,7 @@ pub(super) fn bridge_config(pm: bool) -> [u8; 256] {
         config[10] = 0x80;
         config[11] = 6;
         config[0x40] = 1;
-        config[0x41] = 0xb0;
+        config[0x41] = (crate::acpi::PM_BASE >> 8) as u8;
         config[0x80] = 1;
     } else {
         config[3] = 0x70;
@@ -174,52 +174,96 @@ pub(super) const AHCI_PRIMARY: &BootOrder =
 pub(super) const AHCI_SECONDARY: &BootOrder =
     &BootOrder::new(b"/pci@i0cf8/pci8086,2922@3/drive@0/disk@0\n\0");
 const ORDER_ITEM: u16 = 0x20;
+const RSDP_ITEM: u16 = 0x21;
+const TABLES_ITEM: u16 = 0x22;
+const LOADER_ITEM: u16 = 0x23;
+const DIRECTORY_ENTRY: usize = 64;
+const DIRECTORY_LEN: usize = 4 + 4 * DIRECTORY_ENTRY;
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct BootOrder {
     path: &'static [u8],
-    directory: [u8; 68],
 }
 
 impl BootOrder {
     const fn new(path: &'static [u8]) -> Self {
-        // fw_cfg uses big-endian count, size and selector and a padded file name.
-        let mut directory = [0; 68];
-        let (count, entry) = directory.split_at_mut(4);
-        count.copy_from_slice(&1u32.to_be_bytes());
-        let (size, entry) = entry.split_at_mut(4);
-        size.copy_from_slice(&(path.len() as u32).to_be_bytes());
-        let (selector, entry) = entry.split_at_mut(2);
-        selector.copy_from_slice(&ORDER_ITEM.to_be_bytes());
-        let (_, name) = entry.split_at_mut(2);
-        name.split_at_mut(9).0.copy_from_slice(b"bootorder");
-        Self { path, directory }
+        Self { path }
     }
 }
 
 pub(super) struct Platform {
     start: Instant,
     boot_order: Option<&'static BootOrder>,
+    acpi: crate::acpi::Tables,
+    directory: [u8; DIRECTORY_LEN],
+    directory_len: usize,
     extended: [u8; 2],
     above_4g: [u8; 4],
     selector: u16,
     cursor: usize,
+    /// PM1 status, enable and control registers.
+    pm1: [u8; 6],
+    powered_off: bool,
 }
 impl Platform {
-    pub(super) fn new(address_end: usize, boot_order: Option<&'static BootOrder>) -> Self {
-        Self {
+    pub(super) fn new(
+        address_end: usize,
+        boot_order: Option<&'static BootOrder>,
+    ) -> io::Result<Self> {
+        let low_end = address_end.min(crate::boot::LOW_LIMIT);
+        let acpi = crate::acpi::Tables::new(low_end)
+            .ok_or_else(|| invalid("ACPI tables exceed their storage"))?;
+        let files = [
+            (
+                ORDER_ITEM,
+                &b"bootorder"[..],
+                boot_order.map(|order| order.path),
+            ),
+            (RSDP_ITEM, crate::acpi::RSDP_FILE, Some(acpi.rsdp())),
+            (TABLES_ITEM, crate::acpi::TABLES_FILE, Some(acpi.tables())),
+            (LOADER_ITEM, crate::acpi::LOADER_FILE, Some(acpi.loader())),
+        ];
+        // fw_cfg uses a big-endian count, size and selector and a padded name.
+        let mut directory = [0; DIRECTORY_LEN];
+        let mut count = 0usize;
+        for (selector, name, data) in files {
+            let Some(data) = data else { continue };
+            let size = u32::try_from(data.len()).map_err(|_| invalid("fw_cfg file size"))?;
+            let start = 4 + count * DIRECTORY_ENTRY;
+            let entry = directory
+                .get_mut(start..start + DIRECTORY_ENTRY)
+                .ok_or_else(|| invalid("fw_cfg directory is full"))?;
+            let (head, padded) = entry.split_at_mut(8);
+            let (size_field, selector_field) = head.split_at_mut(4);
+            size_field.copy_from_slice(&size.to_be_bytes());
+            selector_field
+                .get_mut(..2)
+                .ok_or_else(|| invalid("fw_cfg directory entry"))?
+                .copy_from_slice(&selector.to_be_bytes());
+            // The name keeps at least one terminating zero.
+            padded
+                .get_mut(..name.len())
+                .filter(|field| field.len() < DIRECTORY_ENTRY - 8)
+                .ok_or_else(|| invalid("fw_cfg file name"))?
+                .copy_from_slice(name);
+            count += 1;
+        }
+        let (count_field, _) = directory.split_at_mut(4);
+        count_field.copy_from_slice(&(count as u32).to_be_bytes());
+        Ok(Self {
             start: Instant::now(),
             boot_order,
-            extended: ((address_end
-                .min(crate::boot::LOW_LIMIT)
-                .saturating_sub(16 << 20)
-                >> 16) as u16)
-                .to_le_bytes(),
+            acpi,
+            directory,
+            directory_len: 4 + count * DIRECTORY_ENTRY,
+            extended: ((low_end.saturating_sub(16 << 20) >> 16) as u16).to_le_bytes(),
             above_4g: ((address_end.saturating_sub(crate::boot::HIGH_BASE) >> 16) as u32)
                 .to_le_bytes(),
             selector: 0,
             cursor: 0,
-        }
+            pm1: [0; 6],
+            powered_off: false,
+        })
     }
     pub(super) fn memory_cmos(&self, index: u8) -> Option<u8> {
         match index {
@@ -240,23 +284,66 @@ impl Platform {
                     0 => b"QEMU",       // fw_cfg signature
                     1 => &[1, 0, 0, 0], // read-only PIO interface
                     5 | 0xf => &[1, 0], // boot CPUs and maximum CPUs
-                    0x19 => self.boot_order.map_or(&[][..], |entry| &entry.directory),
+                    0x19 => self.directory.get(..self.directory_len).unwrap_or_default(),
                     ORDER_ITEM => self.boot_order.map_or(&[][..], |entry| entry.path),
+                    RSDP_ITEM => self.acpi.rsdp(),
+                    TABLES_ITEM => self.acpi.tables(),
+                    LOADER_ITEM => self.acpi.loader(),
                     _ => &[],
                 };
                 *value = item.get(self.cursor).copied().unwrap_or(0);
                 self.cursor = self.cursor.saturating_add(1);
             }
-            (0xb008, bytes @ [_, _, _, _], true) => {
+            (crate::acpi::PM_TIMER, bytes @ [_, _, _, _], true) => {
                 let ticks = (self.start.elapsed().as_nanos() * 3_579_545 / 1_000_000_000) as u32;
                 bytes.copy_from_slice(&(ticks & 0xff_ffff).to_le_bytes());
+            }
+            (base @ crate::acpi::PM_BASE..crate::acpi::PM_TIMER, word, read) => {
+                let first = usize::from(base - crate::acpi::PM_BASE);
+                for (index, byte) in word.iter_mut().enumerate() {
+                    self.pm1_access(first + index, byte, read);
+                }
             }
             _ => {}
         }
     }
+
+    /// No PM1 event ever latches, and with no SMI command port the
+    /// platform is always in ACPI mode: SCI_EN reads set.
+    fn pm1_access(&mut self, index: usize, byte: &mut u8, read: bool) {
+        let Some(register) = self.pm1.get_mut(index) else {
+            if read {
+                *byte = 0xff;
+            }
+            return;
+        };
+        match (index, read) {
+            (0 | 1, true) => *byte = 0,
+            (4, true) => *byte = *register | 1,
+            (_, true) => *byte = *register,
+            (0 | 1, false) => {}
+            // GBL_RLS is write-only.
+            (4, false) => *register = *byte & !0x04,
+            // SLP_EN is write-only. With SLP_TYP 0, the DSDT's S5, it
+            // powers the machine off; no other sleep type exists.
+            (5, false) => {
+                *register = *byte & !0x20;
+                if *byte & 0x3c == 0x20 {
+                    self.powered_off = true;
+                }
+            }
+            (_, false) => *register = *byte,
+        }
+    }
+
+    /// Whether the guest entered S5 through PM1 control.
+    pub(super) fn powered_off(&self) -> bool {
+        self.powered_off
+    }
 }
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -364,38 +451,108 @@ mod tests {
             Some(USB),
             Some(SATA_OPTICAL),
         ] {
-            let mut pc = Platform::new(2048 << 20, expected);
-            let mut read = |selector: u16, bytes: &mut [u8]| {
-                pc.port(0x510, &mut selector.to_le_bytes(), false);
-                for byte in bytes {
-                    pc.port(0x511, std::slice::from_mut(byte), true);
-                }
-            };
-            let mut directory = [0; 68];
-            read(0x19, &mut directory);
+            let mut pc = Platform::new(2048 << 20, expected).unwrap();
+            let files = directory(&mut pc);
+            let names: Vec<_> = files.iter().map(|(_, _, name)| name.as_str()).collect();
+            let acpi = ["etc/acpi/rsdp", "etc/acpi/tables", "etc/table-loader"];
             let mut order = vec![0; expected.map_or(1, |entry| entry.path.len())];
-            read(0x20, &mut order);
+            read(&mut pc, 0x20, &mut order);
             if let Some(expected) = expected {
-                assert_eq!(&directory[..4], &1u32.to_be_bytes());
-                assert_eq!(&directory[4..8], &(order.len() as u32).to_be_bytes());
-                assert_eq!(&directory[8..12], &[0, 0x20, 0, 0]);
-                assert_eq!(&directory[12..22], b"bootorder\0");
+                assert_eq!(names, [&["bootorder"][..], &acpi].concat());
+                assert_eq!(files[0], (order.len() as u32, 0x20, "bootorder".into()));
                 assert_eq!(order, expected.path);
             } else {
-                assert!(directory.iter().chain(&order).all(|byte| *byte == 0));
+                assert_eq!(names, acpi);
+                assert_eq!(order, [0]);
             }
         }
     }
 
+    fn read(pc: &mut Platform, selector: u16, bytes: &mut [u8]) {
+        pc.port(0x510, &mut selector.to_le_bytes(), false);
+        for byte in bytes {
+            pc.port(0x511, std::slice::from_mut(byte), true);
+        }
+    }
+
+    /// Each file's size, selector and name, as firmware reads them.
+    fn directory(pc: &mut Platform) -> Vec<(u32, u16, String)> {
+        let mut count = [0; 4];
+        read(pc, 0x19, &mut count);
+        let count = u32::from_be_bytes(count) as usize;
+        let mut entries = vec![0; 4 + count * 64];
+        read(pc, 0x19, &mut entries);
+        entries[4..]
+            .as_chunks::<64>()
+            .0
+            .iter()
+            .map(|entry| {
+                let name = &entry[8..];
+                let end = name.iter().position(|byte| *byte == 0).unwrap();
+                (
+                    u32::from_be_bytes(entry[..4].try_into().unwrap()),
+                    u16::from_be_bytes([entry[4], entry[5]]),
+                    String::from_utf8(name[..end].to_vec()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn acpi_files_read_back_whole_through_their_selectors() {
+        let mut pc = Platform::new(2048 << 20, None).unwrap();
+        let expected = [
+            pc.acpi.rsdp().to_vec(),
+            pc.acpi.tables().to_vec(),
+            pc.acpi.loader().to_vec(),
+        ];
+        let files = directory(&mut pc);
+        for ((size, selector, _), expected) in files.into_iter().zip(expected) {
+            let mut bytes = vec![0xff; size as usize + 1];
+            read(&mut pc, selector, &mut bytes);
+            assert_eq!(bytes[..size as usize], expected);
+            assert_eq!(bytes[size as usize], 0);
+        }
+    }
+
+    #[test]
+    fn pm1_control_reports_acpi_mode_and_never_latches_sleep() {
+        let mut pc = Platform::new(2048 << 20, None).unwrap();
+        let mut control = [0xff; 2];
+        pc.port(0xb004, &mut control, true);
+        assert_eq!(control, [1, 0]);
+        pc.port(0xb004, &mut [0x01, 0x34], false);
+        pc.port(0xb004, &mut control, true);
+        assert_eq!(control, [1, 0x14]);
+        let mut events = [0xff; 4];
+        pc.port(0xb000, &mut [0xff, 0xff, 0x21, 0x01], false);
+        pc.port(0xb000, &mut events, true);
+        assert_eq!(events, [0, 0, 0x21, 0x01]);
+        let mut beyond = [0; 2];
+        pc.port(0xb005, &mut beyond, true);
+        assert_eq!(beyond, [0x14, 0xff]);
+        // GBL_RLS reads back clear; a sleep type other than S5 is ignored.
+        pc.port(0xb004, &mut [0x05, 0x24], false);
+        pc.port(0xb004, &mut control, true);
+        assert_eq!(control, [1, 0x04]);
+        assert!(!pc.powered_off());
+        // SLP_TYP 0 with SLP_EN, written as one word or its high byte.
+        pc.port(0xb004, &mut [0x01, 0x20], false);
+        assert!(pc.powered_off());
+        let mut byte = Platform::new(2048 << 20, None).unwrap();
+        byte.port(0xb005, &mut [0x20], false);
+        assert!(byte.powered_off());
+    }
+
     #[test]
     fn firmware_can_discover_memory_and_reread_fw_cfg_items() {
-        let mut pc = Platform::new(2048 << 20, None);
+        let mut pc = Platform::new(2048 << 20, None).unwrap();
         assert_eq!(
             (pc.memory_cmos(0x34), pc.memory_cmos(0x35)),
             (Some(0), Some(0x7f))
         );
         assert_eq!(pc.memory_cmos(0x36), None);
-        let large = Platform::new(crate::boot::HIGH_BASE + (1 << 30), None);
+        let large = Platform::new(crate::boot::HIGH_BASE + (1 << 30), None).unwrap();
         assert_eq!(
             (large.memory_cmos(0x34), large.memory_cmos(0x35)),
             (Some(0), Some(0xbf))

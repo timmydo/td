@@ -1,0 +1,675 @@
+//! ACPI tables for UEFI boots. OVMF installs them through QEMU's fw_cfg
+//! linker/loader: it allocates each blob, adds blob addresses to pointer
+//! fields and stores each listed checksum. Only tables whose checksum then
+//! verifies are installed.
+
+pub(super) const RSDP_FILE: &[u8] = b"etc/acpi/rsdp";
+pub(super) const TABLES_FILE: &[u8] = b"etc/acpi/tables";
+pub(super) const LOADER_FILE: &[u8] = b"etc/table-loader";
+
+/// The PIIX power-management I/O window the ISA bridge reports: PM1
+/// status and enable, then PM1 control, then the PM timer.
+pub(super) const PM_BASE: u16 = 0xb000;
+pub(super) const PM_TIMER: u16 = PM_BASE + 8;
+const SCI_IRQ: u8 = 9;
+const PCI_IRQ: u8 = crate::virtio::IRQ;
+/// The PCI memory window ends below the IOAPIC, HPET and local APIC pages.
+const WINDOW_END: u32 = 0xfebf_ffff;
+
+const OEM_ID: &[u8; 6] = b"TDVMM ";
+const OEM_TABLE: &[u8; 8] = b"TDVMM   ";
+
+const RSDP_LEN: usize = 20;
+const FACS_LEN: usize = 64;
+const FADT_LEN: usize = 244;
+const HEADER_LEN: usize = 36;
+const COMMAND_LEN: usize = 128;
+const FILE_NAME: usize = 56;
+
+const ALLOCATE: u32 = 1;
+const ADD_POINTER: u32 = 2;
+const ADD_CHECKSUM: u32 = 3;
+const ZONE_HIGH: u8 = 1;
+const ZONE_FSEG: u8 = 2;
+
+/// Fixed storage for the three fw_cfg files.
+pub(super) struct Tables {
+    rsdp: [u8; RSDP_LEN],
+    tables: [u8; 4096],
+    tables_len: usize,
+    loader: [u8; COMMAND_LEN * 12],
+    loader_len: usize,
+}
+
+impl Tables {
+    /// Describes a platform whose low RAM ends at `low_end`.
+    pub(super) fn new(low_end: usize) -> Option<Self> {
+        let window = u32::try_from(low_end)
+            .ok()
+            .filter(|start| *start < WINDOW_END)?;
+        let mut tables = [0; 4096];
+        let mut out = Out::new(&mut tables);
+        // The FACS needs 64-byte alignment, which the blob's allocation provides.
+        let facs = out.len;
+        out.bytes(b"FACS")?;
+        out.u32(FACS_LEN as u32)?;
+        out.bytes(&[0; 24])?;
+        out.u8(2)?;
+        out.bytes(&[0; 31])?;
+        let dsdt = out.len;
+        dsdt_table(&mut out, window)?;
+        let fadt = out.len;
+        fadt_table(&mut out, facs, dsdt)?;
+        let rsdt = out.len;
+        out.header(b"RSDT", 1)?;
+        out.u32(u32::try_from(fadt).ok()?)?;
+        out.finish(rsdt)?;
+        let tables_len = out.len;
+
+        let mut rsdp = [0; RSDP_LEN];
+        let mut head = Out::new(&mut rsdp);
+        head.bytes(b"RSD PTR ")?;
+        head.u8(0)?;
+        head.bytes(OEM_ID)?;
+        head.u8(0)?;
+        head.u32(u32::try_from(rsdt).ok()?)?;
+
+        let mut loader = [0; COMMAND_LEN * 12];
+        let mut commands = Loader {
+            out: Out::new(&mut loader),
+        };
+        commands.allocate(RSDP_FILE, 16, ZONE_FSEG)?;
+        commands.allocate(TABLES_FILE, 64, ZONE_HIGH)?;
+        commands.checksum(&tables, dsdt)?;
+        commands.pointer(TABLES_FILE, fadt + 36, TABLES_FILE, 4)?;
+        commands.pointer(TABLES_FILE, fadt + 40, TABLES_FILE, 4)?;
+        commands.checksum(&tables, fadt)?;
+        commands.pointer(TABLES_FILE, rsdt + HEADER_LEN, TABLES_FILE, 4)?;
+        commands.checksum(&tables, rsdt)?;
+        commands.pointer(RSDP_FILE, 16, TABLES_FILE, 4)?;
+        commands.sum(RSDP_FILE, 8, 0, RSDP_LEN)?;
+        let loader_len = commands.out.len;
+        Some(Self {
+            rsdp,
+            tables,
+            tables_len,
+            loader,
+            loader_len,
+        })
+    }
+
+    pub(super) fn rsdp(&self) -> &[u8] {
+        &self.rsdp
+    }
+
+    pub(super) fn tables(&self) -> &[u8] {
+        self.tables.get(..self.tables_len).unwrap_or_default()
+    }
+
+    pub(super) fn loader(&self) -> &[u8] {
+        self.loader.get(..self.loader_len).unwrap_or_default()
+    }
+}
+
+struct Out<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> Out<'a> {
+    fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, len: 0 }
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) -> Option<()> {
+        let end = self.len.checked_add(bytes.len())?;
+        self.buf.get_mut(self.len..end)?.copy_from_slice(bytes);
+        self.len = end;
+        Some(())
+    }
+
+    fn u8(&mut self, value: u8) -> Option<()> {
+        self.bytes(&[value])
+    }
+
+    fn u16(&mut self, value: u16) -> Option<()> {
+        self.bytes(&value.to_le_bytes())
+    }
+
+    fn u32(&mut self, value: u32) -> Option<()> {
+        self.bytes(&value.to_le_bytes())
+    }
+
+    fn put(&mut self, at: usize, bytes: &[u8]) -> Option<()> {
+        let end = at.checked_add(bytes.len()).filter(|end| *end <= self.len)?;
+        self.buf.get_mut(at..end)?.copy_from_slice(bytes);
+        Some(())
+    }
+
+    /// A standard table header whose length and checksum `finish` fills.
+    fn header(&mut self, signature: &[u8; 4], revision: u8) -> Option<()> {
+        self.bytes(signature)?;
+        self.u32(0)?;
+        self.u8(revision)?;
+        self.u8(0)?;
+        self.bytes(OEM_ID)?;
+        self.bytes(OEM_TABLE)?;
+        self.u32(1)?;
+        self.bytes(b"TDVM")?;
+        self.u32(1)
+    }
+
+    /// Fills the table's length. Its checksum byte stays zero: the loader
+    /// sums the whole range, that byte included, after patching pointers.
+    fn finish(&mut self, start: usize) -> Option<()> {
+        let len = u32::try_from(self.len.checked_sub(start)?).ok()?;
+        self.put(start + 4, &len.to_le_bytes())
+    }
+
+    /// Opens an AML PkgLength; `close` encodes it in the fewest bytes.
+    fn open(&mut self) -> Option<usize> {
+        let at = self.len;
+        self.u8(0)?;
+        Some(at)
+    }
+
+    fn close(&mut self, at: usize) -> Option<()> {
+        let body = self.len.checked_sub(at + 1)?;
+        let extra = match body {
+            0..=0x3e => 0,
+            0x3f..=0xffd => 1,
+            0xffe..=0xf_fffc => 2,
+            0xf_fffd..=0xfff_fffb => 3,
+            _ => return None,
+        };
+        let total = body + 1 + extra;
+        let end = self.len.checked_add(extra)?;
+        if end > self.buf.len() {
+            return None;
+        }
+        self.buf.copy_within(at + 1..self.len, at + 1 + extra);
+        self.len = end;
+        let lead = if extra == 0 {
+            total as u8
+        } else {
+            ((extra as u8) << 6) | (total & 0xf) as u8
+        };
+        self.put(at, &[lead])?;
+        for index in 0..extra {
+            self.put(at + 1 + index, &[(total >> (4 + 8 * index)) as u8])?;
+        }
+        Some(())
+    }
+
+    fn integer(&mut self, value: u32) -> Option<()> {
+        match value {
+            0 => self.u8(0x00),
+            1 => self.u8(0x01),
+            2..=0xff => self.bytes(&[0x0a, value as u8]),
+            0x100..=0xffff => {
+                self.u8(0x0b)?;
+                self.u16(value as u16)
+            }
+            _ => {
+                self.u8(0x0c)?;
+                self.u32(value)
+            }
+        }
+    }
+
+    fn name(&mut self, name: &[u8; 4]) -> Option<()> {
+        self.u8(0x08)?;
+        self.bytes(name)
+    }
+}
+
+fn dsdt_table(out: &mut Out<'_>, window: u32) -> Option<()> {
+    let start = out.len;
+    out.header(b"DSDT", 2)?;
+    // Name (\_S5, Package () { 0, 0, 0, 0 }): soft-off is SLP_TYP 0.
+    out.u8(0x08)?;
+    out.bytes(b"\\_S5_")?;
+    out.u8(0x12)?;
+    let off = out.open()?;
+    out.bytes(&[4, 0, 0, 0, 0])?;
+    out.close(off)?;
+    // Scope (\_SB) { Device (PCI0) { ... } }
+    out.u8(0x10)?;
+    let scope = out.open()?;
+    out.bytes(b"\\_SB_")?;
+    out.bytes(&[0x5b, 0x82])?;
+    let device = out.open()?;
+    out.bytes(b"PCI0")?;
+    out.name(b"_HID")?;
+    out.integer(0x030a_d041)?; // EisaId ("PNP0A03")
+    out.name(b"_ADR")?;
+    out.integer(0)?;
+    out.name(b"_UID")?;
+    out.integer(0)?;
+    out.name(b"_CRS")?;
+    resources(out, window)?;
+    // Each slot routes INTA through INTD to the shared global line.
+    out.name(b"_PRT")?;
+    out.u8(0x12)?;
+    let routes = out.open()?;
+    out.u8(128)?;
+    for slot in 0..32u32 {
+        for pin in 0..4 {
+            out.u8(0x12)?;
+            let route = out.open()?;
+            out.u8(4)?;
+            out.integer((slot << 16) | 0xffff)?;
+            out.integer(pin)?;
+            out.integer(0)?;
+            out.integer(u32::from(PCI_IRQ))?;
+            out.close(route)?;
+        }
+    }
+    out.close(routes)?;
+    out.close(device)?;
+    out.close(scope)?;
+    out.finish(start)
+}
+
+/// The root bridge's bus numbers, I/O ports and 32-bit memory windows.
+fn resources(out: &mut Out<'_>, window: u32) -> Option<()> {
+    out.u8(0x11)?;
+    let buffer = out.open()?;
+    let size = out.len;
+    out.integer(0xffff)?; // patched below
+    let data = out.len;
+    let word = |out: &mut Out<'_>, kind: u8, specific: u8, min: u16, max: u16| {
+        out.bytes(&[0x88, 0x0d, 0x00, kind, 0x0c, specific])?;
+        for value in [0, min, max, 0, max.wrapping_sub(min).wrapping_add(1)] {
+            out.u16(value)?;
+        }
+        Some(())
+    };
+    word(out, 2, 0, 0, 0xff)?;
+    out.bytes(&[0x47, 0x01, 0xf8, 0x0c, 0xf8, 0x0c, 0x01, 0x08])?;
+    word(out, 1, 3, 0, 0x0cf7)?;
+    word(out, 1, 3, 0x0d00, 0xffff)?;
+    for (min, max) in [(0xa_0000, 0xb_ffff), (window, WINDOW_END)] {
+        out.bytes(&[0x87, 0x17, 0x00, 0, 0x0c, 0x03])?;
+        for value in [0, min, max, 0, max - min + 1] {
+            out.u32(value)?;
+        }
+    }
+    out.bytes(&[0x79, 0x00])?;
+    let len = u16::try_from(out.len - data).ok()?;
+    out.put(size + 1, &len.to_le_bytes())?;
+    out.close(buffer)
+}
+
+fn fadt_table(out: &mut Out<'_>, facs: usize, dsdt: usize) -> Option<()> {
+    let start = out.len;
+    out.header(b"FACP", 3)?;
+    out.u32(u32::try_from(facs).ok()?)?;
+    out.u32(u32::try_from(dsdt).ok()?)?;
+    out.bytes(&[0, 0])?;
+    out.u16(u16::from(SCI_IRQ))?;
+    // No SMI command port: the platform is always in ACPI mode.
+    out.bytes(&[0; 8])?;
+    let pm = u32::from(PM_BASE);
+    for block in [pm, 0, pm + 4, 0, 0, u32::from(PM_TIMER), 0, 0] {
+        out.u32(block)?;
+    }
+    out.bytes(&[4, 2, 0, 4, 0, 0, 0, 0])?;
+    // C2 and C3 latencies above their limits mark both states unsupported.
+    out.u16(0x0fff)?;
+    out.u16(0x0fff)?;
+    out.bytes(&[0; 9])?;
+    // Legacy devices and an i8042 keyboard controller are present.
+    out.u16(0x0003)?;
+    out.u8(0)?;
+    // WBINVD, C1 on all processors, no fixed power or sleep button.
+    out.u32(0x35)?;
+    out.bytes(&[0; FADT_LEN - 116])?;
+    if out.len - start != FADT_LEN {
+        return None;
+    }
+    out.finish(start)
+}
+
+struct Loader<'a> {
+    out: Out<'a>,
+}
+
+impl Loader<'_> {
+    fn command(&mut self, kind: u32, fields: &[&[u8]]) -> Option<()> {
+        let start = self.out.len;
+        self.out.u32(kind)?;
+        for field in fields {
+            self.out.bytes(field)?;
+        }
+        let used = self.out.len - start;
+        self.out.bytes([0; COMMAND_LEN].get(used..)?)
+    }
+
+    fn allocate(&mut self, file: &[u8], align: u32, zone: u8) -> Option<()> {
+        let name = file_name(file)?;
+        self.command(ALLOCATE, &[&name, &align.to_le_bytes(), &[zone]])
+    }
+
+    /// Adds `source`'s address to the `size`-byte field at `offset` in `dest`.
+    fn pointer(&mut self, dest: &[u8], offset: usize, source: &[u8], size: u8) -> Option<()> {
+        let offset = u32::try_from(offset).ok()?;
+        self.command(
+            ADD_POINTER,
+            &[
+                &file_name(dest)?,
+                &file_name(source)?,
+                &offset.to_le_bytes(),
+                &[size],
+            ],
+        )
+    }
+
+    fn sum(&mut self, file: &[u8], offset: usize, start: usize, len: usize) -> Option<()> {
+        let [offset, start, len] = [offset, start, len].map(|value| u32::try_from(value).ok());
+        self.command(
+            ADD_CHECKSUM,
+            &[
+                &file_name(file)?,
+                &offset?.to_le_bytes(),
+                &start?.to_le_bytes(),
+                &len?.to_le_bytes(),
+            ],
+        )
+    }
+
+    /// The checksum of the finished table at `start` in the tables blob.
+    fn checksum(&mut self, tables: &[u8], start: usize) -> Option<()> {
+        let len = tables.get(start + 4..start + 8)?.try_into().ok()?;
+        let len = usize::try_from(u32::from_le_bytes(len)).ok()?;
+        self.sum(TABLES_FILE, start + 9, start, len)
+    }
+}
+
+fn file_name(file: &[u8]) -> Option<[u8; FILE_NAME]> {
+    let mut name = [0; FILE_NAME];
+    name.get_mut(..file.len())
+        .filter(|_| file.len() < FILE_NAME)?
+        .copy_from_slice(file);
+    Some(name)
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    type Blobs = [(u64, Vec<u8>); 2];
+
+    fn checksum(bytes: &[u8]) -> u8 {
+        0u8.wrapping_sub(bytes.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)))
+    }
+
+    fn read_u32(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+    }
+
+    /// Applies the loader commands as OVMF does, with each blob at a
+    /// distinct base address, and returns the patched blobs.
+    fn load(tables: &Tables) -> Blobs {
+        let mut blobs = [
+            (0xf_0000u64, tables.rsdp().to_vec()),
+            (0x7f00_0000u64, tables.tables().to_vec()),
+        ];
+        let index = |name: &[u8]| {
+            let end = name.iter().position(|b| *b == 0).unwrap();
+            match &name[..end] {
+                RSDP_FILE => 0,
+                TABLES_FILE => 1,
+                other => panic!("unknown blob {other:?}"),
+            }
+        };
+        let loader = tables.loader();
+        assert_eq!(loader.len() % COMMAND_LEN, 0);
+        let mut allocated = [false; 2];
+        for command in loader.as_chunks::<COMMAND_LEN>().0 {
+            match read_u32(command, 0) {
+                ALLOCATE => {
+                    let blob = index(&command[4..60]);
+                    let align = read_u32(command, 60);
+                    assert!(blobs[blob].0.is_multiple_of(u64::from(align)));
+                    allocated[blob] = true;
+                }
+                ADD_POINTER => {
+                    let (dest, source) = (index(&command[4..60]), index(&command[60..116]));
+                    assert!(allocated[dest] && allocated[source]);
+                    let offset = read_u32(command, 116) as usize;
+                    let size = usize::from(command[120]);
+                    let field = &mut blobs[dest].1[offset..offset + size];
+                    let mut value = [0; 8];
+                    value[..size].copy_from_slice(field);
+                    let patched = u64::from_le_bytes(value) + blobs[source].0;
+                    field.copy_from_slice(&patched.to_le_bytes()[..size]);
+                }
+                ADD_CHECKSUM => {
+                    let blob = index(&command[4..60]);
+                    let [offset, start, len] =
+                        [60, 64, 68].map(|at| read_u32(command, at) as usize);
+                    let bytes = &mut blobs[blob].1;
+                    // As OVMF does, the sum includes the current checksum byte.
+                    bytes[offset] = checksum(&bytes[start..start + len]);
+                }
+                other => panic!("unexpected loader command {other}"),
+            }
+        }
+        assert_eq!(allocated, [true; 2]);
+        blobs
+    }
+
+    fn table(blobs: &Blobs, address: u64, signature: &[u8; 4]) -> Vec<u8> {
+        let (base, bytes) = &blobs[1];
+        let start = usize::try_from(address - base).unwrap();
+        assert_eq!(&bytes[start..start + 4], signature);
+        let len = read_u32(bytes, start + 4) as usize;
+        let table = bytes[start..start + len].to_vec();
+        if signature != b"FACS" {
+            assert_eq!(checksum(&table), 0, "{signature:?} checksum");
+        }
+        table
+    }
+
+    fn linked(low_end: usize) -> (Blobs, Vec<u8>, Vec<u8>) {
+        let blobs = load(&Tables::new(low_end).unwrap());
+        let rsdt = table(&blobs, u64::from(read_u32(&blobs[0].1, 16)), b"RSDT");
+        let fadt = table(&blobs, u64::from(read_u32(&rsdt, HEADER_LEN)), b"FACP");
+        (blobs, rsdt, fadt)
+    }
+
+    #[test]
+    fn the_loader_links_rsdp_rsdt_fadt_facs_and_dsdt() {
+        let (blobs, rsdt, fadt) = linked(2048 << 20);
+        let rsdp = &blobs[0].1;
+        assert_eq!(&rsdp[..8], b"RSD PTR ");
+        assert_eq!(checksum(rsdp), 0);
+        assert_eq!(rsdp[15], 0);
+        assert_eq!(rsdt.len(), HEADER_LEN + 4);
+        assert_eq!(fadt.len(), FADT_LEN);
+        let facs = table(&blobs, u64::from(read_u32(&fadt, 36)), b"FACS");
+        assert_eq!(facs.len(), FACS_LEN);
+        assert_eq!((u64::from(read_u32(&fadt, 36)) - blobs[1].0) % 64, 0);
+        table(&blobs, u64::from(read_u32(&fadt, 40)), b"DSDT");
+        // SCI 9, PM1a event and control blocks, PM timer, register lengths.
+        assert_eq!(u16::from_le_bytes([fadt[46], fadt[47]]), 9);
+        assert_eq!(read_u32(&fadt, 48), 0);
+        assert_eq!(
+            [56, 64, 76].map(|at| read_u32(&fadt, at)),
+            [0xb000, 0xb004, 0xb008]
+        );
+        assert_eq!(fadt[88..92], [4, 2, 0, 4]);
+        assert_eq!(u16::from_le_bytes([fadt[109], fadt[110]]), 3);
+        assert_eq!(read_u32(&fadt, 112), 0x35);
+        assert!(fadt[116..].iter().all(|byte| *byte == 0));
+    }
+
+    /// Decodes a PkgLength, returning the package's total length and the
+    /// encoding's own size.
+    fn pkg_length(bytes: &[u8]) -> (usize, usize) {
+        let extra = usize::from(bytes[0] >> 6);
+        if extra == 0 {
+            return (usize::from(bytes[0] & 0x3f), 1);
+        }
+        let mut total = usize::from(bytes[0] & 0xf);
+        for index in 0..extra {
+            total |= usize::from(bytes[1 + index]) << (4 + 8 * index);
+        }
+        (total, 1 + extra)
+    }
+
+    #[test]
+    fn package_lengths_use_the_shortest_encoding_at_each_boundary() {
+        for body in [0, 0x3e, 0x3f, 0xffd, 0xffe, 0x1000] {
+            let mut storage = vec![0; body + 8];
+            let mut out = Out::new(&mut storage);
+            let at = out.open().unwrap();
+            for _ in 0..body {
+                out.u8(0xaa).unwrap();
+            }
+            out.close(at).unwrap();
+            let (total, size) = pkg_length(&storage[at..]);
+            let expected = match body {
+                0..=0x3e => 1,
+                0x3f..=0xffd => 2,
+                _ => 3,
+            };
+            assert_eq!((total, size), (body + expected, expected), "{body}");
+            assert!(storage[size..size + body].iter().all(|b| *b == 0xaa));
+        }
+        let mut small = [0u8; 4];
+        let mut out = Out::new(&mut small);
+        let at = out.open().unwrap();
+        out.bytes(&[1; 3]).unwrap();
+        assert_eq!(out.u8(1), None);
+        out.close(at).unwrap();
+        assert_eq!(small, [4, 1, 1, 1]);
+        let mut full = [0u8; 0x41];
+        let mut out = Out::new(&mut full);
+        let at = out.open().unwrap();
+        out.bytes(&[1; 0x40]).unwrap();
+        assert_eq!(out.close(at), None);
+    }
+
+    fn integer(bytes: &[u8]) -> (u32, usize) {
+        match bytes[0] {
+            0x00 => (0, 1),
+            0x01 => (1, 1),
+            0x0a => (u32::from(bytes[1]), 2),
+            0x0b => (u32::from(u16::from_le_bytes([bytes[1], bytes[2]])), 3),
+            0x0c => (read_u32(bytes, 1), 5),
+            other => panic!("not an integer: {other:#x}"),
+        }
+    }
+
+    fn descriptors(data: &[u8]) -> Vec<Vec<u8>> {
+        let mut descriptors = Vec::new();
+        let mut cursor = 0;
+        while data[cursor] != 0x79 {
+            let tag = data[cursor];
+            let len = if tag & 0x80 != 0 {
+                3 + usize::from(u16::from_le_bytes([data[cursor + 1], data[cursor + 2]]))
+            } else {
+                1 + usize::from(tag & 7)
+            };
+            descriptors.push(data[cursor..cursor + len].to_vec());
+            cursor += len;
+        }
+        assert_eq!(cursor + 2, data.len());
+        descriptors
+    }
+
+    fn routes(body: &[u8], at: usize, end: usize) {
+        let mut cursor = at;
+        assert_eq!(body[cursor], 128);
+        cursor += 1;
+        let mut count = 0u32;
+        while cursor < end {
+            assert_eq!(body[cursor], 0x12);
+            let (len, size) = pkg_length(&body[cursor + 1..]);
+            let mut field = cursor + 1 + size;
+            assert_eq!(body[field], 4);
+            field += 1;
+            let mut values = [0; 4];
+            for value in &mut values {
+                let (decoded, size) = integer(&body[field..]);
+                *value = decoded;
+                field += size;
+            }
+            assert_eq!(field, cursor + 1 + len);
+            assert_eq!(values, [(count / 4) << 16 | 0xffff, count % 4, 0, 11]);
+            count += 1;
+            cursor = field;
+        }
+        assert_eq!((count, cursor), (128, end));
+    }
+
+    #[test]
+    fn the_dsdt_describes_one_pci_root_with_its_windows_and_routes() {
+        let (blobs, _, fadt) = linked(256 << 20);
+        let dsdt = table(&blobs, u64::from(read_u32(&fadt, 40)), b"DSDT");
+        // Name (\_S5, Package () { 0, 0, 0, 0 })
+        let (soft_off, aml) = dsdt[HEADER_LEN..].split_at(13);
+        assert_eq!(soft_off, b"\x08\\_S5_\x12\x06\x04\x00\x00\x00\x00");
+        assert_eq!(aml[0], 0x10);
+        let (scope, size) = pkg_length(&aml[1..]);
+        assert_eq!(1 + scope, aml.len());
+        let body = &aml[1 + size..];
+        assert_eq!(&body[..5], b"\\_SB_");
+        assert_eq!(body[5..7], [0x5b, 0x82]);
+        let (device, size) = pkg_length(&body[7..]);
+        assert_eq!(7 + device, body.len());
+        let mut at = 7 + size;
+        assert_eq!(&body[at..at + 4], b"PCI0");
+        at += 4;
+        let mut names = Vec::new();
+        while at < body.len() {
+            assert_eq!(body[at], 0x08);
+            let name: [u8; 4] = body[at + 1..at + 5].try_into().unwrap();
+            names.push(name);
+            at += 5;
+            match &name {
+                b"_HID" | b"_ADR" | b"_UID" => {
+                    let (value, size) = integer(&body[at..]);
+                    let expected = if &name == b"_HID" { 0x030a_d041 } else { 0 };
+                    assert_eq!(value, expected);
+                    at += size;
+                }
+                b"_CRS" => {
+                    assert_eq!(body[at], 0x11);
+                    let (len, size) = pkg_length(&body[at + 1..]);
+                    let (buffer, int) = integer(&body[at + 1 + size..]);
+                    let data = &body[at + 1 + size + int..at + 1 + len];
+                    assert_eq!(data.len(), buffer as usize);
+                    let found = descriptors(data);
+                    let tags: Vec<_> = found.iter().map(|d| d[0]).collect();
+                    assert_eq!(tags, [0x88, 0x47, 0x88, 0x88, 0x87, 0x87]);
+                    let [min, max, span] = [10, 14, 22].map(|at| read_u32(&found[5], at));
+                    assert_eq!((min, max, span), (256 << 20, WINDOW_END, max - min + 1));
+                    assert_eq!(found[0][3], 2);
+                    assert_eq!(u16::from_le_bytes([found[0][10], found[0][11]]), 0xff);
+                    at += 1 + len;
+                }
+                b"_PRT" => {
+                    assert_eq!(body[at], 0x12);
+                    let (len, size) = pkg_length(&body[at + 1..]);
+                    routes(body, at + 1 + size, at + 1 + len);
+                    at += 1 + len;
+                }
+                other => panic!("unexpected name {other:?}"),
+            }
+        }
+        assert_eq!(names, [*b"_HID", *b"_ADR", *b"_UID", *b"_CRS", *b"_PRT"]);
+    }
+
+    #[test]
+    fn the_memory_window_starts_at_the_end_of_low_ram() {
+        assert!(Tables::new(0xfec0_0000).is_none());
+        assert!(Tables::new(usize::MAX).is_none());
+        for low_end in [256 << 20, 2048 << 20, 3 << 30] {
+            assert!(Tables::new(low_end).is_some());
+        }
+    }
+}

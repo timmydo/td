@@ -3,7 +3,8 @@ use crate::{block::Block, invalid, network};
 use std::{fs::File, io, os::unix::fs::FileExt, path::Path};
 pub(super) const QUEUE: u16 = 128;
 const BAR_SIZE: u16 = 64;
-const IRQ: u8 = 11;
+/// Every PCI INTx pin shares this line; the ACPI routing table names it.
+pub(super) const IRQ: u8 = 11;
 pub(super) enum Medium {
     Disk(Block),
     InstallSource(Block),

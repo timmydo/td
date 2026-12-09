@@ -285,7 +285,7 @@ impl Controller {
         store(&mut cfg, 8, &0x0c03_3000u32.to_le_bytes())?;
         store(&mut cfg, 0x10, &self.bar.to_le_bytes())?;
         store(&mut cfg, 0x2c, &0x1100_1af4u32.to_le_bytes())?;
-        store(&mut cfg, 0x3c, &[11, 1])?;
+        store(&mut cfg, 0x3c, &[crate::virtio::IRQ, 1])?;
         // USB 3.0 serial bus release number and the default frame length.
         store(&mut cfg, 0x60, &[0x30, 0x20])?;
         if let Some(slice) = cfg.get(offset..).and_then(|b| b.get(..data.len())) {

@@ -2,6 +2,7 @@
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 compile_error!("td-vmm requires x86-64 Linux");
 
+mod acpi;
 mod ahci;
 mod block;
 mod boot;
