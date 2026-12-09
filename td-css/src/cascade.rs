@@ -703,6 +703,11 @@ impl StyleSet {
             if let Specified::Tracks(list) = specified {
                 work.stats.grid_items = work.stats.grid_items.saturating_add(list.items().len());
             }
+            // So does a background image reading its element, a unit a
+            // component it reads again.
+            if let Specified::Images(written) = specified {
+                work.stats.grid_items = work.stats.grid_items.saturating_add(written.weight());
+            }
             let mut value = values::compute_value(
                 *property,
                 specified,

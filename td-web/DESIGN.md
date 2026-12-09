@@ -2997,7 +2997,8 @@ order, then every glyph.
    its background colour over its border box,
    then each border side as a fill of its width, every style but `none`
    and `hidden` drawn solid; one with rounded corners as below,
-   "Rounded corners". On a page with floats, inline-blocks or
+   "Rounded corners"; then its gradients (below, "Gradients"). On a
+   page with floats, inline-blocks or
    flex or grid containers, boxes are ordered by how many floats,
    inline-blocks and flex and grid items (`StyledDocument::is_float`,
    `is_inline_block`, and a box whose nearest ancestor with geometry
@@ -3171,6 +3172,61 @@ soft shadows do, it covers that neighbour's edge with the shaded
 ground rather than shading the neighbour. An inset shadow is not
 drawn.
 
+**Gradients.** A box's `background-image` gradients (td-css's linear
+and radial, repeating or not) are painted after its background colour
+and border, within its padding edge, rounded with it by the pixel
+centres within it (`paint/gradient.rs`): the background positioning
+area, so a border's area shows the border over the colour. A layer's
+stops are placed along its line, or a radial gradient's ray, as CSS
+Images 4's colour stop fixup places them (the ends at 0% and 100%
+where unwritten, a stop or a hint no further back than any before it,
+those unwritten spread evenly), its percentages and lengths against
+the line's length (Images 3 §3.1.1, `to` a corner at right angles to
+the other diagonal) or the ray's horizontal radius, each CSS px the
+frame's scale of device pixels, as are a radial gradient's centre and
+size. Its colours are
+interpolated premultiplied, a hint bending the way between its stops
+(Images 4's interpolation hints), and a repeating one's stops repeated
+along the line; one whose stops repeat within two device pixels, or
+over no length, is its mean colour, as a pixel would average it. At
+each point the layers are laid one over another, the last listed
+lowest, and the one colour composed through the box's ground and
+opacity groups, over its background colour at that colour's alpha. The
+colours between two stops are stepped in levels of at most 2 in any
+channel, at most 128 a segment, and a run of pixels within a level of
+every layer is one fill, its ends where each layer's `t` crosses its
+level's (solved along the row, a radial one's either side of its
+centre, its segment found by halves of the stops): gradients down the
+box are a band a level, across it a band of its rows past the corners.
+At an angle, or radial, rows between the corners are taken up to 16
+at a time, as many as hold a box's fills near 4,096, so a hard stop
+at an angle steps that many rows; the corners' rows are taken one at
+a time, as the edge moves each. The rows are made in steps, each
+corner row one, and each step may make its share of the fills the box
+has left, and at least one: a run past its share is made as wide as
+holds it, the colour at its middle, however its levels bunch. A box's
+gradients so make at most 16,384 fills where they take no more steps
+than that, which a step a row at most keeps on any pane shorter than
+16,384 rows. Each step and each run is charged its work ("Paint
+work"), and only the rows within the clip and the damage are visited;
+a gradient whose area misses them, or a list of no gradient, is not
+made at all. The layers' stops are held on the window thread's stack
+while a box is painted, about 62 KiB for its sixteen layers of 64
+stops at most, and one layer's at a time for its ground.
+
+A box's gradients lay their colour at its middle on its ground, over
+its background colour at that colour's alpha, so its text is blended
+over that, as over a background colour; the middle is found on the
+device pixels paint rounds the box to, and making the gradients for
+the ground costs what making them to paint does, once while the box's
+ground is held for the boxes within it. The root's or the body's give
+the canvas that colour, past the box's own gradient, over its
+background colour or `PAPER`, charged as a ground is. An inline box's
+`background-image` is not painted, nor an image by URL, and
+`background-size`, `-position` and `-repeat` are not read: a gradient
+fills its padding box once. td-css drops a conic gradient, so a
+fallback colour before it holds.
+
 Every draw is clipped to the pane
 and the damage; a box whose `overflow` is `hidden` or `clip` clips its
 descendants to its padding box, and `auto` and `scroll` draw as
@@ -3245,15 +3301,28 @@ a list a unit an entry.
   each a span and four erf, 16 a hard shadow's sampled rows.
   Making a box's shadows costs 3 a shadow that shows, though none of
   its rows meets the clip.
+- A box's gradients cost a unit a layer and a stop to make, whether
+  to paint or for a ground or the canvas; each step of rows 2, its
+  span across; and each run a unit a layer, two a radial one's
+  square roots, twice where a run is made wide.
+- A step of a ground's walk costs a unit, and making its gradients'
+  colour what making them does. A ground's and the canvas's
+  gradients are the one cost charged as it is made rather than
+  before: a walk is cut after the value that passes the bound, so it
+  passes by at most one box's gradients, and the canvas's are made
+  once a paint.
 
-A shape that draws nothing, a transparent shadow among them, is
-skipped before any of it. The work bound so holds decoration to about
-20 ms of arithmetic, besides the fills it draws, which `MAX_PAINT`
-and the pixel bound hold. Laid on one another at 1920x1200, 360 boxes
-100,000 px tall, rounded to pills, a border and a background each,
-are cut at the bound in 27 ms, and 360 rounded 1 px by half their
-height, each casting 32 shadows of a 100 px blur, in 11 ms: within
-the worst paint below.
+A shape that draws nothing, a transparent shadow or a gradient out of
+sight among them, is skipped before any of it. The work bound so
+holds decoration to about 20 ms of arithmetic, besides the fills it
+draws, which `MAX_PAINT` and the pixel bound hold. Laid on one another
+at 1920x1200, 360 boxes 100,000 px tall, rounded to pills, a border
+and a background each, are cut at the bound in 27 ms; 360 rounded 1 px
+by half their height, each casting 32 shadows of a 100 px blur, in 11
+ms; 60 pills of sixteen repeating radial gradients in 18 ms; and 60
+pills of two gradients of 64 stops bunched within 1.5% of their line,
+whose runs widen to 16,384 fills a box, in 47 ms, most of it the
+fills: within the worst paint below.
 
 Eight panes is room for what a page shows: a pane of text charges
 about two (ems overlap at their advances), the canvas and each nested
@@ -3731,8 +3800,9 @@ td-layout's automatic one (increment 6); of generated content
 hidden rather than showing inline); and a pseudo-element's inline
 margins, borders and padding, as any inline box's; presentational
 attributes; web fonts
-(`@font-face` is skipped); background images and
-transforms (td-css computes neither); SVG and MathML,
+(`@font-face` is skipped); background images by URL,
+which paint nothing, and transforms, which td-css does not compute;
+SVG and MathML,
 outside td-dom's projection; frames, `object`, `embed`, `video` and
 `audio`; and `:visited`, which td-css never matches.
 

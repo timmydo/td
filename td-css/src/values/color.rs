@@ -397,10 +397,18 @@ fn hsl_to_rgb(hue: f64, saturation: f64, lightness: f64) -> [f64; 3] {
     [f(0.0), f(8.0), f(4.0)]
 }
 
-/// The image functions a background layer steps over, fetching nothing.
-/// Gradients and image-set() are unsupported, so invalid: a page's earlier
-/// fallback colour then survives the cascade.
-const IMAGE_FUNCTIONS: &[&str] = &["url", "src"];
+/// The image functions a background layer takes: a URL, fetching
+/// nothing, and the gradients `image` computes. Conic gradients,
+/// image-set() and the rest stay invalid, so a page's earlier fallback
+/// colour survives the cascade where td-page would paint none of them.
+const IMAGE_FUNCTIONS: &[&str] = &[
+    "url",
+    "src",
+    "linear-gradient",
+    "repeating-linear-gradient",
+    "radial-gradient",
+    "repeating-radial-gradient",
+];
 /// CSS Values 4 §6 and CSS Containment 3's container length units,
 /// accepted in skipped position/size slots.
 const LENGTH_UNITS: &[&str] = &[
@@ -502,15 +510,19 @@ fn position(places: &[Place]) -> bool {
     }
 }
 
+/// A background layer's colour and image component.
+type LayerParts<'a> = (Option<Specified>, Option<&'a Component>);
+
 /// One layer of CSS Backgrounds 3 §2.10 `background`. The outer None is
-/// an invalid layer; the inner value is its colour, which only the final
-/// layer may carry.
-fn layer(values: &[Component], last: bool) -> Result<Option<Option<Specified>>, Error> {
+/// an invalid layer; the inner values are its colour, which only the
+/// final layer may carry, and its image, if any.
+fn layer(values: &[Component], last: bool) -> Result<Option<LayerParts<'_>>, Error> {
     let mut items = values.iter().filter(|v| !v.whitespace()).peekable();
     let (mut image_seen, mut position_seen, mut repeat_seen, mut attachment_seen) =
         (false, false, false, false);
     let mut boxes = 0;
     let mut color = None;
+    let mut picture = None;
     let mut empty = true;
     while let Some(value) = items.next() {
         empty = false;
@@ -555,7 +567,10 @@ fn layer(values: &[Component], last: bool) -> Result<Option<Option<Specified>>, 
                 }
                 continue;
             }
-            None if image(value) => &mut image_seen,
+            None if image(value) => {
+                picture = Some(value);
+                &mut image_seen
+            }
             None => {
                 if let Some(first) = place(value) {
                     let mut places = [first; 4];
@@ -597,7 +612,7 @@ fn layer(values: &[Component], last: bool) -> Result<Option<Option<Specified>>, 
             return Ok(None);
         }
     }
-    Ok((!empty).then_some(color))
+    Ok((!empty).then_some((color, picture)))
 }
 
 /// CSS Backgrounds 3 §2.9 <bg-size> after a position's slash.
@@ -626,19 +641,34 @@ fn size<'a>(items: &mut core::iter::Peekable<impl Iterator<Item = &'a Component>
     true
 }
 
-/// The `background` shorthand's background-color: the final layer's
-/// colour, else initial. None is an invalid declaration.
-pub(super) fn background(values: &[Component]) -> Result<Option<Specified>, Error> {
+/// The `background` shorthand's background-color, the final layer's
+/// colour else initial, and its background-image, each layer's image in
+/// order, `none` where none has one. None is an invalid declaration, as
+/// is one of more than `MAX_LAYERS` layers.
+pub(super) fn background(
+    values: &[Component],
+    memory: &td_alloc::Budget,
+) -> Result<Option<(Specified, Specified)>, Error> {
+    let mut images: [Option<&Component>; super::MAX_LAYERS] = [None; super::MAX_LAYERS];
+    let mut count = 0usize;
     let mut layers = values.split(|v| v.delim(',')).peekable();
     let mut color = None;
     while let Some(values) = layers.next() {
         let last = layers.peek().is_none();
-        let Some(found) = layer(values, last)? else {
+        let Some((found, image)) = layer(values, last)? else {
             return Ok(None);
         };
         color = found;
+        let Some(slot) = images.get_mut(count) else {
+            return Ok(None);
+        };
+        *slot = image;
+        count += 1;
     }
-    Ok(Some(color.unwrap_or(Specified::Initial)))
+    let Some(images) = super::image::specified(images.get(..count).unwrap_or(&[]), memory)? else {
+        return Ok(None);
+    };
+    Ok(Some((color.unwrap_or(Specified::Initial), images)))
 }
 
 #[cfg(test)]
@@ -1179,13 +1209,13 @@ mod tests {
             "abs(1px) red",
             "env(safe-area-inset-top) red",
             "0 0 / attr(x) red",
-            // Gradients and image-set() are unsupported.
-            "linear-gradient(red, blue)",
-            "linear-gradient(red, blue) red",
-            "url(x), linear-gradient(red, blue) red",
-            "radial-gradient(red, blue) red",
+            // Gradients td-page does not paint, invalid gradients and
+            // image-set() are invalid.
+            "linear-gradient(red) red",
+            "linear-gradient(red, 10%, 20%, blue) red",
+            "radial-gradient(circle 10%, red, blue) red",
+            "linear-gradient(red, blue) red, url(x)",
             "conic-gradient(garbage) red",
-            "repeating-linear-gradient(red, blue 10%) red",
             "-webkit-linear-gradient(top, red, blue) red",
             "-webkit-gradient(linear, left top, left bottom, from(red), to(blue)) red",
             "image-set(url(x) 1x) red",
@@ -1238,11 +1268,23 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_gradient_keeps_the_author_fallback_colour() {
-        // The usual fallback pattern: a gradient td-css cannot paint is an
-        // invalid declaration, so the colour before it survives.
-        let fallback = style(
+    fn a_gradient_replaces_the_fallback_and_an_unsupported_one_keeps_it() {
+        // The usual fallback pattern: a gradient td-page paints replaces
+        // the colour before it, the shorthand resetting the colour to
+        // transparent; one it does not paint is an invalid declaration, so
+        // the colour before it survives.
+        let gradient = style(
             "p{background:#1e5799;background:linear-gradient(to bottom,#1e5799 0%,#7db9e8 100%)}",
+            "",
+            None,
+        );
+        assert_eq!(get(&gradient, Property::BackgroundColor), rgba(0, 0, 0, 0));
+        assert!(matches!(
+            gradient.get(Property::BackgroundImage),
+            Some(ComputedValue::Images(_))
+        ));
+        let fallback = style(
+            "p{background:#1e5799;background:-webkit-linear-gradient(top,#1e5799 0%,#7db9e8 100%)}",
             "",
             None,
         );
@@ -1250,8 +1292,15 @@ mod tests {
             get(&fallback, Property::BackgroundColor),
             rgba(0x1e, 0x57, 0x99, 255)
         );
-        // Unsupported even in the same declaration as its colour.
-        assert_eq!(background("linear-gradient(red, blue) #fff"), KEPT);
+        assert_eq!(
+            fallback.get(Property::BackgroundImage),
+            Some(&ComputedValue::Keyword("none"))
+        );
+        // With its colour in the same declaration, both.
+        assert_eq!(
+            background("linear-gradient(red, blue) #fff"),
+            rgba(255, 255, 255, 255)
+        );
         let url = style(
             "p{background:#333 url(hero.jpg) center/cover no-repeat}",
             "",
@@ -1293,7 +1342,12 @@ mod tests {
             ("(color: hwb(0 0% 0%))", false),
             ("(background: url(x) 1vw 2cqi / clamp(1px, 2px, 3px))", true),
             ("(background: conic-gradient(garbage))", false),
-            ("(background: linear-gradient(red, blue))", false),
+            ("(background: linear-gradient(red, blue))", true),
+            (
+                "(background-image: radial-gradient(circle at top, red, blue))",
+                true,
+            ),
+            ("(background-image: conic-gradient(red, blue))", false),
             ("(background: image-set(url(x) 1x))", false),
         ] {
             assert_eq!(supports_matches(query).unwrap(), want, "{query}");
@@ -1332,13 +1386,16 @@ mod tests {
         let rgb_nest = format!("{}1{}", "rgb(".repeat(20), ")".repeat(20));
         assert_eq!(color(&rgb_nest), KEPT);
         // Huge argument lists are invalid, inspected only up to their eighth
-        // component; huge layer lists are linear and need no storage.
+        // component.
         let arguments = format!("rgb({}1)", "1,".repeat(40_000));
         assert_eq!(color(&arguments), KEPT);
         let calcs = format!("rgb({}calc(1))", "calc(1) ".repeat(20_000));
         assert_eq!(color(&calcs), KEPT);
+        // Layers past MAX_LAYERS are invalid, read no further.
         let layers = format!("{}red", "url(x),".repeat(20_000));
-        assert_eq!(background(&layers), rgba(255, 0, 0, 255));
+        assert_eq!(background(&layers), KEPT);
+        let most = format!("{}red", "url(x),".repeat(crate::values::MAX_LAYERS - 1));
+        assert_eq!(background(&most), rgba(255, 0, 0, 255));
         let misplaced = format!("{}red,url(x)", "url(x),".repeat(20_000));
         assert_eq!(background(&misplaced), KEPT);
         // Skipped math functions are stepped over whole, without the

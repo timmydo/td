@@ -27,6 +27,7 @@ use td_ui::raster::{
 };
 use td_ui::theme::KEYS;
 
+mod gradient;
 mod rounded;
 mod shadow;
 
@@ -241,6 +242,8 @@ struct Painter<'s, 'k> {
     sink: &'s mut dyn FnMut(Draw),
     damage: Rect,
     scale: Scale,
+    /// Device pixels a CSS px spans.
+    zoom: f64,
     /// Fills, glyphs and visits taken, against `MAX_PAINT`.
     taken: usize,
     /// Glyphs drawn unordered, against `MAX_UNORDERED`.
@@ -278,6 +281,7 @@ impl<'s, 'k> Painter<'s, 'k> {
             sink,
             damage,
             scale: frame.surface_scale(),
+            zoom: frame.scale.max(1) as f64,
             taken: 0,
             unordered: 0,
             worked: 0,
@@ -548,6 +552,7 @@ fn rgb(c: td_css::values::Color) -> u32 {
 }
 
 /// `c` over `ground`, by its alpha; none for a transparent colour.
+#[cfg(test)]
 fn blend(c: td_css::values::Color, ground: u32) -> Option<u32> {
     match c.alpha {
         0 => None,
@@ -712,13 +717,14 @@ impl<V: Copy> Chain<V> {
     }
     /// The value at `key`: `over(key, under)`, `under` its parent's (`up`
     /// names it) and `root` above the root. Each key stepped through to
-    /// one held is charged to `p`'s work; none once that cuts the paint.
+    /// one held is charged to `p`'s work, and each value made what
+    /// `over` says it cost; none once that cuts the paint.
     fn value(
         &mut self,
         p: &mut Painter,
         key: u64,
         up: impl Fn(u64) -> Option<u64>,
-        over: impl Fn(u64, V) -> V,
+        over: impl Fn(u64, V) -> (V, usize),
         root: V,
     ) -> Option<V> {
         let mut walked = 0usize;
@@ -758,10 +764,14 @@ impl<V: Copy> Chain<V> {
             }
         };
         for &here in self.path.get(..walked).unwrap_or(&[]).iter().rev() {
-            value = over(here, value);
+            let (made, cost) = over(here, value);
+            value = made;
             if let Some(slot) = self.held.get_mut(self.len) {
                 *slot = (here, value);
                 self.len += 1;
+            }
+            if cost > 0 && !p.work(cost) {
+                return None;
             }
         }
         Some(value)
@@ -793,18 +803,67 @@ fn opacity_at(laid: &Laid, at: u32) -> u8 {
 }
 
 /// A geometry's ground for what lies in it: `under`, its parent's,
-/// within its opacity, on its background if that is opaque.
-fn within(laid: &Laid, at: u32, under: Ground) -> Ground {
+/// within its opacity, on its background if that is opaque, and on its
+/// gradients' colour at its middle, laid over its background at any
+/// alpha as they are painted on it; and the work its gradients cost.
+fn within(laid: &Laid, at: u32, under: Ground, zoom: f64) -> (Ground, usize) {
     let ground = under.enter(opacity_at(laid, at));
-    match laid
-        .geometry(at)
-        .and_then(|g| laid.styled().style(g.style))
-        .and_then(|s| colour_of(s, Property::BackgroundColor))
-        .filter(|c| c.alpha == 255)
-    {
-        Some(c) => ground.on(rgb(c)),
+    let Some(g) = laid.geometry(at) else {
+        return (ground, 0);
+    };
+    let Some(style) = laid.styled().style(g.style) else {
+        return (ground, 0);
+    };
+    let Some((middle, cost)) = gradient_middle(style, g, zoom) else {
+        let ground = match colour_of(style, Property::BackgroundColor).filter(|c| c.alpha == 255) {
+            Some(c) => ground.on(rgb(c)),
+            None => ground,
+        };
+        return (ground, 0);
+    };
+    let ground = beneath_images(style, ground);
+    match middle {
+        Some([r, gr, b, a]) => (ground.lay([r, gr, b], a / 255.0), cost),
+        None => (ground, cost),
+    }
+}
+
+/// `ground` with a box's background colour laid on it at its alpha: what
+/// its background images are painted on.
+fn beneath_images(style: &ComputedStyle, ground: Ground) -> Ground {
+    match colour_of(style, Property::BackgroundColor).filter(|c| c.alpha > 0) {
+        Some(c) => {
+            let a = f64::from(c.alpha) / 255.0;
+            ground.lay(channels(rgb(c)).map(|v| v * a), a)
+        }
         None => ground,
     }
+}
+
+/// The colour a box's gradients lay at the middle of its padding box,
+/// premultiplied, at `zoom` device pixels a CSS px, and the work it
+/// cost; none without background images.
+fn gradient_middle(
+    style: &ComputedStyle,
+    g: &BoxGeometry,
+    zoom: f64,
+) -> Option<(Option<[f64; 4]>, usize)> {
+    let Some(ComputedValue::Images(images)) = style.get(Property::BackgroundImage) else {
+        return None;
+    };
+    let (b, w) = (g.border, g.border_widths);
+    let edges = [
+        b.x + w.left,
+        b.y + w.top,
+        b.x + b.width - w.right,
+        b.y + b.height - w.bottom,
+    ]
+    // Rounded to device pixels as paint rounds them.
+    .map(|e| (e * zoom).round());
+    Some((
+        gradient::middle(images, edges, zoom),
+        gradient::cost(images),
+    ))
 }
 
 /// What a geometry's content lies on: the nearest ancestor's, itself
@@ -820,6 +879,7 @@ fn ground_of(
     let Some(at) = at else {
         return Some(Ground::of(canvas));
     };
+    let zoom = p.zoom;
     grounds.value(
         p,
         geometry_key(laid, at),
@@ -827,15 +887,15 @@ fn ground_of(
             laid.parent(geometry_of_key(key))
                 .map(|up| geometry_key(laid, up))
         },
-        |key, under| within(laid, geometry_of_key(key), under),
+        |key, under| within(laid, geometry_of_key(key), under, zoom),
         Ground::of(canvas),
     )
 }
 
 /// The canvas (CSS 2.2 §14.2): the root element's background, else the
 /// HTML body element's (the root's first `body` or `frameset` child),
-/// else `PAPER`.
-fn canvas(laid: &Laid) -> u32 {
+/// else `PAPER`; and the work its gradients cost.
+fn canvas(laid: &Laid, zoom: f64) -> (u32, usize) {
     let document = laid.tree().document();
     let html = |id: NodeId, names: &[&str]| {
         document
@@ -853,19 +913,28 @@ fn canvas(laid: &Laid) -> u32 {
             .map(|(id, _)| id)
             .find(|&id| html(id, &["body", "frameset"]))
     });
+    let mut cost = 0usize;
     for node in [root, body].into_iter().flatten() {
-        let style = laid
-            .geometry_of(node)
-            .and_then(|at| laid.geometry(at))
-            .and_then(|g| laid.styled().style(g.style));
-        if let Some(c) = style
-            .and_then(|s| colour_of(s, Property::BackgroundColor))
-            .and_then(|c| blend(c, PAPER))
-        {
-            return c;
+        let Some(g) = laid.geometry_of(node).and_then(|at| laid.geometry(at)) else {
+            continue;
+        };
+        let Some(style) = laid.styled().style(g.style) else {
+            continue;
+        };
+        let colour = colour_of(style, Property::BackgroundColor).filter(|c| c.alpha > 0);
+        // A gradient there gives the canvas its colour at its middle.
+        let (middle, made) = gradient_middle(style, g, zoom).unwrap_or((None, 0));
+        cost += made;
+        if colour.is_none() && middle.is_none() {
+            continue;
         }
+        let mut ground = beneath_images(style, Ground::of(PAPER));
+        if let Some([r, gr, b, a]) = middle {
+            ground = ground.lay([r, gr, b], a / 255.0);
+        }
+        return (ground.screen(), cost);
     }
-    PAPER
+    (PAPER, cost)
 }
 
 const SIDES: &[(Property, Property)] = &[
@@ -903,6 +972,59 @@ fn radii_of(
         }
     }
     round.then_some(radii)
+}
+
+/// A box's gradient layers within its padding edge, rounded with it, over
+/// its background colour on the ground outside it.
+#[allow(clippy::too_many_arguments)]
+fn paint_images(
+    p: &mut Painter,
+    grounds: &mut Chain<Ground>,
+    laid: &Laid,
+    frame: &Frame,
+    at: u32,
+    g: &BoxGeometry,
+    style: &ComputedStyle,
+    images: &td_css::values::Images,
+    canvas: u32,
+    clip: Rect,
+) {
+    let (b, w) = (g.border, g.border_widths);
+    let Some(rect) = frame.rect(b.x, b.y, b.width, b.height) else {
+        return;
+    };
+    let Some(under) = ground_of(p, grounds, laid, laid.parent(at), canvas) else {
+        return;
+    };
+    let ground = beneath_images(style, under.enter(opacity_at(laid, at)));
+    let outer = [
+        rect.x as f64,
+        rect.y as f64,
+        rect.x.saturating_add(i64::from(rect.width)) as f64,
+        rect.y.saturating_add(i64::from(rect.height)) as f64,
+    ];
+    let edges = [
+        frame.x(b.x + w.left) as f64,
+        frame.y(b.y + w.top) as f64,
+        frame.x(b.x + b.width - w.right) as f64,
+        frame.y(b.y + b.height - w.bottom) as f64,
+    ];
+    let [ol, ot, or, ob] = outer;
+    let [il, it, ir, ib] = edges;
+    let radii = radii_of(style, frame, b.width, b.height)
+        .map(|radii| {
+            rounded::inside(
+                rounded::fitted(radii, or - ol, ob - ot),
+                [il - ol, it - ot, or - ir, ob - ib],
+            )
+        })
+        .unwrap_or([(0.0, 0.0); 4]);
+    let area = gradient::Area {
+        edges,
+        radii,
+        scale: frame.scale.max(1) as f64,
+    };
+    gradient::paint(p, images, &area, ground, clip);
 }
 
 /// A box's outer shadows, beneath its background, cast by its border
@@ -1166,6 +1288,10 @@ fn paint_box(
             }
         }
     }
+    // Its gradients over its background colour, within its padding edge.
+    if let Some(ComputedValue::Images(images)) = style.get(Property::BackgroundImage) {
+        paint_images(p, grounds, laid, frame, at, g, style, images, canvas, clip);
+    }
     // A focused `button` element is framed as a focused control is, over
     // its own border box, not a pseudo-element's in it: the selection's
     // colour, two CSS px thick.
@@ -1282,30 +1408,31 @@ fn inline_tint(
     };
     // Box indexes follow tree order, a parent's below its children's.
     let node = |key: u64| usize::try_from(key).ok().and_then(|at| styled.node_of(at));
+    let over = |key: u64, under: Tint| {
+        let Some(b) = node(key).filter(|b| b.kind == td_layout::BoxKind::Inline) else {
+            return Tint::CLEAR;
+        };
+        let style = styled.style(b.style);
+        let under = match style.filter(|_| styled.translucent) {
+            Some(s) => Tint {
+                opacity: times(under.opacity, crate::page::opacity(s)),
+                ..under
+            },
+            None => under,
+        };
+        match style.and_then(|s| colour_of(s, Property::BackgroundColor)) {
+            Some(c) => under.with(td_css::values::Color {
+                alpha: times(c.alpha, under.opacity),
+                ..c
+            }),
+            None => under,
+        }
+    };
     tints.value(
         p,
         parent.index() as u64,
         |key| node(key)?.parent.map(|up| up.index() as u64),
-        |key, under| {
-            let Some(b) = node(key).filter(|b| b.kind == td_layout::BoxKind::Inline) else {
-                return Tint::CLEAR;
-            };
-            let style = styled.style(b.style);
-            let under = match style.filter(|_| styled.translucent) {
-                Some(s) => Tint {
-                    opacity: times(under.opacity, crate::page::opacity(s)),
-                    ..under
-                },
-                None => under,
-            };
-            match style.and_then(|s| colour_of(s, Property::BackgroundColor)) {
-                Some(c) => under.with(td_css::values::Color {
-                    alpha: times(c.alpha, under.opacity),
-                    ..c
-                }),
-                None => under,
-            }
-        },
+        |key, under| (over(key, under), 0),
         Tint::CLEAR,
     )
 }
@@ -2305,7 +2432,9 @@ pub fn paint(
         styled.coloured,
         scratch.glyphs.as_mut(),
     );
-    let canvas = canvas(laid);
+    let (canvas, made) = canvas(laid, frame.scale.max(1) as f64);
+    // Making the canvas's gradients costs their stops.
+    p.work(made);
     let mut grounds = Chain::new(Ground::of(canvas));
     let mut tints = Chain::new(Tint::CLEAR);
     let shown_canvas = p.colour(canvas);
@@ -4635,7 +4764,7 @@ mod tests {
             }
         }
         let laid = laid(&page);
-        let canvas = canvas(&laid);
+        let canvas = canvas(&laid, 1.0).0;
         let walked = |at: u32| {
             let mut at = Some(at);
             while let Some(here) = at {
@@ -4834,7 +4963,7 @@ mod tests {
 
     #[test]
     fn the_canvas_is_the_root_s_background_else_the_body_s() {
-        let canvas_of = |page: &str| canvas(&laid(page));
+        let canvas_of = |page: &str| canvas(&laid(page), 1.0).0;
         assert_eq!(canvas_of("<p>x"), PAPER);
         assert_eq!(canvas_of("<body style=background:#333333>"), 0x333333);
         assert_eq!(
@@ -5557,5 +5686,526 @@ mod tests {
             .filter(|&&(clip, c)| c != 0x204060 && clip.height > 150)
             .count();
         assert!(banded >= 2, "{banded}");
+    }
+
+    /// The red channel of a colour.
+    fn red(c: u32) -> u32 {
+        c >> 16 & 255
+    }
+
+    /// `markup`'s draws, the box being a `div` at the page's top left.
+    fn painted_box(style: &str) -> Vec<Draw> {
+        let markup =
+            format!("<body style='margin:0;background:#204060'><div style='{style}'></div>");
+        let (out, painted) = draws(&markup, Marks::default());
+        assert!(!painted.cut, "{style}");
+        out
+    }
+
+    /// A gradient down the box is a band of rows a level, from its first
+    /// colour at the top to its last at the bottom.
+    #[test]
+    fn a_linear_gradient_runs_along_its_line() {
+        let out =
+            painted_box("width:50px;height:100px;background:linear-gradient(#000000, #ff0000)");
+        let at = |x, y| red(pixel(&out, x, y).unwrap());
+        assert!(at(10, 0) <= 4, "{}", at(10, 0));
+        assert!(at(10, 99) >= 251, "{}", at(10, 99));
+        assert!(at(10, 50).abs_diff(128) <= 3, "{}", at(10, 50));
+        for y in 1..100 {
+            assert!(at(25, y) >= at(25, y - 1));
+        }
+        let gradient = fills(&out)
+            .into_iter()
+            .filter(|&(clip, c)| c != 0x204060 && clip.width == 50)
+            .count();
+        assert!(gradient <= 130, "{gradient}");
+        // Across it, the rows are one band.
+        let out = painted_box(
+            "width:50px;height:100px;background:linear-gradient(to right, #ff0000, #0000ff)",
+        );
+        assert!(red(pixel(&out, 0, 10).unwrap()) >= 250);
+        assert!(red(pixel(&out, 49, 90).unwrap()) <= 5);
+        assert!(fills(&out)
+            .iter()
+            .all(|&(clip, c)| c == 0x204060 || clip.height == 100));
+        // A shared position is a hard edge.
+        let out = painted_box(
+            "width:40px;height:10px;\
+             background:linear-gradient(to right, #ff0000 50%, #0000ff 50%)",
+        );
+        assert_eq!(pixel(&out, 19, 5), Some(0xff0000));
+        assert_eq!(pixel(&out, 20, 5), Some(0x0000ff));
+        // At an angle: 45deg rises toward the top right.
+        let out = painted_box(
+            "width:40px;height:40px;background:linear-gradient(45deg, #000000, #ff0000)",
+        );
+        let at = |x, y| red(pixel(&out, x, y).unwrap());
+        assert!(at(0, 39) <= 10, "{}", at(0, 39));
+        assert!(at(39, 0) >= 245, "{}", at(39, 0));
+        assert!(at(0, 0).abs_diff(128) <= 8 && at(39, 39).abs_diff(128) <= 8);
+        assert!(at(10, 30) < at(20, 20) && at(20, 20) < at(30, 10));
+    }
+
+    /// A hint moves the middle colour to it; a repeating gradient
+    /// repeats its stops along the line.
+    #[test]
+    fn hints_and_repeating_gradients() {
+        let out = painted_box(
+            "width:100px;height:10px;\
+             background:linear-gradient(to right, #000000, 10%, #ff0000)",
+        );
+        let at = |x| red(pixel(&out, x, 5).unwrap());
+        assert!(at(9).abs_diff(128) <= 16, "{}", at(9));
+        assert!(at(50) > 200);
+        // A stop goes no further back than a hint before it.
+        let out = painted_box(
+            "width:100px;height:10px;\
+             background:linear-gradient(to right, #000000, 60%, #ff0000 40%)",
+        );
+        assert_eq!(pixel(&out, 50, 5), Some(0));
+        assert_eq!(pixel(&out, 70, 5), Some(0xff0000));
+        // A stop with no position lies half way between its neighbours.
+        let out = painted_box(
+            "width:100px;height:10px;\
+             background:linear-gradient(to right, #000000, #ff0000, #000000 80%)",
+        );
+        let at = |x| red(pixel(&out, x, 5).unwrap());
+        assert!(at(40) >= 250, "{}", at(40));
+        assert!(at(20).abs_diff(128) <= 8, "{}", at(20));
+        assert!(at(90) <= 2);
+        let out = painted_box(
+            "width:60px;height:10px;background:repeating-linear-gradient(to right, \
+             #ff0000 0 10px, #0000ff 10px 20px)",
+        );
+        for (x, colour) in [
+            (5, 0xff0000),
+            (15, 0x0000ff),
+            (25, 0xff0000),
+            (55, 0x0000ff),
+        ] {
+            assert_eq!(pixel(&out, x, 5), Some(colour), "{x}");
+        }
+    }
+
+    /// A radial gradient spreads from its centre to its ending shape and
+    /// holds its last colour past it.
+    #[test]
+    fn a_radial_gradient_spreads_from_its_centre() {
+        let out = painted_box(
+            "width:40px;height:40px;\
+             background:radial-gradient(circle 20px at 20px 20px, #ff0000, #000000)",
+        );
+        let at = |x, y| red(pixel(&out, x, y).unwrap());
+        assert!(at(20, 20) >= 245);
+        assert!(at(39, 20) <= 12, "{}", at(39, 20));
+        assert_eq!(pixel(&out, 0, 0), Some(0));
+        assert!(at(10, 20).abs_diff(128) <= 8, "{}", at(10, 20));
+        assert!(at(19, 10).abs_diff(at(10, 19)) <= 2);
+        // An ellipse's farthest corner by default: the corners are its
+        // last colour, the centre its first.
+        let out =
+            painted_box("width:80px;height:40px;background:radial-gradient(#ff0000, #000000)");
+        assert!(red(pixel(&out, 40, 20).unwrap()) >= 245);
+        assert!(red(pixel(&out, 0, 0).unwrap()) <= 10);
+    }
+
+    /// A gradient lies within the padding edge, rounded with it, over
+    /// the background colour, which a translucent one lets through.
+    #[test]
+    fn a_gradient_lies_over_the_colour_within_the_padding_edge() {
+        let out = painted_box(
+            "width:40px;height:40px;background:#0000ff \
+             linear-gradient(rgba(255,0,0,0.5), rgba(255,0,0,0.5))",
+        );
+        assert_eq!(pixel(&out, 20, 20), Some(0x80007f));
+        let out = painted_box(
+            "width:40px;height:40px;border-radius:20px;\
+             background:linear-gradient(#ff0000, #ff0000)",
+        );
+        assert_eq!(pixel(&out, 0, 0), Some(0x204060));
+        assert_eq!(pixel(&out, 20, 20), Some(0xff0000));
+        let out = painted_box(
+            "width:40px;height:40px;border:5px solid #00ff00;\
+             background:linear-gradient(#ff0000, #ff0000)",
+        );
+        assert_eq!(pixel(&out, 2, 20), Some(0x00ff00));
+        assert_eq!(pixel(&out, 6, 20), Some(0xff0000));
+    }
+
+    /// However large the box, a gradient costs the rows shown, a level
+    /// a band where it runs down them and a few rows at a time at an
+    /// angle.
+    #[test]
+    fn a_large_gradient_paints_in_bounded_fills() {
+        let out =
+            painted_box("width:300px;height:100000px;background:linear-gradient(#000000, #ff0000)");
+        assert!(fills(&out).len() < 300, "{}", fills(&out).len());
+        let out = painted_box(
+            "width:400px;height:300px;\
+             background:linear-gradient(30deg, #000000, #ff0000, #00ff00, #0000ff)",
+        );
+        assert!(fills(&out).len() < 2 * AIM_FILLS, "{}", fills(&out).len());
+    }
+    const AIM_FILLS: usize = 4_096;
+
+    /// Layers lie one over another: a translucent black over blue shows
+    /// darker blue. A box's gradients give its text their colour at its
+    /// middle as a ground, and the root's or body's the canvas.
+    #[test]
+    fn layers_compose_and_give_the_ground() {
+        let out = painted_box(
+            "width:40px;height:40px;background:linear-gradient(rgba(0,0,0,0.4), \
+             rgba(0,0,0,0.4)), linear-gradient(#3366cc, #3366cc)",
+        );
+        let c = pixel(&out, 20, 20).unwrap();
+        assert!(depth(c, 0x1f3d7a) <= 3, "{c:06x}");
+        let (out, _) = draws(
+            "<body style='margin:0;background:#204060'><div style='background:#1e5799;\
+             background:linear-gradient(#1e5799, #1e5799);color:#ffffff'>x</div>",
+            Marks::default(),
+        );
+        assert_eq!(inks(&out), [('x', 0xffffff, 0x1e5799)]);
+        let (out, _) = draws(
+            "<body style='margin:0;background:linear-gradient(#ff0000, #ff0000)'>y",
+            Marks::default(),
+        );
+        assert_eq!(fills(&out).first().map(|&(_, c)| c), Some(0xff0000));
+    }
+
+    /// A repeating gradient finer than two pixels is its mean colour, and
+    /// one of no period its colours' mean; however fine its stripes, a
+    /// box's gradients make at most `MOST_FILLS` fills.
+    #[test]
+    fn fine_gradients_are_bounded() {
+        let out = painted_box(
+            "width:300px;height:200px;\
+             background:repeating-linear-gradient(45deg, #000000 0 1px, #ff0000 1px 2px)",
+        );
+        let striped = fills(&out)
+            .into_iter()
+            .filter(|&(_, c)| c != 0x204060)
+            .collect::<Vec<_>>();
+        assert!(striped.len() <= 4, "{}", striped.len());
+        assert!(red(striped[0].1).abs_diff(128) <= 2, "{:06x}", striped[0].1);
+        let out = painted_box(
+            "width:40px;height:40px;\
+             background:repeating-linear-gradient(#ff0000 10px, #0000ff 10px)",
+        );
+        assert_eq!(pixel(&out, 20, 20), Some(0x800080));
+        let laid = laid(
+            "<body style='margin:0'><div style='width:2560px;height:1440px;\
+             background:repeating-linear-gradient(45deg, #000000 0 2px, #ff0000 2px 4px)'>",
+        );
+        let big = Frame {
+            pane: Rect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+            ..frame()
+        };
+        let mut count = 0usize;
+        let painted = paint(
+            &laid,
+            &mut measure(WANT),
+            &big,
+            big.pane,
+            &Marks::default(),
+            &mut Scratch::new_empty(),
+            &mut |_| count += 1,
+        );
+        assert!(!painted.cut);
+        assert!(count <= gradient::MOST_FILLS as usize + 3000, "{count}");
+    }
+
+    /// What `markup` paints at a scale of two device pixels a CSS px.
+    fn draws_at_two(markup: &str) -> Vec<Draw> {
+        let laid = laid(markup);
+        let two = Frame {
+            scale: 2,
+            ..frame()
+        };
+        let memory = Budget::new(64 << 20).unwrap();
+        let mut out = Vec::new();
+        let painted = paint(
+            &laid,
+            &mut measure(WANT),
+            &two,
+            two.pane,
+            &Marks::default(),
+            &mut Scratch::new(&memory),
+            &mut |d| out.push(d),
+        );
+        assert!(!painted.cut);
+        out
+    }
+
+    /// A gradient's px are CSS px: at a scale of two each spans two
+    /// device pixels, in its stops, its centre and its size, and in
+    /// whether it repeats finer than a pixel.
+    #[test]
+    fn a_gradients_px_are_css_px_at_any_scale() {
+        let out = draws_at_two(
+            "<body style='margin:0;background:#204060'><div style='width:60px;height:10px;\
+             background:repeating-linear-gradient(to right, #ff0000 0 10px, #0000ff 10px 20px)'>",
+        );
+        for (x, colour) in [(16, 0xff0000), (24, 0x0000ff), (44, 0xff0000)] {
+            assert_eq!(pixel(&out, x, 10), Some(colour), "{x}");
+        }
+        let out = draws_at_two(
+            "<body style='margin:0;background:#204060'><div style='width:100px;height:100px;\
+             background:radial-gradient(circle 20px at 30px 30px, #ff0000 50%, #0000ff 50%)'>",
+        );
+        assert_eq!(pixel(&out, 75, 60), Some(0xff0000));
+        assert_eq!(pixel(&out, 60, 85), Some(0x0000ff));
+        // A period of 1.5 CSS px is 3 device pixels: its stripes are
+        // painted, and its text's ground is the colour at the middle, not
+        // the mean.
+        let out = draws_at_two(
+            "<body style='margin:0;background:#204060'><div style='height:30px;color:#ffffff;\
+             background:repeating-linear-gradient(#000000 0 0.75px, #00ff00 0.75px 1.5px)'>x",
+        );
+        assert_eq!(pixel(&out, 100, 30), Some(0));
+        assert_eq!(pixel(&out, 100, 32), Some(0x00ff00));
+        assert_eq!(inks(&out).first().map(|&(_, _, ground)| ground), Some(0));
+    }
+
+    /// A gradient over a translucent background colour is laid over that
+    /// colour as it shows on the ground.
+    #[test]
+    fn a_gradient_lies_over_a_translucent_colour() {
+        let out = painted_box(
+            "width:40px;height:40px;background:rgba(0,0,255,0.5) \
+             linear-gradient(rgba(255,0,0,0.5), rgba(255,0,0,0.5))",
+        );
+        let c = pixel(&out, 20, 20).unwrap();
+        assert!(depth(c, 0x881058) <= 2, "{c:06x}");
+    }
+
+    /// In a rounded box an angled gradient takes the corners' rows one
+    /// at a time: none is painted where the curve leaves its row out.
+    #[test]
+    fn an_angled_gradient_keeps_to_each_corner_row() {
+        let out = painted_box(
+            "width:600px;height:400px;border-radius:16px;background:linear-gradient(45deg, \
+             #000000, #ff0000, #00ff00, #0000ff, #ffffff, #000000, #ff0000, #00ff00)",
+        );
+        // Row 0's curve starts near x 12, row 1's near 9.
+        for x in [4, 8, 10] {
+            assert_eq!(pixel(&out, x, 0), Some(0x204060), "{x}");
+        }
+        assert_eq!(pixel(&out, 6, 1), Some(0x204060));
+        assert_ne!(pixel(&out, 20, 1), Some(0x204060));
+    }
+
+    /// Fills stay within MOST_FILLS on every path: fine stripes across a
+    /// rounded box take its corner rows one at a time.
+    #[test]
+    fn fine_stripes_in_a_rounded_box_are_bounded() {
+        let laid = laid(
+            "<body style='margin:0'><div style='width:2560px;height:1440px;border-radius:50%;\
+             background:repeating-linear-gradient(to right, #000000 0 1.5px, #ff0000 1.5px 3px)'>",
+        );
+        let big = Frame {
+            pane: Rect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+            ..frame()
+        };
+        let mut count = 0usize;
+        let painted = paint(
+            &laid,
+            &mut measure(WANT),
+            &big,
+            big.pane,
+            &Marks::default(),
+            &mut Scratch::new_empty(),
+            &mut |_| count += 1,
+        );
+        assert!(!painted.cut);
+        assert!(count <= gradient::MOST_FILLS as usize + 3000, "{count}");
+    }
+
+    /// A gradient's run costs a unit a layer, and making its layers a
+    /// unit a stop: sixteen layers cost about sixteen times one.
+    #[test]
+    fn a_gradient_is_charged_its_layers() {
+        let worked = |layer: &str, layers: usize| {
+            let list = vec![layer; layers].join(", ");
+            let laid = laid(&format!(
+                "<body style='margin:0'><div style='width:200px;height:100px;background:{list}'>"
+            ));
+            let (images, edges) = laid
+                .painted()
+                .iter()
+                .find_map(|&at| {
+                    let g = laid.geometry(at)?;
+                    let style = laid.styled().style(g.style)?;
+                    match style.get(Property::BackgroundImage) {
+                        Some(ComputedValue::Images(images)) => Some((
+                            images,
+                            [
+                                g.border.x,
+                                g.border.y,
+                                g.border.x + g.border.width,
+                                g.border.y + g.border.height,
+                            ],
+                        )),
+                        _ => None,
+                    }
+                })
+                .unwrap();
+            let mut fills = 0usize;
+            let mut sink = |_| fills += 1;
+            let mut p = painter(&mut sink);
+            let area = gradient::Area {
+                edges,
+                radii: [(0.0, 0.0); 4],
+                scale: 1.0,
+            };
+            gradient::paint(&mut p, images, &area, Ground::of(0x204060), frame().pane);
+            let worked = p.worked;
+            let _painted = p.finish();
+            (worked, gradient::cost(images), fills)
+        };
+        let linear = "linear-gradient(to right, #000000, #ff000080)";
+        let ((one, made_one, _), (sixteen, made_sixteen, _)) =
+            (worked(linear, 1), worked(linear, 16));
+        assert_eq!((made_one, made_sixteen), (3, 48));
+        assert!(sixteen > one * 12, "{one} {sixteen}");
+        // A radial layer's run costs two: its square roots.
+        let (radial, _, fills) = worked("radial-gradient(#000000, #ff0000)", 1);
+        assert!(radial >= 2 * fills, "{radial} {fills}");
+    }
+
+    /// Levels bunched in a short stretch of the line make no more than
+    /// MOST_FILLS: the runs widen against the fills left.
+    #[test]
+    fn bunched_levels_stay_within_most_fills() {
+        let mut stops = String::from("#000000 0");
+        for k in 1..63 {
+            let colour = if k % 2 == 0 { "#000000" } else { "#ffffff" };
+            stops.push_str(&format!(", {colour} {:.4}%", f64::from(k) * 0.0229));
+        }
+        stops.push_str(", #000000 100%");
+        let laid = laid(&format!(
+            "<body style='margin:0'><div style='width:2560px;height:100000px;\
+             background:linear-gradient(170deg, {stops})'>"
+        ));
+        let big = Frame {
+            pane: Rect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+            ..frame()
+        };
+        let mut count = 0usize;
+        paint(
+            &laid,
+            &mut measure(WANT),
+            &big,
+            big.pane,
+            &Marks::default(),
+            &mut Scratch::new_empty(),
+            &mut |_| count += 1,
+        );
+        assert!(count <= gradient::MOST_FILLS as usize + 2, "{count}");
+    }
+
+    /// A pixel centred exactly on a position two stops share takes the
+    /// later stop's colour.
+    #[test]
+    fn a_pixel_on_a_shared_stop_takes_the_later_colour() {
+        let out = painted_box(
+            "width:4px;height:4px;\
+             background:linear-gradient(to right, #000000 0, #ff0000 37.5%, #0000ff 37.5%, #0000ff)",
+        );
+        assert_ne!(pixel(&out, 0, 2), Some(0x0000ff));
+        assert_eq!(pixel(&out, 1, 2), Some(0x0000ff));
+    }
+
+    /// A gradient that shows nothing, outside the clip, costs nothing.
+    #[test]
+    fn a_gradient_out_of_sight_costs_nothing() {
+        let laid = laid(
+            "<body style='margin:0'><div style='width:200px;height:100px;\
+             background:linear-gradient(to right, #000000, #ff0000)'>",
+        );
+        let images = laid
+            .painted()
+            .iter()
+            .find_map(|&at| {
+                let g = laid.geometry(at)?;
+                match laid.styled().style(g.style)?.get(Property::BackgroundImage) {
+                    Some(ComputedValue::Images(images)) => Some(images),
+                    _ => None,
+                }
+            })
+            .unwrap();
+        let mut sink = |_| {};
+        let mut p = painter(&mut sink);
+        let area = gradient::Area {
+            edges: [0.0, 1000.0, 200.0, 1100.0],
+            radii: [(0.0, 0.0); 4],
+            scale: 1.0,
+        };
+        gradient::paint(&mut p, images, &area, Ground::of(0x204060), frame().pane);
+        assert_eq!(p.worked, 0);
+    }
+
+    /// A box's ground pays for making its gradients' colour at its middle,
+    /// and the canvas for the body's.
+    #[test]
+    fn a_ground_pays_for_its_gradients() {
+        let layer = "linear-gradient(#000000, #ff000080)";
+        let list = vec![layer; 16].join(", ");
+        let laid = laid(&format!(
+            "<body style='margin:0;background:{list}'><div style='background:{list}'>x"
+        ));
+        let (_, made) = canvas(&laid, 1.0);
+        // Sixteen layers of two stops: a unit a layer and a stop.
+        assert_eq!(made, 48);
+        let div = laid
+            .painted()
+            .iter()
+            .copied()
+            .rev()
+            .find(|&at| {
+                laid.geometry(at)
+                    .and_then(|g| laid.styled().style(g.style))
+                    .is_some_and(|s| s.get(Property::BackgroundImage).is_some())
+            })
+            .unwrap();
+        let mut sink = |_| {};
+        let mut p = painter(&mut sink);
+        let mut grounds = Chain::new(Ground::of(PAPER));
+        ground_of(&mut p, &mut grounds, &laid, Some(div), PAPER);
+        // The div and the body each 48, and a unit a step.
+        assert!(p.worked >= 96, "{}", p.worked);
+    }
+
+    /// A ground's gradient colour is found on the edges paint rounds to:
+    /// a 1 px box at 0.6 px is painted at pixel 1, its middle's colour
+    /// the one paint gives that pixel.
+    #[test]
+    fn a_grounds_middle_is_on_the_painted_pixels() {
+        let (out, _) = draws(
+            "<body style='margin:0;background:#204060'><div style='margin-left:0.6px;\
+             width:1px;color:#ffffff;\
+             background:linear-gradient(to right, #ff0000 70%, #0000ff 70%)'>x",
+            Marks::default(),
+        );
+        assert_eq!(pixel(&out, 1, 2), Some(0xff0000));
+        assert_eq!(
+            inks(&out).first().map(|&(_, _, ground)| ground),
+            Some(0xff0000)
+        );
     }
 }

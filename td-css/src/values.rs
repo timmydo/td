@@ -7,6 +7,7 @@ mod color;
 mod content;
 mod decoration;
 mod grid;
+mod image;
 mod layout;
 use color::parse_color;
 pub use content::{Content, ContentItem, MAX_CONTENT_BYTES, MAX_CONTENT_ITEMS};
@@ -15,6 +16,7 @@ pub use grid::{
     Breadth, GridArea, GridAreas, GridLine, Repeat, TrackItem, TrackList, TrackSize,
     MAX_GRID_AREAS, MAX_GRID_LINE, MAX_GRID_TRACKS,
 };
+pub use image::{Direction, Extent, Images, Layer, Offset, Shape, Stop, MAX_LAYERS, MAX_STOPS};
 
 pub const MAX_FAMILIES: usize = 32;
 pub const MAX_ABSOLUTE_VALUE: f64 = 1_000_000.0;
@@ -111,6 +113,7 @@ pub enum Property {
     BorderBottomRightRadius,
     BorderBottomLeftRadius,
     BoxShadow,
+    BackgroundImage,
 }
 
 impl Property {
@@ -204,6 +207,7 @@ impl Property {
         Self::BorderBottomRightRadius,
         Self::BorderBottomLeftRadius,
         Self::BoxShadow,
+        Self::BackgroundImage,
     ];
 
     pub fn name(self) -> &'static str {
@@ -297,6 +301,7 @@ impl Property {
             Self::BorderBottomRightRadius => "border-bottom-right-radius",
             Self::BorderBottomLeftRadius => "border-bottom-left-radius",
             Self::BoxShadow => "box-shadow",
+            Self::BackgroundImage => "background-image",
         }
     }
 
@@ -486,7 +491,7 @@ impl Property {
             p if p.border_color() => ComputedValue::Color(Color::BLACK),
             property if property.border() => ComputedValue::Length(Length::Px(3.0)),
             p if p.corner() => ComputedValue::Corner(Corner::SQUARE),
-            Self::BoxShadow => ComputedValue::Keyword("none"),
+            Self::BoxShadow | Self::BackgroundImage => ComputedValue::Keyword("none"),
             _ => ComputedValue::Length(Length::Px(0.0)),
         })
     }
@@ -687,6 +692,8 @@ pub enum ComputedValue {
     Corner(Corner),
     /// `box-shadow` other than `none`.
     Shadows(BudgetShared<BudgetVec<Shadow>>),
+    /// `background-image` other than `none`.
+    Images(BudgetShared<Images>),
 }
 
 /// The rare group's length: the longhands from `Property::FIRST_RARE` on.
@@ -871,6 +878,7 @@ impl ComputedValue {
                 radius(a.horizontal, b.horizontal) && radius(a.vertical, b.vertical)
             }
             (Self::GridTracks(a), Self::GridTracks(b)) => BudgetShared::ptr_eq(a, b) || a.same(b),
+            (Self::Images(a), Self::Images(b)) => BudgetShared::ptr_eq(a, b) || a.same(b),
             (Self::Shadows(a), Self::Shadows(b)) => {
                 BudgetShared::ptr_eq(a, b)
                     || (a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| a.same(b)))
@@ -891,7 +899,8 @@ impl ComputedValue {
             | Self::GridAreas(_)
             | Self::GridLine(_)
             | Self::Content(_)
-            | Self::Shadows(_) => return None,
+            | Self::Shadows(_)
+            | Self::Images(_) => return None,
             Self::Weight(v) => Self::Weight(*v),
             Self::Decoration(v) => Self::Decoration(*v),
             Self::Spacing {
@@ -921,6 +930,7 @@ impl ComputedValue {
             Self::GridLine(v) => Self::GridLine(v.try_clone()?),
             Self::Content(v) => Self::Content(v.try_clone()?),
             Self::Shadows(v) => Self::Shadows(v.try_clone()?),
+            Self::Images(v) => Self::Images(v.try_clone()?),
             plain => plain.plain().ok_or(Error::InvalidContext)?,
         })
     }
@@ -941,6 +951,7 @@ impl Specified {
             Self::Tracks(list) => Self::Tracks(list.try_clone()?),
             Self::Positioned(word) => Self::Positioned(word),
             Self::Shadows(list) => Self::Shadows(list.try_clone()?),
+            Self::Images(written) => Self::Images(written.try_clone()?),
         })
     }
 }
@@ -1006,6 +1017,8 @@ pub(crate) enum Specified {
     Tracks(BudgetShared<TrackList<Axis>>),
     /// A `box-shadow` list as written, computed per element.
     Shadows(BudgetShared<BudgetVec<decoration::WrittenShadow>>),
+    /// A `background-image` that needs its element, kept to compute.
+    Images(BudgetShared<image::Written>),
     /// `position: absolute` or `fixed`: only a pseudo-element's cascade
     /// takes it, computing the keyword; an element's drops it as the
     /// invalid value it is to every other caller (DESIGN.md, "Generated
@@ -1772,6 +1785,15 @@ pub(crate) fn compute_value(
         }
         Specified::Spacing(axes) => spacing(axes, font_size, root_font_size, viewport),
         Specified::Tracks(list) => tracks(list, font_size, root_font_size, viewport, memory)?,
+        Specified::Images(written) => image::compute(
+            written,
+            image::Bases {
+                em: font_size,
+                root,
+                color,
+            },
+            memory,
+        )?,
         Specified::Shadows(list) => {
             decoration::compute_shadows(list, font_size, root, color, memory)?
         }

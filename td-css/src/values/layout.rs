@@ -210,7 +210,7 @@ pub(super) fn targets(name: &str) -> Option<&'static [Property]> {
         "border-left" => Some(&[BorderLeftWidth, BorderLeftStyle, BorderLeftColor]),
         "font" => Some(FONT),
         "overflow" => Some(&[OverflowX, OverflowY]),
-        "background" => Some(&[BackgroundColor]),
+        "background" => Some(&[BackgroundColor, BackgroundImage]),
         "list-style" => Some(LIST_STYLE),
         "flex" => Some(&[FlexGrow, FlexShrink, FlexBasis]),
         "flex-flow" => Some(&[FlexDirection, FlexWrap]),
@@ -291,6 +291,7 @@ pub(super) fn extra(p: Property) -> bool {
             | BorderBottomRightRadius
             | BorderBottomLeftRadius
             | BoxShadow
+            | BackgroundImage
     )
 }
 pub(super) fn parse(
@@ -308,6 +309,7 @@ pub(super) fn parse(
         | BorderBottomRightRadius
         | BorderBottomLeftRadius => super::decoration::corner(p, v, memory)?,
         BoxShadow => super::decoration::shadows(v, memory)?,
+        BackgroundImage => super::image::longhand(v, memory)?,
         TextTransform => keyword(v, &["none", "capitalize", "uppercase", "lowercase"]),
         Visibility => keyword(v, &["visible", "hidden", "collapse"]),
         OverflowX | OverflowY => keyword(v, OVERFLOW),
@@ -406,12 +408,14 @@ pub(super) fn shorthand(
         return Ok(output);
     }
     if name == "background" {
-        if let Some(value) = color::background(v)? {
-            output.try_push(ValueDeclaration {
-                property: BackgroundColor,
-                value,
-                important,
-            })?;
+        if let Some((color, images)) = color::background(v, memory)? {
+            for (property, value) in [(BackgroundColor, color), (BackgroundImage, images)] {
+                output.try_push(ValueDeclaration {
+                    property,
+                    value,
+                    important,
+                })?;
+            }
         }
         return Ok(output);
     }

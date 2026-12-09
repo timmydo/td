@@ -2962,7 +2962,9 @@ units, plus:
   a `var()` value reparsed as `grid-template-areas` rows tokenizes, and
   two for each area it builds, each time a longhand reparses it, and an
   item of a track list computed for the element, one with an em, rem
-  or viewport unit (td-css/DESIGN.md, "Grid").
+  or viewport unit (td-css/DESIGN.md, "Grid"), and a component of a
+  `background-image` computed for the element (td-css/DESIGN.md,
+  "Computed property set").
 
 Review of the grid longhands found both uncounted: a substituted string
 is a component and a 64th of its bytes, but the areas grammar reads it

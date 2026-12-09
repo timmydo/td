@@ -527,21 +527,23 @@ colour property is explicitly inherited from a parent whose value was
 
 The `background` shorthand follows
 [Backgrounds 3 §2.10, 11 March 2024](https://www.w3.org/TR/2024/CRD-css-backgrounds-3-20240311/#background):
-comma-separated layers of which only the last may carry a colour. It
-sets `background-color` to that colour, or to the initial transparent
-when there is none; td-css has no other background longhand, so it
-resets nothing else. A layer is a nonempty set, in any order, of at
-most one image, one position with an optional `/` size, one repeat
-style, one attachment, two boxes and, in the last layer, one colour. An
-image is `none`, a URL token, url() or src(); td-css fetches nothing.
-Gradients (linear, radial and conic, their repeating forms and every
-`-webkit-` form) and image-set(), cross-fade() and element() are
+comma-separated layers, at most MAX_LAYERS (16), a layer of a URL or
+a colour alone counted as any (more refuse the declaration), of which
+only the last may carry a colour. It sets `background-color` to that colour, or to
+the initial transparent when there is none, and `background-image` to
+the layers' images in order, `none` where no layer has one; it resets
+no other longhand, td-css having none. A layer is a nonempty set, in
+any order, of at most one image, one position with an optional `/`
+size, one repeat style, one attachment, two boxes and, in the last
+layer, one colour. An image is `none`, a URL token, url() or src(),
+which td-css fetches nothing for and td-page paints nothing for, or a
+linear or radial gradient, repeating or not (below). Conic gradients,
+every `-webkit-` form, image-set(), cross-fade() and element() are
 unsupported, so a layer naming one makes the declaration invalid, as
-CSS Conditional 3's usable support requires of `@supports`: td-web
-paints no image, and accepting one would reset the colour of a page's
-usual fallback, `background: #1e5799; background:
-linear-gradient(...)`, to transparent. The cost is that a gradient
-in the same declaration as its colour loses that colour too. A
+CSS Conditional 3's usable support requires of `@supports`: accepting
+one td-page does not paint would reset the colour of a page's usual
+fallback, `background: #1e5799; background:
+-webkit-linear-gradient(...)`, to transparent. A
 position is §2.6's `<bg-position>`, one to four keywords and
 length-percentages; a size is cover, contain, or one or two of auto and
 nonnegative length-percentages. Since nothing stores a position or a
@@ -555,6 +557,34 @@ scroll, fixed or local; a box is border-box, padding-box or
 content-box. Anything else, a repeated component, an empty layer or a
 colour before the last layer invalidates the declaration; a var() in it
 defers as in any shorthand.
+
+`background-image` is `none` or one to MAX_LAYERS images apart by
+commas, each as a layer's above. A gradient follows CSS Images 3 §3:
+`linear-gradient()` takes an optional angle (deg, grad, rad, turn or a
+bare 0, kept within a turn, clockwise from up) or `to` one side or two
+at right angles, then its stops, its default `to bottom`;
+`radial-gradient()` takes an optional shape (`circle` or `ellipse`) and
+size (one of the four extent keywords, a circle's one length, which no
+percentage may be, or an ellipse's two length-percentages, none
+written negative, a calc() kept and held at none in paint where it
+resolves negative) in either order, then optionally `at` one or two
+keywords or length-percentages, the default an ellipse to the
+farthest corner about the centre; their `repeating-` forms are the
+same. A stop is a colour with up to two length-percentages, before or
+after it, two making two stops of the colour; a hint is a lone
+length-percentage between two colour stops. A gradient has at least
+two colour stops and at most MAX_STOPS (64) stops and hints; anything
+else, and a list past MAX_LAYERS, invalidates the declaration. It
+computes to `ComputedValue::Images`, its `Layer`s (a gradient's
+`Shape`, whether it repeats, and its stops' range in one shared list
+of `Stop`s, or `Unpainted` for `none` and a URL), each length px and
+a percentage of the basis td-page resolves it against (`Offset`), and
+`none` where no layer is a gradient. A value with no font-relative or
+viewport length and no `currentcolor` computes once, as parsed, and
+every element it applies to shares it; one with them keeps its
+components and computes for each element, and ComputeStats'
+`grid_items` counts its components each time, as a font-relative
+track list's items (below, "Grid").
 
 Additional values use [CSS 2.2](https://www.w3.org/TR/CSS22/) property
 semantics, the two-axis visible/clip rule from
@@ -591,6 +621,7 @@ no layout reads yet (below, "Grid").
 | opacity | number or percentage, clamped to [0,1] | 1; no |
 | border-{top-left,top-right,bottom-right,bottom-left}-radius | one or two nonnegative length-percentages, horizontal then vertical | 0; no |
 | box-shadow | none, or one to MAX_SHADOWS shadows apart by commas (below) | none; no |
+| background-image | none, or one to MAX_LAYERS images apart by commas (above) | none; no |
 | list-style-position | outside, inside | outside; yes |
 | border-collapse | separate, collapse | separate; yes |
 | border-spacing | one nonnegative length for both axes, or the horizontal then the vertical; no percentage | 0; yes |
@@ -1024,6 +1055,8 @@ MAX_STYLE_BYTES.
 | MAX_GRID_TRACKS | 1,000 explicit tracks per track list, integer `repeat()`s expanded and an automatic repeat's tracks counted once; 1,000 line names per list as written; 1,000 rows and 1,000 columns per `grid-template-areas`; past it the declaration is invalid, not a refusal |
 | MAX_GRID_AREAS | 1,000 named areas per `grid-template-areas`; past it the declaration is invalid |
 | MAX_SHADOWS | 32 shadows per `box-shadow`; past it the declaration is invalid |
+| MAX_LAYERS | 16 layers per `background` or `background-image`; past it the declaration is invalid |
+| MAX_STOPS | 64 stops and hints per gradient; past it the declaration is invalid |
 | MAX_GRID_LINE | 10,000, the magnitude grid line integers and spans clamp to as parsed |
 | MAX_CONTENT_ITEMS | 64 items per `content` value; past it the declaration is invalid |
 | MAX_CONTENT_BYTES | 16 KiB of strings per `content` value, its items together; past it the declaration is invalid |
@@ -1123,15 +1156,15 @@ td-css does not give yet. `conditions::source_size` and
 `ComputeStats` and `HTML_UA_CSS`; these and
 `values::{ComputedStyle, ComputedValue, Property}` are re-exported at the
 crate root. `Property::ALL`, `name`, `inherited` and `initial` describe
-the fixed 89-longhand roster, in declaration order: the 52 a style holds
-itself, then the 37 of its shared rare group ("Computed-style
+the fixed 90-longhand roster, in declaration order: the 52 a style holds
+itself, then the 38 of its shared rare group ("Computed-style
 sharing"), which no caller sees but in that order. `initial` supplies context-free seeds; border
 colors, border widths, overflow and display also undergo the contextual
 computation above. `ComputedStyle::new(&Budget)` fallibly builds initial values with invisible
 borders. `try_clone` replaces owned Clone, and `Property::initial(&Budget)`
 is fallible for owning values. `ComputedStyle::get` yields immutable typed
 values (keywords, RGBA colors, px/percentage/auto and unresolved calc() lengths, family lists,
-weights, scalar numbers, decoration flags, border spacing's px pair, a corner's radii (`Corner`), a shadow list (`Shadow`s), the grid track lists (`TrackList`), areas (`GridAreas`) and lines (`GridLine`) and the `content` lists (`Content`) "Computed property set" describes, read through accessors); `font_size` and `color` are convenient
+weights, scalar numbers, decoration flags, border spacing's px pair, a corner's radii (`Corner`), a shadow list (`Shadow`s), background images (`Images`), the grid track lists (`TrackList`), areas (`GridAreas`) and lines (`GridLine`) and the `content` lists (`Content`) "Computed property set" describes, read through accessors); `font_size` and `color` are convenient
 typed accessors. `custom_property(name)` exposes an immutable computed
 token slice, or None for missing/guaranteed-invalid values. A computed style owns its values and cannot be populated
 with caller-constructed non-finite values. The crate documentation has
@@ -1458,17 +1491,17 @@ collided bucket is bounded by MAX_STYLE_COMPARISONS and MAX_POOL_WORK,
 and equality, not the key, decides sharing.
 
 A style holds its 52 common longhands itself and shares a group of
-the 37 rarely set ones, the roster's last (`Property::FIRST_RARE` on):
+the 38 rarely set ones, the roster's last (`Property::FIRST_RARE` on):
 `clear`, `opacity`, `top`, `right`, `bottom`, `left`, `table-layout`,
 the twelve flex and alignment longhands, the twelve grid ones
-("Grid"), `content` ("Generated content"), and the four corner radii
-and `box-shadow` ("Computed property set"). None inherits, and most
-elements set none: the corpus ("Corpus evidence") lists `opacity`
-(328 declarations over eight sites) among its frequent properties but
-neither `clear` nor the offsets, which only positioned boxes read,
-only tables, flex and grid boxes set the next, `content` matters on a
-pseudo-element alone, and only rounded or shadowed boxes set the
-radii and shadows. No common longhand's
+("Grid"), `content` ("Generated content"), and the four corner radii,
+`box-shadow` and `background-image` ("Computed property set"). None
+inherits, and most elements set none: the corpus ("Corpus evidence")
+lists `opacity` (328 declarations over eight sites) among its frequent
+properties but neither `clear` nor the offsets, which only positioned
+boxes read, only tables, flex and grid boxes set the next, `content`
+matters on a pseudo-element alone, and only rounded, shadowed or
+imaged boxes set the decoration. No common longhand's
 computation reads one, nor does `finish`; the one
 rare value read from a parent is `justify-items`' legacy position (§4,
 "Grid"), and only from a parent whose group is not the initial one.
@@ -1479,8 +1512,8 @@ declaration is substituted and computed as any is, after the common
 longhands and so with the element's own font size; `inherit` reads
 the parent's group and `initial` and `unset` the initial values. The
 first value that differs from the initial group's copies the group
-(37 values, a grid, `content` or shadow value's storage shared by its
-handle, not copied)
+(38 values, a grid, `content`, shadow or image value's storage shared
+by its handle, not copied)
 and writes the copy; one that computes to the initial value copies
 nothing. A group marks, in a 64-bit `set`, the slots whose value is not
 its initial one to the bit, kept by every write, so the pool's
@@ -1511,12 +1544,13 @@ up, and compared with its bucket's
 each against
 MAX_STYLE_COMPARISONS), then either replaced by its canonical equal or
 retained, charged once: 128 bytes for its index entry and its doubled
-storage, 1,920 bytes in all, and its grid, `content` and shadow
-values' own storage, doubled as a style's font families are: a track
-list's, an areas value's or a `content` list's owner and its arrays
-at their capacity, each name or string twice its heap capacity and 32
-bytes, and a shadow list's owner and its shadows at their capacity, a
-visit a shadow as its work. A group
+storage, 1,968 bytes in all, and its grid, `content`, shadow and
+image values' own storage, doubled as a style's font families are: a
+track list's, an areas value's or a `content` list's owner and its
+arrays at their capacity, each name or string twice its heap capacity
+and 32 bytes, a shadow list's owner and its shadows at their
+capacity, a visit a shadow as its work, and an image value's owner,
+its layers and stops at their capacity, a visit each. A group
 holding a value is charged it however many groups share its handle, so
 two distinct groups with one track list are charged it twice. Nothing is
 looked up by a group's address, which a freed group's successor
@@ -1532,7 +1566,7 @@ signed zeros alike gave a group's 2,048 variants one bucket a page
 could fill without the key (1,500 elements over them, or 10,000 over
 256, were refused MAX_STYLE_COMPARISONS; both are now admitted, three
 styles, with each variant retained). Each variant is charged its
-1,920 bytes though its style merges, so a page of tens of thousands
+1,968 bytes though its style merges, so a page of tens of thousands
 of distinct signed-zero combinations (64,000 elements over 64 `order`
 classes and 1,024 variants, about 2.0 MB) is refused MAX_POOL_BYTES.
 The one
@@ -1628,13 +1662,13 @@ every process and with fixed keys):
 | an 8,000-property map and 2,000 children adding one each | `MAX_POOL_BYTES` at 100 | |
 
 A style is charged 9,728 bytes with its 52 common longhands and its
-group's handle, and each distinct rare group 1,920 bytes once and its
-grid, `content` and shadow values' storage, so MAX_POOL_BYTES admits
-some 6,900 distinct styles (6,896 of `<p style="width:Npx">`, each
-distinct), 5,759 that each bring a group of their own as well (`<p
-style="order:N">`), and some 5,500 elements each with its own custom
-map (5,495 of `<p style="--x:N">`). Each figure is a page of such
-paragraphs through td-layout's StyledDocument at default limits,
+group's handle, and each distinct rare group 1,968 bytes once and its
+grid, `content`, shadow and image values' storage, so MAX_POOL_BYTES
+admits some 6,900 distinct styles (6,896 of `<p style="width:Npx">`,
+each distinct), 5,735 that each bring a group of their own as well
+(`<p style="order:N">`), and some 5,500 elements each with its own
+custom map (5,495 of `<p style="--x:N">`). Each figure is a page of
+such paragraphs through td-layout's StyledDocument at default limits,
 HTML_UA_CSS its sheet; a bare pool of the paragraphs' styles alone
 admits one or two more.
 Real pages hold a few hundred (*Germany* 466, The Guardian
