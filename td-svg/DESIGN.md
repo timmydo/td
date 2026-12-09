@@ -9,7 +9,7 @@ td-html and td-math, and no external dependency. It does not rasterize, decode
 raster images, lay out text, run scripts, animate, or fetch anything.
 Rasterizing is td-coverage's, which td-ui re-exports
 (`coverage::Rasterizer::fill`, td-coverage/DESIGN.md §2),
-and td-page's painter maps a drawing's ops onto it (td-page/DESIGN.md
+and td-svg-paint maps a drawing's ops onto it (td-page/DESIGN.md
 §5). A test pins its dependency list and lock, so it can never reach
 td-fetch-client, td-url, td-net or a crate that does.
 

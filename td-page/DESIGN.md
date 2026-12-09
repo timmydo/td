@@ -107,7 +107,7 @@ on the thread that dropped it; none is given in production.
 
 A standalone `td-*` roster crate (AGENTS.md "Rust code"): `std` and
 td's own crates by path (td-alloc, td-charset, td-css, td-html,
-td-layout, td-svg, td-ui, td-url), no external dependency, and
+td-layout, td-svg-paint, td-ui, td-url), no external dependency, and
 `#![forbid(unsafe_code)]`. Its inputs are hostile: every parser it
 feeds is bounded by td-web/DESIGN.md §10's limits and the crates' own.
 Its storage is td-alloc's, budgeted, and its sources are guarded paths
@@ -140,10 +140,9 @@ caller-neutral moves that rule from td-web/DESIGN.md to this file.
 ## 5. The vector painter
 
 `vector` paints a td-svg `Drawing` (td-svg/DESIGN.md §3) into a
-picture. It lives here, not in td-svg or td-picture, because td-picture
-already depends on td-page and both td-web and td-mail reach their
-pictures through td-page: td-svg reads, td-ui covers, and this module
-maps the one onto the other. td-picture's `paint_inline` calls it for a
+picture. The page engine re-exports the no_std td-svg-paint crate as
+`vector`. It maps td-svg drawings onto td-coverage fills and strokes
+and composites into td-pixels buffers under the caller’s budget. td-picture's `paint_inline` calls it for a
 page's SVG `img` (td-picture/DESIGN.md, "SVG pictures are painted";
 below, "The caller").
 
@@ -391,7 +390,7 @@ the median drawing spent 147,185 units (0.24 ms) and the costliest 12.5
 million (11 ms); at 4096 the median 36 million (83 ms) and the costliest
 2.8 billion, about 170 units a pixel; the slowest took 3.2 to 3.4 s.
 
-**Tolerance.** `tests/vector.rs` paints drawings against an independent
+**Tolerance.** `td-svg-paint/tests/vector.rs` paints drawings against an independent
 painter in f64: a pixel whole or empty where a 17 by 17 lattice of its
 sixteenths, its sides included, agrees, else 64 by 64 samples, curves
 in chords, the paint at the pixel's centre and compositing unrounded. Every channel is within 2 levels at 24 pixels,

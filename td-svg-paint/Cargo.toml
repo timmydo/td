@@ -1,0 +1,30 @@
+[package]
+name = "td-svg-paint"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Paint bounded SVG drawings into premultiplied BGRA pixels"
+
+[workspace]
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+
+[dependencies]
+td-alloc = { path = "../td-alloc" }
+td-coverage = { path = "../td-coverage" }
+td-math = { path = "../td-math" }
+td-pixels = { path = "../td-pixels" }
+td-svg = { path = "../td-svg" }

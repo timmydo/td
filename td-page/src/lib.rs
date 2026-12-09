@@ -21,5 +21,5 @@ pub mod sheets;
 pub mod sources;
 pub mod text;
 pub mod tree;
-pub mod vector;
+pub use td_svg_paint as vector;
 pub mod view;

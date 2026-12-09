@@ -740,6 +740,7 @@ mod tests {
                 "td-ssh-interop",
                 "td-std",
                 "td-svg",
+                "td-svg-paint",
                 "td-taskmgr",
                 "td-term",
                 "td-test-compositor",

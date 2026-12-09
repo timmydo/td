@@ -116,7 +116,7 @@ dependencies = [
  "td-css",
  "td-html",
  "td-layout",
- "td-svg",
+ "td-svg-paint",
  "td-ui",
  "td-url",
 ]
@@ -164,6 +164,17 @@ dependencies = [
  "td-css",
  "td-html",
  "td-math",
+]
+
+[[package]]
+name = "td-svg-paint"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-coverage",
+ "td-math",
+ "td-pixels",
+ "td-svg",
 ]
 
 [[package]]

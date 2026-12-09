@@ -1705,6 +1705,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         "td-civil-std/",
         "td-coverage/",
         "td-pixels/",
+        "td-svg-paint/",
         "td-desktop-protocol/",
         "td-encoding/",
         "td-fetch-client/",

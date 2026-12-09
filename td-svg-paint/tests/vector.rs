@@ -11,12 +11,12 @@
 
 use std::sync::atomic::AtomicBool;
 use td_alloc::Budget;
-use td_page::vector::{paint, Error, MAX_EDGES};
+use td_coverage::coverage::{Affine, ClipRect, Rasterizer, Region, Spans, Work, DEFAULT_FILL_WORK};
+use td_pixels::Fitted;
 use td_svg::{
     ClipShape, ClipUse, Drawing, GradientKind, Op, Options, Paint, Shape, Spread, Transform, Units,
 };
-use td_ui::coverage::{Affine, ClipRect, Rasterizer, Region, Spans, Work, DEFAULT_FILL_WORK};
-use td_ui::picture::Fitted;
+use td_svg_paint::{paint, Error, MAX_EDGES};
 
 const WORK: u64 = 1 << 32;
 /// Work an op costs whatever it draws, and a clip shape; and a row of a
@@ -466,7 +466,7 @@ fn curved(size: usize) -> Vec<bool> {
     out
 }
 
-/// td-ui flattens a curve to within a thirty-second of a pixel, which
+/// td-coverage flattens a curve to within a thirty-second of a pixel, which
 /// moves the coverage of a pixel it crosses by at most √2/32 of its
 /// area, 11.3 levels (8.0 the most these drawings read, at 61 pixels).
 const FLATTENED: f64 = 12.0;
@@ -508,7 +508,7 @@ fn against_reference(markup: &str, size: usize, within: f64, fine: Fineness) -> 
 /// gradients, a clip and a layer.
 const SCENES: &[&str] = &[
         // Overlapping fills, an opacity, a rotated group, a curve and an
-        // even-odd ring (no path crosses itself: td-ui folds a crossing
+        // even-odd ring (no path crosses itself: td-coverage folds a crossing
         // within one pixel as its accumulated area, not exactly), under a
         // viewBox scaled by 2.
         "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'>\
@@ -1269,7 +1269,7 @@ fn a_mixed_span_masks_within_its_rectangle_alone() {
             &UNLIMITED,
             drawing.segments(shape.path).iter().map(td),
             &Affine::IDENTITY,
-            td_ui::coverage::Rule::NonZero,
+            td_coverage::coverage::Rule::NonZero,
             rect,
             Some(ClipRect {
                 left: 2.0,
@@ -1387,7 +1387,7 @@ fn a_clip_is_mapped_by_its_users_its_own_and_its_shapes_transforms() {
 fn a_clip_past_td_uis_bounds_clips_everything_and_the_rest_is_drawn() {
     // A group, the clipPath and its rectangle each scaled by 10⁹ (td-svg
     // holds each to 5·10⁸), and the rectangle 10⁹ wide: its points are
-    // 6·10³⁴ from the origin, past the 2¹⁰⁰ td-ui fills. That use clips
+    // 6·10³⁴ from the origin, past the 2¹⁰⁰ td-coverage fills. That use clips
     // everything, where it would have refused the picture; the shape it
     // clips (half a pixel at the origin) is not drawn, and the rectangle
     // beside it is.
@@ -1571,7 +1571,7 @@ fn a_shape_at_partial_cover_and_opacity_rounds_once() {
         1,
     );
     assert_eq!(px(&got, 0, 0), [0, 0, 0, 23]);
-    // A run td-ui reports solid at half cover (a row half covered, past
+    // A run td-coverage reports solid at half cover (a row half covered, past
     // its last edge to the picture's) at 0.702: 128 × 179 / 255 is
     // 89.85, 90.
     let got = draw(
@@ -1610,7 +1610,7 @@ impl Spans for Cover {
 #[test]
 fn a_stroke_is_td_uis_under_the_fitted_map() {
     // A dashed, round-joined stroke under a viewBox of half the size: the
-    // painter's alpha is td-ui's coverage of the same stroke under the
+    // painter's alpha is td-coverage's coverage of the same stroke under the
     // map the viewBox fits.
     let drawing = read(
         "<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 16 16'>\
@@ -1631,14 +1631,14 @@ fn a_stroke_is_td_uis_under_the_fitted_map() {
         alpha: vec![0; 32 * 32],
     };
     let path = [
-        td_ui::coverage::Segment::Move((2.0, 3.0)),
-        td_ui::coverage::Segment::Line((13.0, 4.0)),
-        td_ui::coverage::Segment::Quad((14.0, 12.0), (4.0, 13.0)),
+        td_coverage::coverage::Segment::Move((2.0, 3.0)),
+        td_coverage::coverage::Segment::Line((13.0, 4.0)),
+        td_coverage::coverage::Segment::Quad((14.0, 12.0), (4.0, 13.0)),
     ];
-    let stroke = td_ui::stroke::Stroke {
+    let stroke = td_coverage::stroke::Stroke {
         width: 1.5,
-        join: td_ui::stroke::Join::Round,
-        cap: td_ui::stroke::Cap::Square,
+        join: td_coverage::stroke::Join::Round,
+        cap: td_coverage::stroke::Cap::Square,
         miter_limit: 4.0,
         dashes: &[4.0, 1.5],
         dash_offset: 0.0,
@@ -1672,7 +1672,7 @@ fn a_strokes_opacity_dashes_and_miters_are_td_uis_under_its_map() {
     // A sharp miter (6.1 times the half width, within a limit of 10) at
     // the top of a dashed path offset into its pattern, at half opacity,
     // under a fit of 2 and the shape's own translation. The painter's
-    // alpha is td-ui's coverage of that stroke times the opacity's level,
+    // alpha is td-coverage's coverage of that stroke times the opacity's level,
     // 128, rounded once.
     let drawing = read(
         "<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 16 16'>\
@@ -1693,10 +1693,10 @@ fn a_strokes_opacity_dashes_and_miters_are_td_uis_under_its_map() {
         width: 32,
         alpha: vec![0; 32 * 32],
     };
-    let pen = td_ui::stroke::Stroke {
+    let pen = td_coverage::stroke::Stroke {
         width: 1.5,
-        join: td_ui::stroke::Join::Miter,
-        cap: td_ui::stroke::Cap::Butt,
+        join: td_coverage::stroke::Join::Miter,
+        cap: td_coverage::stroke::Cap::Butt,
         miter_limit: 10.0,
         dashes: &[9.0, 1.5],
         dash_offset: 1.25,
@@ -1821,7 +1821,7 @@ fn a_clips_transforms_apply_user_then_clip_then_shape() {
 #[test]
 fn a_use_past_td_uis_bounds_clips_everything_its_other_shapes_cover() {
     // The group's and the clip's scales held to 5·10⁸ each: the first
-    // clip shape is 10 pixels, the second's points past td-ui's bounds.
+    // clip shape is 10 pixels, the second's points past td-coverage's bounds.
     // Without the second the first's 10 pixels are drawn; with it,
     // nothing.
     let markup = |second: &str| {
@@ -1847,7 +1847,7 @@ fn a_use_past_td_uis_bounds_clips_everything_its_other_shapes_cover() {
 
 #[test]
 fn a_solid_run_is_drawn_whole_in_a_layer_off_the_device() {
-    // A rectangle past the picture's right, in a layer from row 4: td-ui
+    // A rectangle past the picture's right, in a layer from row 4: td-coverage
     // reports most of each row as one solid run. Its rows, every pixel:
     // the layer's half of black from column 2 to the edge.
     let open = "<linearGradient id='g'><stop offset='0'/><stop offset='1'/></linearGradient>";
@@ -1909,7 +1909,7 @@ fn a_solid_run_is_drawn_whole_in_a_layer_off_the_device() {
 const SMALL: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'>\
                      <rect x='1' y='1' width='4' height='4' fill='black'/></svg>";
 
-/// What td-ui charges one fill or stroke, and the cells it reports.
+/// What td-coverage charges one fill or stroke, and the cells it reports.
 struct Counted(u64);
 
 impl Spans for Counted {
@@ -1921,8 +1921,8 @@ impl Spans for Counted {
     }
 }
 
-fn td(segment: &td_svg::Segment) -> td_ui::coverage::Segment {
-    use td_ui::coverage::Segment as S;
+fn td(segment: &td_svg::Segment) -> td_coverage::coverage::Segment {
+    use td_coverage::coverage::Segment as S;
     match *segment {
         td_svg::Segment::Move(p) => S::Move(p),
         td_svg::Segment::Line(p) => S::Line(p),
@@ -1941,14 +1941,14 @@ fn region(left: i32, top: i32, right: i32, bottom: i32) -> Region {
     }
 }
 
-/// td-ui's (work, cells reported) filling `span` under the identity.
+/// td-coverage's (work, cells reported) filling `span` under the identity.
 fn filled(drawing: &Drawing, span: td_svg::Span, evenodd: bool, within: Region) -> (u64, u64) {
     let mut work = Work::new(DEFAULT_FILL_WORK);
     let mut counted = Counted(0);
     let rule = if evenodd {
-        td_ui::coverage::Rule::EvenOdd
+        td_coverage::coverage::Rule::EvenOdd
     } else {
-        td_ui::coverage::Rule::NonZero
+        td_coverage::coverage::Rule::NonZero
     };
     Rasterizer::new()
         .fill(
@@ -2024,9 +2024,9 @@ fn assert_work(markup: &str, (width, height): (usize, usize), total: u64, least:
 #[test]
 fn a_drawing_spends_its_work_exactly_and_is_refused_a_unit_short() {
     // 64 pixels cleared; the op's work; its region (the rectangle's
-    // pixels and one about, 6 by 6) charged a unit a cell before td-ui
-    // fills it, all but the cells td-ui reported and a unit a row given
-    // back; and what td-ui charged the fill. The most it holds at once
+    // pixels and one about, 6 by 6) charged a unit a cell before td-coverage
+    // fills it, all but the cells td-coverage reported and a unit a row given
+    // back; and what td-coverage charged the fill. The most it holds at once
     // is the whole region's charge.
     let drawing = read(SMALL);
     let (fill, cells) = filled(
@@ -2108,10 +2108,10 @@ fn a_stroke_spends_what_td_ui_charges_and_its_cells() {
     let shape = first_shape(&drawing);
     let mut work = Work::new(DEFAULT_FILL_WORK);
     let mut counted = Counted(0);
-    let pen = td_ui::stroke::Stroke {
+    let pen = td_coverage::stroke::Stroke {
         width: 2.0,
-        join: td_ui::stroke::Join::Miter,
-        cap: td_ui::stroke::Cap::Butt,
+        join: td_coverage::stroke::Join::Miter,
+        cap: td_coverage::stroke::Cap::Butt,
         miter_limit: 4.0,
         dashes: &[],
         dash_offset: 0.0,
@@ -2274,7 +2274,7 @@ fn boxed_work(
             &UNLIMITED,
             drawing.segments(shape.path).iter().map(td),
             &Affine::IDENTITY,
-            td_ui::coverage::Rule::NonZero,
+            td_coverage::coverage::Rule::NonZero,
             within,
             Some(clip),
             &mut work,
@@ -2851,7 +2851,7 @@ fn transparent_canvas_uses_the_paint_term() {
         let term = Budget::with_reservation_limit(64 << 20, attempts).unwrap();
         let mut work = WORK;
         let success = {
-            let paint = td_page::vector::paint_onto(
+            let paint = td_svg_paint::paint_onto(
                 &drawing,
                 (1, 1),
                 (1.0, 1.0),
@@ -2926,7 +2926,7 @@ fn paint_onto_stretches_a_fractional_box_onto_whole_pixels() {
     let onto = |markup: &str, pixels: (usize, usize), onto: (f32, f32)| {
         let term = Budget::new(64 << 20).unwrap();
         let mut work = WORK;
-        let out = td_page::vector::paint_onto(
+        let out = td_svg_paint::paint_onto(
             &read(markup),
             pixels,
             onto,

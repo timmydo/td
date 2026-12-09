@@ -1,23 +1,26 @@
-//! An SVG drawing painted to a picture at device size (DESIGN.md, "The
-//! vector painter"): td-svg's display list mapped onto td-ui's fills and
-//! strokes, its paints, clips and layers composited in eight-bit
+//! An SVG drawing painted to a picture at device size (td-page/DESIGN.md §5).
+//! td-coverage fills and strokes td-svg's display list. Paints, clips
+//! and layers are composited in eight-bit
 //! premultiplied BGRA, every byte charged to the caller's term and every
 //! step to its work before it is taken.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
-use crate::memory::Resident;
-use td_alloc::{Budget, BudgetVec};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use td_alloc::{Budget, BudgetVec, Resident};
+use td_coverage::coverage::{
+    Affine, ClipRect, FillError, Rasterizer, Region, Rule, Segment, Spans, Work, DEFAULT_FILL_WORK,
+    MAX_POINT,
+};
+use td_coverage::stroke::{Cap, Join, Stroke};
+use td_math::f64 as math;
+use td_pixels::{Fitted, MAX_PICTURE_AXIS, MAX_PICTURE_PIXELS};
 use td_svg::{
     ClipUse, Drawing, Gradient, GradientKind, Op, Paint, Rect, Shape, Span, Spread, Stop,
     Transform, Units,
 };
-use td_ui::coverage::{
-    Affine, ClipRect, FillError, Rasterizer, Region, Rule, Segment, Spans, Work, DEFAULT_FILL_WORK,
-    MAX_POINT,
-};
-use td_ui::picture::{Fitted, MAX_PICTURE_AXIS, MAX_PICTURE_PIXELS};
-use td_ui::stroke::{Cap, Join, Stroke};
 
 /// How near to nothing a radial gradient's leading term is taken as
 /// nothing, relative to its parts: f32's precision, so a focal circle
@@ -33,20 +36,20 @@ pub const MAX_EDGES: usize = 1 << 16;
 pub const PIXEL_WORK: u64 = 1;
 const LAYER_WORK: u64 = 2;
 /// Work an op costs whatever it draws, and a clip shape whatever it
-/// covers: the set-up td-ui does not charge (about 200 ns).
+/// covers: the set-up td-coverage does not charge (about 200 ns).
 const OP_WORK: u64 = 32;
 const CLIP_SHAPE_WORK: u64 = 32;
-/// Work a cell td-ui reports costs as it is composited, whether or not
+/// Work a cell td-coverage reports costs as it is composited, whether or not
 /// it changes a pixel: a color's, and a gradient's, whose color is found
 /// for it (50 to 75 ns against 5). An op is charged its region's cells
-/// before it is drawn and given back those td-ui did not report.
+/// before it is drawn and given back those td-coverage did not report.
 const CELL_WORK: u64 = 1;
 const GRADIENT_CELL_WORK: u64 = 24;
 /// Work a mask's pixel costs each time it is cleared or a use is
 /// multiplied into it, and each time a clip shape's region holds it.
 const MASK_WORK: u64 = 1;
 /// Work each row of a fill's or a stroke's region costs whether or not
-/// td-ui reports a cell of it: its sweep visits every row (about 1 and
+/// td-coverage reports a cell of it: its sweep visits every row (about 1 and
 /// 5 ns).
 const FILL_ROW_WORK: u64 = 1;
 const STROKE_ROW_WORK: u64 = 5;
@@ -64,7 +67,7 @@ pub enum Error {
     /// The term had not the room.
     Memory,
     /// A size of no pixels, or past `MAX_PICTURE_AXIS` or
-    /// `MAX_PICTURE_PIXELS`; or a shape's points past td-ui's bounds
+    /// `MAX_PICTURE_PIXELS`; or a shape's points past td-coverage's bounds
     /// under its map (a clip shape's clip everything instead).
     Size,
     Cancelled,
@@ -72,8 +75,8 @@ pub enum Error {
     Layers,
 }
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::Work => "drawing work spent",
             Self::Edges => "drawing edges past their bound",
@@ -85,7 +88,7 @@ impl std::fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 impl From<FillError> for Error {
     fn from(error: FillError) -> Self {
@@ -287,10 +290,10 @@ impl Extent {
                 v.clamp(f64::from(lo), f64::from(hi)) as i32
             }
         };
-        let left = clamp(self.left.floor() - 1.0, within.left, within.right);
-        let right = clamp(self.right.ceil() + 1.0, within.left, within.right);
-        let top = clamp(self.top.floor() - 1.0, within.top, within.bottom);
-        let bottom = clamp(self.bottom.ceil() + 1.0, within.top, within.bottom);
+        let left = clamp(math::floor(self.left) - 1.0, within.left, within.right);
+        let right = clamp(math::ceil(self.right) + 1.0, within.left, within.right);
+        let top = clamp(math::floor(self.top) - 1.0, within.top, within.bottom);
+        let bottom = clamp(math::ceil(self.bottom) + 1.0, within.top, within.bottom);
         Region {
             left,
             top,
@@ -340,7 +343,7 @@ fn div255(v: u32) -> u32 {
 
 /// An opacity from 0 to 1 as 0 to 255.
 fn level(opacity: f32) -> u32 {
-    (opacity.clamp(0.0, 1.0) * 255.0).round() as u32
+    math::round(f64::from(opacity.clamp(0.0, 1.0) * 255.0)) as u32
 }
 
 /// `src` (premultiplied BGRA) over the four bytes of `dst`.
@@ -387,9 +390,14 @@ impl Shader<'_> {
         };
         let t = match self.spread {
             Spread::Pad => t.clamp(0.0, 1.0),
-            Spread::Repeat => t - t.floor(),
+            Spread::Repeat => t - math::floor(t),
             Spread::Reflect => {
-                let m = t.rem_euclid(2.0);
+                let remainder = t % 2.0;
+                let m = if remainder < 0.0 {
+                    remainder + 2.0
+                } else {
+                    remainder
+                };
                 if m > 1.0 {
                     2.0 - m
                 } else {
@@ -442,7 +450,7 @@ fn offset(kind: GradientKind, (px, py): (f64, f64)) -> Option<f64> {
             if disc < 0.0 {
                 return None;
             }
-            let root = disc.sqrt();
+            let root = math::sqrt(disc);
             let (one, two) = ((b + root) / a, (b - root) / a);
             let (high, low) = if one >= two { (one, two) } else { (two, one) };
             if reaches(high) {
@@ -497,7 +505,7 @@ fn color_at(stops: &[Stop], t: f64) -> [f64; 4] {
 /// A straight BGRA color, each channel rounded, premultiplied by its
 /// alpha.
 fn premultiplied([b, g, r, a]: [f64; 4]) -> [u32; 4] {
-    let round = |v: f64| v.round().clamp(0.0, 255.0) as u32;
+    let round = |v: f64| math::round(v).clamp(0.0, 255.0) as u32;
     let alpha = round(a);
     [
         div255(round(b) * alpha),
@@ -521,7 +529,7 @@ struct Sink<'a> {
     mask: Option<(&'a [u8], Region)>,
     source: &'a Source<'a>,
     opacity: u32,
-    /// Cells td-ui reported, each paid for whatever it changed.
+    /// Cells td-coverage reported, each paid for whatever it changed.
     visited: u64,
     cancel: &'a AtomicBool,
     /// The row last reported, the rows reported, and whether `cancel` was
@@ -871,7 +879,7 @@ impl<'a> Painter<'a> {
                 td_svg::Join::Miter => f64::from(stroke.miter_limit),
                 _ => 1.0,
             };
-            half * miter.max(std::f64::consts::SQRT_2)
+            half * miter.max(core::f64::consts::SQRT_2)
         });
         let mut region = Extent::of(shape.bounds, &map, reach).region(rect);
         let fill = shape
@@ -1128,7 +1136,7 @@ impl<'a> Painter<'a> {
                 );
                 spend(self.work, budget - work.left())?;
                 match filled {
-                    // Past td-ui's point bounds the use clips everything,
+                    // Past td-coverage's point bounds the use clips everything,
                     // and so the span.
                     Err(FillError::Size) => {
                         rect = Region {
@@ -1168,7 +1176,7 @@ impl<'a> Painter<'a> {
     /// The device rectangle `clip_use` is, if its clip is one: at most
     /// `MAX_RECT_SHAPES` shapes, each a rectangle under its map, one of
     /// them holding the rest; charged as a clip shape and its segments
-    /// each. Past td-ui's bounds it is nothing, and clips everything.
+    /// each. Past td-coverage's bounds it is nothing, and clips everything.
     fn use_rectangle(&mut self, clip_use: &ClipUse) -> Result<Option<[f64; 4]>, Error> {
         let mut hull: Option<[f64; 4]> = None;
         let (mut shapes, mut segments) = (0u64, 0u64);
@@ -1225,7 +1233,7 @@ impl<'a> Painter<'a> {
         spend(self.work, segments.len() as u64)?;
         for segment in segments {
             let points: &[(f32, f32)] = match segment {
-                td_svg::Segment::Move(p) | td_svg::Segment::Line(p) => std::slice::from_ref(p),
+                td_svg::Segment::Move(p) | td_svg::Segment::Line(p) => core::slice::from_ref(p),
                 td_svg::Segment::Quad(c, p) => &[*c, *p],
                 td_svg::Segment::Cubic(c1, c2, p) => &[*c1, *c2, *p],
                 td_svg::Segment::Close => &[],
@@ -1305,12 +1313,12 @@ fn rectangle(path: &[td_svg::Segment], map: &Affine) -> Option<[f64; 4]> {
 /// The pixels a device rectangle reaches, within i32's range.
 fn pixels_of([left, top, right, bottom]: [f64; 4]) -> Region {
     let at = |v: f64| v.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
-    let (l, t) = (at(left.floor()), at(top.floor()));
+    let (l, t) = (at(math::floor(left)), at(math::floor(top)));
     Region {
         left: l,
         top: t,
-        right: at(right.ceil()).max(l),
-        bottom: at(bottom.ceil()).max(t),
+        right: at(math::ceil(right)).max(l),
+        bottom: at(math::ceil(bottom)).max(t),
     }
 }
 
