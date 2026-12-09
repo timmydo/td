@@ -184,9 +184,10 @@ fn each_added_longhand_has_a_typed_value() {
             "calc(10% + 1px) 0",
             radii(1.0, 10.0, 0.0, 0.0),
         ),
+        (BoxShadow, "None", ComputedValue::Keyword("none")),
     ];
     assert_eq!(cases.len() + 25, Property::ALL.len());
-    assert_eq!(Property::ALL.len(), 88);
+    assert_eq!(Property::ALL.len(), 89);
     for (p, value, want) in cases {
         assert_eq!(
             child(&format!("{}:{value}", p.name())).get(p),

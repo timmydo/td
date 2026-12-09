@@ -290,6 +290,7 @@ pub(super) fn extra(p: Property) -> bool {
             | BorderTopRightRadius
             | BorderBottomRightRadius
             | BorderBottomLeftRadius
+            | BoxShadow
     )
 }
 pub(super) fn parse(
@@ -306,6 +307,7 @@ pub(super) fn parse(
         | BorderTopRightRadius
         | BorderBottomRightRadius
         | BorderBottomLeftRadius => super::decoration::corner(p, v, memory)?,
+        BoxShadow => super::decoration::shadows(v, memory)?,
         TextTransform => keyword(v, &["none", "capitalize", "uppercase", "lowercase"]),
         Visibility => keyword(v, &["visible", "hidden", "collapse"]),
         OverflowX | OverflowY => keyword(v, OVERFLOW),

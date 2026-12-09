@@ -28,6 +28,7 @@ use td_ui::raster::{
 use td_ui::theme::KEYS;
 
 mod rounded;
+mod shadow;
 
 /// The most fills and glyphs one paint draws, and boxes, lines and
 /// markers meeting the damage it visits; the rest is skipped and the
@@ -904,12 +905,52 @@ fn radii_of(
     round.then_some(radii)
 }
 
+/// A box's outer shadows, beneath its background, cast by its border
+/// edge and its corners, on the ground outside it within its opacity;
+/// what they show, for the box's curve to mix with. None where none
+/// shows.
+#[allow(clippy::too_many_arguments)]
+fn paint_shadows(
+    p: &mut Painter,
+    grounds: &mut Chain<Ground>,
+    laid: &Laid,
+    frame: &Frame,
+    at: u32,
+    g: &BoxGeometry,
+    style: &ComputedStyle,
+    shadows: &[td_css::values::Shadow],
+    canvas: u32,
+    clip: Rect,
+) -> Option<shadow::Shade> {
+    if shadows.iter().all(|s| s.inset || s.color.alpha == 0) {
+        return None;
+    }
+    let b = g.border;
+    let under = ground_of(p, grounds, laid, laid.parent(at), canvas)?;
+    // A box of no area still casts its spread shadow.
+    let outer = [
+        frame.x(b.x) as f64,
+        frame.y(b.y) as f64,
+        frame.x(b.x + b.width) as f64,
+        frame.y(b.y + b.height) as f64,
+    ];
+    let [l, t, r, bottom] = outer;
+    let radii = radii_of(style, frame, b.width, b.height)
+        .map(|radii| rounded::fitted(radii, r - l, bottom - t))
+        .unwrap_or([(0.0, 0.0); 4]);
+    let caster = shadow::Caster { outer, radii };
+    let ground = under.enter(opacity_at(laid, at));
+    let shade = shadow::Shade::of(p, shadows, frame.scale.max(1) as f64, &caster, ground)?;
+    shadow::paint(p, &shade, &caster, clip);
+    Some(shade)
+}
+
 /// The shape of a box with rounded corners, to paint: its background
 /// within its rounded border edge and its border's sides between that
 /// and its rounded padding edge, over its ground. None for no box shown,
 /// or once a walk to its ground cuts the paint.
 #[allow(clippy::too_many_arguments)]
-fn rounded_box(
+fn rounded_box<'a>(
     p: &mut Painter,
     grounds: &mut Chain<Ground>,
     laid: &Laid,
@@ -919,7 +960,8 @@ fn rounded_box(
     style: &ComputedStyle,
     radii: rounded::Radii,
     canvas: u32,
-) -> Option<rounded::Rounded<'static>> {
+    shade: Option<&'a shadow::Shade>,
+) -> Option<rounded::Rounded<'a>> {
     let (b, w) = (g.border, g.border_widths);
     let rect = frame.rect(b.x, b.y, b.width, b.height)?;
     let under = ground_of(p, grounds, laid, laid.parent(at), canvas)?;
@@ -993,6 +1035,7 @@ fn rounded_box(
         parted: sides.iter().any(|&s| Some(&s) != sides.first()),
         picture: None,
         beneath: None,
+        shade,
     })
 }
 
@@ -1052,9 +1095,28 @@ fn paint_box(
         }
         return;
     }
+    // Its outer shadows lie beneath its background.
+    let shade = match style.get(Property::BoxShadow) {
+        Some(ComputedValue::Shadows(list)) => {
+            paint_shadows(p, grounds, laid, frame, at, g, style, list, canvas, clip)
+        }
+        _ => None,
+    };
     let radii = radii_of(style, frame, b.width, b.height);
-    let shape =
-        radii.and_then(|radii| rounded_box(p, grounds, laid, frame, at, g, style, radii, canvas));
+    let shape = radii.and_then(|radii| {
+        rounded_box(
+            p,
+            grounds,
+            laid,
+            frame,
+            at,
+            g,
+            style,
+            radii,
+            canvas,
+            shade.as_ref(),
+        )
+    });
     if let Some(shape) = &shape {
         rounded::paint(p, shape, clip);
     } else if radii.is_none() {
@@ -1635,6 +1697,7 @@ fn cut_corners(
             factor,
         }),
         beneath: corners.beneath,
+        shade: None,
     };
     rounded::paint(p, &shape, clip);
 }
@@ -2256,14 +2319,20 @@ pub fn paint(
     let painted = laid.painted();
     let spans = laid.box_spans();
     'boxes: for chunk in meeting(spans, top, bottom) {
+        let Some(&span) = spans.get(chunk) else {
+            break;
+        };
         let from = chunk * CHUNK;
         for &at in painted
             .get(from..(from + CHUNK).min(painted.len()))
             .unwrap_or(&[])
         {
+            // A box's shadows reach past it at most as far as its
+            // chunk's.
             let g = laid.geometry(at);
-            let meets =
-                g.is_some_and(|g| g.border.y < bottom && g.border.y + g.border.height > top);
+            let meets = g.is_some_and(|g| {
+                span.reaches(g.border.y, g.border.y + g.border.height, top, bottom)
+            });
             if !p.pass(meets) {
                 break 'boxes;
             }
@@ -4943,6 +5012,7 @@ mod tests {
             parted: false,
             picture: None,
             beneath: None,
+            shade: None,
         };
         let worked = |shape: &rounded::Rounded| {
             let mut sink = |_| {};
@@ -5071,6 +5141,27 @@ mod tests {
         );
         assert_eq!(pixel(&after, 5, 6), Some(0x0000ff));
         assert_eq!(pixel(&after, 14, 14), None);
+        // With no background, the wedges within the box show the ground,
+        // not its shadow, which lies outside it.
+        let (after, rect) = picture_draws(
+            "<body style='margin:0;background:#204060'><img src=/a.png \
+             style='display:block;margin:10px;width:20px;height:20px;padding:4px;\
+             border-radius:50%;box-shadow:0 0 0 2px #cccccc'>",
+        );
+        assert_eq!((rect.x, rect.y), (14, 14));
+        assert_eq!(pixel(&after, 15, 16), Some(BASE));
+    }
+
+    /// Making a box's shadows is charged though none of them meets the
+    /// clip: 32 shadows far above the pane.
+    #[test]
+    fn shadows_off_the_pane_are_charged_their_making() {
+        let caster = shadow::Caster {
+            outer: [100.0, -5_000.0, 200.0, -4_900.0],
+            radii: [(0.0, 0.0); 4],
+        };
+        let worked = shadow_work(&[black_shadow(4.0); 32], &caster);
+        assert!(worked >= 32 * 3, "{worked}");
     }
 
     #[test]
@@ -5101,5 +5192,370 @@ mod tests {
                 "{markup} {mixed:06x}"
             );
         }
+    }
+
+    /// How dark a colour is against `BASE`'s brightest channel: its
+    /// distance from it, summed over the channels.
+    fn depth(c: u32, base: u32) -> u32 {
+        [16, 8, 0]
+            .iter()
+            .map(|&s| ((c >> s) & 255).abs_diff((base >> s) & 255))
+            .sum()
+    }
+
+    /// A hard shadow is the box's border edge offset and spread, in its
+    /// colour, drawn only outside the box; an inset one draws nothing.
+    #[test]
+    fn a_hard_shadow_is_the_box_offset_outside_it() {
+        const BASE: u32 = 0x204060;
+        let (out, painted) = draws(
+            "<body style='margin:0;background:#204060'><div style='margin:40px;\
+             width:40px;height:20px;box-shadow:5px 5px #000000, inset 9px 9px red'></div>",
+            Marks::default(),
+        );
+        assert!(!painted.cut);
+        // The box lies at (40, 40) to (80, 60), its shadow 5 px on.
+        assert_eq!(pixel(&out, 82, 62), Some(0));
+        assert_eq!(pixel(&out, 50, 64), Some(0));
+        assert_eq!(pixel(&out, 84, 45), Some(0));
+        for (x, y) in [(60, 50), (79, 59), (90, 50), (42, 62), (82, 42), (86, 66)] {
+            assert_eq!(pixel(&out, x, y), Some(BASE), "({x}, {y})");
+        }
+        assert!(!fills(&out).iter().any(|&(_, c)| c == 0xff0000));
+        // Spread grows it each way, here past the box on all sides.
+        let (out, _) = draws(
+            "<body style='margin:0;background:#204060'><div style='margin:40px;\
+             width:40px;height:20px;box-shadow:0 0 0 3px #000000'></div>",
+            Marks::default(),
+        );
+        for (x, y) in [(38, 38), (81, 61), (60, 37), (37, 50)] {
+            assert_eq!(pixel(&out, x, y), Some(0), "({x}, {y})");
+        }
+        assert_eq!(pixel(&out, 60, 50), Some(BASE));
+        assert_eq!(pixel(&out, 36, 50), Some(BASE));
+        // The first shadow listed lies on top.
+        let (out, _) = draws(
+            "<body style='margin:0;background:#204060'><div style='margin:40px;\
+             width:40px;height:20px;box-shadow:5px 5px #ff0000, 10px 10px #00ff00'></div>",
+            Marks::default(),
+        );
+        assert_eq!(pixel(&out, 82, 62), Some(0xff0000));
+        assert_eq!(pixel(&out, 88, 68), Some(0x00ff00));
+    }
+
+    /// A blurred shadow fades from about half its colour at the box's
+    /// edge to nothing three deviations out, darker nearer.
+    #[test]
+    fn a_blurred_shadow_fades_away_from_the_box() {
+        const BASE: u32 = 0x204060;
+        let (out, painted) = draws(
+            "<body style='margin:0;background:#204060'><div style='margin:60px;\
+             width:40px;height:40px;box-shadow:0 0 20px #000000'></div>",
+            Marks::default(),
+        );
+        assert!(!painted.cut);
+        // The box lies at (60, 60) to (100, 100); a deviation is 10 px.
+        let shade = |x| pixel(&out, x, 80).map_or(0, |c| depth(c, BASE));
+        let near = shade(100);
+        assert!(near > depth(0, BASE) * 4 / 10 && near < depth(0, BASE) * 6 / 10);
+        assert!(shade(100) > shade(105));
+        assert!(shade(105) > shade(112));
+        assert!(shade(112) > shade(120));
+        assert_eq!(shade(135), 0);
+        // Nothing within the box.
+        assert_eq!(pixel(&out, 80, 80), Some(BASE));
+        // Its corner is rounded by the blur: along the diagonal it fades
+        // faster than straight out.
+        assert!(pixel(&out, 106, 106).map_or(0, |c| depth(c, BASE)) < shade(106));
+    }
+
+    /// A rounded box's shadow follows its corners.
+    #[test]
+    fn a_rounded_box_casts_a_rounded_shadow() {
+        const BASE: u32 = 0x204060;
+        let (out, _) = draws(
+            "<body style='margin:0;background:#204060'><div style='margin:40px;\
+             width:40px;height:40px;border-radius:10px;box-shadow:0 0 0 4px #000000'></div>",
+            Marks::default(),
+        );
+        // The spread's corner is a circle of 14 about (50, 50).
+        assert_eq!(pixel(&out, 37, 37), Some(BASE));
+        assert_eq!(pixel(&out, 60, 37), Some(0));
+        assert_eq!(pixel(&out, 37, 60), Some(0));
+        assert_eq!(pixel(&out, 41, 41), Some(0));
+    }
+
+    /// Shadows lie one over another, each at its share: two half-black
+    /// rings make three quarters, and two soft layers a deeper shade than
+    /// either. Where they leave the ground as it is, nothing is filled.
+    #[test]
+    fn shadows_are_laid_one_over_another() {
+        const BASE: u32 = 0x204060;
+        let quarter = channels(BASE)
+            .iter()
+            .zip([16, 8, 0])
+            .fold(0u32, |out, (b, s)| out | ((b * 0.25).round() as u32) << s);
+        let ring = |shadows: &str| {
+            let (out, _) = draws(
+                &format!(
+                    "<body style='margin:0;background:#204060'><div style='margin:40px;\
+                     width:40px;height:20px;box-shadow:{shadows}'></div>"
+                ),
+                Marks::default(),
+            );
+            pixel(&out, 38, 50).unwrap()
+        };
+        let twice = ring("0 0 0 4px rgba(0,0,0,0.5), 0 0 0 4px rgba(0,0,0,0.5)");
+        assert!(depth(twice, quarter) <= 3, "{twice:06x}");
+        let one = "0 4px 6px -1px rgba(0,0,0,0.3)";
+        let two = format!("{one}, 0 2px 4px -2px rgba(0,0,0,0.3)");
+        let (single, double) = (ring(one), ring(&two));
+        assert!(depth(double, BASE) > depth(single, BASE));
+        let (out, _) = draws(
+            "<body style='margin:0;background:#204060'><div style='margin:60px;\
+             width:40px;height:40px;box-shadow:0 0 30px rgba(0,0,0,0.1)'></div>",
+            Marks::default(),
+        );
+        // The canvas and the body's background, and no shadow's fill of
+        // the ground.
+        let grounds = fills(&out).iter().filter(|&&(_, c)| c == BASE).count();
+        assert!(grounds <= 2, "{grounds}");
+    }
+
+    /// In a rounded box's corner rows each row leaves out the box's own
+    /// extent there, so no row's notch shows the ground; a box of no area
+    /// still casts its spread.
+    #[test]
+    fn a_cell_of_rows_stops_at_the_box() {
+        // A 9 px deviation steps rows two at a time from 33: the cell
+        // reaching the box's top at 60 stops there.
+        const BASE: u32 = 0x204060;
+        let (out, _) = draws(
+            "<body style='margin:0;background:#204060'><div style='margin:60px;\
+             width:40px;height:40px;box-shadow:0 0 18px #000000'></div>",
+            Marks::default(),
+        );
+        for x in [60, 75, 99] {
+            assert_ne!(pixel(&out, x, 59), Some(BASE), "{x}");
+            assert_ne!(pixel(&out, x, 100), Some(BASE), "{x}");
+        }
+        assert_eq!(pixel(&out, 75, 60), Some(BASE));
+    }
+
+    /// A hard shadow follows elliptical corners: beside a pill's ends it
+    /// is the ellipse's, not a circle's of the radii's mean.
+    #[test]
+    fn a_hard_shadow_follows_elliptical_corners() {
+        const BASE: u32 = 0x204060;
+        let (out, _) = draws(
+            "<body style='margin:0;background:#204060'><div style='margin:40px;\
+             width:200px;height:40px;border-radius:50%;box-shadow:0 4px 0 #000000'></div>",
+            Marks::default(),
+        );
+        // Below the box's bottom left, the shadow's ellipse is centred at
+        // (140, 64) with radii 100 by 20: at row 81 it reaches x 92.
+        assert_eq!(pixel(&out, 60, 81), Some(BASE));
+        assert_eq!(pixel(&out, 140, 82), Some(0));
+    }
+
+    /// The work `shadows` cast by `caster` charge on the default frame.
+    fn shadow_work(shadows: &[td_css::values::Shadow], caster: &shadow::Caster) -> usize {
+        let mut sink = |_| {};
+        let mut p = painter(&mut sink);
+        let shade = shadow::Shade::of(&mut p, shadows, 1.0, caster, Ground::of(0x204060)).unwrap();
+        shadow::paint(&mut p, &shade, caster, frame().pane);
+        p.worked
+    }
+
+    fn black_shadow(blur: f64) -> td_css::values::Shadow {
+        td_css::values::Shadow {
+            x: 0.0,
+            y: 0.0,
+            blur,
+            spread: 0.0,
+            color: td_css::values::Color::BLACK,
+            inset: false,
+        }
+    }
+
+    /// Each cell pays for every shadow's share there: two rounded shadows
+    /// cost about twice one.
+    #[test]
+    fn shadows_are_charged_their_shares() {
+        let caster = shadow::Caster {
+            outer: [100.0, 100.0, 200.0, 200.0],
+            radii: [(30.0, 30.0); 4],
+        };
+        let one = black_shadow(16.0);
+        let (single, double) = (
+            shadow_work(&[one], &caster),
+            shadow_work(&[one, one], &caster),
+        );
+        assert!(double * 10 > single * 18, "{single} {double}");
+        assert!(single > 20_000, "{single}");
+    }
+
+    /// A rounded box's curve mixes its colour with the shadow beneath it,
+    /// not the ground: a focus ring's corner shows no notch of the page.
+    #[test]
+    fn a_rounded_box_s_curve_lies_over_its_shadow() {
+        let (out, _) = draws(
+            "<body style='margin:0;background:#ffffff'><div style='margin:40px;width:100px;\
+             height:40px;border-radius:8px;background:#ffffff;box-shadow:0 0 0 3px #0000ff'>",
+            Marks::default(),
+        );
+        // Row 42's curve crosses pixels 41 and 42; pixel 40 lies outside.
+        assert_eq!(pixel(&out, 40, 42), Some(0x0000ff));
+        let crossed = pixel(&out, 42, 42).unwrap();
+        assert!(
+            crossed >> 16 < 200 && crossed & 0xff == 0xff,
+            "{crossed:06x}"
+        );
+        assert_eq!(pixel(&out, 60, 60), Some(0xffffff));
+    }
+
+    /// A box's entry in the index by height spans its shadows that show,
+    /// not a transparent one.
+    #[test]
+    fn only_shadows_that_show_widen_a_box_s_span() {
+        let below = |colour: &str| {
+            let laid = laid(&format!(
+                "<body style='margin:0'><div style='height:20px;box-shadow:0 300px {colour}'>"
+            ));
+            laid.box_spans().iter().fold(0.0f64, |b, s| b.max(s.below))
+        };
+        assert!(below("#000000") > 300.0);
+        assert!(below("transparent") < 1.0);
+    }
+
+    /// A crossed pixel over shadows pays for their shares there too.
+    #[test]
+    fn a_curve_over_shadows_is_charged_their_shares() {
+        let caster = shadow::Caster {
+            outer: [0.0, 0.0, 100.0, 200.0],
+            radii: [(50.0, 100.0); 4],
+        };
+        let mut sink = |_| {};
+        let mut maker = painter(&mut sink);
+        let shade = shadow::Shade::of(
+            &mut maker,
+            &[black_shadow(16.0)],
+            1.0,
+            &caster,
+            Ground::of(0x204060),
+        )
+        .unwrap();
+        let shape = |shade| rounded::Rounded {
+            outer: caster.outer,
+            radii: caster.radii,
+            inner: caster.outer,
+            inner_radii: caster.radii,
+            ground: 0x204060,
+            background: 0xff0000,
+            filled: true,
+            sides: [0xff0000; 4],
+            parted: false,
+            picture: None,
+            beneath: None,
+            shade,
+        };
+        let worked = |shape: &rounded::Rounded| {
+            let mut sink = |_| {};
+            let mut p = painter(&mut sink);
+            rounded::paint(&mut p, shape, frame().pane);
+            p.worked
+        };
+        let (bare, shaded) = (worked(&shape(None)), worked(&shape(Some(&shade))));
+        assert!(shaded > bare * 2, "{bare} {shaded}");
+    }
+
+    /// Each row pays for its setup, each shadow's spans and the sorting of
+    /// its cuts, though the box covers every cell it would sample: a box
+    /// taller than the pane, rounded 1 px by half its height, so each row
+    /// is its own, its hard shadows within it but at its sides.
+    #[test]
+    fn a_shadows_rows_are_charged_their_setup() {
+        let caster = shadow::Caster {
+            outer: [-100.0, -100.0, 500.0, 400.0],
+            radii: [(1.0, 250.0); 4],
+        };
+        let one = black_shadow(0.0);
+        let shadows = [one; 8];
+        let worked = shadow_work(&shadows, &caster);
+        // 300 rows, each 2 units and 3 a shadow, and sorting 18 cuts.
+        assert!(worked >= 300 * (2 + 3 * 8 + 18), "{worked}");
+    }
+
+    /// A box whose shadow reaches damage it does not meet is visited for
+    /// its shadow.
+    #[test]
+    fn a_shadow_past_its_box_is_painted_in_damage_beside_it() {
+        let laid = laid(
+            "<body style='margin:0;background:#204060'><div style='margin:40px;\
+             width:40px;height:20px;box-shadow:0 30px #000000'></div>",
+        );
+        let damage = Rect {
+            x: 0,
+            y: 70,
+            width: 400,
+            height: 30,
+        };
+        let memory = Budget::new(64 << 20).unwrap();
+        let mut out = Vec::new();
+        paint(
+            &laid,
+            &mut measure(WANT),
+            &frame(),
+            damage,
+            &Marks::default(),
+            &mut Scratch::new(&memory),
+            &mut |d| out.push(d),
+        );
+        assert_eq!(pixel(&out, 50, 80), Some(0));
+    }
+
+    #[test]
+    fn a_corners_rows_each_leave_out_the_box() {
+        const BASE: u32 = 0x204060;
+        let (out, _) = draws(
+            "<body style='margin:0;background:#204060'><div style='margin:100px;\
+             width:60px;height:60px;border-radius:16px;box-shadow:0 0 64px #000000'></div>",
+            Marks::default(),
+        );
+        // Outside the curve of the top left corner, centre (116, 116).
+        for y in 100..116 {
+            let dy = 116.0 - (y as f64 + 0.5);
+            let edge = 116.0 - (256.0 - dy * dy).max(0.0).sqrt();
+            let x = (edge - 1.5).floor() as i64;
+            if x >= 100 {
+                assert_ne!(pixel(&out, x, y), Some(BASE), "({x}, {y})");
+            }
+        }
+        assert_eq!(pixel(&out, 130, 130), Some(BASE));
+        let (out, _) = draws(
+            "<body style='margin:0;background:#204060'><div style='margin:40px;\
+             width:0;height:0;box-shadow:0 0 0 4px #000000'></div>",
+            Marks::default(),
+        );
+        assert_eq!(pixel(&out, 38, 38), Some(0));
+    }
+
+    /// However tall the box, a shadow costs the rows shown, its straight
+    /// part a band each side, and its falloff a cell at a time.
+    #[test]
+    fn a_tall_shadow_paints_only_the_rows_shown() {
+        let (out, painted) = draws(
+            "<body style='margin:0;background:#204060'><div style='margin:60px;\
+             width:100px;height:100000px;box-shadow:0 0 40px #000000'></div>",
+            Marks::default(),
+        );
+        assert!(!painted.cut);
+        assert!(fills(&out).len() < 1500, "{}", fills(&out).len());
+        // The straight part of each side is one band of a cell a column.
+        let banded = fills(&out)
+            .iter()
+            .filter(|&&(clip, c)| c != 0x204060 && clip.height > 150)
+            .count();
+        assert!(banded >= 2, "{banded}");
     }
 }

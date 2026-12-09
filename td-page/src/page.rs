@@ -73,6 +73,22 @@ pub(crate) fn opacity(style: &ComputedStyle) -> u8 {
     }
 }
 
+/// How far a box's outer shadows that show reach above and below its
+/// border box, in CSS px: each offset and spread, three deviations of
+/// its blur and a device pixel's coverage more.
+pub(crate) fn shadow_reach(style: &ComputedStyle) -> (f64, f64) {
+    let Some(ComputedValue::Shadows(shadows)) = style.get(Property::BoxShadow) else {
+        return (0.0, 0.0);
+    };
+    shadows
+        .iter()
+        .filter(|s| !s.inset && s.color.alpha > 0)
+        .fold((0.0f64, 0.0f64), |(above, below), s| {
+            let reach = 1.5 * s.blur + s.spread.max(0.0) + 1.0;
+            (above.max(reach - s.y), below.max(reach + s.y))
+        })
+}
+
 /// Whether `style` is laid but not shown: `visibility: hidden` or
 /// `collapse`.
 pub(crate) fn invisible(styled: &Styled, style: StyleId) -> bool {
@@ -962,10 +978,12 @@ impl Laid {
                 memory,
             )?;
         }
+        // A box's ink is its border box and its outer shadows' reach.
         let box_spans = chunks(painted.as_slice(), memory, |&at| {
             let g = layout.boxes.get(at as usize)?;
             let (top, bottom) = (g.border.y, g.border.y + g.border.height);
-            Some(Extent::over(top, bottom, top, bottom))
+            let (above, below) = styled.style(g.style).map_or((0.0, 0.0), shadow_reach);
+            Some(Extent::over(top - above, bottom + below, top, bottom))
         })?;
         let mut links: BudgetVec<(NodeId, u32)> = BudgetVec::new(memory)?;
         for (index, line) in layout.lines.iter().enumerate() {

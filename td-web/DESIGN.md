@@ -2993,7 +2993,8 @@ order, then every glyph.
 1. The canvas: the root element's background colour, else that of the
    HTML body element, the root's first `body` or `frameset` child (CSS
    2.2 §14.2), else `PAPER`, over the whole pane.
-2. Each box in tree order: its background colour over its border box,
+2. Each box in tree order: its outer shadows (below, "Shadows"), then
+   its background colour over its border box,
    then each border side as a fill of its width, every style but `none`
    and `hidden` drawn solid; one with rounded corners as below,
    "Rounded corners". On a page with floats, inline-blocks or
@@ -3132,6 +3133,44 @@ curves' length in fills, and a few fills a row more; the rows between
 them a few fills in all. An inline box's background and a box's
 `overflow` clip are not rounded.
 
+**Shadows.** A block-level box's outer shadows (td-css's
+`box-shadow`) are painted just before its background
+(`paint/shadow.rs`); an inline box and a picture in a line cast none.
+Each is the box's border edge offset and grown by its spread, its
+corners' radii grown with it as Backgrounds 3 grows them (a radius
+smaller than the spread less, so a square corner stays square), even
+a box of no area casting its spread. A point's share of a shadow's
+colour is that shape blurred by a Gaussian of half the blur radius:
+for a rectangle exactly, the product of each axis's difference of erf;
+within three deviations of a rounded corner, each of 16 rows' extent
+blurred across and the rows weighed by the Gaussian down; a hard
+shadow's share the pixel's coverage, sampled in 16 rows of its shape
+as a rounded box's edge is, so an elliptical corner's shadow is the
+ellipse's. At a point every shadow's colour at its share is laid over
+those below it, the last listed lowest, and the one colour composed
+through the box's ground and opacity groups as any colour is; it is
+drawn outside the box's border edge, rounded with it, and not where
+it leaves the ground as it shows, and where the box's curve crosses a
+pixel the box mixes its colour with the shadows' there, not the
+ground's; a rounded box that draws nothing of its own leaves its
+shadow's inner edge cut at the pixel centres the box covers. A point
+past three deviations of a shape is none of it, and one three within
+it the whole. The falloff is sampled every quarter deviation of the
+narrowest blur, at most every 8 device pixels each way, and runs of
+the same colour are one fill; rows past every shape's
+corners and the box's are one band each part, the box's corner rows
+each its own, as its edge moves, and a cell of rows stops at the box's
+top or bottom. Each row and cell is charged its work ("Paint work"),
+and only the rows within the clip and the damage are visited; a box
+is visited for damage its shadows reach: its entry in the index by
+height spans the reach of its shadows that show, each offset, spread
+and three deviations of blur. A shadow is composed over its box's
+ground, not over the boxes painted before it: where it falls on an
+earlier neighbour within about two deviations, as a grid of cards'
+soft shadows do, it covers that neighbour's edge with the shaded
+ground rather than shading the neighbour. An inset shadow is not
+drawn.
+
 Every draw is clipped to the pane
 and the damage; a box whose `overflow` is `hidden` or `clip` clips its
 descendants to its padding box, and `auto` and `scroll` draw as
@@ -3191,16 +3230,30 @@ levels, about 18.1 KiB of the window thread's stack while it paints.
 **Paint work.** A unit of `MAX_PAINT_WORK` stands for about 20 ns of
 the window thread's arithmetic, and decoration is charged by what it
 computes, before it computes it: a span of a rounded edge across a
-row (its corners' square roots and divisions) a unit, and a crossed
-pixel's shares of its row's spans a unit. A rounded box's row
-samples its outer and inner edges at 16 heights, 33 units with the
-row's own, 65 for a picture's box and the box beneath it. A shape
-that draws nothing is skipped before any of it. The work bound so
-holds decoration to about 20 ms of arithmetic, besides the fills it
-draws, which `MAX_PAINT` and the pixel bound hold: 360 boxes 100,000
-px tall, rounded to pills, a border and a background each, laid on
-one another at 1920x1200, are cut at the bound in 27 ms, within the
-worst paint below.
+row (its corners' square roots and divisions) a unit, a crossed
+pixel's shares of its row's spans a unit, an erf a unit, and sorting
+a list a unit an entry.
+- A rounded box's row samples its outer and inner edges at 16
+  heights, 33 units with the row's own, 65 for a picture's box and
+  the box beneath it; each pixel its curve crosses a unit, two
+  beneath a picture, and the shadows' shares there where it lies
+  over them.
+- A shadowed box's row costs 2 units, 3 a shadow (its band and two
+  spans) and a unit each place the row parts at, sorted, whether or
+  not it samples a cell; each sampled cell costs every shadow's share
+  there: 4 a rectangle's four erf, 80 a rounded corner's 16 rows
+  each a span and four erf, 16 a hard shadow's sampled rows.
+  Making a box's shadows costs 3 a shadow that shows, though none of
+  its rows meets the clip.
+
+A shape that draws nothing, a transparent shadow among them, is
+skipped before any of it. The work bound so holds decoration to about
+20 ms of arithmetic, besides the fills it draws, which `MAX_PAINT`
+and the pixel bound hold. Laid on one another at 1920x1200, 360 boxes
+100,000 px tall, rounded to pills, a border and a background each,
+are cut at the bound in 27 ms, and 360 rounded 1 px by half their
+height, each casting 32 shadows of a 100 px blur, in 11 ms: within
+the worst paint below.
 
 Eight panes is room for what a page shows: a pane of text charges
 about two (ems overlap at their advances), the canvas and each nested
@@ -3678,8 +3731,8 @@ td-layout's automatic one (increment 6); of generated content
 hidden rather than showing inline); and a pseudo-element's inline
 margins, borders and padding, as any inline box's; presentational
 attributes; web fonts
-(`@font-face` is skipped); background images, shadows and
-transforms (td-css computes none); SVG and MathML,
+(`@font-face` is skipped); background images and
+transforms (td-css computes neither); SVG and MathML,
 outside td-dom's projection; frames, `object`, `embed`, `video` and
 `audio`; and `:visited`, which td-css never matches.
 

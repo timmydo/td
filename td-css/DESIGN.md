@@ -449,6 +449,18 @@ border box's side along it (a calc() mixing the two keeps both), held
 in f32 so the value is no larger than the others; `Radius::resolve`
 gives px for a side, never negative. Its em, rem and viewport units
 compute as any length's. The border shorthands do not reset it.
+`box-shadow` (Backgrounds 3 §7.1) is `none` or one to MAX_SHADOWS
+shadows apart by commas, each two offsets, an optional nonnegative blur
+and an optional spread, all lengths in one run (a percentage is
+invalid, as is a negative blur written; one a calc() computes below
+zero is 0), with a colour and `inset` each at most once before or after
+the run. It computes to `ComputedValue::Shadows`, a shared list of
+`Shadow`s in px, a missing blur or spread 0 and a missing colour, or
+`currentcolor`, the element's computed colour; a list past
+MAX_SHADOWS, like any invalid value, drops its declaration. A list
+whose lengths are all absolute and whose shadows all name a colour
+computes once, as parsed, every element sharing it; any other computes
+per element.
 `overflow` accepts one value for both axes or two in x/y order. `font`
 accepts optional style, variant and weight (each at most once, with normal
 filling omitted slots), a required size, optional slash line-height, and
@@ -578,6 +590,7 @@ no layout reads yet (below, "Grid").
 | letter-spacing | normal, signed length (no percentage) | normal; yes |
 | opacity | number or percentage, clamped to [0,1] | 1; no |
 | border-{top-left,top-right,bottom-right,bottom-left}-radius | one or two nonnegative length-percentages, horizontal then vertical | 0; no |
+| box-shadow | none, or one to MAX_SHADOWS shadows apart by commas (below) | none; no |
 | list-style-position | outside, inside | outside; yes |
 | border-collapse | separate, collapse | separate; yes |
 | border-spacing | one nonnegative length for both axes, or the horizontal then the vertical; no percentage | 0; yes |
@@ -1010,6 +1023,7 @@ MAX_STYLE_BYTES.
 | MAX_FAMILIES | 32 names in a font-family value |
 | MAX_GRID_TRACKS | 1,000 explicit tracks per track list, integer `repeat()`s expanded and an automatic repeat's tracks counted once; 1,000 line names per list as written; 1,000 rows and 1,000 columns per `grid-template-areas`; past it the declaration is invalid, not a refusal |
 | MAX_GRID_AREAS | 1,000 named areas per `grid-template-areas`; past it the declaration is invalid |
+| MAX_SHADOWS | 32 shadows per `box-shadow`; past it the declaration is invalid |
 | MAX_GRID_LINE | 10,000, the magnitude grid line integers and spans clamp to as parsed |
 | MAX_CONTENT_ITEMS | 64 items per `content` value; past it the declaration is invalid |
 | MAX_CONTENT_BYTES | 16 KiB of strings per `content` value, its items together; past it the declaration is invalid |
@@ -1109,15 +1123,15 @@ td-css does not give yet. `conditions::source_size` and
 `ComputeStats` and `HTML_UA_CSS`; these and
 `values::{ComputedStyle, ComputedValue, Property}` are re-exported at the
 crate root. `Property::ALL`, `name`, `inherited` and `initial` describe
-the fixed 88-longhand roster, in declaration order: the 52 a style holds
-itself, then the 36 of its shared rare group ("Computed-style
+the fixed 89-longhand roster, in declaration order: the 52 a style holds
+itself, then the 37 of its shared rare group ("Computed-style
 sharing"), which no caller sees but in that order. `initial` supplies context-free seeds; border
 colors, border widths, overflow and display also undergo the contextual
 computation above. `ComputedStyle::new(&Budget)` fallibly builds initial values with invisible
 borders. `try_clone` replaces owned Clone, and `Property::initial(&Budget)`
 is fallible for owning values. `ComputedStyle::get` yields immutable typed
 values (keywords, RGBA colors, px/percentage/auto and unresolved calc() lengths, family lists,
-weights, scalar numbers, decoration flags, border spacing's px pair, a corner's radii (`Corner`), the grid track lists (`TrackList`), areas (`GridAreas`) and lines (`GridLine`) and the `content` lists (`Content`) "Computed property set" describes, read through accessors); `font_size` and `color` are convenient
+weights, scalar numbers, decoration flags, border spacing's px pair, a corner's radii (`Corner`), a shadow list (`Shadow`s), the grid track lists (`TrackList`), areas (`GridAreas`) and lines (`GridLine`) and the `content` lists (`Content`) "Computed property set" describes, read through accessors); `font_size` and `color` are convenient
 typed accessors. `custom_property(name)` exposes an immutable computed
 token slice, or None for missing/guaranteed-invalid values. A computed style owns its values and cannot be populated
 with caller-constructed non-finite values. The crate documentation has
@@ -1444,16 +1458,17 @@ collided bucket is bounded by MAX_STYLE_COMPARISONS and MAX_POOL_WORK,
 and equality, not the key, decides sharing.
 
 A style holds its 52 common longhands itself and shares a group of
-the 36 rarely set ones, the roster's last (`Property::FIRST_RARE` on):
+the 37 rarely set ones, the roster's last (`Property::FIRST_RARE` on):
 `clear`, `opacity`, `top`, `right`, `bottom`, `left`, `table-layout`,
 the twelve flex and alignment longhands, the twelve grid ones
-("Grid"), `content` ("Generated content") and the four corner radii
-("Computed property set"). None inherits, and most elements set none:
-the corpus ("Corpus evidence") lists `opacity` (328 declarations over
-eight sites) among its frequent properties but neither `clear` nor
-the offsets, which only positioned boxes read, only tables, flex and
-grid boxes set the next, `content` matters on a pseudo-element alone,
-and only rounded boxes set the radii. No common longhand's
+("Grid"), `content` ("Generated content"), and the four corner radii
+and `box-shadow` ("Computed property set"). None inherits, and most
+elements set none: the corpus ("Corpus evidence") lists `opacity`
+(328 declarations over eight sites) among its frequent properties but
+neither `clear` nor the offsets, which only positioned boxes read,
+only tables, flex and grid boxes set the next, `content` matters on a
+pseudo-element alone, and only rounded or shadowed boxes set the
+radii and shadows. No common longhand's
 computation reads one, nor does `finish`; the one
 rare value read from a parent is `justify-items`' legacy position (§4,
 "Grid"), and only from a parent whose group is not the initial one.
@@ -1464,8 +1479,8 @@ declaration is substituted and computed as any is, after the common
 longhands and so with the element's own font size; `inherit` reads
 the parent's group and `initial` and `unset` the initial values. The
 first value that differs from the initial group's copies the group
-(36 values, a grid or `content` value's storage shared by its handle,
-not copied)
+(37 values, a grid, `content` or shadow value's storage shared by its
+handle, not copied)
 and writes the copy; one that computes to the initial value copies
 nothing. A group marks, in a 64-bit `set`, the slots whose value is not
 its initial one to the bit, kept by every write, so the pool's
@@ -1496,11 +1511,12 @@ up, and compared with its bucket's
 each against
 MAX_STYLE_COMPARISONS), then either replaced by its canonical equal or
 retained, charged once: 128 bytes for its index entry and its doubled
-storage, 1,872 bytes in all, and its grid and `content` values' own
-storage, doubled as a style's font families are: a track list's, an
-areas value's or a `content` list's owner and its arrays at their
-capacity, and each name or string twice its heap capacity and 32
-bytes. A group
+storage, 1,920 bytes in all, and its grid, `content` and shadow
+values' own storage, doubled as a style's font families are: a track
+list's, an areas value's or a `content` list's owner and its arrays
+at their capacity, each name or string twice its heap capacity and 32
+bytes, and a shadow list's owner and its shadows at their capacity, a
+visit a shadow as its work. A group
 holding a value is charged it however many groups share its handle, so
 two distinct groups with one track list are charged it twice. Nothing is
 looked up by a group's address, which a freed group's successor
@@ -1516,9 +1532,9 @@ signed zeros alike gave a group's 2,048 variants one bucket a page
 could fill without the key (1,500 elements over them, or 10,000 over
 256, were refused MAX_STYLE_COMPARISONS; both are now admitted, three
 styles, with each variant retained). Each variant is charged its
-1,872 bytes though its style merges, so a page of tens of thousands
+1,920 bytes though its style merges, so a page of tens of thousands
 of distinct signed-zero combinations (64,000 elements over 64 `order`
-classes and 1,024 variants, about 1.9 MB) is refused MAX_POOL_BYTES.
+classes and 1,024 variants, about 2.0 MB) is refused MAX_POOL_BYTES.
 The one
 pass over its marked slots also gives a second fingerprint that hashes
 signed zeros alike and passes over a slot `==` its initial value (the
@@ -1612,10 +1628,10 @@ every process and with fixed keys):
 | an 8,000-property map and 2,000 children adding one each | `MAX_POOL_BYTES` at 100 | |
 
 A style is charged 9,728 bytes with its 52 common longhands and its
-group's handle, and each distinct rare group 1,872 bytes once and its
-grid and `content` values' storage, so MAX_POOL_BYTES admits some
-6,900 distinct styles (6,896 of `<p style="width:Npx">`, each
-distinct), 5,783 that each bring a group of their own as well (`<p
+group's handle, and each distinct rare group 1,920 bytes once and its
+grid, `content` and shadow values' storage, so MAX_POOL_BYTES admits
+some 6,900 distinct styles (6,896 of `<p style="width:Npx">`, each
+distinct), 5,759 that each bring a group of their own as well (`<p
 style="order:N">`), and some 5,500 elements each with its own custom
 map (5,495 of `<p style="--x:N">`). Each figure is a page of such
 paragraphs through td-layout's StyledDocument at default limits,

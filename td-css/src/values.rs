@@ -10,6 +10,7 @@ mod grid;
 mod layout;
 use color::parse_color;
 pub use content::{Content, ContentItem, MAX_CONTENT_BYTES, MAX_CONTENT_ITEMS};
+pub use decoration::MAX_SHADOWS;
 pub use grid::{
     Breadth, GridArea, GridAreas, GridLine, Repeat, TrackItem, TrackList, TrackSize,
     MAX_GRID_AREAS, MAX_GRID_LINE, MAX_GRID_TRACKS,
@@ -109,6 +110,7 @@ pub enum Property {
     BorderTopRightRadius,
     BorderBottomRightRadius,
     BorderBottomLeftRadius,
+    BoxShadow,
 }
 
 impl Property {
@@ -201,6 +203,7 @@ impl Property {
         Self::BorderTopRightRadius,
         Self::BorderBottomRightRadius,
         Self::BorderBottomLeftRadius,
+        Self::BoxShadow,
     ];
 
     pub fn name(self) -> &'static str {
@@ -293,6 +296,7 @@ impl Property {
             Self::BorderTopRightRadius => "border-top-right-radius",
             Self::BorderBottomRightRadius => "border-bottom-right-radius",
             Self::BorderBottomLeftRadius => "border-bottom-left-radius",
+            Self::BoxShadow => "box-shadow",
         }
     }
 
@@ -357,6 +361,7 @@ impl Property {
                     | Self::VerticalAlign
                     | Self::TextIndent
                     | Self::LetterSpacing
+                    | Self::BoxShadow
             )
     }
     fn border_color(self) -> bool {
@@ -370,7 +375,11 @@ impl Property {
     }
     /// Lengths that take no percentage.
     fn no_percentage(self) -> bool {
-        self.border() || matches!(self, Self::LetterSpacing | Self::BorderSpacing)
+        self.border()
+            || matches!(
+                self,
+                Self::LetterSpacing | Self::BorderSpacing | Self::BoxShadow
+            )
     }
     fn border(self) -> bool {
         matches!(
@@ -477,6 +486,7 @@ impl Property {
             p if p.border_color() => ComputedValue::Color(Color::BLACK),
             property if property.border() => ComputedValue::Length(Length::Px(3.0)),
             p if p.corner() => ComputedValue::Corner(Corner::SQUARE),
+            Self::BoxShadow => ComputedValue::Keyword("none"),
             _ => ComputedValue::Length(Length::Px(0.0)),
         })
     }
@@ -611,6 +621,32 @@ impl Corner {
     };
 }
 
+/// One `box-shadow` (Backgrounds 3 §7.1): its offsets, its blur radius,
+/// never negative, and its spread in px; its colour, `currentcolor`
+/// already the element's; and whether it is inset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shadow {
+    pub x: f64,
+    pub y: f64,
+    pub blur: f64,
+    pub spread: f64,
+    pub color: Color,
+    pub inset: bool,
+}
+
+impl Shadow {
+    /// Equal to the bit, as `ComputedValue::same` compares.
+    fn same(&self, other: &Self) -> bool {
+        let bits = |a: f64, b: f64| a.to_bits() == b.to_bits();
+        bits(self.x, other.x)
+            && bits(self.y, other.y)
+            && bits(self.blur, other.blur)
+            && bits(self.spread, other.spread)
+            && self.color == other.color
+            && self.inset == other.inset
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Family {
     Generic(&'static str),
@@ -649,6 +685,8 @@ pub enum ComputedValue {
     },
     /// A `border-*-radius` longhand.
     Corner(Corner),
+    /// `box-shadow` other than `none`.
+    Shadows(BudgetShared<BudgetVec<Shadow>>),
 }
 
 /// The rare group's length: the longhands from `Property::FIRST_RARE` on.
@@ -833,6 +871,10 @@ impl ComputedValue {
                 radius(a.horizontal, b.horizontal) && radius(a.vertical, b.vertical)
             }
             (Self::GridTracks(a), Self::GridTracks(b)) => BudgetShared::ptr_eq(a, b) || a.same(b),
+            (Self::Shadows(a), Self::Shadows(b)) => {
+                BudgetShared::ptr_eq(a, b)
+                    || (a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| a.same(b)))
+            }
             _ => self == other,
         }
     }
@@ -848,7 +890,8 @@ impl ComputedValue {
             | Self::GridTracks(_)
             | Self::GridAreas(_)
             | Self::GridLine(_)
-            | Self::Content(_) => return None,
+            | Self::Content(_)
+            | Self::Shadows(_) => return None,
             Self::Weight(v) => Self::Weight(*v),
             Self::Decoration(v) => Self::Decoration(*v),
             Self::Spacing {
@@ -877,6 +920,7 @@ impl ComputedValue {
             Self::GridAreas(v) => Self::GridAreas(v.try_clone()?),
             Self::GridLine(v) => Self::GridLine(v.try_clone()?),
             Self::Content(v) => Self::Content(v.try_clone()?),
+            Self::Shadows(v) => Self::Shadows(v.try_clone()?),
             plain => plain.plain().ok_or(Error::InvalidContext)?,
         })
     }
@@ -896,6 +940,7 @@ impl Specified {
             Self::Spacing(axes) => Self::Spacing(axes.try_clone()?),
             Self::Tracks(list) => Self::Tracks(list.try_clone()?),
             Self::Positioned(word) => Self::Positioned(word),
+            Self::Shadows(list) => Self::Shadows(list.try_clone()?),
         })
     }
 }
@@ -959,6 +1004,8 @@ pub(crate) enum Specified {
     /// A track list whose lengths need the element's font sizes; one
     /// that needs none is computed as parsed, `Ready`.
     Tracks(BudgetShared<TrackList<Axis>>),
+    /// A `box-shadow` list as written, computed per element.
+    Shadows(BudgetShared<BudgetVec<decoration::WrittenShadow>>),
     /// `position: absolute` or `fixed`: only a pseudo-element's cascade
     /// takes it, computing the keyword; an element's drops it as the
     /// invalid value it is to every other caller (DESIGN.md, "Generated
@@ -1725,6 +1772,9 @@ pub(crate) fn compute_value(
         }
         Specified::Spacing(axes) => spacing(axes, font_size, root_font_size, viewport),
         Specified::Tracks(list) => tracks(list, font_size, root_font_size, viewport, memory)?,
+        Specified::Shadows(list) => {
+            decoration::compute_shadows(list, font_size, root, color, memory)?
+        }
         Specified::Length(value, unit) => {
             let em = if property == Property::FontSize {
                 parent.map(ComputedStyle::font_size).unwrap_or(16.0)

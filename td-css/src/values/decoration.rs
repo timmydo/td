@@ -1,5 +1,5 @@
 //! The decoration longhands td-page paints: a corner's radii (Backgrounds
-//! 3 §5.1), and the `border-radius` shorthand.
+//! 3 §5.1) and the `border-radius` shorthand, and `box-shadow` (§7.1).
 use super::*;
 use Property::*;
 
@@ -95,6 +95,165 @@ pub(super) fn radius(
         ))?;
     }
     Ok(Some(out))
+}
+
+/// The most shadows one `box-shadow` lists; a longer list is invalid.
+pub const MAX_SHADOWS: usize = 32;
+
+/// One shadow as written: its offsets, blur and spread, its colour if
+/// given (`currentcolor` otherwise), and whether it is inset.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WrittenShadow {
+    lengths: [Axis; 4],
+    color: Option<ShadowColor>,
+    inset: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ShadowColor {
+    Color(super::Color),
+    Current,
+}
+
+/// `box-shadow` (Backgrounds 3 §7.1): `none`, or one to `MAX_SHADOWS`
+/// shadows apart by commas, each two offsets, an optional nonnegative
+/// blur and an optional spread, all lengths, with a colour and `inset`
+/// each at most once before or after them.
+pub(super) fn shadows(v: &[Component], memory: &Budget) -> Result<Option<Specified>, Error> {
+    if let Some(none) = keyword(v, &["none"]) {
+        return Ok(Some(none));
+    }
+    let mut list = td_alloc::BudgetVec::new(memory)?;
+    for one in v.split(|c| c.delim(',')) {
+        if list.len() == MAX_SHADOWS {
+            return Ok(None);
+        }
+        let Some(shadow) = shadow(one)? else {
+            return Ok(None);
+        };
+        list.try_push(shadow)?;
+    }
+    // One that needs no element computes once, as parsed.
+    let fixed = |axis: &Axis| match axis {
+        Axis::Length(_, unit) => !matches!(
+            unit,
+            Unit::Em | Unit::Rem | Unit::Vw | Unit::Vh | Unit::Vmin | Unit::Vmax
+        ),
+        Axis::Calculated(value) => !value.relative(),
+    };
+    let absolute = list.iter().all(|shadow| {
+        matches!(shadow.color, Some(ShadowColor::Color(_))) && shadow.lengths.iter().all(fixed)
+    });
+    if absolute {
+        let root = Root {
+            font_size: 0.0,
+            viewport: Viewport::NONE,
+        };
+        let computed = compute_shadows(&list, 0.0, root, super::Color::BLACK, memory)?;
+        return Ok(Some(Specified::Ready(computed)));
+    }
+    Ok(Some(Specified::Shadows(BudgetShared::new(memory, list)?)))
+}
+
+fn shadow(v: &[Component]) -> Result<Option<WrittenShadow>, Error> {
+    let mut lengths = [None; 4];
+    let mut count = 0usize;
+    // The lengths are one run: none may follow the colour or `inset`
+    // once a length has been followed by either.
+    let mut closed = false;
+    let mut color = None;
+    let mut inset = false;
+    for c in v.iter().filter(|c| !c.whitespace()) {
+        if c.ident()
+            .is_some_and(|name| name.eq_ignore_ascii_case("inset"))
+        {
+            if inset {
+                return Ok(None);
+            }
+            inset = true;
+            closed |= count > 0;
+            continue;
+        }
+        if let Some(axis) = parse_axis(BoxShadow, c)? {
+            let Some(slot) = lengths.get_mut(count).filter(|_| !closed) else {
+                return Ok(None);
+            };
+            *slot = Some(axis);
+            count += 1;
+            continue;
+        }
+        let written = match parse_color(core::slice::from_ref(c))? {
+            Some(Specified::Ready(ComputedValue::Color(c))) => ShadowColor::Color(c),
+            Some(Specified::CurrentColor) => ShadowColor::Current,
+            _ => return Ok(None),
+        };
+        if Option::replace(&mut color, written).is_some() {
+            return Ok(None);
+        }
+        closed |= count > 0;
+    }
+    if count < 2 {
+        return Ok(None);
+    }
+    let zero = Axis::Length(0.0, Unit::Px);
+    let [x, y, blur, spread] = lengths;
+    let (Some(x), Some(y)) = (x, y) else {
+        return Ok(None);
+    };
+    let blur = blur.unwrap_or(zero);
+    if negative(blur) {
+        return Ok(None);
+    }
+    Ok(Some(WrittenShadow {
+        lengths: [x, y, blur, spread.unwrap_or(zero)],
+        color,
+        inset,
+    }))
+}
+
+/// Whether a written length is below zero as written; a calc() is
+/// clamped when it is computed.
+fn negative(axis: Axis) -> bool {
+    matches!(axis, Axis::Length(n, _) if n < 0.0)
+}
+
+/// A shadow list computed: lengths in px at the element's font sizes and
+/// the viewport, a blur never negative, `currentcolor` the element's
+/// colour.
+pub(super) fn compute_shadows(
+    list: &[WrittenShadow],
+    em: f64,
+    root: Root,
+    color: super::Color,
+    memory: &Budget,
+) -> Result<ComputedValue, Error> {
+    let mut out = td_alloc::BudgetVec::with_capacity(memory, list.len())?;
+    for written in list {
+        let [x, y, blur, spread] = written.lengths.map(|axis| match axis {
+            Axis::Length(n, unit) => (n * unit_px(unit, em, root.font_size, root.viewport))
+                .clamp(-MAX_ABSOLUTE_VALUE, MAX_ABSOLUTE_VALUE),
+            Axis::Calculated(value) => {
+                match value.compute(em, root.font_size, root.viewport, Some(0.0), false) {
+                    Length::Px(px) => px,
+                    _ => 0.0,
+                }
+            }
+        });
+        let shadow = Shadow {
+            x,
+            y,
+            blur: blur.max(0.0),
+            spread,
+            color: match written.color {
+                Some(ShadowColor::Color(c)) => c,
+                Some(ShadowColor::Current) | None => color,
+            },
+            inset: written.inset,
+        };
+        out.push_within_capacity(shadow)
+            .map_err(|_| Error::InvalidContext)?;
+    }
+    Ok(ComputedValue::Shadows(BudgetShared::new(memory, out)?))
 }
 
 /// One to four radii given, the four corners filled: a missing top right
@@ -225,5 +384,119 @@ mod tests {
         assert_eq!(corners(&style("", "")), [(px(0.0), px(0.0)); 4]);
         assert!(crate::conditions::supports_matches("(border-radius: 1px / 50%)").unwrap());
         assert!(!crate::conditions::supports_matches("(border-radius: -1px)").unwrap());
+    }
+
+    fn shadows(style: &ComputedStyle) -> Vec<Shadow> {
+        match style.get(BoxShadow) {
+            Some(ComputedValue::Shadows(list)) => list.iter().copied().collect(),
+            Some(ComputedValue::Keyword("none")) => Vec::new(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn rgba(red: u8, green: u8, blue: u8, alpha: u8) -> crate::values::Color {
+        crate::values::Color {
+            red,
+            green,
+            blue,
+            alpha,
+        }
+    }
+
+    /// `box-shadow` computes each shadow's lengths to px, its blur and
+    /// spread defaulting to 0, its colour to `currentcolor` when none is
+    /// given, in either place, and `inset` before or after.
+    #[test]
+    fn box_shadows_compute_in_order() {
+        let at = |inline: &str| shadows(&style("", inline));
+        let shadow = |x, y, blur, spread, color, inset| Shadow {
+            x,
+            y,
+            blur,
+            spread,
+            color,
+            inset,
+        };
+        let red = rgba(255, 0, 0, 255);
+        assert_eq!(
+            at("box-shadow: 1px 2px 3px 4px red"),
+            [shadow(1.0, 2.0, 3.0, 4.0, red, false)]
+        );
+        assert_eq!(
+            at("box-shadow: red -1px -2px"),
+            [shadow(-1.0, -2.0, 0.0, 0.0, red, false)]
+        );
+        assert_eq!(
+            at("color: #00f; box-shadow: inset 0 0 1em rgba(0,0,0,.5), 2px 2px 0 -1px inset"),
+            [
+                shadow(0.0, 0.0, 16.0, 0.0, rgba(0, 0, 0, 128), true),
+                shadow(2.0, 2.0, 0.0, -1.0, rgba(0, 0, 255, 255), true)
+            ]
+        );
+        assert_eq!(
+            at("box-shadow: 1vw calc(1em + 2px) 0 0 currentcolor"),
+            [shadow(12.8, 18.0, 0.0, 0.0, rgba(0, 0, 0, 255), false)]
+        );
+        assert_eq!(at("box-shadow: 1px 1px; box-shadow: none"), []);
+        assert_eq!(at(""), []);
+        let mut many = String::from("box-shadow: 0 0");
+        for _ in 1..MAX_SHADOWS {
+            many.push_str(", 0 0");
+        }
+        assert_eq!(at(&many).len(), MAX_SHADOWS);
+        many.push_str(", 0 0");
+        assert_eq!(at(&many), []);
+    }
+
+    /// A list of absolute lengths and colours computes once, as parsed;
+    /// one with a relative length or `currentcolor` per element.
+    #[test]
+    fn fixed_shadows_compute_as_parsed() {
+        let memory = crate::memory().unwrap();
+        let parsed = |text: &str| {
+            let v = syntax::parse_components(text).unwrap();
+            super::shadows(v.value(), &memory).unwrap().unwrap()
+        };
+        for fixed in ["1px 2px red", "inset 0 0 calc(2px + 1pt) #000, 1in 0 blue"] {
+            assert!(
+                matches!(parsed(fixed), Specified::Ready(ComputedValue::Shadows(_))),
+                "{fixed}"
+            );
+        }
+        for relative in [
+            "1em 0 red",
+            "0 0 1vw red",
+            "1px 1px",
+            "1px 1px currentcolor",
+        ] {
+            assert!(
+                matches!(parsed(relative), Specified::Shadows(_)),
+                "{relative}"
+            );
+        }
+    }
+
+    /// An invalid shadow drops the whole declaration.
+    #[test]
+    fn an_invalid_box_shadow_is_dropped() {
+        for invalid in [
+            "box-shadow: 1px",
+            "box-shadow: 1px 2px -3px",
+            "box-shadow: 1px red 2px",
+            "box-shadow: 1px inset 2px",
+            "box-shadow: inset inset 1px 1px",
+            "box-shadow: 1px 2px 3px 4px 5px",
+            "box-shadow: 10% 1px",
+            "box-shadow: 1px 2px red blue",
+            "box-shadow: 1px 2px,",
+            "box-shadow: none, 1px 1px",
+            "box-shadow: 1px 1px auto",
+        ] {
+            let style = style("* { box-shadow: 9px 9px }", invalid);
+            assert_eq!(shadows(&style).len(), 1, "{invalid}");
+            assert_eq!(shadows(&style).first().map(|s| s.x), Some(9.0), "{invalid}");
+        }
+        assert!(crate::conditions::supports_matches("(box-shadow: 0 0 1px red)").unwrap());
+        assert!(!crate::conditions::supports_matches("(box-shadow: 1px)").unwrap());
     }
 }

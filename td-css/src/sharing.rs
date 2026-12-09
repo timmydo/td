@@ -536,7 +536,8 @@ fn value_work(value: &ComputedValue) -> usize {
         | ComputedValue::GridTracks(_)
         | ComputedValue::GridAreas(_)
         | ComputedValue::GridLine(_)
-        | ComputedValue::Content(_) => owned_work(value),
+        | ComputedValue::Content(_)
+        | ComputedValue::Shadows(_) => owned_work(value),
         _ => 0,
     }
 }
@@ -573,6 +574,7 @@ fn owned_work(value: &ComputedValue) -> usize {
         ComputedValue::Content(content) => {
             content.items().len() + content_texts(content).map(|t| t.len()).sum::<usize>()
         }
+        ComputedValue::Shadows(list) => list.len(),
         _ => 0,
     }
 }
@@ -599,6 +601,10 @@ fn owned_charge(value: &ComputedValue) -> usize {
             2 * size_of::<Content>()
                 + 2 * content.items.capacity() * size_of::<ContentItem>()
                 + content_texts(content).map(name).sum::<usize>()
+        }
+        ComputedValue::Shadows(list) => {
+            2 * size_of::<td_alloc::BudgetVec<crate::values::Shadow>>()
+                + 2 * list.capacity() * size_of::<crate::values::Shadow>()
         }
         _ => 0,
     }
@@ -854,6 +860,16 @@ fn hash_value(value: &ComputedValue, zero: Zero, hash: &mut impl Hasher) {
         } => {
             hash_number(*horizontal, zero, hash);
             hash_number(*vertical, zero, hash);
+        }
+        ComputedValue::Shadows(list) => {
+            list.len().hash(hash);
+            for shadow in list.iter() {
+                for n in [shadow.x, shadow.y, shadow.blur, shadow.spread] {
+                    hash_number(n, zero, hash);
+                }
+                let c = shadow.color;
+                (c.red, c.green, c.blue, c.alpha, shadow.inset).hash(hash);
+            }
         }
         ComputedValue::Corner(corner) => {
             for radius in [corner.horizontal, corner.vertical] {
@@ -1731,7 +1747,7 @@ mod tests {
         let group = 128 + 2 * size_of::<Rare>();
         // 48 bytes a rare longhand, a value staying 24, and 16 for the
         // doubled mask of marked slots.
-        assert_eq!(group, 1_872);
+        assert_eq!(group, 1_920);
         assert_eq!(size_of::<ComputedValue>(), 24);
         // The second shares the first's group: a style's charge alone.
         let [_, style, two, three, four]: [usize; 5] = charges.try_into().unwrap();
@@ -1747,12 +1763,12 @@ mod tests {
         );
         assert_eq!(style, 9_728);
         // The known group costs nothing; another is hashed (a visit and
-        // one a marked slot, not one each of the 36 values) and looked
+        // one a marked slot, not one each of the 37 values) and looked
         // up, then inserted (two operations) or compared once with its
         // equal (as many as hashing). The initial group marks none; the
         // second's marks `order`.
         assert_eq!(new - found, 1 + 2 + 4);
-        assert_eq!(crate::values::RARE, 36);
+        assert_eq!(crate::values::RARE, 37);
         assert_eq!(shared - found, 2 + 2 + 2);
         assert_eq!(pool.rare.len, 3);
     }

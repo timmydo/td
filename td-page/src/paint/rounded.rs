@@ -54,6 +54,9 @@ pub(super) struct Rounded<'a> {
     /// With a picture, the box it lies in, whose paint shows in the
     /// picture's corners; none, the ground.
     pub beneath: Option<&'a Rounded<'a>>,
+    /// The box's outer shadows, which show where the ground would in the
+    /// pixels its curve crosses; none, the ground alone.
+    pub shade: Option<&'a super::shadow::Shade>,
 }
 
 /// A picture a box's rounded corners cut (Backgrounds 3 §5.3): drawn with
@@ -145,7 +148,7 @@ fn inset((rx, ry): (f64, f64), depth: f64) -> f64 {
 }
 
 /// The shape's extent across at height `y`; none above or below it.
-fn span(edges: Edges, radii: Radii, y: f64) -> Option<(f64, f64)> {
+pub(super) fn span(edges: Edges, radii: Radii, y: f64) -> Option<(f64, f64)> {
     let [left, top, right, bottom] = edges;
     if !(y >= top && y < bottom) || right <= left {
         return None;
@@ -300,9 +303,17 @@ fn colour(shape: &Rounded<'_>, row: &Row, x: i64, y: i64) -> Option<u32> {
         let under = match shape.beneath {
             Some(beneath) => {
                 let (o, i) = (share(&row.under_outer, x), share(&row.under_inner, x));
-                drawn(beneath, o, i, x, y).unwrap_or(beneath.ground)
+                // Within the box beneath, its own ground; outside it, the
+                // shadows there.
+                drawn(beneath, o, i, x, y).unwrap_or_else(|| {
+                    if o < 1.0 {
+                        beneath.ground_at(x, y)
+                    } else {
+                        beneath.ground
+                    }
+                })
             }
-            None => shape.ground,
+            None => shape.ground_at(x, y),
         };
         return Some(mix(under, picture.over(x, y, under), outer));
     }
@@ -319,10 +330,16 @@ fn drawn(shape: &Rounded<'_>, outer: f64, inner: f64, x: i64, y: i64) -> Option<
     }
     let side = shape.side(x as f64 + 0.5, y as f64 + 0.5);
     let border = shape.sides.get(side).copied().unwrap_or(shape.background);
+    // Where the curve crosses, what lies outside it shows: the shadows.
+    let ground = if outer < 1.0 {
+        shape.ground_at(x, y)
+    } else {
+        shape.ground
+    };
     let mut out = 0u32;
     for shift in [16u32, 8, 0] {
         let channel = |c: u32| f64::from((c >> shift) & 255);
-        let value = channel(shape.ground) * (1.0 - outer)
+        let value = channel(ground) * (1.0 - outer)
             + channel(shape.background) * inner
             + channel(border) * ring;
         out |= (value.round().clamp(0.0, 255.0) as u32) << shift;
@@ -331,6 +348,17 @@ fn drawn(shape: &Rounded<'_>, outer: f64, inner: f64, x: i64, y: i64) -> Option<
 }
 
 impl Rounded<'_> {
+    /// What shows beneath the box at pixel (`x`, `y`): its shadows there,
+    /// else the ground.
+    fn ground_at(&self, x: i64, y: i64) -> u32 {
+        self.shade.map_or(self.ground, |shade| {
+            shade.at(x as f64 + 0.5, y as f64 + 0.5)
+        })
+    }
+    /// What `ground_at` costs at row `y`, in work units.
+    fn ground_cost(&self, y: i64) -> usize {
+        self.shade.map_or(0, |shade| shade.cost(y as f64 + 0.5))
+    }
     /// Which side's border colour a point in the border takes: in a
     /// corner, the one on its side of the line from the outer corner to
     /// the inner one, as CSS 2.2 §8.5.3 joins them.
@@ -378,16 +406,16 @@ impl Rounded<'_> {
 }
 
 /// Fills of equal colour along a run of rows, merged as they come.
-struct Runs {
-    y: i64,
-    height: u32,
-    clip: Rect,
-    open: Option<(i64, i64, u32)>,
+pub(super) struct Runs {
+    pub(super) y: i64,
+    pub(super) height: u32,
+    pub(super) clip: Rect,
+    pub(super) open: Option<(i64, i64, u32)>,
 }
 
 impl Runs {
     /// Pixels `from..to` in `colour`; none drawn for none.
-    fn add(&mut self, p: &mut Painter, from: i64, to: i64, colour: Option<u32>) {
+    pub(super) fn add(&mut self, p: &mut Painter, from: i64, to: i64, colour: Option<u32>) {
         match (self.open, colour) {
             (Some((start, end, c)), Some(colour)) if c == colour && end == from => {
                 self.open = Some((start, to, c));
@@ -398,7 +426,7 @@ impl Runs {
             }
         }
     }
-    fn flush(&mut self, p: &mut Painter) {
+    pub(super) fn flush(&mut self, p: &mut Painter) {
         let Some((from, to, colour)) = self.open.take() else {
             return;
         };
@@ -431,6 +459,7 @@ fn solid(
     y: i64,
     from: i64,
     to: i64,
+    pixel_cost: usize,
 ) -> bool {
     // A corner's part reaches as far in as its radius, or its border:
     // the box's, or beneath a picture the one it lies in.
@@ -441,6 +470,9 @@ fn solid(
     let corner_row = (y as f64) < (t + tl.1.max(tr.1)).max(it)
         || (y as f64 + 1.0) > (b - bl.1.max(br.1)).min(ib);
     if !parts.parted || !corner_row {
+        if !p.work(pixel_cost) {
+            return false;
+        }
         runs.add(p, from, to, colour(shape, row, from, y));
         return true;
     }
@@ -450,13 +482,13 @@ fn solid(
     while x < to {
         let beside = x < columns_left || x >= columns_right;
         if beside {
-            if !p.work(1 + usize::from(shape.beneath.is_some())) {
+            if !p.work(pixel_cost) {
                 return false;
             }
             runs.add(p, x, x + 1, colour(shape, row, x, y));
             x += 1;
         } else {
-            if !p.work(1 + usize::from(shape.beneath.is_some())) {
+            if !p.work(pixel_cost) {
                 return false;
             }
             let end = to.min(columns_right);
@@ -525,6 +557,9 @@ pub(super) fn paint(p: &mut Painter, shape: &Rounded<'_>, clip: Rect) {
             1
         };
         let row = Row::at(shape, y);
+        // A pixel mixed: its shares, and the shadows beneath it there.
+        let pixel_cost =
+            pixel_cost + shape.ground_cost(y) + shape.beneath.map_or(0, |b| b.ground_cost(y));
         let mut runs = Runs {
             y,
             height: u32::try_from(height).unwrap_or(1),
@@ -538,7 +573,7 @@ pub(super) fn paint(p: &mut Painter, shape: &Rounded<'_>, clip: Rect) {
             if cross_from > cross_to {
                 continue;
             }
-            if x < cross_from && !solid(p, &mut runs, shape, &row, y, x, cross_from) {
+            if x < cross_from && !solid(p, &mut runs, shape, &row, y, x, cross_from, pixel_cost) {
                 return runs.flush(p);
             }
             let mixed_to = cross_to.min(cross_from.saturating_add(MOST_CROSSED));
@@ -554,7 +589,7 @@ pub(super) fn paint(p: &mut Painter, shape: &Rounded<'_>, clip: Rect) {
             }
             x = cross_to;
         }
-        if x < to && !solid(p, &mut runs, shape, &row, y, x, to) {
+        if x < to && !solid(p, &mut runs, shape, &row, y, x, to, pixel_cost) {
             return runs.flush(p);
         }
         runs.flush(p);
@@ -616,6 +651,7 @@ mod tests {
             parted: false,
             picture: None,
             beneath: None,
+            shade: None,
         };
         let row = Row::at(&shape, 3);
         assert_eq!(row.coverage(0), (0.5, 0.0));
