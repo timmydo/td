@@ -17,7 +17,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use td_alloc::Budget;
@@ -972,7 +972,11 @@ fn the_command_line_refuses_what_it_cannot_do() {
 
 /// `put`'s commits from another connection until `stop` is set, so that
 /// the writer is busy between pops.
-fn busy_writer(f: &Fixture, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+fn busy_writer(
+    f: &Fixture,
+    stop: Arc<AtomicBool>,
+    commits: Arc<AtomicU64>,
+) -> std::thread::JoinHandle<()> {
     let path = f.socket("app");
     std::thread::spawn(move || {
         let b = budget();
@@ -981,9 +985,21 @@ fn busy_writer(f: &Fixture, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()
         let mut c = Client::new(Sock(stream), &s, &b).unwrap();
         let e = c.hello(&digest(V1.as_bytes()), "w").unwrap().store_epoch;
         let mut id = 10_000;
+        let mut late = 0;
         while !stop.load(Ordering::Relaxed) {
-            put(&mut c, e, id, 1).unwrap();
-            id += 1;
+            match put(&mut c, e, id, 1) {
+                Ok(_) => {
+                    id += 1;
+                    late = 0;
+                    commits.fetch_add(1, Ordering::Relaxed);
+                }
+                // On a loaded host a put can wait out its deadline behind
+                // the admins' checkpoints, an answer the server owes it;
+                // it goes again. Ten in a row, 50 s with no commit, fails:
+                // a writer that answers puts but never runs them.
+                Err(o) if o.starts_with("Aborted { reason: Deadline") && late < 10 => late += 1,
+                Err(o) => panic!("{o}"),
+            }
         }
     })
 }
@@ -993,29 +1009,51 @@ fn concurrent_admin_requests_are_each_answered_and_a_stop_ends_the_server() {
     let f = Fixture::new(Some(V1), &config(""));
     let child = f.start();
     let stop = Arc::new(AtomicBool::new(false));
-    let w = busy_writer(&f, stop.clone());
+    let commits = Arc::new(AtomicU64::new(0));
+    let w = busy_writer(&f, stop.clone(), commits.clone());
     // Both admin slots queue checkpoints together, many times: each is
     // answered, whichever pop takes them. No barrier: one lost answer
-    // must fail its own thread, not hold the other's.
+    // must fail its own thread, not hold the other's. The read timeout
+    // leaves room for a loaded host while still catching a lost answer.
+    // Each thread samples the writer's commits after its first answer
+    // and before its last request: (first, last).
     let admins: Vec<_> = (0..2)
         .map(|_| {
             let mut a = f.admin();
-            a.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            a.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+            let commits = commits.clone();
             std::thread::spawn(move || {
                 let mut buf = vec![0u8; BUF];
-                for _ in 0..300 {
+                let (mut first, mut last) = (0, 0);
+                for i in 0..300 {
+                    if i == 299 {
+                        last = commits.load(Ordering::Relaxed);
+                    }
                     let r = adm::call(&mut a, Admin::Checkpoint, &[0], &mut buf, &mut |_| {});
                     assert!(matches!(r, Ok(Reply::Status(_))), "{r:?}");
+                    if i == 0 {
+                        first = commits.load(Ordering::Relaxed);
+                    }
                 }
+                (first, last)
             })
         })
         .collect();
     let mut lost = false;
+    let (mut first, mut last) = (0, u64::MAX);
     for a in admins {
-        lost |= a.join().is_err();
+        match a.join() {
+            Ok((f, l)) => (first, last) = (first.max(f), last.min(l)),
+            Err(_) => lost = true,
+        }
     }
     stop.store(true, Ordering::Relaxed);
     w.join().unwrap();
+    // Groups went on committing while both admins' checkpoints queued.
+    assert!(
+        lost || last > first,
+        "no put committed among the checkpoints"
+    );
     // A lost answer would also hold its connection's thread: the stop
     // must still end the server.
     assert!(f.stop(child).success());
