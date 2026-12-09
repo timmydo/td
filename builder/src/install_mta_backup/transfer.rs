@@ -498,17 +498,22 @@ mod tests {
             cmd.args(["-c", script, "export"]).arg(&source);
             cmd
         };
-        let limit = Duration::from_secs(5);
+        // Only a liveness bound for exports that finish: starting sh and cat
+        // can take seconds on a loaded host. The stalled export below has
+        // its own short deadline.
+        let limit = Duration::from_secs(120);
         pull_from(&UNLIMITED, &dest, 100, command(r#"exec cat "$1""#), limit).unwrap();
         fs::write(&source, stream(2, b"second")).unwrap();
-        assert!(pull_from(
-            &UNLIMITED,
-            &dest,
-            100,
-            command(r#"cat "$1"; exit 7"#),
-            limit
-        )
-        .is_err());
+        assert_eq!(
+            pull_from(
+                &UNLIMITED,
+                &dest,
+                100,
+                command(r#"cat "$1"; exit 7"#),
+                limit
+            ),
+            Err("SSH backup export failed".into())
+        );
         assert!(pull_from(
             &UNLIMITED,
             &dest,
