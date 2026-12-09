@@ -40,8 +40,9 @@ indexing_slicing = "deny"
 # document tree, layout, the page td-page makes and paints from them,
 # legacy text encodings, civil dates for cookies' expiry, the bounded
 # picture path over the PNG, JPEG, GIF, WebP and AVIF decoders, the
-# shared UI toolkit and URLs.
+# shared UI toolkit, URLs, and the filter lists requests are blocked by.
 [dependencies]
+td-adblock = { path = "../td-adblock" }
 td-alloc = { path = "../td-alloc" }
 td-charset = { path = "../td-charset" }
 td-civil = { path = "../td-civil" }

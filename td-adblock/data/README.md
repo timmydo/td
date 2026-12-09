@@ -25,7 +25,7 @@ GitHub's tree of that commit lists
 The files are committed byte for byte, and `src/pinned.rs` compiles them
 in. `tests/pinned.rs` holds each to its length and SHA-256 above and
 builds their index within `pinned::INDEX_BYTES`. Their licence and
-attribution are in `LICENSE-EASYLIST`.
+attribution are in `LICENSE-EASYLIST`; td-web's package carries it.
 
 ## Moving the pin
 

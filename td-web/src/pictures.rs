@@ -15,11 +15,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::blocking::{self, Blocking, Screen, Tally};
 use crate::cookies::{self, Site};
 use crate::document::{Dropped, Lane, Renderer};
 use crate::fetch::{self, Ask, Failure, Loaded};
 use crate::picture::{self, Format};
 use crate::subresource::{fetch_thread, Slot, Slots};
+use td_adblock::Kind;
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec};
 use td_html::document::NodeId;
 use td_page::inline::{Inline, Set, Shown, Witness, MAX_PICTURES};
@@ -631,6 +633,9 @@ pub struct Pictures {
     /// The page's site: a picture's `http` hop under an `https` page is
     /// mixed content, and only its own site's pictures have cookies.
     site: Site,
+    /// The page's URL, its pictures checked against the filter lists for
+    /// (DESIGN.md, "Blocking").
+    page: BudgetString,
     /// The overlap steps a layout's copies may take.
     work: u64,
     /// The next entry to ask for.
@@ -738,6 +743,10 @@ pub struct Asker<'a> {
     pub base: &'a Url,
     /// The most slots pictures take at once: `PICTURE_SLOTS`.
     pub most: usize,
+    /// The window's blocking, and what the page had blocked, which a
+    /// picture blocked adds to.
+    pub blocking: &'a Blocking,
+    pub tally: Option<&'a Tally>,
     /// How long each picture's fetch is given: `PICTURE_WAIT`.
     pub wait: Duration,
 }
@@ -822,6 +831,7 @@ impl Pictures {
             environment: *environment,
             inbox: BudgetShared::new(&term, inbox)?,
             site: Site::of(url, &term)?,
+            page: blocking::page_text(url, &term)?,
             term,
             work,
             next: 0,
@@ -1050,6 +1060,9 @@ impl Pictures {
                     density: chosen.density,
                     scale: self.environment.resolution_dppx,
                     site: self.site.copy(&self.term)?,
+                    page: BudgetString::copy(&self.term, self.page.as_str())?,
+                    blocking: asker.blocking.try_clone()?,
+                    tally: asker.tally.map(Tally::try_clone).transpose()?,
                     cookies: asker.cookies.try_clone()?,
                     deadline,
                     term: self.term.try_clone()?,
@@ -2122,6 +2135,11 @@ struct Asked {
     scale: f64,
     /// The page's site, and the jar its own site's pictures use.
     site: Site,
+    /// The page's URL, the window's blocking and the page's tally the
+    /// picture is checked with.
+    page: BudgetString,
+    blocking: Blocking,
+    tally: Option<Tally>,
     cookies: cookies::Shared,
     deadline: Instant,
     term: Budget,
@@ -2182,6 +2200,9 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 density,
                 scale,
                 site,
+                page,
+                blocking,
+                tally,
                 cookies,
                 deadline,
                 term,
@@ -2194,15 +2215,22 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
             };
             // A picture is the page's own subresource, never an import.
             let gone = || owed.inbox.gone.load(Ordering::SeqCst);
+            let screen = Screen::subresource(
+                &blocking,
+                tally.as_ref(),
+                Kind::Image,
+                page.as_str(),
+                site.host(),
+            );
             let fetched = match Url::parse(url.as_str()) {
                 Ok(url) => {
                     let fetcher = fetcher.as_ref();
-                    fetch::subresource(fetcher, &cookies, &site, false, url, ask, &gone)
+                    fetch::subresource(&screen, fetcher, &cookies, &site, false, url, ask, &gone)
                 }
                 Err(_) => Err(Failure::Fetch),
             };
             // Let go before it is decoded into the same term.
-            drop((url, site, cookies));
+            drop((url, site, page, blocking, tally, cookies));
             // Its page gone, past its wait, or anything but `2xx`: failed,
             // as `owed` drops.
             if let Ok(loaded) = fetched {
@@ -2975,6 +3003,9 @@ pub(crate) mod tests {
                 density: 1.0,
                 scale: 1.0,
                 site: Site::of(&url, fixture).unwrap(),
+                page: BudgetString::copy(fixture, "https://example.org/").unwrap(),
+                blocking: Blocking::new(blocking::Lists::None, fixture).unwrap(),
+                tally: None,
                 cookies: fetch::tests::jar(),
                 deadline: Instant::now() + Duration::from_secs(60),
                 term: Budget::with_reservation_limit(1 << 20, attempts).unwrap(),

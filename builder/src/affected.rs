@@ -1697,6 +1697,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // td-test-compositor, the native harness, is a dev-dependency only, but
     // cargo reads it to resolve the lock, so the same recipes stage it.
     const SHARED_LIBRARIES: &[&str] = &[
+        "td-adblock/",
         "td-alloc/",
         "td-alloc-std/",
         "td-charset/",
@@ -11983,6 +11984,47 @@ mod tests {
             "td-charset/../td-sh/src/main.rs",
         ] {
             assert!(path_output(&root, path).contains("td-builder check"));
+        }
+    }
+
+    /// td-web stages td-adblock and compiles its pinned lists in, so an
+    /// edit to the crate or its data runs its own legs and td-web's, and
+    /// td-web's recipe checks, and not every crate's.
+    #[test]
+    fn adblock_paths_run_their_crate_td_web_and_its_recipe_checks() {
+        let root = repo_root();
+        if !root.join("td-adblock/Cargo.toml").is_file() {
+            return;
+        }
+        for path in [
+            "td-adblock/src/filters.rs",
+            "td-adblock/data/easylist.txt",
+            "td-adblock/Cargo.toml",
+            "td-adblock/Cargo.lock",
+        ] {
+            let commands = cargo_test_cmds(&root, &[path.to_string()]).unwrap();
+            for action in ["test", "clippy"] {
+                for manifest in ["td-adblock", "td-web"] {
+                    assert!(
+                        commands.iter().any(|command| command.contains(&format!(
+                            "cargo {action} --frozen --manifest-path {manifest}/Cargo.toml"
+                        ))),
+                        "{commands:?}"
+                    );
+                }
+            }
+            assert!(
+                !commands
+                    .iter()
+                    .any(|command| command.contains("--manifest-path td-sh/Cargo.toml")),
+                "{commands:?}"
+            );
+            // Mapped as a shared library, its recipe checks a target of
+            // their own, not the fallback for a crate only discovered.
+            let output = path_output(&root, path);
+            assert!(output.contains("td-builder check"), "{output}");
+            assert!(output.contains("check check recipe-checks"), "{output}");
+            assert!(!output.contains("discovered crate"), "{output}");
         }
     }
 

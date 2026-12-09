@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "td-adblock"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+]
+
+[[package]]
 name = "td-alloc"
 version = "0.1.0"
 dependencies = [
@@ -226,6 +233,7 @@ dependencies = [
 name = "td-web"
 version = "0.1.0"
 dependencies = [
+ "td-adblock",
  "td-alloc",
  "td-charset",
  "td-civil",

@@ -5,6 +5,7 @@ a request is blocked. It is a `no_std` library (`td-std/DESIGN.md`) with
 no `unsafe`, depending on td-alloc alone: the caller hands it the lists'
 text, which it borrows, and a budget, which holds its index. It reads
 network rules; element-hiding rules are counted and left to the caller.
+td-web blocks requests by it (td-web/DESIGN.md, "Blocking").
 
 ## Syntax
 

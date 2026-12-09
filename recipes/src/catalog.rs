@@ -672,6 +672,7 @@ mod tests {
             [
                 "engine",
                 "net",
+                "td-adblock",
                 "td-agent",
                 "td-alloc",
                 "td-alloc-std",

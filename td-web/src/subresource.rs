@@ -10,9 +10,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::blocking::{self, Blocking, Screen, Tally};
 use crate::cookies::{self, Site};
 use crate::document::{Document, Dropped, Made, Renderer, Stop, Styling};
 use crate::fetch::{self, Ask, Failure, Loaded};
+use td_adblock::Kind;
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString};
 use td_page::gather::{self, Refused};
 use td_url::Url;
@@ -198,6 +200,11 @@ struct Asked {
     url: BudgetString,
     site: Site,
     foreign: bool,
+    /// The page's URL, the window's blocking and the page's tally the
+    /// sheet is checked with (DESIGN.md, "Blocking").
+    page: BudgetString,
+    blocking: Blocking,
+    tally: Tally,
     cookies: cookies::Shared,
     deadline: Instant,
     stopped: Stop,
@@ -226,6 +233,9 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 url,
                 site,
                 foreign,
+                page,
+                blocking,
+                tally,
                 cookies,
                 deadline,
                 stopped,
@@ -238,21 +248,29 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
             // The page let go, or its navigation stopped or overtaken,
             // which the window says at once.
             let gone = || mailbox.gone.load(Ordering::SeqCst) || stopped.is_set();
+            let screen = Screen::subresource(
+                &blocking,
+                Some(&tally),
+                Kind::Stylesheet,
+                page.as_str(),
+                site.host(),
+            );
             let fetched = match Url::parse(url.as_str()) {
                 Ok(url) => {
                     let fetcher = fetcher.as_ref();
-                    fetch::subresource(fetcher, &cookies, &site, foreign, url, ask, &gone)
+                    fetch::subresource(&screen, fetcher, &cookies, &site, foreign, url, ask, &gone)
                 }
                 Err(_) => Err(Failure::Fetch),
             };
-            drop((url, site, cookies));
+            drop((url, site, page, blocking, tally, cookies));
             let answer = match fetched {
                 Ok(loaded) if acceptable(&loaded) => Answer::Came(Arrived {
                     at,
                     loaded,
                     _slot: slot,
                 }),
-                Ok(_) | Err(Failure::Fetch | Failure::Mixed | Failure::Redirect) => {
+                Ok(_)
+                | Err(Failure::Fetch | Failure::Mixed | Failure::Redirect | Failure::Blocked) => {
                     Answer::Refused(at, Refused::Failed, slot)
                 }
                 Err(Failure::Stopped) => return,
@@ -270,8 +288,13 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
 /// let go on the render thread. Its sheets are fetched as slots free
 /// until the deadline, each handed to the render thread as it comes so
 /// its imports are asked for at once, those of its own site with the
-/// jar's `cookies` (DESIGN.md §6, "Cookies").
+/// jar's `cookies` (DESIGN.md §6, "Cookies"), each checked by `blocking`
+/// and one blocked counted in the page's `tally` (DESIGN.md,
+/// "Blocking").
+#[allow(clippy::too_many_arguments)]
 pub fn gather(
+    blocking: &Blocking,
+    tally: &Tally,
     fetcher: &fetch::Shared,
     cookies: &cookies::Shared,
     renderer: &Renderer,
@@ -318,6 +341,9 @@ pub fn gather(
                     url: BudgetString::copy(budget, url)?,
                     site: Site::of(styling.url(), budget)?,
                     foreign: styling.is_foreign(at),
+                    page: blocking::page_text(styling.url(), budget)?,
+                    blocking: blocking.try_clone()?,
+                    tally: tally.try_clone()?,
                     cookies: cookies.try_clone()?,
                     deadline,
                     stopped: styling.stop(),
@@ -411,6 +437,9 @@ mod tests {
                 url: BudgetString::copy(&root, &url.text()).unwrap(),
                 site: Site::of(&url, &fixture).unwrap(),
                 foreign: false,
+                page: BudgetString::copy(&fixture, "https://example.org/").unwrap(),
+                blocking: Blocking::new(blocking::Lists::None, &fixture).unwrap(),
+                tally: Tally::new(&fixture).unwrap(),
                 cookies: fetch::tests::jar(),
                 deadline: Instant::now() + Duration::from_secs(60),
                 stopped: Stop(Arc::new(AtomicBool::new(false))),
@@ -472,6 +501,9 @@ mod tests {
             url: BudgetString::copy(&budget, at).unwrap(),
             site: Site::of(&url, &budget).unwrap(),
             foreign: false,
+            page: BudgetString::copy(&budget, at).unwrap(),
+            blocking: Blocking::new(blocking::Lists::None, &budget).unwrap(),
+            tally: Tally::new(&budget).unwrap(),
             cookies: jar.try_clone().unwrap(),
             deadline: Instant::now() + Duration::from_secs(60),
             stopped: crate::document::Stop(Arc::clone(&stop)),
@@ -631,7 +663,16 @@ mod tests {
                 sheets.asked(at);
                 let foreign = sheets.is_foreign(at);
                 let stopped = || cancel.load(Ordering::SeqCst);
-                match fetch::subresource(&corpus, &jar, &site, foreign, wanted, SHEET, &stopped) {
+                match fetch::subresource(
+                    &Screen::NONE,
+                    &corpus,
+                    &jar,
+                    &site,
+                    foreign,
+                    wanted,
+                    SHEET,
+                    &stopped,
+                ) {
                     Ok(loaded) if acceptable(&loaded) => {
                         // As `gather` does, before its imports are read.
                         if loaded.off_site {

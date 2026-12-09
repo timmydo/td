@@ -36,6 +36,7 @@ use td_ui::window::{Clipboard, Flow, Handler, Input, PointerPhase};
 use td_ui::CELL_WIDTH;
 use td_url::{Reference, Url};
 
+use crate::blocking::{self, Blocking, Lists, Screen, Tally};
 use crate::cookies::{self, Context, Cookies};
 use crate::document::{self, Answer, Body, Document, Dropped, Lane, Made, Renderer};
 use crate::fetch;
@@ -266,6 +267,9 @@ struct Loading {
     /// Told once the page waits for its sheets.
     styles: Receiver<()>,
     styling: bool,
+    /// What the navigation and its page had blocked, the page's once it
+    /// is shown.
+    tally: Tally,
 }
 
 /// A navigation's stop flag, raised when its `Loading` goes.
@@ -297,6 +301,9 @@ enum Chooser {
 struct Sheets {
     fetcher: fetch::Shared,
     cookies: cookies::Shared,
+    /// The window's blocking, and what the navigation's page had blocked.
+    blocking: Blocking,
+    tally: Tally,
     context: Context,
     slots: Slots,
     wait: Duration,
@@ -536,6 +543,9 @@ struct Current {
     posted: Option<Posted>,
     /// The encoding the person chose for the page shown, if any.
     encoding: Option<td_charset::Encoding>,
+    /// What the page had blocked, its navigation's hops and its
+    /// subresources; none for a page no navigation brought.
+    tally: Option<Tally>,
 }
 
 impl Current {
@@ -552,6 +562,7 @@ impl Current {
             pending: None,
             posted: None,
             encoding: None,
+            tally: None,
             measure: None,
             relayout: None,
             again: false,
@@ -737,6 +748,9 @@ pub struct App {
     /// The session's cookies (DESIGN.md §6, "Cookies"), which its
     /// navigations, saves and own-site subresources send and keep.
     cookies: cookies::Shared,
+    /// What the session's requests are blocked by, and the sites the
+    /// person turned blocking off for (DESIGN.md, "Blocking").
+    blocking: Blocking,
     /// Admission for window-side commands and handoffs. The render worker
     /// retains its root while a window operation can use a tighter child.
     window_budget: td_alloc::Budget,
@@ -844,7 +858,11 @@ fn arrive(
     let fetcher = sheets.fetcher.as_ref();
     let gone = || stopped.load(Ordering::SeqCst);
     let post = sheets.post.as_ref().map(Posted::post);
+    // Its hops are turned off by its first's site, so the key on the
+    // notice of a redirect blocked lets the navigation through.
+    let screen = Screen::navigation(&sheets.blocking, &sheets.tally, &url.destination.host);
     match fetch::navigate(
+        &screen,
         fetcher,
         &sheets.cookies,
         url.clone(),
@@ -889,6 +907,8 @@ fn arrive(
                 Ok(Made::Styles(styling)) => {
                     let _ = told.styles.send(());
                     subresource::gather(
+                        &sheets.blocking,
+                        &sheets.tally,
                         &sheets.fetcher,
                         &sheets.cookies,
                         renderer,
@@ -1007,8 +1027,11 @@ fn saved(
             url,
         ),
         // A save fetches by GET alone: a POST's answer is not saved so
-        // (`App::save` refuses it), its form not sent again.
+        // (`App::save` refuses it), its form not sent again. It fetches
+        // the page shown, which blocking let through or was turned off
+        // for, unchecked.
         None => match fetch::navigate(
+            &Screen::NONE,
             fetcher,
             cookies,
             url,
@@ -1114,9 +1137,19 @@ impl App {
             td_alloc::string_in(renderer.budget(), "no memory for the cookie jar")
                 .unwrap_or_default()
         })?;
+        // In-process tests block nothing unless they give their lists.
+        let lists = if cfg!(test) {
+            Lists::None
+        } else {
+            Lists::Pinned
+        };
+        let blocking = Blocking::new(lists, renderer.budget()).map_err(|_| {
+            td_alloc::string_in(renderer.budget(), "no memory for blocking").unwrap_or_default()
+        })?;
         Ok(Self {
             fetcher,
             cookies,
+            blocking,
             window_budget: renderer.budget().try_clone().map_err(|_| String::new())?,
             renderer,
             workers: Arc::new(AtomicUsize::new(0)),
@@ -1383,9 +1416,12 @@ impl App {
         let budget = &self.window_budget;
         let prepare = || {
             let renderer = self.renderer.try_clone().ok()?;
+            let tally = Tally::new(budget).ok()?;
             let sheets = Sheets {
                 fetcher: Arc::clone(&self.fetcher),
                 cookies: self.cookies.try_clone().ok()?,
+                blocking: self.blocking.try_clone().ok()?,
+                tally: tally.try_clone().ok()?,
                 context,
                 slots: self.slots.try_clone().ok()?,
                 wait: self.style_wait,
@@ -1401,9 +1437,9 @@ impl App {
                 .map(|name| td_alloc::string_in(budget, name))
                 .transpose()
                 .ok()?;
-            Some((renderer, sheets, target, named))
+            Some((renderer, sheets, target, named, tally))
         };
-        let Some((renderer, sheets, target, named)) = prepare() else {
+        let Some((renderer, sheets, target, named, tally)) = prepare() else {
             self.message = Some(Cow::Borrowed(
                 "the page could not be started: memory exhausted",
             ));
@@ -1465,6 +1501,7 @@ impl App {
             styling: false,
             posted,
             encoding,
+            tally,
         });
         // The navigation's page is made before the page shown is laid
         // again: a running relayout is cancelled, so the render thread
@@ -1548,6 +1585,7 @@ impl App {
         self.install(doc, fragment, loading.top);
         // The encoding the person chose stays with the page it decoded.
         self.current.encoding = loading.encoding;
+        self.current.tally = Some(loading.tally);
         // The answer to a POST keeps its form's body for its entry, with
         // how the POST that answered went; one a redirect made a GET's
         // does not.
@@ -1733,6 +1771,8 @@ impl App {
                 base,
                 wait: self.picture_wait,
                 most: self.picture_slots,
+                blocking: &self.blocking,
+                tally: self.current.tally.as_ref(),
             };
             pictures.ask(&asker);
         }
@@ -3638,6 +3678,53 @@ impl App {
         }
     }
 
+    /// Turns blocking off for the page's site for the session, or on
+    /// again, and loads the page again (DESIGN.md, "Blocking").
+    fn toggle_blocking(&mut self) {
+        let shown = match &self.current.held {
+            Some(held) => Some(&held.url),
+            None => self.current.doc.url.as_ref(),
+        };
+        let Some(url) = shown else {
+            self.message = Some(Cow::Borrowed(
+                "no page: blocking is turned off for a page's site",
+            ));
+            return;
+        };
+        let host = url.destination.host.as_str();
+        let toggled = self.blocking.toggle(host, &self.window_budget);
+        let message = match toggled {
+            Ok(true) => status_message(
+                &self.window_budget,
+                format_args!(
+                    "blocking off for {host} for this session; Ctrl+Shift+B again turns it on"
+                ),
+                "blocking off for the page's site for this session",
+            ),
+            Ok(false) => status_message(
+                &self.window_budget,
+                format_args!("blocking on again for {host}"),
+                "blocking on again for the page's site",
+            ),
+            Err(blocking::Refused::Full) => status_message(
+                &self.window_budget,
+                format_args!(
+                    "blocking is off for {} sites already: turn it on again for one of them first",
+                    blocking::MAX_OFF
+                ),
+                "blocking is off for too many sites already",
+            ),
+            Err(blocking::Refused::Memory) => {
+                Cow::Borrowed("blocking was not turned off: memory exhausted")
+            }
+        };
+        if toggled.is_ok() {
+            self.reload();
+        }
+        // Said over the loading of the page again.
+        self.message = Some(message);
+    }
+
     /// Forgets every cookie the session keeps (DESIGN.md §6, "Cookies"),
     /// and says how many went.
     fn forget_cookies(&mut self, admission: td_alloc::Alloc) {
@@ -3676,6 +3763,7 @@ impl App {
             "C-s" => return self.save(td_alloc::Alloc::UNLIMITED),
             "C-o" => return self.open_pdf(),
             "C-S-Delete" => return self.forget_cookies(td_alloc::Alloc::UNLIMITED),
+            "C-S-b" => return self.toggle_blocking(),
             "F8" => return self.toggle_body(),
             "F9" => return self.toggle_styles(),
             _ => {}
@@ -4099,6 +4187,24 @@ impl App {
         if let Some(note) = &doc.note {
             add_part(format_args!("{note}"));
         }
+        if self.blocking.unavailable() {
+            add_part(format_args!(
+                "blocking unavailable: no room for the filter lists' index"
+            ));
+        }
+        let blocked = self.current.tally.as_ref().map_or(0, Tally::count);
+        if blocked > 0 {
+            let requests = if blocked == 1 { "request" } else { "requests" };
+            add_part(format_args!(
+                "{blocked} {requests} blocked; Ctrl+Shift+B lets the site's through"
+            ));
+        }
+        if let Some(url) = doc.url.as_ref() {
+            let host = url.destination.host.as_str();
+            if self.blocking.is_off(host) {
+                add_part(format_args!("blocking off for {host} (Ctrl+Shift+B)"));
+            }
+        }
         if let Some(page) = doc.page() {
             let notes = page.notes;
             if notes.omitted > 0 {
@@ -4249,6 +4355,10 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
     ("Ctrl+O", "open a PDF td-web does not show in td-pdf-view"),
     ("Ctrl+Shift+E", "the encoding the page is decoded in"),
     ("Ctrl+Shift+Delete", "forget every cookie"),
+    (
+        "Ctrl+Shift+B",
+        "blocking off for the page's site, or on again",
+    ),
     ("F8", "body text in Sans or Serif"),
     ("F9", "the page without its own styles, or with them"),
     ("Ctrl+Q, Ctrl+W", "close"),
@@ -5192,13 +5302,14 @@ mod tests {
                 posted: None,
                 encoding: None,
             };
-            // The host, origin, path and fragment each need one buffer.
-            for attempts in 0..=4 {
+            // The page's tally, and the host, origin, path and fragment,
+            // each need one buffer.
+            for attempts in 0..=5 {
                 app.message = None;
                 with_window_admission(&mut app, attempts, |app| {
                     app.load_restoring(entry(), Motion::Reload, true, Context::SameSite);
                 });
-                if attempts < 4 {
+                if attempts < 5 {
                     assert!(app.loading.is_none());
                     assert_eq!(app.current.held.take().as_ref(), Some(&entry()));
                     assert!(matches!(
@@ -5972,6 +6083,8 @@ mod tests {
         let sheets = Sheets {
             fetcher,
             cookies: app.cookies.try_clone().unwrap(),
+            blocking: app.blocking.try_clone().unwrap(),
+            tally: Tally::new(&app.window_budget).unwrap(),
             context: Context::SameSite,
             slots: app.slots.try_clone().unwrap(),
             wait: app.style_wait,
@@ -6693,6 +6806,7 @@ mod tests {
                 styling: false,
                 posted: None,
                 encoding: None,
+                tally: Tally::new(&app.window_budget).unwrap(),
             });
             given
         };
@@ -16746,5 +16860,152 @@ mod tests {
             }
         }
         out
+    }
+
+    /// The window over `table`, blocking by the lists of `text`.
+    fn blocking_app(table: &Arc<Table>, text: &'static str) -> App {
+        let mut app = app_over(table.clone());
+        let lists = crate::blocking::tests::given(text);
+        app.blocking = Blocking::new(lists, &app.window_budget).unwrap();
+        app
+    }
+
+    /// A picture a list blocks is never asked: it keeps its placeholder,
+    /// counted not shown, and the status row counts it blocked.
+    #[test]
+    fn a_blocked_picture_is_never_asked_and_keeps_its_placeholder() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/",
+                    "text/html",
+                    "<p><img src=\"https://ads.example/a.png\" alt=ad> \
+                     <img src=\"/b.png\" alt=b>",
+                )
+                .picture("https://ads.example/a.png", &png(4, 4, [9, 9, 9]))
+                .picture("https://example.org/b.png", &png(4, 4, [9, 9, 9])),
+        );
+        let mut app = blocking_app(&table, "||ads.example^$image\n");
+        typed(&mut app, "example.org");
+        pictured(&mut app);
+        let asked = table.urls();
+        assert!(
+            !asked.iter().any(|at| at.contains("ads.example")),
+            "{asked:?}"
+        );
+        assert!(asked.iter().any(|at| at == "https://example.org/b.png"));
+        assert_eq!(refused(&app, 0), Some(pictures::Why::Failed));
+        assert_eq!(refused(&app, 1), None);
+        let notes = notes(&mut app);
+        assert!(
+            notes.contains("1 request blocked; Ctrl+Shift+B lets the site's through"),
+            "{notes}"
+        );
+        assert!(
+            notes.contains("1 of the page's 2 pictures is not shown"),
+            "{notes}"
+        );
+    }
+
+    /// A sheet a list blocks is never asked, the page styled without it.
+    #[test]
+    fn a_blocked_sheet_is_never_asked() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/",
+                    "text/html",
+                    "<link rel=stylesheet href=\"https://ads.example/s.css\">\
+                     <link rel=stylesheet href=\"/t.css\"><p>text",
+                )
+                .sheet("https://ads.example/s.css", "p{color:red}")
+                .sheet("https://example.org/t.css", "p{color:blue}"),
+        );
+        let mut app = blocking_app(&table, "||ads.example^$stylesheet\n");
+        typed(&mut app, "example.org");
+        let asked = table.urls();
+        assert_eq!(
+            asked,
+            ["https://example.org/", "https://example.org/t.css"],
+            "the blocked sheet never asked"
+        );
+        let notes = notes(&mut app);
+        assert!(notes.contains("1 request blocked"), "{notes}");
+        assert!(
+            notes.contains("1 of the page's style sheets was not applied"),
+            "{notes}"
+        );
+    }
+
+    /// A navigation a list blocks shows td-web's notice, naming the list
+    /// and the rule; Ctrl+Shift+B lets the site through for the session
+    /// and loads it again, and again turns blocking back on.
+    #[test]
+    fn a_blocked_navigation_shows_the_notice_and_the_key_lets_it_through() {
+        let table = Arc::new(Table::default().page(
+            "https://popunder.example/",
+            "text/html",
+            "<title>P</title><p>the page itself",
+        ));
+        let mut app = blocking_app(&table, "||popunder.example^$document\n");
+        typed(&mut app, "popunder.example");
+        assert!(table.urls().is_empty(), "never asked");
+        let shown = page_text(&app);
+        assert!(
+            shown.contains(
+                "td-web blocked https://popunder.example/: Test's rule \
+                 ||popunder.example^$document matches it."
+            ),
+            "{shown}"
+        );
+        assert!(notes(&mut app).contains("1 request blocked"));
+        key(&mut app, "C-S-b");
+        assert_eq!(
+            app.status_text(),
+            "blocking off for popunder.example for this session; Ctrl+Shift+B again turns it on"
+        );
+        settle(&mut app);
+        assert_eq!(table.urls(), ["https://popunder.example/"]);
+        assert!(page_text(&app).contains("the page itself"));
+        let notes_now = notes(&mut app);
+        assert!(
+            notes_now.contains("blocking off for popunder.example (Ctrl+Shift+B)"),
+            "{notes_now}"
+        );
+        assert!(!notes_now.contains("blocked;"), "{notes_now}");
+        key(&mut app, "C-S-b");
+        assert_eq!(app.status_text(), "blocking on again for popunder.example");
+        settle(&mut app);
+        assert_eq!(table.urls().len(), 1, "blocked again, not asked");
+        assert!(page_text(&app).contains("td-web blocked"));
+    }
+
+    /// An index refused its budget blocks nothing, and the status row
+    /// says so.
+    #[test]
+    fn a_refused_index_is_said_in_the_status_row() {
+        let table = Arc::new(site());
+        let mut app = app_over(table.clone());
+        app.blocking = Blocking::new(crate::blocking::Lists::Refused, &app.window_budget).unwrap();
+        typed(&mut app, "example.org");
+        let notes = notes(&mut app);
+        assert!(
+            notes.contains("blocking unavailable: no room for the filter lists' index"),
+            "{notes}"
+        );
+        assert_eq!(table.urls(), ["https://example.org/"]);
+    }
+
+    /// With no page there is no site to turn blocking off for.
+    #[test]
+    fn blocking_needs_a_page() {
+        let table = Arc::new(Table::default());
+        let mut app = blocking_app(&table, "||ads.example^\n");
+        key(&mut app, "C-S-b");
+        assert_eq!(
+            app.status_text(),
+            "no page: blocking is turned off for a page's site"
+        );
+        assert!(app.loading.is_none());
     }
 }

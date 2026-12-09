@@ -22,6 +22,12 @@ const PROGRAM_RECIPE: &str = "td-web";
 /// it), copied from the `td-charset-notice` recipe into the package.
 const CHARSET_NOTICE: &str = "{in:td-charset-notice}/share/licenses/td-charset/LICENSE-WHATWG";
 const CHARSET_NOTICE_SHIPPED: &str = "{out}/files/share/licenses/td-charset/LICENSE-WHATWG";
+/// The notice of the filter lists td-adblock compiles into td-web
+/// (EasyList and EasyPrivacy, whose licences ask for their attribution
+/// and licence beside a copy), copied from the `td-adblock-notice` recipe
+/// into the package.
+const ADBLOCK_NOTICE: &str = "{in:td-adblock-notice}/share/licenses/td-adblock/LICENSE-EASYLIST";
+const ADBLOCK_NOTICE_SHIPPED: &str = "{out}/files/share/licenses/td-adblock/LICENSE-EASYLIST";
 /// td-web's link intake (td-web/src/links.rs): the setting that turns it
 /// on, and the names it holds one of.
 const LINKS_SETTING: &str = "WEB_LINKS_FROM";
@@ -46,11 +52,12 @@ pub fn recipe() -> Recipe {
     // and the Wayland socket it draws in. No filesystem grant: it keeps
     // nothing between runs. No terminal. One bus name, under `org.td.web.*`,
     // where the portal finds td-web to hand it a link. `memory-high` is
-    // 672 MiB for td-web's worst on a 3840x2160 output, 664.0 MB: its own
+    // 672 MiB for td-web's worst on a 3840x2160 output, 670.8 MB: its own
     // memory with three window buffers (145 MB), td-ui's atlas pages
     // (13.5), a 16 MiB body for each of four fetches out (67.1), eight
     // subresource bodies of 4 MiB (33.6), the cookie jar and its headers
-    // (2.2), td-layout's working allowance (67.1) and the page budgets'
+    // (2.2), the filter lists' index and their text (6.8), td-layout's
+    // working allowance (67.1) and the page budgets'
     // root, `PAGES` of 320 MiB with its
     // control blocks (335.5) (td-web/DESIGN.md §10, "The jail", which
     // `the_page_budgets_fit_the_jail` holds to these figures).
@@ -71,7 +78,7 @@ pub fn recipe() -> Recipe {
     };
 
     Recipe::mesboot(APPLICATION_NAME, "0.1")
-        .inputs(&[PROGRAM_RECIPE, "td-charset-notice"])
+        .inputs(&[PROGRAM_RECIPE, "td-charset-notice", "td-adblock-notice"])
         .payload_inputs(&["static-runtime"])
         .steps(vec![
             Step::MkDir {
@@ -105,6 +112,11 @@ pub fn recipe() -> Recipe {
             Step::CopyFile {
                 file: CHARSET_NOTICE.into(),
                 to: CHARSET_NOTICE_SHIPPED.into(),
+                exec: false,
+            },
+            Step::CopyFile {
+                file: ADBLOCK_NOTICE.into(),
+                to: ADBLOCK_NOTICE_SHIPPED.into(),
                 exec: false,
             },
             Step::validate_static_application(&declaration),
@@ -148,7 +160,11 @@ mod tests {
         );
         assert_eq!(
             recipe.inputs,
-            Some(vec![PROGRAM_RECIPE.into(), "td-charset-notice".into()])
+            Some(vec![
+                PROGRAM_RECIPE.into(),
+                "td-charset-notice".into(),
+                "td-adblock-notice".into()
+            ])
         );
         assert_eq!(recipe.payload_inputs, Some(vec!["static-runtime".into()]));
         let launcher = recipe.application_launcher.as_ref().expect("launcher");
@@ -196,6 +212,14 @@ mod tests {
             Step::CopyFile { file, to, exec: false }
                 if file == "{in:td-charset-notice}/share/licenses/td-charset/LICENSE-WHATWG"
                     && to == "{out}/files/share/licenses/td-charset/LICENSE-WHATWG"
+        )));
+        // So does the filter lists' (td-adblock-notice holds it to
+        // td-adblock's retained copy).
+        assert!(steps.iter().any(|step| matches!(
+            step,
+            Step::CopyFile { file, to, exec: false }
+                if file == "{in:td-adblock-notice}/share/licenses/td-adblock/LICENSE-EASYLIST"
+                    && to == "{out}/files/share/licenses/td-adblock/LICENSE-EASYLIST"
         )));
         assert!(
             !steps

@@ -55,6 +55,8 @@ mod tests {
             + cookies
             + subresources
             + td_layout::WORKING_BYTES
+            // The filter lists' index and the text it reads ("Blocking").
+            + crate::blocking::MEMORY
             + root.limit();
         assert!(total + 20_000_000 <= MEMORY_HIGH, "{total}");
     }

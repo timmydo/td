@@ -414,7 +414,10 @@ commit of their own:
    `cargo test --manifest-path td-adblock/Cargo.toml`, which holds the
    bytes, the index within `pinned::INDEX_BYTES` and a costly URL
    decided, and `measure_pinned` (td-adblock/DESIGN.md, "The pinned
-   lists"); move the figures there when they change.
+   lists"); move the figures there when they change, and the lists'
+   size where td-web restates it: td-web/DESIGN.md's "Blocking" and "The
+   jail" (its sum, which `the_page_budgets_fit_the_jail` holds) and
+   the `memory-high` comment in `recipes/src/recipes/web.rs`.
 
 The commit names the old and new commits and the source of each hash.
 

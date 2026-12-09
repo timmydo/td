@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use td_url::{Reference, Url};
 
+use crate::blocking::{self, Screen};
 use crate::cookies::{self, Context, Cookies, Site};
 
 /// The most redirects one navigation follows.
@@ -202,8 +203,11 @@ pub struct Loaded {
 /// cross-site hop that POSTs sends only `SameSite=None` cookies; one
 /// `https` would send again to plain `http` is refused. A `Post`'s
 /// `public` asks its first hop so; `Loaded::posted` says how the POST
-/// that answered went, to be sent the same way again.
+/// that answered went, to be sent the same way again. A hop `screen`
+/// blocks is not asked: the navigation ends with td-web's notice of it
+/// (DESIGN.md, "Blocking").
 pub fn navigate(
+    screen: &Screen<'_>,
     fetcher: &dyn Fetcher,
     cookies: &Cookies,
     url: Url,
@@ -222,6 +226,12 @@ pub fn navigate(
     loop {
         if stopped() {
             return Err(STOPPED.into());
+        }
+        if let Some(hit) = screen.blocks(&url) {
+            let notice = blocking::notice(&url, hit, screen.site());
+            let admission = td_alloc::Alloc::UNLIMITED;
+            return Err(td_alloc::format_in(&admission, format_args!("{notice}"))
+                .unwrap_or_else(|_| BLOCKED.into()));
         }
         // A cross-site POST: `SameSite=None` cookies alone.
         let hop = match (post, context) {
@@ -311,6 +321,9 @@ pub fn navigate(
 const LATE: &str = "past the deadline";
 /// What a navigation stopped before it was had is.
 const STOPPED: &str = "stopped";
+/// A blocked hop's notice when there is no memory to name it.
+const BLOCKED: &str = "td-web blocked the page by a filter list's rule. Ctrl+Shift+B turns \
+blocking off for its site for this session and loads it again.";
 /// Why a form a redirect would send from `https` to plain `http` is not.
 const UNENCRYPTED: &str =
     "the form was redirected from https to plain http, unencrypted: it is not sent again";
@@ -327,6 +340,8 @@ pub enum Failure {
     /// Its page stopped, or its deadline passed, before a hop: no more
     /// is asked.
     Stopped,
+    /// A hop a filter list blocks, not asked.
+    Blocked,
 }
 
 /// Fetches `url`, a subresource of a page of `site`, as `ask` says but
@@ -337,8 +352,11 @@ pub enum Failure {
 /// the page's site, each sends `cookies`' cookies for it, `Strict` ones
 /// too, and keeps its `set-cookie`s; from the first hop off it, none is
 /// sent or kept (DESIGN.md §6, "Cookies"), nor by one `foreign` (a
-/// sheet another site's sheet imports), nor once `stopped` says so.
+/// sheet another site's sheet imports), nor once `stopped` says so. A
+/// hop `screen` blocks is not asked (DESIGN.md, "Blocking").
+#[allow(clippy::too_many_arguments)]
 pub fn subresource(
+    screen: &Screen<'_>,
     fetcher: &dyn Fetcher,
     cookies: &Cookies,
     site: &Site,
@@ -365,6 +383,9 @@ pub fn subresource(
         }
         if site.https() && !url.https {
             return Err(Failure::Mixed);
+        }
+        if screen.blocks(&url).is_some() {
+            return Err(Failure::Blocked);
         }
         on_site = on_site && site.holds(&url);
         let cookie = match header.as_mut().filter(|_| on_site) {
@@ -642,6 +663,7 @@ pub mod tests {
             .redirect("https://192.0.2.1/setup/", "index.html")
             .page("https://192.0.2.1/setup/index.html", "text/html", "<p>hi");
         let loaded = navigate(
+            &Screen::NONE,
             &table,
             &jar(),
             url("http://192.0.2.1/"),
@@ -668,6 +690,7 @@ pub mod tests {
             .redirect("https://other.example/a", "https://example.org/b")
             .page("https://example.org/b", "text/plain", "x");
         navigate(
+            &Screen::NONE,
             &table,
             &jar(),
             url("https://example.org/"),
@@ -687,6 +710,7 @@ pub mod tests {
             table = table.redirect(&format!("https://example.org/{n}"), &format!("/{}", n + 1));
         }
         let err = navigate(
+            &Screen::NONE,
             &table,
             &jar(),
             url("https://example.org/0"),
@@ -698,6 +722,7 @@ pub mod tests {
         assert!(err.contains("more than 5"), "{err}");
         let table = Table::default().redirect("https://example.org/", "mailto:a@example.org");
         let err = navigate(
+            &Screen::NONE,
             &table,
             &jar(),
             url("https://example.org/"),
@@ -719,6 +744,7 @@ pub mod tests {
                 b"",
             );
             let loaded = navigate(
+                &Screen::NONE,
                 &table,
                 &jar(),
                 url("https://example.org/"),
@@ -800,8 +826,17 @@ pub mod tests {
             table = table.reply(&at, status, &[("location", "/done")], b"");
         }
         let jar = jar();
-        let go =
-            |at: &str, context, body| navigate(&table, &jar, url(at), context, &going, post(body));
+        let go = |at: &str, context, body| {
+            navigate(
+                &Screen::NONE,
+                &table,
+                &jar,
+                url(at),
+                context,
+                &going,
+                post(body),
+            )
+        };
         for status in [301u16, 302, 303] {
             let loaded = go(
                 &format!("https://a.example/in{status}"),
@@ -881,6 +916,7 @@ pub mod tests {
             public: true,
         });
         navigate(
+            &Screen::NONE,
             &table,
             &jar,
             url("https://b.example/keep"),
@@ -926,9 +962,27 @@ pub mod tests {
             );
         let jar = jar();
         let login = url("https://example.org/login");
-        navigate(&table, &jar, login, Context::SameSite, &going, None).unwrap();
+        navigate(
+            &Screen::NONE,
+            &table,
+            &jar,
+            login,
+            Context::SameSite,
+            &going,
+            None,
+        )
+        .unwrap();
         let home = url("https://example.org/home");
-        navigate(&table, &jar, home, Context::SameSite, &going, None).unwrap();
+        navigate(
+            &Screen::NONE,
+            &table,
+            &jar,
+            home,
+            Context::SameSite,
+            &going,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             table.sent(),
             [
@@ -962,7 +1016,7 @@ pub mod tests {
             .redirect("https://other.example/z", "https://example.org/a");
         let go = |at: &str, context| {
             table.cookies.lock().unwrap().clear();
-            navigate(&table, &jar, url(at), context, &going, None).unwrap();
+            navigate(&Screen::NONE, &table, &jar, url(at), context, &going, None).unwrap();
             table.sent()
         };
         let to = |cookies: &str| ("https://example.org/".to_string(), cookies.to_string());
@@ -1023,14 +1077,30 @@ pub mod tests {
         };
         let stopped = || stop.load(Ordering::SeqCst);
         let out = url("https://example.org/out");
-        let got = navigate(&stopping, &jar, out, Context::SameSite, &stopped, None);
+        let got = navigate(
+            &Screen::NONE,
+            &stopping,
+            &jar,
+            out,
+            Context::SameSite,
+            &stopped,
+            None,
+        );
         assert_eq!(got.err().as_deref(), Some(STOPPED));
         assert_eq!(stopping.table.urls(), ["https://example.org/out"]);
         let home = url("https://example.org/");
         let mut header = jar.header_buffer().unwrap();
         jar.header(&home, Context::SameSite, &mut header);
         assert_eq!(header.as_str(), "", "sid=stale not kept");
-        let got = navigate(&stopping, &jar, home, Context::SameSite, &stopped, None);
+        let got = navigate(
+            &Screen::NONE,
+            &stopping,
+            &jar,
+            home,
+            Context::SameSite,
+            &stopped,
+            None,
+        );
         assert_eq!(got.err().as_deref(), Some(STOPPED));
         assert_eq!(stopping.table.urls().len(), 1, "nothing asked once stopped");
     }
@@ -1062,6 +1132,7 @@ pub mod tests {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 navigate(
+                    &Screen::NONE,
                     &watching,
                     &cookies,
                     url(home),
@@ -1097,7 +1168,16 @@ pub mod tests {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let table = Table::default().reply(at, 200, &[("set-cookie", "b=2")], b"ok");
-                navigate(&table, &cookies, url(at), Context::SameSite, &going, None).unwrap();
+                navigate(
+                    &Screen::NONE,
+                    &table,
+                    &cookies,
+                    url(at),
+                    Context::SameSite,
+                    &going,
+                    None,
+                )
+                .unwrap();
                 assert_eq!(table.sent(), [(at.into(), "".into())]);
             });
         });
@@ -1121,7 +1201,16 @@ pub mod tests {
             let table = Table::default().reply(at, 200, &[("set-cookie", "b=2")], b"ok");
             std::thread::scope(|scope| {
                 scope.spawn(|| {
-                    navigate(&table, &cookies, url(at), Context::SameSite, &going, None).unwrap();
+                    navigate(
+                        &Screen::NONE,
+                        &table,
+                        &cookies,
+                        url(at),
+                        Context::SameSite,
+                        &going,
+                        None,
+                    )
+                    .unwrap();
                 });
             });
             assert_eq!(table.sent(), [(at.into(), sent.into())]);
@@ -1141,6 +1230,7 @@ pub mod tests {
         let table =
             Table::default().reply("https://example.org/", 200, &[("set-cookie", "b=2")], b"");
         navigate(
+            &Screen::NONE,
             &table,
             &jar,
             url("https://example.org/"),
@@ -1153,6 +1243,7 @@ pub mod tests {
         drop(held);
         table.cookies.lock().unwrap().clear();
         navigate(
+            &Screen::NONE,
             &table,
             &jar,
             url("https://example.org/"),
@@ -1182,9 +1273,16 @@ pub mod tests {
             "http://page.example/"
         };
         let site = site_of(page);
-        subresource(fetcher, &jar(), &site, false, url, ask, &|| {
-            stopped.load(Ordering::SeqCst)
-        })
+        subresource(
+            &Screen::NONE,
+            fetcher,
+            &jar(),
+            &site,
+            false,
+            url,
+            ask,
+            &|| stopped.load(Ordering::SeqCst),
+        )
     }
 
     fn site_of(page: &str) -> Site {
@@ -1232,7 +1330,17 @@ pub mod tests {
         let site = site_of("https://example.org/page");
         let ask = |at: &str| {
             table.cookies.lock().unwrap().clear();
-            subresource(&table, &jar, &site, false, url(at), SHEET, &going).unwrap();
+            subresource(
+                &Screen::NONE,
+                &table,
+                &jar,
+                &site,
+                false,
+                url(at),
+                SHEET,
+                &going,
+            )
+            .unwrap();
             table.sent()
         };
         let one = |at: &str, cookie: &str| vec![(at.to_string(), cookie.to_string())];
@@ -1253,6 +1361,7 @@ pub mod tests {
         // A site is its scheme too: an `https` page's own host over
         // `http` is refused as mixed content, never asked.
         let mixed = subresource(
+            &Screen::NONE,
             &table,
             &jar,
             &site,
@@ -1289,7 +1398,7 @@ pub mod tests {
         );
         let site = site_of("http://example.org/page");
         let at = url("https://example.org/a.css");
-        subresource(&table, &jar, &site, false, at, SHEET, &going).unwrap();
+        subresource(&Screen::NONE, &table, &jar, &site, false, at, SHEET, &going).unwrap();
         assert_eq!(
             table.sent(),
             [("https://example.org/a.css".into(), "".into())]
@@ -1318,7 +1427,17 @@ pub mod tests {
             .sheet("https://cdn.example/a.css", "p{}");
         let site = site_of("https://example.org/");
         let me = || url("https://example.org/me.css");
-        let foreign = subresource(&table, &jar, &site, true, me(), SHEET, &going).unwrap();
+        let foreign = subresource(
+            &Screen::NONE,
+            &table,
+            &jar,
+            &site,
+            true,
+            me(),
+            SHEET,
+            &going,
+        )
+        .unwrap();
         assert!(foreign.off_site);
         assert_eq!(
             table.sent(),
@@ -1328,10 +1447,30 @@ pub mod tests {
         jar.header(&url("https://example.org/"), Context::SameSite, &mut header);
         assert_eq!(header.as_str(), "s=1", "me=1 not kept");
         drop(header);
-        let own = subresource(&table, &jar, &site, false, me(), SHEET, &going).unwrap();
+        let own = subresource(
+            &Screen::NONE,
+            &table,
+            &jar,
+            &site,
+            false,
+            me(),
+            SHEET,
+            &going,
+        )
+        .unwrap();
         assert!(!own.off_site);
         let away = url("https://example.org/away.css");
-        let left = subresource(&table, &jar, &site, false, away, SHEET, &going).unwrap();
+        let left = subresource(
+            &Screen::NONE,
+            &table,
+            &jar,
+            &site,
+            false,
+            away,
+            SHEET,
+            &going,
+        )
+        .unwrap();
         assert!(left.off_site);
     }
 
@@ -1366,7 +1505,17 @@ pub mod tests {
         };
         let site = site_of("https://example.org/");
         let ask = |at: &str, foreign| {
-            subresource(&watching, &jar, &site, foreign, url(at), SHEET, &going).unwrap();
+            subresource(
+                &Screen::NONE,
+                &watching,
+                &jar,
+                &site,
+                foreign,
+                url(at),
+                SHEET,
+                &going,
+            )
+            .unwrap();
         };
         ask("https://cdn.example/b.css", false);
         ask("https://example.org/a.css", true);
@@ -1394,9 +1543,16 @@ pub mod tests {
         };
         let site = site_of("https://example.org/");
         let at = url("https://example.org/a.css");
-        let _ = subresource(&stopping, &jar, &site, false, at, SHEET, &|| {
-            stop.load(Ordering::SeqCst)
-        });
+        let _ = subresource(
+            &Screen::NONE,
+            &stopping,
+            &jar,
+            &site,
+            false,
+            at,
+            SHEET,
+            &|| stop.load(Ordering::SeqCst),
+        );
         let mut header = jar.header_buffer().unwrap();
         jar.header(&url("https://example.org/"), Context::SameSite, &mut header);
         assert_eq!(header.as_str(), "");
@@ -1522,5 +1678,100 @@ pub mod tests {
             subresource_of(&table, url("https://example.org/none"), true, SHEET, &GO).err(),
             Some(Failure::Fetch)
         );
+    }
+
+    /// A navigation's hop a list blocks is not asked, at its first hop or
+    /// a redirect's: the navigation ends with the notice naming the list
+    /// and the rule, counted. Turned off for the navigation's first site,
+    /// every hop is asked.
+    #[test]
+    fn a_blocked_hop_is_never_asked() {
+        use crate::blocking::{tests::given, Blocking, Tally};
+        let budget = td_alloc::Budget::new(1 << 20).unwrap();
+        let blocking = Blocking::new(given("||track.example^$document\n"), &budget).unwrap();
+        let tally = Tally::new(&budget).unwrap();
+        let table = Table::default()
+            .page("https://track.example/", "text/html", "<p>x")
+            .redirect("https://example.org/out", "https://track.example/")
+            .page("https://example.org/", "text/html", "<p>home");
+        let go = |site: &str, at: &str| {
+            let screen = Screen::navigation(&blocking, &tally, site);
+            navigate(
+                &screen,
+                &table,
+                &jar(),
+                url(at),
+                Context::SameSite,
+                &going,
+                None,
+            )
+        };
+        let why = go("track.example", "https://track.example/").unwrap_err();
+        assert!(why.starts_with("td-web blocked https://track.example/: Test's rule ||track.example^$document matches it."), "{why}");
+        assert!(table.urls().is_empty(), "never asked");
+        let why = go("example.org", "https://example.org/out").unwrap_err();
+        assert!(why.contains("turns blocking off for example.org"), "{why}");
+        assert_eq!(table.urls(), ["https://example.org/out"]);
+        assert_eq!(tally.count(), 2);
+        assert!(go("example.org", "https://example.org/").is_ok());
+        blocking.toggle("example.org", &budget).unwrap();
+        assert!(go("example.org", "https://example.org/out").is_ok());
+        assert_eq!(
+            table.urls(),
+            [
+                "https://example.org/out",
+                "https://example.org/",
+                "https://example.org/out",
+                "https://track.example/"
+            ]
+        );
+        assert_eq!(tally.count(), 2);
+    }
+
+    /// A subresource's hop a list blocks is not asked, first or after a
+    /// redirect, and is counted.
+    #[test]
+    fn a_blocked_subresource_is_never_asked() {
+        use crate::blocking::{tests::given, Blocking, Tally};
+        let budget = td_alloc::Budget::new(1 << 20).unwrap();
+        let blocking = Blocking::new(given("||ads.example^\n"), &budget).unwrap();
+        let tally = Tally::new(&budget).unwrap();
+        let table = Table::default()
+            .sheet("https://ads.example/a.css", "p{}")
+            .redirect("https://example.org/b.css", "https://ads.example/a.css")
+            .sheet("https://example.org/c.css", "p{}");
+        let page = "https://example.org/page";
+        let site = site_of(page);
+        let screen = Screen::subresource(
+            &blocking,
+            Some(&tally),
+            td_adblock::Kind::Stylesheet,
+            page,
+            "example.org",
+        );
+        let ask = |at: &str| {
+            subresource(
+                &screen,
+                &table,
+                &jar(),
+                &site,
+                false,
+                url(at),
+                SHEET,
+                &going,
+            )
+        };
+        assert_eq!(
+            ask("https://ads.example/a.css").err(),
+            Some(Failure::Blocked)
+        );
+        assert!(table.urls().is_empty());
+        assert_eq!(
+            ask("https://example.org/b.css").err(),
+            Some(Failure::Blocked)
+        );
+        assert_eq!(table.urls(), ["https://example.org/b.css"]);
+        assert!(ask("https://example.org/c.css").is_ok());
+        assert_eq!(tally.count(), 2);
     }
 }

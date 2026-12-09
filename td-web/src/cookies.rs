@@ -514,6 +514,11 @@ impl Site {
         self.https
     }
 
+    /// The page's host.
+    pub fn host(&self) -> &str {
+        self.host.as_str()
+    }
+
     /// Whether `url` is of this site, as `same_site` judges it.
     pub fn holds(&self, url: &Url) -> bool {
         url.https == self.https && url.destination.host == self.host.as_str()

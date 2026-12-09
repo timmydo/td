@@ -167,6 +167,12 @@ pub const BINDINGS: &[Binding] = &[
         help: "Forget every cookie the session keeps; the status row says how many.",
     },
     Binding {
+        name: "blocking",
+        chord: Some("C-S-b"),
+        arguments: "",
+        help: "Turn ad and tracker blocking off for the page's site for this session, or on again, and load the page again.",
+    },
+    Binding {
         name: "body-face",
         chord: Some("F8"),
         arguments: "",
@@ -703,6 +709,25 @@ mod tests {
         assert_eq!(app.status_text(), "forgot 1 cookie");
         open(&mut app, "https://example.org/next");
         assert_eq!(table.sent().last().unwrap().1, "");
+    }
+
+    /// The seam's `blocking` turns blocking off for the page's site as
+    /// the key does, and loads the page again.
+    #[test]
+    fn blocking_is_the_keys_action() {
+        use crate::blocking::{tests::given, Blocking};
+        let table =
+            std::sync::Arc::new(Table::default().page("https://example.org/", "text/plain", "hi"));
+        let mut app = crate::app::tests::app_over(table.clone());
+        app.blocking =
+            Blocking::new(given("||example.org^$document\n"), &app.window_budget).unwrap();
+        open(&mut app, "https://example.org/");
+        assert!(table.urls().is_empty());
+        let reply = ask(&mut app, "1\t4\taction\tblocking");
+        assert_eq!(body(&reply), "changed");
+        crate::app::tests::settle(&mut app);
+        assert_eq!(table.urls(), ["https://example.org/"]);
+        assert!(app.blocking.is_off("example.org"));
     }
 
     /// The page's words read back apart: the painter draws each space,

@@ -8,7 +8,8 @@ use crate::types::Recipe;
 /// td-picture, the picture path it decodes through), td-compositor for
 /// the font and wire sources td-ui mounts, engine for td-png's
 /// checksums, td-inflate for its decoder and td-util for its DEFLATE
-/// encoder, td-civil for cookies' expiry dates, the dev-only td-fs its
+/// encoder, td-civil for cookies' expiry dates, td-adblock for the filter
+/// lists it blocks requests by, the dev-only td-fs its
 /// tests' scratch comes from and td-test-compositor its native cases
 /// drive the compositor with, the
 /// `td-web-source` seed pinned by the compiled local-source roster, and the
@@ -17,6 +18,7 @@ pub fn recipe() -> Recipe {
     Recipe::rust("td-web", "0.1.0")
         .local_source("td-web")
         .local_source_trees(&[
+            "td-adblock",
             "td-av1",
             "td-avif",
             "td-busd",
@@ -72,6 +74,7 @@ mod tests {
         assert_eq!(
             r.local_source_trees,
             Some(vec![
+                "td-adblock".into(),
                 "td-av1".into(),
                 "td-avif".into(),
                 "td-busd".into(),
@@ -131,6 +134,7 @@ mod tests {
         assert_eq!(
             names,
             [
+                "td-adblock",
                 "td-alloc",
                 "td-av1",
                 "td-avif",

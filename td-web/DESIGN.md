@@ -53,7 +53,13 @@ other encodings, `td-fetch-client` for the network, `td-url` for URLs,
 the bounded path over the shared decoders (`td-png`, `td-jpeg`,
 `td-gif`, `td-webp`, `td-avif`), shared crate code any page reader may
 take at its own limits; td-web's are a document's body and
-`PICTURE_WORK` (`picture.rs`). td-charset's
+`PICTURE_WORK` (`picture.rs`); and `td-adblock` for the filter lists it
+blocks requests by (below, "Blocking"), EasyList and EasyPrivacy, which
+it compiles in. Their licence asks that a copy carry it and their
+authors' attribution, so the `web` package carries td-adblock's
+`data/LICENSE-EASYLIST` byte for byte at
+`files/share/licenses/td-adblock/LICENSE-EASYLIST`, copied from the
+`td-adblock-notice` recipe. td-charset's
 tables are WHATWG data under BSD-3-Clause, so the `web` package carries
 its notice, td-charset's `data/LICENSE-WHATWG` byte for byte, at
 `files/share/licenses/td-charset/LICENSE-WHATWG`, copied from the
@@ -156,33 +162,35 @@ styled document and layout with the decoded markup it keeps, is held to
 the root shares its allocation-attempt allowance with its children on every
 thread. Normal browsing admits unlimited attempts within the byte limit.
 What td-alloc does not hold is a fixed term beside it: the window,
-td-ui's atlas pages, the bodies of the fetches out and `WORKING` (§10,
-"Memory" and "The jail"). Every heavy step runs on one render thread,
-for every fetch thread, one job at a time; a navigation stopped or
-overtaken before its turn takes none, and a document made for one
-stopped while it was made is dropped there before the next reply is
-taken. Measured on a development host, release build: td-web started
-under a headless td-compositor with the pinned faces and the blank page
-holds 23 MB resident at 1920x1200, 34 MB at 2880x1800 and 47 MB at
-3840x2160, the largest output td supports, beside its window's
-shared-memory buffers, 9, 20 or 32 MB each, of which td-ui keeps up to
-three: 50, 95 or 144 MB in all, §10's window term. `memory-high` is
-672 MiB (704 MB) and `memory-max` 800 MiB (839 MB); a test
-(`the_page_budgets_fit_the_jail`) holds §10's sum at least 20 MB under
-`memory-high`. Measured in-process over the pinned faces
-(`app::tests::measure_window`, one frame buffer and no fetch client,
-§10's "Increments"), the costliest page td-layout measures, 2 MiB of
-blocks (115.9 MiB declared), shown with the same made beside it peaks at
-171 MiB resident (VmHWM) at 1920x1200 and 193 MiB (202 MB) at
-3840x2160: with td-ui's two further buffers, about 266 MB, under
-`memory-high` by about 400 MB. A page's text is decoded (§5) on the render thread: sent
-in valid UTF-8 it is its body, cut in place; sent in another encoding,
-or in UTF-8 holding malformed bytes or ending unfinished, it is decoded
-into a string of at most `MAX_MARKUP` or `MAX_TEXT` bytes, had at once,
-and the body is dropped. The text then stands in its body's place among
-the bodies; a markup page's is copied into the page's budget and
-dropped before it is parsed (§10, "Pipeline and threads"), a text
-page's once its page is made.
+td-ui's atlas pages, the bodies of the fetches out, the filter lists'
+index, in a budget of its own, and their text ("Blocking") and
+`WORKING` (§10, "Memory" and "The jail"). Every heavy step runs on
+one render thread, for every fetch thread, one job at a time; a
+navigation stopped or overtaken before its turn takes none, and a
+document made for one stopped while it was made is dropped there
+before the next reply is taken. Measured on a development host,
+release build: td-web started under a headless td-compositor with the
+pinned faces and the blank page holds 23 MB resident at 1920x1200, 34
+MB at 2880x1800 and 47 MB at 3840x2160, the largest output td
+supports, beside its window's shared-memory buffers, 9, 20 or 32 MB
+each, of which td-ui keeps up to three: 50, 95 or 144 MB in all, §10's
+window term. `memory-high` is 672 MiB (704 MB) and `memory-max` 800
+MiB (839 MB); a test (`the_page_budgets_fit_the_jail`) holds §10's sum
+at least 20 MB under `memory-high`. Measured in-process over the
+pinned faces (`app::tests::measure_window`, one frame buffer and no
+fetch client, §10's "Increments"), the costliest page td-layout
+measures, 2 MiB of blocks (115.9 MiB declared), shown with the same
+made beside it peaks at 171 MiB resident (VmHWM) at 1920x1200 and 193
+MiB (202 MB) at 3840x2160: with td-ui's two further buffers, about 266
+MB, under `memory-high` by about 400 MB. A page's text is decoded (§5)
+on the render thread: sent in valid UTF-8 it is its body, cut in
+place; sent in another encoding, or in UTF-8 holding malformed bytes
+or ending unfinished, it is decoded into a string of at most
+`MAX_MARKUP` or `MAX_TEXT` bytes, had at once, and the body is
+dropped. The text then stands in its body's place among the bodies; a
+markup page's is copied into the page's budget and dropped before it
+is parsed (§10, "Pipeline and threads"), a text page's once its page
+is made.
 
 **Page admission and ownership.** The window's Renderer owns one shared
 td-alloc root of `PAGES` plus sixteen budget control blocks. A reply
@@ -412,6 +420,54 @@ image/png;q=0.8, image/jpeg;q=0.8, image/gif;q=0.8, image/webp;q=0.8, */*;q=0.1`
 gzip and deflate itself and hands td-web the decoded body, the limit
 bounding its decoded bytes (`applications/updates.md#td-mail-and-td-news`,
 "The fetch service").
+
+**Blocking.** td-web blocks ads and trackers by EasyList and
+EasyPrivacy, as td-adblock pins and reads them (td-adblock/DESIGN.md),
+on by default. Every hop of a navigation, a redirect's included, and
+every hop of a subresource, a sheet's or a picture's, is checked
+before it is asked of the fetch service, and one blocked is not asked:
+nothing of it reaches the network. A navigation's hop is checked as
+kind `document`, its own page, and a rule with no type option applies
+to every kind but `document`, as Adblock Plus has it
+(td-adblock/DESIGN.md, "Syntax"), so only a rule naming `$document`
+blocks a navigation; the navigation then ends on
+td-web's own page, a notice naming the URL blocked, the rule's list and
+the rule, cut at 200 bytes, and the key below. A subresource is checked
+as its kind, `stylesheet` or `image`, for its page: the page's URL
+decides `$domain=`, `$third-party` and a `$document` exception. A sheet
+blocked is not applied, counted among the page's sheets not applied
+("Subresources"); a picture blocked keeps its placeholder, its frame and
+its `alt` text, counted not shown. A check td-adblock cannot decide
+within its bounds (td-adblock/DESIGN.md, "A check") lets the request
+go: a check past its bound errs toward allowing. A URL of 4,000 bytes
+written of the pinned lists' commonest words is
+decided within them, which td-adblock's test holds. A save fetches the
+page shown unchecked, a page blocking let through or was turned off
+for. The status row counts what the page shown had blocked,
+its navigation's hops and its subresources: `N requests blocked;
+Ctrl+Shift+B lets the site's through`.
+
+`Ctrl+Shift+B` turns blocking off for the page's site, its host, for
+the session, and loads the page again; pressed again, it turns blocking
+back on for the site and loads the page again. A navigation's hops are
+turned off by its first hop's host, so the key on the notice of a
+blocked redirect lets that navigation through; a page's subresources
+by the page's host. Blocking is off for at most `MAX_OFF` (64) sites at
+once, a site's name kept in the window's budget; the status row says
+`blocking off for HOST (Ctrl+Shift+B)` on a page of one. Nothing of it
+outlives the session.
+
+The index is built once a process, at its first check, on that fetch
+thread: 17 to 44 ms on the development host (td-adblock/DESIGN.md,
+"The pinned lists"), the first navigation's wait. It is held in a budget
+of its own, `blocking::INDEX` (td-adblock's `INDEX_BYTES`, 3 MiB, and its
+control block), outside the page budgets; refused, nothing is blocked
+and the status row says `blocking unavailable`.
+The lists' text, 3.5 MiB, is compiled into td-web and read whole to build
+it. A check takes microseconds and at most td-adblock's `MAX_WORK`, on
+the fetch thread that asks. td-web's in-process tests block nothing
+unless a test gives lists of its own; the program blocks by the pinned
+lists.
 
 ## 5. Documents
 
@@ -685,7 +741,8 @@ A td-web window keeps, in memory only: its back and forward history
 (each entry a URL and the place its top was left at, and the answer to
 a form's POST that form's body, in the window's budget, and how the POST
 that answered went, its cookies' context and its reach), the current
-document and its layout, and its cookies (below). Nothing is written to
+document and its layout, its cookies (below), and the sites blocking is
+off for ("Blocking"). Nothing is written to
 disk, no cookie, cache, history or bookmark, but a file the person
 saves into Downloads (§5, "Saving"), which is the human's, not td-web's
 state. Closing the window forgets everything. A later increment that
@@ -861,6 +918,9 @@ its page waits for its sheets and `loading pictures, K of M shown`
 while its pictures come (§10, "Subresources"); that a save runs;
 where the link
 under the pointer, else the focused link, goes; the response's status, the place in the page, the
+requests the page had blocked, whether blocking is off for its site,
+and `blocking unavailable` when the lists' index was refused
+("Blocking"), the
 encoding its text was decoded from when not UTF-8 (§5), and any cut.
 The place is `N of M lines`: the last line shown whole, of the
 layout's lines at this width (§10, "The status row"). Its app id is
@@ -892,6 +952,7 @@ its URL, then ` - td-web`.
 | `Ctrl+O` | open a kept PDF in the td-pdf-view beside td-web (§5, "Opening a PDF") |
 | `Ctrl+Shift+E` | the encoding row: a label typed and `Enter` decode the page in that encoding, an empty one in its own (§5, "Encodings") |
 | `Ctrl+Shift+Delete` | forget every cookie (§6, "Cookies") |
+| `Ctrl+Shift+B` | turn blocking off for the page's site for this session, or on again, and load the page again ("Blocking") |
 | `F8` | body text in Noto Sans or Noto Serif, for this run |
 | `F9` | the page without its own styles, or with them (§10, "Without the page's styles") |
 | `Ctrl+Q`, `Ctrl+W` | close |
@@ -1022,7 +1083,7 @@ prints the action table.
   `stop`, `next-link`, `previous-link`, `follow`, `find`, `encoding`,
   `page-down`,
   `page-up`, `top`, `bottom`, `select-all`, `copy`, `save`,
-  `forget-cookies`, `body-face`, `page-styles` and `close`. The seam's inputs reach no
+  `forget-cookies`, `blocking`, `body-face`, `page-styles` and `close`. The seam's inputs reach no
   clipboard, so a copy through it is refused and the status row says
   so; a paste is not one of its inputs.
 - **Inputs.** A key, a press and a release go through the window's own
@@ -1530,6 +1591,9 @@ relayout does not fit beside it and lets the old layout go first.
   thread, and so by its slot, until the render thread has decoded it;
 - the cookie jar, 2.2 MB: its 2 MiB `TERM` and its headers' 96 KiB
   `HEADERS` (§6, "Cookies");
+- the filter lists, 6.8 MB: their index's budget, `blocking::INDEX`
+  (3 MiB and its control block), and the 3.5 MiB of their text it reads,
+  resident once read ("Blocking");
 - `WORKING`, td-layout's `WORKING_BYTES` (64 MiB): a cascade's
   candidate, wrapping scratch and the allocator's overhead, for the one
   step the render thread runs at a time, measured for layout and, for
@@ -1540,7 +1604,7 @@ relayout does not fit beside it and lets the old layout go first.
   GitHub's sheets.
 
 With the root's `PAGES` (not td-ui's `prose::PAGES`) that is 145 +
-13.5 + 67.1 + 33.6 + 2.2 + 67.1 + 335.5 = 664.0 MB, 40 MB under
+13.5 + 67.1 + 33.6 + 2.2 + 6.8 + 67.1 + 335.5 = 670.8 MB, 33 MB under
 `memory-high` (704 MB), with `memory-max` 800 MiB, §3's keyfile. A
 test,
 `the_page_budgets_fit_the_jail`, holds that sum at least 20 MB under
@@ -3800,6 +3864,16 @@ order; each is its own design amendment when it starts:
   once painted, painted again at the box it is laid in after a resize
   or a change of scale, as td-web paints one, rather than fitted soft
   from the pixels first painted.
+- **Blocking beyond requests.** Element hiding by the lists' `##`
+  rules, generic and a site's, with `#@#` exceptions, as a user-agent
+  sheet of `display: none !important` within a bound (td-adblock counts
+  those rules and does not read them); and a pinned public suffix list
+  deciding a request's party (td-adblock/DESIGN.md, "Party"), as the
+  cookie jar's roadmap item would decide a site. Until then a host's
+  party is its last two labels, so hosts under a two-label public
+  suffix, `a.co.uk` and `b.co.uk` or `a.github.io` and `b.github.io`,
+  are one party: a `$third-party` rule is not applied between them, and
+  a `$~third-party` one is.
 - **Primary selection**: the page's selection offered as the primary
   selection, and a middle click pasting it into the address row, once
   td-ui's widget window binds it and delivers the middle button.
