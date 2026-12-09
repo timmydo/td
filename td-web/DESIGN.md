@@ -1475,10 +1475,13 @@ over the corpus for hostile sheets, which it refuses.
 
 A page's pictures (below, "Subresources") are held in a child of its
 budget, the pictures term: each decoded picture's pixels at its
-decoded size, the copies fitted to boxes that are not a whole multiple
-of that, the working peak of the one being decoded, charged before it
+decoded size, background pictures' among them, the copies fitted to
+boxes, or to background tiles, that are not a whole multiple of that,
+the working peak of the one being decoded, charged before it
 begins and returned once it is kept, and their bookkeeping (each
-picture's entry, its inbox, at most `MAX_PICTURES` places, a
+picture's entry, its inbox, at most `MAX_PICTURES` places and
+`MAX_BACKGROUNDS` more, each background picture's URL and the ways
+its styles name it, a
 fetch's URL, and, on a page with candidates, each picture's choice).
 A picture being replaced (below, "Choosing again") holds its old
 pixels and its replacement's at once, from the replacement's decoding
@@ -2210,7 +2213,48 @@ go on the render thread, their fetches told first, as its layouts go
 candidate chosen, else its `src`, on a click as its placeholder did,
 and the status row shows that address (below, "Links"), a `<source>`'s
 candidate among them; an inline drawing in no link opens nothing,
-whatever `src` it is written with. CSS background images are not fetched.
+whatever `src` it is written with.
+
+**Background pictures.** A picture a box's `background-image` names by
+URL is fetched, decoded and laid as an `img`'s is, after the page's
+`img`s are asked, within the same slots, `PICTURE_WAIT`, blocking (as
+kind `image`), cookies (its own site's alone) and `MAX_PICTURE_BODY`,
+decoded within the pictures term, an SVG one painted at its natural
+size; those come lay the page again at the next settle, as pictures
+do, and the status row counts them among the page's pictures. Which
+are wanted is read from the layout shown, the page's first and each
+after it (td-page's `Laid::background_urls`): each URL a laid box's
+style names, layer by layer, so a picture only a `display: none` box,
+a box of no area, one `visibility: hidden`, a form control that draws
+itself ("Form controls") or an inline box names (neither of the last
+two paints one) is not fetched, and one a later layout names, past a
+breakpoint say, is fetched then. The box whose background the canvas
+takes ("Painting", step 1) names its URLs whatever its area. Boxes
+sharing a computed value, as boxes sharing a style do, are read for
+it once while it recurs (td-page's `backdrop::Lately`, 64 values),
+and a URL named before is found by a hash of its sheet and text
+(`inline::url_key`), its text then compared; the URL text a layout is
+read for is held to `MAX_URL_WORK` (4 MiB), each URL its bytes and
+`URL_READ` (64) more, a unit for each entry of its hash walked past
+and its bytes again for each text compared, past which the boxes
+after name none. Each layout is read from its first box, so on a page
+whose layouts name the same values in the same order those boxes stay
+unnamed, their pictures undrawn. A URL is joined as CSS Values 4 §4.5
+joins it: one a linked or imported sheet names against the URL the
+sheet answered from, after redirects (td-page's `Sheets::answered`,
+by the sheet's index td-css keeps, `SheetBase`); a `style` element's
+or attribute's against the page's `<base href>`, else its URL; a
+`data:` sheet's only when absolute. Only an `http` or `https` URL is
+fetched; a `data:` background picture draws nothing. Each URL is
+fetched once whatever names it, at most `MAX_BACKGROUNDS` (64) a
+page, and the ways a page's styles name them, a sheet and a text
+each, at most `MAX_BACKGROUND_KEYS` (256); one past either draws
+nothing. A page
+whose `style` elements, gathered sheets and `style` attributes hold
+no `url(` or `src(` (td-page's `sheets::names_url`) makes no
+background pictures, so such a page with no `img` holds no pictures
+at all, as before. Painted as "Painting" says ("Background
+pictures").
 
 **SVG pictures.** An SVG picture is read and painted by td-picture
 (td-picture/DESIGN.md, "SVG pictures are painted"), on the render
@@ -2990,14 +3034,22 @@ and a size, fitted pictures (`Image`), a clip on every draw, and the
 theme's map. td-web decides what is drawn: every fill first, in this
 order, then every glyph.
 
-1. The canvas: the root element's background colour, else that of the
-   HTML body element, the root's first `body` or `frameset` child (CSS
-   2.2 §14.2), else `PAPER`, over the whole pane.
+1. The canvas: the background of the root element where its computed
+   `background-color` is not transparent or its `background-image` not
+   `none`, else that of the HTML body element, the root's first `body`
+   or `frameset` child (CSS 2.2 §14.2, Backgrounds 3 §2.11.2): its
+   colour, else `PAPER`, over the whole pane, its gradients over that
+   in its padding box (below, "Gradients"), and its background
+   pictures over them (below, "Background pictures").
 2. Each box in tree order: its outer shadows (below, "Shadows"), then
    its background colour over its border box,
    then each border side as a fill of its width, every style but `none`
    and `hidden` drawn solid; one with rounded corners as below,
-   "Rounded corners"; then its gradients (below, "Gradients"). On a
+   "Rounded corners"; then its gradients (below, "Gradients"); then
+   its background pictures (below, "Background pictures"). The box
+   whose background the canvas takes (step 1) draws only its shadows
+   and borders: its colour, gradients and pictures are the canvas's,
+   drawn in step 1, as Backgrounds 3 §2.11.2 has it. On a
    page with floats, inline-blocks or
    flex or grid containers, boxes are ordered by how many floats,
    inline-blocks and flex and grid items (`StyledDocument::is_float`,
@@ -3222,10 +3274,70 @@ the ground costs what making them to paint does, once while the box's
 ground is held for the boxes within it. The root's or the body's give
 the canvas that colour, past the box's own gradient, over its
 background colour or `PAPER`, charged as a ground is. An inline box's
-`background-image` is not painted, nor an image by URL, and
-`background-size`, `-position` and `-repeat` are not read: a gradient
+`background-image` is not painted, and a gradient reads none of
+`background-size`, `-position`, `-repeat`, `-origin` and `-clip`: it
 fills its padding box once. td-css drops a conic gradient, so a
 fallback colour before it holds.
+
+**Background pictures.** A box's `background-image` layers by URL
+whose pictures have come ("Subresources", "Background pictures") are
+laid with the layout, on the render thread, as Backgrounds 3
+§2.3–§2.9 place them (td-page's `backdrop.rs`): each sized in its
+positioning area (`background-origin`'s box) by `background-size`,
+`auto` taking the picture's natural size, a side its ratio gives the
+other, `cover` and `contain` its ratio over the area; `round` fits a
+whole number across the area, scaling the other side alike where it
+is `auto`; placed by `background-position`, a percentage of the area
+less the tile; and repeated along an axis by `repeat` and `round`
+from that place both ways, `space` placing as many whole tiles as fit
+with the first and last at the area's edges (one alone placed as
+`no-repeat`). The tile is whole device pixels at the window's scale,
+at least one, so `round`'s tiles may fall short of the area by a
+pixel's rounding. It is drawn from the picture itself where the tile
+is a whole multiple of its size, else from a copy fitted to the tile
+(td-ui's `Fitted::fit_exact`, past its bounds at `copy_factor`'s
+multiple), charged to the pictures term and its steps to the layout's
+`FIT_WORK` after the inline pictures', shared by every tile of that
+picture and size in the layout and by a later layout that lays them
+again; at most `MAX_COPIES` (1,024) copies and `MAX_TILES` (4,096)
+layers a layout, those past either, or refused, drawing nothing. A
+tile narrower or shorter than `UNIT` (64) device pixels that repeats
+along that axis, by `repeat`, `round` or `space`, is laid side by side
+into one copy at least that large (`fit_tiled`), `space`'s tiles each
+at its place, rounded, the clear gaps between them in the copy; so a
+pane of a one-pixel tile is some hundreds of draws, not millions. A
+copy so laid that would pass td-ui's bounds, which only a tile itself
+longer than `MAX_PICTURE_AXIS` on its other side makes, is not laid:
+the tile is drawn one a unit from its copy at `copy_factor`'s
+multiple. Each layer's picture is found once while its box's computed
+value recurs, by a hash of its sheet and text, the URL text a layout
+reads held to `MAX_URL_WORK` as gathering's is ("Subresources",
+"Background pictures"). A form control that draws itself lays none,
+nor a box laid but not shown (`visibility: hidden`) other than the
+canvas's box.
+The layers are drawn after the box's gradients, the last listed
+first, each unit a picture drawn as an inline one is, held back in
+the fills' order, within the layer's clip box (`background-clip`),
+which stops at the padding edge on a side whose border is drawn, the
+border being drawn before them and opaque; in a box with rounded
+corners, what the box drew outside the clip box's curves is laid over
+each layer's corners as over a picture's ("Rounded corners"), the
+pixels a curve crosses mixed with the unit at the clip box's top left.
+The canvas's box (above, step 1) draws its layers over the whole pane,
+not in its own box: as Backgrounds 3 §2.11.2 has it, they are sized
+and positioned in the root element's box, whichever box gave them and
+whatever its area or visibility, and painted over the canvas
+unclipped. Its colour and gradients are the canvas's too (step 1),
+painted beneath those layers, and its own box draws only its shadows
+and borders. Its gradients stay in its own padding box, as any box's
+do ("Gradients"), and are not repeated over the canvas: a known gap
+from Backgrounds 3 §2.11.2, which sizes and repeats the canvas's every
+layer as its pictures are. A gradient listed above a picture is
+painted beneath it: td-ui's fills are opaque, so a translucent
+gradient cannot be laid over a picture, which shows undarkened. The
+background colour is painted over the border box whatever
+`background-clip` says, and `background-attachment: fixed` scrolls
+with the page.
 
 Every draw is clipped to the pane
 and the damage; a box whose `overflow` is `hidden` or `clip` clips its
@@ -3311,6 +3423,16 @@ a list a unit an entry.
   before: a walk is cut after the value that passes the bound, so it
   passes by at most one box's gradients, and the canvas's are made
   once a paint.
+- A background picture's unit costs a unit, whether or not it meets
+  the clip, beside its draw, which takes a place of `MAX_PAINT` and
+  is charged its pixels within its clip as a picture is; its units are
+  only those meeting the clip and the damage along each axis it
+  repeats on, and its rounded corners cost what a picture's do. Units
+  at least `UNIT` along each axis a tile repeats on, whether by
+  `repeat`, `round` or `space`, keep a pane of them within a few
+  hundred draws; a tile longer than `MAX_PICTURE_AXIS` on its other
+  side, drawn one a unit, is at most a draw a device pixel along one
+  side of the pane.
 
 A shape that draws nothing, a transparent shadow or a gradient out of
 sight among them, is skipped before any of it. The work bound so
@@ -3800,8 +3922,9 @@ td-layout's automatic one (increment 6); of generated content
 hidden rather than showing inline); and a pseudo-element's inline
 margins, borders and padding, as any inline box's; presentational
 attributes; web fonts
-(`@font-face` is skipped); background images by URL,
-which paint nothing, and transforms, which td-css does not compute;
+(`@font-face` is skipped); a `data:` background picture, an inline
+box's background picture and `background-attachment: fixed` (below,
+"Background pictures"); and transforms, which td-css does not compute;
 SVG and MathML,
 outside td-dom's projection; frames, `object`, `embed`, `video` and
 `audio`; and `:visited`, which td-css never matches.
@@ -3837,13 +3960,16 @@ to 235 ms, list items in 62 by `MAX_WORK` in 269 to 282 ms.
 
 No new syscall: td-css, td-dom and td-layout are `no_std` computation
 in td-web's process, so its allowlist (§3) is derived as before and
-does not change. Nothing in a sheet fetches: td-css follows no URL; a
-`url()` reaches td-web only from `@import` and `<link>`, above; td-css
-computes no property holding one, and skips those that would (a
-background image, an `@font-face` source, a cursor, a list-style
-image); a custom property keeps a `url()` among its tokens, and nothing
-fetches it. Every subresource request is `public` (§4) and of the
-kinds above alone; a `data:` URL makes none. No executable memory (§2).
+does not change. td-css follows no URL: a `url()` reaches td-web from
+`@import` and `<link>`, above, and from a background image's layer,
+which td-css computes with the index of the sheet that names it and
+td-web fetches as a picture ("Background pictures"); td-css skips the
+other properties that would hold one (an `@font-face` source, a
+cursor, a list-style image); a custom property keeps a `url()` among
+its tokens, and nothing fetches it but a background image it is
+substituted into. Every subresource request is `public` (§4) and of
+the kinds above alone; a `data:` URL makes none. No executable memory
+(§2).
 
 ### Increments
 

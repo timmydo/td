@@ -9,7 +9,10 @@
 //! to the render thread; decoded there under the page's pictures term;
 //! and taken by the window, which lays the page out again for those
 //! come, at most once every `PICTURE_SETTLE`. A decoded picture's last
-//! drop is the render thread's, as a page's is.
+//! drop is the render thread's, as a page's is. Its background pictures
+//! ("Background pictures"), named by its boxes' styles, are fetched,
+//! decoded and laid alike, after its inline pictures, at most
+//! `MAX_BACKGROUNDS`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -24,8 +27,13 @@ use crate::subresource::{fetch_thread, Slot, Slots};
 use td_adblock::Kind;
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec};
 use td_html::document::NodeId;
-use td_page::inline::{Inline, Set, Shown, Witness, MAX_PICTURES};
+use td_page::gather::Sheets;
+use td_page::inline::{
+    spend, url_key, Backdrop as Laying, Inline, Set, Shown, Witness, MAX_PICTURES, MAX_URL_WORK,
+    URL_READ,
+};
 use td_page::page::Laid;
+use td_page::sheets::SheetBase;
 use td_page::sources::{self, Attribute, Chosen, Environment};
 use td_page::tree::Tree;
 use td_url::{Reference, Url};
@@ -49,6 +57,15 @@ pub const MAX_PICTURE_BODY: u64 = 4 << 20;
 /// may have fetched a body; past them it asks nothing more, not even
 /// another holder's candidate that would fit.
 pub const MAX_FALLBACKS: u8 = 4;
+/// The most background pictures a page fetches, each URL once whatever
+/// its boxes and sheets name it by; one past it draws nothing.
+pub const MAX_BACKGROUNDS: usize = 64;
+/// The most ways a page's styles name them, a sheet and its text as
+/// written each; one past it draws nothing.
+pub const MAX_BACKGROUND_KEYS: usize = 4 * MAX_BACKGROUNDS;
+/// An inbox's places: each inline picture's, then each background
+/// picture's.
+const MAX_PLACES: usize = MAX_PICTURES + MAX_BACKGROUNDS;
 
 // A `data:` URL is an attribute, so its bytes never pass a body: no
 // `data:` candidate is refused for its size, to fall from.
@@ -184,7 +201,7 @@ enum Place {
 /// Where a page's picture fetches and decodings answer, and whether the
 /// page has gone, which each reads before each hop and before it puts.
 pub struct Inbox {
-    places: Mutex<[Place; MAX_PICTURES]>,
+    places: Mutex<[Place; MAX_PLACES]>,
     gone: AtomicBool,
     /// What is left of `PAGE_PAINT_WORK` for its SVG pictures, spent on
     /// the render thread.
@@ -485,6 +502,38 @@ fn take_into(
     any
 }
 
+/// The background pictures come into `places`, after the inline
+/// pictures', taken into `backdrops`, each shown numbered as it came or
+/// refused; a refusal no ask is out for is let go, as an inline
+/// picture's is. Whether any had come.
+fn take_backdrops(places: &mut [Place], backdrops: &mut [Backdrop], came: &mut u32) -> bool {
+    let mut any = false;
+    let places = places.get_mut(MAX_PICTURES..).unwrap_or_default();
+    for (place, backdrop) in places.iter_mut().zip(backdrops.iter_mut()) {
+        if !matches!(place, Place::Ready(..)) {
+            continue;
+        }
+        let Place::Ready(outcome, _) = std::mem::replace(place, Place::Taken) else {
+            continue;
+        };
+        any = true;
+        if !matches!(backdrop.state, State::Asked) {
+            continue;
+        }
+        backdrop.state = match outcome {
+            Outcome::Shown(inline) => {
+                *came = came.saturating_add(1);
+                State::Shown {
+                    inline,
+                    came: *came,
+                }
+            }
+            Outcome::Refused(why) => State::Refused(shown(why)),
+        };
+    }
+    any
+}
+
 /// What a page whose `img`s have candidates keeps of each picture's
 /// choice, beside its entry (DESIGN.md §10, "Choosing again").
 struct Choice {
@@ -614,9 +663,40 @@ impl Entry {
     }
 }
 
+/// A background picture of the page, by the URL it is fetched from.
+struct Backdrop {
+    url: BudgetString,
+    state: State,
+}
+
+/// A way a page's styles name a background picture: the sheet and the
+/// text as written (td-css's `Images::sheet` and `Images::url`), and
+/// the picture's index, none past `MAX_BACKGROUNDS` or for a URL td-web
+/// does not fetch; kept in order of the key td-page finds it by
+/// (`url_key`).
+struct Key {
+    sheet: Option<u16>,
+    text: BudgetString,
+    at: Option<usize>,
+    hash: u64,
+}
+
+/// Whether the styles named a URL before (`Pictures::named`); one not,
+/// with its key.
+enum Named {
+    Before,
+    New(u64),
+}
+
 /// The window's pictures of the page it shows.
 pub struct Pictures {
     entries: BudgetVec<Entry>,
+    /// Its background pictures, in the order its layouts first named
+    /// them, and the ways its styles name them.
+    backdrops: BudgetVec<Backdrop>,
+    keys: BudgetVec<Key>,
+    /// The next background picture to ask for.
+    backdrop_next: usize,
     /// Each entry's choice, made as the pictures are made and again as a
     /// relayout for another width or scale comes; empty when no `img` has
     /// a `srcset` or a `picture`'s `source` with one, each then its `src`,
@@ -764,9 +844,9 @@ pub struct Count {
 }
 
 impl Pictures {
-    /// The pictures `tree` names, a page from `url` made in `page`, its
-    /// term a child of it of `term` bytes, each candidate chosen for
-    /// `environment`; none when it names none.
+    /// `new_with` for a page whose styles name no background picture: the
+    /// tests'.
+    #[cfg(test)]
     pub fn new(
         tree: &Tree,
         url: &Url,
@@ -775,8 +855,25 @@ impl Pictures {
         work: u64,
         environment: &Environment,
     ) -> Result<Option<Self>, BudgetError> {
+        Self::new_with(tree, url, page, term, work, environment, false)
+    }
+
+    /// The pictures `tree` names, a page from `url` made in `page`, its
+    /// term a child of it of `term` bytes, each candidate chosen for
+    /// `environment`; none when it names none and its styles name no
+    /// background picture (`backgrounds`, td-page's `sheets::names_url`),
+    /// which its layouts' boxes give (`gather`).
+    pub fn new_with(
+        tree: &Tree,
+        url: &Url,
+        page: &Budget,
+        term: usize,
+        work: u64,
+        environment: &Environment,
+        backgrounds: bool,
+    ) -> Result<Option<Self>, BudgetError> {
         let nodes = tree.pictures();
-        if nodes.is_empty() {
+        if nodes.is_empty() && !backgrounds {
             return Ok(None);
         }
         let term = page.child(term.saturating_add(Budget::metadata_bytes()))?;
@@ -827,6 +924,9 @@ impl Pictures {
         };
         Ok(Some(Self {
             entries,
+            backdrops: BudgetVec::new(&term)?,
+            keys: BudgetVec::new(&term)?,
+            backdrop_next: 0,
             choices,
             environment: *environment,
             inbox: BudgetShared::new(&term, inbox)?,
@@ -959,13 +1059,15 @@ impl Pictures {
             .places
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        take_into(
+        let pictures = take_into(
             places.as_mut_slice(),
             &mut self.entries,
             &mut self.choices,
             &mut self.came,
             &mut self.next,
-        )
+        );
+        let backdrops = take_backdrops(places.as_mut_slice(), &mut self.backdrops, &mut self.came);
+        pictures || backdrops
     }
 
     /// Asks for the pictures wanted, and the replacements chosen, in tree
@@ -1079,11 +1181,199 @@ impl Pictures {
                 Err(()) => self.refuse_ask(at, replacing, Why::Room),
             }
         }
+        // Its inline pictures all asked: its background pictures.
+        self.ask_backdrops(asker);
+    }
+
+    /// The background pictures wanted asked for, in the order the
+    /// layouts named them, while slots last, as an `img`'s are: each a
+    /// picture of density 1, its place in the inbox after the inline
+    /// pictures'.
+    fn ask_backdrops(&mut self, asker: &Asker<'_>) {
+        while let Some(backdrop) = self.backdrops.get(self.backdrop_next) {
+            let at = self.backdrop_next;
+            if !matches!(backdrop.state, State::Wanted) {
+                self.backdrop_next += 1;
+                continue;
+            }
+            if asker.slots.out() >= asker.most {
+                return;
+            }
+            let place = MAX_PICTURES + at;
+            if !self.inbox.rearm(place) {
+                self.mark_backdrop(at, State::Refused(Why::Failed));
+                continue;
+            }
+            let Some(slot) = asker.slots.take_within(asker.most) else {
+                return;
+            };
+            let Some(deadline) = Instant::now().checked_add(asker.wait) else {
+                self.mark_backdrop(at, State::Refused(Why::Failed));
+                continue;
+            };
+            let asked = (|| {
+                Ok::<_, BudgetError>(Asked {
+                    owed: Owed {
+                        at: place,
+                        inbox: self.inbox.try_clone()?,
+                        armed: false,
+                    },
+                    url: BudgetString::copy(&self.term, backdrop.url.as_str())?,
+                    density: 1.0,
+                    scale: self.environment.resolution_dppx,
+                    site: self.site.copy(&self.term)?,
+                    page: BudgetString::copy(&self.term, self.page.as_str())?,
+                    blocking: asker.blocking.try_clone()?,
+                    tally: asker.tally.map(Tally::try_clone).transpose()?,
+                    cookies: asker.cookies.try_clone()?,
+                    deadline,
+                    term: self.term.try_clone()?,
+                    renderer: asker.renderer.try_clone()?,
+                })
+            })();
+            let spawned = match asked {
+                Ok(asked) => spawn(asker.fetcher, asked, slot),
+                Err(_) => Err(()),
+            };
+            let state = match spawned {
+                Ok(()) => State::Asked,
+                Err(()) => State::Refused(Why::Room),
+            };
+            self.mark_backdrop(at, state);
+        }
+    }
+
+    /// Background picture `at` in `state`, the next asked after it.
+    fn mark_backdrop(&mut self, at: usize, state: State) {
+        if let Some(backdrop) = self.backdrops.get_mut(at) {
+            backdrop.state = state;
+        }
+        self.backdrop_next = self.backdrop_next.max(at + 1);
+    }
+
+    /// The background pictures the boxes of `laid`, the layout shown,
+    /// name and none named before, each URL resolved against its sheet's
+    /// (`sheets`, the page's gathered sheets) or the page's `base`, those
+    /// td-web fetches wanted: an `http` or `https` URL, at most
+    /// `MAX_BACKGROUNDS`, each once. A box laid but not shown
+    /// (`visibility: hidden`), or with no area, names none; one `display:
+    /// none` lays no box. The URL text read is held to `MAX_URL_WORK` a
+    /// layout (`named`). Refused memory, those left are named by the next
+    /// layout shown; past the work, the boxes after name none, and as
+    /// each layout is read from its first box, they stay unnamed while
+    /// the page's layouts name the same values in the same order.
+    pub fn gather(&mut self, laid: &Laid, sheets: Option<&Sheets>, base: &Url) {
+        if self.inbox.gone.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut work = MAX_URL_WORK;
+        laid.background_urls(|sheet, from, text| {
+            let Ok(sheet) = sheet.map(u16::try_from).transpose() else {
+                return true;
+            };
+            let hash = match self.named(sheet, text, &mut work) {
+                Some(Named::Before) => return true,
+                Some(Named::New(hash)) => hash,
+                None => return false,
+            };
+            if self.keys.len() >= MAX_BACKGROUND_KEYS {
+                return false;
+            }
+            let joined = match from {
+                SheetBase::Document => td_url::resolve(base, text),
+                SheetBase::Gathered(at) => {
+                    let answered = sheets.and_then(|sheets| sheets.answered(at as usize));
+                    match answered.and_then(|url| Url::parse(url).ok()) {
+                        Some(base) => td_url::resolve(&base, text),
+                        // A `data:` sheet's: only an absolute URL.
+                        None => Url::parse(text.trim()).map(|url| Reference::Fetch {
+                            url,
+                            fragment: None,
+                        }),
+                    }
+                }
+            };
+            let at = match joined {
+                Ok(Reference::Fetch { url, .. }) => self.backdrop_of(&url.text(), &mut work),
+                Ok(Reference::Other { .. }) | Err(_) => Ok(None),
+            };
+            let key = at.and_then(|at| {
+                Ok(Key {
+                    sheet,
+                    text: BudgetString::copy(&self.term, text)?,
+                    at,
+                    hash,
+                })
+            });
+            let kept = key.and_then(|key| self.keys.try_push(key)).is_ok();
+            self.keys.sort_unstable_by_key(|key| key.hash);
+            kept
+        });
+    }
+
+    /// Whether the styles named `text` in `sheet` before, found by its
+    /// key, each text of that key compared: the text's bytes taken from
+    /// `work` to hash it, with `URL_READ`, a unit for each entry of that
+    /// key walked past, and its bytes again for each text compared. None
+    /// once `work` is spent.
+    fn named(&self, sheet: Option<u16>, text: &str, work: &mut usize) -> Option<Named> {
+        if !spend(work, text.len().saturating_add(URL_READ)) {
+            return None;
+        }
+        let hash = url_key(sheet, text);
+        let from = self.keys.partition_point(|key| key.hash < hash);
+        for key in self.keys.get(from..)?.iter() {
+            if key.hash != hash {
+                break;
+            }
+            if !spend(work, 1) {
+                return None;
+            }
+            if key.sheet != sheet || key.text.as_str().len() != text.len() {
+                continue;
+            }
+            if !spend(work, text.len()) {
+                return None;
+            }
+            if key.text.as_str() == text {
+                return Some(Named::Before);
+            }
+        }
+        Some(Named::New(hash))
+    }
+
+    /// The background picture fetched from `url`, wanted if it is new;
+    /// none past `MAX_BACKGROUNDS`. Each URL of its length compared is
+    /// taken from `work`, refused `Limit` once it is spent.
+    fn backdrop_of(&mut self, url: &str, work: &mut usize) -> Result<Option<usize>, BudgetError> {
+        for (at, b) in self.backdrops.iter().enumerate() {
+            if b.url.as_str().len() != url.len() {
+                continue;
+            }
+            if !spend(work, url.len()) {
+                return Err(BudgetError::Limit);
+            }
+            if b.url.as_str() == url {
+                return Ok(Some(at));
+            }
+        }
+        if self.backdrops.len() >= MAX_BACKGROUNDS || url.len() > td_url::MAX_URL {
+            return Ok(None);
+        }
+        self.backdrops.try_push(Backdrop {
+            url: BudgetString::copy(&self.term, url)?,
+            state: State::Wanted,
+        })?;
+        Ok(Some(self.backdrops.len() - 1))
     }
 
     /// Whether any is still to be asked for, or a replacement.
     pub fn wanted(&self) -> bool {
         self.entries.iter().any(Entry::drawing_wanted)
+            || self
+                .backdrops
+                .get(self.backdrop_next..)
+                .is_some_and(|rest| rest.iter().any(|b| matches!(b.state, State::Wanted)))
             || self
                 .entries
                 .get(self.next..)
@@ -1860,7 +2150,21 @@ impl Pictures {
                 }
             }
         }
-        Set::new(shown, &self.term, self.work)
+        // Each way the styles name a background picture come by then.
+        let mut backdrops = BudgetVec::new(memory)?;
+        for key in self.keys.iter() {
+            let backdrop = key.at.and_then(|at| self.backdrops.get(at));
+            if let Some(State::Shown { inline, came }) = backdrop.map(|b| &b.state) {
+                if *came <= self.settled {
+                    backdrops.try_push(Laying::new(
+                        key.sheet,
+                        BudgetString::copy(memory, key.text.as_str())?,
+                        inline.try_clone()?,
+                    ))?;
+                }
+            }
+        }
+        Ok(Set::new(shown, &self.term, self.work)?.with_backdrops(backdrops))
     }
 
     /// Whether a picture, or a replacement, is still to be asked for or
@@ -1870,6 +2174,10 @@ impl Pictures {
             .iter()
             .any(|entry| matches!(entry.state, State::Wanted | State::Asked))
             || self.choices.iter().any(Choice::out)
+            || self
+                .backdrops
+                .iter()
+                .any(|b| matches!(b.state, State::Wanted | State::Asked))
     }
 
     /// Whether the window has pictures to ask for, take or lay, or to
@@ -1902,11 +2210,14 @@ impl Pictures {
             &mut self.came,
             &mut self.next,
         );
+        take_backdrops(places.as_mut_slice(), &mut self.backdrops, &mut self.came);
         drop(places);
         let mut any = false;
-        for entry in self.entries.iter_mut() {
-            if matches!(entry.state, State::Wanted | State::Asked) {
-                entry.state = State::Refused(Why::Stopped);
+        let states = self.entries.iter_mut().map(|entry| &mut entry.state);
+        let backdrops = self.backdrops.iter_mut().map(|b| &mut b.state);
+        for state in states.chain(backdrops) {
+            if matches!(state, State::Wanted | State::Asked) {
+                *state = State::Refused(Why::Stopped);
                 any = true;
             }
         }
@@ -1954,6 +2265,19 @@ impl Pictures {
                 // A drawing with no box, as a sprite sheet is, shows
                 // nothing to miss: shown, as a picture with none is.
                 State::Refused(Why::Skipped) if entry.drawing => count.shown += 1,
+                State::Refused(why) => {
+                    count.not += 1;
+                    count.stopped |= *why == Why::Stopped;
+                }
+            }
+        }
+        // Background pictures count as pictures: shown once laid, which
+        // the layout's copies bound as an inline picture's.
+        count.of = count.of.saturating_add(self.backdrops.len());
+        for backdrop in self.backdrops.iter() {
+            match &backdrop.state {
+                State::Shown { came, .. } if *came <= self.settled => count.shown += 1,
+                State::Shown { .. } | State::Wanted | State::Asked => count.out = true,
                 State::Refused(why) => {
                     count.not += 1;
                     count.stopped |= *why == Why::Stopped;
@@ -3282,6 +3606,119 @@ pub(crate) mod tests {
         assert_eq!(repaint_least((20, 10), (22, 12)), 1.0);
         assert_eq!(repaint_least((800, 200), (500, 125)), 1.0);
         assert_eq!(repaint_least((usize::MAX, 1), (0, 0)), 1.0);
+    }
+
+    /// A page's background pictures are wanted from its layout, each URL
+    /// once however its boxes write it, at most `MAX_BACKGROUNDS`, a
+    /// layout shown again naming nothing new; `Escape` stops those out,
+    /// counted not shown.
+    #[test]
+    fn background_pictures_are_gathered_once_and_stopped() {
+        let url = Url::parse("https://bg.example/p").unwrap();
+        let page = Budget::new(64 << 20).unwrap();
+        let mut markup = String::from("<body>");
+        for n in 0..MAX_BACKGROUNDS + 2 {
+            markup.push_str(&format!(
+                "<div style='height:1px;background:url(/{n}.png)'></div>\
+                 <div style='height:1px;background:url(https://bg.example/{n}.png)'></div>"
+            ));
+        }
+        let laid = crate::made::laid(&markup);
+        let env = Environment::default();
+        let mut pictures =
+            Pictures::new_with(laid.tree(), &url, &page, 16 << 20, FIT_WORK, &env, true)
+                .unwrap()
+                .unwrap();
+        pictures.gather(&laid, None, &url);
+        assert_eq!(pictures.backdrops.len(), MAX_BACKGROUNDS);
+        assert_eq!(pictures.keys.len(), 2 * (MAX_BACKGROUNDS + 2));
+        assert!(pictures.wanted());
+        pictures.gather(&laid, None, &url);
+        assert_eq!(pictures.keys.len(), 2 * (MAX_BACKGROUNDS + 2));
+        assert!(pictures.stop());
+        let count = pictures.count(|_| true);
+        assert_eq!(
+            (count.of, count.not, count.stopped, count.out),
+            (MAX_BACKGROUNDS, MAX_BACKGROUNDS, true, false)
+        );
+        assert!(!pictures.out());
+    }
+
+    /// A URL is found among those named by its key, each lookup charged
+    /// its bytes and `URL_READ`, a unit each entry of its key walked past
+    /// and its bytes again for each text of its length compared; none
+    /// once `MAX_URL_WORK` is spent, so a layout naming many long URLs,
+    /// distinct, alike or colliding, reads at most that much.
+    #[test]
+    fn naming_is_found_by_key_within_its_work() {
+        let url = Url::parse("https://bg.example/p").unwrap();
+        let page = Budget::new(64 << 20).unwrap();
+        let laid = crate::made::laid("<p>x");
+        let env = Environment::default();
+        let mut pictures =
+            Pictures::new_with(laid.tree(), &url, &page, 16 << 20, FIT_WORK, &env, true)
+                .unwrap()
+                .unwrap();
+        let long = "z".repeat(16 << 10);
+        // Keys sharing its long prefix and length, its own among them.
+        for n in 0..MAX_BACKGROUND_KEYS {
+            let text = format!("{}{n:03}", &long[3..]);
+            let hash = url_key(None, &text);
+            pictures
+                .keys
+                .try_push(Key {
+                    sheet: None,
+                    text: BudgetString::copy(&pictures.term, &text).unwrap(),
+                    at: None,
+                    hash,
+                })
+                .unwrap();
+        }
+        pictures.keys.sort_unstable_by_key(|key| key.hash);
+        let held = format!("{}{:03}", &long[3..], 7);
+        let mut work = MAX_URL_WORK;
+        assert!(matches!(
+            pictures.named(None, &held, &mut work),
+            Some(Named::Before)
+        ));
+        assert_eq!(MAX_URL_WORK - work, 2 * held.len() + URL_READ + 1);
+        let mut work = MAX_URL_WORK;
+        assert!(matches!(
+            pictures.named(Some(0), &held, &mut work),
+            Some(Named::New(_))
+        ));
+        assert_eq!(MAX_URL_WORK - work, held.len() + URL_READ);
+        // Named again and again, as a layout of many boxes of distinct
+        // values naming one URL would: within the work, then none.
+        let mut work = MAX_URL_WORK;
+        let mut found = 0;
+        while pictures.named(None, &held, &mut work).is_some() {
+            found += 1;
+        }
+        assert_eq!(found, MAX_URL_WORK / (2 * held.len() + URL_READ + 1));
+        assert_eq!(work, 0);
+        // Keys colliding with a text's, of other lengths: a unit each
+        // walked past, no text compared.
+        let absent = "absent.png";
+        for n in 0..100 {
+            let text = "q".repeat(n + 11);
+            pictures
+                .keys
+                .try_push(Key {
+                    sheet: None,
+                    text: BudgetString::copy(&pictures.term, &text).unwrap(),
+                    at: None,
+                    hash: url_key(None, absent),
+                })
+                .unwrap();
+        }
+        pictures.keys.sort_unstable_by_key(|key| key.hash);
+        let mut work = MAX_URL_WORK;
+        assert!(matches!(
+            pictures.named(None, absent, &mut work),
+            Some(Named::New(_))
+        ));
+        assert_eq!(MAX_URL_WORK - work, absent.len() + URL_READ + 100);
     }
 
     /// A painting again taken for the picture still shown is kept to
@@ -4742,9 +5179,7 @@ pub(crate) mod tests {
             assert!(inbox.put(at, Outcome::Refused(Why::Failed)).is_none());
         }
         assert!(inbox.put(3, Outcome::Refused(Why::Room)).is_some());
-        assert!(inbox
-            .put(MAX_PICTURES, Outcome::Refused(Why::Room))
-            .is_some());
+        assert!(inbox.put(MAX_PLACES, Outcome::Refused(Why::Room)).is_some());
         inbox.clear();
         assert!(inbox.gone.load(Ordering::SeqCst));
         let places = inbox.places.lock().unwrap();

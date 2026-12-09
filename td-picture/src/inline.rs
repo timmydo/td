@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub use crate::Blank;
 use td_alloc::Resident;
-use td_alloc::{Budget, BudgetError, BudgetShared, BudgetVec};
+use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec};
 use td_html::document::NodeId;
 pub use td_layout::block::painted_box_by_ratio as by_ratio;
 use td_layout::block::{painted_dimensions, IntrinsicSize};
@@ -349,6 +349,114 @@ impl Inline {
     }
 }
 
+/// How a copy lays a tile side by side: `across` by `down` of them, the
+/// tile k along an axis at k times that axis's pitch, rounded, in device
+/// pixels. A pitch of the tile's side lays them abutting; a longer one,
+/// `background-repeat: space`'s, leaves clear pixels between.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grid {
+    pub across: usize,
+    pub down: usize,
+    pub pitch: (f64, f64),
+}
+
+impl Grid {
+    /// One tile alone.
+    pub const ONE: Self = Self {
+        across: 1,
+        down: 1,
+        pitch: (0.0, 0.0),
+    };
+
+    /// Where tile `k` along an axis of `pitch` starts.
+    fn offset(k: usize, pitch: f64) -> Option<usize> {
+        let at = td_math::f64::round(k as f64 * pitch);
+        (at >= 0.0 && at < usize::MAX as f64).then_some(at as usize)
+    }
+
+    /// The copy's size for a tile of `width` by `height`: the last tile's
+    /// far edges.
+    pub fn size(&self, width: usize, height: usize) -> Option<(usize, usize)> {
+        let side = |n: usize, pitch: f64, tile: usize| {
+            Self::offset(n.checked_sub(1)?, pitch)?.checked_add(tile)
+        };
+        Some((
+            side(self.across, self.pitch.0, width)?,
+            side(self.down, self.pitch.1, height)?,
+        ))
+    }
+}
+
+impl Inline {
+    /// The picture fitted to a tile of `width` by `height` device pixels,
+    /// laid side by side into one copy as `grid` says, charged to `term`
+    /// within `work` steps, a step a pixel of the copy laid beside the
+    /// fitting's: what a background picture repeated finer than a few
+    /// pixels is drawn from, so it is drawn a few times rather than once
+    /// a pixel. None when refused.
+    pub fn fit_tiled(
+        &self,
+        width: usize,
+        height: usize,
+        grid: Grid,
+        term: &Budget,
+        work: &mut u64,
+        cancel: &AtomicBool,
+    ) -> Option<FitCopy> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        if grid.across <= 1 && grid.down <= 1 {
+            return self.fit(width, height, term, work, cancel);
+        }
+        let (wide, tall) = grid.size(width, height)?;
+        let pixels = wide.checked_mul(tall)?;
+        // The tile itself where it is not the picture's own size.
+        let own = (self.picture.width, self.picture.height) == (width, height);
+        let tile = match own {
+            true => None,
+            false => Some(self.fit(width, height, term, work, cancel)?),
+        };
+        let source: &Fitted = tile.as_ref().map_or(&self.picture, FitCopy::fitted);
+        let left = work.checked_sub(u64::try_from(pixels).ok()?)?;
+        let charge = term.charge(pixels.checked_mul(4)?).ok()?;
+        let mut block = Fitted::transparent(term, wide, tall)?;
+        *work = left;
+        let row = width.checked_mul(4)?;
+        for down in 0..grid.down {
+            let top = Grid::offset(down, grid.pitch.1)?;
+            for y in 0..height {
+                if y % 64 == 0 && cancel.load(Ordering::SeqCst) {
+                    return None;
+                }
+                let from = y.checked_mul(row)?;
+                let line = source.bgra.get(from..from.checked_add(row)?)?;
+                let start = top.checked_add(y)?.checked_mul(wide)?;
+                for across in 0..grid.across {
+                    let to = start
+                        .checked_add(Grid::offset(across, grid.pitch.0)?)?
+                        .checked_mul(4)?;
+                    block
+                        .bgra
+                        .get_mut(to..to.checked_add(row)?)?
+                        .copy_from_slice(line);
+                }
+            }
+        }
+        // The tile let go, its charge with it.
+        drop(tile);
+        let capacity = block.bgra.capacity();
+        let abutting = width.checked_mul(grid.across) == Some(wide)
+            && height.checked_mul(grid.down) == Some(tall);
+        Some(FitCopy {
+            fitted: Resident::new(block, charge, capacity).ok()?,
+            opaque: self.opaque && abutting,
+            from: self.serial,
+            _witness: self.witness.also("fit"),
+        })
+    }
+}
+
 /// A picture fitted to the box a layout lays it in, charged to its page's
 /// pictures term, shared by the layouts that lay that picture at that
 /// size.
@@ -409,10 +517,69 @@ impl Shown {
     }
 }
 
-/// The pictures a layout lays, by node, and the term their fitted copies
-/// are charged to.
+/// A background picture a layout lays, by the URL a style names it with:
+/// the index of the sheet that declared it and its text as written
+/// (td-css's `Images::sheet` and `Images::url`), which the caller
+/// resolved and fetched.
+pub struct Backdrop {
+    pub sheet: Option<u16>,
+    pub url: BudgetString,
+    pub inline: BudgetShared<Inline>,
+    key: u64,
+}
+
+impl Backdrop {
+    pub fn new(sheet: Option<u16>, url: BudgetString, inline: BudgetShared<Inline>) -> Self {
+        let key = url_key(sheet, url.as_str());
+        Self {
+            sheet,
+            url,
+            inline,
+            key,
+        }
+    }
+}
+
+/// The bytes of URL text one walk over a layout's boxes may read to find
+/// their background pictures by (`Set::find_backdrop`, and td-web's
+/// gathering), `URL_READ` more for each URL: past it, the boxes after
+/// name none. A walk that reads a computed value once while it recurs
+/// spends it only on many distinct ones.
+pub const MAX_URL_WORK: usize = 4 << 20;
+/// What a URL read costs beside its bytes.
+pub const URL_READ: usize = 64;
+
+/// The key a background picture is found by: FNV-1a over the index of
+/// the sheet naming it and its text.
+pub fn url_key(sheet: Option<u16>, text: &str) -> u64 {
+    let sheet = sheet.map_or(0, |at| u32::from(at) + 1).to_le_bytes();
+    let mut key: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in sheet.iter().chain(text.as_bytes()) {
+        key = (key ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    key
+}
+
+/// Takes `cost` from `work`, all of it where it holds less: whether it
+/// held it.
+pub fn spend(work: &mut usize, cost: usize) -> bool {
+    match work.checked_sub(cost) {
+        Some(left) => {
+            *work = left;
+            true
+        }
+        None => {
+            *work = 0;
+            false
+        }
+    }
+}
+
+/// The pictures a layout lays, by node, its background pictures by URL,
+/// and the term their fitted copies are charged to.
 pub struct Set {
     shown: BudgetVec<Shown>,
+    backdrops: BudgetVec<Backdrop>,
     term: Budget,
     /// The overlap steps a layout's copies may take.
     work: u64,
@@ -425,9 +592,67 @@ impl Set {
         shown.sort_unstable_by_key(|shown| shown.node.index());
         Ok(Self {
             shown,
+            backdrops: BudgetVec::new(term)?,
             term: term.try_clone()?,
             work,
         })
+    }
+
+    /// With `backdrops`, ordered here by key.
+    pub fn with_backdrops(mut self, mut backdrops: BudgetVec<Backdrop>) -> Self {
+        backdrops.sort_unstable_by_key(|b| b.key);
+        self.backdrops = backdrops;
+        self
+    }
+
+    /// The index of the background picture a style names `url` in
+    /// `sheet` by, if it has come: found by its key, each text of that
+    /// key compared, the URL's bytes taken from `work` to hash it, with
+    /// `URL_READ`, a unit for each entry of that key walked past, and its
+    /// bytes again for each text compared. None once `work` is spent.
+    pub fn find_backdrop(
+        &self,
+        sheet: Option<usize>,
+        url: &str,
+        work: &mut usize,
+    ) -> Option<usize> {
+        let sheet = match sheet {
+            Some(at) => Some(u16::try_from(at).ok()?),
+            None => None,
+        };
+        if !spend(work, url.len().saturating_add(URL_READ)) {
+            return None;
+        }
+        let key = url_key(sheet, url);
+        let from = self.backdrops.partition_point(|b| b.key < key);
+        for (at, b) in self.backdrops.get(from..)?.iter().enumerate() {
+            if b.key != key {
+                return None;
+            }
+            if !spend(work, 1) {
+                return None;
+            }
+            if b.sheet != sheet || b.url.as_str().len() != url.len() {
+                continue;
+            }
+            if !spend(work, url.len()) {
+                return None;
+            }
+            if b.url.as_str() == url {
+                return Some(from + at);
+            }
+        }
+        None
+    }
+
+    /// Background picture `at` (`find_backdrop`).
+    pub fn backdrop(&self, at: usize) -> Option<&BudgetShared<Inline>> {
+        self.backdrops.get(at).map(|b| &b.inline)
+    }
+
+    /// Whether it lays any background picture.
+    pub fn has_backdrops(&self) -> bool {
+        !self.backdrops.is_empty()
     }
 
     fn find(&self, node: NodeId) -> Option<&Shown> {

@@ -45,6 +45,15 @@ A page made, laid out and painted, and the places over it:
   set only, an `img`'s set falling to its `src` unless the `src` names
   one of its candidates, and a `source`'s to nothing;
   parsing and choosing only;
+- `backdrop`: a layout's background pictures by URL laid as tiles, each
+  layer sized, placed and repeated over its box and fitted once to its
+  tile's size with the layout, the canvas's box's positioned in the
+  root's (`canvas_source`, by computed values) and painted over the
+  pane (td-web/DESIGN.md §10, "Painting", "Background pictures");
+  `Laid::background_urls` gives the URLs a layout's boxes name, a
+  value boxes share once while it recurs, with the base each is
+  joined against (`sheets::SheetBase`: the document's, or a gathered
+  sheet's, `Sheets::answered`), for the caller to fetch;
 - `view` and `paint` share td-layout's scrolled frame and clipping geometry.
   `paint` emits td-draw commands under its paint budget for a td-ui raster;
 - `vector`: a td-svg drawing painted into a picture at a device size,
@@ -114,7 +123,11 @@ caller brings:
   page's), a mark every sheet it imports inherits, for the caller to
   read back with `is_foreign` when it fetches them;
 - the pictures: `inline::Inline` from pixels the caller decoded, and an
-  `inline::Set` of them by node for a layout; td-picture is the decoding
+  `inline::Set` of them by node for a layout, with the background
+  pictures by the sheet and URL text a style names each with
+  (`Set::with_backdrops`, `Backdrop::new`), found by a hash of both
+  (`url_key`), their text then compared, the text read held to
+  `MAX_URL_WORK` a layout; td-picture is the decoding
   td's callers share, each at its own limits. `Inline::from_painted` moves
   a painted SVG's charged pixels and blank state into the page and selects
   placement by its natural dimensions or its ratio alone;

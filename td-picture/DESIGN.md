@@ -40,6 +40,19 @@ a serial so callers can identify the source of a fitted copy. A layout’s node-
 the selected density and the budget for fitted copies. td-page
 re-exports these types for browser and mail callers.
 
+The set also holds a layout's background pictures by the URL a style
+names them with (`Backdrop`: the declaring sheet's index and the URL as
+written), ordered by an FNV-1a key over both. `Set::find_backdrop`
+charges each lookup to a caller's URL work (`MAX_URL_WORK`): the URL's
+bytes and `URL_READ` to hash it, a unit for each entry of that key
+walked past, the matching one included, and the bytes again for each
+text compared. `Inline::fit_tiled` fits a picture to a tile and lays
+copies of it side by side at a `Grid`'s pitch into one copy, charged
+to the term and the layout's work, so a finely repeated background is
+drawn from a few copies; where tiles are spaced apart the copy is not
+opaque. td-page places the tiles (td-web/DESIGN.md §10, "Background
+pictures").
+
 ## SVG pictures are painted
 
 `Format::Svg` is known only by its declared type, `image/svg+xml`:

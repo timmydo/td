@@ -1778,20 +1778,40 @@ impl App {
         let want = self.want();
         let environment =
             td_page::sheets::environment(want.width, want.height, u32::from(want.scale));
+        // Background pictures only where the page's styles name a URL.
+        let backgrounds = td_page::sheets::names_url(&page.tree, page.sheets.as_deref());
         // Refused for memory, the pictures keep their placeholders.
-        if let Ok(pictures) = Pictures::new(
+        if let Ok(pictures) = Pictures::new_with(
             &page.tree,
             url,
             &page.budget,
             self.pictures_term,
             self.fit_work,
             &environment,
+            backgrounds,
         ) {
             self.current.pictures = pictures;
         }
         #[cfg(test)]
         if let (Some(work), Some(pictures)) = (self.paint_work, &self.current.pictures) {
             pictures.give_paint(work);
+        }
+        self.gather_backgrounds();
+    }
+
+    /// The background pictures the layout shown names, wanted (DESIGN.md
+    /// §10, "Background pictures").
+    fn gather_backgrounds(&mut self) {
+        let base = self.base();
+        let (Some(pictures), Some(page), Some(base)) = (
+            self.current.pictures.as_mut(),
+            self.current.doc.page(),
+            base,
+        ) else {
+            return;
+        };
+        if let Some(laid) = page.laid.as_ref() {
+            pictures.gather(laid, page.sheets.as_deref(), &base);
         }
     }
 
@@ -2731,6 +2751,7 @@ impl App {
                 ) {
                     pictures.looked(laid);
                 }
+                self.gather_backgrounds();
                 if same && self.current.view.hits.is_some() && !self.current.find_refused {
                     self.remark();
                 }
@@ -12113,6 +12134,65 @@ mod tests {
             assert!(left <= pictures::PICTURE_WAIT, "{left:?}");
         }
         slots_free(&app);
+    }
+
+    /// Background pictures are asked once each, a sheet's URL joined
+    /// against the sheet's, a `style` attribute's against the page's;
+    /// laid, painted and counted as pictures; one only a box laid with
+    /// `display: none` names is not asked, nor one a page with no `img`
+    /// and no URL in its styles could name.
+    #[test]
+    fn background_pictures_are_asked_laid_and_painted() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/p",
+                    "text/html",
+                    "<link rel=stylesheet href=/css/s.css><body style=margin:0>\
+                     <div class=a></div>\
+                     <div style='width:20px;height:20px;background:url(/b.png)'></div>\
+                     <div style='width:20px;height:20px;background:url(b.png) red'></div>\
+                     <div style='display:none;background:url(/c.png)'></div>",
+                )
+                .sheet(
+                    "https://example.org/css/s.css",
+                    ".a{width:40px;height:20px;background:url(i/a.png) no-repeat}",
+                )
+                .picture("https://example.org/css/i/a.png", &png(40, 20, [255, 0, 0]))
+                .picture("https://example.org/b.png", &png(20, 20, [0, 0, 255]))
+                .picture("https://example.org/c.png", &png(20, 20, [0, 255, 0])),
+        );
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/p");
+        pictured(&mut app);
+        let mut urls: Vec<_> = asks(&table, ".png").into_iter().map(|(u, _)| u).collect();
+        urls.sort_unstable();
+        assert_eq!(
+            urls,
+            [
+                "https://example.org/b.png",
+                "https://example.org/css/i/a.png"
+            ]
+        );
+        assert_eq!(images(&mut app).len(), 3);
+        let pixels = window_pixels(&mut app);
+        let frame = app.current.view.frame(&app.pane());
+        let at = |x: i64, y: i64| (frame.x + x, frame.y + y);
+        assert_eq!(pixel(&app, &pixels, at(20, 10)), [0, 0, 255, 255]);
+        assert_eq!(pixel(&app, &pixels, at(10, 30)), [255, 0, 0, 255]);
+        assert_eq!(pixel(&app, &pixels, at(10, 50)), [255, 0, 0, 255]);
+        let count = app.current.pictures.as_ref().unwrap().count(|_| true);
+        assert_eq!((count.shown, count.of, count.out), (2, 2, false));
+        slots_free(&app);
+        // A page naming no URL in its styles makes no pictures to ask.
+        let table = Arc::new(Table::default().page(
+            "https://example.org/q",
+            "text/html",
+            "<body style='background:red'>x",
+        ));
+        let mut app = app_over(table);
+        typed(&mut app, "example.org/q");
+        assert!(app.current.pictures.is_none());
     }
 
     /// At scale two a picture laid at its size fills a box twice its

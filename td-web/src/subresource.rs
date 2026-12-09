@@ -691,7 +691,7 @@ mod tests {
             let compile = |limit: usize| {
                 let terms = page.child(limit + Budget::metadata_bytes()).unwrap();
                 let compiled = sheets::compile(&tree, Some(&sheets), true, &environment, &terms);
-                compiled.map(|(set, omitted)| (set, omitted, terms))
+                compiled.map(|(set, omitted, _)| (set, omitted, terms))
             };
             let room = memory::SHEETS - sheets.bytes();
             reset_peak();

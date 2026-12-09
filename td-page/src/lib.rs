@@ -7,6 +7,7 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+mod backdrop;
 pub mod charset;
 pub mod controls;
 mod copy_oracle;

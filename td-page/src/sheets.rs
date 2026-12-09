@@ -83,17 +83,52 @@ impl<'a> Cut<'a> {
     }
 }
 
+/// What the URLs a sheet of a compiled set declares are joined against
+/// (td-css's `Images::sheet`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SheetBase {
+    /// The document's base: a `style` element's, a `style` attribute's
+    /// and the user agent's sheets'.
+    Document,
+    /// The gathered sheet of this index (`Sheets::answered`): the URL it
+    /// answered from, none for a `data:` one.
+    Gathered(u32),
+}
+
+/// Each sheet of a compiled set's base, by its index in the set's list.
+pub struct Bases(td_alloc::BudgetVec<SheetBase>);
+
+impl Bases {
+    /// The base of the set's sheet `sheet`; a `style` attribute's, none,
+    /// is the document's.
+    pub fn of(&self, sheet: Option<usize>) -> SheetBase {
+        sheet
+            .and_then(|at| self.0.get(at).copied())
+            .unwrap_or(SheetBase::Document)
+    }
+
+    /// How many sheets the set holds.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// The user-agent sheets alone, or with the page's own when `own` is set,
 /// compiled for `environment` under `memory`: `sheets` in cascade order,
 /// else the tree's `style` elements. The page's sheets past the set's
-/// count or bytes are left out first, in cascade order.
+/// count or bytes are left out first, in cascade order. Each sheet's
+/// base, for the URLs it declares, is kept in the caller's `memory`.
 pub fn compile(
     tree: &Tree,
     sheets: Option<&Sheets>,
     own: bool,
     environment: &Environment,
     memory: &Budget,
-) -> Result<(StyleSet, Omitted), td_css::Error> {
+) -> Result<(StyleSet, Omitted, Bases), td_css::Error> {
     let mut cut = Cut::new(memory).map_err(td_css::Error::Memory)?;
     match (own, sheets) {
         (false, _) => {}
@@ -109,11 +144,17 @@ pub fn compile(
             }
         }
     }
-    let mut sheets = td_alloc::BudgetVec::with_capacity(memory, USER_AGENT.len() + cut.kept.len())
-        .map_err(td_css::Error::Memory)?;
+    let count = USER_AGENT.len() + cut.kept.len();
+    let mut sheets =
+        td_alloc::BudgetVec::with_capacity(memory, count).map_err(td_css::Error::Memory)?;
+    let mut bases =
+        td_alloc::BudgetVec::with_capacity(memory, count).map_err(td_css::Error::Memory)?;
     for source in USER_AGENT {
         sheets
             .try_push(Sheet::new(Origin::UserAgent, source))
+            .map_err(td_css::Error::Memory)?;
+        bases
+            .try_push(SheetBase::Document)
             .map_err(td_css::Error::Memory)?;
     }
     for given in cut.kept.iter() {
@@ -123,13 +164,42 @@ pub fn compile(
             lists => sheet.with_media(lists),
         };
         sheets.try_push(sheet).map_err(td_css::Error::Memory)?;
+        let base = given.entry.map_or(SheetBase::Document, SheetBase::Gathered);
+        bases.try_push(base).map_err(td_css::Error::Memory)?;
     }
     let (set, refused) = StyleSet::from_sheets(&sheets, environment, memory)?;
     let omitted = Omitted {
         left_out: cut.left_out,
         refused: refused.len(),
     };
-    Ok((set, omitted))
+    Ok((set, omitted, Bases(bases)))
+}
+
+/// Whether the page's own sheets, its `style` elements and those
+/// `sheets` gathered, or its `style` attributes may name a background
+/// picture: a `url(` or `src(` in any case, by a scan, as `coloured` scans for
+/// colours. A page with none fetches no background picture.
+pub fn names_url(tree: &Tree, sheets: Option<&Sheets>) -> bool {
+    let url = |text: &str| {
+        text.as_bytes().windows(4).any(|window| {
+            window.eq_ignore_ascii_case(b"url(") || window.eq_ignore_ascii_case(b"src(")
+        })
+    };
+    let inline = tree
+        .sheets()
+        .iter()
+        .filter_map(|&id| match tree.sheet(id) {
+            Some(Inline { text, .. }) => Some(text),
+            _ => None,
+        })
+        .any(url);
+    inline
+        || sheets.is_some_and(|sheets| sheets.texts().any(url))
+        || tree.document().nodes().any(|(_, node)| {
+            node.element()
+                .and_then(|element| element.attribute("style"))
+                .is_some_and(url)
+        })
 }
 
 /// Whether a property named in `text` sets a colour: `color`,
@@ -176,6 +246,19 @@ mod tests {
     }
 
     #[test]
+    fn a_url_in_a_style_element_or_attribute_is_found() {
+        for (markup, named) in [
+            ("<style>p{background:URL(a.png)}</style>", true),
+            ("<p style='background:src(\"a.png\")'>", true),
+            ("<style>p{background:red}</style><p style=color:red>", false),
+            ("<p data-x='url(a.png)'>", false),
+        ] {
+            let (tree, _page) = parsed(markup);
+            assert_eq!(names_url(&tree, None), named, "{markup}");
+        }
+    }
+
+    #[test]
     fn sheets_past_the_bounds_are_left_out_in_tree_order() {
         let mut markup = String::new();
         for n in 0..70 {
@@ -183,14 +266,14 @@ mod tests {
         }
         let (tree, page) = parsed(&markup);
         let environment = environment(800.0, 600.0, 1);
-        let (_, omitted) = compile(&tree, None, true, &environment, &page).unwrap();
+        let (_, omitted, _) = compile(&tree, None, true, &environment, &page).unwrap();
         assert_eq!(omitted.left_out, 70 - (MAX_SHEETS - 2));
         // One sheet past td-css's own bound is refused alone; the rest of
         // the bytes still count against the set.
         let big = "a{}".repeat(td_css::MAX_INPUT_BYTES / 3 + 1);
         let markup = format!("<style>{big}</style><style>b{{color:red}}</style>");
         let (tree, page) = parsed(&markup);
-        let (_, omitted) = compile(&tree, None, true, &environment, &page).unwrap();
+        let (_, omitted, _) = compile(&tree, None, true, &environment, &page).unwrap();
         assert_eq!(
             omitted,
             Omitted {
@@ -198,7 +281,7 @@ mod tests {
                 refused: 1
             }
         );
-        let (_, omitted) = compile(&tree, None, false, &environment, &page).unwrap();
+        let (_, omitted, _) = compile(&tree, None, false, &environment, &page).unwrap();
         assert_eq!(omitted, Omitted::default(), "the user-agent sheets alone");
     }
 

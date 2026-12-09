@@ -175,7 +175,8 @@ fn style(
 ) -> Result<BudgetShared<Styled>, Refusal> {
     let terms = terms(page, sheets)?;
     let environment = sheets::environment(want.width, want.height, u32::from(want.scale));
-    let (set, omitted) = sheets::compile(tree, sheets, own, &environment, &terms).map_err(css)?;
+    let (set, omitted, bases) =
+        sheets::compile(tree, sheets, own, &environment, &terms).map_err(css)?;
     stopped(cancel, Step::Compile)?;
     let coloured = own && sheets::coloured(tree, sheets);
     let limits = Limits {
@@ -188,6 +189,7 @@ fn style(
     let styled = Styled::new(
         tree.try_clone()?,
         &set,
+        &bases,
         input_bytes,
         limits,
         omitted,

@@ -8,8 +8,9 @@ use core::borrow::BorrowMut;
 use core::sync::atomic::{AtomicBool, Ordering};
 use td_math::f64 as math;
 
+use crate::backdrop;
 use crate::inline::{Blank, FitCopy, Inline, Set};
-use crate::sheets::Omitted;
+use crate::sheets::{Bases, Omitted, SheetBase};
 use crate::tree::{Tree, NONE};
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetVec};
 use td_css::selectors::PseudoElement;
@@ -65,6 +66,9 @@ pub struct Styled {
     /// Some box is less than opaque (`opacity`), so paint composes every
     /// colour through the groups it lies in.
     pub translucent: bool,
+    /// Each sheet of its style set's base, by index, for the URLs its
+    /// background images name.
+    bases: BudgetVec<SheetBase>,
 }
 
 /// A style's `opacity` as an alpha: 255 opaque, 0 clear.
@@ -127,10 +131,13 @@ fn decorations_of(style: Option<&ComputedStyle>) -> u8 {
 }
 
 impl Styled {
-    /// `tree` cascaded with `set` under `limits`, its tables in `page`.
+    /// `tree` cascaded with `set` under `limits`, its tables in `page`;
+    /// `bases` the set's sheets' (`sheets::compile`).
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         tree: BudgetShared<Tree>,
         set: &StyleSet,
+        bases: &Bases,
         input_bytes: usize,
         limits: Limits<'_>,
         omitted: Omitted,
@@ -138,6 +145,11 @@ impl Styled {
         page: &Budget,
     ) -> Result<Self, Error> {
         let own = limits.style_attributes;
+        let mut kept = td_alloc::BudgetVec::with_capacity(page, bases.len())?;
+        for at in 0..bases.len() {
+            kept.try_push(bases.of(Some(at)))?;
+        }
+        let bases = kept;
         let styled = StyledDocument::shared(tree.shared()?, set, input_bytes, limits, page)?;
         let mut node_box = BudgetVec::filled(page, tree.document().len(), NONE)?;
         let boxes = styled.boxes();
@@ -166,6 +178,7 @@ impl Styled {
             omitted,
             coloured,
             translucent,
+            bases,
         })
     }
 
@@ -212,8 +225,19 @@ impl Styled {
     /// The declared styled charge and td-web's own tables beside it.
     pub fn bytes(&self) -> usize {
         self.styled.charges().styled.saturating_add(
-            (self.node_box.capacity() * 4).saturating_add(self.decorations.capacity()),
+            (self.node_box.capacity() * 4)
+                .saturating_add(self.decorations.capacity())
+                .saturating_add(self.bases.capacity() * core::mem::size_of::<SheetBase>()),
         )
+    }
+
+    /// What the URLs sheet `sheet` of its style set declares are joined
+    /// against (td-css's `Images::sheet`; none, a `style` attribute's, is
+    /// the document's).
+    pub fn sheet_base(&self, sheet: Option<usize>) -> SheetBase {
+        sheet
+            .and_then(|at| self.bases.get(at).copied())
+            .unwrap_or(SheetBase::Document)
     }
 }
 
@@ -348,6 +372,12 @@ pub struct Laid {
     /// by node index: each node's index, its box's size in device pixels
     /// and in CSS px. Each keeps its placeholder.
     short: BudgetVec<Short>,
+    /// Its background pictures' layers laid, by geometry and layer, and
+    /// the copies they are drawn from, for a later layout to share.
+    tiles: BudgetVec<backdrop::Tile>,
+    made: BudgetVec<backdrop::Made>,
+    /// The box whose background the canvas takes, by computed values.
+    canvas: Option<backdrop::Canvas>,
 }
 
 /// A picture whose copy was refused: its node's index, its box in device
@@ -509,7 +539,7 @@ fn device(at: f64, size: f64, scale: f64) -> usize {
 /// and charged to the pictures term within `FIT_WORK` steps a layout, a
 /// box past td-ui's bounds by a copy within them drawn at a multiple
 /// (`within`); one refused, for room or work, left out and counted, its
-/// placeholder drawn. By node index.
+/// placeholder drawn. By node index, and the steps it left.
 fn fit(
     layout: &Layout,
     pictures: &Set,
@@ -517,7 +547,7 @@ fn fit(
     scale: f64,
     cancel: &AtomicBool,
     memory: &Budget,
-) -> Result<(BudgetVec<Fit>, BudgetVec<Short>), Error> {
+) -> Result<(BudgetVec<Fit>, BudgetVec<Short>, u64), Error> {
     let mut fits = BudgetVec::new(memory)?;
     let mut short = BudgetVec::new(memory)?;
     let mut work = pictures.work();
@@ -631,7 +661,7 @@ fn fit(
     }
     fits.sort_unstable_by_key(|fit| fit.node);
     short.sort_unstable_by_key(|&(node, ..)| node);
-    Ok((fits, short))
+    Ok((fits, short, work))
 }
 
 /// Each image's intrinsic size: its picture's, its pixels over its
@@ -872,10 +902,25 @@ impl Laid {
         let layout = layout_with_budget(styled.styled(), measure, &request, memory)?;
         drop(sizes);
         let scale = f64::from(want.scale.max(1));
-        let (fits, short) = match pictures {
+        let (fits, short, mut work) = match pictures {
             Some(pictures) => fit(&layout, pictures, reuse, scale, cancel, memory)?,
+            None => (BudgetVec::new(memory)?, BudgetVec::new(memory)?, 0),
+        };
+        // Its background pictures' tiles, fitted within what the inline
+        // pictures left of the layout's steps.
+        let canvas = backdrop::canvas_source(&layout, &styled);
+        let (tiles, made) = match pictures {
+            Some(pictures) => {
+                let reused = reuse.map_or(&[][..], |old| old.made.as_slice());
+                backdrop::lay(
+                    &layout, &styled, pictures, canvas, reused, scale, &mut work, cancel, memory,
+                )?
+            }
             None => (BudgetVec::new(memory)?, BudgetVec::new(memory)?),
         };
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Error::Cancelled);
+        }
         let line_spans = chunks(&layout.lines, memory, |line: &Line| {
             // The line's box, where its fills fall, and its glyphs' ink.
             let (mut top, mut bottom) = (line.y, line.y + line.height);
@@ -1050,6 +1095,9 @@ impl Laid {
             joins: BudgetVec::new(memory)?,
             fits,
             short,
+            tiles,
+            made,
+            canvas,
         };
         if laid.styled.styled().has_nested_lines() {
             (laid.outer, laid.joins) = crate::text::nesting(&laid, memory)?;
@@ -1171,7 +1219,11 @@ impl Laid {
 
     /// Whether the picture a paint names by `id` is opaque throughout.
     pub fn opaque(&self, id: u64) -> bool {
-        let fit = usize::try_from(id).ok().and_then(|at| self.fits.get(at));
+        let at = usize::try_from(id).ok();
+        if let Some(tile) = at.and_then(|at| self.tile_by(at)) {
+            return tile.drawn.opaque();
+        }
+        let fit = at.and_then(|at| self.fits.get(at));
         match fit.map(|fit| &fit.copy) {
             Some(Drawn::Scaled(inline, _)) => inline.opaque(),
             Some(Drawn::Copy(copy, _)) => copy.opaque(),
@@ -1216,12 +1268,97 @@ impl Laid {
     /// The picture a paint names by `id` and the whole multiple of its
     /// size it is drawn at.
     pub fn fitted_by(&self, id: u64) -> Option<(&Fitted, usize)> {
-        let fit = self.fits.get(usize::try_from(id).ok()?)?;
+        let at = usize::try_from(id).ok()?;
+        let Some(fit) = self.fits.get(at) else {
+            return self.tile_by(at).map(|tile| tile.drawn.fitted());
+        };
         match &fit.copy {
             Drawn::Scaled(inline, factor) => Some((inline.picture(), *factor)),
             Drawn::Copy(copy, factor) => Some((copy.fitted(), *factor)),
             Drawn::Blank(_) => None,
         }
+    }
+
+    /// The background tile a paint names by an id past the inline
+    /// pictures' (`tile_id`).
+    fn tile_by(&self, id: usize) -> Option<&backdrop::Tile> {
+        self.tiles.get(id.checked_sub(self.fits.len())?)
+    }
+
+    /// The id a paint names background tile `at` by: after the inline
+    /// pictures'.
+    pub(crate) fn tile_id(&self, at: usize) -> u64 {
+        u64::try_from(self.fits.len().saturating_add(at)).unwrap_or(u64::MAX)
+    }
+
+    /// The background tiles laid for geometry `at`, by layer, with their
+    /// indexes among all the tiles.
+    pub(crate) fn tiles_of(&self, at: u32) -> (usize, &[backdrop::Tile]) {
+        let from = self.tiles.partition_point(|tile| tile.at < at);
+        let to = self.tiles.partition_point(|tile| tile.at <= at);
+        (from, self.tiles.get(from..to).unwrap_or(&[]))
+    }
+
+    /// Each background picture URL its boxes name, as their styles write
+    /// it, given to `visit` with the index of the sheet that names it
+    /// and that sheet's base, layer by layer down the boxes, until
+    /// `visit` answers false. A box whose `background-image` value is one
+    /// met lately (`backdrop::Lately`) names nothing again, so boxes
+    /// sharing a style are read once; others may name a URL again. A box
+    /// laid but not shown (`visibility: hidden`), of no area, or a form
+    /// control that draws itself names none; one `display: none` lays no
+    /// box. The canvas's box names its URLs whatever its area.
+    pub fn background_urls(&self, mut visit: impl FnMut(Option<usize>, SheetBase, &str) -> bool) {
+        let styled = self.styled();
+        let document = self.tree().document();
+        let mut lately = backdrop::Lately::new();
+        for (at, g) in self.layout.boxes.iter().enumerate() {
+            let canvas = self.canvas.is_some_and(|c| c.from as usize == at);
+            let unseen = g.border.width <= 0.0
+                || g.border.height <= 0.0
+                || invisible(styled, g.style)
+                || backdrop::draws_itself(document, g);
+            if unseen && !canvas {
+                continue;
+            }
+            let Some(ComputedValue::Images(images)) = styled
+                .style(g.style)
+                .and_then(|style| style.get(Property::BackgroundImage))
+            else {
+                continue;
+            };
+            let key = (backdrop::address(images), 0);
+            if lately.get(key).is_some() {
+                continue;
+            }
+            lately.put(key, ());
+            let base = styled.sheet_base(images.sheet());
+            for layer in images.layers() {
+                if let Some(url) = images.url(layer) {
+                    if !visit(images.sheet(), base, url) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The geometry whose background the canvas takes (Backgrounds 3
+    /// §2.11.2): the root's where it has one, else the HTML body's.
+    pub(crate) fn canvas(&self) -> Option<u32> {
+        self.canvas.map(|canvas| canvas.from)
+    }
+
+    /// How many background tiles it lays.
+    #[cfg(test)]
+    pub(crate) fn tile_count(&self) -> usize {
+        self.tiles.len()
+    }
+
+    /// How many copies its background tiles are drawn from.
+    #[cfg(test)]
+    pub(crate) fn tile_copies(&self) -> usize {
+        self.made.len()
     }
 
     pub fn styled(&self) -> &Styled {
@@ -1444,7 +1581,9 @@ impl Laid {
                     + self.outer.capacity() * 4
                     + self.joins.capacity() * 8
                     + self.fits.capacity() * core::mem::size_of::<Fit>()
-                    + self.short.capacity() * core::mem::size_of::<Short>(),
+                    + self.short.capacity() * core::mem::size_of::<Short>()
+                    + self.tiles.capacity() * core::mem::size_of::<backdrop::Tile>()
+                    + self.made.capacity() * core::mem::size_of::<backdrop::Made>(),
             )
     }
 }
@@ -1494,10 +1633,21 @@ pub(crate) mod tests {
 
     /// `markup` parsed, styled and laid for `want` on the cell.
     pub(crate) fn laid_for(markup: &str, source: Source, want: Want) -> Laid {
+        laid_with(markup, source, want, None, None)
+    }
+
+    /// `laid_for`, with `pictures`, the copies of `reuse` shared.
+    pub(crate) fn laid_with(
+        markup: &str,
+        source: Source,
+        want: Want,
+        pictures: Option<&Set>,
+        reuse: Option<&Laid>,
+    ) -> Laid {
         let page = Budget::new(256 << 20).unwrap();
         let tree = BudgetShared::new(&page, Tree::parse(markup, source, &page).unwrap()).unwrap();
         let environment = sheets::environment(want.width, want.height, u32::from(want.scale));
-        let (set, omitted) =
+        let (set, omitted, bases) =
             sheets::compile(&tree, None, want.styles, &environment, &page).unwrap();
         let limits = Limits {
             input: td_layout::MAX_INPUT,
@@ -1505,8 +1655,17 @@ pub(crate) mod tests {
             ..Limits::default()
         };
         let coloured = sheets::coloured(&tree, None);
-        let styled =
-            Styled::new(tree, &set, markup.len(), limits, omitted, coloured, &page).unwrap();
+        let styled = Styled::new(
+            tree,
+            &set,
+            &bases,
+            markup.len(),
+            limits,
+            omitted,
+            coloured,
+            &page,
+        )
+        .unwrap();
         let styled = BudgetShared::new(&page, styled).unwrap();
         let scale = Scale::new(want.scale).unwrap();
         let mut measure = Measure::from_data(None, scale, want.body, &page);
@@ -1517,8 +1676,8 @@ pub(crate) mod tests {
             0,
             &AtomicBool::new(false),
             &page,
-            None,
-            None,
+            pictures,
+            reuse,
         )
         .unwrap()
     }
@@ -1881,8 +2040,19 @@ pub(crate) mod tests {
         let tree =
             BudgetShared::new(&page, Tree::parse("<p>a", Source::Markup, &page).unwrap()).unwrap();
         let environment = sheets::environment(400.0, 300.0, 1);
-        let (set, omitted) = sheets::compile(&tree, None, true, &environment, &page).unwrap();
-        let styled = Styled::new(tree, &set, 4, Limits::default(), omitted, false, &page).unwrap();
+        let (set, omitted, bases) =
+            sheets::compile(&tree, None, true, &environment, &page).unwrap();
+        let styled = Styled::new(
+            tree,
+            &set,
+            &bases,
+            4,
+            Limits::default(),
+            omitted,
+            false,
+            &page,
+        )
+        .unwrap();
         drop(set);
         let styled = BudgetShared::new(&page, styled).unwrap();
         let used = page.used();

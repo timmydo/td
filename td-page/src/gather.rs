@@ -68,6 +68,9 @@ struct Entry {
     media: Media,
     /// The URL it is fetched from, as text, in the sheets term.
     url: Option<BudgetString>,
+    /// The URL it answered from, after redirects, as text in the sheets
+    /// term: what its imports and its own URLs are joined against.
+    answered: Option<BudgetString>,
     state: State,
     /// Had from another site than the page's, or imported by one that
     /// was: the caller's to say, and what it is fetched with.
@@ -113,10 +116,11 @@ const MAX_ENTRIES: usize = 2 * MAX_SHEET_FETCHES;
 /// parses.
 pub const MAX_URL: usize = td_url::MAX_URL;
 /// What a page's sheets hold beside their text: their entries, reserved
-/// at once, room for each fetched one's URL, and the budgets' own blocks.
+/// at once, room for each fetched one's URL and the URL it answered
+/// from, and the budgets' own blocks.
 const BOOKKEEPING: usize = MAX_ENTRIES * core::mem::size_of::<Entry>()
     + MAX_SHEET_FETCHES * core::mem::size_of::<u32>()
-    + MAX_SHEET_FETCHES * MAX_URL
+    + 2 * MAX_SHEET_FETCHES * MAX_URL
     + 4 * 1024;
 /// The most a page's sheets hold, of the sheets term: their text and
 /// their bookkeeping.
@@ -247,6 +251,7 @@ impl Sheets {
             url,
             state,
             foreign,
+            answered: None,
         })?;
         if parent.is_some() {
             self.imports.try_push(at)?;
@@ -496,8 +501,29 @@ impl Sheets {
             .unwrap_or(self.encoding);
         let label = content_type.and_then(charset::label);
         let label = label.as_ref().map(charset::Label::as_bytes);
+        let text = answered.text();
+        // Within MAX_URL, as the URL it was asked with: past it, its own
+        // URLs resolve as a `data:` sheet's do.
+        if text.len() <= MAX_URL {
+            let kept = BudgetString::copy(&self.texts, &text)?;
+            if let Some(entry) = self.entries.get_mut(at) {
+                entry.answered = Some(kept);
+            }
+        }
+        drop(text);
         let at = u32::try_from(at).map_err(|_| BudgetError::Limit)?;
         self.decoded(at, depth, body, label, Some(answered), environment)
+    }
+
+    /// The URL sheet `at` answered from, after redirects: what the URLs
+    /// in it are joined against. None for a `data:` sheet, which has no
+    /// URL to join against, or one not come.
+    pub fn answered(&self, at: usize) -> Option<&str> {
+        self.entries
+            .get(at)?
+            .answered
+            .as_ref()
+            .map(BudgetString::as_str)
     }
 
     /// Whether a sheet is still to be fetched or being fetched.
@@ -569,24 +595,25 @@ impl Sheets {
         let Some(entry) = self.entries.get(at) else {
             return Ok(());
         };
-        let text = match &entry.state {
+        let (text, own) = match &entry.state {
             State::Ready {
                 text: Text::Element(id),
                 ..
             } => match tree.sheet(*id) {
-                Some(Sheet::Inline { text, .. }) => text,
+                Some(Sheet::Inline { text, .. }) => (text, None),
                 _ => return Ok(()),
             },
             State::Ready {
                 text: Text::Own(text),
                 ..
-            } => text.as_str(),
+            } => (text.as_str(), u32::try_from(at).ok()),
             _ => return Ok(()),
         };
         let mut given = Given {
             text,
             lists: [""; MAX_CHAIN],
             count: 0,
+            entry: own,
         };
         // Innermost first, then turned about.
         let mut on = Some(entry);
@@ -646,6 +673,10 @@ pub struct Given<'a> {
     pub text: &'a str,
     lists: [&'a str; MAX_CHAIN],
     count: usize,
+    /// The gathered sheet it is, by index, whose URL its own URLs are
+    /// joined against; none for a `style` element's, joined against
+    /// the document's base.
+    pub entry: Option<u32>,
 }
 
 impl<'a> Given<'a> {
@@ -655,6 +686,7 @@ impl<'a> Given<'a> {
             text,
             lists: [""; MAX_CHAIN],
             count: 0,
+            entry: None,
         };
         if let (Some(media), Some(slot)) = (media, given.lists.first_mut()) {
             *slot = media;

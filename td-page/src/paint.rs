@@ -601,7 +601,10 @@ impl Ground {
     }
 }
 
-fn colour_of(style: &ComputedStyle, property: Property) -> Option<td_css::values::Color> {
+pub(crate) fn colour_of(
+    style: &ComputedStyle,
+    property: Property,
+) -> Option<td_css::values::Color> {
     match style.get(property) {
         Some(ComputedValue::Color(c)) => Some(*c),
         Some(ComputedValue::Keyword(k)) if k.eq_ignore_ascii_case("currentcolor") => {
@@ -735,6 +738,10 @@ fn opacity_at(laid: &Laid, at: u32) -> u8 {
 /// alpha as they are painted on it; and the work its gradients cost.
 fn within(laid: &Laid, at: u32, under: Ground, zoom: f64) -> (Ground, usize) {
     let ground = under.enter(opacity_at(laid, at));
+    // The canvas's box's background is the canvas's, already beneath.
+    if laid.canvas() == Some(at) {
+        return (ground, 0);
+    }
     let Some(g) = laid.geometry(at) else {
         return (ground, 0);
     };
@@ -822,49 +829,128 @@ fn ground_of(
     )
 }
 
-/// The canvas (CSS 2.2 §14.2): the root element's background, else the
-/// HTML body element's (the root's first `body` or `frameset` child),
+/// The canvas (CSS 2.2 §14.2, Backgrounds 3 §2.11.2): the background of
+/// the box `Laid::canvas` names, the root element's where its computed
+/// background is not transparent and `none`, else the HTML body
+/// element's (the root's first `body` or `frameset` child); its colour,
 /// else `PAPER`; and the work its gradients cost.
 fn canvas(laid: &Laid, zoom: f64) -> (u32, usize) {
-    let document = laid.tree().document();
-    let html = |id: NodeId, names: &[&str]| {
-        document
-            .node(id)
-            .and_then(|n| n.element())
-            .is_some_and(|e| e.namespace == Namespace::Html && names.contains(&e.name.as_str()))
+    let Some(g) = laid.canvas().and_then(|at| laid.geometry(at)) else {
+        return (PAPER, 0);
     };
-    let root = document
-        .children(document.root())
-        .find(|(_, n)| n.element().is_some())
-        .map(|(id, _)| id);
-    let body = root.filter(|&id| html(id, &["html"])).and_then(|root| {
-        document
-            .children(root)
-            .map(|(id, _)| id)
-            .find(|&id| html(id, &["body", "frameset"]))
-    });
-    let mut cost = 0usize;
-    for node in [root, body].into_iter().flatten() {
-        let Some(g) = laid.geometry_of(node).and_then(|at| laid.geometry(at)) else {
-            continue;
-        };
-        let Some(style) = laid.styled().style(g.style) else {
-            continue;
-        };
-        let colour = colour_of(style, Property::BackgroundColor).filter(|c| c.alpha > 0);
-        // A gradient there gives the canvas its colour at its middle.
-        let (middle, made) = gradient_middle(style, g, zoom).unwrap_or((None, 0));
-        cost += made;
-        if colour.is_none() && middle.is_none() {
-            continue;
-        }
-        let mut ground = beneath_images(style, Ground::of(PAPER));
-        if let Some([r, gr, b, a]) = middle {
-            ground = ground.lay([r, gr, b], a / 255.0);
-        }
-        return (ground.screen(), cost);
+    let Some(style) = laid.styled().style(g.style) else {
+        return (PAPER, 0);
+    };
+    let colour = colour_of(style, Property::BackgroundColor).filter(|c| c.alpha > 0);
+    // A gradient there gives the canvas its colour at its middle.
+    let (middle, cost) = gradient_middle(style, g, zoom).unwrap_or((None, 0));
+    if colour.is_none() && middle.is_none() {
+        return (PAPER, cost);
     }
-    (PAPER, cost)
+    let mut ground = beneath_images(style, Ground::of(PAPER));
+    if let Some([r, gr, b, a]) = middle {
+        ground = ground.lay([r, gr, b], a / 255.0);
+    }
+    (ground.screen(), cost)
+}
+
+/// Geometry `at`'s background pictures' layers, the last listed lowest
+/// (Backgrounds 3 §2.1), each unit drawn as a picture is, charged its
+/// pixels and a unit of work, within the layer's clip box (none for
+/// the canvas's), `clip` and the damage. In a box with rounded corners
+/// (`cut`: its style, border box and paint), what the box drew outside
+/// its clip box's curves is laid over each layer's corners, as a
+/// picture's are.
+fn paint_tiles(
+    p: &mut Painter,
+    laid: &Laid,
+    frame: &Frame,
+    at: u32,
+    clip: Rect,
+    cut: Option<(&ComputedStyle, &BoxGeometry, Corners<'_>)>,
+) {
+    let (first, tiles) = laid.tiles_of(at);
+    for (index, tile) in tiles.iter().enumerate().rev() {
+        let id = laid.tile_id(first.saturating_add(index));
+        let own = tile.clip.map(|[l, t, r, b]| Rect {
+            x: frame.x.saturating_add(l),
+            y: frame.y.saturating_add(t),
+            width: u32::try_from(r.saturating_sub(l)).unwrap_or(0),
+            height: u32::try_from(b.saturating_sub(t)).unwrap_or(0),
+        });
+        let within = match own {
+            Some(own) => own.intersection(clip),
+            None => Some(clip),
+        };
+        let Some(area) = within.and_then(|area| area.intersection(p.damage)) else {
+            continue;
+        };
+        let opaque = laid.opaque(id);
+        let (x, y) = (frame.x as f64 + tile.x, frame.y as f64 + tile.y);
+        // The units meeting the area along an axis: unit k's edge at
+        // `origin` plus k steps.
+        let span = |origin: f64, step: Option<f64>, size: u32, from: i64, to: i64| match step {
+            Some(step) if step > 0.0 => {
+                let first = math::floor((from as f64 - origin - f64::from(size)) / step) as i64;
+                let first = first.saturating_add(1);
+                let last = (math::ceil((to as f64 - origin) / step) as i64).saturating_sub(1);
+                (first, last)
+            }
+            _ => (0, 0),
+        };
+        let right = area.x.saturating_add(i64::from(area.width));
+        let bottom = area.y.saturating_add(i64::from(area.height));
+        let (x0, x1) = span(x, tile.step_x, tile.width, area.x, right);
+        let (y0, y1) = span(y, tile.step_y, tile.height, area.y, bottom);
+        let at_step = |origin: f64, step: Option<f64>, k: i64| {
+            math::round(origin + step.unwrap_or(0.0) * k as f64) as i64
+        };
+        let unit = |kx: i64, ky: i64| Rect {
+            x: at_step(x, tile.step_x, kx),
+            y: at_step(y, tile.step_y, ky),
+            width: tile.width,
+            height: tile.height,
+        };
+        for ky in y0..=y1 {
+            for kx in x0..=x1 {
+                if !p.work(1) {
+                    return;
+                }
+                p.image(unit(kx, ky), area, id, opaque);
+                if p.cut {
+                    return;
+                }
+            }
+        }
+        let (Some((style, g, corners)), Some(own)) = (cut, own) else {
+            continue;
+        };
+        // The unit over the clip box's top left mixes the curves' pixels.
+        let near = |origin: f64, step: Option<f64>, at: i64, (lo, hi): (i64, i64)| match step {
+            Some(step) if step > 0.0 => {
+                (math::floor((at as f64 - origin) / step) as i64).clamp(lo, hi)
+            }
+            _ => 0,
+        };
+        let corner = unit(
+            near(x, tile.step_x, own.x, (x0, x1)),
+            near(y, tile.step_y, own.y, (y0, y1)),
+        );
+        let b = g.border;
+        let place = Placed {
+            node: g.node,
+            style: g.style,
+            x: b.x,
+            y: b.y,
+            width: b.width,
+            height: b.height,
+            baseline: b.y,
+            border: [b.x, b.y, b.width, b.height],
+        };
+        cut_corners(
+            p, laid, frame, style, &place, own, corner, area, id, corners,
+        );
+    }
 }
 
 const SIDES: &[(Property, Property)] = &[
@@ -1059,7 +1145,9 @@ fn rounded_box<'a>(
     let [il, it, ir, ib] = inner;
     let radii = rounded::fitted(radii, or - ol, ob - ot);
     let ground = under.screen();
-    let background = colour_of(style, Property::BackgroundColor).filter(|c| c.alpha > 0);
+    // The canvas's box drew its colour over the whole pane.
+    let background = colour_of(style, Property::BackgroundColor)
+        .filter(|c| c.alpha > 0 && laid.canvas() != Some(at));
     let shown_background = background.and_then(|c| under.shown(c));
     // A side is laid over an opaque background.
     let over = match background {
@@ -1147,6 +1235,9 @@ fn paint_box(
         }
         return;
     }
+    // The canvas's box's background is the canvas's (Backgrounds 3
+    // §2.11.2), painted over the whole pane first: its borders alone here.
+    let own = laid.canvas() != Some(at);
     // Its outer shadows lie beneath its background.
     let shade = match style.get(Property::BoxShadow) {
         Some(ComputedValue::Shadows(list)) => {
@@ -1187,7 +1278,8 @@ fn paint_box(
                 under?.shown(c)
             }
         };
-        if let Some(c) = colour_of(style, Property::BackgroundColor).and_then(|c| shown(p, c)) {
+        let colour = colour_of(style, Property::BackgroundColor).filter(|_| own);
+        if let Some(c) = colour.and_then(|c| shown(p, c)) {
             if let Some(rect) = frame.rect(b.x, b.y, b.width, b.height) {
                 let color = p.colour(c);
                 p.fill(rect, color, clip);
@@ -1218,12 +1310,27 @@ fn paint_box(
             }
         }
     }
-    // Its gradients over its background colour, within its padding edge.
+    // Its gradients over its background colour, within its padding edge;
+    // the canvas's box's beneath its pictures with the canvas.
     if let Some(ComputedValue::Images(images)) = style
         .get(Property::BackgroundImage)
-        .filter(|v| matches!(v, ComputedValue::Images(images) if gradient::any(images)))
+        .filter(|v| own && matches!(v, ComputedValue::Images(images) if gradient::any(images)))
     {
         paint_images(p, grounds, laid, frame, at, g, style, images, canvas, clip);
+    }
+    // Its background pictures, over its gradients, each within its clip
+    // box; in a box with rounded corners, what it drew outside them laid
+    // over their corners. The canvas's box drew its own over the pane.
+    if own && !laid.tiles_of(at).1.is_empty() {
+        let corners = match radii {
+            Some(_) => ground_of(p, grounds, laid, Some(at), canvas).map(|ground| Corners {
+                beneath: shape.as_ref(),
+                ground: ground.screen(),
+            }),
+            None => None,
+        };
+        let cut = corners.map(|corners| (style, g, corners));
+        paint_tiles(p, laid, frame, at, clip, cut);
     }
     // A focused `button` element is framed as a focused control is, over
     // its own border box, not a pseudo-element's in it: the selection's
@@ -1691,13 +1798,13 @@ struct Placed {
     border: [f64; 4],
 }
 
-/// A picture `id` drawn at `rect` in a box with rounded corners: what
-/// the box drew beneath its corners (`corners`: its own rounded paint,
-/// else the ground) laid over them, the pixels the curve crosses mixed
-/// from that and the picture.
-/// The radii are the border box's, less the edges between it and the
-/// picture's box, as a padding or content edge's are (Backgrounds 3
-/// §5.3).
+/// A picture `id` drawn at `rect` in a box with rounded corners, within
+/// `cut`, the box whose corners cut it (the picture's own, or a
+/// background layer's clip box): what the box drew beneath those
+/// corners (`corners`: its own rounded paint, else the ground) laid
+/// over them, the pixels the curve crosses mixed from that and the
+/// picture. The radii are the border box's, less the edges between it
+/// and `cut`, as a padding or content edge's are (Backgrounds 3 §5.3).
 #[allow(clippy::too_many_arguments)]
 fn cut_corners(
     p: &mut Painter,
@@ -1705,6 +1812,7 @@ fn cut_corners(
     frame: &Frame,
     style: &ComputedStyle,
     r: &Placed,
+    cut: Rect,
     rect: Rect,
     clip: Rect,
     id: u64,
@@ -1727,7 +1835,7 @@ fn cut_corners(
             r.y.saturating_add(i64::from(r.height)) as f64,
         ]
     };
-    let (outer, drawn) = (edges(border), edges(rect));
+    let (outer, drawn) = (edges(border), edges(cut));
     let [bl, bt, br, bb] = outer;
     let [dl, dt, dr, db] = drawn;
     let radii = rounded::fitted(radii, br - bl, bb - bt);
@@ -1811,7 +1919,7 @@ fn paint_picture(
     let fitted = laid.fitted(r.node);
     if let Some(id) = fitted {
         p.image(rect, inner, id, laid.opaque(id));
-        cut_corners(p, laid, frame, style, r, rect, inner, id, corners);
+        cut_corners(p, laid, frame, style, r, rect, rect, inner, id, corners);
         if !selected {
             return;
         }
@@ -2372,6 +2480,35 @@ pub fn paint(
     let mut tints = Chain::new(Tint::CLEAR);
     let shown_canvas = p.colour(canvas);
     p.fill(frame.pane, shown_canvas, frame.pane);
+    // The gradients and background pictures of the box whose background
+    // is the canvas's, which draws none of it itself, over the canvas
+    // colour: the gradients in its padding box, the pictures over the
+    // whole pane.
+    if let Some(at) = laid.canvas() {
+        let box_of = laid
+            .geometry(at)
+            .and_then(|g| Some((g, laid.styled().style(g.style)?)));
+        if let Some((g, style)) = box_of {
+            if let Some(ComputedValue::Images(images)) = style
+                .get(Property::BackgroundImage)
+                .filter(|v| matches!(v, ComputedValue::Images(images) if gradient::any(images)))
+            {
+                paint_images(
+                    &mut p,
+                    &mut grounds,
+                    laid,
+                    frame,
+                    at,
+                    g,
+                    style,
+                    images,
+                    canvas,
+                    frame.pane,
+                );
+            }
+        }
+        paint_tiles(&mut p, laid, frame, at, frame.pane, None);
+    }
     let scale = frame.scale.max(1) as f64;
     let top = (damage.y - frame.y) as f64 / scale;
     let bottom = (damage.y + i64::from(damage.height) - frame.y) as f64 / scale;
@@ -6133,7 +6270,7 @@ mod tests {
     }
 
     /// A box's ground pays for making its gradients' colour at its middle,
-    /// and the canvas for the body's.
+    /// and the canvas for the body's, once: the body's ground is the canvas.
     #[test]
     fn a_ground_pays_for_its_gradients() {
         let layer = "linear-gradient(#000000, #ff000080)";
@@ -6159,8 +6296,8 @@ mod tests {
         let mut p = painter(&mut sink);
         let mut grounds = Chain::new(Ground::of(PAPER));
         ground_of(&mut p, &mut grounds, &laid, Some(div), PAPER);
-        // The div and the body each 48, and a unit a step.
-        assert!(p.worked >= 96, "{}", p.worked);
+        // The div 48 and a unit a step; the body none again.
+        assert!((48..96).contains(&p.worked), "{}", p.worked);
     }
 
     /// A ground's gradient colour is found on the edges paint rounds to:
