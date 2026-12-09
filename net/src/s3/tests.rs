@@ -659,3 +659,41 @@ fn website_conflicting_page_write_is_not_overwritten() {
         b"concurrent page"
     );
 }
+
+/// Sequential requests share one connection when the service keeps it
+/// open: each answer here says nothing of closing, and the second request
+/// comes on the first's connection.
+#[test]
+fn requests_share_a_kept_connection() {
+    let dir = crate::test_temp::TempDir::new("s3-kept").unwrap();
+    let cred = dir.join("credentials");
+    write_credentials(&cred);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        for _ in 0..2 {
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            writer
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        }
+        listener.set_nonblocking(true).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        listener.accept().is_err()
+    });
+    let client = Client::new(&endpoint, "auto", "td-releases", &cred, "test").unwrap();
+    assert!(client.get("one", 10).unwrap().is_none());
+    assert!(client.get("two", 10).unwrap().is_none());
+    assert!(server.join().unwrap(), "a second connection was made");
+}

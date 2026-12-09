@@ -30,13 +30,16 @@
 // Not a proxy: the service refuses any scheme but http and https and any host
 // that names or resolves to a loopback, unspecified, link-local, broadcast or
 // multicast address, because td's own loopback listeners live inside the
-// shared stack and the grant must not reach them. The address policy sits in
-// the resolver ureq itself calls before every connection, the redirected ones
-// included, so the destination checked is the destination connected to; no
-// URL is parsed twice by two parsers that could disagree. Counted requests
-// negotiate gzip and deflate; streaming requests use identity. It follows
-// up to five redirects for GET, fewer when the client's `redirects N` asks, none for
-// POST, dropping `authorization` and `cookie` on the way as ureq does, so a
+// shared stack and the grant must not reach them. It speaks HTTP/1.1 through
+// td-net's own transport (net/src/transport: td-url reads every URL, td-h1
+// frames every exchange, rustls over td-tls-provider carries TLS), and the
+// address policy is that transport's resolver, asked for every connection,
+// the redirected ones included, with the host and port td-url read, so the
+// destination checked is the destination connected to; no URL is parsed
+// twice by two parsers that could disagree. Counted requests negotiate gzip
+// and deflate; streaming requests use identity. It follows up to five
+// redirects for GET, fewer when the client's `redirects N` asks, none for
+// POST, dropping `authorization` and `cookie` on the way, so a
 // client that must carry a credential across a redirect asks for none and
 // follows the `location` it is handed itself, a relative one joined against
 // its URL; and gives the whole exchange with the origin five minutes over
@@ -72,6 +75,8 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+use crate::transport;
 
 /// The first line of every head, both ways. A client speaking anything else
 /// gets `error malformed` and nothing more.
@@ -115,11 +120,11 @@ pub(crate) const MAX_WORKERS: usize = 16;
 /// origin's to bound.
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(60);
 /// A counted exchange with the origin, connect, redirects and a trickling
-/// body included: ureq's whole-exchange deadline, which caps every read
-/// and write by what is left of it, so no per-read or per-write timeout
-/// is set. A counted request's worker is held by an origin no longer than
-/// this, plus a name lookup, which no deadline reaches, and at most a
-/// second after a lookup that returns past it.
+/// body included: the transport's whole-exchange deadline, which arms
+/// every raw read and write with what is left of it, so no per-read or
+/// per-write timeout is set. A counted request's worker is held by an
+/// origin no longer than this plus a name lookup, which no deadline
+/// reaches; a lookup that returns past it ends the exchange there.
 const ORIGIN_TIMEOUT: Duration = Duration::from_secs(300);
 /// The shortest `deadline` a counted request may ask for in place of
 /// `ORIGIN_TIMEOUT`.
@@ -152,8 +157,8 @@ const STREAM_ORIGINS: usize = 2 * WORKERS;
 /// The most an origin process may hold, resident and swapped, before it
 /// ends itself: the request body's cap and room for the binary, TLS and
 /// the frames.
-/// This, and not ureq's input buffer or the origin's manners, is what
-/// bounds a stream's memory.
+/// This, and not the transport's head and chunk-line bounds or the
+/// origin's manners, is what bounds a stream's memory.
 const STREAM_MEMORY: u64 = 64 * 1024 * 1024;
 /// How often a relay waiting on its origin process, or on a write to its
 /// client, looks at the client, which may have hung up: the length of its
@@ -174,6 +179,8 @@ const CONNECTION_HEADERS: &[&str] = &[
     "upgrade",
 ];
 const SERVICE_HEADERS: &[&str] = &["host", "content-length", "accept-encoding"];
+/// The `user-agent` sent where the client names none.
+const USER_AGENT: &str = "td-fetchd/1";
 /// An unspecified address is refused even with the explicit loopback option.
 /// This checks framing and policy without connecting to a local listener.
 const PROBE_URL: &str = "http://0.0.0.0:1/";
@@ -987,28 +994,31 @@ fn parse_header(text: &str) -> Result<(String, String), Fault> {
     Ok((name.to_string(), value.to_string()))
 }
 
-/// The resolver ureq calls before every connection it makes, the redirected
-/// ones included, handed the host and port ureq itself parsed. The address
-/// policy lives here and nowhere else: a URL the service parsed separately
-/// could be read differently by ureq's parser (a backslash in the authority
-/// is one such reading), and a redirect never passes through the request
-/// URL at all. A refusal is recorded so the reply can name it exactly
-/// rather than as the transport error ureq wraps it in.
+/// The address policy, as the transport's resolver (`transport::Resolve`):
+/// asked for every connection a client makes, a redirect's included, with
+/// the host and port td-url read from the URL that is sent, it looks the
+/// name up and judges every address before any is connected to, so the
+/// addresses connected to are the ones judged and no URL is read by a
+/// second parser. A refusal is `transport::Error::Refused`, its reason
+/// the reply's.
 #[derive(Debug)]
 struct PolicyResolver {
     policy: Policy,
     /// For a `public` request, this machine's own addresses and networks,
     /// read once for it, and the relay's predicate over every address.
     public: Option<crate::egress::Local>,
-    refusal: Mutex<Option<String>>,
-    local: bool,
 }
 
 impl PolicyResolver {
-    fn resolve_netloc(&self, netloc: &str) -> io::Result<Vec<SocketAddr>> {
-        let addresses: Vec<SocketAddr> = netloc.to_socket_addrs()?.collect();
+    fn resolve_netloc(&self, netloc: &str) -> Result<Vec<SocketAddr>, transport::Error> {
+        let addresses: Vec<SocketAddr> = netloc
+            .to_socket_addrs()
+            .map_err(transport::Error::Resolve)?
+            .collect();
         if addresses.is_empty() {
-            return Err(io::Error::other(format!("{netloc}: no address")));
+            return Err(transport::Error::Resolve(io::Error::other(format!(
+                "{netloc}: no address"
+            ))));
         }
         let policy = Policy {
             allow_loopback: self.policy.loopback_for(self.public.is_some()),
@@ -1024,58 +1034,19 @@ impl PolicyResolver {
                 crate::egress::refused(ip, local, policy).map(|why| format!("{ip} is {why}"))
             });
             if let Some(reason) = reason {
-                if let Ok(mut refusal) = self.refusal.lock() {
-                    *refusal = Some(reason.clone());
-                }
-                return Err(io::Error::other(format!("{netloc}: {reason}")));
+                return Err(transport::Error::Refused(reason));
             }
         }
         Ok(addresses)
     }
 }
 
-/// ureq takes its resolver by value; this hands it the shared one so the
-/// request can read back the refusal afterwards. Every address is checked;
-/// ureq connects to at most the first 16 of them. The lookup blocks, as it
-/// did under ureq 2. A whole-exchange deadline runs from the call; when a
-/// lookup returns past it, ureq gives the next operation one second
-/// (`NextTimeout::not_zero`) and then fails it, so the overrun past the
-/// lookup is at most that second.
-#[derive(Debug)]
-struct SharedResolver(Arc<PolicyResolver>);
-
-impl ureq::unversioned::resolver::Resolver for SharedResolver {
-    fn resolve(
-        &self,
-        uri: &ureq::http::Uri,
-        _config: &ureq::config::Config,
-        _timeout: ureq::unversioned::transport::NextTimeout,
-    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
-        if self.0.local {
-            unix::check_uri(uri)?;
-            return Ok(self.empty());
-        }
-        let host = uri
-            .host()
-            .ok_or_else(|| ureq::Error::BadUri(format!("{uri} names no host")))?;
-        let port = match (uri.port_u16(), uri.scheme_str()) {
-            (Some(port), _) => port,
-            (None, Some("http")) => 80,
-            (None, Some("https")) => 443,
-            _ => return Err(ureq::Error::BadUri(format!("{uri} names no port"))),
-        };
-        let mut resolved = self.empty();
-        for address in self
-            .0
-            .resolve_netloc(&format!("{host}:{port}"))?
-            .into_iter()
-            .take(16)
-        {
-            resolved
-                .try_push(address)
-                .map_err(|_| ureq::Error::BadUri(format!("{uri}: too many addresses")))?;
-        }
-        Ok(resolved)
+impl transport::Resolve for PolicyResolver {
+    /// Every address is judged; the transport connects to at most the
+    /// first 16. The lookup blocks, outside every deadline; the transport
+    /// holds what follows it to the exchange's deadline.
+    fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, transport::Error> {
+        self.resolve_netloc(&format!("{host}:{port}"))
     }
 }
 
@@ -1086,6 +1057,40 @@ enum Timing {
     Whole(Duration),
     /// A deadline on each read and write; the whole is the caller's to end.
     Idle(Duration),
+}
+
+impl Timing {
+    /// The transport's timing for one exchange begun at `now`: a deadline
+    /// over the whole of it, redirects included, which every raw read and
+    /// write is held to; or each raw read and write bounded by itself.
+    fn exchange(self, now: Instant) -> transport::Timing {
+        match self {
+            Timing::Whole(budget) => transport::Timing {
+                deadline: Some(now.checked_add(budget).unwrap_or(now)),
+                read: None,
+                write: None,
+            },
+            Timing::Idle(idle) => transport::Timing {
+                deadline: None,
+                read: Some(idle),
+                write: Some(idle),
+            },
+        }
+    }
+}
+
+/// The redirects followed for `method`: as many as the client asked for,
+/// the service's ceiling when it named none, and none for POST. Past a
+/// count of one or more is an error; past none, the 3xx is the answer.
+fn redirects(method: Method, asked: Option<u32>) -> transport::Redirects {
+    let follow = match method {
+        Method::Get => asked.unwrap_or(MAX_REDIRECTS),
+        Method::Post => 0,
+    };
+    transport::Redirects {
+        follow,
+        past_is_error: follow > 0,
+    }
 }
 
 /// A buffered exchange: the origin's whole body, under the request's limit.
@@ -1103,10 +1108,11 @@ fn perform_with_pool(
     admit_unix(&request, unix_sockets)?;
     let limit = request.limit;
     check_scheme(&request.url)?;
+    let timing = Timing::Whole(origin);
     let lease = pool.acquire(&request, policy, origin, Instant::now(), || {
-        build_agent(&request, policy, Timing::Whole(origin), unix_sockets)
+        build_agent(&request, policy, timing, unix_sockets)
     })?;
-    let ((status, mut headers), response) = send_origin(request, lease.agent())?;
+    let ((status, mut headers), response) = send_origin(request, lease.agent(), timing)?;
     let coding = content_coding(status, &headers)?;
     let wire_limit = if coding == Coding::Identity {
         limit
@@ -1114,9 +1120,11 @@ fn perform_with_pool(
         MAX_RESPONSE_BODY
     };
     let mut body = Vec::new();
+    // The body is dropped at the end of this statement, so a connection it
+    // was read to the end of goes back to the agent before the agent goes
+    // back to the pool.
     response
         .into_body()
-        .into_reader()
         .take(wire_limit.saturating_add(1))
         .read_to_end(&mut body)
         .map_err(|e| Fault::Transport(format!("read body: {e}")))?;
@@ -1181,32 +1189,21 @@ fn content_coding(status: u16, headers: &[(String, String)]) -> Result<Coding, F
     }
 }
 
-/// rustls on td-primitives, both TLS 1.2 and 1.3 (ureq's `ALL_VERSIONS`), over the
-/// given roots. Each agent builds its own rustls configuration from this
-/// once, so session resumption is scoped to one agent.
-pub(crate) fn tls(roots: ureq::tls::RootCerts) -> ureq::tls::TlsConfig {
-    ureq::tls::TlsConfig::builder()
-        .provider(ureq::tls::TlsProvider::Rustls)
-        .unversioned_rustls_crypto_provider(td_tls_provider::shared())
-        .root_certs(roots)
-        .build()
+/// A TLS configuration the transport could not build.
+fn tls_fault(error: transport::Error) -> Fault {
+    Fault::Transport(format!("TLS configuration: {error}"))
 }
 
-/// The `webpki_roots::TLS_SERVER_ROOTS` td-net pins.
-fn public_tls() -> ureq::tls::TlsConfig {
-    tls(ureq::tls::RootCerts::WebPki)
-}
-
-/// ureq skips a root it cannot parse, so each is first held to rustls's own
-/// trust-anchor parse: a bundle with an unusable root is refused whole.
-fn custom_tls(pem: &[u8]) -> Result<ureq::tls::TlsConfig, Fault> {
+/// rustls over td-primitives, TLS 1.2 and 1.3, trusting only the roots
+/// of `pem`. Each is first held to rustls's own trust-anchor parse, so a
+/// bundle with an unusable root is refused whole rather than trusted in
+/// part.
+fn custom_tls(pem: &[u8]) -> Result<Arc<rustls::ClientConfig>, Fault> {
     use rustls::pki_types::{pem::PemObject, CertificateDer};
-    let mut check = rustls::RootCertStore::empty();
-    let mut roots = Vec::new();
+    let mut roots = rustls::RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(pem) {
         let cert = cert.map_err(|e| Fault::Malformed(format!("invalid TLS CA PEM: {e}")))?;
-        roots.push(ureq::tls::Certificate::from_der(cert.as_ref()).to_owned());
-        check
+        roots
             .add(cert)
             .map_err(|e| Fault::Malformed(format!("invalid TLS CA certificate: {e}")))?;
     }
@@ -1215,18 +1212,24 @@ fn custom_tls(pem: &[u8]) -> Result<ureq::tls::TlsConfig, Fault> {
             "TLS CA bundle contains no certificates".into(),
         ));
     }
-    Ok(tls(ureq::tls::RootCerts::new_with_certs(&roots)))
+    transport::with_roots(roots).map_err(tls_fault)
+}
+
+/// Whether `url` is an `https` URL as td-url reads it.
+fn https(url: &str) -> bool {
+    td_url::Url::parse_within(url, MAX_LINE).is_ok_and(|url| url.https)
 }
 
 /// The origin's status and the headers relayed from it.
 type OriginHead = (u16, Vec<(String, String)>);
-type Response = ureq::http::Response<ureq::Body>;
+type Response = transport::Response;
 
 /// Send the request and read the origin's head, under the address policy
 /// and the head bounds; the body is left for the caller to read.
 fn open(request: Request, policy: Policy, timing: Timing) -> Result<(OriginHead, Response), Fault> {
+    check_scheme(&request.url)?;
     let agent = build_agent(&request, policy, timing, &[])?;
-    send_origin(request, &agent)
+    send_origin(request, &agent, timing)
 }
 fn admit_unix(request: &Request, grants: &[td_fs::SocketPath]) -> Result<(), Fault> {
     if let Some(path) = request.unix_socket {
@@ -1240,16 +1243,25 @@ fn admit_unix(request: &Request, grants: &[td_fs::SocketPath]) -> Result<(), Fau
                 "Unix endpoint is not granted for this request".into(),
             ));
         }
-        let uri = request
-            .url
-            .parse::<ureq::http::Uri>()
+        let url = td_url::Url::parse_within(&request.url, MAX_LINE)
             .map_err(|_| Fault::Malformed("invalid local URI".into()))?;
-        unix::check_uri(&uri).map_err(|error| Fault::Refused(error.to_string()))?;
+        if !transport::unix_origin(&url) {
+            return Err(Fault::Refused(
+                "private Unix requests require the origin http://localhost".into(),
+            ));
+        }
         td_fs::check_private_socket(path.as_path())
             .map_err(|error| Fault::Refused(format!("private Unix endpoint: {error}")))?;
     }
     Ok(())
 }
+/// The transport client a request is sent with: td-net's own HTTP/1.1
+/// transport with no proxy from the environment, the address policy as
+/// its resolver, `http.rs`'s connect deadline, URLs (redirect targets
+/// included) of at most the line bound, `td-fetchd/1` as the default user
+/// agent, the request's own roots or the public ones, the granted Unix
+/// socket in place of TCP, and one kept connection when the request may
+/// reuse one (`fetch_pool::can_reuse`) under a whole-exchange deadline.
 fn build_agent(
     request: &Request,
     policy: Policy,
@@ -1267,82 +1279,52 @@ fn build_agent(
     } else {
         None
     };
-    let resolver = Arc::new(PolicyResolver {
-        policy,
-        public,
-        refusal: Mutex::new(None),
-        local: request.unix_socket.is_some(),
-    });
-    let followed = match request.method {
-        Method::Get => request.redirects.unwrap_or(MAX_REDIRECTS),
-        Method::Post => 0,
-    };
-    // Against ureq 3's defaults: no proxy from the environment, an error
-    // status is an answer the application reads, `redirects 0` hands the
-    // 3xx itself back, where a hop past a nonzero budget is ureq's
-    // refusal, and no `Authorization` crosses a followed redirect.
-    let builder = ureq::Agent::config_builder()
-        .proxy(None)
-        .http_status_as_error(false)
-        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
-        .timeout_connect(Some(crate::http::CONNECT_TIMEOUT))
-        .max_redirects(followed)
-        .max_redirects_will_error(followed > 0)
-        .user_agent("td-fetchd/1");
+    let resolver = Arc::new(PolicyResolver { policy, public });
     #[cfg(not(test))]
-    let mut config = None;
+    let mut tls = None;
     #[cfg(test)]
-    let mut config = tests::MAIL_TLS.get().cloned();
+    let mut tls = tests::MAIL_TLS.get().cloned();
     if let Some(pem) = request.tls_ca.as_deref() {
-        if !request
-            .url
-            .split_once("://")
-            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
-        {
+        // A URL td-url refuses is refused for itself, as the exchange
+        // would refuse it, not as a plain-HTTP one.
+        let target = td_url::Url::parse_within(&request.url, MAX_LINE)
+            .map_err(|why| origin_fault(&request.url, transport::Error::Url(why)))?;
+        if !target.https {
             return Err(Fault::Refused("custom TLS roots require HTTPS".into()));
         }
-        config = Some(custom_tls(pem)?);
+        tls = Some(custom_tls(pem)?);
     }
-    let builder = builder.tls_config(config.unwrap_or_else(public_tls));
-    let config = match timing {
-        // One deadline for each exchange, started when it is called, so an
-        // agent the pool hands back starts afresh. ureq bounds every read
-        // and write by what is left of it, on a pooled connection and in
-        // the TLS handshake too. The connect deadline is applied on its own.
-        Timing::Whole(budget) => builder
-            .timeout_global(Some(budget))
-            .max_idle_connections(usize::from(fetch_pool::can_reuse(request)))
-            .max_idle_connections_per_host(1),
-        // No deadline over the whole, so ureq gives each socket operation
-        // these timeouts, the body's reads included. Nothing is pooled: a
-        // stream's process owns its one exchange.
-        Timing::Idle(idle) => builder
-            .timeout_per_read(Some(idle))
-            .timeout_per_write(Some(idle))
-            .max_idle_connections(0),
-    }
-    .build();
-    let agent = if let Some(path) = request.unix_socket {
-        ureq::Agent::with_parts(
-            config,
-            unix::UnixConnector(path),
-            SharedResolver(Arc::clone(&resolver)),
-        )
-    } else {
-        ureq::Agent::with_parts(
-            config,
-            ureq::unversioned::transport::DefaultConnector::new(),
-            SharedResolver(Arc::clone(&resolver)),
-        )
+    let tls = match tls {
+        Some(tls) => tls,
+        None => transport::public_tls().map_err(tls_fault)?,
     };
-    Ok(fetch_pool::Agent { agent, resolver })
+    let mut client = transport::Client::new(tls, crate::http::CONNECT_TIMEOUT)
+        .with_max_url(MAX_LINE)
+        .with_user_agent(Some(USER_AGENT.to_string()))
+        .with_resolver(resolver);
+    if let Some(path) = request.unix_socket {
+        client = client.with_unix(path);
+    }
+    if matches!(timing, Timing::Whole(_)) && fetch_pool::can_reuse(request) {
+        client = client.with_pool();
+    }
+    Ok(fetch_pool::Agent { client })
 }
+
+/// A failed exchange as the reply's fault: the address policy's refusal
+/// as itself, anything else the network's, naming the URL.
+fn origin_fault(url: &str, error: transport::Error) -> Fault {
+    match error {
+        transport::Error::Refused(reason) => Fault::Refused(reason),
+        other => Fault::Transport(format!("{url}: {other}")),
+    }
+}
+
 fn send_origin(
     request: Request,
     owner: &fetch_pool::Agent,
+    timing: Timing,
 ) -> Result<(OriginHead, Response), Fault> {
-    let agent = &owner.agent;
-    let resolver = &owner.resolver;
     let Request {
         unix_socket: _,
         tls_ca: _,
@@ -1350,54 +1332,59 @@ fn send_origin(
         url,
         headers,
         limit: _,
-        redirects: _,
+        redirects: asked,
         stream,
         public: _,
         deadline: _,
         body: request_body,
     } = request;
-    let response = match method {
-        Method::Get => with_headers(agent.get(&url), &headers, stream).call(),
-        Method::Post => with_headers(agent.post(&url), &headers, stream).send(&request_body[..]),
-    };
+    let target = td_url::Url::parse_within(&url, MAX_LINE)
+        .map_err(|why| origin_fault(&url, transport::Error::Url(why)))?;
+    let fields = fields(&headers, stream);
+    let length = u64::try_from(request_body.len()).unwrap_or(u64::MAX);
+    let mut sent: &[u8] = &request_body;
+    let response = owner.client.send_following(
+        transport::Request {
+            method: method.as_str(),
+            url: &target,
+            fields: &fields,
+            body: match method {
+                Method::Get => None,
+                Method::Post => Some((&mut sent, Some(length))),
+            },
+        },
+        timing.exchange(Instant::now()),
+        redirects(method, asked),
+    );
     // The origin has the request body; a worker holds it or the response's,
-    // never both.
+    // never both. An answer is an answer: every status is handed back for
+    // the application to read.
+    drop(fields);
     drop(request_body);
-    // An answer is an answer: `http_status_as_error(false)` hands every
-    // status back for the application to read.
-    let response = response.map_err(|error| {
-        let refusal = resolver
-            .refusal
-            .lock()
-            .ok()
-            .and_then(|refusal| refusal.clone());
-        match refusal {
-            Some(reason) => Fault::Refused(reason),
-            // ureq 3's Display does not name the URL, so the fault does.
-            None => Fault::Transport(format!("{url}: {error}")),
-        }
-    })?;
-    let status = response.status().as_u16();
-    // Each distinct name once (`keys` names each once, lower-case), its
-    // values in order. A value that is not UTF-8 is dropped, as ureq 2 did.
-    let mut headers = Vec::new();
-    for name in response.headers().keys() {
-        let name = name.as_str();
-        if CONNECTION_HEADERS.contains(&name) {
+    let response = response.map_err(|error| origin_fault(&url, error))?;
+    let status = response.status;
+    // Each distinct name once, in the order first sent, its values in
+    // order. A value that is not UTF-8 is dropped, but a content coding
+    // that is not is refused.
+    let mut relayed = Vec::new();
+    let mut named: Vec<&str> = Vec::new();
+    for (name, _) in response.fields() {
+        if named.contains(&name) || CONNECTION_HEADERS.contains(&name) {
             continue;
         }
-        let values = response.headers().get_all(name).iter();
+        named.push(name);
         if name == "content-encoding"
             && response
-                .headers()
-                .get_all(name)
-                .iter()
-                .any(|value| std::str::from_utf8(value.as_bytes()).is_err())
+                .header_values(name)
+                .any(|value| std::str::from_utf8(value).is_err())
         {
             return Err(Fault::Refused("invalid content encoding".into()));
         }
-        for value in values.filter_map(|value| std::str::from_utf8(value.as_bytes()).ok()) {
-            if headers.len() >= MAX_HEADERS {
+        for value in response
+            .header_values(name)
+            .filter_map(|value| std::str::from_utf8(value).ok())
+        {
+            if relayed.len() >= MAX_HEADERS {
                 return Err(Fault::Refused(format!(
                     "response over {MAX_HEADERS} headers"
                 )));
@@ -1408,32 +1395,30 @@ fn send_origin(
                     "response header over {MAX_LINE} bytes"
                 )));
             }
-            headers.push((name.to_string(), value.to_string()));
+            relayed.push((name.to_string(), value.to_string()));
         }
     }
-    Ok(((status, headers), response))
+    drop(named);
+    Ok(((status, relayed), response))
 }
 
-/// The application's headers, then the service's content-coding negotiation.
-/// ureq 2's `set` replaced a name given twice; ureq 3's `header` appends, so only the
-/// last value given for a name is sent.
-fn with_headers<B>(
-    mut call: ureq::RequestBuilder<B>,
-    headers: &[(String, String)],
-    stream: bool,
-) -> ureq::RequestBuilder<B> {
+/// The application's headers, only the last value given for a name sent,
+/// then the service's content-coding negotiation.
+fn fields(headers: &[(String, String)], stream: bool) -> Vec<(&str, &str)> {
+    let mut fields = Vec::with_capacity(headers.len().saturating_add(1));
     for (index, (name, value)) in headers.iter().enumerate() {
         let repeated = headers
             .get(index.saturating_add(1)..)
             .is_some_and(|later| later.iter().any(|(other, _)| other == name));
         if !repeated {
-            call = call.header(name, value);
+            fields.push((name.as_str(), value.as_str()));
         }
     }
-    call.header(
+    fields.push((
         "accept-encoding",
         if stream { "identity" } else { "gzip, deflate" },
-    )
+    ));
+    fields
 }
 
 /// What a relay hears of its origin process before the body: the reply head
@@ -1525,8 +1510,9 @@ impl OriginProcess {
     }
 }
 
-/// A streamed request. ureq gives no way to interrupt a read, and an origin
-/// can keep one going past any deadline, a byte at a time; so the exchange
+/// A streamed request. A blocking read is not interrupted from outside, and
+/// an origin can keep one exchange going as long as it likes, a byte within
+/// each idle bound at a time; so the exchange
 /// runs in a process of its own, `td-fetchd origin`, which the relay here kills
 /// at the total or when the client hangs up, and which ends itself at its
 /// memory bound. The process writes the streamed reply to its stdout and
@@ -2055,7 +2041,7 @@ fn stream_from_origin(
     head.push_str("stream\n\n");
     output.write_all(head.as_bytes())?;
     output.flush()?;
-    let mut reader = response.into_body().into_reader();
+    let mut reader = response.into_body();
     let mut buffer = vec![0u8; MAX_CHUNK];
     let mut total = 0u64;
     let ending = loop {
@@ -2064,15 +2050,12 @@ fn stream_from_origin(
             Ok(read) => read,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                // ureq 3 reports its per-read timeout as its own error,
-                // carried inside the reader's `io::Error`.
+                // The socket's own timeout, armed from the idle bound
+                // before each raw read, is the read's error.
                 let timed_out = matches!(
                     e.kind(),
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                ) || e
-                    .get_ref()
-                    .and_then(|inner| inner.downcast_ref::<ureq::Error>())
-                    .is_some_and(|inner| matches!(inner, ureq::Error::Timeout(_)));
+                );
                 let fault = if timed_out {
                     Fault::Transport(format!("the origin sent nothing for {idle:?}"))
                 } else {
@@ -2096,10 +2079,10 @@ fn stream_from_origin(
     output.flush()
 }
 
-/// The scheme is the one part of the URL judged here, and it is judged on
-/// the text before `://`, which no parser reads differently, in either case
-/// as ureq's URI parser reads it; a redirect to another scheme fails inside
-/// ureq, which speaks only these two.
+/// The scheme is the one part of the URL judged here, so its refusal is the
+/// policy's, and it is judged on the text before `://`, in either case, as
+/// td-url reads it; a redirect to another scheme fails in td-url's join,
+/// which takes only these two.
 fn check_scheme(url: &str) -> Result<(), Fault> {
     let (scheme, _) = url
         .split_once("://")
@@ -2276,59 +2259,34 @@ mod tests {
     }
     use std::net::{TcpListener, TcpStream};
 
-    /// What build_agent hands ureq: ureq 3 counts redirects followed, where
-    /// ureq 2 counted requests; the whole exchange is one deadline with
-    /// pooling only for a reusable request, and a stream is idle deadlines
-    /// with none.
+    /// Redirects asked for are redirects followed, the service's ceiling
+    /// when none is asked and none for POST, and past a nonzero count is
+    /// an error; a counted exchange is one deadline from its call, and a
+    /// stream's is idle bounds on each read and write with none.
     #[test]
     fn redirects_asked_for_are_redirects_followed() {
-        let budget = Duration::from_secs(7);
-        let idle = Duration::from_secs(3);
-        for (url, line, followed) in [
-            ("http://h/", "redirects 0\n", 0),
-            ("https://h/", "redirects 0\n", 0),
-            ("http://h/", "redirects 1\n", 1),
-            ("https://h/", "", MAX_REDIRECTS),
+        for (method, asked, follow) in [
+            (Method::Get, Some(0), 0),
+            (Method::Get, Some(1), 1),
+            (Method::Get, None, MAX_REDIRECTS),
+            (Method::Post, None, 0),
+            (Method::Post, Some(0), 0),
+            (Method::Post, Some(2), 0),
         ] {
-            let request = parse(&request_bytes(
-                &format!("method GET\nurl {url}\n{line}"),
-                b"",
-            ))
-            .unwrap();
-            for timing in [Timing::Whole(budget), Timing::Idle(idle)] {
-                let built = build_agent(&request, LENIENT, timing, &[]).unwrap();
-                let config = built.agent.config();
-                assert_eq!(config.max_redirects(), followed);
-                assert_eq!(config.max_redirects_will_error(), followed > 0);
-                assert!(config.proxy().is_none());
-                assert!(!config.http_status_as_error());
-                assert_eq!(
-                    config.redirect_auth_headers(),
-                    ureq::config::RedirectAuthHeaders::Never
-                );
-                assert_eq!(
-                    config.timeouts().connect,
-                    Some(crate::http::CONNECT_TIMEOUT)
-                );
-                match timing {
-                    Timing::Whole(_) => {
-                        assert_eq!(config.timeouts().global, Some(budget));
-                        assert_eq!(config.timeout_per_read(), None);
-                        assert_eq!(config.timeout_per_write(), None);
-                        assert_eq!(
-                            config.max_idle_connections(),
-                            usize::from(fetch_pool::can_reuse(&request))
-                        );
-                    }
-                    Timing::Idle(_) => {
-                        assert_eq!(config.timeouts().global, None);
-                        assert_eq!(config.timeout_per_read(), Some(idle));
-                        assert_eq!(config.timeout_per_write(), Some(idle));
-                        assert_eq!(config.max_idle_connections(), 0);
-                    }
-                }
-            }
+            let rule = redirects(method, asked);
+            assert_eq!(rule.follow, follow, "{method:?} {asked:?}");
+            assert_eq!(rule.past_is_error, follow > 0, "{method:?} {asked:?}");
         }
+        let now = Instant::now();
+        let whole = Timing::Whole(Duration::from_secs(7)).exchange(now);
+        assert_eq!(whole.deadline, Some(now + Duration::from_secs(7)));
+        assert_eq!((whole.read, whole.write), (None, None));
+        let idle = Timing::Idle(Duration::from_secs(3)).exchange(now);
+        assert_eq!(idle.deadline, None);
+        assert_eq!(
+            (idle.read, idle.write),
+            (Some(Duration::from_secs(3)), Some(Duration::from_secs(3)))
+        );
         // Only the HTTPS request asking for no redirects is reusable here.
         let reusable = parse(&request_bytes(
             "method GET\nurl https://h/\nredirects 0\n",
@@ -2460,6 +2418,36 @@ mod tests {
         success
     }
 
+    /// Custom roots with a URL td-url refuses report the URL's own error,
+    /// as the exchange would; a plain-HTTP URL is refused for its scheme.
+    #[test]
+    fn account_ca_with_a_refused_url_reports_the_urls_error() {
+        let agent = |url: &str| {
+            let request = account_request(
+                &format!("method GET\nurl {url}\nredirects 0\ntls-ca 3\n"),
+                b"pem",
+            )
+            .unwrap();
+            build_agent(
+                &request,
+                LENIENT,
+                Timing::Whole(Duration::from_secs(5)),
+                &[],
+            )
+            .err()
+        };
+        let fault = agent("https://user@localhost/");
+        assert!(
+            matches!(&fault, Some(Fault::Transport(why)) if why.contains("bad URL") && why.contains("user")),
+            "{fault:?}"
+        );
+        let fault = agent("http://localhost/");
+        assert!(
+            matches!(&fault, Some(Fault::Refused(why)) if why.contains("require HTTPS")),
+            "{fault:?}"
+        );
+    }
+
     #[test]
     fn account_ca_preserves_verification_and_does_not_leak() {
         let pool = fetch_pool::Pool::default();
@@ -2486,9 +2474,8 @@ mod tests {
         assert!(!account_tls_exchange(None, "localhost", false, &pool));
     }
 
-    /// What fetch_deadline's socket wrapper did under ureq 2: an exchange on
-    /// a connection the agent pooled is still bounded by its own whole
-    /// deadline, which starts when it is called.
+    /// An exchange on a connection the client kept is still bounded by its
+    /// own whole deadline, which starts when it is called.
     #[test]
     fn a_pooled_connection_keeps_the_whole_exchange_deadline() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2520,22 +2507,38 @@ mod tests {
             listener.set_nonblocking(true).unwrap();
             listener.accept().is_err()
         });
-        let agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
-                .proxy(None)
-                .timeout_global(Some(Duration::from_millis(500)))
-                .max_idle_connections(1)
-                .max_idle_connections_per_host(1)
-                .build(),
-        );
-        let url = format!("http://127.0.0.1:{port}/");
+        let client = transport::Client::new(
+            transport::public_tls().unwrap(),
+            crate::http::CONNECT_TIMEOUT,
+        )
+        .with_pool();
+        let url = td_url::Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+        let timing = Timing::Whole(Duration::from_millis(500));
+        let get = || {
+            client.send(
+                transport::Request {
+                    method: "GET",
+                    url: &url,
+                    fields: &[],
+                    body: None,
+                },
+                timing.exchange(Instant::now()),
+            )
+        };
         // Each call comes after a whole budget has passed since the last.
         std::thread::sleep(Duration::from_millis(600));
-        let body = agent.get(&url).call().unwrap().into_body().read_to_vec();
-        assert_eq!(body.unwrap(), b"ok");
+        let mut body = Vec::new();
+        get().unwrap().into_body().read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"ok");
         std::thread::sleep(Duration::from_millis(600));
         let started = Instant::now();
-        assert!(agent.get(&url).call().is_err());
+        let failed = get().and_then(|response| {
+            response
+                .into_body()
+                .read_to_end(&mut Vec::new())
+                .map_err(transport::Error::Io)
+        });
+        assert!(failed.is_err());
         assert!(started.elapsed() < Duration::from_millis(1500));
         assert!(server.join().unwrap());
     }
@@ -2544,7 +2547,7 @@ mod tests {
         parse(&request_bytes(head, body))
     }
 
-    pub(super) static MAIL_TLS: std::sync::OnceLock<ureq::tls::TlsConfig> =
+    pub(super) static MAIL_TLS: std::sync::OnceLock<Arc<rustls::ClientConfig>> =
         std::sync::OnceLock::new();
 
     /// Runs only as an isolated child of td-mta's real-client oracle.
@@ -2552,10 +2555,11 @@ mod tests {
     #[ignore = "td-mta qualification supplies a private root and socket"]
     fn mail_read_fixture() {
         let root = std::fs::read(std::env::var_os("TD_TEST_FETCH_ROOT").unwrap()).unwrap();
-        let root = ureq::tls::Certificate::from_der(&root).to_owned();
-        MAIL_TLS
-            .set(tls(ureq::tls::RootCerts::new_with_certs(&[root])))
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(root))
             .unwrap();
+        MAIL_TLS.set(transport::with_roots(roots).unwrap()).unwrap();
         let socket = std::env::var_os("TD_TEST_FETCH_SOCKET").unwrap();
         serve(
             Path::new(&socket),
@@ -2780,8 +2784,6 @@ mod tests {
             let resolver = PolicyResolver {
                 policy: mail,
                 public: public.then(crate::egress::Local::default),
-                refusal: Mutex::new(None),
-                local: false,
             };
             for address in ["127.0.0.1:443", "[::1]:443", "[::ffff:127.0.0.1]:443"] {
                 assert_eq!(
@@ -2899,34 +2901,29 @@ mod tests {
             refused_address("0.0.0.1".parse().unwrap(), LENIENT),
             Some("unspecified address")
         );
-        // The resolver applies it to what ureq hands over, records the
-        // refusal, and resolves a literal without a resolver.
+        // The resolver applies it to the host and port the transport hands
+        // over, as the transport's resolver, refusing with the reason, and
+        // resolves a literal without a lookup.
         let resolver = PolicyResolver {
             policy: STRICT,
             public: None,
-            refusal: Mutex::new(None),
-            local: false,
         };
-        let resolved = resolver.resolve_netloc("203.0.113.34:443").unwrap();
+        let resolved = transport::Resolve::resolve(&resolver, "203.0.113.34", 443).unwrap();
         assert_eq!(
             resolved,
             ["203.0.113.34:443".parse::<SocketAddr>().unwrap()]
         );
-        assert_eq!(*resolver.refusal.lock().unwrap(), None);
-        for (netloc, reason) in [
-            ("127.0.0.1:8080", "loopback address"),
-            ("[::1]:80", "loopback address"),
-            ("[::ffff:127.0.0.1]:80", "loopback address"),
-            ("0.0.0.1:80", "unspecified address"),
-            ("169.254.169.254:80", "link-local address"),
+        for (host, reason) in [
+            ("127.0.0.1", "loopback address"),
+            ("[::1]", "loopback address"),
+            ("[::ffff:127.0.0.1]", "loopback address"),
+            ("0.0.0.1", "unspecified address"),
+            ("169.254.169.254", "link-local address"),
         ] {
-            let err = resolver.resolve_netloc(netloc).unwrap_err().to_string();
-            assert!(err.contains(reason), "{netloc}: {err}");
-            assert_eq!(
-                resolver.refusal.lock().unwrap().as_deref(),
-                Some(reason),
-                "{netloc}"
-            );
+            match transport::Resolve::resolve(&resolver, host, 80) {
+                Err(transport::Error::Refused(why)) => assert_eq!(why, reason, "{host}"),
+                other => panic!("{host}: {:?}", other.map(|_| ())),
+            }
         }
         // A LAN's address is the grant's to reach, and not a public
         // request's: that one is judged by the relay's predicate as well,
@@ -2935,8 +2932,6 @@ mod tests {
         let public = PolicyResolver {
             policy: STRICT,
             public: Some(crate::egress::Local::default()),
-            refusal: Mutex::new(None),
-            local: false,
         };
         assert!(public.resolve_netloc("203.0.113.34:443").is_ok());
         for (netloc, reason) in [
@@ -2948,10 +2943,12 @@ mod tests {
             ("168.63.129.16:80", "platform endpoint"),
             ("127.0.0.1:80", "loopback address"),
         ] {
-            let err = public.resolve_netloc(netloc).unwrap_err().to_string();
-            assert!(err.contains(reason), "{netloc}: {err}");
-            let refusal = public.refusal.lock().unwrap().clone().unwrap_or_default();
-            assert!(refusal.contains(reason), "{netloc}: {refusal}");
+            match public.resolve_netloc(netloc) {
+                Err(transport::Error::Refused(why)) => {
+                    assert!(why.contains(reason), "{netloc}: {why}")
+                }
+                other => panic!("{netloc}: {:?}", other.map(|_| ())),
+            }
         }
     }
 
@@ -3202,7 +3199,7 @@ mod tests {
     /// response chosen by path, and the request's head and body kept for
     /// the test to look at. It stops after `connections` or after
     /// `ORIGIN_PATIENCE`, whichever is first, so a count that no longer
-    /// matches ureq's behaviour is a failed assertion on what it saw, not a
+    /// matches the transport's behaviour is a failed assertion on what it saw, not a
     /// test that never ends.
     const ORIGIN_PATIENCE: Duration = Duration::from_secs(20);
 
@@ -3442,6 +3439,61 @@ mod tests {
                 .any(|(n, v)| n == "content-encoding" && v == "gzip"));
             assert_eq!(server.join().unwrap().len(), 1);
         }
+    }
+
+    /// A name the client gives twice goes out once, with its last value,
+    /// before the service's coding negotiation; a response's names come
+    /// back each once, in the order first sent, their values in order, a
+    /// value that is not UTF-8 dropped and a coding that is not refused.
+    #[test]
+    fn headers_go_out_last_given_and_come_back_grouped() {
+        let given = [
+            ("x-a".to_string(), "1".to_string()),
+            ("x-b".to_string(), "2".to_string()),
+            ("x-a".to_string(), "3".to_string()),
+        ];
+        assert_eq!(
+            fields(&given, false),
+            [
+                ("x-b", "2"),
+                ("x-a", "3"),
+                ("accept-encoding", "gzip, deflate")
+            ]
+        );
+        assert_eq!(
+            fields(&given, true).last(),
+            Some(&("accept-encoding", "identity"))
+        );
+        let mut grouped =
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\nX-A: 1\r\nX-B: 2\r\nX-A: 3\r\nX-Bin: ".to_vec();
+        grouped.extend_from_slice(b"\xff\r\n\r\n");
+        let mut coded =
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\nContent-Encoding: "
+                .to_vec();
+        coded.extend_from_slice(b"gzip\xff\r\n\r\n");
+        let (port, server) =
+            origin_bytes(2, vec![("/grouped", grouped), ("/coded", coded)]).unwrap();
+        let ask = |path: &str| {
+            let head = format!("method GET\nurl http://127.0.0.1:{port}{path}\n");
+            perform(
+                parse(&request_bytes(&head, b"")).unwrap(),
+                LENIENT,
+                Duration::from_secs(5),
+            )
+        };
+        let reply = ask("/grouped").unwrap();
+        let named: Vec<(&str, &str)> = reply
+            .headers
+            .iter()
+            .filter(|(name, _)| name.starts_with("x-"))
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(named, [("x-a", "1"), ("x-a", "3"), ("x-b", "2")]);
+        assert_eq!(
+            ask("/coded").err().map(|fault| fault.line()),
+            Some("error refused: invalid content encoding".to_string())
+        );
+        assert_eq!(server.join().unwrap().len(), 2);
     }
 
     #[test]
@@ -3715,7 +3767,7 @@ mod tests {
             format!("error refused: redirects over {MAX_REDIRECTS}")
         );
         // One asked for is one followed, not one request: the hop lands, and
-        // a second hop on that budget is ureq's refusal, handed on.
+        // a second hop on that budget is the transport's refusal, handed on.
         let (lines, body) = ask(
             &socket,
             &format!("method GET\nurl {base}/moved\nredirects 1\n"),
@@ -3729,7 +3781,8 @@ mod tests {
             b"",
         );
         assert!(
-            lines[1].starts_with("error transport: ") && lines[1].contains("too many redirects"),
+            lines[1].starts_with("error transport: ")
+                && lines[1].ends_with("redirect: more than 1 redirects"),
             "{lines:?}"
         );
         // An answer over 400 is an answer.
@@ -3750,9 +3803,9 @@ mod tests {
         assert_eq!(lines[1], "error refused: scheme \"ftp\"");
         let (lines, _) = ask(&socket, "method GET\n", b"");
         assert_eq!(lines[1], "error malformed: no url");
-        // The address policy is applied to what ureq parses: this authority
-        // reads as a public host to a naive split, and ureq's parser refuses
-        // it before anything is resolved.
+        // The address policy is applied to what td-url reads, the URL that
+        // is sent: this authority reads as a public host to a naive split,
+        // and td-url refuses it before anything is resolved.
         let (lines, _) = ask(
             &socket,
             "method GET\nurl http://0.0.0.1:1\\@203.0.113.34/\n",
@@ -3760,7 +3813,7 @@ mod tests {
         );
         assert!(
             lines[1].starts_with("error transport: ")
-                && lines[1].ends_with(": http: invalid uri character"),
+                && lines[1].ends_with(": bad URL: the URL has a backslash"),
             "{lines:?}"
         );
         // A connect-and-close is a liveness probe: nothing is written back

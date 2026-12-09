@@ -560,17 +560,33 @@ decoding. So:
    response over the client's limit or 64 MiB; a response header over
    the line bound; and `redirects` over five, whatever the method. A
    `POST` asking for one to five is malformed: a redirected body is a
-   different request. The address policy is applied in the resolver
-   ureq calls before every connection, so it judges the host and port
-   ureq itself parsed, for the first hop and for every redirect. It
-   follows at most five redirects for `GET`, as many as asked when
-   fewer, and none for `POST`; beyond a count of one or more is ureq's
-   refusal, handed on as a transport error, and beyond none the `3xx`
-   itself. It drops `authorization` and `cookie` on the way as ureq
-   does, so a client that carries a credential across a redirect asks
-   for none, is handed the `3xx` with its `location`, and follows it
-   itself, a relative one joined against the URL it asked for; sends
-   `Accept-Encoding: gzip, deflate` for counted requests. td-inflate
+   different request. The service speaks HTTP/1.1 through td-net's own
+   transport (`net/src/transport`): td-url reads the URL, up to the
+   line bound, and every redirect target, td-h1 writes each request
+   head and frames each response, and rustls carries TLS. The address
+   policy is that transport's resolver: the transport asks it, with the
+   host and port td-url read (an absolute name's trailing dot kept, so
+   `build.` is looked up as written and is another origin than
+   `build`), for every connection it makes, the first
+   hop's and every redirect's, and connects only to the addresses it
+   judged and returned; a URL td-url refuses is refused before anything
+   is looked up, as a transport error naming the URL. It follows at
+   most five redirects for `GET`, as many as asked when fewer, and none
+   for `POST`; beyond a count of one or more is a transport error,
+   beyond none the `3xx` itself, and a redirect with several `location`
+   fields, one from https to plain http, or one to another scheme is
+   refused. It drops `authorization` and `cookie` on the way, so a
+   client that carries a credential across a redirect asks for none, is
+   handed the `3xx` with its `location`, and follows it itself, a
+   relative one joined against the URL it asked for; it sends
+   `user-agent: td-fetchd/1` and `accept: */*` unless the client names
+   them, only the last value of a header the client names twice, and
+   `Accept-Encoding: gzip, deflate` for counted requests. A `POST` whose
+   headers ask `Expect: 100-continue` and whose body is not empty has its
+   head sent alone; its body follows the origin's `100`, or a second's
+   silence (an HTTP/1.0 origin sends no `100`), and a final answer before
+   either is the reply, the body never sent and the connection not kept.
+   td-inflate
    decodes gzip (including concatenated members) and zlib-framed deflate;
    raw deflate, unknown or stacked encodings, corrupt streams and trailing
    data are refused. The client's limit, capped at 64 MiB, bounds decoded
@@ -580,11 +596,17 @@ decoding. So:
    their metadata without decoding. Streaming keeps identity negotiation
    and refuses unsolicited compressed responses before sending a body.
    This is the same in-tree inflater used for source archives and PNG,
-   with no new external dependency. The service gives the whole
+   with no new external dependency. The reply relays each response
+   header name once, in the order first sent, with its values in order;
+   a value that is not UTF-8 is dropped, and a `content-encoding` that
+   is not refuses the response. The service gives the whole
    exchange with the origin, redirects included, five minutes over
-   `http.rs`'s connect deadline: ureq's whole-exchange deadline, which
-   starts when the exchange is called and bounds every read and write
-   under it. A bounded number of
+   `http.rs`'s connect deadline (30 s for the connect and TLS handshake
+   together, within it): the transport's whole-exchange deadline, which
+   starts when the exchange is called and arms every raw read and write
+   on the socket with what is left of it, the TLS handshake's and those
+   inside one TLS record included, so an origin dripping bytes cannot
+   hold one read past it. A bounded number of
    connections are served at once, four, or as many as a unit's
    `--workers N` names, at most sixteen; the rest wait.
 
@@ -620,44 +642,56 @@ decoding. So:
    An explicitly configured host service may grant at most 64 canonical
    absolute Unix socket paths with repeated `--allow-unix PATH`. A counted
    request selects one exact path with `unix-socket PATH`, `redirects 0`,
-   no `tls-ca`, and the fixed logical origin `http://localhost` without a
-   port. Public, streamed and automatic-redirect combinations are refused.
-   The service uses its own HTTP parser to check the origin, performs no
-   DNS lookup and has no TCP fallback. Before each request and connection
-   it checks the same-UID mode-0600 socket in a mode-0700 directory, with
-   physical root/current-UID ancestors (writable ancestors must be sticky).
-   Root and same-UID namespace writers are trusted. Connecting has a
-   deadline through td-fs's bounded connector; pooled blocking Unix I/O
-   retains per-exchange read/write deadlines. The exact socket path is
-   part of the pool key. Image fetch services grant no paths by default.
+   no `tls-ca`, and the fixed logical origin `http://localhost`, as
+   td-url reads it (so `http://localhost:80` names it too; any other
+   host, port or scheme is refused). Public, streamed and
+   automatic-redirect combinations are refused. The request goes
+   through the transport's Unix connector, which performs no DNS lookup
+   and has no TCP fallback. Before each request, and before and after
+   each connect, the socket is checked: same-UID mode 0600 in a mode-0700
+   directory, with physical root/current-UID ancestors (writable
+   ancestors must be sticky). Root and same-UID namespace writers are
+   trusted. Connecting is held to the connect budget through td-fs's
+   bounded connector; every raw read and write on the socket is armed
+   from the exchange's deadline, on a kept connection as on a new one.
+   The exact socket path is part of the pool key. Image fetch services
+   grant no paths by default.
 
    Counted, non-public HTTPS or granted Unix requests can reuse a
    connection when GET explicitly requests zero redirects, or POST
    carries a nonempty body. Every exchange supplies fresh headers and
-   credentials. Each agent is exclusively checked out until its bounded
-   response is fully consumed; errors or incomplete bodies discard it. A
-   service retains at most four idle agents, each with one idle
-   connection, beside its active workers. Checkout and return retire
-   agents after four idle seconds, sixty seconds of lifetime or sixteen
-   completed exchanges; there is no background idle reaper. ureq still
-   keys sockets by origin and applies address policy when connecting.
-   Network HTTP, automatic redirects, empty POST, public-policy and
-   streamed requests do not reuse pooled connections. ureq does not
-   resend a request on a pooled connection, and an empty mutation stays
-   off one regardless; a nonempty POST is not replayed after its body is
-   sent.
+   credentials. Each agent, a transport client keeping at most one idle
+   connection, is exclusively checked out until its bounded response is
+   fully consumed; errors or incomplete bodies discard it. A service
+   retains at most four idle agents beside its active workers. Checkout
+   and return retire agents after four idle seconds, sixty seconds of
+   lifetime or sixteen completed exchanges; there is no background idle
+   reaper. Within an agent, the transport keeps a connection only when
+   the response's body was read to the end td-h1 framed it, with
+   nothing read past it, and td-h1 says it may be reused (HTTP/1.1, no
+   `connection: close`, a delimited body); it reuses one only for the
+   same origin (scheme, host and port, or the Unix socket), and only
+   after a look at it that does not wait finds nothing from the peer, no
+   close and no octet out of turn, complete TLS records already taken
+   included (the octets of a record not yet complete are not seen).
+   A reused connection asks the resolver nothing: the address policy was
+   applied when it was connected, for the same origin. Network HTTP,
+   automatic redirects, empty POST, public-policy and streamed requests
+   do not reuse connections, and those exchanges send `connection:
+   close`. The transport never sends a request again: one that fails on
+   a kept connection fails, an empty mutation stays off one regardless,
+   and a nonempty POST is not replayed after its body is sent.
 
-   ureq caps every raw read and write, the TLS handshake's included, by
-   what is left of the exchange's deadline, on a reused connection as on
-   a new one, so the deadline needs no wrapper. Public roots are ureq's
-   webpki-roots configuration, from the package td-net pins exactly,
-   over rustls with td's own provider, `td-tls-provider`, and TLS
-   1.2/1.3; each agent builds
-   its rustls configuration once, so session resumption is scoped to one
-   agent. Custom roots replace public roots, each first held to rustls's
-   trust-anchor parse, since ureq would skip one it cannot parse.
-   Streaming retains its separate process and idle-deadline policy below.
-   Blocking DNS remains the recorded gap.
+   Public roots are webpki-roots' store, from the package td-net pins
+   exactly, over rustls with td's own provider, `td-tls-provider`, and
+   TLS 1.2/1.3; each agent builds its rustls configuration once, so
+   session resumption is scoped to one agent. Custom roots replace
+   public roots, each first held to rustls's trust-anchor parse, so a
+   bundle with a root rustls cannot parse is refused whole. Streaming
+   retains its separate process and idle-deadline policy below.
+   Blocking DNS remains the recorded gap: the address-policy resolver
+   looks a name up through a blocking call outside every deadline, and
+   once it returns the exchange is held to what is left of its deadline.
 
    A request may carry a `stream` line, with no value; without it the
    above is the whole protocol, unchanged. With it, the reply head ends
@@ -674,20 +708,22 @@ decoding. So:
    the frame that would cross it is not sent, and the stream ends `error
    refused: response over N bytes`.
 
-   ureq cannot interrupt a read, and an origin can keep one going past
-   any deadline: a head or a chunk header a byte at a time. ureq holds a
-   chunk size line to its input buffer, but the memory bound below does
-   not rest on that. So a streamed request's exchange with its origin
+   A stream has no whole-exchange deadline, only idle bounds, so an
+   origin can keep one going as long as it likes, a byte within each
+   bound at a time, and a blocking read is not interrupted from outside.
+   The transport holds a response head to 64 KiB and a chunk-size line
+   to 4 KiB, but the memory bound below does not rest on that. So a
+   streamed request's exchange with its origin
    runs in a process of its own, `td-fetchd origin`, the same binary
    started again under that name, which reads the request on its stdin
    and writes the
    streamed reply on its stdout for the service to relay frame by frame.
    The five minutes are replaced by three bounds. An idle deadline of
    two minutes is on every read and write against the origin, the
-   handshake, the head and every redirect included: with no
-   whole-exchange deadline set, ureq sets these as the socket's own
-   timeouts before each operation, and the process keeps no connection
-   for reuse and makes each redirect's connection afresh. A total of
+   handshake, the head and every redirect included: the transport arms
+   the socket's own timeouts with it before each raw read and write, and
+   the process keeps no connection for reuse and makes each redirect's
+   connection afresh. A total of
    thirty minutes is kept by the relay, which waits
    on the process in slices of a quarter second and kills it at the
    total whatever it is waiting on; writing the head or a frame to the

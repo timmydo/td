@@ -1,9 +1,11 @@
 // transport — td-net's own HTTP/1.1 client: td-url reads the URL, td-h1
 // writes the request head and frames the response, and rustls over
-// td-tls-provider carries TLS. One exchange is one connection to the
-// origin, held to a whole-exchange deadline from the call to the body's
-// end: every raw read and write on the socket, the TLS handshake's and
-// those inside one TLS record included, is armed again from what is left.
+// td-tls-provider carries TLS. An exchange is held to a whole-exchange
+// deadline from the call to the body's end: every raw read and write on
+// the socket, the TLS handshake's and those inside one TLS record
+// included, is armed again from what is left. Each exchange has a
+// connection of its own, closed after it, unless the client keeps one
+// idle connection for the next (`Client::with_pool`).
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -15,7 +17,8 @@
 )]
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
@@ -42,6 +45,13 @@ const MAX_INTERIM: usize = 16;
 const USER_AGENT: &str = "td-net/1";
 /// Octets of a request body sent at a time.
 const SEND_SIZE: usize = 64 * 1024;
+/// The longest a kept connection waits idle for its next exchange; a
+/// server's own keep-alive timeout is often not much longer.
+const IDLE: Duration = Duration::from_secs(15);
+/// The longest a request asking `expect: 100-continue` holds its body
+/// back for the origin's 100 or final answer; an origin that sends
+/// neither (HTTP/1.0 sends no 100) gets the body after.
+const AWAIT_CONTINUE: Duration = Duration::from_secs(1);
 
 /// Why an exchange failed.
 #[derive(Debug)]
@@ -64,6 +74,9 @@ pub(crate) enum Error {
     Proxy(String),
     /// The origin's answer is not HTTP/1.1 td-h1 reads one way.
     Protocol(String),
+    /// The client's resolver (`Resolve`) refused the destination, for
+    /// the reason given.
+    Refused(String),
 }
 
 impl fmt::Display for Error {
@@ -79,6 +92,7 @@ impl fmt::Display for Error {
             Error::Request(why) => write!(f, "request: {why}"),
             Error::Redirect(why) => write!(f, "redirect: {why}"),
             Error::Proxy(why) => write!(f, "proxy: {why}"),
+            Error::Refused(why) => write!(f, "refused: {why}"),
         }
     }
 }
@@ -128,8 +142,51 @@ pub(crate) fn with_roots(roots: rustls::RootCertStore) -> Result<Arc<ClientConfi
     Ok(Arc::new(config))
 }
 
+/// The addresses a client connects to for a host and port, in place of
+/// the platform's lookup: a caller's address policy, judged on exactly
+/// the addresses connected to. It is asked for every connection a client
+/// makes, a redirect's and a proxy's included, and for none it reuses.
+pub(crate) trait Resolve: Send + Sync {
+    /// The addresses of `host` (a name, or an address literal, an IPv6
+    /// one in its brackets) on `port`, or `Error::Refused` with why.
+    fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, Error>;
+}
+
+/// Whether `url` is the one origin a Unix-socket client fetches:
+/// `http://localhost`, as td-url reads it, which names no host to look
+/// up and no TLS to make.
+pub(crate) fn unix_origin(url: &td_url::Url) -> bool {
+    url.origin() == "http://localhost"
+}
+
+/// Which exchanges a kept connection may carry: those to the same origin
+/// by the same way, a proxy's or a Unix socket's.
+#[derive(Clone, PartialEq)]
+struct Reach {
+    origin: String,
+    proxy: Option<td_url::Proxy>,
+    unix: Option<td_fs::SocketPath>,
+}
+
+/// A connection kept for the next exchange, since `since`.
+struct Idle {
+    reach: Reach,
+    conn: Conn,
+    since: Instant,
+}
+
+/// The one idle connection a pooling client keeps, shared by its clones.
+type Slot = Arc<Mutex<Option<Idle>>>;
+
+/// Where a finished response's connection goes back to.
+struct Back {
+    slot: Slot,
+    reach: Reach,
+}
+
 /// What every exchange of one client shares; a clone shares its TLS
-/// configuration, so session resumption spans the clones.
+/// configuration, so session resumption spans the clones, and its kept
+/// connection.
 #[derive(Clone)]
 pub(crate) struct Client {
     tls: Arc<ClientConfig>,
@@ -146,6 +203,12 @@ pub(crate) struct Client {
     resolve: Option<Duration>,
     /// The default `user-agent`, or none sent.
     user_agent: Option<String>,
+    /// The addresses connected to, in place of the platform's lookup.
+    resolver: Option<Arc<dyn Resolve>>,
+    /// The Unix socket every exchange goes to, in place of TCP.
+    unix: Option<td_fs::SocketPath>,
+    /// The connection kept for the next exchange, when pooling.
+    pool: Option<Slot>,
 }
 
 impl Client {
@@ -159,6 +222,46 @@ impl Client {
             lookup: conn::platform_lookup,
             resolve: None,
             user_agent: Some(USER_AGENT.to_string()),
+            resolver: None,
+            unix: None,
+            pool: None,
+        }
+    }
+
+    /// This client connecting to the addresses `resolver` names for each
+    /// host, never to any it did not.
+    pub(crate) fn with_resolver(self, resolver: Arc<dyn Resolve>) -> Client {
+        Client {
+            resolver: Some(resolver),
+            ..self
+        }
+    }
+
+    /// This client sending every exchange over the Unix socket at `path`,
+    /// to the origin `http://localhost` alone: no lookup, no TLS, no proxy
+    /// and no TCP. The socket is held to td-fs's private-socket rule
+    /// before and after each connect, which td-fs bounds by the connect
+    /// budget.
+    pub(crate) fn with_unix(self, path: td_fs::SocketPath) -> Client {
+        Client {
+            unix: Some(path),
+            ..self
+        }
+    }
+
+    /// This client keeping one idle connection for its next exchange to
+    /// the same origin by the same way. A response's connection is kept
+    /// only once its body was read to the end td-h1 framed, with nothing
+    /// read past it, and td-h1 said it may be reused (HTTP/1.1, no
+    /// `connection: close`, a delimited body). Before reuse it must have
+    /// been idle less than `IDLE`, and a look at it that does not wait
+    /// must find nothing from the peer: no close, no octet out of turn.
+    /// A request is never sent again: one that fails on a kept connection
+    /// fails.
+    pub(crate) fn with_pool(self) -> Client {
+        Client {
+            pool: Some(Arc::new(Mutex::new(None))),
+            ..self
         }
     }
 
@@ -275,6 +378,9 @@ impl Client {
             };
             current = next;
             followed += 1;
+            // Done with before the next hop, so a kept connection it
+            // finished on can carry it.
+            drop(response);
             response = self.send(
                 Request {
                     method,
@@ -352,27 +458,79 @@ impl Client {
                 Some((_, None)) => td_h1::request::Body::Chunked,
                 None => td_h1::request::Body::None,
             },
-            close: true,
+            close: self.pool.is_none(),
         };
+        if self.unix.is_some() && !unix_origin(url) {
+            return Err(Error::Url(
+                "a Unix socket's exchanges go to http://localhost alone".into(),
+            ));
+        }
         // Written before connecting, so a head td-h1 refuses costs nothing.
         let mut out = vec![0u8; td_h1::request::bound(&head)];
         let written = td_h1::request::write(&head, &mut out).map_err(unwritten)?;
-        let mut conn = self.open(url, deadline, timing)?;
-        conn.write_all(out.get(..written).unwrap_or_default())
-            .map_err(|error| io_error(error, "sending the request"))?;
-        match body {
-            Some((reader, Some(length))) => send_body(&mut conn, reader, length)?,
-            Some((reader, None)) => send_chunked(&mut conn, reader)?,
-            None => {}
-        }
-        conn.flush()
-            .map_err(|error| io_error(error, "sending the request"))?;
+        let reach = Reach {
+            origin: url.origin().to_string(),
+            proxy: self.proxy.clone(),
+            unix: self.unix,
+        };
+        let bounds = conn::Bounds {
+            until: deadline.0,
+            read: timing.read,
+            write: timing.write,
+        };
+        let mut conn = match self.kept(&reach) {
+            Some(conn) => {
+                conn.set_bounds(bounds)?;
+                conn
+            }
+            None => self.open(url, deadline, timing)?,
+        };
         let asked = if method == "HEAD" {
             Asked::Head
         } else {
             Asked::Other
         };
-        read_response(conn, asked)
+        let sending = |error| io_error(error, "sending the request");
+        conn.write_all(out.get(..written).unwrap_or_default())
+            .map_err(sending)?;
+        let mut heads = Heads::default();
+        // An empty body has nothing to hold back; a chunked one may have.
+        let expecting = !matches!(body, None | Some((_, Some(0))))
+            && fields.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("expect")
+                    && value
+                        .trim_matches([' ', '\t'])
+                        .eq_ignore_ascii_case("100-continue")
+            });
+        if expecting {
+            conn.flush().map_err(sending)?;
+            if let Some(head) = await_continue(&mut conn, asked, deadline, &mut heads)? {
+                // The answer came before the body the head promised, which
+                // is never sent, so the connection is not kept.
+                return Ok(respond(conn, head, heads.input, None));
+            }
+        }
+        match body {
+            Some((reader, Some(length))) => send_body(&mut conn, reader, length)?,
+            Some((reader, None)) => send_chunked(&mut conn, reader)?,
+            None => {}
+        }
+        conn.flush().map_err(sending)?;
+        let back = self.pool.as_ref().map(|slot| Back {
+            slot: Arc::clone(slot),
+            reach,
+        });
+        let head = final_head(&mut conn, asked, &mut heads)?;
+        Ok(respond(conn, head, heads.input, back))
+    }
+
+    /// The kept connection, when it reaches `reach`, has been idle less
+    /// than `IDLE` and is idle still (`Conn::idle`); any other is closed.
+    fn kept(&self, reach: &Reach) -> Option<Conn> {
+        let idle = self.pool.as_ref()?.lock().ok()?.take()?;
+        let fresh = idle.since.elapsed() < IDLE;
+        let mut conn = idle.conn;
+        (fresh && idle.reach == *reach && conn.idle()).then_some(conn)
     }
 
     /// A connection to `url`'s origin: straight there, or through the
@@ -380,25 +538,34 @@ impl Client {
     /// either for `https`. One connect budget, started after the lookup,
     /// covers the connect, the proxy's handshake and CONNECT and the
     /// origin's handshake, within the deadline; each raw read and write of
-    /// them is also held to the exchange's own read and write bounds.
+    /// them is also held to the exchange's own read and write bounds. A
+    /// client's resolver names the addresses in place of the lookup; a
+    /// Unix client connects to its socket alone.
     fn open(&self, url: &td_url::Url, deadline: Deadline, timing: Timing) -> Result<Conn, Error> {
+        if let Some(path) = &self.unix {
+            return self.open_unix(path, deadline, timing);
+        }
         let reach = self
             .proxy
             .as_ref()
             .map_or(&url.destination, |p| &p.destination);
-        let addresses = conn::resolve(
-            &reach.host,
-            reach.port,
-            self.family,
-            self.lookup,
-            self.resolve,
-            deadline,
-        )?;
-        let setup_until =
-            deadline.or_sooner(Instant::now().checked_add(self.connect).ok_or_else(|| {
-                Error::Connect(io::Error::other("the connect budget is too long"))
-            })?);
-        let socket = conn::connect(&addresses, setup_until)?;
+        let addresses = match &self.resolver {
+            // The lookup is the resolver's, outside the deadline; the
+            // connect after it is held to what is left.
+            Some(resolver) => {
+                conn::choose(resolver.resolve(&reach.host, reach.port)?, self.family)?
+            }
+            None => conn::resolve(
+                &reach.host,
+                reach.port,
+                self.family,
+                self.lookup,
+                self.resolve,
+                deadline,
+            )?,
+        };
+        let setup_until = self.setup_until(deadline)?;
+        let socket = conn::Socket::Tcp(conn::connect(&addresses, setup_until)?);
         let mut conn = Conn::plain(
             socket,
             conn::Bounds {
@@ -418,6 +585,50 @@ impl Client {
         }
         conn.set_until(deadline.0)?;
         Ok(conn)
+    }
+
+    /// The end of the connect budget, from now and within the deadline.
+    fn setup_until(&self, deadline: Deadline) -> Result<Instant, Error> {
+        let budget = Instant::now()
+            .checked_add(self.connect)
+            .ok_or_else(|| Error::Connect(io::Error::other("the connect budget is too long")))?;
+        Ok(deadline.or_sooner(budget))
+    }
+
+    /// A connection to the Unix socket at `path`, which must be private
+    /// (td-fs's `check_private_socket`) before the connect and after it,
+    /// so a socket replaced meanwhile is not used; the connect is held to
+    /// the connect budget.
+    fn open_unix(
+        &self,
+        path: &td_fs::SocketPath,
+        deadline: Deadline,
+        timing: Timing,
+    ) -> Result<Conn, Error> {
+        if self.proxy.is_some() {
+            return Err(Error::Connect(io::Error::other(
+                "a Unix socket is not reached through a proxy",
+            )));
+        }
+        let setup_until = self.setup_until(deadline)?;
+        let private = || td_fs::check_private_socket(path.as_path()).map_err(Error::Connect);
+        private()?;
+        let socket =
+            td_fs::unix_connect_until(path.as_path(), setup_until).map_err(|error| match error
+                .kind()
+            {
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Error::Timeout("connecting"),
+                _ => Error::Connect(error),
+            })?;
+        private()?;
+        Ok(Conn::plain(
+            conn::Socket::Unix(socket),
+            conn::Bounds {
+                until: deadline.0,
+                read: timing.read,
+                write: timing.write,
+            },
+        ))
     }
 
     /// Ask `proxy` over `tunnel` for a tunnel to `url`'s origin, as ureq
@@ -573,7 +784,11 @@ fn send_chunked(conn: &mut Conn, reader: &mut dyn Read) -> Result<(), Error> {
 /// chunked. `fields` may not name `content-length`, `transfer-encoding`
 /// or `connection`, which td-h1 writes itself; a `host` among them, at
 /// most one, is sent as the head's host in place of the URL's authority;
-/// `user-agent` and `accept` default to `td-net/1` and `*/*`.
+/// `user-agent` and `accept` default to `td-net/1` and `*/*`. With a
+/// nonempty body and `expect: 100-continue`, the head goes first and
+/// the body waits for a 100 or `AWAIT_CONTINUE`; a final answer before
+/// either is the response, the body never sent and the connection not
+/// kept.
 pub(crate) struct Request<'a> {
     pub(crate) method: &'a str,
     pub(crate) url: &'a td_url::Url,
@@ -619,6 +834,14 @@ impl Response {
             .map(|(_, value)| value.as_slice())
     }
 
+    /// Every field line, in order: its name in lower case and its value
+    /// as sent.
+    pub(crate) fn fields(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_slice()))
+    }
+
     /// The one `location` field's value as text, or `None` for none, one
     /// that is not text, or several: parsers differ on which of several a
     /// redirect goes to.
@@ -653,18 +876,43 @@ pub(crate) fn header_text(value: &[u8]) -> Option<&str> {
         .flatten()
 }
 
-/// Read the response head from `conn`, skipping informational ones.
-fn read_response(mut conn: Conn, asked: Asked) -> Result<Response, Error> {
+/// Octets of an exchange's response heads read and not yet parsed, and
+/// the informational heads skipped so far, kept across the wait for a
+/// 100 and the final head.
+#[derive(Default)]
+struct Heads {
+    input: Vec<u8>,
+    interims: usize,
+}
+
+/// A final response head: its status, its fields in order, its body's
+/// framing and whether td-h1 says the connection may carry another.
+struct Final {
+    status: u16,
+    headers: Vec<(String, Vec<u8>)>,
+    framing: Framing,
+    reusable: bool,
+}
+
+/// What reading the next head from a connection found.
+enum Next {
+    /// A 100 (Continue).
+    Continue,
+    Final(Final),
+}
+
+/// Read heads from `conn` up to a 100 or the final head, skipping every
+/// other informational head; at most `MAX_INTERIM` informational heads,
+/// 100s included, in one exchange.
+fn next_head(conn: &mut Conn, asked: Asked, heads: &mut Heads) -> Result<Next, Error> {
     let limits = td_h1::response::Limits {
         max_head: MAX_HEAD,
         max_fields: MAX_FIELDS,
     };
-    let mut input: Vec<u8> = Vec::with_capacity(READ_SIZE);
     let mut chunk = [0u8; READ_SIZE];
-    let mut interims = 0usize;
     loop {
         let mut headers = Vec::new();
-        let parsed = td_h1::response::parse(&input, asked, limits, |name, value| {
+        let parsed = td_h1::response::parse(&heads.input, asked, limits, |name, value| {
             let name = std::str::from_utf8(name).map_err(|_| "a field name not ASCII")?;
             headers.push((name.to_ascii_lowercase(), value.to_vec()));
             Ok(())
@@ -672,7 +920,9 @@ fn read_response(mut conn: Conn, asked: Asked) -> Result<Response, Error> {
         .map_err(|error| Error::Protocol(unread(error)))?;
         match parsed {
             Parsed::Incomplete => {
-                let room = MAX_HEAD.saturating_sub(input.len()).clamp(1, READ_SIZE);
+                let room = MAX_HEAD
+                    .saturating_sub(heads.input.len())
+                    .clamp(1, READ_SIZE);
                 let buf = chunk.get_mut(..room).unwrap_or_default();
                 let n = conn
                     .read(buf)
@@ -682,37 +932,91 @@ fn read_response(mut conn: Conn, asked: Asked) -> Result<Response, Error> {
                         "the connection closed before the response head ended".into(),
                     ));
                 }
-                input.extend_from_slice(buf.get(..n).unwrap_or_default());
+                heads
+                    .input
+                    .extend_from_slice(buf.get(..n).unwrap_or_default());
             }
-            Parsed::Interim { consumed, .. } => {
-                interims += 1;
-                if interims > MAX_INTERIM {
+            Parsed::Interim { status, consumed } => {
+                heads.interims += 1;
+                if heads.interims > MAX_INTERIM {
                     return Err(Error::Protocol(format!(
                         "more than {MAX_INTERIM} informational heads"
                     )));
                 }
-                input.drain(..consumed.min(input.len()));
+                heads.input.drain(..consumed.min(heads.input.len()));
+                if status == 100 {
+                    return Ok(Next::Continue);
+                }
             }
             Parsed::Final { response, consumed } => {
-                input.drain(..consumed.min(input.len()));
-                let state = match response.framing {
-                    Framing::Empty | Framing::Tunnel => State::Done,
-                    Framing::Length(0) => State::Done,
-                    Framing::Length(length) => State::Length(length),
-                    Framing::Chunked => State::Chunked(td_h1::chunked::Decoder::new(CHUNK_LIMITS)),
-                    Framing::UntilClose => State::UntilClose,
-                };
-                return Ok(Response {
+                heads.input.drain(..consumed.min(heads.input.len()));
+                return Ok(Next::Final(Final {
                     status: response.status,
                     headers,
-                    body: Body {
-                        conn,
-                        buffered: input,
-                        state,
-                    },
-                });
+                    framing: response.framing,
+                    reusable: response.reusable,
+                }));
             }
         }
+    }
+}
+
+/// The final head read from `conn` after the request was sent, a 100
+/// skipped as any informational head is.
+fn final_head(conn: &mut Conn, asked: Asked, heads: &mut Heads) -> Result<Final, Error> {
+    loop {
+        if let Next::Final(head) = next_head(conn, asked, heads)? {
+            return Ok(head);
+        }
+    }
+}
+
+/// For a request that asked `expect: 100-continue`, its head sent: wait
+/// at most `AWAIT_CONTINUE`, within the deadline, for the origin's word.
+/// A 100, or the wait running out with nothing final (an HTTP/1.0 origin
+/// sends no 100), says send the body (`None`); a final head is the answer,
+/// the body never sent. A head begun in the wait is kept in `heads`.
+fn await_continue(
+    conn: &mut Conn,
+    asked: Asked,
+    deadline: Deadline,
+    heads: &mut Heads,
+) -> Result<Option<Final>, Error> {
+    let Some(wait) = Instant::now().checked_add(AWAIT_CONTINUE) else {
+        return Ok(None);
+    };
+    conn.set_until(Some(deadline.or_sooner(wait)))?;
+    let waited = next_head(conn, asked, heads);
+    conn.set_until(deadline.0)?;
+    match waited {
+        Ok(Next::Continue) => Ok(None),
+        Ok(Next::Final(head)) => Ok(Some(head)),
+        // The wait's end, unless it was the deadline's.
+        Err(Error::Timeout(_)) => deadline.left().map(|_| None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The response `head` begins on `conn`, `buffered` the octets read past
+/// it. The connection goes `back` once its body is done, when td-h1 says
+/// it may.
+fn respond(conn: Conn, head: Final, buffered: Vec<u8>, back: Option<Back>) -> Response {
+    let state = match head.framing {
+        Framing::Empty | Framing::Tunnel => State::Done,
+        Framing::Length(0) => State::Done,
+        Framing::Length(length) => State::Length(length),
+        Framing::Chunked => State::Chunked(td_h1::chunked::Decoder::new(CHUNK_LIMITS)),
+        Framing::UntilClose => State::UntilClose,
+    };
+    Response {
+        status: head.status,
+        headers: head.headers,
+        body: Body {
+            conn: Some(conn),
+            buffered,
+            state,
+            back: back.filter(|_| head.reusable),
+        },
     }
 }
 
@@ -726,18 +1030,28 @@ enum State {
 
 /// A response's body, decoded of its framing as it is read, under the
 /// exchange's deadline. A body that ends short of its framing is an error.
+/// Dropped once done with nothing read past it, its connection goes back
+/// to the client that kept it, if any.
 pub(crate) struct Body {
-    conn: Conn,
+    /// Taken only when the body is dropped.
+    conn: Option<Conn>,
     /// Octets read past the head and not yet taken.
     buffered: Vec<u8>,
     state: State,
+    back: Option<Back>,
 }
 
 impl Body {
+    fn conn(&mut self) -> io::Result<&mut Conn> {
+        self.conn
+            .as_mut()
+            .ok_or_else(|| io::Error::other("the body's connection is gone"))
+    }
+
     /// More octets from the connection into `buffered`; `false` at its end.
     fn fill(&mut self) -> io::Result<bool> {
         let mut chunk = [0u8; READ_SIZE];
-        let n = self.conn.read(&mut chunk)?;
+        let n = self.conn()?.read(&mut chunk)?;
         self.buffered
             .extend_from_slice(chunk.get(..n).unwrap_or_default());
         Ok(n > 0)
@@ -746,7 +1060,7 @@ impl Body {
     /// Up to `buf.len()` raw octets, from what is buffered first.
     fn raw(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.buffered.is_empty() {
-            return self.conn.read(buf);
+            return self.conn()?.read(buf);
         }
         let n = buf.len().min(self.buffered.len());
         if let (Some(to), Some(from)) = (buf.get_mut(..n), self.buffered.get(..n)) {
@@ -754,6 +1068,24 @@ impl Body {
         }
         self.buffered.drain(..n);
         Ok(n)
+    }
+}
+
+impl Drop for Body {
+    fn drop(&mut self) {
+        let done = matches!(self.state, State::Done) && self.buffered.is_empty();
+        let (Some(back), Some(conn), true) = (self.back.take(), self.conn.take(), done) else {
+            return;
+        };
+        let Back { slot, reach } = back;
+        let Ok(mut held) = slot.lock() else {
+            return;
+        };
+        *held = Some(Idle {
+            reach,
+            conn,
+            since: Instant::now(),
+        });
     }
 }
 

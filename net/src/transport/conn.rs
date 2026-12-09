@@ -1,9 +1,12 @@
-// A connection to an origin: name lookup, connect and TLS, and every raw
-// read and write on its socket held to what is left of its exchange's
-// deadline, armed again before each one, so a peer dripping bytes into a
-// TLS record cannot stretch one read past the deadline.
+// A connection to an origin, over TCP or a granted Unix socket: name
+// lookup, connect and TLS, every raw read and write on its socket held to
+// what is left of its exchange's deadline, armed again before each one, so
+// a peer dripping bytes into a TLS record cannot stretch one read past the
+// deadline, and the look at a kept connection that says whether it may
+// carry another exchange.
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::unix::net::UnixStream;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -116,6 +119,12 @@ pub(super) fn resolve(
             }
         }
     };
+    choose(found, family)
+}
+
+/// Of `found`, those in `family`, at most `MAX_ADDRESSES`; none is a lookup
+/// failure.
+pub(super) fn choose(found: Vec<SocketAddr>, family: Family) -> Result<Vec<SocketAddr>, Error> {
     let found: Vec<SocketAddr> = found
         .into_iter()
         .filter(|address| family.wants(address))
@@ -196,10 +205,65 @@ fn sooner(left: Option<Duration>, bound: Option<Duration>) -> Option<Duration> {
     }
 }
 
+/// What a connection is made over: TCP to an origin or a proxy, or a
+/// granted Unix socket.
+pub(super) enum Socket {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl Socket {
+    fn set_read_timeout(&self, bound: Option<Duration>) -> io::Result<()> {
+        match self {
+            Socket::Tcp(socket) => socket.set_read_timeout(bound),
+            Socket::Unix(socket) => socket.set_read_timeout(bound),
+        }
+    }
+
+    fn set_write_timeout(&self, bound: Option<Duration>) -> io::Result<()> {
+        match self {
+            Socket::Tcp(socket) => socket.set_write_timeout(bound),
+            Socket::Unix(socket) => socket.set_write_timeout(bound),
+        }
+    }
+
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        match self {
+            Socket::Tcp(socket) => socket.set_nonblocking(nonblocking),
+            Socket::Unix(socket) => socket.set_nonblocking(nonblocking),
+        }
+    }
+}
+
+impl Read for Socket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Socket::Tcp(socket) => socket.read(buf),
+            Socket::Unix(socket) => socket.read(buf),
+        }
+    }
+}
+
+impl Write for Socket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Socket::Tcp(socket) => socket.write(buf),
+            Socket::Unix(socket) => socket.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Socket::Tcp(socket) => socket.flush(),
+            Socket::Unix(socket) => socket.flush(),
+        }
+    }
+}
+
 /// The socket, each raw read and write armed from its bounds first, so a
 /// peer dripping bytes into one TLS record cannot stretch a read past them.
 pub(super) struct Armed {
-    socket: TcpStream,
+    socket: Socket,
     bounds: Shared,
 }
 
@@ -241,8 +305,62 @@ impl Write for Armed {
 
 /// A byte stream a connection is made of: the armed socket, TLS over it,
 /// or TLS over TLS to a proxy.
-pub(super) trait Io: Read + Write + Send {}
-impl<T: Read + Write + Send> Io for T {}
+pub(super) trait Io: Read + Write + Send {
+    /// Whether the connection can carry another exchange: the peer has
+    /// neither closed it nor sent anything since the last response, and
+    /// no layer holds octets not yet read.
+    fn idle(&mut self) -> bool;
+}
+
+impl Io for Armed {
+    /// One octet asked for without waiting: only "nothing yet" is idle.
+    /// The peer's close, an octet out of turn and an error are not, and
+    /// such a connection is not used again, so an octet read here goes
+    /// with it.
+    fn idle(&mut self) -> bool {
+        if self.socket.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let mut octet = [0u8];
+        let asked = self.socket.read(&mut octet);
+        let restored = self.socket.set_nonblocking(false).is_ok();
+        restored && matches!(asked, Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+    }
+}
+
+/// TLS over the layer below it.
+struct Tls(StreamOwned<ClientConnection, Box<dyn Io>>);
+
+impl Read for Tls {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for Tls {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl Io for Tls {
+    /// Complete records already taken from the layer below are processed
+    /// first: a `close_notify` or application data among them is not idle.
+    /// The octets of a record not yet complete in rustls's buffer are not
+    /// seen: rustls says nothing of them, and the socket's look finds only
+    /// what came after.
+    fn idle(&mut self) -> bool {
+        let quiet =
+            self.0.conn.process_new_packets().is_ok_and(|state| {
+                state.plaintext_bytes_to_read() == 0 && !state.peer_has_closed()
+            });
+        quiet && self.0.sock.idle()
+    }
+}
 
 /// One connection, in layers over one armed socket, whose every raw read
 /// and write is held to its bounds.
@@ -253,7 +371,7 @@ pub(super) struct Conn {
 
 impl Conn {
     /// `socket` plain, every raw operation held to `bounds`.
-    pub(super) fn plain(socket: TcpStream, bounds: Bounds) -> Conn {
+    pub(super) fn plain(socket: Socket, bounds: Bounds) -> Conn {
         let bounds: Shared = Arc::new(Mutex::new(bounds));
         Conn {
             io: Box::new(Armed {
@@ -290,7 +408,7 @@ impl Conn {
                 })?;
         }
         Ok(Conn {
-            io: Box::new(stream),
+            io: Box::new(Tls(stream)),
             bounds: self.bounds,
         })
     }
@@ -307,6 +425,17 @@ impl Conn {
     /// Hold every raw operation from here on to `until`.
     pub(super) fn set_until(&self, until: Option<Instant>) -> Result<(), Error> {
         self.set(|bounds| bounds.until = until)
+    }
+
+    /// Hold every raw operation from here on to `bounds`, as a connection
+    /// taken again for another exchange is.
+    pub(super) fn set_bounds(&self, bounds: Bounds) -> Result<(), Error> {
+        self.set(|held| *held = bounds)
+    }
+
+    /// Whether this connection can carry another exchange (`Io::idle`).
+    pub(super) fn idle(&mut self) -> bool {
+        self.io.idle()
     }
 }
 

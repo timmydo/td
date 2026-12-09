@@ -1623,3 +1623,700 @@ fn tls_to_the_origin_runs_inside_tls_to_the_proxy() {
         "{connect}"
     );
 }
+
+/// Each request's connection and head, and whether another connection came.
+type Kept = (Vec<(usize, String)>, bool);
+
+const PAUSE: &[u8] = b"\0PAUSE\0";
+
+/// `reply` before a `PAUSE` and, if there is one, after it.
+fn split_pause(reply: &[u8]) -> (&[u8], Option<&[u8]>) {
+    match reply.windows(PAUSE.len()).position(|w| w == PAUSE) {
+        Some(at) => (&reply[..at], Some(&reply[at + PAUSE.len()..])),
+        None => (reply, None),
+    }
+}
+
+/// A loopback origin keeping its connections open: it reads each request's
+/// head and hands it to `answer` with the number of the connection it came
+/// on, writes what that gives back and closes the connection when told to.
+/// It serves `count` requests, then waits a moment for a connection more,
+/// and hands back each request's connection and head, and whether another
+/// connection came.
+fn keeping(
+    count: usize,
+    answer: impl Fn(usize, &str) -> (Vec<u8>, bool) + Send + 'static,
+) -> (u16, JoinHandle<Kept>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let accept = move |listener: &TcpListener, wait: Duration| {
+        let until = Instant::now() + wait;
+        while Instant::now() < until {
+            if let Ok((stream, _)) = listener.accept() {
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                return Some(stream);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    };
+    let worker = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let mut connections = 0;
+        while seen.len() < count {
+            let Some(mut stream) = accept(&listener, Duration::from_secs(5)) else {
+                break;
+            };
+            loop {
+                let head = String::from_utf8(read_head(&mut stream)).unwrap();
+                if head.is_empty() {
+                    break;
+                }
+                let (reply, close) = answer(connections, &head);
+                seen.push((connections, head));
+                // What follows a `PAUSE` comes a moment later.
+                let (now, later) = split_pause(&reply);
+                let _ = stream.write_all(now);
+                if let Some(later) = later {
+                    std::thread::sleep(Duration::from_millis(300));
+                    let _ = stream.write_all(later);
+                }
+                if close || seen.len() == count {
+                    break;
+                }
+            }
+            connections += 1;
+        }
+        let more = accept(&listener, Duration::from_millis(300)).is_some();
+        (seen, more)
+    });
+    (port, worker)
+}
+
+fn pooled() -> Client {
+    plain().with_pool()
+}
+
+/// A pooling client sends no `connection: close`, and keeps a connection
+/// whose response it read to the end, a length's, a chunked one's and a
+/// HEAD's, for its next exchange to the same origin, a redirect's hop to
+/// it included.
+#[test]
+fn a_pooling_client_keeps_a_finished_connection() {
+    let (port, worker) = keeping(5, |_, head| {
+        let reply: &[u8] = if head.starts_with("GET /one ") {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none"
+        } else if head.starts_with("GET /hop ") {
+            b"HTTP/1.1 302 Found\r\nLocation: /one\r\nContent-Length: 0\r\n\r\n"
+        } else if head.starts_with("GET /two ") {
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\ntwo\r\n0\r\n\r\n"
+        } else {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n"
+        };
+        (reply.to_vec(), false)
+    });
+    let client = pooled();
+    for (path, body) in [("/one", &b"one"[..]), ("/two", b"two")] {
+        let response = client.get(&url(port, path).text(), soon()).unwrap();
+        assert_eq!(body_of(response).unwrap(), body);
+    }
+    let head = url(port, "/three");
+    let response = client
+        .send(
+            Request {
+                method: "HEAD",
+                url: &head,
+                fields: &[],
+                body: None,
+            },
+            Timing {
+                deadline: soon(),
+                ..Timing::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(body_of(response).unwrap(), b"");
+    let hop = url(port, "/hop");
+    let response = client
+        .send_following(
+            Request {
+                method: "GET",
+                url: &hop,
+                fields: &[],
+                body: None,
+            },
+            Timing {
+                deadline: soon(),
+                ..Timing::default()
+            },
+            follow(1, true),
+        )
+        .unwrap();
+    assert_eq!(body_of(response).unwrap(), b"one");
+    let (seen, more) = worker.join().unwrap();
+    assert_eq!(
+        seen.iter()
+            .map(|(connection, _)| *connection)
+            .collect::<Vec<_>>(),
+        [0, 0, 0, 0, 0],
+        "{seen:?}"
+    );
+    assert!(!more);
+    for (_, head) in &seen {
+        assert!(!head.contains("connection:"), "{head}");
+    }
+}
+
+/// A connection is not kept, and the next exchange has one of its own,
+/// when its body was not read to the end, when the answer said
+/// `connection: close` or was HTTP/1.0, when the origin sent more than its
+/// answer, when the origin closed it meanwhile, when it was idle too long,
+/// and for another origin.
+#[test]
+fn a_connection_is_kept_only_when_finished_clean_and_fresh() {
+    let first = |head: &str| head.starts_with("GET /first ");
+    for (case, reply) in [
+        // The body comes after the head is read, so nothing of it is
+        // buffered when the response is dropped unread.
+        (
+            "unread",
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n\0PAUSE\0body"[..],
+        ),
+        (
+            "close",
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        ),
+        ("old", b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n"),
+        (
+            "more",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\n",
+        ),
+        ("closed", b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+        ("stale", b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+    ] {
+        let reply = reply.to_vec();
+        let (port, worker) = keeping(2, move |_, head| {
+            if first(head) {
+                (reply.clone(), case == "closed")
+            } else {
+                (
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+                    false,
+                )
+            }
+        });
+        let client = pooled();
+        let response = client.get(&url(port, "/first").text(), soon()).unwrap();
+        if case == "unread" {
+            drop(response);
+        } else {
+            body_of(response).unwrap();
+        }
+        if case == "closed" {
+            // The origin's close has arrived before the next exchange.
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if case == "stale" {
+            let slot = client.pool.as_ref().unwrap();
+            let mut held = slot.lock().unwrap();
+            let idle = held.as_mut().unwrap();
+            idle.since = Instant::now() - IDLE - Duration::from_secs(1);
+        }
+        let response = client.get(&url(port, "/next").text(), soon()).unwrap();
+        assert_eq!(body_of(response).unwrap(), b"ok", "{case}");
+        let (seen, _) = worker.join().unwrap();
+        assert_eq!(
+            seen.iter()
+                .map(|(connection, _)| *connection)
+                .collect::<Vec<_>>(),
+            [0, 1],
+            "{case}"
+        );
+    }
+    // Another origin: its own connection, the first kept for nothing.
+    let answer = |_: usize, _: &str| {
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            false,
+        )
+    };
+    // The first keeps its connection open for a second request, which
+    // only the second origin may be sent.
+    let (one, first_origin) = keeping(2, answer);
+    let (two, second_origin) = keeping(1, answer);
+    let client = pooled();
+    for port in [one, two] {
+        body_of(client.get(&url(port, "/").text(), soon()).unwrap()).unwrap();
+    }
+    assert_eq!(first_origin.join().unwrap().0.len(), 1);
+    assert_eq!(second_origin.join().unwrap().0.len(), 1);
+}
+
+/// `build.` and `build` are two origins: a connection kept for the
+/// absolute name does not carry the relative one, which a search suffix
+/// could send elsewhere. The stub lookup sends each name to its own
+/// origin; the first keeps its connection open for a second request.
+#[test]
+fn a_kept_connection_is_not_taken_across_an_absolute_name() {
+    static RELATIVE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    fn split(netloc: &str) -> io::Result<Vec<SocketAddr>> {
+        let (name, port) = netloc.rsplit_once(':').unwrap();
+        let port = match name {
+            "build" => RELATIVE.load(std::sync::atomic::Ordering::SeqCst),
+            _ => port.parse().unwrap(),
+        };
+        Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+    }
+    let answer = |_: usize, _: &str| {
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            false,
+        )
+    };
+    let (absolute, absolute_origin) = keeping(2, answer);
+    let (relative, relative_origin) = keeping(1, answer);
+    RELATIVE.store(relative, std::sync::atomic::Ordering::SeqCst);
+    let client = pooled().with_lookup(split);
+    for name in ["build.", "build"] {
+        let target = format!("http://{name}:{absolute}/");
+        body_of(client.get(&target, soon()).unwrap()).unwrap();
+    }
+    let (seen, _) = absolute_origin.join().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].1.contains("host: build.:"), "{seen:?}");
+    let (seen, _) = relative_origin.join().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].1.contains("host: build:"), "{seen:?}");
+}
+
+/// A request asking `expect: 100-continue` holds its body for the
+/// origin's word: an origin that answers 413 from the head and reads
+/// nothing more has its answer handed back, nothing of the body sent and
+/// the connection not kept; a 100 sends the body at once; an origin that
+/// says nothing gets it after `AWAIT_CONTINUE`.
+#[test]
+fn an_expecting_body_waits_for_the_origins_word() {
+    let fields = [("Expect", "100-continue")];
+    let timing = Timing {
+        deadline: soon(),
+        read: None,
+        write: Some(Duration::from_secs(2)),
+    };
+    // 64 MiB, far past what the sockets' buffers take unread.
+    let large: u64 = 64 << 20;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let refusing = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let head = String::from_utf8(read_head(&mut stream))
+            .unwrap()
+            .to_ascii_lowercase();
+        stream
+            .write_all(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 4\r\n\r\nnope")
+            .unwrap();
+        // Read nothing more, and hold the connection past the write bound.
+        std::thread::sleep(Duration::from_secs(3));
+        head
+    });
+    let client = pooled();
+    let mut body = io::repeat(7).take(large);
+    let began = Instant::now();
+    let response = client
+        .send(
+            Request {
+                method: "POST",
+                url: &url(port, "/up"),
+                fields: &fields,
+                body: Some((&mut body, Some(large))),
+            },
+            timing,
+        )
+        .unwrap();
+    assert_eq!(response.status, 413);
+    assert_eq!(body_of(response).unwrap(), b"nope");
+    assert!(began.elapsed() < AWAIT_CONTINUE, "{:?}", began.elapsed());
+    assert!(client.pool.as_ref().unwrap().lock().unwrap().is_none());
+    let head = refusing.join().unwrap();
+    assert!(head.contains("\r\nexpect: 100-continue\r\n"), "{head}");
+    assert!(
+        head.contains(&format!("\r\ncontent-length: {large}\r\n")),
+        "{head}"
+    );
+
+    // A 100 at once: the body follows it, well within the wait.
+    let length = 100_000;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let continuing = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        read_head(&mut stream);
+        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+        let mut body = vec![0u8; length];
+        stream.read_exact(&mut body).unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        body
+    });
+    let mut body = io::repeat(7).take(length as u64);
+    let began = Instant::now();
+    let response = plain()
+        .send(
+            Request {
+                method: "POST",
+                url: &url(port, "/up"),
+                fields: &fields,
+                body: Some((&mut body, Some(length as u64))),
+            },
+            timing,
+        )
+        .unwrap();
+    assert_eq!(response.status, 200);
+    assert!(began.elapsed() < AWAIT_CONTINUE, "{:?}", began.elapsed());
+    assert_eq!(continuing.join().unwrap(), vec![7u8; length]);
+
+    // Silence: the body goes once the wait is over.
+    let (port, silent) = receiver(length);
+    let mut body = io::repeat(7).take(length as u64);
+    let began = Instant::now();
+    let response = plain()
+        .send(
+            Request {
+                method: "POST",
+                url: &url(port, "/up"),
+                fields: &fields,
+                body: Some((&mut body, Some(length as u64))),
+            },
+            timing,
+        )
+        .unwrap();
+    assert_eq!(response.status, 200);
+    assert!(began.elapsed() >= AWAIT_CONTINUE, "{:?}", began.elapsed());
+    let (head, sent) = silent.join().unwrap();
+    let head = head.to_ascii_lowercase();
+    assert!(head.contains("\r\nexpect: 100-continue\r\n"), "{head}");
+    assert_eq!(sent, vec![7u8; length]);
+}
+
+/// The wait's other ends: a head begun in it is read on after the body;
+/// the deadline passing in it is the exchange's timeout, nothing sent;
+/// 100s count toward `MAX_INTERIM`; an empty body does not wait, so an
+/// answer to its head is read as any other and its connection kept.
+#[test]
+fn an_expecting_bodys_wait_keeps_its_bounds() {
+    let fields = [("expect", "100-continue")];
+    let post = |client: &Client, port: u16, body: &[u8], deadline: Option<Instant>| {
+        let mut reader = body;
+        client.send(
+            Request {
+                method: "POST",
+                url: &url(port, "/up"),
+                fields: &fields,
+                body: Some((&mut reader, Some(body.len() as u64))),
+            },
+            Timing {
+                deadline,
+                ..Timing::default()
+            },
+        )
+    };
+    let serve = |script: fn(&mut TcpStream)| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            read_head(&mut stream);
+            script(&mut stream);
+        });
+        (port, worker)
+    };
+
+    // Half a head in the wait, the rest after the body.
+    let (port, worker) = serve(|stream| {
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-").unwrap();
+        let mut body = [0u8; 5];
+        stream.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"hello");
+        stream.write_all(b"Length: 2\r\n\r\nok").unwrap();
+    });
+    let response = post(&plain(), port, b"hello", soon()).unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(body_of(response).unwrap(), b"ok");
+    worker.join().unwrap();
+
+    // The deadline within the wait: its own timeout, the body unsent.
+    let (port, worker) = serve(|stream| {
+        let mut rest = Vec::new();
+        let _ = stream.read_to_end(&mut rest);
+        assert!(rest.is_empty(), "{rest:?}");
+    });
+    let deadline = Some(Instant::now() + Duration::from_millis(300));
+    match post(&plain(), port, b"hello", deadline) {
+        Err(Error::Timeout(what)) => assert_eq!(what, "the exchange's deadline"),
+        Err(other) => panic!("{other}"),
+        Ok(response) => panic!("{}", response.status),
+    }
+    worker.join().unwrap();
+
+    // Seventeen 100s, then an answer: past the informational bound.
+    let (port, worker) = serve(|stream| {
+        let mut heads = b"HTTP/1.1 100 Continue\r\n\r\n".repeat(MAX_INTERIM + 1);
+        heads.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        stream.write_all(&heads).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+    });
+    match post(&plain(), port, b"hello", soon()) {
+        Err(Error::Protocol(why)) => assert!(why.contains("informational"), "{why}"),
+        Err(other) => panic!("{other}"),
+        Ok(response) => panic!("{}", response.status),
+    }
+    worker.join().unwrap();
+
+    // An empty body: no wait, the answer read after it, the connection
+    // kept as for any request.
+    let (port, worker) = serve(|stream| {
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+    });
+    let client = pooled();
+    let response = post(&client, port, b"", soon()).unwrap();
+    assert_eq!(response.status, 200);
+    body_of(response).unwrap();
+    assert!(client.pool.as_ref().unwrap().lock().unwrap().is_some());
+    worker.join().unwrap();
+}
+
+/// A request that fails on a kept connection is not sent again: the
+/// exchange fails, and the origin sees no further connection.
+#[test]
+fn nothing_is_sent_again_on_a_kept_connection() {
+    let (port, worker) = keeping(2, |_, head| {
+        if head.starts_with("GET /first ") {
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                false,
+            )
+        } else {
+            // Taken, and the connection closed with no answer.
+            (Vec::new(), true)
+        }
+    });
+    let client = pooled();
+    body_of(client.get(&url(port, "/first").text(), soon()).unwrap()).unwrap();
+    assert!(client.get(&url(port, "/second").text(), soon()).is_err());
+    let (seen, more) = worker.join().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(!more, "the request was sent again");
+}
+
+/// The resolver names the addresses connected to, for a name and for a
+/// redirect's hop alike, and its refusal is the exchange's error, with
+/// nothing connected; a kept connection asks it nothing.
+#[test]
+fn a_resolver_names_every_address_connected_to() {
+    struct To {
+        port: u16,
+        asked: Mutex<Vec<String>>,
+    }
+    impl Resolve for To {
+        fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, Error> {
+            self.asked.lock().unwrap().push(format!("{host}:{port}"));
+            if host == "refused.example" {
+                return Err(Error::Refused("a policy's reason".into()));
+            }
+            Ok(vec![SocketAddr::from(([127, 0, 0, 1], self.port))])
+        }
+    }
+    let (port, worker) = keeping(3, |_, head| {
+        if head.starts_with("GET /hop ") {
+            (
+                answer(302, Some("http://other.example:81/there"), "").into_bytes(),
+                false,
+            )
+        } else {
+            (answer(200, None, "here").into_bytes(), false)
+        }
+    });
+    let resolver = Arc::new(To {
+        port,
+        asked: Mutex::new(Vec::new()),
+    });
+    let client = pooled().with_resolver(Arc::clone(&resolver) as Arc<dyn Resolve>);
+    let named = td_url::Url::parse("http://origin.example:80/hop").unwrap();
+    let response = client
+        .send_following(
+            Request {
+                method: "GET",
+                url: &named,
+                fields: &[],
+                body: None,
+            },
+            Timing {
+                deadline: soon(),
+                ..Timing::default()
+            },
+            follow(1, true),
+        )
+        .unwrap();
+    assert_eq!(body_of(response).unwrap(), b"here");
+    // Kept: the same origin asks the resolver nothing.
+    let again = td_url::Url::parse("http://other.example:81/again").unwrap();
+    body_of(client.get(&again.text(), soon()).unwrap()).unwrap();
+    assert!(matches!(
+        client.get("http://refused.example/", soon()),
+        Err(Error::Refused(why)) if why == "a policy's reason"
+    ));
+    let (seen, _) = worker.join().unwrap();
+    assert!(seen[0].1.contains("host: origin.example\r\n"), "{seen:?}");
+    assert!(seen[1].1.contains("host: other.example:81\r\n"), "{seen:?}");
+    assert_eq!(
+        *resolver.asked.lock().unwrap(),
+        [
+            "origin.example:80",
+            "other.example:81",
+            "refused.example:80"
+        ]
+    );
+}
+
+/// A Unix client sends every exchange over its socket to the origin
+/// `http://localhost`, keeps the connection when pooling, refuses any
+/// other origin before connecting, and refuses a socket that is not
+/// private.
+#[test]
+fn a_unix_client_reaches_its_private_socket_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    let root = td_fs::TempDir::new("transport-unix").unwrap();
+    let path = root.path().join("socket");
+    let listener = UnixListener::bind(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut heads = Vec::new();
+        for _ in 0..2 {
+            heads.push(String::from_utf8(read_head(&mut stream)).unwrap());
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nlocal")
+                .unwrap();
+        }
+        // Nothing else connects.
+        listener.set_nonblocking(true).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        (heads, listener.accept().is_err())
+    });
+    let socket = td_fs::SocketPath::new(&path).unwrap();
+    let client = pooled().with_unix(socket);
+    for target in ["http://localhost/a", "http://localhost:80/b"] {
+        let response = client.get(target, soon()).unwrap();
+        assert_eq!(body_of(response).unwrap(), b"local");
+    }
+    for refused in [
+        "http://localhost.evil/",
+        "https://localhost/",
+        "http://localhost:81/",
+    ] {
+        assert!(
+            matches!(client.get(refused, soon()), Err(Error::Url(_))),
+            "{refused}"
+        );
+    }
+    let (heads, alone) = server.join().unwrap();
+    assert!(
+        heads[0].starts_with("GET /a HTTP/1.1\r\nhost: localhost\r\n"),
+        "{heads:?}"
+    );
+    assert!(heads[1].starts_with("GET /b HTTP/1.1\r\n"), "{heads:?}");
+    assert!(alone);
+    // A socket others may write to is not connected to.
+    let open = root.path().join("open");
+    let _listener = UnixListener::bind(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let client = plain().with_unix(td_fs::SocketPath::new(&open).unwrap());
+    assert!(matches!(
+        client.get("http://localhost/", soon()),
+        Err(Error::Connect(_))
+    ));
+}
+
+/// TLS records already taken from the socket count: an origin whose
+/// `close_notify` came with its answer, the socket left open, is not sent
+/// the next request; a connection of its own is.
+#[test]
+fn a_tls_close_read_with_the_answer_is_not_kept() {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    let cert = CertificateDer::from_pem_slice(include_bytes!(
+        "../../../td-tls-provider/tests/fixtures/account-ca/server.pem"
+    ))
+    .unwrap();
+    let key = PrivateKeyDer::from_pem_slice(include_bytes!(
+        "../../../td-tls-provider/tests/fixtures/account-ca/server.key"
+    ))
+    .unwrap();
+    let config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(td_tls_provider::shared())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let connection = rustls::ServerConnection::new(Arc::clone(&config)).unwrap();
+            let mut stream = rustls::StreamOwned::new(connection, socket);
+            read_head(&mut stream);
+            // The answer and the close in one write, the socket kept open.
+            stream
+                .conn
+                .writer()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+            stream.conn.send_close_notify();
+            while stream.conn.wants_write() {
+                stream.conn.write_tls(&mut stream.sock).unwrap();
+            }
+            held.push(stream);
+        }
+        held.len()
+    });
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(
+            CertificateDer::from_pem_slice(include_bytes!(
+                "../../../td-tls-provider/tests/fixtures/account-ca/ca.pem"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    let client = Client::new(with_roots(roots).unwrap(), Duration::from_secs(5)).with_pool();
+    let target = format!("https://localhost:{port}/");
+    for _ in 0..2 {
+        let deadline = Some(Instant::now() + Duration::from_secs(3));
+        let response = client.get(&target, deadline).unwrap();
+        assert_eq!(body_of(response).unwrap(), b"ok");
+    }
+    assert_eq!(server.join().unwrap(), 2);
+}

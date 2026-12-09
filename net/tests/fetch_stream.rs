@@ -280,10 +280,10 @@ fn a_streamed_request_is_refused_as_a_counted_one_is() {
             "error refused: scheme \"ftp\"".to_string(),
         ),
         (
-            // ureq's parser refuses this authority before anything is
-            // resolved; a naive split would read it as a public host.
+            // td-url refuses this authority before anything is resolved; a
+            // naive split would read it as a public host.
             "method GET\nurl http://0.0.0.1:1\\@203.0.113.34/\nstream\n",
-            "error transport: http://0.0.0.1:1\\@203.0.113.34/: http: invalid uri character"
+            "error transport: http://0.0.0.1:1\\@203.0.113.34/: bad URL: the URL has a backslash"
                 .to_string(),
         ),
         (
@@ -435,9 +435,8 @@ fn an_origin_that_breaks_off_mid_body_ends_the_stream_in_an_error_line() {
             ],
             &b"0123456789"[..],
         ),
-        // A chunk size that is not one, after a chunk that was. ureq drops
-        // what it decoded in the read that met the fault, so the fault
-        // arrives in a read of its own.
+        // A chunk size that is not one, after a chunk that was, arriving
+        // in a read of its own: the chunk before it is relayed first.
         (
             vec![
                 format!("{}5\r\nhello\r\n", chunked_head("")),
@@ -507,10 +506,9 @@ fn a_silent_origin_ends_the_stream_at_the_idle_deadline() {
     let _ = origin.join();
 }
 
-/// A redirect answered on a kept-alive connection would be followed on
-/// that connection, whose timeouts ureq clears when it pools it; the
-/// streamed exchange pools nothing, so the idle deadline holds on the next
-/// hop.
+/// A redirect answered on a kept-alive connection is not followed on that
+/// connection: the streamed exchange keeps nothing, so the next hop is a
+/// connection of its own under the same idle deadline.
 #[test]
 fn a_redirect_on_a_kept_connection_keeps_the_idle_deadline() {
     let service = Service::start(
@@ -712,8 +710,8 @@ fn a_client_that_hangs_up_while_a_write_waits_ends_the_stream() {
     let _ = origin.join();
 }
 
-/// ureq 3 holds a chunk-size line to its input buffer; an origin that
-/// sends an endless one at full speed is refused there, well inside the
+/// The transport holds a chunk-size line to 4 KiB (td-h1's line bound); an
+/// origin that sends an endless one at full speed is refused there, well inside the
 /// origin process's memory bound and before any deadline, and its
 /// connection goes with the process.
 #[test]

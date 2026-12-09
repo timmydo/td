@@ -284,7 +284,7 @@ impl Client {
             region: region.into(),
             bucket: bucket.into(),
             credentials: Credentials::load(credentials, profile)?,
-            client: crate::transport::Client::new(tls, crate::http::CONNECT_TIMEOUT),
+            client: crate::transport::Client::new(tls, crate::http::CONNECT_TIMEOUT).with_pool(),
             deadline,
             uploaded: 0,
             reused: 0,

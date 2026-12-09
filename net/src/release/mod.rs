@@ -145,10 +145,7 @@ impl Source {
                 );
             }
             let tls = crate::transport::public_tls().map_err(|e| e.to_string())?;
-            Some(crate::transport::Client::new(
-                tls,
-                crate::http::CONNECT_TIMEOUT,
-            ))
+            Some(crate::transport::Client::new(tls, crate::http::CONNECT_TIMEOUT).with_pool())
         };
         Ok(Self {
             base,

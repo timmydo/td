@@ -328,6 +328,8 @@ struct Server {
     base: String,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// Connections accepted.
+    connections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 impl Server {
@@ -343,6 +345,8 @@ impl Server {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let stopped = stop.clone();
         let seen = requests.clone();
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted = connections.clone();
         let worker = std::thread::spawn(move || {
             while !stopped.load(Ordering::Relaxed) {
                 let (mut stream, _) = match listener.accept() {
@@ -359,41 +363,49 @@ impl Server {
                 stream
                     .set_write_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
-                let mut request = Vec::new();
-                let mut byte = [0];
-                while request.len() < 4096 && !request.ends_with(b"\r\n\r\n") {
-                    if stream.read(&mut byte).unwrap_or(0) == 0 {
+                accepted.fetch_add(1, Ordering::Relaxed);
+                // Kept alive until the client closes it, or until a body
+                // is cut short, which only a close can say.
+                loop {
+                    let mut request = Vec::new();
+                    let mut byte = [0];
+                    while request.len() < 4096 && !request.ends_with(b"\r\n\r\n") {
+                        if stream.read(&mut byte).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        request.extend(byte);
+                    }
+                    if request.is_empty() {
                         break;
                     }
-                    request.extend(byte);
+                    let request = String::from_utf8(request).unwrap();
+                    let path = request
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap()
+                        .trim_start_matches('/');
+                    assert!(!path.contains(".."));
+                    seen.lock().unwrap().push(path.to_string());
+                    let body = fs::read(repo.join(path)).unwrap();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    )
+                    .unwrap();
+                    if broken.as_deref() == Some(path) {
+                        let _ = stream.write_all(&body[..body.len() / 2]);
+                        break;
+                    }
+                    let _ = stream.write_all(&body);
                 }
-                let request = String::from_utf8(request).unwrap();
-                let path = request
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap()
-                    .trim_start_matches('/');
-                assert!(!path.contains(".."));
-                seen.lock().unwrap().push(path.to_string());
-                let body = fs::read(repo.join(path)).unwrap();
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                )
-                .unwrap();
-                let body = if broken.as_deref() == Some(path) {
-                    &body[..body.len() / 2]
-                } else {
-                    &body
-                };
-                let _ = stream.write_all(body);
             }
         });
         Self {
             base,
             stop,
             requests,
+            connections,
             worker: Some(worker),
         }
     }
@@ -433,6 +445,9 @@ fn http_interruption_resumes_and_a_warm_transfer_requests_only_metadata() {
         .unwrap()
         .contains(&format!("objects/{first}")));
     server.requests.lock().unwrap().clear();
+    let accepted = server
+        .connections
+        .load(std::sync::atomic::Ordering::Relaxed);
     fetch(&server.base, &f.state, &f.cache, &f.dir.join("warm")).unwrap();
     assert_eq!(
         *server.requests.lock().unwrap(),
@@ -440,6 +455,13 @@ fn http_interruption_resumes_and_a_warm_transfer_requests_only_metadata() {
             "heads/system-x86-64".to_string(),
             format!("releases/{}", f.release)
         ]
+    );
+    // Both on one connection, kept between them.
+    assert_eq!(
+        server
+            .connections
+            .load(std::sync::atomic::Ordering::Relaxed),
+        accepted + 1
     );
     verify(&f.state, &f.dir.join("warm")).unwrap();
 }

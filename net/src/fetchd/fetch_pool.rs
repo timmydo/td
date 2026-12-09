@@ -1,6 +1,8 @@
-//! Bounded reuse for fully consumed, counted HTTP exchanges.
-use super::{Method, Policy, PolicyResolver, Request, WORKERS};
-use std::sync::{Arc, Mutex};
+//! Bounded reuse for fully consumed, counted HTTP exchanges: agents, each a
+//! transport client keeping one idle connection, leased one exchange at a
+//! time.
+use super::{Method, Policy, Request, WORKERS};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const IDLE: Duration = Duration::from_secs(4);
@@ -8,11 +10,7 @@ const LIFETIME: Duration = Duration::from_secs(60);
 const REQUESTS: usize = 16;
 
 pub(super) fn can_reuse(request: &Request) -> bool {
-    (request.unix_socket.is_some()
-        || request
-            .url
-            .split_once("://")
-            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https")))
+    (request.unix_socket.is_some() || super::https(&request.url))
         && !request.public
         && !request.stream
         && match request.method {
@@ -32,9 +30,9 @@ struct Key {
 impl Key {
     fn for_request(request: &Request, policy: Policy, budget: Duration) -> Option<Self> {
         // Public requests must resample local networks. Streams retain their
-        // process-owned idle deadlines. ureq 3 resends nothing on a pooled
-        // connection; an empty POST, possibly a complete mutation, stays off
-        // one regardless.
+        // process-owned idle deadlines. The transport resends nothing on a
+        // kept connection; an empty POST, possibly a complete mutation,
+        // stays off one regardless.
         if !can_reuse(request) {
             return None;
         }
@@ -51,9 +49,10 @@ impl Key {
     }
 }
 
+/// A transport client, its address policy and its kept connection
+/// (`super::build_agent`).
 pub(super) struct Agent {
-    pub agent: ureq::Agent,
-    pub resolver: Arc<PolicyResolver>,
+    pub client: crate::transport::Client,
 }
 
 struct Cached {
@@ -105,16 +104,9 @@ impl Pool {
             if let Ok(mut entries) = self.idle.lock() {
                 entries.retain(|entry| entry.reusable(now));
                 if let Some(index) = entries.iter().rposition(|entry| entry.key == *key) {
-                    // The agent's whole-exchange deadline starts with each
-                    // call, so only the last refusal is cleared.
+                    // Each exchange's deadline starts with its call, so a
+                    // reused agent starts afresh.
                     let entry = entries.swap_remove(index);
-                    *entry
-                        .agent
-                        .resolver
-                        .refusal
-                        .lock()
-                        .map_err(|_| super::Fault::Transport("resolver unavailable".into()))? =
-                        None;
                     return Ok(Lease {
                         agent: entry.agent,
                         reuse: Some((entry.key, entry.born, entry.requests)),
@@ -181,13 +173,10 @@ mod tests {
         pool.acquire(request, POLICY, Duration::from_secs(60), now, || {
             builds.set(builds.get() + 1);
             Ok(Agent {
-                agent: ureq::Agent::new_with_defaults(),
-                resolver: Arc::new(PolicyResolver {
-                    policy: POLICY,
-                    public: None,
-                    refusal: Mutex::new(None),
-                    local: false,
-                }),
+                client: crate::transport::Client::new(
+                    crate::transport::public_tls().unwrap(),
+                    Duration::from_secs(1),
+                ),
             })
         })
         .unwrap()
