@@ -1850,12 +1850,13 @@ mod tests {
         // The initial group, first seen with the fourth, then known.
         assert_eq!(three, style + group);
         assert_eq!(four, style);
-        // The 71-longhand style was charged 13,056: 19 values fewer, a handle more.
+        // The 71-longhand style was charged 13,056: 19 values fewer, a handle
+        // more, and `pointer-events` one more.
         assert_eq!(
             style,
-            13_056 - 19 * 176 + 2 * size_of::<BudgetShared<Rare>>()
+            13_056 - 18 * 176 + 2 * size_of::<BudgetShared<Rare>>()
         );
-        assert_eq!(style, 9_728);
+        assert_eq!(style, 9_904);
         // The known group costs nothing; another is hashed (a visit and
         // one a marked slot, not one each of the 44 values) and looked
         // up, then inserted (two operations) or compared once with its
@@ -2143,7 +2144,7 @@ mod tests {
         let group = 128 + 2 * size_of::<Rare>();
         // The first also interns the custom map and the initial group.
         for (charge, owned) in charges.iter().zip(&owned).skip(1) {
-            assert_eq!(*charge, 9_728 + group + owned);
+            assert_eq!(*charge, 9_904 + group + owned);
         }
         let item = size_of::<TrackItem>();
         let text = size_of::<crate::syntax::Text>();

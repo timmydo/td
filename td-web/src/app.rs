@@ -724,18 +724,22 @@ fn measure_of<'m>(
 
 /// The image `item` is, when it is in no link: one a click opens. An
 /// inline-block's placeholder is none, and so is an inline drawing: only
-/// an HTML `img` has an address to open.
-fn unlinked_image(laid: &Laid, item: Option<text::Item>) -> Option<NodeId> {
+/// an HTML `img` has an address to open. One of `pointer-events: none`
+/// takes no point, nor one a pseudo-element's box over its line covers
+/// at `point`, the page's CSS px (td-page's `Laid::pseudo_over`).
+fn unlinked_image(laid: &Laid, item: Option<text::Item>, (x, y): (f64, f64)) -> Option<NodeId> {
     let item = item?;
     let text::Piece::Replaced(i) = item.piece else {
         return None;
     };
-    let replaced = laid
-        .lines()
-        .get(text::line_of(laid, item.start))?
+    let line = laid.lines().get(text::line_of(laid, item.start))?;
+    let replaced = line
         .replaced
         .get(i)
-        .filter(|r| !r.atomic)?;
+        .filter(|r| !r.atomic && !laid.inert_style(r.style))?;
+    if laid.pseudo_over(line, x, y).is_some() {
+        return None;
+    }
     let node = replaced.node;
     let img = html_img(laid.tree().document(), node).is_some();
     (img && laid.tree().link(node).is_none()).then_some(node)
@@ -3113,7 +3117,7 @@ impl App {
             measure_of(&self.current.doc, &mut self.current.measure, &self.renderer)?;
         let laid = laid.try_clone().ok()?;
         let (_, item) = self.current.view.spot(&laid, measure, &pane, x, y)?;
-        unlinked_image(&laid, item)
+        unlinked_image(&laid, item, self.current.view.point(&pane, x, y))
     }
 
     /// Where an image in no link opens: its chosen candidate or its
@@ -4962,8 +4966,9 @@ impl App {
         };
         let view = &mut self.current.view;
         let spot = view.spot(&laid, measure, &pane, x, y);
+        let point = view.point(&pane, x, y);
         let image = spot
-            .and_then(|(_, item)| unlinked_image(&laid, item))
+            .and_then(|(_, item)| unlinked_image(&laid, item, point))
             .filter(|_| count == 1 && !extend);
         let top = view
             .anchor(&laid, &pane)
@@ -8360,7 +8365,31 @@ mod tests {
         let line = &laid.lines()[0];
         let item = text::items(laid, line).find(|i| matches!(i.piece, text::Piece::Replaced(_)));
         assert!(item.is_some());
-        assert_eq!(unlinked_image(laid, item), None);
+        assert_eq!(unlinked_image(laid, item, (0.0, 0.0)), None);
+    }
+
+    /// An image of `pointer-events: none`, or under a pseudo-element's
+    /// box over its line, is no image a click opens.
+    #[test]
+    fn an_inert_or_covered_image_is_no_image() {
+        for (page, shown) in [
+            ("<p>see <img src=/pic alt=picture>", true),
+            (
+                "<p>see <img src=/pic alt=picture style=pointer-events:none>",
+                false,
+            ),
+            (
+                "<style>div::after{content:'';position:absolute;inset:0;z-index:1}</style>\
+                 <div style=position:relative><p>see <img src=/pic alt=picture></div>",
+                false,
+            ),
+        ] {
+            let mut app = app(site().page("https://example.org/i", "text/html", page));
+            typed(&mut app, "example.org/i");
+            app.motion(Some(point(&app, 0, 5)));
+            let named = app.status_text() == "https://example.org/pic";
+            assert_eq!(named, shown, "{page}");
+        }
     }
 
     /// The page let go at a navigation is dropped on the render thread,

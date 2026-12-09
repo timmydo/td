@@ -301,26 +301,25 @@ impl View {
         // A pseudo-element's box painted over the line takes the point
         // from it, as a link stretched over its card from the card's
         // text: its link, or none.
-        if laid.layer_count() > 1 {
-            let under = laid
-                .line_geometry(line)
-                .map_or(0, |at| laid.inner_layer(at));
-            if let Some(at) = laid.pseudo_at(px, py).filter(|&at| laid.layer(at) > under) {
-                return self.index_of(laid, laid.link_of(at)?);
-            }
+        if let Some(at) = laid.pseudo_over(line, px, py) {
+            return self.index_of(laid, laid.link_of(at)?);
         }
-        let (node, drawn) = match item.piece {
-            Piece::Text(i) => line.fragments.get(i).map(|f| (f.node, false)),
+        let (node, style, drawn) = match item.piece {
+            Piece::Text(i) => line.fragments.get(i).map(|f| (f.node, f.style, false)),
             Piece::Replaced(i) => line
                 .replaced
                 .get(i)
-                .map(|r| (r.node, drawn_at(laid, r, py))),
+                .map(|r| (r.node, r.style, drawn_at(laid, r, py))),
         }?;
         // A control drawn under the point is its own ring entry, before
-        // any link it is in; one not (hidden, or the point beside its box
-        // in a taller line) is the link's, as the rest of the line is.
+        // any link it is in; one not (hidden, of `pointer-events: none`,
+        // or the point beside its box in a taller line) is the link's, as
+        // the rest of the line is, where the link takes the point.
         if self.controls && drawn && crate::controls::is_control(laid.tree().document(), node) {
             return self.index_of(laid, node);
+        }
+        if !laid.takes_point(node, style) {
+            return None;
         }
         let link = laid.tree().link(node)?;
         self.index_of(laid, link)
@@ -494,10 +493,15 @@ impl View {
     }
 }
 
-/// Whether replaced box `r` is drawn at layout row `py`: within its own
-/// box, not only its line's, and shown.
+/// Whether replaced box `r` is drawn at layout row `py` for a pointer:
+/// within its own box, not only its line's, shown, and not of
+/// `pointer-events: none`.
 fn drawn_at(laid: &Laid, r: &td_layout::inline::ReplacedFragment, py: f64) -> bool {
-    !r.atomic && py >= r.y && py < r.y + r.height && !crate::page::invisible(laid.styled(), r.style)
+    !r.atomic
+        && py >= r.y
+        && py < r.y + r.height
+        && !crate::page::invisible(laid.styled(), r.style)
+        && !laid.inert_style(r.style)
 }
 
 /// A link's or a control's first place: its first piece on the line it
@@ -755,6 +759,13 @@ mod tests {
         for (x, y) in [at(2.0, 5.0), at(10.0, titled.lines()[1].y + 4.0)] {
             assert_eq!(view.link_at(&titled, &mut m, &pane, x, y), Some(0));
         }
+        // Of `pointer-events: none`, it takes no point.
+        let inert = laid(
+            "<style>.s::after{content:'';position:absolute;inset:0;pointer-events:none}\
+             </style><body style=margin:0><div style='position:relative;height:100px'>\
+             <a class=s href=/x>Go</a> card text</div>",
+        );
+        assert_eq!(view.link_at(&inert, &mut m, &pane, x, y), None);
         let modal = |extra: &str| {
             laid(&format!(
                 "<body style=margin:0><p style=margin:0><a href=/x>link text</a>\
@@ -878,6 +889,75 @@ mod tests {
                 Some(0),
                 "{markup}"
             );
+        }
+    }
+
+    /// `pointer-events: none` is read on each piece of a line and on each
+    /// control: a disabled nav link takes no point, a link of `auto` in a
+    /// block of `none` does, a `span` of `none` in a link is the link's,
+    /// and a control of `none`, its own or its fieldset's, takes none.
+    #[test]
+    fn pointer_events_none_is_read_per_piece_and_per_control() {
+        let laid = laid(
+            "<body style=margin:0><p style=margin:0><a href=/a>one</a> \
+             <a href=/b style=pointer-events:none>two</a> \
+             <a href=/c><span style=pointer-events:none>three</span></a></p>\
+             <div style=pointer-events:none>text <a href=/d style=pointer-events:auto>four</a>\
+             </div><fieldset style=pointer-events:none;margin:0;padding:0;border:0>\
+             <input style=display:block;width:100px;margin:0><input value=j></fieldset>\
+             <p style=margin:0><input value=k style=pointer-events:none> after",
+        );
+        let pane = pane();
+        let mut m = measure(WANT);
+        let view = View {
+            controls: true,
+            ..View::default()
+        };
+        let document = laid.tree().document();
+        let window = |x: f64, y: f64| (pane.rect.x + pane.inset + x as i64, pane.rect.y + y as i64);
+        let on = |text: &str| {
+            laid.lines()
+                .iter()
+                .find_map(|line| {
+                    let f = line
+                        .fragments
+                        .iter()
+                        .find(|f| document.node(f.node).and_then(|n| n.text()) == Some(text))?;
+                    Some(window(f.x + 2.0, line.y + line.height / 2.0))
+                })
+                .unwrap()
+        };
+        let mut m2 = measure(WANT);
+        let mut href = |(x, y): (i64, i64)| {
+            let at = view.link_at(&laid, &mut m2, &pane, x, y)?;
+            let (node, _) = view.ring(&laid)[at];
+            document
+                .node(node)
+                .and_then(|n| n.element())
+                .and_then(|e| e.attribute("href"))
+                .map(str::to_string)
+        };
+        assert_eq!(href(on("one")).as_deref(), Some("/a"));
+        assert_eq!(href(on("two")), None);
+        assert_eq!(href(on("three")).as_deref(), Some("/c"));
+        assert_eq!(href(on("text ")), None);
+        assert_eq!(href(on("four")).as_deref(), Some("/d"));
+        // The controls: in the ring, but under no point.
+        assert_eq!(view.ring(&laid).len(), 7);
+        let block = laid
+            .layout
+            .boxes
+            .iter()
+            .find(|g| g.replaced)
+            .map(|g| g.border)
+            .unwrap();
+        let (x, y) = window(block.x + 5.0, block.y + 2.0);
+        assert_eq!(view.control_at(&laid, &mut m, &pane, x, y), None);
+        for line in laid.lines().iter().filter(|l| !l.replaced.is_empty()) {
+            let r = &line.replaced[0];
+            let (x, y) = window(r.x + 5.0, r.y + 2.0);
+            assert_eq!(view.control_at(&laid, &mut m, &pane, x, y), None);
+            assert_eq!(view.link_at(&laid, &mut m, &pane, x, y), None);
         }
     }
 

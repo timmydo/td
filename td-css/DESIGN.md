@@ -675,6 +675,7 @@ no layout reads yet (below, "Grid").
 | position | static, relative, absolute, fixed, sticky | static; no |
 | top, right, bottom, left | signed length/percentage, auto | auto; no |
 | z-index | auto, integer | auto; no |
+| pointer-events | auto, none, and SVG's visiblePainted, visibleFill, visibleStroke, visible, painted, fill, stroke, all (kept lowercase; td-page reads only none, td-web/DESIGN.md §10, "Pointing") | auto; yes |
 | box-sizing | content-box, border-box | content-box; no |
 | min-width, min-height | auto, nonnegative length/percentage | auto; no |
 | max-width, max-height | nonnegative length/percentage, none | none; no |
@@ -1225,7 +1226,7 @@ td-css does not give yet. `conditions::source_size` and
 `ComputeStats` and `HTML_UA_CSS`; these and
 `values::{ComputedStyle, ComputedValue, Property}` are re-exported at the
 crate root. `Property::ALL`, `name`, `inherited` and `initial` describe
-the fixed 96-longhand roster, in declaration order: the 52 a style holds
+the fixed 97-longhand roster, in declaration order: the 53 a style holds
 itself, then the 44 of its shared rare group ("Computed-style
 sharing"), which no caller sees but in that order. `initial` supplies context-free seeds; border
 colors, border widths, overflow and display also undergo the contextual
@@ -1559,7 +1560,7 @@ learns an address can collide styles. The defence either way is that a
 collided bucket is bounded by MAX_STYLE_COMPARISONS and MAX_POOL_WORK,
 and equality, not the key, decides sharing.
 
-A style holds its 52 common longhands itself and shares a group of
+A style holds its 53 common longhands itself and shares a group of
 the 44 rarely set ones, the roster's last (`Property::FIRST_RARE` on):
 `clear`, `opacity`, `top`, `right`, `bottom`, `left`, `z-index`,
 `table-layout`, the twelve flex and alignment longhands, the twelve
@@ -1734,13 +1735,13 @@ every process and with fixed keys):
 | 5,000 elements reading a 60-deep `var()` chain | 72 to 74 | 6,650,828 |
 | an 8,000-property map and 2,000 children adding one each | `MAX_POOL_BYTES` at 100 | |
 
-A style is charged 9,728 bytes with its 52 common longhands and its
+A style is charged 9,904 bytes with its 53 common longhands and its
 group's handle, and each distinct rare group 2,256 bytes once and its
 grid, `content`, shadow, image and layer list values' storage, so MAX_POOL_BYTES
-admits some 6,900 distinct styles (6,896 of `<p style="width:Npx">`,
-each distinct), 5,597 that each bring a group of their own as well
-(`<p style="order:N">`), and some 5,500 elements each with its own
-custom map (5,495 of `<p style="--x:N">`). Each figure is a page of
+admits some 6,800 distinct styles (6,773 of `<p style="width:Npx">`,
+each distinct), 5,516 that each bring a group of their own as well
+(`<p style="order:N">`), and some 5,400 elements each with its own
+custom map (5,417 of `<p style="--x:N">`). Each figure is a page of
 such paragraphs through td-layout's StyledDocument at default limits,
 HTML_UA_CSS its sheet; a bare pool of the paragraphs' styles alone
 admits one or two more.

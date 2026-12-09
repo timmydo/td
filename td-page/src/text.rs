@@ -1663,19 +1663,25 @@ pub fn line_at(laid: &Laid, x: f64, y: f64) -> Option<usize> {
     line_near(laid, x, y, |line| items(laid, line).next().is_some())
 }
 
+/// Whether some piece of `line` takes a point: not of
+/// `pointer-events: none`, each by its own style.
+fn pointable(laid: &Laid, line: &Line) -> bool {
+    let texts = line.fragments.iter().map(|f| f.style);
+    let replaced = line.replaced.iter().map(|r| r.style);
+    texts.chain(replaced).any(|style| !laid.inert_style(style))
+}
+
 /// `line_at` among the lines `keep` takes.
 fn line_near(laid: &Laid, x: f64, y: f64, keep: impl Fn(&Line) -> bool) -> Option<usize> {
     let lines = laid.lines();
     let spans = laid.line_spans();
     // Lines of a paint layer below the topmost box under the point lie
-    // under it, and faded lines are not painted: neither is pointed at
-    // (td-web/DESIGN.md §10, "Painting").
+    // under it, and lines all of `pointer-events: none` are passed
+    // through: neither is pointed at (td-web/DESIGN.md §10, "Pointing").
     let floor = laid.layer_at(x, y);
     let keep = |line: &Line| {
         let block = laid.line_geometry(line);
-        keep(line)
-            && block.map_or(0, |at| laid.inner_layer(at)) >= floor
-            && !block.is_some_and(|at| laid.faded(at))
+        keep(line) && block.map_or(0, |at| laid.inner_layer(at)) >= floor && pointable(laid, line)
     };
     // How many lines a line lies within.
     let depth = |mut line: usize| {
@@ -1767,6 +1773,7 @@ pub fn generated_at(laid: &Laid, x: f64, y: f64) -> Option<NodeId> {
     line.fragments
         .iter()
         .find(|f| f.generated && x >= f.x && x < f.x + f.width && !hidden(laid, f.style))
+        .filter(|f| laid.takes_point(f.node, f.style))
         .map(|f| f.node)
 }
 

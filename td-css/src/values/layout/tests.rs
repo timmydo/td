@@ -89,6 +89,11 @@ fn each_added_longhand_has_a_typed_value() {
         (Position, "relative", ComputedValue::Keyword("relative")),
         (ZIndex, "-2", ComputedValue::Number(-2.0)),
         (
+            PointerEvents,
+            "visiblePainted",
+            ComputedValue::Keyword("visiblepainted"),
+        ),
+        (
             BoxSizing,
             "border-box",
             ComputedValue::Keyword("border-box"),
@@ -207,7 +212,7 @@ fn each_added_longhand_has_a_typed_value() {
         ),
     ];
     assert_eq!(cases.len() + 25, Property::ALL.len());
-    assert_eq!(Property::ALL.len(), 96);
+    assert_eq!(Property::ALL.len(), 97);
     for (p, value, want) in cases {
         assert_eq!(
             child(&format!("{}:{value}", p.name())).get(p),
@@ -441,6 +446,31 @@ fn inset_shorthand_sets_the_four_insets() {
             assert_eq!(s.get(property), Some(&value), "{input} {property:?}");
         }
     }
+}
+
+/// `pointer-events` takes `auto`, `none` and SVG's values, and is
+/// inherited.
+#[test]
+fn pointer_events_is_inherited() {
+    let word = |s: &ComputedStyle| s.get(PointerEvents).map(|v| v.try_clone().unwrap());
+    let parent = child("pointer-events:NONE");
+    assert_eq!(word(&parent), Some(ComputedValue::Keyword("none")));
+    assert_eq!(
+        word(&style("", Some(&parent))),
+        Some(ComputedValue::Keyword("none"))
+    );
+    assert_eq!(
+        word(&style("pointer-events:auto", Some(&parent))),
+        Some(ComputedValue::Keyword("auto"))
+    );
+    assert_eq!(
+        word(&style(
+            "pointer-events:stroke;pointer-events:sometimes",
+            Some(&parent)
+        )),
+        Some(ComputedValue::Keyword("stroke"))
+    );
+    assert_eq!(word(&child("")), Some(ComputedValue::Keyword("auto")));
 }
 
 /// `z-index` is `auto` or an integer, clamped to 32 bits, and is not

@@ -77,6 +77,7 @@ pub enum Property {
     ListStylePosition,
     BorderCollapse,
     BorderSpacing,
+    PointerEvents,
     // The rare group (`Rare`): not inherited, rarely set, last.
     Clear,
     Opacity,
@@ -178,6 +179,7 @@ impl Property {
         Self::ListStylePosition,
         Self::BorderCollapse,
         Self::BorderSpacing,
+        Self::PointerEvents,
         Self::Clear,
         Self::Opacity,
         Self::Top,
@@ -285,6 +287,7 @@ impl Property {
             Self::ListStylePosition => "list-style-position",
             Self::BorderCollapse => "border-collapse",
             Self::BorderSpacing => "border-spacing",
+            Self::PointerEvents => "pointer-events",
             Self::TableLayout => "table-layout",
             Self::FlexDirection => "flex-direction",
             Self::FlexWrap => "flex-wrap",
@@ -345,6 +348,7 @@ impl Property {
                 | Self::LetterSpacing
                 | Self::BorderCollapse
                 | Self::BorderSpacing
+                | Self::PointerEvents
         )
     }
 
@@ -489,7 +493,8 @@ impl Property {
             | Self::GridColumnStart
             | Self::GridColumnEnd
             | Self::JustifySelf
-            | Self::ZIndex => ComputedValue::Keyword("auto"),
+            | Self::ZIndex
+            | Self::PointerEvents => ComputedValue::Keyword("auto"),
             Self::GridTemplateColumns | Self::GridTemplateRows | Self::GridTemplateAreas => {
                 ComputedValue::Keyword("none")
             }

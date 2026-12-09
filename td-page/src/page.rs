@@ -1751,7 +1751,7 @@ impl Laid {
     }
 
     /// The topmost pseudo-element box under a point in CSS px that no box
-    /// painted over it covers there, shown and not faded: a hit on a
+    /// painted over it covers there, shown and not inert: a hit on a
     /// `::before` or `::after` box is its element's, as a link stretched
     /// over its card by an empty `::after` is pointed at anywhere on the
     /// card, its text included where the box lies in a layer above it.
@@ -1777,7 +1777,7 @@ impl Laid {
                     .styled
                     .style(g.style)
                     .is_some_and(|s| !crate::stack::hidden(s));
-                if g.pseudo.is_some() && inside && shown && !self.faded(at) {
+                if g.pseudo.is_some() && inside && shown && !self.inert(at) {
                     return Some(at);
                 }
                 if self.covers(at, x, y) {
@@ -1788,19 +1788,62 @@ impl Laid {
         None
     }
 
+    /// The pseudo-element box under a point in CSS px (`pseudo_at`) lying
+    /// in a layer above `line`'s: it takes the point from the line's
+    /// pieces, as a link stretched over its card from the card's text.
+    pub fn pseudo_over(&self, line: &Line, x: f64, y: f64) -> Option<u32> {
+        if self.layer_count() < 2 {
+            return None;
+        }
+        let under = self
+            .line_geometry(line)
+            .map_or(0, |at| self.inner_layer(at));
+        self.pseudo_at(x, y).filter(|&at| self.layer(at) > under)
+    }
+
     /// The link holding geometry `at`'s element, a pseudo-element's its
     /// originating element's.
     pub fn link_of(&self, at: u32) -> Option<NodeId> {
         self.tree().link(self.geometry(at)?.node)
     }
 
-    /// Whether geometry `at` paints a ground at a point in CSS px: shown,
-    /// not faded, its background colour drawn, its gradients drawn with
-    /// the point within its padding box, or the point on a border side
-    /// drawn, and the point within its border box and the clip it is
-    /// drawn in. The canvas's box draws neither its colour nor its
-    /// gradients, which are the canvas's; no box's background pictures
-    /// count (`background_gradient`).
+    /// Whether a geometry's `pointer-events` is `none`: points pass
+    /// through it and its lines to what lies under them.
+    pub fn inert(&self, at: u32) -> bool {
+        self.geometry(at).is_some_and(|g| self.inert_style(g.style))
+    }
+
+    /// Whether a style's `pointer-events` is `none`: a line's piece of it
+    /// takes no point.
+    pub fn inert_style(&self, style: StyleId) -> bool {
+        self.styled
+            .style(style)
+            .is_some_and(|s| crate::stack::keyword(s, Property::PointerEvents) == "none")
+    }
+
+    /// Whether a line's piece of `node` in `style` takes a point, for the
+    /// link holding it: where it is not of `pointer-events: none`, or the
+    /// link's own box is not, as a link's inline box takes a point on a
+    /// `span` of `none` in it.
+    pub fn takes_point(&self, node: NodeId, style: StyleId) -> bool {
+        if !self.inert_style(style) {
+            return true;
+        }
+        self.tree()
+            .link(node)
+            .and_then(|link| self.styled.box_of(link))
+            .and_then(|at| self.styled.node_of(at))
+            .is_some_and(|b| !self.inert_style(b.style))
+    }
+
+    /// Whether geometry `at` paints a ground at a point in CSS px for a
+    /// pointer: shown, not inert (`opacity: 0` hides it but takes the
+    /// point, as CSS has it), its background colour drawn, its gradients
+    /// drawn with the point within its padding box, or the point on a
+    /// border side drawn, and the point within its border box and the
+    /// clip it is drawn in. The canvas's box draws neither its colour nor
+    /// its gradients, which are the canvas's; no box's background
+    /// pictures count (`background_gradient`).
     fn covers(&self, at: u32, x: f64, y: f64) -> bool {
         let Some(g) = self.geometry(at) else {
             return false;
@@ -1834,7 +1877,7 @@ impl Laid {
             && y < b.y + b.height - w.bottom;
         inside
             && !clipped
-            && !self.faded(at)
+            && !self.inert(at)
             && !crate::stack::hidden(style)
             && ((own && background_shown(style))
                 || (own && padded && background_gradient(style))
@@ -1991,16 +2034,17 @@ impl Laid {
 
     /// The block-level control or `button` element drawn at a point of the
     /// layout: its border box, within the clip paint draws it in, holds
-    /// the point; the last painted where they overlap, and none under a
-    /// box of a higher layer painting a ground there (`layer_over`) but
-    /// its own, as a badge positioned in a button. Only the chunks of
-    /// boxes reaching the point's row are looked through.
+    /// the point; the last painted where they overlap, none of
+    /// `pointer-events: none`, and none under a box of a higher layer
+    /// painting a ground there (`layer_over`) but its own, as a badge
+    /// positioned in a button. Only the chunks of boxes reaching the
+    /// point's row are looked through.
     pub fn control_box_at(&self, x: f64, y: f64) -> Option<NodeId> {
         let document = self.tree().document();
         let holds = |at: u32| {
             let g = self.geometry(at)?;
             // Drawn: a box not shown takes no point from what is under it.
-            if !boxed_control(document, g) || invisible(&self.styled, g.style) {
+            if !boxed_control(document, g) || invisible(&self.styled, g.style) || self.inert(at) {
                 return None;
             }
             let b = g.border;
@@ -2205,13 +2249,18 @@ pub(crate) mod tests {
         assert!(shown.layer_count() > 1);
         assert_eq!(text(&shown, 2.0, 5.0), "top");
         assert_eq!(text(&shown, 100.0, 5.0), "top");
-        // A faded box covers nothing, and its lines are not pointed at.
+        // A faded box still takes the point, as CSS has it; one of
+        // `pointer-events: none` covers nothing, nor are its lines
+        // pointed at, what it holds inheriting it.
         let faded = page("background:#fff;opacity:0");
-        assert_eq!(text(&faded, 100.0, 5.0), "base text here");
-        assert_eq!(text(&faded, 2.0, 5.0), "base text here");
+        assert_eq!(text(&faded, 100.0, 5.0), "top");
+        let inert = page("background:#fff;pointer-events:none");
+        assert_eq!(text(&inert, 100.0, 5.0), "base text here");
+        assert_eq!(text(&inert, 2.0, 5.0), "base text here");
         let beside = laid(
             "<body style=margin:0><p style=margin:0>base text here</p>\
-             <div style='position:absolute;top:0;left:300px;opacity:0'>top</div>",
+             <div style='position:absolute;top:0;left:300px;pointer-events:none'>\
+             <p style=margin:0>top</p></div>",
         );
         assert_eq!(text(&beside, 305.0, 5.0), "base text here");
         // Nor does a hidden box, or one its containing block clips away.

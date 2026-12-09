@@ -212,6 +212,20 @@ const GRID: &[Property] = &[
 ];
 const GRID_AREA: &[Property] = &[GridRowStart, GridColumnStart, GridRowEnd, GridColumnEnd];
 const OVERFLOW: &[&str] = &["visible", "hidden", "clip", "scroll", "auto"];
+/// `pointer-events`: CSS UI 4's `auto` and `none`, and SVG's values, kept
+/// as written; td-page reads only `none`.
+const POINTER_EVENTS: &[&str] = &[
+    "auto",
+    "none",
+    "visiblepainted",
+    "visiblefill",
+    "visiblestroke",
+    "visible",
+    "painted",
+    "fill",
+    "stroke",
+    "all",
+];
 pub(super) fn targets(name: &str) -> Option<&'static [Property]> {
     match name {
         "border" => Some(BORDER_ALL),
@@ -272,6 +286,7 @@ pub(super) fn extra(p: Property) -> bool {
             | ListStylePosition
             | BorderCollapse
             | BorderSpacing
+            | PointerEvents
             | TableLayout
             | FlexDirection
             | FlexWrap
@@ -342,6 +357,7 @@ pub(super) fn parse(
         BorderCollapse => keyword(v, &["separate", "collapse"]),
         TableLayout => keyword(v, &["auto", "fixed"]),
         BorderSpacing => border_spacing(v, memory)?,
+        PointerEvents => keyword(v, POINTER_EVENTS),
         FlexDirection => keyword(v, FLEX_DIRECTIONS),
         FlexWrap => keyword(v, FLEX_WRAPS),
         FlexGrow | FlexShrink => match v {

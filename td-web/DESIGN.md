@@ -3513,24 +3513,37 @@ shadows are ("Out").
 
 **Pointing.** A point over a box of a higher layer that paints a
 ground there (its background colour, its gradients within its padding
-box, or a border side the point is on,
-shown, not faded, and within the clip it is drawn in) points at that
-layer's lines and none it covers (`Laid::layer_at`), so a link under a
-modal is not reached through it; a box that paints no ground there
-covers nothing, nor does the canvas's background (its box's colour
-and gradients included), nor a border off the band it draws, nor a
-background picture, which may be translucent, lie in a corner of its
-box or not have come. A block-level control or a `button` under such a
-box takes no point either (`Laid::control_box_at`), but for a box
-within it, as a badge positioned in a button. A point on a
-pseudo-element's box that no box over it covers (`Laid::pseudo_at`)
-points at its element's link, or at none where its element is in no
-link, where it is on no line's piece or the box lies in a layer above
-that line's: a card's link stretched over it by an empty `::after {
-position: absolute; inset: 0; z-index: 1 }` is under the point
-anywhere on the card, its title and text too. `Laid::bytes` counts
-the layers' tables, 13 bytes a geometry and 8 a line and a marker
-beside their spans.
+box, or a border side the point is on, shown, within the clip it is
+drawn in, and not of `pointer-events: none`)
+points at that layer's lines and none it covers (`Laid::layer_at`), so
+a link under a modal is not reached through it; a box that paints no
+ground there covers nothing, nor does the canvas's background (its
+box's colour and gradients included), nor a border off the band it
+draws, nor a background picture, which may be translucent, lie in a
+corner of its box or not have come. A block-level control or a `button`
+under such a box takes no point either (`Laid::control_box_at`), but
+for a box within it, as a badge positioned in a button. A box of
+`opacity: 0` takes the point, as CSS has it, its lines pointed at
+though not painted. `pointer-events: none`, which td-css computes and
+inherits, passes the point through what it is set on (`Laid::inert`),
+as a pure-CSS tooltip or Bootstrap's disabled `.nav-link` sets it: a
+box's ground, a block-level control, and each piece of a line by its
+own style. A line none of whose pieces takes the point is not pointed
+at; a piece that takes none gives its link only where the link itself
+takes the point (a `span` of `none` in a link is the link's), and an
+inline control or picture of `none` is not drawn there for a pointer,
+so a link of `pointer-events: auto` in a block of `none` is pointed at
+and a disabled `.nav-link` is not. Its other values (`auto` and SVG's)
+take the point. A point on a pseudo-element's box that no box over it
+covers, and not inert (`Laid::pseudo_at`), points at its element's
+link, or at none where its element is in no link, where it is on no
+line's piece or the box lies in a layer above that line's: a card's
+link stretched over it by an empty `::after { position: absolute;
+inset: 0; z-index: 1 }` is under the point anywhere on the card, its
+title and text too, and a picture under it is not the one a press
+takes (td-web's `unlinked_image`). `Laid::bytes` counts the layers'
+tables, 13 bytes a geometry and 8 a line and a marker beside their
+spans.
 
 `visibility: hidden` paints nothing of its box, and a hidden item's
 marker, drawn in its item's style, is not painted. td-ui's fills are
