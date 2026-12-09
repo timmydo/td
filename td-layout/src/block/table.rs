@@ -1577,6 +1577,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
             let b = *self.styled.box_node(node).ok_or(Error::Invalid)?;
             let geometry = BoxGeometry {
                 node: b.node,
+                pseudo: b.pseudo,
                 style: style_id,
                 content: Rect {
                     x: content_x + offset.0,
@@ -1708,6 +1709,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         self.counters.admit_growth(&mut self.boxes)?;
         self.boxes.try_push(BoxGeometry {
             node: b.node,
+            pseudo: b.pseudo,
             style: b.style,
             content: Rect {
                 x: offset.0,
@@ -1766,6 +1768,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         self.counters.admit_growth(&mut self.boxes)?;
         self.boxes.try_push(BoxGeometry {
             node: b.node,
+            pseudo: b.pseudo,
             style: b.style,
             content: rect,
             border: rect,
@@ -2070,6 +2073,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                 self.counters.admit_growth(&mut self.boxes)?;
                 self.boxes.try_push(BoxGeometry {
                     node: b.node,
+                    pseudo: b.pseudo,
                     style: b.style,
                     content: Rect {
                         x: content.x + ctx.offset.0,

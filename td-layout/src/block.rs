@@ -162,7 +162,11 @@ impl Request<'_> {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BoxGeometry {
+    /// Its element; for a pseudo-element's box, the originating element.
     pub node: NodeId,
+    /// The pseudo-element it was laid for, if any (DESIGN.md, "Generated
+    /// content"): a consumer orders and nests it by its element.
+    pub pseudo: Option<td_css::selectors::PseudoElement>,
     pub style: StyleId,
     pub content: Rect,
     pub border: Rect,
@@ -866,6 +870,18 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                         &mut sink,
                     )?;
                 }
+                BoxKind::Generated => {
+                    let (start, text) = self.styled.generated_text(*id).ok_or(Error::Invalid)?;
+                    flow.generated(
+                        &TextRun {
+                            node: b.node,
+                            style: b.style,
+                            range: start..start + text.len(),
+                        },
+                        &mut self.counters,
+                        &mut sink,
+                    )?;
+                }
                 BoxKind::Break => {
                     flow.hard_break(b.style, LineEnd::Break, &mut self.counters, &mut sink)?
                 }
@@ -1483,7 +1499,8 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
     /// A list item's marker, measured, and whether it is inside; None for
     /// any other box and for `list-style-type: none`.
     fn marker(&mut self, id: BoxId, b: &BoxNode) -> Result<Option<(Marker, bool)>, Error> {
-        if b.kind != BoxKind::Block {
+        // A pseudo-element is never numbered, whatever its display.
+        if b.kind != BoxKind::Block || b.pseudo.is_some() {
             return Ok(None);
         }
         let style = self.styled.style(b.style).ok_or(Error::Invalid)?;
@@ -1652,6 +1669,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
             .max(dims.min_height);
         let geometry = BoxGeometry {
             node: b.node,
+            pseudo: b.pseudo,
             style: b.style,
             content: Rect {
                 x: content_x + offset.0,

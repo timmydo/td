@@ -545,7 +545,7 @@ no layout reads yet (below, "Grid").
 | overflow-x, overflow-y | visible, hidden, clip, scroll, auto | visible; no |
 | float | none, left, right | none; no |
 | clear | none, left, right, both | none; no |
-| position | static, relative | static; no |
+| position | static, relative; absolute and fixed for a pseudo-element alone (below, "Generated content") | static; no |
 | top, right, bottom, left | signed length/percentage, auto | auto; no |
 | box-sizing | content-box, border-box | content-box; no |
 | min-width, min-height | auto, nonnegative length/percentage | auto; no |
@@ -863,6 +863,18 @@ stands; a list past MAX_CONTENT_ITEMS (64) items or MAX_CONTENT_BYTES
 `content` on any element, the pseudo-elements' alone among them showing
 it: on an ordinary element td-layout ignores it, where a browser would
 replace the element's content by an image.
+
+`position: absolute` and `position: fixed` are taken by a
+pseudo-element's cascade alone, which computes the keyword so td-layout
+can leave such a pseudo-element ungenerated rather than lay it in flow
+(td-layout/DESIGN.md, "Generated content"). To everything else they
+are invalid values: an element's cascade drops them, so
+an earlier `position` stands; a `var()` substituting one is invalid at
+computed-value time, so `position` is unset; and `@supports` of either
+is false. A sheet's still count, as parsed declarations, toward
+MAX_DECLARATIONS and toward an element's `ComputeStats::declarations`
+when a rule holding one matches it, though its cascade then drops
+them; an inline style's are dropped before they are counted.
 
 ## 5. Bounds and failure
 

@@ -2,18 +2,19 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 pub mod block;
+mod generated;
 pub mod inline;
 pub mod list;
 pub mod text;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, Ordering};
-use td_alloc::{Budget, BudgetShared, BudgetVec};
-use td_css::selectors::Element;
+use td_alloc::{Budget, BudgetShared, BudgetString, BudgetVec};
+use td_css::selectors::{Element, PseudoElement};
 pub use td_css::sharing::StyleId;
 use td_css::sharing::{PoolLimits, StylePool};
 use td_css::{ComputedStyle, ComputedValue, Property, StyleSet};
 use td_dom::{HtmlTree, StateProvider};
-use td_html::document::{Document, Namespace, NodeId};
+use td_html::document::{Document, Namespace, Node, NodeId};
 
 /// Default input admission: a page's markup.
 pub const MAX_PAGE_INPUT: usize = 2 * 1024 * 1024;
@@ -196,9 +197,30 @@ impl CascadeWork {
         }
         Some(units)
     }
+    /// An element's, or a pseudo-element's whose style was computed.
     fn add(&mut self, stats: &td_css::ComputeStats, ceiling: usize) -> Result<(), Error> {
-        let units = Self::units(stats);
-        self.elements = self.elements.saturating_add(1);
+        self.charge(stats, ceiling, true)
+    }
+    /// A pseudo-element td-css computed no style for, as no rule declaring
+    /// `content` selects it, whether none matched or those that did declare
+    /// none: its match work, without an element's unit.
+    fn probe(&mut self, stats: &td_css::ComputeStats, ceiling: usize) -> Result<(), Error> {
+        self.charge(stats, ceiling, false)
+    }
+    fn charge(
+        &mut self,
+        stats: &td_css::ComputeStats,
+        ceiling: usize,
+        element: bool,
+    ) -> Result<(), Error> {
+        let units = Self::units(stats).map(|n| {
+            if element {
+                n
+            } else {
+                n.saturating_sub(ELEMENT_WORK)
+            }
+        });
+        self.elements = self.elements.saturating_add(usize::from(element));
         self.candidate_rules = self.candidate_rules.saturating_add(stats.candidate_rules);
         self.match_steps = self.match_steps.saturating_add(stats.match_steps);
         self.match_bytes = self.match_bytes.saturating_add(stats.match_bytes);
@@ -239,6 +261,10 @@ pub enum BoxKind {
     Text,
     Image,
     Break,
+    /// A `::before` or `::after` box's text, laid as text is: its node is
+    /// the originating element and its text the styled document's own,
+    /// never the DOM's (DESIGN.md, "Generated content").
+    Generated,
 }
 /// A box's part in CSS 2.2's table model (§17.2), by its display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,12 +296,17 @@ impl TableRole {
 }
 #[derive(Clone, Copy, Debug)]
 pub struct BoxNode {
+    /// Its element or text node; for a pseudo-element's boxes, the
+    /// originating element.
     pub node: NodeId,
     pub style: StyleId,
     pub kind: BoxKind,
     pub parent: Option<BoxId>,
     pub first_child: Option<BoxId>,
     pub next_sibling: Option<BoxId>,
+    /// The pseudo-element whose box, or text, it is; None for a DOM
+    /// node's own box (DESIGN.md, "Generated content").
+    pub pseudo: Option<PseudoElement>,
 }
 /// A styled document's declared charges, by the owner that holds each
 /// (DESIGN.md §2, "Whole-page memory"). They are the conservative
@@ -346,6 +377,10 @@ pub struct StyledDocument<'d> {
     /// Whether any block box is a grid container (`grid_container`);
     /// layout lays grids only then.
     grid: bool,
+    /// The pseudo-elements' text, each generated text box's bytes in
+    /// turn, and those boxes' records, in box order.
+    generated_text: BudgetString,
+    generated: BudgetVec<generated::GeneratedText>,
 }
 enum DocumentOwner<'d> {
     Borrowed(&'d Document),
@@ -456,6 +491,10 @@ impl<'d> StyledDocument<'d> {
         let mut root_size = 16.0;
         let mut cascade = CascadeWork::default();
         let mut stats = td_css::ComputeStats::default();
+        let pseudo_rules = sheets.has_pseudo_rules(PseudoElement::Before)
+            || sheets.has_pseudo_rules(PseudoElement::After);
+        let mut generation = generated::Generation::new(memory)?;
+        let mut found_bytes = 0usize;
         for element in tree.elements() {
             if cancelled(cancel) {
                 return Err(Error::Cancelled);
@@ -487,17 +526,90 @@ impl<'d> StyledDocument<'d> {
                 continue;
             }
             let id = styles.intern(computed)?;
-            *node_styles
-                .get_mut(element.node_id().index())
-                .ok_or(Error::Invalid)? = Some(id);
+            let node = element.node_id();
+            *node_styles.get_mut(node.index()).ok_or(Error::Invalid)? = Some(id);
+            if !pseudo_rules || document.node(node).is_none_or(no_pseudo_elements) {
+                continue;
+            }
+            // Its pseudo-elements, which generate boxes (DESIGN.md,
+            // "Generated content"): a probe each, a cascade each selected.
+            for pseudo in [PseudoElement::Before, PseudoElement::After] {
+                if !sheets.has_pseudo_rules(pseudo) {
+                    continue;
+                }
+                let originating = styles.get(id).ok_or(Error::Invalid)?;
+                let computed = sheets.compute_pseudo_with_stats_and_budget(
+                    &element,
+                    pseudo,
+                    originating,
+                    root_size,
+                    &mut stats,
+                    memory,
+                )?;
+                let Some(computed) = computed else {
+                    cascade.probe(&stats, limits.cascade_work)?;
+                    continue;
+                };
+                cascade.add(&stats, limits.cascade_work)?;
+                if !generated::generates(&computed) {
+                    continue;
+                }
+                let style = styles.intern(computed)?;
+                let pool = styles.charged_bytes();
+                generation.found(
+                    generated::Pending {
+                        node: node.index(),
+                        pseudo,
+                        style,
+                    },
+                    &mut |bytes| {
+                        found_bytes = found_bytes
+                            .checked_add(bytes)
+                            .filter(|n| {
+                                n.checked_add(fixed)
+                                    .and_then(|t| t.checked_add(pool))
+                                    .is_some_and(|t| t <= limits.bytes)
+                            })
+                            .ok_or(Error::Limit("MAX_PAGE_BYTES"))?;
+                        Ok(())
+                    },
+                )?;
+            }
         }
+        generation.settle();
+        // Each pseudo-element found makes at most two boxes, beside the
+        // tree's; their records and the link map's slots are admitted
+        // with the found records as construction's scratch.
+        let extra = generation
+            .found_count()
+            .checked_mul(2)
+            .ok_or(Error::Limit("MAX_PAGE_BYTES"))?;
+        let extra_own = extra
+            .checked_mul(size_of::<BoxNode>())
+            .ok_or(Error::Limit("MAX_PAGE_BYTES"))?;
+        let extra_scratch = extra
+            .checked_mul(size_of::<Option<BoxId>>())
+            .and_then(|n| n.checked_add(found_bytes))
+            .ok_or(Error::Limit("MAX_PAGE_BYTES"))?;
+        let fixed = fixed
+            .checked_add(extra_own)
+            .and_then(|n| n.checked_add(extra_scratch))
+            .filter(|n| {
+                n.checked_add(styles.charged_bytes())
+                    .is_some_and(|t| t <= limits.bytes)
+            })
+            .ok_or(Error::Limit("MAX_PAGE_BYTES"))?;
+        let capacity = document
+            .len()
+            .checked_add(extra)
+            .ok_or(Error::Limit("MAX_PAGE_BYTES"))?;
         let mut out = Self {
             document: DocumentOwner::Borrowed(document),
-            styled_bytes: own + styles.charged_bytes(),
+            styled_bytes: own + extra_own + styles.charged_bytes(),
             index_bytes,
-            scratch_bytes,
+            scratch_bytes: scratch_bytes + extra_scratch,
             styles,
-            boxes: td_alloc::BudgetVec::with_capacity(memory, document.len())?,
+            boxes: td_alloc::BudgetVec::with_capacity(memory, capacity)?,
             first: None,
             geometry_count: 0,
             limits: Limits {
@@ -512,12 +624,23 @@ impl<'d> StyledDocument<'d> {
             inline_blocks: false,
             flex: false,
             grid: false,
+            generated_text: BudgetString::new(memory)?,
+            generated: BudgetVec::new(memory)?,
         };
         let mut numbering = list::Numbering::new(memory)?;
-        // List items are admitted while the index and scratch live.
+        // List items and generated text are admitted while the index and
+        // scratch live.
         let list_base = fixed + out.styles.charged_bytes();
         let mut list_bytes = 0usize;
-        let mut last = BudgetVec::filled(memory, document.len(), None)?;
+        let limit = limits.bytes;
+        let mut charge = |bytes: usize| {
+            list_bytes = list_bytes
+                .checked_add(bytes)
+                .filter(|n| n.checked_add(list_base).is_some_and(|t| t <= limit))
+                .ok_or(Error::Limit("MAX_PAGE_BYTES"))?;
+            Ok(())
+        };
+        let mut last = BudgetVec::filled(memory, capacity, None)?;
         let mut parents = BudgetVec::filled(memory, document.len(), None)?;
         let mut depths = BudgetVec::filled(memory, document.len(), 0usize)?;
         let mut previous_root: Option<BoxId> = None;
@@ -553,81 +676,61 @@ impl<'d> StyledDocument<'d> {
                     return Err(Error::Limit("MAX_BOXES"));
                 }
                 let computed = out.styles.get(style).ok_or(Error::Invalid)?;
+                let display = keyword(computed, Property::Display);
                 let kind = if node.text().is_some() {
                     BoxKind::Text
-                } else {
-                    match node.element().map(|e| (e.name.as_str(), e.namespace)) {
-                        // An inline drawing, the only SVG element td-dom
-                        // projects: replaced, its subtree its picture's.
-                        Some(("img", _) | ("svg", Namespace::Svg)) => BoxKind::Image,
-                        // A form control: replaced, its size and what it
-                        // shows the caller's, its subtree (a select's
-                        // options, a textarea's text) laid as none.
-                        Some(("input" | "select" | "textarea", Namespace::Html)) => BoxKind::Image,
-                        Some(("br", _)) => BoxKind::Break,
-                        _ if keyword(computed, Property::Display) == "inline" => BoxKind::Inline,
-                        _ => BoxKind::Block,
+                } else if replaced(node) {
+                    match node.element().map(|e| e.name.as_str()) {
+                        Some("br") => BoxKind::Break,
+                        _ => BoxKind::Image,
                     }
+                } else if display == "inline" {
+                    BoxKind::Inline
+                } else {
+                    BoxKind::Block
                 };
-                if kind == BoxKind::Block
-                    || (kind == BoxKind::Image
-                        && !inline_picture(keyword(computed, Property::Display)))
-                {
-                    out.geometry_count = out.geometry_count.checked_add(1).ok_or(Error::Invalid)?;
-                }
-                let id = BoxId(out.boxes.len());
-                out.boxes.try_push(BoxNode {
-                    node: node_id,
-                    style,
-                    kind,
-                    parent,
-                    first_child: None,
-                    next_sibling: None,
-                })?;
-                if kind == BoxKind::Block {
-                    out.tables |= TableRole::of(keyword(computed, Property::Display)).is_some();
-                }
-                out.floats |= parent.is_some() && float_side(computed, kind).is_some();
-                out.inline_blocks |= parent.is_some() && inline_block(computed, kind);
-                out.flex |= flex_container(computed, kind);
-                out.grid |= grid_container(computed, kind);
+                let list_item = kind == BoxKind::Block && display == "list-item";
+                let marker = keyword(computed, Property::ListStyleType) != "none";
+                out.note(style, kind, parent.is_some())?;
+                let id = link(
+                    &mut out,
+                    (&mut last, &mut previous_root),
+                    BoxNode {
+                        node: node_id,
+                        style,
+                        kind,
+                        parent,
+                        first_child: None,
+                        next_sibling: None,
+                        pseudo: None,
+                    },
+                )?;
                 if let Some(element) = node.element() {
-                    if kind == BoxKind::Block && keyword(computed, Property::Display) == "list-item"
-                    {
-                        if keyword(computed, Property::ListStyleType) != "none" {
+                    if list_item {
+                        if marker {
                             out.marker_count =
                                 out.marker_count.checked_add(1).ok_or(Error::Invalid)?;
                         }
-                        let limit = limits.bytes;
-                        numbering.item(id, node.parent(), element, &mut |bytes| {
-                            list_bytes = list_bytes
-                                .checked_add(bytes)
-                                .filter(|n| n.checked_add(list_base).is_some_and(|t| t <= limit))
-                                .ok_or(Error::Limit("MAX_PAGE_BYTES"))?;
-                            Ok(())
-                        })?;
+                        numbering.item(id, node.parent(), element, &mut charge)?;
                     }
                     numbering.enter(node_id, element)?;
                 }
                 *parents.get_mut(node_id.index()).ok_or(Error::Invalid)? = Some(id);
                 *depths.get_mut(node_id.index()).ok_or(Error::Invalid)? = depth;
-                let previous = match parent {
-                    Some(p) => last.get(p.0).copied().flatten(),
-                    None => previous_root,
-                };
-                if let Some(p) = previous {
-                    out.boxes.get_mut(p.0).ok_or(Error::Invalid)?.next_sibling = Some(id);
-                } else if let Some(p) = parent {
-                    out.boxes.get_mut(p.0).ok_or(Error::Invalid)?.first_child = Some(id);
-                } else {
-                    out.first = Some(id);
-                }
-                if let Some(p) = parent {
-                    *last.get_mut(p.0).ok_or(Error::Invalid)? = Some(id);
-                } else {
-                    previous_root = Some(id);
-                }
                 descend = !matches!(kind, BoxKind::Image | BoxKind::Break);
+                // Its `::before` box, its first child.
+                if extra > 0 && matches!(kind, BoxKind::Block | BoxKind::Inline) {
+                    if let Some(style) = generation.style_of(node_id.index(), PseudoElement::Before)
+                    {
+                        out.pseudo_boxes(
+                            (id, depth),
+                            (PseudoElement::Before, style),
+                            &mut generation,
+                            (&mut last, &mut previous_root),
+                            &mut charge,
+                        )?;
+                    }
+                }
             }
             // After this node's depth and box tests, so they refuse by name.
             if visited.is_multiple_of(CANCEL_INTERVAL) && cancelled(cancel) {
@@ -641,6 +744,24 @@ impl<'d> StyledDocument<'d> {
             }
             let mut cursor = node_id;
             loop {
+                // Its subtree done: its `::after` box, its last child.
+                if extra > 0 {
+                    let owner = parents.get(cursor.index()).copied().flatten();
+                    let style = generation.style_of(cursor.index(), PseudoElement::After);
+                    if let (Some(owner), Some(style)) = (owner, style) {
+                        let b = out.boxes.get(owner.0).ok_or(Error::Invalid)?;
+                        if b.node == cursor && matches!(b.kind, BoxKind::Block | BoxKind::Inline) {
+                            let depth = depths.get(cursor.index()).copied().unwrap_or(0);
+                            out.pseudo_boxes(
+                                (owner, depth),
+                                (PseudoElement::After, style),
+                                &mut generation,
+                                (&mut last, &mut previous_root),
+                                &mut charge,
+                            )?;
+                        }
+                    }
+                }
                 numbering.leave(cursor)?;
                 let node = document.node(cursor).ok_or(Error::Invalid)?;
                 if let Some(sibling) = node.next_sibling() {
@@ -657,11 +778,122 @@ impl<'d> StyledDocument<'d> {
             }
         }
         out.list_items = numbering.finish()?;
+        (out.generated_text, out.generated) = generation.finish();
         out.styled_bytes = out
             .styled_bytes
             .checked_add(list_bytes)
             .ok_or(Error::Invalid)?;
         Ok(out)
+    }
+    /// A new box of `kind` in `style`: what layout must look for, and the
+    /// geometry it lays; `child` unless it is the root.
+    fn note(&mut self, style: StyleId, kind: BoxKind, child: bool) -> Result<(), Error> {
+        let computed = self.styles.get(style).ok_or(Error::Invalid)?;
+        let display = keyword(computed, Property::Display);
+        if kind == BoxKind::Block || (kind == BoxKind::Image && !inline_picture(display)) {
+            self.geometry_count = self.geometry_count.checked_add(1).ok_or(Error::Invalid)?;
+        }
+        if kind == BoxKind::Block {
+            self.tables |= TableRole::of(display).is_some();
+        }
+        self.floats |= child && float_side(computed, kind).is_some();
+        self.inline_blocks |= child && inline_block(computed, kind);
+        self.flex |= flex_container(computed, kind);
+        self.grid |= grid_container(computed, kind);
+        Ok(())
+    }
+    /// Room for one more box, `depth` deep.
+    fn admit(&self, depth: usize) -> Result<(), Error> {
+        if depth > self.limits.depth {
+            return Err(Error::Limit("MAX_DEPTH"));
+        }
+        if self.boxes.len() >= self.limits.boxes {
+            return Err(Error::Limit("MAX_BOXES"));
+        }
+        Ok(())
+    }
+    /// The boxes of element box `owner`'s `pseudo`-element in `style`,
+    /// the element `depth` deep: a box of its display, inline or block,
+    /// its last child so far, and in it, unless its `content` gives no
+    /// text, a generated text box (DESIGN.md, "Generated content").
+    fn pseudo_boxes(
+        &mut self,
+        (owner, depth): (BoxId, usize),
+        (pseudo, style): (PseudoElement, StyleId),
+        generation: &mut generated::Generation,
+        links: (&mut BudgetVec<Option<BoxId>>, &mut Option<BoxId>),
+        charge: &mut dyn FnMut(usize) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let node = self.boxes.get(owner.0).ok_or(Error::Invalid)?.node;
+        let computed = self.styles.get(style).ok_or(Error::Invalid)?;
+        let kind = if keyword(computed, Property::Display) == "inline" {
+            BoxKind::Inline
+        } else {
+            BoxKind::Block
+        };
+        let (last, previous_root) = links;
+        self.admit(depth.saturating_add(1))?;
+        self.note(style, kind, true)?;
+        let b = BoxNode {
+            node,
+            style,
+            kind,
+            parent: Some(owner),
+            first_child: None,
+            next_sibling: None,
+            pseudo: Some(pseudo),
+        };
+        let own = link(self, (&mut *last, &mut *previous_root), b)?;
+        let leaf = BoxId(self.boxes.len());
+        let computed = self.styles.get(style).ok_or(Error::Invalid)?;
+        if generation.text(leaf, computed, charge)? {
+            self.admit(depth.saturating_add(2))?;
+            let b = BoxNode {
+                kind: BoxKind::Generated,
+                parent: Some(own),
+                ..b
+            };
+            link(self, (last, previous_root), b)?;
+        }
+        Ok(())
+    }
+    /// A generated text box's text, and where it starts in the styled
+    /// document's generated text; None for any other box.
+    pub fn generated_text(&self, id: BoxId) -> Option<(usize, &str)> {
+        let at = self
+            .generated
+            .binary_search_by_key(&id.0, |g| g.id.0)
+            .ok()?;
+        let g = self.generated.get(at)?;
+        let (start, end) = (g.start as usize, g.end as usize);
+        Some((start, self.generated_text.get(start..end)?))
+    }
+    /// Bytes of the generated text.
+    pub(crate) fn generated_slice(&self, range: core::ops::Range<usize>) -> Option<&str> {
+        self.generated_text.get(range)
+    }
+    /// The text a fragment shows bytes of: its text node's, or, for a
+    /// generated fragment, the styled document's generated text.
+    pub fn fragment_text(&self, fragment: &inline::TextFragment) -> Option<&str> {
+        let range = fragment.range.start..fragment.range.end;
+        if fragment.generated {
+            self.generated_text.get(range)
+        } else {
+            self.document().node(fragment.node)?.text()?.get(range)
+        }
+    }
+    /// The generated text box a generated fragment was laid from; None
+    /// for any other fragment.
+    pub fn generated_box(&self, fragment: &inline::TextFragment) -> Option<BoxId> {
+        if !fragment.generated {
+            return None;
+        }
+        let start = u32::try_from(fragment.range.start).ok()?;
+        let at = self.generated.partition_point(|g| g.end <= start);
+        self.generated
+            .get(at)
+            .filter(|g| g.start <= start)
+            .map(|g| g.id)
     }
     pub fn document(&self) -> &Document {
         match &self.document {
@@ -719,7 +951,7 @@ impl<'d> StyledDocument<'d> {
         } else {
             BoxKind::Block
         };
-        root != Some(geometry.node)
+        (geometry.pseudo.is_some() || root != Some(geometry.node))
             && self
                 .style(geometry.style)
                 .is_some_and(|style| float_side(style, kind).is_some())
@@ -732,7 +964,7 @@ impl<'d> StyledDocument<'d> {
             return false;
         }
         let root = self.first.and_then(|id| self.box_node(id)).map(|b| b.node);
-        root != Some(geometry.node)
+        (geometry.pseudo.is_some() || root != Some(geometry.node))
             && self
                 .style(geometry.style)
                 .is_some_and(|style| inline_block(style, BoxKind::Block))
@@ -871,6 +1103,8 @@ impl StyledDocument<'static> {
             inline_blocks,
             flex,
             grid,
+            generated_text,
+            generated,
             ..
         } = built;
         Ok(Self {
@@ -891,8 +1125,66 @@ impl StyledDocument<'static> {
             inline_blocks,
             flex,
             grid,
+            generated_text,
+            generated,
         })
     }
+}
+/// Whether `node` is an element laid as a replaced box or a break, whose
+/// children are not laid: an `img`, an inline drawing (the only SVG
+/// element td-dom projects), a form control (`input`, `select`,
+/// `textarea`) or a `br`.
+fn replaced(node: &Node) -> bool {
+    matches!(
+        node.element().map(|e| (e.name.as_str(), e.namespace)),
+        Some(
+            ("img" | "br", _)
+                | ("svg", Namespace::Svg)
+                | ("input" | "select" | "textarea", Namespace::Html)
+        )
+    )
+}
+/// Whether `node` has no pseudo-element boxes: a replaced element or a
+/// break, or an element browsers replace by what it embeds (`iframe`,
+/// `object`, `embed`, `video`, `audio`, `canvas`), which td lays as a
+/// box of its fallback content and draws no `::before` or `::after` on
+/// either (DESIGN.md, "Generated content").
+fn no_pseudo_elements(node: &Node) -> bool {
+    replaced(node)
+        || matches!(
+            node.element().map(|e| (e.name.as_str(), e.namespace)),
+            Some((
+                "iframe" | "object" | "embed" | "video" | "audio" | "canvas",
+                Namespace::Html
+            ))
+        )
+}
+/// Pushes `b`, its parent's last child so far, or the last root.
+fn link(
+    out: &mut StyledDocument<'_>,
+    (last, previous_root): (&mut BudgetVec<Option<BoxId>>, &mut Option<BoxId>),
+    b: BoxNode,
+) -> Result<BoxId, Error> {
+    let id = BoxId(out.boxes.len());
+    let parent = b.parent;
+    out.boxes.try_push(b)?;
+    let previous = match parent {
+        Some(p) => last.get(p.0).copied().flatten(),
+        None => *previous_root,
+    };
+    if let Some(p) = previous {
+        out.boxes.get_mut(p.0).ok_or(Error::Invalid)?.next_sibling = Some(id);
+    } else if let Some(p) = parent {
+        out.boxes.get_mut(p.0).ok_or(Error::Invalid)?.first_child = Some(id);
+    } else {
+        out.first = Some(id);
+    }
+    if let Some(p) = parent {
+        *last.get_mut(p.0).ok_or(Error::Invalid)? = Some(id);
+    } else {
+        *previous_root = Some(id);
+    }
+    Ok(id)
 }
 /// The side a box of `kind` floats to: a block, or an image laid as a
 /// block, whose `float` is left or right and whose display is not a

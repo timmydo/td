@@ -410,13 +410,13 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
             let b = *self.styled.box_node(id).ok_or(Error::Invalid)?;
             let style = self.styled.style(b.style).ok_or(Error::Invalid)?;
             match b.kind {
-                BoxKind::Text => {
-                    let text = self
-                        .styled
-                        .document()
-                        .node(b.node)
-                        .and_then(|n| n.text())
-                        .ok_or(Error::Invalid)?;
+                BoxKind::Text | BoxKind::Generated => {
+                    let text = if b.kind == BoxKind::Text {
+                        self.styled.document().node(b.node).and_then(|n| n.text())
+                    } else {
+                        self.styled.generated_text(id).map(|(_, text)| text)
+                    }
+                    .ok_or(Error::Invalid)?;
                     let (preserve, newline, soft) = white_space(style);
                     let spacing = letter_spacing(style);
                     for scalar in text.chars() {

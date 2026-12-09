@@ -11,6 +11,7 @@ use crate::inline::{Blank, FitCopy, Inline, Set};
 use crate::sheets::Omitted;
 use crate::tree::{Tree, NONE};
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetVec};
+use td_css::selectors::PseudoElement;
 use td_css::values::{ComputedValue, Property};
 use td_css::{ComputedStyle, StyleSet};
 use td_html::document::NodeId;
@@ -319,6 +320,9 @@ pub struct Laid {
     parents: BudgetVec<u32>,
     /// Each node's geometry, by node index.
     node_geometry: BudgetVec<u32>,
+    /// Each block-level pseudo-element's geometry, sorted by its element
+    /// and which.
+    pseudo_geometry: BudgetVec<PseudoGeometry>,
     /// Links that laid a fragment or replaced box, in tree order, each
     /// with the line its first lies on.
     links: BudgetVec<(NodeId, u32)>,
@@ -356,7 +360,7 @@ type Short = (usize, usize, usize, (f32, f32));
 fn floats_last(
     layout: &Layout,
     styled: &StyledDocument<'static>,
-    tree: &Tree,
+    keys: &[TreeKey],
     parents: &[u32],
     painted: &mut [u32],
     memory: &Budget,
@@ -382,14 +386,38 @@ fn floats_last(
         }
     }
     painted.sort_unstable_by_key(|&at| {
-        let rank = layout
-            .boxes
-            .get(at as usize)
-            .map_or(NONE, |g: &BoxGeometry| tree.rank(g.node));
+        let key = keys.get(at as usize).copied().unwrap_or((NONE, 0, 0));
         let depth = depth.get(at as usize).copied().unwrap_or(0);
-        (depth, rank, u32::MAX - at)
+        (depth, key)
     });
     Ok(())
+}
+
+/// A geometry's place in tree order: its node's rank, then 0 for its own,
+/// 1 for its `::before`'s and 2 for its `::after`'s, then which first.
+type TreeKey = (u32, u8, u32);
+
+/// Each geometry's `TreeKey`. An element's own geometry comes at its
+/// rank, of one node's the outermost (last in postorder) first; its
+/// `::before`'s just after it, before its children's, and its
+/// `::after`'s after its last descendant's, the innermost of those
+/// ending there first, as the pseudo-elements are its first and last
+/// children (td-layout/DESIGN.md, "Generated content").
+fn tree_keys(
+    layout: &Layout,
+    tree: &Tree,
+    memory: &Budget,
+) -> Result<BudgetVec<TreeKey>, BudgetError> {
+    let mut keys = td_alloc::BudgetVec::with_capacity(memory, layout.boxes.len())?;
+    for (at, g) in layout.boxes.iter().enumerate() {
+        let at = u32::try_from(at).unwrap_or(NONE);
+        keys.try_push(match g.pseudo {
+            None => (tree.rank(g.node), 0, u32::MAX - at),
+            Some(PseudoElement::Before) => (tree.rank(g.node), 1, u32::MAX - at),
+            Some(PseudoElement::After) => (tree.rank(tree.last_within(g.node)), 2, at),
+        })?;
+    }
+    Ok(keys)
 }
 
 /// An inline picture fitted to the box a layout lays it in: its node's
@@ -704,8 +732,18 @@ const WALK_INTERVAL: usize = 4096;
 /// geometry.
 struct Ancestry {
     node_geometry: BudgetVec<u32>,
+    pseudo_geometry: BudgetVec<PseudoGeometry>,
     clips: BudgetVec<Clip>,
     parents: BudgetVec<u32>,
+}
+
+/// A pseudo-element's geometry: its element's node index, 0 for
+/// `::before` and 1 for `::after`, and the geometry's index.
+type PseudoGeometry = (u32, u8, u32);
+
+fn pseudo_key(node: NodeId, pseudo: PseudoElement) -> (u32, u8) {
+    let node = u32::try_from(node.index()).unwrap_or(NONE);
+    (node, u8::from(pseudo == PseudoElement::After))
 }
 
 /// `Ancestry` over `layout`, its geometry visited in tree order
@@ -721,6 +759,7 @@ fn ancestry(
     let tree = styled.tree();
     let count = layout.boxes.len();
     let mut node_geometry = BudgetVec::filled(memory, tree.document().len(), NONE)?;
+    let mut pseudo_geometry = BudgetVec::new(memory)?;
     let mut clips = BudgetVec::filled(memory, count, Clip::NONE)?;
     let mut parents = BudgetVec::filled(memory, count, NONE)?;
     let mut steps = 0usize;
@@ -738,9 +777,14 @@ fn ancestry(
         let Some(geometry) = layout.boxes.get(at as usize) else {
             continue;
         };
-        // The nearest ancestor element with geometry, already visited.
+        // The nearest ancestor element with geometry, already visited: a
+        // pseudo-element's own element's first, which it lies in.
         let mut parent = NONE;
-        let mut up = tree.document().node(geometry.node).and_then(|n| n.parent());
+        let mut up = if geometry.pseudo.is_some() {
+            Some(geometry.node)
+        } else {
+            tree.document().node(geometry.node).and_then(|n| n.parent())
+        };
         while let Some(node) = up {
             tick()?;
             let found = node_geometry.get(node.index()).copied().unwrap_or(NONE);
@@ -750,9 +794,19 @@ fn ancestry(
             }
             up = tree.document().node(node).and_then(|n| n.parent());
         }
-        if let Some(slot) = node_geometry.get_mut(geometry.node.index()) {
-            if *slot == NONE {
-                *slot = at;
+        // A node's geometry is its own; a pseudo-element's is kept apart,
+        // where a line its box lays finds its clip and ground.
+        match geometry.pseudo {
+            None => {
+                if let Some(slot) = node_geometry.get_mut(geometry.node.index()) {
+                    if *slot == NONE {
+                        *slot = at;
+                    }
+                }
+            }
+            Some(pseudo) => {
+                let (node, which) = pseudo_key(geometry.node, pseudo);
+                pseudo_geometry.try_push((node, which, at))?;
             }
         }
         let outer = clips.get(parent as usize).copied().unwrap_or(Clip::NONE);
@@ -776,8 +830,10 @@ fn ancestry(
             *slot = parent;
         }
     }
+    pseudo_geometry.sort_unstable();
     Ok(Ancestry {
         node_geometry,
+        pseudo_geometry,
         clips,
         parents,
     })
@@ -843,24 +899,19 @@ impl Laid {
             Some(Extent::over(top, bottom, from, to))
         })?;
         let tree = styled.tree();
-        // Geometry in tree order: by rank, and of one node's, outermost
-        // (last in postorder) first.
         let count = layout.boxes.len();
+        let keys = tree_keys(&layout, tree, memory)?;
+        let key = |at: u32| keys.get(at as usize).copied().unwrap_or((NONE, 0, 0));
         let mut painted = td_alloc::BudgetVec::with_capacity(memory, count)?;
         for at in 0..count {
             painted.try_push(u32::try_from(at).unwrap_or(NONE))?;
         }
-        painted.sort_unstable_by_key(|&at| {
-            let rank = layout
-                .boxes
-                .get(at as usize)
-                .map_or(NONE, |g: &BoxGeometry| tree.rank(g.node));
-            (rank, u32::MAX - at)
-        });
+        painted.sort_unstable_by_key(|&at| key(at));
         #[cfg(test)]
         tests::before_walk(cancel);
         let Ancestry {
             node_geometry,
+            pseudo_geometry,
             clips,
             parents,
         } = ancestry(
@@ -877,7 +928,7 @@ impl Laid {
             floats_last(
                 &layout,
                 styled.styled(),
-                tree,
+                &keys,
                 &parents,
                 &mut painted,
                 memory,
@@ -985,6 +1036,7 @@ impl Laid {
             clips,
             parents,
             node_geometry,
+            pseudo_geometry,
             links,
             focusables,
             outer: BudgetVec::new(memory)?,
@@ -1258,11 +1310,33 @@ impl Laid {
         (at != NONE).then_some(at)
     }
 
-    /// The clip a line's content is drawn in: its block's.
-    pub fn line_clip(&self, line: &Line) -> Clip {
+    /// The geometry a box laid: a pseudo-element's box's its own, never
+    /// its element's, which a node's geometry is.
+    pub fn box_geometry(&self, b: &BoxNode) -> Option<u32> {
+        let Some(pseudo) = b.pseudo else {
+            return self.geometry_of(b.node);
+        };
+        let key = pseudo_key(b.node, pseudo);
+        // The first of the key's, should a pseudo-element lay two.
+        let at = self
+            .pseudo_geometry
+            .partition_point(|&(node, which, _)| (node, which) < key);
+        self.pseudo_geometry
+            .get(at)
+            .filter(|&&(node, which, _)| (node, which) == key)
+            .map(|&(_, _, geometry)| geometry)
+    }
+
+    /// The geometry of the block that laid a line.
+    pub fn line_geometry(&self, line: &Line) -> Option<u32> {
         line.block()
             .and_then(|block| self.styled.node_of(block.index()))
-            .and_then(|b| self.geometry_of(b.node))
+            .and_then(|b| self.box_geometry(b))
+    }
+
+    /// The clip a line's content is drawn in: its block's.
+    pub fn line_clip(&self, line: &Line) -> Clip {
+        self.line_geometry(line)
             .map_or(Clip::NONE, |at| self.clip(at))
     }
 
@@ -1360,6 +1434,7 @@ impl Laid {
                 (self.painted.capacity() + self.parents.capacity() + self.node_geometry.capacity())
                     * 4
                     + self.clips.capacity() * std::mem::size_of::<Clip>()
+                    + self.pseudo_geometry.capacity() * std::mem::size_of::<PseudoGeometry>()
                     + (self.links.capacity() + self.focusables.capacity())
                         * std::mem::size_of::<(NodeId, u32)>()
                     + self.outer.capacity() * 4

@@ -420,8 +420,6 @@ fn list_style_shorthand_sets_type_and_position_and_drops_an_image() {
 #[test]
 fn extra_grammars_reject_unsupported_values_and_clamp_numeric_ranges() {
     for (p, bad) in [
-        (Position, "absolute"),
-        (Position, "fixed"),
         (MinWidth, "-1px"),
         (MinHeight, "none"),
         (LetterSpacing, "10%"),

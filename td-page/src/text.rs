@@ -91,9 +91,17 @@ fn replaced_item(laid: &Laid, at: usize, r: &ReplacedFragment) -> Item {
     }
 }
 
-/// A line's pieces in tree order.
+/// A line's pieces in tree order. A generated fragment, a `::before` or
+/// `::after`'s text, is none: it holds no place, so nothing finds,
+/// selects or copies it (td-web/DESIGN.md, "Places, find, selection
+/// and links").
 pub fn items<'a>(laid: &'a Laid, line: &'a Line) -> impl Iterator<Item = Item> + 'a {
-    let mut texts = line.fragments.iter().enumerate().peekable();
+    let mut texts = line
+        .fragments
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !f.generated)
+        .peekable();
     let mut replaced = line.replaced.iter().enumerate().peekable();
     std::iter::from_fn(move || {
         let text = texts.peek().map(|&(at, f)| text_item(laid, at, f));
@@ -141,14 +149,10 @@ fn shown_items<'a>(laid: &'a Laid, line: &'a Line) -> impl Iterator<Item = Item>
     })
 }
 
-/// The text a text fragment's node holds in its range.
+/// The text a text fragment shows bytes of: its text node's, or a generated
+/// fragment's in the styled document's generated text.
 pub fn fragment_text<'a>(laid: &'a Laid, f: &TextFragment) -> &'a str {
-    laid.tree()
-        .document()
-        .node(f.node)
-        .and_then(|node| node.text())
-        .and_then(|text| text.get(f.range.start..f.range.end))
-        .unwrap_or("")
+    laid.styled().styled().fragment_text(f).unwrap_or("")
 }
 
 /// Whether a line ends its paragraph.
@@ -1744,6 +1748,11 @@ pub fn extents_until(
 /// the nearest span's lines are looked at first, then only those of a
 /// span no further.
 pub fn line_at(laid: &Laid, x: f64, y: f64) -> Option<usize> {
+    line_near(laid, x, y, |line| items(laid, line).next().is_some())
+}
+
+/// `line_at` among the lines `keep` takes.
+fn line_near(laid: &Laid, x: f64, y: f64, keep: impl Fn(&Line) -> bool) -> Option<usize> {
     let lines = laid.lines();
     let spans = laid.line_spans();
     // How many lines a line lies within.
@@ -1767,7 +1776,7 @@ pub fn line_at(laid: &Laid, x: f64, y: f64) -> Option<usize> {
     let scan = |chunk: usize, best: &mut Option<(f64, f64, usize)>| {
         let from = chunk.saturating_mul(CHUNK);
         for (at, line) in lines.iter().enumerate().skip(from).take(CHUNK) {
-            if items(laid, line).next().is_none() {
+            if !keep(line) {
                 continue;
             }
             let dy = if y < line.y {
@@ -1822,6 +1831,21 @@ pub fn horizontal(line: &Line) -> (f64, f64) {
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, r), (a, b)| {
             (l.min(a), r.max(b))
         })
+}
+
+/// The originating element of the painted generated fragment under a
+/// point in CSS px, if any: a `::before` or `::after`'s text holds no
+/// place, but a link holding it is pointed at through it.
+pub fn generated_at(laid: &Laid, x: f64, y: f64) -> Option<NodeId> {
+    let generated = |line: &Line| line.fragments.iter().any(|f| f.generated);
+    let line = laid.lines().get(line_near(laid, x, y, generated)?)?;
+    if y < line.y || y >= line.y + line.height {
+        return None;
+    }
+    line.fragments
+        .iter()
+        .find(|f| f.generated && x >= f.x && x < f.x + f.width && !hidden(laid, f.style))
+        .map(|f| f.node)
 }
 
 /// The place nearest a point in CSS px: on a line, between the scalars by
@@ -2075,6 +2099,37 @@ mod tests {
     fn paragraphs_end_at_newlines_breaks_and_blocks() {
         let laid = laid("<p>one two</p><p>three<br>four</p><pre>five\nsix</pre>");
         assert_eq!(all(&laid), "one two\nthree\nfour\nfive\nsix");
+    }
+
+    /// A `::before` or `::after`'s text is laid and painted but is no
+    /// piece: it holds no place, so it is never copied or selected and
+    /// the keys step past it, as browsers leave it out of a selection.
+    #[test]
+    fn generated_text_is_no_piece_and_is_not_copied() {
+        let laid = laid(
+            "<style>p::before{content:'one '}p::after{content:' two'}\
+             b::before{content:'gen';display:block}</style><p>mid</p><p>x<b>y</b>",
+        );
+        let line = &laid.lines()[0];
+        assert_eq!(line.fragments.len(), 3);
+        let pieces: Vec<Item> = items(&laid, line).collect();
+        assert_eq!(pieces.len(), 1);
+        assert!(matches!(pieces[0].piece, Piece::Text(1)));
+        assert_eq!(all(&laid), "mid\nx\ny");
+        // Its bytes are read from the generated text, a DOM fragment's from
+        // its node.
+        assert_eq!(fragment_text(&laid, &line.fragments[0]), "one ");
+        assert_eq!(fragment_text(&laid, &line.fragments[1]), "mid");
+        // Its line, the block `::before`'s, lays no piece.
+        let generated = laid
+            .lines()
+            .iter()
+            .filter(|l| l.fragments.iter().all(|f| f.generated))
+            .count();
+        assert_eq!(generated, 1);
+        let (start, _) = page_bounds(&laid);
+        let next = mv(&laid, start, Move::Right);
+        assert_eq!(next.offset, 1);
     }
 
     #[test]

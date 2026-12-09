@@ -1008,7 +1008,13 @@ fn paint_text(
     if frame.x(f.x + f.width) < left_edge || frame.x(f.x) > right_edge {
         return;
     }
-    let box_index = styled.box_of(f.node);
+    // A generated fragment's box is its generated text box, within its
+    // pseudo-element's box, whose tint and decorations it takes.
+    let box_index = if f.generated {
+        styled.styled().generated_box(f).map(|id| id.index())
+    } else {
+        styled.box_of(f.node)
+    };
     let mut ground = ground;
     if let Some(index) = box_index {
         let Some(tint) = inline_tint(p, tints, styled, index) else {
@@ -1069,12 +1075,9 @@ fn paint_text(
     };
     // td-layout scans a tabbed fragment whole before it replays it.
     if f.display == DisplayText::Source {
-        let tabbed = laid
-            .tree()
-            .document()
-            .node(f.node)
-            .and_then(|n| n.text())
-            .and_then(|text| text.get(f.range.start..f.range.end))
+        let tabbed = styled
+            .styled()
+            .fragment_text(f)
             .filter(|text| text.contains('\t'));
         if tabbed.is_some_and(|text| !p.work(text.len())) {
             return;
@@ -1094,7 +1097,15 @@ fn paint_text(
         if end < left_edge || x > right_edge {
             return ControlFlow::Continue(());
         }
-        let mark = mark_of(marks, link, e.start, &mut hits);
+        // Generated text holds no place, so no match or selection marks
+        // it; a focused link marks it with the rest of the link.
+        let mark = if !f.generated {
+            mark_of(marks, link, e.start, &mut hits)
+        } else if link.is_some() && link == marks.link {
+            Mark::Selected
+        } else {
+            Mark::None
+        };
         match run {
             Some((from, _, m)) if m == mark && pending < glyphs.len() => run = Some((from, end, m)),
             _ => {
@@ -1854,10 +1865,7 @@ pub fn paint(
             let Some(clip) = frame.clip(laid.line_clip(line)) else {
                 continue;
             };
-            let block = line
-                .block()
-                .and_then(|b| styled.node_of(b.index()))
-                .and_then(|b| laid.geometry_of(b.node));
+            let block = laid.line_geometry(line);
             let Some(ground) = ground_of(&mut p, &mut grounds, laid, block, canvas) else {
                 break 'lines;
             };
@@ -2076,6 +2084,137 @@ mod tests {
             ),
             Some(0x808080)
         );
+    }
+
+    /// A `::before` or `::after`'s text is painted in its own colour over
+    /// its own inline background and with its own decorations; selecting
+    /// the whole page does not mark it, as it holds no place.
+    #[test]
+    fn generated_text_is_painted_in_its_own_style_and_never_selected() {
+        let markup = "<style>p::before{content:'gen';color:#102030;background:#405060;\
+                      text-decoration:underline}p::after{content:'!'}</style>\
+                      <p style=margin:0>ab";
+        let (out, _) = draws(markup, Marks::default());
+        assert_eq!(glyphs(&out), "genab!");
+        let ink = |out: &[Draw], c: char| {
+            out.iter()
+                .find_map(|d| match d.primitive {
+                    Primitive::Glyph { scalar, style, .. } if scalar == c => Some(style.ink),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(ink(&out, 'g'), 0x102030);
+        assert_ne!(ink(&out, 'a'), 0x102030);
+        let page = laid(markup);
+        let width = page.lines()[0].fragments[0].width.round() as u32;
+        let fills = fills(&out);
+        // Its background under its three letters, and its underline.
+        assert!(fills
+            .iter()
+            .any(|(r, c)| *c == 0x405060 && r.width == width));
+        assert!(fills
+            .iter()
+            .any(|(r, c)| *c == 0x102030 && r.width == width && r.height == 1));
+        let (start, end) = text::page_bounds(&page);
+        let (selected, _) = draws(
+            markup,
+            Marks {
+                selection: Some((start, end)),
+                ..Marks::default()
+            },
+        );
+        assert_eq!(ink(&selected, 'a'), PAPER);
+        assert_eq!(ink(&selected, 'g'), 0x102030);
+        assert_ne!(ink(&selected, '!'), PAPER);
+        // Not where the selection runs across its element either; but a
+        // focused link marks its generated text with the rest of it.
+        let across = "<style>p+p::before{content:'gen';color:#102030}</style>\
+                      <p style=margin:0>ab<p style=margin:0>cd<a href=/x>ef</a>";
+        let page = laid(across);
+        let (start, end) = text::page_bounds(&page);
+        let (selected, _) = draws(
+            across,
+            Marks {
+                selection: Some((start, end)),
+                ..Marks::default()
+            },
+        );
+        assert_eq!(ink(&selected, 'c'), PAPER);
+        assert_eq!(ink(&selected, 'g'), 0x102030);
+        let link = "<style>a::before{content:'gen';color:#102030}</style><a href=/x>ef</a>";
+        let page = laid(link);
+        let (focused, _) = draws(
+            link,
+            Marks {
+                link: Some(page.links()[0].0),
+                ..Marks::default()
+            },
+        );
+        assert_eq!(ink(&focused, 'g'), PAPER);
+        assert_eq!(ink(&focused, 'e'), PAPER);
+    }
+
+    /// A block pseudo-element's box lies in its element's: its element's
+    /// `overflow` clips it, and an `::after`'s is painted after the
+    /// element's children, a `::before`'s before them.
+    #[test]
+    fn a_block_pseudo_elements_box_lies_in_its_elements() {
+        let markup = "<style>#d::before{content:'';display:block;height:100px;\
+                      background:#405060}#e::after{content:'';display:block;height:10px;\
+                      background:#708090}#e::before{content:'';display:block;height:10px;\
+                      background:#506070}</style><body style=margin:0>\
+                      <div id=d style=overflow:hidden;height:20px>x</div>\
+                      <div id=e><p style=margin:0;background:#102030>y</p></div>";
+        let (out, _) = draws(markup, Marks::default());
+        let fills = fills(&out);
+        let clip = fills.iter().find(|(_, c)| *c == 0x405060).unwrap().0;
+        assert!(clip.height <= 20, "{clip:?}");
+        let at = |c: u32| fills.iter().position(|(_, x)| *x == c).unwrap();
+        assert!(at(0x506070) < at(0x102030));
+        assert!(at(0x102030) < at(0x708090));
+    }
+
+    /// A line a pseudo-element's own box lays is drawn in that box's clip
+    /// and over its ground: an inline element's inline-block `::before`
+    /// within an `overflow: hidden` block is clipped by it, a badge
+    /// `::after`'s text stands on its own background, and a block
+    /// `::before` with `overflow: hidden` clips its own text.
+    #[test]
+    fn a_pseudo_elements_lines_take_its_own_boxs_clip_and_ground() {
+        let glyphs_of = |out: &[Draw], c: char| -> Vec<(Rect, u32)> {
+            out.iter()
+                .filter_map(|d| match d.primitive {
+                    Primitive::Glyph { scalar, style, .. } if scalar == c => {
+                        Some((d.clip, style.background))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let (out, _) = draws(
+            "<style>i::before{content:'WWWWWWWWWW';display:inline-block;\
+             white-space:nowrap}</style><body style=margin:0>\
+             <div style=overflow:hidden;width:30px;height:200px><i>x</i></div>",
+            Marks::default(),
+        );
+        let w = glyphs_of(&out, 'W');
+        assert!(!w.is_empty() && w.iter().all(|(clip, _)| clip.x + clip.width as i64 <= 30));
+        let (out, _) = draws(
+            "<style>span::after{content:'b';display:inline-block;background:#cc0000;\
+             color:#ffffff}</style><p>a<span>c</span>",
+            Marks::default(),
+        );
+        let (b, c) = (glyphs_of(&out, 'b'), glyphs_of(&out, 'c'));
+        assert!(!b.is_empty() && b.iter().all(|&(_, ground)| ground == 0xcc0000));
+        assert!(!c.is_empty() && c.iter().all(|&(_, ground)| ground != 0xcc0000));
+        let (out, _) = draws(
+            "<style>p::before{content:'WWWWWWWWWW';display:block;overflow:hidden;\
+             width:20px;white-space:nowrap}</style><body style=margin:0><p>x",
+            Marks::default(),
+        );
+        let w = glyphs_of(&out, 'W');
+        assert!(!w.is_empty() && w.iter().all(|(clip, _)| clip.x + clip.width as i64 <= 20));
     }
 
     #[test]

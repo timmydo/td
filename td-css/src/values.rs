@@ -819,6 +819,7 @@ impl Specified {
             Self::RelativeWeight(v) => Self::RelativeWeight(*v),
             Self::Spacing(axes) => Self::Spacing(axes.try_clone()?),
             Self::Tracks(list) => Self::Tracks(list.try_clone()?),
+            Self::Positioned(word) => Self::Positioned(word),
         })
     }
 }
@@ -880,6 +881,17 @@ pub(crate) enum Specified {
     /// A track list whose lengths need the element's font sizes; one
     /// that needs none is computed as parsed, `Ready`.
     Tracks(BudgetShared<TrackList<Axis>>),
+    /// `position: absolute` or `fixed`: only a pseudo-element's cascade
+    /// takes it, computing the keyword; an element's drops it as the
+    /// invalid value it is to every other caller (DESIGN.md, "Generated
+    /// content").
+    Positioned(&'static str),
+}
+impl Specified {
+    /// Whether an element's own cascade drops it.
+    pub(crate) fn positioned(&self) -> bool {
+        matches!(self, Self::Positioned(_))
+    }
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Axis {
@@ -1513,6 +1525,7 @@ pub(crate) fn compute_value(
             }
         }
         Specified::Ready(value) => value.try_clone()?,
+        Specified::Positioned(word) => ComputedValue::Keyword(word),
         Specified::CurrentColor => ComputedValue::Color(if property == Property::Color {
             parent.map(ComputedStyle::color).unwrap_or(Color::BLACK)
         } else {

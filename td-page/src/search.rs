@@ -152,6 +152,19 @@ mod tests {
             .collect()
     }
 
+    /// A `::before` or `::after`'s text is not found, as browsers do not
+    /// find it, and a match runs across the place it is laid at, as the
+    /// text either side of it is one paragraph.
+    #[test]
+    fn generated_text_is_not_found() {
+        let markup = "<style>b::before{content:'gen'}i::after{content:'gen'}</style>\
+                      <p>ab<b>cd</b>ef<i>gh</i>ij";
+        assert!(found(markup, "gen").is_empty());
+        assert_eq!(found(markup, "bcd"), ["bcd"]);
+        assert_eq!(found(markup, "ghij"), ["ghij"]);
+        assert_eq!(found(markup, "cdef"), ["cdef"]);
+    }
+
     /// Matches in a float met within a line come between those before
     /// and after it on that line.
     #[test]

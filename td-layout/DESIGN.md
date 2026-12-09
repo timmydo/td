@@ -63,9 +63,9 @@ page's old representation before admitting a replacement.
 
 MAX_PAGE_BYTES is 224 MiB of charged retained storage. Admission includes
 the document's conservative charged_bytes, style-pool allocations, box
-arrays, list items' ordinals, line records and fragments, markers
-included, and td-dom's navigation arrays and construction's per-node
-maps while construction holds them.
+arrays, list items' ordinals, pseudo-elements' generated text, line
+records and fragments, markers included, and td-dom's navigation arrays
+and construction's per-node maps while construction holds them.
 The original input, up to the input limit, is charged too while retained
 by the caller.
 
@@ -76,9 +76,11 @@ bound (discarded parse temporaries included, not the storage it holds),
 held by whoever owns the document and the same in every styled document
 that borrows or shares it. `styled` is what the styled document holds:
 the input, which it counts as its own from the cascade on, its boxes,
-list items and style pool, whose charge conservatively includes strings
-a computed style shares with its sheets. `index`, td-dom's arrays at 28
-bytes a node, and `scratch`, construction's per-node maps at 80, are
+list items, generated text and style pool, whose charge conservatively
+includes strings a computed style shares with its sheets. `index`,
+td-dom's arrays at 28 bytes a node, and `scratch`, construction's
+per-node maps at 80 and the pseudo-elements its cascade found (below,
+"Generated content"), are
 admitted beside the other two while construction runs
 (`construction()`, under `Limits::bytes`) and returned when it ends.
 A layout's admission starts from `held()`, tree and styled, and its
@@ -208,8 +210,14 @@ has no request, read no flag. The flag is
 loaded with relaxed ordering: it publishes nothing else. A styled
 document keeps no flag, as `limits()` shows: each layout names its own.
 
-Every TextFragment carries a DOM **text NodeId and UTF-8 byte range** into
-that node, its StyleId, position and extent. Offsets are into decoded DOM
+Every TextFragment but a generated one carries a DOM **text NodeId and
+UTF-8 byte range** into
+that node, its StyleId, position and extent. A generated fragment, a
+`::before` or `::after`'s text ("Generated content", below), has
+`generated` set, names the pseudo-element's originating element and
+holds a byte range of the styled document's generated text, never of a
+DOM node: `StyledDocument::fragment_text` reads either kind's text and
+`generated_box` names a generated one's box. Offsets are into decoded DOM
 text, not source HTML bytes. A fragment cannot cross text nodes. Contiguous
 unaltered source may coalesce, up to `MAX_FRAGMENT_SCALARS` (1,024)
 scalars a fragment, past which the run starts another fragment where
@@ -223,7 +231,8 @@ depend on its tabs (§4, "Tab stops"). Suppressed whitespace, and what a cut lin
 "Long lines"), has no fragment. Generated markers, line breaks and
 replaced-element records are distinct kinds and never pretend to be DOM
 text: a marker is a `MarkerFragment` in `Layout::markers`, naming its
-list item and no text node or byte (§5, "List markers"). Selection/find
+list item and no text node or byte (§5, "List markers"), and generated
+text is marked so. Selection/find
 can traverse the DOM independently of the viewport;
 link focus can walk the fragment's ancestors. History keeps a node/range
 place within this document, rather than a fragile wrapped-line number.
@@ -435,8 +444,9 @@ align to the baseline. Initial text-align supports left/start, right/end
 and center; justify uses left. Vertical-align other than baseline is
 deferred. Letter spacing contributes to scalar advances, clamped so an
 advance cannot be negative. Inline non-replaced margins, borders and
-padding, inline relative offsets and generated content other than list
-markers (§5, "List markers") are deferred. An HTML br uses the
+padding and inline relative offsets are deferred; a pseudo-element's
+text is laid as text is ("Generated content", below) and a list item's
+marker as "List markers" says. An HTML br uses the
 explicit-newline rule, including its own metrics and the following
 empty line.
 
@@ -776,6 +786,92 @@ lines' 68 MiB step refuses the layout `Limit("MAX_PAGE_BYTES")`; 131,000
 items of one letter, which lay a line each anyway, charge 162.6 MiB
 with markers either way and 144.6 without (charges after §2's split).
 
+### Generated content
+
+An element laid as a block or an inline box, not a replaced one,
+generates boxes for its `::before` and `::after` when td-css selects
+one (td-css/DESIGN.md, "Pseudo-elements") with a `content` list
+(td-css/DESIGN.md, "Generated content"), a display other than `none`
+and a position other than `absolute` or `fixed`
+([CSS 2.2 §12.1](https://www.w3.org/TR/CSS22/generate.html#before-after-content)):
+the `::before`'s as its first child, before its DOM children, the
+`::after`'s as its last, after them. Each is a box of its display,
+`Inline` for `inline` and `Block` for any other, and in it, unless the
+list gives no text, a `Generated` text box holding it. Both carry the
+pseudo-element's style, name the originating element and say which
+pseudo-element they are (`BoxNode::pseudo`, and `BoxGeometry::pseudo`
+on a block-level one's geometry, by which a consumer nests it in its
+element's and paints it in its place, td-web/DESIGN.md, "Painting").
+So a pseudo-element is laid as an element of its display: inline text
+in its element's line, a block with its own line, margins, borders,
+padding and size, a float, an inline-block, a table, or a flex or grid
+item, td-css blockifying it under a flex or grid container; and the
+clearfix `::after`, an empty block or table that clears, holds its
+element's floats ("Floats"). `content: normal` or `none`, a
+pseudo-element no rule selects, and `display: none` generate nothing,
+`content: ""` an empty box. Absolutely and fixed positioned boxes are
+laid nowhere in td, so such a pseudo-element generates nothing either,
+rather than be laid in flow where the page puts it out of flow (a CSS
+tooltip, `[aria-label]::after { content: attr(aria-label); position:
+absolute; opacity: 0 }`, would show inline); td-css computes those two
+positions for a pseudo-element alone (td-css/DESIGN.md, "Generated
+content"). An `img`, an inline drawing, a form control and a `br`
+have no pseudo-element boxes, nor have the elements browsers replace
+by what they embed (`iframe`, `object`, `embed`, `video`, `audio`,
+`canvas`), which td lays as boxes of their fallback content, nor has
+anything in a subtree laid as none. A pseudo-element whose display is
+`list-item` is laid as a block, neither numbered nor given a marker.
+`content` on an element itself is ignored.
+
+**Cascade.** While cascading, after an element's own style, the styled
+document asks td-css for its two pseudo-elements' styles, but only
+when its style set selects a pseudo-element at all
+(`StyleSet::has_pseudo_rules`), so a page whose sheets name none pays
+nothing. A probe td-css answers None, no rule declaring `content`
+among those its own buckets gather and match (a `*::before` reset of
+`box-sizing` declares none), is charged its units without an
+element's 64 ("Cascade work"); one that computes a style is charged
+as an element. Each pseudo-element that generates is recorded, its
+element, which and its interned style, in doubling steps, as
+construction's scratch under `Limits::bytes`, and sorted once the
+cascade ends. The box array is then reserved for two more boxes each,
+charged with the styled document, and the link map's slots with the
+scratch.
+
+**Text.** Box generation makes a pseudo-element's boxes where tree
+order meets them and appends its list's strings, in order, to one
+generated text the styled document keeps, its capacity charged in
+doubling steps against `Limits::bytes` as list items are, with each
+generated text box's record, its box and byte range, beside it;
+`StyledDocument::generated_text(BoxId)` reads one. A pseudo-element's
+box is one below its element in `MAX_DEPTH` and its text box two, and
+both count toward `MAX_BOXES`. A page that asks for more is refused
+by name, as any page is.
+
+**Laying.** A generated text box is laid as a text node is: its
+scalars wrap, collapse white space and measure in its style,
+letter-spacing, white-space and line-height included, across its
+edges with the text around it, and a float, an inline-block or a flex
+item shrinks to fit them. Its fragments are generated `TextFragment`s
+("Public data and source identity"), a fragment never running across
+two generated text boxes, though an empty element's `::before` and
+`::after` adjoin in the generated text, nor into DOM text; a window
+keeps them with their line and every move of a line moves them. A
+line cut in one ("Fonts and inline flow", "Long lines") is placed at
+its element and offset 0, as a replaced element's.
+
+**Generated text holds no place.** A consumer paints it, in its own
+style, but finds, selects and copies none of it (td-web/DESIGN.md,
+"Places, find, selection and links"), as browsers keep generated
+content out of a selection and of find; a line of generated text alone
+lays no piece.
+
+`content` holds strings alone: `attr()`, the quotes, counters and
+images are invalid in td-css, so their declarations are dropped. There
+is no `::marker`, `::first-line` or `::first-letter`, and a
+pseudo-element's inline margins, borders and padding are deferred as
+any inline box's are ("Fonts and inline flow").
+
 ### Floats
 
 A box **floats** when its computed `float` is left or right and it is a
@@ -867,9 +963,11 @@ line is then split as before.
 the bottom margin edge of each earlier float on those sides in its
 context. Clearance does not change how its margins collapse with those
 above: its top is the larger of where they put it and the floats'
-bottom. Only a block's `clear` is read: a `<br>`'s is not, and with no
-generated content `::after { clear: both }` clears nothing, so a block
-holding only floats has no height from them unless it roots a context.
+bottom. Only a block's `clear` is read: a `<br>`'s is not, nor an
+inline `::after`'s. So a block holding only floats has no height from
+them unless it roots a context or ends in a block that clears them, as
+the clearfix `::after { content: ""; display: block (or table); clear:
+both }` is (below, "Generated content").
 
 **Roots beside floats.** A context's root in flow, a block with
 `overflow` neither `visible` nor `clip`, does not overlap the floats beside its
@@ -2810,7 +2908,11 @@ document therefore sums each element's `ComputeStats` into `CascadeWork`,
 which `cascade_work()` reports, and refuses `Limit("MAX_CASCADE_WORK")`
 once the weighted total passes `Limits::cascade_work`, whose default and
 maximum is MAX_CASCADE_WORK. It is checked after each element, so the
-total overshoots by at most one element's work. An element costs 64
+total overshoots by at most one element's work. A pseudo-element whose
+style is computed is an element here, counted in `elements`; one td-css
+answers None for, no rule declaring `content` selecting it, costs
+what follows without the 64 ("Generated
+content"). An element costs 64
 units, plus:
 
 - one for each match step that is not an inspected string byte (selector

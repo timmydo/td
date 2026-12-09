@@ -1001,7 +1001,8 @@ mod cases {
             let mut alts = Vec::new();
             for (at, line) in lines.iter().enumerate() {
                 for f in &line.fragments {
-                    if hidden(laid, f.style) {
+                    // Generated text holds no place and is never copied.
+                    if f.generated || hidden(laid, f.style) {
                         continue;
                     }
                     if f.display == DisplayText::Space {

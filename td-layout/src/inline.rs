@@ -43,12 +43,19 @@ pub enum DisplayText {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextFragment {
+    /// Its text node; for a generated fragment, the pseudo-element's
+    /// originating element.
     pub node: NodeId,
+    /// Its bytes in its text node, or, generated, in the styled
+    /// document's generated text (`StyledDocument::fragment_text`).
     pub range: Range<usize>,
     pub style: StyleId,
     pub display: DisplayText,
     pub x: f64,
     pub width: f64,
+    /// A `::before` or `::after`'s text, no DOM text's (DESIGN.md,
+    /// "Generated content").
+    pub generated: bool,
 }
 /// A replaced element's box in its line, or, `atomic`, an inline-block's
 /// border box: a placeholder holding its place, which draws nothing, its
@@ -282,6 +289,22 @@ pub(crate) struct Pending {
     /// A preserved tab: its advance is its stop interval until queued.
     tab: bool,
     atomic: Option<Atomic>,
+    /// DOM text, or generated text with `range` in the generated text.
+    source: Source,
+}
+/// Where a pending item's bytes are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Dom,
+    Generated,
+    /// A generated text box's first scalar: no fragment before it takes
+    /// it, as the box before it, its range adjoining, is another.
+    Starts,
+}
+impl Source {
+    fn generated(self) -> bool {
+        self != Self::Dom
+    }
 }
 /// An item laid whole: an image, an inside list marker, or an
 /// inline-block, its index among the items and its border box from its
@@ -832,7 +855,36 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             .and_then(|n| n.text())
             .and_then(|s| s.get(run.range.start..run.range.end))
             .ok_or(Error::Invalid)?;
+        self.scalars(text, run, false, counters, sink)
+    }
+    /// A pseudo-element's text, `run.range` its bytes in the styled
+    /// document's generated text and `run.node` its originating element:
+    /// laid as text is, its fragments generated (DESIGN.md, "Generated
+    /// content"). A cut in it is placed at its element and 0.
+    pub(crate) fn generated(
+        &mut self,
+        run: &TextRun,
+        counters: &mut Counters,
+        sink: &mut impl LineSink,
+    ) -> Result<(), Error> {
+        let text = self
+            .styled
+            .generated_slice(run.range.start..run.range.end)
+            .ok_or(Error::Invalid)?;
+        self.scalars(text, run, true, counters, sink)
+    }
+    /// `text`, the bytes of `run`, scalar by scalar.
+    fn scalars(
+        &mut self,
+        text: &str,
+        run: &TextRun,
+        generated: bool,
+        counters: &mut Counters,
+        sink: &mut impl LineSink,
+    ) -> Result<(), Error> {
         let style = self.styled.style(run.style).ok_or(Error::Invalid)?;
+        // A generated text box's first scalar starts a fragment of its own.
+        let mut first = generated;
         let (preserve, newline, soft) = white_space(style);
         let (above, below) = vertical(self.metrics, style)?;
         let spacing = letter_spacing(style);
@@ -858,7 +910,8 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             let offset = run.range.start + at;
             // A cut line drops it unmeasured; its work is charged above.
             if self.cut.is_some() && self.drops(space, soft) {
-                self.drop_item(run.node, offset, space, soft, counters)?;
+                let place = if generated { 0 } else { offset };
+                self.drop_item(run.node, place, space, soft, counters)?;
                 continue;
             }
             let (advance, tab) = if shown == '\t' {
@@ -879,8 +932,14 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                 space,
                 tab,
                 atomic: None,
+                source: match (generated, first) {
+                    (false, _) => Source::Dom,
+                    (true, true) => Source::Starts,
+                    (true, false) => Source::Generated,
+                },
             };
             self.queue(item, soft, counters, sink)?;
+            first = false;
         }
         Ok(())
     }
@@ -935,6 +994,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                 space: false,
                 tab: false,
                 atomic: Some(Atomic::Image(width, height, left, rise)),
+                source: Source::Dom,
             },
             // Its soft break was taken above; with the pending line
             // emptied or within the width, queue breaks no further.
@@ -1013,6 +1073,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                 space: false,
                 tab: false,
                 atomic: Some(Atomic::Apart(slot, border)),
+                source: Source::Dom,
             },
             // As an image's: its soft break was taken above.
             soft,
@@ -1052,6 +1113,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                 space: false,
                 tab: false,
                 atomic: Some(Atomic::Marker(marker.kind, marker.ordinal)),
+                source: Source::Dom,
             },
             soft,
             counters,
@@ -1180,7 +1242,12 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
             self.restart();
             return Ok(true);
         }
-        self.drop_item(item.node, item.range.start, item.space, soft, counters)?;
+        let place = if item.source.generated() {
+            0
+        } else {
+            item.range.start
+        };
+        self.drop_item(item.node, place, item.space, soft, counters)?;
         Ok(false)
     }
     /// Whether a full or cut line drops an item rather than ending there:
@@ -1494,6 +1561,8 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                 if let Some(last) = fragments.last_mut().filter(|f| {
                     f.node == p.node
                         && f.style == p.style
+                        && f.generated == p.source.generated()
+                        && p.source != Source::Starts
                         && f.display == DisplayText::Source
                         && p.display == DisplayText::Source
                         && f.range.end == p.range.start
@@ -1515,6 +1584,7 @@ impl<'s, 'd, 'm, M: FontMetrics> Flow<'s, 'd, 'm, M> {
                             display: p.display,
                             x: p.pen as f64 / 64.0,
                             width: p.advance as f64 / 64.0,
+                            generated: p.source.generated(),
                         },
                         self.memory,
                         counters,
@@ -1606,12 +1676,7 @@ pub fn replay_until(
     block: StyleId,
     mut each: impl FnMut(Replayed) -> ControlFlow<()>,
 ) -> Result<(), Error> {
-    let text = styled
-        .document()
-        .node(fragment.node)
-        .and_then(|n| n.text())
-        .and_then(|s| s.get(fragment.range.start..fragment.range.end))
-        .ok_or(Error::Invalid)?;
+    let text = styled.fragment_text(fragment).ok_or(Error::Invalid)?;
     let style = styled.style(fragment.style).ok_or(Error::Invalid)?;
     let spacing = letter_spacing(style);
     let units = fragment.width * f64::from(UNIT);

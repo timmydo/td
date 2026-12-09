@@ -2626,7 +2626,8 @@ each line enclosed by others is looked at once more for each, to find
 where its lines lie; at most `MAX_HITS` matches, which do not overlap.
 Text with
 no fragment (`display: none`) or not painted (`visibility: hidden`) is
-not found, nor is a list marker, which is no fragment's text. Matches
+not found, nor is a list marker, which is no fragment's text, nor generated
+text (below, "Generated text"). Matches
 are places, so they outlive a relayout; showing one
 scrolls its line into the pane, and each is marked by the pixels its
 glyphs span, the advances replayed through the layout's metrics, since
@@ -2747,10 +2748,27 @@ cell copies the cells it holds, partly held ones from or to its place,
 with the same separators, and one within a single cell copies it as
 ordinary paragraphs, joined by newlines.
 
+**Generated text**, a `::before` or `::after`'s (td-layout/DESIGN.md,
+"Generated content"), is laid and painted ("Painting") but holds
+no place: a generated fragment is no piece of its line (td-page's
+`text::items` passes over it), so find does not search it, no
+selection starts, ends or marks in it, a copy leaves it out, and the
+keys step past it. The text either side of it runs on as if it were
+not there: `ab<b>cd</b>` with `b::before { content: "x" }` finds `bcd`
+and copies `abcd`. A line of generated text alone, a block
+`::before`'s, lays no piece, as a `<br>`'s line lays none. This is
+browsers' choice too: Chromium and Firefox keep generated content out
+of a selection, a copy and find. It still counts for links: the
+fragment names its originating element, so a link laying only
+generated text is in the `Tab` ring (scrolled to by its line), a point
+on generated text in a link is that link's, and its focus marks the
+generated text with the rest of the link.
+
 **Links** are `a` and `area` elements with an `href` (td-dom's rule),
 joined against the page's base: the first `<base href>` in tree order,
 joined against the page's URL, else that URL. A fragment's or replaced
-box's link is its nearest such ancestor, and a point's link that of
+box's link is its nearest such ancestor, a generated fragment's its
+originating element's, and a point's link that of
 the fragment or replaced box under it; an image with no link opens its
 candidate chosen (above, "Subresources"), else its `src`, on a click,
 and the status row names it while the pointer is over it. `Tab` goes through the links
@@ -2940,7 +2958,11 @@ order, then every glyph.
 4. The glyphs: each fragment's in its colour, face and size, marked
    ones in the theme's pairs, `PAPER` on `SELECTED` and `INK` on
    `INACTIVE_SELECTION`, which no page colour moves, so a mark is as
-   legible on a dark page as on paper; at most `MAX_STACKED` at one pen
+   legible on a dark page as on paper; a `::before` or `::after`'s
+   generated fragment in its pseudo-element's style, over the tint of
+   its own inline box and with its decorations, marked only as its
+   focused link, since it holds no place to select or find; at most
+   `MAX_STACKED` at one pen
    in a line, across the fragments td-layout splits a run into;
    an `alt` text's, its first `MAX_ALT_SCALARS` scalars; and the list
    markers', their text in their item's colour, face and size at their
@@ -2950,6 +2972,19 @@ order, then every glyph.
    a page's words apart (§8, "Driving"). They are drawn
    ordered by family, then size, then the order they came in, so a
    later box's background never covers an earlier box's glyphs.
+
+A block-level pseudo-element's box (td-layout's `BoxGeometry::pseudo`)
+is painted as its element's first or last child: a `::before`'s after
+its element's own box and before its children's, an `::after`'s after
+its element's last descendant's, and its element's `overflow` clips it
+as it does them. A line a pseudo-element's own block-level box lays
+(a block, an inline-block, a float, a table, a flex or grid item),
+whether its element is a block or an inline, is drawn in that box's
+clip and over its ground (td-page's `Laid::line_geometry` finds the
+box's geometry by the box, not by the element it names), so the box's own
+`overflow` and background apply to its text, and its element's
+`overflow`, and every enclosing one, clip that text as they clip the
+box.
 
 `visibility: hidden` paints nothing of its box, and a hidden item's
 marker, drawn in its item's style, is not painted. `opacity` is not
@@ -3330,8 +3365,14 @@ painted after the in-flow boxes around them ("Painting") but their
 lines with the page's, not each painted whole as CSS 2.2 appendix E
 does; an inline-block's `vertical-align` other than `baseline` is
 td-layout's later increment; table layout beyond
-td-layout's automatic one (increment 6); pseudo-elements and generated
-content, list markers aside; presentational attributes; web fonts
+td-layout's automatic one (increment 6); of generated content
+(td-layout/DESIGN.md, "Generated content"), anything in `content`
+but strings (`attr()`, the quotes, counters, images), `::marker`,
+`::first-line` and `::first-letter`, an absolutely or fixed positioned
+pseudo-element (not generated at all, as td lays no such box, so a CSS
+tooltip stays hidden rather than showing inline), and a pseudo-element's inline
+margins, borders and padding, as any inline box's; presentational
+attributes; web fonts
 (`@font-face` is skipped); background images, border radii, shadows,
 transforms and viewport units (td-css computes none); SVG and MathML,
 outside td-dom's projection; frames, `object`, `embed`, `video` and
@@ -3690,9 +3731,9 @@ order; each is its own design amendment when it starts:
   laying a grown or stretched item's content again past two nested
   re-lays and at the line `align-content` grows) and the rest of grid
   (`dense`, baseline self-alignment, `order`, subgrid);
-  pseudo-elements and
-  generated content; element state (`:hover`, `:focus`) reported to
-  the cascade.
+  the rest of generated content (`attr()`, quotes, counters,
+  `::marker`); element state (`:hover`, `:focus`) reported to the
+  cascade.
 - **Pictures.** A lower candidate tried for a fetched body past
   `MAX_PICTURE_BODY`, once td-fetch-client refuses a limit by type;
   AVIF sources once its coverage is whole; navigated SVG. For inline

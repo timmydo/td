@@ -302,7 +302,7 @@ pub(super) fn parse(
         OverflowX | OverflowY => keyword(v, OVERFLOW),
         Float => keyword(v, &["none", "left", "right"]),
         Clear => keyword(v, &["none", "left", "right", "both"]),
-        Position => keyword(v, &["static", "relative"]),
+        Position => keyword(v, &["static", "relative"]).or_else(|| positioned(v)),
         BoxSizing => keyword(v, &["content-box", "border-box"]),
         ListStyleType => keyword(v, LIST_STYLE_TYPES),
         ListStylePosition => keyword(v, LIST_STYLE_POSITIONS),
@@ -873,6 +873,14 @@ fn font(
         ))?;
     }
     Ok(Some(output))
+}
+
+/// `position: absolute` or `fixed`, which no layout td has places: kept
+/// apart so only a pseudo-element's cascade takes it (DESIGN.md,
+/// "Generated content"); an element's drops it as invalid.
+fn positioned(v: &[Component]) -> Option<Specified> {
+    let name = single_ident(v)?;
+    syntax::keyword(name, &["absolute", "fixed"]).map(Specified::Positioned)
 }
 
 fn word(style: &ComputedStyle, p: Property) -> Option<&'static str> {

@@ -315,8 +315,14 @@ impl View {
                 return self.index_of(laid, node);
             }
         }
-        let (_, item) = self.spot(laid, measure, pane, x, y)?;
-        let item = item?;
+        let spot = self.spot(laid, measure, pane, x, y);
+        let Some(item) = spot.and_then(|(_, item)| item) else {
+            // Generated text is no piece, but its link is pointed at
+            // through it, as an icon a `::before` draws in a link.
+            let (px, py) = self.point(pane, x, y);
+            let node = text::generated_at(laid, px, py)?;
+            return self.index_of(laid, laid.tree().link(node)?);
+        };
         let line = laid.lines().get(text::line_of(laid, item.start))?;
         let (_, py) = self.point(pane, x, y);
         let (node, drawn) = match item.piece {
@@ -660,6 +666,46 @@ mod tests {
         };
         view.step_link(&laid, &mut m, &pane, false);
         assert_eq!(view.focus, Some(39), "the last shown");
+    }
+
+    /// A link's `::before` text is no piece, but the link is under a
+    /// point on it, and a link holding only generated text is still in
+    /// the ring; text outside a link is not a link through it.
+    #[test]
+    fn a_link_is_pointed_at_through_its_generated_text() {
+        let laid = laid(
+            "<style>a::before{content:'>>> '}p::after{content:' end'}</style>\
+             <body style=margin:0><p style=margin:0><a href=/x>link</a>\
+             <p style=margin:0><a href=/y></a>",
+        );
+        let pane = pane();
+        let mut m = measure(WANT);
+        let view = View::default();
+        let line = &laid.lines()[0];
+        let at = |f: &td_layout::inline::TextFragment, line: &td_layout::inline::Line| {
+            (
+                pane.rect.x + pane.inset + (f.x + 2.0) as i64,
+                pane.rect.y + (line.y + line.height / 2.0) as i64,
+            )
+        };
+        let (x, y) = at(&line.fragments[0], line);
+        assert!(line.fragments[0].generated);
+        assert_eq!(view.link_at(&laid, &mut m, &pane, x, y), Some(0));
+        // A point on the link's own text is on no generated fragment.
+        let own = &line.fragments[1];
+        assert!(!own.generated);
+        let middle = line.y + line.height / 2.0;
+        assert_eq!(text::generated_at(&laid, own.x + 2.0, middle), None);
+        assert!(text::generated_at(&laid, line.fragments[0].x + 2.0, middle).is_some());
+        let end = line.fragments.last().unwrap();
+        assert!(end.generated);
+        let (x, y) = at(end, line);
+        assert_eq!(view.link_at(&laid, &mut m, &pane, x, y), None);
+        // The second link lays generated text alone, yet is in the ring.
+        assert_eq!(laid.links().len(), 2);
+        let second = &laid.lines()[1];
+        let (x, y) = at(&second.fragments[0], second);
+        assert_eq!(view.link_at(&laid, &mut m, &pane, x, y), Some(1));
     }
 
     /// A page whose last line lays nothing, after a `br`: its last text
