@@ -502,8 +502,9 @@ protocol engine stays rustls's for now, as a choice rather than a rule.
 AGENTS.md foresees the control-plane programs rebuilt as
 target recipes once the target toolchain exists, and the td-net tier is
 the one tier with an external closure; it already carries a bounded
-HTTPS client, `net/src/http.rs`, ureq over rustls, `td-primitives` and
-webpki-roots, plus td-inflate for content decoding. So:
+HTTPS client, `net/src/http.rs` over td-net's own transport (td-h1, td-url,
+rustls over `td-primitives`, webpki-roots), plus td-inflate for content
+decoding. So:
 
 1. `td-fetchd`, an applet of the td-net multicall, built as a target
    recipe through the Cargo runner from the checkout's `net/`, `engine/`,

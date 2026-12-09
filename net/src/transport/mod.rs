@@ -56,6 +56,9 @@ pub(crate) enum Error {
     /// The request could not be written: a head td-h1 refuses, or a body
     /// that ends short of its length.
     Request(String),
+    /// A redirect not followed: past the count, without a usable
+    /// location, or one that would send a body again.
+    Redirect(String),
     /// The origin's answer is not HTTP/1.1 td-h1 reads one way.
     Protocol(String),
 }
@@ -71,6 +74,7 @@ impl fmt::Display for Error {
             Error::Io(error) => write!(f, "{error}"),
             Error::Protocol(why) => write!(f, "protocol: {why}"),
             Error::Request(why) => write!(f, "request: {why}"),
+            Error::Redirect(why) => write!(f, "redirect: {why}"),
         }
     }
 }
@@ -118,6 +122,104 @@ impl Client {
             tls,
             connect,
             max_url: td_url::MAX_URL,
+        }
+    }
+
+    /// This client with URLs, redirect targets included, of at most `max`
+    /// bytes in place of td-url's `MAX_URL`.
+    pub(crate) fn with_max_url(self, max: usize) -> Client {
+        Client {
+            max_url: max,
+            ..self
+        }
+    }
+
+    /// `send`, following redirects as `redirects` says, as ureq did: every
+    /// 3xx but 304 is one, its `location` joined against the URL that
+    /// answered (td-url's `join_within`); a 3xx with several `location`
+    /// fields, and a redirect from https to plain http, are refused. A 307
+    /// or 308 keeps the method but
+    /// is not followed for POST, PUT, PATCH or DELETE; any other turns all
+    /// but GET and HEAD into a GET without a body. `authorization` and
+    /// `cookie` are dropped at the first hop whatever its origin. Every hop
+    /// is within the one `timing`.
+    pub(crate) fn send_following(
+        &self,
+        request: Request<'_>,
+        timing: Timing,
+        redirects: Redirects,
+    ) -> Result<Response, Error> {
+        let mut method = request.method;
+        let mut current = request.url.clone();
+        // What crosses a redirect: no credential, and never the body again.
+        let carried: Vec<(&str, &str)> = request
+            .fields
+            .iter()
+            .copied()
+            .filter(|(name, _)| {
+                !name.eq_ignore_ascii_case("authorization") && !name.eq_ignore_ascii_case("cookie")
+            })
+            .collect();
+        let mut response = self.send(request, timing)?;
+        let mut followed = 0u32;
+        loop {
+            let status = response.status;
+            if !(300..400).contains(&status) || status == 304 {
+                return Ok(response);
+            }
+            if followed >= redirects.follow {
+                return if redirects.past_is_error {
+                    Err(Error::Redirect(format!(
+                        "more than {} redirects",
+                        redirects.follow
+                    )))
+                } else {
+                    Ok(response)
+                };
+            }
+            // One location, or none is taken: parsers differ on which of
+            // several to follow.
+            let next = {
+                let mut locations = response.header_values("location");
+                let location = match (locations.next(), locations.next()) {
+                    (Some(location), None) => header_text(location),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    Error::Redirect(format!("a {status} without one usable location"))
+                })?;
+                current
+                    .join_within(location, self.max_url)
+                    .map_err(Error::Url)?
+            };
+            if current.https && !next.https {
+                return Err(Error::Redirect(
+                    "a redirect from https to plain http is refused".into(),
+                ));
+            }
+            method = if matches!(status, 307 | 308) {
+                if matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") {
+                    return Err(Error::Redirect(format!(
+                        "a {status} would send {method} again"
+                    )));
+                }
+                method
+            } else if matches!(method, "GET" | "HEAD") {
+                method
+            } else {
+                "GET"
+            };
+            current = next;
+            followed += 1;
+            response = self.send(
+                Request {
+                    method,
+                    url: &current,
+                    fields: &carried,
+                    body: None,
+                },
+                timing,
+            )?;
         }
     }
 
@@ -259,6 +361,14 @@ pub(crate) struct Timing {
     pub(crate) deadline: Option<Instant>,
     pub(crate) read: Option<Duration>,
     pub(crate) write: Option<Duration>,
+}
+
+/// How many redirects `Client::send_following` follows, and whether one
+/// more is an error or the answer handed back.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Redirects {
+    pub(crate) follow: u32,
+    pub(crate) past_is_error: bool,
 }
 
 /// A response's status, its fields, and its body to read.

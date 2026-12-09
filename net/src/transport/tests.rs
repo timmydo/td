@@ -615,3 +615,297 @@ fn reads_and_writes_are_each_bounded_within_the_deadline() {
     assert!(started.elapsed() < Duration::from_secs(3));
     holder.join().unwrap();
 }
+
+/// A loopback origin answering up to `count` connections through `route`
+/// (given the request head), handing back each head it saw.
+fn routes(
+    count: usize,
+    route: impl Fn(&str) -> String + Send + 'static,
+) -> (u16, JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let until = Instant::now() + Duration::from_secs(3);
+        while seen.len() < count && Instant::now() < until {
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let head = String::from_utf8(read_head(&mut stream)).unwrap();
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .map_or(0, |n| n.parse().unwrap());
+            let mut body = vec![0u8; length];
+            let _ = stream.read_exact(&mut body);
+            let _ = stream.write_all(route(&head).as_bytes());
+            seen.push(head);
+        }
+        seen
+    });
+    (port, worker)
+}
+
+fn answer(status: u16, location: Option<&str>, body: &str) -> String {
+    let location = location.map_or(String::new(), |to| format!("Location: {to}\r\n"));
+    format!(
+        "HTTP/1.1 {status} X\r\n{location}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn follow(n: u32, past_is_error: bool) -> Redirects {
+    Redirects {
+        follow: n,
+        past_is_error,
+    }
+}
+
+/// Redirects are followed as ureq followed them: a relative location joined
+/// against the URL that answered, `authorization` and `cookie` left behind
+/// and every other field kept, a 303 turning POST into a GET without its
+/// body, a 302 keeping HEAD, and 304 an answer, not a redirect.
+#[test]
+fn redirects_are_followed_as_ureq_followed_them() {
+    let (port, worker) = routes(4, |head| {
+        let line = head.lines().next().unwrap_or_default().to_string();
+        if line.starts_with("POST /a/form ") {
+            answer(303, Some("../b/seen?x=1"), "")
+        } else if line.starts_with("GET /b/seen?x=1 ") {
+            answer(200, None, "seen")
+        } else if line.starts_with("HEAD /h ") {
+            answer(302, Some("/h2"), "")
+        } else if line.starts_with("HEAD /h2 ") {
+            answer(200, None, "")
+        } else {
+            answer(500, None, "unexpected")
+        }
+    });
+    let target = url(port, "/a/form");
+    let mut reader = &b"sent once"[..];
+    let response = plain()
+        .send_following(
+            Request {
+                method: "POST",
+                url: &target,
+                fields: &[
+                    ("authorization", "Bearer secret"),
+                    ("Cookie", "id=1"),
+                    ("x-kept", "yes"),
+                ],
+                body: Some((&mut reader, 9)),
+            },
+            Timing {
+                deadline: soon(),
+                ..Timing::default()
+            },
+            follow(4, true),
+        )
+        .unwrap();
+    assert_eq!(body_of(response).unwrap(), b"seen");
+    let target = url(port, "/h");
+    let response = plain()
+        .send_following(
+            Request {
+                method: "HEAD",
+                url: &target,
+                fields: &[],
+                body: None,
+            },
+            Timing {
+                deadline: soon(),
+                ..Timing::default()
+            },
+            follow(4, true),
+        )
+        .unwrap();
+    assert_eq!(response.status, 200);
+    let seen = worker.join().unwrap();
+    assert_eq!(seen.len(), 4);
+    let first = &seen[0];
+    assert!(
+        first.contains("authorization: Bearer secret\r\n"),
+        "{first}"
+    );
+    assert!(first.contains("content-length: 9\r\n"), "{first}");
+    let second = &seen[1];
+    assert!(
+        second.starts_with("GET /b/seen?x=1 HTTP/1.1\r\n"),
+        "{second}"
+    );
+    assert!(second.contains("x-kept: yes\r\n"), "{second}");
+    for gone in ["authorization", "cookie", "content-length"] {
+        assert!(
+            !second.to_ascii_lowercase().contains(gone),
+            "{gone}: {second}"
+        );
+    }
+    assert!(seen[3].starts_with("HEAD /h2 HTTP/1.1\r\n"));
+    let (port, worker) = routes(1, |_| answer(304, Some("/elsewhere"), ""));
+    let target = url(port, "/");
+    let response = plain()
+        .send_following(
+            Request {
+                method: "GET",
+                url: &target,
+                fields: &[],
+                body: None,
+            },
+            Timing::default(),
+            follow(4, true),
+        )
+        .unwrap();
+    assert_eq!(response.status, 304);
+    assert_eq!(worker.join().unwrap().len(), 1);
+}
+
+/// What is not followed: a redirect past the count (an error, or the 3xx
+/// itself when so asked), one with no usable location, and a 307 that
+/// would send a POST's body again.
+#[test]
+fn redirects_that_are_not_followed() {
+    let get = |port: u16, path: &str, redirects: Redirects| {
+        let target = url(port, path);
+        plain().send_following(
+            Request {
+                method: "GET",
+                url: &target,
+                fields: &[],
+                body: None,
+            },
+            Timing {
+                deadline: soon(),
+                ..Timing::default()
+            },
+            redirects,
+        )
+    };
+    let (port, worker) = routes(2, |_| answer(302, Some("/again"), "moved"));
+    match get(port, "/", follow(1, true)) {
+        Err(Error::Redirect(why)) => assert!(why.contains("more than 1"), "{why}"),
+        Err(other) => panic!("{other}"),
+        Ok(response) => panic!("{} was taken", response.status),
+    }
+    assert_eq!(worker.join().unwrap().len(), 2);
+    let (port, worker) = routes(1, |_| answer(302, Some("/again"), "moved"));
+    let response = get(port, "/", follow(0, false)).unwrap();
+    assert_eq!(response.status, 302);
+    assert_eq!(body_of(response).unwrap(), b"moved");
+    assert_eq!(worker.join().unwrap().len(), 1);
+    // Two locations: which one a parser follows differs, so neither is.
+    let (port, worker) = routes(1, |_| {
+        "HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n".into()
+    });
+    match get(port, "/", follow(4, true)) {
+        Err(Error::Redirect(why)) => assert!(why.contains("one usable"), "{why}"),
+        Err(other) => panic!("{other}"),
+        Ok(response) => panic!("{} was taken", response.status),
+    }
+    assert_eq!(worker.join().unwrap().len(), 1);
+    for location in [None, Some("https:evil"), Some("caf\u{e9}")] {
+        let (port, worker) = routes(1, move |_| answer(301, location, ""));
+        assert!(
+            matches!(
+                get(port, "/", follow(4, true)),
+                Err(Error::Redirect(_) | Error::Url(_))
+            ),
+            "{location:?}"
+        );
+        assert_eq!(worker.join().unwrap().len(), 1);
+    }
+    let (port, worker) = routes(1, |_| answer(307, Some("/again"), ""));
+    let target = url(port, "/");
+    let mut reader = &b"body"[..];
+    let result = plain().send_following(
+        Request {
+            method: "POST",
+            url: &target,
+            fields: &[],
+            body: Some((&mut reader, 4)),
+        },
+        Timing::default(),
+        follow(4, true),
+    );
+    assert!(matches!(result, Err(Error::Redirect(_))));
+    assert_eq!(worker.join().unwrap().len(), 1);
+}
+
+/// A redirect from https to plain http is refused before anything is
+/// asked of the plain origin.
+#[test]
+fn a_redirect_may_not_leave_https() {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    let (plain_port, plain_origin) = routes(1, |_| answer(200, None, "in the clear"));
+    let cert = CertificateDer::from_pem_slice(include_bytes!(
+        "../../../td-tls-provider/tests/fixtures/account-ca/server.pem"
+    ))
+    .unwrap();
+    let key = PrivateKeyDer::from_pem_slice(include_bytes!(
+        "../../../td-tls-provider/tests/fixtures/account-ca/server.key"
+    ))
+    .unwrap();
+    let config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(td_tls_provider::shared())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let connection = rustls::ServerConnection::new(config).unwrap();
+        let mut stream = rustls::StreamOwned::new(connection, socket);
+        read_head(&mut stream);
+        let moved = answer(302, Some(&format!("http://127.0.0.1:{plain_port}/")), "");
+        let _ = stream.write_all(moved.as_bytes());
+        stream.conn.send_close_notify();
+        let _ = stream.flush();
+    });
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(
+            CertificateDer::from_pem_slice(include_bytes!(
+                "../../../td-tls-provider/tests/fixtures/account-ca/ca.pem"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    let client = Client::new(with_roots(roots).unwrap(), Duration::from_secs(5));
+    let target = td_url::Url::parse(&format!("https://localhost:{port}/")).unwrap();
+    let result = client.send_following(
+        Request {
+            method: "GET",
+            url: &target,
+            fields: &[],
+            body: None,
+        },
+        Timing {
+            deadline: soon(),
+            ..Timing::default()
+        },
+        follow(4, true),
+    );
+    match result {
+        Err(Error::Redirect(why)) => assert!(why.contains("plain http"), "{why}"),
+        Err(other) => panic!("{other}"),
+        Ok(response) => panic!("{} was taken", response.status),
+    }
+    server.join().unwrap();
+    // The plain origin was never asked.
+    assert!(plain_origin.join().unwrap().is_empty());
+}

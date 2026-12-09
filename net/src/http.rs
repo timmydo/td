@@ -1,56 +1,57 @@
-// http — the one HTTP GET the three applets share, with the timeouts ureq does not
-// default to.
+// http — the one HTTP GET the three applets share, over td-net's own transport
+// (`transport`), with the timeouts every fetch here needs.
 //
 // A pinned blob on an allowlisted container registry (`TOKEN_REGISTRIES`) is the
 // one URL shape that needs more than a GET: it takes an anonymous pull token, a
 // bearer GET with redirects off, then the registry's redirect target without the
 // token. Callers see an ordinary `get_to_file`; the sha256 pin still decides.
 //
-// ureq 3 sets none of the timeouts that matter here (config.rs `Timeouts`: every
-// one is `None` but `await_100`, a one-second wait for a `100 Continue` that a GET
-// never asks for), so both halves are set here. Its connect budget covers TCP and
-// the TLS handshake, and ureq walks every resolved address when one refuses or is
-// unreachable, sharing that budget between them (transport/tcp.rs
-// `try_connect_with`), so a host whose first address is unreachable still reaches
-// a working one. The READ half is the gap: a peer that completes the handshake,
-// sends part of a body and then goes silent leaves a socket that is neither closed
-// nor readable, and with no read timeout the applet blocks in `read_to_end`
-// forever. That is not hypothetical — a `td-feed warm sources` on this repo's own
-// host took ~900 KB of a gnu.org tarball over a black-holed IPv6 path and then held
-// the entire cold build for twenty minutes, printing nothing, with the kernel still
-// reporting the connection ESTABLISHED.
+// Both halves of the timing are set here. The connect budget covers TCP and the
+// TLS handshake, and the transport walks every resolved address when one refuses
+// or is unreachable, sharing that budget between them, so a host whose first
+// address is unreachable still reaches a working one. The READ half is the gap a
+// fetch without it falls into: a peer that completes the handshake, sends part of
+// a body and then goes silent leaves a socket that is neither closed nor readable,
+// and with no read bound the applet blocks in `read_to_end` forever. That is not
+// hypothetical — a `td-feed warm sources` on this repo's own host took ~900 KB of a
+// gnu.org tarball over a black-holed IPv6 path and then held the entire cold build
+// for twenty minutes, printing nothing, with the kernel still reporting the
+// connection ESTABLISHED.
 //
-// `timeout_per_read` is a per-read deadline (`socket.set_read_timeout`), NOT a
-// transfer budget, so a multi-hundred-megabyte tarball on a slow link is
-// unaffected: only a gap between two reads trips it. A stalled attempt is then
-// retried, because the alternative to a hang must not be a cold climb that dies on
-// one bad socket.
+// The read bound is per read (`socket.set_read_timeout`), NOT a transfer budget, so
+// a multi-hundred-megabyte tarball on a slow link is unaffected: only a gap between
+// two reads trips it. A stalled attempt is then retried, because the alternative to
+// a hang must not be a cold climb that dies on one bad socket.
 //
 // What this does NOT close, stated so a reader does not trust a stronger property
 // than the code delivers: a peer that TRICKLES — one byte every 59 seconds — never
-// trips a per-read deadline, and with no minimum-throughput floor it can still hold
-// a fetch indefinitely. Nor does either deadline cover DNS: with no whole-request
-// deadline ureq 3 resolves through a blocking `to_socket_addrs` outside both, so a
-// wedged resolver is its own hang. Both are real and neither is what was observed;
-// a throughput floor is a bigger change than this one, in the crate where td's only
-// external dependencies live, and belongs in its own landing.
+// trips a per-read bound, and with no minimum-throughput floor it can still hold a
+// fetch indefinitely. Nor does either bound cover DNS: with no whole-exchange
+// deadline the transport resolves through a blocking `to_socket_addrs` outside
+// both, so a wedged resolver is its own hang. Both are real and neither is what was
+// observed; a throughput floor is a change of its own.
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::transport::{self, Redirects, Request, Timing};
+
 /// Long enough that a saturated link mid-tarball never trips it, short enough that a
 /// silent peer is noticed while an operator is still watching.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The connect half of ureq's default, restated here so both halves are visible at
-/// one place rather than one being a default and the other a setting.
+/// TCP connect and the TLS handshake, shared among a host's addresses.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Writes are small (request heads); a peer not reading them is as stuck as one not
 /// writing.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The longest URL taken, a redirect's target included. A pin is short, but
+/// the CDN a mirror or a registry redirects to signs its URL in the query.
+const MAX_URL_BYTES: usize = 8 * 1024;
 
 /// Total attempts per URL. A stall costs READ_TIMEOUT before it is noticed, so this
 /// is bounded low on purpose: three attempts fail in about three minutes, which reads
@@ -76,86 +77,100 @@ fn retryable_status(code: u16) -> bool {
     matches!(code, 429 | 503 | 504)
 }
 
-/// Redirects a plain GET follows: the four ureq 2's default allowed, kept.
+/// Redirects a plain GET follows; a fifth is an error.
 const FOLLOWED_REDIRECTS: u32 = 4;
 
-type Config = ureq::config::ConfigBuilder<ureq::typestate::AgentScope>;
+/// One attempt's client: public roots, its timing, and whether it follows
+/// redirects. A redirect not followed is handed back as the 3xx itself, every
+/// status is an answer for `answered` to classify, no proxy is read from the
+/// environment, and no `authorization` crosses a followed redirect.
+struct Agent {
+    client: transport::Client,
+    timing: Timing,
+    redirects: Redirects,
+}
 
-/// What every agent here shares, against ureq 3's defaults: no proxy read
-/// from the environment, every status handed back for `answered` to
-/// classify, a redirect that is not followed handed back as the 3xx itself
-/// rather than as an error, and no `Authorization` carried across one,
-/// stated rather than left to ureq's default.
-fn config(allow_redirects: bool) -> Config {
-    let config = ureq::Agent::config_builder()
-        .proxy(None)
-        .http_status_as_error(false)
-        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never);
-    if allow_redirects {
-        config.max_redirects(FOLLOWED_REDIRECTS)
-    } else {
-        config.max_redirects(0).max_redirects_will_error(false)
+impl Agent {
+    fn new(timing: Timing, allow_redirects: bool) -> Result<Agent, String> {
+        let tls = transport::public_tls().map_err(|e| e.to_string())?;
+        Ok(Agent {
+            client: transport::Client::new(tls, CONNECT_TIMEOUT).with_max_url(MAX_URL_BYTES),
+            timing,
+            redirects: Redirects {
+                follow: if allow_redirects {
+                    FOLLOWED_REDIRECTS
+                } else {
+                    0
+                },
+                past_is_error: allow_redirects,
+            },
+        })
+    }
+
+    /// GET `url` with the `fields` given, under this agent's timing and
+    /// redirect rule.
+    fn get(&self, url: &str, fields: &[(&str, &str)]) -> Result<Response, transport::Error> {
+        let url = td_url::Url::parse_within(url, MAX_URL_BYTES).map_err(transport::Error::Url)?;
+        self.client.send_following(
+            Request {
+                method: "GET",
+                url: &url,
+                fields,
+                body: None,
+            },
+            self.timing,
+            self.redirects,
+        )
     }
 }
 
-fn idle_agent(allow_redirects: bool) -> ureq::Agent {
-    ureq::Agent::new_with_config(
-        config(allow_redirects)
-            .timeout_connect(Some(CONNECT_TIMEOUT))
-            .timeout_per_read(Some(READ_TIMEOUT))
-            .timeout_per_write(Some(WRITE_TIMEOUT))
-            .build(),
-    )
+/// How a transfer is timed: unbounded but read-timed (the idle agents),
+/// bounded by a deadline, or bounded and read-timed as well.
+#[derive(Clone, Copy)]
+enum Limit {
+    Idle,
+    Before(Instant),
+    BeforeReading(Instant),
 }
 
-fn agent() -> ureq::Agent {
-    idle_agent(true)
+impl Limit {
+    fn deadline(self) -> Option<Instant> {
+        match self {
+            Limit::Idle => None,
+            Limit::Before(deadline) | Limit::BeforeReading(deadline) => Some(deadline),
+        }
+    }
+
+    /// What an exchange under this limit is held to: the deadline, if any,
+    /// over the whole of it, redirects included, and READ_TIMEOUT and
+    /// WRITE_TIMEOUT on each read and write unless the deadline alone
+    /// bounds it. A deadline already passed is an error.
+    fn timing(self) -> Result<Timing, String> {
+        if let Some(deadline) = self.deadline() {
+            if deadline <= Instant::now() {
+                return Err("HTTP request exceeded its absolute deadline".to_string());
+            }
+        }
+        let idle = !matches!(self, Limit::Before(_));
+        Ok(Timing {
+            deadline: self.deadline(),
+            read: idle.then_some(READ_TIMEOUT),
+            write: idle.then_some(WRITE_TIMEOUT),
+        })
+    }
+
+    fn agent(self, allow_redirects: bool) -> Result<Agent, String> {
+        Agent::new(self.timing()?, allow_redirects)
+    }
 }
 
-fn agent_no_redirects() -> ureq::Agent {
-    idle_agent(false)
-}
-
-pub(crate) fn agent_before(
-    deadline: Instant,
-    allow_redirects: bool,
-) -> Result<ureq::Agent, String> {
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .ok_or_else(|| "HTTP request exceeded its absolute deadline".to_string())?;
-    // ureq's global timeout covers DNS, connect, redirects, and a trickling
-    // response body. DNS runs on the platform's blocking resolver in a
-    // thread ureq stops waiting for when the deadline passes.
-    Ok(ureq::Agent::new_with_config(
-        config(allow_redirects)
-            .timeout_global(Some(remaining))
-            .timeout_connect(Some(CONNECT_TIMEOUT.min(remaining)))
-            .build(),
-    ))
-}
-
-/// `agent_before` that also gives up on a peer silent for READ_TIMEOUT.
-fn agent_before_reading(deadline: Instant, allow_redirects: bool) -> Result<ureq::Agent, String> {
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .ok_or("HTTP request exceeded its absolute deadline")?;
-    Ok(ureq::Agent::new_with_config(
-        config(allow_redirects)
-            .timeout_global(Some(remaining))
-            .timeout_connect(Some(CONNECT_TIMEOUT.min(remaining)))
-            .timeout_per_read(Some(READ_TIMEOUT.min(remaining)))
-            .timeout_per_write(Some(WRITE_TIMEOUT.min(remaining)))
-            .build(),
-    ))
-}
-
-type Response = ureq::http::Response<ureq::Body>;
+type Response = transport::Response;
 
 /// The response if its status is one the caller reads, else the attempt's
-/// failure: ureq hands back every status, and as ureq 2 did, a 4xx or 5xx
-/// is not a body.
+/// failure: the transport hands back every status, and a 4xx or 5xx is not
+/// a body.
 fn answered(resp: Response, label: &str) -> Result<Response, Attempt> {
-    let code = resp.status().as_u16();
+    let code = resp.status;
     if retryable_status(code) {
         Err(Attempt::Transport(format!("{label}: status {code}")))
     } else if code >= 400 {
@@ -191,18 +206,27 @@ enum Attempt {
     Transport(String),
 }
 
-fn get_once(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, Attempt> {
-    // ureq 3's Display does not name the URL, so each message does.
-    let resp = agent
-        .get(url)
-        .call()
-        .map_err(|e| Attempt::Transport(format!("{url}: {e}")))?;
+/// An exchange that failed before its answer, as an attempt's failure. A URL
+/// td-url refuses, a request td-h1 will not write and a redirect that cannot
+/// be followed are answers: trying again sends the same thing. The rest is
+/// transport, retryable. The transport's errors never name the URL, so
+/// `label` does.
+fn failed(error: transport::Error, label: &str) -> Attempt {
+    match error {
+        transport::Error::Url(_) | transport::Error::Request(_) | transport::Error::Redirect(_) => {
+            Attempt::Answered(format!("{label}: {error}"))
+        }
+        _ => Attempt::Transport(format!("{label}: {error}")),
+    }
+}
+
+fn get_once(agent: &Agent, url: &str) -> Result<Vec<u8>, Attempt> {
+    let resp = agent.get(url, &[]).map_err(|e| failed(e, url))?;
     let resp = answered(resp, url)?;
     let mut body = Vec::new();
     // A body that stops mid-transfer is a TRANSPORT failure however good the status
     // was — and it is the exact failure this module exists for.
     resp.into_body()
-        .into_reader()
         .take(MAX_IN_MEMORY_BODY_BYTES.saturating_add(1))
         .read_to_end(&mut body)
         .map_err(|e| Attempt::Transport(format!("read {url}: {e}")))?;
@@ -215,16 +239,13 @@ fn get_once(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, Attempt> {
 }
 
 fn get_to_file_once(
-    agent: &ureq::Agent,
+    agent: &Agent,
     url: &str,
     path: &Path,
     max_bytes: u64,
     aggregate: Option<(&AtomicU64, u64)>,
 ) -> Result<u64, Attempt> {
-    let resp = agent
-        .get(url)
-        .call()
-        .map_err(|e| Attempt::Transport(format!("{url}: {e}")))?;
+    let resp = agent.get(url, &[]).map_err(|e| failed(e, url))?;
     stream_response(answered(resp, url)?, url, path, max_bytes, aggregate)
 }
 
@@ -235,16 +256,16 @@ fn stream_response(
     max_bytes: u64,
     aggregate: Option<(&AtomicU64, u64)>,
 ) -> Result<u64, Attempt> {
-    if resp.status().is_redirection() {
+    if (300..400).contains(&resp.status) {
         return Err(Attempt::Answered(format!(
             "{url}: redirect status {} is refused",
-            resp.status().as_u16()
+            resp.status
         )));
     }
     let mut output = File::create(path).map_err(|e| {
         Attempt::Answered(format!("create streamed response {}: {e}", path.display()))
     })?;
-    let mut reader = resp.into_body().into_reader();
+    let mut reader = resp.into_body();
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
     let mut charged = 0u64;
@@ -397,25 +418,27 @@ fn registry_manifest(url: &str) -> Option<(RegistryBlob, Option<String>)> {
 }
 
 fn registry_manifest_once(
-    agent: &ureq::Agent,
+    agent: &Agent,
     url: &str,
     blob: &RegistryBlob,
 ) -> Result<Vec<u8>, Attempt> {
-    let token = registry_token(agent, &blob.token_url, None)?;
-    let request = agent
-        .get(url)
-        .header("Accept", MANIFEST_ACCEPT)
-        .header("Authorization", &format!("Bearer {token}"));
-    let resp = call_labeled(request, url, false)?;
-    if resp.status() != 200 {
+    let token = registry_token(agent, &blob.token_url)?;
+    let bearer = format!("Bearer {token}");
+    let resp = call_labeled(
+        agent,
+        url,
+        &[("accept", MANIFEST_ACCEPT), ("authorization", &bearer)],
+        url,
+        false,
+    )?;
+    if resp.status != 200 {
         return Err(Attempt::Answered(format!(
             "{url}: manifest answered status {}",
-            resp.status().as_u16()
+            resp.status
         )));
     }
     let mut body = Vec::new();
     resp.into_body()
-        .into_reader()
         .take(MAX_MANIFEST_BYTES.saturating_add(1))
         .read_to_end(&mut body)
         .map_err(|e| Attempt::Transport(format!("read {url}: {e}")))?;
@@ -444,7 +467,7 @@ fn get_registry_manifest_with(
     use sha2::Digest as _;
     let mut last = String::new();
     for attempt in 1..=ATTEMPTS {
-        match registry_manifest_once(&agent_no_redirects(), url, blob) {
+        match registry_manifest_once(&Limit::Idle.agent(false)?, url, blob) {
             Ok(body) => {
                 let got = crate::sig::to_hex(&sha2::Sha256::digest(&body));
                 return match digest {
@@ -467,68 +490,38 @@ fn get_registry_manifest_with(
     Err(format!("{last} (after {ATTEMPTS} attempts)"))
 }
 
-/// Bound one hop by what remains of the transfer's absolute deadline. ureq
-/// starts a request's timeout when it is called, so a multi-hop flow on one
-/// agent would otherwise give every hop the whole budget.
-fn within_deadline(
-    request: Request,
-    deadline: Option<Instant>,
+/// Issue one registry-flow GET with `fields`, every hop of the flow within
+/// the agent's one timing. A URL or field that cannot be sent is an
+/// answer: retrying cannot change it. `redact` keeps a failure to the
+/// label, for the CDN hop whose URL carries an expiring signature; the
+/// transport's errors never name a URL, and td-url's name at most a host.
+fn call_labeled(
+    agent: &Agent,
+    url: &str,
+    fields: &[(&str, &str)],
     label: &str,
-) -> Result<Request, Attempt> {
-    let Some(deadline) = deadline else {
-        return Ok(request);
-    };
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|remaining| !remaining.is_zero())
-        .map(|remaining| request.config().timeout_global(Some(remaining)).build())
-        .ok_or_else(|| {
-            Attempt::Answered(format!(
-                "{label}: HTTP request exceeded its absolute deadline"
-            ))
-        })
-}
-
-type Request = ureq::RequestBuilder<ureq::typestate::WithoutBody>;
-
-/// Issue one registry-flow request. A URL, header or scheme ureq cannot use is
-/// an answer: retrying cannot change it. `redact` keeps the URL out of a
-/// failure, for the CDN hop whose URL carries an expiring signature: ureq 3
-/// names it only in a URL error, which is then reduced to its kind.
-fn call_labeled(request: Request, label: &str, redact: bool) -> Result<Response, Attempt> {
-    match request.call() {
+    redact: bool,
+) -> Result<Response, Attempt> {
+    match agent.get(url, fields) {
         Ok(resp) => answered(resp, label),
-        Err(e @ (ureq::Error::BadUri(_) | ureq::Error::Http(_))) => {
-            Err(Attempt::Answered(if redact {
-                format!("{label}: invalid URL or header")
-            } else {
-                format!("{label}: {e}")
-            }))
+        Err(transport::Error::Url(_) | transport::Error::Request(_)) if redact => {
+            Err(Attempt::Answered(format!("{label}: invalid URL or header")))
         }
-        Err(e) => Err(Attempt::Transport(format!("{label}: {e}"))),
+        Err(e) => Err(failed(e, label)),
     }
 }
 
-fn registry_token(
-    agent: &ureq::Agent,
-    token_url: &str,
-    deadline: Option<Instant>,
-) -> Result<String, Attempt> {
-    let resp = call_labeled(
-        within_deadline(agent.get(token_url), deadline, token_url)?,
-        token_url,
-        false,
-    )?;
+fn registry_token(agent: &Agent, token_url: &str) -> Result<String, Attempt> {
+    let resp = call_labeled(agent, token_url, &[], token_url, false)?;
     let answered = |what: &str| Attempt::Answered(format!("{token_url}: {what}"));
-    if resp.status() != 200 {
+    if resp.status != 200 {
         return Err(answered(&format!(
             "token endpoint answered status {}",
-            resp.status().as_u16()
+            resp.status
         )));
     }
     let mut body = Vec::new();
     resp.into_body()
-        .into_reader()
         .take(MAX_TOKEN_RESPONSE_BYTES.saturating_add(1))
         .read_to_end(&mut body)
         .map_err(|e| Attempt::Transport(format!("read {token_url}: {e}")))?;
@@ -546,9 +539,9 @@ fn registry_token(
                 .and_then(td_engine::json::Json::as_str)
         })
         .ok_or_else(|| answered("token response names no token"))?;
-    // The token becomes a header value. ureq refuses CR/LF itself, but its
-    // error would print the whole Authorization header; holding the token to
-    // the RFC 6750 b64token alphabet refuses it here without echoing it.
+    // The token becomes a field value. td-h1 refuses a control octet itself,
+    // but holding the token to the RFC 6750 b64token alphabet refuses it here,
+    // where the refusal cannot echo it.
     let well_formed = !token.is_empty()
         && token.len() <= MAX_TOKEN_BYTES
         && token.bytes().all(|b| {
@@ -562,29 +555,26 @@ fn registry_token(
 
 /// Fetch one registry blob: an anonymous pull token, the bearer GET with
 /// redirects disabled, then the registry's redirect target WITHOUT the bearer
-/// header. `agent` must not follow redirects, so every hop refuses further
+/// field. `agent` must not follow redirects, so every hop refuses further
 /// ones and the token reaches only the allowlisted realm's registry.
 fn registry_blob_to_file_once(
-    agent: &ureq::Agent,
+    agent: &Agent,
     url: &str,
     blob: &RegistryBlob,
-    deadline: Option<Instant>,
     path: &Path,
     max_bytes: u64,
     aggregate: Option<(&AtomicU64, u64)>,
 ) -> Result<u64, Attempt> {
-    let token = registry_token(agent, &blob.token_url, deadline)?;
-    let request = agent
-        .get(url)
-        .header("Authorization", &format!("Bearer {token}"));
-    let resp = call_labeled(within_deadline(request, deadline, url)?, url, false)?;
-    if !resp.status().is_redirection() {
+    let token = registry_token(agent, &blob.token_url)?;
+    let bearer = format!("Bearer {token}");
+    let resp = call_labeled(agent, url, &[("authorization", &bearer)], url, false)?;
+    if !(300..400).contains(&resp.status) {
         return stream_response(resp, url, path, max_bytes, aggregate);
     }
     let location = resp
-        .headers()
-        .get("location")
-        .and_then(|value| value.to_str().ok())
+        .header_values("location")
+        .next()
+        .and_then(transport::header_text)
         .ok_or_else(|| Attempt::Answered(format!("{url}: blob redirect names no Location")))?;
     let absolute = location.starts_with("https://")
         || (!blob.require_https && location.starts_with("http://"));
@@ -594,8 +584,7 @@ fn registry_blob_to_file_once(
         )));
     }
     let label = format!("{url} via its blob redirect");
-    let request = within_deadline(agent.get(location), deadline, &label)?;
-    let resp = call_labeled(request, &label, true)?;
+    let resp = call_labeled(agent, location, &[], &label, true)?;
     stream_response(resp, &label, path, max_bytes, aggregate)
 }
 
@@ -605,7 +594,7 @@ fn follows_redirects(allow_redirects: bool, blob: Option<&RegistryBlob>) -> bool
     allow_redirects && blob.is_none()
 }
 
-/// GET `url`'s body. Each attempt is a fresh `call()`, so it re-resolves and
+/// GET `url`'s body. Each attempt is a fresh exchange, so it re-resolves and
 /// re-connects rather than retrying into the socket that just failed. That is worth
 /// little against a black-holed address — the resolver usually hands back the same
 /// ordered list, so the likely outcome there is the same dead address again — and
@@ -623,15 +612,11 @@ pub(crate) fn get_body_before(url: &str, deadline: Instant) -> Result<Vec<u8>, S
 fn get_body_with_deadline(url: &str, deadline: Option<Instant>) -> Result<Vec<u8>, String> {
     let mut last = String::new();
     for attempt in 1..=ATTEMPTS {
-        // A FRESH agent per attempt. A shared one pools connections by host, and
-        // while ureq does not recycle an errored stream today, that would make the
-        // re-resolve/re-connect above an accident rather than a property — and the
-        // whole reason to try again is to reach somewhere else.
-        let request_agent = match deadline {
-            Some(deadline) => agent_before(deadline, true)?,
-            None => agent(),
-        };
-        match get_once(&request_agent, url) {
+        // A FRESH agent per attempt, and each exchange its own connection, so
+        // trying again re-resolves and re-connects by construction — the whole
+        // reason to try again is to reach somewhere else.
+        let limit = deadline.map_or(Limit::Idle, Limit::Before);
+        match get_once(&limit.agent(true)?, url) {
             Ok(body) => return Ok(body),
             Err(Attempt::Answered(e)) => return Err(e),
             Err(Attempt::Transport(e)) => {
@@ -704,24 +689,6 @@ pub(crate) fn get_to_file_mirror_before(
     )
 }
 
-/// How long a transfer may take: unbounded but read-timed (the idle
-/// agents), bounded by a deadline, or bounded and read-timed as well.
-#[derive(Clone, Copy)]
-enum Limit {
-    Idle,
-    Before(Instant),
-    BeforeReading(Instant),
-}
-
-impl Limit {
-    fn deadline(self) -> Option<Instant> {
-        match self {
-            Limit::Idle => None,
-            Limit::Before(deadline) | Limit::BeforeReading(deadline) => Some(deadline),
-        }
-    }
-}
-
 fn get_to_file_with_deadline(
     url: &str,
     path: &Path,
@@ -759,22 +726,11 @@ fn get_to_file_with_policy(
     let follow = follows_redirects(allow_redirects, blob.as_ref());
     let mut last = String::new();
     for attempt in 1..=ATTEMPTS {
-        let request_agent = match limit {
-            Limit::BeforeReading(deadline) => agent_before_reading(deadline, follow)?,
-            Limit::Before(deadline) => agent_before(deadline, follow)?,
-            Limit::Idle if follow => agent(),
-            Limit::Idle => agent_no_redirects(),
-        };
+        let request_agent = limit.agent(follow)?;
         let result = match &blob {
-            Some(blob) => registry_blob_to_file_once(
-                &request_agent,
-                url,
-                blob,
-                deadline,
-                path,
-                max_bytes,
-                aggregate,
-            ),
+            Some(blob) => {
+                registry_blob_to_file_once(&request_agent, url, blob, path, max_bytes, aggregate)
+            }
             None => get_to_file_once(&request_agent, url, path, max_bytes, aggregate),
         };
         match result {
@@ -802,10 +758,10 @@ mod tests {
     /// promises a body and then never sends it must END the request rather than
     /// block forever. Served on loopback so the test needs no network.
     ///
-    /// The agent under test is built here with a short read timeout rather than
-    /// reusing `agent()` — a test that waited out the real 60s would be the hang it
-    /// is checking for — so what this pins is that a read timeout is CONSULTED at
-    /// all, i.e. that `into_reader()` respects the agent's socket deadline.
+    /// The agent under test is built here with a short read bound rather than
+    /// the idle limit's — a test that waited out the real 60s would be the hang it
+    /// is checking for — so what this pins is that a read bound is CONSULTED at
+    /// all, i.e. that reading the body respects the agent's socket timeout.
     #[test]
     fn a_body_that_never_arrives_ends_the_request() {
         let listener = match TcpListener::bind("127.0.0.1:0") {
@@ -832,11 +788,14 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(800));
             }
         });
-        let stalling = ureq::Agent::new_with_config(
-            config(true)
-                .timeout_per_read(Some(Duration::from_millis(300)))
-                .build(),
-        );
+        let stalling = Agent::new(
+            Timing {
+                read: Some(Duration::from_millis(300)),
+                ..Timing::default()
+            },
+            true,
+        )
+        .unwrap();
         let err = get_once(&stalling, &format!("http://127.0.0.1:{port}/x"))
             .err()
             .expect("a body that never arrives must not read as success");
@@ -896,33 +855,40 @@ mod tests {
     #[test]
     fn the_mirror_agent_abandons_a_silent_peer_before_its_deadline() {
         let deadline = Instant::now() + Duration::from_secs(3600);
-        let mirror = agent_before_reading(deadline, false).unwrap();
-        assert_eq!(mirror.config().timeout_per_read(), Some(READ_TIMEOUT));
-        let plain = agent_before(deadline, false).unwrap();
-        assert_eq!(plain.config().timeout_per_read(), None);
+        let mirror = Limit::BeforeReading(deadline).timing().unwrap();
+        assert_eq!(mirror.read, Some(READ_TIMEOUT));
+        assert_eq!(mirror.deadline, Some(deadline));
+        let plain = Limit::Before(deadline).timing().unwrap();
+        assert_eq!(plain.read, None);
+        assert_eq!(plain.deadline, Some(deadline));
+        let passed = Instant::now() - Duration::from_millis(1);
+        assert!(Limit::Before(passed).timing().is_err());
     }
 
-    /// A ureq test above proves ureq HONOURS a read timeout; this proves the applets'
-    /// own agent carries one. Both halves are needed — ureq's default
-    /// `timeout_per_read` is None (config.rs), and that default is the hang, so the
-    /// assertion on the default is what keeps this test meaningful rather than vacuous.
+    /// A test above proves the transport HONOURS a read bound; this proves the
+    /// applets' own agents carry one. Both halves are needed — an exchange's
+    /// default `Timing` bounds nothing, and that default is the hang, so the
+    /// assertion on the default is what keeps this test meaningful rather than
+    /// vacuous. A plain GET follows four redirects and errs on a fifth; one that
+    /// may not hands the 3xx back.
     #[test]
     fn the_shared_agent_sets_a_read_timeout() {
-        for ours in [agent(), agent_no_redirects()] {
-            let ours = ours.config();
-            assert_eq!(ours.timeout_per_read(), Some(READ_TIMEOUT));
-            assert_eq!(ours.timeout_per_write(), Some(WRITE_TIMEOUT));
-            assert_eq!(ours.timeouts().connect, Some(CONNECT_TIMEOUT));
-            assert!(ours.proxy().is_none());
-            assert!(!ours.http_status_as_error());
+        for follow in [true, false] {
+            let ours = Limit::Idle.agent(follow).unwrap();
+            assert_eq!(ours.timing.read, Some(READ_TIMEOUT));
+            assert_eq!(ours.timing.write, Some(WRITE_TIMEOUT));
+            assert_eq!(ours.timing.deadline, None);
             assert_eq!(
-                ours.redirect_auth_headers(),
-                ureq::config::RedirectAuthHeaders::Never
+                ours.redirects.follow,
+                if follow { FOLLOWED_REDIRECTS } else { 0 }
             );
+            assert_eq!(ours.redirects.past_is_error, follow);
         }
-        let default = ureq::Agent::new_with_defaults();
-        assert_eq!(default.config().timeout_per_read(), None);
-        assert!(default.config().http_status_as_error());
+        let default = Timing::default();
+        assert_eq!(
+            (default.read, default.write, default.deadline),
+            (None, None, None)
+        );
     }
 
     #[test]
@@ -947,7 +913,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("td-http-stream-limit-{}", std::process::id()));
         let err = get_to_file_once(
-            &agent(),
+            &Limit::Idle.agent(true).unwrap(),
             &format!("http://127.0.0.1:{port}/x"),
             &path,
             4,
@@ -1129,10 +1095,57 @@ mod tests {
     /// failed climb; one that never gave up would be the hang again.
     #[test]
     fn a_url_that_never_answers_gives_up_bounded() {
-        // Port 0 is not connectable, so every attempt fails immediately and the loop
-        // is what is being timed, not a socket.
-        let err = get_body("http://127.0.0.1:0/x").expect_err("port 0 cannot serve");
+        // A port just let go of refuses at once, so every attempt fails immediately
+        // and the loop is what is being timed, not a socket.
+        let port = TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .map(|address| address.port())
+            .unwrap();
+        let err = get_body(&format!("http://127.0.0.1:{port}/x"))
+            .expect_err("a closed port cannot serve");
         assert!(err.contains(&format!("after {ATTEMPTS} attempts")), "{err}");
+    }
+
+    /// A URL td-url refuses is the same refusal however often it is sent: an
+    /// answer at once, not three attempts.
+    #[test]
+    fn a_url_that_cannot_be_sent_is_not_retried() {
+        let err = get_body("http://127.0.0.1:0/x").expect_err("port 0 is no port");
+        assert!(err.contains("bad URL"), "{err}");
+        assert!(!err.contains("attempts"), "{err}");
+    }
+
+    /// A plain GET follows redirects, relative ones joined against the URL
+    /// that answered, up to four; a fifth is a failure, not the 3xx's body.
+    #[test]
+    fn a_plain_get_follows_four_redirects_and_no_more() {
+        for (hops, ok) in [(4usize, true), (5, false)] {
+            let Some((listener, base)) = loopback() else {
+                return;
+            };
+            let server = serve_routes(listener, hops + 1, Duration::from_secs(3), move |request| {
+                let step: usize = first_line(request)
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|path| path.strip_prefix("/hop/"))
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0);
+                if step < hops {
+                    reply(302, &format!("Location: ../hop/{}\r\n", step + 1), "moved")
+                } else {
+                    reply(200, "", "arrived")
+                }
+            });
+            let result = get_body(&format!("{base}/hop/0"));
+            let seen = server.join().unwrap();
+            if ok {
+                assert_eq!(result.unwrap(), b"arrived");
+                assert_eq!(seen.len(), hops + 1);
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.contains("more than 4 redirects"), "{error}");
+            }
+        }
     }
 
     const BLOB_HEX: &str = "ecc510c1e359bdc007b39802570bb7e4dec7d6ebccf357c3201a74299113e05e";
@@ -1420,8 +1433,8 @@ mod tests {
         }
     }
 
-    /// ureq starts a request's timeout when it is called, so the deadline has
-    /// to be re-applied per hop: here each hop takes 250 ms of a 400 ms budget,
+    /// The flow's deadline is one absolute instant every hop is held to:
+    /// here each hop takes 250 ms of a 400 ms budget,
     /// and the second must fail rather than be granted the whole budget again.
     #[test]
     fn the_absolute_deadline_spans_every_hop() {
@@ -1465,10 +1478,9 @@ mod tests {
         };
 
         let error = registry_blob_to_file_once(
-            &agent_no_redirects(),
+            &Limit::Idle.agent(false).unwrap(),
             &format!("{base}{BLOB_PATH}"),
             &blob,
-            None,
             &dir.join("blob"),
             1024,
             None,
@@ -1502,9 +1514,10 @@ mod tests {
             let server = serve_routes(listener, 1, Duration::from_secs(2), move |_| {
                 response.clone()
             });
-            let error = registry_token(&agent_no_redirects(), &format!("{base}/token"), None)
-                .map_err(attempt_message)
-                .expect_err("not a usable token");
+            let error =
+                registry_token(&Limit::Idle.agent(false).unwrap(), &format!("{base}/token"))
+                    .map_err(attempt_message)
+                    .expect_err("not a usable token");
             assert!(error.starts_with("answered:"), "{error}");
             assert!(error.contains(expected), "{error}");
             assert_eq!(server.join().unwrap().len(), 1);
