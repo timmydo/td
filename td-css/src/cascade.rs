@@ -270,6 +270,8 @@ impl StyleSet {
                 continue;
             };
             let mark = compiler.mark();
+            // At most MAX_SHEETS, so within u16.
+            compiler.sheet = u16::try_from(index).ok();
             match compiler.sheet(sheet, memory) {
                 Ok(()) => {}
                 // Only a limit within one sheet is its own; memory is the set's.
@@ -561,7 +563,7 @@ impl StyleSet {
                 order += 1;
                 continue;
             }
-            for value in values::parse_declaration(declaration, &memory)? {
+            for value in values::parse_declaration(declaration, None, &memory)? {
                 if value.value.positioned() {
                     continue;
                 }
@@ -708,6 +710,9 @@ impl StyleSet {
             if let Specified::Images(written) = specified {
                 work.stats.grid_items = work.stats.grid_items.saturating_add(written.weight());
             }
+            if let Specified::Placed(written) = specified {
+                work.stats.grid_items = work.stats.grid_items.saturating_add(written.weight());
+            }
             let mut value = values::compute_value(
                 *property,
                 specified,
@@ -779,6 +784,9 @@ struct Compiler<'a> {
     environment: &'a Environment,
     /// Set when a set-wide total, not the sheet, refused.
     total: bool,
+    /// The index of the sheet being compiled, which its declarations
+    /// carry for the URLs in them.
+    sheet: Option<u16>,
 }
 impl<'a> Compiler<'a> {
     fn new(environment: &'a Environment, memory: &Budget) -> Result<Self, Error> {
@@ -796,6 +804,7 @@ impl<'a> Compiler<'a> {
             walked: 0,
             environment,
             total: false,
+            sheet: None,
         })
     }
 
@@ -905,7 +914,7 @@ impl<'a> Compiler<'a> {
                     custom.try_push(value)?;
                     continue;
                 }
-                for value in values::parse_declaration(declaration, &memory)? {
+                for value in values::parse_declaration(declaration, self.sheet, &memory)? {
                     if self.declarations == MAX_DECLARATIONS {
                         return Err(self.exceeded("MAX_DECLARATIONS"));
                     }

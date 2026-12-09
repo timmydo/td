@@ -538,7 +538,8 @@ fn value_work(value: &ComputedValue) -> usize {
         | ComputedValue::GridLine(_)
         | ComputedValue::Content(_)
         | ComputedValue::Shadows(_)
-        | ComputedValue::Images(_) => owned_work(value),
+        | ComputedValue::Images(_)
+        | ComputedValue::Placements(_) => owned_work(value),
         _ => 0,
     }
 }
@@ -577,6 +578,7 @@ fn owned_work(value: &ComputedValue) -> usize {
         }
         ComputedValue::Shadows(list) => list.len(),
         ComputedValue::Images(images) => images.items(),
+        ComputedValue::Placements(list) => list.items().len(),
         _ => 0,
     }
 }
@@ -605,6 +607,7 @@ fn owned_charge(value: &ComputedValue) -> usize {
                 + content_texts(content).map(name).sum::<usize>()
         }
         ComputedValue::Images(images) => images.charge(),
+        ComputedValue::Placements(list) => list.charge(),
         ComputedValue::Shadows(list) => {
             2 * size_of::<td_alloc::BudgetVec<crate::values::Shadow>>()
                 + 2 * list.capacity() * size_of::<crate::values::Shadow>()
@@ -804,7 +807,38 @@ fn hash_grid(value: &ComputedValue, zero: Zero, hash: &mut impl Hasher) {
         _ => {}
     }
 }
-/// A background image's layers and stops, by their contents.
+/// A background layer longhand's list, by its contents.
+#[inline(never)]
+fn hash_placements(list: &crate::values::Placements, zero: Zero, hash: &mut impl Hasher) {
+    use crate::values::{LayerSize, Offset, Placement};
+    let offset = |o: Option<Offset>, hash: &mut _| {
+        o.is_some().hash(hash);
+        if let Some(o) = o {
+            hash_number(o.px, zero, hash);
+            hash_number(o.percent, zero, hash);
+        }
+    };
+    list.items().len().hash(hash);
+    for item in list.items() {
+        core::mem::discriminant(item).hash(hash);
+        match item {
+            Placement::Position(x, y) => {
+                offset(Some(*x), hash);
+                offset(Some(*y), hash);
+            }
+            Placement::Size(size) => {
+                core::mem::discriminant(size).hash(hash);
+                if let LayerSize::Given(width, height) = size {
+                    offset(*width, hash);
+                    offset(*height, hash);
+                }
+            }
+            Placement::Repeat(x, y) => (*x as u8, *y as u8).hash(hash),
+            Placement::Area(area) => (*area as u8).hash(hash),
+        }
+    }
+}
+/// A background image's layers, stops and URLs, by their contents.
 #[inline(never)]
 fn hash_images(images: &crate::values::Images, zero: Zero, hash: &mut impl Hasher) {
     use crate::values::{Direction, Extent, Layer, Offset, Shape};
@@ -813,8 +847,12 @@ fn hash_images(images: &crate::values::Images, zero: Zero, hash: &mut impl Hashe
         hash_number(o.percent, zero, hash);
     };
     images.layers().len().hash(hash);
+    images.sheet().hash(hash);
     for layer in images.layers() {
         core::mem::discriminant(layer).hash(hash);
+        if let Some(url) = images.url(layer) {
+            url.hash(hash);
+        }
         let Layer::Gradient {
             shape, repeating, ..
         } = layer
@@ -916,6 +954,7 @@ fn hash_value(value: &ComputedValue, zero: Zero, hash: &mut impl Hasher) {
             hash_number(*vertical, zero, hash);
         }
         ComputedValue::Images(images) => hash_images(images, zero, hash),
+        ComputedValue::Placements(list) => hash_placements(list, zero, hash),
         ComputedValue::Shadows(list) => {
             list.len().hash(hash);
             for shadow in list.iter() {
@@ -1802,7 +1841,7 @@ mod tests {
         let group = 128 + 2 * size_of::<Rare>();
         // 48 bytes a rare longhand, a value staying 24, and 16 for the
         // doubled mask of marked slots.
-        assert_eq!(group, 1_968);
+        assert_eq!(group, 2_208);
         assert_eq!(size_of::<ComputedValue>(), 24);
         // The second shares the first's group: a style's charge alone.
         let [_, style, two, three, four]: [usize; 5] = charges.try_into().unwrap();
@@ -1818,12 +1857,12 @@ mod tests {
         );
         assert_eq!(style, 9_728);
         // The known group costs nothing; another is hashed (a visit and
-        // one a marked slot, not one each of the 38 values) and looked
+        // one a marked slot, not one each of the 43 values) and looked
         // up, then inserted (two operations) or compared once with its
         // equal (as many as hashing). The initial group marks none; the
         // second's marks `order`.
         assert_eq!(new - found, 1 + 2 + 4);
-        assert_eq!(crate::values::RARE, 38);
+        assert_eq!(crate::values::RARE, 43);
         assert_eq!(shared - found, 2 + 2 + 2);
         assert_eq!(pool.rare.len, 3);
     }
@@ -1839,6 +1878,45 @@ mod tests {
         }
         assert_eq!((pool.len(), pool.rare.len), (100, 1));
         assert!(BudgetShared::ptr_eq(&pool.known.unwrap().0, &default));
+    }
+    #[test]
+    #[allow(clippy::indexing_slicing)]
+    fn background_lists_and_urls_pool_by_their_contents() {
+        let declarations: Vec<String> = [
+            "background-position:1px 2px",
+            "background-position:1px 2px",
+            "background-position:2px 1px",
+            "background-size:1px 2px",
+            "background-repeat:space round",
+            "background-repeat:round space",
+            "background-image:url(a)",
+            "background-image:url(a)",
+            "background-image:url(b)",
+        ]
+        .map(String::from)
+        .to_vec();
+        let mut pool = StylePool::new(PoolLimits::default()).unwrap();
+        let ids: Vec<_> = styles(&declarations)
+            .into_iter()
+            .map(|style| pool.intern(style).unwrap())
+            .collect();
+        assert_eq!(ids[0], ids[1]);
+        assert_eq!(ids[6], ids[7]);
+        for (a, b) in [(0, 2), (0, 3), (4, 5), (6, 8)] {
+            assert_ne!(ids[a], ids[b], "{a} {b}");
+        }
+        // Each hashed by its contents: distinct ones do not share a
+        // bucket.
+        let positions: Vec<String> = (0..300)
+            .map(|i| format!("background-position:{i}px"))
+            .collect();
+        let urls: Vec<String> = (0..300)
+            .map(|i| format!("background-image:url(u{i})"))
+            .collect();
+        for declarations in [positions, urls] {
+            let (_, comparisons) = interned(&declarations);
+            assert!(comparisons < 300 + 16, "{comparisons}");
+        }
     }
     #[test]
     fn styles_differing_only_in_a_rare_value_do_not_share_a_bucket() {

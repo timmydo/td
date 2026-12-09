@@ -75,6 +75,8 @@ pub(crate) struct CustomDeclaration {
 pub(crate) struct Pending {
     pub name: Text,
     pub tokens: Tokens,
+    /// The sheet declaring it, as `values::parse_declaration` takes it.
+    pub sheet: Option<u16>,
 }
 pub(crate) struct Budget {
     pub(crate) memory: td_alloc::Budget,
@@ -191,6 +193,7 @@ impl Pending {
         Ok(Self {
             name: self.name.try_clone()?,
             tokens: self.tokens.try_clone()?,
+            sheet: self.sheet,
         })
     }
 }

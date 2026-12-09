@@ -352,6 +352,7 @@ const CSS_STORAGE_SOURCES: &[&str] = &[
     "td-css/src/values/content.rs",
     "td-css/src/values/decoration.rs",
     "td-css/src/values/image.rs",
+    "td-css/src/values/background.rs",
     "td-css/src/variables.rs",
     "td-css/src/sharing.rs",
     "td-css/src/calc.rs",

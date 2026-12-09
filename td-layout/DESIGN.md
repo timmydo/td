@@ -2982,8 +2982,8 @@ units, plus:
   two for each area it builds, each time a longhand reparses it, and an
   item of a track list computed for the element, one with an em, rem
   or viewport unit (td-css/DESIGN.md, "Grid"), and a component of a
-  `background-image` computed for the element (td-css/DESIGN.md,
-  "Computed property set").
+  `background-image`, or of a background layer longhand's list, computed
+  for the element (td-css/DESIGN.md, "Computed property set").
 
 Review of the grid longhands found both uncounted: a substituted string
 is a component and a 64th of its bytes, but the areas grammar reads it

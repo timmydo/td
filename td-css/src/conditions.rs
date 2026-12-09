@@ -345,7 +345,7 @@ fn atom(v: &Component, env: Option<&Environment>, memory: &Budget) -> Result<Opt
         return Ok(Some(Truth::False));
     };
     // A value only a pseudo-element's cascade takes is not supported.
-    let declarations = values::parse_declaration(d, memory)?;
+    let declarations = values::parse_declaration(d, None, memory)?;
     let supported =
         !declarations.is_empty() && !declarations.as_slice().iter().any(|v| v.value.positioned());
     Ok(Some(Truth::from(

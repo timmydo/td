@@ -49,6 +49,15 @@ fn resolve(offset: Offset, basis: f64, scale: f64) -> f64 {
     .resolve(basis)
 }
 
+/// Whether `images` lists a gradient: a list of URLs and `none` alone
+/// paints as `none` does, making nothing.
+pub(super) fn any(images: &Images) -> bool {
+    images
+        .layers()
+        .iter()
+        .any(|layer| matches!(layer, Layer::Gradient { .. }))
+}
+
 /// The work making `images`' layers costs: a unit a layer and a stop.
 pub(super) fn cost(images: &Images) -> usize {
     images

@@ -1,11 +1,12 @@
 //! `background-image` (Backgrounds 3 §2.2) and the images the
 //! `background` shorthand names: linear and radial gradients (CSS
-//! Images 3 §3), repeating or not, computed for td-page to paint, and a
-//! URL or `none`, which paint nothing. One reader validates a value as
-//! it is parsed and computes it for an element: a value needing no
-//! element computes once, as parsed; one with a font-relative or
-//! viewport length or `currentcolor` keeps its components and computes
-//! per element.
+//! Images 3 §3), repeating or not, computed for td-page to paint; a
+//! picture by URL, kept as written with the index of the sheet that
+//! declared it, for the caller to resolve and fetch; and `none`. One
+//! reader validates a value as it is parsed and computes it for an
+//! element: a value needing no element computes once, as parsed; one
+//! with a font-relative or viewport length or `currentcolor` keeps its
+//! components and computes per element.
 use super::*;
 
 /// The most layers one value lists; more is invalid.
@@ -22,7 +23,7 @@ pub struct Offset {
 }
 
 impl Offset {
-    const fn percent(percent: f64) -> Self {
+    pub(super) const fn percent(percent: f64) -> Self {
         Self { px: 0.0, percent }
     }
     /// Px against `basis`; 0 for a sum past f64.
@@ -80,8 +81,12 @@ pub struct Stop {
 /// One layer, the first listed topmost.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Layer {
-    /// `none`, or a picture by URL, which td-page does not paint.
+    /// `none`, or a URL that names nothing (`url()`, or a `url()` or
+    /// `src()` holding no string).
     Unpainted,
+    /// A picture by URL: the index of its text among the value's
+    /// (`Images::url`).
+    Url(u16),
     Gradient {
         shape: Shape,
         repeating: bool,
@@ -90,17 +95,33 @@ pub enum Layer {
     },
 }
 
-/// A `background-image` computed: its layers, and their gradients'
-/// stops, in one list.
+/// A `background-image` computed: its layers, their gradients' stops in
+/// one list, their URLs as written, and the sheet that declared it.
 #[derive(Debug, PartialEq)]
 pub struct Images {
     layers: BudgetVec<Layer>,
     stops: BudgetVec<Stop>,
+    urls: BudgetVec<Text>,
+    sheet: Option<u16>,
 }
 
 impl Images {
     pub fn layers(&self) -> &[Layer] {
         &self.layers
+    }
+    /// A URL layer's text as written, escapes undone; none for another.
+    pub fn url(&self, layer: &Layer) -> Option<&str> {
+        match *layer {
+            Layer::Url(at) => self.urls.get(usize::from(at)).map(Text::as_str),
+            Layer::Unpainted | Layer::Gradient { .. } => None,
+        }
+    }
+    /// The index of the sheet that declared it, in the list its style set
+    /// was compiled from (`StyleSet::from_sheets`), which its URLs are
+    /// resolved against; none for a `style` attribute's, resolved
+    /// against the document's base.
+    pub fn sheet(&self) -> Option<usize> {
+        self.sheet.map(usize::from)
     }
     /// A gradient layer's stops; none for another.
     pub fn stops(&self, layer: &Layer) -> &[Stop] {
@@ -111,7 +132,7 @@ impl Images {
                     .get(start..start + usize::from(len))
                     .unwrap_or(&[])
             }
-            Layer::Unpainted => &[],
+            Layer::Unpainted | Layer::Url(_) => &[],
         }
     }
     /// Equal to the bit, as `ComputedValue::same` compares.
@@ -170,6 +191,8 @@ impl Images {
         };
         self.layers.len() == other.layers.len()
             && self.stops.len() == other.stops.len()
+            && self.sheet == other.sheet
+            && self.urls == other.urls
             && self
                 .layers
                 .iter()
@@ -181,15 +204,24 @@ impl Images {
                 .zip(other.stops.iter())
                 .all(|(a, b)| stop(a, b))
     }
-    /// Its layers and stops, as a pool's work.
+    /// Its layers and stops, and its URLs' bytes, as a pool's work.
     pub(crate) fn items(&self) -> usize {
-        self.layers.len() + self.stops.len()
+        self.layers.len()
+            + self.stops.len()
+            + self.urls.iter().map(|url| url.len() + 1).sum::<usize>()
     }
-    /// What its storage is charged in a pool: doubled, at capacity.
+    /// What its storage is charged in a pool: doubled, at capacity, each
+    /// URL as a font family's name.
     pub(crate) fn charge(&self) -> usize {
         2 * (core::mem::size_of::<Self>()
             + self.layers.capacity() * core::mem::size_of::<Layer>()
-            + self.stops.capacity() * core::mem::size_of::<Stop>())
+            + self.stops.capacity() * core::mem::size_of::<Stop>()
+            + self.urls.capacity() * core::mem::size_of::<Text>())
+            + self
+                .urls
+                .iter()
+                .map(|url| 2 * url.heap_capacity() + 32)
+                .sum::<usize>()
     }
 }
 
@@ -198,8 +230,9 @@ impl Images {
 /// reads again.
 #[derive(Debug)]
 pub(crate) struct Written {
-    layers: BudgetVec<Component>,
+    layers: BudgetVec<Option<Component>>,
     weight: usize,
+    sheet: Option<u16>,
 }
 
 impl Written {
@@ -217,14 +250,16 @@ pub(crate) struct Bases {
     pub color: Color,
 }
 
-struct Reader {
-    bases: Option<Bases>,
-    relative: bool,
+/// What reads a value's lengths and colours: against `bases`, else
+/// marking whether it needs them.
+pub(super) struct Reader {
+    pub(super) bases: Option<Bases>,
+    pub(super) relative: bool,
 }
 
 impl Reader {
     /// A length or percentage, a calc() of them, of either sign.
-    fn offset(&mut self, c: &Component) -> Result<Option<Offset>, Error> {
+    pub(super) fn offset(&mut self, c: &Component) -> Result<Option<Offset>, Error> {
         let bases = self.bases.unwrap_or(Bases {
             em: 0.0,
             root: Root {
@@ -602,18 +637,47 @@ fn gradient(
     }))
 }
 
-/// One layer's image: `none`, a URL, or a gradient td-css computes.
+/// A URL's text: a URL token's, or the string a `url()` or `src()`
+/// holds first, any modifiers after it passed by (CSS Values 4 §4.5).
+/// None for one naming nothing, which paints nothing.
+fn url_text(c: &Component) -> Option<&Text> {
+    let text = match c {
+        Component::Token(Token::Url(text)) => text,
+        Component::Function { values, .. } => match solid(values).next() {
+            Some(Component::Token(Token::String(text))) => text,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    (!text.is_empty()).then_some(text)
+}
+
+/// One layer's image: `none`, a URL, or a gradient td-css computes; a
+/// URL's text appended to `urls`.
 fn image(
     reader: &mut Reader,
     c: &Component,
     stops: &mut BudgetVec<Stop>,
+    urls: &mut BudgetVec<Text>,
 ) -> Result<Option<Layer>, Error> {
+    let url = match c {
+        Component::Token(Token::Url(_)) => true,
+        Component::Function { name, .. } => syntax::keyword(name, &["url", "src"]).is_some(),
+        _ => false,
+    };
+    if url {
+        let Some(text) = url_text(c) else {
+            return Ok(Some(Layer::Unpainted));
+        };
+        // At most MAX_LAYERS, so within u16.
+        let Ok(at) = u16::try_from(urls.len()) else {
+            return Ok(None);
+        };
+        urls.try_push(text.try_clone()?)?;
+        return Ok(Some(Layer::Url(at)));
+    }
     Ok(match c {
-        Component::Token(Token::Url(_)) => Some(Layer::Unpainted),
         Component::Token(Token::Ident(name)) if name.eq_ignore_ascii_case("none") => {
-            Some(Layer::Unpainted)
-        }
-        Component::Function { name, .. } if syntax::keyword(name, &["url", "src"]).is_some() => {
             Some(Layer::Unpainted)
         }
         Component::Function { name, values } => gradient(reader, name, values, stops)?,
@@ -621,12 +685,14 @@ fn image(
     })
 }
 
-/// Each layer's image computed, against `bases` when given; the images,
-/// and whether they need an element. None for an invalid layer. Its
-/// callers hold at most `MAX_LAYERS` layers.
+/// Each layer's image computed, against `bases` when given, `sheet` the
+/// one declaring them; the images, and whether they need an element.
+/// None for an invalid layer. Its callers hold at most `MAX_LAYERS`
+/// layers.
 fn read<'a>(
-    layers: impl Iterator<Item = &'a Component>,
+    layers: impl Iterator<Item = Option<&'a Component>>,
     bases: Option<Bases>,
+    sheet: Option<u16>,
     memory: &Budget,
 ) -> Result<Option<(Images, bool)>, Error> {
     let mut reader = Reader {
@@ -636,9 +702,15 @@ fn read<'a>(
     let mut images = Images {
         layers: td_alloc::BudgetVec::new(memory)?,
         stops: td_alloc::BudgetVec::new(memory)?,
+        urls: td_alloc::BudgetVec::new(memory)?,
+        sheet,
     };
     for c in layers {
-        let Some(layer) = image(&mut reader, c, &mut images.stops)? else {
+        let layer = match c {
+            Some(c) => image(&mut reader, c, &mut images.stops, &mut images.urls)?,
+            None => Some(Layer::Unpainted),
+        };
+        let Some(layer) = layer else {
             return Ok(None);
         };
         images.layers.try_push(layer)?;
@@ -647,7 +719,7 @@ fn read<'a>(
 }
 
 /// The components a value's layers hold, nested ones included.
-fn weight(c: &Component) -> usize {
+pub(super) fn weight(c: &Component) -> usize {
     match c {
         Component::Token(_) => 1,
         Component::Function { values, .. } | Component::Block { values, .. } => {
@@ -656,16 +728,18 @@ fn weight(c: &Component) -> usize {
     }
 }
 
-/// The value for `layers`' images, each a component or none: computed
-/// now when it needs no element, else kept to compute per element;
-/// `none` where no layer paints. A layer given none is left out, as no
-/// other longhand is read by layer. None for an invalid one.
+/// The value for `layers`' images, each a component or none, `sheet`
+/// the one declaring them: computed now when it needs no element, else
+/// kept to compute per element; `none` where no layer paints. A layer
+/// given none is `none`, so the other longhands' lists stay matched to
+/// the layers. None for an invalid one.
 pub(super) fn specified(
     layers: &[Option<&Component>],
+    sheet: Option<u16>,
     memory: &Budget,
 ) -> Result<Option<Specified>, Error> {
-    let given = || layers.iter().flatten().copied();
-    let Some((images, relative)) = read(given(), None, memory)? else {
+    let given = || layers.iter().copied();
+    let Some((images, relative)) = read(given(), None, sheet, memory)? else {
         return Ok(None);
     };
     if !relative {
@@ -682,21 +756,26 @@ pub(super) fn specified(
     let mut kept = td_alloc::BudgetVec::with_capacity(memory, layers.len())?;
     let mut total = 0usize;
     for c in given() {
-        total = total.saturating_add(weight(c));
-        kept.try_push(c.try_clone()?)?;
+        total = total.saturating_add(c.map_or(0, weight));
+        kept.try_push(c.map(Component::try_clone).transpose()?)?;
     }
     Ok(Some(Specified::Images(BudgetShared::new(
         memory,
         Written {
             layers: kept,
             weight: total,
+            sheet,
         },
     )?)))
 }
 
 /// `background-image`: `none`, or images apart by commas, each one
-/// component.
-pub(super) fn longhand(v: &[Component], memory: &Budget) -> Result<Option<Specified>, Error> {
+/// component; `sheet` the one declaring it.
+pub(super) fn longhand(
+    v: &[Component],
+    sheet: Option<u16>,
+    memory: &Budget,
+) -> Result<Option<Specified>, Error> {
     let mut layers: [Option<&Component>; MAX_LAYERS] = [None; MAX_LAYERS];
     let mut count = 0usize;
     for part in v.split(|c| c.delim(',')) {
@@ -710,7 +789,7 @@ pub(super) fn longhand(v: &[Component], memory: &Budget) -> Result<Option<Specif
         *slot = Some(one);
         count += 1;
     }
-    specified(layers.get(..count).unwrap_or(&[]), memory)
+    specified(layers.get(..count).unwrap_or(&[]), sheet, memory)
 }
 
 /// A kept value computed for an element.
@@ -719,7 +798,8 @@ pub(super) fn compute(
     bases: Bases,
     memory: &Budget,
 ) -> Result<ComputedValue, Error> {
-    match read(written.layers.iter(), Some(bases), memory)? {
+    let layers = written.layers.iter().map(Option::as_ref);
+    match read(layers, Some(bases), written.sheet, memory)? {
         Some((images, _)) => Ok(ComputedValue::Images(BudgetShared::new(memory, images)?)),
         None => Ok(ComputedValue::Keyword("none")),
     }
@@ -762,7 +842,7 @@ mod tests {
                         Layer::Gradient {
                             shape, repeating, ..
                         } => Some((shape, repeating)),
-                        Layer::Unpainted => None,
+                        Layer::Unpainted | Layer::Url(_) => None,
                     };
                     (shape, images.stops(layer).to_vec())
                 })
@@ -994,15 +1074,19 @@ mod tests {
         assert_eq!(layers(&style("", &many)).len(), MAX_LAYERS);
         many.push_str(", none");
         assert_eq!(layers(&style(kept, &many)).len(), 1);
-        // A URL and `none` paint nothing; with a gradient they keep their
-        // places.
+        // A URL and `none` keep their places beside a gradient; `none`
+        // alone is `none`, and a URL is a layer as a gradient is.
         let mixed = layers(&style(
             "",
             "background-image: url(a.png), linear-gradient(red, blue), none",
         ));
         assert_eq!(mixed.len(), 3);
         assert!(mixed[0].0.is_none() && mixed[1].0.is_some() && mixed[2].0.is_none());
-        assert_eq!(layers(&style("", "background-image: url(a.png), none")), []);
+        assert_eq!(layers(&style("", "background-image: none, none")), []);
+        assert_eq!(
+            layers(&style("", "background-image: url(a.png), none")).len(),
+            2
+        );
     }
 
     /// A value with `currentcolor` or a font-relative or viewport length
@@ -1043,7 +1127,7 @@ mod tests {
         let memory = crate::memory().unwrap();
         let parsed = |text: &str| {
             let v = syntax::parse_components(text).unwrap();
-            longhand(v.value(), &memory).unwrap().unwrap()
+            longhand(v.value(), None, &memory).unwrap().unwrap()
         };
         for relative in [
             "linear-gradient(red 1em, blue)",

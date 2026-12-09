@@ -1,6 +1,7 @@
-//! sRGB colours from CSS Color 4 and the colour of the CSS Backgrounds 3
+//! sRGB colours from CSS Color 4, and the layers of the CSS Backgrounds 3
 //! `background` shorthand. See DESIGN.md §4.
-use super::{number, Color, ComputedValue, Specified, MAX_ABSOLUTE_VALUE};
+use super::background::Given;
+use super::{number, Color, ComputedValue, Property, Specified, MAX_ABSOLUTE_VALUE};
 use crate::calc::{self, Scalar};
 use crate::syntax::{self, Component, Token};
 use crate::Error;
@@ -510,19 +511,29 @@ fn position(places: &[Place]) -> bool {
     }
 }
 
-/// A background layer's colour and image component.
-type LayerParts<'a> = (Option<Specified>, Option<&'a Component>);
+/// A background layer's parts: its colour, which only the final layer
+/// may carry, its image, and the components of its position, size,
+/// repeat style and boxes, for the longhands `background` sets.
+#[derive(Default)]
+struct LayerParts<'a> {
+    color: Option<Specified>,
+    image: Option<&'a Component>,
+    position: Given<'a>,
+    size: Given<'a>,
+    repeat: Given<'a>,
+    origin: Given<'a>,
+    clip: Given<'a>,
+}
 
-/// One layer of CSS Backgrounds 3 §2.10 `background`. The outer None is
-/// an invalid layer; the inner values are its colour, which only the
-/// final layer may carry, and its image, if any.
+/// One layer of CSS Backgrounds 3 §2.10 `background`; None is an
+/// invalid layer. One box sets its origin and clip, two its origin then
+/// its clip.
 fn layer(values: &[Component], last: bool) -> Result<Option<LayerParts<'_>>, Error> {
     let mut items = values.iter().filter(|v| !v.whitespace()).peekable();
     let (mut image_seen, mut position_seen, mut repeat_seen, mut attachment_seen) =
         (false, false, false, false);
     let mut boxes = 0;
-    let mut color = None;
-    let mut picture = None;
+    let mut parts = LayerParts::default();
     let mut empty = true;
     while let Some(value) = items.next() {
         empty = false;
@@ -548,62 +559,74 @@ fn layer(values: &[Component], last: bool) -> Result<Option<LayerParts<'_>>, Err
         });
         let seen = match word {
             Some("none") => &mut image_seen,
-            Some("repeat-x" | "repeat-y") => &mut repeat_seen,
+            Some("repeat-x" | "repeat-y") => {
+                parts.repeat.add(value);
+                &mut repeat_seen
+            }
             Some(word) if REPEATS.contains(&word) => {
-                if items
-                    .peek()
-                    .and_then(|v| v.ident())
-                    .is_some_and(|name| syntax::keyword(name, REPEATS).is_some())
-                {
-                    items.next();
+                parts.repeat.add(value);
+                if let Some(next) = items.next_if(|v| {
+                    v.ident()
+                        .is_some_and(|n| syntax::keyword(n, REPEATS).is_some())
+                }) {
+                    parts.repeat.add(next);
                 }
                 &mut repeat_seen
             }
             Some("scroll" | "fixed" | "local") => &mut attachment_seen,
             Some(_) => {
                 boxes += 1;
-                if boxes > 2 {
-                    return Ok(None);
+                match boxes {
+                    1 => {
+                        parts.origin.add(value);
+                        parts.clip.add(value);
+                    }
+                    2 => {
+                        parts.clip = Given::default();
+                        parts.clip.add(value);
+                    }
+                    _ => return Ok(None),
                 }
                 continue;
             }
             None if image(value) => {
-                picture = Some(value);
+                parts.image = Some(value);
                 &mut image_seen
             }
             None => {
                 if let Some(first) = place(value) {
                     let mut places = [first; 4];
                     let mut count = 1;
+                    parts.position.add(value);
                     while let Some(next) = items.peek() {
-                        let Some(next) = place(next) else {
+                        let Some(found) = place(next) else {
                             break;
                         };
                         let Some(slot) = places.get_mut(count) else {
                             return Ok(None);
                         };
-                        *slot = next;
+                        *slot = found;
                         count += 1;
+                        parts.position.add(next);
                         items.next();
                     }
                     if !places.get(..count).is_some_and(position) {
                         return Ok(None);
                     }
-                    if items.peek().is_some_and(|v| v.delim('/')) {
-                        items.next();
-                        if !size(&mut items) {
-                            return Ok(None);
-                        }
+                    if items.next_if(|v| v.delim('/')).is_some()
+                        && !size(&mut items, &mut parts.size)
+                    {
+                        return Ok(None);
                     }
                     &mut position_seen
                 } else {
                     let Some(found) = parse_color(core::slice::from_ref(value))? else {
                         return Ok(None);
                     };
-                    if !last || color.is_some() {
+                    if !last || parts.color.is_some() {
                         return Ok(None);
                     }
-                    color = Some(found);
+                    parts.color = Some(found);
                     continue;
                 }
             }
@@ -612,11 +635,15 @@ fn layer(values: &[Component], last: bool) -> Result<Option<LayerParts<'_>>, Err
             return Ok(None);
         }
     }
-    Ok((!empty).then_some((color, picture)))
+    Ok((!empty).then_some(parts))
 }
 
-/// CSS Backgrounds 3 §2.9 <bg-size> after a position's slash.
-fn size<'a>(items: &mut core::iter::Peekable<impl Iterator<Item = &'a Component>>) -> bool {
+/// CSS Backgrounds 3 §2.9 <bg-size> after a position's slash, its
+/// components put in `part`.
+fn size<'a>(
+    items: &mut core::iter::Peekable<impl Iterator<Item = &'a Component>>,
+    part: &mut Given<'a>,
+) -> bool {
     let size_value = |value: &Component| {
         value
             .ident()
@@ -626,6 +653,7 @@ fn size<'a>(items: &mut core::iter::Peekable<impl Iterator<Item = &'a Component>
     let Some(first) = items.next() else {
         return false;
     };
+    part.add(first);
     if first
         .ident()
         .is_some_and(|n| syntax::keyword(n, &["cover", "contain"]).is_some())
@@ -635,40 +663,79 @@ fn size<'a>(items: &mut core::iter::Peekable<impl Iterator<Item = &'a Component>
     if !size_value(first) {
         return false;
     }
-    if items.peek().is_some_and(|next| size_value(next)) {
-        items.next();
+    if let Some(next) = items.next_if(|next| size_value(next)) {
+        part.add(next);
     }
     true
 }
 
-/// The `background` shorthand's background-color, the final layer's
-/// colour else initial, and its background-image, each layer's image in
-/// order, `none` where none has one. None is an invalid declaration, as
-/// is one of more than `MAX_LAYERS` layers.
+/// The `background` shorthand's longhands: background-color, the final
+/// layer's colour else initial; background-image, each layer's image in
+/// order, `none` where none has one, its URLs `sheet`'s; and each layer's
+/// position, size, repeat style, origin and clip, its initial value where
+/// it gives none, or one td-css does not compute (a unit of CSS Values 4
+/// td-css has not, a min(), max() or clamp()). None is an invalid
+/// declaration, as is one of more than `MAX_LAYERS` layers.
 pub(super) fn background(
     values: &[Component],
+    sheet: Option<u16>,
     memory: &td_alloc::Budget,
-) -> Result<Option<(Specified, Specified)>, Error> {
-    let mut images: [Option<&Component>; super::MAX_LAYERS] = [None; super::MAX_LAYERS];
+) -> Result<Option<td_alloc::BudgetVec<(Property, Specified)>>, Error> {
+    const MOST: usize = super::MAX_LAYERS;
+    let mut images: [Option<&Component>; MOST] = [None; MOST];
+    let mut places = [[Given::default(); MOST]; 5];
     let mut count = 0usize;
     let mut layers = values.split(|v| v.delim(',')).peekable();
     let mut color = None;
     while let Some(values) = layers.next() {
         let last = layers.peek().is_none();
-        let Some((found, image)) = layer(values, last)? else {
+        let Some(parts) = layer(values, last)? else {
             return Ok(None);
         };
-        color = found;
+        color = parts.color;
         let Some(slot) = images.get_mut(count) else {
             return Ok(None);
         };
-        *slot = image;
+        *slot = parts.image;
+        let each = [
+            parts.position,
+            parts.size,
+            parts.repeat,
+            parts.origin,
+            parts.clip,
+        ];
+        for (list, part) in places.iter_mut().zip(each) {
+            if let Some(slot) = list.get_mut(count) {
+                *slot = part;
+            }
+        }
         count += 1;
     }
-    let Some(images) = super::image::specified(images.get(..count).unwrap_or(&[]), memory)? else {
+    let Some(images) = super::image::specified(images.get(..count).unwrap_or(&[]), sheet, memory)?
+    else {
         return Ok(None);
     };
-    Ok(Some((color.unwrap_or(Specified::Initial), images)))
+    let mut out = td_alloc::BudgetVec::with_capacity(memory, 7)?;
+    out.try_push((
+        Property::BackgroundColor,
+        color.unwrap_or(Specified::Initial),
+    ))?;
+    out.try_push((Property::BackgroundImage, images))?;
+    let longhands = [
+        Property::BackgroundPosition,
+        Property::BackgroundSize,
+        Property::BackgroundRepeat,
+        Property::BackgroundOrigin,
+        Property::BackgroundClip,
+    ];
+    for (property, list) in longhands.into_iter().zip(&places) {
+        let parts = list.get(..count).unwrap_or(&[]);
+        let Some(value) = super::background::specified(property, parts, true, memory)? else {
+            return Ok(None);
+        };
+        out.try_push((property, value))?;
+    }
+    Ok(Some(out))
 }
 
 #[cfg(test)]
@@ -1233,20 +1300,28 @@ mod tests {
     }
 
     #[test]
-    fn background_sets_only_background_color_and_fetches_nothing() {
-        // td-css has no fetch path: a url() is only a token stepped over, and
-        // the shorthand changes exactly what its colour longhand would.
+    fn background_sets_its_longhands_and_fetches_nothing() {
+        // td-css has no fetch path: a url() is kept as written, and the
+        // shorthand changes exactly what its longhands would.
         assert_eq!(
             style(
                 "",
                 "background:url(https://example.invalid/x.png) #fff",
                 None
             ),
-            style("", "background-color:#fff", None)
+            style(
+                "",
+                "background-color:#fff;background-image:url(https://example.invalid/x.png)",
+                None
+            )
         );
         assert_eq!(
-            style("", "background-color:red;background:url(x)", None),
-            style("", "", None)
+            style(
+                "",
+                "background-color:red;background-repeat:space;background:url(x)",
+                None
+            ),
+            style("", "background-image:url(x)", None)
         );
         let parent = style("", "background-color:red", None);
         let child = style(

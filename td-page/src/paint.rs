@@ -775,7 +775,10 @@ fn gradient_middle(
     g: &BoxGeometry,
     zoom: f64,
 ) -> Option<(Option<[f64; 4]>, usize)> {
-    let Some(ComputedValue::Images(images)) = style.get(Property::BackgroundImage) else {
+    let Some(ComputedValue::Images(images)) = style
+        .get(Property::BackgroundImage)
+        .filter(|v| matches!(v, ComputedValue::Images(images) if gradient::any(images)))
+    else {
         return None;
     };
     let (b, w) = (g.border, g.border_widths);
@@ -1216,7 +1219,10 @@ fn paint_box(
         }
     }
     // Its gradients over its background colour, within its padding edge.
-    if let Some(ComputedValue::Images(images)) = style.get(Property::BackgroundImage) {
+    if let Some(ComputedValue::Images(images)) = style
+        .get(Property::BackgroundImage)
+        .filter(|v| matches!(v, ComputedValue::Images(images) if gradient::any(images)))
+    {
         paint_images(p, grounds, laid, frame, at, g, style, images, canvas, clip);
     }
     // A focused `button` element is framed as a focused control is, over
@@ -6085,6 +6091,45 @@ mod tests {
         };
         gradient::paint(&mut p, images, &area, Ground::of(0x204060), frame().pane);
         assert_eq!(p.worked, 0);
+    }
+
+    /// A list of URLs and `none` alone, which td-css now keeps as a list,
+    /// paints as `none` does: no gradient made, no work, the canvas
+    /// `PAPER`.
+    #[test]
+    fn urls_alone_paint_as_none() {
+        let page = |background: &str| {
+            format!(
+                "<body style='margin:0'><div style='width:50px;height:20px;\
+                 background:{background}'>x"
+            )
+        };
+        let (with, painted) = draws(&page("url(a.png), none, url(b) #00f"), Marks::default());
+        let (without, plain) = draws(&page("#00f"), Marks::default());
+        assert_eq!(fills(&with), fills(&without));
+        assert_eq!(painted, plain);
+        assert_eq!(
+            canvas(&laid("<body style='background:url(a.png)'>x"), 1.0),
+            (PAPER, 0)
+        );
+        let laid = laid(&page("url(a.png)"));
+        let div = laid
+            .painted()
+            .iter()
+            .copied()
+            .rev()
+            .find(|&at| {
+                laid.geometry(at)
+                    .and_then(|g| laid.styled().style(g.style))
+                    .is_some_and(|s| s.get(Property::BackgroundImage).is_some())
+            })
+            .unwrap();
+        let mut sink = |_| {};
+        let mut p = painter(&mut sink);
+        let mut grounds = Chain::new(Ground::of(PAPER));
+        ground_of(&mut p, &mut grounds, &laid, Some(div), PAPER);
+        // A unit a step, as a box with no background image.
+        assert!(p.worked <= 3, "{}", p.worked);
     }
 
     /// A box's ground pays for making its gradients' colour at its middle,

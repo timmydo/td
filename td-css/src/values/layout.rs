@@ -35,6 +35,17 @@ const FONT: &[Property] = &[
     FontFamily,
 ];
 const LIST_STYLE: &[Property] = &[ListStyleType, ListStylePosition];
+/// What `background` sets (Backgrounds 3 §2.10): every background
+/// longhand td-css computes.
+const BACKGROUND: &[Property] = &[
+    BackgroundColor,
+    BackgroundImage,
+    BackgroundPosition,
+    BackgroundSize,
+    BackgroundRepeat,
+    BackgroundOrigin,
+    BackgroundClip,
+];
 /// `list-style-type`'s keywords, for the longhand and the shorthand alike;
 /// lower-latin and upper-latin are Counter Styles 3's aliases of the
 /// alphas, kept as written and mapped by layout.
@@ -210,7 +221,7 @@ pub(super) fn targets(name: &str) -> Option<&'static [Property]> {
         "border-left" => Some(&[BorderLeftWidth, BorderLeftStyle, BorderLeftColor]),
         "font" => Some(FONT),
         "overflow" => Some(&[OverflowX, OverflowY]),
-        "background" => Some(&[BackgroundColor, BackgroundImage]),
+        "background" => Some(BACKGROUND),
         "list-style" => Some(LIST_STYLE),
         "flex" => Some(&[FlexGrow, FlexShrink, FlexBasis]),
         "flex-flow" => Some(&[FlexDirection, FlexWrap]),
@@ -292,11 +303,17 @@ pub(super) fn extra(p: Property) -> bool {
             | BorderBottomLeftRadius
             | BoxShadow
             | BackgroundImage
+            | BackgroundPosition
+            | BackgroundSize
+            | BackgroundRepeat
+            | BackgroundOrigin
+            | BackgroundClip
     )
 }
 pub(super) fn parse(
     p: Property,
     v: &[Component],
+    sheet: Option<u16>,
     memory: &Budget,
 ) -> Result<Option<Specified>, Error> {
     let result = match p {
@@ -309,7 +326,9 @@ pub(super) fn parse(
         | BorderBottomRightRadius
         | BorderBottomLeftRadius => super::decoration::corner(p, v, memory)?,
         BoxShadow => super::decoration::shadows(v, memory)?,
-        BackgroundImage => super::image::longhand(v, memory)?,
+        BackgroundImage => super::image::longhand(v, sheet, memory)?,
+        BackgroundPosition | BackgroundSize | BackgroundRepeat | BackgroundOrigin
+        | BackgroundClip => super::background::longhand(p, v, memory)?,
         TextTransform => keyword(v, &["none", "capitalize", "uppercase", "lowercase"]),
         Visibility => keyword(v, &["visible", "hidden", "collapse"]),
         OverflowX | OverflowY => keyword(v, OVERFLOW),
@@ -391,6 +410,7 @@ pub(super) fn shorthand(
     name: &str,
     v: &[Component],
     important: bool,
+    sheet: Option<u16>,
     memory: &Budget,
 ) -> Result<BudgetVec<ValueDeclaration>, Error> {
     let mut output = BudgetVec::new(memory)?;
@@ -407,19 +427,8 @@ pub(super) fn shorthand(
         }
         return Ok(output);
     }
-    if name == "background" {
-        if let Some((color, images)) = color::background(v, memory)? {
-            for (property, value) in [(BackgroundColor, color), (BackgroundImage, images)] {
-                output.try_push(ValueDeclaration {
-                    property,
-                    value,
-                    important,
-                })?;
-            }
-        }
-        return Ok(output);
-    }
     let parsed = match name {
+        "background" => color::background(v, sheet, memory)?,
         "font" => font(v, memory)?,
         "overflow" => overflow(v, memory)?,
         "list-style" => list_style(v, memory)?,
@@ -556,7 +565,7 @@ fn flex(
                     return Ok(None);
                 }
             } else {
-                let Some(value) = parse(FlexBasis, one, memory)? else {
+                let Some(value) = parse(FlexBasis, one, None, memory)? else {
                     return Ok(None);
                 };
                 if Option::replace(&mut basis, value).is_some() {
@@ -623,11 +632,11 @@ fn gap(
     if values.next().is_some() {
         return Ok(None);
     }
-    let Some(row) = parse(RowGap, core::slice::from_ref(first), memory)? else {
+    let Some(row) = parse(RowGap, core::slice::from_ref(first), None, memory)? else {
         return Ok(None);
     };
     let column = match second {
-        Some(c) => match parse(ColumnGap, core::slice::from_ref(c), memory)? {
+        Some(c) => match parse(ColumnGap, core::slice::from_ref(c), None, memory)? {
             Some(column) => column,
             None => return Ok(None),
         },
@@ -858,7 +867,7 @@ fn font(
         let Some((_, c)) = tokens.next() else {
             return Ok(None);
         };
-        let Some(height) = parse(LineHeight, core::slice::from_ref(c), memory)? else {
+        let Some(height) = parse(LineHeight, core::slice::from_ref(c), None, memory)? else {
             return Ok(None);
         };
         prefix.try_insert(LineHeight, height)?;

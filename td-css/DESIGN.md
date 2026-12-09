@@ -414,9 +414,10 @@ Font-size percentages and em use the parent's computed font size; other
 em lengths use the element's computed font size. Other units, and
 functions other than calc() and the colour functions below, invalidate
 the declaration, but in the `background` shorthand's position and size
-slots, which nothing stores (below). Negative margins are valid;
-negative font sizes, padding, border widths and dimensions are invalid
-as bare values; calc() clamps its result to the property range.
+slots, which take them as the layer's initial value (below). Negative
+margins are valid; negative font sizes, padding, border widths and
+dimensions are invalid as bare values; calc() clamps its result to the
+property range.
 
 | Property | Accepted values | Initial; inherited |
 |---|---|---|
@@ -466,7 +467,7 @@ accepts optional style, variant and weight (each at most once, with normal
 filling omitted slots), a required size, optional slash line-height, and
 a required family list. It resets all six implemented font longhands;
 system-font keywords, stretch and other font extension/reset properties
-are unsupported. `background` sets the colour of its final layer and
+are unsupported. `background` sets the background longhands and
 `list-style` its type and position (both below); `flex`, `flex-flow`
 and `gap` set the flex longhands (below). Other shorthands remain
 unsupported. `text-decoration`
@@ -530,13 +531,21 @@ The `background` shorthand follows
 comma-separated layers, at most MAX_LAYERS (16), a layer of a URL or
 a colour alone counted as any (more refuse the declaration), of which
 only the last may carry a colour. It sets `background-color` to that colour, or to
-the initial transparent when there is none, and `background-image` to
-the layers' images in order, `none` where no layer has one; it resets
-no other longhand, td-css having none. A layer is a nonempty set, in
+the initial transparent when there is none, `background-image` to
+the layers' images in order, `none` for a layer with none and where no
+layer has one, and each layer's position, size, repeat style, origin
+and clip (below) to what the layer gives, its initial value where it
+gives none: one box is the layer's origin and its clip, two its origin
+then its clip. It does not set `background-attachment`, which td-css
+does not compute: `fixed` and `local` are taken and read as `scroll`.
+A longhand every layer of which takes its initial value is set to
+that keyword, so `background: red` leaves the rare group (below,
+"Computed-style sharing") as it was. A layer is a nonempty set, in
 any order, of at most one image, one position with an optional `/`
 size, one repeat style, one attachment, two boxes and, in the last
 layer, one colour. An image is `none`, a URL token, url() or src(),
-which td-css fetches nothing for and td-page paints nothing for, or a
+which td-css keeps as written for its caller (below) and fetches
+nothing for, or a
 linear or radial gradient, repeating or not (below). Conic gradients,
 every `-webkit-` form, image-set(), cross-fade() and element() are
 unsupported, so a layer naming one makes the declaration invalid, as
@@ -546,17 +555,50 @@ fallback, `background: #1e5799; background:
 -webkit-linear-gradient(...)`, to transparent. A
 position is §2.6's `<bg-position>`, one to four keywords and
 length-percentages; a size is cover, contain, or one or two of auto and
-nonnegative length-percentages. Since nothing stores a position or a
-size, their length-percentages are any CSS Values 4 length unit
-(absolute, font-relative, viewport and container units, ASCII
-case-insensitive), a percentage, bare zero, or a calc(), min(), max()
-or clamp() stepped over whole; other units and functions are invalid.
+nonnegative length-percentages. Their length-percentages are any CSS
+Values 4 length unit (absolute, font-relative, viewport and container
+units, ASCII case-insensitive), a percentage, bare zero, or a calc(),
+min(), max() or clamp(); other units and functions are invalid. A
+position or size td-css computes as the longhands do (below) is the
+layer's; one it does not (a unit outside §4's, a min(), max() or
+clamp(), a calc() past MAX_CALC_PARTS or MAX_CALC_DEPTH) leaves the
+declaration valid and its colour applied, the layer taking that
+longhand's initial value.
 A repeat style is repeat-x, repeat-y or
 one or two of repeat, space, round and no-repeat; an attachment is
 scroll, fixed or local; a box is border-box, padding-box or
 content-box. Anything else, a repeated component, an empty layer or a
 colour before the last layer invalidates the declaration; a var() in it
 defers as in any shorthand.
+
+The layer longhands follow Backgrounds 3 §2.3–§2.9: each is a list
+apart by commas, a value a layer, at most MAX_LAYERS (more, an empty
+item, or anything else invalid drops the declaration).
+`background-position` is a `<bg-position>` as above, computed to an
+offset from the positioning area's left and one from its top, each
+px and a percentage (`Offset`) of the area's side less the image's:
+`left`, `center`, `right`, `top` and `bottom` are 0%, 50% and 100%,
+and a side's offset from `right` or `bottom` is 100% less it, so
+`right 10px top` is (100% − 10px, 0%). `background-size` is `cover`,
+`contain`, or a width and an optional height, each `auto` or a
+length-percentage none written negative (a calc() computing below zero
+is held at 0 in paint), the height `auto` when not given.
+`background-repeat` is `repeat-x` (`repeat no-repeat`), `repeat-y`, or
+one or two of `repeat`, `space`, `round` and `no-repeat`, across then
+down. `background-origin` and `background-clip` are a box:
+`border-box`, `padding-box` or `content-box`; `background-clip: text`
+is invalid. Their initial values are `0% 0%`, `auto`, `repeat`,
+`padding-box` and `border-box`. Each computes to its keyword when
+every item is that initial value, else to `ComputedValue::Placements`,
+its items in order (`Placement`), its lengths px at the element's font
+sizes and the viewport as a gradient's, a value with an em, rem or
+viewport length computing per element, charged as cascade work a
+component each time (`grid_items`), one without computed once, as
+parsed. `ComputedStyle::background_layer(n)` gives layer n's
+geometry (`LayerGeometry`), each list's item n modulo its length, as
+§2.1 repeats a list shorter than the layers, and
+`background_layers` how many layers `background-image` lists, one for
+`none`; items past the layers are not read.
 
 `background-image` is `none` or one to MAX_LAYERS images apart by
 commas, each as a layer's above. A gradient follows CSS Images 3 §3:
@@ -577,11 +619,24 @@ two colour stops and at most MAX_STOPS (64) stops and hints; anything
 else, and a list past MAX_LAYERS, invalidates the declaration. It
 computes to `ComputedValue::Images`, its `Layer`s (a gradient's
 `Shape`, whether it repeats, and its stops' range in one shared list
-of `Stop`s, or `Unpainted` for `none` and a URL), each length px and
+of `Stop`s; `Url` for a URL, its text as its token or string decoded
+it, among the value's (`Images::url`); or `Unpainted` for `none` and
+a URL naming nothing, `url()`, an empty string, or a url() or src()
+holding no string first), each length px and
 a percentage of the basis td-page resolves it against (`Offset`), and
-`none` where no layer is a gradient. A value with no font-relative or
-viewport length and no `currentcolor` computes once, as parsed, and
-every element it applies to shares it; one with them keeps its
+`none` where no layer is a gradient or a URL. A URL is resolved by the
+caller, not td-css: the value keeps the index of the sheet that
+declared it in the list its style set was compiled from
+(`Images::sheet`; none for a `style` attribute, whose base is the
+document's), so a caller resolves a linked sheet's URLs against that
+sheet's URL as CSS Values 4 §4.5 has it. A URL a `var()` substitutes
+takes the sheet of the declaration holding the `var()`, not that of
+the custom property it names. This is deliberate: a custom property's
+value is tokens that keep no sheet, so a relative URL in one a shared
+sheet declares resolves against each sheet that uses it. A value with
+no font-relative or viewport length and no `currentcolor` computes
+once, as parsed, and every element it applies to shares it; one with
+them keeps its
 components and computes for each element, and ComputeStats'
 `grid_items` counts its components each time, as a font-relative
 track list's items (below, "Grid").
@@ -622,6 +677,10 @@ no layout reads yet (below, "Grid").
 | border-{top-left,top-right,bottom-right,bottom-left}-radius | one or two nonnegative length-percentages, horizontal then vertical | 0; no |
 | box-shadow | none, or one to MAX_SHADOWS shadows apart by commas (below) | none; no |
 | background-image | none, or one to MAX_LAYERS images apart by commas (above) | none; no |
+| background-position | one to MAX_LAYERS `<bg-position>`s apart by commas (above) | 0% 0%; no |
+| background-size | one to MAX_LAYERS of cover, contain, or one or two of auto and nonnegative length-percentages, apart by commas | auto; no |
+| background-repeat | one to MAX_LAYERS of repeat-x, repeat-y, or one or two of repeat, space, round, no-repeat, apart by commas | repeat; no |
+| background-origin, background-clip | one to MAX_LAYERS of border-box, padding-box, content-box, apart by commas | padding-box / border-box; no |
 | list-style-position | outside, inside | outside; yes |
 | border-collapse | separate, collapse | separate; yes |
 | border-spacing | one nonnegative length for both axes, or the horizontal then the vertical; no percentage | 0; yes |
@@ -721,9 +780,11 @@ is claimed by this length subset; a colour component's calc() may be a
 bare number or a bare percentage (above). Bounds also inspect invalid
 tails, except in a colour function or a `background` layer: each stops
 at its first invalid component, so an over-limit calc() after one is
-merely invalid there, not fatal, and the math functions a background
-position or size steps over are bounded by MAX_NESTING and MAX_TOKENS
-alone.
+merely invalid there, not fatal, and a calc() in a `background`
+layer's position or size past MAX_CALC_PARTS or MAX_CALC_DEPTH is one
+td-css does not compute, the layer's initial value, its other math
+functions bounded by MAX_NESTING and MAX_TOKENS alone. The layer
+longhands' own calc()s are bounded as any length's.
 
 Absolute units combine into px; em/rem compute with the same font bases
 as ordinary lengths. Font-size percentages resolve against the parent.
@@ -1016,6 +1077,16 @@ sheets past their own MAX_INPUT_BYTES are left out of MAX_STYLE_BYTES,
 such a set reports MAX_INPUT_BYTES where it once reported
 MAX_STYLE_BYTES.
 
+A shorthand counts toward MAX_DECLARATIONS as the longhands it sets:
+`background` as seven, its colour, its images and the five layer
+longhands ("Computed property set"), each set whatever the declaration
+gives, as a `background` resets an earlier layer longhand. A list of
+`background` declarations alone therefore holds 4,681 of them. The
+twenty sheets GitHub's repository page applied, captured 2026-12-09,
+expand to 31,047 declarations, 1,237 of them layer longhands, 94.7% of
+the bound (91.0% without them); Bootstrap 5.3's cheatsheet to 6,030,
+43 of them layer longhands.
+
 | Constant | Limit and accounting |
 |---|---|
 | MAX_INPUT_BYTES | 1 MiB per syntax input, and per sheet's text and media lists together |
@@ -1033,7 +1104,7 @@ MAX_STYLE_BYTES.
 | MAX_SIZES_BYTES | 4 KiB per `sizes` attribute given to `source_size` |
 | MAX_SIZES_ENTRIES | 64 comma-separated entries per `sizes` attribute |
 | MAX_MEDIA_BYTES | 4 KiB per media attribute given to `media_matches_with_budget` |
-| MAX_DECLARATIONS | 32,768 declarations per list, expanded declarations per style set, and expanded inline declarations per compute call |
+| MAX_DECLARATIONS | 32,768 declarations per list, expanded declarations per style set, and expanded inline declarations per compute call; `background` expands to seven (above) |
 | MAX_SELECTORS | 256 selector-list members, including nested lists |
 | MAX_SELECTOR_PARTS | 1,024 simple selectors and combinators per parsed list |
 | MAX_SELECTOR_DEPTH | 8 nested logical functions |
@@ -1081,9 +1152,9 @@ and folds ASCII bytes while scanning, without allocating in the match.
 Numeric input may be larger than a supported value; finite values beyond
 the computed bound are clamped, without wrapping or creating NaN.
 A colour function stops at its eighth significant component, and a
-background layer's url(), src() and math functions are stepped over
-whole, their depth already bounded by MAX_NESTING; neither stores
-anything.
+background layer's url() and src() are read for their first string,
+and its min(), max() and clamp() stepped over whole, their depth
+already bounded by MAX_NESTING.
 All td-css-owned heap storage uses td-alloc. Token text up to 14 UTF-8
 bytes lives inline in its enclosing owner.
 Text from 15 through 62 bytes uses one shared fixed SmallText allocation;
@@ -1156,15 +1227,15 @@ td-css does not give yet. `conditions::source_size` and
 `ComputeStats` and `HTML_UA_CSS`; these and
 `values::{ComputedStyle, ComputedValue, Property}` are re-exported at the
 crate root. `Property::ALL`, `name`, `inherited` and `initial` describe
-the fixed 90-longhand roster, in declaration order: the 52 a style holds
-itself, then the 38 of its shared rare group ("Computed-style
+the fixed 95-longhand roster, in declaration order: the 52 a style holds
+itself, then the 43 of its shared rare group ("Computed-style
 sharing"), which no caller sees but in that order. `initial` supplies context-free seeds; border
 colors, border widths, overflow and display also undergo the contextual
 computation above. `ComputedStyle::new(&Budget)` fallibly builds initial values with invisible
 borders. `try_clone` replaces owned Clone, and `Property::initial(&Budget)`
 is fallible for owning values. `ComputedStyle::get` yields immutable typed
 values (keywords, RGBA colors, px/percentage/auto and unresolved calc() lengths, family lists,
-weights, scalar numbers, decoration flags, border spacing's px pair, a corner's radii (`Corner`), a shadow list (`Shadow`s), background images (`Images`), the grid track lists (`TrackList`), areas (`GridAreas`) and lines (`GridLine`) and the `content` lists (`Content`) "Computed property set" describes, read through accessors); `font_size` and `color` are convenient
+weights, scalar numbers, decoration flags, border spacing's px pair, a corner's radii (`Corner`), a shadow list (`Shadow`s), background images (`Images`) and the background layer longhands' lists (`Placements`, read by layer through `background_layer`), the grid track lists (`TrackList`), areas (`GridAreas`) and lines (`GridLine`) and the `content` lists (`Content`) "Computed property set" describes, read through accessors); `font_size` and `color` are convenient
 typed accessors. `custom_property(name)` exposes an immutable computed
 token slice, or None for missing/guaranteed-invalid values. A computed style owns its values and cannot be populated
 with caller-constructed non-finite values. The crate documentation has
@@ -1491,7 +1562,7 @@ collided bucket is bounded by MAX_STYLE_COMPARISONS and MAX_POOL_WORK,
 and equality, not the key, decides sharing.
 
 A style holds its 52 common longhands itself and shares a group of
-the 38 rarely set ones, the roster's last (`Property::FIRST_RARE` on):
+the 43 rarely set ones, the roster's last (`Property::FIRST_RARE` on):
 `clear`, `opacity`, `top`, `right`, `bottom`, `left`, `table-layout`,
 the twelve flex and alignment longhands, the twelve grid ones
 ("Grid"), `content` ("Generated content"), and the four corner radii,
@@ -1512,7 +1583,7 @@ declaration is substituted and computed as any is, after the common
 longhands and so with the element's own font size; `inherit` reads
 the parent's group and `initial` and `unset` the initial values. The
 first value that differs from the initial group's copies the group
-(38 values, a grid, `content`, shadow or image value's storage shared
+(43 values, a grid, `content`, shadow, image or layer list's storage shared
 by its handle, not copied)
 and writes the copy; one that computes to the initial value copies
 nothing. A group marks, in a 64-bit `set`, the slots whose value is not
@@ -1544,13 +1615,15 @@ up, and compared with its bucket's
 each against
 MAX_STYLE_COMPARISONS), then either replaced by its canonical equal or
 retained, charged once: 128 bytes for its index entry and its doubled
-storage, 1,968 bytes in all, and its grid, `content`, shadow and
-image values' own storage, doubled as a style's font families are: a
+storage, 2,208 bytes in all, and its grid, `content`, shadow, image and
+layer list values' own storage, doubled as a style's font families are: a
 track list's, an areas value's or a `content` list's owner and its
 arrays at their capacity, each name or string twice its heap capacity
 and 32 bytes, a shadow list's owner and its shadows at their
-capacity, a visit a shadow as its work, and an image value's owner,
-its layers and stops at their capacity, a visit each. A group
+capacity, a visit a shadow as its work, an image value's owner,
+its layers, stops and URLs at their capacity, a visit each and a URL
+its bytes, each URL as a name, and a layer list's owner and items at
+their capacity, a visit an item. A group
 holding a value is charged it however many groups share its handle, so
 two distinct groups with one track list are charged it twice. Nothing is
 looked up by a group's address, which a freed group's successor
@@ -1566,7 +1639,7 @@ signed zeros alike gave a group's 2,048 variants one bucket a page
 could fill without the key (1,500 elements over them, or 10,000 over
 256, were refused MAX_STYLE_COMPARISONS; both are now admitted, three
 styles, with each variant retained). Each variant is charged its
-1,968 bytes though its style merges, so a page of tens of thousands
+2,208 bytes though its style merges, so a page of tens of thousands
 of distinct signed-zero combinations (64,000 elements over 64 `order`
 classes and 1,024 variants, about 2.0 MB) is refused MAX_POOL_BYTES.
 The one
@@ -1662,10 +1735,10 @@ every process and with fixed keys):
 | an 8,000-property map and 2,000 children adding one each | `MAX_POOL_BYTES` at 100 | |
 
 A style is charged 9,728 bytes with its 52 common longhands and its
-group's handle, and each distinct rare group 1,968 bytes once and its
-grid, `content`, shadow and image values' storage, so MAX_POOL_BYTES
+group's handle, and each distinct rare group 2,208 bytes once and its
+grid, `content`, shadow, image and layer list values' storage, so MAX_POOL_BYTES
 admits some 6,900 distinct styles (6,896 of `<p style="width:Npx">`,
-each distinct), 5,735 that each bring a group of their own as well
+each distinct), 5,620 that each bring a group of their own as well
 (`<p style="order:N">`), and some 5,500 elements each with its own
 custom map (5,495 of `<p style="--x:N">`). Each figure is a page of
 such paragraphs through td-layout's StyledDocument at default limits,

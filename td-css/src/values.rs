@@ -3,12 +3,14 @@ use crate::syntax::{self, Text};
 use crate::syntax::{Component, Declaration, Token};
 use crate::{calc, variables, Error};
 use td_alloc::{Budget, BudgetMap, BudgetShared, BudgetString, BudgetVec};
+mod background;
 mod color;
 mod content;
 mod decoration;
 mod grid;
 mod image;
 mod layout;
+pub use background::{BoxArea, LayerGeometry, LayerSize, Placement, Placements, RepeatStyle};
 use color::parse_color;
 pub use content::{Content, ContentItem, MAX_CONTENT_BYTES, MAX_CONTENT_ITEMS};
 pub use decoration::MAX_SHADOWS;
@@ -114,6 +116,11 @@ pub enum Property {
     BorderBottomLeftRadius,
     BoxShadow,
     BackgroundImage,
+    BackgroundPosition,
+    BackgroundSize,
+    BackgroundRepeat,
+    BackgroundOrigin,
+    BackgroundClip,
 }
 
 impl Property {
@@ -208,6 +215,11 @@ impl Property {
         Self::BorderBottomLeftRadius,
         Self::BoxShadow,
         Self::BackgroundImage,
+        Self::BackgroundPosition,
+        Self::BackgroundSize,
+        Self::BackgroundRepeat,
+        Self::BackgroundOrigin,
+        Self::BackgroundClip,
     ];
 
     pub fn name(self) -> &'static str {
@@ -302,6 +314,11 @@ impl Property {
             Self::BorderBottomLeftRadius => "border-bottom-left-radius",
             Self::BoxShadow => "box-shadow",
             Self::BackgroundImage => "background-image",
+            Self::BackgroundPosition => "background-position",
+            Self::BackgroundSize => "background-size",
+            Self::BackgroundRepeat => "background-repeat",
+            Self::BackgroundOrigin => "background-origin",
+            Self::BackgroundClip => "background-clip",
         }
     }
 
@@ -492,6 +509,11 @@ impl Property {
             property if property.border() => ComputedValue::Length(Length::Px(3.0)),
             p if p.corner() => ComputedValue::Corner(Corner::SQUARE),
             Self::BoxShadow | Self::BackgroundImage => ComputedValue::Keyword("none"),
+            Self::BackgroundPosition => ComputedValue::Keyword(background::INITIAL_POSITION),
+            Self::BackgroundSize => ComputedValue::Keyword("auto"),
+            Self::BackgroundRepeat => ComputedValue::Keyword("repeat"),
+            Self::BackgroundOrigin => ComputedValue::Keyword("padding-box"),
+            Self::BackgroundClip => ComputedValue::Keyword("border-box"),
             _ => ComputedValue::Length(Length::Px(0.0)),
         })
     }
@@ -694,6 +716,9 @@ pub enum ComputedValue {
     Shadows(BudgetShared<BudgetVec<Shadow>>),
     /// `background-image` other than `none`.
     Images(BudgetShared<Images>),
+    /// `background-position`, `-size`, `-repeat`, `-origin` or `-clip`
+    /// other than its initial value: a value for each layer.
+    Placements(BudgetShared<Placements>),
 }
 
 /// The rare group's length: the longhands from `Property::FIRST_RARE` on.
@@ -879,6 +904,7 @@ impl ComputedValue {
             }
             (Self::GridTracks(a), Self::GridTracks(b)) => BudgetShared::ptr_eq(a, b) || a.same(b),
             (Self::Images(a), Self::Images(b)) => BudgetShared::ptr_eq(a, b) || a.same(b),
+            (Self::Placements(a), Self::Placements(b)) => BudgetShared::ptr_eq(a, b) || a.same(b),
             (Self::Shadows(a), Self::Shadows(b)) => {
                 BudgetShared::ptr_eq(a, b)
                     || (a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| a.same(b)))
@@ -900,7 +926,8 @@ impl ComputedValue {
             | Self::GridLine(_)
             | Self::Content(_)
             | Self::Shadows(_)
-            | Self::Images(_) => return None,
+            | Self::Images(_)
+            | Self::Placements(_) => return None,
             Self::Weight(v) => Self::Weight(*v),
             Self::Decoration(v) => Self::Decoration(*v),
             Self::Spacing {
@@ -931,6 +958,7 @@ impl ComputedValue {
             Self::Content(v) => Self::Content(v.try_clone()?),
             Self::Shadows(v) => Self::Shadows(v.try_clone()?),
             Self::Images(v) => Self::Images(v.try_clone()?),
+            Self::Placements(v) => Self::Placements(v.try_clone()?),
             plain => plain.plain().ok_or(Error::InvalidContext)?,
         })
     }
@@ -952,6 +980,7 @@ impl Specified {
             Self::Positioned(word) => Self::Positioned(word),
             Self::Shadows(list) => Self::Shadows(list.try_clone()?),
             Self::Images(written) => Self::Images(written.try_clone()?),
+            Self::Placed(written) => Self::Placed(written.try_clone()?),
         })
     }
 }
@@ -1019,6 +1048,9 @@ pub(crate) enum Specified {
     Shadows(BudgetShared<BudgetVec<decoration::WrittenShadow>>),
     /// A `background-image` that needs its element, kept to compute.
     Images(BudgetShared<image::Written>),
+    /// A background layer longhand's list that needs its element, kept to
+    /// compute.
+    Placed(BudgetShared<background::Written>),
     /// `position: absolute` or `fixed`: only a pseudo-element's cascade
     /// takes it, computing the keyword; an element's drops it as the
     /// invalid value it is to every other caller (DESIGN.md, "Generated
@@ -1187,14 +1219,19 @@ impl IntoIterator for Declarations {
     }
 }
 
+/// `declaration` parsed, `sheet` the index of the sheet declaring it in
+/// its style set's list, none for a `style` attribute: what a URL in it
+/// is resolved against, which td-css leaves to its caller.
 pub(crate) fn parse_declaration(
     declaration: &Declaration,
+    sheet: Option<u16>,
     memory: &Budget,
 ) -> Result<Declarations, Error> {
     parse_named(
         declaration.name(),
         declaration.value(),
         declaration.important(),
+        sheet,
         memory,
     )
 }
@@ -1202,6 +1239,7 @@ fn parse_named(
     name: &str,
     values: &[Component],
     important: bool,
+    sheet: Option<u16>,
     memory: &Budget,
 ) -> Result<Declarations, Error> {
     let lowered = syntax::lower_text(memory, name)?;
@@ -1230,6 +1268,7 @@ fn parse_named(
         let pending = variables::Pending {
             name: lowered.try_clone()?,
             tokens: BudgetShared::new(memory, syntax::copy_components(values, memory)?)?,
+            sheet,
         };
         for property in Property::ALL
             .iter()
@@ -1259,7 +1298,8 @@ fn parse_named(
                 let Some(property) = sides.first() else {
                     return Ok(Declarations::Single(None));
                 };
-                let Some(value) = parse_value(*property, core::slice::from_ref(component), memory)?
+                let Some(value) =
+                    parse_value(*property, core::slice::from_ref(component), None, memory)?
                 else {
                     return Ok(Declarations::Single(None));
                 };
@@ -1288,13 +1328,13 @@ fn parse_named(
         return Ok(Declarations::Many(out));
     }
     if layout::targets(name).is_some() {
-        return layout::shorthand(name, values, important, memory).map(Declarations::Many);
+        return layout::shorthand(name, values, important, sheet, memory).map(Declarations::Many);
     }
     let Some(property) = Property::ALL.iter().copied().find(|p| p.name() == name) else {
         return Ok(Declarations::Single(None));
     };
     Ok(Declarations::Single(
-        parse_value(property, values, memory)?.map(|value| ValueDeclaration {
+        parse_value(property, values, sheet, memory)?.map(|value| ValueDeclaration {
             property,
             value,
             important,
@@ -1332,7 +1372,7 @@ pub(crate) fn resolve_pending(
             }
         }
     }
-    let declarations = parse_named(&pending.name, &tokens, false, &budget.memory)?;
+    let declarations = parse_named(&pending.name, &tokens, false, pending.sheet, &budget.memory)?;
     if areas {
         for d in declarations.as_slice() {
             if let Specified::Ready(ComputedValue::GridAreas(built)) = &d.value {
@@ -1406,6 +1446,7 @@ pub(crate) fn length(value: &Component) -> Option<(f64, Unit)> {
 fn parse_value(
     property: Property,
     values: &[Component],
+    sheet: Option<u16>,
     memory: &Budget,
 ) -> Result<Option<Specified>, Error> {
     if let Some(value) = global(values) {
@@ -1462,7 +1503,7 @@ fn parse_value(
             decoration(values).map(|v| Specified::Ready(ComputedValue::Decoration(v)))
         }
         FontWeight => weight(values),
-        p if layout::extra(p) => layout::parse(p, values, memory)?,
+        p if layout::extra(p) => layout::parse(p, values, sheet, memory)?,
         _ => parse_length(property, values, memory)?,
     };
     Ok(result)
@@ -1786,6 +1827,16 @@ pub(crate) fn compute_value(
         Specified::Spacing(axes) => spacing(axes, font_size, root_font_size, viewport),
         Specified::Tracks(list) => tracks(list, font_size, root_font_size, viewport, memory)?,
         Specified::Images(written) => image::compute(
+            written,
+            image::Bases {
+                em: font_size,
+                root,
+                color,
+            },
+            memory,
+        )?,
+        Specified::Placed(written) => background::compute(
+            property,
             written,
             image::Bases {
                 em: font_size,
