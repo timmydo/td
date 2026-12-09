@@ -80,3 +80,55 @@ impl<'a> Family<'a> {
         })
     }
 }
+
+/// A monospace family paired with its regular cell advance.
+#[derive(Clone, Copy, Debug)]
+pub struct Monospace<'a> {
+    pub family: Family<'a>,
+    pub cell: Advance,
+}
+
+impl<'a> Monospace<'a> {
+    pub fn new(family: Family<'a>) -> Option<Self> {
+        Some(Self {
+            family,
+            cell: family.cell_advance()?,
+        })
+    }
+}
+
+/// The outline advance or fixed-width fallback used for one scalar.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Measured {
+    Family { style: Style, advance: Advance },
+    Mono(Advance),
+    Bitmap,
+}
+
+impl Measured {
+    /// Measure with a proportional family, its optional monospace fallback
+    /// and finally the bitmap cell. Pass no proportional family for mono text.
+    pub fn lookup(
+        family: Option<Family<'_>>,
+        mono: Option<Monospace<'_>>,
+        style: Style,
+        scalar: char,
+    ) -> Self {
+        if let Some((style, advance)) = family.and_then(|face| face.advance(style, scalar)) {
+            Self::Family { style, advance }
+        } else if let Some(mono) = mono.filter(|mono| mono.family.covers_cell(style, scalar)) {
+            Self::Mono(mono.cell)
+        } else {
+            Self::Bitmap
+        }
+    }
+
+    /// Advance in subpixels at this size, using the supplied bitmap cell width.
+    pub fn at(self, pixels_per_em: u16, bitmap_cell: u32) -> u32 {
+        match self {
+            Self::Family { advance, .. } => advance.at(pixels_per_em),
+            Self::Mono(cell) => cell.at(pixels_per_em),
+            Self::Bitmap => bitmap_cell,
+        }
+    }
+}

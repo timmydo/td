@@ -248,6 +248,13 @@ A missing mapping or unreadable face lets lookup continue. Monospace
 uses `cell_advance` from regular for all styles. `Advance::at` scales
 either width to subpixels.
 
+`Measured::lookup` takes an optional proportional family and an optional
+monospace family with its regular cell advance. `Monospace::new` admits a
+family only when its regular face supplies that advance. An original glyph in the proportional family wins,
+then monospace may use the scalar or its stand-in. The last choice is
+the bitmap cell. The result keeps the selected outline or cell advance.
+`Measured::at` scales it or returns the supplied bitmap width in subpixels.
+
 ## 2. How it is consumed
 
 - **td-ui** depends on td-font and re-exports the module as

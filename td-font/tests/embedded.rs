@@ -502,3 +502,57 @@ fn borrowed_styles_measure_the_original_and_map_cell_stand_ins() {
     assert!(family.covers_cell(Italic, '⏵'));
     assert!(!family.covers_cell(Regular, '⏵'));
 }
+
+#[test]
+fn headless_measurement_uses_proportional_then_mono_then_bitmap() {
+    use td_font::family::{Advance, Family, Measured, Monospace};
+    use td_font::style::Style::{Bold, Regular};
+
+    let letters = face_for('A', 700);
+    let grid = face_for('M', 500);
+    let mark = face_for('▸', 900);
+    let family = Family {
+        regular: &letters,
+        bold: None,
+        italic: None,
+        bold_italic: None,
+    };
+    let mono = Family {
+        regular: &grid,
+        bold: Some(&mark),
+        ..family
+    };
+    let grid = Monospace::new(mono).unwrap();
+    let cell = Measured::Mono(Advance {
+        units: 500,
+        units_per_em: 1000,
+    });
+    let lookup = |scalar| Measured::lookup(Some(family), Some(grid), Bold, scalar);
+
+    let missing_cell = Measured::lookup(None, Monospace::new(family), Regular, 'A');
+    assert_eq!(missing_cell, Measured::Bitmap);
+    assert_eq!(missing_cell.at(20, 512), 512);
+
+    let letter = lookup('A');
+    assert_eq!(
+        letter,
+        Measured::Family {
+            style: Regular,
+            advance: Advance {
+                units: 700,
+                units_per_em: 1000
+            }
+        }
+    );
+    assert_eq!(letter.at(20, 512), 896);
+    let substitute = lookup('⏵');
+    assert_eq!(substitute, cell);
+    assert_eq!(substitute.at(20, 512), 640);
+    assert_eq!(lookup('?'), Measured::Bitmap);
+    assert_eq!(lookup('?').at(20, 512), 512);
+    assert_eq!(Measured::lookup(None, Some(grid), Bold, 'M'), cell);
+    assert_eq!(
+        Measured::lookup(Some(mono), None, Bold, '⏵'),
+        Measured::Bitmap
+    );
+}

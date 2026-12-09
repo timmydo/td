@@ -4534,6 +4534,10 @@ beside the monospace one, a way to measure and wrap text in them, and
 the glyph semantics that draw it. Nothing here changes how a cell
 consumer draws.
 
+Prose uses td-font's borrowed `Family` and `Measured::lookup` to choose
+a glyph source on a measurement-cache miss. The fixed cell path and the
+cache belong to td-ui.
+
 td-font’s `metrics` module scales font units to subpixels and rounds the
 accumulated pen. Prose wrapping and raster placement use the same units.
 It also computes the line shared by the Sans and Serif faces. td-ui supplies

@@ -12,7 +12,7 @@
 //! pinned ones).
 
 use td_alloc::Budget;
-use td_font::family::{Advance, Family};
+use td_font::family::{Advance, Family, Measured, Monospace};
 pub(crate) use td_font::metrics::pixels;
 use td_font::metrics::{advance, InkBounds, Vertical};
 pub use td_font::metrics::{LineBox, Reach, UNIT};
@@ -664,23 +664,24 @@ impl Metrics {
             TextFamily::Serif => Some(&bytes.serif),
             TextFamily::Mono | TextFamily::Cell => None,
         };
-        let in_family = styles.and_then(|styles| styles.family().advance(style, scalar));
-        let in_mono = || {
+        let glyph = Measured::lookup(
+            styles.map(Styles::family),
             bytes
                 .mono
                 .as_ref()
-                .is_some_and(|mono| mono.family().covers_cell(style, scalar))
-        };
-        let size = default_pixels(self.scale);
-        let measured = match in_family {
-            Some((style, width)) => (Source::Family, style, width.units, width.at(size)),
-            None if in_mono() => (
-                Source::Mono,
-                Style::Regular,
-                0,
-                self.mono.map_or(0, |cell| cell.at(size)),
-            ),
-            None => (Source::Bitmap, Style::Regular, 0, cell),
+                .zip(self.mono)
+                .map(|(styles, cell)| Monospace {
+                    family: styles.family(),
+                    cell,
+                }),
+            style,
+            scalar,
+        );
+        let width = glyph.at(default_pixels(self.scale), cell);
+        let measured = match glyph {
+            Measured::Family { style, advance } => (Source::Family, style, advance.units, width),
+            Measured::Mono(_) => (Source::Mono, Style::Regular, 0, width),
+            Measured::Bitmap => (Source::Bitmap, Style::Regular, 0, width),
         };
         self.measures.insert(key, measured);
         measured
