@@ -15,6 +15,10 @@ that implements it; until both crates exist nothing here is a claim about
 a shipped store, and td-mta's storage authority remains PostgreSQL
 (`td-mta/POSTGRES.md`).
 
+To set up a server and use it from a program, start with `README.md`,
+the operator's guide; it explains and links here, and this file stays
+the contract.
+
 ## 1. Scope
 
 td-db is a single-host relational store for td services: tens of GiB,

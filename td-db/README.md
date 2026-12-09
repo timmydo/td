@@ -1,0 +1,1607 @@
+# td-db
+
+td-db is td's own relational store: one preallocated file, owned by one
+server process, reached over Unix sockets by programs that link
+`td-db-client`. It is meant to replace PostgreSQL for td's services.
+
+This guide is for someone who wants to set up a td-db server and use it
+from a program. [`DESIGN.md`](DESIGN.md) is the normative specification;
+this guide explains and points into it as "§N Name". Where the two
+disagree, DESIGN.md is the contract and the guide is wrong.
+
+The commands below were run against this checkout on Linux x86-64
+(btrfs, Ryzen 7 5700G) and their output is real: trimmed where marked
+`...`, with long scratch paths replaced by short ones such as `$RUN`
+and `/srv/tddb/archive`.
+
+## Status
+
+- **Not yet used.** No td service uses td-db today. td-mta, the first
+  intended consumer, still stores mail in PostgreSQL
+  (`td-mta/POSTGRES.md`); DESIGN §21 "What td-mta uses, mapped" lays
+  out what it would use.
+- **Not shipped.** No recipe builds td-db and no td image ships it or a
+  service definition for it. You build it from a checkout and run it
+  yourself, under whatever supervisor you use.
+- **Linux x86-64 only.** `td-db-server` refuses to compile elsewhere
+  (its one raw syscall sets the btrfs no-copy-on-write flag, §3).
+- **Not built yet:** shipping the log to a follower. The admin's
+  `Follow` request is answered `Denied` ("not built yet"). Backups, the
+  log archive and point-in-time recovery are built (§17).
+
+## What td-db is, and is not
+
+td-db trades generality for bounds. Compared with PostgreSQL:
+
+- **Declared statements only.** There is no SQL at run time. Every
+  query and every write a client can make is declared in the store's
+  schema file, validated, planned and bounded once, when that schema
+  version activates. A client calls a statement by number with typed
+  arguments. There is no ad-hoc query, no optimizer and no statistics.
+- **Bounded everything.** The planner computes each statement's worst
+  case (rows visited, rows written, log bytes, working memory, result
+  size) and refuses a schema whose statement it cannot bound. The
+  server allocates all its memory when it starts; nothing grows on a
+  request path. A query that reaches its bound returns a partial page
+  and a continuation instead of running on.
+- **One writer.** Writes are one-shot transactions: a message of up to
+  64 command calls, run in order by a single writer thread, all or
+  none. There is no interactive `BEGIN ... COMMIT`; read-modify-write is
+  a snapshot read followed by a command whose `require` guard checks
+  what was read (§12 "Transactions").
+- **Roles over a Unix socket.** Each role has its own socket, and the
+  kernel's permission check on `connect` (the socket's group) is the
+  authentication. There are no passwords, no network listener and no
+  per-table grants: a role may call exactly the statements that name
+  it.
+- **One store, one file, one process.** The file has a fixed size,
+  grows only offline, and never shrinks (export and import instead).
+
+DESIGN §1 "Scope" lists the non-goals: ad-hoc SQL, a query optimizer,
+interactive write transactions, multiple writers, network transports,
+multi-store servers, at-rest encryption, triggers, user functions,
+JSON, analytic scans and automatic repair.
+
+## The pieces
+
+| Crate | What it holds | Binaries |
+| --- | --- | --- |
+| `td-db` | The storage engine: the store file, copy-on-write B+trees, the commit log, checkpoints, blobs, the backup, archive and export formats | `td-db-sim`, the simulation soak |
+| `td-db-types` | Column types, their worst-case widths, the borrowed `Value` both sides use | |
+| `td-db-plan` | The planner: access paths, boundedness rules, derived bounds, `explain` | |
+| `td-db-client` | The schema parser and validator, migration classification, the wire codec, the blocking `Client` | |
+| `td-db-server` | The server process and its offline commands, the statement executor | `td-db-server`, `td-db-bench` |
+
+A program that uses a store links `td-db-client` (`no_std`), with
+`td-db-types` for values, `td-alloc` for its memory budget,
+`td-primitives` for the schema's SHA-256 and `td-fs` to check the
+socket before dialing. It never links the engine.
+
+## Building
+
+Each crate is its own Cargo workspace with no external dependencies,
+so it builds offline:
+
+```text
+cargo build --release --manifest-path td-db-server/Cargo.toml
+cargo build --release --manifest-path td-db/Cargo.toml --bin td-db-sim
+```
+
+The first gives `td-db-server/target/release/td-db-server` and
+`td-db-server/target/release/td-db-bench`; the second
+`td-db/target/release/td-db-sim`. They took 12 s and 5 s here. The
+examples below assume both `target/release` directories are on `PATH`.
+
+`cargo test` in these crates runs under the repository's memory-capped
+test runner, which needs `target/release/td-builder` built first
+(`DEVELOPMENT.md`, "Test binaries run under a memory ceiling").
+
+## Quick start
+
+This builds a small mail store with two roles, `delivery` and
+`reader`, starts a server, and talks to it from a Rust program.
+
+### 1. Write a schema
+
+Save this as `mail.tdb`. The section on schemas below explains it.
+
+```text
+-- A small mail store: accounts, their messages, and message bodies
+-- kept as blobs.
+store mail version 1;
+
+role delivery;
+role reader;
+channel new_mail;
+abort no_account = 1;
+
+table accounts {
+    id    u32,
+    name  text(64),
+    next  u64,
+    primary key (id),
+    unique index by_name (name),
+}
+
+table messages {
+    account  u32,
+    id       u64,
+    received time,
+    sender   text(256),
+    subject  text(512),
+    seen     bool default false,
+    body     blob?,
+    primary key (account, id),
+    foreign key (account) references accounts on delete cascade(64),
+    trigram index by_subject (account; subject),
+}
+
+command add_account(id u32, name text(64)) for delivery {
+    insert accounts (id, name, next) values ($id, $name, 0);
+}
+
+command deliver(account u32, sender text(256), subject text(512),
+                body blob) for delivery notify new_mail {
+    require one accounts where id = $account else no_account;
+    let n = update accounts set next = next + 1
+        where id = $account returning next;
+    insert messages (account, id, received, sender, subject, body)
+        values ($account, n, now(), $sender, $subject, $body);
+    return n;
+}
+
+command mark_seen(account u32, id u64) for reader {
+    update messages set seen = true where account = $account and id = $id;
+}
+
+command drop_account(id u32) for delivery {
+    delete from accounts where id = $id;
+}
+
+query account_by_name(name text(64)) for delivery, reader {
+    select id, next from accounts using by_name where name = $name
+}
+
+query inbox(account u32, before u64) for reader {
+    select id, received, sender, subject, seen from messages
+    where account = $account and id < $before
+    order by key desc limit 50
+}
+
+query message(account u32, id u64) for reader {
+    select sender, subject, body from messages
+    where account = $account and id = $id
+}
+
+query unseen(account u32) for reader {
+    select count(*) from messages
+    where account = $account and seen = false limit 4096 scan 4096
+}
+
+query search(account u32, term text(64)) for reader {
+    select id, subject from messages
+    where account = $account and subject contains $term
+    limit 50 scan 1000
+}
+```
+
+### 2. Create the store
+
+```text
+$ td-db-server create --store mail.store --size 256M --schema mail.tdb
+$ ls -l mail.store
+-rw------- 1 test users 268435456 Dec  8 16:56 mail.store
+```
+
+`create` writes the whole file (zero-filled; the default `--size` is
+8 GiB), sets btrfs's no-copy-on-write flag when the file lies on btrfs,
+and activates the schema as version 1. Without `--schema` the store has
+no schema until the admin prepares one online ("Changing the schema").
+It prints nothing on success.
+
+### 3. Write a configuration
+
+Each role the server serves needs a `role` line naming the numeric
+group whose members may connect. Here both use the operator's own group
+(`id -g` printed 998):
+
+```text
+# td-db.conf
+connections 32
+cache-frames 2048
+role delivery group 998 reserve 4 quota 16
+role reader group 998 quota 24
+```
+
+### 4. Start the server
+
+The run directory holds the sockets. It must be the server user's and
+writable by nobody else, and every directory above it must be root's
+or the server user's and writable by neither group nor others, or
+clients will refuse the sockets (`/tmp` fails this; `$XDG_RUNTIME_DIR`
+passes). Give it as an absolute path with no `.` or `..` component and
+no trailing slash: socket paths are checked as written, and are
+limited to 107 bytes, so keep it short.
+
+This quick start runs everything as you, so a private run directory
+under `$XDG_RUNTIME_DIR` will do. A server whose clients run as other
+users needs its own account and a run directory they can reach
+("Running it as a service user").
+
+```text
+$ RUN=$XDG_RUNTIME_DIR/mail-db
+$ mkdir -m 700 $RUN
+$ td-db-server serve --store mail.store --run $RUN \
+      --config td-db.conf 2>td-db.log &
+$ until td-db-server stats --run $RUN >/dev/null 2>&1; do sleep 0.1; done
+$ td-db-server stats --run $RUN
+version 1
+commit_seq 1
+log_used 0
+log_capacity 33554432
+...
+memory_bytes 74823463
+holds 0
+barrier 0
+connections delivery 0
+connections reader 0
+slot 32 role 2 requests 1 snapshot_age_ms 0
+$ cat td-db.log
+td-db-server: recovered to commit 1: 0 entries replayed
+td-db-server: ready: 2 role sockets and the admin's
+$ ls -l $RUN/*
+.../admin:
+srw------- 1 test users 0 Dec  8 16:56 socket
+.../delivery:
+srw-rw---- 1 test users 0 Dec  8 16:56 socket
+.../reader:
+srw-rw---- 1 test users 0 Dec  8 16:56 socket
+```
+
+`serve` runs in the foreground and logs to standard error. `stats`
+exits 0 once the admin socket answers, which happens only after every
+socket is bound, so it doubles as a readiness check. Run straight
+after `serve`, it may fail with `.../admin/socket: No such file or
+directory` while the server is still recovering: retry until it exits
+0, as the loop above does.
+
+### 5. Connect from Rust
+
+A client program compiles the schema file in, presents its SHA-256 in
+`Hello`, and calls statements by name. This is a complete program,
+built beside the td crates in a checkout (so the paths are `../td-*`;
+adjust them for yours). Its layout is `mail-demo/Cargo.toml`,
+`mail-demo/mail.tdb` (the same file as above) and
+`mail-demo/src/main.rs`.
+
+```toml
+[package]
+name = "mail-demo"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+td-alloc = { path = "../td-alloc" }
+td-db-client = { path = "../td-db-client" }
+td-db-types = { path = "../td-db-types" }
+td-fs = { path = "../td-fs" }
+td-primitives = { path = "../td-primitives" }
+```
+
+```rust
+//! Connect to a td-db server as two roles, deliver a message with a
+//! blob body, and read it back.
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+
+use td_alloc::Budget;
+use td_db_client::client::{Client, Continuation, Error, Outcome, Transport, TransportError};
+use td_db_client::schema::Schema;
+use td_db_client::wire::{self, Arg, CallIn, TxnHead};
+use td_db_types::Value;
+use td_primitives::sha::{Digest, Sha256};
+
+/// The schema, compiled in: `Hello` presents the SHA-256 of these
+/// exact bytes, which must be the source the server stores.
+const SCHEMA: &[u8] = include_bytes!("../mail.tdb");
+
+/// A Unix stream as the client's transport.
+struct Sock(UnixStream);
+
+impl Transport for Sock {
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
+        self.0
+            .write_all(bytes)
+            .map_err(|e| TransportError::Failed(e.raw_os_error().unwrap_or(0)))
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), TransportError> {
+        self.0.read_exact(buf).map_err(|e| match e.kind() {
+            std::io::ErrorKind::UnexpectedEof => TransportError::Closed,
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                TransportError::TimedOut
+            }
+            _ => TransportError::Failed(e.raw_os_error().unwrap_or(0)),
+        })
+    }
+}
+
+/// Dial `RUN/ROLE/socket` once td-fs agrees it is the server's.
+fn dial<'s>(
+    run: &Path,
+    role: &str,
+    schema: &'s Schema<'s>,
+    budget: &Budget,
+) -> Result<Client<'s, Sock>, Box<dyn std::error::Error>> {
+    let path = run.join(role).join("socket");
+    td_fs::check_server_socket(&path)?;
+    let stream = UnixStream::connect(&path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    Ok(Client::new(Sock(stream), schema, budget)?)
+}
+
+/// A fresh operation id: the key of the receipt `Resolve` reads if
+/// the answer is lost.
+fn op_id() -> [u8; 16] {
+    let mut id = [0u8; 16];
+    let _ = td_primitives::random::fill(&mut id);
+    id
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let run = std::env::args().nth(1).ok_or("usage: mail-demo RUN-DIR")?;
+    let run = Path::new(&run);
+    let budget = Budget::new(16 << 20)?;
+    let schema = Schema::parse(SCHEMA, &budget).map_err(|e| format!("mail.tdb:{e}"))?;
+    let digest: [u8; 32] = Sha256::digest(SCHEMA);
+
+    // As `delivery`: make an account, upload a body, deliver it.
+    let mut d = dial(run, "delivery", &schema, &budget)?;
+    let ready = d.hello(&digest, "mail-demo")?;
+    println!(
+        "connected: schema version {}, commit {}",
+        ready.schema_version, ready.commit_seq
+    );
+    let head = |c: &mut Client<'_, Sock>| -> Result<TxnHead, Error> {
+        Ok(TxnHead {
+            op_id: op_id(),
+            epoch: ready.store_epoch,
+            expires_ms: c.now()? + 3_600_000,
+            deadline_ms: 5_000,
+        })
+    };
+
+    let add = d.statement("add_account").ok_or("no add_account")?;
+    let args = [Arg::Value(Value::Uint(1)), Arg::Value(Value::Text("alice"))];
+    let calls = [CallIn {
+        statement: add,
+        args: &args,
+    }];
+    let h = head(&mut d)?;
+    match d.txn(&h, &calls) {
+        Outcome::Committed { commit_seq, .. } => println!("add_account committed at {commit_seq}"),
+        other => println!("add_account: {other:?}"),
+    }
+
+    let body = b"Hello Alice,\n\nThe quarterly report is attached.\n";
+    let id: [u8; 32] = Sha256::digest(body);
+    d.blob_begin(body.len() as u64, &id, 60_000)?;
+    for chunk in body.chunks(wire::BLOB_DATA_MAX) {
+        d.blob_data(chunk)?;
+    }
+    let ticket = d.blob_end()?;
+
+    let deliver = d.statement("deliver").ok_or("no deliver")?;
+    let args = [
+        Arg::Value(Value::Uint(1)),
+        Arg::Value(Value::Text("bob@example.org")),
+        Arg::Value(Value::Text("Quarterly report")),
+        Arg::Value(Value::Blob(&ticket)),
+    ];
+    let calls = [CallIn {
+        statement: deliver,
+        args: &args,
+    }];
+    let h = head(&mut d)?;
+    match d.txn(&h, &calls) {
+        Outcome::Committed { commit_seq, result } => {
+            let mut n = 0;
+            wire::results(&schema, &[deliver], result, &mut |_, row| {
+                if let Some(Value::Uint(v)) = row.get(0) {
+                    n = v;
+                }
+            })?;
+            println!("delivered message {n} at commit {commit_seq}");
+        }
+        other => println!("deliver: {other:?}, {:?}", other.class(false)),
+    }
+
+    // As `reader`: page through the inbox.
+    let mut r = dial(run, "reader", &schema, &budget)?;
+    r.hello(&digest, "mail-demo-reader")?;
+    let inbox = r.statement("inbox").ok_or("no inbox")?;
+    let args = [
+        Arg::Value(Value::Uint(1)),
+        Arg::Value(Value::Uint(u64::MAX)),
+    ];
+    let mut cont = Continuation::new();
+    loop {
+        let done = r.query(inbox, &args, &mut cont, &mut |row| {
+            println!(
+                "inbox: {:?} {:?} {:?} {:?} {:?}",
+                row.get(0),
+                row.get(1),
+                row.get(2),
+                row.get(3),
+                row.get(4)
+            );
+        })?;
+        if !done.partial {
+            break;
+        }
+    }
+
+    // A blob is read inside a snapshot that returned its handle.
+    let snap = r.begin(10_000)?;
+    println!("snapshot at commit {}", snap.commit_seq);
+    let message = r.statement("message").ok_or("no message")?;
+    let args = [Arg::Value(Value::Uint(1)), Arg::Value(Value::Uint(1))];
+    let mut handle = None;
+    r.query(message, &args, &mut Continuation::new(), &mut |row| {
+        if let Some(Value::Blob(h)) = row.get(2) {
+            handle = Some(*h);
+        }
+    })?;
+    if let Some(h) = handle {
+        let mut out = vec![0u8; 4096];
+        let n = r.blob_read(&h, 0, &mut out)?;
+        print!("body: {}", String::from_utf8_lossy(&out[..n]));
+    }
+    r.end()?;
+
+    // Substring search returns candidates; the caller verifies them.
+    let search = r.statement("search").ok_or("no search")?;
+    let args = [
+        Arg::Value(Value::Uint(1)),
+        Arg::Value(Value::Text("report")),
+    ];
+    r.query(search, &args, &mut Continuation::new(), &mut |row| {
+        println!("search candidate: {:?} {:?}", row.get(0), row.get(1));
+    })?;
+
+    // A role calls only the statements that name it.
+    let args = [Arg::Value(Value::Uint(2)), Arg::Value(Value::Text("eve"))];
+    let calls = [CallIn {
+        statement: add,
+        args: &args,
+    }];
+    let h = head(&mut r)?;
+    let class = r.txn(&h, &calls).class(false);
+    println!("reader calling add_account: {class:?}, {:?}", r.message());
+    Ok(())
+}
+```
+
+### 6. Run it
+
+```text
+$ cargo build --release --manifest-path mail-demo/Cargo.toml
+$ mail-demo/target/release/mail-demo $RUN
+connected: schema version 1, commit 1
+add_account committed at 2
+delivered message 1 at commit 3
+inbox: Some(Uint(1)) Some(Time(1796777801272)) Some(Text("bob@example.org")) Some(Text("Quarterly report")) Some(Bool(false))
+snapshot at commit 3
+body: Hello Alice,
+
+The quarterly report is attached.
+search candidate: Some(Uint(1)) Some(Text("Quarterly report"))
+reader calling add_account: NotApplied, "not granted"
+```
+
+Run it a second time and `add_account` answers
+`Aborted { reason: Constraint(0), call: 0 }`: account 1 exists, and a
+primary key conflict without `on conflict` is an undeclared constraint,
+code 0.
+
+### 7. Stop the server
+
+```text
+$ td-db-server stop --run $RUN
+stopping at commit 3
+$ cat td-db.log
+...
+td-db-server: stopped
+```
+
+`stop` has the writer checkpoint, and returns once the server answers;
+the process then drains its archive if it has one (checkpointing again
+to record it), removes its sockets and exits 0. Wait for the process
+to exit before running an offline command on the store, which
+otherwise answers "another process holds the store".
+
+## Configuration reference
+
+The configuration file (§16 "Process") is at most 64 KiB of
+`key value` lines. `#` starts a comment; a word ends at whitespace, a
+control character or `#`. Every key but `role` may appear once. An
+unknown key, a repeated key or a value out of range refuses the whole
+file, naming the line, and `serve` exits 2.
+
+| Key | Default | Range | Meaning |
+| --- | --- | --- | --- |
+| `connections` | 128 | 1 to 508 | Connection slots, one thread each, shared by every role's clients. The admin socket has two more of its own. |
+| `executors` | the smaller of `connections` and 16 | 1 to `connections` | Query executors shared by all roles. A query finding none free waits up to 100 ms within its deadline, then is answered `Busy`. |
+| `cache-frames` | 8192 (64 MiB) | 1,024 to 4,194,304 | Page cache frames, 8 KiB each plus bookkeeping (8,280 bytes in all). |
+| `snapshot-max-ms` | 30000 | 1 to 300,000 | The oldest a `Begin` snapshot may get; a longer `max_age_ms` is cut to it. |
+| `statement-deadline-ms` | 5000 | 1 to 30,000 | A query's deadline, from its request's last byte. |
+| `blob-max` | 67108864 (64 MiB) | 1 to 1,073,741,824 | The largest blob an upload may declare; larger is `TooLarge`. |
+| `upload-timeout-ms` | 300000 | 1 to 3,600,000 | The longest an upload, or its ticket not yet used, is held. |
+| `uploads-per-connection` | 2 | 1 to 16 | Uploads and unused tickets one connection may hold. |
+| `write-timeout-ms` | 10000 | 1 to 600,000 | How long an answer may wait for the client to read it. |
+| `admin-idle-ms` | 600000 | 1 to 86,400,000 | How long an admin connection may idle. |
+| `backup-max-ms` | 3600000 | 1 to 86,400,000 | The longest a backup, export or online verify holds its checkpoint. |
+| `archive` | none | an absolute path, at most 512 bytes, one word | The log archive's directory. Named exactly when the store's archive is enabled ("Log archive"). |
+| `role` | | at most 16 | One role's socket and shares; below. |
+
+A `role` line is
+`role NAME group GID [reserve N] [quota N] [idle-ms N] [uploads N] [executors N] [executor-reserve N]`:
+
+| Setting | Default | Range | Meaning |
+| --- | --- | --- | --- |
+| `NAME` | | a lowercase letter or `_`, then lowercase letters, digits and `_`; at most 64 bytes; not `admin` | The schema's role name. A schema role with a capital letter cannot be named here, so cannot be served. |
+| `group` | required | 1 to 4,294,967,294 | The numeric group that owns the role's socket; its members may connect. |
+| `reserve` | 0 | 0 to 508 | Connection slots held for this role whatever others use. |
+| `quota` | every slot | 1 to 508 | The most slots the role may hold. |
+| `idle-ms` | 60000 | 1 to 86,400,000 | How long a connection may idle outside a snapshot (inside one the limit is 10 s). |
+| `uploads` | 4 | 0 to 16 | Uploads and unused tickets the role's connections may hold together. |
+| `executors` | the pool less the other roles' reserves | 1 to 508 | The most executors the role's queries hold at once. |
+| `executor-reserve` | 1 when the pool has one per role, else 0 | 0 to 508 | Executors held for this role. |
+
+The file is also checked as a whole, refused with "configuration line
+0": `executors` past `connections`, a role's `reserve` past its
+`quota`, the reserves past `connections`, the executor reserves past
+`executors`, and a role's `executors` below its `executor-reserve`.
+
+Things to know:
+
+- The store holds 16 uploads at once, so the roles' `uploads` only
+  guarantee each role its share while they sum to 16 or less.
+- A role the configuration names but the active schema does not declare
+  gets its socket, and its `Hello` is answered `Denied` ("a role the
+  schema does not declare"). A role the schema declares but the
+  configuration does not name has no socket.
+- The server gives each role's socket and directory the role's group,
+  so it must run as a member of every role's group. It must not run as
+  root: clients refuse a root-owned socket ("Running it as a service
+  user").
+
+## Schema and statements
+
+A store has one schema, a source file that declares everything a
+client can do (§13 "Schema, statements and planning"). The server
+stores the source in the store's catalog and serves only what it
+declares; clients compile the same file into their binaries.
+
+### Why statements are declared ahead of time
+
+Because every statement is known when its schema activates, td-db can
+check and plan it once and promise bounds before any client calls it:
+the planner refuses a statement that could visit more than 65,536 rows,
+write more than 4,096 rows, need more than 256 KiB of working memory,
+and so on (§18 "Limits"). In return there is nothing to tune at run
+time, no plan that changes under load, no query that can scan a table
+by accident, and the grants are simply the list of roles each statement
+names. The price is that a new query is a new schema version
+("Changing the schema"); adding statements activates instantly.
+
+### The file
+
+The source is UTF-8, at most 1 MiB, with line feeds only (carriage
+returns are refused, so a checkout's line-end conversion cannot change
+it unseen). `--` starts a comment. Names are an ASCII letter or `_`
+followed by letters, digits and `_`, at most 64 bytes, case-sensitive;
+keywords are lowercase. Keep role names lowercase: the configuration
+only accepts lowercase ones.
+§13 "Grammar" is the full grammar, and its example is td-mta-like.
+
+It begins `store NAME version N;` and then declares, in any order:
+
+- `role NAME;`: a role. At most 16.
+- `channel NAME;`: a wake-up channel a command can `notify`.
+- `abort NAME = CODE;`: a named abort code for `require ... else NAME`.
+- `table`, `query` and `command` declarations.
+
+The client presents the SHA-256 of the exact bytes. Any changed byte,
+even whitespace or a comment, is a different schema and needs the next
+version number.
+
+### Types
+
+| Type | Holds |
+| --- | --- |
+| `bool` | true or false |
+| `u8`, `u16`, `u32`, `u64` | unsigned integers (`Value::Uint`) |
+| `i64` | signed integer (`Value::Int`) |
+| `time` | milliseconds since the Unix epoch, an `i64` (`Value::Time`) |
+| `bytes(N)` | exactly N bytes, 1 to 1,024 |
+| `bytes(..N)` | at most N bytes, N up to 65,535 |
+| `text(N)` | at most N bytes of UTF-8 without NUL, ordered bytewise |
+| `blob` | a reference to a blob, by its 32-byte SHA-256 |
+
+A trailing `?` makes a column nullable. `default LITERAL` gives the
+value an insert that omits the column stores. Parameters may also be
+arrays, `[T; N]`, of 1 to N ≤ 1,024 non-null elements. There is no
+implicit conversion, and arithmetic overflow aborts.
+
+### Tables, keys and indexes
+
+```text
+table messages {
+    account  u32,
+    id       u64,
+    ...
+    primary key (account, id),
+    foreign key (account) references accounts on delete cascade(64),
+    index by_sender (account, sender),
+    unique index by_role (account, role) where role is not null,
+    trigram index by_subject (account; subject),
+    check (id > 0),
+}
+```
+
+- Every table has a `primary key`; rows are stored in its order. A key
+  column may be `desc`.
+- `index NAME (cols)` is a secondary index; `unique index` also
+  refuses duplicates. Either may be partial (`where ...`).
+- `foreign key (cols) references TABLE` is checked at the end of the
+  transaction. The referencing columns must lead the primary key or an
+  index, so a parent's delete finds its children by a bounded range.
+  Without `on delete cascade(N)` a parent with children cannot be
+  deleted; with it, up to N children are deleted with it and an N+1th
+  aborts the transaction.
+- `check (expr)` is evaluated on every row written.
+
+Key and row sizes are computed from the declared bounds: a key at most
+1,120 bytes and 16 columns, a row at most 64 KiB, at most 64 columns
+(§13 "Validation").
+
+### Trigram indexes: substring search
+
+`trigram index NAME (SCOPE; COLUMN)` indexes a `text` or `blob` column
+for `COLUMN contains $term` within a scope that the query fixes by
+equality, here an account (§14 "Trigram index"). Search is byte-exact:
+no case folding or normalisation. Results are *candidates*: every row
+containing the term is returned, but some returned rows may not contain
+it, so the caller checks each one. A `contains` query needs `limit` and
+`scan`, takes no `order by`, and searches only its first table. Indexed
+writes go to a pending area that the writer merges in the background;
+an insert that finds 1,024 rows pending is answered `Busy` until merges
+catch up.
+
+### Blobs
+
+A `blob` column holds a reference to an immutable byte string stored in
+the store file, identified by its SHA-256 and reference-counted (§11
+"Blobs"). A client uploads the bytes first (`blob_begin`, `blob_data`,
+`blob_end`), receives a ticket, and passes the ticket as a `blob`
+argument to a command that stores it. Reading uses a handle a query
+returned within a `Begin` snapshot. A blob is at most `blob-max` (64 MiB
+by default, 1 GiB ceiling). A trigram index on a blob column indexes
+the bytes as the connection uploads them.
+
+### Queries
+
+A `query` is one `select`, with parameters and the roles that may call
+it:
+
+```text
+query inbox(account u32, before u64) for reader {
+    select id, received, sender, subject, seen from messages
+    where account = $account and id < $before
+    order by key desc limit 50
+}
+```
+
+The boundedness rules (§13 "Boundedness rules"), in short:
+
+- The access path is the primary key, or the index `using NAME` names.
+  The `where` must fix a prefix of its columns by equality (or `in`),
+  optionally followed by a range on the next column. Nothing else
+  chooses a path; there are no statistics.
+- A query that cannot return more than one row (its full primary or
+  unique key fixed) needs nothing more. Anything else needs `limit N`,
+  N ≤ 4,096.
+- Any condition beyond the access path is a residual filter and needs
+  `scan M`: at most M rows are visited. A query that reaches M first
+  returns what it has, marked partial, with a continuation.
+- `order by key` or `order by key desc` is the only ordering: the
+  access path's.
+- Joins (`join T on ...`) and `exists(select ...)` are nested lookups
+  with their own bounds, at most four deep.
+- `count(*)` counts at most its `limit`.
+
+### Commands
+
+A `command` is a sequence of steps run inside the writer:
+
+| Step | Does |
+| --- | --- |
+| `require one T where ... else CODE;` | Aborts with the named code unless a row matches. `require none` is the opposite. |
+| `let x = select ...;` or `let x = update ... returning ...;` | Binds up to 1,024 rows (one, when used as a value). |
+| `for x, n in $array { ... }` | Loops over an array parameter or a let's rows. |
+| `insert T (cols) values (...) [on conflict ignore \| on conflict update set ...];` | Inserts one row. |
+| `update T set ... where ...;` | Updates the rows the bounded `where` finds. |
+| `delete from T where ...;` | Deletes them (and cascades). |
+| `return e, ...;` or `return x;` | The command's result, read with `wire::results`. |
+
+`notify CHANNEL` after the roles wakes clients waiting on that channel
+when the transaction commits. `now()` is the store's clock for the
+whole transaction, and `caller()` the calling role's name. A
+transaction may call up to 64 commands; they run in order and commit
+all or none.
+
+### Checking a schema before you use it
+
+`create --schema` and the online `prepare` say only that a schema does
+not validate or plan, not where (see "Troubleshooting"). To find out
+where, parse and plan it yourself with the same code. This program
+prints the first error with its line and column, or every statement's
+plan:
+
+```rust
+use td_alloc::Budget;
+use td_db_client::schema::Schema;
+use td_db_plan::Plans;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::args()
+        .nth(1)
+        .ok_or("usage: schema-check SCHEMA")?;
+    let source = std::fs::read(&path)?;
+    let budget = Budget::new(64 << 20)?;
+    let schema = Schema::parse(&source, &budget).map_err(|e| format!("{path}:{e}"))?;
+    let plans = Plans::new(&schema, &budget).map_err(|e| format!("{path}:{e}"))?;
+    for i in 0..schema.statements().len() {
+        let mut text = String::new();
+        plans.explain(&schema, u16::try_from(i)?, &mut text)?;
+        println!("{text}");
+    }
+    Ok(())
+}
+```
+
+It needs `td-db-plan = { path = "../td-db-plan" }` beside the
+dependencies above. It caught two bounds in drafts of the example
+schema, which first had `on delete cascade(4096)`, then `cascade(256)`:
+
+```text
+$ schema-check draft1.tdb
+Error: "draft1.tdb:50:5: a command's statement over 65,535 row visits"
+$ schema-check draft2.tdb
+Error: "draft2.tdb:50:5: over 64 blob changes"
+```
+
+A transaction may change at most 64 blob references, and each cascaded
+message drops one, so `cascade(64)` is the most this table allows; an
+account with more messages has them deleted in batches first. With the
+schema accepted, `explain` shows each statement's path and bounds:
+
+```text
+command deliver
+  bounds: visits 6, row writes 2, tree ops 74, log 277783 B, blob changes 1, fk checks 1, result 1 rows 13 B, memory 6921 B
+  require one else no_account
+  ...
+  insert messages: rows 1
+    bounds: visits 4, row writes 1, tree ops 73, log 277691 B, blob changes 1, fk checks 1, result 0 rows 0 B
+    probes primary key; entries by_subject (trigram); checks 0; parent checks 1; blob links 1
+  return n
+
+query search
+  bounds: visits 1113, row writes 0, tree ops 0, log 0 B, blob changes 0, fk checks 0, result 50 rows 26150 B, memory 5284 B
+  select (2 items): rows 50, visits 1113
+    lookup messages by trigram index by_subject, limit 50, scan 1000: rows 50, visits 1113
+      fix account = $account
+      term $term
+```
+
+## Roles and access
+
+The role is the socket (§16 "Roles"). For each `role` line the server
+makes `RUN/NAME/` (mode 0750) and binds `RUN/NAME/socket` (mode 0660),
+both owned by the server's user and the role's group. Anyone the kernel
+lets connect is that role: the server's user, root, and members of the
+group. Processes that share a group share a role and are not told
+apart. The admin socket, `RUN/admin/socket`, is 0600 in a 0700
+directory: only the server's user can use it, and it is what the
+`td-db-server` admin commands dial.
+
+A client should check the socket before dialing, as the quick start's
+`dial` does with `td_fs::check_server_socket`: the socket must be 0660
+in a 0750 directory, both owned by one non-root user and one group, and
+every directory above must be root's or that user's and writable by
+neither group nor others. The check also refuses a caller that is not
+the server's user, root or a member of the socket's group. It stops
+another user from planting a socket of their own under a shared
+directory, and it is why a server run as root is unusable: its sockets
+are root's, and every checked client refuses them.
+
+Within that, the configuration divides the server's capacity:
+
+- **Slots.** `connections` slots serve every role. A role may hold at
+  most its `quota`. Its `reserve` slots are always available to it;
+  beyond them it competes for the unreserved ones. A connection past
+  these is closed after one `Busy` ("connections").
+- **Executors.** Queries run on a shared pool of `executors`. A role
+  may use at most its `executors` and always has its
+  `executor-reserve`; by default each role reserves one when there are
+  enough. A query that finds no executor its share allows waits up to
+  100 ms, then is answered `Busy` ("the role's executors are in use").
+- **Uploads.** A connection holds at most `uploads-per-connection`
+  uploads and unused tickets, a role's connections together at most its
+  `uploads`, and the store 16. A role none of whose statements takes a
+  `blob` parameter cannot upload at all.
+- **Statements.** A role may call exactly the queries and commands that
+  name it in `for`. Anything else is `Denied` ("not granted").
+
+## Using it from Rust
+
+The quick start's program shows every call; this section says what to
+expect from each. The client is blocking, holds one 256 KiB frame
+buffer taken from your `Budget` when it is made, allocates nothing
+after that, and has one request outstanding at a time. Use one
+`Client` per connection, and as many connections as you need threads.
+
+### Connecting
+
+1. Parse the schema with `Schema::parse(SCHEMA, &budget)`, and compute
+   its digest with `td_primitives::sha::Sha256::digest(SCHEMA)`.
+2. Dial the role's socket, check it with `td_fs::check_server_socket`,
+   set read and write timeouts, and wrap it in your `Transport`.
+3. `Client::new(transport, &schema, &budget)`, then
+   `hello(&digest, name)`. The name (at most 64 bytes) is for the
+   server's observation. `Ready` gives the store's id and epoch, the
+   schema version, the current commit and the server's limits.
+4. Look statements up by name with `statement("inbox")`; the number is
+   the declaration index, stable for this schema file.
+
+A transport error, or an answer that does not decode, leaves the
+connection's state unknown: every later call on that client returns
+`Error::Closed`. Drop it and connect again.
+
+### Queries and paging
+
+`query(statement, &args, &mut cont, &mut sink)` calls `sink` once per
+row and returns `Done { partial, rows, work }`. When `partial` is true,
+`cont` holds the continuation; call again with the same arguments and
+the same `cont` for the next page. A whole page empties it. A
+continuation is tamper-proof and bound to its statement and arguments;
+it survives the connection but not a server restart or a schema
+activation, after which the query starts again.
+
+Rows give `row.get(i)` as a `Value`: `Uint` for every unsigned type,
+`Int`, `Time`, `Bool`, `Bytes`, `Text`, `Blob`, or `Null`. A `count(*)`
+returns one row whose only item is a `Uint`.
+
+If a query fails after some rows reached `sink`, that page is
+incomplete: discard those rows.
+
+### Snapshots: `begin` and `end`
+
+A query outside `begin` reads its own fresh snapshot, so successive
+pages may see commits in between. `begin(max_age_ms)` pins one
+snapshot for every following query and blob read until `end()`; its
+age is limited to `snapshot-max-ms`, and a connection idle more than
+10 s inside one is closed. Once the snapshot is too old (or the server
+revoked it), the next query or blob read is answered `Busy` with the
+message `snapshot expired`, and the server has already ended the
+snapshot; start the `begin` block again rather than resending the
+query, which would read a new snapshot of its own. A test program that
+called `begin(1)` and queried 50 ms later saw:
+
+```text
+begin: Snapshot { commit_seq: 14, now_ms: 1796777543126 }
+query in the old snapshot: Err(Refused(Busy)), "snapshot expired"
+query again: Ok(Done { partial: false, rows: 12, work: 13 })
+```
+
+### Transactions
+
+`txn(&head, &calls)` sends up to 64 `CallIn { statement, args }` as one
+transaction. The `TxnHead` holds:
+
+- `op_id`: 16 bytes naming this operation. The server keeps a receipt
+  under it, so a resend of the same operation is answered from the
+  receipt instead of running twice. Use fresh random bytes per
+  operation, and the same bytes when resending it. All zeros means no
+  receipt, for operations that are idempotent by construction.
+- `epoch`: `Ready::store_epoch`. A restore, recovery or import gives a
+  store a new epoch, and an old one aborts `EpochChanged`.
+- `expires_ms`: when the operation stops being valid, on the store
+  clock, at most 24 hours ahead; `Client::now()` plus a margin is the
+  usual base ("Waiting for changes" says how the two clocks differ). A
+  resend carries the original's.
+- `deadline_ms`: 1 to 10,000 ms, queueing included.
+
+The answer is an `Outcome`, and `outcome.class(resend)` says what to do
+(§16 "Protocol"; the table is also in `td-db-client/src/client.rs`):
+
+| `Class` | Meaning | What to do |
+| --- | --- | --- |
+| `Committed` | Durable at `commit_seq`. | Read results with `wire::results`. |
+| `NotApplied` | Definitely not applied: an abort, `Denied`, `TooLarge`, `SchemaChanged`, or a request that did not encode. | Fix the cause; do not resend as is. |
+| `Retry` | Not applied, and no earlier send exists: `Busy`, or the request was not wholly sent. | Send the same request again after a pause, on a new connection if this one failed. |
+| `Resolve` | Unknown: the answer was lost, or `Deadline`, `Corrupt` or `Fatal`, or an answer `txn` does not take (such as `Barrier`), which also leaves the connection unusable. | Call `resolve` with the operation's id, epoch and expiry, on a new connection if this one failed. |
+
+Pass `resend = true` once you are resending an operation an earlier
+send left unresolved: then only `Committed` and an abandoned abort are
+definite, and everything else needs `resolve`.
+
+`resolve(&Resolve { op_id, epoch, expires_ms })` answers `Committed`
+(with the result), `Aborted(Abandoned)`, `Absent` (never applied, and
+now fenced so it never will be), `Forgotten` (no proof either way:
+reconcile from your own data), or `Refused`/`Lost` (ask again). A test
+program against a store with the quick start's schema sent one
+`add_account` twice under one `op_id`, resolved it and an id never
+sent, then sent that fenced id:
+
+```text
+first send: Committed { commit_seq: 4, result: [] }
+resend: Committed { commit_seq: 4, result: [] }
+resolve: Committed { commit_seq: 4, result: Some([]) }
+resolve an unsent op: Absent
+sending the fenced op: Aborted { reason: Abandoned, call: 0 } class NotApplied
+```
+
+An `Aborted { reason, call }` names the call that stopped. Its
+`AbortReason` is `Constraint(code)` (a `require ... else` code, or 0
+for a key, check, foreign key or overflow), `Budget` (a run-time bound),
+`Deadline`, `Space` (the store is full), `Invalid`, `Expired`,
+`Abandoned`, `Mismatch` (another operation holds that id) or
+`EpochChanged`.
+
+### Uploads and blobs
+
+1. `blob_begin(length, &sha256, timeout_ms)` reserves room.
+2. `blob_data(chunk)` for each chunk of at most `wire::BLOB_DATA_MAX`
+   (64 KiB), in order; these have no answer.
+3. `blob_end()` checks the length and digest (`Aborted(Invalid)` if
+   either differs) and returns the ticket.
+4. Pass `Value::Blob(&ticket)` to a command on the same connection
+   before the ticket's timeout.
+
+To read, run a query inside `begin` that returns the blob column, then
+`blob_read(&handle, offset, &mut buf)` for up to 262,140 bytes at a
+time. Outside a snapshot a read is `Aborted(Invalid)`.
+
+### Waiting for changes
+
+`wait(&[(channel, since)], timeout_ms, &mut counters)` blocks up to
+30 s until a channel's counter moves past `since` (`schema.channel(...)`
+gives the channel's index). A command with `notify` moves it on commit.
+Counters start at a random value each time the server starts, so a
+restart reads as a wake-up. They are hints: poll on your own period as
+well.
+
+`Client::now()` returns the server's wall clock in milliseconds; its
+doc comment calls it "the store clock", but it is not. The store clock
+is what `now()` reads inside a statement: the wall clock read once per
+commit group, recorded in the log and never behind an earlier group's,
+even when the wall clock steps back (§16 "Wake hints, clock,
+observation"). `stats` reports how far the wall clock is behind it as
+`clock_gap_ms`. Compare leases and expiries in statements, against
+`now()` there, not against `Client::now()`.
+
+### Refusals and what to do
+
+Any request may be refused. `Error::Refused(r)` carries a `Refusal`;
+`client.message()` has the server's text until the next call.
+
+| Refusal | Meaning | What to do |
+| --- | --- | --- |
+| `Busy` | Not run; nothing applied. The message says why, among others: `connections`, `the role's executors are in use`, `the connection's uploads`, `the role's uploads`, `no space for the upload`, `log full`, `the archive`, `the schema is changing`, `a migration is pending`, `trigram index pending full`, `the server is stopping`, `snapshot expired`. | Pause and send again within your own deadline; the client never retries by itself. For `snapshot expired`, restart the `begin` block. For `no space for the upload`, the store needs growing ("Disk full"). |
+| `Deadline` | The request's deadline passed. | For a query, retry; for a transaction, the outcome is unknown: resolve. |
+| `Denied` | Not permitted: `not granted`, `a role the schema does not declare`, `no statement of the role's takes a blob`, `a deadline past 10 s`, `Hello first`, `protocol`. | A configuration or code error; do not retry. |
+| `TooLarge` | Past a server limit, such as `blob-max`. | Do not retry. |
+| `SchemaChanged` | The store's schema is not the one this client presented, or changed since `Hello`. | Reconnect with the new schema's digest (a new build of the client). |
+| `Barrier` | Answered to `Hello`: the store was restored, recovered or imported, or the operator set the barrier, and new connections wait for the operator. | Wait; the operator clears it. |
+| `Corrupt` | The store found damage, in a blob's chunk if named. | Report it; the operator verifies and restores. |
+| `Fatal` | The store failed (an I/O error). | The server exits; reconnect after it is restarted. |
+
+`Error::Aborted(reason)` from a query is `Budget`, `Invalid` (a
+continuation not this call's) or `Constraint`. `Error::Request` means
+the call did not encode (a wrong argument type, for instance) and
+nothing was sent.
+
+## Changing the schema
+
+A new schema version is prepared, possibly begun, and activated, all
+online over the admin socket (§15 "Migration", §16 "Admin requests").
+Each version declares the next number and names the same store.
+
+What can change online:
+
+- **Instantly:** new tables (with their indexes and constraints); new
+  nullable or defaulted columns at the end of an existing table;
+  removing an index, a check or a foreign key; a cascade bound; and any
+  change to statements, roles, channels and abort codes.
+- **With a build:** a new or changed index, check or foreign key on an
+  existing table. The server builds it in the background while serving.
+- **Not online:** removing a table or column, changing a column's type,
+  nullability or position, a new column before an old one, changing a
+  primary key or a trigram index's scope or column, or changing the
+  default of a column a migration added. Do these by export and import
+  ("Export and import"). A trigram index on an existing table's blob
+  column cannot be built at all.
+
+Steps, for version 2 of the quick start's schema adding
+`index by_sender (account, sender)` and a query that uses it, on a
+store with some mail in it (`RUN` is its run directory):
+
+```text
+$ td-db-server prepare --run $RUN --schema mail-v2.tdb
+prepared version 2, to begin; changes 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 0
+$ td-db-server activate --run $RUN
+td-db-server: refused: begin it first
+$ td-db-server begin --run $RUN
+begin: commit 5 version 2
+$ td-db-server activate --run $RUN
+td-db-server: refused: its builds are not done
+$ td-db-server stats --run $RUN | grep migration
+migration ready
+$ td-db-server activate --run $RUN
+activate: commit 8 version 2
+```
+
+`prepare` validates and plans the new source against the active one
+and prints sixteen counts, in this order: tables added, columns added,
+indexes added with new tables, indexes built, indexes removed, checks
+validated, checks removed, foreign keys validated, foreign keys
+removed, statements added, statements removed, roles added, roles
+removed, channels added, channels removed, and migration commands. Here
+one index is built and one statement added. "to begin" means it has
+builds. While a migration is begun, writes keep the new index up to
+date, and `stats` shows `migration begun`, then `ready` once the builds
+are done.
+
+`cancel` abandons a begun migration. Later on the same store, a version
+3 adding another index was begun and cancelled, and a version 3 that
+only adds a query, with nothing to build, activated straight after
+`prepare`:
+
+```text
+$ td-db-server prepare --run $RUN --schema mail-v3b.tdb
+prepared version 3, to begin; changes 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0 0
+$ td-db-server begin --run $RUN
+begin: commit 13 version 3
+$ td-db-server cancel --run $RUN
+cancel: commit 15 version 2
+$ td-db-server prepare --run $RUN --schema mail-v3c.tdb
+prepared version 3; changes 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0
+$ td-db-server activate --run $RUN
+activate: commit 16 version 3
+```
+
+A `prepare` replaces a prepared migration not yet begun, and is refused
+while one is begun.
+
+At activation every connection that said `Hello` with the old digest is
+answered `SchemaChanged` from then on (the server logs
+`activated version 2`); a client built against the old file gets:
+
+```text
+Error: Refused(SchemaChanged)
+```
+
+So deploy in this order: activate the new version, then restart clients
+built with the new file. A snapshot taken before activation keeps
+serving the old schema until it ends. A server restarted during a begun
+migration resumes it.
+
+A build that meets a row the new rule refuses (a duplicate for a new
+unique index, a false new check, a missing parent) fails the
+migration: `stats` shows `migration failed`, it can no longer activate,
+and `cancel` ends it. A version may also declare migration commands,
+`command NAME() for migration { ... }`, which the writer runs once each,
+in order, after the builds and before activation is admitted (§15
+"Migration", its **Program** item); `create` refuses a first version
+that declares one.
+
+## Operations
+
+Commands that take `--run DIR` talk to a running server over its admin
+socket; commands that take `--store FILE` need the store not served and
+refuse with "another process holds the store" while it is. `--run`,
+for `serve` and every admin command alike, must be an absolute path
+with no `.` or `..` component and no trailing slash, or the socket path
+under it is refused:
+
+```text
+$ td-db-server stats --run relrun
+td-db-server: relrun/admin/socket: invalid Unix socket pathname
+$ td-db-server serve --store t.store --run relrun --config g.conf
+td-db-server: recovered to commit 1: 0 entries replayed
+td-db-server: relrun/delivery/socket: the socket path: invalid Unix socket pathname
+$ td-db-server serve --store t.store --run /run/user/1001/tddb2/run/ --config g.conf
+td-db-server: recovered to commit 1: 0 entries replayed
+td-db-server: /run/user/1001/tddb2/run//delivery/socket: the socket path: invalid Unix socket pathname
+```
+
+Sizes accept `K`, `M` and `G` suffixes. Exit status is 0 on success, 1
+when the store or request failed, 2 for a usage or configuration error.
+
+### Running it as a service user
+
+td ships no service definition for td-db, so this is the layout to
+give your supervisor. The server runs as a dedicated, non-root account
+that is a member of every role's group; each client program runs as a
+user in its role's group. With roles `delivery` and `reader`, as root:
+
+```text
+# groupadd --system tddb-delivery
+# groupadd --system tddb-reader
+# useradd --system --user-group --no-create-home \
+      --groups tddb-delivery,tddb-reader tddb
+# usermod --append --groups tddb-delivery mailer    # the delivery program's user
+# usermod --append --groups tddb-reader webmail     # the reader program's user
+# install -d -o tddb -g tddb -m 0700 /var/lib/td-db
+# install -d -o tddb -g tddb -m 0755 /run/td-db
+# install -d -m 0755 /etc/td-db
+# install -o root -g tddb -m 0640 td-db.conf /etc/td-db/
+# runuser -u tddb -- td-db-server create \
+      --store /var/lib/td-db/mail.store --size 1G --schema mail.tdb
+```
+
+- `/var/lib/td-db` holds the store (which `create`, run as `tddb`,
+  makes 0600) and, if you use one, the 0700 archive directory; only
+  `tddb` needs them.
+- `/run/td-db` is the run directory. It is `tddb`'s and written by no
+  one else, and `/run` above it is root's and not group- or
+  other-writable, as clients require. It must be searchable by the
+  clients (0755 or 0711), which is why a private `$XDG_RUNTIME_DIR`
+  serves only clients running as the server's own user. The server
+  makes `delivery/` and `reader/` in it, 0750 with the role's group,
+  and the 0660 sockets inside them.
+- `/run` is emptied at boot, so the supervisor must make `/run/td-db`
+  as above before each start.
+- The configuration names the groups by number:
+  `role delivery group GID` with `getent group tddb-delivery`'s GID.
+- Run the server (in the foreground, under the supervisor) and the
+  admin commands as `tddb`; the admin socket is 0600 and `tddb`'s
+  alone:
+
+```text
+# runuser -u tddb -- td-db-server serve --store /var/lib/td-db/mail.store \
+      --run /run/td-db --config /etc/td-db/td-db.conf
+# runuser -u tddb -- td-db-server stats --run /run/td-db
+```
+
+Do not run the server as root. Nothing in the server refuses it, but
+its sockets are then root's, and every client that checks the socket
+with `td_fs::check_server_socket` refuses them ("Unix socket is
+neither private nor a trusted group-shared endpoint").
+
+A role `group` the server's user is not a member of refuses the start:
+
+```text
+td-db-server: /run/td-db/delivery: the socket directory's group: Operation not permitted (os error 1)
+```
+
+### Stats
+
+On a store with a log archive, just after a start:
+
+```text
+$ td-db-server stats --run $RUN
+version 2
+commit_seq 9
+log_used 0
+log_capacity 8388608
+clock_gap_ms 0
+checkpoints 0
+groups 0
+maintenance 0
+migration none
+snapshots 0
+cache_frames 2048
+cache_dirty 0
+uptime_ms 2820
+memory_bytes 83238616
+holds 0
+barrier 0
+archive /.../archive/4ac4152a4840eef4f41c22a129d5b876-d12ca9802e04ae842c57c7243678f386
+archive_start_lsn 36864
+archived_lsn 36864
+archive_behind_bytes 0
+archive_segments 0
+archive_stalled 0
+connections delivery 0
+connections reader 0
+slot 33 role 2 requests 1 snapshot_age_ms 0
+```
+
+`log_used` against `log_capacity` is the commit log ring's fill;
+`clock_gap_ms` is how far the wall clock is behind the store clock;
+`checkpoints`, `groups` (writer commit groups) and `maintenance` count
+since start; `migration` is `none`, `prepared`, `begun`, `ready` or
+`failed`; `holds` counts backups, exports and verifies holding a
+checkpoint; `barrier` is 1 while new connections are kept out. The
+`archive` lines appear only with an archive. Each occupied connection
+slot gets a `slot` line with its role's index (the admin's is the one
+past the configured roles), its request count and its snapshot's age.
+
+### Verify
+
+`verify --run` checks a served store from a held checkpoint;
+`verify --store` checks one no process serves. Both walk every tree,
+blob and receipt and print a state digest, which is the same for the
+same logical content in any copy, restored or imported:
+
+```text
+$ td-db-server verify --run $RUN
+tree 0 kind 0: 13 rows, 1 pages, 702 bytes
+...
+physical: 13 trees, 12 pages, 24 rows, 1 blobs of 48 bytes, 3 receipts, 2067 blocks reached, 0 findings
+schema: 3 rows, 1 blobs, 0 problems
+commit 4
+state fff78cebb5963db314427ad23f7fa09b0fbd5a5a64d305c1979d7e5a324a3ee9
+receipts 64f5a00e118fa10dcae07b7f54a441a710fe23bf34d244fd4e93fd19c1b066b3
+findings 0
+verify: commit 4 findings 0 state fff78ceb... receipts 64f5a00e...
+```
+
+Any finding exits 1. The digest and the per-tree report are §17's.
+
+### Backup and restore
+
+A backup is a physical image of a checkpoint, streamed while the server
+keeps writing (§17 "Backup, shipping and export"). It is written to a
+new 0600 file, removed unless the stream completes:
+
+```text
+$ td-db-server backup --run $RUN --out mail.bak
+backup of commit 4: 6 frames, 15 blocks
+$ td-db-server verify-backup --in mail.bak
+backup of store 4ac4152a4840eef4f41c22a129d5b876 at commit 4: 6 frames, 3 runs, 15 blocks, chain 2926b9d7218e52bb53b99d4ca8bfc118
+$ td-db-server restore --in mail.bak --store restored.store
+...
+findings 0
+restored commit 4 of store 4ac4152a4840eef4f41c22a129d5b876: 15 blocks; the barrier is set
+```
+
+Only one backup, export or online verify runs at a time. The checkpoint
+a backup holds keeps the blocks it replaced until the backup ends or
+`backup-max-ms` passes; under space pressure the server revokes the
+hold rather than refuse writes, and the backup fails.
+
+A restored store has a new epoch and its **barrier** set: it serves,
+but every client's `Hello` is refused `Barrier` until the operator
+clears it, so nothing writes to a restored copy by accident. Clients
+must reconnect and use the new epoch:
+
+```text
+$ td-db-server barrier --run $RUN --clear
+barrier set or cleared at commit 4
+```
+
+`--set` sets it on a running server, but it only refuses new `Hello`s:
+connections already bound keep working. To shut clients out at once,
+set it and then restart the server (or the clients).
+
+`restore` makes the new store the backup's size; `--size` makes it
+larger (a smaller size is refused: "a size of 8388608 bytes under the
+backup's store of 16777216").
+
+### Export and import
+
+An export is a canonical logical dump: schema, rows by table in key
+order, and the blobs they reference. The same state gives the same
+bytes. It is the way to shrink a store, move to a schema change that
+cannot be made online, or check one store against another.
+
+```text
+$ td-db-server export --run $RUN --out mail.export
+export of commit 4: 17 frames, 3567 bytes, state fff78ceb..., sha256 4a6e726d...
+$ td-db-server verify-export --in mail.export
+export of store 4ac4152a4840eef4f41c22a129d5b876 at commit 4 version 1: 17 frames, 2 tables, 3 rows, 1 blobs, state fff78ceb..., sha256 4a6e726d...
+$ td-db-server import --in mail.export --store imported.store --size 64M
+...
+imported commit 4 of store 4ac4152a4840eef4f41c22a129d5b876: 2 tables, 3 rows, 0 left out, 1 uploads; epoch c742427c8f867dcf48d5a8957d822b89, state fff78ceb...; the barrier is set
+```
+
+`export --store FILE --out FILE` exports a stopped store. `import`
+creates a new store (`--size` and `--log` as for `create`) and loads
+every row through the normal insert path, so every index and constraint
+is rebuilt and checked. The state digest matches the export's when the
+schema is the same. With `--schema FILE` it imports into a later
+version, matching columns by name; columns or tables the new version
+removed must be named with `--drop`:
+
+```text
+$ td-db-server import --in mail.export --store v3.store --schema mail-v3.tdb
+td-db-server: v3.store: a column the target schema lacks, not dropped
+column messages.seen: the target schema's table has none; --drop messages.seen to leave it out
+$ td-db-server import --in mail.export --store v3.store --schema mail-v3.tdb --drop messages.seen
+imported commit 4 of store 4ac4152a4840eef4f41c22a129d5b876: 2 tables, 3 rows, 0 left out, 1 uploads; epoch d0580e07...; the barrier is set
+```
+
+Receipts are not exported. An imported store has a new epoch and its
+barrier set, as a restored one does. The new store's directory must be
+private to the importing user (§17 lists the exact rule).
+
+### Log archive and point-in-time recovery
+
+With the archive on, the server copies every durable commit log entry,
+and the blobs they link, into an archive directory as it goes. A backup
+plus the archive since it can rebuild the store as of any later commit
+or time (§17, its **Log archive** and **Point-in-time recovery**
+items).
+
+Turn it on with the server stopped, then name the directory in the
+configuration. The directory must be absolute and private to the
+server's user:
+
+```text
+$ mkdir -m 700 /srv/tddb/archive
+$ td-db-server archive-enable --store mail.store --dir /srv/tddb/archive
+archived from LSN 36864, commit 9, into /srv/tddb/archive/4ac4152a4840eef4f41c22a129d5b876-d12ca9802e04ae842c57c7243678f386
+$ echo 'archive /srv/tddb/archive' >> td-db.conf
+```
+
+The archive lives in a subdirectory named for the store and its epoch.
+A store and its configuration must agree; starting with the flag set
+and no `archive` line is refused:
+
+```text
+td-db-server: mail.store: the store's log is archived and the configuration names no archive: name its directory, or archive-disable the store
+```
+
+Take a backup as the base, let the server run, and recover into a new
+store whenever needed, to the end of the archive, to a commit, or to a
+time in milliseconds since the epoch. Recovery may run beside the
+server:
+
+```text
+$ td-db-server backup --run $RUN --out base.bak
+backup of commit 9: 5 frames, 16 blocks
+$ td-db-server verify-archive --dir /srv/tddb/archive/4ac4152a...-d12ca980...
+archive: store 4ac4152a4840eef4f41c22a129d5b876, epoch d12ca9802e04ae842c57c7243678f386, from LSN 36864, commit 9
+segment seg-0000000000009000: 1 entries, LSN 36864 to 40960, commits 9 to 10
+segment seg-000000000000a000: 1 entries, LSN 40960 to 45056, commits 10 to 11
+segment seg-000000000000b000: 1 entries, LSN 45056 to 49152, commits 11 to 12
+segments 3, entries 3, blob links 0, to LSN 49152, commit 12, findings 0
+$ td-db-server recover --backup base.bak --archive /srv/tddb/archive --store pitr.store --to-commit 11
+...
+findings 0
+the archive as listed ends at LSN 49152, commit 12
+recovered from commit 9 to commit 11 (2 entries, clock 1796777448465) under epoch d26fba1f2ca78104305a3a38c4a089c5; the barrier is set
+$ td-db-server recover --backup base.bak --archive /srv/tddb/archive --store pitr2.store --to-time 1796777448479
+...
+```
+
+`--archive` takes the archive directory or its epoch subdirectory, and
+`--size` grows the recovered store as for `restore`. The recovered
+store has a new epoch, its barrier set, and no archive.
+
+`prune-archive` removes what recovery from a given backup (and later
+ones) no longer needs. It needs the server stopped; while it runs it
+answers "another process holds the archive":
+
+```text
+$ td-db-server prune-archive --dir /srv/tddb/archive/4ac4152a...-d12ca980... --before base.bak
+pruned 0 segments and 1 blobs; the archive starts at LSN 36864, commit 9
+```
+
+`archive-disable --store FILE` turns the archive off on a stopped
+store and leaves the directory as it is:
+
+```text
+$ td-db-server archive-disable --store mail.store
+the log is no longer archived
+```
+
+There is no best-effort archive. A failed archive step is logged,
+`stats` shows `archive_stalled 1`, and it is retried every second; the
+log ring is never reclaimed past what the archive holds, so a long
+stall fills the log and writes are refused `Busy` (`log full`) rather
+than lose history.
+
+### Checkpoints
+
+The server checkpoints by itself: when the log ring is a quarter used,
+half the cache is dirty, a minute has passed with commits pending, and
+on a few other triggers (§6 "Checkpoint"). There is no command to force
+one; `stop`, `backup`, `export`, `verify --run` and `barrier` each take
+one. `stats` counts them. The log area defaults to a quarter of the
+file, at most 256 MiB, at least 1 MiB (`--log` on `create` and
+`import`); the ring holds half of it.
+
+### Crashes and recovery
+
+The store is crash-safe by construction: pages are copy-on-write and
+never overwritten in place, every block and log entry carries a
+checksum, and a commit is acknowledged only after its log entry is
+synced (§7 "Recovery and I/O failure"). A killed server needs no repair
+step. Its next start replays the log written since the last checkpoint
+and replaces its stale sockets:
+
+```text
+$ kill -9 $SERVER_PID          # after commits 5 and 6 were acknowledged
+$ td-db-server serve --store restored.store --run $RUN --config plain.conf
+td-db-server: recovered to commit 6: 2 entries replayed
+td-db-server: ready: 2 role sockets and the admin's
+```
+
+Damage a crash cannot explain (a durable log entry or page that fails
+its checksum) is refused as `Corrupt` rather than guessed at; repair is
+restore or point-in-time recovery. Any failed write or sync is fatal:
+the store stops writing, answers every client `Fatal`, and the server
+exits 1 for its supervisor to restart. SIGTERM is not caught; it is as
+safe as a crash.
+
+### Disk full and growing
+
+The store file never grows by itself. A transaction that needs room
+the store does not have aborts `Space`; an upload is refused `Busy`
+with the message `no space for the upload`. A test program delivering
+1 MiB messages into an 8 MiB store got this after three:
+
+```text
+message 3: blob_begin: refused: Busy, "no space for the upload"
+```
+
+To add room, stop the server, wait for it to exit, and grow the file
+(4 MiB to 128 GiB). After this the same program delivered eight more:
+
+```text
+$ td-db-server grow --store small.store --to 16M
+```
+
+The store keeps a reserve (at least 2% of the store, more for a small
+one) that ordinary writes never take and receipt-less deletes and
+maintenance may use, so a full store can still free space (§6 "Free
+set"). To shrink a store, export it and import into a smaller one.
+
+### Memory
+
+The server takes all its memory when it starts, sized from the
+configuration and the schema limits (§10 "Memory"), and `stats` reports
+it as `memory_bytes`. With the default configuration and the example
+schema it was 154,736,935 bytes (resident 229 MiB, 136 threads); with
+the quick start's 32 connections and 2,048 cache frames, 74,823,463.
+The main levers are `connections` (each slot has about 821 KiB of
+buffers and a 1 MiB thread stack) and `cache-frames` (8,280 bytes each).
+An exhausted arena answers `Busy`, `Budget` or `TooLarge`; nothing grows
+under load.
+
+### Logs
+
+The server logs to standard error, one line per event, cut at 255
+bytes and at most 32 lines a second; nothing is logged per request.
+The lines seen in this guide's runs:
+
+```text
+td-db-server: recovered to commit 4: 0 entries replayed
+td-db-server: ready: 2 role sockets and the admin's
+td-db-server: activated version 2
+td-db-server: stopped
+```
+
+A failed start says what failed and exits 1 (2 for configuration
+errors); see "Troubleshooting".
+
+## Performance
+
+DESIGN §20 "Benchmarks and unsafe surfaces" records full runs on a
+Ryzen 7 5700G with NVMe under btrfs. In short:
+
+| Measure | Median |
+| --- | --- |
+| Commit of one transaction | the device sync (8.8 ms there) plus 150 µs |
+| Group of 64 transactions | 11.2 ms, 5,730 transactions a second |
+| Cached point query over the socket | 25.8 µs |
+| 128-row keyset page | 106 µs |
+| Substring search, 330 hits / 3,300 hits (5 pages) / none | 0.70 / 7.14 / 0.097 ms |
+| Receive a 75 KiB message (upload, rows, index, receipt) | 20.4 ms |
+| 256 readers' point queries | 260,668 a second, none `Busy` |
+| Recovery of a full default log ring | 0.9 to 3.8 s |
+| Backup / export | 849 / 96 MiB/s |
+
+The device sync bounds a commit, so throughput comes from grouping
+concurrent transactions. Trigram-indexed inserts are bound by the
+background merge: a bulk load ran at 161 rows a second. Against
+PostgreSQL 17 on the same host, a single point query was at parity and
+per-row costs were higher as then measured; td-db has since cut its
+per-row cost and PostgreSQL was not run again (§20, "Against
+PostgreSQL").
+
+Run the benchmark yourself:
+
+```text
+td-db-bench --quick all --dir $XDG_RUNTIME_DIR
+td-db-bench all --dir DIR
+```
+
+`--quick` runs every case a few times at small sizes and checks that
+each reports, in about a second; its figures mean nothing, and its
+extrapolated recovery targets print `MISSED`. A full run takes about 15
+minutes and 600 MiB of disk in `DIR`. Groups are `node`, `checksum`,
+`trigram`, `commit`, `recovery` and `mta`; `mta` starts a real server,
+so `--dir` must be short enough for its socket paths
+("the server's socket paths pass 107 bytes: give a shorter --dir"). Put
+`--dir` on the disk you mean to measure: the header says which file
+system the stores were on.
+
+## Testing and reliability
+
+td-db is tested in the style of TigerBeetle: a deterministic simulation
+drives the engine over a simulated disk that crashes, tears writes,
+fails syncs, cuts power and rots sectors, while an in-memory model of
+the expected contents runs beside it (§19 "Testing"). After every group
+and every recovery the oracles check that the contents match the model,
+that every acknowledged commit survived, that receipts agree with what
+was applied, and that `verify` passes. Half of all runs end with damage
+past what the design tolerates, where every answer must be the model's,
+`Corrupt` or a refusal, never a wrong one.
+
+`td-db-sim` runs it outside the test suite:
+
+```text
+$ td-db-sim --seed 42
+td-db-sim: ok seed 42 steps 424: 263 groups, 383 commits, 0 refused, 34 checkpoints (0 refused), 21 restarts (18 crashes, 0 recovery cuts), faults: 15 power, 7 sync, 8 write, 9 tolerated damage; 104 queries, 29 blobs, 2 splits, 2 merges, ring wrapped; damaged: answered
+$ td-db-sim --soak --seconds 20 --from 1000
+td-db-sim: soak from seed 1000, 400 steps a run
+td-db-sim: 34 runs, seeds 1000..=1033, 10 s
+td-db-sim: 64 runs, seeds 1000..=1063, 20 s
+td-db-sim: ok 64 runs, seeds 1000..1064, 20 s: 43546 commits, 1279 crashes, 161 recovery cuts, 1009 power, 617 sync and 417 write faults, 644 tolerated damage, 32 damaged runs (11 refused)
+```
+
+`--soak` without `--runs` or `--seconds` runs until stopped. A failure
+prints the seed and the command that replays it; a run is determined by
+its seed alone. The crates' own tests add crash-point enumeration,
+planner and executor models, the wire codec, and end-to-end tests of
+the server binary (`td-db-server/tests/process.rs`).
+
+## Troubleshooting
+
+Messages are as the programs print them.
+
+| Message | Meaning |
+| --- | --- |
+| `schema: does not validate` / `schema: does not plan` (from `create`) | The schema has an error; `create` does not say where. Run a schema check ("Checking a schema"). |
+| `refused: the source does not parse within 32 MiB` / `refused: the source does not plan within 32 MiB` (from `prepare`) | The source does not validate, or does not plan. The messages name memory, but any parse, validation or planning error gives them; run a schema check. |
+| `refused: the migration is refused` (from `prepare`) | The new version is not the next number, names another store, or makes a change that cannot be made online. `prepare` does not say which. |
+| `refused: begin it first` / `refused: its builds are not done` | The prepared migration has builds: run `begin`, then wait for `migration ready` in `stats`. |
+| `another process holds the store` | A server (or another command) has the store open. Stop it and wait for it to exit. |
+| `another process holds the archive` | `prune-archive` while the server runs. Stop it first. |
+| `a btrfs store must be no-copy-on-write (DESIGN.md §3)` | The file was copied with `cp` or similar onto btrfs and lost the flag. Use backup and restore, or export and import, to move a store. |
+| `invalid: store size` / `invalid: log size` | `--size` outside 4 MiB to 128 GiB, or `--log` outside 1 MiB to a quarter of the store. |
+| `create: File exists (os error 17)` / `the store exists` | `create`, `restore`, `import` and `recover` make a new file and never overwrite one. |
+| `configuration line N: ...` | The configuration's line N; line 0 is a whole-file rule ("Configuration reference"). |
+| `the store's log is archived and the configuration names no archive: ...` | Add the `archive` line, or `archive-disable` the store. |
+| `DIR: not a directory of the server's that only it writes` | The run directory must be the server user's (not one root made and did not hand over) and not group- or other-writable. |
+| `.../socket: the socket path: invalid Unix socket pathname` (from `serve`), `.../admin/socket: invalid Unix socket pathname` (from an admin command) | The `--run` path is relative, has a `.` or `..` component or a trailing slash, or makes a socket path past 107 bytes. Give an absolute, plain, short one. A failed `serve` leaves the role directory it had made; remove it. |
+| `Unix socket is neither private nor a trusted group-shared endpoint` (client) | `td_fs::check_server_socket` refused the socket: the server runs as root; the run directory sits under a directory others can write, such as `/tmp`, or one owned by another user; or the client is neither the server's user, root nor a member of the role's group ("Running it as a service user"). |
+| `RUN/admin/socket: No such file or directory` | No server serves that run directory, or it is still starting: retry. |
+| `RUN/ROLE: the socket directory's group: Operation not permitted` | The server's user is not a member of that role's `group`. |
+| `Busy: connections` | The role's quota, or the free slots, are used up. |
+| `Refused(SchemaChanged)` at `Hello` | The client's schema file is not the store's active version (or the store has none). |
+| `Refused(Denied)`, `a role the schema does not declare` | The configuration names a role the schema lacks. |
+| `Refused(Denied)`, `not granted` | The role is not in the statement's `for` list. |
+| `Refused(Barrier)` | At `Hello`: the store was restored, recovered or imported, or the operator ran `barrier --set`; clear it with `barrier --clear`. |
+| `Busy`, `no space for the upload` | The store is full. Grow it. |
+| `Busy`, `snapshot expired` | The `begin` snapshot is past its age; start the block again. |
+| `Aborted { reason: Constraint(0), .. }` | A primary key, unique index, check or foreign key refused the write. A non-zero code is the schema's `abort` code. |
+
+## Further reading
+
+All in [`DESIGN.md`](DESIGN.md): §2 for the architecture on one page,
+§3 for the store file, §12 for transactions and receipts, §13 for the
+schema language and planning, §15 for migration, §16 for the server and
+its protocol, §17 for backup, archive and export, §18 for every limit,
+§19 for testing, §20 for measurements, and §21 for td-mta's mapping.
