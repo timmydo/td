@@ -288,6 +288,17 @@ impl Metrics {
     }
 }
 
+impl core::borrow::Borrow<td_font::prose::Metrics> for Metrics {
+    fn borrow(&self) -> &td_font::prose::Metrics {
+        &self.0
+    }
+}
+impl core::borrow::BorrowMut<td_font::prose::Metrics> for Metrics {
+    fn borrow_mut(&mut self) -> &mut td_font::prose::Metrics {
+        &mut self.0
+    }
+}
+
 impl From<Metrics> for td_font::prose::Metrics {
     fn from(metrics: Metrics) -> Self {
         metrics.0

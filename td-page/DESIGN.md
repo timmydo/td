@@ -22,8 +22,8 @@ A page made, laid out and painted, and the places over it:
   (td-web/DESIGN.md "Form controls"); reading only, the focusing and
   the refusal td-web's;
 - `pipeline`, `page`, `fonts`: parsed, cascaded and laid out by
-  td-layout over td-ui's validated font data, stepping down the cuts' ladder on a
-  refusal, and laid out again for a new viewport, scale, face or styles;
+  td-layout over td-font’s validated font data, using the same CSS font
+  adapter for measurement and paint, stepping down the cuts on refusal, and laid out again for a new viewport, scale, face or styles;
 - `inline`, `memory`: the pictures a layout lays, each at the density
   its `Set` gives it (`Shown::at`: a `srcset` candidate's in the
   layout's environment, else the picture's own, an entry no larger

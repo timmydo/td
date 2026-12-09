@@ -4,7 +4,7 @@
 
 td-layout lays out td-html's immutable document with td-css computed values.
 It is a `no_std` library (`td-std/DESIGN.md`) with path dependencies on
-td-alloc, td-html, td-css, td-dom, td-math and td-svg (for an inline
+td-alloc, td-html, td-css, td-dom, td-font, td-math and td-svg (for an inline
 drawing's size attributes, §5), with no external dependencies.
 Whole-pixel and 1/64-pixel geometry uses td-math for rounding.
 Rounding to nearest takes ties away from zero. The library does not
@@ -271,7 +271,7 @@ caller-bounded metrics cache. Font
 selection uses the computed family, size, weight and style. A deterministic
 test provider makes layout tests independent of installed fonts.
 
-td-web's adapter around td-ui::prose::Metrics (td-web/DESIGN.md §10,
+td-layout's fonts::Measure over td-font's prose measurements (td-web/DESIGN.md §10,
 "Faces") maps a computed family, style and size to a prose family,
 style and device size, calls advance_at and line_at at that size, and
 divides the returned device units, line height and baseline multiplied
