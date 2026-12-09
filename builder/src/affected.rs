@@ -7795,7 +7795,8 @@ mod tests {
         // read at all: the edge only widens, and pinning it pins the rule that
         // a name is a name wherever it is spelled. td-authd includes the
         // application policy to bind a credential to the ledger's uid, and
-        // td-web the bus client and codec for its link intake.
+        // td-web and td-pdf-view the bus client, codec and portal intake for
+        // their link and document intakes.
         assert_eq!(
             readers_of("td-busd"),
             [
@@ -7806,6 +7807,7 @@ mod tests {
                 "td-jail",
                 "td-login",
                 "td-open",
+                "td-pdf-view",
                 "td-portal",
                 "td-secret",
                 "td-web"

@@ -7,7 +7,7 @@
 //! What a call carries goes to the application's window through a bounded
 //! channel. No descriptor is taken, no signal sent, nothing else served.
 //!
-//! td-web's link intake, and any other application's intake, compiles
+//! td-web's link intake and td-pdf-view's document intake compile
 //! this file by `#[path]` beside td-busd's `bus_client`, `message`, `name`
 //! and `wire`, as td-open and td-portal compile those; td-busd does not,
 //! since the intake spends a td-alloc allowance and the broker has no such

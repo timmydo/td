@@ -1058,8 +1058,10 @@ follows is their roadmap. Its contract with this crate:
   so panning does not decode a page's content, fonts and images again
   per tile. The list holds the images' pixels and each font program
   once, and the oldest pages' lists go when it is full.
-- It reads the document from a path or from standard input (`-`) and
-  opens no other document: a link to a page moves the view; a URI is passed
+- It reads the document from a path or from standard input (`-`), or
+  the copies the portal hands it in its handoff directory (§8.5, "Open
+  with"; td-pdf-view/DESIGN.md), and opens no other document: a link to
+  a page moves the view; a URI is passed
   to the program's opener only when the person activates it (on td,
   a td-open packaged with it, as mail's and news's are, counted in its
   task bound and allowlist). Like every td-ui program it also reads its
@@ -1313,12 +1315,11 @@ What each part amends, in its own landing:
   (WORKLOADS.md); its package, unit and launcher card; its jail's
   allowlist (`unsafe/td-jail.md`,
   `applications/jail.md#per-application-allowlists`) and the boot check
-  of the application filter (`--probe-application-filter`); a bus
-  intake, `org.td.pdf.*` with `Open(directory, name)` accepted only
-  from the portal, as td-web takes links, and its grant in
-  `applications/bus.md`; started with no document, it waits for one;
-  `applications/architecture.md#the-launcher`; td-pdf-view/DESIGN.md
-  and §8.4, which say it reads a path or `-` and opens no other
+  of the application filter (`--probe-application-filter`); the bus
+  intake's grant, `org.td.pdf.*=own`, in `applications/bus.md`;
+  `applications/architecture.md#the-launcher`. The intake itself is
+  built (td-pdf-view/DESIGN.md, "Documents the portal hands it"):
+  `Open(directory, name)` from the portal alone, started with no
   document. It ships in every image, source-built, so a PDF's chooser
   always has both rows.
 - **Resources.** Its jail's `memory-high` and `memory-max` cover §8.4's

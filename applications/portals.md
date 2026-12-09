@@ -50,7 +50,8 @@ The service compiles td-busd's canonical bounded message, name, and wire
 modules directly rather than growing a second D-Bus codec, and its
 `bus_client` module for the bounded connect and the `AUTH EXTERNAL` line,
 which td-open, td-secret and td-busd's own probe share. An application
-that takes calls from this service alone, as td-web takes links, runs
+that takes calls from this service alone, as td-web takes links and
+td-pdf-view documents, runs
 td-busd's `portal_intake` over the same modules: a name under its grant,
 and each call admitted only from the present owner of
 `org.freedesktop.portal.Desktop`; td-busd does not compile that file,

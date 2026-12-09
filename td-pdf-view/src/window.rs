@@ -11,7 +11,9 @@ use td_ui::picture::Fitted;
 use td_ui::raster::{Composition, Draw, Primitive, Raster, Rect, Surface, CHROME};
 use td_ui::window::{Clipboard, Flow, Handler, Input};
 
+use crate::intake::Handed;
 use crate::render::{Done, Renderer};
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 /// Tiles kept painted at most: a 512-pixel tile is a mebibyte.
 pub const MAX_CACHED: usize = 64;
@@ -48,13 +50,34 @@ struct Cached {
     used: u64,
 }
 
+/// What the window starts showing: a document the render thread opened,
+/// or none, waiting for the portal to hand it one.
+pub enum Shown {
+    Document(Renderer, Layout),
+    Waiting,
+}
+
+/// The documents the portal hands the window, and how `main.rs` reads
+/// one, so only it names the filesystem.
+pub struct Intake {
+    pub documents: Option<Receiver<Handed>>,
+    pub read: fn(&Handed, &Budget) -> Result<BudgetVec<u8>, String>,
+}
+
 pub struct Viewer {
     name: BudgetString,
     title: BudgetString,
     layout: Layout,
     view: View,
     surface: Surface,
-    renderer: Renderer,
+    /// The render thread over the document shown; none while waiting.
+    renderer: Option<Renderer>,
+    intake: Intake,
+    /// Whether the window quit for an intake gone with nothing shown,
+    /// which the program ends with a failure for.
+    abandoned: bool,
+    /// The worker opening a handed document, while one is.
+    opening: Option<Receiver<Opened>>,
     cache: BudgetVec<Cached>,
     asked: Option<Key>,
     clock: u64,
@@ -69,11 +92,15 @@ pub struct Viewer {
 impl Viewer {
     pub fn new(
         name: BudgetString,
-        layout: Layout,
-        renderer: Renderer,
+        shown: Shown,
+        intake: Intake,
         surface: Surface,
         budget: &Budget,
     ) -> Result<Self, td_alloc::BudgetError> {
+        let (renderer, layout) = match shown {
+            Shown::Document(renderer, layout) => (Some(renderer), layout),
+            Shown::Waiting => (None, Layout::new(budget)?),
+        };
         let view = View::new(
             &layout,
             surface.width,
@@ -87,6 +114,9 @@ impl Viewer {
             view,
             surface,
             renderer,
+            intake,
+            opening: None,
+            abandoned: false,
             cache: td_alloc::BudgetVec::with_capacity(budget, MAX_CACHED)?,
             asked: None,
             clock: 0,
@@ -99,8 +129,70 @@ impl Viewer {
         Ok(viewer)
     }
 
-    /// `name — page N of M`, or `no pages`, within the capacity the title
-    /// was given.
+    /// Shows a document a worker opened in place of the one shown: the old
+    /// one's render thread let go and its tiles with it.
+    fn show(&mut self, opened: Opened) {
+        let Opened {
+            renderer,
+            layout,
+            name,
+            title,
+        } = opened;
+        self.cache.clear();
+        self.asked = None;
+        self.drag = None;
+        self.renderer = Some(renderer);
+        self.layout = layout;
+        let surface = self.surface;
+        self.view = View::new(
+            &self.layout,
+            surface.width,
+            surface.height,
+            surface.scale.value() as f64,
+        );
+        self.name = name;
+        self.title = title;
+        self.moved();
+    }
+
+    /// One turn of the intake: a document a worker has opened is shown,
+    /// one that did not open is let go (the worker said why), and with no
+    /// worker busy one document the portal handed is given to a new one,
+    /// so neither reading nor opening it holds the window. An intake gone
+    /// with nothing shown or opening leaves the window nothing to wait
+    /// for: it quits.
+    fn take_handed(&mut self) {
+        if let Some(opening) = self.opening.as_ref() {
+            match opening.try_recv() {
+                Ok(opened) => {
+                    self.opening = None;
+                    self.show(opened);
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => self.opening = None,
+            }
+        }
+        let Some(documents) = self.intake.documents.as_ref() else {
+            if self.renderer.is_none() && self.opening.is_none() {
+                eprintln!("td-pdf-view: the document intake has gone with nothing shown");
+                self.abandoned = true;
+                self.quit = true;
+            }
+            return;
+        };
+        match documents.try_recv() {
+            Ok(handed) => self.opening = open(handed, self.intake.read, &self.admission),
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.intake.documents = None,
+        }
+    }
+    /// Whether the window quit because its intake went with nothing shown.
+    pub fn abandoned(&self) -> bool {
+        self.abandoned
+    }
+
+    /// `name — page N of M`, `no pages`, or with no document `no document`,
+    /// within the capacity the title was given.
     fn retitle(&mut self) {
         let pages = self.layout.pages();
         let current = self.view.current(&self.layout) + 1;
@@ -111,8 +203,9 @@ impl Viewer {
             bytes: &mut digits,
             len: 0,
         };
-        let _ = match pages {
-            0 => write!(text, " \u{2014} no pages"),
+        let _ = match (pages, self.renderer.is_some()) {
+            (_, false) => write!(text, " \u{2014} no document"),
+            (0, true) => write!(text, " \u{2014} no pages"),
             _ => write!(text, " \u{2014} page {current} of {pages}"),
         };
         let len = text.len;
@@ -260,17 +353,91 @@ impl Viewer {
             }
         });
         match (self.asked, wanted) {
-            (Some(_), _) if !asked_shown => self.renderer.cancel(),
+            (Some(_), _) if !asked_shown => {
+                if let Some(renderer) = &self.renderer {
+                    renderer.cancel();
+                }
+            }
             (None, Some(placed)) => {
-                if self.cache.len() >= MAX_CACHED && !self.evict() {
+                if self.renderer.is_none() || (self.cache.len() >= MAX_CACHED && !self.evict()) {
                     return;
                 }
                 self.asked = Some(placed.key);
-                self.renderer.ask(placed.key, placed.tile);
+                if let Some(renderer) = &self.renderer {
+                    renderer.ask(placed.key, placed.tile);
+                }
             }
             _ => {}
         }
     }
+}
+
+/// A document a worker opened for the window: its render thread, layout,
+/// name and title room.
+struct Opened {
+    renderer: Renderer,
+    layout: Layout,
+    name: BudgetString,
+    title: BudgetString,
+}
+
+/// Reads and opens a document the portal handed the window on a worker of
+/// its own, which sends it back opened or, saying why on stderr, sends
+/// nothing; none when no worker could be had.
+fn open(
+    handed: Handed,
+    read: fn(&Handed, &Budget) -> Result<BudgetVec<u8>, String>,
+    admission: &Budget,
+) -> Option<Receiver<Opened>> {
+    let Ok(admission) = admission.try_clone() else {
+        eprintln!("td-pdf-view: {}: no room to open it", handed.name);
+        return None;
+    };
+    let (sender, opening) = std::sync::mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new().spawn(move || {
+        let said = |why: &dyn core::fmt::Display| {
+            eprintln!("td-pdf-view: {}: {why}", handed.name);
+        };
+        match opened(&handed, read, &admission) {
+            Ok(opened) => {
+                let _ = sender.send(opened);
+            }
+            Err(why) => said(&why),
+        }
+    });
+    match spawned {
+        Ok(_) => Some(opening),
+        Err(why) => {
+            eprintln!("td-pdf-view: no worker to open a document: {why}");
+            None
+        }
+    }
+}
+
+/// What a handed document's worker does: everything that can fail, under
+/// budgets of the document's own and the window's.
+fn opened(
+    handed: &Handed,
+    read: fn(&Handed, &Budget) -> Result<BudgetVec<u8>, String>,
+    admission: &Budget,
+) -> Result<Opened, String> {
+    let text = |why: &dyn core::fmt::Display| {
+        td_alloc::format_in(admission, format_args!("{why}")).unwrap_or_default()
+    };
+    let document = Budget::new(crate::render::DOCUMENT_BYTES).map_err(|e| text(&e))?;
+    let bytes = read(handed, &document)?;
+    let cache = Budget::new(CACHE_BYTES).map_err(|e| text(&e))?;
+    let (renderer, layout) =
+        crate::render::start(bytes, document, admission, cache).map_err(|e| text(&e))?;
+    let name = BudgetString::copy(admission, &handed.name).map_err(|e| text(&e))?;
+    let room = name.len().saturating_add(TITLE_ROOM);
+    let title = td_alloc::BudgetString::with_capacity(admission, room).map_err(|e| text(&e))?;
+    Ok(Opened {
+        renderer,
+        layout,
+        name,
+        title,
+    })
 }
 
 /// The key list's sections under `admission`: room for the one section
@@ -358,10 +525,11 @@ impl Handler for Viewer {
     }
 
     fn poll(&mut self, _now: u64) -> Flow {
-        if let Some(done) = self.renderer.take() {
+        if let Some(done) = self.renderer.as_ref().and_then(Renderer::take) {
             self.keep(done);
             self.schedule();
         }
+        self.take_handed();
         match self.quit {
             true => Flow::Quit,
             false => Flow::Continue,
@@ -494,5 +662,115 @@ mod tests {
         let sections = key_sections(&admitting);
         assert_eq!(sections.len(), 1);
         assert_eq!(td_ui::keys::check(&sections), Vec::<String>::new());
+    }
+
+    /// One 200 by 100 page, its xref table exact.
+    fn document() -> Vec<u8> {
+        let content = "1 0 0 rg 0 0 100 100 re f";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>".to_string(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+        }
+        let at = out.len();
+        let mut table = "xref\n0 5\n0000000000 65535 f\r\n".to_string();
+        for offset in offsets {
+            table += &format!("{offset:010} 00000 n\r\n");
+        }
+        table += &format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{at}\n%%EOF\n");
+        out.extend_from_slice(table.as_bytes());
+        out
+    }
+
+    /// The test's stand-in for main.rs's reader: `good.pdf` is a document,
+    /// anything else does not open.
+    fn read(handed: &Handed, budget: &Budget) -> Result<BudgetVec<u8>, String> {
+        if handed.name != "good.pdf" {
+            return Err("no such copy".into());
+        }
+        let bytes = document();
+        let mut held = BudgetVec::with_capacity(budget, bytes.len()).unwrap();
+        held.try_extend_from_slice(&bytes).unwrap();
+        Ok(held)
+    }
+
+    fn handed(name: &str) -> Handed {
+        Handed {
+            directory: "18c-1".into(),
+            name: name.into(),
+        }
+    }
+
+    /// Polls until the handed document taken has opened or failed: the
+    /// worker runs on its own thread.
+    fn settle(viewer: &mut Viewer) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            viewer.poll(0);
+            if viewer.opening.is_none() {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "never opened");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn waiting(budget: &Budget) -> (Viewer, std::sync::mpsc::SyncSender<Handed>) {
+        let (documents, window) = std::sync::mpsc::sync_channel(4);
+        let intake = Intake {
+            documents: Some(window),
+            read,
+        };
+        let surface = Surface::new(640, 480, td_ui::raster::Scale::default()).unwrap();
+        let name = BudgetString::copy(budget, "td-pdf-view").unwrap();
+        let viewer = Viewer::new(name, Shown::Waiting, intake, surface, budget).unwrap();
+        (viewer, documents)
+    }
+
+    /// A viewer started with no document waits, titled so; a document the
+    /// portal hands it is opened off the window's thread and shown, its
+    /// name the title's; one that does not open leaves the shown one; and
+    /// a gone intake is let go while a document is shown.
+    #[test]
+    fn a_handed_document_replaces_the_one_shown() {
+        let budget = Budget::new(64 << 20).unwrap();
+        let (mut viewer, documents) = waiting(&budget);
+        assert_eq!(viewer.title(), "td-pdf-view \u{2014} no document");
+        assert_eq!(viewer.poll(0), Flow::Continue);
+        documents.send(handed("good.pdf")).unwrap();
+        viewer.poll(0);
+        settle(&mut viewer);
+        assert!(viewer.renderer.is_some());
+        assert_eq!(viewer.layout.pages(), 1);
+        assert_eq!(viewer.title(), "good.pdf \u{2014} page 1 of 1");
+        documents.send(handed("missing.pdf")).unwrap();
+        viewer.poll(0);
+        settle(&mut viewer);
+        assert_eq!(viewer.title(), "good.pdf \u{2014} page 1 of 1");
+        drop(documents);
+        assert_eq!(viewer.poll(0), Flow::Continue);
+        assert!(viewer.intake.documents.is_none());
+    }
+
+    /// An intake gone while nothing is shown leaves the window nothing to
+    /// wait for: it quits.
+    #[test]
+    fn a_waiting_window_whose_intake_goes_quits() {
+        let budget = Budget::new(64 << 20).unwrap();
+        let (mut viewer, documents) = waiting(&budget);
+        drop(documents);
+        assert_eq!(viewer.poll(0), Flow::Continue);
+        assert_eq!(viewer.poll(0), Flow::Quit);
+        assert!(viewer.abandoned());
     }
 }

@@ -1,6 +1,7 @@
 //! The render thread (DESIGN.md, "The render thread"): it owns the
-//! document's bytes and the `Document` over them for the window's
-//! lifetime, and paints one tile at a time into a picture for the window.
+//! document's bytes and the `Document` over them until the window lets
+//! it go, for a handed document or at its end, and paints one tile at a
+//! time into a picture for the window.
 //! They meet in one mailbox under the window's budget, a tile asked and a
 //! tile done, so nothing queues and neither waits on the other's work.
 

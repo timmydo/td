@@ -13,12 +13,16 @@ The program on td, find and links are the roadmap's (td-pdf/DESIGN.md
 ## 1. Scope
 
 The program opens the one document it is named, or reads standard
-input, and nothing else of its own: the pinned faces, its theme and the
-compositor are td-ui's to find (`face_file`, `theme_file`,
-`wayland::endpoint`). It runs no program and follows no link.
-`tests/confinement.rs` holds its sources to that, and the manifest to
-td-alloc, td-pdf, td-pdf-paint and td-ui, with td-test-compositor under
-test alone.
+input, or, with its document intake on, the copies the desktop portal
+hands it in its own handoff directory, and nothing else of its own: the
+pinned faces, its theme and the compositor are td-ui's to find
+(`face_file`, `theme_file`, `wayland::endpoint`). It runs no program and
+follows no link. `tests/confinement.rs` holds its sources to that: of
+its own, only `main.rs` names the filesystem; the td-busd sources it
+mounts for the intake (the bus client, codec and portal intake) reach
+the session bus's socket and read `/proc/self` alone. It holds the
+manifest to td-alloc, td-pdf, td-pdf-paint and td-ui, with
+td-test-compositor under test alone.
 
 ## 2. The program
 
@@ -34,7 +38,8 @@ compositor the environment names and runs td-ui's widget window, with
 its pinned monospace face for the window's own text.
 
 **The render thread** owns the document's bytes and the `Document`
-over them until the program ends. It opens the document and lays out
+over them until the program ends or a handed document replaces it. It
+opens the document and lays out
 its pages within `OPEN_WORK` (2³² units of td-pdf's) and tells the
 window. Once the window first asks for a tile, it reads td-ui's pinned
 Noto Sans, Noto Serif and JetBrains Mono regular faces for unembedded
@@ -82,7 +87,46 @@ more, rather than painting and letting go in turn. A frame
 is the window's chrome, each page shown as white paper, and each tile
 held drawn over its page as a picture; a page whose tiles are still
 being painted shows its paper. The title is the document's name and
-`page N of M`, N the page under the viewport's middle, or `no pages`.
+`page N of M`, N the page under the viewport's middle, or `no pages`;
+with no document, `td-pdf-view` and `no document`.
+
+**Documents the portal hands it** (td-pdf/DESIGN.md §8.5, "Open
+with"). With `PDF_DOCUMENTS_FROM=portal`, as td's `pdf` application
+sets it, and no other value, the program runs with no file named too,
+its window waiting with no document, and its document intake
+(`intake.rs`) runs over the portal intake td-busd's source keeps
+(`portal_intake.rs`), as td-web's link intake does (td-web/DESIGN.md
+§7): it holds `org.td.pdf.p<pid>` under its `org.td.pdf.*` grant, else
+`org.td.pdf.u<unique>`, and takes `Open(ss)` at `/org/td/pdf` on
+interface `org.td.pdf` from the present owner of
+`org.freedesktop.portal.Desktop` alone, asked on each call, so neither
+another application nor the login user's unjailed processes can hand
+it a document. The call names a copy as the portal makes one, its
+subdirectory lowercase hexadecimal, a dash and lowercase hexadecimal,
+and its name the handoff's alphabet in 1 to 128 bytes with no leading
+dot; anything else is refused before the portal is asked about. The
+call's answer says the document was taken, not that it opened: at most
+four wait for the window, which may not have connected to the
+compositor yet.
+
+The window takes one each turn and opens it on a worker of its own, so
+neither reading nor opening an untrusted document holds the window;
+it takes no other until that one has opened or failed. `main.rs` reads
+the copy under `/home/td/Opened`, td-pdf-view's handoff directory in
+its jail, and only there: it opens the subdirectory as a directory
+without following a link and the copy through that held descriptor
+(`/proc/self/fd`), read-only, without following a link or waiting on a
+FIFO, so a link swapped in for either after the checks is never
+followed; the copy must be a regular file, and is read as a named file
+is. A document that opens replaces the one shown, whose render thread
+is let go (joined on the window's thread, stopping at its next
+primitive) and whose tiles go with it, and its name titles the window;
+one that does not leaves the shown one and is said on standard error.
+A window with no document and no intake has nothing to wait for: none
+is made when the intake does not start, and one whose intake goes with
+nothing shown quits, ending with a failure. Without the setting, a
+program run on a host
+takes nothing from that host's bus.
 
 Keys, as td-ui's keymap spells them: the arrows and `h`, `j`, `k`, `l`
 scroll a line (48 pixels at scale one); `PageDown` and space, and
@@ -108,7 +152,9 @@ spelled as `td_ui::keys::check` requires, which a test holds.
   page's paths, image pixels, glyph programs and text, and the lists'
   bookkeeping;
 - the window's, 64 MiB: the layout (24 bytes a page), the title and
-  the mailbox;
+  the mailbox; a handed document's bytes and store a fresh document's
+  budget and its tiles a fresh cache's, the shown document's let go
+  once it opens, so two are held only while one opens;
 - uncharged: td-ui's window buffers, its pinned faces and their
   atlases, the three substitute faces' bytes as td-ui reads them, and
   the threads' stacks.
