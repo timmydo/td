@@ -7,6 +7,7 @@
 mod filters;
 mod parse;
 mod pattern;
+pub mod pinned;
 
 pub use filters::{
     Error, Filters, Hit, List, Stats, Verdict, MAX_LISTS, MAX_LIST_BYTES, MAX_URL, MAX_WORK,

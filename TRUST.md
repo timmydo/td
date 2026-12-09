@@ -166,7 +166,13 @@ unmarked because nothing executes, links, or loads it as code: td's
 builder copies it into zone-one outputs, and td-built programs parse it
 under their own bounds. td-ui's font reader runs no hinting bytecode. It
 is data inside the target graph, not source-built; the closure query
-counts it among the audited seeds rather than naming it. Adding a pin of
+counts it among the audited seeds rather than naming it. EasyList and
+EasyPrivacy, the EasyList authors' filter lists td-adblock reads, are
+of this class but committed rather than fetched: byte for byte in
+`td-adblock/data`, whose README names their URL and SHA-256 and whose
+test holds the committed bytes to them, and compiled into the programs
+that read them as rules under td-adblock's bounds, so they are part of
+those programs' local source, not a seed. Adding a pin of
 this class is a reviewed pin; data a td program would execute or load as
 code belongs to no class here and needs an amendment to this file.
 

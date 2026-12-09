@@ -1,0 +1,18 @@
+EasyList and EasyPrivacy
+
+The files easylist.txt and easyprivacy.txt are the EasyList authors'
+filter lists, copied unmodified from their repository,
+https://github.com/easylist/easylist, branch gh-pages, at commit
+129d07ef585a400ffcc649648ade2fd045b54f08. Their source is attributed as
+the EasyList authors ask:
+
+  The EasyList authors (https://easylist.to/)
+
+The EasyList authors license them under the GNU General Public License
+version 3 or later, and under Creative Commons Attribution-ShareAlike
+3.0 Unported or later, at the recipient's option
+(https://easylist.to/pages/licence.html). td takes them, and
+distributes them, under Creative Commons Attribution-ShareAlike 3.0
+Unported or any later version of that licence:
+
+  https://creativecommons.org/licenses/by-sa/3.0/legalcode

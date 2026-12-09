@@ -25,6 +25,7 @@ will separate a bump's red from one already there.
 | The Debian build root: every C build tool, and the glibc and gcc-runtime td imports from it | `recipes/src/debian-root.lock` | [Debian build root](#debian-build-root) |
 | td-net's crates | `net/Cargo.lock` | [Rust dependency closures](#rust-dependency-closures) |
 | td-crypto's and td-mta's private closures | their manifests and locks, pinned by `builder/src/crypto_policy.rs` | [Rust dependency closures](#rust-dependency-closures) |
+| EasyList and EasyPrivacy, the filter lists td-adblock pins | committed in `td-adblock/data`, pinned by its README and `td-adblock/tests/pinned.rs` | [Filter lists](#filter-lists) |
 
 glibc and GCC are not source pins: td imports Debian stable's packages
 (`glibc-x86-64`, `gcc-runtime`), so their security fixes arrive with a
@@ -383,6 +384,39 @@ waiver, so that commit has to touch a document.
   td-crypto/Cargo.toml` (and `td-mta/Cargo.toml`,
   `td-tls-provider/Cargo.toml`). `td-crypto/DESIGN.md`
   owns the admission rules.
+
+# Filter lists
+
+EasyList and EasyPrivacy are committed in `td-adblock/data` rather than
+fetched by a recipe, so no source watch reads them and `td-feed
+outdated` does not list them. Their authors publish several times a
+day, so the pin is always somewhat behind. It moves monthly, by a
+reviewed pin update: the first weekly check of each month (above)
+moves it, as it would a pin `outdated` reports behind; and at once when
+a list fix td needs is published. Both files move together, in one
+commit of their own:
+
+1. Read the head of the lists' repository's `gh-pages` branch, a commit
+   ID: `https://api.github.com/repos/easylist/easylist/commits/gh-pages`,
+   asked with `Accept: application/vnd.github.sha`.
+2. Fetch both lists at that commit, into scratch:
+   `https://raw.githubusercontent.com/easylist/easylist/COMMIT/easylist.txt`
+   and `.../COMMIT/easyprivacy.txt`.
+3. Upstream publishes no digest: hash each download (`sha256sum`), and
+   cross-check it by its Git blob ID, `git hash-object FILE`, against
+   the one GitHub's tree of the commit lists
+   (`https://api.github.com/repos/easylist/easylist/git/trees/COMMIT`).
+4. Replace the two files, and move the commit, lengths and hashes in
+   `td-adblock/data/README.md` and `td-adblock/tests/pinned.rs`, and
+   the commit `td-adblock/data/LICENSE-EASYLIST` names.
+5. Read each new rule naming `$document`: it blocks the navigations it
+   matches, which no other rule does (td-adblock/DESIGN.md, "Syntax"). Run
+   `cargo test --manifest-path td-adblock/Cargo.toml`, which holds the
+   bytes, the index within `pinned::INDEX_BYTES` and a costly URL
+   decided, and `measure_pinned` (td-adblock/DESIGN.md, "The pinned
+   lists"); move the figures there when they change.
+
+The commit names the old and new commits and the source of each hash.
 
 # When a check goes red
 

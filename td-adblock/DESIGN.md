@@ -135,3 +135,29 @@ once, its options found in one pass from the right, an item read only
 as far as its name. The token arrays a check sorts are on its stack, at
 most `MAX_URL` / 2 + 1 tokens of 8 bytes and 256 host keys. What a
 caller does with `Undecided` is the caller's.
+
+## The pinned lists
+
+`pinned` compiles in EasyList and EasyPrivacy, the EasyList authors'
+lists at the revision `data/README.md` pins by URL, length and SHA-256,
+pinned upstream data (TRUST.md, "Pinned upstream data") committed byte
+for byte beside their licence and attribution
+(`data/LICENSE-EASYLIST`: td takes them under CC BY-SA 3.0 or later).
+`tests/pinned.rs` holds the committed bytes to the pins, so an edit to
+either file fails it; a pin moves only by the reviewed bump
+`UPDATING.md` gives ("Filter lists"). `pinned::LISTS` is EasyList then
+EasyPrivacy, 3.5 MiB of text in a consumer's binary, and
+`pinned::INDEX_BYTES` (3 MiB) the budget their index is built in:
+111,209 network rules at `RULE_BYTES`, 1.78 MB, measured; the test
+holds the index within it.
+
+Measured on the development host (`tests/pinned.rs`'s
+`measure_pinned`, release build, under the load of other builds): of
+the 140,030 lines, 109,811 blocking rules and 1,398 exceptions are read,
+12 of them keyed 0, 24,609 element-hiding rules counted, and 30 regular
+expressions, 306 unsupported and 2,819 inapplicable rules (nearly all
+`$popup`) skipped. The index is built in 17 to 44 ms. A check of a
+tracker or page URL takes 1.7 to 47 µs. A URL of 4,000 bytes written of
+the lists' most frequent words, joined by `/`, `-`, `.`, `_` or `^`,
+takes 0.5 to 2 ms and is decided, not `Undecided`, for an image, a
+script and a navigation: the test holds that.
