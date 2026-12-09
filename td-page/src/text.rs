@@ -14,9 +14,7 @@ use crate::tree::NONE;
 use td_alloc::{Budget, BudgetError, BudgetString, BudgetVec};
 use td_css::values::{ComputedValue, Property};
 use td_html::document::NodeId;
-use td_layout::inline::{
-    replay_until, DisplayText, Line, LineEnd, ReplacedFragment, TextFragment, UNIT,
-};
+use td_layout::inline::{replay_until, DisplayText, Line, LineEnd, TextFragment, UNIT};
 use td_layout::{BoxKind, StyleId, TableRole};
 
 /// A DOM position: a node's place in tree order and a byte offset in its
@@ -45,83 +43,16 @@ impl Place {
     };
 }
 
-/// A line's piece: a text fragment or a replaced one, by its index.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Piece {
-    Text(usize),
-    Replaced(usize),
-}
+pub use td_layout::source::Piece;
+pub type Item = td_layout::source::Item<Place>;
 
-/// A piece with its places.
-#[derive(Clone, Copy, Debug)]
-pub struct Item {
-    pub piece: Piece,
-    pub start: Place,
-    pub end: Place,
-}
-
-fn text_item(laid: &Laid, at: usize, f: &TextFragment) -> Item {
-    Item {
-        piece: Piece::Text(at),
-        start: Place::new(laid, f.node, f.range.start),
-        end: Place::new(laid, f.node, f.range.end),
-    }
-}
-
-/// A replaced element's places, before it and after it; an inline-block's
-/// placeholder's end is past every place in its subtree, so the line
-/// holding it holds its lines, and before any other, so no piece after
-/// it starts there: the last node of its subtree at an offset no piece
-/// reaches (td-web/DESIGN.md §10, "Places").
-fn replaced_item(laid: &Laid, at: usize, r: &ReplacedFragment) -> Item {
-    let end = if r.atomic {
-        let last = laid.tree().last_within(r.node);
-        Place {
-            rank: laid.tree().rank(last),
-            offset: u32::MAX,
-            node: Some(last),
-        }
-    } else {
-        Place::new(laid, r.node, 1)
-    };
-    Item {
-        piece: Piece::Replaced(at),
-        start: Place::new(laid, r.node, 0),
-        end,
-    }
-}
-
-/// A line's pieces in tree order. A generated fragment, a `::before` or
-/// `::after`'s text, is none: it holds no place, so nothing finds,
-/// selects or copies it (td-web/DESIGN.md, "Places, find, selection
-/// and links").
+/// A line's selectable pieces in tree order, including replaced placeholders.
 pub fn items<'a>(laid: &'a Laid, line: &'a Line) -> impl Iterator<Item = Item> + 'a {
-    let mut texts = line
-        .fragments
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| !f.generated)
-        .peekable();
-    let mut replaced = line.replaced.iter().enumerate().peekable();
-    std::iter::from_fn(move || {
-        let text = texts.peek().map(|&(at, f)| text_item(laid, at, f));
-        let image = replaced.peek().map(|&(at, r)| replaced_item(laid, at, r));
-        match (text, image) {
-            (Some(text), Some(image)) if image.start < text.start => {
-                replaced.next();
-                Some(image)
-            }
-            (Some(text), _) => {
-                texts.next();
-                Some(text)
-            }
-            (None, Some(image)) => {
-                replaced.next();
-                Some(image)
-            }
-            (None, None) => None,
-        }
-    })
+    td_layout::source::items(
+        line,
+        |node, at| Place::new(laid, node, at),
+        |node| laid.tree().last_within(node),
+    )
 }
 
 /// A line's first and last places; none for a line with no piece.

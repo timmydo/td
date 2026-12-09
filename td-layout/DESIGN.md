@@ -280,6 +280,11 @@ caller-bounded metrics cache. Font
 selection uses the computed family, size, weight and style. A deterministic
 test provider makes layout tests independent of installed fonts.
 
+`source::items` merges a line's text and replaced fragments by the source
+positions its caller supplies. It excludes generated fragments and keeps
+an atomic placeholder's end past its descendants. Text wins ties at the
+same position.
+
 td-layout's fonts::Measure over td-font's prose measurements (td-web/DESIGN.md §10,
 "Faces") maps a computed family, style and size to a prose family,
 style and device size, calls advance_at and line_at at that size, and

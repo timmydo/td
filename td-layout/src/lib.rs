@@ -7,6 +7,7 @@ mod generated;
 pub mod inline;
 pub mod list;
 pub mod search;
+pub mod source;
 pub mod text;
 pub mod viewport;
 use core::mem::size_of;
