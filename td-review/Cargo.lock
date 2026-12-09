@@ -42,6 +42,14 @@ name = "td-math"
 version = "0.1.0"
 
 [[package]]
+name = "td-pixels"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-std",
+]
+
+[[package]]
 name = "td-review"
 version = "0.1.0"
 dependencies = [
@@ -62,4 +70,5 @@ dependencies = [
  "td-alloc",
  "td-coverage",
  "td-font",
+ "td-pixels",
 ]

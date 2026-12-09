@@ -721,6 +721,7 @@ mod tests {
                 "td-pass",
                 "td-photo",
                 "td-picture",
+                "td-pixels",
                 "td-png",
                 "td-portal",
                 "td-primitives",

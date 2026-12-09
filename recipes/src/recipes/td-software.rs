@@ -8,7 +8,7 @@ use crate::types::Recipe;
 /// its Wayland wire codec by relative `#[path]` and embeds the licence
 /// notices under `td-compositor/assets`, so those trees and `engine` are
 /// staged beside it. Its lock lists only itself, td-calendar, td-civil, td-fs and
-/// td-ui with td-ui's td-alloc, td-coverage, td-font, td-math and td-std,
+/// td-ui with td-ui's td-alloc, td-coverage, td-pixels, td-font, td-math and td-std,
 /// so the closure is std
 /// and the vendor set is empty; the binary is
 /// linked fully static. The image copies the complete output, debug
@@ -26,6 +26,7 @@ pub fn recipe() -> Recipe {
             "td-ui",
             "td-font",
             "td-coverage",
+            "td-pixels",
             "td-math",
             "td-std",
             "td-compositor",
@@ -59,6 +60,7 @@ mod tests {
                     "td-ui",
                     "td-font",
                     "td-coverage",
+                    "td-pixels",
                     "td-math",
                     "td-std",
                     "td-compositor",

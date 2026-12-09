@@ -53,7 +53,6 @@ const PURE: &[&str] = &[
     "list_model.rs",
     "menus.rs",
     "messages.rs",
-    "picture.rs",
     "pointer.rs",
     "prose.rs",
     "prose/cache.rs",
@@ -890,8 +889,7 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
 }
 
 #[test]
-fn the_crate_depends_only_on_allocation_helpers_coverage_and_the_font_reader_and_declares_its_gate()
-{
+fn the_toolkit_declares_its_shared_libraries_and_gate() {
     let manifest =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
     let code: String = manifest
@@ -911,6 +909,7 @@ fn the_crate_depends_only_on_allocation_helpers_coverage_and_the_font_reader_and
         code.contains("td-coverage = { path = \"../td-coverage\" }"),
         "the toolkit covers glyphs and paths through the shared rasterizer"
     );
+    assert!(code.contains("td-pixels = { path = \"../td-pixels\" }"));
     assert!(code.contains("[workspace]"), "own workspace root");
     assert!(code.contains("[package.metadata.td-gate]"));
     assert!(code.contains("clippy-all-targets = true"));
@@ -934,8 +933,8 @@ fn the_crate_depends_only_on_allocation_helpers_coverage_and_the_font_reader_and
         lock.lines()
             .filter(|line| line.trim() == "[[package]]")
             .count(),
-        6,
-        "the toolkit lock lists itself, td-alloc, td-coverage, td-font, td-math, td-std"
+        7,
+        "the toolkit lock lists itself, td-alloc, td-coverage, td-font, td-math, td-pixels, td-std"
     );
     assert!(!lock.contains("source ="));
 }

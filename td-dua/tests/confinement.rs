@@ -192,6 +192,7 @@ fn the_manifest_names_the_calendar_the_json_writer_and_the_toolkit() {
             "td-font",
             "td-json",
             "td-math",
+            "td-pixels",
             "td-std",
             "td-ui"
         ]

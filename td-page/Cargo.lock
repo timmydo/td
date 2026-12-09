@@ -89,6 +89,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-pixels"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-std",
+]
+
+[[package]]
 name = "td-std"
 version = "0.1.0"
 
@@ -109,6 +117,7 @@ dependencies = [
  "td-alloc",
  "td-coverage",
  "td-font",
+ "td-pixels",
 ]
 
 [[package]]

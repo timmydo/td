@@ -7,7 +7,7 @@ use crate::types::Recipe;
 /// notices under `td-compositor/assets`, so those trees are staged beside
 /// td-photo and cargo compiles exactly what the crate names: the td-editor and
 /// td-taskmgr shape. Its lock lists only itself, td-alloc, td-av1, td-calendar, td-civil,
-/// td-jpeg, td-std, td-ui, td-font, td-coverage and td-math (td-ui's) and
+/// td-jpeg, td-std, td-ui, td-font, td-pixels, td-coverage and td-math (td-ui's) and
 /// the dev-only td-fs and
 /// td-test-compositor, each
 /// staged too, so the closure is td's own and the vendor set is empty; the
@@ -28,6 +28,7 @@ pub fn recipe() -> Recipe {
             "td-ui",
             "td-font",
             "td-coverage",
+            "td-pixels",
             "td-math",
             "td-compositor",
             "td-test-compositor",
@@ -62,6 +63,7 @@ mod tests {
                 "td-ui".into(),
                 "td-font".into(),
                 "td-coverage".into(),
+                "td-pixels".into(),
                 "td-math".into(),
                 "td-compositor".into(),
                 "td-test-compositor".into()

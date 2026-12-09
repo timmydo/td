@@ -5,7 +5,11 @@
 //! enlargement but by `Fitted::fit_exact`, into the raster's own byte
 //! order, so drawing it is a blend and nothing more.
 
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+
 use td_alloc::Reservations;
+use td_std::vec::Vec;
 
 /// The longest axis a picture may have.
 pub const MAX_PICTURE_AXIS: usize = 8192;
@@ -21,8 +25,8 @@ pub enum Error {
     Length,
 }
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Size => f.write_str("picture size out of range"),
             Self::Length => f.write_str("picture pixels are not its size"),
@@ -30,7 +34,7 @@ impl std::fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// Eight-bit RGBA, rows top to bottom, alpha straight; owns the decoded
 /// buffer without allocating or copying it.
@@ -40,8 +44,8 @@ pub struct Picture {
     rgba: Vec<u8>,
 }
 
-impl std::fmt::Debug for Picture {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "Picture({}x{})", self.width, self.height)
     }
 }

@@ -22,6 +22,7 @@ pub fn recipe() -> Recipe {
             "td-ui",
             "td-font",
             "td-coverage",
+            "td-pixels",
             "td-math",
             "td-std",
             "td-compositor",
@@ -52,6 +53,7 @@ mod tests {
                     "td-ui",
                     "td-font",
                     "td-coverage",
+                    "td-pixels",
                     "td-math",
                     "td-std",
                     "td-compositor"
