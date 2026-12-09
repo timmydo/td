@@ -1816,11 +1816,12 @@ impl Session {
         // applications/audio.md#the-wire-protocol: "A Pulse timing reply is not a scalar: it
         // carries timestamps plus read and write indexes, and clients compute latency from those —
         // so the server must report a consistent SET, not one number squeezed into a field."
-        // `latency_usec` is the mixer's single derived sum, and the indexes below come from the
-        // same snapshot, so the two cannot disagree.
+        // libpulse's `calc_time` takes `read_index - sink_usec` as the played position, so
+        // `read_index` is what reached the mixer and `sink_usec` only what is past it; all three
+        // come from one snapshot.
         self.reply(tag, |writer| {
             writer
-                .usec(timing.latency_usec)
+                .usec(timing.sink_usec)
                 .usec(0)
                 .boolean(mixer.is_running(id).unwrap_or(false))
                 // The client's own timestamp, echoed. It computes the round
@@ -2963,13 +2964,23 @@ mod tests {
         let mut reader = tag::Reader::new(&reply);
         assert_eq!(reader.u32().unwrap(), command::REPLY);
         assert_eq!(reader.u32().unwrap(), 2);
-        reader.usec().unwrap();
+        // 2,048 frames reached the mixer and 1,024 of them are still unheard,
+        // so a client derives 1,024 played frames from the two.
+        assert_eq!(
+            reader.usec().unwrap(),
+            session.spec.frames_to_usec(1_024),
+            "the unheard mixed frames"
+        );
         reader.usec().unwrap();
         reader.boolean().unwrap();
         reader.timeval().unwrap();
         reader.timeval().unwrap();
         assert_eq!(reader.s64().unwrap(), 76_800, "float write index");
-        assert_eq!(reader.s64().unwrap(), 8_192, "nonzero float read index");
+        assert_eq!(
+            reader.s64().unwrap(),
+            16_384,
+            "2,048 mixed frames in float bytes"
+        );
         assert_eq!(reader.u64().unwrap(), 0);
         assert_eq!(reader.u64().unwrap(), 0, "v13 duration is not a byte index");
         reader.finish().unwrap();
@@ -4537,6 +4548,8 @@ f53729572f29b951922476138e139f679b8032523865ed4192343b4402926780fab24837";
         session.feed(&audio, &mut mixer).unwrap();
         let pumped = mixer.pump(&mut sink).unwrap();
         sink.advance(pumped.frames_written / 2);
+        // As the daemon does before applying a wake's commands.
+        mixer.observe_playhead(&mut sink).unwrap();
         let _ = session.take_output();
 
         session.tick(1_234_567_890);
@@ -4573,16 +4586,30 @@ f53729572f29b951922476138e139f679b8032523865ed4192343b4402926780fab24837";
             read_index <= write_index,
             "read {read_index} ran past write {write_index}: the clock is ahead of the sound"
         );
+        // The clock a Pulse client derives from this reply: libpulse's
+        // `calc_time` takes `read_index - sink_usec`, transport time aside, as
+        // the position being heard, and cubeb reports it to Firefox as the
+        // audio clock. It must be exactly the audio the device has played, or
+        // every video frame timed against it is shifted by the difference.
+        let frame_bytes = session.spec.frame_bytes as u64;
+        let heard = session.spec.frames_to_usec(pumped.frames_written / 2);
+        let read_usec = session.spec.frames_to_usec(read_index as u64 / frame_bytes);
+        // Within the microsecond each truncating conversion may lose.
+        assert!(
+            read_usec.saturating_sub(sink_usec).abs_diff(heard) <= 1,
+            "the client clock is {sink_usec} us past {read_usec} us of read audio, not at the \
+             {heard} us the device played"
+        );
         assert!(
             sink_usec > 0,
             "there is audio in flight, so there is latency"
         );
-        // The figure is the mixer's own derived sum, not a number this module
+        // The figure is the mixer's own derived share, not a number this module
         // made up, and not a constant. applications/audio.md#the-wire-protocol: "A constant 50 ms
         // is not an implementation."
         let id = session.stream_id(channel).unwrap();
         let timing = mixer.timing(id).unwrap();
-        assert_eq!(sink_usec, timing.latency_usec);
+        assert_eq!(sink_usec, timing.sink_usec);
         assert_eq!(write_index as u64, timing.write_index);
         assert_eq!(read_index as u64, timing.read_index);
         // And it moves with the audio rather than sitting at a constant.
@@ -4606,12 +4633,27 @@ f53729572f29b951922476138e139f679b8032523865ed4192343b4402926780fab24837";
         reader.u32().unwrap();
         reader.u32().unwrap();
         let later = reader.usec().unwrap();
+        reader.usec().unwrap();
+        reader.boolean().unwrap();
+        reader.timeval().unwrap();
+        reader.timeval().unwrap();
+        let later_write = reader.s64().unwrap();
+        let later_read = reader.s64().unwrap();
+        // The whole latency a client derives: queued bytes plus `sink_usec`.
+        let whole = |write: i64, read: i64, sink: u64| {
+            session
+                .spec
+                .frames_to_usec(write.abs_diff(read) / frame_bytes)
+                + sink
+        };
+        let before = whole(write_index, read_index, sink_usec);
+        let after = whole(later_write, later_read, later);
         assert!(
-            later < sink_usec,
-            "latency stayed at {sink_usec} while the device played: a constant, not a measurement"
+            after < before,
+            "latency stayed at {before} us while the device played: a constant, not a measurement"
         );
         let id = session.stream_id(channel).unwrap();
-        assert_eq!(later, mixer.timing(id).unwrap().latency_usec);
+        assert_eq!(later, mixer.timing(id).unwrap().sink_usec);
     }
 
     /// Mute is a flag, not a volume of zero: unmuting restores exactly what the

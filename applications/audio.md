@@ -203,15 +203,45 @@ overlapping fixed-window waveform independently of a bounded device-recovery
 phase edge;
 it does not claim that a software stack can prevent every emulated HDA XRUN.
 
-**Latency is not polish.** The reported figure must be the stream frames
-still queued before the mixer, plus any conversion or resampler delay, plus
-`SNDRV_PCM_IOCTL_DELAY`'s complete kernel-and-device delay, every count
-converted at the actually-negotiated rate. The accepted and consumed
-positions travel beside that derived latency. Absent, the audio
+**Latency is not polish.** The latency a client derives must be the stream
+frames still queued before the mixer, plus any conversion or resampler
+delay, plus `SNDRV_PCM_IOCTL_DELAY`'s complete kernel-and-device delay,
+every count converted at the actually-negotiated rate. Absent, the audio
 clock never advances and video stalls or free-runs; fabricated, the clock
 is offset by exactly the hidden buffer, which is lip-sync error, jumpy
 seeking, and cubeb sizing its callbacks against a phantom margin.
 A constant 50 ms is not an implementation.
+
+**The reply carries that latency in two parts, and the split is
+Pulse's.**
+
+- `read_index` counts the stream's bytes that have reached the mixer,
+  heard or not.
+- `sink_usec` is only that stream's unheard share of the mixer and the
+  device.
+- libpulse's `calc_time` takes `read_index - sink_usec`, transport time
+  aside, as the position being heard. cubeb hands that position to
+  Firefox as the audio clock.
+- The client adds `write_index - read_index` itself for the whole
+  latency.
+
+So a `read_index` of played bytes, or a `sink_usec` that includes the
+stream's queue, subtracts the latency twice, and the clock trails the
+sound by all of it. td-audio's tests apply `calc_time`'s arithmetic to a
+reply and require it to give what the device played, within the
+microsecond each conversion truncates.
+
+Two places where td-audio departs from Pulse:
+
+- **Cork.** For a corked stream `calc_time` skips the subtraction and
+  takes `read_index` alone. Real Pulse makes that true by rewinding the
+  sink on cork. td-audio does not rewind, so for about one device delay
+  after a cork, while the corked stream's tail plays out, `read_index`
+  is ahead of what has been heard. cubeb's interpolated clock is not
+  updated while corked, so Firefox does not see it.
+- **Flush.** A flush discards the queue by counting it as read, so
+  `read_index` jumps to `write_index`. Real Pulse instead rewinds
+  `write_index`. cubeb never flushes.
 
 Three refinements, all in the direction of "the sum is harder than it
 looks". **Do not double-count**: bytes already accepted

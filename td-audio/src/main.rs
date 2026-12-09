@@ -816,14 +816,14 @@ fn play(options: &Options) -> io::Result<()> {
         let timing = mixer.timing(*id)?;
         writeln!(
             stdout,
-            "stream {}: {} of {} bytes played, {} underflow(s), {} overflow(s), \
-             {} us still in flight, drained {}",
+            "stream {}: {} of {} bytes mixed, {} underflow(s), {} overflow(s), \
+             {} us of mixed audio unheard, drained {}",
             id,
             timing.read_index,
             timing.write_index,
             mixer.underflows(*id)?,
             mixer.overflows(*id)?,
-            timing.latency_usec,
+            timing.sink_usec,
             mixer.is_drained(*id)?
         )?;
     }

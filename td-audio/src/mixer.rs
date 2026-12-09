@@ -171,8 +171,8 @@ struct Stream {
     /// THE per-stream anchor on the shared output timeline. Without it a
     /// stream's played count has to be derived from the GLOBAL backlog, and
     /// then one stream's audio in flight makes every other stream's position
-    /// regress: a stream that finished playing minutes ago reports a
-    /// `read_index` of zero and a latency equal to somebody else's buffer,
+    /// regress: a stream that finished playing minutes ago reports a heard
+    /// position of zero and a latency equal to somebody else's buffer,
     /// while `is_drained` says it is done. The two answers contradicting each
     /// other is the bug; this field is what makes them agree.
     out_end: u64,
@@ -264,8 +264,9 @@ impl Stream {
 pub struct Timing {
     /// Bytes the client has written, ever. Pulse's `write_index`.
     pub write_index: u64,
-    /// Bytes of that stream the device has actually played. Pulse's
-    /// `read_index`, and never ahead of `write_index`.
+    /// Bytes of that stream handed from its queue to the mixer. Pulse's
+    /// `read_index`: consumed by the sink, not yet necessarily heard, and
+    /// never ahead of `write_index`.
     pub read_index: u64,
     /// Frames still in this stream's own queue.
     pub queued_frames: u64,
@@ -274,8 +275,12 @@ pub struct Timing {
     pub output_backlog_frames: u64,
     /// Frames still inside the kernel and the device alone.
     pub device_delay_frames: u64,
-    /// The whole sum, converted at the actually-negotiated rate.
-    pub latency_usec: u64,
+    /// How long this stream's frames past `read_index` take to be heard:
+    /// its own unplayed share of the mixer and device. Pulse's `sink_usec`.
+    /// A client takes `read_index - sink_usec` as the played position and
+    /// adds `write_index - read_index` itself for the whole latency, so the
+    /// stream's queue must not be counted here as well.
+    pub sink_usec: u64,
 }
 
 /// What one `pump` did.
@@ -715,7 +720,7 @@ impl Mixer {
         // on the shared output timeline rather than from the global backlog.
         // The global figure is right only for whichever stream is currently
         // feeding the mixer: for any other one it charges somebody else's
-        // buffer to this stream, which drives `read_index` backwards and
+        // buffer to this stream, which drives its heard position backwards and
         // reports latency for a stream that finished long ago.
         // Every outstanding run contributes only its own frames. Keeping all
         // runs that overlap the device backlog handles a resume before an
@@ -728,15 +733,13 @@ impl Mixer {
                 .min(run_frames);
             total.saturating_add(run_frames.saturating_sub(played_in_run))
         });
-        let played = stream.frames_mixed.saturating_sub(unplayed_share);
-        let latency_frames = queued.saturating_add(unplayed_share);
         Ok(Timing {
             write_index: stream.frames_accepted.saturating_mul(frame_bytes),
-            read_index: played.saturating_mul(frame_bytes),
+            read_index: stream.frames_mixed.saturating_mul(frame_bytes),
             queued_frames: queued,
             output_backlog_frames: backlog,
             device_delay_frames: self.device_delay,
-            latency_usec: self.spec.frames_to_usec(latency_frames),
+            sink_usec: self.spec.frames_to_usec(unplayed_share),
         })
     }
 
@@ -1471,6 +1474,23 @@ mod tests {
     use super::*;
     use crate::sink::MemorySink;
     use crate::tone::{Generator, Tone};
+
+    /// The whole latency as a Pulse client derives it from one reply:
+    /// `write_index - read_index` of queued bytes plus `sink_usec`.
+    fn client_latency_usec(timing: &Timing) -> u64 {
+        let frame_bytes = Spec::fixed().frame_bytes as u64;
+        Spec::fixed().frames_to_usec((timing.write_index - timing.read_index) / frame_bytes)
+            + timing.sink_usec
+    }
+
+    /// The position heard, as libpulse's `calc_time` derives it from one
+    /// reply: `read_index - sink_usec`, floored at zero.
+    fn client_position_usec(timing: &Timing) -> u64 {
+        let frame_bytes = Spec::fixed().frame_bytes as u64;
+        Spec::fixed()
+            .frames_to_usec(timing.read_index / frame_bytes)
+            .saturating_sub(timing.sink_usec)
+    }
 
     fn pcm(samples: &[i16]) -> Vec<u8> {
         samples.iter().flat_map(|s| s.to_le_bytes()).collect()
@@ -2428,12 +2448,13 @@ mod tests {
     ///
     /// `out_end` anchors only the END of a stream's current run. Measuring the
     /// unplayed share against everything ever mixed charged the whole earlier
-    /// run to the new one, so `read_index` — which Pulse clients require to be
-    /// monotonic — walked backwards the moment a paused stream resumed. The
+    /// run to the new one, so the position a client derives
+    /// (`read_index - sink_usec`, which drives its clock and must be
+    /// monotonic) walked backwards the moment a paused stream resumed. The
     /// device has to be BEHIND for it to show: the wrong figure is bounded by
     /// the backlog, so a device that keeps up hides it.
     #[test]
-    fn read_index_does_not_regress_when_a_stream_resumes_after_a_gap() {
+    fn the_heard_position_does_not_regress_when_a_stream_resumes_after_a_gap() {
         let mut sink = MemorySink::new(Spec::fixed(), 8192, 256);
         sink.start().unwrap();
         let mut mixer = Mixer::new(Spec::fixed());
@@ -2445,7 +2466,7 @@ mod tests {
         let pumped = mixer.pump(&mut sink).unwrap();
         sink.advance(pumped.frames_written);
         mixer.pump(&mut sink).unwrap();
-        let before = mixer.timing(quiet).unwrap().read_index;
+        let before = client_position_usec(&mixer.timing(quiet).unwrap());
         assert!(before > 0, "it played something");
 
         // Somebody else occupies the output timeline, and the device falls
@@ -2455,7 +2476,7 @@ mod tests {
             mixer.pump(&mut sink).unwrap();
         }
         assert_eq!(
-            mixer.timing(quiet).unwrap().read_index,
+            client_position_usec(&mixer.timing(quiet).unwrap()),
             before,
             "a silent stream's position does not move on its own"
         );
@@ -2463,10 +2484,10 @@ mod tests {
         // And now it resumes, far past where its last run ended.
         mixer.write(quiet, &stereo(&[500; 256])).unwrap();
         mixer.pump(&mut sink).unwrap();
-        let after = mixer.timing(quiet).unwrap().read_index;
+        let after = client_position_usec(&mixer.timing(quiet).unwrap());
         assert!(
             after >= before,
-            "read_index went backwards: {before} then {after}"
+            "the heard position went backwards: {before} then {after} us"
         );
     }
 
@@ -2489,8 +2510,12 @@ mod tests {
 
         let timing = mixer.timing(quiet).unwrap();
         assert_eq!(timing.write_index, 512 * 4);
-        assert_eq!(timing.read_index, 0, "neither quiet run has played");
-        assert_eq!(timing.latency_usec, Spec::fixed().frames_to_usec(512));
+        assert_eq!(timing.read_index, 512 * 4, "both runs reached the mixer");
+        assert_eq!(
+            timing.sink_usec,
+            Spec::fixed().frames_to_usec(512),
+            "neither quiet run has played"
+        );
     }
 
     /// A paused stream cannot exhaust the live run-record ceiling for a
@@ -2959,7 +2984,8 @@ mod tests {
         let before = mixer.timing(StreamId(1)).unwrap();
         assert_eq!(before.queued_frames, 48000);
         assert_eq!(before.output_backlog_frames, 0);
-        assert_eq!(before.latency_usec, 1_000_000);
+        assert_eq!(before.sink_usec, 0, "nothing has reached the mixer");
+        assert_eq!(client_latency_usec(&before), 1_000_000);
 
         sink.start().unwrap();
         mixer.pump(&mut sink).unwrap();
@@ -2971,7 +2997,8 @@ mod tests {
         assert_eq!(after.queued_frames, 47_520);
         assert_eq!(after.output_backlog_frames, 480);
         assert_eq!(after.device_delay_frames, 480);
-        assert_eq!(after.latency_usec, 1_000_000);
+        assert_eq!(after.sink_usec, 10_000, "the 480 frames in the device");
+        assert_eq!(client_latency_usec(&after), 1_000_000);
 
         // The device plays half a period; the sum drops by exactly that, and by
         // nothing else, however many periods have been handed over since.
@@ -2983,11 +3010,12 @@ mod tests {
             played.queued_frames + played.output_backlog_frames,
             48000 - 240
         );
-        assert_eq!(played.latency_usec, 995_000);
+        assert_eq!(played.sink_usec, 15_000, "the 720 frames in the device");
+        assert_eq!(client_latency_usec(&played), 995_000);
     }
 
     /// A timing reply is a consistent SET: the read index never overtakes the
-    /// write index, and both advance with the sound.
+    /// write index, and both advance as audio is mixed.
     #[test]
     fn the_indexes_stay_consistent_with_each_other() {
         let mut sink = MemorySink::new(Spec::fixed(), 480, 240);
@@ -3114,7 +3142,7 @@ mod tests {
     ///
     /// Stream 1 finishes and is played out; stream 2 keeps the device busy.
     /// Deriving stream 1's played count from the GLOBAL backlog charges stream
-    /// 2's buffer to it, so its `read_index` falls back to zero and it reports
+    /// 2's buffer to it, so its heard position falls back to zero and it reports
     /// latency for audio that finished long ago — while `is_drained` says it is
     /// done. The two answers must agree.
     #[test]
@@ -3138,10 +3166,11 @@ mod tests {
         let one = mixer.timing(StreamId(1)).unwrap();
         assert_eq!(
             one.read_index, one.write_index,
-            "a drained stream has heard everything it wrote"
+            "a drained stream has mixed everything it wrote"
         );
         assert_eq!(
-            one.latency_usec, 0,
+            client_latency_usec(&one),
+            0,
             "a drained stream has no latency, whatever else is in the device"
         );
         // And stream 2, which really does have audio in flight, still reports
@@ -3149,7 +3178,7 @@ mod tests {
         assert!(!mixer.is_drained(StreamId(2)).unwrap());
         let two = mixer.timing(StreamId(2)).unwrap();
         assert!(two.read_index < two.write_index);
-        assert!(two.latency_usec > 0);
+        assert!(client_latency_usec(&two) > 0);
     }
 
     /// Real audio through the whole path: a generated tone, mixed, played, and
