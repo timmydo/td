@@ -20,7 +20,7 @@ use crate::btree::{self, Root, OP_BLOCKS};
 use crate::bytes::{array, put, put_u64, u64_at};
 use crate::cache::Cache;
 use crate::db::{Db, Snapshot};
-use crate::error::{BlobDamage, Error};
+use crate::error::{BlobDamage, Error, BUSY_GROUP_ROOM, BUSY_SPACE_WAIT, BUSY_UPLOAD_ROOM};
 use crate::freeset::FreeSet;
 use crate::io::{Clock, Storage};
 use crate::layout::BLOCK64;
@@ -472,8 +472,11 @@ impl<S: Storage, C: Clock> Db<S, C> {
     /// (DESIGN.md §11): reserve its extents, at most 64 runs, highest
     /// first. It and its ticket are released when dropped or once
     /// `timeout_ms` passes unlinked. `Busy` when 16 uploads or 2 GiB are
-    /// reserved, `Space` when the grid cannot spare the blocks and what
-    /// linking them and the open writer group need (DESIGN.md §6).
+    /// reserved, or when the grid cannot spare the blocks and what
+    /// linking them and the open writer group need but that group's
+    /// claim, uploads' reservations (the caller's own among them) or
+    /// releases awaiting a checkpoint hold the room; `Space` when
+    /// nothing held would cover it (DESIGN.md §6).
     pub fn begin_upload(
         &self,
         length: u64,
@@ -526,13 +529,34 @@ impl<S: Storage, C: Clock> Db<S, C> {
         let link = (parts(length, MAX_RUNS) as u64)
             .saturating_add(6)
             .saturating_mul(OP_BLOCKS);
+        let own = up.floor.saturating_add(link);
         let floor = match (blocks, leave) {
             (0, _) => 0,
             (_, Some(leave)) => leave.max(free.claim()),
-            (_, None) => up.floor.saturating_add(link).max(free.claim()),
+            (_, None) => own.max(free.claim()),
         };
-        if free.available() < blocks.saturating_add(floor) {
-            return Err(Error::Space);
+        let need = blocks.saturating_add(floor);
+        if free.available() < need {
+            // As a transaction's: room that comes back is `Busy`. The
+            // open group's claim ends with it; room releases hold
+            // presses the writer to checkpoint, which reclaims them, and
+            // its own, at its end. An archived entry's replay knows no
+            // wait.
+            // What held room is judged against: the upload's own, the
+            // claim being the group's.
+            let base = blocks.saturating_add(own);
+            return Err(if leave.is_some() {
+                Error::Space
+            } else if free.available() >= base {
+                Error::Busy(BUSY_GROUP_ROOM)
+            } else if free.available().saturating_add(free.reserved()) >= base {
+                Error::Busy(BUSY_UPLOAD_ROOM)
+            } else if free.blocks().saturating_sub(free.used()) >= base {
+                self.press();
+                Error::Busy(BUSY_SPACE_WAIT)
+            } else {
+                Error::Space
+            });
         }
         let deadline_ns = now.saturating_add(timeout_ms.saturating_mul(1_000_000));
         let Some(s) = up.slots.get_mut(i) else {

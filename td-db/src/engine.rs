@@ -622,9 +622,6 @@ pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     link_hashes: Vec<u8>,
     /// Blob bytes linked since the last checkpoint.
     linked_bytes: u64,
-    /// An op was refused for space or release room while releases
-    /// waited: the next `needs_checkpoint` revokes any hold.
-    pressed: bool,
     /// Blocks the last checkpoint reclaimed.
     reclaimed: u64,
     /// Of `linked_bytes`, what the open group linked: taken back when
@@ -783,7 +780,6 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 0,
             )?,
             linked_bytes: 0,
-            pressed: false,
             reclaimed: 0,
             group_ns: 0,
             group_linked: 0,
@@ -976,9 +972,10 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// Whether a checkpoint is due (DESIGN.md §6): the ring a quarter
     /// used, half the cache dirty, the releases a checkpoint could
     /// reclaim now half the queue, or any of them while free blocks are
-    /// short, or 60 s with commits pending. Releases a snapshot or a
-    /// hold pins count for none of these, so that a hold never makes
-    /// one due again at once. Under space pressure while releases wait
+    /// short or once a write or an upload was refused for room, or 60 s
+    /// with commits pending. Releases a snapshot or a hold pins count
+    /// for none of these, so that a hold never makes one due again at
+    /// once. Under space pressure while releases wait
     /// that a hold pins, the holds are revoked (DESIGN.md §17), and a
     /// checkpoint is then due to reclaim what they kept.
     pub fn needs_checkpoint(&mut self) -> bool {
@@ -1000,12 +997,12 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         let available = free.available();
         // The reserve a write must leave would soon be met, or pinned
         // releases near the queue's cap.
-        let pressure = self.pressed
+        let pressed = self.db.take_pressed();
+        let pressure = pressed
             || available < self.reserve.saturating_mul(2)
             || queued.saturating_mul(4) >= free.release_cap().saturating_mul(3);
         let held = pins.checkpoint != u64::MAX && now.pinned;
         drop(free);
-        self.pressed = false;
         if pressure && held && self.db.revoke_holds().unwrap_or(0) > 0 {
             return true;
         }
@@ -1031,7 +1028,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             || (self.ring_refused && freeable > 0)
             || self.cache.dirty().saturating_mul(2) >= self.cache.frames()
             || reclaimable.saturating_mul(2) >= RELEASE_RUNS as u64
-            || (reclaimable > 0 && available.saturating_mul(4) < grid)
+            || (reclaimable > 0 && (pressed || available.saturating_mul(4) < grid))
             || (behind && since >= CHECKPOINT_INTERVAL_NS)
             || self.linked_bytes >= CHECKPOINT_BLOB_BYTES
     }
@@ -2227,7 +2224,9 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// write keeps so that a checkpoint can always run.
     fn keep_room(&mut self, free: &FreeSet, blocks: u64, releases: u64) -> Result<(), Error> {
         if free.available() < blocks {
-            self.pressed = self.txn_pending > 0;
+            if self.txn_pending > 0 {
+                self.db.press();
+            }
             return Err(if self.txn_pending > 0 {
                 Error::Busy(BUSY_SPACE_WAIT)
             } else {
@@ -2235,7 +2234,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             });
         }
         if (free.release_room() as u64) < releases {
-            self.pressed = true;
+            self.db.press();
             return Err(Error::Busy(BUSY_RELEASES));
         }
         Ok(())
@@ -9066,6 +9065,196 @@ mod tests {
         drop(reuse);
         check_structure(&e);
         assert_nothing_leaked(&mut e);
+    }
+
+    /// An upload short of room is `Busy` while other uploads'
+    /// reservations or releases awaiting a checkpoint would cover it, as
+    /// a transaction's is, and `Space` only when nothing held would.
+    #[test]
+    fn an_upload_short_of_room_is_busy_while_room_comes_back() {
+        use crate::error::{BUSY_SPACE_WAIT, BUSY_UPLOAD_ROOM};
+        let s = sim(65);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        // The longest upload the store takes now.
+        let largest = |db: &Db<_, _>| {
+            let (mut lo, mut hi) = (0u64, 8 << 20);
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                if db.begin_upload(mid, &[7; 32], 60_000).is_ok() {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            lo
+        };
+        let most = largest(&db);
+        // Another upload's reservation holds the room until it ends.
+        let held = db.begin_upload(most, &[1; 32], 60_000).unwrap();
+        assert_eq!(
+            db.begin_upload(most, &[2; 32], 60_000).err(),
+            Some(Error::Busy(BUSY_UPLOAD_ROOM))
+        );
+        drop(held);
+        drop(db.begin_upload(most, &[2; 32], 60_000).unwrap());
+        // Deletes' releases hold it until a checkpoint reclaims them.
+        let data = blob_bytes(2 << 20, 3);
+        let t = |tag, ops| T { tag, ops };
+        run(&mut e, &[t(1, vec![O::BlobAdd(data.clone())])]).unwrap();
+        run(&mut e, &[t(2, vec![O::BlobDel(data.clone())])]).unwrap();
+        let want = largest(&db) + (1 << 20);
+        // The search's own refusals pressed: take that, and nothing else
+        // makes a checkpoint due here.
+        e.needs_checkpoint();
+        assert!(!e.needs_checkpoint());
+        assert_eq!(
+            db.begin_upload(want, &[3; 32], 60_000).err(),
+            Some(Error::Busy(BUSY_SPACE_WAIT))
+        );
+        // The refusal makes one due, as a transaction's does.
+        assert!(e.needs_checkpoint());
+        e.checkpoint().unwrap();
+        drop(db.begin_upload(want, &[3; 32], 60_000).unwrap());
+        // Past what anything would free: `Space`, and again after each
+        // checkpoint: one reclaims what it releases of its own at its
+        // end, so no retry waits on room a checkpoint only moves.
+        let most = largest(&db);
+        for _ in 0..3 {
+            assert_eq!(
+                db.begin_upload(most + BLOCK64, &[4; 32], 60_000).err(),
+                Some(Error::Space)
+            );
+            e.checkpoint().unwrap();
+        }
+    }
+
+    /// An upload short only of what the open group's checks counted on
+    /// is `Busy`, never `Space`, and presses for no checkpoint: the room
+    /// is back once the group ends. Short of the claim and of room an
+    /// upload holds, it is the uploads' `Busy`; too large even without
+    /// the claim, `Space`.
+    #[test]
+    fn an_upload_short_of_a_groups_claim_is_busy() {
+        use crate::error::{BUSY_GROUP_ROOM, BUSY_UPLOAD_ROOM};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        type Seen = (Result<(), Error>, Option<Result<(), Error>>);
+        let s = sim(66);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
+        let (ask, big) = (AtomicU64::new(0), AtomicU64::new(0));
+        let seen: std::sync::Mutex<Vec<Seen>> = std::sync::Mutex::new(Vec::new());
+        // At every guarded operation: `ask`, and `big` when set.
+        let hook = |_| {
+            let a = db.begin_upload(ask.load(Ordering::SeqCst), &[8; 32], 60_000);
+            let b = match big.load(Ordering::SeqCst) {
+                0 => None,
+                n => Some(db.begin_upload(n, &[9; 32], 60_000).map(drop)),
+            };
+            seen.lock().unwrap().push((a.map(drop), b));
+        };
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let mut model = new_model();
+        commit_one(&mut e, &mut model, (16..40).map(|t| O::New(t, 0)).collect());
+        // The most an upload takes outside a group, in blocks.
+        let largest = || {
+            let (mut lo, mut hi) = (0, db.free_set().unwrap().available());
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                if db.begin_upload(mid * BLOCK64, &[7; 32], 60_000).is_ok() {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            lo
+        };
+        e.set_hook(&hook);
+        // A row in each of 24 trees: the directory updates the group owes
+        // make its claim pass an upload's own floor.
+        let group = |e: &mut Sim<'_>, key: &'static [u8]| {
+            let ops: Vec<Op<'_>> = (16..40)
+                .map(|tree| Op::Put {
+                    tree,
+                    key,
+                    value: b"1",
+                })
+                .collect();
+            let t = TxnRequest {
+                program: &Ops {
+                    ops: &ops,
+                    blobs: &[],
+                    result: &[],
+                },
+                ..plain(e)
+            };
+            assert!(matches!(one(e, Request::Txn(t)), Outcome::Committed(_)));
+            std::mem::take(&mut *seen.lock().unwrap())
+        };
+        let lo = largest();
+        // Less what the group itself takes, which fits once it ends; and
+        // past what fits even without the claim.
+        ask.store((lo - 128) * BLOCK64, Ordering::SeqCst);
+        big.store((lo + 64) * BLOCK64, Ordering::SeqCst);
+        db.take_pressed();
+        let one_group = group(&mut e, b"a");
+        let group_busy = Err(Error::Busy(BUSY_GROUP_ROOM));
+        assert!(
+            one_group.iter().any(|(a, _)| *a == group_busy),
+            "{one_group:?}"
+        );
+        assert!(
+            one_group.iter().all(
+                |(a, b)| matches!(a, Ok(()) | Err(Error::Busy(BUSY_GROUP_ROOM)))
+                    && *b == Some(Err(Error::Space))
+            ),
+            "{one_group:?}"
+        );
+        assert!(!db.take_pressed());
+        drop(
+            db.begin_upload(ask.load(Ordering::SeqCst), &[8; 32], 60_000)
+                .unwrap(),
+        );
+        // An upload held open takes part of the room: short of it and the
+        // claim, `Busy` throughout, never `Space`.
+        big.store(0, Ordering::SeqCst);
+        let lo = largest();
+        let held = db.begin_upload(160 * BLOCK64, &[6; 32], 60_000).unwrap();
+        ask.store((lo - 96) * BLOCK64, Ordering::SeqCst);
+        let upload_busy = Err(Error::Busy(BUSY_UPLOAD_ROOM));
+        assert_eq!(
+            db.begin_upload(ask.load(Ordering::SeqCst), &[8; 32], 60_000)
+                .map(drop),
+            upload_busy
+        );
+        db.take_pressed();
+        let two = group(&mut e, b"b");
+        assert!(
+            !two.is_empty()
+                && two
+                    .iter()
+                    .all(|(a, _)| *a == upload_busy || *a == group_busy),
+            "{two:?}"
+        );
+        assert!(!db.take_pressed());
+        drop(held);
+        drop(
+            db.begin_upload(ask.load(Ordering::SeqCst), &[8; 32], 60_000)
+                .unwrap(),
+        );
+    }
+
+    /// A press outlives no engine: the next starts unpressed.
+    #[test]
+    fn a_press_ends_with_its_engine() {
+        let s = sim(67);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let e = Engine::create(&db, &options(4 << 20)).unwrap();
+        db.press();
+        drop(e);
+        assert!(!db.take_pressed());
     }
 
     /// Bounds on uploads: 16 at once, the reserved total, `blob_max`,

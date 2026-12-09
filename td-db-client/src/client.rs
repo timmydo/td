@@ -739,7 +739,11 @@ impl<'s, T: Transport> Client<'s, T> {
 
     /// Begin an upload of `length` bytes whose SHA-256 is `sha256`
     /// (DESIGN.md §11); send them with [`Client::blob_data`] and end
-    /// with [`Client::blob_end`].
+    /// with [`Client::blob_end`]. A store without room for it that
+    /// nothing held would free is [`AbortReason::Space`]: grow the store
+    /// before trying again. Room a commit in progress, uploads (this
+    /// client's own unlinked ones among them) or a checkpoint's releases
+    /// hold is `Busy`.
     pub fn blob_begin(
         &mut self,
         length: u64,
@@ -755,9 +759,13 @@ impl<'s, T: Transport> Client<'s, T> {
         .encode(&mut self.buf)
         .map_err(Error::Request)?;
         self.call(n, &[], |a| match a {
-            Answer::Uploading => Ok(()),
+            Answer::Uploading => Ok(Ok(())),
+            Answer::Aborted {
+                reason: AbortReason::Space,
+                call: 0,
+            } => Ok(Err(Error::Aborted(AbortReason::Space))),
             a => Err(WireError::Unexpected(a.kind())),
-        })?;
+        })??;
         self.state = State::Uploading(length);
         Ok(())
     }

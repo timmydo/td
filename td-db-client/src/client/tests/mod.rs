@@ -699,6 +699,34 @@ fn resolve_answers_as_designed() {
     assert_eq!(sent, r);
 }
 
+/// An upload the store has no room for aborts `Space`, which a caller
+/// tells from `Busy`, and the connection goes on; another abort is a
+/// protocol error.
+#[test]
+fn an_upload_without_room_aborts_space() {
+    let s = schema();
+    let mut sc = Script::new();
+    sc.answer(Answer::Aborted {
+        reason: AbortReason::Space,
+        call: 0,
+    })
+    .answer(Answer::Time(5))
+    .answer(Answer::Aborted {
+        reason: AbortReason::Invalid,
+        call: 0,
+    });
+    let mut c = Client::new(&mut sc, &s, &budget()).unwrap();
+    assert_eq!(
+        c.blob_begin(150, &[3; 32], 1_000),
+        Err(Error::Aborted(AbortReason::Space))
+    );
+    assert_eq!(c.now(), Ok(5));
+    assert_eq!(
+        c.blob_begin(150, &[3; 32], 1_000),
+        Err(Error::Protocol(WireError::Unexpected(Kind::Aborted)))
+    );
+}
+
 #[test]
 fn snapshots_clock_waits_and_blobs() {
     let s = schema();

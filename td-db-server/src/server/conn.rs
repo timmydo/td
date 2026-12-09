@@ -184,6 +184,7 @@ fn open(hub: &Hub<'_>, i: usize, c: &mut Conn<'_>, stream: UnixStream, role: usi
     c.have = 0;
     let st = &mut c.st;
     st.stream = Some(stream);
+    st.stopper = false;
     st.role = role;
     st.bound = None;
     st.last = Instant::now();
@@ -196,8 +197,13 @@ fn open(hub: &Hub<'_>, i: usize, c: &mut Conn<'_>, stream: UnixStream, role: usi
 
 /// Close the slot's connection, dropping what it holds.
 fn close(hub: &Hub<'_>, i: usize, st: &mut St<'_>) {
-    if st.stream.take().is_none() {
+    let Some(stream) = st.stream.take() else {
         return;
+    };
+    if st.stopper && !hub.running() {
+        hub.stoppers.keep(stream);
+    } else {
+        drop(stream);
     }
     end_snap(hub, i, st);
     st.hold = None;
@@ -822,7 +828,16 @@ fn request<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, frame: &[u8], st: &mut St
                     count.fetch_sub(1, Ordering::SeqCst);
                     st.held -= 1;
                     match e {
-                        Error::Space => send(st, &Answer::Busy("no space for the upload")),
+                        // Nothing held would free room: a retry finds
+                        // none until the store is grown. Room held is
+                        // the engine's `Busy` (DESIGN.md §6, §11, §16).
+                        Error::Space => send(
+                            st,
+                            &Answer::Aborted {
+                                reason: AbortReason::Space,
+                                call: 0,
+                            },
+                        ),
                         Error::Invalid(m) => send(st, &Answer::Denied(m)),
                         e => send(st, &answer::store_error(&e)),
                     }

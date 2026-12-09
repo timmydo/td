@@ -218,10 +218,10 @@ role reader group 998 quota 24
 The run directory holds the sockets. It must be the server user's and
 writable by nobody else, and every directory above it must be root's
 or the server user's and writable by neither group nor others, or
-clients will refuse the sockets (`/tmp` fails this; `$XDG_RUNTIME_DIR`
-passes). Give it as an absolute path with no `.` or `..` component and
-no trailing slash: socket paths are checked as written, and are
-limited to 107 bytes, so keep it short.
+clients would refuse the sockets, so `serve` refuses to start (`/tmp`
+fails this; `$XDG_RUNTIME_DIR` passes). Give it as an absolute path
+with no `.` or `..` component and no trailing slash: socket paths are
+checked as written, and are limited to 107 bytes, so keep it short.
 
 This quick start runs everything as you, so a private run directory
 under `$XDG_RUNTIME_DIR` will do. A server whose clients run as other
@@ -513,17 +513,21 @@ code 0.
 
 ```text
 $ td-db-server stop --run $RUN
-stopping at commit 3
+the store is free at commit 3
 $ cat td-db.log
 ...
 td-db-server: stopped
 ```
 
-`stop` has the writer checkpoint, and returns once the server answers;
-the process then drains its archive if it has one (checkpointing again
-to record it), removes its sockets and exits 0. Wait for the process
-to exit before running an offline command on the store, which
-otherwise answers "another process holds the store".
+`stop` has the writer checkpoint; the server then drains its archive
+if it has one (checkpointing again to record it), removes its sockets
+and exits 0. `stop` returns once the server has let the store and its
+archive go, so an offline command run straight after it, such as
+`verify --store` or `prune-archive`, finds them free. If that takes
+more than 60 s it says so and exits 1. `stop` reports only that the
+server let the store go; whether its last checkpoint and archive drain
+succeeded is the server's exit status (0, or 1 with the error in its
+log), which its supervisor sees.
 
 ## Configuration reference
 
@@ -554,7 +558,7 @@ A `role` line is
 
 | Setting | Default | Range | Meaning |
 | --- | --- | --- | --- |
-| `NAME` | | a lowercase letter or `_`, then lowercase letters, digits and `_`; at most 64 bytes; not `admin` | The schema's role name. A schema role with a capital letter cannot be named here, so cannot be served. |
+| `NAME` | | a name as the schema's grammar takes one for a role: a letter or `_`, then letters, digits and `_`, at most 64 bytes, case-sensitive, not a reserved word or `migration`; and not `admin` | The schema's role name, spelled as the schema spells it. |
 | `group` | required | 1 to 4,294,967,294 | The numeric group that owns the role's socket; its members may connect. |
 | `reserve` | 0 | 0 to 508 | Connection slots held for this role whatever others use. |
 | `quota` | every slot | 1 to 508 | The most slots the role may hold. |
@@ -577,9 +581,9 @@ Things to know:
   schema does not declare"). A role the schema declares but the
   configuration does not name has no socket.
 - The server gives each role's socket and directory the role's group,
-  so it must run as a member of every role's group. It must not run as
-  root: clients refuse a root-owned socket ("Running it as a service
-  user").
+  so it must run as a member of every role's group. It refuses to start
+  as root, since clients refuse a root-owned socket ("Running it as a
+  service user").
 
 ## Schema and statements
 
@@ -606,8 +610,7 @@ The source is UTF-8, at most 1 MiB, with line feeds only (carriage
 returns are refused, so a checkout's line-end conversion cannot change
 it unseen). `--` starts a comment. Names are an ASCII letter or `_`
 followed by letters, digits and `_`, at most 64 bytes, case-sensitive;
-keywords are lowercase. Keep role names lowercase: the configuration
-only accepts lowercase ones.
+keywords are lowercase.
 §13 "Grammar" is the full grammar, and its example is td-mta-like.
 
 It begins `store NAME version N;` and then declares, in any order:
@@ -836,8 +839,10 @@ every directory above must be root's or that user's and writable by
 neither group nor others. The check also refuses a caller that is not
 the server's user, root or a member of the socket's group. It stops
 another user from planting a socket of their own under a shared
-directory, and it is why a server run as root is unusable: its sockets
-are root's, and every checked client refuses them.
+directory, and it is why the server refuses to run as root: its
+sockets would be root's, and every checked client would refuse them.
+The server checks its own sockets the same way once it has bound them,
+and refuses to start if a client would refuse one.
 
 Within that, the configuration divides the server's capacity:
 
@@ -1014,7 +1019,7 @@ Any request may be refused. `Error::Refused(r)` carries a `Refusal`;
 
 | Refusal | Meaning | What to do |
 | --- | --- | --- |
-| `Busy` | Not run; nothing applied. The message says why, among others: `connections`, `the role's executors are in use`, `the connection's uploads`, `the role's uploads`, `no space for the upload`, `log full`, `the archive`, `the schema is changing`, `a migration is pending`, `trigram index pending full`, `the server is stopping`, `snapshot expired`. | Pause and send again within your own deadline; the client never retries by itself. For `snapshot expired`, restart the `begin` block. For `no space for the upload`, the store needs growing ("Disk full"). |
+| `Busy` | Not run; nothing applied. The message says why, among others: `connections`, `the role's executors are in use`, `the connection's uploads`, `the role's uploads`, `log full`, `the archive`, `a commit holds the room`, `the uploads hold the room`, `space awaits a checkpoint`, `the schema is changing`, `a migration is pending`, `trigram index pending full`, `the server is stopping`, `snapshot expired`. | Pause and send again within your own deadline; the client never retries by itself. For `snapshot expired`, restart the `begin` block. |
 | `Deadline` | The request's deadline passed. | For a query, retry; for a transaction, the outcome is unknown: resolve. |
 | `Denied` | Not permitted: `not granted`, `a role the schema does not declare`, `no statement of the role's takes a blob`, `a deadline past 10 s`, `Hello first`, `protocol`. | A configuration or code error; do not retry. |
 | `TooLarge` | Past a server limit, such as `blob-max`. | Do not retry. |
@@ -1024,7 +1029,16 @@ Any request may be refused. `Error::Refused(r)` carries a `Refusal`;
 | `Fatal` | The store failed (an I/O error). | The server exits; reconnect after it is restarted. |
 
 `Error::Aborted(reason)` from a query is `Budget`, `Invalid` (a
-continuation not this call's) or `Constraint`. `Error::Request` means
+continuation not this call's) or `Constraint`; from `blob_begin` it is
+`Space`, the store has no room for the upload and nothing would free
+it, which sending it again does not change: the store needs growing
+("Disk full and growing"). Room a commit in progress holds, room
+uploads hold (your own unlinked uploads and tickets among them), or
+room deletes free at the next checkpoint is `Busy` ("a commit holds the
+room", "the uploads hold the room", "space awaits a checkpoint")
+instead: send it again after a pause, having linked or dropped your
+own.
+`Error::Request` means
 the call did not encode (a wrong argument type, for instance) and
 nothing was sent.
 
@@ -1136,17 +1150,23 @@ socket; commands that take `--store FILE` need the store not served and
 refuse with "another process holds the store" while it is. `--run`,
 for `serve` and every admin command alike, must be an absolute path
 with no `.` or `..` component and no trailing slash, or the socket path
-under it is refused:
+under it is refused. `serve` checks this, the socket paths' length and
+the directories above the run directory (as its clients will) before
+it opens the store or touches anything under the run directory, and
+checks each socket again once bound; a refused start leaves no
+directory it made:
 
 ```text
 $ td-db-server stats --run relrun
 td-db-server: relrun/admin/socket: invalid Unix socket pathname
-$ td-db-server serve --store t.store --run relrun --config g.conf
-td-db-server: recovered to commit 1: 0 entries replayed
-td-db-server: relrun/delivery/socket: the socket path: invalid Unix socket pathname
-$ td-db-server serve --store t.store --run /run/user/1001/tddb2/run/ --config g.conf
-td-db-server: recovered to commit 1: 0 entries replayed
-td-db-server: /run/user/1001/tddb2/run//delivery/socket: the socket path: invalid Unix socket pathname
+$ td-db-server serve --store mail.store --run relrun --config td-db.conf
+td-db-server: relrun: the run directory must be absolute, with no . or .. component and no trailing slash, within 107 bytes
+$ td-db-server serve --store mail.store --run /run/user/1001/tddb2/run/ --config td-db.conf
+td-db-server: /run/user/1001/tddb2/run/: the run directory must be absolute, with no . or .. component and no trailing slash, within 107 bytes
+$ td-db-server serve --store mail.store --run /run/user/1001/xxx...xxx --config td-db.conf
+td-db-server: /run/user/1001/xxx...xxx/delivery/socket: past the 107 bytes a socket path takes: use a shorter run directory
+$ td-db-server serve --store mail.store --run /tmp/tdx-open/run --config td-db.conf
+td-db-server: /tmp/tdx-open/run: clients would refuse it: every directory above the run directory must be root's or the server's, and written by no group or other: a directory above is not root's or the server's, or a group or others may write it
 ```
 
 Sizes accept `K`, `M` and `G` suffixes. Exit status is 0 on success, 1
@@ -1198,10 +1218,10 @@ user in its role's group. With roles `delivery` and `reader`, as root:
 # runuser -u tddb -- td-db-server stats --run /run/td-db
 ```
 
-Do not run the server as root. Nothing in the server refuses it, but
-its sockets are then root's, and every client that checks the socket
-with `td_fs::check_server_socket` refuses them ("Unix socket is
-neither private nor a trusted group-shared endpoint").
+The server refuses to start as root ("the server must not run as root:
+every client refuses a socket root owns; run it as a user of its
+own"): its sockets would be root's, and every client that checks the
+socket with `td_fs::check_server_socket` refuses them.
 
 A role `group` the server's user is not a member of refuses the start:
 
@@ -1432,9 +1452,18 @@ than lose history.
 
 The server checkpoints by itself: when the log ring is a quarter used,
 half the cache is dirty, a minute has passed with commits pending, and
-on a few other triggers (§6 "Checkpoint"). There is no command to force
-one; `stop`, `backup`, `export`, `verify --run` and `barrier` each take
-one. `stats` counts them. The log area defaults to a quarter of the
+on a few other triggers (§6 "Checkpoint"). `checkpoint` takes one now,
+as `stop`, `backup`, `export`, `verify --run` and `barrier` each do, and
+says at which commit; `stats` counts them:
+
+```text
+$ td-db-server checkpoint --run $RUN
+checkpointed at commit 3
+$ td-db-server stats --run $RUN | grep checkpoints
+checkpoints 1
+```
+
+The log area defaults to a quarter of the
 file, at most 256 MiB, at least 1 MiB (`--log` on `create` and
 `import`); the ring holds half of it.
 
@@ -1464,18 +1493,26 @@ safe as a crash.
 ### Disk full and growing
 
 The store file never grows by itself. A transaction that needs room
-the store does not have aborts `Space`; an upload is refused `Busy`
-with the message `no space for the upload`. A test program delivering
-1 MiB messages into an 8 MiB store got this after three:
+the store does not have aborts `Space`, and so does an upload's
+`blob_begin` (`Error::Aborted(Space)`). Room that a checkpoint will
+free, or that other uploads hold, is `Busy` instead; a refusal for
+room a checkpoint frees makes the server checkpoint at once, so the
+same request sent again shortly after finds it. A test program
+delivering 1 MiB messages into an 8 MiB store, and sending a `Busy`
+`blob_begin` again every 100 ms, got this:
 
 ```text
-message 3: blob_begin: refused: Busy, "no space for the upload"
+message 4: blob_begin: Busy, space awaits a checkpoint
+message 4: begun after 100 ms
+message 5: blob_begin: Aborted(Space)
 ```
 
-To add room, stop the server, wait for it to exit, and grow the file
-(4 MiB to 128 GiB). After this the same program delivered eight more:
+To add room, stop the server and grow the file (4 MiB to 128 GiB).
+After this the same program delivered seven more:
 
 ```text
+$ td-db-server stop --run $RUN
+the store is free at commit 5
 $ td-db-server grow --store small.store --to 16M
 ```
 
@@ -1550,7 +1587,9 @@ extrapolated recovery targets print `MISSED`. A full run takes about 15
 minutes and 600 MiB of disk in `DIR`. Groups are `node`, `checksum`,
 `trigram`, `commit`, `recovery` and `mta`; `mta` starts a real server,
 so `--dir` must be short enough for its socket paths
-("the server's socket paths pass 107 bytes: give a shorter --dir"). Put
+("the server's socket paths pass 107 bytes: give a shorter --dir") and
+pass the server's run directory checks (`$XDG_RUNTIME_DIR` does,
+`/tmp` does not). Put
 `--dir` on the disk you mean to measure: the header says which file
 system the stores were on.
 
@@ -1599,7 +1638,7 @@ Messages are as the programs print them.
 | `a store's first version declares no migration command` (from `create`) | A store's first version declares its migration commands only in a later version. |
 | `refused: the catalog: ...` / `a catalog of unknown format N` (from `prepare`) | The server could not read the store's own catalog: a damaged store, or one a newer server wrote. Run `verify`. |
 | `refused: begin it first` / `refused: its builds are not done` | The prepared migration has builds: run `begin`, then wait for `migration ready` in `stats`. |
-| `another process holds the store` | A server (or another command) has the store open. Stop it and wait for it to exit. |
+| `another process holds the store` | A server (or another command) has the store open. Stop it; `stop` returns once the store is free. |
 | `another process holds the archive` | `prune-archive` while the server runs. Stop it first. |
 | `a btrfs store must be no-copy-on-write (DESIGN.md §3)` | The file was copied with `cp` or similar onto btrfs and lost the flag. Use backup and restore, or export and import, to move a store. |
 | `invalid: store size` / `invalid: log size` | `--size` outside 4 MiB to 128 GiB, or `--log` outside 1 MiB to a quarter of the store. |
@@ -1607,8 +1646,12 @@ Messages are as the programs print them.
 | `configuration line N: ...` | The configuration's line N; line 0 is a whole-file rule ("Configuration reference"). |
 | `the store's log is archived and the configuration names no archive: ...` | Add the `archive` line, or `archive-disable` the store. |
 | `DIR: not a directory of the server's that only it writes` | The run directory must be the server user's (not one root made and did not hand over) and not group- or other-writable. |
-| `.../socket: the socket path: invalid Unix socket pathname` (from `serve`), `.../admin/socket: invalid Unix socket pathname` (from an admin command) | The `--run` path is relative, has a `.` or `..` component or a trailing slash, or makes a socket path past 107 bytes. Give an absolute, plain, short one. A failed `serve` leaves the role directory it had made; remove it. |
-| `Unix socket is neither private nor a trusted group-shared endpoint` (client) | `td_fs::check_server_socket` refused the socket: the server runs as root; the run directory sits under a directory others can write, such as `/tmp`, or one owned by another user; or the client is neither the server's user, root nor a member of the role's group ("Running it as a service user"). |
+| `the run directory must be absolute, with no . or .. component and no trailing slash, within 107 bytes`, `past the 107 bytes a socket path takes` (from `serve`), `.../admin/socket: invalid Unix socket pathname` (from an admin command) | The `--run` path is relative, has a `.` or `..` component or a trailing slash, or makes a socket path past 107 bytes. Give an absolute, plain, short one. |
+| `a directory above the run directory: ...` (`No such file or directory` or `Permission denied`) (from `serve`) | A directory above `--run` is missing or cannot be searched. Make it, or give another `--run`. |
+| `clients would refuse it: ...` (from `serve`) | The run directory sits under a directory a group or others can write, such as `/tmp`, or one owned by another user. Move it ("Running it as a service user"). |
+| `the server must not run as root` | Run it as a user of its own ("Running it as a service user"). |
+| `the server's user could not be determined` | `/proc/self` reads as root's while the process runs as another user: it is not dumpable (a setuid or capability-raised start). Start it plainly as its own user. |
+| `Unix socket is neither private nor a trusted group-shared endpoint` (client) | `td_fs::check_server_socket` refused the socket: the client is neither the server's user, root nor a member of the role's group, or the run directory changed after the server started ("Running it as a service user"). |
 | `RUN/admin/socket: No such file or directory` | No server serves that run directory, or it is still starting: retry. |
 | `RUN/ROLE: the socket directory's group: Operation not permitted` | The server's user is not a member of that role's `group`. |
 | `Busy: connections` | The role's quota, or the free slots, are used up. |
@@ -1616,7 +1659,10 @@ Messages are as the programs print them.
 | `Refused(Denied)`, `a role the schema does not declare` | The configuration names a role the schema lacks. |
 | `Refused(Denied)`, `not granted` | The role is not in the statement's `for` list. |
 | `Refused(Barrier)` | At `Hello`: the store was restored, recovered or imported, or the operator ran `barrier --set`; clear it with `barrier --clear`. |
-| `Busy`, `no space for the upload` | The store is full. Grow it. |
+| `Aborted(Space)` from `blob_begin`, or a transaction aborted `Space` | The store is full: grow it. For `blob_begin`, nothing held or awaiting a checkpoint would free room either; a transaction's `Space` does not count room uploads hold, so dropping your own unlinked uploads, or letting them expire, may let it fit (linking does not free room). |
+| `Busy: a commit holds the room` (from `blob_begin`) | A commit in progress counted on the room; it is back when the commit ends. Send it again after a pause. |
+| `Busy: the uploads hold the room` (from `blob_begin`) | Uploads and tickets not yet linked hold the room, your own among them. Link or drop yours, or send it again after a pause. |
+| `Busy: space awaits a checkpoint` (from `blob_begin` or a transaction) | Deletes freed the room and the checkpoint the refusal starts will reclaim it. Send it again after a pause. |
 | `Busy`, `snapshot expired` | The `begin` snapshot is past its age; start the block again. |
 | `Aborted { reason: Constraint(0), .. }` | A primary key, unique index, check or foreign key refused the write. A non-zero code is the schema's `abort` code. |
 

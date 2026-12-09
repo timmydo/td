@@ -7,7 +7,7 @@ use super::wake::Wake;
 use super::writer::EXEC_BYTES;
 use super::{
     conn, encode, hub_parts, writer, Audit, Conn, End, EngineObs, ExecGate, FixedPath, Gen,
-    Handoff, Hub, Queue, Quota, SDb, SEngine, Slot, SLOT_BYTES, TICK,
+    Handoff, Hub, Queue, Quota, SDb, SEngine, Slot, Stoppers, SLOT_BYTES, TICK,
 };
 use crate::catalog::{Catalog, CatalogError, Pending};
 use crate::config::{Config, ADMIN, ADMIN_SLOTS, CONNECTIONS_MAX, ROLES_MAX};
@@ -234,32 +234,159 @@ fn remove_stale(run: &Path, cfg: &Config, uid: u32) {
     }
 }
 
+/// Set by a test: the server reads its UID as root's.
+#[cfg(test)]
+pub(crate) static AS_ROOT: AtomicBool = AtomicBool::new(false);
+
 fn own_uid() -> Result<u32, Fail> {
-    Ok(std::fs::metadata("/proc/self")
+    #[cfg(test)]
+    if AS_ROOT.load(Ordering::SeqCst) {
+        return Ok(0);
+    }
+    let uid = std::fs::metadata("/proc/self")
         .map_err(|e| Fail::Io("/proc/self", e))?
-        .uid())
+        .uid();
+    // A process that is not dumpable reads /proc/self as root's.
+    if uid == 0 && status_uid() != Some(0) {
+        return Err(Fail::Msg(
+            "the server's user could not be determined: /proc/self is root's but the \
+             process's effective user is not (is it dumpable?)",
+        ));
+    }
+    Ok(uid)
 }
+
+/// The effective UID `/proc/self/status` names.
+fn status_uid() -> Option<u32> {
+    use std::io::Read;
+    let mut text = [0u8; 4096];
+    let mut f = std::fs::File::open("/proc/self/status").ok()?;
+    let mut used = 0;
+    while let Some(rest) = text.get_mut(used..).filter(|r| !r.is_empty()) {
+        match f.read(rest) {
+            Ok(0) => break,
+            Ok(n) => used += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    effective_uid(text.get(..used)?)
+}
+
+/// The second field of a status text's `Uid:` line.
+pub(crate) fn effective_uid(text: &[u8]) -> Option<u32> {
+    let line = text
+        .split(|&b| b == b'\n')
+        .find_map(|l| l.strip_prefix(b"Uid:"))?;
+    let field = line
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|f| !f.is_empty())
+        .nth(1)?;
+    std::str::from_utf8(field).ok()?.parse().ok()
+}
+
+/// What a start checks before it opens the store or touches anything
+/// under the run directory (DESIGN.md §16): not root, whose sockets no
+/// client takes; a run directory spelled as td-fs takes a socket path,
+/// absolute and plain, with every socket path under it within 107
+/// bytes; every directory above it as clients check a shared socket's;
+/// and the directory itself.
+fn check_start(run: &Path, cfg: &Config) -> Result<(), Fail> {
+    use std::os::unix::ffi::OsStrExt;
+    let uid = own_uid()?;
+    if uid == 0 {
+        return Err(Fail::Msg(
+            "the server must not run as root: every client refuses a socket root owns; \
+             run it as a user of its own",
+        ));
+    }
+    if td_fs::SocketPath::new(run).is_err() {
+        return Err(Fail::Path(
+            "the run directory must be absolute, with no . or .. component and no trailing \
+             slash, within 107 bytes",
+            Where::Run,
+            None,
+        ));
+    }
+    let bytes = run.as_os_str().as_bytes();
+    let names = cfg.roles().iter().map(|r| r.name()).chain([ADMIN]);
+    for (i, name) in names.enumerate() {
+        let fits = FixedPath::of(&[bytes, name.as_bytes(), b"socket"])
+            .is_some_and(|p| td_fs::SocketPath::new(p.as_path()).is_ok());
+        if !fits {
+            return Err(Fail::Path(
+                "past the 107 bytes a socket path takes: use a shorter run directory",
+                Where::Socket(i),
+                None,
+            ));
+        }
+    }
+    // td-fs's own refusal carries its text; an I/O error is only that.
+    td_fs::check_server_ancestors(run, uid).map_err(|e| match e.get_ref() {
+        Some(_) => Fail::Path(REFUSED, Where::Run, Some(e)),
+        None => Fail::Path("a directory above the run directory", Where::Run, Some(e)),
+    })?;
+    check_run(run, uid)
+}
+
+const REFUSED: &str = "clients would refuse it: every directory above the run directory must \
+                       be root's or the server's, and written by no group or other";
+
+/// Each bound socket as its clients check it, with td-fs: a role's as
+/// `check_server_socket` does, the admin's as `check_private_socket`,
+/// so that a run directory under one another user or a group may
+/// write is refused here, not by every client.
+fn check_bound(sock: &Path, role: usize, admin: bool) -> Result<(), Fail> {
+    let r = if admin {
+        td_fs::check_private_socket(sock)
+    } else {
+        td_fs::check_server_socket(sock)
+    };
+    r.map_err(|e| Fail::Path(REFUSED, Where::Socket(role), Some(e)))
+}
+
+/// A bound socket: its listener, its path, the role's index and
+/// whether this start made its directory.
+type Bound = (UnixListener, td_fs::SocketPath, usize, bool);
 
 /// Bind `run/name/socket`: the directory made or taken over as ours,
 /// mode 0750 and group `gid` (0700 for the admin, `None`), the socket
 /// 0660 and that group (0600). A stale socket of ours is replaced.
+/// Also whether it made the directory, which it removes again if it
+/// fails.
 fn bind(
     run: &Path,
     role: usize,
     name: &str,
     gid: Option<u32>,
-) -> Result<(UnixListener, td_fs::SocketPath), Fail> {
+) -> Result<(UnixListener, td_fs::SocketPath, bool), Fail> {
     use std::os::unix::ffi::OsStrExt;
     let uid = own_uid()?;
     let run = run.as_os_str().as_bytes();
     let at = FixedPath::of(&[run, name.as_bytes()]).ok_or(Fail::Msg("a run path too long"))?;
     let dir = at.as_path();
     let fail = |w: &'static str| move |e: io::Error| Fail::Path(w, Where::Dir(role), Some(e));
-    match std::fs::create_dir(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+    let made = match std::fs::create_dir(dir) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
         Err(e) => return Err(fail("the socket directory")(e)),
+    };
+    let r = bind_in(run, dir, role, name, gid, uid);
+    if r.is_err() && made {
+        let _ = std::fs::remove_dir(dir);
     }
+    r.map(|(l, s)| (l, s, made))
+}
+
+fn bind_in(
+    run: &[u8],
+    dir: &Path,
+    role: usize,
+    name: &str,
+    gid: Option<u32>,
+    uid: u32,
+) -> Result<(UnixListener, td_fs::SocketPath), Fail> {
+    let fail = |w: &'static str| move |e: io::Error| Fail::Path(w, Where::Dir(role), Some(e));
     let md = std::fs::symlink_metadata(dir).map_err(fail("the socket directory"))?;
     if !md.is_dir() || md.uid() != uid {
         return Err(Fail::Path(
@@ -399,10 +526,14 @@ pub fn serve(opts: &Options<'_>) -> Result<Exit, Fail> {
 }
 
 pub(crate) fn serve_with_budget(opts: &Options<'_>, budget: Budget) -> Result<Exit, Fail> {
+    // Declared first, so dropped last: after the store's file and its
+    // lock, and after the archive's lock, which `serve_recovered` drops.
+    let stoppers = Stoppers::default();
     let cfg = opts.config;
     // A configuration not from `Config::parse` is refused before the
     // store is opened, not when a generation builds its gate.
     super::exec_shares(cfg.roles(), cfg.executors).map_err(Fail::Msg)?;
+    check_start(opts.run, &cfg)?;
     let file = file::open(opts.store).map_err(Fail::File)?;
     let storage =
         FileStorage::new(file).map_err(|e| Fail::Store("the store", td_db::error::Error::Io(e)))?;
@@ -418,7 +549,7 @@ pub(crate) fn serve_with_budget(opts: &Options<'_>, budget: Budget) -> Result<Ex
     // Before the slots, whose uploads and tickets hold its buffers.
     let sets = Sets::new(&budget, upload_sets(&cfg))
         .ok_or_else(|| Fail::Io("memory", io::Error::other("the uploads' sets")))?;
-    serve_recovered(opts, engine, report, budget, &sets)
+    serve_recovered(opts, engine, report, budget, &sets, &stoppers)
 }
 
 /// Start the service and its generations after the storage engine has opened.
@@ -428,6 +559,7 @@ fn serve_recovered<'d>(
     report: td_db::engine::RecoveryReport,
     budget: Budget,
     sets: &'d Sets,
+    stoppers: &'d Stoppers,
 ) -> Result<Exit, Fail> {
     let cfg = opts.config;
     let mut key = [0u8; 32];
@@ -483,6 +615,7 @@ fn serve_recovered<'d>(
             ..super::ArchiveObs::default()
         },
         sets,
+        stoppers,
     };
     hub.log.line(format_args!(
         "recovered to commit {}: {} entries replayed{}",
@@ -495,20 +628,28 @@ fn serve_recovered<'d>(
         }
     ));
     // Everything a start checks comes before what it changes: the run
-    // directory and the archive's are checked and the sockets bound (and
-    // unbound if the start fails) before the archiver takes up the
-    // archive (DESIGN.md §16).
+    // directory (checked before the store opened) and the archive's are
+    // checked and the sockets bound, then checked as clients check them
+    // (and unbound, their new directories removed, if the start fails),
+    // before the archiver takes up the archive (DESIGN.md §16).
     let uid = own_uid()?;
-    check_run(opts.run, uid)?;
     if let Some(d) = cfg.archive {
         crate::archive::check_parent(d.path()).map_err(Fail::File)?;
     }
     remove_stale(opts.run, &cfg, uid);
-    let mut listeners: [Option<(UnixListener, td_fs::SocketPath, usize)>; ROLES_MAX + 1] =
-        std::array::from_fn(|_| None);
-    let unbind = |ls: &[Option<(UnixListener, td_fs::SocketPath, usize)>]| {
-        for (_, p, _) in ls.iter().flatten() {
+    let mut listeners: [Option<Bound>; ROLES_MAX + 1] = std::array::from_fn(|_| None);
+    let unbind = |ls: &[Option<Bound>]| {
+        for (_, p, _, _) in ls.iter().flatten() {
             let _ = std::fs::remove_file(p.as_path());
+        }
+    };
+    // A failed start also removes the directories it made.
+    let unmake = |ls: &[Option<Bound>]| {
+        unbind(ls);
+        for (_, p, _, made) in ls.iter().flatten() {
+            if let Some(d) = p.as_path().parent().filter(|_| *made) {
+                let _ = std::fs::remove_dir(d);
+            }
         }
     };
     let admin = hub.admin_role();
@@ -518,17 +659,17 @@ fn serve_recovered<'d>(
         .map(|r| (r.name(), Some(r.gid)))
         .chain([(ADMIN, None)]);
     for (i, (name, gid)) in names.enumerate() {
-        match bind(opts.run, i, name, gid) {
-            Ok((l, p)) => {
-                if let Some(x) = listeners.get_mut(i) {
-                    *x = Some((l, p, i.min(admin)));
-                }
+        let bound = bind(opts.run, i, name, gid).and_then(|(l, p, made)| {
+            let checked = check_bound(p.as_path(), i, gid.is_none());
+            if let Some(x) = listeners.get_mut(i) {
+                *x = Some((l, p, i.min(admin), made));
             }
-            Err(e) => {
-                // None of this server's sockets outlives its start.
-                unbind(&listeners);
-                return Err(e);
-            }
+            checked
+        });
+        if let Err(e) = bound {
+            // None of this server's sockets outlives its start.
+            unmake(&listeners);
+            return Err(e);
         }
     }
     // The epoch directory's lock is held by the server to its end and
@@ -539,12 +680,12 @@ fn serve_recovered<'d>(
         None => (None, None),
         Some(Ok((a, held))) => (Some(a), Some(held)),
         Some(Err(e)) => {
-            unbind(&listeners);
+            unmake(&listeners);
             return Err(Fail::File(e));
         }
     };
     let exit = std::thread::scope(|outer| {
-        for (l, _, role) in listeners.iter().flatten() {
+        for (l, _, role, _) in listeners.iter().flatten() {
             let hub = &hub;
             let spawned = std::thread::Builder::new()
                 .name("td-db-accept".into())
@@ -601,7 +742,7 @@ fn serve_recovered<'d>(
                 }
             }
         }
-        for (_, p, _) in listeners.iter().flatten() {
+        for (_, p, _, _) in listeners.iter().flatten() {
             wake_acceptor(p.as_path());
         }
         exit

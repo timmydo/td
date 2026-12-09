@@ -70,6 +70,10 @@ pub const BUSY_TXN_CACHE: &str = "transaction exceeds the cache";
 pub const BUSY_RELEASES: &str = "release queue full";
 pub const BUSY_GROUP_ALLOCS: &str = "group allocations";
 pub const BUSY_SPACE_WAIT: &str = "space awaits a checkpoint";
+/// An upload's room is held by other uploads' reservations.
+pub const BUSY_UPLOAD_ROOM: &str = "the uploads hold the room";
+/// An upload's room is held by the open writer group's checks.
+pub const BUSY_GROUP_ROOM: &str = "a commit holds the room";
 /// The log's free space is short of a transaction's entry: a checkpoint
 /// frees it.
 pub const BUSY_LOG_FULL: &str = "log full";

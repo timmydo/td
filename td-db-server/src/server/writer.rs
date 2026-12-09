@@ -530,6 +530,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                     let n = w.len();
                     status(&mut g, b.get(..n).unwrap_or_default());
                     if body.first() == Some(&adm::STOP) {
+                        g.conn.st.stopper = true;
                         self.hub.request_stop();
                     }
                 }

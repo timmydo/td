@@ -1209,6 +1209,51 @@ fn a_snapshot_expired_mid_blob_read_ends_with_its_busy() {
     });
 }
 
+/// A server running as root is refused before it opens the store or
+/// makes anything: every client refuses a socket root owns.
+#[test]
+fn a_server_running_as_root_is_refused() {
+    let _serial = super::hooks();
+    let dir = td_fs::TempDir::new_in(&short_root().unwrap(), "tdrt").unwrap();
+    let store = dir.path().join("store");
+    let run = dir.path().join("run");
+    std::fs::create_dir(&run).unwrap();
+    file::create(
+        &store,
+        &NewStore {
+            size: 64 << 20,
+            log_bytes: file::default_log(64 << 20),
+            schema: Some(V1.as_bytes()),
+        },
+    )
+    .unwrap();
+    let g = std::fs::metadata("/proc/self").unwrap().gid();
+    let opts = Options {
+        store: &store,
+        run: &run,
+        config: Config::parse(&format!("connections 2\nrole app group {g}\n")).unwrap(),
+    };
+    let _root = Hook::armed(&crate::server::AS_ROOT);
+    let e = serve(&opts).unwrap_err().to_string();
+    assert!(e.contains("must not run as root"), "{e}");
+    assert_eq!(std::fs::read_dir(&run).unwrap().count(), 0);
+}
+
+/// The effective UID a not dumpable server's `/proc/self/status`
+/// names, where `/proc/self` reads as root's.
+#[test]
+fn the_effective_uid_is_the_status_uid_lines_second() {
+    use crate::server::effective_uid;
+    let status = b"Name:\ttd-db-server\nUid:\t1000\t1001\t1000\t1001\nGid:\t5\t5\t5\t5\n";
+    assert_eq!(effective_uid(status), Some(1001));
+    assert_eq!(effective_uid(b"Uid:\t0\t0\t0\t0\n"), Some(0));
+    assert_eq!(effective_uid(b"Name:\tx\n"), None);
+    assert_eq!(effective_uid(b"Uid:\t1000\n"), None);
+    let own = std::fs::read("/proc/self/status").unwrap();
+    let uid = std::fs::metadata("/proc/self").unwrap().uid();
+    assert_eq!(effective_uid(&own), Some(uid));
+}
+
 /// `Now` answers the store clock, not the wall clock: on a store whose
 /// clock stands a day ahead of the wall's, as an import's floor can,
 /// it answers at least that, and a transaction whose expiry it based

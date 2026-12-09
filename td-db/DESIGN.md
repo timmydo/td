@@ -500,8 +500,21 @@ reclaims what the deletes released.
 
 An upload reserves only while the free blocks it leaves cover the
 floor, all of R, and 17 for each of its manifest rows, its reference,
-one client row and three directory updates, else `Space`: uploads never
-eat the reserve, and the largest admitted links beside a row. A link
+one client row and three directory updates. Short of it, an upload is
+refused as a transaction is: `Busy` while the open writer group's claim
+(below; `Busy("a commit holds the room")`), uploads' reservations
+(`Busy("the uploads hold the room")`, the caller's own unlinked
+uploads and tickets among them) or releases awaiting a checkpoint
+(`Busy("space awaits a checkpoint")`) hold enough of it, and `Space`
+only when nothing held would cover it. A refusal for releases presses
+the writer, as a transaction's does: its next look makes a checkpoint
+due when one would reclaim any ("Checkpoint" below), and a checkpoint
+reclaims what it releases of its own at its end, so a retry never
+waits on room checkpoints only move. Under refusals that keep coming
+while commits keep releasing, that is about one checkpoint per writer
+pass, each reclaiming what it finds; it never spins on none. A claim
+ends with its group and presses nothing. Uploads never eat the reserve,
+and the largest admitted links beside a row. A link
 with a receipt or more rows may still be refused `Space`. A 0-byte
 upload reserves nothing and needs no room.
 
@@ -528,7 +541,8 @@ however little the archive's step (a checkpoint that frees none, as
 one before the archive moves, leaves the refusal waiting); half the
 cache dirty; releases a checkpoint could
 reclaim now filling half the release queue; free blocks under a quarter
-of the grid while any such release waits; 1 GiB of blob bytes linked;
+of the grid, or after a write or an upload was refused for room, while
+any such release waits; 1 GiB of blob bytes linked;
 60 s since the last one with commits pending; admin request. A release
 a snapshot or a hold (section 17) pins counts for neither release
 trigger: a checkpoint would reclaim none of it, and counting it made
@@ -540,20 +554,20 @@ writer, when a checkpoint it ran reclaimed nothing, runs the
 maintenance step that was due as well, so that what pins releases
 never leaves it checkpointing in place of maintaining.
 
-**Space pressure under a hold.** While a hold pins releases, the
-writer revokes every hold, rather than refusing writes, once free
-blocks fall under twice the space reserve, the release queue is three
-quarters full, or an op was refused for space or queue room while
-releases waited (`Busy("space awaits a checkpoint")`, `Busy("release
-queue full")`). `needs_checkpoint` does this and then reports a
-checkpoint due, which reclaims what the holds kept; their backup or
-verify ends refused, `revoked: space` with the blocks then free. The
-writer never waits on a reader. The cost falls on a nearly full store:
-with free blocks already under twice the reserve, about 4% of a large
-store's grid, the first commit under a hold revokes it, so such a store
-cannot be backed up or verified online while anything commits. The
-refusal names the free blocks; the remedy is to grow the store (an
-offline verify, which takes no hold, still runs).
+**Space pressure under a hold.** While a hold pins releases, the writer
+revokes every hold, rather than refusing writes, once free blocks fall
+under twice the space reserve, the release queue is three quarters full,
+or an op or an upload was refused for space or queue room while releases
+waited (`Busy("space awaits a checkpoint")`, `Busy("release queue
+full")`). `needs_checkpoint` does this and then reports a checkpoint
+due, which reclaims what the holds kept; their backup or verify ends
+refused, `revoked: space` with the blocks then free. The writer never
+waits on a reader. The cost falls on a nearly full store: with free
+blocks already under twice the reserve, about 4% of a large store's
+grid, the first commit under a hold revokes it, so such a store cannot
+be backed up or verified online while anything commits. The refusal
+names the free blocks; the remedy is to grow the store (an offline
+verify, which takes no hold, still runs).
 
 1. At a group boundary the writer records commit `C`, its root, the
    log position and chain checksum, and a copy of the live bitmap. The
@@ -1225,7 +1239,10 @@ Write path, entirely on the connection thread, through the shared `Db`
 
 1. `BlobBegin(length, sha256, timeout)`: reserve extents (contiguous
    when possible, section 6) under the free-set mutex, into one of 16
-   slots allocated at open, 2 GiB reserved in total (`Busy`), each
+   slots allocated at open, 2 GiB reserved in total (`Busy`; short of
+   room, `Busy` while the open group's claim, reservations, the
+   caller's own included, or releases hold it and `Space` when nothing
+   would free it, section 6), each
    with a deadline of at most 1 h. A dropped or expired upload or ticket
    gives its extents back. Expired slots are swept before each group
    and by each `BlobBegin`, never one writing or held by the open
@@ -2900,7 +2917,9 @@ role NAME group GID [reserve N] [quota N] [idle-ms N] [uploads N]
      [executors N] [executor-reserve N]                  # one line
 ```
 
-A role is named as the schema declares it, `admin` excepted; its group
+A role is named as the schema declares it, by the grammar's rule for a
+role's name (section 13: case-sensitive, neither reserved nor
+`migration`), `admin` excepted; its group
 is numeric; its quota defaults to every slot, its idle limit to 60 s and
 its uploads to 4 (0 to 16), and its executor share as above, the
 reserves at most the pool. At most 16 roles, and their reserves at most
@@ -2926,18 +2945,34 @@ fails (the writer's last, or the one after the archiver drains), or
 the archiver's drain at the stop fails or its `running` mark is not
 there to remove (the mark then stays, section 17), 2 on a usage or
 configuration error. A start
-opens and recovers the store, checks that its archive flag and the
+refuses root, whose sockets every client refuses (`td_fs` admits no
+shared socket root owns), and a process whose `/proc/self` reads as
+root's while `/proc/self/status` names another effective user (one
+not dumpable, whose owner `td_fs` cannot tell), and checks the run directory: absolute, with
+no `.` or `..` component and no trailing slash, every socket path under
+it within 107 bytes, every directory above it as `td_fs` checks a
+shared socket's ancestors (root's or the server's, a directory, written
+by no group or other), and the directory as "Roles" below says; only
+then, nothing under it touched, it opens and recovers the store, checks that its archive flag and the
 configuration agree (an
 `archive` line exactly when the flag is set, either way refused with
-what to run), checks the run directory and the archive's, binds the
-sockets, and only then takes up the archive (section 17), before
-anything is served; a start that fails unbinds its sockets and leaves
-the archive as it was. SIGTERM keeps its default action: catching it
+what to run), checks the archive's directory, binds the sockets and
+checks each as its clients do, and only then takes up the archive
+(section 17), before anything is served; a start that fails unbinds
+its sockets, removes the socket directories it made, and leaves the
+archive as it was. SIGTERM keeps its default action: catching it
 needs a signal syscall surface, and recovery makes a stop by signal as
 safe as a crash. The orderly stop is the admin's `Checkpoint` with
 body `[1]` (`td-db-server stop --run DIR`): the writer checkpoints,
 answers, the archiver copies what the log holds and a checkpoint
-records it, and the server closes its sockets and exits 0. Each acceptor,
+records it, and the server closes its sockets and exits 0. It keeps
+the connection that asked the stop open until it has let the store
+and the archive go, so that `stop` returns once the store is free for
+an offline command (or says it waited 60 s). `stop` says only that:
+whether the stop's last checkpoint and drain succeeded is the server's
+exit status, which its supervisor reads. `td-db-server checkpoint
+--run DIR` sends body `[0]`: a checkpoint now, answered with its
+commit. Each acceptor,
 blocked in `accept`, is woken by a connection of its own made from a
 thread that the stop does not wait for: a full backlog blocks that
 connect, but then `accept` has connections to return anyway, and the
@@ -2971,7 +3006,12 @@ socket's group and mode with std's `chown` and permissions, replacing
 a stale socket of its own and refusing a path it does not own. The
 admin's is `DIR/admin/socket`, 0600 in a 0700 directory. `DIR` itself
 must be a directory of the server's UID that neither group nor others
-may write, checked before anything is bound. Sockets are removed at an
+may write, checked before anything is bound. Once bound, each socket is
+checked as its clients check it, a role's with
+`td_fs::check_server_socket` and the admin's with
+`check_private_socket`, so a run directory under one that another user
+or any group or other may write, sticky or not, is refused at the
+start rather than by every client. Sockets are removed at an
 orderly stop and replaced at the next start after a crash; at start
 the sockets of roles the configuration no longer names are removed,
 and a bind that fails removes the sockets bound before it. Errors
@@ -3034,7 +3074,7 @@ it does.
 checkpoints with the barrier bit set or cleared, then serves
 accordingly. `Follow` is answered `Denied` (section 17), and `Grow`,
 which runs offline (section 3). The command line's `prepare`, `begin`,
-`activate`, `cancel`, `stats`, `stop`, `verify --run`, `backup`,
+`activate`, `cancel`, `stats`, `stop`, `checkpoint`, `verify --run`, `backup`,
 `export --run` and `barrier` send these; `archive-enable`,
 `archive-disable`, `verify-archive`, `prune-archive` and `recover` run
 offline (section 17). One table names each command's forms and the
@@ -3139,7 +3179,7 @@ code. `SchemaChanged` is its own frame, not a reason.
 | `Query` | `Rows`* then `Done`, or `Aborted` |
 | `Txn` | `Committed`, `Aborted`, `SchemaChanged` |
 | `Resolve` | `Committed`, `Aborted`, `Absent`, `Forgotten` |
-| `BlobBegin` | `Uploading` |
+| `BlobBegin` | `Uploading`, `Aborted` |
 | `BlobData`*, `BlobEnd` | `Ticket`, `Aborted` |
 | `BlobRead` | `Bytes`, `Aborted` |
 | `Wait` | `Woken` |
@@ -3150,7 +3190,11 @@ code. `SchemaChanged` is its own frame, not a reason.
 reads its remaining data to `BlobEnd`, which the declared length
 bounds, and answers that. A `Query` aborts `Constraint`, `Budget` or
 `Invalid` (a continuation that is not this call's), call 0; rows
-already sent were an incomplete page. `BlobEnd` aborts `Invalid` on a
+already sent were an incomplete page. `BlobBegin` aborts `Space`,
+call 0, when the store has not the room and nothing held would free it
+(sections 6, 11): unlike `Busy`, sending it again finds none until the
+store grows. `BlobEnd` aborts
+`Invalid` on a
 length or digest other than declared; `BlobRead` on a handle or range
 the snapshot does not hold. `Resolve` aborts `Abandoned` or `Mismatch`.
 A `Hello` of another protocol is `Denied`.

@@ -30,9 +30,9 @@ pub(crate) use archiver::{ARCHIVER_BYTES, PAUSE};
 #[cfg(test)]
 pub(crate) use conn::{EXPIRE_READ, PAUSED_FLAGS, PAUSE_FLAGS};
 pub(crate) use serve::budget_limit;
-pub use serve::{serve, Exit, Fail, Options, Where};
 #[cfg(test)]
-pub(crate) use serve::{serve_with_budget, upload_sets, AUDIT_BYTES};
+pub(crate) use serve::{effective_uid, serve_with_budget, upload_sets, AS_ROOT, AUDIT_BYTES};
+pub use serve::{serve, Exit, Fail, Options, Where};
 #[cfg(test)]
 pub(crate) use tset::SET_BYTES;
 // td-db-bench measures an upload's trigram extraction (DESIGN.md §20).
@@ -436,6 +436,7 @@ pub(crate) struct Hub<'d> {
     pub archive: ArchiveObs,
     /// The uploads' trigram sets' buffers (DESIGN.md §14).
     pub sets: &'d Sets,
+    pub stoppers: &'d Stoppers,
 }
 
 impl Hub<'_> {
@@ -593,6 +594,25 @@ pub(crate) struct St<'d> {
     /// A backup's or verify's hold on its checkpoint, the writer's
     /// answer to stream from (DESIGN.md §17).
     pub hold: Option<Hold<'d>>,
+    /// Its orderly stop was answered: at the stop its stream is kept in
+    /// [`Stoppers`], not closed.
+    pub stopper: bool,
+}
+
+/// The connections that asked for the orderly stop, kept open until
+/// the server has let the store and the archive go, so that their close
+/// tells `td-db-server stop` the server is done (DESIGN.md §16).
+#[derive(Default)]
+pub(crate) struct Stoppers(Mutex<[Option<UnixStream>; ADMIN_SLOTS as usize]>);
+
+impl Stoppers {
+    /// Keep `s` while there is room; past it, `s` closes now.
+    pub(crate) fn keep(&self, s: UnixStream) {
+        let mut g = lock(&self.0);
+        if let Some(free) = g.iter_mut().find(|x| x.is_none()) {
+            *free = Some(s);
+        }
+    }
 }
 
 /// An upload under way: the store's, and the trigram set its bytes
@@ -668,6 +688,7 @@ impl Conn<'_> {
                 last: Instant::now(),
                 write_limit: Duration::ZERO,
                 hold: None,
+                stopper: false,
             },
         })
     }

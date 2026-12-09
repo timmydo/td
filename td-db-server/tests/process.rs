@@ -31,6 +31,9 @@ use td_db_server::server::admin::{self as adm, Reply};
 use td_db_types::Value;
 use td_fs::TempDir;
 
+mod support;
+use support::short_root;
+
 const V1: &str = "store p version 1;
 role app;
 role ro;
@@ -56,63 +59,6 @@ fn bin() -> &'static str {
 
 fn gid() -> u32 {
     std::fs::metadata("/proc/self").unwrap().gid()
-}
-
-/// A short parent for run directories, so that socket paths fit 107
-/// bytes and pass td-fs's socket checks however long the checkout's
-/// path is: the test user's, and it and every directory above it owned
-/// by root or the test user and written by neither group nor others, as
-/// `check_server_socket` requires of a shared socket's ancestors. Tried
-/// in turn: `XDG_RUNTIME_DIR`, `HOME`, the temporary directory, and the
-/// worktree's `.td-build-cache/t`, made 0700. In the check host's user
-/// namespace root's directories read as the overflow UID, so none
-/// qualifies there; the gate runs these tests in its private trusted
-/// root (the manifest's `trusted-test-root`), whose `/` and `/tmp` are
-/// the test user's.
-fn trusted_root() -> Option<PathBuf> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let uid = std::fs::metadata("/proc/self").ok()?.uid();
-    let trusted = |p: &Path| {
-        std::fs::metadata(p).is_ok_and(|m| m.is_dir() && m.uid() == uid)
-            && p.ancestors().all(|a| {
-                std::fs::symlink_metadata(a).is_ok_and(|m| {
-                    m.is_dir() && (m.uid() == 0 || m.uid() == uid) && m.mode() & 0o022 == 0
-                })
-            })
-    };
-    let env = ["XDG_RUNTIME_DIR", "HOME"]
-        .iter()
-        .filter_map(std::env::var_os)
-        .map(PathBuf::from)
-        .chain([std::env::temp_dir()]);
-    let own = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.td-build-cache/t");
-    let made = || {
-        if std::fs::create_dir_all(&own).is_ok() {
-            let _ = std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o700));
-        }
-        own.clone()
-    };
-    for p in env.chain(std::iter::once_with(made)) {
-        if !p.is_absolute() {
-            continue;
-        }
-        let Ok(p) = std::fs::canonicalize(&p) else {
-            continue;
-        };
-        if p.as_os_str().len() <= 64 && trusted(&p) {
-            return Some(p);
-        }
-    }
-    None
-}
-
-fn short_root() -> PathBuf {
-    trusted_root().unwrap_or_else(|| {
-        panic!(
-            "no directory for sockets that td-fs trusts: XDG_RUNTIME_DIR, HOME, the \
-             temporary directory and the worktree's .td-build-cache all fail its checks"
-        )
-    })
 }
 
 /// A private directory for import destinations that passes the
@@ -1203,6 +1149,99 @@ fn upload(c: &mut Client<'_, Sock>, data: &[u8], timeout_ms: u32) -> Result<[u8;
     c.blob_end()
 }
 
+/// An upload the store has no room for, and that nothing held would
+/// free, aborts `Space`, not `Busy`, which a caller would retry for
+/// ever; a smaller one still fits. Room another upload holds is `Busy`
+/// until it ends.
+#[test]
+fn an_upload_past_the_free_space_aborts_space() {
+    let f = Fixture::with_args(Some(V1), &config(""), &["--size", "8M"]);
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+    let mut c = connect(&f, "app", &s, &b);
+    c.hello(&digest(V1.as_bytes()), "c").unwrap();
+    assert_eq!(
+        c.blob_begin(7 << 20, &[7; 32], 60_000).err(),
+        Some(Error::Aborted(wire::AbortReason::Space))
+    );
+    upload(&mut c, b"small", 60_000).unwrap();
+    c.blob_begin(3 << 20, &[3; 32], 60_000).unwrap();
+    let mut d = connect(&f, "app", &s, &b);
+    d.hello(&digest(V1.as_bytes()), "d").unwrap();
+    assert_eq!(
+        d.blob_begin(3 << 20, &[4; 32], 60_000).err(),
+        Some(Error::Refused(Refusal::Busy))
+    );
+    assert_eq!(d.message(), "the uploads hold the room");
+    drop(c);
+    // c's thread gives its reservation back once it sees the close.
+    let start = Instant::now();
+    while let Err(err) = d.blob_begin(3 << 20, &[4; 32], 60_000) {
+        assert_eq!(err, Error::Refused(Refusal::Busy));
+        assert!(start.elapsed() < Duration::from_secs(10), "{}", d.message());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(d);
+    assert!(f.stop(child).success());
+}
+
+/// An upload refused for room a delete's release holds presses the
+/// writer to checkpoint: sent again it is taken well inside the 60 s
+/// checkpoint interval, with no admin checkpoint (DESIGN.md §6).
+#[test]
+fn an_upload_waiting_on_a_checkpoint_presses_for_one() {
+    const BLOBS: &str = "store p version 1;
+role app;
+table t { id u32, b blob, primary key (id), }
+command putb(id u32, b blob) for app { insert t (id, b) values ($id, $b); }
+command del(id u32) for app { delete from t where id = $id; }
+";
+    let g = gid();
+    let f = Fixture::with_args(
+        Some(BLOBS),
+        &format!("connections 4\nrole app group {g}\n"),
+        &["--size", "8M"],
+    );
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(BLOBS.as_bytes(), &b).unwrap();
+    let mut c = connect(&f, "app", &s, &b);
+    let e = c.hello(&digest(BLOBS.as_bytes()), "c").unwrap().store_epoch;
+    let blob = |n: u8| vec![n; 2 << 20];
+    put_blob(&mut c, e, 1, &blob(1));
+    put_blob(&mut c, e, 2, &blob(2));
+    let del = c.statement("del").unwrap();
+    let args = [Arg::Value(Value::Uint(1))];
+    let h = head(&mut c, e, op_id(5));
+    let o = c.txn(
+        &h,
+        &[CallIn {
+            statement: del,
+            args: &args,
+        }],
+    );
+    assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
+    // Room only once the delete's release is reclaimed.
+    let want = 1 << 20;
+    assert_eq!(
+        c.blob_begin(want, &[3; 32], 60_000).err(),
+        Some(Error::Refused(Refusal::Busy))
+    );
+    assert_eq!(c.message(), "space awaits a checkpoint");
+    let start = Instant::now();
+    while let Err(err) = c.blob_begin(want, &[3; 32], 60_000) {
+        assert_eq!(err, Error::Refused(Refusal::Busy));
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "no checkpoint took the release in 20 s"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(c);
+    assert!(f.stop(child).success());
+}
+
 #[test]
 fn uploads_are_bounded_by_grant_connection_and_role() {
     let g = gid();
@@ -1339,8 +1378,8 @@ fn the_run_directory_is_checked_and_no_stale_socket_is_left() {
     let (status, err) = serve();
     assert_eq!(status.code(), Some(1));
     assert!(err.contains(f.run.join("admin").to_str().unwrap()), "{err}");
-    assert!(f.run.join("app").exists());
-    assert!(!f.socket("app").exists() && !f.socket("ro").exists());
+    // Nor the directories it made for them.
+    assert!(!f.run.join("app").exists() && !f.run.join("ro").exists());
     std::fs::remove_file(f.run.join("admin")).unwrap();
     // A role the configuration no longer names: its socket is removed.
     std::fs::create_dir(f.run.join("gone")).unwrap();
@@ -1348,6 +1387,183 @@ fn the_run_directory_is_checked_and_no_stale_socket_is_left() {
     let child = f.start();
     assert!(!f.run.join("gone").exists());
     assert!(f.stop(child).success());
+}
+
+/// `stop` returns once the server has let the store go, so an offline
+/// command straight after it finds the store free.
+#[test]
+fn a_stop_returns_once_the_server_has_let_the_store_go() {
+    let f = Fixture::new(Some(V1), &config(""));
+    let mut child = f.start();
+    let (status, out) = run(&[os("stop"), os("--run"), f.run.as_os_str()]);
+    assert!(status.success());
+    let o = cli(&[os("verify"), os("--store"), f.store.as_os_str()]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(out, "the store is free at commit 1\n");
+    assert!(wait(&mut child, Duration::from_secs(20)).success());
+}
+
+/// `checkpoint` has the writer checkpoint now and says at which commit.
+#[test]
+fn checkpoint_forces_one_and_names_its_commit() {
+    let f = Fixture::new(Some(V1), &config(""));
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+    let mut c = connect(&f, "app", &s, &b);
+    let e = c.hello(&digest(V1.as_bytes()), "c").unwrap().store_epoch;
+    put(&mut c, e, 1, 1).unwrap();
+    drop(c);
+    let before = stat(&f, "checkpoints");
+    let (status, out) = run(&[os("checkpoint"), os("--run"), f.run.as_os_str()]);
+    assert!(status.success());
+    assert_eq!(out, "checkpointed at commit 2\n");
+    assert_eq!(stat(&f, "checkpoints"), before + 1);
+    assert!(f.stop(child).success());
+}
+
+/// A schema role named with capitals, as the grammar allows, is served.
+#[test]
+fn a_role_named_with_capitals_is_served() {
+    const MAIL: &str = "store m version 1;
+role Mail;
+table t { id u32, primary key (id), }
+query get(id u32) for Mail { select id from t where id = $id }
+";
+    let f = Fixture::new(Some(MAIL), &format!("role Mail group {}\n", gid()));
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(MAIL.as_bytes(), &b).unwrap();
+    let mut c = connect(&f, "Mail", &s, &b);
+    c.hello(&digest(MAIL.as_bytes()), "c").unwrap();
+    drop(c);
+    assert!(f.stop(child).success());
+}
+
+/// A start refuses, before it opens the store, a run directory not
+/// spelled plainly, and after binding one whose ancestors would make
+/// clients refuse its sockets; neither leaves a directory it made.
+#[test]
+fn a_run_directory_clients_would_refuse_is_refused_at_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new(Some(V1), &config(""));
+    let serve = |run: &std::ffi::OsStr, cwd: &Path| {
+        let mut c = Server(
+            Command::new(bin())
+                .current_dir(cwd)
+                .args(["serve", "--store"])
+                .arg(&f.store)
+                .arg("--run")
+                .arg(run)
+                .arg("--config")
+                .arg(&f.config)
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let status = wait(&mut c, Duration::from_secs(20));
+        let mut stderr = String::new();
+        c.stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        (status, stderr)
+    };
+    let parent = f.run.parent().unwrap();
+    let spelled = [
+        PathBuf::from("run"),
+        f.run.join("../run"),
+        PathBuf::from(format!("{}/", f.run.display())),
+    ];
+    for run in &spelled {
+        let (status, err) = serve(run.as_os_str(), parent);
+        assert_eq!(status.code(), Some(1), "{err}");
+        assert!(err.contains("must be absolute, with no . or .."), "{err}");
+        assert!(!err.contains("recovered"), "{err}");
+        assert_eq!(std::fs::read_dir(&f.run).unwrap().count(), 0, "{err}");
+    }
+    // Under a directory that is not there: the I/O error, not a trust
+    // refusal, and nothing made.
+    let gone = parent.join("gone");
+    let (status, err) = serve(gone.join("run").as_os_str(), parent);
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("gone/run: a directory above the run directory: No such file or directory"),
+        "{err}"
+    );
+    assert!(!err.contains("clients would refuse it"), "{err}");
+    assert!(!err.contains("recovered"), "{err}");
+    assert!(!gone.exists());
+    // A run directory whose sockets would pass 107 bytes.
+    let long = parent.join("l".repeat(99 - parent.as_os_str().len()));
+    assert_eq!(long.as_os_str().len(), 100);
+    std::fs::create_dir(&long).unwrap();
+    std::fs::set_permissions(&long, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (status, err) = serve(long.as_os_str(), parent);
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("past the 107 bytes a socket path takes"),
+        "{err}"
+    );
+    assert!(!err.contains("recovered"), "{err}");
+    assert_eq!(std::fs::read_dir(&long).unwrap().count(), 0, "{err}");
+    // Under a directory anyone may write, sticky or not: refused before
+    // the store is opened or anything under it touched, a stale
+    // socket of the server's included.
+    for (name, mode) in [("sticky", 0o1777), ("open", 0o777)] {
+        let open = parent.join(name);
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(mode)).unwrap();
+        let run = open.join("run");
+        std::fs::create_dir(&run).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let app = run.join("app");
+        std::fs::create_dir(&app).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(app.join("socket")).unwrap());
+        let (status, err) = serve(run.as_os_str(), parent);
+        assert_eq!(status.code(), Some(1), "{err}");
+        assert!(err.contains("clients would refuse it"), "{err}");
+        assert!(!err.contains("recovered"), "{err}");
+        let left: Vec<_> = std::fs::read_dir(&run)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["app"], "{err}");
+        assert!(app.join("socket").exists(), "{err}");
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+/// A start whose second socket's directory it cannot give its group
+/// removes that directory, which it made, as well as the first's.
+#[test]
+fn a_bind_that_fails_removes_the_directory_it_made() {
+    let g = gid();
+    // A group the test user is not in: chown to it is refused.
+    let other = u32::MAX - 2;
+    let f = Fixture::new(
+        Some(V1),
+        &format!("connections 8\nrole app group {g}\nrole ro group {other}\n"),
+    );
+    let mut c = Server(
+        Command::new(bin())
+            .args(["serve", "--store"])
+            .arg(&f.store)
+            .arg("--run")
+            .arg(&f.run)
+            .arg("--config")
+            .arg(&f.config)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let status = wait(&mut c, Duration::from_secs(20));
+    let mut err = String::new();
+    c.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert!(err.contains("the socket directory's group"), "{err}");
+    assert_eq!(std::fs::read_dir(&f.run).unwrap().count(), 0, "{err}");
 }
 
 /// Queries finding the pool's one executor taken wait for it, within

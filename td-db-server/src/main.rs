@@ -10,6 +10,7 @@
 //! td-db-server verify-backup --in FILE
 //! td-db-server stats --run DIR
 //! td-db-server stop --run DIR
+//! td-db-server checkpoint --run DIR
 //! td-db-server prepare --run DIR --schema FILE
 //! td-db-server begin|activate|cancel --run DIR
 //! td-db-server verify --run DIR
@@ -67,7 +68,7 @@ const USAGE: &str = "usage: td-db-server create --store FILE [--size N] [--log N
        td-db-server verify --store FILE
        td-db-server restore --in FILE --store NEW [--size N]
        td-db-server verify-backup --in FILE
-       td-db-server stats|stop|begin|activate|cancel|verify --run DIR
+       td-db-server stats|stop|checkpoint|begin|activate|cancel|verify --run DIR
        td-db-server prepare --run DIR --schema FILE
        td-db-server backup|export --run DIR --out FILE
        td-db-server export --store FILE --out FILE
@@ -161,6 +162,7 @@ const COMMANDS: &[(&str, u32)] = &[
     ("verify-backup", IN),
     ("stats", RUN),
     ("stop", RUN),
+    ("checkpoint", RUN),
     ("begin", RUN),
     ("activate", RUN),
     ("cancel", RUN),
@@ -297,8 +299,8 @@ fn main() -> ExitCode {
         Some("prune-archive") => prune_archive(&f),
         Some("recover") => recover(&f),
         Some(
-            c @ ("stats" | "stop" | "prepare" | "begin" | "activate" | "cancel" | "verify"
-            | "backup" | "export" | "barrier"),
+            c @ ("stats" | "stop" | "checkpoint" | "prepare" | "begin" | "activate" | "cancel"
+            | "verify" | "backup" | "export" | "barrier"),
         ) => {
             let admission = td_alloc::Alloc::UNLIMITED;
             admin(&admission, c, &f)
@@ -748,6 +750,7 @@ fn admin(admission: &td_alloc::Alloc, cmd: &str, f: &Flags) -> ExitCode {
             return stream_to(&mut s, kind, Path::new(o), &mut buf);
         }
         "stop" => adm::call(&mut s, Admin::Checkpoint, &[adm::STOP], &mut buf, &mut out),
+        "checkpoint" => adm::call(&mut s, Admin::Checkpoint, &[0], &mut buf, &mut out),
         "begin" | "activate" | "cancel" => {
             if let Some(b) = op_id.first_mut() {
                 *b = match cmd {
@@ -764,6 +767,17 @@ fn admin(admission: &td_alloc::Alloc, cmd: &str, f: &Flags) -> ExitCode {
     match r {
         Ok(Reply::Status(n)) => match adm::status(buf.get(..n).unwrap_or_default()) {
             Ok(fields) => {
+                let at = adm::u64_at(fields, 0).unwrap_or(0);
+                if cmd == "stop" && !closed(&mut s, STOP_WAIT, &mut [0u8; 64]) {
+                    return fail(
+                        1,
+                        format_args!(
+                            "the server answered the stop at commit {at} but had not exited \
+                             after {} s",
+                            STOP_WAIT.as_secs()
+                        ),
+                    );
+                }
                 let mut line = [0u8; LINE];
                 let k = describe(cmd, fields, &mut line);
                 out(line.get(..k).unwrap_or_default());
@@ -779,6 +793,30 @@ fn admin(admission: &td_alloc::Alloc, cmd: &str, f: &Flags) -> ExitCode {
             fail(1, format_args!("{kind:?}: {m}"))
         }
         Err(e) => fail(1, format_args!("{e}")),
+    }
+}
+
+/// How long `stop` waits for the server to exit once it answered.
+const STOP_WAIT: Duration = Duration::from_secs(60);
+
+/// Read `s` until the server closes it, which it does for the
+/// connection that asked the stop once it has let the store and the
+/// archive go; false if `wait` passes first or the read fails.
+fn closed(s: &mut UnixStream, wait: Duration, buf: &mut [u8]) -> bool {
+    use std::io::{ErrorKind, Read};
+    let until = std::time::Instant::now() + wait;
+    loop {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || s.set_read_timeout(Some(left)).is_err() {
+            return false;
+        }
+        match s.read(buf) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => return true,
+            Err(_) => return false,
+        }
     }
 }
 
@@ -946,7 +984,12 @@ fn describe(cmd: &str, fields: &[u8], out: &mut [u8]) -> usize {
         ),
         "stop" => writeln!(
             w,
-            "stopping at commit {}",
+            "the store is free at commit {}",
+            adm::u64_at(fields, 0).unwrap_or(0)
+        ),
+        "checkpoint" => writeln!(
+            w,
+            "checkpointed at commit {}",
             adm::u64_at(fields, 0).unwrap_or(0)
         ),
         "prepare" => {

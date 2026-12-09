@@ -153,6 +153,10 @@ pub struct Db<S: Storage, C: Clock> {
     slots: Vec<Slot>,
     snapshot_max_ns: u64,
     attached: AtomicBool,
+    /// A write or an upload was refused for room while releases waited:
+    /// the writer's next `needs_checkpoint` revokes any hold and, when a
+    /// checkpoint would reclaim any, checkpoints.
+    pressed: AtomicBool,
     /// The log's places (DESIGN.md §17), and its signal that they moved.
     log: Mutex<LogState>,
     log_moved: Condvar,
@@ -203,6 +207,7 @@ impl<S: Storage, C: Clock> Db<S, C> {
             slots,
             snapshot_max_ns: config.snapshot_max_ms.saturating_mul(1_000_000),
             attached: AtomicBool::new(false),
+            pressed: AtomicBool::new(false),
             log: Mutex::new(LogState::default()),
             log_moved: Condvar::new(),
             id: NEXT_DB.fetch_add(1, Ordering::Relaxed),
@@ -220,6 +225,16 @@ impl<S: Storage, C: Clock> Db<S, C> {
     pub fn store_now_ms(&self) -> Result<i64, Error> {
         let floor = self.lock()?.published.now_ms;
         Ok(self.clock.wall_ms().max(floor))
+    }
+
+    /// A write or an upload was refused for room while releases waited.
+    pub(crate) fn press(&self) {
+        self.pressed.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a refusal pressed since the last call.
+    pub(crate) fn take_pressed(&self) -> bool {
+        self.pressed.swap(false, Ordering::SeqCst)
     }
 
     /// Change the log's places and tell whoever waits.
@@ -617,6 +632,9 @@ impl<S: Storage, C: Clock> Db<S, C> {
         // No upload begins, and none in progress writes again, until an
         // engine attaches; it loads its own free set.
         let _ = self.uploads_reset();
+        // A press is its writer's: the next engine starts unpressed, and
+        // no upload presses after this.
+        self.take_pressed();
         self.attached.store(false, Ordering::SeqCst);
     }
 }

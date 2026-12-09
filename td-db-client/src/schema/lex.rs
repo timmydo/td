@@ -90,11 +90,11 @@ pub(crate) struct Lexer<'s> {
     pos: usize,
 }
 
-fn ident_start(b: u8) -> bool {
+pub(crate) fn ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_'
 }
 
-fn ident_byte(b: u8) -> bool {
+pub(crate) fn ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 

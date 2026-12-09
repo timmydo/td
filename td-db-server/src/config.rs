@@ -202,14 +202,9 @@ fn small(v: Option<&str>, lo: u32, hi: u32, what: &'static str) -> Result<u32, &
     number(v, u64::from(lo), u64::from(hi), what).map(|n| u32::try_from(n).unwrap_or(hi))
 }
 
+/// A role as the schema may name it, by the grammar's own rule.
 fn valid_name(n: &str) -> bool {
-    let b = n.as_bytes();
-    !b.is_empty()
-        && b.len() <= NAME_MAX
-        && b.first()
-            .is_some_and(|c| c.is_ascii_lowercase() || *c == b'_')
-        && b.iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+    n.len() <= NAME_MAX && td_db_client::schema::is_role_name(n.as_bytes())
 }
 
 const UPLOADS: u32 = MAX_UPLOADS as u32;
@@ -517,7 +512,7 @@ mod tests {
             ("uploads-per-connection 17", 1),
             ("executors 0", 1),
             ("role admin group 1", 1),
-            ("role Mail group 1", 1),
+            ("role 9mail group 1", 1),
             ("role mail", 1),
             ("role mail group 1\nrole mail group 2", 2),
             ("role mail group 1 group 2", 1),
@@ -543,6 +538,40 @@ mod tests {
         }
         let many: String = (0..17).map(|i| format!("role r{i} group 1\n")).collect();
         assert_eq!(Config::parse(&many).unwrap_err().line, 17);
+    }
+
+    /// A role is named as the schema's grammar names one: a name the
+    /// grammar takes, capitals included, is served; one it refuses is
+    /// refused here too, and `admin` besides (DESIGN.md §13, §16).
+    #[test]
+    fn role_names_are_the_schemas() {
+        let budget = td_alloc::Budget::new(1 << 20).unwrap();
+        let long = "r".repeat(NAME_MAX);
+        let longer = "r".repeat(NAME_MAX + 1);
+        for name in [
+            "mail",
+            "Mail",
+            "MAIL",
+            "_x",
+            "x9",
+            "role",
+            "key",
+            &long,
+            "9x",
+            "and",
+            "where",
+            "migration",
+            "a-b",
+            "é",
+            &longer,
+        ] {
+            let src = format!("store s version 1;\nrole {name};\n");
+            let schema = td_db_client::schema::Schema::parse(src.as_bytes(), &budget).is_ok();
+            let config = Config::parse(&format!("role {name} group 1\n")).is_ok();
+            assert_eq!(config, schema, "{name}");
+        }
+        assert!(Config::parse("role Mail group 1\n").is_ok());
+        assert!(Config::parse("role admin group 1\n").is_err());
     }
 
     #[test]

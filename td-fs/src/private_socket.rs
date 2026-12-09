@@ -118,10 +118,23 @@ pub fn check_server_socket(path: &Path) -> io::Result<()> {
         return Ok(());
     }
     let (parent, server) = shared_endpoint(path, caller, &socket)?;
-    for ancestor in parent.ancestors().skip(1) {
+    trusted_ancestors(parent, server, not_shared)
+}
+
+/// Validate every directory above `dir` as `check_server_socket` does a
+/// shared endpoint's: owned by root or `server`, a directory and not a
+/// link, and writable by neither group nor others, sticky or not. A
+/// server checks its run directory so before it changes anything under
+/// it.
+pub fn check_server_ancestors(dir: &Path, server: u32) -> io::Result<()> {
+    trusted_ancestors(dir, server, untrusted_ancestor)
+}
+
+fn trusted_ancestors(dir: &Path, server: u32, refusal: fn() -> io::Error) -> io::Result<()> {
+    for ancestor in dir.ancestors().skip(1) {
         let metadata = fs::symlink_metadata(ancestor)?;
         if !trusted_ancestor(&Node::of(&metadata), server) {
-            return Err(not_shared());
+            return Err(refusal());
         }
     }
     Ok(())
@@ -278,6 +291,12 @@ fn not_shared() -> io::Error {
         "Unix socket is neither private nor a trusted group-shared endpoint",
     )
 }
+fn untrusted_ancestor() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "a directory above is not root's or the server's, or a group or others may write it",
+    )
+}
 fn refused() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
@@ -406,6 +425,29 @@ mod tests {
             change(&mut shared);
             assert!(!shared.admits());
         }
+    }
+
+    #[test]
+    fn a_directory_is_checked_by_its_ancestors_alone() {
+        let uid = fs::metadata("/proc/self").unwrap().uid();
+        // Nothing above the root; the directory itself is not checked.
+        check_server_ancestors(Path::new("/"), uid).unwrap();
+        let root = TempDir::new("server-ancestors").unwrap();
+        let below = root.join("run");
+        fs::create_dir(&below).unwrap();
+        mode(&below, 0o777);
+        let above_ok = check_server_ancestors(root.path(), uid).is_ok();
+        // Its parent's mode counts; its own does not.
+        assert!(check_server_ancestors(&below.join("x"), uid).is_err());
+        mode(&root, 0o700);
+        assert_eq!(check_server_ancestors(&below, uid).is_ok(), above_ok);
+        mode(&root, 0o720);
+        assert!(check_server_ancestors(&below, uid).is_err());
+        mode(&root, 0o700);
+        // A link above is refused, whatever it names.
+        let link = root.join("link");
+        symlink(&below, &link).unwrap();
+        assert!(check_server_ancestors(&link.join("x"), uid).is_err());
     }
 
     #[test]

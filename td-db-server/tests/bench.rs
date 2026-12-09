@@ -9,7 +9,6 @@
     clippy::panic
 )]
 
-use std::path::PathBuf;
 use std::process::Command;
 
 /// Every case a run reports, by the start of its name.
@@ -59,23 +58,20 @@ const CASES: &[&str] = &[
     "mta/export",
 ];
 
-/// Where the run's stores go: the target's scratch, or the temporary
-/// directory where that path would push the server's sockets past 107
-/// bytes.
-fn dir() -> PathBuf {
-    let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    if target.as_os_str().len() <= 64 {
-        target
-    } else {
-        std::env::temp_dir()
-    }
+mod support;
+
+/// Where the run's stores and sockets go: a directory the server's
+/// start and its clients trust, short enough for its sockets.
+fn dir() -> td_fs::TempDir {
+    td_fs::TempDir::new_in(&support::short_root(), "tdbench").unwrap()
 }
 
 #[test]
 fn a_quick_run_reports_every_case() {
+    let dir = dir();
     let out = Command::new(env!("CARGO_BIN_EXE_td-db-bench"))
         .args(["all", "--quick", "--dir"])
-        .arg(dir())
+        .arg(dir.path())
         .arg("--server")
         .arg(env!("CARGO_BIN_EXE_td-db-server"))
         .output()

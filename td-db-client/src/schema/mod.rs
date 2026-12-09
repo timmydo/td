@@ -21,6 +21,18 @@ pub use ast::*;
 use core::fmt;
 use td_alloc::{Budget, BudgetVec};
 
+/// Whether `word` is a name a schema may declare a role by (DESIGN.md
+/// §13, "Grammar"): a letter or `_`, then letters, digits and `_`, at
+/// most [`IDENT_MAX`] bytes, case-sensitive, neither a reserved word
+/// nor `migration`.
+pub fn is_role_name(word: &[u8]) -> bool {
+    word.len() <= IDENT_MAX
+        && word.first().is_some_and(|&b| lex::ident_start(b))
+        && word.iter().all(|&b| lex::ident_byte(b))
+        && !lex::RESERVED.iter().any(|r| r.as_bytes() == word)
+        && word != parse::MIGRATION.as_bytes()
+}
+
 /// The longest schema source.
 pub const SOURCE_MAX: usize = 1 << 20;
 /// The longest identifier, in bytes.

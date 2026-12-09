@@ -6,7 +6,9 @@
 //! its `SchemaChanged` is that frame; a store error under a query, a
 //! resolve or a group that failed whole is `Busy` (an expired snapshot
 //! too), `Corrupt`, or else `Fatal`; only a transaction the engine
-//! refused unrun aborts `Space` or `Invalid`.
+//! refused unrun aborts `Space` or `Invalid`, besides an upload the
+//! store has no room for and nothing held would free (`Space`, the
+//! connection's own answer).
 
 use crate::catalog::Catalog;
 use crate::exec::ExecError;
