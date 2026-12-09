@@ -85,9 +85,9 @@ naming the layer, through one plain import. Kernel tests issue both
 requests on a regular file and require ENOTTY. Binding a real loop needs
 privilege. The booted installation fixture validates this path and requires
 the loop to clear after publication, including a reinstall after interruption.
-It uses optical and read-only raw media with 512-byte and 4Kn virtio targets
-on td-vmm, and optical and USB media with 512-byte and 4Kn NVMe targets
-and 512-byte AHCI targets on QEMU. The full-system diagnostic, whose guest
+It uses optical and read-only raw media with 512-byte and 4Kn virtio and
+NVMe targets on td-vmm, and optical and USB media with 512-byte and 4Kn
+NVMe targets and 512-byte AHCI targets on QEMU. The full-system diagnostic, whose guest
 already holds a read-only root loop, runs the same fixture route.
 
 Residuals. The claim's: a non-exclusive raw writer, or a privileged process

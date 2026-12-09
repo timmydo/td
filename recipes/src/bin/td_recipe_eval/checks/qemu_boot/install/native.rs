@@ -27,7 +27,7 @@ pub(super) fn boot(
         .arg(code)
         .arg(vars)
         .args(["--memory-mib", plan.mem]);
-    let sector_size = match (attachment, installation_target) {
+    let (sector_size, bus) = match (attachment, installation_target) {
         (FirmwareAttachment::Optical | FirmwareAttachment::NativeRawSource, Some(target)) => {
             if !disk.read_only {
                 return Err(error(
@@ -50,18 +50,20 @@ pub(super) fn boot(
                     "--install-target"
                 })
                 .arg(&target.path);
-            target.sector_size
+            (target.sector_size, target.bus)
         }
         (FirmwareAttachment::InstalledFixture, None) => {
             command.arg("--install-target").arg(disk.path);
-            disk.sector_size
+            (disk.sector_size, disk.bus)
         }
         (FirmwareAttachment::InstalledFixtureReordered, Some(decoy)) => {
-            if disk.sector_size.bytes() != decoy.sector_size.bytes() {
+            if disk.sector_size.bytes() != decoy.sector_size.bytes()
+                || disk.bus.label() != decoy.bus.label()
+            {
                 return Err(error(
                     admission,
                     "native-install",
-                    "reordered disks need matching geometry",
+                    "reordered disks need matching geometry and bus",
                 ));
             }
             command
@@ -69,7 +71,7 @@ pub(super) fn boot(
                 .arg(&decoy.path)
                 .arg("--install-target")
                 .arg(disk.path);
-            disk.sector_size
+            (disk.sector_size, disk.bus)
         }
         _ => {
             return Err(error(
@@ -81,6 +83,19 @@ pub(super) fn boot(
     };
     if matches!(sector_size, SectorSize::Bytes4096) {
         command.args(["--install-sector-size", "4096"]);
+    }
+    match bus {
+        DiskBus::Virtio => (),
+        DiskBus::Nvme => {
+            command.args(["--install-bus", "nvme"]);
+        }
+        DiskBus::Ahci => {
+            return Err(error(
+                admission,
+                "native-install",
+                "td-vmm has no AHCI controller",
+            ))
+        }
     }
     let _endpoints = if keyboard_console {
         let root = native_console::Endpoints::new(admission, "td-install-console")?;

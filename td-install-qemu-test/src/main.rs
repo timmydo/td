@@ -287,7 +287,11 @@ fn media_device(target: &str, paths: &[&'static str]) -> Result<&'static str, St
 }
 
 fn mount_source(target: &str) -> Result<&'static str, String> {
-    if target == "/dev/vdb" && read(Path::new("/sys/class/block/vda/ro"), 2)? == b"1\n" {
+    // A read-only virtio source precedes a virtio or NVMe target.
+    let raw = target != "/dev/vda"
+        && Path::new("/sys/class/block/vda").exists()
+        && read(Path::new("/sys/class/block/vda/ro"), 2)? == b"1\n";
+    if raw {
         mount_fixture_media(target, &["/dev/sr0", "/dev/sda", "/dev/sdb", "/dev/vda"])
     } else {
         mount_fixture_media(target, &["/dev/sr0", "/dev/sda", "/dev/sdb"])

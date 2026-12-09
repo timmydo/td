@@ -38,8 +38,10 @@ impl TargetDisk {
         )
     }
 
+    /// A virtio source disk takes the first virtio name, not an NVMe one.
     fn install_name(&self, source: &str) -> &'static str {
-        self.bus.name(source == "/dev/vda")
+        self.bus
+            .name(source == "/dev/vda" && matches!(self.bus, DiskBus::Virtio))
     }
 
     pub(super) fn fingerprint(&self) -> Result<(u64, String), String> {
@@ -455,13 +457,12 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
         (DiskBus::Nvme, SectorSize::Bytes512),
         (DiskBus::Nvme, SectorSize::Bytes4096),
     ] {
-        if native != matches!(bus, DiskBus::Virtio) {
-            continue;
-        }
-        let raw_medium = match bus {
-            DiskBus::Virtio => ("raw", FirmwareAttachment::NativeRawSource, "/dev/vda"),
-            DiskBus::Ahci => ("usb", FirmwareAttachment::Usb, "/dev/sdb"),
-            DiskBus::Nvme => ("usb", FirmwareAttachment::Usb, "/dev/sda"),
+        // td-vmm has no AHCI; QEMU keeps the AHCI, NVMe and USB cases.
+        let raw_medium = match (native, bus) {
+            (true, DiskBus::Ahci) | (false, DiskBus::Virtio) => continue,
+            (true, _) => ("raw", FirmwareAttachment::NativeRawSource, "/dev/vda"),
+            (false, DiskBus::Ahci) => ("usb", FirmwareAttachment::Usb, "/dev/sdb"),
+            (false, DiskBus::Nvme) => ("usb", FirmwareAttachment::Usb, "/dev/sda"),
         };
         for (name, attachment, source_device) in [
             ("optical", FirmwareAttachment::Optical, "/dev/sr0"),
@@ -507,6 +508,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
             };
             let uuid = install(&name, &target)?;
             if native
+                && matches!(bus, DiskBus::Virtio)
                 && matches!(attachment, FirmwareAttachment::Optical)
                 && matches!(sector_size, SectorSize::Bytes512)
             {
@@ -584,8 +586,8 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
             }
         }
     }
-    if native && volume_ids.len() != 5 {
-        return Err("native-install requires five independent volume identities".into());
+    if native && volume_ids.len() != 9 {
+        return Err("native-install requires nine independent volume identities".into());
     }
     let interrupted_live = scratch.path().join("interrupted.cpio");
     write(
@@ -859,7 +861,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
         None,
     )?;
     println!(
-        "PASS: native optical and raw disk installation on 512-byte and 4Kn virtio disks, UUID binding, persistent reordered boots, interruption recovery and refusals. The mounted writable source refused all formatters and released its claim after unmount. Both disks retained their contents."
+        "PASS: native optical and raw disk installation on 512-byte and 4Kn virtio and NVMe disks, UUID binding, persistent reordered boots, interruption recovery and refusals. The mounted writable source refused all formatters and released its claim after unmount. Both disks retained their contents."
     );
     Ok(())
 }
@@ -4647,6 +4649,16 @@ mod tests {
         assert_eq!(partition_name(DiskBus::Nvme.name(true), 2), "nvme1n1p2");
         assert_eq!(partition_name(DiskBus::Virtio.name(true), 2), "vdb2");
         assert_eq!(partition_name(DiskBus::Ahci.name(true), 2), "sdb2");
+        let mut target = TargetDisk {
+            path: PathBuf::new(),
+            read_only: false,
+            sector_size: SectorSize::Bytes512,
+            bus: DiskBus::Virtio,
+        };
+        assert_eq!(target.install_name("/dev/vda"), "vdb");
+        target.bus = DiskBus::Nvme;
+        assert_eq!(target.install_name("/dev/vda"), "nvme0n1");
+        assert_eq!(target.install_name("/dev/sr0"), "nvme0n1");
         let mut expected = inventory_expectation();
         expected.target_name = "nvme0n1";
         let nvme = INVENTORY_FIXTURE

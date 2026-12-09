@@ -18,17 +18,19 @@ refuses outside PID 1 and admits exactly one whole virtio, SCSI-named AHCI
 or NVMe namespace target with that serial; it accepts no command-line
 destination. This is test identification, not a real installer
 authorization mechanism. Firmware variables are private copies, networking is disabled,
-and the host boot runner owns deadlines and guest teardown. Pinned OVMF boots the same hybrid image as optical media or a
-read-only virtio disk and installs to 512-byte and 4Kn virtio destinations.
+and the host boot runner owns deadlines and guest teardown. Pinned OVMF
+boots the same hybrid image as optical media or a read-only virtio disk
+and installs to 512-byte and 4Kn virtio and NVMe destinations.
 A second fresh optical 512-byte installation brings the native total to
-five distinct volume UUIDs. At both sector sizes, the host
+nine distinct volume UUIDs. At both sector sizes on each bus, the host
 boots the installed disk with a duplicate volume identity, alone and after
 a blank disk of matching geometry. The optical interrupted-publication, refusal
 and reinstallation sequence also runs on td-vmm, as do the optical
 undersized-target, read-only-target, scratch-exhaustion and corrupt-payload
 cases. A writable virtio source exercises mounted-media exclusion on td-vmm.
-QEMU runs the USB interruption and refusal cases and the AHCI and NVMe
-installations. The full-system matrix boots optical and raw-disk media on td-vmm.
+QEMU runs the USB interruption and refusal cases, the AHCI installations
+and NVMe installations from SATA optical and USB media. The full-system
+matrix boots optical and raw-disk media on td-vmm.
 Each fixture boot defaults to 180 seconds. A positive
 TD_QEMU_BOOT_TIMEOUT_SECS overrides that limit.
 Target discovery also retries a matched node that has not yet appeared in
@@ -61,8 +63,9 @@ and sync.
 
 The installer polls for thirty seconds among /dev/sr0 (optical) and
 /dev/sda or /dev/sdb (USB), excluding the selected installation target.
-When the serial identifies /dev/vdb as the destination and /dev/vda is
-read-only, the fixture also checks /dev/vda for the raw hybrid medium. QEMU adds an
+When the serial identifies another disk than /dev/vda as the destination
+and /dev/vda is read-only, the fixture also checks /dev/vda for the raw
+hybrid medium. QEMU adds an
 empty default CD-ROM in both attachments: /dev/sr1 during optical boots
 (outside this candidate list) and /dev/sr0 during USB boots. A read-only
 block-device open must succeed; Linux ENOMEDIUM (123) skips an empty drive
@@ -478,15 +481,18 @@ retain their independent evidence. The report supplies no device identity,
 destination eligibility, immutable plan or destructive consent.
 
 NVMe adds the positive four-boot sequence at both 512-byte and 4096-byte
-geometry through each media attachment: sixteen additional small-oracle
-boots. Every disk gets its own QEMU nvme controller and one namespace;
-logical and physical geometry follow that namespace into detached boots.
+geometry through each media attachment: sixteen small-oracle boots on
+each runner. QEMU attaches optical and USB media; td-vmm attaches optical
+and read-only raw virtio media, which stays vda. Every disk gets its own
+NVMe controller and one namespace; logical and physical geometry follow
+that namespace into detached boots.
 The reordered disk must move from nvme0n1p2 to nvme1n1p2 while retaining
 its configured volume UUID. Inventory partition naming also inserts the
 required p separator, as does the guest partition-refresh check. Optical
 and USB sources remain sr0 and sda.
-Controller discovery order can fail the strict pathname oracle just as
-SCSI ordering can; accepting an unchanged path would lose that evidence.
+Linux probes NVMe controllers asynchronously on both runners, so
+discovery order can fail the strict pathname oracle just as SCSI
+ordering can; accepting an unchanged path would lose that evidence.
 
 The fixture accepts only nvme<digits>n<digits> whole-namespace names,
 reads device/serial and permits trailing ASCII padding on the fixed-width
@@ -499,8 +505,9 @@ and disables NVME_MULTIPATH, and checks the resolved values before building.
 MSI/MSI-X is the chosen PCI profile, not an NVMe requirement: the driver
 can fall back to INTx. Enabling PCI_MSI also changes interrupt selection
 for other PCI drivers, so the installed virtio desktop must
-pass with this kernel. This is direct PCI namespace coverage in QEMU,
-not a physical NVMe, hotplug,
+pass with this kernel; td-vmm's controllers exercise the INTx fallback.
+This is direct PCI namespace coverage in QEMU and td-vmm, not a physical
+NVMe, hotplug,
 multipath, RAID or full-system NVMe compatibility claim. The native
 full-system matrix uses virtio destinations.
 
