@@ -1,6 +1,6 @@
 //! Typed, bounded CSS length arithmetic. Percentages remain explicit.
 use crate::syntax::{Component, Token};
-use crate::values::{self, Length, Unit, MAX_ABSOLUTE_VALUE};
+use crate::values::{self, Length, Unit, Viewport, MAX_ABSOLUTE_VALUE};
 use crate::Error;
 
 pub const MAX_CALC_PARTS: usize = 1024;
@@ -11,6 +11,12 @@ pub(crate) struct Linear {
     px: f64,
     em: f64,
     rem: f64,
+    /// Viewport units: `vw`, `vh`, `vmin` and `vmax`, each in hundredths
+    /// of its side.
+    vw: f64,
+    vh: f64,
+    vmin: f64,
+    vmax: f64,
     percent: f64,
     has_percent: bool,
     has_length: bool,
@@ -21,34 +27,58 @@ impl Linear {
             px: f(self.px),
             em: f(self.em),
             rem: f(self.rem),
+            vw: f(self.vw),
+            vh: f(self.vh),
+            vmin: f(self.vmin),
+            vmax: f(self.vmax),
             percent: f(self.percent),
             has_percent: self.has_percent,
             has_length: self.has_length,
         };
-        [result.px, result.em, result.rem, result.percent]
+        result
+            .coefficients()
             .iter()
             .all(|n| n.is_finite())
             .then_some(result)
+    }
+    fn coefficients(&self) -> [f64; 8] {
+        [
+            self.px,
+            self.em,
+            self.rem,
+            self.vw,
+            self.vh,
+            self.vmin,
+            self.vmax,
+            self.percent,
+        ]
     }
     fn add(self, other: Self, sign: f64) -> Option<Self> {
         Self {
             px: self.px + sign * other.px,
             em: self.em + sign * other.em,
             rem: self.rem + sign * other.rem,
+            vw: self.vw + sign * other.vw,
+            vh: self.vh + sign * other.vh,
+            vmin: self.vmin + sign * other.vmin,
+            vmax: self.vmax + sign * other.vmax,
             percent: self.percent + sign * other.percent,
             has_percent: self.has_percent || other.has_percent,
             has_length: self.has_length || other.has_length,
         }
         .map(|n| n)
     }
-    /// Whether computing it reads a font size.
-    pub(crate) fn font_relative(&self) -> bool {
-        self.em != 0.0 || self.rem != 0.0
+    /// Whether computing it reads a font size or the viewport.
+    pub(crate) fn relative(&self) -> bool {
+        [self.em, self.rem, self.vw, self.vh, self.vmin, self.vmax]
+            .iter()
+            .any(|n| *n != 0.0)
     }
     pub(crate) fn compute(
         self,
         em: f64,
         rem: f64,
+        viewport: Viewport,
         percentage_basis: Option<f64>,
         non_negative: bool,
     ) -> Length {
@@ -57,18 +87,31 @@ impl Linear {
         } else {
             -MAX_ABSOLUTE_VALUE
         };
+        // The length terms; with a percentage's basis, its term beside.
+        let lengths = [
+            (self.px, 1.0),
+            (self.em, em),
+            (self.rem, rem),
+            (self.vw, viewport.unit(Unit::Vw)),
+            (self.vh, viewport.unit(Unit::Vh)),
+            (self.vmin, viewport.unit(Unit::Vmin)),
+            (self.vmax, viewport.unit(Unit::Vmax)),
+        ];
         if let Some(basis) = percentage_basis {
-            return Length::Px(
-                sum(&[
-                    (self.px, 1.0),
-                    (self.em, em),
-                    (self.rem, rem),
-                    (self.percent, basis / 100.0),
-                ])
-                .clamp(min, MAX_ABSOLUTE_VALUE),
-            );
+            let [px, em, rem, vw, vh, vmin, vmax] = lengths;
+            let all = [
+                px,
+                em,
+                rem,
+                vw,
+                vh,
+                vmin,
+                vmax,
+                (self.percent, basis / 100.0),
+            ];
+            return Length::Px(sum(&all).clamp(min, MAX_ABSOLUTE_VALUE));
         }
-        let px = sum(&[(self.px, 1.0), (self.em, em), (self.rem, rem)]);
+        let px = sum(&lengths);
         if self.has_percent {
             Length::Calc {
                 px,
@@ -271,6 +314,10 @@ impl Parser<'_> {
                 match unit {
                     Unit::Em => result.em = n,
                     Unit::Rem => result.rem = n,
+                    Unit::Vw => result.vw = n,
+                    Unit::Vh => result.vh = n,
+                    Unit::Vmin => result.vmin = n,
+                    Unit::Vmax => result.vmax = n,
                     Unit::Percent => {
                         result.percent = n;
                         result.has_percent = true;

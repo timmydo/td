@@ -300,8 +300,11 @@ fn custom_ident(name: &str) -> bool {
 }
 fn relative(size: &TrackSize<Axis>) -> bool {
     let axis = |a: &Axis| match a {
-        Axis::Length(_, unit) => matches!(unit, Unit::Em | Unit::Rem),
-        Axis::Calculated(value) => value.font_relative(),
+        Axis::Length(_, unit) => matches!(
+            unit,
+            Unit::Em | Unit::Rem | Unit::Vw | Unit::Vh | Unit::Vmin | Unit::Vmax
+        ),
+        Axis::Calculated(value) => value.relative(),
     };
     let breadth = |b: &Breadth<Axis>| matches!(b, Breadth::Length(a) if axis(a));
     match size {
@@ -322,15 +325,7 @@ fn fixed(size: &TrackSize<Axis>) -> bool {
 }
 /// A nonnegative length or percentage, calc() included.
 fn length_percentage(c: &Component) -> Result<Option<Axis>, Error> {
-    Ok(
-        match parse_length(GridAutoRows, core::slice::from_ref(c))? {
-            Some(Specified::Length(n, unit)) if !matches!(unit, Unit::Auto) => {
-                Some(Axis::Length(n, unit))
-            }
-            Some(Specified::Calculated(value)) => Some(Axis::Calculated(value)),
-            _ => None,
-        },
-    )
+    parse_axis(GridAutoRows, c)
 }
 fn breadth(c: &Component, flex: bool) -> Result<Option<Breadth<Axis>>, Error> {
     if let Some(name) = c.ident() {
@@ -419,7 +414,7 @@ fn track_list(v: &[Component], lists: Lists, memory: &Budget) -> Result<Option<B
     Ok(Some(built))
 }
 /// A built list as its value: computed now when no length needs the
-/// element's font sizes, else per element.
+/// element's font sizes or the viewport, else per element.
 fn tracks(built: Built, memory: &Budget) -> Result<Specified, Error> {
     let relative = built.relative;
     let list = built.finish(memory)?;
@@ -428,7 +423,7 @@ fn tracks(built: Built, memory: &Budget) -> Result<Specified, Error> {
     } else {
         Specified::Ready(ComputedValue::GridTracks(BudgetShared::new(
             memory,
-            compute(&list, 0.0, 0.0, memory)?,
+            compute(&list, 0.0, 0.0, Viewport::NONE, memory)?,
         )?))
     })
 }
@@ -460,16 +455,17 @@ pub(super) fn compute(
     list: &TrackList<Axis>,
     em: f64,
     rem: f64,
+    viewport: Viewport,
     memory: &Budget,
 ) -> Result<TrackList, Error> {
     let length = |a: &Axis| match a {
         Axis::Length(n, Unit::Percent) => {
             Length::Percent(n.clamp(-MAX_ABSOLUTE_VALUE, MAX_ABSOLUTE_VALUE))
         }
-        Axis::Length(n, unit) => {
-            Length::Px((n * unit_px(*unit, em, rem)).clamp(-MAX_ABSOLUTE_VALUE, MAX_ABSOLUTE_VALUE))
-        }
-        Axis::Calculated(value) => value.compute(em, rem, None, true),
+        Axis::Length(n, unit) => Length::Px(
+            (n * unit_px(*unit, em, rem, viewport)).clamp(-MAX_ABSOLUTE_VALUE, MAX_ABSOLUTE_VALUE),
+        ),
+        Axis::Calculated(value) => value.compute(em, rem, viewport, None, true),
     };
     let breadth = |b: &Breadth<Axis>| match b {
         Breadth::Length(a) => Breadth::Length(length(a)),

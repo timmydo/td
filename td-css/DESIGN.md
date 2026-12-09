@@ -400,7 +400,15 @@ resolver and carries no import layer or supports() condition.
 
 Values are typed and deterministic; absolute lengths use CSS px (96 per
 inch), independent of display scale. Accepted units are px, pt, pc, in,
-cm, mm, q, em and rem; bare zero is a length. Percentages on margin,
+cm, mm, q, em and rem, and the viewport units vw, vh, vmin and vmax with
+their small, large and dynamic forms (`svw`, `lvh`, `dvmin` and the
+rest), which a page with no browser chrome sliding over it sizes alike;
+bare zero is a length. A viewport unit is a hundredth of the style set's
+environment's width, height, the lesser or the greater of the two
+(below, "Conditional rules"), computed to px with the element's other
+lengths, in calc() too: the set is compiled for one viewport, so a
+changed viewport is a recompiled set. vi, vb and the container units
+are not accepted. Percentages on margin,
 padding, width and height stay percentages for layout to resolve.
 Font-size percentages and em use the parent's computed font size; other
 em lengths use the element's computed font size. Other units, and
@@ -765,9 +773,10 @@ keywords, any other list to `ComputedValue::GridTracks`, a `TrackList`
 of items in order (a name list's range of the names stored beside them,
 a size, or a `repeat()` with the length of the body after it), its
 repeats kept compact. Lengths compute as flex-basis's: px at the
-element's font sizes, percentages and calc()'s percentage kept, calc()
-clamped to nonnegative. A list with no em or rem computes once, as
-parsed, and every element it applies to shares it; one with them
+element's font sizes and the viewport, percentages and calc()'s
+percentage kept, calc() clamped to nonnegative. A list with no em, rem
+or viewport unit computes once, as parsed, and every element it applies
+to shares it; one with them
 computes per element, and ComputeStats' `grid_items` counts its items
 each time, which td-layout weighs a cascade work unit each (its
 DESIGN.md §6), even for an element `display: none` keeps out of the
@@ -1021,7 +1030,7 @@ All td-css-owned heap storage uses td-alloc. Token text up to 14 UTF-8
 bytes lives inline in its enclosing owner.
 Text from 15 through 62 bytes uses one shared fixed SmallText allocation;
 longer text uses a shared BudgetString. Custom maps, retained custom-token
-arrays, font families, rare-property groups and grid track lists, areas, lines and a track list's names use immutable BudgetShared owners; nested component arrays use BudgetVec.
+arrays, font families, rare-property groups, grid track lists, areas, lines and a track list's names, and a declared calc() length's coefficients (held apart so its eight terms do not size every other declaration) use immutable BudgetShared owners; nested component arrays use BudgetVec.
 Component construction counts immediate children with a fixed bounded
 delimiter stack before reserving exact capacity.
 Mutable arrays and small ordered maps use BudgetVec and BudgetMap.

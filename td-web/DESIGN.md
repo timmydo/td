@@ -1305,9 +1305,10 @@ dropped there.
   again").
 - A height alone lays the page out again at that height, which
   td-layout gives the root as its definite height, without compiling
-  or cascading: height and orientation media queries keep answering
-  for the size the page was last styled at, until a width or scale
-  change styles it again.
+  or cascading: height and orientation media queries, and lengths in
+  `vh`, `vmin` and `vmax` (td-css/DESIGN.md, "Computed property
+  set"), keep answering for the size the page was last styled at,
+  until a width or scale change styles it again.
 - A page arriving takes every step.
 - For a text page, a change of face or scale counts its text again in
   the least viewport (below, "Cuts") before it is laid out, and cuts it
@@ -3603,8 +3604,8 @@ td-layout's automatic one (increment 6); of generated content
 hidden rather than showing inline); and a pseudo-element's inline
 margins, borders and padding, as any inline box's; presentational
 attributes; web fonts
-(`@font-face` is skipped); background images, border radii, shadows,
-transforms and viewport units (td-css computes none); SVG and MathML,
+(`@font-face` is skipped); background images, border radii, shadows
+and transforms (td-css computes none); SVG and MathML,
 outside td-dom's projection; frames, `object`, `embed`, `video` and
 `audio`; and `:visited`, which td-css never matches.
 

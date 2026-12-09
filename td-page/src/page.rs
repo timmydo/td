@@ -1534,6 +1534,34 @@ pub(crate) mod tests {
         laid_for(markup, Source::Markup, WANT)
     }
 
+    /// Viewport units size a box by the viewport the page is styled for.
+    #[test]
+    fn viewport_units_are_the_viewport_laid() {
+        let markup = "<body style=margin:0><div id=v style=width:50vw;height:10vh></div>\
+                      <div id=m style=\"width:calc(10vmax + 1px);height:10vmin\"></div>";
+        for (width, height) in [(400.0, 300.0), (600.0, 1000.0)] {
+            let page = laid_for(
+                markup,
+                Source::Markup,
+                Want {
+                    width,
+                    height,
+                    ..WANT
+                },
+            );
+            let border = |id: &str| {
+                let node = page.tree().target(id).unwrap();
+                let g = page.layout.boxes.iter().find(|g| g.node == node).unwrap();
+                (g.border.width, g.border.height)
+            };
+            assert_eq!(border("v"), (width / 2.0, height / 10.0));
+            assert_eq!(
+                border("m"),
+                (width.max(height) / 10.0 + 1.0, width.min(height) / 10.0)
+            );
+        }
+    }
+
     /// A float's box, and those in it, paint after the in-flow boxes
     /// of the page, whose backgrounds would otherwise cover it; the rest
     /// keep tree order, an ancestor before its descendants.

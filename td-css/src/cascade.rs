@@ -135,6 +135,8 @@ pub struct StyleSet {
     /// The initial rare group every style that sets none of its
     /// longhands shares.
     rare: BudgetShared<values::Rare>,
+    /// The environment's viewport, which viewport units compute against.
+    viewport: values::Viewport,
 }
 
 /// Per-call counters, including partial work when computation is refused.
@@ -655,10 +657,13 @@ impl StyleSet {
                 parent,
                 font_size,
                 color,
-                if parent.is_none() {
-                    font_size
-                } else {
-                    root_font_size
+                values::Root {
+                    font_size: if parent.is_none() {
+                        font_size
+                    } else {
+                        root_font_size
+                    },
+                    viewport: self.viewport,
                 },
                 &memory,
             )?;
@@ -704,7 +709,10 @@ impl StyleSet {
                 parent,
                 font_size,
                 color,
-                root_font_size,
+                values::Root {
+                    font_size: root_font_size,
+                    viewport: self.viewport,
+                },
                 &memory,
             )?;
             if *property == Property::JustifyItems {
@@ -774,6 +782,10 @@ impl<'a> Compiler<'a> {
                 rules: BudgetVec::new(memory)?,
                 index: index::RuleIndex::new(memory)?,
                 rare: BudgetShared::new(memory, values::Rare::initial()?)?,
+                viewport: values::Viewport {
+                    width: environment.width,
+                    height: environment.height,
+                },
             },
             declarations: 0,
             walked: 0,

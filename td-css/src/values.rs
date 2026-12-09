@@ -815,7 +815,7 @@ impl Specified {
             Self::Ready(v) => Self::Ready(v.try_clone()?),
             Self::CurrentColor => Self::CurrentColor,
             Self::Length(n, u) => Self::Length(*n, *u),
-            Self::Calculated(v) => Self::Calculated(*v),
+            Self::Calculated(v) => Self::Calculated(v.try_clone()?),
             Self::RelativeWeight(v) => Self::RelativeWeight(*v),
             Self::Spacing(axes) => Self::Spacing(axes.try_clone()?),
             Self::Tracks(list) => Self::Tracks(list.try_clone()?),
@@ -873,7 +873,8 @@ pub(crate) enum Specified {
     Ready(ComputedValue),
     CurrentColor,
     Length(f64, Unit),
-    Calculated(calc::Linear),
+    /// A calc(), held apart: its coefficients are most of a value's size.
+    Calculated(BudgetShared<calc::Linear>),
     RelativeWeight(bool),
     /// `border-spacing`'s two axes, each a length or calc(), shared so
     /// every other value stays as small as it was.
@@ -910,8 +911,47 @@ pub(crate) enum Unit {
     Q,
     Em,
     Rem,
+    Vw,
+    Vh,
+    Vmin,
+    Vmax,
     Percent,
     Auto,
+}
+
+/// The viewport a style set's viewport units are computed against: its
+/// environment's width and height in CSS px (DESIGN.md, "Computed
+/// property set").
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Viewport {
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Viewport {
+    /// No viewport: for a value no viewport unit reaches.
+    pub(crate) const NONE: Self = Self {
+        width: 0.0,
+        height: 0.0,
+    };
+    /// Px in one viewport unit; nothing for any other.
+    pub(crate) fn unit(self, unit: Unit) -> f64 {
+        match unit {
+            Unit::Vw => self.width / 100.0,
+            Unit::Vh => self.height / 100.0,
+            Unit::Vmin => self.width.min(self.height) / 100.0,
+            Unit::Vmax => self.width.max(self.height) / 100.0,
+            _ => 0.0,
+        }
+    }
+}
+
+/// What every element's lengths share: the root's computed font size,
+/// for `rem`, and the viewport.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Root {
+    pub font_size: f64,
+    pub viewport: Viewport,
 }
 
 #[derive(Debug)]
@@ -1185,6 +1225,15 @@ fn number(text: &str) -> Option<f64> {
     text.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// The length units a computed length takes: the absolute ones, the
+/// font-relative em and rem, and the viewport units with their small,
+/// large and dynamic forms, which a page without browser chrome over it
+/// sizes alike.
+const LENGTH_UNITS: &[&str] = &[
+    "px", "pt", "pc", "in", "cm", "mm", "q", "em", "rem", "vw", "svw", "lvw", "dvw", "vh", "svh",
+    "lvh", "dvh", "vmin", "svmin", "lvmin", "dvmin", "vmax", "svmax", "lvmax", "dvmax",
+];
+
 pub(crate) fn length(value: &Component) -> Option<(f64, Unit)> {
     match value {
         Component::Token(Token::Number(n)) if number(&n.representation)? == 0.0 => {
@@ -1192,10 +1241,7 @@ pub(crate) fn length(value: &Component) -> Option<(f64, Unit)> {
         }
         Component::Token(Token::Percentage(n)) => Some((number(&n.representation)?, Unit::Percent)),
         Component::Token(Token::Dimension(n, unit)) => {
-            let unit = match syntax::keyword(
-                unit,
-                &["px", "pt", "pc", "in", "cm", "mm", "q", "em", "rem"],
-            )? {
+            let unit = match syntax::keyword(unit, LENGTH_UNITS)? {
                 "px" => Unit::Px,
                 "pt" => Unit::Pt,
                 "pc" => Unit::Pc,
@@ -1205,6 +1251,10 @@ pub(crate) fn length(value: &Component) -> Option<(f64, Unit)> {
                 "q" => Unit::Q,
                 "em" => Unit::Em,
                 "rem" => Unit::Rem,
+                "vw" | "svw" | "lvw" | "dvw" => Unit::Vw,
+                "vh" | "svh" | "lvh" | "dvh" => Unit::Vh,
+                "vmin" | "svmin" | "lvmin" | "dvmin" => Unit::Vmin,
+                "vmax" | "svmax" | "lvmax" | "dvmax" => Unit::Vmax,
                 _ => return None,
             };
             Some((number(&n.representation)?, unit))
@@ -1276,17 +1326,44 @@ fn parse_value(
         }
         FontWeight => weight(values),
         p if layout::extra(p) => layout::parse(p, values, memory)?,
-        _ => parse_length(property, values)?,
+        _ => parse_length(property, values, memory)?,
     };
     Ok(result)
 }
 
-fn parse_length(property: Property, values: &[Component]) -> Result<Option<Specified>, Error> {
+/// A length, percentage or calc(); a calc() is held apart, so the one
+/// with viewport units costs every other declaration nothing.
+fn parse_length(
+    property: Property,
+    values: &[Component],
+    memory: &Budget,
+) -> Result<Option<Specified>, Error> {
     if let [value @ Component::Function { .. }] = values {
-        Ok(calc::parse(value, !property.no_percentage())?.map(Specified::Calculated))
+        let Some(linear) = calc::parse(value, !property.no_percentage())? else {
+            return Ok(None);
+        };
+        Ok(Some(Specified::Calculated(BudgetShared::new(
+            memory, linear,
+        )?)))
     } else {
         Ok(parse_length_property(property, values))
     }
+}
+
+/// One `property` length, percentage or calc() as an axis of a value
+/// that holds several (`border-spacing`, a track size); none for auto.
+fn parse_axis(property: Property, value: &Component) -> Result<Option<Axis>, Error> {
+    if let Component::Function { .. } = value {
+        return Ok(calc::parse(value, !property.no_percentage())?.map(Axis::Calculated));
+    }
+    Ok(
+        match parse_length_property(property, core::slice::from_ref(value)) {
+            Some(Specified::Length(n, unit)) if !matches!(unit, Unit::Auto) => {
+                Some(Axis::Length(n, unit))
+            }
+            _ => None,
+        },
+    )
 }
 
 fn parse_length_property(property: Property, values: &[Component]) -> Option<Specified> {
@@ -1484,9 +1561,13 @@ pub(crate) fn compute_value(
     parent: Option<&ComputedStyle>,
     font_size: f64,
     color: Color,
-    root_font_size: f64,
+    root: Root,
     memory: &Budget,
 ) -> Result<ComputedValue, Error> {
+    let Root {
+        font_size: root_font_size,
+        viewport,
+    } = root;
     let initial = || {
         if property.border_color() {
             Ok(ComputedValue::Color(color))
@@ -1557,12 +1638,13 @@ pub(crate) fn compute_value(
             ComputedValue::Length(value.compute(
                 em,
                 root_font_size,
+                viewport,
                 (matches!(property, Property::FontSize | Property::LineHeight)).then_some(em),
                 !property.signed_length(),
             ))
         }
-        Specified::Spacing(axes) => spacing(axes, font_size, root_font_size),
-        Specified::Tracks(list) => tracks(list, font_size, root_font_size, memory)?,
+        Specified::Spacing(axes) => spacing(axes, font_size, root_font_size, viewport),
+        Specified::Tracks(list) => tracks(list, font_size, root_font_size, viewport, memory)?,
         Specified::Length(value, unit) => {
             let em = if property == Property::FontSize {
                 parent.map(ComputedStyle::font_size).unwrap_or(16.0)
@@ -1575,7 +1657,7 @@ pub(crate) fn compute_value(
                 Unit::Percent if !matches!(property, Property::FontSize | Property::LineHeight) => {
                     Length::Percent(clamp(*value))
                 }
-                _ => Length::Px(clamp(value * unit_px(*unit, em, root_font_size))),
+                _ => Length::Px(clamp(value * unit_px(*unit, em, root_font_size, viewport))),
             };
             ComputedValue::Length(length)
         }
@@ -1588,25 +1670,28 @@ fn tracks(
     list: &TrackList<Axis>,
     em: f64,
     root_font_size: f64,
+    viewport: Viewport,
     memory: &Budget,
 ) -> Result<ComputedValue, Error> {
     Ok(ComputedValue::GridTracks(BudgetShared::new(
         memory,
-        grid::compute(list, em, root_font_size, memory)?,
+        grid::compute(list, em, root_font_size, viewport, memory)?,
     )?))
 }
 /// `border-spacing` computed: out of compute_value's common path, which
 /// every property of every element takes.
 #[inline(never)]
-fn spacing(axes: &(Axis, Axis), em: f64, root_font_size: f64) -> ComputedValue {
+fn spacing(axes: &(Axis, Axis), em: f64, root_font_size: f64, viewport: Viewport) -> ComputedValue {
     let axis = |axis: &Axis| match axis {
         Axis::Length(value, unit) => {
-            (value * unit_px(*unit, em, root_font_size)).clamp(0.0, MAX_ABSOLUTE_VALUE)
+            (value * unit_px(*unit, em, root_font_size, viewport)).clamp(0.0, MAX_ABSOLUTE_VALUE)
         }
-        Axis::Calculated(value) => match value.compute(em, root_font_size, Some(0.0), true) {
-            Length::Px(px) => px,
-            _ => 0.0,
-        },
+        Axis::Calculated(value) => {
+            match value.compute(em, root_font_size, viewport, Some(0.0), true) {
+                Length::Px(px) => px,
+                _ => 0.0,
+            }
+        }
     };
     ComputedValue::Spacing {
         horizontal: axis(&axes.0),
@@ -1614,7 +1699,7 @@ fn spacing(axes: &(Axis, Axis), em: f64, root_font_size: f64) -> ComputedValue {
     }
 }
 /// Px in one `unit`; a percentage is of `em`, as font-size's is.
-fn unit_px(unit: Unit, em: f64, root_font_size: f64) -> f64 {
+fn unit_px(unit: Unit, em: f64, root_font_size: f64, viewport: Viewport) -> f64 {
     match unit {
         Unit::Px => 1.0,
         Unit::Pt => 96.0 / 72.0,
@@ -1625,6 +1710,7 @@ fn unit_px(unit: Unit, em: f64, root_font_size: f64) -> f64 {
         Unit::Q => 96.0 / 101.6,
         Unit::Em => em,
         Unit::Rem => root_font_size,
+        Unit::Vw | Unit::Vh | Unit::Vmin | Unit::Vmax => viewport.unit(unit),
         Unit::Percent => em / 100.0,
         Unit::Auto => 0.0,
     }

@@ -1,7 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 use super::*;
 use crate::test_tree::{tree, Handle};
-use crate::values::{Color, ComputedValue as V, Decoration, Family, Length};
+use crate::values::{
+    Breadth, Color, ComputedValue as V, Decoration, Family, Length, TrackItem, TrackSize,
+};
 
 fn compute(css: &str, inline: &str) -> ComputedStyle {
     let nodes = tree();
@@ -519,7 +521,7 @@ fn unsupported_or_invalid_values_do_not_erase_valid_ones() {
     }
     for invalid in [
         "-1px",
-        "1vw",
+        "1vi",
         "1",
         "calc(1px * 2px)",
         "1e999px",
@@ -1435,4 +1437,84 @@ fn the_html_sheet_tests_no_rule_against_every_element() {
     // without those elements does not test them.
     let set = StyleSet::new(&[(Origin::UserAgent, HTML_UA_CSS)]).unwrap();
     assert_eq!(set.index.universal_count(), 0);
+}
+
+#[test]
+fn viewport_units_compute_against_the_environment() {
+    let nodes = tree();
+    let e = Handle {
+        nodes: &nodes,
+        index: 3,
+    };
+    let wide = Environment {
+        width: 800.0,
+        height: 400.0,
+        ..Environment::default()
+    };
+    let css = "p { width: 50vw; height: 25vh; margin-left: 10vmin; margin-right: 10vmax; \
+               padding-top: calc(10vw - 1vh + 2px); padding-bottom: calc(50% + 1vw); \
+               font-size: 4svw; min-width: 2DVH; max-width: 3lvmax; text-indent: -1vw; \
+               border-spacing: 1vw 1vh; grid-template-columns: 10vw 1fr; \
+               grid-template-rows: calc(5vh + 1px) }";
+    let set = StyleSet::new_with_environment(&[(Origin::Author, css)], &wide).unwrap();
+    let style = set.compute(&e, None, 16.0, "").unwrap();
+    let px = |property| match style.get(property) {
+        Some(V::Length(length)) => *length,
+        other => panic!("{property:?} {other:?}"),
+    };
+    assert_eq!(px(Property::Width), Length::Px(400.0));
+    assert_eq!(px(Property::Height), Length::Px(100.0));
+    assert_eq!(px(Property::MarginLeft), Length::Px(40.0));
+    assert_eq!(px(Property::MarginRight), Length::Px(80.0));
+    assert_eq!(px(Property::PaddingTop), Length::Px(78.0));
+    assert_eq!(
+        px(Property::PaddingBottom),
+        Length::Calc {
+            px: 8.0,
+            percent: 50.0,
+            non_negative: true
+        }
+    );
+    assert_eq!(px(Property::FontSize), Length::Px(32.0));
+    assert_eq!(px(Property::MinWidth), Length::Px(8.0));
+    assert_eq!(px(Property::MaxWidth), Length::Px(24.0));
+    assert_eq!(px(Property::TextIndent), Length::Px(-8.0));
+    assert_eq!(
+        style.get(Property::BorderSpacing),
+        Some(&V::Spacing {
+            horizontal: 8.0,
+            vertical: 4.0
+        })
+    );
+    let first = |property| {
+        let Some(V::GridTracks(list)) = style.get(property) else {
+            panic!("{:?}", style.get(property));
+        };
+        match list.items().first() {
+            Some(TrackItem::Size(TrackSize::Breadth(Breadth::Length(length)))) => *length,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(first(Property::GridTemplateColumns), Length::Px(80.0));
+    assert_eq!(first(Property::GridTemplateRows), Length::Px(21.0));
+    // The default environment is 1280 by 720.
+    let default = StyleSet::new(&[(Origin::Author, "p { width: 10vw; height: 10vh }")]).unwrap();
+    let style = default.compute(&e, None, 16.0, "").unwrap();
+    assert_eq!(
+        style.get(Property::Width),
+        Some(&V::Length(Length::Px(128.0)))
+    );
+    assert_eq!(
+        style.get(Property::Height),
+        Some(&V::Length(Length::Px(72.0)))
+    );
+    // Units td does not compute stay invalid: the declaration is dropped.
+    for inline in ["width: 10vi", "width: 10vb", "width: 10cqw", "width: 10ex"] {
+        let style = compute("", inline);
+        assert_eq!(
+            style.get(Property::Width),
+            Some(&V::Length(Length::Auto)),
+            "{inline}"
+        );
+    }
 }

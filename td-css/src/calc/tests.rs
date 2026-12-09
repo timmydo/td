@@ -6,6 +6,10 @@ use crate::{
     values::{ComputedValue, Property},
     ComputedStyle, StyleSet,
 };
+const VIEWPORT: Viewport = Viewport {
+    width: 1280.0,
+    height: 720.0,
+};
 fn parsed(input: &str, percent: bool) -> Result<Option<Linear>, Error> {
     let v = syntax::parse_components(input)?;
     parse(v.value().first().unwrap(), percent)
@@ -46,7 +50,7 @@ fn arithmetic_precedence_types_and_whitespace_follow_values_3() {
             parsed(input, true)
                 .unwrap()
                 .unwrap()
-                .compute(16.0, 16.0, None, false),
+                .compute(16.0, 16.0, VIEWPORT, None, false),
             Length::Px(want),
             "{input}"
         );
@@ -177,4 +181,12 @@ fn arithmetic_admission_counts_ignored_tails_and_exact_depth() {
         parsed(&invalid_tail, true).unwrap_err(),
         Error::Limit("MAX_CALC_PARTS")
     );
+}
+
+/// A calc() is held apart, so its eight coefficients do not size every
+/// declaration a set holds.
+#[test]
+fn a_declared_value_does_not_hold_a_calc_inline() {
+    assert!(core::mem::size_of::<Linear>() > 64);
+    assert!(core::mem::size_of::<crate::values::Specified>() <= 32);
 }

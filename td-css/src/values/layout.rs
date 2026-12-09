@@ -324,7 +324,7 @@ pub(super) fn parse(
                 .map(|n| Specified::Ready(ComputedValue::Number(n))),
             _ => None,
         },
-        FlexBasis => keyword(v, &["content"]).or(parse_length(p, v)?),
+        FlexBasis => keyword(v, &["content"]).or(parse_length(p, v, memory)?),
         JustifyContent | AlignItems | AlignSelf | AlignContent | JustifyItems | JustifySelf => {
             alignment(p, v)
         }
@@ -332,7 +332,7 @@ pub(super) fn parse(
         | GridAutoRows | GridAutoFlow | GridRowStart | GridRowEnd | GridColumnStart
         | GridColumnEnd => super::grid::parse(p, v, memory)?,
         Content => super::content::parse(v, memory)?,
-        RowGap | ColumnGap => keyword(v, &["normal"]).or(parse_length(p, v)?),
+        RowGap | ColumnGap => keyword(v, &["normal"]).or(parse_length(p, v, memory)?),
         LineHeight => {
             if let Some(v) = keyword(v, &["normal"]) {
                 Some(v)
@@ -341,7 +341,7 @@ pub(super) fn parse(
                     .filter(|n| *n >= 0.0)
                     .map(|n| Specified::Ready(ComputedValue::Number(n.min(MAX_ABSOLUTE_VALUE))))
             } else {
-                parse_length(p, v)?
+                parse_length(p, v, memory)?
             }
         }
         Opacity => {
@@ -367,10 +367,10 @@ pub(super) fn parse(
                 "text-bottom",
             ],
         )
-        .or(parse_length(p, v)?),
-        LetterSpacing => keyword(v, &["normal"]).or(parse_length(p, v)?),
-        MaxWidth | MaxHeight => keyword(v, &["none"]).or(parse_length(p, v)?),
-        _ => parse_length(p, v)?,
+        .or(parse_length(p, v, memory)?),
+        LetterSpacing => keyword(v, &["normal"]).or(parse_length(p, v, memory)?),
+        MaxWidth | MaxHeight => keyword(v, &["none"]).or(parse_length(p, v, memory)?),
+        _ => parse_length(p, v, memory)?,
     };
     Ok(result)
 }
@@ -725,15 +725,7 @@ fn border_spacing(v: &[Component], memory: &Budget) -> Result<Option<Specified>,
         let Some(c) = c else {
             return Ok(None);
         };
-        Ok(
-            match parse_length(BorderSpacing, core::slice::from_ref(c))? {
-                Some(Specified::Length(n, unit)) if !matches!(unit, Unit::Auto) => {
-                    Some(Axis::Length(n, unit))
-                }
-                Some(Specified::Calculated(value)) => Some(Axis::Calculated(value)),
-                _ => None,
-            },
-        )
+        parse_axis(BorderSpacing, c)
     };
     let Some(x) = axis(values.next())? else {
         return Ok(None);
@@ -774,7 +766,7 @@ fn border(
             if Option::replace(&mut color, v).is_some() {
                 return Ok(None);
             }
-        } else if let Some(v) = parse_length(BorderTopWidth, one)? {
+        } else if let Some(v) = parse_length(BorderTopWidth, one, memory)? {
             if Option::replace(&mut width, v).is_some() {
                 return Ok(None);
             }
@@ -820,7 +812,7 @@ fn font(
             return Ok(None);
         };
         let one = core::slice::from_ref(c);
-        if let Some(size) = parse_length(FontSize, one)? {
+        if let Some(size) = parse_length(FontSize, one, memory)? {
             break size;
         }
         if normals + prefix.len() == 3 {

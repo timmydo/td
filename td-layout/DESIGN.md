@@ -2961,8 +2961,8 @@ units, plus:
 - one for each of td-css's `grid_items`: a string byte and a named cell
   a `var()` value reparsed as `grid-template-areas` rows tokenizes, and
   two for each area it builds, each time a longhand reparses it, and an
-  item of a font-relative track list computed for the element
-  (td-css/DESIGN.md §4, "Grid").
+  item of a track list computed for the element, one with an em, rem
+  or viewport unit (td-css/DESIGN.md, "Grid").
 
 Review of the grid longhands found both uncounted: a substituted string
 is a component and a 64th of its bytes, but the areas grammar reads it
