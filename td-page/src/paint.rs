@@ -2516,8 +2516,6 @@ pub fn paint(
         paint_tiles(&mut p, laid, frame, at, frame.pane, None);
     }
     let scale = frame.scale.max(1) as f64;
-    let top = (damage.y - frame.y) as f64 / scale;
-    let bottom = (damage.y + i64::from(damage.height) - frame.y) as f64 / scale;
     // Each paint layer whole, lowest first: its boxes in tree order,
     // floats and what lies in them after the rest, then its lines' content
     // and its markers, its glyphs drawn before the next layer's fills. Only
@@ -2526,6 +2524,11 @@ pub fn paint(
     let markers = &laid.layout.markers;
     let lines = laid.lines();
     'layers: for layer in 0..laid.layer_count() {
+        // A fixed box's layer is drawn where the page lies unscrolled.
+        let pinned = laid.layer_pinned(layer).then(|| frame.pinned());
+        let frame = pinned.as_ref().unwrap_or(frame);
+        let top = (damage.y - frame.y) as f64 / scale;
+        let bottom = (damage.y + i64::from(damage.height) - frame.y) as f64 / scale;
         let boxes = laid.layer_boxes(layer);
         for (chunk, span) in boxes.meeting(top, bottom) {
             for at in boxes.entries(chunk) {
@@ -2676,6 +2679,7 @@ mod tests {
             x: 0,
             y: 0,
             scale: 1,
+            fixed: (0, 0),
         }
     }
 
@@ -4708,6 +4712,60 @@ mod tests {
         assert!(laid.lines()[0].fragments.len() > 1);
         let (out, _) = draws(&page, Marks::default());
         assert_eq!(glyphs(&out).chars().count(), MAX_STACKED);
+    }
+
+    /// A fixed box, and what it holds, is drawn where the page lies
+    /// unscrolled whatever the scroll; an absolute one scrolls away.
+    #[test]
+    fn a_fixed_box_stays_put_as_the_page_scrolls() {
+        let page = |position: &str| {
+            laid(&format!(
+                "<body style=margin:0><div style='position:{position};top:0;left:0;\
+                 width:40px;height:20px;background:#ff0000'>F</div>\
+                 <p style='margin:0;height:3000px'>x</p>"
+            ))
+        };
+        let draw = |laid: &Laid| {
+            let mut out = Vec::new();
+            let memory = Budget::new(64 << 20).unwrap();
+            paint(
+                laid,
+                &mut measure(WANT),
+                &Frame { y: -600, ..frame() },
+                frame().pane,
+                &Marks::default(),
+                &mut Scratch::new(&memory),
+                &mut |d| out.push(d),
+            );
+            out
+        };
+        let fixed = draw(&page("fixed"));
+        let red = fixed[fill_at(&fixed, 0xff0000)].clip;
+        assert_eq!((red.y, red.height), (0, 20));
+        let glyph = |out: &[Draw]| {
+            out.iter().find_map(|d| match d.primitive {
+                Primitive::Glyph { scalar: 'F', y, .. } => Some(y),
+                _ => None,
+            })
+        };
+        assert!(glyph(&fixed).is_some_and(|y| (0..20).contains(&y)));
+        let absolute = draw(&page("absolute"));
+        assert!(!fills(&absolute).iter().any(|&(_, c)| c == 0xff0000));
+        assert_eq!(glyph(&absolute), None);
+        // A positioned box in it that makes no context stays put with
+        // it, and pins nothing of the page around it, which scrolls.
+        let menu = laid(
+            "<body style=margin:0><div style='position:fixed;top:0;left:0;\
+             width:40px;height:20px;background:#ff0000'>\
+             <div style='position:relative'>F</div></div>\
+             <div style=height:610px></div>\
+             <div style='height:20px;background:#00ff00'></div>\
+             <p style='margin:0;height:3000px'>x</p>",
+        );
+        let out = draw(&menu);
+        let green = out[fill_at(&out, 0x00ff00)].clip;
+        assert_eq!((green.y, green.height), (10, 20));
+        assert!(glyph(&out).is_some_and(|y| (0..20).contains(&y)));
     }
 
     /// Of a chunk of lines meeting the damage, only those whose ink can

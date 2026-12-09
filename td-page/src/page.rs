@@ -524,8 +524,9 @@ impl Stacked {
             + self.line_starts.capacity()
             + self.markers.capacity()
             + self.marker_starts.capacity())
-            * 4
-            + self.layers.faded.capacity()
+            * core::mem::size_of::<u32>()
+            + (self.layers.faded.capacity() + self.layers.pinned.capacity())
+                * core::mem::size_of::<bool>()
             + (self.line_spans.capacity() + self.marker_spans.capacity())
                 * core::mem::size_of::<Span>()
     }
@@ -1732,6 +1733,31 @@ impl Laid {
             .map_or(0, |&l| l as usize)
     }
 
+    /// Whether paint layer `layer` is a fixed box's, or within one: drawn
+    /// and pointed at where the page lies unscrolled.
+    pub fn layer_pinned(&self, layer: usize) -> bool {
+        self.stacked
+            .as_ref()
+            .and_then(|s| s.layers.pinned.get(layer))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Whether a geometry is a fixed box or lies in one.
+    pub fn pinned(&self, at: u32) -> bool {
+        self.layer_pinned(self.layer(at))
+    }
+
+    /// A point on the page, `scroll` (CSS px) scrolled, where geometry
+    /// `at` would meet it: a fixed box's unscrolled.
+    pub fn point_for(&self, at: u32, (x, y): (f64, f64), scroll: (f64, f64)) -> (f64, f64) {
+        if self.pinned(at) {
+            (x - scroll.0, y - scroll.1)
+        } else {
+            (x, y)
+        }
+    }
+
     /// The paint layer of the lines and markers a geometry lays: a
     /// stacking context's content lies over its own box.
     pub fn inner_layer(&self, at: u32) -> usize {
@@ -1750,19 +1776,26 @@ impl Laid {
             .unwrap_or(false)
     }
 
-    /// The topmost pseudo-element box under a point in CSS px that no box
-    /// painted over it covers there, shown and not inert: a hit on a
-    /// `::before` or `::after` box is its element's, as a link stretched
-    /// over its card by an empty `::after` is pointed at anywhere on the
-    /// card, its text included where the box lies in a layer above it.
-    pub fn pseudo_at(&self, x: f64, y: f64) -> Option<u32> {
+    /// Whether a chunk of `box_spans` may hold a box at height `y` of a
+    /// page `scroll` scrolled, a fixed one's unscrolled: its top edge
+    /// included, as a box's is.
+    fn chunk_meets(&self, chunk: usize, y: f64, scroll: (f64, f64)) -> bool {
+        let holds = |span: &Span, y: f64| span.top <= y && y < span.bottom;
+        self.box_spans
+            .get(chunk)
+            .is_some_and(|span| holds(span, y) || (scroll.1 != 0.0 && holds(span, y - scroll.1)))
+    }
+
+    /// The topmost pseudo-element box under a point in CSS px of the page
+    /// `scroll` scrolled that no box painted over it covers there, shown
+    /// and not inert, a fixed one's met unscrolled: a hit on a `::before`
+    /// or `::after` box is its element's, as a link stretched over its
+    /// card by an empty `::after` is pointed at anywhere on the card, its
+    /// text included where the box lies in a layer above it.
+    pub fn pseudo_at(&self, x: f64, y: f64, scroll: (f64, f64)) -> Option<u32> {
         let chunks = self.box_spans.len();
         for chunk in (0..chunks).rev() {
-            if !self
-                .box_spans
-                .get(chunk)
-                .is_some_and(|span| span.meets(y, y + f64::MIN_POSITIVE))
-            {
+            if !self.chunk_meets(chunk, y, scroll) {
                 continue;
             }
             let from = chunk * CHUNK;
@@ -1771,8 +1804,9 @@ impl Laid {
                 let Some(g) = self.geometry(at) else {
                     continue;
                 };
+                let (px, py) = self.point_for(at, (x, y), scroll);
                 let b = g.border;
-                let inside = x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height;
+                let inside = px >= b.x && px < b.x + b.width && py >= b.y && py < b.y + b.height;
                 let shown = self
                     .styled
                     .style(g.style)
@@ -1780,7 +1814,7 @@ impl Laid {
                 if g.pseudo.is_some() && inside && shown && !self.inert(at) {
                     return Some(at);
                 }
-                if self.covers(at, x, y) {
+                if self.covers(at, x, y, scroll) {
                     return None;
                 }
             }
@@ -1788,17 +1822,19 @@ impl Laid {
         None
     }
 
-    /// The pseudo-element box under a point in CSS px (`pseudo_at`) lying
-    /// in a layer above `line`'s: it takes the point from the line's
-    /// pieces, as a link stretched over its card from the card's text.
-    pub fn pseudo_over(&self, line: &Line, x: f64, y: f64) -> Option<u32> {
+    /// The pseudo-element box under a point in CSS px of the page
+    /// `scroll` scrolled (`pseudo_at`) lying in a layer above `line`'s:
+    /// it takes the point from the line's pieces, as a link stretched
+    /// over its card from the card's text.
+    pub fn pseudo_over(&self, line: &Line, x: f64, y: f64, scroll: (f64, f64)) -> Option<u32> {
         if self.layer_count() < 2 {
             return None;
         }
         let under = self
             .line_geometry(line)
             .map_or(0, |at| self.inner_layer(at));
-        self.pseudo_at(x, y).filter(|&at| self.layer(at) > under)
+        self.pseudo_at(x, y, scroll)
+            .filter(|&at| self.layer(at) > under)
     }
 
     /// The link holding geometry `at`'s element, a pseudo-element's its
@@ -1836,21 +1872,23 @@ impl Laid {
             .is_some_and(|b| !self.inert_style(b.style))
     }
 
-    /// Whether geometry `at` paints a ground at a point in CSS px for a
-    /// pointer: shown, not inert (`opacity: 0` hides it but takes the
-    /// point, as CSS has it), its background colour drawn, its gradients
-    /// drawn with the point within its padding box, or the point on a
-    /// border side drawn, and the point within its border box and the
-    /// clip it is drawn in. The canvas's box draws neither its colour nor
+    /// Whether geometry `at` paints a ground at a point in CSS px of the
+    /// page `scroll` scrolled, for a pointer: shown, not inert
+    /// (`opacity: 0` hides it but takes the point, as CSS has it), its
+    /// background colour drawn, its gradients drawn with the point within
+    /// its padding box, or the point on a border side drawn, and the
+    /// point within its border box and the clip it is drawn in, a fixed
+    /// box's unscrolled. The canvas's box draws neither its colour nor
     /// its gradients, which are the canvas's; no box's background
     /// pictures count (`background_gradient`).
-    fn covers(&self, at: u32, x: f64, y: f64) -> bool {
+    fn covers(&self, at: u32, x: f64, y: f64, scroll: (f64, f64)) -> bool {
         let Some(g) = self.geometry(at) else {
             return false;
         };
         let Some(style) = self.styled.style(g.style) else {
             return false;
         };
+        let (x, y) = self.point_for(at, (x, y), scroll);
         let b = g.border;
         let c = self.outer_clip(at);
         let inside = x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height;
@@ -1885,23 +1923,23 @@ impl Laid {
     }
 
     /// The layer of the topmost box painting a ground under a point in
-    /// CSS px (`covers`): what lies in a lower layer is covered there. A
-    /// box drawing nothing, as a link stretched by an empty
-    /// pseudo-element over its card, covers nothing. 0 on a page of one
-    /// layer.
-    pub fn layer_at(&self, x: f64, y: f64) -> usize {
-        self.layer_over(x, y, None)
+    /// CSS px of the page `scroll` scrolled (`covers`): what lies in a
+    /// lower layer is covered there. A box drawing nothing, as a link
+    /// stretched by an empty pseudo-element over its card, covers
+    /// nothing. 0 on a page of one layer.
+    pub fn layer_at(&self, x: f64, y: f64, scroll: (f64, f64)) -> usize {
+        self.layer_over(x, y, scroll, None)
     }
 
     /// `layer_at` among the boxes not within geometry `own`, if given:
     /// what covers a box but for its own descendants.
-    fn layer_over(&self, x: f64, y: f64, own: Option<u32>) -> usize {
+    fn layer_over(&self, x: f64, y: f64, scroll: (f64, f64), own: Option<u32>) -> usize {
         if self.stacked.is_none() {
             return 0;
         }
         let mut top = 0;
-        for (chunk, span) in self.box_spans.iter().enumerate() {
-            if !span.meets(y, y + f64::MIN_POSITIVE) {
+        for chunk in 0..self.box_spans.len() {
+            if !self.chunk_meets(chunk, y, scroll) {
                 continue;
             }
             let from = chunk * CHUNK;
@@ -1909,7 +1947,7 @@ impl Laid {
             for &at in self.painted.get(from..to).unwrap_or(&[]) {
                 let layer = self.layer(at);
                 if layer > top
-                    && self.covers(at, x, y)
+                    && self.covers(at, x, y, scroll)
                     && !own.is_some_and(|own| self.lies_in(at, own))
                 {
                     top = layer;
@@ -2032,14 +2070,15 @@ impl Laid {
             .map(|r| (r.style, r.width, r.height))
     }
 
-    /// The block-level control or `button` element drawn at a point of the
-    /// layout: its border box, within the clip paint draws it in, holds
-    /// the point; the last painted where they overlap, none of
+    /// The block-level control or `button` element drawn at a point in
+    /// CSS px of the page `scroll` scrolled, a fixed one's met
+    /// unscrolled: its border box, within the clip paint draws it in,
+    /// holds the point; the last painted where they overlap, none of
     /// `pointer-events: none`, and none under a box of a higher layer
     /// painting a ground there (`layer_over`) but its own, as a badge
     /// positioned in a button. Only the chunks of boxes reaching the
     /// point's row are looked through.
-    pub fn control_box_at(&self, x: f64, y: f64) -> Option<NodeId> {
+    pub fn control_box_at(&self, x: f64, y: f64, scroll: (f64, f64)) -> Option<NodeId> {
         let document = self.tree().document();
         let holds = |at: u32| {
             let g = self.geometry(at)?;
@@ -2047,21 +2086,25 @@ impl Laid {
             if !boxed_control(document, g) || invisible(&self.styled, g.style) || self.inert(at) {
                 return None;
             }
+            let (px, py) = self.point_for(at, (x, y), scroll);
             let b = g.border;
             let clip = self.outer_clip(at);
-            let inside = x >= b.x
-                && x < b.x + b.width
-                && y >= b.y
-                && y < b.y + b.height
-                && x >= f64::from(clip.left)
-                && x < f64::from(clip.right)
-                && y >= f64::from(clip.top)
-                && y < f64::from(clip.bottom);
-            let shown = inside && self.layer(at) >= self.layer_over(x, y, Some(at));
+            let inside = px >= b.x
+                && px < b.x + b.width
+                && py >= b.y
+                && py < b.y + b.height
+                && px >= f64::from(clip.left)
+                && px < f64::from(clip.right)
+                && py >= f64::from(clip.top)
+                && py < f64::from(clip.bottom);
+            let shown = inside && self.layer(at) >= self.layer_over(x, y, scroll, Some(at));
             shown.then_some(g.node)
         };
         let mut found = None;
-        for chunk in meeting(&self.box_spans, y, y + 1e-6) {
+        for chunk in 0..self.box_spans.len() {
+            if !self.chunk_meets(chunk, y, scroll) {
+                continue;
+            }
             let start = chunk.saturating_mul(CHUNK);
             let end = start.saturating_add(CHUNK).min(self.painted.len());
             for &at in self.painted.get(start..end).unwrap_or(&[]) {
@@ -2281,8 +2324,8 @@ pub(crate) mod tests {
              border:20px solid transparent;background:linear-gradient(#fff, #fff)'>\
              top</div>",
         );
-        assert_eq!(ringed.layer_at(5.0, 5.0), 0);
-        assert!(ringed.layer_at(100.0, 50.0) > 0);
+        assert_eq!(ringed.layer_at(5.0, 5.0, (0.0, 0.0)), 0);
+        assert!(ringed.layer_at(100.0, 50.0, (0.0, 0.0)) > 0);
         assert_eq!(text(&ringed, 100.0, 5.0), "base text here");
         // A background picture covers nothing, whether or not it has
         // come: it may be translucent or lie in a corner.
@@ -2291,7 +2334,7 @@ pub(crate) mod tests {
              <div style='position:absolute;top:0;left:0;width:300px;height:40px;\
              background:url(icon.png) no-repeat'>top</div>",
         );
-        assert_eq!(pictured.layer_at(100.0, 30.0), 0);
+        assert_eq!(pictured.layer_at(100.0, 30.0, (0.0, 0.0)), 0);
         assert_eq!(text(&pictured, 100.0, 5.0), "base text here");
         // Without one, the page is one layer.
         assert_eq!(laid("<p>a").layer_count(), 1);

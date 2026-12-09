@@ -1647,6 +1647,7 @@ pub(crate) mod tests {
                 x: 0,
                 y: 0,
                 scale: 1,
+                fixed: (0, 0),
             };
             let started = Instant::now();
             let mut draws = 0usize;

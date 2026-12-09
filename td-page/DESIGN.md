@@ -68,7 +68,9 @@ A page made, laid out and painted, and the places over it:
   together (`Laid::focusables`; a control disabled or not shown is
   not one, and a block-level one is pointed at by its border box
   within its clip, the last painted winning, through the box spans,
-  `Laid::control_box_at`, and shown by it, `Laid::control_box`), one
+  `Laid::control_box_at`, none of `pointer-events: none` or under a
+  box of a higher layer painting a ground there, a fixed one's met
+  where it is drawn, and shown by it, `Laid::control_box`), one
   that does not its links alone; paint draws each control as the
   caller's `controls::State` holds it, given the tree, and frames
   `Marks::focus`. A fieldset's disabling is marked per node in the

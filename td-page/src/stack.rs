@@ -19,6 +19,8 @@ pub(crate) struct Layers {
     pub inner: BudgetVec<u32>,
     pub faded: BudgetVec<bool>,
     pub count: u32,
+    /// Each layer's: whether it is a fixed box's or within one.
+    pub pinned: BudgetVec<bool>,
 }
 
 /// A layer's owner: a stacking context, or a positioned box that makes
@@ -34,6 +36,7 @@ struct Owner {
     z: i32,
     rank: u32,
     context: bool,
+    pinned: bool,
 }
 
 pub(crate) fn keyword(style: &ComputedStyle, p: Property) -> &str {
@@ -82,6 +85,7 @@ pub(crate) fn layers(
         z: 0,
         rank: 0,
         context: true,
+        pinned: false,
     })?;
     // Each geometry's owner and the context it is in, by owner index.
     let mut owner_of = BudgetVec::filled(memory, count, 0u32)?;
@@ -121,6 +125,8 @@ pub(crate) fn layers(
                 z: z.unwrap_or(0),
                 rank: u32::try_from(rank).unwrap_or(NONE),
                 context: makes,
+                pinned: position == "fixed"
+                    || owners.get(context as usize).is_some_and(|o| o.pinned),
             })?;
             (index, if makes { index } else { context })
         } else {
@@ -197,6 +203,22 @@ pub(crate) fn layers(
     }
     let mut layer = td_alloc::BudgetVec::with_capacity(memory, count)?;
     let mut inner = td_alloc::BudgetVec::with_capacity(memory, count)?;
+    // The layers of fixed boxes and what they hold, drawn unscrolled:
+    // each pinned owner's content layer, and a context's back layer too
+    // (`back_of` is set for contexts alone; a non-context's 0 is no
+    // layer of its).
+    let mut pinned = BudgetVec::filled(memory, next.max(1) as usize, false)?;
+    for (o, owner) in owners.iter().enumerate() {
+        if !owner.pinned {
+            continue;
+        }
+        let back = back_of.get(o).copied().filter(|_| owner.context);
+        for layer in [layer_of.get(o).copied(), back].into_iter().flatten() {
+            if let Some(slot) = pinned.get_mut(layer as usize) {
+                *slot = true;
+            }
+        }
+    }
     for (at, owner) in owner_of.iter().enumerate() {
         let o = owners.get(*owner as usize);
         let content = layer_of.get(*owner as usize).copied().unwrap_or(0);
@@ -211,6 +233,7 @@ pub(crate) fn layers(
         inner,
         faded,
         count: next.max(1),
+        pinned,
     }))
 }
 

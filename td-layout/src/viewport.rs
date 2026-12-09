@@ -21,11 +21,13 @@ pub struct Pane {
 impl Pane {
     /// Project the page origin after scrolling, in device pixels.
     pub fn frame(&self, scroll_x: i64, scroll_y: i64) -> Frame {
+        let origin = bounded(i128::from(self.rect.x) + i128::from(self.inset));
         Frame {
             pane: self.rect,
-            x: bounded(i128::from(self.rect.x) + i128::from(self.inset) - i128::from(scroll_x)),
+            x: bounded(i128::from(origin) - i128::from(scroll_x)),
             y: self.rect.y.saturating_sub(scroll_y),
             scale: self.scale,
+            fixed: (origin, self.rect.y),
         }
     }
     /// Furthest horizontal and vertical scroll offsets in device pixels.
@@ -82,17 +84,36 @@ impl Clip {
     }
 }
 
-/// Where the page lies in the window: its pane, and the device pixel the
-/// page's origin falls on.
+/// Where the page lies in the window: its pane, the device pixel the
+/// page's origin falls on, and the one it falls on unscrolled, where a
+/// fixed box is drawn (td-web/DESIGN.md §10, "Fixed boxes").
 #[derive(Clone, Copy, Debug)]
 pub struct Frame {
     pub pane: Rect,
     pub x: i64,
     pub y: i64,
     pub scale: i64,
+    pub fixed: (i64, i64),
 }
 
 impl Frame {
+    /// The frame a fixed box is drawn in: the page unscrolled.
+    pub fn pinned(&self) -> Self {
+        Self {
+            x: self.fixed.0,
+            y: self.fixed.1,
+            ..*self
+        }
+    }
+    /// The scroll in CSS px: what a point on the page less a point on a
+    /// fixed box is.
+    pub fn scroll(&self) -> (f64, f64) {
+        let s = self.scale.max(1) as f64;
+        (
+            self.fixed.0.saturating_sub(self.x) as f64 / s,
+            self.fixed.1.saturating_sub(self.y) as f64 / s,
+        )
+    }
     pub fn x(&self, css: f64) -> i64 {
         self.x
             .saturating_add(td_math::f64::round(css * self.scale as f64) as i64)

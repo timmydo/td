@@ -241,18 +241,24 @@ mod cases {
             x: 0,
             y: 0,
             scale: 1,
+            fixed: (0, 0),
         }
     }
 
     /// The images a paint draws, in order: each id and rect, and its clip.
     fn images(laid: &Laid) -> Vec<(u64, Rect, Rect)> {
+        images_in(laid, &frame())
+    }
+
+    /// `images` in `frame`.
+    fn images_in(laid: &Laid, frame: &Frame) -> Vec<(u64, Rect, Rect)> {
         let mut out = Vec::new();
         let memory = Budget::new(64 << 20).unwrap();
         paint(
             laid,
             &mut measure(WANT),
-            &frame(),
-            frame().pane,
+            frame,
+            frame.pane,
             &Marks::default(),
             &mut Scratch::new(&memory),
             &mut |d: Draw| {
@@ -262,6 +268,31 @@ mod cases {
             },
         );
         out
+    }
+
+    /// A fixed box's background pictures are drawn where the page lies
+    /// unscrolled, with the box; an absolute one's scroll away with it.
+    #[test]
+    fn a_fixed_boxs_pictures_stay_put_as_the_page_scrolls() {
+        let term = Budget::new(16 << 20).unwrap();
+        let set = set(
+            &term,
+            vec![("a.png", picture(&term, 20, 10, [0, 0, 255, 255]))],
+        );
+        let page = |position: &str| {
+            let markup = format!(
+                "<body style=margin:0><div style='position:{position};top:0;left:0;\
+                 width:40px;height:20px;background:url(a.png) no-repeat'></div>\
+                 <p style='margin:0;height:3000px'>x</p>"
+            );
+            laid_with(&markup, Source::Markup, WANT, Some(&set), None)
+        };
+        let scrolled = Frame { y: -600, ..frame() };
+        let fixed = images_in(&page("fixed"), &scrolled);
+        assert_eq!(fixed.len(), 1, "{fixed:?}");
+        assert_eq!(fixed[0].1, rect(0, 0, 20, 10));
+        assert_eq!(fixed[0].2.y, 0);
+        assert!(images_in(&page("absolute"), &scrolled).is_empty());
     }
 
     fn rect(x: i64, y: i64, width: u32, height: u32) -> Rect {

@@ -3511,6 +3511,33 @@ group (below), over the ground its ancestors lay, not over what a lower
 layer paints beneath it, as a higher layer's translucent colours and
 shadows are ("Out").
 
+**Fixed boxes.** td-layout lays a fixed box against the viewport at the
+page's top (td-layout/DESIGN.md §5, "Positioning"); td-page draws its
+layers, the fixed box's and those of what it holds (`Laid::layer_pinned`;
+a fixed box always makes a stacking context, so they are its own, and a
+positioned box within it that makes none pins its own layer alone), in
+the frame of the page unscrolled (td-layout's `viewport::Frame::fixed`,
+the device pixel the page's origin falls on with no scroll,
+`Frame::pinned`), each culled against the damage in that frame: a
+fixed header or a modal stays put as the pane scrolls. Pointing takes
+the scroll too (`Frame::scroll`):
+a point is met on a fixed box's lines, box and controls where they are
+drawn (`text::place_at_scrolled`, `line_at_scrolled`, `line_point`,
+and the scroll given `generated_at`, `Laid::layer_at`,
+`Laid::pseudo_at` and `Laid::control_box_at`), so its links and fields
+are under the point that shows them and it covers what is scrolled
+under it. A fixed box's line is shown however the page is scrolled:
+showing it, focusing what it holds or a URL fragment naming it scrolls
+nothing (`View::show_line`, `View::focus_entry`, td-web's
+`show_fragment`), and it neither anchors the
+top nor starts a step from the screen (the lines shown are the
+page's). The page's extent still holds the fixed box where it was
+laid, at the top. td-mail stacks a message's parts in one pane, no
+part a viewport of its own: it paints a part's fixed boxes in its
+scrolled frame and points at them through a view whose fixed boxes
+scroll with the page (`View::fixed_scrolls`), so there a fixed box
+scrolls with the message, painted and pointed at alike.
+
 **Pointing.** A point over a box of a higher layer that paints a
 ground there (its background colour, its gradients within its padding
 box, or a border side the point is on, shown, within the clip it is
@@ -4325,8 +4352,8 @@ focusing, checking, choosing, typing and submission (§10,
 checked); of positioning
 (td-layout/DESIGN.md §5, "Positioning"), `sticky` sticking as its
 scrollport scrolls (it is laid where a static box would be), a fixed
-box staying put as the page scrolls (it is laid against the viewport at
-the page's top and scrolls with the page), a positioned inline's own
+box staying put in a message td-mail shows (td-mail gives td-page no
+unscrolled origin of its own, "Fixed boxes"), a positioned inline's own
 containing block (its block's is taken) and layer, `z-index` on a
 flex or grid item that is not positioned, a point on a box with a
 ground positioned within a link (a thumbnail's `inset: 0` overlay)

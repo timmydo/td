@@ -1660,7 +1660,31 @@ pub fn extents_until(
 /// the nearest span's lines are looked at first, then only those of a
 /// span no further.
 pub fn line_at(laid: &Laid, x: f64, y: f64) -> Option<usize> {
-    line_near(laid, x, y, |line| items(laid, line).next().is_some())
+    line_at_scrolled(laid, x, y, (0.0, 0.0))
+}
+
+/// `line_at` on a page `scroll` (CSS px) scrolled, a point on a fixed
+/// box's line taken where that line is drawn, unscrolled.
+pub fn line_at_scrolled(laid: &Laid, x: f64, y: f64, scroll: (f64, f64)) -> Option<usize> {
+    line_near(laid, x, y, scroll, |line| {
+        items(laid, line).next().is_some()
+    })
+}
+
+/// Whether a line is a fixed box's or lies in one: drawn where the page
+/// lies unscrolled, shown however it is scrolled.
+pub fn pinned(laid: &Laid, line: &Line) -> bool {
+    laid.line_geometry(line)
+        .is_some_and(|at| laid.layer_pinned(laid.inner_layer(at)))
+}
+
+/// The point on the page a line meets: a fixed box's line's unscrolled.
+pub fn line_point(laid: &Laid, line: &Line, (x, y): (f64, f64), scroll: (f64, f64)) -> (f64, f64) {
+    if pinned(laid, line) {
+        (x - scroll.0, y - scroll.1)
+    } else {
+        (x, y)
+    }
 }
 
 /// Whether some piece of `line` takes a point: not of
@@ -1672,13 +1696,19 @@ fn pointable(laid: &Laid, line: &Line) -> bool {
 }
 
 /// `line_at` among the lines `keep` takes.
-fn line_near(laid: &Laid, x: f64, y: f64, keep: impl Fn(&Line) -> bool) -> Option<usize> {
+fn line_near(
+    laid: &Laid,
+    x: f64,
+    y: f64,
+    scroll: (f64, f64),
+    keep: impl Fn(&Line) -> bool,
+) -> Option<usize> {
     let lines = laid.lines();
     let spans = laid.line_spans();
     // Lines of a paint layer below the topmost box under the point lie
     // under it, and lines all of `pointer-events: none` are passed
     // through: neither is pointed at (td-web/DESIGN.md §10, "Pointing").
-    let floor = laid.layer_at(x, y);
+    let floor = laid.layer_at(x, y, scroll);
     let keep = |line: &Line| {
         let block = laid.line_geometry(line);
         keep(line) && block.map_or(0, |at| laid.inner_layer(at)) >= floor && pointable(laid, line)
@@ -1692,14 +1722,18 @@ fn line_near(laid: &Laid, x: f64, y: f64, keep: impl Fn(&Line) -> bool) -> Optio
         }
         depth
     };
+    // A run may hold a fixed box's lines, met unscrolled: the nearer.
     let near = |span: &Span| {
-        if y < span.top {
-            span.top - y
-        } else if y >= span.bottom {
-            y - span.bottom
-        } else {
-            0.0
-        }
+        let from = |y: f64| {
+            if y < span.top {
+                span.top - y
+            } else if y >= span.bottom {
+                y - span.bottom
+            } else {
+                0.0
+            }
+        };
+        from(y).min(from(y - scroll.1))
     };
     let scan = |chunk: usize, best: &mut Option<(f64, f64, usize)>| {
         let from = chunk.saturating_mul(CHUNK);
@@ -1707,6 +1741,7 @@ fn line_near(laid: &Laid, x: f64, y: f64, keep: impl Fn(&Line) -> bool) -> Optio
             if !keep(line) {
                 continue;
             }
+            let (x, y) = line_point(laid, line, (x, y), scroll);
             let dy = if y < line.y {
                 line.y - y
             } else if y >= line.y + line.height {
@@ -1762,11 +1797,15 @@ pub fn horizontal(line: &Line) -> (f64, f64) {
 }
 
 /// The originating element of the painted generated fragment under a
-/// point in CSS px, if any: a `::before` or `::after`'s text holds no
-/// place, but a link holding it is pointed at through it.
-pub fn generated_at(laid: &Laid, x: f64, y: f64) -> Option<NodeId> {
+/// point in CSS px of the page `scroll` scrolled, if any: a `::before`
+/// or `::after`'s text holds no place, but a link holding it is pointed
+/// at through it.
+pub fn generated_at(laid: &Laid, x: f64, y: f64, scroll: (f64, f64)) -> Option<NodeId> {
     let generated = |line: &Line| line.fragments.iter().any(|f| f.generated);
-    let line = laid.lines().get(line_near(laid, x, y, generated)?)?;
+    let line = laid
+        .lines()
+        .get(line_near(laid, x, y, scroll, generated)?)?;
+    let (x, y) = line_point(laid, line, (x, y), scroll);
     if y < line.y || y >= line.y + line.height {
         return None;
     }
@@ -1786,8 +1825,21 @@ pub fn place_at(
     x: f64,
     y: f64,
 ) -> Option<(Place, Option<Item>)> {
-    let at = line_at(laid, x, y)?;
+    place_at_scrolled(laid, measure, x, y, (0.0, 0.0))
+}
+
+/// `place_at` on a page `scroll` (CSS px) scrolled: a point on a fixed
+/// box's line is placed where that line is drawn, unscrolled.
+pub fn place_at_scrolled(
+    laid: &Laid,
+    measure: &mut dyn FontMetrics,
+    x: f64,
+    y: f64,
+    scroll: (f64, f64),
+) -> Option<(Place, Option<Item>)> {
+    let at = line_at_scrolled(laid, x, y, scroll)?;
     let line = laid.lines().get(at)?;
+    let (x, y) = line_point(laid, line, (x, y), scroll);
     let (start, end) = bounds(laid, line)?;
     let (left, right) = horizontal(line);
     // A point between lines falls on the nearest, on no piece of it.

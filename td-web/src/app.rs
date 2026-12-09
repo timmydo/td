@@ -726,8 +726,14 @@ fn measure_of<'m>(
 /// inline-block's placeholder is none, and so is an inline drawing: only
 /// an HTML `img` has an address to open. One of `pointer-events: none`
 /// takes no point, nor one a pseudo-element's box over its line covers
-/// at `point`, the page's CSS px (td-page's `Laid::pseudo_over`).
-fn unlinked_image(laid: &Laid, item: Option<text::Item>, (x, y): (f64, f64)) -> Option<NodeId> {
+/// at window point (x, y) (td-page's `Laid::pseudo_over`).
+fn unlinked_image(
+    laid: &Laid,
+    item: Option<text::Item>,
+    view: &View,
+    pane: &Pane,
+    (x, y): (i64, i64),
+) -> Option<NodeId> {
     let item = item?;
     let text::Piece::Replaced(i) = item.piece else {
         return None;
@@ -737,7 +743,11 @@ fn unlinked_image(laid: &Laid, item: Option<text::Item>, (x, y): (f64, f64)) -> 
         .replaced
         .get(i)
         .filter(|r| !r.atomic && !laid.inert_style(r.style))?;
-    if laid.pseudo_over(line, x, y).is_some() {
+    let (px, py) = view.point(pane, x, y);
+    if laid
+        .pseudo_over(line, px, py, view.frame(pane).scroll())
+        .is_some()
+    {
         return None;
     }
     let node = replaced.node;
@@ -773,7 +783,9 @@ fn scalar_under(
     };
     let line = laid.lines().get(text::line_of(laid, item.start))?;
     let fragment = line.fragments.get(at)?;
-    let (px, _) = view.point(pane, x, y);
+    // A fixed box's line is met where it is drawn, unscrolled.
+    let scroll = view.frame(pane).scroll();
+    let (px, _) = text::line_point(laid, line, view.point(pane, x, y), scroll);
     let mut found = None;
     text::extents(laid, measure, line, fragment, |e| {
         if found.is_none() && e.x <= px && px < e.x + e.width {
@@ -1528,7 +1540,9 @@ impl App {
             Some(place) => {
                 let at = text::line_of(laid, place);
                 current.view.home();
-                if let Some(line) = laid.lines().get(at) {
+                // A fixed box's line is shown however the page is
+                // scrolled: the page is not scrolled to it.
+                if let Some(line) = laid.lines().get(at).filter(|l| !text::pinned(laid, l)) {
                     current.view.y = (line.y * pane.scale as f64).floor() as i64;
                 }
                 current.view.clamp(laid, &pane);
@@ -3117,7 +3131,7 @@ impl App {
             measure_of(&self.current.doc, &mut self.current.measure, &self.renderer)?;
         let laid = laid.try_clone().ok()?;
         let (_, item) = self.current.view.spot(&laid, measure, &pane, x, y)?;
-        unlinked_image(&laid, item, self.current.view.point(&pane, x, y))
+        unlinked_image(&laid, item, &self.current.view, &pane, (x, y))
     }
 
     /// Where an image in no link opens: its chosen candidate or its
@@ -4966,9 +4980,8 @@ impl App {
         };
         let view = &mut self.current.view;
         let spot = view.spot(&laid, measure, &pane, x, y);
-        let point = view.point(&pane, x, y);
         let image = spot
-            .and_then(|(_, item)| unlinked_image(&laid, item, point))
+            .and_then(|(_, item)| unlinked_image(&laid, item, view, &pane, (x, y)))
             .filter(|_| count == 1 && !extend);
         let top = view
             .anchor(&laid, &pane)
@@ -8365,7 +8378,11 @@ mod tests {
         let line = &laid.lines()[0];
         let item = text::items(laid, line).find(|i| matches!(i.piece, text::Piece::Replaced(_)));
         assert!(item.is_some());
-        assert_eq!(unlinked_image(laid, item, (0.0, 0.0)), None);
+        let pane = app.pane();
+        assert_eq!(
+            unlinked_image(laid, item, &app.current.view, &pane, (0, 0)),
+            None
+        );
     }
 
     /// An image of `pointer-events: none`, or under a pseudo-element's
@@ -8814,6 +8831,24 @@ mod tests {
         assert_eq!(app.current.view.y, shown_at(&app, "named"));
         typed(&mut app, "example.org/f#nothing");
         assert_eq!(app.current.view.y, 0, "a fragment naming nothing");
+    }
+
+    /// A fragment naming a fixed box's element scrolls nothing: the box is
+    /// shown however the page is scrolled.
+    #[test]
+    fn a_url_fragment_naming_a_fixed_box_scrolls_nothing() {
+        let page = format!(
+            "{}<div id=t style='position:fixed;bottom:0;left:0'>footer</div>",
+            numbered(50)
+        );
+        let mut app = app(site().page("https://example.org/f", "text/html", &page));
+        typed(&mut app, "example.org/f#t");
+        let laid = laid(&app);
+        let footer = (0..laid.lines().len())
+            .find(|&at| line_text(&app, at) == "footer")
+            .unwrap();
+        assert!(laid.lines()[footer].y > 0.0);
+        assert_eq!(app.current.view.y, 0);
     }
 
     /// A fragment scrolls to an inline drawing its `id` names, below the
@@ -11399,6 +11434,31 @@ mod tests {
         app.click_at((x + half, y), 15_000);
         app.click_at((x + half, y), 15_100);
         assert_eq!(app.current.view.selection, None);
+    }
+
+    /// A double click on a fixed header's word, the page scrolled across,
+    /// takes the word drawn under it, where the header stays.
+    #[test]
+    fn a_double_click_on_a_fixed_headers_word_takes_it_scrolled() {
+        let page = "<div style='position:fixed;top:0;left:0;background:#fff'>alpha beta</div>\
+                    <p style=width:3000px>wide</p>";
+        let mut app = app(site().page("https://example.org/t", "text/html", page));
+        resize(&mut app, 240);
+        typed(&mut app, "example.org/t");
+        assert_eq!(line_text(&app, 0), "alpha beta");
+        app.current.view.x = 100;
+        let pane = app.pane();
+        let frame = app.current.view.frame(&pane);
+        let line = &laid(&app).lines()[0];
+        let scale = pane.scale as f64;
+        let x = (text::horizontal(line).0 + (CELL_WIDTH * 7) as f64) * scale;
+        let at = (
+            frame.fixed.0 + x as i64 + 1,
+            frame.fixed.1 + (line.y * scale) as i64 + 1,
+        );
+        app.click_at(at, 1000);
+        app.click_at(at, 1000 + MULTI_CLICK_MS);
+        assert_eq!(copied(&mut app), ["beta"]);
     }
 
     #[test]

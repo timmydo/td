@@ -831,9 +831,10 @@ impl Paged {
         band(self.rect, self.page_y(), self.page_end()).filter(|page| page.contains(x, y))?;
         let laid = self.page.laid.as_deref()?;
         // td-page's view of the page alone, scrolled so its frame is the
-        // one `emit` paints it in.
+        // one `emit` paints it in, its fixed boxes scrolling with it.
         let view = View {
             y: self.y - self.page_top,
+            fixed_scrolls: true,
             ..View::default()
         };
         let pane = Pane {
@@ -1117,6 +1118,9 @@ impl Paged {
                 x: self.rect.x + inset,
                 y,
                 scale: self.scale,
+                // A message's fixed boxes scroll with it: its parts are
+                // stacked in one pane, no part a viewport of its own.
+                fixed: (self.rect.x + inset, y),
             };
             // Each part's pictures are named by its own layout's ids:
             // tagged with the part, so `picture` finds them in it.
@@ -3374,6 +3378,23 @@ mod tests {
         assert_eq!(paged.link_at(x, y - 37), Some(0));
         paged.scroll_to(true);
         assert_eq!(point_on(&paged, 0), None);
+    }
+
+    /// A message's fixed box scrolls with it, as `emit` paints it: its
+    /// link is found as far up as the page is scrolled.
+    #[test]
+    fn a_fixed_boxs_link_is_found_where_it_is_painted_scrolled() {
+        let mut html = String::from(
+            "<div style='position:fixed;top:0;left:0;background:#fff'>\
+             <a href='https://e.example/x'>fixed</a></div><p>above",
+        );
+        for n in 0..200 {
+            html.push_str(&format!("<p>line {n}"));
+        }
+        let mut paged = made("Subject: Hi", &html);
+        let (x, y) = point_on(&paged, 0).unwrap();
+        assert!(paged.scroll_by(37));
+        assert_eq!(paged.link_at(x, y - 37), Some(0));
     }
 
     /// With no link focused, l starts at the first link whose line begins

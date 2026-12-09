@@ -71,6 +71,10 @@ pub struct View {
     /// The match last shown.
     pub at: usize,
     pub selection: Option<Selection>,
+    /// Fixed boxes scroll with the page, painted and pointed at alike:
+    /// td-mail's, whose parts are stacked in one pane, no part a viewport
+    /// of its own (td-web/DESIGN.md §10, "Fixed boxes").
+    pub fixed_scrolls: bool,
 }
 
 impl View {
@@ -88,9 +92,18 @@ impl View {
         self.hits.as_ref().map_or(&[], |hits| hits.as_slice())
     }
 
-    /// The frame painting from this view puts the page in.
+    /// The frame painting from this view puts the page in: a fixed box
+    /// where the page lies unscrolled, but where `fixed_scrolls`.
     pub fn frame(&self, pane: &Pane) -> Frame {
-        pane.frame(self.x, self.y)
+        let frame = pane.frame(self.x, self.y);
+        if self.fixed_scrolls {
+            Frame {
+                fixed: (frame.x, frame.y),
+                ..frame
+            }
+        } else {
+            frame
+        }
     }
 
     /// Scrolled into the page's extent.
@@ -116,9 +129,14 @@ impl View {
         self.clamp(laid, pane);
     }
 
-    /// Scrolls so line `at`, and `x` CSS px along it, are in the pane.
+    /// Scrolls so line `at`, and `x` CSS px along it, are in the pane; a
+    /// fixed box's line is in it however the page is scrolled.
     pub fn show_line(&mut self, laid: &Laid, pane: &Pane, at: usize, x: Option<f64>) {
-        let Some(line) = laid.lines().get(at) else {
+        let Some(line) = laid
+            .lines()
+            .get(at)
+            .filter(|l| !stays(self.fixed_scrolls, laid, l))
+        else {
             return;
         };
         self.scroll_to(pane, line.y, line.height);
@@ -180,16 +198,20 @@ impl View {
         }
     }
 
-    /// The lines meeting the pane, by index.
+    /// The page's lines meeting the pane as it is scrolled, by index: not
+    /// a fixed box's, which is shown wherever it is scrolled and scrolls
+    /// nothing, so neither anchors the top nor starts a step from the
+    /// screen.
     fn lines_shown<'a>(&self, laid: &'a Laid, pane: &Pane) -> impl Iterator<Item = usize> + 'a {
         let (top, bottom) = pane.visible_y(self.y);
         let count = laid.lines().len();
+        let scrolls = self.fixed_scrolls;
         meeting(laid.line_spans(), top, bottom)
             .flat_map(move |chunk| (chunk * CHUNK)..((chunk + 1) * CHUNK).min(count))
             .filter(move |&at| {
-                laid.lines()
-                    .get(at)
-                    .is_some_and(|l| l.y < bottom && l.y + l.height > top)
+                laid.lines().get(at).is_some_and(|l| {
+                    l.y < bottom && l.y + l.height > top && !stays(scrolls, laid, l)
+                })
             })
     }
 
@@ -259,7 +281,7 @@ impl View {
         y: i64,
     ) -> Option<(Place, Option<Item>)> {
         let (x, y) = self.point(pane, x, y);
-        text::place_at(laid, measure, x, y)
+        text::place_at_scrolled(laid, measure, x, y, self.frame(pane).scroll())
     }
 
     /// The link under a point of the window: its index among the laid
@@ -275,11 +297,12 @@ impl View {
         if !pane.rect.contains(x, y) {
             return None;
         }
+        let (px, py) = self.point(pane, x, y);
+        let scroll = self.frame(pane).scroll();
         // A block-level control is on no line, and a `button` element
         // holds lines of its own: each pointed at by its box.
         if self.controls {
-            let (px, py) = self.point(pane, x, y);
-            if let Some(node) = laid.control_box_at(px, py) {
+            if let Some(node) = laid.control_box_at(px, py, scroll) {
                 return self.index_of(laid, node);
             }
         }
@@ -289,27 +312,28 @@ impl View {
             // through it, as an icon a `::before` draws in a link.
             // Nor is a pseudo-element's box, but its link is pointed at
             // over it.
-            let (px, py) = self.point(pane, x, y);
-            let link = match text::generated_at(laid, px, py) {
+            let link = match text::generated_at(laid, px, py, scroll) {
                 Some(node) => laid.tree().link(node),
-                None => laid.pseudo_at(px, py).and_then(|at| laid.link_of(at)),
+                None => laid
+                    .pseudo_at(px, py, scroll)
+                    .and_then(|at| laid.link_of(at)),
             };
             return self.index_of(laid, link?);
         };
         let line = laid.lines().get(text::line_of(laid, item.start))?;
-        let (px, py) = self.point(pane, x, y);
         // A pseudo-element's box painted over the line takes the point
         // from it, as a link stretched over its card from the card's
         // text: its link, or none.
-        if let Some(at) = laid.pseudo_over(line, px, py) {
+        if let Some(at) = laid.pseudo_over(line, px, py, scroll) {
             return self.index_of(laid, laid.link_of(at)?);
         }
+        let (_, ly) = text::line_point(laid, line, (px, py), scroll);
         let (node, style, drawn) = match item.piece {
             Piece::Text(i) => line.fragments.get(i).map(|f| (f.node, f.style, false)),
             Piece::Replaced(i) => line
                 .replaced
                 .get(i)
-                .map(|r| (r.node, r.style, drawn_at(laid, r, py))),
+                .map(|r| (r.node, r.style, drawn_at(laid, r, ly))),
         }?;
         // A control drawn under the point is its own ring entry, before
         // any link it is in; one not (hidden, of `pointer-events: none`,
@@ -327,8 +351,8 @@ impl View {
 
     /// The form control drawn under a point of the window: its node, its
     /// style, its box's width and the point's distance from its box's
-    /// left edge, in CSS px; what a click in a text field places its
-    /// caret by.
+    /// left edge, in CSS px, a fixed box's met where it is drawn; what a
+    /// click in a text field places its caret by.
     pub fn control_at(
         &self,
         laid: &Laid,
@@ -341,15 +365,18 @@ impl View {
             return None;
         }
         let (px, py) = self.point(pane, x, y);
-        if let Some(node) = laid.control_box_at(px, py) {
-            let g = laid.geometry(laid.geometry_of(node)?)?;
+        let scroll = self.frame(pane).scroll();
+        if let Some(node) = laid.control_box_at(px, py, scroll) {
+            let at = laid.geometry_of(node)?;
+            let g = laid.geometry(at)?;
+            let (gx, gy) = laid.point_for(at, (px, py), scroll);
             return Some(ControlPoint {
                 node,
                 style: g.style,
                 width: g.border.width,
-                x: px - g.border.x,
+                x: gx - g.border.x,
                 height: g.border.height,
-                y: py - g.border.y,
+                y: gy - g.border.y,
             });
         }
         let (_, item) = self.spot(laid, measure, pane, x, y)?;
@@ -359,15 +386,16 @@ impl View {
             return None;
         };
         let r = line.replaced.get(i)?;
-        let drawn = drawn_at(laid, r, py);
+        let (lx, ly) = text::line_point(laid, line, (px, py), scroll);
+        let drawn = drawn_at(laid, r, ly);
         (drawn && crate::controls::is_control(laid.tree().document(), r.node)).then_some(
             ControlPoint {
                 node: r.node,
                 style: r.style,
                 width: r.width,
-                x: px - r.x,
+                x: lx - r.x,
                 height: r.height,
-                y: py - r.y,
+                y: ly - r.y,
             },
         )
     }
@@ -418,6 +446,10 @@ impl View {
         self.focus = Some(at);
         if let Some(&(link, line)) = self.ring(laid).get(at) {
             if let Some(border) = laid.control_box(link) {
+                // A fixed box's control is shown however it is scrolled.
+                if !self.fixed_scrolls && laid.geometry_of(link).is_some_and(|g| laid.pinned(g)) {
+                    return;
+                }
                 return self.show_box(laid, pane, border);
             }
             let place = first_place(laid, link, line as usize);
@@ -491,6 +523,12 @@ impl View {
     pub fn index_of(&self, laid: &Laid, node: NodeId) -> Option<usize> {
         index_in(laid, self.ring(laid), node)
     }
+}
+
+/// Whether `line` stays put as the view scrolls: a fixed box's, where
+/// fixed boxes do not scroll with the page (`View::fixed_scrolls`).
+fn stays(fixed_scrolls: bool, laid: &Laid, line: &td_layout::inline::Line) -> bool {
+    !fixed_scrolls && text::pinned(laid, line)
 }
 
 /// Whether replaced box `r` is drawn at layout row `py` for a pointer:
@@ -718,8 +756,11 @@ mod tests {
         let own = &line.fragments[1];
         assert!(!own.generated);
         let middle = line.y + line.height / 2.0;
-        assert_eq!(text::generated_at(&laid, own.x + 2.0, middle), None);
-        assert!(text::generated_at(&laid, line.fragments[0].x + 2.0, middle).is_some());
+        assert_eq!(
+            text::generated_at(&laid, own.x + 2.0, middle, (0.0, 0.0)),
+            None
+        );
+        assert!(text::generated_at(&laid, line.fragments[0].x + 2.0, middle, (0.0, 0.0)).is_some());
         let end = line.fragments.last().unwrap();
         assert!(end.generated);
         let (x, y) = at(end, line);
@@ -729,6 +770,123 @@ mod tests {
         let second = &laid.lines()[1];
         let (x, y) = at(&second.fragments[0], second);
         assert_eq!(view.link_at(&laid, &mut m, &pane, x, y), Some(1));
+    }
+
+    /// A fixed header's link is under the same point of the window
+    /// however far the page is scrolled; an absolute one's scrolls away.
+    #[test]
+    fn a_fixed_headers_link_is_pointed_at_scrolled() {
+        let pane = pane();
+        let mut m = measure(WANT);
+        let page = |position: &str| {
+            laid(&format!(
+                "<body style=margin:0><div style='position:{position};top:0;left:0;\
+                 width:300px;background:#fff'><a href=/x>header</a></div>\
+                 <p style='margin:0;height:3000px'>body</p>"
+            ))
+        };
+        let view = View {
+            y: 600,
+            ..View::default()
+        };
+        let (x, y) = (pane.rect.x + pane.inset + 4, pane.rect.y + 4);
+        assert_eq!(view.link_at(&page("fixed"), &mut m, &pane, x, y), Some(0));
+        assert_eq!(view.link_at(&page("absolute"), &mut m, &pane, x, y), None);
+        let top = View::default();
+        assert_eq!(top.link_at(&page("absolute"), &mut m, &pane, x, y), Some(0));
+        // It covers the link scrolled under it.
+        let under = laid(
+            "<body style=margin:0><div style='position:fixed;top:0;left:0;\
+             width:300px;height:30px;background:#fff'><a href=/x>header</a></div>\
+             <p style='margin:0;height:600px'>top</p>\
+             <p style=margin:0><a href=/y>a long link under the header</a></p>\
+             <p style='margin:0;height:3000px'>body</p>",
+        );
+        let (x, y) = (pane.rect.x + pane.inset + 150, pane.rect.y + 4);
+        assert_eq!(view.link_at(&under, &mut m, &pane, x, y), None);
+    }
+
+    /// A fixed header's controls are pointed at where they are drawn,
+    /// however far the page is scrolled; a positioned box in it pins no
+    /// more of the page, whose link is pointed at scrolled; and focusing
+    /// what the header holds scrolls nothing, as it is always shown.
+    #[test]
+    fn a_fixed_headers_controls_are_pointed_at_and_shown_scrolled() {
+        let pane = pane();
+        let mut m = measure(WANT);
+        let laid = laid(
+            "<body style=margin:0><div style='position:fixed;top:0;left:0;width:300px;\
+             height:30px;background:#fff'><a href=/h>header</a> \
+             <input value=q style=width:60px><div style=position:relative>menu</div>\
+             <input style='display:block;width:90px;height:10px;margin:0 0 0 200px'>\
+             </div><div style=height:600px></div><p style=margin:0><a href=/b>body</a>\
+             </p><p style='margin:0;height:3000px'>rest</p>",
+        );
+        let mut view = View {
+            y: 560,
+            controls: true,
+            ..View::default()
+        };
+        let window = |x: f64, y: f64| (pane.rect.x + pane.inset + x as i64, pane.rect.y + y as i64);
+        let header = laid
+            .lines()
+            .iter()
+            .position(|l| !l.replaced.is_empty())
+            .unwrap();
+        let r = &laid.lines()[header].replaced[0];
+        let (x, y) = window(r.x + 5.0, r.y + 2.0);
+        let hit = view.control_at(&laid, &mut m, &pane, x, y).unwrap();
+        assert!(
+            (hit.x - 5.0).abs() < 1.0 && (hit.y - 2.0).abs() < 1.0,
+            "{hit:?}"
+        );
+        assert_eq!(view.link_at(&laid, &mut m, &pane, x, y), Some(1));
+        let block = laid
+            .layout
+            .boxes
+            .iter()
+            .find(|g| g.replaced)
+            .unwrap()
+            .border;
+        let (x, y) = window(block.x + 7.0, block.y + 2.0);
+        let hit = view.control_at(&laid, &mut m, &pane, x, y).unwrap();
+        assert!(
+            (hit.x - 7.0).abs() < 1.0 && (hit.y - 2.0).abs() < 1.0,
+            "{hit:?}"
+        );
+        assert_eq!(view.link_at(&laid, &mut m, &pane, x, y), Some(2));
+        // The page's own link, 600 px down, is under the point 40 px into
+        // the pane, scrolled.
+        let (x, y) = window(4.0, 45.0);
+        assert_eq!(view.link_at(&laid, &mut m, &pane, x, y), Some(3));
+        // Focusing the header's link, its field or its block control
+        // scrolls nothing.
+        for at in 0..3 {
+            view.focus_entry(&laid, &mut m, &pane, at);
+            assert_eq!(view.y, 560, "{at}");
+        }
+        view.show_line(&laid, &pane, header, Some(2.0));
+        assert_eq!(view.y, 560);
+        view.focus_entry(&laid, &mut m, &pane, 3);
+        assert_eq!(view.y, 560, "the page's link, shown");
+        // The top's place is the page's, not the header's over it.
+        let top = crate::page::tests::laid(
+            "<body style=margin:0><div style='position:fixed;top:0;left:0;\
+             background:#fff'>header</div><p style=margin:0>first\
+             <p style='margin:0;height:3000px'>rest",
+        );
+        let view = View {
+            y: 4,
+            ..View::default()
+        };
+        let anchor = view.anchor(&top, &pane).unwrap();
+        let line = &top.lines()[text::line_of(&top, anchor.place)];
+        let document = top.tree().document();
+        let first = line
+            .fragments
+            .first()
+            .map(|f| document.node(f.node).and_then(|n| n.text()));
+        assert_eq!(first, Some(Some("first")));
     }
 
     /// A link stretched over its card by an empty positioned `::after`
@@ -882,7 +1040,7 @@ mod tests {
             let &(button, _) = laid.focusables().first().unwrap();
             let b = laid.control_box(button).unwrap();
             let (x, y) = (b.x + b.width - 3.0, b.y + 3.0);
-            assert!(laid.layer_at(x, y) > 0, "{markup}: covered");
+            assert!(laid.layer_at(x, y, (0.0, 0.0)) > 0, "{markup}: covered");
             let (x, y) = (pane.rect.x + pane.inset + x as i64, pane.rect.y + y as i64);
             assert_eq!(
                 view.link_at(&laid, &mut m, &pane, x, y),
@@ -1327,7 +1485,7 @@ mod tests {
             pseudo += 1;
             assert_ne!(g.border, own);
             let (x, y) = (g.border.x + 1.0, g.border.y + 1.0);
-            assert_eq!(generated.control_box_at(x, y), Some(button));
+            assert_eq!(generated.control_box_at(x, y, (0.0, 0.0)), Some(button));
         }
         assert_eq!(pseudo, 2);
         let hidden = crate::page::tests::laid(&format!(
@@ -1344,7 +1502,7 @@ mod tests {
             let b = unset.control_box(button).unwrap();
             assert!(b.width > 0.0, "{css}");
             assert_eq!(
-                unset.control_box_at(b.x + 1.0, b.y + b.height / 2.0),
+                unset.control_box_at(b.x + 1.0, b.y + b.height / 2.0, (0.0, 0.0)),
                 Some(button),
                 "{css}"
             );
@@ -1375,6 +1533,22 @@ mod tests {
         }
     }
 
+    /// A point on the top edge of a chunk of boxes' span is in it: the
+    /// control laid first in the chunk is pointed at there.
+    #[test]
+    fn a_point_on_a_chunks_top_edge_meets_its_boxes() {
+        let mut markup = String::from("<body style=margin:0>");
+        for _ in 0..2 * CHUNK {
+            markup.push_str("<input style=display:block;height:10px;margin:0;width:50px>");
+        }
+        let laid = laid(&markup);
+        let top = laid.box_spans()[1].top;
+        assert!(top > 0.0);
+        let hit = laid.control_box_at(5.0, top, (0.0, 0.0)).unwrap();
+        let b = laid.control_box(hit).unwrap();
+        assert_eq!(b.y, top);
+    }
+
     /// Where two block-level controls overlap, the one painted last takes
     /// the point; one laid but not shown over both takes none.
     #[test]
@@ -1392,8 +1566,14 @@ mod tests {
                 .and_then(|n| n.element())
                 .and_then(|e| e.attribute("id"))
         };
-        assert_eq!(laid.control_box_at(10.0, 10.0).and_then(id), Some("over"));
-        assert_eq!(laid.control_box_at(150.0, 10.0).and_then(id), Some("under"));
+        assert_eq!(
+            laid.control_box_at(10.0, 10.0, (0.0, 0.0)).and_then(id),
+            Some("over")
+        );
+        assert_eq!(
+            laid.control_box_at(150.0, 10.0, (0.0, 0.0)).and_then(id),
+            Some("under")
+        );
     }
 
     /// A link laid as an inline-block: a point on its text or its padding
