@@ -2860,7 +2860,8 @@ mod tests {
         };
         evidence.td_compositor_kms = Some(
             "driver=virtio_gpu connector=Virtual-1#31 status=connected crtc=29 encoder=30 \
-             mode=1280x800@60 name=1280x800 preferred=true mm=0x0 fb=7,8 modeset=ok \
+             mode=1280x800@60 name=1280x800 preferred=true mm=0x0 \
+             planes=32/primary/f6/p-/z-,34/cursor/f1/p-/z- fb=7,8 modeset=ok \
              output=1280x800 stride=5120"
                 .into(),
         );

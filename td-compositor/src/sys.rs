@@ -136,6 +136,32 @@ const DRM_IOCTL_MODE_RMFB: usize = 0xc004_64af;
 const DRM_IOCTL_MODE_ADDFB2: usize = 0xc068_64b8;
 const DRM_IOCTL_MODE_PAGE_FLIP: usize = 0xc018_64b0;
 
+/// The plane-discovery six (applications/hardware-rendering.md, "Atomic KMS
+/// and planes"). They READ: which planes a card has, what each scans out,
+/// and the named properties atomic modesetting addresses. `SET_CLIENT_CAP`
+/// changes only what this descriptor is shown, and only to the value
+/// `ClientCap` names, so primary and cursor planes are listed beside
+/// overlays.
+const DRM_IOCTL_SET_CLIENT_CAP: usize = 0x4010_640d;
+const DRM_IOCTL_MODE_GETPROPERTY: usize = 0xc040_64aa;
+const DRM_IOCTL_MODE_GETPROPBLOB: usize = 0xc010_64ac;
+const DRM_IOCTL_MODE_GETPLANERESOURCES: usize = 0xc010_64b5;
+const DRM_IOCTL_MODE_GETPLANE: usize = 0xc020_64b6;
+const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: usize = 0xc020_64b9;
+
+/// `DRM_CLIENT_CAP_UNIVERSAL_PLANES`.
+const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
+/// `DRM_MODE_OBJECT_PLANE`, the object type a plane's properties are read as.
+const DRM_MODE_OBJECT_PLANE: u32 = 0xeeee_eeee;
+/// `DRM_PROP_NAME_LEN`.
+const DRM_PROP_NAME_LEN: usize = 32;
+/// `DRM_MODE_PROP_RANGE`: an unsigned range whose two values are its bounds.
+pub const DRM_MODE_PROP_RANGE: u32 = 1 << 1;
+/// `enum drm_plane_type`, the value of a plane's immutable `type` property.
+pub const DRM_PLANE_TYPE_OVERLAY: u64 = 0;
+pub const DRM_PLANE_TYPE_PRIMARY: u64 = 1;
+pub const DRM_PLANE_TYPE_CURSOR: u64 = 2;
+
 /// Ask the kernel to send a completion event when the flip takes effect.
 ///
 /// The flip is asynchronous either way; this flag is what makes it
@@ -372,6 +398,12 @@ fn ioctl_checked(
             | DRM_IOCTL_MODE_RMFB
             | DRM_IOCTL_MODE_ADDFB2
             | DRM_IOCTL_MODE_PAGE_FLIP
+            | DRM_IOCTL_SET_CLIENT_CAP
+            | DRM_IOCTL_MODE_GETPROPERTY
+            | DRM_IOCTL_MODE_GETPROPBLOB
+            | DRM_IOCTL_MODE_GETPLANERESOURCES
+            | DRM_IOCTL_MODE_GETPLANE
+            | DRM_IOCTL_MODE_OBJ_GETPROPERTIES
     ) {
         return Err(format!(
             "{operation}: refusing unreviewed ioctl request {request:#x}"
@@ -1587,6 +1619,366 @@ pub fn drm_encoder(card: &impl AsRawFd, encoder_id: u32) -> Result<DrmEncoder, S
     })
 }
 
+/// Why a plane-discovery request failed, without allocating a diagnostic
+/// (td-alloc/DESIGN.md): the request, and what went wrong with it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DrmFailure {
+    /// The kernel answered this errno.
+    Errno { operation: &'static str, errno: i32 },
+    /// The allow-list or the descriptor check refused the request.
+    Refused { operation: &'static str },
+    /// EINTR or EAGAIN on every attempt.
+    Interrupted { operation: &'static str },
+    /// The card reports more than the caller's storage holds.
+    Exceeds {
+        operation: &'static str,
+        reported: u64,
+        capacity: u64,
+    },
+}
+
+impl std::fmt::Display for DrmFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            DrmFailure::Errno { operation, errno } => write!(f, "{operation}/errno{errno}"),
+            DrmFailure::Refused { operation } => write!(f, "{operation}/refused"),
+            DrmFailure::Interrupted { operation } => write!(f, "{operation}/interrupted"),
+            DrmFailure::Exceeds {
+                operation,
+                reported,
+                capacity,
+            } => write!(f, "{operation}/{reported}>{capacity}"),
+        }
+    }
+}
+
+/// `drm_ioctl`'s retry loop, reporting a `DrmFailure` instead of a string.
+fn drm_ioctl_quiet(
+    fd: RawFd,
+    request: usize,
+    argument: usize,
+    operation: &'static str,
+) -> Result<usize, DrmFailure> {
+    for _ in 0..DRM_RESTART_ATTEMPTS {
+        let Ok(raw) = ioctl_checked(fd, request, argument, operation) else {
+            return Err(DrmFailure::Refused { operation });
+        };
+        if raw == ERRNO_EINTR || raw == ERRNO_EAGAIN {
+            continue;
+        }
+        if raw < 0 {
+            let errno = raw
+                .checked_neg()
+                .and_then(|number| i32::try_from(number).ok())
+                .unwrap_or(i32::MAX);
+            return Err(DrmFailure::Errno { operation, errno });
+        }
+        return usize::try_from(raw).map_err(|_| DrmFailure::Refused { operation });
+    }
+    Err(DrmFailure::Interrupted { operation })
+}
+
+fn fits(reported: u32, capacity: usize, operation: &'static str) -> Result<usize, DrmFailure> {
+    let reported_len = usize::try_from(reported).map_err(|_| DrmFailure::Refused { operation })?;
+    if reported_len > capacity {
+        return Err(DrmFailure::Exceeds {
+            operation,
+            reported: u64::from(reported),
+            capacity: u64::try_from(capacity).unwrap_or(u64::MAX),
+        });
+    }
+    Ok(reported_len)
+}
+
+fn storage_len(capacity: usize, operation: &'static str) -> Result<u32, DrmFailure> {
+    u32::try_from(capacity).map_err(|_| DrmFailure::Refused { operation })
+}
+
+/// A client capability this crate may set. An enum rather than a number,
+/// so no call site can ask for another (`ATOMIC` arrives by amendment).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClientCap {
+    UniversalPlanes,
+}
+
+/// The kernel's `struct drm_set_client_cap`.
+#[repr(C)]
+struct DrmSetClientCap {
+    capability: u64,
+    value: u64,
+}
+
+/// The kernel's `struct drm_mode_get_plane_res`; `pad` is the trailing
+/// alignment the kernel's 16 bytes include.
+#[repr(C)]
+struct DrmModeGetPlaneRes {
+    plane_id_ptr: u64,
+    count_planes: u32,
+    pad: u32,
+}
+
+/// The kernel's `struct drm_mode_get_plane`.
+#[repr(C)]
+struct DrmModeGetPlane {
+    plane_id: u32,
+    crtc_id: u32,
+    fb_id: u32,
+    possible_crtcs: u32,
+    gamma_size: u32,
+    count_format_types: u32,
+    format_type_ptr: u64,
+}
+
+/// The kernel's `struct drm_mode_obj_get_properties`, with its trailing
+/// alignment as `pad`.
+#[repr(C)]
+struct DrmModeObjGetProperties {
+    props_ptr: u64,
+    prop_values_ptr: u64,
+    count_props: u32,
+    obj_id: u32,
+    obj_type: u32,
+    pad: u32,
+}
+
+/// The kernel's `struct drm_mode_get_property`.
+#[repr(C)]
+struct DrmModeGetProperty {
+    values_ptr: u64,
+    enum_blob_ptr: u64,
+    prop_id: u32,
+    flags: u32,
+    name: [u8; DRM_PROP_NAME_LEN],
+    count_values: u32,
+    count_enum_blobs: u32,
+}
+
+/// The kernel's `struct drm_mode_get_blob`.
+#[repr(C)]
+struct DrmModeGetBlob {
+    blob_id: u32,
+    length: u32,
+    data: u64,
+}
+
+/// One plane, as read. Its formats are in the caller's storage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DrmPlane {
+    pub id: u32,
+    /// A bitmask over INDEXES into `DrmResources::crtcs`, as an encoder's is.
+    pub possible_crtcs: u32,
+    pub format_count: usize,
+}
+
+/// One property's metadata. Its values are in the caller's storage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DrmProperty {
+    pub flags: u32,
+    name: [u8; DRM_PROP_NAME_LEN],
+    /// The kernel's full count, which may exceed what was offered.
+    value_count: usize,
+}
+
+impl DrmProperty {
+    /// The values the kernel wrote into `storage`, or `None` when it has
+    /// more than `storage` held, in which case none may be believed whole.
+    pub fn values<'a>(&self, storage: &'a [u64]) -> Option<&'a [u64]> {
+        storage.get(..self.value_count)
+    }
+
+    /// The kernel NUL-pads the name; compare up to the first NUL.
+    pub fn is_named(&self, wanted: &str) -> bool {
+        let end = self
+            .name
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(DRM_PROP_NAME_LEN);
+        self.name.get(..end) == Some(wanted.as_bytes())
+    }
+}
+
+/// Set a client capability on this descriptor. It changes only what this
+/// descriptor is shown.
+pub fn drm_set_client_cap(card: &impl AsRawFd, cap: ClientCap) -> Result<(), DrmFailure> {
+    let capability = match cap {
+        ClientCap::UniversalPlanes => DRM_CLIENT_CAP_UNIVERSAL_PLANES,
+    };
+    let mut request = DrmSetClientCap {
+        capability,
+        value: 1,
+    };
+    drm_ioctl_quiet(
+        card.as_raw_fd(),
+        DRM_IOCTL_SET_CLIENT_CAP,
+        std::ptr::from_mut(&mut request) as usize,
+        "SET_CLIENT_CAP",
+    )?;
+    Ok(())
+}
+
+/// The card's plane ids, written into `ids`. The kernel copies at most as
+/// many as offered and reports its full count, so one call suffices and a
+/// count past `ids` is refused rather than truncated.
+pub fn drm_plane_ids<'a>(card: &impl AsRawFd, ids: &'a mut [u32]) -> Result<&'a [u32], DrmFailure> {
+    const OPERATION: &str = "GETPLANERESOURCES";
+    let mut request = DrmModeGetPlaneRes {
+        plane_id_ptr: address_of(ids),
+        count_planes: storage_len(ids.len(), OPERATION)?,
+        pad: 0,
+    };
+    drm_ioctl_quiet(
+        card.as_raw_fd(),
+        DRM_IOCTL_MODE_GETPLANERESOURCES,
+        std::ptr::from_mut(&mut request) as usize,
+        OPERATION,
+    )?;
+    let count = fits(request.count_planes, ids.len(), OPERATION)?;
+    ids.get(..count).ok_or(DrmFailure::Refused {
+        operation: OPERATION,
+    })
+}
+
+/// One plane, with its formats written into `formats`. The kernel copies the
+/// formats only when all of them fit.
+pub fn drm_plane(
+    card: &impl AsRawFd,
+    plane_id: u32,
+    formats: &mut [u32],
+) -> Result<DrmPlane, DrmFailure> {
+    const OPERATION: &str = "GETPLANE";
+    let mut request = DrmModeGetPlane {
+        plane_id,
+        crtc_id: 0,
+        fb_id: 0,
+        possible_crtcs: 0,
+        gamma_size: 0,
+        count_format_types: storage_len(formats.len(), OPERATION)?,
+        format_type_ptr: address_of(formats),
+    };
+    drm_ioctl_quiet(
+        card.as_raw_fd(),
+        DRM_IOCTL_MODE_GETPLANE,
+        std::ptr::from_mut(&mut request) as usize,
+        OPERATION,
+    )?;
+    let format_count = fits(request.count_format_types, formats.len(), OPERATION)?;
+    Ok(DrmPlane {
+        id: request.plane_id,
+        possible_crtcs: request.possible_crtcs,
+        format_count,
+    })
+}
+
+/// A plane's property ids and current values, written pairwise into `ids`
+/// and `values`. Returns how many pairs were written.
+pub fn drm_plane_properties(
+    card: &impl AsRawFd,
+    plane_id: u32,
+    ids: &mut [u32],
+    values: &mut [u64],
+) -> Result<usize, DrmFailure> {
+    const OPERATION: &str = "OBJ_GETPROPERTIES";
+    let capacity = ids.len().min(values.len());
+    let mut request = DrmModeObjGetProperties {
+        props_ptr: address_of(ids),
+        prop_values_ptr: address_of(values),
+        count_props: storage_len(capacity, OPERATION)?,
+        obj_id: plane_id,
+        obj_type: DRM_MODE_OBJECT_PLANE,
+        pad: 0,
+    };
+    drm_ioctl_quiet(
+        card.as_raw_fd(),
+        DRM_IOCTL_MODE_OBJ_GETPROPERTIES,
+        std::ptr::from_mut(&mut request) as usize,
+        OPERATION,
+    )?;
+    fits(request.count_props, capacity, OPERATION)
+}
+
+/// One property's name and flags, with its values (a range's bounds, an
+/// enum's members) written into `values`. Enum names are not read.
+pub fn drm_property(
+    card: &impl AsRawFd,
+    property_id: u32,
+    values: &mut [u64],
+) -> Result<DrmProperty, DrmFailure> {
+    const OPERATION: &str = "GETPROPERTY";
+    let mut request = DrmModeGetProperty {
+        values_ptr: address_of(values),
+        enum_blob_ptr: 0,
+        prop_id: property_id,
+        flags: 0,
+        name: [0; DRM_PROP_NAME_LEN],
+        count_values: storage_len(values.len(), OPERATION)?,
+        count_enum_blobs: 0,
+    };
+    drm_ioctl_quiet(
+        card.as_raw_fd(),
+        DRM_IOCTL_MODE_GETPROPERTY,
+        std::ptr::from_mut(&mut request) as usize,
+        OPERATION,
+    )?;
+    // The kernel copies values only while their index is below the count
+    // offered, so a longer list overruns nothing; it is reported in full and
+    // `DrmProperty::values` declines to read it.
+    let value_count = usize::try_from(request.count_values).map_err(|_| DrmFailure::Refused {
+        operation: OPERATION,
+    })?;
+    Ok(DrmProperty {
+        flags: request.flags,
+        name: request.name,
+        value_count,
+    })
+}
+
+/// A property blob's bytes, written into `data`. The kernel copies a blob
+/// only when offered exactly its length, so the first call asks the length.
+pub fn drm_property_blob<'a>(
+    card: &impl AsRawFd,
+    blob_id: u32,
+    data: &'a mut [u8],
+) -> Result<&'a [u8], DrmFailure> {
+    const OPERATION: &str = "GETPROPBLOB";
+    let fd = card.as_raw_fd();
+    let mut probe = DrmModeGetBlob {
+        blob_id,
+        length: 0,
+        data: 0,
+    };
+    drm_ioctl_quiet(
+        fd,
+        DRM_IOCTL_MODE_GETPROPBLOB,
+        std::ptr::from_mut(&mut probe) as usize,
+        OPERATION,
+    )?;
+    let length = fits(probe.length, data.len(), OPERATION)?;
+    let target = data.get_mut(..length).ok_or(DrmFailure::Refused {
+        operation: OPERATION,
+    })?;
+    let mut fill = DrmModeGetBlob {
+        blob_id,
+        length: probe.length,
+        data: address_of(target),
+    };
+    drm_ioctl_quiet(
+        fd,
+        DRM_IOCTL_MODE_GETPROPBLOB,
+        std::ptr::from_mut(&mut fill) as usize,
+        OPERATION,
+    )?;
+    // A blob is immutable once created, so a different length is a
+    // different object behind the same id.
+    if fill.length != probe.length {
+        return Err(DrmFailure::Refused {
+            operation: "GETPROPBLOB_LENGTH_CHANGED",
+        });
+    }
+    data.get(..length).ok_or(DrmFailure::Refused {
+        operation: OPERATION,
+    })
+}
+
 pub fn write_peer_disconnected(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -1669,6 +2061,21 @@ impl Drop for ReceivedFd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl DrmProperty {
+        /// A property as the kernel would describe it, for discovery's tests.
+        pub(crate) fn for_test(name: &str, flags: u32, value_count: usize) -> DrmProperty {
+            let mut bytes = [0u8; DRM_PROP_NAME_LEN];
+            for (slot, byte) in bytes.iter_mut().zip(name.bytes()) {
+                *slot = byte;
+            }
+            DrmProperty {
+                flags,
+                name: bytes,
+                value_count,
+            }
+        }
+    }
 
     /// A modeless connector's fill must not send `count_modes == 0`, the
     /// kernel's force-probe request; a cached list is read at its own size.
@@ -1945,6 +2352,12 @@ mod tests {
             DRM_IOCTL_MODE_SETCRTC,
             DRM_IOCTL_MODE_RMFB,
             DRM_IOCTL_MODE_ADDFB2,
+            DRM_IOCTL_SET_CLIENT_CAP,
+            DRM_IOCTL_MODE_GETPROPERTY,
+            DRM_IOCTL_MODE_GETPROPBLOB,
+            DRM_IOCTL_MODE_GETPLANERESOURCES,
+            DRM_IOCTL_MODE_GETPLANE,
+            DRM_IOCTL_MODE_OBJ_GETPROPERTIES,
         ] {
             let error = drm_ioctl(-1, request, 0, "pinned").unwrap_err();
             assert!(error.contains("invalid descriptor -1"), "{error}");
@@ -2033,6 +2446,34 @@ mod tests {
             argument_size(DRM_IOCTL_MODE_RMFB),
             std::mem::size_of::<u32>()
         );
+        for (request, size) in [
+            (
+                DRM_IOCTL_SET_CLIENT_CAP,
+                std::mem::size_of::<DrmSetClientCap>(),
+            ),
+            (
+                DRM_IOCTL_MODE_GETPLANERESOURCES,
+                std::mem::size_of::<DrmModeGetPlaneRes>(),
+            ),
+            (
+                DRM_IOCTL_MODE_GETPLANE,
+                std::mem::size_of::<DrmModeGetPlane>(),
+            ),
+            (
+                DRM_IOCTL_MODE_OBJ_GETPROPERTIES,
+                std::mem::size_of::<DrmModeObjGetProperties>(),
+            ),
+            (
+                DRM_IOCTL_MODE_GETPROPERTY,
+                std::mem::size_of::<DrmModeGetProperty>(),
+            ),
+            (
+                DRM_IOCTL_MODE_GETPROPBLOB,
+                std::mem::size_of::<DrmModeGetBlob>(),
+            ),
+        ] {
+            assert_eq!(argument_size(request), size, "{request:#x}");
+        }
         // `SET_MASTER` is a `DRM_IO`: no argument at all, so no size field.
         assert_eq!(argument_size(DRM_IOCTL_SET_MASTER), 0);
     }
@@ -2068,6 +2509,131 @@ mod tests {
         assert_eq!(std::mem::size_of::<DrmModeCreateDumb>(), 32);
         assert_eq!(std::mem::size_of::<DrmModeMapDumb>(), 16);
         assert_eq!(std::mem::size_of::<DrmModeDestroyDumb>(), 4);
+        // The plane-discovery structs. Two carry an explicit trailing `pad`
+        // that the kernel's sizes include.
+        assert_eq!(std::mem::size_of::<DrmSetClientCap>(), 16);
+        assert_eq!(std::mem::size_of::<DrmModeGetPlaneRes>(), 16);
+        assert_eq!(std::mem::size_of::<DrmModeGetPlane>(), 32);
+        assert_eq!(std::mem::size_of::<DrmModeObjGetProperties>(), 32);
+        assert_eq!(std::mem::size_of::<DrmModeGetProperty>(), 64);
+        assert_eq!(std::mem::size_of::<DrmModeGetBlob>(), 16);
+    }
+
+    /// Field ORDER, which sizes cannot see: swapping two `u32`s keeps a
+    /// struct's size and hands the kernel a plane id as a count. Offsets are
+    /// `include/uapi/drm/drm.h` and `drm_mode.h` at the 7.3.1 pin.
+    #[test]
+    fn the_plane_discovery_structs_lay_out_as_the_kernels() {
+        use std::mem::offset_of;
+        assert_eq!(offset_of!(DrmSetClientCap, capability), 0);
+        assert_eq!(offset_of!(DrmSetClientCap, value), 8);
+        assert_eq!(offset_of!(DrmModeGetPlaneRes, plane_id_ptr), 0);
+        assert_eq!(offset_of!(DrmModeGetPlaneRes, count_planes), 8);
+        assert_eq!(offset_of!(DrmModeGetPlane, plane_id), 0);
+        assert_eq!(offset_of!(DrmModeGetPlane, crtc_id), 4);
+        assert_eq!(offset_of!(DrmModeGetPlane, fb_id), 8);
+        assert_eq!(offset_of!(DrmModeGetPlane, possible_crtcs), 12);
+        assert_eq!(offset_of!(DrmModeGetPlane, gamma_size), 16);
+        assert_eq!(offset_of!(DrmModeGetPlane, count_format_types), 20);
+        assert_eq!(offset_of!(DrmModeGetPlane, format_type_ptr), 24);
+        assert_eq!(offset_of!(DrmModeObjGetProperties, props_ptr), 0);
+        assert_eq!(offset_of!(DrmModeObjGetProperties, prop_values_ptr), 8);
+        assert_eq!(offset_of!(DrmModeObjGetProperties, count_props), 16);
+        assert_eq!(offset_of!(DrmModeObjGetProperties, obj_id), 20);
+        assert_eq!(offset_of!(DrmModeObjGetProperties, obj_type), 24);
+        assert_eq!(offset_of!(DrmModeGetProperty, values_ptr), 0);
+        assert_eq!(offset_of!(DrmModeGetProperty, enum_blob_ptr), 8);
+        assert_eq!(offset_of!(DrmModeGetProperty, prop_id), 16);
+        assert_eq!(offset_of!(DrmModeGetProperty, flags), 20);
+        assert_eq!(offset_of!(DrmModeGetProperty, name), 24);
+        assert_eq!(offset_of!(DrmModeGetProperty, count_values), 56);
+        assert_eq!(offset_of!(DrmModeGetProperty, count_enum_blobs), 60);
+        assert_eq!(offset_of!(DrmModeGetBlob, blob_id), 0);
+        assert_eq!(offset_of!(DrmModeGetBlob, length), 4);
+        assert_eq!(offset_of!(DrmModeGetBlob, data), 8);
+    }
+
+    /// The quiet loop reaches the same allow-list as `drm_ioctl`: a bad
+    /// descriptor and an unrostered request are both refused, and a rostered
+    /// request on a non-DRM file reports its errno rather than a string.
+    #[test]
+    fn the_quiet_loop_shares_the_allow_list_and_reports_errno() {
+        assert_eq!(
+            drm_ioctl_quiet(-1, DRM_IOCTL_MODE_GETPLANE, 0, "GETPLANE"),
+            Err(DrmFailure::Refused {
+                operation: "GETPLANE"
+            })
+        );
+        assert_eq!(
+            drm_ioctl_quiet(0, 0xc038_64bc, 0, "ATOMIC"),
+            Err(DrmFailure::Refused {
+                operation: "ATOMIC"
+            })
+        );
+        let null = File::open("/dev/null").unwrap();
+        let mut formats = [0u32; 4];
+        assert_eq!(
+            drm_plane(&null, 1, &mut formats),
+            Err(DrmFailure::Errno {
+                operation: "GETPLANE",
+                errno: 25
+            })
+        );
+    }
+
+    /// The kernel NUL-pads a property name; a prefix or a longer name must
+    /// not match.
+    #[test]
+    fn a_property_matches_only_its_whole_name() {
+        let mut name = [0u8; DRM_PROP_NAME_LEN];
+        name.get_mut(..4)
+            .unwrap_or_default()
+            .copy_from_slice(b"zpos");
+        let property = DrmProperty {
+            flags: DRM_MODE_PROP_RANGE,
+            name,
+            value_count: 2,
+        };
+        assert!(property.is_named("zpos"));
+        assert!(!property.is_named("zpo"));
+        assert!(!property.is_named("zposx"));
+        let full = DrmProperty {
+            name: [b'a'; DRM_PROP_NAME_LEN],
+            ..property
+        };
+        assert!(full.is_named(&"a".repeat(DRM_PROP_NAME_LEN)));
+    }
+
+    /// A count past the caller's storage is refused with both numbers, never
+    /// truncated, and the report has no whitespace for the boot marker.
+    #[test]
+    fn a_count_past_the_storage_is_refused_without_whitespace() {
+        assert_eq!(fits(3, 4, "probe"), Ok(3));
+        assert_eq!(fits(4, 4, "probe"), Ok(4));
+        let error = fits(5, 4, "probe").unwrap_err();
+        assert_eq!(
+            error,
+            DrmFailure::Exceeds {
+                operation: "probe",
+                reported: 5,
+                capacity: 4
+            }
+        );
+        assert_eq!(error.to_string(), "probe/5>4");
+        for failure in [
+            DrmFailure::Errno {
+                operation: "GETPLANE",
+                errno: 22,
+            },
+            DrmFailure::Refused {
+                operation: "GETPLANE",
+            },
+            DrmFailure::Interrupted {
+                operation: "GETPLANE",
+            },
+        ] {
+            assert!(!failure.to_string().contains(char::is_whitespace));
+        }
     }
 
     /// An empty list offers the kernel no pointer at all rather than a

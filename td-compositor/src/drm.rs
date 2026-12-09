@@ -126,6 +126,7 @@ impl Scanout {
 pub struct Discovery {
     pub driver: String,
     pub scanout: Scanout,
+    pub planes: Planes,
 }
 
 impl Discovery {
@@ -134,7 +135,7 @@ impl Discovery {
         let mode = self.scanout.mode;
         format!(
             "driver={} connector={}#{} status={} crtc={} encoder={} mode={}x{}@{} name={} \
-             preferred={} mm={}x{}",
+             preferred={} mm={}x{} planes={}",
             self.driver,
             self.scanout.connector_name(),
             self.scanout.connector_id,
@@ -152,8 +153,309 @@ impl Discovery {
             mode.is_preferred(),
             self.scanout.mm_width,
             self.scanout.mm_height,
+            self.planes,
         )
     }
+}
+
+/// What a plane is, by its immutable `type` property.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlaneKind {
+    Overlay,
+    Primary,
+    Cursor,
+    /// No `type` property, or a value this ABI does not define.
+    Unknown,
+}
+
+impl PlaneKind {
+    fn from_type(value: u64) -> PlaneKind {
+        match value {
+            sys::DRM_PLANE_TYPE_OVERLAY => PlaneKind::Overlay,
+            sys::DRM_PLANE_TYPE_PRIMARY => PlaneKind::Primary,
+            sys::DRM_PLANE_TYPE_CURSOR => PlaneKind::Cursor,
+            _ => PlaneKind::Unknown,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            PlaneKind::Overlay => "overlay",
+            PlaneKind::Primary => "primary",
+            PlaneKind::Cursor => "cursor",
+            PlaneKind::Unknown => "unknown",
+        }
+    }
+}
+
+/// One plane the selected CRTC can use, as discovery read it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlaneShape {
+    pub id: u32,
+    pub kind: PlaneKind,
+    /// Formats `GETPLANE` lists.
+    pub formats: usize,
+    /// What its `IN_FORMATS` blob says.
+    pub modifier_pairs: ModifierPairs,
+    /// Its `zpos` bounds, or `None` when it has no range-typed `zpos`.
+    pub zpos: Option<(u64, u64)>,
+}
+
+/// A plane's `IN_FORMATS`, kept apart from its absence so a hardware log
+/// is not misread.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModifierPairs {
+    /// The plane has no `IN_FORMATS` property.
+    Absent,
+    /// The blob could not be read or did not parse.
+    Unreadable,
+    /// The format-and-modifier pairs the blob admits.
+    Count(usize),
+}
+
+const NO_PLANE: PlaneShape = PlaneShape {
+    id: 0,
+    kind: PlaneKind::Unknown,
+    formats: 0,
+    modifier_pairs: ModifierPairs::Absent,
+    zpos: None,
+};
+
+/// Ceilings on discovery's fixed storage. A plane or property list past one
+/// is reported, not truncated; a property's value list past
+/// `MAX_PROPERTY_VALUES` is reported with its full count and not read.
+/// None is a hardware limit: DCN has four pipes of at most five planes, and
+/// its planes list a few dozen formats.
+const MAX_CARD_PLANES: usize = 64;
+const MAX_CRTC_PLANES: usize = 16;
+const MAX_PLANE_FORMATS: usize = 128;
+const MAX_PLANE_PROPERTIES: usize = 64;
+const MAX_PROPERTY_VALUES: usize = 16;
+const MAX_IN_FORMATS_BYTES: usize = 16 * 1024;
+
+/// The planes the selected CRTC can use, or why they could not be read.
+/// Fixed storage, so discovery allocates nothing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Planes {
+    shapes: [PlaneShape; MAX_CRTC_PLANES],
+    len: usize,
+    failure: Option<sys::DrmFailure>,
+}
+
+impl Planes {
+    fn empty() -> Planes {
+        Planes {
+            shapes: [NO_PLANE; MAX_CRTC_PLANES],
+            len: 0,
+            failure: None,
+        }
+    }
+
+    /// Append a plane, or refuse one past the fixed storage.
+    fn add(&mut self, shape: PlaneShape) -> Result<(), sys::DrmFailure> {
+        let Some(slot) = self.shapes.get_mut(self.len) else {
+            return Err(sys::DrmFailure::Exceeds {
+                operation: "CRTC_PLANES",
+                reported: u64::try_from(self.len)
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(1),
+                capacity: u64::try_from(MAX_CRTC_PLANES).unwrap_or(u64::MAX),
+            });
+        };
+        *slot = shape;
+        self.len += 1;
+        Ok(())
+    }
+
+    fn failed(failure: sys::DrmFailure) -> Planes {
+        Planes {
+            shapes: [NO_PLANE; MAX_CRTC_PLANES],
+            len: 0,
+            failure: Some(failure),
+        }
+    }
+
+    /// The planes read, in the card's order.
+    pub fn shapes(&self) -> &[PlaneShape] {
+        self.shapes.get(..self.len).unwrap_or_default()
+    }
+}
+
+/// `id/kind/fFORMATS/pPAIRS/zMIN-MAX`, comma-separated, with `-` for an
+/// absent property and `p?` for an unreadable `IN_FORMATS`; or
+/// `unavailable/REASON`. No whitespace, so the boot marker stays one field.
+impl std::fmt::Display for Planes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(failure) = self.failure {
+            return write!(f, "unavailable/{failure}");
+        }
+        if self.len == 0 {
+            return f.write_str("none");
+        }
+        for (index, shape) in self.shapes().iter().enumerate() {
+            if index > 0 {
+                f.write_str(",")?;
+            }
+            write!(f, "{}/{}/f{}", shape.id, shape.kind.name(), shape.formats)?;
+            match shape.modifier_pairs {
+                ModifierPairs::Count(pairs) => write!(f, "/p{pairs}")?,
+                ModifierPairs::Absent => f.write_str("/p-")?,
+                ModifierPairs::Unreadable => f.write_str("/p?")?,
+            }
+            match shape.zpos {
+                Some((low, high)) => write!(f, "/z{low}-{high}")?,
+                None => f.write_str("/z-")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How many format-and-modifier pairs an `IN_FORMATS` blob admits, or
+/// `None` when the blob is malformed.
+///
+/// The blob is `struct drm_format_modifier_blob` (24 bytes: version, flags,
+/// format count and offset, modifier count and offset), an array of `u32`
+/// formats, and an array of 24-byte `struct drm_format_modifier`: a `u64`
+/// bitmask over the 64 formats starting at its `offset`, the offset, padding,
+/// and the `u64` modifier.
+pub fn in_formats_pairs(blob: &[u8]) -> Option<usize> {
+    const HEADER: usize = 24;
+    const RECORD: usize = 24;
+    let word = |at: usize| -> Option<u32> {
+        let bytes = blob.get(at..at.checked_add(4)?)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    };
+    let quad = |at: usize| -> Option<u64> {
+        let bytes = blob.get(at..at.checked_add(8)?)?;
+        Some(u64::from_le_bytes(bytes.try_into().ok()?))
+    };
+    if blob.len() < HEADER || word(0)? != 1 {
+        return None;
+    }
+    let count_formats = usize::try_from(word(8)?).ok()?;
+    let formats_offset = usize::try_from(word(12)?).ok()?;
+    let count_modifiers = usize::try_from(word(16)?).ok()?;
+    let modifiers_offset = usize::try_from(word(20)?).ok()?;
+    let formats_end = formats_offset.checked_add(count_formats.checked_mul(4)?)?;
+    let modifiers_end = modifiers_offset.checked_add(count_modifiers.checked_mul(RECORD)?)?;
+    if formats_end > blob.len() || modifiers_end > blob.len() {
+        return None;
+    }
+    let mut pairs = 0usize;
+    for index in 0..count_modifiers {
+        let record = modifiers_offset.checked_add(index.checked_mul(RECORD)?)?;
+        let mask = quad(record)?;
+        let base = usize::try_from(word(record.checked_add(8)?)?).ok()?;
+        // Only bits naming a format the blob lists count.
+        let listed = count_formats.saturating_sub(base).min(64);
+        let in_range = if listed >= 64 {
+            mask
+        } else {
+            mask & ((1u64 << listed) - 1)
+        };
+        pairs = pairs.checked_add(usize::try_from(in_range.count_ones()).ok()?)?;
+    }
+    Some(pairs)
+}
+
+/// Read the planes `crtc_index` can use, or report why not.
+///
+/// Never fatal: plane state informs later placement, and a card that will
+/// not describe its planes still drives a primary through the legacy path.
+fn discover_planes(card: &File, crtc_index: Option<usize>) -> Planes {
+    let Some(crtc_index) = crtc_index else {
+        return Planes::failed(sys::DrmFailure::Refused {
+            operation: "CRTC_NOT_LISTED",
+        });
+    };
+    match read_planes(card, crtc_index) {
+        Ok(planes) => planes,
+        Err(failure) => Planes::failed(failure),
+    }
+}
+
+/// Whether a plane whose `possible_crtcs` is this mask can be used on the
+/// CRTC at `crtc_index`. The mask is over INDEXES, and an index past its 32
+/// bits is unreachable rather than an undefined shift.
+fn usable_on(possible_crtcs: u32, crtc_index: usize) -> bool {
+    u32::try_from(crtc_index)
+        .ok()
+        .filter(|bit| *bit < u32::BITS)
+        .is_some_and(|bit| possible_crtcs & (1u32 << bit) != 0)
+}
+
+/// What one plane property contributes to its shape.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PropertyUse {
+    Kind(PlaneKind),
+    Zpos(u64, u64),
+    InFormats(u32),
+    Ignored,
+}
+
+/// Decide what a property means, from its metadata, its current value and
+/// its values when they were read whole.
+fn classify(property: &sys::DrmProperty, value: u64, values: Option<&[u64]>) -> PropertyUse {
+    if property.is_named("type") {
+        PropertyUse::Kind(PlaneKind::from_type(value))
+    } else if property.is_named("zpos") && property.flags & sys::DRM_MODE_PROP_RANGE != 0 {
+        match values {
+            Some(&[low, high]) => PropertyUse::Zpos(low, high),
+            _ => PropertyUse::Ignored,
+        }
+    } else if property.is_named("IN_FORMATS") {
+        u32::try_from(value).map_or(PropertyUse::Ignored, PropertyUse::InFormats)
+    } else {
+        PropertyUse::Ignored
+    }
+}
+
+fn read_planes(card: &File, crtc_index: usize) -> Result<Planes, sys::DrmFailure> {
+    sys::drm_set_client_cap(card, sys::ClientCap::UniversalPlanes)?;
+    let mut ids = [0u32; MAX_CARD_PLANES];
+    let ids = sys::drm_plane_ids(card, &mut ids)?;
+    let mut planes = Planes::empty();
+    let mut formats = [0u32; MAX_PLANE_FORMATS];
+    for &id in ids {
+        let plane = sys::drm_plane(card, id, &mut formats)?;
+        if !usable_on(plane.possible_crtcs, crtc_index) {
+            continue;
+        }
+        let mut shape = read_plane_properties(card, id)?;
+        shape.formats = plane.format_count;
+        planes.add(shape)?;
+    }
+    Ok(planes)
+}
+
+fn read_plane_properties(card: &File, plane_id: u32) -> Result<PlaneShape, sys::DrmFailure> {
+    let mut ids = [0u32; MAX_PLANE_PROPERTIES];
+    let mut values = [0u64; MAX_PLANE_PROPERTIES];
+    let count = sys::drm_plane_properties(card, plane_id, &mut ids, &mut values)?;
+    let mut shape = PlaneShape {
+        id: plane_id,
+        ..NO_PLANE
+    };
+    let mut bounds = [0u64; MAX_PROPERTY_VALUES];
+    for (property_id, value) in ids.iter().zip(values.iter()).take(count) {
+        let property = sys::drm_property(card, *property_id, &mut bounds)?;
+        match classify(&property, *value, property.values(&bounds)) {
+            PropertyUse::Kind(kind) => shape.kind = kind,
+            PropertyUse::Zpos(low, high) => shape.zpos = Some((low, high)),
+            PropertyUse::InFormats(blob_id) => {
+                // An unreadable blob leaves this plane's pairs unknown rather
+                // than costing every plane its description.
+                let mut blob = [0u8; MAX_IN_FORMATS_BYTES];
+                shape.modifier_pairs = sys::drm_property_blob(card, blob_id, &mut blob)
+                    .ok()
+                    .and_then(in_formats_pairs)
+                    .map_or(ModifierPairs::Unreadable, ModifierPairs::Count);
+            }
+            PropertyUse::Ignored => {}
+        }
+    }
+    Ok(shape)
 }
 
 /// Is this CRTC actually showing what was asked for?
@@ -325,7 +627,16 @@ fn discover(card: &File) -> Result<Discovery, String> {
         sys::drm_resources(card).map_err(|error| format!("{error} (driver {driver})"))?;
     let scanout =
         select_scanout(card, &resources).map_err(|error| format!("{error} (driver {driver})"))?;
-    Ok(Discovery { driver, scanout })
+    let crtc_index = resources
+        .crtcs
+        .iter()
+        .position(|crtc| *crtc == scanout.crtc_id);
+    let planes = discover_planes(card, crtc_index);
+    Ok(Discovery {
+        driver,
+        scanout,
+        planes,
+    })
 }
 
 /// Pick the connector to drive.
@@ -1232,6 +1543,235 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An `IN_FORMATS` blob as `drm_plane.c` lays it out: header, formats,
+    /// then 24-byte modifier records of (mask, offset, pad, modifier).
+    fn in_formats_blob(formats: &[u32], records: &[(u64, u32, u64)]) -> Vec<u8> {
+        let formats_offset = 24u32;
+        let formats_len = u32::try_from(formats.len() * 4).unwrap();
+        // `ALIGN(formats_offset + formats_size, 8)`, as `drm_plane.c` does.
+        let modifiers_offset = (formats_offset + formats_len).next_multiple_of(8);
+        let mut blob = Vec::new();
+        for word in [
+            1u32,
+            0,
+            u32::try_from(formats.len()).unwrap(),
+            formats_offset,
+            u32::try_from(records.len()).unwrap(),
+            modifiers_offset,
+        ] {
+            blob.extend_from_slice(&word.to_le_bytes());
+        }
+        for format in formats {
+            blob.extend_from_slice(&format.to_le_bytes());
+        }
+        blob.resize(usize::try_from(modifiers_offset).unwrap(), 0);
+        for (mask, offset, modifier) in records {
+            blob.extend_from_slice(&mask.to_le_bytes());
+            blob.extend_from_slice(&offset.to_le_bytes());
+            blob.extend_from_slice(&0u32.to_le_bytes());
+            blob.extend_from_slice(&modifier.to_le_bytes());
+        }
+        blob
+    }
+
+    /// An odd format count leaves the kernel's 4-byte gap before the
+    /// modifiers; the parser follows the header's offset across it.
+    #[test]
+    fn in_formats_follows_the_aligned_modifier_offset() {
+        let blob = in_formats_blob(&[1, 2, 3], &[(0b111, 0, 0)]);
+        assert_eq!(blob.get(20..24), Some(&40u32.to_le_bytes()[..]));
+        assert_eq!(in_formats_pairs(&blob), Some(3));
+    }
+
+    #[test]
+    fn in_formats_counts_each_admitted_pair() {
+        // Three formats; LINEAR (0) takes all three, a tiled modifier two.
+        let blob = in_formats_blob(
+            &[1, 2, 3],
+            &[(0b111, 0, 0), (0b101, 0, 0x0200_0000_0000_0001)],
+        );
+        assert_eq!(in_formats_pairs(&blob), Some(5));
+        assert_eq!(in_formats_pairs(&in_formats_blob(&[1], &[])), Some(0));
+    }
+
+    /// A mask bit past the listed formats names nothing, and a record whose
+    /// offset starts past them admits nothing.
+    #[test]
+    fn in_formats_ignores_bits_past_the_listed_formats() {
+        let blob = in_formats_blob(&[1, 2], &[(u64::MAX, 0, 0), (u64::MAX, 5, 0)]);
+        assert_eq!(in_formats_pairs(&blob), Some(2));
+    }
+
+    #[test]
+    fn a_malformed_in_formats_blob_is_refused() {
+        let blob = in_formats_blob(&[1, 2], &[(0b11, 0, 0)]);
+        assert_eq!(in_formats_pairs(blob.get(..23).unwrap()), None);
+        assert_eq!(in_formats_pairs(blob.get(..blob.len() - 1).unwrap()), None);
+        let mut version = blob.clone();
+        version[0] = 2;
+        assert_eq!(in_formats_pairs(&version), None);
+        let mut past = blob.clone();
+        past[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(in_formats_pairs(&past), None);
+    }
+
+    #[test]
+    fn planes_describe_as_one_whitespace_free_field() {
+        let mut planes = Planes {
+            shapes: [NO_PLANE; MAX_CRTC_PLANES],
+            len: 3,
+            failure: None,
+        };
+        planes.shapes[0] = PlaneShape {
+            id: 31,
+            kind: PlaneKind::Primary,
+            formats: 12,
+            modifier_pairs: ModifierPairs::Count(24),
+            zpos: Some((0, 0)),
+        };
+        planes.shapes[1] = PlaneShape {
+            id: 33,
+            kind: PlaneKind::Cursor,
+            formats: 1,
+            modifier_pairs: ModifierPairs::Absent,
+            zpos: None,
+        };
+        planes.shapes[2] = PlaneShape {
+            id: 35,
+            kind: PlaneKind::Overlay,
+            formats: 2,
+            modifier_pairs: ModifierPairs::Unreadable,
+            zpos: Some((1, 254)),
+        };
+        assert_eq!(
+            planes.to_string(),
+            "31/primary/f12/p24/z0-0,33/cursor/f1/p-/z-,35/overlay/f2/p?/z1-254"
+        );
+        let none = Planes { len: 0, ..planes };
+        assert_eq!(none.to_string(), "none");
+        let failed = Planes::failed(sys::DrmFailure::Errno {
+            operation: "GETPLANE",
+            errno: 22,
+        });
+        assert_eq!(failed.to_string(), "unavailable/GETPLANE/errno22");
+    }
+
+    /// The mask is over CRTC INDEXES; an index past its bits is unusable,
+    /// not a shift overflow.
+    #[test]
+    fn a_plane_is_usable_only_on_the_crtc_indexes_its_mask_names() {
+        assert!(usable_on(0b0101, 0));
+        assert!(!usable_on(0b0101, 1));
+        assert!(usable_on(0b0101, 2));
+        assert!(usable_on(u32::MAX, 31));
+        assert!(!usable_on(u32::MAX, 32));
+        assert!(!usable_on(u32::MAX, usize::MAX));
+    }
+
+    #[test]
+    fn each_property_contributes_only_what_its_name_and_type_say() {
+        let range = sys::DRM_MODE_PROP_RANGE;
+        let type_property = sys::DrmProperty::for_test("type", 8, 3);
+        assert_eq!(
+            classify(&type_property, 1, None),
+            PropertyUse::Kind(PlaneKind::Primary)
+        );
+        let zpos = sys::DrmProperty::for_test("zpos", range, 2);
+        assert_eq!(
+            classify(&zpos, 3, Some(&[1, 254])),
+            PropertyUse::Zpos(1, 254)
+        );
+        // A zpos whose bounds were not read whole, or that is not a range,
+        // says nothing about its bounds.
+        assert_eq!(classify(&zpos, 3, None), PropertyUse::Ignored);
+        assert_eq!(classify(&zpos, 3, Some(&[1])), PropertyUse::Ignored);
+        let enum_zpos = sys::DrmProperty::for_test("zpos", 8, 2);
+        assert_eq!(
+            classify(&enum_zpos, 3, Some(&[1, 254])),
+            PropertyUse::Ignored
+        );
+        let in_formats = sys::DrmProperty::for_test("IN_FORMATS", 16, 0);
+        assert_eq!(classify(&in_formats, 77, None), PropertyUse::InFormats(77));
+        assert_eq!(
+            classify(&in_formats, u64::from(u32::MAX) + 1, None),
+            PropertyUse::Ignored
+        );
+        let other = sys::DrmProperty::for_test("rotation", 32, 6);
+        assert_eq!(classify(&other, 1, None), PropertyUse::Ignored);
+    }
+
+    /// A property listing more values than were offered is reported, and its
+    /// values are not believed.
+    #[test]
+    fn a_long_value_list_is_not_read_as_bounds() {
+        let property = sys::DrmProperty::for_test("zpos", sys::DRM_MODE_PROP_RANGE, 20);
+        let storage = [1u64; MAX_PROPERTY_VALUES];
+        assert_eq!(property.values(&storage), None);
+        let short = sys::DrmProperty::for_test("zpos", sys::DRM_MODE_PROP_RANGE, 2);
+        assert_eq!(short.values(&storage), Some(&[1u64, 1][..]));
+    }
+
+    #[test]
+    fn a_plane_past_the_fixed_storage_is_refused() {
+        let mut planes = Planes::empty();
+        for id in 0..MAX_CRTC_PLANES {
+            let id = u32::try_from(id).unwrap();
+            planes.add(PlaneShape { id, ..NO_PLANE }).unwrap();
+        }
+        assert_eq!(
+            planes.add(NO_PLANE),
+            Err(sys::DrmFailure::Exceeds {
+                operation: "CRTC_PLANES",
+                reported: 17,
+                capacity: 16,
+            })
+        );
+        assert_eq!(planes.shapes().len(), MAX_CRTC_PLANES);
+    }
+
+    /// The KMS report carries the plane field the boot check reads.
+    #[test]
+    fn discovery_describes_its_planes_as_one_field() {
+        let mut planes = Planes::empty();
+        planes
+            .add(PlaneShape {
+                id: 32,
+                kind: PlaneKind::Primary,
+                formats: 6,
+                modifier_pairs: ModifierPairs::Count(6),
+                zpos: None,
+            })
+            .unwrap();
+        let discovery = Discovery {
+            driver: "virtio_gpu".to_string(),
+            scanout: Scanout {
+                connector_id: 31,
+                connector_type: 15,
+                connector_type_id: 1,
+                connection: sys::DRM_MODE_CONNECTED,
+                encoder_id: 30,
+                crtc_id: 29,
+                mode: mode(1280, 800, true, "1280x800"),
+                mm_width: 0,
+                mm_height: 0,
+            },
+            planes,
+        };
+        let described = discovery.describe();
+        assert!(
+            described.ends_with(" mm=0x0 planes=32/primary/f6/p6/z-"),
+            "{described}"
+        );
+    }
+
+    #[test]
+    fn plane_types_are_the_kernels_numbers() {
+        assert_eq!(PlaneKind::from_type(0), PlaneKind::Overlay);
+        assert_eq!(PlaneKind::from_type(1), PlaneKind::Primary);
+        assert_eq!(PlaneKind::from_type(2), PlaneKind::Cursor);
+        assert_eq!(PlaneKind::from_type(3), PlaneKind::Unknown);
+    }
 
     use crate::output::{Damage, FrameId, OutputBackend, Submission};
     use testing::CrtcCall;

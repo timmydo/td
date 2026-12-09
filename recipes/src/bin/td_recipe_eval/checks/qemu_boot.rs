@@ -162,11 +162,12 @@ const TD_COMPOSITOR_FLIP_MARKER: &str = td_recipe::shared::TD_COMPOSITOR_FLIP_MA
 /// A virtio-gpu KMS line is about 200 bytes, and a driver with a long name
 /// carrying a mode whose name fills `DRM_DISPLAY_MODE_LEN` can spend more. The
 /// number is chosen against the report's own worst case rather than against
-/// today's measurement: 384 leaves room for a full 32-byte mode name and a
-/// driver name at the same scale. It costs a longer rescan overlap and nothing
-/// else, and that overlap is bytes retained between two reads of a console
-/// log.
-const DRM_REPORT_MAX: usize = 384;
+/// today's measurement: 640 leaves room for a full 32-byte mode name, a
+/// driver name at the same scale, and a `planes=` list of six amdgpu planes
+/// (a primary, up to three overlays, a cursor). It costs a longer rescan
+/// overlap and nothing else, and that overlap is bytes retained between two
+/// reads of a console log.
+const DRM_REPORT_MAX: usize = 640;
 const TD_JAIL_TRANSITION_MARKER: &str = td_recipe::shared::TD_JAIL_TRANSITION_MARKER;
 const TD_JAIL_SECCOMP_PROBE_MARKER: &str = td_recipe::shared::TD_JAIL_SECCOMP_PROBE_MARKER;
 /// applications/testing.md stage-1 teardown check. What it attests is stated once, on
@@ -2765,6 +2766,20 @@ fn validate_compositor_boot(result: &BootResult, expected_driver: &str) -> Resul
                 field("fb=")
             ));
         }
+    }
+    // Plane discovery reads after UNIVERSAL_PLANES, so the driven CRTC's
+    // primary plane is listed. Discovery is not fatal to the compositor, so
+    // this is where a broken read is caught (applications/hardware-rendering.md).
+    let planes = field("planes=");
+    let primary = planes
+        .split(',')
+        .any(|plane| plane.split('/').nth(1) == Some("primary"));
+    if !primary {
+        return Err(format!(
+            "td-compositor listed no primary plane for its CRTC ({planes:?}). Discovery sets \
+             UNIVERSAL_PLANES and reads each plane's type; `unavailable/...` names the request \
+             that failed. Report was: {report}"
+        ));
     }
     let Some(flip) = result.evidence.td_compositor_flip.as_deref() else {
         return Err(format!(
@@ -13583,7 +13598,8 @@ mod tests {
     /// read-back modeset, and the size and stride frames are rendered at.
     const HEALTHY_KMS_REPORT: &str = "driver=virtio_gpu connector=Virtual-1#31 \
         status=connected crtc=29 encoder=30 mode=1280x800@60 name=1280x800 preferred=true \
-        mm=0x0 fb=7,8 modeset=ok output=1280x800 stride=5120";
+        mm=0x0 planes=32/primary/f6/p-/z-,34/cursor/f1/p-/z- fb=7,8 modeset=ok \
+        output=1280x800 stride=5120";
 
     /// The whole report is read back off its own line.
     #[test]
@@ -13848,6 +13864,16 @@ mod tests {
             ("fb=7,8", "fb=7,7"),
             ("fb=7,8", "fb=0,8"),
             ("fb=7,8", "fb=7,0"),
+            ("32/primary/", "32/overlay/"),
+            (
+                "planes=32/primary/f6/p-/z-,34/cursor/f1/p-/z-",
+                "planes=none",
+            ),
+            (
+                "planes=32/primary/f6/p-/z-,34/cursor/f1/p-/z-",
+                "planes=unavailable/GETPLANE/errno22",
+            ),
+            ("planes=32/primary/f6/p-/z-,34/cursor/f1/p-/z- ", ""),
         ] {
             let report = HEALTHY_KMS_REPORT.replacen(from, to, 1);
             assert_ne!(report, HEALTHY_KMS_REPORT, "{from} is not in the fixture");

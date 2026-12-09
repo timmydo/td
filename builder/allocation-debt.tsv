@@ -477,7 +477,7 @@ recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	allocation-macro	17
 recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	unchecked-growth-or-clone	8
 recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	allocating-constructor	10
 recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	allocating-conversion	228
-recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	allocation-macro	339
+recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	allocation-macro	340
 recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	direct-reservation	2
 recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	heap-owner	8
 recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	unchecked-growth-or-clone	57

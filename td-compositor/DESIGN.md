@@ -4542,22 +4542,31 @@ The `syscall5` body carries:
   clipboard source writes and restore the destination's prior status;
 - ioctl(2), for the two pinned `EVIOCGABS` requests that read an absolute
   pointer's declared axis range and resolution, EVIOCSCLOCKID fixed to
-  CLOCK_MONOTONIC, and the fourteen DRM requests below;
+  CLOCK_MONOTONIC, and the twenty DRM requests below;
 - clock_gettime(2), fixed to CLOCK_MONOTONIC for the attention cutoff; and
 - munmap(2), for an owned dumb-buffer mapping. The six-argument body carries
   only mmap(2), pinned to that buffer's shared read/write mapping.
 
-The DRM fourteen are reached only from `drm.rs`. Four READ —
-`DRM_IOCTL_VERSION`, `MODE_GETRESOURCES`, `MODE_GETCONNECTOR` and
-`MODE_GETENCODER`. Three ALLOCATE — `MODE_CREATE_DUMB`, `MODE_MAP_DUMB` and
-`MODE_DESTROY_DUMB` — which is what makes `mmap` unavoidable and the mapping
-class real. Five MODESET — `SET_MASTER`, `MODE_GETCRTC`, `MODE_SETCRTC`,
-`MODE_ADDFB2` and `MODE_RMFB` — and with `DROP_MASTER` that is the whole
-surface, plus `MODE_PAGE_FLIP` — the fourteenth — which exchanges the
-framebuffer a CRTC is scanning out for another and reports when. The
-confinement test names `MODE_SETPLANE` and `MODE_ATOMIC` as absent so
-that `applications/hardware-rendering.md`'s remaining rows add them by
-amendment.
+The DRM twenty are reached only from `drm.rs`.
+
+- **Four read the card**: `DRM_IOCTL_VERSION`, `MODE_GETRESOURCES`,
+  `MODE_GETCONNECTOR` and `MODE_GETENCODER`.
+- **Three allocate**: `MODE_CREATE_DUMB`, `MODE_MAP_DUMB` and
+  `MODE_DESTROY_DUMB`. They are what makes `mmap` unavoidable and the
+  mapping class real.
+- **Five modeset**: `SET_MASTER`, `MODE_GETCRTC`, `MODE_SETCRTC`,
+  `MODE_ADDFB2` and `MODE_RMFB`. With `DROP_MASTER` they are joined by
+  `MODE_PAGE_FLIP`, which exchanges the framebuffer a CRTC is scanning
+  out for another and reports when.
+- **Six read planes**: `SET_CLIENT_CAP` (universal planes only),
+  `MODE_GETPLANERESOURCES`, `MODE_GETPLANE`, `MODE_OBJ_GETPROPERTIES`,
+  `MODE_GETPROPERTY` and `MODE_GETPROPBLOB`. They report a `Copy`
+  `DrmFailure` through a third, quiet retry loop over the same
+  allow-list (`unsafe/td-compositor.md`).
+
+The confinement test names `MODE_SETPLANE` and `MODE_ATOMIC` as absent,
+so that `applications/hardware-rendering.md`'s remaining rows add them
+by amendment.
 
 A page flip is the completion path this document recorded as missing, and it
 needed no invented correlation: `DRM_IOCTL_MODE_PAGE_FLIP` carries a `u64`
@@ -4675,7 +4684,24 @@ backend, with fbdev only for a machine that has no card. Its boot evidence is
 two stdout lines the compositor prints itself, each flushed and pinned
 byte-for-byte by a unit test. `TD-COMPOSITOR-KMS-READY` follows `open_kms`'s
 modeset once, carrying discovery's report, both framebuffer ids, and the
-output geometry and stride the runtime renders at. `TD-COMPOSITOR-FLIP-OK
+output geometry and stride the runtime renders at.
+
+Discovery's report includes `planes=`, the planes the driven CRTC can
+use, read after `UNIVERSAL_PLANES` (`applications/hardware-rendering.md`,
+"Atomic KMS and planes"):
+
+- Each plane is `id/kind/fFORMATS/pPAIRS/zMIN-MAX`, with `-` for an
+  absent `IN_FORMATS` or `zpos` and `p?` for an `IN_FORMATS` blob that
+  could not be read or parsed.
+- The field reads `none` when the CRTC has no usable plane, or
+  `unavailable/REASON` when the card would not describe them. Plane
+  reads are never fatal, so the legacy modeset still proceeds.
+- On real hardware the line records each plane's counts and zpos range,
+  in the `wayland` log. Plane assignment's host tests need each plane's
+  format and modifier lists as well, which a later increment records in
+  full.
+
+`TD-COMPOSITOR-FLIP-OK
 cookie=... flip=ok` follows, once per process, the first completion the
 runtime accepts: the frame in flight's, or a recovered frame's late one. A
 recovery by modeset alone prints nothing. Each is one write beginning with a
@@ -4823,9 +4849,9 @@ matrix also rejects a wrong-family call from an otherwise admitted module,
 and aliases cannot bypass it. The extracted connection is crate-visible,
 so its naming roster is separately pinned to `client.rs` and `conn.rs`.
 
-`ioctl(2)` carries seventeen value-pinned requests. One allow-list refuses
-any other value before either the ordinary or bounded-retry DRM entry point
-issues the syscall. Tests pin each value, the shared guard, both entry
+`ioctl(2)` carries twenty-three value-pinned requests. One allow-list refuses
+any other value before the ordinary, bounded-retry or quiet DRM entry point
+issues the syscall. Tests pin each value, the shared guard, all three entry
 points, and each wrapper's operand shape. Two values also pin a length: the
 size field of an evdev request encodes `sizeof(struct input_absinfo)`, so
 `EVIOCGABS`'s 0x8018 prefix and the crate's 24-byte buffer express the same

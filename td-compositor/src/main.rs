@@ -1874,14 +1874,17 @@ unsafe impl Send for MappedRegion {}"#;
     }
 
     /// `ioctl(2)`'s request number chooses the operation, so the roster is the
-    /// confinement: these seventeen values, one allow-list, and sixteen
+    /// confinement: these twenty-three values, one allow-list, and twenty-two
     /// wrapper functions.
     ///
     /// Four DRM numbers READ a card. `DROP_MASTER` releases authority that
     /// opening a primary node granted without being asked, and `SET_MASTER`
     /// takes it back deliberately, for the KMS backend's life. The dumb trio
     /// allocates, maps and frees. The modeset four register a framebuffer,
-    /// read a CRTC, drive one, and unregister.
+    /// read a CRTC, drive one, and unregister. The plane-discovery six read
+    /// planes and their properties, after `SET_CLIENT_CAP` shows this
+    /// descriptor every plane; they report a `Copy` `DrmFailure` through
+    /// their own retry loop, which reaches the same allow-list.
     ///
     /// `MODE_SETPLANE` and `MODE_ATOMIC` remain deliberately absent, and the
     /// stand-in has moved AGAIN: this increment rosters `MODE_PAGE_FLIP`, which
@@ -1896,7 +1899,7 @@ unsafe impl Send for MappedRegion {}"#;
     /// `ATOMIC` commits a whole display state at once, which is what replaces this legacy
     /// modeset-and-flip pair when more than one plane is in play.
     #[test]
-    fn the_ioctl_surface_is_seventeen_pinned_requests_and_sixteen_wrappers() {
+    fn the_ioctl_surface_is_twenty_three_pinned_requests_and_twenty_two_wrappers() {
         for request in [
             "const EVIOCGABS_X: usize = 0x8018_4540;",
             "const EVIOCGABS_Y: usize = 0x8018_4541;",
@@ -1915,9 +1918,19 @@ unsafe impl Send for MappedRegion {}"#;
             "const DRM_IOCTL_MODE_RMFB: usize = 0xc004_64af;",
             "const DRM_IOCTL_MODE_ADDFB2: usize = 0xc068_64b8;",
             "const DRM_IOCTL_MODE_PAGE_FLIP: usize = 0xc018_64b0;",
+            "const DRM_IOCTL_SET_CLIENT_CAP: usize = 0x4010_640d;",
+            "const DRM_IOCTL_MODE_GETPROPERTY: usize = 0xc040_64aa;",
+            "const DRM_IOCTL_MODE_GETPROPBLOB: usize = 0xc010_64ac;",
+            "const DRM_IOCTL_MODE_GETPLANERESOURCES: usize = 0xc010_64b5;",
+            "const DRM_IOCTL_MODE_GETPLANE: usize = 0xc020_64b6;",
+            "const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: usize = 0xc020_64b9;",
         ] {
             assert!(SYS.contains(request), "{request}");
         }
+        // The one client capability, by enum, so no caller can ask for
+        // `ATOMIC` (3) before it is rostered.
+        assert!(SYS.contains("const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;"));
+        assert!(SYS.contains("ClientCap::UniversalPlanes => DRM_CLIENT_CAP_UNIVERSAL_PLANES,"));
         // The terminal's PTY requests left with td-term, which owns them in
         // td-ui's surface; the compositor owns no terminal.
         assert_eq!(occurrences(SYS, "const TIOC"), 0);
@@ -1925,7 +1938,7 @@ unsafe impl Send for MappedRegion {}"#;
             assert!(!production(SYS).contains(number), "{number}");
         }
         assert_eq!(occurrences(SYS, "const EVIOCGABS"), 2);
-        assert_eq!(occurrences(SYS, "const DRM_IOCTL_"), 14);
+        assert_eq!(occurrences(SYS, "const DRM_IOCTL_"), 20);
         // No write-side DRM request is DECLARED, and none of their numbers
         // appears at all. The declaration is the thing to forbid rather than
         // the name: `DrmModeInfo`'s own doc says a mode is what `SETCRTC` takes
@@ -1980,6 +1993,12 @@ unsafe impl Send for MappedRegion {}"#;
             | DRM_IOCTL_MODE_RMFB
             | DRM_IOCTL_MODE_ADDFB2
             | DRM_IOCTL_MODE_PAGE_FLIP
+            | DRM_IOCTL_SET_CLIENT_CAP
+            | DRM_IOCTL_MODE_GETPROPERTY
+            | DRM_IOCTL_MODE_GETPROPBLOB
+            | DRM_IOCTL_MODE_GETPLANERESOURCES
+            | DRM_IOCTL_MODE_GETPLANE
+            | DRM_IOCTL_MODE_OBJ_GETPROPERTIES
     ) {"#;
         assert_eq!(occurrences(SYS, guard), 1);
         let entry = r#"    Ok(syscall5(SYS_IOCTL, fd as usize, request, argument, 0, 0))"#;
@@ -2006,7 +2025,15 @@ unsafe impl Send for MappedRegion {}"#;
         // Both entry points reach the SAME allow-list, and it is defined once.
         // This is the assertion that stops a second `syscall5(SYS_IOCTL, ..)`
         // growing beside the roster instead of behind it.
-        assert_eq!(occurrences(production_sys, "ioctl_checked("), 4);
+        assert_eq!(occurrences(production_sys, "ioctl_checked("), 5);
+        // Plane discovery's loop: one definition and seven calls (the blob
+        // asks its length first). It issues through `ioctl_checked`, so it
+        // shares the one allow-list rather than growing a second.
+        assert_eq!(occurrences(production_sys, "fn drm_ioctl_quiet("), 1);
+        assert_eq!(occurrences(production_sys, "drm_ioctl_quiet("), 8);
+        assert!(SYS.contains(
+            "        let Ok(raw) = ioctl_checked(fd, request, argument, operation) else {"
+        ));
         assert!(SYS.contains(
             "    let raw = ioctl_checked(\n        device.as_raw_fd(),\n        EVIOCSCLOCKID,\n"
         ));
@@ -2036,6 +2063,15 @@ unsafe impl Send for MappedRegion {}"#;
             ("pub fn drm_connector(", "DRM_IOCTL_MODE_GETCONNECTOR"),
             ("pub fn drm_encoder(", "DRM_IOCTL_MODE_GETENCODER"),
             ("pub fn drm_drop_master(", "DRM_IOCTL_DROP_MASTER"),
+            ("pub fn drm_set_client_cap(", "DRM_IOCTL_SET_CLIENT_CAP"),
+            ("pub fn drm_plane_ids<", "DRM_IOCTL_MODE_GETPLANERESOURCES"),
+            ("pub fn drm_plane(", "DRM_IOCTL_MODE_GETPLANE"),
+            (
+                "pub fn drm_plane_properties(",
+                "DRM_IOCTL_MODE_OBJ_GETPROPERTIES",
+            ),
+            ("pub fn drm_property(", "DRM_IOCTL_MODE_GETPROPERTY"),
+            ("pub fn drm_property_blob<", "DRM_IOCTL_MODE_GETPROPBLOB"),
         ] {
             assert!(SYS.contains(wrapper), "{wrapper}");
             // The declaration, the guard arm, and the call that issues it.
@@ -2045,6 +2081,34 @@ unsafe impl Send for MappedRegion {}"#;
                 "{request} is not reached from {wrapper}"
             );
         }
+        // Plane discovery's operand contracts. Each count the kernel reads is
+        // derived from the same slice whose address it writes through, so a
+        // count can never exceed the storage; the property read never offers
+        // enum storage, whose 40-byte records the kernel would otherwise write
+        // through a null pointer; and the properties read are a plane's.
+        let production_sys = production(SYS);
+        for operand in [
+            "        plane_id_ptr: address_of(ids),\n        count_planes: storage_len(ids.len(), OPERATION)?,",
+            "        count_format_types: storage_len(formats.len(), OPERATION)?,\n        format_type_ptr: address_of(formats),",
+            "    let capacity = ids.len().min(values.len());",
+            "        props_ptr: address_of(ids),\n        prop_values_ptr: address_of(values),\n        count_props: storage_len(capacity, OPERATION)?,",
+            "        obj_type: DRM_MODE_OBJECT_PLANE,",
+            "const DRM_MODE_OBJECT_PLANE: u32 = 0xeeee_eeee;",
+            "        values_ptr: address_of(values),\n        enum_blob_ptr: 0,",
+            "        count_values: storage_len(values.len(), OPERATION)?,\n        count_enum_blobs: 0,",
+            "    let target = data.get_mut(..length).ok_or(DrmFailure::Refused {",
+            "        length: probe.length,\n        data: address_of(target),",
+        ] {
+            assert_eq!(
+                occurrences(production_sys, operand),
+                1,
+                "plane discovery no longer spells {operand:?}"
+            );
+        }
+        // The field's declaration and the one zero: no other value is ever
+        // offered.
+        assert_eq!(occurrences(production_sys, "enum_blob_ptr: "), 2);
+        assert_eq!(occurrences(production_sys, "count_enum_blobs: "), 2);
         // Mastership is RELEASED on the way in, on the one path that opens a
         // card, so the one place it is TAKEN is `open_kms`'s explicit
         // `SET_MASTER`, two syscalls later. An earlier revision asserted the ABSENCE of `DROP_MASTER` as proof of
@@ -2061,7 +2125,7 @@ unsafe impl Send for MappedRegion {}"#;
         assert_eq!(occurrences(production(DRM), "OpenOptions::new()"), 1);
         // And the policy module DECLARES no request of its own: the ABI lives
         // in `sys.rs`, so the only requests `drm.rs` can cause are the
-        // fourteen DRM requests the allow-list admits, reached through the
+        // twenty DRM requests the allow-list admits, reached through the
         // calls pinned above. It may still NAME one in prose, so the claim is
         // about a declaration.
         assert!(!production(DRM).contains("const DRM_IOCTL"));
@@ -2517,10 +2581,17 @@ pub struct MappedRegion {
             "let live = sys::drm_get_crtc(&*self.card, self.crtc_id)?;",
             "if let Err(error) = sys::drm_set_crtc(&*self.card, &self.saved, &mut self.routed) {",
             "let _ = sys::drm_drop_master(&*self.card);",
+            // Plane discovery's six, each a read into fixed storage.
+            "sys::drm_set_client_cap(card, sys::ClientCap::UniversalPlanes)?;",
+            "let ids = sys::drm_plane_ids(card, &mut ids)?;",
+            "let plane = sys::drm_plane(card, id, &mut formats)?;",
+            "let count = sys::drm_plane_properties(card, plane_id, &mut ids, &mut values)?;",
+            "let property = sys::drm_property(card, *property_id, &mut bounds)?;",
+            "shape.modifier_pairs = sys::drm_property_blob(card, blob_id, &mut blob)",
         ] {
             assert!(drm.contains(call), "drm.rs no longer spells `{call}`");
         }
-        // Twenty-one calls and no twenty-second. Nine are discovery's and
+        // Twenty-seven calls and no twenty-eighth. Nine are discovery's and
         // the open's: `drop_master` once in `open_card`; `drm_resources`,
         // `drm_connector` and `drm_encoder` read twice for two different
         // questions -- "what could be driven" for discovery and "what is being
@@ -2533,8 +2604,8 @@ pub struct MappedRegion {
         // the way out. Each of the four release calls is reached from a
         // `Drop` and from nowhere else, which is what makes the unwind a
         // property of field order rather than of a path some early return
-        // can miss.
-        assert_eq!(occurrences(drm, "sys::drm_"), 21);
+        // can miss. Plane discovery adds six reads, none of them fatal.
+        assert_eq!(occurrences(drm, "sys::drm_"), 27);
         // `drm_add_fb` is pinned by COUNT as well as by spelling, because it
         // is the worst of these to get wrong: four bare `u32`s in a row, so
         // swapping width for height, or pitch for handle, type-checks, passes
@@ -2838,7 +2909,8 @@ pub struct MappedRegion {
     fn the_kms_boot_markers_are_one_flushed_line_each() {
         let (chain, _) = crate::drm::testing::chain(4, 3);
         let lit = "driver=virtio_gpu connector=Virtual-1#36 status=connected crtc=35 \
-                   encoder=37 mode=4x3@60 name=4x3 preferred=true mm=0x0 fb=40,41 modeset=ok";
+                   encoder=37 mode=4x3@60 name=4x3 preferred=true mm=0x0 \
+                   planes=33/primary/f6/p6/z- fb=40,41 modeset=ok";
         let mut out = Vec::new();
         super::announce_kms_ready(&mut out, lit, &chain).unwrap();
         assert_eq!(

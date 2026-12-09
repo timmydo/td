@@ -175,6 +175,58 @@ event shorter than its header must be refused rather than advanced past, and
 an event type this build has never heard of is stepped over by the length it
 declared rather than by any assumption here.
 
+The plane-discovery six READ (applications/hardware-rendering.md, "Atomic
+KMS and planes").
+
+**The requests.**
+
+- `SET_CLIENT_CAP` (0x4010_640d, 16-byte `drm_set_client_cap`) sets
+  `UNIVERSAL_PLANES` and nothing else. The capability comes from a
+  one-armed `ClientCap` enum, so `ATOMIC` arrives by amendment. It changes
+  only which planes this descriptor is shown.
+- `GETPLANERESOURCES` (0xc010_64b5) lists plane ids.
+- `GETPLANE` (0xc020_64b6) reads one plane's CRTC mask and formats.
+- `OBJ_GETPROPERTIES` (0xc020_64b9) reads a plane's property ids and
+  values. The object type is fixed to `DRM_MODE_OBJECT_PLANE`.
+- `GETPROPERTY` (0xc040_64aa) reads a property's name, flags and values.
+  It never reads enum names.
+- `GETPROPBLOB` (0xc010_64ac) reads a blob such as `IN_FORMATS`. The
+  kernel copies a blob only when offered exactly its length, so it is
+  asked the length first.
+
+**Struct sizes.** Two of the structs carry an explicit trailing `pad`
+word, so the 16 and 32 bytes the kernel copies are all initialized
+fields. The size tests pin all six against the request numbers and
+against the kernel's own byte counts: 16, 16, 32, 32, 64 and 16.
+
+**Storage.** Discovery offers fixed caller storage: 64 plane ids, 128
+formats, 64 properties, 16 values and a 16 KiB blob. Every count the
+kernel reads is derived from the same slice whose address it writes
+through, and a confinement test pins each such pairing.
+
+**What the kernel copies.**
+
+- Plane ids, property ids and values, and a property's values are
+  copied up to the count offered, and the full count is reported.
+- A plane's formats are copied all or nothing.
+- A blob is copied only at exactly its length.
+
+So nothing is written past the storage. A plane or property list past
+it is refused, never truncated. A property whose value list is longer
+is reported with its full count, and its values are not read. Only
+`zpos`'s two bounds are ever consumed.
+
+**Errors.** These wrappers report a `Copy` `DrmFailure` rather than a
+`String`, so their own diagnostics allocate nothing
+(td-alloc/DESIGN.md). They issue through `drm_ioctl_quiet`, the same
+bounded retry as `drm_ioctl`, which reaches the one allow-list through
+`ioctl_checked`. That guard formats a string only when it refuses, and
+it cannot refuse a rostered constant on an open card.
+
+**Never fatal.** A card that will not describe its planes still drives
+its primary, and the KMS marker says why its planes are unavailable. An
+unreadable `IN_FORMATS` blob costs only that plane's pair count.
+
 `MODE_SETPLANE` and `MODE_ATOMIC` hold the ABSENT role: a request named
 "not ours" after it is admitted asserts nothing while still passing, so
 the stand-in moves when one is rostered. The two are the next real
@@ -216,7 +268,7 @@ rather than believed, since the kernel copies a connector's mode and encoder
 arrays all-or-nothing.
 
 The request roster is enforced in code, not only in a test — one
-allow-list refuses anything outside the seventeen before either entry
+allow-list refuses anything outside the twenty-three before any entry
 point issues the syscall. Received Wayland descriptors preserve the
 exact open-file description installed by SCM_RIGHTS. Reopening a regular
 file checks inode permissions again and can fail across the
