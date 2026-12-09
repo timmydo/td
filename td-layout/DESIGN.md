@@ -283,7 +283,10 @@ test provider makes layout tests independent of installed fonts.
 `source::items` merges a line's text and replaced fragments by the source
 positions its caller supplies. It excludes generated fragments and keeps
 an atomic placeholder's end past its descendants. Text wins ties at the
-same position.
+same position. `source::extents_until` replays a fragment with the
+caller's `FontMetrics`, yielding the displayed scalar, its offsets and
+its horizontal CSS extent. Generated fragments have offsets in the
+styled document's generated-text buffer and name their originating element. A visitor may stop after any scalar.
 
 td-layout's fonts::Measure over td-font's prose measurements (td-web/DESIGN.md §10,
 "Faces") maps a computed family, style and size to a prose family,

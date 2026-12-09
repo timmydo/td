@@ -3,12 +3,12 @@
 //! device pixels, the focused link, find's matches and the selection,
 //! and the top's place kept through a relayout.
 
-use crate::fonts::Measure;
 use crate::page::{meeting, Laid, CHUNK};
 use crate::search::Hit;
 use crate::text::{self, Item, Piece, Place};
 use td_alloc::BudgetVec;
 use td_html::document::NodeId;
+use td_layout::inline::FontMetrics;
 use td_layout::viewport::Frame;
 
 pub use td_layout::viewport::Pane;
@@ -167,7 +167,13 @@ impl View {
     }
 
     /// Scrolls `place` into the pane.
-    pub fn reveal(&mut self, laid: &Laid, measure: &mut Measure, pane: &Pane, place: Place) {
+    pub fn reveal(
+        &mut self,
+        laid: &Laid,
+        measure: &mut dyn FontMetrics,
+        pane: &Pane,
+        place: Place,
+    ) {
         if let Some((at, x)) = text::locate(laid, measure, place) {
             self.show_line(laid, pane, at, Some(x));
         }
@@ -246,7 +252,7 @@ impl View {
     pub fn spot(
         &self,
         laid: &Laid,
-        measure: &mut Measure,
+        measure: &mut dyn FontMetrics,
         pane: &Pane,
         x: i64,
         y: i64,
@@ -260,7 +266,7 @@ impl View {
     pub fn link_at(
         &self,
         laid: &Laid,
-        measure: &mut Measure,
+        measure: &mut dyn FontMetrics,
         pane: &Pane,
         x: i64,
         y: i64,
@@ -310,7 +316,7 @@ impl View {
     pub fn control_at(
         &self,
         laid: &Laid,
-        measure: &mut Measure,
+        measure: &mut dyn FontMetrics,
         pane: &Pane,
         x: i64,
         y: i64,
@@ -355,7 +361,13 @@ impl View {
     /// shown or after, or the last on a line shown or before, else round.
     /// A link's first line is not in tree order past a float's lines, so
     /// the links are scanned.
-    pub fn step_link(&mut self, laid: &Laid, measure: &mut Measure, pane: &Pane, forward: bool) {
+    pub fn step_link(
+        &mut self,
+        laid: &Laid,
+        measure: &mut dyn FontMetrics,
+        pane: &Pane,
+        forward: bool,
+    ) {
         let links = self.ring(laid);
         let count = links.len();
         if count == 0 {
@@ -380,7 +392,13 @@ impl View {
 
     /// Focuses ring entry `at`, showing it: a block-level control or a
     /// `button` by its box, else its first place.
-    pub fn focus_entry(&mut self, laid: &Laid, measure: &mut Measure, pane: &Pane, at: usize) {
+    pub fn focus_entry(
+        &mut self,
+        laid: &Laid,
+        measure: &mut dyn FontMetrics,
+        pane: &Pane,
+        at: usize,
+    ) {
         self.focus = Some(at);
         if let Some(&(link, line)) = self.ring(laid).get(at) {
             if let Some(border) = laid.control_box(link) {
@@ -395,7 +413,13 @@ impl View {
     }
 
     /// Steps to the next or previous match, selecting it and showing it.
-    pub fn step_hit(&mut self, laid: &Laid, measure: &mut Measure, pane: &Pane, forward: bool) {
+    pub fn step_hit(
+        &mut self,
+        laid: &Laid,
+        measure: &mut dyn FontMetrics,
+        pane: &Pane,
+        forward: bool,
+    ) {
         let count = self.hits().len();
         if count == 0 {
             return;
@@ -409,7 +433,7 @@ impl View {
     }
 
     /// Selects match `at` and shows it.
-    pub fn show_hit(&mut self, laid: &Laid, measure: &mut Measure, pane: &Pane) {
+    pub fn show_hit(&mut self, laid: &Laid, measure: &mut dyn FontMetrics, pane: &Pane) {
         if let Some(hit) = self.hits().get(self.at).copied() {
             self.selection = Some(Selection {
                 anchor: hit.start,
@@ -559,7 +583,9 @@ mod tests {
     fn tab_steps_through_links_and_shows_them() {
         let laid = many();
         let pane = pane();
-        let mut m = measure(WANT);
+        let memory = td_alloc::Budget::new(1 << 20).unwrap();
+        let mut m =
+            td_layout::fonts::Measure::from_data(None, Default::default(), WANT.body, &memory);
         let mut view = View {
             focus: Some(0),
             ..View::default()
@@ -572,6 +598,14 @@ mod tests {
         assert_eq!(view.y, 0);
         // The link under a point: line 0's link is at cells 7..11.
         let x = pane.rect.x + pane.inset + 8 * 8 + 2;
+        let caret = |m: &mut dyn FontMetrics, x| {
+            view.spot(&laid, m, &pane, x, pane.rect.y + 4)
+                .unwrap()
+                .0
+                .offset
+        };
+        assert_eq!(caret(&mut m, x), 1);
+        assert_eq!(caret(&mut m, x + 4), 2);
         assert_eq!(
             view.link_at(&laid, &mut m, &pane, x, pane.rect.y + 4),
             Some(0)

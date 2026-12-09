@@ -6,15 +6,14 @@
 //! takes is the fragments' displayed text in tree order with the white
 //! space a `Wrap` leaves between lines put back.
 
-use std::ops::ControlFlow;
+use core::ops::ControlFlow;
 
-use crate::fonts::Measure;
 use crate::page::{Laid, Span, CHUNK};
 use crate::tree::NONE;
 use td_alloc::{Budget, BudgetError, BudgetString, BudgetVec};
 use td_css::values::{ComputedValue, Property};
 use td_html::document::NodeId;
-use td_layout::inline::{replay_until, DisplayText, Line, LineEnd, TextFragment, UNIT};
+use td_layout::inline::{DisplayText, FontMetrics, Line, LineEnd, TextFragment};
 use td_layout::{BoxKind, StyleId, TableRole};
 
 /// A DOM position: a node's place in tree order and a byte offset in its
@@ -442,7 +441,7 @@ pub enum Nested {
 /// measure each scalar's advance is replayed.
 pub fn walk<'a>(
     laid: &'a Laid,
-    measure: Option<&mut Measure>,
+    measure: Option<&mut dyn FontMetrics>,
     from: usize,
     each: impl FnMut(Event<'a>) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
@@ -462,7 +461,7 @@ pub fn walk<'a>(
 /// one walked, which `nesting` bounds by the layout's depth.
 struct Walker<'a, 'm, F> {
     laid: &'a Laid,
-    measure: Option<&'m mut Measure>,
+    measure: Option<&'m mut dyn FontMetrics>,
     each: F,
     from: usize,
     /// Before line `from` is reached, which a walk from within another
@@ -857,7 +856,7 @@ fn joins(c: char, flat: bool) -> bool {
 /// left.
 fn units(
     laid: &Laid,
-    measure: &mut Measure,
+    measure: &mut dyn FontMetrics,
     from: usize,
     mut each: impl FnMut(char, Place, Place, bool) -> ControlFlow<()>,
 ) {
@@ -876,7 +875,7 @@ fn units(
                 return ControlFlow::Continue(());
             }
         };
-        let crossed = std::mem::take(&mut ended);
+        let crossed = core::mem::take(&mut ended);
         if let Some(unit) = pending.as_mut() {
             if !crossed && unit.4 && flat.is_some_and(|flat| joins(c, flat)) {
                 unit.2 = e;
@@ -901,7 +900,7 @@ fn units(
 /// this paragraph or the next, the start of this one or the one before.
 /// At the page's edges it stays. A scalar's marks of no advance move
 /// with it.
-pub fn moved(laid: &Laid, measure: &mut Measure, at: Place, motion: Move) -> Place {
+pub fn moved(laid: &Laid, measure: &mut dyn FontMetrics, at: Place, motion: Move) -> Place {
     let lines = laid.lines();
     let line = line_of(laid, at);
     let (first, _) = paragraph(laid, line);
@@ -1026,7 +1025,7 @@ pub fn moved(laid: &Laid, measure: &mut Measure, at: Place, motion: Move) -> Pla
                             if s >= at {
                                 return ControlFlow::Break(());
                             }
-                            if std::mem::take(&mut begun) {
+                            if core::mem::take(&mut begun) {
                                 latest = Some(s);
                             }
                             ControlFlow::Continue(())
@@ -1096,7 +1095,7 @@ pub fn page_bounds(laid: &Laid) -> (Place, Place) {
 /// The word under `at`, or none off a word: a run of letters, digits
 /// and `_`, each with the marks of no advance after it, within a
 /// paragraph and not across a float's or an inline-block's lines.
-pub fn word(laid: &Laid, measure: &mut Measure, at: Place) -> Option<(Place, Place)> {
+pub fn word(laid: &Laid, measure: &mut dyn FontMetrics, at: Place) -> Option<(Place, Place)> {
     let line = line_of(laid, at);
     let (first, _) = paragraph(laid, line);
     let mut run: Option<(Place, Place)> = None;
@@ -1617,22 +1616,14 @@ pub fn copied(
     }
 }
 
-/// A scalar's extent along its line, from its fragment's x, in CSS px.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Extent {
-    pub start: Place,
-    pub end: Place,
-    pub x: f64,
-    pub width: f64,
-    pub shown: char,
-}
+pub type Extent = td_layout::source::Extent<Place>;
 
 /// Each scalar of a text fragment with its extent, replayed through
-/// `measure` with the style of the block that laid its line; none when
-/// the replay refuses (another measure than the layout's).
+/// `measure` with the style of the block that laid its line. A refusal can
+/// follow already visited scalars if the metrics differ from the layout's.
 pub fn extents(
     laid: &Laid,
-    measure: &mut Measure,
+    measure: &mut (impl FontMetrics + ?Sized),
     line: &Line,
     f: &TextFragment,
     mut each: impl FnMut(Extent),
@@ -1647,29 +1638,19 @@ pub fn extents(
 /// `replay_until`): true then too.
 pub fn extents_until(
     laid: &Laid,
-    measure: &mut Measure,
+    measure: &mut (impl FontMetrics + ?Sized),
     line: &Line,
     f: &TextFragment,
-    mut each: impl FnMut(Extent) -> ControlFlow<()>,
+    each: impl FnMut(Extent) -> ControlFlow<()>,
 ) -> bool {
-    let Some(block) = line
-        .block()
-        .and_then(|b| laid.styled().node_of(b.index()))
-        .map(|b| b.style)
-    else {
-        return false;
-    };
-    let unit = f64::from(UNIT);
-    replay_until(laid.styled().styled(), measure, f, block, |r| {
-        each(Extent {
-            start: Place::new(laid, f.node, r.range.start),
-            end: Place::new(laid, f.node, r.range.end),
-            x: f.x + r.pen as f64 / unit,
-            width: r.advance as f64 / unit,
-            shown: r.shown,
-        })
-    })
-    .is_ok()
+    td_layout::source::extents_until(
+        laid.styled().styled(),
+        measure,
+        line,
+        f,
+        |node, at| Place::new(laid, node, at),
+        each,
+    )
 }
 
 /// The line under a point of the page in CSS px: the nearest by height,
@@ -1784,7 +1765,7 @@ pub fn generated_at(laid: &Laid, x: f64, y: f64) -> Option<NodeId> {
 /// With the piece under it, if any.
 pub fn place_at(
     laid: &Laid,
-    measure: &mut Measure,
+    measure: &mut dyn FontMetrics,
     x: f64,
     y: f64,
 ) -> Option<(Place, Option<Item>)> {
@@ -1876,7 +1857,7 @@ pub fn place_at(
 
 /// `at`, a place on line `line`, moved past the marks of no advance
 /// after it when it falls between them and their base.
-fn settle(laid: &Laid, measure: &mut Measure, line: usize, at: Place) -> Place {
+fn settle(laid: &Laid, measure: &mut dyn FontMetrics, line: usize, at: Place) -> Place {
     let mut settled = at;
     units(laid, measure, line, |_, s, e, _| {
         if s >= at {
@@ -1892,7 +1873,7 @@ fn settle(laid: &Laid, measure: &mut Measure, line: usize, at: Place) -> Place {
 }
 
 /// Where a place is drawn: its line and the x of its caret, CSS px.
-pub fn locate(laid: &Laid, measure: &mut Measure, place: Place) -> Option<(usize, f64)> {
+pub fn locate(laid: &Laid, measure: &mut dyn FontMetrics, place: Place) -> Option<(usize, f64)> {
     let at = line_of(laid, place);
     let line = laid.lines().get(at)?;
     let mut x = horizontal(line).0;

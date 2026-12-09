@@ -843,7 +843,7 @@ impl Paged {
             line: self.line,
         };
         let mut measure = self.measure.try_borrow_mut().ok()?;
-        view.link_at(laid, &mut measure, &pane, x, y)
+        view.link_at(laid, &mut *measure, &pane, x, y)
     }
 
     /// The link under `at`, a window point or none; whether that changed.

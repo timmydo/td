@@ -1671,7 +1671,7 @@ pub fn replay(
 /// what `replay` would have told it so far.
 pub fn replay_until(
     styled: &StyledDocument<'_>,
-    metrics: &mut impl FontMetrics,
+    metrics: &mut (impl FontMetrics + ?Sized),
     fragment: &TextFragment,
     block: StyleId,
     mut each: impl FnMut(Replayed) -> ControlFlow<()>,
@@ -1788,7 +1788,7 @@ pub(crate) fn letter_spacing(style: &ComputedStyle) -> f64 {
     }
 }
 pub(crate) fn advance(
-    metrics: &mut impl FontMetrics,
+    metrics: &mut (impl FontMetrics + ?Sized),
     style: &ComputedStyle,
     shown: char,
     spacing: f64,
@@ -1797,7 +1797,7 @@ pub(crate) fn advance(
 }
 /// TAB_SPACES spaces as this style lays a space, letter-spacing included.
 pub(crate) fn tab_interval(
-    metrics: &mut impl FontMetrics,
+    metrics: &mut (impl FontMetrics + ?Sized),
     style: &ComputedStyle,
     spacing: f64,
 ) -> Result<i64, Error> {
