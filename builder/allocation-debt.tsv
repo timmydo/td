@@ -4164,7 +4164,7 @@ td-update/src/upstream.rs	allocation-macro	4
 td-url/src/lib.rs	allocating-constructor	2
 td-url/src/lib.rs	allocating-conversion	12
 td-url/src/lib.rs	allocation-macro	19
-td-url/src/lib.rs	unchecked-growth-or-clone	11
+td-url/src/lib.rs	unchecked-growth-or-clone	12
 td-util/src/cat.rs	allocating-conversion	2
 td-util/src/cat.rs	allocation-macro	4
 td-util/src/cat.rs	unchecked-growth-or-clone	2

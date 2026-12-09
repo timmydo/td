@@ -5,7 +5,11 @@
 //! what a document or a person wrote and either reduce it to that strict
 //! form or say why not. A reference is never read one way here and
 //! another by the fetch service: everything this crate hands back parses
-//! again through `Url::parse`.
+//! again through `Url::parse`. A client that sends credentials takes a
+//! URL's user and password apart from it (`Url::parse_with_userinfo`),
+//! one that goes through a proxy reads it as `Proxy` and names each
+//! origin to it in `Url::authority_form`, and each caller may bound a
+//! URL's length itself (`Url::parse_within`, `Url::join_within`).
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
@@ -110,85 +114,38 @@ pub struct Url {
 impl Url {
     /// `text`, an `http` or `https` URL of printable ASCII whose host is a
     /// DNS name, an IPv4 address or a bracketed IPv6 address, with no user,
-    /// password or percent-encoding in its authority; anything else is
-    /// refused rather than read the way one parser might and another not.
+    /// password or percent-encoding in its authority, at most `MAX_URL`
+    /// bytes; anything else is refused rather than read the way one parser
+    /// might and another not.
     pub fn parse(text: &str) -> Result<Self, String> {
-        if text.len() > MAX_URL {
-            return Err(format!(
-                "the URL is {} bytes; at most {MAX_URL}",
-                text.len()
-            ));
-        }
-        if !text.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err("the URL has a space, a control character or a character outside ASCII; percent-encode it".into());
-        }
-        if text.contains('\\') {
-            return Err("the URL has a backslash".into());
-        }
-        let (scheme, rest) = text
-            .split_once("://")
-            .ok_or("the URL has no scheme; it begins http:// or https://")?;
-        let https = if scheme.eq_ignore_ascii_case("https") {
-            true
-        } else if scheme.eq_ignore_ascii_case("http") {
-            false
-        } else {
-            return Err(format!(
-                "the URL's scheme is {scheme:?}; only http and https are fetched"
-            ));
-        };
-        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let (authority, tail) = rest
-            .split_at_checked(end)
-            .ok_or("the URL could not be split")?;
-        if authority.contains('@') {
+        Self::parse_within(text, MAX_URL)
+    }
+
+    /// `parse` with the caller's bound on the URL's length in place of
+    /// `MAX_URL`.
+    pub fn parse_within(text: &str, max: usize) -> Result<Self, String> {
+        let parts = parse_parts(text, max)?;
+        if parts.userinfo.is_some() {
             return Err("the URL names a user or a password, which are not sent".into());
         }
-        if authority.contains('%') {
-            return Err("the URL's host is percent-encoded".into());
-        }
-        let default = if https { 443 } else { 80 };
-        // The scheme's port where none is named; an unclosed bracket is
-        // left for the destination to refuse.
-        let with_port = match authority.strip_prefix('[') {
-            Some(inner) => match inner.split_once(']').map(|(_, after)| after) {
-                Some("") => format!("{authority}:{default}"),
-                Some(after) if !after.starts_with(':') => {
-                    return Err("the URL's host is not followed by a port".into())
-                }
-                _ => authority.to_string(),
-            },
-            None if authority.contains(':') => authority.to_string(),
-            None => format!("{authority}:{default}"),
-        };
-        let destination = Destination::parse(&with_port)
-            .map_err(|_| format!("{authority:?} is not a host with an optional port"))?;
-        let port = if destination.port == default {
-            String::new()
-        } else {
-            format!(":{}", destination.port)
-        };
-        let origin = format!(
-            "{}://{}{port}",
-            if https { "https" } else { "http" },
-            destination.host
-        );
-        let tail = tail.split('#').next().unwrap_or_default();
-        let (path, query) = match tail.split_once('?') {
-            Some((path, query)) => (path, Some(query)),
-            None => (tail, None),
-        };
-        let mut path = without_dots(path);
-        if let Some(query) = query {
-            path.push('?');
-            path.push_str(query);
-        }
-        Ok(Self {
-            https,
-            destination,
-            origin,
-            path,
-        })
+        Ok(parts.url)
+    }
+
+    /// `parse_within`, but a user, or a user and a password, before the
+    /// host (`user@`, `user:password@`, the last `@` ending them) is taken
+    /// and handed back apart from the URL, each percent-decoded, which must
+    /// give UTF-8 without NUL, CR or LF. Only a client that sends them as
+    /// credentials takes this form; the URL it returns carries neither.
+    pub fn parse_with_userinfo(text: &str, max: usize) -> Result<(Self, Option<Userinfo>), String> {
+        let parts = parse_parts(text, max)?;
+        Ok((parts.url, parts.userinfo))
+    }
+
+    /// The host and port as a `CONNECT` request names them (RFC 9112,
+    /// "authority-form"): the port always written, an IPv6 address in
+    /// its brackets. It is written where the caller formats it.
+    pub fn authority_form(&self) -> AuthorityForm<'_> {
+        AuthorityForm(&self.destination)
     }
 
     /// The URL whole, as it is fetched.
@@ -200,6 +157,12 @@ impl Url {
     /// without its scheme, a path, a query or a path relative to this
     /// one's directory; then taken as `parse` takes any.
     pub fn join(&self, location: &str) -> Result<Self, String> {
+        self.join_within(location, MAX_URL)
+    }
+
+    /// `join` with the caller's bound on the joined URL's length in place
+    /// of `MAX_URL`.
+    pub fn join_within(&self, location: &str, max: usize) -> Result<Self, String> {
         let location = location.trim();
         // `http:/x` or `https:x` is read differently by each parser; only
         // a scheme followed by `//` is taken as one.
@@ -240,7 +203,224 @@ impl Url {
             let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
             format!("{}{directory}/{location}", self.origin)
         };
-        Self::parse(&joined)
+        Self::parse_within(&joined, max)
+    }
+}
+
+/// `Url::authority_form`, written by `Display`.
+#[derive(Clone, Copy, Debug)]
+pub struct AuthorityForm<'a>(&'a Destination);
+
+impl core::fmt::Display for AuthorityForm<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}:{}", self.0.host, self.0.port)
+    }
+}
+
+/// A URL's parts as `parse_parts` reads them.
+struct Parts {
+    url: Url,
+    userinfo: Option<Userinfo>,
+    /// Whether the authority named a port rather than taking the scheme's.
+    named_port: bool,
+}
+
+/// Whether `text` is at most `max` bytes of printable ASCII without a
+/// backslash, and if not, why.
+fn check_text(text: &str, max: usize) -> Result<(), String> {
+    if text.len() > max {
+        return Err(format!("the URL is {} bytes; at most {max}", text.len()));
+    }
+    if !text.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("the URL has a space, a control character or a character outside ASCII; percent-encode it".into());
+    }
+    if text.contains('\\') {
+        return Err("the URL has a backslash".into());
+    }
+    Ok(())
+}
+
+/// Whether `scheme` is `https` rather than `http`; any other is refused.
+fn scheme_is_https(scheme: &str) -> Result<bool, String> {
+    if scheme.eq_ignore_ascii_case("https") {
+        Ok(true)
+    } else if scheme.eq_ignore_ascii_case("http") {
+        Ok(false)
+    } else {
+        Err(format!(
+            "the URL's scheme is {scheme:?}; only http and https are fetched"
+        ))
+    }
+}
+
+fn parse_parts(text: &str, max: usize) -> Result<Parts, String> {
+    check_text(text, max)?;
+    let (scheme, rest) = text
+        .split_once("://")
+        .ok_or("the URL has no scheme; it begins http:// or https://")?;
+    parse_after_scheme(scheme_is_https(scheme)?, rest)
+}
+
+/// The authority, path and query after `scheme://`, already checked as
+/// `check_text` checks them.
+fn parse_after_scheme(https: bool, rest: &str) -> Result<Parts, String> {
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest
+        .split_at_checked(end)
+        .ok_or("the URL could not be split")?;
+    let (userinfo, authority) = match authority.rsplit_once('@') {
+        Some((userinfo, host)) => (Some(decode_userinfo(userinfo)?), host),
+        None => (None, authority),
+    };
+    if authority.contains('%') {
+        return Err("the URL's host is percent-encoded".into());
+    }
+    let default = if https { 443 } else { 80 };
+    // The scheme's port where none is named; an unclosed bracket is
+    // left for the destination to refuse.
+    let (with_port, named_port) = match authority.strip_prefix('[') {
+        Some(inner) => match inner.split_once(']').map(|(_, after)| after) {
+            Some("") => (format!("{authority}:{default}"), false),
+            Some(after) if !after.starts_with(':') => {
+                return Err("the URL's host is not followed by a port".into())
+            }
+            _ => (authority.to_string(), true),
+        },
+        None if authority.contains(':') => (authority.to_string(), true),
+        None => (format!("{authority}:{default}"), false),
+    };
+    let destination = Destination::parse(&with_port)
+        .map_err(|_| format!("{authority:?} is not a host with an optional port"))?;
+    let port = if destination.port == default {
+        String::new()
+    } else {
+        format!(":{}", destination.port)
+    };
+    let origin = format!(
+        "{}://{}{port}",
+        if https { "https" } else { "http" },
+        destination.host
+    );
+    let tail = tail.split('#').next().unwrap_or_default();
+    let (path, query) = match tail.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (tail, None),
+    };
+    let mut path = without_dots(path);
+    if let Some(query) = query {
+        path.push('?');
+        path.push_str(query);
+    }
+    Ok(Parts {
+        url: Url {
+            https,
+            destination,
+            origin,
+            path,
+        },
+        userinfo,
+        named_port,
+    })
+}
+
+/// A URL's user and password, percent-decoded, as
+/// `Url::parse_with_userinfo` sets them apart from it.
+#[derive(Clone, Eq, PartialEq)]
+pub struct Userinfo {
+    pub user: String,
+    pub password: Option<String>,
+}
+
+impl core::fmt::Debug for Userinfo {
+    /// Neither the user, often a token itself, nor the password: only that
+    /// there is a password.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Userinfo")
+            .field("user", &"<redacted>")
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// `user` or `user:password`, each percent-decoded.
+fn decode_userinfo(userinfo: &str) -> Result<Userinfo, String> {
+    let (user, password) = match userinfo.split_once(':') {
+        Some((user, password)) => (user, Some(percent_decode(password)?)),
+        None => (userinfo, None),
+    };
+    Ok(Userinfo {
+        user: percent_decode(user)?,
+        password,
+    })
+}
+
+/// `text` with each `%XX` read as the octet it names, which must give
+/// UTF-8 without NUL, CR or LF.
+fn percent_decode(text: &str) -> Result<String, String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut at = 0;
+    let digit = |at: usize| {
+        bytes
+            .get(at)
+            .and_then(|b| char::from(*b).to_digit(16))
+            .and_then(|d| u8::try_from(d).ok())
+    };
+    while let Some(&byte) = bytes.get(at) {
+        let (byte, width) = if byte == b'%' {
+            let (Some(high), Some(low)) = (digit(at + 1), digit(at + 2)) else {
+                return Err("the URL's user or password holds a bad percent escape".into());
+            };
+            (high << 4 | low, 3)
+        } else {
+            (byte, 1)
+        };
+        out.push(byte);
+        at += width;
+    }
+    let text = String::from_utf8(out).map_err(|_| "the URL's user or password is not UTF-8")?;
+    if text.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
+        return Err("the URL's user or password holds NUL, CR or LF".into());
+    }
+    Ok(text)
+}
+
+/// An HTTP proxy as a client is configured with one:
+/// `[http://|https://][user[:password]@]host:port[/]`, `http` when no
+/// scheme is named. The port must be named, since clients' defaults
+/// differ; any other scheme, a path, a query and a fragment are refused.
+/// The proxy is asked for a tunnel to each origin by `CONNECT`, naming it
+/// in `Url::authority_form`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Proxy {
+    /// Whether the proxy itself is reached over TLS.
+    pub https: bool,
+    pub destination: Destination,
+    pub userinfo: Option<Userinfo>,
+}
+
+impl Proxy {
+    /// The errors never repeat `text`, which may hold a password.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let not_a_proxy = |_| "the proxy is not an http or https proxy URL";
+        check_text(text, MAX_URL).map_err(not_a_proxy)?;
+        let (https, rest) = match text.split_once("://") {
+            Some((scheme, rest)) => (scheme_is_https(scheme).map_err(not_a_proxy)?, rest),
+            None => (false, text),
+        };
+        let parts = parse_after_scheme(https, rest).map_err(not_a_proxy)?;
+        if !parts.named_port {
+            return Err("the proxy names no port".into());
+        }
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        if !matches!(rest.get(end..), Some("" | "/")) {
+            return Err("the proxy URL has a path, a query or a fragment".into());
+        }
+        Ok(Self {
+            https: parts.url.https,
+            destination: parts.url.destination,
+            userinfo: parts.userinfo,
+        })
     }
 }
 
@@ -709,6 +889,109 @@ mod tests {
         }
         let long = format!("https://example.org/{}", "a".repeat(MAX_URL));
         assert!(Url::parse(&long).unwrap_err().contains("at most"));
+    }
+
+    /// The caller's bound is the limit, at it and one past it, for a
+    /// URL and for a join; `parse` and `join` keep `MAX_URL`.
+    #[test]
+    fn a_url_is_held_to_the_callers_bound() {
+        let at = |len: usize| format!("https://h/{}", "a".repeat(len - "https://h/".len()));
+        assert!(Url::parse_within(&at(8192), 8192).is_ok());
+        let err = Url::parse_within(&at(8193), 8192).unwrap_err();
+        assert!(err.contains("at most 8192"), "{err}");
+        assert!(Url::parse(&at(MAX_URL)).is_ok());
+        assert!(Url::parse(&at(MAX_URL + 1)).is_err());
+        let base = Url::parse("https://h/").unwrap();
+        let path = format!("/{}", "a".repeat(4000));
+        assert!(base.join(&path).unwrap_err().contains("at most 2048"));
+        assert_eq!(
+            base.join_within(&path, 8192).unwrap().path_and_query(),
+            path
+        );
+        assert!(base.join_within(&path, 4000).is_err());
+    }
+
+    /// A user and a password are handed back apart and decoded, the last
+    /// `@` ending them; the URL carries neither, and only this form takes
+    /// them.
+    #[test]
+    fn userinfo_is_set_apart_only_when_asked_for() {
+        let (url, userinfo) =
+            Url::parse_with_userinfo("https://us%40er:p%3Ass@Example.org:8443/x", MAX_URL).unwrap();
+        assert_eq!(url.text(), "https://example.org:8443/x");
+        let userinfo = userinfo.unwrap();
+        assert_eq!(userinfo.user, "us@er");
+        assert_eq!(userinfo.password.as_deref(), Some("p:ss"));
+        let shown = format!("{userinfo:?}");
+        assert!(
+            !shown.contains("p:ss") && !shown.contains("us@er"),
+            "{shown}"
+        );
+        let proxy = Proxy::parse("http://token123@p.example:3128").unwrap();
+        assert!(!format!("{proxy:?}").contains("token123"));
+        let (_, userinfo) = Url::parse_with_userinfo("http://a:b@c@h/", MAX_URL).unwrap();
+        let userinfo = userinfo.unwrap();
+        assert_eq!(
+            (userinfo.user.as_str(), userinfo.password.as_deref()),
+            ("a", Some("b@c"))
+        );
+        let (_, userinfo) = Url::parse_with_userinfo("http://only@h/", MAX_URL).unwrap();
+        assert_eq!(userinfo.unwrap().password, None);
+        let (_, none) = Url::parse_with_userinfo("http://h/a@b", MAX_URL).unwrap();
+        assert_eq!(none, None);
+        for (url, why) in [
+            ("https://u:%zz@h/", "bad percent escape"),
+            ("https://u:%4@h/", "bad percent escape"),
+            ("https://u%0a:p@h/", "NUL, CR or LF"),
+            ("https://u:%00@h/", "NUL, CR or LF"),
+            ("https://u:%ff@h/", "not UTF-8"),
+            ("https://u:p@%68/", "percent-encoded"),
+        ] {
+            let err = Url::parse_with_userinfo(url, MAX_URL).unwrap_err();
+            assert!(err.contains(why), "{url}: {err}");
+        }
+        let err = Url::parse_within("https://u:p@h/", MAX_URL).unwrap_err();
+        assert!(err.contains("user or a password"), "{err}");
+    }
+
+    #[test]
+    fn a_connect_names_the_host_and_its_port() {
+        for (url, authority) in [
+            ("https://Example.org/x", "example.org:443"),
+            ("http://example.org/", "example.org:80"),
+            ("http://[::1]:81/", "[::1]:81"),
+            ("https://192.0.2.1:8443", "192.0.2.1:8443"),
+        ] {
+            assert_eq!(
+                Url::parse(url).unwrap().authority_form().to_string(),
+                authority
+            );
+        }
+    }
+
+    #[test]
+    fn a_proxy_names_its_port_and_nothing_after_it() {
+        let proxy = Proxy::parse("Proxy.example:3128").unwrap();
+        assert!(!proxy.https);
+        assert_eq!(proxy.destination.text(), "proxy.example:3128");
+        assert_eq!(proxy.userinfo, None);
+        let proxy = Proxy::parse("https://u:s%3Acret@[::1]:8443/").unwrap();
+        assert!(proxy.https);
+        assert_eq!(proxy.destination.text(), "[::1]:8443");
+        assert_eq!(proxy.userinfo.unwrap().password.as_deref(), Some("s:cret"));
+        for (text, why) in [
+            ("http://u:secret@proxy.example", "no port"),
+            ("proxy.example", "no port"),
+            ("socks5://u:secret@proxy.example:1080", "not an http"),
+            ("http://u:secret@proxy.example:3128/path", "a path"),
+            ("http://u:secret@proxy.example:3128?q", "a path"),
+            ("http://u:secret@proxy.example:3128/#f", "a path"),
+            ("http://u:secret@pro xy:3128", "not an http"),
+        ] {
+            let err = Proxy::parse(text).unwrap_err();
+            assert!(err.contains(why), "{text}: {err}");
+            assert!(!err.contains("secret"), "{text}: {err}");
+        }
     }
 
     #[test]
