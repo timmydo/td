@@ -23,7 +23,7 @@ const MAX_TREE_LIST: u64 = 16 * 1024 * 1024;
 pub struct Workspace {
     pub(crate) root: PathBuf,
     cleaned: bool,
-    _lock: File,
+    _lock: crate::workspace_slot::HeldLock,
     account: Option<crate::workspace_slot::Account>,
     pub checkout: PathBuf,
     pub scratch: PathBuf,
@@ -331,7 +331,7 @@ impl Workspace {
             (root, held, Some(account))
         } else {
             let (root, held) = owned_root(key_path)?;
-            (root, held, None)
+            (root, crate::workspace_slot::HeldLock::new(held), None)
         };
         let mut result = Self {
             checkout: root.join("source"),
@@ -856,7 +856,7 @@ mod tests {
             root: root.into(),
             // The fixture owns the directory and has no live root lease.
             cleaned: true,
-            _lock: File::open(root).unwrap(),
+            _lock: crate::workspace_slot::HeldLock::new(File::open(root).unwrap()),
             account: Some(crate::workspace_slot::Account::test_review(root)),
             checkout: root.join("source"),
             scratch: root.join("scratch"),

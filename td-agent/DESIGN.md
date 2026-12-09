@@ -638,10 +638,14 @@ On td, a repository review leases one of `review-1` through `review-64`
 from the canonical human home's `.local/state/td-agent/review-slots/`.
 Each slot has a private regular, single-link lock file, held throughout
 preparation, tools and cleanup, independent of the key or XDG state directory.
-Its disposable staging is `.local/state/td-agent/review-runs/review-N/`:
-`source`, `repository.git` and `scratch`. Only these exact trees are
-admitted below the reserved state directory: maintenance names the first
-two as checkout and repository; tools read both and write only scratch.
+The lease releases its lock with `LOCK_UN` before closing it: a `flock`
+belongs to the open file description, which a child another thread forks
+shares until it execs, so a close alone would leave the slot held for
+that moment and the next review would pass it by. Its disposable staging
+is `.local/state/td-agent/review-runs/review-N/`: `source`,
+`repository.git` and `scratch`. Only these exact trees are admitted below
+the reserved state directory: maintenance names the first two as checkout
+and repository; tools read both and write only scratch.
 The GUI's `/review` source lives under
 `.local/state/td-agent/conversations/ID/review/review.git`: only its exact
 `objects` directory is admitted read-only, with ID 32 lowercase hex digits;
@@ -663,7 +667,8 @@ untouched. Input repositories, borrowed objects and keys within either
 pool are refused before deletion. Neither pool admits parent aliases.
 
 On a development host, the disposable run directory is instead below the
-key directory's `reviews/`. The controller holds an owner lock and
+key directory's `reviews/`. The controller holds an owner lock, which
+it releases with `LOCK_UN` before closing it as a slot lease does, and
 serializes creation and cleanup with a sweep lock. The next repository
 review collects abandoned run directories whose owner locks are free,
 without following symlinks. Cleanup failures are reported and an unsafe

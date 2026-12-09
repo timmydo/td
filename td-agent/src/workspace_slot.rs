@@ -249,13 +249,35 @@ fn lock_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// A held `flock`, released with `LOCK_UN` before its descriptor closes.
+/// The lock belongs to the open file description, which a child another
+/// thread forks shares until it execs: a close alone would leave the lock
+/// with that child for that moment, and the next review would pass the
+/// slot by. The unlock releases it whatever copies exist.
+#[derive(Debug)]
+pub(crate) struct HeldLock(File);
+
+impl HeldLock {
+    /// `file`, whose lock its holder took and gives up when this drops.
+    pub(crate) fn new(file: File) -> Self {
+        Self(file)
+    }
+}
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        // A refused unlock leaves the close to release it.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Reviews hold their slot's lock for their whole lifetime. Fixed staging
 /// names make interrupted runs discoverable without trusting a receipt.
 /// Root ends and empties the account before any old staging is removed.
 pub(crate) fn review<'a>(
     admission: &impl td_alloc::Reservations,
     protected: impl IntoIterator<Item = &'a Path>,
-) -> Result<(PathBuf, File, Account), String> {
+) -> Result<(PathBuf, HeldLock, Account), String> {
     let failed = |e| io_error(admission, e);
     let home = home().map_err(failed)?;
     let (root, held, name) =
@@ -282,7 +304,7 @@ fn review_in<'a>(
     home: &Path,
     service: &impl Service,
     protected: impl IntoIterator<Item = &'a Path>,
-) -> io::Result<(PathBuf, File, String)> {
+) -> io::Result<(PathBuf, HeldLock, String)> {
     let [pool, runs] = review_storage_in(admission, home)?;
     if protected
         .into_iter()
@@ -302,12 +324,12 @@ fn review_in<'a>(
     let mut reply = Vec::new();
     for n in 1..=crate::workload_accounts::REVIEW_SLOTS {
         let name = td_alloc::format_in(admission, format_args!("review-{n}")).map_err(refused)?;
-        let held = lock_file(&joined_in(admission, &pool, &name)?)?;
-        match held.try_lock() {
-            Ok(()) => {}
+        let file = lock_file(&joined_in(admission, &pool, &name)?)?;
+        let held = match file.try_lock() {
+            Ok(()) => HeldLock(file),
             Err(fs::TryLockError::WouldBlock) => continue,
             Err(fs::TryLockError::Error(e)) => return Err(e),
-        }
+        };
         let root = joined_in(admission, &runs, &name)?;
         let slot = Slot::parse(&name)?;
         service.delete(admission, slot, &mut reply)?;
@@ -695,6 +717,29 @@ mod tests {
             ["review-1", "review-2", "review-1"]
         );
         drop((held, second_lock));
+    }
+
+    /// A child holding a copy of a lease's open file description, as one
+    /// another thread forks holds it until it execs, keeps no slot from
+    /// the next review once the lease is dropped.
+    #[test]
+    fn a_dropped_review_lease_is_free_while_a_child_shares_its_lock() {
+        let home = td_fs::TempDir::new("review-slot-shared").unwrap();
+        let service = Fake::default();
+        let (_, held, name) = review_in(&UNLIMITED, home.path(), &service, []).unwrap();
+        assert_eq!(name, "review-1");
+        let copy = held.0.try_clone().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(copy)
+            .spawn()
+            .unwrap();
+        drop(held);
+        let next = review_in(&UNLIMITED, home.path(), &service, []);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let (_, _held, name) = next.unwrap();
+        assert_eq!(name, "review-1");
     }
 
     #[test]
