@@ -996,8 +996,8 @@ gap is:
   aggregate-byte, surface-dimension, hidden-subsurface and
   callback-queue bounds. A 1080p browser copying through fbdev is a
   functionality proof, not a video-performance claim;
-- treat `zwp_linux_dmabuf_v1`, explicit synchronization and DRI as a later
-  hardware-rendering increment. They are required for full GPU and hardware
+- treat `zwp_linux_dmabuf_v1` and DRI as later
+  hardware-rendering increments (`applications/hardware-rendering.md`). They are required for full GPU and hardware
   video fidelity, not for the first offline page painted by Software
   WebRender.
 

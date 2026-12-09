@@ -4482,26 +4482,26 @@ held to.
 
 td has no GPU stack to run that model on. The compositor composites in
 software and scans out DRM dumb buffers. Clients present only through
-`wl_shm`, and `applications/wayland-gap.md` records
-`zwp_linux_dmabuf_v1` as absent ("no GPU, nothing to export"). A
-client's GPU-rendered frame reaches the screen without a copy only as a
-dmabuf, which the compositor imports and then either composites on the
-GPU or scans out directly. Until then, a GPU frame is read back into
-`wl_shm`, which costs more than the mask blend it replaces.
+`wl_shm`, and `zwp_linux_dmabuf_v1` is not yet advertised. A client's
+GPU-rendered frame reaches the screen without a copy only as a dmabuf,
+which the compositor imports and then either composites on the GPU or
+scans out directly (`applications/hardware-rendering.md`). Until then, a
+GPU frame is read back into `wl_shm`, which costs more than the mask
+blend it replaces.
 
 GPU text therefore needs, in this order:
 
-1. **A driver stack in the target graph.** Mesa built from source is a
-   large reviewed non-Rust package: C, C++, meson, Python and, for most
-   hardware drivers, LLVM. That needs principle-2 sign-off. A td-owned
-   driver is not realistic.
+1. **A driver td can use.** td processes never load Mesa. The compositor
+   gets `td-gpu`, a td-written amdgpu backend of fixed hand-assembled
+   compute kernels (`applications/hardware-rendering.md`). A client's
+   GPU backend for td-ui needs its own design, which may reuse
+   `td-gpu`'s encoders but not its master-descriptor context.
 2. **A render-node grant.** Applications reach the GPU only through td-jail
    and the confinement path. GPU drivers are among the kernel's largest
    attack surfaces, so the grant is a threat-model decision
    (`applications/hardware-rendering.md`), not plumbing.
-3. **The compositor's GPU path.** That means dmabuf import with explicit
-   synchronization, and GPU composition or direct scanout in its DRM
-   backend. The compositor is where td-term's and every client's pixels
+3. **The compositor's GPU path.** That means dmabuf import with fence
+   polling, and GPU composition or direct scanout in its DRM backend. The compositor is where td-term's and every client's pixels
    meet, so it is the first GPU consumer.
 4. **td-ui's GPU backend.** It sits below the same seam: the atlas page is
    uploaded by its dirty band, and each `Glyph` becomes a quad.

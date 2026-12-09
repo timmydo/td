@@ -1361,47 +1361,21 @@ the grant must not expose `/dev/dri/card*`, framebuffer or input devices.
 The current refusal is policy/implementation state, not a Linux or Wayland
 restriction. See the [kernel render-node contract](https://www.kernel.org/doc/html/latest/gpu/drm-uapi.html#render-nodes).
 
-`applications/hardware-rendering.md` remains the normative owner of this
-system work. The required increments for Firefox are:
-
-1. Add an explicit render-node grant to permission validation, launch plans,
-   device verification and mounts. Expose only the selected character device
-   and its necessary read-only sysfs discovery paths. Verify host access
-   permissions before launch; no grant exposes no GPU device. Existing
-   seccomp policy admits rendering ioctls, but device access still adds the
-   GPU driver to the application's reachable kernel surface.
-2. Supply and verify the matching GPU userspace driver in Firefox's marked
-   application runtime. Make the compiled Freedesktop 25.08 policy stop
-   forcing `LIBGL_ALWAYS_SOFTWARE=1` for the GPU profile; retain the tested
-   software profile. A QEMU GPU test also needs a 3D-capable virtual device
-   and host rendering path; the current fbdev configuration is insufficient.
-   [Mesa's VirGL design](https://docs.mesa3d.org/drivers/virgl.html) describes
-   the guest-driver/host-renderer split.
-3. Implement and test compositor DMA-BUF import, supported formats/modifiers,
-   synchronization and buffer leases. It must handle normal overlapping
-   windows as well as fullscreen. Section M requires a reliable CPU-mappable
-   composition path before advertising DMA-BUF; direct scanout alone cannot
-   satisfy that contract. DRM/KMS output, direct scanout, client GPU drawing
-   and compositor GPU drawing are separate capabilities.
-4. Prove the pinned Firefox runs with hardware WebRender on the granted GPU,
-   presents correct frames during overlap and resize, releases buffers, and
-   retains its sandbox. Check `about:support` for actual backend/adapter;
-   a visible window or a GPU-process name is insufficient. Test denied-device
-   and software-profile paths separately. Hardware video decoding is a
-   separate capability and is not implied by this rendering test.
-
-Current upstream Firefox's native Wayland compositor uses GBM/DMA-BUF and
-checks the DMA-BUF and viewporter capabilities; the pinned td runtime must be
-tested in its own right. See [Firefox's platform implementation](https://searchfox.org/firefox-main/source/gfx/thebes/gfxPlatformGtk.cpp).
+`applications/hardware-rendering.md` is the normative owner of this
+system work: the render-node grant, the runtime's GL extension, dmabuf
+import, planes, the copy helper and `td-gpu`, with their order under
+"Increments". td-editor carries no plan of its own for them.
 
 This path can accelerate Firefox through its foreign runtime's driver stack.
 It does not give dependency-free td-editor an OpenGL/Vulkan implementation:
 a render node is a driver interface, not a portable bitmap-drawing API.
 td-editor must not link or load the foreign runtime's Mesa, which would also
 cross td's source-built/foreign-payload boundary. Its GPU producer requires
-a separately specified source-built graphics implementation consistent with
-the zero-dependency requirement. No general GPU driver or new library is
-authorized by this document. Until that system design exists, only the
+a td-written graphics implementation consistent with the zero-dependency
+requirement. `td-gpu` is the compositor's and is bound to its DRM-master
+descriptor, so an editor producer needs its own design, which may reuse
+`td-gpu`'s encoders. No general GPU driver or new library
+is authorized by this document. Until that design exists, only the
 reference renderer is implementable here and GPU editor rendering remains
 an explicit unmet objective, not a silently dropped requirement.
 

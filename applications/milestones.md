@@ -25,9 +25,10 @@ is not small.
 Stated plainly because the two read as a contradiction and are not quite
 one. The application tier delivers against td's **software** compositor:
 Firefox is a Software WebRender window presented through runtime shm and
-blitted by td's CPU renderer. The runtime's llvmpipe-over-shm path is
-available separately for EGL applications. Nothing here does modeset,
-dmabuf import or direct scanout.
+blitted by td's CPU renderer. The base runtime carries no GL driver, so
+an EGL application in a td jail has none until the GL extension is
+admitted (`applications/hardware-rendering.md`). Nothing here does
+modeset, dmabuf import or direct scanout.
 
 That is deliberate, and the reconciliation has two parts:
 

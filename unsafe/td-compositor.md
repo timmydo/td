@@ -331,11 +331,15 @@ mapping, and a class nobody named is a class somebody adds quietly.
   single owning module, the single construction site, and the length.
   `drm.rs` is pinned as naming neither `SYS_MMAP`, `SYS_MUNMAP` nor
   `from_raw_parts`.
-- A dmabuf that must be CPU-read needs `DMA_BUF_IOCTL_SYNC` bracketing
-  the access. That is a further value-pinned `ioctl` request, not a
-  widening of the entry point to caller-supplied requests, and it is
-  named here so the count is right when it arrives rather than
-  discovered in a diff. Nothing reads a dmabuf yet.
+- A client dmabuf is never mapped here. A client still owns its
+  memory, can fault a reader with `SIGBUS`, and can hold
+  `DMA_BUF_IOCTL_SYNC` without a bound. The copy helper that
+  `applications/hardware-rendering.md` specifies therefore maps it, and
+  owns that unsafe shape in its own roster entry. This crate's future
+  dmabuf requests (`PRIME_FD_TO_HANDLE`, `GEM_CLOSE`,
+  `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`) are value-pinned `ioctl` requests,
+  not a widening of the entry point. They are listed there so the count
+  is right when they arrive rather than discovered in a diff.
 
 The class also carries an allowance rather than a body: `unsafe impl
 Send for MappedRegion`. The backend is owned by the compositor's

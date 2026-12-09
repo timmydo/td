@@ -148,10 +148,12 @@ trust boundary and lists every part; read it first.
   permanent one; `applications/accessibility.md` designs the bus and
   registry that lets it come off, and it is not silently redirected at a
   host bus in the meantime. Portals do not substitute for it.
-- **Extensions** — `.Locale` yes; `.GL.default` installed when declared
-  (llvmpipe is in the base runtime, and dmabuf stays absent regardless);
-  `.openh264` and `.ffmpeg-full` on request, with the codec licence
-  question made explicit rather than inherited. `merge-dirs`,
+- **Extensions** — `.Locale` yes; `.GL.default` for an application whose
+  policy grants `devices=dri`. The base 25.08 runtime carries no GL
+  driver, not even llvmpipe, so the extension is the only route to a
+  driver (`applications/hardware-rendering.md`, "Client drivers"). Codec
+  extensions (`codecs-extra`, the former `.openh264` and `.ffmpeg-full`)
+  are not admitted: the maintainer chose free codecs only. `merge-dirs`,
   `subdirectories`, `add-ld-path`, `versions`, `autodelete` and
   `no-autodownload` are parsed, and **unknown extension directives are
   refused rather than ignored**.

@@ -196,6 +196,11 @@ on a load-bearing bind is fatal, never degraded:
         namespace, and `shared=network` apps (Firefox) omit CLONE_NEWNET.
         Bind-and-mask is therefore the only form that works for both
         cases, so it is the only form used.
+        The implemented application path binds none of this. Its
+        /sys holds only data-table views, each read back: the
+        security-key view, and under an effective `devices=dri` the
+        DRM discovery view (`applications/hardware-rendering.md`,
+        "The render-node grant").
 10  /dev   tmpfs 0755, nosuid/noexec, containing ONLY bind-mounted host
         nodes:
         null zero full random urandom, plus tty (5,0) under `devices=tty`
@@ -207,8 +212,10 @@ on a load-bearing bind is fatal, never degraded:
         NO fb0, NO input/*, NO kmsg, NO disks, NO /dev/snd (the app's only
         route to sound is td-audio's socket — `applications/audio.md`)
         `devices=dri` is PARSED and REFUSED with a named diagnostic,
-        so honouring it later (binding renderD128 only,
-        never card0) is a policy-table flip, not a parser change (`applications/hardware-rendering.md`)
+        so honouring it later (binding the selected card's render
+        node only, never card*) is a policy-table flip, not a parser
+        change (`applications/hardware-rendering.md`, "The render-node
+        grant")
 11  /tmp, /var/tmp   tmpfs rw 1777, noexec, 256 MiB ceiling each;
         /var/lib, /var/cache  empty tmpfs
 12  /run   tmpfs, 64 MiB ceiling;  /run/user/1000 mode 0700
@@ -646,8 +653,9 @@ GDK_BACKEND=wayland  GTK_A11Y=none
 ```
 
 plus the manifest's `[Environment]` group, then a **per-runtime-major**
-software-rendering policy table (`applications/app-environment.md`)
-rather than one global set, since each yearly runtime rebases Mesa and
+software-rendering policy table, compiled into
+`engine/src/application_spec.rs` (`applications/hardware-rendering.md`,
+"Client drivers") rather than one global set, since each yearly runtime rebases Mesa and
 GTK. `LD_LIBRARY_PATH` is absent unless an exact reviewed
 application/runtime policy inserts it; Firefox 154.0 on Freedesktop
 25.08 receives only `/app/lib:/app/lib/firefox`.

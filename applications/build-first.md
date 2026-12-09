@@ -26,7 +26,7 @@ The experiments that settle what is left, none longer than a week:
 | experiment | settles |
 |---|---|
 | a Meson-world pilot — recipes for `pkgconf`, Ninja, Meson, a native CPython, then GLib and a Wayland-only `gtk3-demo` | td's *actual* per-package source cost, the number with the widest error bars. Near a CMake recipe's cost and the source track is real; a multi-week fight per package and the hybrid is permanent posture |
-| `glxinfo` inside a jail on virtio-gpu QEMU with the runtime's GL extension mounted | `applications/hardware-rendering.md`'s first step |
+| `glxinfo` inside a jail on virtio-gpu QEMU with the runtime's GL extension mounted | the GL extension mount and library path (`applications/hardware-rendering.md`, "Client drivers"), with llvmpipe since QEMU has no VirGL |
 | `RLIMIT_AS=2G` on Firefox; record the crash | closes the rlimits-versus-cgroups argument with data |
 
 **Points of no return.** Landing a general GVariant/OSTree/OpenPGP

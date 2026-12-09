@@ -3,16 +3,115 @@
 One part of `APPLICATIONS.md`, which holds the model, premises and
 trust boundary and lists every part; read it first.
 
-td will never need Mesa: the runtime brings the client GL stack. td's
-side decomposes into (1) a DRM/KMS output backend — atomic modeset, dumb
-buffers, page-flip vsync — still software-rendered but with real display
-control; (2) `zwp_linux_dmabuf_v1` import for direct scanout of an
-eligible fullscreen surface; and (3) GPU composition, which needs a
-userspace driver stack td will not write and which the first two are
-chosen so as never to require.
+td's own processes never load Mesa. An application's GL, Vulkan and
+VA-API drivers come from its runtime's GL extension, inside its jail.
+The compositor reaches the GPU only through code td writes:
 
-But "the seam is small" is only true for direct scanout. On a tiled
-desktop, surfaces overlap, KMS has a bounded number of planes, and a
+1. a DRM/KMS output backend: atomic modeset, page-flip vsync and
+   planes;
+2. `zwp_linux_dmabuf_v1` import, so a client's GPU-rendered buffers
+   reach the compositor without a copy through shm;
+3. a CPU composition path, in which a separate copy helper reads linear
+   client buffers so that the compositor still never maps client memory;
+4. direct scanout and overlay planes, which composite in the display
+   engine;
+5. `td-gpu`, a td-written GPU backend that composites with hand-assembled
+   compute kernels submitted through amdgpu.
+
+The CPU path is permanent. It serves every GPU td has no backend for,
+QEMU, a GPU reset, and a desktop with no network or no Flathub.
+
+**The compositor never waits on a client.** A GPU buffer becomes
+eligible for display only when its fence has signalled. A fence-waiter
+thread observes that and delivers it to the runtime, the way flip
+completions are delivered. Until then, the surface keeps showing what it
+showed before ("Accepting GPU buffers").
+
+## Decisions
+
+The maintainer made these decisions, for these reasons:
+
+- **td writes its GPU backend itself, without Mesa.** This reverses the
+  earlier rule that td would not write a userspace driver stack ("I
+  don't want to be afraid of writing anything"). A compositor needs a
+  few fixed kernels, not a shader compiler. Mesa inside the compositor
+  was refused because the compositor is DRM master, sees every window
+  and every input event, and hosts principle 7's trusted path. A
+  confined Mesa helper was refused because it would put foreign code in
+  the system tier and make accelerated display depend on Flathub.
+- **Planes and CPU composition land first; `td-gpu` follows.** The
+  fallback is needed regardless, and planes alone carry fullscreen
+  video.
+- **Free codecs only.** Clients get `GL.default//25.08`, not
+  `25.08-extra`, and `codecs-extra` is not admitted. Hardware decode
+  covers AV1 and VP9 (and Mesa's other free decoders). Firefox's jail
+  has no H.264 or HEVC decoder, in hardware or in software.
+- **Two machines are the acceptance targets**: the ThinkPad T14s Gen 4
+  AMD and the Framework Desktop ("Targets and acceptance").
+
+- **Firefox's grant may ship before GPU memory is bounded.** On both
+  targets the GPU's memory is ordinary system RAM, and the jail's memory
+  cap may not bound it ("Device memory").
+  - The maintainer accepted that gap for Firefox alone, so hardware
+    video need not wait on a kernel controller.
+  - The increment that enables the grant first establishes whether the
+    kernel already charges that memory to the cgroup, and records the
+    answer.
+  - Every other application's grant waits for a bound.
+
+## Targets and acceptance
+
+| | ThinkPad T14s Gen 4 AMD | Framework Desktop |
+|---|---|---|
+| APU | Ryzen 7 PRO 7840U (Phoenix) | Ryzen AI Max+ 395 (Strix Halo) |
+| graphics | Radeon 780M, GC 11.0.1, gfx1103 | Radeon 8060S, GC 11.5.1, gfx1151 |
+| display | DCN 3.1.4: 4 pipes, 2 overlay planes | DCN 3.5.1: 4 pipes, 3 overlay planes |
+| video | VCN 4.0.2 | VCN 4.0.6, two instances |
+| output | 1920x1200 eDP | external DP/HDMI |
+
+Both machines already run amdgpu and Display Core built into the kernel,
+with their firmware pinned in `recipes/src/recipes/device-firmware.rs`.
+A large or high-refresh external output can need ODM combine. ODM
+combine spends pipes that would otherwise carry overlays, so the
+Framework's usable plane count depends on its monitors.
+
+The landing that claims each item records the evidence for both machines
+in its commit message:
+
+- **Hardware WebRender.** Firefox's `about:support` reports WebRender,
+  not WebRender (Software). `DMABUF` and `HARDWARE_VIDEO_DECODING` are
+  available, and the driver is Mesa radeonsi.
+- **Hardware decode.** While YouTube plays VP9 and AV1, the card's
+  `vcn_busy_percent` is non-zero.
+- **Smooth fullscreen video.** Fullscreen YouTube at 1080p60 drops under
+  1% of frames over 60 s, by Firefox's own count. The instance's
+  `cpu.stat` `nr_throttled` does not grow during that playback.
+- **Direct scanout.** Fullscreen playback is on a plane. The compositor's
+  readiness evidence says so, and its CPU time during playback is
+  recorded.
+- **Smooth windowed video.** The same dropped-frame bound holds for
+  windowed playback at each machine's native resolution. This is claimed
+  only by the path that meets it: CPU composition if the measurement
+  allows, `td-gpu` otherwise.
+- **Denied path.** Without the grant, or on a machine the grant does not
+  cover, the jail has no `/dev/dri` and Firefox runs Software WebRender
+  as it does today.
+- **Trusted drawing.** The status bar, trusted prompts and the attention
+  screen draw correctly over an accelerated fullscreen client.
+- **Hostile client.** None of these leaves the compositor or the trusted
+  drawing unresponsive, and none goes unrefused where the rules refuse
+  it:
+  - a test client that offers a memfd where a dmabuf belongs (refused at
+    import);
+  - a fence that never signals;
+  - a client that renders into a buffer again after committing it.
+
+  QEMU claims this from the increment that first advertises dmabuf, and
+  each later increment that adds a placement claims it again.
+
+## The software-phase seams
+
+Direct scanout alone is not enough. On a tiled desktop, surfaces overlap, KMS has a bounded number of planes, and a
 plane may not scale or crop a given format — so somebody composites.
 And a client cannot be told through `zwp_linux_dmabuf_v1` that its buffer
 is acceptable *only while fullscreen*: once a format and modifier are
@@ -24,8 +123,11 @@ fallback exists.**
 client pixels copied out of pools with `FileExt::read_exact_at`, the
 device written with `seek`+`write_all` — does not survive KMS. A dumb
 buffer has no `write(2)` path; pixels enter through `mmap` of the card
-fd, and any dmabuf that must be CPU-read is `mmap` plus
-`DMA_BUF_IOCTL_SYNC`. That is a **class** of its own in `UNSAFE.md`: not
+fd. A client dmabuf that must be CPU-read is `mmap` plus
+`DMA_BUF_IOCTL_SYNC`, done in the copy helper rather than in the
+compositor ("CPU composition of GPU buffers"), because the client still
+owns that memory. A mapping of memory the compositor owns is a **class**
+of its own in `UNSAFE.md`: not
 another syscall-instruction one-shot but a *lifetime-carrying mapping*.
 `unsafe/td-compositor.md`'s mapping-class subsection budgets a mapped-region
 abstraction with a pinned length, a `Drop`-based unmap, a lent slice
@@ -44,7 +146,7 @@ What to change now, while it is cheap — and nothing more:
 | dmabuf "refused" | say "not advertised in the software phase" — refused until KMS, not refused as identity |
 | one implicit output | give output an id, dimensions, scale and transform even with one at scale 1 |
 | `/dev/dri` simply absent | an explicit `devices=dri` policy branch, parsed and refused (`applications/jail.md`) |
-| software env vars | keep them strictly per runtime-major and removable, never compiled in |
+| software env vars | keep them strictly per runtime-major and removable (the table is compiled per runtime; see "Client drivers") |
 
 The buffer row: `td-compositor/src/buffer.rs` holds a `SurfaceBuffer` whose one
 variant is `ShmSnapshot`; linear CPU bytes and opacity are questions
@@ -171,8 +273,8 @@ running backend lives until the process exits, where `drm_lastclose` restores
 the fbdev client.
 
 The DRM/KMS output backend's PAGE-FLIP half: the backend is NOT
-complete. It is specified as "atomic modeset, dumb buffers, page-flip
-vsync", and the backend uses the LEGACY `SETCRTC`-plus-`PAGE_FLIP` pair.
+complete. Its target is atomic modeset with planes and page-flip vsync
+("Atomic KMS and planes"), and it uses the LEGACY `SETCRTC`-plus-`PAGE_FLIP` pair.
 `MODE_ATOMIC` is still absent and is what replaces both once more than
 one plane is in play. The KMS backend sets a mode onto the first of two
 dumb buffers, then queues each frame with `MODE_PAGE_FLIP` and learns of
@@ -254,25 +356,666 @@ serial check the release sites share and the three paths that
 deliberately release nothing.
 
 Three seams are already right and must stay: `Scene::render` is pure
-bytes-in-bytes-out and needs nothing; `framebuffer.rs` is already the
-only module that touches the device; and `server.rs::copy_buffer` is the
+bytes-in-bytes-out and needs nothing; the output backends
+(`framebuffer.rs` and `drm.rs`) are the only modules that touch the
+display device; and `server.rs::copy_buffer` is the
 single buffer-ingestion point — do not let a second pixel path grow
 elsewhere.
 
-The seccomp filter needs **no change**, and that is an underappreciated
-payoff of the deny-list decision: `ioctl` is allowed except the two
-terminal requests, so DRM and dmabuf ioctls already flow. Record it as a
-constraint — no future tightening may blanket-deny ioctl ranges without
-checking DRM. Request-level DRM allowlisting in classic cBPF would be
-brittle across driver versions; render-node visibility is the stronger
-boundary. The jail will also need read-only `/sys/class/drm` and
-`/sys/dev/char/<maj:min>` views for Mesa's device discovery — make that
-list a data table now so adding them is a row.
+## How a frame reaches glass
 
-Kernel: `DRM`, `DRM_VIRTIO_GPU`, `DRM_VIRTIO_GPU_KMS` and
-`DRM_FBDEV_EMULATION` are already pinned, the 7.3.1 virtio-gpu driver
-advertises `DRIVER_RENDER`/`MODESET`/`ATOMIC`, and there is no separate
-`CONFIG_VIRGL` symbol — the capability is dormant only because QEMU runs
-without VirGL. **Step 1 needs zero new kernel symbols.**
+1. Firefox renders with radeonsi, inside its jail, into a dmabuf.
+2. It attaches the buffer through `zwp_linux_buffer_params_v1` and
+   commits.
+3. The compositor holds the commit as pending, exports the buffer's
+   fence as a sync file, and polls it.
+4. Once the fence signals, the buffer becomes the surface's current
+   buffer. Each frame then gives it one of three placements:
+   - **plane**: registered with `ADDFB2` and its modifier, and committed
+     atomically with the signalled sync file as its in-fence;
+   - **`td-gpu`**: sampled by a compute kernel into the compositor's
+     scanout buffer;
+   - **CPU**: the copy helper copies the damaged rows of a linear buffer
+     into the surface's snapshot, which `Scene::render` reads like any
+     shm snapshot.
 
----
+The buffer is held for as long as any placement may still read it,
+across frames that move it between placements. It is given back when a
+newer buffer has replaced it and nothing in flight reads it any more
+("Accepting GPU buffers").
+
+## Client drivers: the runtime's GL extension
+
+The base Freedesktop 25.08 Platform carries glvnd's `libEGL`, a
+backend-less `libgbm`, `libva` and the Vulkan loader, but no driver.
+radeonsi, RADV, the gallium VA-API driver, an amdgpu-enabled libdrm and
+the LLVM they link live in the Platform's GL extension.
+`LIBGL_ALWAYS_SOFTWARE=1` is a no-op in today's jail: without an EGL
+vendor, Firefox falls back to its own Software WebRender.
+
+**The extension.** It is `runtime/org.freedesktop.Platform.GL.default/x86_64/25.08`,
+whose metadata names it `ExtensionOf` Platform 25.08. It carries Mesa
+26.2.x and takes about 460 MB installed. Its Mesa moves with each 25.08.x
+point release. Firefox is the only client that needs it.
+
+**Admission.** A runtime extension is a third Flathub item kind beside
+the application and its runtime:
+
+- `engine/src/flathub_app.rs` declares it per runtime major, with its
+  exact ref and the runtime ref its metadata must name.
+- td-app fetches it as the runtime account into its own store,
+  `/var/lib/td/runtimes/freedesktop-platform-25-08-gl-default/`. It
+  admits the extension by the runtime's rules: the signature, the
+  collection-ref binding and a monotonic commit time.
+- It closes the extension's ELF graph against runtime plus extension.
+- Updates and rollback follow the runtime's (`applications/updates.md`).
+
+The extension is a new class of foreign payload. Its admitting landing
+amends `TRUST.md`'s "Foreign application payloads". It is never a recipe
+input, and no td process loads it.
+
+**Mounts.** td-jail binds the extension generation's `files/` read-only
+at `/usr/lib/x86_64-linux-gnu/GL/default`. This is step 7 of
+`applications/jail.md`'s mount plan. Flatpak merges each extension's
+`merge-dirs` into `/usr/lib/x86_64-linux-gnu/GL/<dir>`. With one
+extension the merge is a link, so the jail mounts a small read-only
+tmpfs at `/usr/lib/x86_64-linux-gnu/GL` holding:
+
+- `default`, the bind;
+- a symlink per merged directory, from a data table copied from the
+  Platform's `merge-dirs`: `glvnd/egl_vendor.d`, `lib/dri`, `lib/gbm`,
+  `vulkan/icd.d`, `vulkan/explicit_layer.d`, `vulkan/implicit_layer.d`,
+  `egl/egl_external_platform.d`, `OpenCL/vendors` and `vdpau`.
+
+glvnd, libva and the Vulkan loader compile those paths in, so no loader
+environment variable is needed.
+
+**Library path.** The reviewed exact `LD_LIBRARY_PATH` gains
+`/usr/lib/x86_64-linux-gnu/GL/default/lib`. That places the extension's
+`libgbm` and `libdrm` ahead of the runtime's copies. `/etc/ld.so.conf`
+stays the runtime's own, bound as today. Firefox's RDD sandbox broker
+admits the `/usr/lib` tree, which contains the extension.
+
+**Environment.** The per-runtime-major table is compiled into
+`engine/src/application_spec.rs`, one row per runtime, removable per
+row. The 25.08 row gains a GPU profile:
+
+- a launch whose grant is in effect runs without
+  `LIBGL_ALWAYS_SOFTWARE`;
+- every other launch keeps today's software profile.
+
+**Not admitted:** `GL.default//25.08-extra` and `codecs-extra` (see
+"Decisions").
+
+## The render-node grant
+
+`devices=dri` becomes honoured rather than refused. It takes effect only
+when all of these hold at launch:
+
+- td-seatd's selected card (`/run/td-seat-card`) is driven by a driver
+  on the grant's roster;
+- that card has a render node;
+- the application's GL extension is admitted.
+
+The roster is amdgpu alone, because the argument below has been made
+only for amdgpu. Adding a driver (i915 on the T430s, virtio-gpu in QEMU)
+means making that argument for it.
+
+When any condition fails, the launch proceeds without the grant in the
+software profile and says so in its log. A policy that asks for a GPU
+the machine cannot honour is therefore not a launch failure.
+
+The grant gives exactly one device node: that card's render node. It
+never gives `card*`, `/dev/kfd`, `/dev/udmabuf` or another GPU.
+
+- **Ownership.** td-seatd assigns the render node to `root:td-render`,
+  mode 0660, and leaves every other render node root's. An application
+  launch carries `td-render` as a supplementary group only while the
+  grant is in effect. The landing that does this amends:
+  - `td-compositor/DESIGN.md`, which says seatd leaves the render node
+    alone;
+  - `td-authd/DESIGN.md`'s principal registry (a new fixed GID) and its
+    statement that launches carry no supplementary membership.
+
+  The compositor does not join `td-render`; `td-gpu` uses the card
+  descriptor it already holds ("td-gpu").
+- **`/dev`.** td-jail binds the node at its own name under `/dev/dri`.
+  It is one row in `device_nodes()`, so the mount, the readback and the
+  mountinfo check all cover it. td-jail checks the node's `rdev` against
+  the selected card's render minor before binding.
+- **`/sys`.** The application path binds no host `/sys`
+  (`applications/jail.md`). The DRM discovery view is built the way the
+  security-key view is: a data table of read-only binds and symlinks,
+  each read back. It reproduces the paths libdrm, Mesa's loader and
+  Firefox's broker resolve.
+  - `/sys/dev/char/226:<minor>` is a symlink to the render minor's own
+    directory. That directory holds `dev`, `uevent`, and a `device`
+    link to the GPU's PCI device directory.
+  - The PCI device directory shows only `vendor`, `device`,
+    `revision`, `subsystem_vendor`, `subsystem_device`, `uevent`, a
+    `subsystem` link that resolves to `/sys/bus/pci`, and `drm/` listing
+    the render minor.
+  - `/sys/bus/pci/devices/<slot>` is a symlink, kept as a row because
+    Firefox's startup probe reads PCI devices through it.
+- **Seccomp needs no change.** The filter is a deny-list whose only
+  `ioctl` rules are the two terminal requests, so DRM, dma-buf, sync_file
+  and amdgpu requests already pass. That is a constraint on the filter:
+  no tightening may deny ioctl ranges without checking DRM. Allowlisting
+  individual DRM requests in classic cBPF would be brittle across driver
+  versions. Render-node visibility is the boundary.
+
+**What the grant costs.** It puts amdgpu's render interface within the
+application's reach: command submission, buffer objects and VM mapping.
+
+- **Isolation.** Each render-node file has its own GPU address space, so
+  one client cannot address another's buffers. A driver bug is still a
+  kernel bug reachable from the jail.
+- **Resets.** A client can hang the GPU. amdgpu's job timeout then
+  resets it, and every GPU user loses in-flight work, the compositor
+  included ("td-gpu", "Failure").
+- **Memory.** A client can allocate GPU memory outside its memory cap
+  ("Device memory").
+
+That is what the grant trades for acceleration, and why it is per
+policy, never default.
+
+## Accepting GPU buffers
+
+**Protocol.** The compositor advertises `zwp_linux_dmabuf_v1` version 4.
+Firefox binds `min(advertised, 4)` and ignores the global below version
+3. Mesa learns the render node only from version 4's `main_device` or
+from the legacy `wl_drm`, which td never advertises.
+
+- The default feedback's `main_device` is the render node's `dev_t`. Its
+  format table is a sealed, read-only memfd.
+- Its tranches list exactly what td can composite. Advertising a format
+  and failing to composite it is never acceptable
+  ("The software-phase seams").
+  - Before `td-gpu`, that is `XRGB8888` and `ARGB8888` with the
+    `LINEAR` modifier, so Mesa and Firefox allocate linear buffers.
+  - `td-gpu` adds the GFX11 tiled modifiers it can sample, intersected
+    with the primary plane's `IN_FORMATS`.
+  - `NV12` is added when a path can convert it.
+- A client bound below version 4 receives the same set as version 3's
+  `format` and `modifier` events.
+- When the composable set shrinks (`td-gpu` disabled), the compositor
+  re-sends feedback with the reduced tranches ("td-gpu", "Failure").
+- Per-surface feedback adds a scanout tranche for a plane candidate.
+- `wp_viewporter` is not advertised in this plan. Firefox's
+  `WEBRENDER_COMPOSITOR` needs it, so Firefox composites each window
+  into one buffer. One buffer per window is what direct scanout wants.
+- `wl_surface.set_opaque_region` is honoured. A buffer is opaque when
+  its format has no alpha or its opaque region covers it, and only an
+  opaque buffer can take a plane.
+
+**Import.** `zwp_linux_buffer_params_v1` is validated before a buffer
+exists:
+
+- each file descriptor must be a dma-buf, not merely a mappable file. A
+  truncatable memfd would let a client fault its reader;
+- plane count, offsets, strides and sizes are checked against each
+  dmabuf's size;
+- the format and modifier are checked against the advertised table;
+- dimensions are checked against the surface budgets.
+
+The buffer becomes `SurfaceBuffer::Dmabuf { planes, fourcc, modifier,
+fences }`, where `fences` is the sync file pending for its latest commit.
+
+The card-fd handle (`PRIME_FD_TO_HANDLE`) is taken only when a plane or
+`td-gpu` needs it. Importing the same dmabuf again returns the same
+handle, and `GEM_CLOSE` does not count references, so the compositor
+keeps one reference-counted handle per dmabuf.
+
+`copy_buffer` stays the single ingestion point.
+
+**Fences.** Firefox and Mesa use implicit sync, so td does not advertise
+`linux-drm-syncobj`. The compositor never waits on a fence:
+
+- **Waiting.** At commit it exports the buffer's fence with
+  `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`. A sync file cannot be read, only
+  polled, so one fence-waiter thread `poll(2)`s every pending sync file.
+  It delivers each one that signals to the runtime under the runtime
+  lock, as the flip reader delivers completions. `poll` is a new entry
+  in the compositor's syscall roster.
+- **Pending commits.** Per surface, commits apply in order. At most two
+  are held: the one whose fence is being awaited, and one queued behind
+  it.
+  - The awaited commit is never replaced, so a client whose fences are
+    slower than its commit interval is still shown.
+  - Any later commit, whether shm, dmabuf or state-only, merges into the
+    queued one, as Wayland's pending state does. Its damage and frame
+    callbacks accumulate, so no callback is lost.
+  - A queued buffer is released without being shown only when a later
+    commit attaches a different buffer. A state-only commit never drops
+    it.
+  - A synchronized subsurface's held commit holds its parent's apply,
+    as its cached state does today.
+  - Frame callbacks are answered when the commit carrying them has
+    applied and its paint is on glass.
+- **Planes.** Every atomic commit that includes a client plane carries
+  that buffer's signalled sync file as the plane's explicit in-fence,
+  not only the commit that first places it. That matters because
+  `prepare_fb` runs for unchanged planes in the state too. An explicit
+  in-fence replaces the implicit client fences, so a client that renders
+  into the buffer again after committing it can tear its own window but
+  cannot stall the atomic commit.
+- **`td-gpu`.** It samples a buffer only after its sync file has
+  signalled. If amdgpu's command submission still applies implicit sync
+  to an imported buffer, a client rendering again after commit can delay
+  `td-gpu`'s submission ("td-gpu", "Failure").
+- **The bound.** A fence that has not signalled within a bound (a few
+  seconds, fixed when built) leaves the previous content in place. A
+  client that keeps doing that is disconnected, as other budget
+  violations are.
+
+**Leases.** This is the leases row (see "The software-phase seams").
+
+- A dmabuf is held while it is the surface's current or pending buffer.
+- After it is replaced, it is held until every placement that read it
+  has finished: the flip that replaced it has completed, the `td-gpu`
+  submission that sampled it has signalled, and the copy helper's copy
+  is done.
+- `give_back_buffer` remains the one release function.
+- The per-lifetime cap lands here. `BufferCharge` gains `device_bytes`:
+  each dmabuf's size, counted once per held buffer. Each of the four
+  ceiling sites states its device limit per client.
+
+## Atomic KMS and planes
+
+**The backend moves to atomic.** It replaces legacy `SETCRTC` and
+`PAGE_FLIP` with `ATOMIC`, and deletes the legacy path in the same
+landing. That landing proves the atomic backend on every machine the
+compositor drives, not only in QEMU: amdgpu on both targets and on the
+Cezanne desktop, i915 on the T430s, virtio-gpu, and simpledrm.
+
+The request roster in `unsafe/td-compositor.md` gains:
+
+- `SET_CLIENT_CAP` for universal planes and atomic;
+- `GETPLANERESOURCES`, `GETPLANE`, `OBJ_GETPROPERTIES`, `GETPROPERTY`
+  and `GETPROPBLOB`;
+- `CREATEPROPBLOB` and `DESTROYPROPBLOB` for the mode;
+- `ATOMIC`;
+- `PRIME_FD_TO_HANDLE` and `GEM_CLOSE`;
+- `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` on client dmabufs;
+- from the grant's increment, amdgpu's `CTX` request, for the reset
+  query ("td-gpu", "Failure").
+
+The compositor's syscall roster gains:
+
+- `poll`, for the fence-waiter thread;
+- `memfd_create`, with `fcntl`'s `F_ADD_SEALS`, for the sealed
+  feedback format table and the copy helper's destination.
+
+Each lands with the increment that first uses it.
+
+`FrameId` travels as the atomic commit's user data, as it does through
+the flip today.
+
+**Plane assignment.** Assignment runs per frame over the scene.
+
+- **The primary plane always carries the compositor's own frame**: the
+  status bar, the background and every composited surface. A fullscreen
+  window fills the tiling area and never covers the bar, so no client
+  ever owns the whole output. "Direct scanout" therefore means a client
+  buffer on an overlay plane.
+- **Candidates.** A surface is a candidate when:
+  - its current buffer is an opaque dmabuf, unscaled and unrotated;
+  - its format and modifier appear in an overlay plane's `IN_FORMATS`;
+  - no composited content lies above it within its rectangle: no other
+    surface, popup, drag hint, composited cursor or trusted drawing.
+- **Which planes.** Candidates take overlay planes in z-order. A plane
+  is used only if its `zpos` value or range, read at startup, can place
+  it above the primary's, and each commit sets that `zpos` explicitly.
+  Under a client plane, the primary frame shows
+  that rectangle as background.
+- **Testing.** Every configuration is first committed with `TEST_ONLY`.
+  A refusal moves the least valuable candidate back into composition and
+  tries again, and that loop is bounded by the plane count.
+
+The cursor follows amdgpu's rule. A native cursor inherits the scaling
+of the plane beneath it and cannot sit over a YUV plane, so in those
+cases the cursor is composited, which then disqualifies the plane
+beneath it.
+
+Assignment is a pure function from the scene and the planes' properties
+to a configuration. Host tests run it over plane shapes recorded from
+both targets, because virtio-gpu has no overlay planes to test against.
+
+**Trusted drawing never depends on a client.**
+
+- Trusted drawing means the status bar, trusted prompts, the attention
+  screen and drag hints.
+- **Where it is drawn.** The CPU writes trusted drawing into the
+  primary frame last. When `td-gpu` composed that frame, the CPU writes
+  only after `td-gpu`'s work on that frame has signalled, and the frame
+  is not presented before.
+  - Trusted drawing is never sampled by `td-gpu`, never placed on a
+    plane, and never lies under a client plane: a candidate it overlaps
+    is composited.
+  - So it depends on no client buffer, no client fence and no plane
+    ordering beyond the `zpos` the compositor reads.
+- **Unreadable clients.** In a frame the CPU composes, a client whose
+  buffer the CPU cannot read (tiled while `td-gpu` is disabled, or whose
+  fence has not yet signalled) shows its last copied snapshot. If it has
+  none, it shows a placeholder in the band colour.
+
+## CPU composition of GPU buffers
+
+This path is for correctness, not speed. It is what makes advertising
+dmabuf safe on every GPU.
+
+**The copy helper, not the compositor, maps client memory.** The
+compositor's design says it never maps client memory, and this keeps
+that true. Mapping a client dmabuf can fault with `SIGBUS`, and
+`DMA_BUF_IOCTL_SYNC` waits without a bound for the client's GPU work. So
+the mapping happens in a small helper process, where both of those end
+the helper, not the compositor.
+
+- **Who runs it.** The compositor spawns one helper per client that has
+  dmabuf surfaces. It runs as the compositor's own account with no
+  capability. Since it shares that account, its isolation is its seccomp
+  allow-list alone: no network and no filesystem, only the descriptors
+  it is handed. The compositor reaps it and
+  respawns it. No new account or supervisor is needed, and one client's
+  stalled copy delays only that client.
+- **What it does.** For each copy it receives the dmabuf and a
+  compositor-owned memfd sealed against shrinking and growing (not
+  against writing, which the copy needs). It maps the dmabuf read-only
+  (`PROT_READ`, `MAP_SHARED`), brackets the read with
+  `DMA_BUF_IOCTL_SYNC` start and end, and copies the damaged rows into
+  the memfd. It reports completion on its socket.
+- **How the compositor reads the result.** The compositor reads the
+  memfd with `pread` into the surface's snapshot, as it reads shm pools
+  today. That is two copies per frame.
+- **Bounds.** A copy that does not complete within its bound ends that
+  client's helper. The compositor marks the client's buffer unreadable,
+  respawns the helper, and disconnects a client that causes this
+  repeatedly.
+- **Tiled buffers.** radeonsi places tiled buffers where the CPU cannot
+  map them. Linear-only advertisement is therefore what lets a buffer
+  reach this path at all.
+- **Fast reads.** Linear buffers are write-combined, so uncached reads
+  are slow. The helper copies through raw pointers with SSE4.1
+  streaming loads into the cached memfd, never through a slice over the
+  mapping, because the client can still write that memory. That is a
+  new unsafe shape: the helper's crate and its `UNSAFE.md` entry are
+  created by the landing that builds it.
+- **Migration.** amdgpu's CPU-access hook can migrate the buffer into
+  GTT, and the client's next submission may move it back.
+- **Measurement.** The cost per frame on both machines at native
+  resolution decides whether windowed video needs `td-gpu`, recorded in
+  the landing that measures it.
+
+## td-gpu: the compositor's GPU backend
+
+**Scope.** `td-gpu` is a new crate with its own normative `DESIGN.md`
+and an `UNSAFE.md` roster entry, both created with it. It composites the
+scene on GFX11 (gfx1103) and GFX11.5 (gfx1151) using compute dispatches
+only, which avoids the graphics pipeline's state. Every other GPU, and
+any failure, uses the CPU path.
+
+**Kernel interface.** It drives amdgpu through the card descriptor the
+compositor already holds as DRM master. That gives it two things the
+render node would not:
+
+- buffers it creates register with `ADDFB2` directly, with no
+  `PRIME_HANDLE_TO_FD` round trip;
+- amdgpu permits above-normal context priority only to DRM master or
+  `CAP_SYS_NICE`, so the compositor is not competing with clients at
+  normal priority.
+
+The requests it needs:
+
+- `AMDGPU_INFO`, for device, firmware and memory facts;
+- `CTX`, including the query that reports a reset and whether this
+  context caused it;
+- `GEM_CREATE`, `GEM_MMAP` and `GEM_VA`;
+- `CS`;
+- `WAIT_CS` or the syncobj waits;
+- the `SYNCOBJ_*` requests needed to import a sync file.
+
+Each request is value-pinned in the roster, as the KMS requests are.
+Mapped buffer objects are a construction site of a mapping class owned
+by `td-gpu`. They are compositor-owned, and no client can write them.
+
+**Command stream.** It writes PM4 type-3 packets:
+
+- `SET_SH_REG` for the compute program address, resources, thread
+  counts and user data;
+- `DISPATCH_DIRECT`;
+- `ACQUIRE_MEM` and `RELEASE_MEM` for cache maintenance and the fence.
+
+A table records where GFX11 and GFX11.5 differ.
+
+**Kernels.** The kernels are wave32 RDNA3 instructions, hand-written and
+encoded by a small td assembler in Rust that knows only the instructions
+the kernels use. They are compiled into the binary:
+
+- a rectangle copy with source-over blending, clip and opacity;
+- a solid fill;
+- later, NV12 to RGB with BT.709 matrices.
+
+**Descriptors.** Each client buffer is sampled through an image
+descriptor that encodes its format, size, pitch and swizzle mode from
+its modifier, so the texture unit undoes the tiling. A compressed (DCC)
+modifier is advertised only once the descriptors and metadata for it are
+implemented and tested.
+
+**Output.** It composites client surfaces into compositor-owned buffer
+objects in a linear, CPU-mappable layout the primary plane's
+`IN_FORMATS` accepts. The CPU then writes trusted drawing into the same
+buffer ("Trusted drawing never depends on a client"). A trusted blend
+that reads the destination back, such as a translucent drag hint, would
+read write-combined memory per pixel. So the destination rectangle is
+read once into cached scratch, blended there, and written back.
+
+**Quarantine.** A buffer that an unsignalled `td-gpu` submission
+targets is neither presented nor written by the CPU until the
+submission signals or a reset retires it. Fallback frames use the dumb
+swap chain, which no submission ever references, so a late job cannot
+overwrite a frame on glass.
+
+**Failure.**
+
+- **Reset detection.** After any GPU reset the compositor repaints the
+  whole output, on every path, including dumb buffers. It detects a
+  reset by its context's reset query, which it polls:
+  - at each flip completion;
+  - on the flip watchdog's tick, so an idle screen or a hung GPU that
+    delivers no completion is still noticed.
+
+  The CPU-only path keeps a context for that query alone.
+- **A late submission.** A `td-gpu` submission that has not signalled by
+  its frame's deadline is not a verdict. The compositor presents
+  CPU-composed frames from the dumb swap chain until either the
+  submission signals or amdgpu resets.
+  - Before each submission, the compositor re-checks every sampled
+    buffer's fence and leaves out any surface whose buffer is busy
+    again, showing that surface's previous content.
+  - So one client re-rendering after commit delays only its own window,
+    not every GPU client's.
+- **An innocent reset.** If the query says `td-gpu`'s context was not
+  the guilty one, a client hung the GPU. `td-gpu` recreates its context,
+  re-uploads its kernels and descriptors if VRAM was lost, and continues.
+  So a client cannot turn acceleration off by hanging the GPU or by
+  delaying `td-gpu` through implicit sync.
+- **A guilty reset.** If `td-gpu`'s own work caused the reset, `td-gpu`
+  is disabled for the session.
+  - The compositor re-sends dmabuf feedback with linear-only tranches.
+  - A surface whose buffer is still tiled shows its placeholder until
+    the client reallocates.
+  - The failure goes into the compositor's evidence, and nothing
+    retries in a loop.
+
+**Sources and proof.**
+
+- Sources of truth are AMD's RDNA3 and RDNA3.5 instruction set
+  references, the kernel's `amdgpu_drm.h`, and register definitions read
+  as documentation, never linked.
+- Host tests pin the encoders against encodings stated in those
+  references and against recorded packet streams.
+- On hardware, `td-compositor gpu-selftest` composites a fixed scene
+  with `td-gpu` and with the CPU renderer and compares them, within
+  blend rounding, on both machines.
+
+## Firefox
+
+- **Policy.** Firefox's recipe declares `devices=dri` and the GL
+  extension for its runtime from the grant's increment. The grant takes
+  effect only where "The render-node grant" allows. The software-profile
+  fallback is an exception to `applications/jail.md`'s rule that absent
+  grants are not a degraded launch mode. That increment records the
+  exception there.
+- **No prefs.** td sets no Firefox prefs: Firefox's own blocklist allows
+  DMABUF and hardware decode on AMD with Mesa 24.2 or newer.
+- **Decode.** Decoding runs in Firefox's RDD process through its bundled
+  ffvpx, which drives VA-API for VP9 and AV1 itself.
+- **CPU quota.** Firefox's declared CPU quota
+  (`applications/packages.md`) is measured again once decode is in
+  hardware.
+
+## Device memory
+
+The jail's memory controller bounds what an application maps on the
+CPU. It may not bound the GTT that amdgpu allocates on its behalf.
+
+- On these APUs, GTT is ordinary system RAM, and the VRAM carve-out is
+  RAM too.
+- An application with the grant may therefore be able to take memory
+  outside `memory.max`. That would cut against premise 6
+  (`applications/resource-caps.md`).
+
+Two kernel mechanisms may close the gap; whether either does in 7.3.1
+is under "Unverified":
+
+- TTM charging GTT pages to the allocating cgroup's memory controller;
+- the device-memory controller (`CGROUP_DMEM`), which accounts VRAM
+  regions and may not cover GTT at all.
+
+The maintainer accepted the gap for Firefox ("Decisions"). The grant's
+increment records which mechanism, if any, already bounds it. Any other
+application's grant waits for a bound. On the compositor side,
+`device_bytes` ceilings bound what each client can make td hold.
+
+## Kernel
+
+`DRM`, `DRM_AMDGPU` and `DRM_AMD_DC` are built in, and both machines'
+firmware is pinned.
+
+- **Already on, not yet pinned.** `DMA_SHARED_BUFFER` and `SYNC_FILE`
+  are on only because DRM and amdgpu select them. The landing that first
+  relies on them pins them.
+- **New: `UDMABUF`.** It lets a QEMU test client make linear dmabufs from
+  memfd without a GPU. It adds `/dev/udmabuf` to the shipped kernel.
+- **New: `DRM_VGEM`.** It is the hostile-fence source.
+  - Its fence requests attach a fence, which the test harness signals or
+    never signals, to one of vgem's own buffer objects. The test exports
+    that object as the dmabuf it commits.
+  - vgem's own fence timeout (about ten seconds) sits above the
+    compositor's bound.
+  - vgem's PRIME-exported dumb buffers are linear and mappable, so the
+    increment that enables it checks whether `UDMABUF` is needed at all,
+    and enables only what the tests use.
+  - Built in, vgem adds a card with no connector to every machine, and
+    it may take `card0` and `renderD128`. So that landing amends
+    td-seatd: selection ignores vgem by driver name, including on a
+    machine with no other card, which still falls back to fbdev. The
+    render minor is never assumed to be 128.
+- **Test nodes stay root's.** Both test nodes stay `root:root` 0600,
+  td-seatd grants them to no one, and only the privileged test harness
+  opens them.
+- **New, if admitted.** `CGROUP_DMEM` would be a new enable, if its
+  evaluation admits it ("Device memory").
+
+QEMU runs without VirGL, so no GPU-rendering claim rests on QEMU.
+
+## Testing
+
+- **QEMU.** A test client allocates linear dmabufs through `udmabuf` and
+  exercises the protocol, fences, pending commits, leases, the copy
+  helper and the device ceilings in the boot check. Hostile variants:
+  - offer a memfd where a dmabuf belongs;
+  - attach a vgem fence that never signals;
+  - render again after commit.
+
+  Atomic KMS runs on virtio-gpu.
+- **Plane assignment.** Host tests over plane shapes recorded from both
+  targets.
+- **Hardware.** "Targets and acceptance" is the hardware oracle, run on
+  both machines and recorded in the landing that claims each item.
+- **`td-gpu`.** Encoders are covered by host tests, and composition by
+  the on-hardware selftest.
+
+## Increments
+
+Each increment is independently landable and green:
+
+1. Pin the kernel symbols. Migrate to atomic KMS and enumerate planes,
+   proven on every driven machine.
+2. Add the `Dmabuf` variant, the fence-waiter thread, pending commits,
+   the leases and the `device_bytes` ceilings, with nothing advertised.
+3. Add the copy helper, `wl_surface.set_opaque_region` and
+   `zwp_linux_dmabuf_v1` version 4 with linear formats.
+   - QEMU tests this through `udmabuf` and vgem.
+   - It meets the hostile-client item in QEMU.
+4. Admit the GL extension (amending `TRUST.md`), its jail mounts and
+   library path, and the GPU environment profile. The extension is
+   mounted only for a launch whose grant is in effect.
+5. Add the `devices=dri` grant.
+   - Its parts: the roster gate, `td-render`, the `/dev` row, the `/sys`
+     view, the compositor's reset query, and Firefox's policy.
+   - It amends `td-compositor/DESIGN.md`, `td-authd/DESIGN.md` and
+     `applications/jail.md` as "The render-node grant" and "Firefox"
+     list, and `applications/resource-caps.md` with premise 6's
+     Firefox-only GPU-memory exception ("Device memory").
+   - It first records whether the kernel bounds GPU memory ("Device
+     memory").
+   - It meets hardware WebRender, hardware decode and the denied path on
+     both machines using CPU composition, and the hostile-client item
+     again.
+6. Add direct scanout on overlay planes. This meets smooth fullscreen
+   video, direct scanout, trusted drawing and the hostile-client item
+   again.
+7. Measure CPU composition cost on both machines, windowed video at
+   native resolution, and record it.
+8. Build `td-gpu`, in these steps:
+   - the crate, its `DESIGN.md` and roster entry;
+   - the encoders and selftest;
+   - composition;
+   - tiled modifiers;
+   - then NV12.
+
+   This meets smooth windowed video if increment 7's measurement did
+   not, and the hostile-client item again.
+9. Later: `wp_viewporter`, NV12 overlays for video, and
+   `wp_presentation`.
+
+## Unverified
+
+Each item is settled by the increment that relies on it, before that
+increment claims anything:
+
+- **Firefox:**
+  - the exact `about:support` labels;
+  - whether the pinned Firefox's RDD broker admits the `/usr/lib` tree,
+    as upstream's does;
+  - whether Firefox's startup probe needs the PCI bus symlink once EGL
+    succeeds;
+  - whether Firefox sets an opaque region on its toplevel, and whether
+    it presents `XRGB8888` or `ARGB8888`;
+  - how much linear rendering costs radeonsi in WebRender.
+- **amdgpu and the kernel:**
+  - whether VCN decode output is linear;
+  - whether amdgpu's and TTM's fault paths can raise `SIGBUS` on a
+    mapped dmabuf under memory pressure (the copy helper contains it
+    either way);
+  - whether amdgpu's command submission applies implicit sync to an
+    imported buffer, and whether a submission can opt out;
+  - whether an explicit plane in-fence still waits on kernel fences,
+    such as a buffer move at pin time, that could depend on client work;
+  - whether amdgpu's overlay planes report a `zpos` above the primary on
+    both targets;
+  - whether 7.3.1's TTM charges amdgpu's GTT pages to the allocating
+    cgroup, and whether `CGROUP_DMEM` covers anything beyond VRAM.
+- **Cost:**
+  - the copy path's per-frame cost.

@@ -124,23 +124,30 @@ decrements by them; a tile ignores them.
 | `zwp_relative_pointer_v1` + `pointer_constraints_v1` | absent | app-specific | 2,500–4,000 |
 | `zwp_text_input_v3` / `input_method_v2` | absent | **R** until an IME exists | 3,000–5,000 each |
 | `wp_fractional_scale_v1`, `wp_presentation` | absent | **R** at scale 1 | — |
-| `zwp_linux_dmabuf_v1`, explicit sync | absent | **R** | no GPU, nothing to export |
+| `zwp_linux_dmabuf_v1` v4 | absent | **U** for GPU clients | `applications/hardware-rendering.md`, "Accepting GPU buffers" |
+| `linux-drm-syncobj` explicit sync | absent | **R** | clients use implicit sync |
 | touch, layer shell, output hotplug, Xwayland | absent | **R** | — |
 
 **B** blocks a first window, **U** blocks a *usable* one, **C**
 cosmetic, **R** refused.
 
-**dmabuf is never advertised.** Advertising it and rejecting every useful
-format is worse than letting clients pick the shm fallback immediately.
+**dmabuf is advertised only for what td can composite.** Advertising it
+and rejecting every useful format is worse than letting clients pick the
+shm fallback immediately. So nothing is advertised until the CPU
+composition path exists, and then only formats and modifiers some path
+can composite (`applications/hardware-rendering.md`).
 
 ## Software rendering
 
 The runtime's Mesa can present through `wl_shm` with no dmabuf: against
 a registry with neither dmabuf nor `wl_drm` advertised and with
 `LIBGL_ALWAYS_SOFTWARE=1`, a Wayland-EGL client on the pinned Platform
-reports `GL_RENDERER=llvmpipe` and commits a `wl_shm` buffer. The pinned
-Firefox deploy likewise attaches shm buffers against a no-dmabuf
-compositor.
+reports `GL_RENDERER=llvmpipe` and commits a `wl_shm` buffer. That
+experiment ran under Flatpak, which mounts the GL extension; the base
+Platform alone has no driver, so a td jail without the extension gets no
+EGL at all (`applications/hardware-rendering.md`, "Client drivers"). The
+pinned Firefox deploy likewise attaches shm buffers against a no-dmabuf
+compositor, rendering with its own Software WebRender.
 
 **GTK4 with no GL at all is the designed configuration, not a
 fallback.** `GSK_RENDERER=cairo`
