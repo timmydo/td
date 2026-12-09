@@ -1736,7 +1736,7 @@ fn the_file_host_says_the_magic_first_and_ends_if_the_window_goes_in_the_handsha
 
 #[test]
 fn production_process_roundtrips_remote_edit_jobs_frames_and_close_dialogs() {
-    let directory = Directory::new("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let display_path = directory.0.join("wayland");
     let mut display = Display::start(&display_path, false);
     let file = directory.0.join("-draft");
@@ -1823,7 +1823,7 @@ fn control_edit_jobs_and_close_dialogs(editor: &mut EditorProcess, file: &Path) 
 
 #[test]
 fn production_pointer_menu_and_prompt_answers_work_without_keyboard_focus() {
-    let directory = Directory::new("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let display_path = directory.0.join("wayland");
     let mut display = Display::start(&display_path, true);
     let file = directory.0.join("draft");
@@ -1885,7 +1885,7 @@ fn control_menu_prompts_and_fill(
 
 #[test]
 fn production_display_loss_exits_nonzero_without_saving_dirty_text() {
-    let directory = Directory::new("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let display_path = directory.0.join("wayland");
     let mut display = Display::start(&display_path, false);
     let file = directory.0.join("draft");

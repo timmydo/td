@@ -66,8 +66,8 @@ fn wait_directory_rows(
 #[ignore = "ready supplies the disposable native compositor"]
 fn native_cross_directory_copy_move_refresh_and_later_save() {
     for profile in ["windows", "emacs"] {
-        let compositor_directory = Directory::new("td-editor-process");
-        let directory = Directory::new("td-editor-process");
+        let compositor_directory = Directory::in_memory("td-editor-process");
+        let directory = Directory::in_memory("td-editor-process");
         let mut compositor = start_compositor(&compositor_directory, false);
         let source = directory.0.join("source");
         let destination = directory.0.join("destination");
@@ -138,8 +138,8 @@ fn native_directory_file_copy_menu_keys_and_literal_remote_completion() {
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     for profile in ["windows", "emacs"] {
-        let compositor_directory = Directory::new("td-editor-process");
-        let directory = Directory::new("td-editor-process");
+        let compositor_directory = Directory::in_memory("td-editor-process");
+        let directory = Directory::in_memory("td-editor-process");
         let mut compositor = start_compositor(&compositor_directory, false);
         let root = directory.0.join("browse");
         std::fs::create_dir(&root).unwrap();
@@ -234,8 +234,8 @@ fn native_directory_mkdir_menu_keys_and_literal_remote_completion() {
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::PermissionsExt;
     for profile in ["windows", "emacs"] {
-        let compositor_directory = Directory::new("td-editor-process");
-        let directory = Directory::new("td-editor-process");
+        let compositor_directory = Directory::in_memory("td-editor-process");
+        let directory = Directory::in_memory("td-editor-process");
         let mut compositor = start_compositor(&compositor_directory, false);
         let root = directory.0.join("browse");
         std::fs::create_dir(&root).unwrap();
@@ -313,8 +313,8 @@ fn native_directory_mkdir_menu_keys_and_literal_remote_completion() {
 fn native_directory_marks_cancel_and_confirm_literal_deletion() {
     use std::os::unix::ffi::OsStringExt;
     for profile in ["windows", "emacs"] {
-        let compositor_directory = Directory::new("td-editor-process");
-        let directory = Directory::new("td-editor-process");
+        let compositor_directory = Directory::in_memory("td-editor-process");
+        let directory = Directory::in_memory("td-editor-process");
         let mut compositor = start_compositor(&compositor_directory, false);
         let root = directory.0.join("browse");
         std::fs::create_dir(&root).unwrap();
@@ -390,8 +390,8 @@ fn native_directory_marks_cancel_and_confirm_literal_deletion() {
 fn native_directory_rename_keeps_dirty_file_tabs_and_remote_outcomes() {
     use std::os::unix::ffi::OsStringExt;
     for profile in ["windows", "emacs"] {
-        let compositor_directory = Directory::new("td-editor-process");
-        let directory = Directory::new("td-editor-process");
+        let compositor_directory = Directory::in_memory("td-editor-process");
+        let directory = Directory::in_memory("td-editor-process");
         let mut compositor = start_compositor(&compositor_directory, false);
         let root = directory.0.join("browse");
         std::fs::create_dir(&root).unwrap();
@@ -494,8 +494,8 @@ fn native_directory_rename_keeps_dirty_file_tabs_and_remote_outcomes() {
 fn native_directory_details_sort_and_copy_selected_entry() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     for profile in ["windows", "emacs"] {
-        let compositor_directory = Directory::new("td-editor-process");
-        let directory = Directory::new("td-editor-process");
+        let compositor_directory = Directory::in_memory("td-editor-process");
+        let directory = Directory::in_memory("td-editor-process");
         let mut compositor = start_compositor(&compositor_directory, false);
         let root = directory.0.join("browse");
         std::fs::create_dir_all(root.join("child")).unwrap();
@@ -631,8 +631,8 @@ fn native_minibuffer_keeps_document_visible_and_pages_large_completions() {
     ];
     let contents = lines.join("\n");
     for profile in ["windows", "emacs"] {
-        let compositor_directory = Directory::new("td-editor-process");
-        let directory = Directory::new("td-editor-process");
+        let compositor_directory = Directory::in_memory("td-editor-process");
+        let directory = Directory::in_memory("td-editor-process");
         let mut compositor = start_compositor(&compositor_directory, false);
         std::fs::write(directory.0.join("draft"), &contents).unwrap();
         for i in 0..320 {
@@ -744,8 +744,8 @@ fn native_minibuffer_keeps_document_visible_and_pages_large_completions() {
 #[ignore = "ready supplies the disposable native compositor"]
 fn native_directory_tabs_reuse_shift_open_refresh_and_copy_path() {
     for profile in ["windows", "emacs"] {
-        let compositor_directory = Directory::new("td-editor-process");
-        let directory = Directory::new("td-editor-process");
+        let compositor_directory = Directory::in_memory("td-editor-process");
+        let directory = Directory::in_memory("td-editor-process");
         let mut compositor = start_compositor(&compositor_directory, false);
         let root = directory.0.join("browse");
         std::fs::create_dir_all(root.join("child")).unwrap();
@@ -880,8 +880,8 @@ fn native_path_completion_lists_cycles_and_opens_literal_relative_file() {
     use td_ui::editor_render::Geometry;
     use td_ui::raster::{Draw, GlyphStyle, Primitive, Raster, Scale, CHROME, INK};
     for profile in ["windows", "emacs"] {
-        let compositor_directory = Directory::new("td-editor-process");
-        let directory = Directory::new("td-editor-process");
+        let compositor_directory = Directory::in_memory("td-editor-process");
+        let directory = Directory::in_memory("td-editor-process");
         let mut compositor = start_compositor(&compositor_directory, false);
         for (name, bytes) in [("draft", "keep"), ("alpha", "one"), ("alpine", "two")] {
             std::fs::write(directory.0.join(name), bytes).unwrap();
@@ -997,8 +997,8 @@ fn native_path_completion_lists_cycles_and_opens_literal_relative_file() {
 #[ignore = "ready supplies the disposable native compositor"]
 fn ordinary_invocation_keeps_foreground_lifetime_and_inherited_stdin() {
     use std::io::Seek;
-    let compositor_directory = Directory::new("td-editor-process");
-    let directory = Directory::new("td-editor-process");
+    let compositor_directory = Directory::in_memory("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut compositor = start_compositor(&compositor_directory, false);
     let first_name = "-draft é;$";
     let first = directory.0.join(first_name);
@@ -1387,8 +1387,8 @@ fn numbered_pixels(
 #[ignore = "requires explicit built TD_TEST_COMPOSITOR; ready prepares it"]
 fn native_line_numbers_default_menu_remote_and_pointer() {
     for profile in ["windows", "emacs"] {
-        let compositor_directory = Directory::new("td-editor-process");
-        let directory = Directory::new("td-editor-process");
+        let compositor_directory = Directory::in_memory("td-editor-process");
+        let directory = Directory::in_memory("td-editor-process");
         let mut compositor = start_compositor(&compositor_directory, false);
         let file = directory.0.join("draft");
         let dictionary = directory.0.join("dictionary");
@@ -1432,8 +1432,8 @@ fn native_line_numbers_default_menu_remote_and_pointer() {
 }
 
 fn keyboard_profile(profile: &str) {
-    let compositor_directory = Directory::new("td-editor-process");
-    let directory = Directory::new("td-editor-process");
+    let compositor_directory = Directory::in_memory("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut compositor = start_compositor(&compositor_directory, false);
     let file = directory.0.join("draft");
     let dictionary = directory.0.join("dictionary");
@@ -1487,8 +1487,8 @@ fn native_emacs_keyboard() {
 #[test]
 #[ignore = "requires explicit built TD_TEST_COMPOSITOR; ready prepares it"]
 fn native_pointer_selection_and_menus() {
-    let compositor_directory = Directory::new("td-editor-process");
-    let directory = Directory::new("td-editor-process");
+    let compositor_directory = Directory::in_memory("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut compositor = start_compositor(&compositor_directory, false);
     let file = directory.0.join("draft");
     let dictionary = directory.0.join("dictionary");
@@ -1547,8 +1547,8 @@ fn native_pointer_selection_and_menus() {
 #[test]
 #[ignore = "requires explicit built TD_TEST_COMPOSITOR; ready prepares it"]
 fn native_vertical_wheel_scrolls_without_editing() {
-    let compositor_directory = Directory::new("td-editor-process");
-    let directory = Directory::new("td-editor-process");
+    let compositor_directory = Directory::in_memory("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut compositor = start_compositor(&compositor_directory, false);
     let file = directory.0.join("draft");
     let dictionary = directory.0.join("dictionary");
@@ -1626,8 +1626,8 @@ fn native_vertical_wheel_scrolls_without_editing() {
 #[test]
 #[ignore = "requires explicit built TD_TEST_COMPOSITOR; ready prepares it"]
 fn native_horizontal_wheel_respects_wrap_and_clamps_columns() {
-    let compositor_directory = Directory::new("td-editor-process");
-    let directory = Directory::new("td-editor-process");
+    let compositor_directory = Directory::in_memory("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut compositor = start_compositor(&compositor_directory, false);
     let file = directory.0.join("draft");
     let dictionary = directory.0.join("dictionary");
@@ -1736,9 +1736,9 @@ enum ClipboardOperation {
 #[ignore = "ready supplies the disposable native compositor"]
 fn native_file_menu_copies_full_path_to_another_editor_without_selection() {
     for profile in ["windows", "emacs"] {
-        let compositor_directory = Directory::new("td-editor-process");
-        let source_directory = Directory::new("td-editor-process");
-        let destination_directory = Directory::new("td-editor-process");
+        let compositor_directory = Directory::in_memory("td-editor-process");
+        let source_directory = Directory::in_memory("td-editor-process");
+        let destination_directory = Directory::in_memory("td-editor-process");
         let mut compositor = start_compositor(&compositor_directory, false);
         let source_path = source_directory.0.join("a path é;$");
         let dictionary = source_directory.0.join("dictionary");
@@ -1834,9 +1834,9 @@ fn clipboard_between_editors(profile: &str, operation: ClipboardOperation) {
         matches!(profile, "windows" | "emacs"),
         "unsupported key profile"
     );
-    let compositor_directory = Directory::new("td-editor-process");
-    let source_directory = Directory::new("td-editor-process");
-    let destination_directory = Directory::new("td-editor-process");
+    let compositor_directory = Directory::in_memory("td-editor-process");
+    let source_directory = Directory::in_memory("td-editor-process");
+    let destination_directory = Directory::in_memory("td-editor-process");
     let mut compositor = start_compositor(&compositor_directory, true);
     let source_path = source_directory.0.join("source");
     let source_dictionary = source_directory.0.join("dictionary");
@@ -2311,8 +2311,8 @@ fn clipboard_between_editors(profile: &str, operation: ClipboardOperation) {
 #[test]
 #[ignore = "requires an explicitly built TD_TEST_COMPOSITOR; ready runs this case"]
 fn native_control_edit_spelling_save_and_dirty_close() {
-    let compositor_directory = Directory::new("td-editor-process");
-    let directory = Directory::new("td-editor-process");
+    let compositor_directory = Directory::in_memory("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut compositor = start_compositor(&compositor_directory, false);
     let file = directory.0.join("-draft");
     let dictionary = directory.0.join("dictionary");
@@ -2340,8 +2340,8 @@ fn native_control_edit_spelling_save_and_dirty_close() {
 #[test]
 #[ignore = "requires an explicitly built TD_TEST_COMPOSITOR; ready runs this case"]
 fn native_menu_prompts_and_fill_column() {
-    let compositor_directory = Directory::new("td-editor-process");
-    let directory = Directory::new("td-editor-process");
+    let compositor_directory = Directory::in_memory("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut compositor = start_compositor(&compositor_directory, false);
     let file = directory.0.join("draft");
     let dictionary = directory.0.join("dictionary");
@@ -2384,8 +2384,8 @@ fn native_menu_prompts_and_fill_column() {
 #[test]
 #[ignore = "requires an explicitly built TD_TEST_COMPOSITOR; ready runs this case"]
 fn native_display_loss_preserves_unsaved_file_and_retires_control() {
-    let compositor_directory = Directory::new("td-editor-process");
-    let directory = Directory::new("td-editor-process");
+    let compositor_directory = Directory::in_memory("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut compositor = start_compositor(&compositor_directory, false);
     let file = directory.0.join("draft");
     let dictionary = directory.0.join("dictionary");
@@ -2423,8 +2423,8 @@ fn native_display_loss_preserves_unsaved_file_and_retires_control() {
 #[test]
 #[ignore = "requires an explicitly built TD_TEST_COMPOSITOR; ready runs this case"]
 fn native_conflict_reload_requires_fresh_dialog_and_explicit_discard() {
-    let compositor_directory = Directory::new("td-editor-process");
-    let directory = Directory::new("td-editor-process");
+    let compositor_directory = Directory::in_memory("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut compositor = start_compositor(&compositor_directory, false);
     let file = directory.0.join("draft");
     let dictionary = directory.0.join("dictionary");
@@ -2523,8 +2523,8 @@ fn native_conflict_reload_requires_fresh_dialog_and_explicit_discard() {
 fn native_open_and_save_as_preserve_literal_paths_and_dirty_duplicate() {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
-    let compositor_directory = Directory::new("td-editor-process");
-    let directory = Directory::new("td-editor-process");
+    let compositor_directory = Directory::in_memory("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut compositor = start_compositor(&compositor_directory, false);
     let file = directory.0.join("draft");
     let dictionary = directory.0.join("dictionary");
@@ -2614,8 +2614,8 @@ fn native_open_and_save_as_preserve_literal_paths_and_dirty_duplicate() {
 #[test]
 #[ignore = "ready checks that the ordinary editor has no fixture channel"]
 fn ordinary_editor_ignores_file_barrier_environment() {
-    let compositor_directory = Directory::new("td-editor-process");
-    let directory = Directory::new("td-editor-process");
+    let compositor_directory = Directory::in_memory("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut compositor = start_compositor(&compositor_directory, false);
     let file = directory.0.join("draft");
     let dictionary = directory.0.join("dictionary");

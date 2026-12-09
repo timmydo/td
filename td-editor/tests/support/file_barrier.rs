@@ -179,7 +179,7 @@ impl Drop for Barrier {
 #[test]
 #[ignore = "ready builds the isolated test-file-barrier editor"]
 fn barrier_idle_intervals_preserve_sequence_and_armed_request() {
-    let directory = Directory::new("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut barrier = Barrier::start_with_timeout(&directory, Duration::from_millis(50));
     let stream = UnixStream::connect(&barrier.path).unwrap();
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -204,7 +204,7 @@ fn barrier_idle_intervals_preserve_sequence_and_armed_request() {
 #[test]
 #[ignore = "ready builds the isolated test-file-barrier editor"]
 fn barrier_partial_request_timeout_still_fails_closed() {
-    let directory = Directory::new("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut barrier = Barrier::start_with_timeout(&directory, Duration::from_millis(50));
     let mut peer = UnixStream::connect(&barrier.path).unwrap();
     peer.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -218,7 +218,7 @@ fn barrier_partial_request_timeout_still_fails_closed() {
 #[test]
 #[ignore = "ready builds the isolated test-file-barrier editor"]
 fn barrier_finish_stops_a_live_idle_peer_and_drop_stops_accept() {
-    let directory = Directory::new("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut barrier = Barrier::start(&directory);
     let stream = UnixStream::connect(&barrier.path).unwrap();
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -233,7 +233,7 @@ fn barrier_finish_stops_a_live_idle_peer_and_drop_stops_accept() {
     assert!(started.elapsed() < Duration::from_secs(2));
     response.clear();
     assert_eq!(peer.read_line(&mut response).unwrap(), 0);
-    let directory = Directory::new("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     drop(Barrier::start(&directory));
 }
 
@@ -246,8 +246,8 @@ fn admitted_file_copy_preserves_dirty_source_and_incidental_directory_views() {
 }
 
 fn admitted_file_copy(cross: bool) {
-    let compositor_directory = Directory::new("td-editor-process");
-    let directory = Directory::new("td-editor-process");
+    let compositor_directory = Directory::in_memory("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut compositor = start_compositor(&compositor_directory, false);
     let mut barrier = Barrier::start(&directory);
     let root = directory.0.join("browse");
@@ -356,8 +356,8 @@ fn admitted_file_copy(cross: bool) {
 #[test]
 #[ignore = "ready builds the isolated test-file-barrier editor"]
 fn admitted_mkdir_preserves_edits_and_incidental_directory_views() {
-    let compositor_directory = Directory::new("td-editor-process");
-    let directory = Directory::new("td-editor-process");
+    let compositor_directory = Directory::in_memory("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut compositor = start_compositor(&compositor_directory, false);
     let mut barrier = Barrier::start(&directory);
     let root = directory.0.join("browse");
@@ -446,8 +446,8 @@ fn admitted_mkdir_preserves_edits_and_incidental_directory_views() {
 #[test]
 #[ignore = "ready builds the isolated test-file-barrier editor"]
 fn admitted_deletion_preserves_edits_and_incidental_directory_views() {
-    let compositor_directory = Directory::new("td-editor-process");
-    let directory = Directory::new("td-editor-process");
+    let compositor_directory = Directory::in_memory("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut compositor = start_compositor(&compositor_directory, false);
     let mut barrier = Barrier::start(&directory);
     let root = directory.0.join("browse");
@@ -542,8 +542,8 @@ fn admitted_rename_preserves_edits_focus_and_duplicate_directory_views() {
 }
 
 fn admitted_rename(cross: bool) {
-    let compositor_directory = Directory::new("td-editor-process");
-    let directory = Directory::new("td-editor-process");
+    let compositor_directory = Directory::in_memory("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut compositor = start_compositor(&compositor_directory, false);
     let mut barrier = Barrier::start(&directory);
     let root = directory.0.join("browse");
@@ -667,8 +667,8 @@ fn queued_save_as_rejects_edit_undo_before_snapshot_handoff() {
 }
 
 fn queued_save(save_as: bool) {
-    let compositor_directory = Directory::new("td-editor-process");
-    let directory = Directory::new("td-editor-process");
+    let compositor_directory = Directory::in_memory("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut compositor = start_compositor(&compositor_directory, false);
     let mut barrier = Barrier::start(&directory);
     let file = directory.0.join("draft");
@@ -746,8 +746,8 @@ fn queued_save(save_as: bool) {
 #[test]
 #[ignore = "ready builds the isolated test-file-barrier editor"]
 fn save_as_destination_created_after_handoff_is_not_overwritten() {
-    let compositor_directory = Directory::new("td-editor-process");
-    let directory = Directory::new("td-editor-process");
+    let compositor_directory = Directory::in_memory("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut compositor = start_compositor(&compositor_directory, false);
     let mut barrier = Barrier::start(&directory);
     let file = directory.0.join("draft");
@@ -824,8 +824,8 @@ fn save_as_destination_created_after_handoff_is_not_overwritten() {
 #[test]
 #[ignore = "ready builds the isolated test-file-barrier editor"]
 fn barrier_disconnect_fails_before_write_and_leaves_document_editable() {
-    let compositor_directory = Directory::new("td-editor-process");
-    let directory = Directory::new("td-editor-process");
+    let compositor_directory = Directory::in_memory("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut compositor = start_compositor(&compositor_directory, false);
     let mut barrier = Barrier::start(&directory);
     let file = directory.0.join("draft");
@@ -911,8 +911,8 @@ fn barrier_disconnect_fails_before_write_and_leaves_document_editable() {
 }
 
 fn admitted_save(save_as: bool) {
-    let compositor_directory = Directory::new("td-editor-process");
-    let directory = Directory::new("td-editor-process");
+    let compositor_directory = Directory::in_memory("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut compositor = start_compositor(&compositor_directory, false);
     let mut barrier = Barrier::start(&directory);
     let file = directory.0.join("draft");
@@ -1043,8 +1043,8 @@ fn admitted_save(save_as: bool) {
 }
 
 fn scenario(reload: bool) {
-    let compositor_directory = Directory::new("td-editor-process");
-    let directory = Directory::new("td-editor-process");
+    let compositor_directory = Directory::in_memory("td-editor-process");
+    let directory = Directory::in_memory("td-editor-process");
     let mut compositor = start_compositor(&compositor_directory, false);
     let mut barrier = Barrier::start(&directory);
     let file = directory.0.join("draft");
