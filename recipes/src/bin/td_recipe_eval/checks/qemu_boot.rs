@@ -5017,27 +5017,14 @@ impl DiskBus {
         boot_index: Option<u8>,
         sector_size: SectorSize,
     ) -> Result<(), String> {
-        if matches!((self, sector_size), (Self::Ahci, SectorSize::Bytes4096)) {
-            return Err("QEMU AHCI installation targets require 512-byte logical sectors".into());
+        // Only td-vmm presents AHCI and NVMe installation targets.
+        if !matches!(self, Self::Virtio) {
+            return Err("AHCI and NVMe installation targets require td-vmm".into());
         }
-        if matches!(self, Self::Nvme) && serial.len() > 20 {
-            return Err("NVMe fixture serial exceeds its 20-byte Identify field".into());
-        }
-        let mut device = match self {
-            Self::Virtio => {
-                let prefix = crate::checks::vm_profile::DISK_DEVICE
-                    .strip_suffix(crate::checks::vm_profile::DRIVE_ID)
-                    .ok_or("VM disk device must end with its drive ID")?;
-                format!("{prefix}{drive}")
-            }
-            Self::Ahci => {
-                command
-                    .arg("-device")
-                    .arg(format!("ich9-ahci,id={drive}-ahci"));
-                format!("ide-hd,bus={drive}-ahci.0,drive={drive}")
-            }
-            Self::Nvme => format!("nvme,drive={drive}"),
-        };
+        let prefix = crate::checks::vm_profile::DISK_DEVICE
+            .strip_suffix(crate::checks::vm_profile::DRIVE_ID)
+            .ok_or("VM disk device must end with its drive ID")?;
+        let mut device = format!("{prefix}{drive}");
         device.push_str(&format!(",serial={serial}"));
         if let Some(index) = boot_index {
             device.push_str(&format!(",bootindex={index}"));

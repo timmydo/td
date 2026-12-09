@@ -989,7 +989,7 @@ then holds it only through a read-only descriptor, because the pinned kernel
 refuses to mount a device another descriptor holds open for writing. A
 regular-file destination takes the same path, a loop over a file, so D9's
 single implementation holds. Binding needs privilege, so the regular-file
-tests reach only the refusal, and no report is written. The QEMU fixture is
+tests reach only the refusal, and no report is written. The installation fixture is
 the kernel evidence: its ordinary legs publish this way on virtio and NVMe
 targets at 512-byte and 4Kn sectors and on AHCI at 512-byte, including the
 reinstall over an interrupted publication, and require that no loop device
@@ -2198,13 +2198,13 @@ must reach the second disk's marker. A silent or stalled guest fails.
 The test owns all disk paths. The full deployment oracle below exercises
 Btrfs formatting, installation inside the guest and installed deployments.
 
-`td-recipe-eval native-install` and `qemu-install` share a guest installation fixture,
+`td-recipe-eval native-install` runs a guest installation fixture,
 [td-install-qemu-test](../td-install-qemu-test/DESIGN.md). Its source-built
 PID 1 runs td-install format, which publishes the deployment through
 a loop over its own claim, on an exclusively created target. Pinned OVMF boots both optical and read-only raw
 media on td-vmm, installs to 512-byte and 4Kn virtio and NVMe disks and
-512-byte AHCI disks and cold-boots the results. Like QEMU, td-vmm boots
-the AHCI and NVMe cases from a SATA optical drive and from USB storage. Both runners use the same ISO format. After installation, the host detaches media and cold-boots only
+512-byte AHCI disks and cold-boots the results; the AHCI and NVMe cases
+boot from a SATA optical drive and from USB storage. After installation, the host detaches media and cold-boots only
 the destination, requiring verified selector kexec, a read from the
 installed EROFS payload, persistent Btrfs state across two boots, and
 successful deployment acknowledgement. Before layout, the live fixture
@@ -2232,17 +2232,16 @@ no current/previous selectors, syncs the partial data, then reports byte
 counts so the host can cut VM power. A detached firmware boot must refuse
 both absent selectors without selecting a deployment. Explicit whole-disk
 reinstallation from the normal ISO must restore a verified boot and
-fresh state. The optical sequence runs on td-vmm and the USB sequence
-runs on QEMU. The observer
+fresh state. The sequence runs from both optical and USB media. The observer
 has no production pause hook; this is a controlled publisher interruption
 followed by a VM power cut, not a model of every storage power-loss window.
 The same oracle boots valid media against undersized and read-only private
 targets. Specific layout refusals and whole-target digests establish that
 neither case changed target bytes or reached partition refresh/publication.
-The optical refusals run on td-vmm and their USB counterparts run on
-QEMU. Each runner presents the protected destination read-only.
+The refusals run from both optical and USB media, and td-vmm presents the
+protected destination read-only.
 Additional cases exercise real scratch exhaustion before formatting writes
-on both runners. On td-vmm the installer also refuses to format its mounted,
+from both media. The installer also refuses to format its mounted,
 writable virtio source disk. The writable source test requires an exclusive
 open to succeed after source unmounts and preserves both complete images. The
 [fixture design](../td-install-qemu-test/DESIGN.md) owns the complete boot
@@ -2257,18 +2256,17 @@ detached verified boots on 4Kn media; it is not a physical-device or
 512e performance claim. Refusal and interruption cases remain at 512
 bytes. Four positive boots per media attachment exercise AHCI targets at
 512-byte geometry, including duplicate identity refusal and reordered
-detached boots on that same bus: eight on QEMU through SATA optical and
-USB media and twelve on td-vmm, which adds raw virtio media. The small matrix
-runs the same four boots for NVMe at 512-byte and 4Kn geometry: sixteen
-on QEMU and twenty-four on td-vmm. Each NVMe controller has one namespace; the
+detached boots on that same bus: twelve through SATA optical, raw virtio
+and USB media. The small matrix runs the same four boots for NVMe at
+512-byte and 4Kn geometry, twenty-four in all. Each NVMe controller has one namespace; the
 second detached boot must move from nvme0n1p2 to nvme1n1p2. The kernel
 pins its PCI NVMe driver and core built-in, enables message-signaled
 interrupts and disables multipath. MSI/MSI-X is selected for the whole PCI
 profile; NVMe can also fall back to INTx. The native virtio desktop and
 the AHCI installer cases therefore validate the kernel change as well.
 td-vmm's controllers have no MSI capability, so its NVMe and AHCI boots
-take the INTx path. This tests SATA and NVMe paths under QEMU and
-td-vmm, not physical-device or ThinkPad compatibility.
+take the INTx path. This tests SATA and NVMe paths under td-vmm, not
+physical-device or ThinkPad compatibility.
 
 The `native-install-system` integration step uses the same live fixture
 to install the built system deployment and its verified selector. Pinned

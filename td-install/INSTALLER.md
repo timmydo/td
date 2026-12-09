@@ -2193,7 +2193,7 @@ I/O time. A failed collection prints no partial inventory; an output I/O
 failure can leave partial JSON and a nonzero exit status. Consumers must
 require successful exit and a complete document.
 
-The QEMU installation diagnostics exercise this inventory before source
+The installation diagnostics exercise this inventory before source
 verification and after partition refresh. Their host compares it with
 oracle-owned optical/USB images and writable, read-only, undersized and
 4Kn targets, plus SATA/AHCI targets at 512-byte geometry and direct NVMe
@@ -2368,7 +2368,7 @@ authenticity, boot-file fit, payload capacity, scratch availability,
 settings validity, exclusive admission or installer confirmation.
 Those checks remain required before installation.
 
-The QEMU installation diagnostics also invoke this command on actual
+The installation diagnostics also invoke this command on actual
 virtio/NVMe 512-byte/4Kn and AHCI 512-byte disk geometry. Their host compares
 its complete partition report against the attached private disk and GPT
 boundaries, alongside post-format inventory and detached firmware boots.

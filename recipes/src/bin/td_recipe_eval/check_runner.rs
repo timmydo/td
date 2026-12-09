@@ -722,18 +722,6 @@ pub fn qemu_login_system_cli(admission: &allocation::Alloc, args: &[String]) -> 
     crate::checks::qemu_boot::secret::login_system::run(&runner)
 }
 
-/// Install a signed tiny fixture inside QEMU, then boot without its media.
-pub fn qemu_install_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
-    crate::checks::accel::headless_from_env()?;
-    qemu_kernel_cli(
-        admission,
-        args,
-        "qemu-install",
-        &["td-install-qemu-test"],
-        crate::checks::qemu_boot::install::run,
-    )
-}
-
 /// A host oracle's needs, checked before it builds anything: no host qemu,
 /// no KVM (`accel::headless_from_env`), or (for a UEFI boot) no firmware
 /// the host search finds, is a host gap the integration tier counts apart,
@@ -893,37 +881,6 @@ pub fn qemu_boot_encrypted_cli(
     }
     let _lock = lock_ladder_for_run(&runner)?;
     crate::checks::qemu_boot::encrypted_boot::run(&runner, &tpm)
-}
-
-fn qemu_kernel_cli(
-    admission: &allocation::Alloc,
-    args: &[String],
-    command: &str,
-    additional_targets: &[&str],
-    run: fn(&RecipeCheckRunner) -> Result<(), String>,
-) -> Result<(), String> {
-    const STEM: &str = "linux-x86-64";
-    let stem = args.first().map(String::as_str).unwrap_or(STEM);
-    if stem != STEM {
-        return Err(format!(
-            "{command} only supports {STEM} (got '{stem}'); usage: {command} [{STEM}]"
-        ));
-    }
-    if args.get(1).is_some() {
-        return Err(format!("usage: {command} [{STEM}]"));
-    }
-    // Provenance planning FIRST — before the runner exists, so a rejected graph
-    // spawns no subprocess at all (re #469), matching `cli`/`build_cli`.
-    let mut targets = vec![stem];
-    targets.extend_from_slice(additional_targets);
-    ensure_targets_provenance(&targets)?;
-
-    let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
-    let scratch_name = scratch_name("qemu-boot", &[stem]);
-    let runner = RecipeCheckRunner::new(admission, root, &scratch_name)?.with_streamed_progress();
-    warm_operator_inputs(&runner, &targets);
-    let _lock = lock_ladder_for_run(&runner)?;
-    run(&runner)
 }
 
 /// Boot a native integration fixture with the specified td-vmm.
@@ -9983,7 +9940,6 @@ chmod 755 '{}'
         let mut exclusive = std::collections::BTreeSet::new();
         let mut through_run = std::collections::BTreeSet::new();
         let mut direct = std::collections::BTreeSet::new();
-        let mut kernel_delegates = std::collections::BTreeSet::new();
         for line in shipped.lines().map(str::trim) {
             if line.starts_with("//") {
                 continue;
@@ -10016,9 +9972,6 @@ chmod 755 '{}'
             if calls(line, "lock_ladder_for_run(") {
                 through_run.insert(current);
             }
-            if name.is_none() && calls(line, "qemu_kernel_cli(") {
-                kernel_delegates.insert(current);
-            }
             // A second acquisition beside the shared one would hold the ladder
             // exclusively without spelling the literal: `lock_file` has no mode.
             if calls(line, "lock_ladder(") || calls(line, "lock_file(") {
@@ -10042,7 +9995,6 @@ chmod 755 '{}'
             "only a whole-ladder operation may acquire the ladder exclusively"
         );
         for harness in [
-            "qemu_kernel_cli",
             "native_boot_cli",
             "qemu_boot_net_cli",
             "run_cli",
@@ -10057,13 +10009,6 @@ chmod 755 '{}'
             assert!(
                 !direct.contains(harness),
                 "{harness} must not take the ladder or a lock file directly"
-            );
-        }
-        assert_eq!(kernel_delegates, ["qemu_install_cli"].into_iter().collect());
-        for delegate in kernel_delegates {
-            assert!(
-                !direct.contains(delegate) && !through_run.contains(delegate),
-                "{delegate} must leave the single ladder acquisition to qemu_kernel_cli"
             );
         }
     }
@@ -11485,7 +11430,6 @@ chmod 755 '{}'
             "native_boot_cli",
             "qemu_admin_update_cli",
             "qemu_remote_desktop_cli",
-            "qemu_install_cli",
             "qemu_install_encrypted_cli",
             "qemu_secret_cli",
             "qemu_secret_system_cli",
@@ -11687,18 +11631,14 @@ chmod 755 '{}'
             .filter_map(|a| body.find(a))
             .min()
             .unwrap_or_else(|| panic!("qemu_{name} never asks for KVM"));
-            for builds in [
-                "ensure_targets_provenance(",
-                "RecipeCheckRunner::new(",
-                "qemu_kernel_cli(",
-            ] {
+            for builds in ["ensure_targets_provenance(", "RecipeCheckRunner::new("] {
                 if let Some(at) = body.find(builds) {
                     assert!(asked < at, "qemu_{name} reaches {builds} before KVM");
                 }
             }
             seen += 1;
         }
-        assert!(seen >= 9, "{seen} boot commands");
+        assert!(seen >= 8, "{seen} boot commands");
     }
 
     /// A nested build counts once, at the outermost call; the phases print

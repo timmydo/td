@@ -74,11 +74,12 @@ with the installation media detached.
 The second boot must find the same state after the disk moves to
 `/dev/vdb`, `/dev/nvme1n1` or `/dev/sdb`; Linux probes NVMe and SATA
 disks asynchronously, so those names are an accepted ordering risk. On another
-disk, the installer interrupts publication while the staged kernel is
+disk, the installer, booted from optical and from USB media, interrupts
+publication while the staged kernel is
 incomplete. After a power cut the detached disk must
 refuse to select a deployment. Reinstalling from the original ISO must
-create a new volume identity and boot the expected deployment. The optical
-installer must also refuse an undersized or read-only destination, exhausted
+create a new volume identity and boot the expected deployment. From both
+media it must also refuse an undersized or read-only destination, exhausted
 scratch space, and a root payload that fails manifest verification. Each
 refusal must preserve the length and SHA-256 of the entire destination.
 A writable source disk must also stay excluded while mounted. After the

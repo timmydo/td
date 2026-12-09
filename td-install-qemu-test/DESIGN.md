@@ -1,6 +1,6 @@
 # Guest installation fixture
 
-This crate is a diagnostic PID-1 program for `td-recipe-eval native-install`, `qemu-install`
+This crate is a diagnostic PID-1 program for `td-recipe-eval native-install`
 and the live installation phases of `native-install-system`,
 `qemu-install-encrypted` and `qemu-boot-encrypted`.
 It is built from source through the ordinary Rust recipe graph and is never packed
@@ -22,18 +22,16 @@ and the host boot runner owns deadlines and guest teardown. Pinned OVMF
 boots the same hybrid image as optical media or a read-only virtio disk
 and installs to 512-byte and 4Kn virtio and NVMe destinations and
 512-byte AHCI destinations. For the AHCI and NVMe cases the optical
-medium is a SATA packet drive on its own AHCI adapter, as under QEMU, and
-they also boot the image as read-only USB storage.
-A second fresh optical 512-byte installation brings the native total to
+medium is a SATA packet drive on its own AHCI adapter, and they also boot
+the image as read-only USB storage.
+A second fresh optical 512-byte installation brings the total to
 fourteen distinct volume UUIDs. At each geometry on each bus, the host
 boots the installed disk with a duplicate volume identity, alone and after
-a blank disk of matching geometry. The optical interrupted-publication, refusal
-and reinstallation sequence also runs on td-vmm, as do the optical
-undersized-target, read-only-target, scratch-exhaustion and corrupt-payload
-cases. A writable virtio source exercises mounted-media exclusion on td-vmm.
-QEMU runs the USB interruption and refusal cases and the AHCI and NVMe
-installations from SATA optical and USB media. The full-system
-matrix boots optical and raw-disk media on td-vmm.
+a blank disk of matching geometry. The interrupted-publication, refusal
+and reinstallation sequence and the undersized-target, read-only-target,
+scratch-exhaustion and corrupt-payload cases run from both optical and USB
+media. A writable virtio source exercises mounted-media exclusion.
+The full-system matrix boots optical and raw-disk media on td-vmm.
 Each fixture boot defaults to 180 seconds. A positive
 TD_QEMU_BOOT_TIMEOUT_SECS overrides that limit.
 Target discovery also retries a matched node that has not yet appeared in
@@ -68,8 +66,8 @@ The installer polls for thirty seconds among /dev/sr0 (optical) and
 /dev/sda or /dev/sdb (USB), excluding the selected installation target.
 When the serial identifies another disk than /dev/vda as the destination
 and /dev/vda is read-only, the fixture also checks /dev/vda for the raw
-hybrid medium. QEMU adds an
-empty default CD-ROM in both attachments: /dev/sr1 during optical boots
+hybrid medium. Under QEMU, as the encrypted installer commands run it, an
+empty default CD-ROM appears: /dev/sr1 during optical boots
 (outside this candidate list) and /dev/sr0 during USB boots. A read-only
 block-device open must succeed; Linux ENOMEDIUM (123) skips an empty drive
 even when the driver publishes a placeholder capacity. ENXIO (6) also
@@ -79,7 +77,7 @@ and no install step runs before successful read-only access. Other open
 errors refuse. Zero-capacity devices are ignored. Malformed or unreadable
 capacities refuse. The host's VM deadline also bounds time spent in kernel
 operations during discovery. Absent, ambiguous or non-block candidates
-refuse. This convention applies only to this disposable QEMU profile, not
+refuse. This convention applies only to this disposable test profile, not
 production media discovery. Linux mounts ISO9660 read-only, nodev, nosuid
 and noexec. Individual read-only file binds adapt ISO filename case to
 td-boot's canonical payload names without copying the source into RAM or
@@ -166,7 +164,7 @@ must fail specifically with EBUSY while mounted;
 no force or unmount fallback is accepted. The guest unmounts and requires a
 final successful reread before emitting the partition-refresh evidence.
 The host requires the exact configured UUID and the planned /dev/vda2 or
-/dev/sda2 target partition in that evidence on both media attachments. This exercises
+/dev/sda2 target partition in that evidence on every media attachment. This exercises
 partition publication during the same boot; firmware reboot cannot mask a
 missing reread. `unsafe/td-init.md` owns the td-init request; this crate
 still has no raw syscall surface. These internal refusal oracles bind
@@ -277,9 +275,8 @@ identity must refuse before deployment selection. This is an identity
 collision fixture, not a second mountable filesystem. First normal boot
 uses the destination alone; the second attaches a fresh blank disk on the
 same bus first, moving the destination from /dev/vda2 to /dev/vdb2 for
-virtio or /dev/sda2 to /dev/sdb2 for AHCI. QEMU gives the destination
-an explicit boot index. On td-vmm, a firmware boot-order entry names
-the installed disk at its current PCI address on both detached boots. Both phases must report the
+virtio or /dev/sda2 to /dev/sdb2 for AHCI. A firmware boot-order entry
+names the installed disk at its current PCI address on both detached boots. Both phases must report the
 expected device and preserve the same UUID across those cold boots.
 
 The fixed selector verifies and kexecs the installed tiny deployment. Its
@@ -320,8 +317,8 @@ Both optical and USB attachments run all four interruption/recovery boots.
 Four further boots use the valid normal ISO with undersized and read-only
 targets, through both media attachments. The host requires the specific
 layout refusal, no partition refresh or publication, and an unchanged
-whole-file length and digest after the host reaps the VM. Both runners
-present a write-protected virtio disk with the expected fixture serial.
+whole-file length and digest after the host reaps the VM. td-vmm
+presents a write-protected virtio disk with the expected fixture serial.
 The successful installation/duplicate-identity/reboot matrix also runs
 with 4096-byte logical and physical sectors on the virtio target and its
 reordered companions. The fixture reads the target's bounded sysfs logical
@@ -331,16 +328,15 @@ geometry.
 Both detached boots retain the installed target's sector size, so firmware
 must interpret the GPT and ESP actually written for that geometry.
 The positive four-boot sequence also runs at 512-byte geometry with an
-AHCI target on its own AHCI controller: ide-hd on ich9-ahci under QEMU, or
-td-vmm's AHCI adapter. It retains that bus through detached boots and
-gives the reordered decoy its own preceding AHCI controller. Live USB
-media is expected at /dev/sdb beside the AHCI target at /dev/sda on both
-runners; td-vmm's SATA optical and raw virtio media stay sr0 and vda. Linux allocates SCSI disk names asynchronously;
+AHCI target on its own AHCI adapter. It retains that bus through detached
+boots and gives the reordered decoy its own preceding adapter. Live USB
+media is expected at /dev/sdb beside the AHCI target at /dev/sda; the
+SATA optical and raw virtio media stay sr0 and vda. Linux allocates SCSI disk names asynchronously;
 the oracle deliberately requires the planned order to prove changed-path
 discovery. A timing-dependent order mismatch fails this fixture and does
 not by itself demonstrate a UUID discovery defect. AHCI targets are
-restricted to 512-byte logical sectors, refused before either runner
-boots: neither QEMU ide-hd nor td-vmm's adapter supports a 4Kn target.
+restricted to 512-byte logical sectors, refused before booting: td-vmm's
+adapter does not support a 4Kn target.
 The same ISO bytes serve all target buses.
 Every firmware boot uses fresh private firmware variables. Interruption and refusal cases retain virtio/512-byte geometry;
 the full-system diagnostic installs through both media attachments onto
@@ -485,16 +481,15 @@ retain their independent evidence. The report supplies no device identity,
 destination eligibility, immutable plan or destructive consent.
 
 NVMe adds the positive four-boot sequence at both 512-byte and 4096-byte
-geometry through each media attachment. QEMU attaches SATA optical and USB
-media, sixteen small-oracle boots; td-vmm attaches SATA optical, USB and
-read-only raw virtio media, the last of which stays vda, twenty-four
-boots. Every disk gets its own NVMe controller and one namespace; logical and physical geometry follow
+geometry through each media attachment: SATA optical, USB and read-only
+raw virtio media, the last of which stays vda, twenty-four boots. Every
+disk gets its own NVMe controller and one namespace; logical and physical geometry follow
 that namespace into detached boots.
 The reordered disk must move from nvme0n1p2 to nvme1n1p2 while retaining
 its configured volume UUID. Inventory partition naming also inserts the
 required p separator, as does the guest partition-refresh check. Optical
 and USB sources remain sr0 and sda.
-Linux probes NVMe controllers asynchronously on both runners, so
+Linux probes NVMe controllers asynchronously, so
 discovery order can fail the strict pathname oracle just as SCSI
 ordering can; accepting an unchanged path would lose that evidence.
 
@@ -510,7 +505,7 @@ MSI/MSI-X is the chosen PCI profile, not an NVMe requirement: the driver
 can fall back to INTx. Enabling PCI_MSI also changes interrupt selection
 for other PCI drivers, so the installed virtio desktop must
 pass with this kernel; td-vmm's controllers exercise the INTx fallback.
-This is direct PCI namespace coverage in QEMU and td-vmm, not a physical
+This is direct PCI namespace coverage in td-vmm, not a physical
 NVMe, hotplug,
 multipath, RAID or full-system NVMe compatibility claim. The native
 full-system matrix uses virtio destinations.

@@ -347,64 +347,47 @@ impl LiveInstaller {
     }
 }
 
-enum FixtureMachine<'a> {
-    Qemu(String),
-    Native(&'a Path),
-}
+/// td-vmm boots the installer fixture's machines through pinned OVMF.
+struct Machine<'a>(&'a Path);
 
-impl FixtureMachine<'_> {
+impl Machine<'_> {
     fn boot(
         &self,
         admission: &Alloc,
         source: BootSource<'_>,
         plan: BootPlan<'_>,
-        root: &Path,
         timeout: Duration,
     ) -> Result<BootResult, String> {
-        match self {
-            Self::Qemu(qemu) => boot_source(admission, qemu, source, plan, root, timeout),
-            Self::Native(vmm) => native::boot(admission, vmm, source, plan, timeout, false),
-        }
+        native::boot(admission, self.0, source, plan, timeout, false)
     }
 }
 
 mod native;
 
-pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
-    run_fixture(runner, FixtureMachine::Qemu(find_qemu()?))
-}
-
-pub(crate) fn run_native(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
-    run_fixture(runner, FixtureMachine::Native(vmm))
-}
-
 type Medium = (&'static str, FirmwareAttachment, &'static str);
 
 /// The installer media for a target bus: case name, attachment and the
-/// source device the guest sees. Both runners boot AHCI and NVMe targets
-/// from a SATA CD-ROM and USB storage; td-vmm adds a raw virtio source,
-/// and boots its virtio targets from the virtio-scsi CD-ROM.
-fn installer_media(native: bool, bus: DiskBus) -> [Option<Medium>; 3] {
+/// source device the guest sees. AHCI and NVMe targets boot from the SATA
+/// CD-ROM, a raw virtio source and USB storage; virtio targets from the
+/// virtio-scsi CD-ROM and the raw source.
+fn installer_media(bus: DiskBus) -> [Option<Medium>; 3] {
     let usb = match bus {
         DiskBus::Virtio => None,
         DiskBus::Ahci => Some(("usb", FirmwareAttachment::Usb, "/dev/sdb")),
         DiskBus::Nvme => Some(("usb", FirmwareAttachment::Usb, "/dev/sda")),
     };
-    if !native && usb.is_none() {
-        return [None, None, None];
-    }
-    // QEMU's optical drive is q35's SATA CD-ROM.
-    let optical = if native && usb.is_some() {
+    let optical = if usb.is_some() {
         ("sata", FirmwareAttachment::SataOptical, "/dev/sr0")
     } else {
         ("optical", FirmwareAttachment::Optical, "/dev/sr0")
     };
-    let raw = native.then_some(("raw", FirmwareAttachment::NativeRawSource, "/dev/vda"));
-    [Some(optical), raw, usb]
+    let raw = ("raw", FirmwareAttachment::NativeRawSource, "/dev/vda");
+    [Some(optical), Some(raw), usb]
 }
 
-fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Result<(), String> {
+pub(crate) fn run_native(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
     use super::release_delivery::fixture_temp::TempDir;
+    let machine = Machine(vmm);
     let scratch = TempDir::new_in(runner.scratch_dir(), "install").map_err(|e| {
         td_engine::allocation::format_in(
             runner.admission,
@@ -412,17 +395,9 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
         )
         .unwrap_or_default()
     })?;
-    let (code, vars_template) = match &machine {
-        FixtureMachine::Qemu(qemu) => efi::firmware(qemu)?,
-        FixtureMachine::Native(_) => super::native_server::firmware(runner, scratch.path())?,
-    };
-    let native = matches!(machine, FixtureMachine::Native(_));
+    let (code, vars_template) = super::native_server::firmware(runner, scratch.path())?;
     let timeout = installation_timeout(env::var("TD_QEMU_BOOT_TIMEOUT_SECS").ok().as_deref(), 180);
-    let label = if native {
-        "native-install"
-    } else {
-        "qemu-install"
-    };
+    let label = "native-install";
     let LiveInstaller {
         kernel,
         base,
@@ -482,8 +457,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
         (DiskBus::Nvme, SectorSize::Bytes512),
         (DiskBus::Nvme, SectorSize::Bytes4096),
     ] {
-        for (name, attachment, source_device) in installer_media(native, bus).into_iter().flatten()
-        {
+        for (name, attachment, source_device) in installer_media(bus).into_iter().flatten() {
             let name = format!("{name}-{}-{}", bus.label(), sector_size.bytes());
             let mut target = TargetDisk::create(scratch.path(), &format!("{name}.img"))?;
             target.sector_size = sector_size;
@@ -501,7 +475,6 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
                         installation_target: Some(target),
                     },
                     plan(&iso, true, protocol::INSTALL_MARKER),
-                    scratch.path(),
                     timeout,
                 )?;
                 let uuid = record_volume_identity(&result, target, source_device, &mut volume_ids)?;
@@ -523,8 +496,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
                 Ok(uuid)
             };
             let uuid = install(&name, &target)?;
-            if native
-                && matches!(bus, DiskBus::Virtio)
+            if matches!(bus, DiskBus::Virtio)
                 && matches!(attachment, FirmwareAttachment::Optical)
                 && matches!(sector_size, SectorSize::Bytes512)
             {
@@ -552,7 +524,6 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
                     installation_target: Some(&duplicate),
                 },
                 target_plan(&target, protocol::REFUSAL_COMPLETE_MARKER),
-                scratch.path(),
                 timeout,
             )?;
             require(
@@ -594,7 +565,6 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
                         installation_target: decoy.as_ref(),
                     },
                     target_plan(&target, &expected),
-                    scratch.path(),
                     timeout,
                 )?;
                 let expected_device = format!("/dev/{}", partition_name(bus.name(count == 2), 2));
@@ -602,7 +572,7 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
             }
         }
     }
-    if native && volume_ids.len() != 14 {
+    if volume_ids.len() != 14 {
         return Err("native-install requires fourteen independent volume identities".into());
     }
     let interrupted_live = scratch.path().join("interrupted.cpio");
@@ -615,144 +585,6 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
     let kernel_bytes = fs::metadata(&kernel)
         .map_err(|error| error.to_string())?
         .len();
-    let (name, attachment, source_device) = if native {
-        ("optical", FirmwareAttachment::Optical, "/dev/sr0")
-    } else {
-        ("usb", FirmwareAttachment::Usb, "/dev/sda")
-    };
-    let target = TargetDisk::create(scratch.path(), &format!("interrupted-{name}.img"))?;
-    let boot = |phase: &str, source: &Path, attachment, live: bool, marker: &str| {
-        let vars = scratch
-            .path()
-            .join(format!("interrupted-{name}-{phase}-vars.fd"));
-        efi::copy_input(&vars_template, &vars)?;
-        machine.boot(
-            runner.admission,
-            BootSource::Firmware {
-                code: &code,
-                vars: &vars,
-                attachment,
-                installation_target: if live { Some(&target) } else { None },
-            },
-            plan(source, live, marker),
-            scratch.path(),
-            timeout,
-        )
-    };
-    println!("   [{label}] interrupting mounted publication through {name} media");
-    let interrupted = boot(
-        "copy",
-        &interrupted_iso,
-        attachment,
-        true,
-        protocol::INTERRUPTED_MARKER,
-    )?;
-    let uuid = record_volume_identity(&interrupted, &target, source_device, &mut volume_ids)?;
-    validate_interruption(&interrupted, kernel_bytes, &uuid, source_device)?;
-    require_live_reports(
-        &interrupted,
-        &target,
-        source_device,
-        &interrupted_iso,
-        true,
-        InventoryBefore::Fresh,
-        Some(&id),
-    )?;
-    println!("   [{label}] refusing an incomplete installation, {name} media detached");
-    let refused = format!(
-        "{} /bin/td-boot failed: exit status: 1",
-        protocol::REFUSED_PREFIX
-    );
-    let broken = boot(
-        "refuse",
-        &target.path,
-        FirmwareAttachment::InstalledFixture,
-        false,
-        protocol::REFUSAL_COMPLETE_MARKER,
-    )?;
-    validate_interrupted_boot(&broken, &refused, &uuid)?;
-    println!("   [{label}] reinstalling after interrupted publication through {name} media");
-    let repaired = boot("repair", &iso, attachment, true, protocol::INSTALL_MARKER)?;
-    let uuid = record_volume_identity(&repaired, &target, source_device, &mut volume_ids)?;
-    require_installation(&repaired, &uuid, source_device, &target)?;
-    require_live_reports(
-        &repaired,
-        &target,
-        source_device,
-        &iso,
-        true,
-        InventoryBefore::Reinstall,
-        Some(&id),
-    )?;
-    let expected = format!("{} {id}", protocol::FIRST_BOOT_MARKER);
-    let installed = boot(
-        "reboot",
-        &target.path,
-        FirmwareAttachment::InstalledFixture,
-        false,
-        &expected,
-    )?;
-    validate_fixture_boot(&installed, &expected, &uuid, "/dev/vda2", &id)?;
-    let refuse = |case: &str,
-                  image: &Path,
-                  bytes: u64,
-                  read_only: bool,
-                  source_id: Option<&str>|
-     -> Result<BootResult, String> {
-        let mut target =
-            TargetDisk::with_capacity(scratch.path(), &format!("{case}-{name}.img"), bytes)?;
-        target.seed_preservation_canaries()?;
-        let before = target.fingerprint()?;
-        target.read_only = read_only;
-        let vars = scratch.path().join(format!("{case}-{name}-vars.fd"));
-        efi::copy_input(&vars_template, &vars)?;
-        println!("   [{label}] checking {case} refusal through {name} media");
-        let result = machine.boot(
-            runner.admission,
-            BootSource::Firmware {
-                code: &code,
-                vars: &vars,
-                attachment,
-                installation_target: Some(&target),
-            },
-            refusal_plan(image),
-            scratch.path(),
-            timeout,
-        )?;
-        if target.fingerprint()? != before {
-            return Err(format!(
-                "{case} {name} refusal changed the destination\n{}",
-                tail(&result.console, 80)
-            ));
-        }
-        require_live_reports(
-            &result,
-            &target,
-            source_device,
-            image,
-            false,
-            InventoryBefore::Fresh,
-            source_id,
-        )?;
-        Ok(result)
-    };
-    for (case, bytes, read_only, diagnostic) in [
-        (
-            "undersized",
-            td_boot_protocol::ESP_BYTES,
-            false,
-            "destination is too small",
-        ),
-        (
-            "read-only",
-            MINIMUM_TARGET_BYTES,
-            true,
-            "td-install: Operation not permitted (os error 1)",
-        ),
-    ] {
-        let result = refuse(case, &iso, bytes, read_only, None)?;
-        validate_target_refusal(&result, source_device, diagnostic)?;
-    }
     let limited_live = scratch.path().join("limited-scratch.cpio");
     write(
         &limited_live,
@@ -766,15 +598,6 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
     )?;
     let limited_iso = scratch.path().join("limited-scratch.iso");
     media::write_image_with_payloads(&limited_iso, &kernel, &limited_live, &payloads)?;
-    let refused = refuse(
-        "scratch",
-        &limited_iso,
-        MINIMUM_TARGET_BYTES,
-        false,
-        Some(&id),
-    )?;
-    validate_scratch_refusal(&refused, source_device)?;
-
     // Retain the authentic manifest and replace only one payload.
     let corrupt_root = scratch.path().join("corrupt-root.erofs");
     write(&corrupt_root, b"tampered installation payload\n")?;
@@ -786,38 +609,181 @@ fn run_fixture(runner: &RecipeCheckRunner, machine: FixtureMachine<'_>) -> Resul
     root_payload.1 = corrupt_root;
     let corrupt_iso = scratch.path().join("corrupt-root.iso");
     media::write_image_with_payloads(&corrupt_iso, &kernel, &live, &corrupt_payloads)?;
-    let refused = refuse(
-        "corrupt-root",
-        &corrupt_iso,
-        MINIMUM_TARGET_BYTES,
-        false,
-        None,
-    )?;
-    require(
-        &refused,
-        protocol::REFUSAL_COMPLETE_MARKER,
-        "refusal completion",
-    )?;
-    require(
-        &refused,
-        &format!("{} {source_device}", protocol::MEDIA_MARKER),
-        "refused media access",
-    )?;
-    if !refused.console.lines().any(|line| {
-        line.strip_prefix(protocol::REFUSED_PREFIX)
-            .is_some_and(|rest| rest.starts_with(' '))
-    }) || !refused.console.contains("root.erofs hash mismatch:")
-        || refused.console.contains(protocol::INSTALL_MARKER)
-    {
-        return Err(format!(
-            "corrupt-root {name} fixture did not prove root.erofs hash mismatch\n{}",
-            tail(&refused.console, 80)
-        ));
+    // Interruption, recovery and refusals boot from optical and USB media
+    // beside an ordinary virtio destination.
+    for (name, attachment, source_device) in [
+        ("optical", FirmwareAttachment::Optical, "/dev/sr0"),
+        ("usb", FirmwareAttachment::Usb, "/dev/sda"),
+    ] {
+        let target = TargetDisk::create(scratch.path(), &format!("interrupted-{name}.img"))?;
+        let boot = |phase: &str, source: &Path, attachment, live: bool, marker: &str| {
+            let vars = scratch
+                .path()
+                .join(format!("interrupted-{name}-{phase}-vars.fd"));
+            efi::copy_input(&vars_template, &vars)?;
+            machine.boot(
+                runner.admission,
+                BootSource::Firmware {
+                    code: &code,
+                    vars: &vars,
+                    attachment,
+                    installation_target: if live { Some(&target) } else { None },
+                },
+                plan(source, live, marker),
+                timeout,
+            )
+        };
+        println!("   [{label}] interrupting mounted publication through {name} media");
+        let interrupted = boot(
+            "copy",
+            &interrupted_iso,
+            attachment,
+            true,
+            protocol::INTERRUPTED_MARKER,
+        )?;
+        let uuid = record_volume_identity(&interrupted, &target, source_device, &mut volume_ids)?;
+        validate_interruption(&interrupted, kernel_bytes, &uuid, source_device)?;
+        require_live_reports(
+            &interrupted,
+            &target,
+            source_device,
+            &interrupted_iso,
+            true,
+            InventoryBefore::Fresh,
+            Some(&id),
+        )?;
+        println!("   [{label}] refusing an incomplete installation, {name} media detached");
+        let refused = format!(
+            "{} /bin/td-boot failed: exit status: 1",
+            protocol::REFUSED_PREFIX
+        );
+        let broken = boot(
+            "refuse",
+            &target.path,
+            FirmwareAttachment::InstalledFixture,
+            false,
+            protocol::REFUSAL_COMPLETE_MARKER,
+        )?;
+        validate_interrupted_boot(&broken, &refused, &uuid)?;
+        println!("   [{label}] reinstalling after interrupted publication through {name} media");
+        let repaired = boot("repair", &iso, attachment, true, protocol::INSTALL_MARKER)?;
+        let uuid = record_volume_identity(&repaired, &target, source_device, &mut volume_ids)?;
+        require_installation(&repaired, &uuid, source_device, &target)?;
+        require_live_reports(
+            &repaired,
+            &target,
+            source_device,
+            &iso,
+            true,
+            InventoryBefore::Reinstall,
+            Some(&id),
+        )?;
+        let expected = format!("{} {id}", protocol::FIRST_BOOT_MARKER);
+        let installed = boot(
+            "reboot",
+            &target.path,
+            FirmwareAttachment::InstalledFixture,
+            false,
+            &expected,
+        )?;
+        validate_fixture_boot(&installed, &expected, &uuid, "/dev/vda2", &id)?;
+        let refuse = |case: &str,
+                      image: &Path,
+                      bytes: u64,
+                      read_only: bool,
+                      source_id: Option<&str>|
+         -> Result<BootResult, String> {
+            let mut target =
+                TargetDisk::with_capacity(scratch.path(), &format!("{case}-{name}.img"), bytes)?;
+            target.seed_preservation_canaries()?;
+            let before = target.fingerprint()?;
+            target.read_only = read_only;
+            let vars = scratch.path().join(format!("{case}-{name}-vars.fd"));
+            efi::copy_input(&vars_template, &vars)?;
+            println!("   [{label}] checking {case} refusal through {name} media");
+            let result = machine.boot(
+                runner.admission,
+                BootSource::Firmware {
+                    code: &code,
+                    vars: &vars,
+                    attachment,
+                    installation_target: Some(&target),
+                },
+                refusal_plan(image),
+                timeout,
+            )?;
+            if target.fingerprint()? != before {
+                return Err(format!(
+                    "{case} {name} refusal changed the destination\n{}",
+                    tail(&result.console, 80)
+                ));
+            }
+            require_live_reports(
+                &result,
+                &target,
+                source_device,
+                image,
+                false,
+                InventoryBefore::Fresh,
+                source_id,
+            )?;
+            Ok(result)
+        };
+        for (case, bytes, read_only, diagnostic) in [
+            (
+                "undersized",
+                td_boot_protocol::ESP_BYTES,
+                false,
+                "destination is too small",
+            ),
+            (
+                "read-only",
+                MINIMUM_TARGET_BYTES,
+                true,
+                "td-install: Operation not permitted (os error 1)",
+            ),
+        ] {
+            let result = refuse(case, &iso, bytes, read_only, None)?;
+            validate_target_refusal(&result, source_device, diagnostic)?;
+        }
+        let refused = refuse(
+            "scratch",
+            &limited_iso,
+            MINIMUM_TARGET_BYTES,
+            false,
+            Some(&id),
+        )?;
+        validate_scratch_refusal(&refused, source_device)?;
+        let refused = refuse(
+            "corrupt-root",
+            &corrupt_iso,
+            MINIMUM_TARGET_BYTES,
+            false,
+            None,
+        )?;
+        require(
+            &refused,
+            protocol::REFUSAL_COMPLETE_MARKER,
+            "refusal completion",
+        )?;
+        require(
+            &refused,
+            &format!("{} {source_device}", protocol::MEDIA_MARKER),
+            "refused media access",
+        )?;
+        if !refused.console.lines().any(|line| {
+            line.strip_prefix(protocol::REFUSED_PREFIX)
+                .is_some_and(|rest| rest.starts_with(' '))
+        }) || !refused.console.contains("root.erofs hash mismatch:")
+            || refused.console.contains(protocol::INSTALL_MARKER)
+        {
+            return Err(format!(
+                "corrupt-root {name} fixture did not prove root.erofs hash mismatch\n{}",
+                tail(&refused.console, 80)
+            ));
+        }
     }
-    let FixtureMachine::Native(vmm) = machine else {
-        println!("PASS: optical/USB NVMe installations on 512-byte and 4Kn disks, optical/USB AHCI installations on 512-byte disks, USB interruption recovery and refusals");
-        return Ok(());
-    };
+    let vmm = machine.0;
     let protected_live = scratch.path().join("protected-media.cpio");
     write(
         &protected_live,
@@ -4480,18 +4446,21 @@ mod tests {
         );
         expected.source_name = "sda";
         validate_inventories(&inventory_console(&usb, Some(&usb)), &expected, true).unwrap();
-        let mut rejected = Command::new("qemu");
-        let error = DiskBus::Ahci
-            .attach(
-                &mut rejected,
-                "fixture",
-                protocol::TARGET_SERIAL,
-                None,
-                SectorSize::Bytes4096,
-            )
-            .unwrap_err();
-        assert!(error.contains("512-byte"), "{error}");
-        assert_eq!(rejected.get_args().count(), 0);
+        // QEMU attaches only virtio targets; td-vmm presents the others.
+        for bus in [DiskBus::Ahci, DiskBus::Nvme] {
+            let mut rejected = Command::new("qemu");
+            let error = bus
+                .attach(
+                    &mut rejected,
+                    "fixture",
+                    protocol::TARGET_SERIAL,
+                    None,
+                    SectorSize::Bytes512,
+                )
+                .unwrap_err();
+            assert!(error.contains("require td-vmm"), "{error}");
+            assert_eq!(rejected.get_args().count(), 0);
+        }
         expected.source_name = "sr0";
         for (old, new, reason) in [
             (
@@ -4531,30 +4500,7 @@ mod tests {
     }
 
     #[test]
-    fn ahci_attachments_and_inventory_keep_the_planned_bus_and_names() {
-        let mut command = Command::new("qemu");
-        DiskBus::Ahci
-            .attach(
-                &mut command,
-                "fixture",
-                protocol::TARGET_SERIAL,
-                Some(1),
-                SectorSize::Bytes512,
-            )
-            .unwrap();
-        let args: Vec<_> = command
-            .get_args()
-            .map(|arg| arg.to_str().unwrap())
-            .collect();
-        assert_eq!(
-            args,
-            [
-                "-device",
-                "ich9-ahci,id=fixture-ahci",
-                "-device",
-                "ide-hd,bus=fixture-ahci.0,drive=fixture,serial=td-install-test,bootindex=1"
-            ]
-        );
+    fn ahci_inventory_keeps_the_planned_bus_and_names() {
         assert_eq!(DiskBus::Ahci.name(false), "sda");
         assert_eq!(DiskBus::Ahci.name(true), "sdb");
         assert!(matches!(
@@ -4579,18 +4525,6 @@ mod tests {
             "\"logical_sector_bytes\":512",
         );
         validate_inventories(&inventory_console(&usb, Some(&usb)), &expected, true).unwrap();
-        let mut rejected = Command::new("qemu");
-        let error = DiskBus::Ahci
-            .attach(
-                &mut rejected,
-                "fixture",
-                protocol::TARGET_SERIAL,
-                None,
-                SectorSize::Bytes4096,
-            )
-            .unwrap_err();
-        assert!(error.contains("512-byte"), "{error}");
-        assert_eq!(rejected.get_args().count(), 0);
     }
 
     #[test]
@@ -4622,9 +4556,9 @@ mod tests {
     }
 
     #[test]
-    fn each_runner_boots_each_target_bus_from_its_media() {
-        let names = |native, bus| -> Vec<(&str, &str)> {
-            installer_media(native, bus)
+    fn each_target_bus_boots_from_its_media() {
+        let names = |bus| -> Vec<(&str, &str)> {
+            installer_media(bus)
                 .into_iter()
                 .flatten()
                 .map(|(name, attachment, device)| {
@@ -4640,21 +4574,12 @@ mod tests {
                 })
                 .collect()
         };
-        assert!(names(false, DiskBus::Virtio).is_empty());
         assert_eq!(
-            names(false, DiskBus::Ahci),
-            [("optical", "/dev/sr0"), ("usb", "/dev/sdb")]
-        );
-        assert_eq!(
-            names(false, DiskBus::Nvme),
-            [("optical", "/dev/sr0"), ("usb", "/dev/sda")]
-        );
-        assert_eq!(
-            names(true, DiskBus::Virtio),
+            names(DiskBus::Virtio),
             [("optical", "/dev/sr0"), ("raw", "/dev/vda")]
         );
         assert_eq!(
-            names(true, DiskBus::Ahci),
+            names(DiskBus::Ahci),
             [
                 ("sata", "/dev/sr0"),
                 ("raw", "/dev/vda"),
@@ -4662,7 +4587,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            names(true, DiskBus::Nvme),
+            names(DiskBus::Nvme),
             [
                 ("sata", "/dev/sr0"),
                 ("raw", "/dev/vda"),
@@ -4672,45 +4597,7 @@ mod tests {
     }
 
     #[test]
-    fn nvme_attachments_preserve_sector_sizes_and_namespace_partition_names() {
-        for sector in [SectorSize::Bytes512, SectorSize::Bytes4096] {
-            let mut command = Command::new("qemu");
-            DiskBus::Nvme
-                .attach(
-                    &mut command,
-                    "target",
-                    protocol::TARGET_SERIAL,
-                    Some(1),
-                    sector,
-                )
-                .unwrap();
-            let args: Vec<_> = command
-                .get_args()
-                .map(|arg| arg.to_str().unwrap())
-                .collect();
-            assert_eq!(
-                args,
-                [
-                    "-device",
-                    &format!(
-                        "nvme,drive=target,serial={},bootindex=1{}",
-                        protocol::TARGET_SERIAL,
-                        sector.device_suffix()
-                    )
-                ]
-            );
-        }
-        let mut oversized = Command::new("qemu");
-        assert!(DiskBus::Nvme
-            .attach(
-                &mut oversized,
-                "target",
-                &"x".repeat(21),
-                None,
-                SectorSize::Bytes512
-            )
-            .is_err());
-        assert_eq!(oversized.get_args().count(), 0);
+    fn nvme_namespaces_keep_their_partition_names() {
         assert_eq!(partition_name(DiskBus::Nvme.name(false), 2), "nvme0n1p2");
         assert_eq!(partition_name(DiskBus::Nvme.name(true), 2), "nvme1n1p2");
         assert_eq!(partition_name(DiskBus::Virtio.name(true), 2), "vdb2");

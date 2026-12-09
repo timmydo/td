@@ -284,9 +284,9 @@ boot"). An installed boot passes no size and keeps an unused device of the
 default size, which holds no memory. Destination discovery
 never offers it, because its allow-list admits only virtio, SCSI-named and
 NVMe disks.
-The native `qemu-install` diagnostic extends the firmware evidence by
+The `native-install` diagnostic extends the firmware evidence by
 mounting the ISO read-only in Linux and installing its payload files.
-It exercises both attachments with the same image and then boots the
+It exercises every media attachment with the same image and then boots the
 destination with media detached. Its exact bounds and fixture-only device
 conventions are specified in [the fixture design](../td-install-qemu-test/DESIGN.md).
 
