@@ -169,6 +169,62 @@ Reviewed-by: td-agent/anthropic/claude-fable-5.2:floor
 Review-effort: high
 Checks: green
 
+case opus-subagent ready paths=src/a.rs
+subject
+
+Reviewed-by: subagent/claude-opus-5-5
+Review-effort: high
+Checks: green
+
+case opus-provider-subagent ready paths=src/a.rs
+subject
+
+Reviewed-by: subagent/anthropic/claude-opus-5-5
+Review-effort: high
+Checks: green
+
+case opus-via-cli ready paths=src/a.rs
+subject
+
+Reviewed-by: claude/claude-opus-5-5
+Review-effort: high
+Checks: green
+
+case opus-via-codex ready paths=src/a.rs
+subject
+
+Reviewed-by: codex/claude-opus-5-5
+Review-effort: high
+Checks: green
+
+case api-opus ready paths=src/a.rs
+subject
+
+Reviewed-by: td-agent/anthropic/claude-opus-5.5
+Review-effort: high
+Checks: green
+
+case opus-short not-ready paths=src/a.rs
+subject
+
+Reviewed-by: subagent/opus-5-5
+Review-effort: high
+Checks: green
+
+case cli-opus-dotted not-ready paths=src/a.rs
+subject
+
+Reviewed-by: claude/claude-opus-5.5
+Review-effort: high
+Checks: green
+
+case opus-alias not-ready paths=src/a.rs
+subject
+
+Reviewed-by: subagent/opus-latest
+Review-effort: high
+Checks: green
+
 case fable-alias not-ready paths=src/a.rs
 subject
 

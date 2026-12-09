@@ -727,6 +727,21 @@ Checks: affected-checks --committed-only (green)
             .any(|s| s == "missing frontier review (see DEVELOPMENT.md, Code review)"));
     }
 
+    /// Claude Opus reviews through a subagent or the Claude CLI, its release
+    /// dashed as Claude Code gives it; a short or misspelt id is named.
+    #[test]
+    fn an_opus_review_counts() {
+        for reviewer in ["subagent/claude-opus-5-5", "claude/claude-opus-5-5"] {
+            let m = format!("s\n\nReviewed-by: {reviewer}\nReview-effort: high\nChecks: g\n");
+            assert!(probs(&m).is_empty(), "{reviewer}: {:?}", probs(&m));
+        }
+        for reviewer in ["subagent/claude-opus-", "subagent/claude-opux-5-5"] {
+            let m = format!("s\n\nReviewed-by: {reviewer}\nReview-effort: high\nChecks: g\n");
+            let named = format!("invalid frontier reviewer '{reviewer}'");
+            assert!(probs(&m).contains(&named), "{reviewer}: {:?}", probs(&m));
+        }
+    }
+
     /// git matches its own trailer tokens case-insensitively, and an agent that
     /// wrote `Reviewed-By:` must not be told the review is missing.
     #[test]

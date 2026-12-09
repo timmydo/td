@@ -47,8 +47,8 @@ fn astra(model: &str) -> bool {
         .is_some_and(version)
 }
 
-/// Claude Code spells a release like 5.2 as 5-2.
-fn fable_release(release: &str) -> bool {
+/// A Claude release as Claude Code spells it, 5.2 as 5-2, or dotted.
+fn claude_release(release: &str) -> bool {
     version(release)
         || release
             .split_once('-')
@@ -64,14 +64,16 @@ fn frontier_reviewer(tool: &str, model: &str) -> bool {
         "td-agent" => {
             model
                 .strip_prefix("anthropic/claude-fable-")
+                .or_else(|| model.strip_prefix("anthropic/claude-opus-"))
                 .is_some_and(version)
                 || model.strip_prefix("openai/").is_some_and(astra)
         }
-        // The CLIs' bare model ids, Fable's release dashed.
+        // The CLIs' bare model ids, Fable's and Opus's releases dashed.
         "codex" | "claude" => {
             astra(model)
                 || model
                     .strip_prefix("claude-fable-")
+                    .or_else(|| model.strip_prefix("claude-opus-"))
                     .and_then(|release| release.split_once('-'))
                     .is_some_and(|(major, minor)| version_part(major) && version_part(minor))
         }
@@ -82,7 +84,8 @@ fn frontier_reviewer(tool: &str, model: &str) -> bool {
             let base = model.strip_prefix("anthropic/").unwrap_or(model);
             base.strip_prefix("claude-fable-")
                 .or_else(|| base.strip_prefix("fable-"))
-                .is_some_and(fable_release)
+                .or_else(|| base.strip_prefix("claude-opus-"))
+                .is_some_and(claude_release)
         }
         _ => false,
     }

@@ -479,9 +479,14 @@ Checks: <checks actually run>
 
 For a larger architectural review record `agy/gemini-4-carbon-high`.
 Both `ready` and `td-review` accept those two agy identities. They also
-recognize existing GPT Astra and Claude Fable review records from the
-subagent, Codex CLI, Claude CLI and td-agent routes, so independently
-reviewed commits already awaiting landing retain their records.
+recognize GPT Astra, Claude Fable and Claude Opus review records from the
+subagent, Codex CLI, Claude CLI and td-agent routes. Where the person
+directs it, a Claude Opus subagent reviews instead, run at high effort and
+given the same read-only prompt with the acting agent's conclusions kept
+out, recorded as `subagent/claude-opus-<release>` with the release dashed
+as Claude Code spells it, for example `subagent/claude-opus-5-5`
+(`claude/claude-opus-5-5` from the Claude CLI,
+`td-agent/anthropic/claude-opus-5.5` from td-agent).
 
 Keep disposable reports in the owning worktree's
 `.td-build-cache/agent-scratch/` and remove them after recording the
