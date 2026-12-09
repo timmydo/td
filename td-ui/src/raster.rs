@@ -39,24 +39,7 @@ pub const ACCENT: u32 = 0x7a4d74;
 /// set off in hue from `CHROME`, which the others' bubbles are.
 pub const BUBBLE: u32 = 0xdbe2d3;
 
-/// What the raster refuses: an argument outside its contract, or a size
-/// past a ceiling. Validation precedes every write.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Error {
-    InvalidArgument,
-    Limit,
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::InvalidArgument => "invalid-argument",
-            Self::Limit => "limit",
-        })
-    }
-}
-
-impl std::error::Error for Error {}
+pub use td_font::prose::{GeometryError as Error, Scale};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Weight {
@@ -145,28 +128,6 @@ impl GlyphStyle {
             color |= ((ink + 2 * background) / 3) << shift;
         }
         color
-    }
-}
-
-/// An integer scale, 1 through 4, applied to every cell.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Scale(u8);
-
-impl Default for Scale {
-    fn default() -> Self {
-        Self(1)
-    }
-}
-
-impl Scale {
-    pub fn new(value: u8) -> Result<Self, Error> {
-        if !(1..=4).contains(&value) {
-            return Err(Error::InvalidArgument);
-        }
-        Ok(Self(value))
-    }
-    pub fn value(self) -> usize {
-        usize::from(self.0)
     }
 }
 

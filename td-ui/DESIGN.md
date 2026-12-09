@@ -4681,7 +4681,8 @@ with, the ones its faces hold at its scale, whose remembered
 measurements last as long as those faces at that scale (the cell's
 without faces), so measurement and drawing agree and a paint measures
 without a copy; a consumer laying out outside a paint builds the same
-from the window's shared `FontData`. A metrics remembers at most `MAX_MEASURES` family/style/scalar keys in a
+from the window's shared `FontData`. Both use `td_font::prose::Metrics`.
+It remembers at most `MAX_MEASURES` family/style/scalar keys in a
 fallible open-addressed cache and then starts again. Each slot retains
 the headless glyph measurement, including its own units per em, and its
 advance at the default size. Other sizes scale that same measurement. Its slot array grows

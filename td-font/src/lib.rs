@@ -145,15 +145,15 @@ mod tests {
         let _ = code("let s = br#\"x\"#;");
     }
 
-    /// The crate is this root and that file, over td-std alone.
+    /// Only the byte-budget and heap crates enter the font library.
     #[test]
-    fn the_manifest_names_td_std_alone_and_joins_the_gate() {
+    fn the_manifest_names_only_the_budget_and_heap_crates_and_joins_the_gate() {
         let manifest = include_str!("../Cargo.toml");
         for line in [
             "[workspace]\n",
             "[package.metadata.td-gate]\nclippy-all-targets = true\n",
             "[lints.rust]\nunsafe_code = \"forbid\"\n",
-            "[dependencies]\ntd-std = { path = \"../td-std\" }\n",
+            "[dependencies]\ntd-alloc = { path = \"../td-alloc\" }\ntd-std = { path = \"../td-std\" }\n",
         ] {
             assert!(manifest.contains(line), "{line}");
         }
@@ -180,7 +180,7 @@ mod tests {
             assert!(manifest.contains(&format!("{lint} = \"deny\"")), "{lint}");
         }
         let lock = include_str!("../Cargo.lock");
-        assert_eq!(lock.matches("[[package]]").count(), 2);
+        assert_eq!(lock.matches("[[package]]").count(), 3);
         assert!(lock.contains("name = \"td-font\""));
         assert!(lock.contains("name = \"td-std\""));
         assert!(!lock.contains("source ="));
@@ -197,6 +197,7 @@ mod tests {
                 "family.rs",
                 "lib.rs",
                 "metrics.rs",
+                "prose",
                 "prose.rs",
                 "sfnt.rs",
                 "style.rs"

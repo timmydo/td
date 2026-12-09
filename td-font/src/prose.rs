@@ -1,5 +1,8 @@
 //! Shared style bytes for proportional prose and its monospace fallback.
-use crate::family::Family;
+use crate::family::{Advance, Family, FamilyLines, Measured, Monospace};
+use crate::metrics::{pixels, BitmapCell, LineBox, Reach, UNIT};
+use td_alloc::Budget;
+mod cache;
 use crate::sfnt::{Cell, Error, Font};
 use crate::style::Style;
 use td_std::sync::Arc;
@@ -153,5 +156,362 @@ impl FontData {
         let (regular, others) = styles.into();
         self.mono = Some(Styles::checked(regular, others).map_err(|(_, why)| why)?);
         Ok(self)
+    }
+}
+/// What the raster refuses: an argument outside its contract, or a size
+/// past a ceiling. Validation precedes every write.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GeometryError {
+    InvalidArgument,
+    Limit,
+}
+
+impl core::fmt::Display for GeometryError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidArgument => "invalid-argument",
+            Self::Limit => "limit",
+        })
+    }
+}
+
+impl core::error::Error for GeometryError {}
+
+/// An integer scale, 1 through 4, applied to every cell.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Scale(u8);
+
+impl Default for Scale {
+    fn default() -> Self {
+        Self(1)
+    }
+}
+
+impl Scale {
+    pub fn new(value: u8) -> Result<Self, GeometryError> {
+        if !(1..=MAX_SCALE).contains(&value) {
+            return Err(GeometryError::InvalidArgument);
+        }
+        Ok(Self(value))
+    }
+    pub fn value(self) -> usize {
+        usize::from(self.0)
+    }
+}
+
+pub const CELL_WIDTH: usize = 8;
+pub const CELL_HEIGHT: usize = 16;
+/// The bitmap face's baseline below its cell's top: Unifont's 16 rows hold
+/// 14 above it and 2 below.
+pub const CELL_BASELINE: usize = 14;
+const BITMAP: BitmapCell = BitmapCell {
+    width: CELL_WIDTH as u16,
+    height: CELL_HEIGHT as u16,
+    baseline: CELL_BASELINE as u16,
+};
+/// Measurements `Metrics` holds before it forgets them all and starts
+/// again, so its memory is bounded whatever text it measures.
+pub const MAX_MEASURES: usize = 8192;
+/// A prose glyph's size: `DEFAULT`, the prose size `SIZE` at the
+/// surface's scale, or a whole number of device pixels per em within
+/// `MIN_SIZE` and `MAX_SIZE`, which does not move with the scale. A size
+/// equal to the default at a raster's scale draws exactly as the default.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Size(u8);
+
+// A size is one byte, so a `GlyphStyle` naming one is no larger than one
+// without: wrapping copies a style with every glyph.
+const _: () = assert!(MAX_SIZE <= u8::MAX as u16);
+
+impl Size {
+    /// The prose size at the surface's scale.
+    pub const DEFAULT: Self = Self(0);
+
+    /// `pixels` device pixels per em, refused outside `MIN_SIZE` and
+    /// `MAX_SIZE` as `Error::Limit("prose size")`.
+    pub fn new(pixels: u32) -> Result<Self, Error> {
+        u16::try_from(pixels)
+            .ok()
+            .filter(|pixels| (MIN_SIZE..=MAX_SIZE).contains(pixels))
+            .and_then(|pixels| u8::try_from(pixels).ok())
+            .map(Self)
+            .ok_or(Error::Limit("prose size"))
+    }
+
+    /// `pixels` device pixels per em brought within `MIN_SIZE` and
+    /// `MAX_SIZE`.
+    pub fn clamped(pixels: u32) -> Self {
+        let pixels = pixels.clamp(u32::from(MIN_SIZE), u32::from(MAX_SIZE));
+        Self(u8::try_from(pixels).unwrap_or(u8::MAX))
+    }
+
+    pub fn is_default(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Device pixels per em at `scale`.
+    pub fn pixels(self, scale: Scale) -> u16 {
+        match self.0 {
+            0 => default_pixels(scale),
+            pixels => u16::from(pixels),
+        }
+    }
+
+    /// Device pixels per em at any scale, or none for the default.
+    pub fn fixed(self) -> Option<u16> {
+        (self.0 != 0).then_some(u16::from(self.0))
+    }
+}
+
+/// The prose size at `scale`, in pixels per em.
+pub fn default_pixels(scale: Scale) -> u16 {
+    SIZE.saturating_mul(u16::try_from(scale.value()).unwrap_or(1))
+}
+
+/// The bitmap face's whole scale for prose at `pixels` per em: its 16-row
+/// em nearest the size, at least one; the surface's scale at the prose
+/// size.
+pub fn bitmap_scale(pixels: u16) -> usize {
+    BITMAP.scale_at(pixels) as usize
+}
+
+/// Which face draws a scalar: the cell (no prose faces, or a `Cell`
+/// glyph), the prose family in its style or regular, the monospace face
+/// (its stand-in included), or the bitmap face.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Source {
+    Cell,
+    Family,
+    Mono,
+    Bitmap,
+}
+
+/// What a prose consumer measures with at one scale: each scalar's
+/// advance in `UNIT`s of a pixel, from the face that draws it, and the
+/// line box, at the prose size or another `Size`. Built from the faces a
+/// raster draws with, so measuring and drawing agree; without them it
+/// answers the cell at every size.
+#[derive(Clone, Debug)]
+pub struct Metrics {
+    scale: Scale,
+    bytes: Option<FontData>,
+    lines: FamilyLines,
+    /// The line box at the prose size, or the cell's.
+    line: LineBox,
+    /// The monospace face's one advance and its units per em.
+    mono: Option<Advance>,
+    measures: cache::Cache,
+}
+
+impl Metrics {
+    pub fn from_data_in(data: Option<&FontData>, scale: Scale, budget: &Budget) -> Self {
+        Self::from_data(data, scale, cache::Cache::new(budget))
+    }
+
+    /// Request a budget on the first cache miss. The argument to the provider
+    /// is the maximum storage needed for a full cache and its replacement.
+    pub fn with_budget_provider(
+        data: Option<&FontData>,
+        scale: Scale,
+        provide: fn(usize) -> Result<Budget, td_alloc::BudgetError>,
+    ) -> Self {
+        Self::from_data(data, scale, cache::Cache::deferred(provide))
+    }
+
+    pub fn data(&self) -> Option<&FontData> {
+        self.bytes.as_ref()
+    }
+    /// Measure shared bytes without constructing a raster face.
+    fn from_data(bytes: Option<&FontData>, scale: Scale, measures: cache::Cache) -> Self {
+        let cell = LineBox {
+            height: (CELL_HEIGHT * scale.value()) as u32,
+            baseline: (CELL_BASELINE * scale.value()) as u32,
+        };
+        let lines = bytes.map_or_else(FamilyLines::default, |bytes| {
+            FamilyLines::new(
+                bytes.sans().family(),
+                bytes.serif().family(),
+                bytes.mono().map(Styles::family),
+            )
+        });
+        let line = lines.line_at(default_pixels(scale));
+        let mono = bytes
+            .and_then(|bytes| bytes.mono())
+            .and_then(|mono| mono.family().cell_advance());
+        Self {
+            scale,
+            bytes: line.and(bytes).cloned(),
+            lines,
+            line: line.unwrap_or(cell),
+            mono,
+            measures,
+        }
+    }
+
+    pub fn scale(&self) -> Scale {
+        self.scale
+    }
+
+    /// Whether it measures proportional faces rather than the cell.
+    pub fn proportional(&self) -> bool {
+        self.bytes.is_some()
+    }
+
+    /// The line box: the cell's, `CELL_HEIGHT` at the scale with the
+    /// bitmap face's baseline, without proportional faces.
+    pub fn line(&self) -> LineBox {
+        self.line
+    }
+
+    /// The line box at `size`: from the higher of Sans's and Serif's
+    /// regular ascenders to the lower of their descenders, each summed in
+    /// `UNIT`s at the size and rounded once; the cell's at every size
+    /// without proportional faces.
+    pub fn line_at(&self, size: Size) -> LineBox {
+        match (&self.bytes, size.fixed()) {
+            (Some(_), Some(pixels)) => self.lines.line_at(pixels).unwrap_or(self.line),
+            _ => self.line,
+        }
+    }
+
+    /// The top a glyph of `size` is drawn at (a `Glyph`'s `y`) for its
+    /// baseline to fall at `baseline`: what aligns glyphs of several sizes
+    /// on one baseline.
+    pub fn top_at(&self, size: Size, baseline: i64) -> i64 {
+        baseline.saturating_sub(i64::from(self.line_at(size).baseline))
+    }
+
+    /// How far ink of a glyph of `size` may reach past its line box
+    /// (`line_at`): every face's highest and lowest reach as its `head`
+    /// states them at the size, a pixel more for coverage's rounding, and
+    /// the bitmap face's cell at its scale for the size; none without
+    /// proportional faces, whose cell is the line. A consumer culling by
+    /// line boxes widens them by it.
+    pub fn reach_at(&self, size: Size) -> Reach {
+        if self.bytes.is_none() {
+            return Reach::default();
+        }
+        let pixels = size.pixels(self.scale);
+        self.lines
+            .ink_reach(self.line_at(size), pixels, BITMAP.line_at(pixels))
+    }
+
+    /// `scalar`'s advance in `family` and `style`, in `UNIT`s of a pixel:
+    /// that of the face that draws it, `CELL_WIDTH` at the scale for the
+    /// cell and the bitmap face.
+    pub fn advance(&mut self, family: TextFamily, style: Style, scalar: char) -> u32 {
+        self.measure(family, style, scalar)
+            .map_or(self.cell_width(), |(_, width)| width)
+    }
+
+    /// `advance` at `size`: a family's advance in its units at the size's
+    /// pixels per em, unhinted, rounded to a `UNIT`; the monospace face's
+    /// one advance at the size; the bitmap face's `CELL_WIDTH` at its
+    /// whole scale for the size (`bitmap_scale`); the cell's at the
+    /// surface's scale whatever the size.
+    #[inline]
+    pub fn advance_at(
+        &mut self,
+        size: Size,
+        family: TextFamily,
+        style: Style,
+        scalar: char,
+    ) -> u32 {
+        let Some((glyph, default_advance)) = self.measure(family, style, scalar) else {
+            return self.cell_width();
+        };
+        let Some(pixels) = size.fixed() else {
+            return default_advance;
+        };
+        if pixels == default_pixels(self.scale) {
+            return default_advance;
+        }
+        glyph.at(pixels, BITMAP.advance_at(pixels))
+    }
+
+    /// Which face draws `scalar` in `family` and `style`, at every size:
+    /// the family's style, else its regular; else the monospace face in
+    /// its style or regular, or its stand-in; else the bitmap face.
+    /// `Mono` starts at the monospace face; a `Cell` glyph, or any without
+    /// proportional faces, is the cell's.
+    pub fn source(&mut self, family: TextFamily, style: Style, scalar: char) -> Source {
+        match self.measure(family, style, scalar).map(|(glyph, _)| glyph) {
+            None => Source::Cell,
+            Some(Measured::Family { .. }) => Source::Family,
+            Some(Measured::Mono(_)) => Source::Mono,
+            Some(Measured::Bitmap) => Source::Bitmap,
+        }
+    }
+
+    /// The width in pixels of `text` set in one run from a pen at zero:
+    /// its advances summed in `UNIT`s, then rounded.
+    pub fn width(&mut self, family: TextFamily, style: Style, text: &str) -> u32 {
+        let total = text.chars().fold(0u64, |total, scalar| {
+            total.saturating_add(u64::from(self.advance(family, style, shown(scalar))))
+        });
+        pixels(total)
+    }
+
+    /// `width` at `size`.
+    pub fn width_at(&mut self, size: Size, family: TextFamily, style: Style, text: &str) -> u32 {
+        let total = text.chars().fold(0u64, |total, scalar| {
+            let advance = self.advance_at(size, family, style, shown(scalar));
+            total.saturating_add(u64::from(advance))
+        });
+        pixels(total)
+    }
+
+    fn cell_width(&self) -> u32 {
+        (CELL_WIDTH * self.scale.value()) as u32 * UNIT
+    }
+
+    fn measure(&mut self, family: TextFamily, style: Style, scalar: char) -> Option<cache::Value> {
+        if family == TextFamily::Cell {
+            return None;
+        }
+        let bytes = self.bytes.as_ref()?;
+        let key = (family, style, scalar);
+        if let Some(value) = self.measures.get(key) {
+            return Some(value);
+        }
+        let value = Self::measure_anew(bytes, self.mono, self.scale, key);
+        self.measures.insert(key, value);
+        Some(value)
+    }
+
+    #[cold]
+    fn measure_anew(
+        bytes: &FontData,
+        mono: Option<Advance>,
+        scale: Scale,
+        key: cache::Key,
+    ) -> cache::Value {
+        let (family, style, scalar) = key;
+        let styles = match family {
+            TextFamily::Sans => Some(bytes.sans()),
+            TextFamily::Serif => Some(bytes.serif()),
+            TextFamily::Mono | TextFamily::Cell => None,
+        };
+        let glyph = Measured::lookup(
+            styles.map(Styles::family),
+            bytes.mono().zip(mono).map(|(styles, cell)| Monospace {
+                family: styles.family(),
+                cell,
+            }),
+            style,
+            scalar,
+        );
+        let pixels = default_pixels(scale);
+        (glyph, glyph.at(pixels, BITMAP.advance_at(pixels)))
+    }
+}
+
+/// The scalar prose shows for `scalar`: a tab is a space, another control
+/// the replacement character, as a text run draws one.
+pub fn shown(scalar: char) -> char {
+    match scalar {
+        '\t' => ' ',
+        scalar if scalar.is_control() => '\u{fffd}',
+        scalar => scalar,
     }
 }

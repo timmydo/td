@@ -43,6 +43,7 @@ dependencies = [
 name = "td-font"
 version = "0.1.0"
 dependencies = [
+ "td-alloc",
  "td-std",
 ]
 

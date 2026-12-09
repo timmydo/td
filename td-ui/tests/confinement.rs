@@ -55,7 +55,6 @@ const PURE: &[&str] = &[
     "messages.rs",
     "pointer.rs",
     "prose.rs",
-    "prose/cache.rs",
     "prose/items.rs",
     "prose/pages.rs",
     "prose/wrap.rs",

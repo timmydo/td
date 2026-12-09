@@ -1,8 +1,8 @@
 //! A bounded open-addressed measurement cache. Refusal disables further
 //! allocation attempts; existing storage remains usable and answers stay exact.
 use super::{Style, TextFamily, MAX_MEASURES};
+use crate::family::Measured;
 use td_alloc::{Budget, BudgetVec};
-use td_font::family::Measured;
 pub(super) type Key = (TextFamily, Style, char);
 /// The headless measurement and its width at the default prose size.
 pub(super) type Value = (Measured, u32);
@@ -27,6 +27,7 @@ const _: () = assert!(core::mem::size_of::<Option<Entry>>() <= 16);
 #[derive(Debug, Default)]
 pub(super) struct Cache {
     slots: Option<BudgetVec<Option<Entry>>>,
+    provide: Option<fn(usize) -> Result<Budget, td_alloc::BudgetError>>,
     used: usize,
     refused: bool,
 }
@@ -36,6 +37,7 @@ impl Clone for Cache {
         self.slots.as_ref().map_or_else(
             || Self {
                 refused: self.refused,
+                provide: self.provide,
                 ..Self::default()
             },
             |s| Self::new(s.budget()),
@@ -50,10 +52,17 @@ fn index(key: Key, size: usize) -> usize {
     (hash as usize) & (size - 1)
 }
 impl Cache {
+    pub(super) fn deferred(provide: fn(usize) -> Result<Budget, td_alloc::BudgetError>) -> Self {
+        Self {
+            provide: Some(provide),
+            ..Self::default()
+        }
+    }
     pub(super) fn new(budget: &Budget) -> Self {
         match BudgetVec::new(budget) {
             Ok(slots) => Self {
                 slots: Some(slots),
+                provide: None,
                 used: 0,
                 refused: false,
             },
@@ -79,10 +88,10 @@ impl Cache {
         None
     }
     pub(super) fn insert(&mut self, key: Key, value: Value) {
-        if self.slots.is_none() && !self.refused {
+        if let Some(provide) = self.provide.take() {
             let limit =
-                4 * MAX_MEASURES * std::mem::size_of::<Option<Entry>>() + Budget::metadata_bytes();
-            match Budget::new(limit).and_then(|b| BudgetVec::new(&b)) {
+                4 * MAX_MEASURES * core::mem::size_of::<Option<Entry>>() + Budget::metadata_bytes();
+            match provide(limit).and_then(|b| BudgetVec::new(&b)) {
                 Ok(slots) => self.slots = Some(slots),
                 Err(_) => self.refused = true,
             }
@@ -160,7 +169,7 @@ mod tests {
                 let value = (
                     Measured::Family {
                         style: Style::Bold,
-                        advance: td_font::family::Advance {
+                        advance: crate::family::Advance {
                             units: (n + offset) as u16,
                             units_per_em: 1000,
                         },

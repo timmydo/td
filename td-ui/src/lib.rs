@@ -48,8 +48,7 @@
 /// The bitmap cell every consumer lays text out on. The pinned Unifont face
 /// is 8x16 and `font::pinned` is held to these by a test, so pointer hit
 /// testing, layout and painting agree on one grid.
-pub const CELL_WIDTH: usize = 8;
-pub const CELL_HEIGHT: usize = 16;
+pub use td_font::prose::{CELL_HEIGHT, CELL_WIDTH};
 
 // td-alloc at the root as `allocation`, the path `coverage` grows its
 // scratch through: td-compositor and td-recipe-eval, which mount that

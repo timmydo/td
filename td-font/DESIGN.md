@@ -1,6 +1,6 @@
 # td-font
 
-td's reader of font programs: a bounded, `no_std` library over td-std
+td's reader of font programs: a bounded, `no_std` library over td-std and td-alloc
 that takes a font's bytes and gives its metrics, its character maps and
 its glyphs' outlines, TrueType's and CFF's. It opens no file and reads
 no environment, clock or descriptor: a consumer hands over the bytes.
@@ -244,6 +244,10 @@ one as the minimum zoom.
 monospace styles in shared byte slices. Every supplied style parses and
 each regular face admits the supported range of sizes. A raster can
 share its file handles, and a layout can borrow the same families.
+
+The budgeted `prose::Metrics` cache retains at most 8192 selected glyph
+advances. A refused reservation continues with exact uncached lookup.
+Callers supply a shared budget or a provider called on first use.
 
 ### Style selection
 

@@ -1856,6 +1856,7 @@ td-firstboot/src/ssh_policy.rs	allocation-macro	5
 td-firstboot/src/ssh_render.rs	allocating-conversion	5
 td-firstboot/src/ssh_render.rs	allocation-macro	5
 td-firstboot/src/ssh_render.rs	unchecked-growth-or-clone	1
+td-font/src/prose.rs	unchecked-growth-or-clone	1
 td-font/src/sfnt.rs	unchecked-growth-or-clone	8
 td-fs/src/bounded.rs	allocation-macro	3
 td-fs/src/on_path.rs	allocating-conversion	1
@@ -4072,7 +4073,7 @@ td-ui/src/pinned_face.rs	allocating-conversion	2
 td-ui/src/pinned_face.rs	allocation-macro	3
 td-ui/src/pinned_face.rs	unchecked-growth-or-clone	1
 td-ui/src/prose.rs	heap-owner	2
-td-ui/src/prose.rs	unchecked-growth-or-clone	7
+td-ui/src/prose.rs	unchecked-growth-or-clone	6
 td-ui/src/raster.rs	allocating-constructor	2
 td-ui/src/raster.rs	allocation-macro	1
 td-ui/src/raster.rs	unchecked-growth-or-clone	3
