@@ -1,8 +1,10 @@
-//! Bounded HTTP/2 (RFC 9113) frame codec and HPACK (RFC 7541) over
-//! caller storage. `DESIGN.md` states the contract and every bound.
+//! Bounded HTTP/2 (RFC 9113) frame codec, HPACK (RFC 7541) and client
+//! connection over caller storage. `DESIGN.md` states the contract and
+//! every bound.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod client;
 pub mod frame;
 pub mod hpack;
 

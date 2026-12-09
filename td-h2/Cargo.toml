@@ -3,7 +3,7 @@ name = "td-h2"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Bounded no_std HTTP/2 frame codec and HPACK over caller storage"
+description = "Bounded no_std HTTP/2 frame codec, HPACK and client connection over caller storage"
 
 [workspace]
 
