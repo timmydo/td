@@ -71,11 +71,10 @@ pub fn ppm(surface: Surface, rgb: &[u8]) -> Vec<u8> {
     out
 }
 
-/// What a primitive paints inside its rectangle: every pixel, the face's
+/// What a glyph or mark paints inside its rectangle: the face's
 /// pixels of a glyph (and its fringe when medium), or the hint face's
 /// rows of a mark.
 enum Shape {
-    Solid,
     Glyph {
         index: usize,
         fringe: Option<[u8; 4]>,
@@ -203,40 +202,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
     /// Blends `fitted` with its top left at `rect`'s, inside `clip`: each
     /// premultiplied pixel over the buffer's, which is opaque.
     pub fn image(&mut self, clip: Rect, rect: Rect, fitted: &Fitted) {
-        let rect = Rect {
-            width: rect
-                .width
-                .min(u32::try_from(fitted.width).unwrap_or(u32::MAX)),
-            height: rect
-                .height
-                .min(u32::try_from(fitted.height).unwrap_or(u32::MAX)),
-            ..rect
-        };
-        let Some(area) = clip
-            .intersection(self.buffer.surface().bounds())
-            .and_then(|clip| clip.intersection(rect))
-        else {
-            return;
-        };
-        // The area lies inside the surface and the picture, so its
-        // coordinates and offsets are non-negative; a row at a time, the
-        // picture's and the buffer's slices taken once.
-        let (left, width) = ((area.x - rect.x) as usize, area.width as usize);
-        for y in area.y..area.y + i64::from(area.height) {
-            let from = ((y - rect.y) as usize * fitted.width + left) * 4;
-            let x = area.x as usize;
-            let (Some(top), Some(under)) = (
-                fitted.bgra.get(from..from + width * 4),
-                self.buffer
-                    .row_mut(y as usize)
-                    .and_then(|row| row.get_mut(x..x + width)),
-            ) else {
-                continue;
-            };
-            for (out, top) in under.iter_mut().zip(top.as_chunks::<4>().0) {
-                td_pixels::over_opaque(out, top);
-            }
-        }
+        self.buffer.image(clip, rect, fitted);
     }
 
     /// Blends `fitted` drawn `factor` times its size, each of its pixels
@@ -412,10 +378,10 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
         self.shape_at(clip, primitive, self.buffer.surface().scale.value());
     }
 
-    /// A fill, or a bitmap glyph or mark at a whole `scale`.
+    /// Paint a fill, or a bitmap glyph or mark at a whole `scale`.
     fn shape_at(&mut self, clip: Rect, primitive: Primitive, scale: usize) {
         let (rect, color, shape) = match primitive {
-            Primitive::Fill { rect, color } => (rect, color, Shape::Solid),
+            Primitive::Fill { rect, color } => return self.buffer.fill(clip, rect, color),
             Primitive::Glyph {
                 x,
                 y,
@@ -458,7 +424,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
         for y in area.y..area.y + i64::from(area.height) {
             // Intersection with an at-most-96x192 shape (a bitmap glyph
             // at `prose::MAX_SIZE`) makes these differences small even
-            // for hostile signed origins; a fill needs neither.
+            // for hostile signed origins.
             let row = y.saturating_sub(rect.y) as usize / scale;
             let Some(line) = self.buffer.row_mut(y as usize) else {
                 continue;
@@ -466,7 +432,6 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
             for x in area.x..area.x + i64::from(area.width) {
                 let mut paint = &bytes;
                 match &shape {
-                    Shape::Solid => {}
                     Shape::Glyph {
                         index,
                         fringe,
