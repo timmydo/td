@@ -48,6 +48,7 @@ use crate::pictures::{self, Pictures};
 use crate::profile::{self, Forgetting, Profile, Unkept};
 use crate::save;
 use crate::subresource::{self, Slots};
+use crate::suggest;
 use td_page::controls::State as _;
 use td_page::fonts::Measure;
 use td_page::page::{Laid, Want};
@@ -837,6 +838,12 @@ pub struct App {
     /// so the window's jars hold two terms at most (DESIGN.md §10, "The
     /// jail").
     private_terms: (Budget, Budget),
+    /// What the history suggests for the address typed (DESIGN.md §8,
+    /// "Suggestions"), the one chosen by `Down` and `Up`, and the text
+    /// typed, given back by `Up` from the first.
+    suggestions: Option<td_alloc::BudgetVec<suggest::Suggestion>>,
+    suggested: Option<usize>,
+    typed: Option<td_alloc::BudgetString>,
     /// What the session's requests are blocked by, and the sites the
     /// person turned blocking off for (DESIGN.md, "Blocking").
     blocking: Blocking,
@@ -1259,6 +1266,9 @@ impl App {
             private: false,
             cookies_aside: None,
             private_terms,
+            suggestions: None,
+            suggested: None,
+            typed: None,
             blocking,
             window_budget: renderer.budget().try_clone().map_err(|_| String::new())?,
             renderer,
@@ -4180,6 +4190,93 @@ impl App {
         history::record(profile, url, doc.title.as_deref(), cookies::now());
     }
 
+    /// Suggests from the history what the address row holds (DESIGN.md
+    /// §8, "Suggestions"), and says so on the status row: the first, and
+    /// how many more `Down` reaches.
+    fn suggest(&mut self, admission: td_alloc::Alloc) {
+        self.let_suggestions_go();
+        // A private window shows none, started private or made so.
+        if self.private {
+            return;
+        }
+        let Ok(profile) = &self.profile else {
+            return;
+        };
+        let Ok(found) = suggest::suggest(profile, self.address.text(), &self.window_budget) else {
+            return;
+        };
+        let Some(first) = found.first() else {
+            return;
+        };
+        if self.message.is_none() {
+            let more = found.len().saturating_sub(1);
+            self.message = Some(status_message(
+                &admission,
+                format_args!(
+                    "Down: {}{}",
+                    first.url.as_str(),
+                    match more {
+                        0 => "",
+                        _ => " and more",
+                    }
+                ),
+                "Down: suggestions from the history",
+            ));
+        }
+        self.typed = td_alloc::BudgetString::copy(&self.window_budget, self.address.text()).ok();
+        self.suggestions = Some(found);
+    }
+
+    /// Puts the next suggestion, or the one before, in the address row,
+    /// `Up` from the first giving back what was typed: whether there
+    /// were suggestions to step through.
+    fn step_suggestion(&mut self, forward: bool) -> bool {
+        let Some(found) = &self.suggestions else {
+            return false;
+        };
+        let last = found.len().saturating_sub(1);
+        let at = match (self.suggested, forward) {
+            (None, true) => Some(0),
+            (Some(at), true) => Some(at.saturating_add(1).min(last)),
+            (Some(0), false) | (None, false) => None,
+            (Some(at), false) => Some(at.saturating_sub(1)),
+        };
+        let (text, said): (&str, &str) = match at.and_then(|at| found.get(at)) {
+            Some(chosen) => (
+                chosen.url.as_str(),
+                if chosen.title.is_empty() {
+                    chosen.url.as_str()
+                } else {
+                    chosen.title.as_str()
+                },
+            ),
+            None => match &self.typed {
+                Some(typed) => (typed.as_str(), "what was typed"),
+                None => return true,
+            },
+        };
+        let shown = self.address.set_text(text).is_ok();
+        let message = match at {
+            Some(at) if shown => status_message(
+                &self.window_budget,
+                format_args!("{} of {}: {said}", at.saturating_add(1), found.len()),
+                "a suggestion from the history",
+            ),
+            _ if shown => Cow::Borrowed("what was typed"),
+            _ => Cow::Borrowed("the suggestion does not fit the address row"),
+        };
+        self.message = Some(message);
+        self.suggested = at;
+        true
+    }
+
+    /// Lets the suggestions go, the address row left as it is.
+    fn let_suggestions_go(&mut self) {
+        self.suggestions = None;
+        self.suggested = None;
+        self.typed = None;
+    }
+
     /// Shows the history page (`Ctrl+H`, DESIGN.md §6, "Pages of
     /// td-web's own"), the page shown before it a step back.
     fn show_history(&mut self) {
@@ -4289,6 +4386,7 @@ impl App {
         self.hover_image = None;
         self.back.clear();
         self.forward.clear();
+        self.let_suggestions_go();
         self.show_title();
         self.show_address();
         self.focus = Focus::Address;
@@ -4366,22 +4464,32 @@ impl App {
             },
             Focus::Address => match chord {
                 "Return" => {
+                    self.let_suggestions_go();
                     let typed = self.address.text().to_string();
                     self.go(&typed);
                 }
                 "Escape" => {
+                    self.let_suggestions_go();
                     self.show_address();
                     self.focus = Focus::Page;
                 }
-                "Tab" | "Down" => self.focus = Focus::Page,
+                "Down" if self.step_suggestion(true) => {}
+                "Up" if self.step_suggestion(false) => {}
+                "Tab" | "Down" => {
+                    self.let_suggestions_go();
+                    self.focus = Focus::Page;
+                }
                 _ => {
-                    Self::edit(
+                    let edited = Self::edit(
                         &mut self.address,
                         chord,
                         clipboard,
                         &self.window_budget,
                         &mut self.message,
                     );
+                    if matches!(edited, Edited::Changed) {
+                        self.suggest(td_alloc::Alloc::UNLIMITED);
+                    }
                 }
             },
             Focus::Find => {
@@ -5065,6 +5173,11 @@ impl Handler for App {
         // The one place an input may have moved the focus onto a text
         // field or off it: its editor follows.
         self.track_field();
+        // Suggestions are the address row's: they go when it loses the
+        // focus, however it lost it.
+        if self.focus != Focus::Address {
+            self.let_suggestions_go();
+        }
         self.redraw = true;
         self.flow()
     }
@@ -6836,6 +6949,84 @@ mod tests {
         assert!(app.current.held.is_none());
         assert!(app.current.pending.is_none());
         assert_ne!(app.status_text(), RESEND_PROMPT);
+    }
+
+    /// Typing in the address row suggests from the history; `Down` and
+    /// `Up` step through the suggestions into the row, `Up` from the first
+    /// giving back what was typed; with none, `Down` goes to the page.
+    #[test]
+    fn the_address_row_suggests_from_the_history() {
+        let dir = td_fs::TempDir::new("td-web-suggest").unwrap();
+        let table = Arc::new(cookie_sites());
+        let mut app = app_with_profile(table, &dir);
+        typed(&mut app, "example.org/next");
+        typed(&mut app, "example.org/next");
+        typed(&mut app, "example.org/");
+        key(&mut app, "C-l");
+        key(&mut app, "Backspace");
+        for c in "exa".chars() {
+            key(&mut app, &c.to_string());
+        }
+        assert_eq!(app.address.text(), "exa");
+        assert_eq!(app.status_text(), "Down: https://example.org/next and more");
+        key(&mut app, "Down");
+        assert_eq!(app.address.text(), "https://example.org/next");
+        assert_eq!(app.status_text(), "1 of 2: https://example.org/next");
+        key(&mut app, "Down");
+        assert_eq!(app.address.text(), "https://example.org/");
+        assert_eq!(app.status_text(), "2 of 2: Home");
+        key(&mut app, "Down");
+        assert_eq!(app.address.text(), "https://example.org/", "the last stays");
+        key(&mut app, "Up");
+        key(&mut app, "Up");
+        assert_eq!(app.address.text(), "exa");
+        assert_eq!(app.focus, Focus::Address);
+        key(&mut app, "Down");
+        key(&mut app, "Return");
+        settle(&mut app);
+        assert_eq!(
+            app.current.doc.url.as_ref().unwrap().text(),
+            "https://example.org/next"
+        );
+        key(&mut app, "C-l");
+        key(&mut app, "Down");
+        assert_eq!(app.focus, Focus::Page, "no suggestions: the page");
+    }
+
+    /// Suggestions go when the address row loses the focus, however it
+    /// loses it, and a private window shows none.
+    #[test]
+    fn suggestions_go_with_the_focus_and_a_private_window_shows_none() {
+        let dir = td_fs::TempDir::new("td-web-suggest").unwrap();
+        let mut app = app_with_profile(Arc::new(cookie_sites()), &dir);
+        typed(&mut app, "example.org/next");
+        let type_exa = |app: &mut App| {
+            key(app, "C-l");
+            key(app, "Backspace");
+            for c in "exa".chars() {
+                key(app, &c.to_string());
+            }
+        };
+        type_exa(&mut app);
+        assert!(app.suggestions.is_some());
+        key(&mut app, "C-f");
+        assert_eq!(app.focus, Focus::Find);
+        assert!(app.suggestions.is_none(), "the find row took the focus");
+        key(&mut app, "Escape");
+        type_exa(&mut app);
+        assert!(app.suggestions.is_some());
+        key(&mut app, "C-S-p");
+        assert!(app.private);
+        assert!(app.suggestions.is_none(), "the toggle lets them go");
+        type_exa(&mut app);
+        assert!(app.suggestions.is_none(), "private");
+        assert!(
+            !app.status_text().starts_with("Down:"),
+            "{}",
+            app.status_text()
+        );
+        key(&mut app, "Down");
+        assert_eq!(app.focus, Focus::Page, "nothing to step through");
     }
 
     /// A navigation out as the window turns private, or back, is stopped

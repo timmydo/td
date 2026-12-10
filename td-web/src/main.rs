@@ -76,6 +76,7 @@ mod profile;
 mod save;
 mod submit;
 mod subresource;
+mod suggest;
 #[path = "../../td-busd/src/wire.rs"]
 // Its own tests, compiled here too, keep their unwraps and panics.
 #[cfg_attr(

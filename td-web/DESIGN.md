@@ -1152,6 +1152,7 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 | `Ctrl+L`, `F6` | focus the address row, its text selected |
 | `Enter` (address) | navigate to it: a text with no scheme is taken as `https://` |
 | `Escape` (address) | restore the current URL and return to the page |
+| `Down`, `Up` (address) | step through the history's suggestions for what is typed ("Suggestions"); with none, `Down` goes to the page, as `Tab` does |
 | `Tab`, `Shift+Tab` | focus the next or previous link or form control, clearing the selection |
 | `Enter` (page) | follow the focused link; press a focused button, a submit button submitting its form by it; in a text field, submit its form as HTML's implicit submission does; in a text area, break its line; on a file input, as `Space` |
 | `Space` (control) | toggle a focused check box, check a focused radio button (its group cleared), press a focused button; on a file input, choose its files in td-portal's file chooser |
@@ -1210,6 +1211,26 @@ matches, the current one's index kept as far as there are as many,
 nothing moved to or selected. A relayout that steps down to another
 rung's tree (§10, "Cuts") lets the selection, the marks and the focused
 link go, places of the old tree naming nothing in the new.
+
+**Suggestions.** Each edit of the address row's text asks the history
+(§6, "History") for the pages whose URL or title holds what is typed,
+its spaces about it trimmed and ASCII letters in either case alike,
+once at least `MIN_TYPED` (2) bytes are typed (`suggest.rs`): at most
+`MAX_SUGGESTIONS` (5), the most visited first, then the most recently
+visited, read in one snapshot of the profile and copied into the
+window's budget. The status row names the first (`Down: URL and
+more`) unless the edit said something of its own. `Down` puts the
+next suggestion's URL in the address row and `Up` the one before,
+the status row saying which (`2 of 3: its title`); `Up` from the first
+gives back what was typed, and `Down` stays on the last. `Enter` goes
+to what the row holds, `Escape` restores the current URL, and either,
+or `Tab`, lets the suggestions go, as does anything else that takes
+the focus from the address row; with none, `Down` goes to the page. A
+paste is no edit the row suggests for. A window with no profile
+suggests nothing, and a private window, started private or made so,
+shows no suggestion at all, so nothing of the history it keeps aside
+appears in it; making a window private or not lets the suggestions
+shown go.
 
 **Selection.** Text in the page is selected as two places (§10,
 "Places"): where it was begun and where it is now, in either order. So
