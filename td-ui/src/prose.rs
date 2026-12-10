@@ -62,11 +62,7 @@ pub const ATLAS: usize = PAGES * PAGE_BYTES + SCRATCH;
 /// `draw`: one em of the prose size at the largest scale. A glyph of
 /// another `Size` hangs as far as `overhang` says.
 pub const OVERHANG: u32 = SIZE as u32 * MAX_SCALE as u32;
-/// How far left of its pen a glyph of `size` may hang its ink at `scale`,
-/// and so how far past a clip `draw` streams it: one em, in pixels.
-pub fn overhang(size: Size, scale: Scale) -> u32 {
-    u32::from(size.pixels(scale))
-}
+pub use td_draw::overhang;
 
 fn face_in(styles: &Styles, atlas: Atlas, pixels: u16) -> Result<Face, Error> {
     let (regular, [bold, italic, bold_italic]) = styles.styles();

@@ -2,7 +2,9 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
-use td_font::prose::Size;
+pub mod palette;
+
+use td_font::prose::{Scale, Size};
 use td_font::style::Style;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -131,4 +133,10 @@ pub fn fill(rect: Rect, color: u32, damage: Rect, sink: &mut dyn FnMut(Draw)) {
             primitive: Primitive::Fill { rect, color },
         });
     }
+}
+
+/// How far left of its pen a glyph of `size` may hang its ink at `scale`,
+/// and so how far past a clip `draw` streams it: one em, in pixels.
+pub fn overhang(size: Size, scale: Scale) -> u32 {
+    u32::from(size.pixels(scale))
 }

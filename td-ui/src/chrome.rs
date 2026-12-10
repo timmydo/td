@@ -29,9 +29,7 @@ pub const STATUS_COLUMNS: usize = 512;
 /// at most.
 pub const BLOCK_ROWS: usize = 15;
 pub const BLOCK_SCALARS: usize = BLOCK_ROWS * 73;
-/// A panel's selected-row background and its disabled ink.
-pub const SELECTED_ROW: u32 = 0xffc9c1b2;
-pub const DISABLED: u32 = 0xff827a6d;
+pub use td_draw::palette::{DISABLED, SELECTED_ROW};
 
 /// The text inset inside a chrome row: one cell in, four pixels down.
 const INSET: (i64, i64) = (8, 4);

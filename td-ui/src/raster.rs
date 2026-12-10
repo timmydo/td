@@ -22,22 +22,10 @@ use crate::{CELL_HEIGHT, CELL_WIDTH};
 pub const MAX_AXIS: usize = 8192;
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
-pub const PAPER: u32 = 0xeee8dc;
-pub const INK: u32 = 0x48453f;
-pub const CHROME: u32 = 0xe1dbcf;
-pub const BORDER: u32 = 0xb5ada0;
-pub const SELECTED: u32 = 0x536b73;
-pub const INACTIVE_SELECTION: u32 = 0xc8c4bb;
-pub const LINE_NUMBER: u32 = 0x817a6f;
-pub const MISSPELLED: u32 = 0x9c5548;
-/// Status inks a line is drawn in for what it means, legible on paper and
-/// as a band under paper ink.
-pub const SUCCESS: u32 = 0x4d6b3c;
-pub const WARNING: u32 = 0x86601a;
-pub const ACCENT: u32 = 0x7a4d74;
-/// The ground of a message list's bubble of the person's own messages,
-/// set off in hue from `CHROME`, which the others' bubbles are.
-pub const BUBBLE: u32 = 0xdbe2d3;
+pub use td_draw::palette::{
+    ACCENT, BORDER, BUBBLE, CHROME, INACTIVE_SELECTION, INK, LINE_NUMBER, MISSPELLED, PAPER,
+    SELECTED, SUCCESS, WARNING,
+};
 
 pub use td_font::prose::{GeometryError as Error, Scale};
 

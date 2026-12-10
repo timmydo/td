@@ -10,33 +10,8 @@
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
-use crate::chrome::{DISABLED, SELECTED_ROW};
-use crate::raster::{
-    GlyphStyle, Primitive, ACCENT, BORDER, BUBBLE, CHROME, INACTIVE_SELECTION, INK, LINE_NUMBER,
-    MISSPELLED, PAPER, SELECTED, SUCCESS, WARNING,
-};
-
-/// The roles a theme colours.
-pub const ROLES: usize = 14;
-
-/// The colour each role is drawn in by the shared palette, in the order a
-/// theme lists its own; `SAND` is these colours.
-pub const KEYS: [u32; ROLES] = [
-    PAPER,
-    INK,
-    CHROME,
-    BORDER,
-    SELECTED,
-    INACTIVE_SELECTION,
-    LINE_NUMBER,
-    MISSPELLED,
-    SELECTED_ROW & 0xff_ffff,
-    DISABLED & 0xff_ffff,
-    SUCCESS,
-    WARNING,
-    ACCENT,
-    BUBBLE,
-];
+use crate::raster::{GlyphStyle, Primitive};
+pub use td_draw::palette::{KEYS, ROLES};
 
 /// The chord that moves a window to the next theme. No consumer
 /// and no editor key profile binds it, so the window keeps it; the editor
@@ -211,6 +186,7 @@ pub fn path(config_home: Option<&OsStr>, home: Option<&OsStr>, app_id: &str) -> 
 #[allow(clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use td_draw::palette::{CHROME, DISABLED, INK, PAPER, SELECTED_ROW};
 
     /// WCAG 2 contrast between two colours, times 100.
     fn contrast(a: u32, b: u32) -> u32 {

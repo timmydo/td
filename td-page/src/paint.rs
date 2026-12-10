@@ -14,16 +14,13 @@ use std::ops::ControlFlow;
 use td_alloc::{Budget, BudgetError, BudgetVec};
 use td_css::values::{ComputedValue, Property};
 use td_css::ComputedStyle;
+use td_draw::palette::{BORDER, INACTIVE_SELECTION, INK, KEYS, PAPER, SELECTED};
+use td_draw::{Draw, GlyphStyle, Primitive, Rect};
+use td_font::prose::{Scale, TextFamily};
 use td_html::document::{Namespace, NodeId};
 use td_layout::block::BoxGeometry;
 use td_layout::inline::{DisplayText, FontMetrics, Line, TextFragment, UNIT};
 use td_layout::StyleId;
-use td_ui::prose;
-use td_ui::raster::{
-    Draw, GlyphStyle, Primitive, Rect, Scale, TextFamily, BORDER, INACTIVE_SELECTION, INK, PAPER,
-    SELECTED,
-};
-use td_ui::theme::KEYS;
 
 mod gradient;
 mod rounded;
@@ -1418,7 +1415,7 @@ fn paint_text(
     }
     let font = measure.font(style);
     let scale = frame.scale;
-    let overhang = i64::from(prose::overhang(font.size, frame.surface_scale()));
+    let overhang = i64::from(td_draw::overhang(font.size, frame.surface_scale()));
     // Ink reaches an em past a pen at most: none past these is drawn.
     let left_edge = clip.x - overhang;
     let right_edge = clip.x + i64::from(clip.width) + overhang;
@@ -1882,10 +1879,10 @@ fn paint_picture(
 /// colours, and a page's own colours, which a control does not take, as
 /// browsers' do not, never hide its text.
 const FIELD: u32 = PAPER;
-const BUTTON_FACE: u32 = td_ui::raster::CHROME;
+const BUTTON_FACE: u32 = td_draw::palette::CHROME;
 const CONTROL_FRAME: u32 = BORDER;
 const CONTROL_INK: u32 = INK;
-const PLACEHOLDER: u32 = td_ui::raster::LINE_NUMBER;
+const PLACEHOLDER: u32 = td_draw::palette::LINE_NUMBER;
 
 /// A frame `one` device px thick along `rect`'s four sides, in `edge`.
 fn frame_sides(p: &mut Painter, rect: Rect, one: u32, edge: u32, clip: Rect) {
@@ -2621,7 +2618,7 @@ mod tests {
 
     #[test]
     fn colours_on_the_palette_keys_move_off_them_once_a_page_sets_colours() {
-        let ink = td_ui::raster::INK;
+        let ink = td_draw::palette::INK;
         let (plain, _) = draws("<p>x", Marks::default());
         assert!(plain
             .iter()

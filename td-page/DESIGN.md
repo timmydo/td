@@ -45,7 +45,7 @@ A page made, laid out and painted, and the places over it:
   one of its candidates, and a `source`'s to nothing;
   parsing and choosing only;
 - `view` and `paint` share td-layout's scrolled frame and clipping geometry.
-  `paint` draws the layout into a td-ui raster under its paint budget;
+  `paint` emits td-draw commands under its paint budget for a td-ui raster;
 - `vector`: a td-svg drawing painted into a picture at a device size,
   bounded (§5); `tree`'s `Tree::svg_markup` appends an inline drawing's
   markup for td-svg to read (§6);
@@ -129,7 +129,7 @@ on the thread that dropped it; none is given in production.
 ## 3. Trust and build
 
 A standalone `td-*` roster crate (AGENTS.md "Rust code"): `std` and
-td's own crates by path (td-alloc, td-charset, td-css, td-font, td-html,
+td's own crates by path (td-alloc, td-charset, td-css, td-draw, td-font, td-html,
 td-layout, td-picture, td-pixels, td-svg-paint, td-ui, td-url), no external dependency, and
 `#![forbid(unsafe_code)]`. Its inputs are hostile: every parser it
 feeds is bounded by td-web/DESIGN.md §10's limits and the crates' own.

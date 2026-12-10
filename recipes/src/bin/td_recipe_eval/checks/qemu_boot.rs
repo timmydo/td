@@ -11890,18 +11890,14 @@ mod tests {
         assert!(dialog.contains(
             "if self.presented_once\n            || !self.placed\n            || self.dirty\n"
         ));
-        // The chooser no longer owns a palette; it renders on td-ui's shared
-        // constants. Pin those source-of-truth values and prove the scanner's
-        // sample colours are their exact RGB, so a palette change in td-ui
-        // fails this boot check until the scanner is retuned to match.
+        // Pin the chooser samples to the role colors used by the toolkit.
         const CHROME_ARGB: u32 = 0xe1_dbcf;
         const PAPER_ARGB: u32 = 0xee_e8dc;
         const SELECTED_ARGB: u32 = 0xffc9_c1b2;
-        let raster = include_str!("../../../../../td-ui/src/raster.rs");
-        assert!(raster.contains(&format!("pub const CHROME: u32 = {CHROME_ARGB:#08x};")));
-        assert!(raster.contains(&format!("pub const PAPER: u32 = {PAPER_ARGB:#08x};")));
-        let chrome = include_str!("../../../../../td-ui/src/chrome.rs");
-        assert!(chrome.contains(&format!(
+        let palette = include_str!("../../../../../td-draw/src/palette.rs");
+        assert!(palette.contains(&format!("pub const CHROME: u32 = {CHROME_ARGB:#08x};")));
+        assert!(palette.contains(&format!("pub const PAPER: u32 = {PAPER_ARGB:#08x};")));
+        assert!(palette.contains(&format!(
             "pub const SELECTED_ROW: u32 = {SELECTED_ARGB:#010x};"
         )));
         let [_, gr, gg, gb] = CHROME_ARGB.to_be_bytes();
