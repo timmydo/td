@@ -146,7 +146,11 @@ stylesheet through computed-style references; that lifetime retains the
 original budget charge. td-web's displayed and incoming pages, decoded
 pictures, fitted copies and held save bodies retain shared admissions
 through their owners (td-web/DESIGN.md §3 and §10, "Memory"); its
-picture-decoding allowance remains a conservative external model. Prose
+picture-decoding allowance remains a conservative external model, and
+its profile is td-kv's std-heap tables, outside these budgets and held
+by its own entry, byte and file bounds (td-web/DESIGN.md §6, "The
+profile"); its td-kv inserts are recorded debt, and td-kv's removes,
+which the guard does not name, allocate as well. Prose
 measurement caches own actual capacity: the render thread's, which make
 and lay out a page, under that page's budget; the window's, which hit
 test and paint, under td-web's page root. Cache admission failure falls

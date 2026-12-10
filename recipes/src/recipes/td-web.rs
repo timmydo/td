@@ -8,7 +8,8 @@ use crate::types::Recipe;
 /// td-picture, the picture path it decodes through), td-compositor for
 /// the font and wire sources td-ui mounts, engine for td-png's
 /// checksums, td-inflate for its decoder and td-util for its DEFLATE
-/// encoder, td-civil for cookies' expiry dates, td-adblock for the filter
+/// encoder, td-civil for cookies' expiry dates, td-kv for its profile,
+/// td-adblock for the filter
 /// lists it blocks requests by, the dev-only td-fs its
 /// tests' scratch comes from and td-test-compositor its native cases
 /// drive the compositor with, the
@@ -32,6 +33,7 @@ pub fn recipe() -> Recipe {
             "td-gif",
             "td-html",
             "td-jpeg",
+            "td-kv",
             "td-layout",
             "td-math",
             "td-page",
@@ -89,6 +91,7 @@ mod tests {
                 "td-gif".into(),
                 "td-html".into(),
                 "td-jpeg".into(),
+                "td-kv".into(),
                 "td-layout".into(),
                 "td-math".into(),
                 "td-page".into(),
@@ -153,6 +156,7 @@ mod tests {
                 "td-gif",
                 "td-html",
                 "td-jpeg",
+                "td-kv",
                 "td-layout",
                 "td-math",
                 "td-page",

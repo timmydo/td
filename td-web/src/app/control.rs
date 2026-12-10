@@ -460,6 +460,10 @@ fn facts(app: &App, budget: &td_alloc::Budget) -> Result<String, td_alloc::Error
     fields.field("styles", if app.current.styles { "page" } else { "none" })?;
     fields.field("face", if app.serif { "serif" } else { "sans" })?;
     fields.field("saving", if app.saving.is_some() { "1" } else { "0" })?;
+    match &app.profile {
+        Ok(profile) => fields.field("profile", format_args!("kept {}", profile.bytes()))?,
+        Err(unkept) => fields.field("profile", unkept)?,
+    }
     fields.field(
         "line",
         app.try_status_text(budget).map_err(|_| td_alloc::Error)?,
@@ -816,6 +820,46 @@ mod tests {
             has(
                 &facts,
                 "line=not copied: the clipboard refused the selection"
+            ),
+            "{facts:?}"
+        );
+    }
+
+    /// `profile` is `kept` and its bytes, or why none is kept, which the
+    /// status row says once at startup.
+    #[test]
+    fn state_says_whether_the_profile_is_kept() {
+        let mut app = app(site());
+        assert!(has(&state(&mut app), "profile=none"));
+        let dir = td_fs::TempDir::new("td-web-profile").unwrap();
+        let file = dir.path().join("td-web/profile.tdkv");
+        let aside = dir.path().join("td-web/profile.tdkv.damaged");
+        app.message = None;
+        app.keep_profile(crate::profile::open_at(&file, &aside));
+        let facts = state(&mut app);
+        assert!(has(&facts, "profile=kept 25"), "{facts:?}");
+        assert!(!facts.iter().any(|f| f.starts_with("line=nothing")));
+        let mut second = crate::app::tests::app(site());
+        second.keep_profile(crate::profile::open_at(&file, &aside));
+        let facts = state(&mut second);
+        assert!(has(&facts, "profile=locked"), "{facts:?}");
+        assert!(
+            has(
+                &facts,
+                "line=nothing is kept between runs: another td-web holds the profile"
+            ),
+            "{facts:?}"
+        );
+        drop(app);
+        std::fs::write(&file, b"not a td-kv log, and long enough").unwrap();
+        let mut third = crate::app::tests::app(site());
+        third.keep_profile(crate::profile::open_at(&file, &aside));
+        let facts = state(&mut third);
+        assert!(has(&facts, "profile=kept 25"), "{facts:?}");
+        assert!(
+            has(
+                &facts,
+                &format!("line={}", crate::profile::SET_ASIDE_NOTICE)
             ),
             "{facts:?}"
         );

@@ -43,6 +43,7 @@ use crate::fetch;
 use crate::forms::Forms;
 use crate::pick::{self, Picked, Picker};
 use crate::pictures::{self, Pictures};
+use crate::profile::{self, Profile, Unkept};
 use crate::save;
 use crate::subresource::{self, Slots};
 use td_page::controls::State as _;
@@ -809,6 +810,9 @@ pub struct App {
     /// The session's cookies (DESIGN.md §6, "Cookies"), which its
     /// navigations, saves and own-site subresources send and keep.
     cookies: cookies::Shared,
+    /// What td-web keeps between runs (DESIGN.md §6, "The profile"), or
+    /// why it keeps nothing this run.
+    profile: Result<Profile, Unkept>,
     /// What the session's requests are blocked by, and the sites the
     /// person turned blocking off for (DESIGN.md, "Blocking").
     blocking: Blocking,
@@ -1216,6 +1220,7 @@ impl App {
         Ok(Self {
             fetcher,
             cookies,
+            profile: Err(Unkept::Absent),
             blocking,
             window_budget: renderer.budget().try_clone().map_err(|_| String::new())?,
             renderer,
@@ -1267,6 +1272,23 @@ impl App {
 
     pub fn open(&mut self, address: &str) {
         self.go(address);
+    }
+
+    /// Keeps `opened` as the run's profile; the status row says once
+    /// why there is none, or that a damaged one was set aside.
+    fn keep_profile(&mut self, opened: Result<profile::Opened, Unkept>) {
+        self.profile = match opened {
+            Ok(opened) => {
+                if opened.set_aside {
+                    self.message = Some(Cow::Borrowed(profile::SET_ASIDE_NOTICE));
+                }
+                Ok(opened.profile)
+            }
+            Err(unkept) => {
+                self.message = Some(Cow::Borrowed(unkept.notice()));
+                Err(unkept)
+            }
+        };
     }
 
     // Geometry.
@@ -5186,6 +5208,10 @@ fn run_window(start: Option<String>, control: Option<Control<Payload>>) -> Resul
         prose.as_ref().map(Faces::data).cloned(),
     )?;
     app.home = std::env::var_os("HOME").map(PathBuf::from);
+    app.keep_profile(crate::profile::open(
+        std::env::var_os(td_ui::xdg::Base::Data.variable()).as_deref(),
+        app.home.as_deref().map(std::path::Path::as_os_str),
+    ));
     app.control = control;
     let bus = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
     app.links = crate::links::start(

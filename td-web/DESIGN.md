@@ -32,10 +32,10 @@ link (§7), and to ask the portal's FileChooser for the files the person
 picks for a form ("Form controls"), and calls no other portal and no
 audio service; it listens on no socket but td-ui's
 control socket, and that only when run on a host with one (§8,
-"Driving"); it keeps no
-cookie, cache or history on disk: its cookies are kept in memory for
-the session alone (§6, "Cookies"), and it
-writes no file but one the person saves into
+"Driving"); it keeps no cache on disk, and nothing between runs but
+its profile, one bounded store in its own account's data directory
+(§6, "The profile"); it
+writes no other file but one the person saves into
 a Downloads the human granted it (§5, "Saving"); it has no GPU path
 (td-ui renders in software, td-ui/DESIGN.md "The GPU path"); and it is
 not registered as `BROWSER`, nor the OpenURI target unless a caller asks
@@ -51,7 +51,8 @@ making, laying out and painting a page (§10) with `td-html` for
 markup's tree, `td-css` for style sheets, `td-dom` for the tree's HTML
 projection and `td-layout` for layout, `td-charset` for text in
 other encodings, `td-fetch-client` for the network, `td-url` for URLs,
-`td-civil` for cookies' expiry dates, and `td-picture` for pictures,
+`td-civil` for cookies' expiry dates, `td-kv` for the profile (§6, "The
+profile"), as td-mail's and td-news's stores, and `td-picture` for pictures,
 the bounded path over the shared decoders (`td-png`, `td-jpeg`,
 `td-gif`, `td-webp`, `td-avif`), shared crate code any page reader may
 take at its own limits; td-web's are a document's body and
@@ -132,8 +133,10 @@ cpu-max=100000 100000
 ```
 
 No `shared=network`: td-web holds no network. No `[Filesystem]` grant:
-td-web keeps nothing between runs, and a later increment that does keeps
-its state in the account's own home, which is private to it. In
+what td-web keeps between runs, its profile (§6, "The profile"), is in
+the account's own data directory, which every jail binds writable at
+`/home/td/.local/share` from the account's home
+(`applications/jail.md`, "Mount plan") and which is private to it. In
 WORKLOADS.md's terms td-web is already the target shape: an account of
 its own (its reserved row carries into the workload ledger), a private
 home, and none of the human's files but what the human grants. One
@@ -168,7 +171,8 @@ the root shares its allocation-attempt allowance with its children on every
 thread. Normal browsing admits unlimited attempts within the byte limit.
 What td-alloc does not hold is a fixed term beside it: the window,
 td-ui's atlas pages, the bodies of the fetches out, the filter lists'
-index, in a budget of its own, and their text ("Blocking") and
+index, in a budget of its own, and their text ("Blocking"), the
+profile's tables (§6, "The profile") and
 `WORKING` (§10, "Memory" and "The jail"). Every heavy step runs on
 one render thread, for every fetch thread, one job at a time; a
 navigation stopped or overtaken before its turn takes none, and a
@@ -328,8 +332,8 @@ thread while the window's paints (§10).
 td-jail gives td-web an allowlist seccomp program in place of the
 standard one, derived from its realized binary as mail's and news's
 were (`applications/jail.md#per-application-allowlists`): the list every
-td static application shares, without td-kv's `fdatasync`, which mail
-and news add and td-web does not link. What is off it answers `ENOSYS`;
+td static application shares and td-kv's `fdatasync`, which mail and
+news add too. What is off it answers `ENOSYS`;
 `socket` is `AF_UNIX` alone and `ioctl` `FIONBIO` alone. A change that
 reaches for another operating-system facility, in td-web or a crate it
 links, derives the list again, or that path fails in the jail. The
@@ -341,7 +345,12 @@ it negotiates no descriptor passing and sends no signal. Saving (§5) is held to
 creates, writes, syncs, empties and unlinks a file (`openat`, `read`, `write`,
 `fsync`, `ftruncate`, `statx`, `unlink`), calls td-ui's shared-memory
 buffers and theme file already make, and renames and links nothing,
-which would want `renameat2` or `linkat`.
+which would want `renameat2` or `linkat`. The profile (§6, "The
+profile") reaches what td-kv reaches for td-news's cache: it makes its
+directory (`mkdir`), opens and locks its file (`openat`, `flock`),
+reads, appends and syncs it (`read`, `write`, `lseek`, `fdatasync`,
+`fsync`), cuts a torn tail (`ftruncate`), and renames a rewritten log,
+or a damaged one set aside, into place (`rename`), each on the list.
 
 **Its own fetch service.** A service-account jail takes the fetch
 socket only from its own runtime directory, owned by its own UID
@@ -749,12 +758,57 @@ A td-web window keeps, in memory only: its back and forward history
 a form's POST that form's body, in the window's budget, and how the POST
 that answered went, its cookies' context and its reach), the current
 document and its layout, its cookies (below), and the sites blocking is
-off for ("Blocking"). Nothing is written to
-disk, no cookie, cache, history or bookmark, but a file the person
-saves into Downloads (§5, "Saving"), which is the human's, not td-web's
-state. Closing the window forgets everything. A later increment that
-keeps state writes it under the account's own home, never in the login
-user's.
+off for ("Blocking"). Closing the window forgets all of it. What
+td-web keeps between runs is its profile, below, written under the
+account's own home and never in the login user's; the only other file
+it writes is one the person saves into Downloads (§5, "Saving"), which
+is the human's, not td-web's state. No cache is kept on disk.
+
+**The profile.** One td-kv store (`td-kv/src/lib.rs`: an append-only,
+fsynced log under an exclusive lock, its live entries held in memory),
+as td-mail's and td-news's are, at `td-web/profile.tdkv` under the
+data directory (`XDG_DATA_HOME`, else `HOME/.local/share`), which in
+the jail is the account's own (§3). `profile.rs` holds it:
+
+- **One td-web at a time.** td-kv's lock refuses a second process; a
+  td-web that finds the profile held, or has no absolute data
+  directory, runs on keeping nothing between runs, and its status row
+  says so once at startup (`nothing is kept between runs: ...`).
+- **Versioned.** A `meta` table holds `version`, `1`. A new store is
+  stamped with it. A store of another version, or one holding tables
+  but no version, is not used and is otherwise left as it is (td-kv
+  opening it cuts a torn tail, as it does any): a later format migrates
+  its own predecessor, and an earlier td-web never writes over a later
+  one's entries.
+- **Bounded.** At most `BUDGET` (1.5 MiB) of entries, as td-kv counts
+  one (its table's name, key and value and 13 bytes of framing), and
+  `MAX_ROWS` (4096) entries; a file past `MAX_FILE` (6 MiB) is not
+  read, one of exactly that size is. td-kv rewrites its log once it is
+  past twice its live entries, so a file td-web writes stays under
+  three times `BUDGET` and one commit. A profile past any of these is
+  not used and is otherwise left as it is. In memory td-kv's tables are
+  std heap, outside td-alloc: §10's "The jail" counts them as a fixed
+  term, which holds for a profile td-web wrote. td-kv replays a file
+  whole before `MAX_ROWS` and `BUDGET` can be checked, so a file of
+  `MAX_FILE` that another writer filled with tiny entries could cost
+  several times the term before it is refused; only td-web writes the
+  account's data directory (§3), and `MAX_FILE` is what bounds such a
+  file.
+- **Damage.** A crash's torn tail td-kv repairs itself. A file it
+  cannot read otherwise is renamed to `profile.tdkv.damaged`, replacing
+  any set aside before, never removed, since what it holds is the
+  person's, and a new profile begun; the status row says so.
+- **At rest.** The profile is plain bytes on the disk, as td-mail's and
+  td-news's stores are: td-web adds no encryption of its own and holds
+  no key. The disk layer is what protects it, the whole td volume
+  under LUKS2 when the machine was installed encrypted
+  (td-install/ENCRYPTION.md, "Scope"); on an unencrypted install
+  anyone who reads the disk reads it. Within the running system the
+  account's home is td-web's alone (§3).
+
+The control seam's `profile` field (§8, "Driving") is `kept` and the
+bytes the profile holds, or why none is kept: `none`, `no-directory`,
+`locked`, `too-large`, `version` or `unreadable`.
 
 **Cookies.** td-web keeps a cookie jar, `cookies.rs`, as RFC 6265bis
 specifies one, with the four decisions the user took (2026-12-05):
@@ -1121,7 +1175,8 @@ prints the action table.
   under the pointer; `selection`, `some` or `none`; `query` and
   `matches`, find's; `encoding`, the encoding row's text (§5,
   "Encodings"); `styles`, `page` or `none`; `face`, `sans` or
-  `serif`; `saving`, `1` while a save runs, else `0`; and `line`, the
+  `serif`; `saving`, `1` while a save runs, else `0`; `profile`, as
+  §6's "The profile" lists; and `line`, the
   status row's text, which find's row or the encoding row replaces
   while it has the focus and no message is shown (its text is then
   `query` or `encoding`). Field and
@@ -1611,6 +1666,11 @@ relayout does not fit beside it and lets the old layout go first.
   thread, and so by its slot, until the render thread has decoded it;
 - the cookie jar, 2.2 MB: its 2 MiB `TERM` and its headers' 96 KiB
   `HEADERS` (§6, "Cookies");
+- the profile's td-kv tables, 10.5 MB (§6, "The profile"): twice its
+  `BUDGET` of entries with each of its `MAX_ROWS` entries' key and
+  value allocations and map slot reckoned at 128 bytes, since a commit
+  copies the tables a reader still holds, and the one record replaying
+  or writing holds whole, at most `MAX_FILE`;
 - the filter lists, 6.8 MB: their index's budget, `blocking::INDEX`
   (3 MiB and its control block), and the 3.5 MiB of their text it reads,
   resident once read ("Blocking");
@@ -1624,8 +1684,8 @@ relayout does not fit beside it and lets the old layout go first.
   GitHub's sheets.
 
 With the root's `PAGES` (not td-ui's `prose::PAGES`) that is 145 +
-13.5 + 67.1 + 33.6 + 2.2 + 6.8 + 67.1 + 335.5 = 670.8 MB, 33 MB under
-`memory-high` (704 MB), with `memory-max` 800 MiB, §3's keyfile. A
+13.5 + 67.1 + 33.6 + 2.2 + 10.5 + 6.8 + 67.1 + 335.5 = 681.3 MB, 23 MB
+under `memory-high` (704 MB), with `memory-max` 800 MiB, §3's keyfile. A
 test,
 `the_page_budgets_fit_the_jail`, holds that sum at least 20 MB under
 `memory-high`, the term ceilings summing to `PAGES` and the root's

@@ -49,10 +49,19 @@ mod tests {
                 <= crate::cookies::FETCHES
         );
         let cookies = crate::cookies::TERM + crate::cookies::HEADERS;
+        // The profile's td-kv tables, outside td-alloc (DESIGN.md §6, "The
+        // profile"): its entries' bytes and, each, its key's and value's
+        // allocations and its map slot, reckoned at 128 bytes; twice, as a
+        // commit copies the tables a reader still holds; and the one
+        // record replaying or writing holds whole, at most the file.
+        const ROW_MEMORY: usize = 128;
+        let profile = 2 * (crate::profile::BUDGET + crate::profile::MAX_ROWS * ROW_MEMORY)
+            + crate::profile::MAX_FILE as usize;
         let total = WINDOW
             + td_ui::prose::ATLAS
             + bodies
             + cookies
+            + profile
             + subresources
             + td_layout::WORKING_BYTES
             // The filter lists' index and the text it reads ("Blocking").

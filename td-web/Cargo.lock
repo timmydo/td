@@ -129,6 +129,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-kv"
+version = "0.1.0"
+
+[[package]]
 name = "td-layout"
 version = "0.1.0"
 dependencies = [
@@ -260,6 +264,7 @@ dependencies = [
  "td-fs",
  "td-html",
  "td-jpeg",
+ "td-kv",
  "td-layout",
  "td-page",
  "td-picture",

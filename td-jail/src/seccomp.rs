@@ -830,8 +830,7 @@ const APPLICATION_ALLOWED: &[u32] = &[
 ];
 
 // What td-mail and td-secret reach and td-news and td-open do not. Its
-// fdatasync is td-kv's sync_data, which news reaches too and td-web does
-// not link.
+// fdatasync is td-kv's sync_data, which news and td-web reach too.
 const MAIL_ALLOWED: &[u32] = &[
     55,  // getsockopt: td-secret's peer_uid
     75,  // fdatasync: td-kv
@@ -842,14 +841,17 @@ const MAIL_ALLOWED: &[u32] = &[
     319, // memfd_create: td-secret's create_credential
 ];
 
-// td-kv's sync_data, which td-web does not link.
+// td-kv's sync_data.
 const NEWS_ALLOWED: &[u32] = &[
     75, // fdatasync: td-kv
 ];
 
-// td-web reaches nothing beyond what every application does: its threads,
-// fetches, decoders and unwinding name no other number.
-const WEB_ALLOWED: &[u32] = &[];
+// td-kv's sync_data, for td-web's profile. Beyond it td-web reaches what
+// every application does: its threads, fetches, decoders, unwinding and
+// td-kv's file calls name no other number.
+const WEB_ALLOWED: &[u32] = &[
+    75, // fdatasync: td-kv
+];
 
 pub(crate) fn application_program(filter: ApplicationFilter) -> io::Result<Vec<SockFilter>> {
     match filter {
@@ -1516,7 +1518,7 @@ mod tests {
         );
         assert_eq!(MAIL_ALLOWED, &[55, 75, 84, 91, 93, 263, 319]);
         assert_eq!(NEWS_ALLOWED, &[75]);
-        assert!(WEB_ALLOWED.is_empty());
+        assert_eq!(WEB_ALLOWED, &[75]);
     }
 
     #[test]

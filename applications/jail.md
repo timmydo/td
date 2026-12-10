@@ -938,9 +938,12 @@ that fails for a person. The vDSO adds nothing of its own: the fallbacks
 of `clock_gettime` and `getrandom`, the two vDSO-backed functions these
 binaries hold, are numbers already listed. The shared list is what all
 three packages and td-jail's stage 2 reach. The mail list adds what
-td-mail and td-secret reach and td-news and td-open do not; mail and
-news add td-kv's `fdatasync`, which td-web does not link; and web adds
-nothing. td-web's binary names no number td-news's does not: its render
+td-mail and td-secret reach and td-news and td-open do not; and all
+three add td-kv's `fdatasync`, td-web for its profile (td-web/DESIGN.md
+§6, "The profile"). td-web's binary names no number td-news's does
+not: its profile reaches td-kv's calls as td-news's cache does (`openat`,
+`flock`, `read`, `write`, `lseek`, `fdatasync`, `fsync`,
+`ftruncate`, `rename`, `unlink`, `mkdir`, `statx`), and its render
 and fetch threads (`clone`, glibc having tried `clone3`), each thread's
 malloc arena (`mmap`, `mprotect`, `madvise`), its decoders and the
 unwinding that catches a rendering's panic reach only listed calls, and
@@ -958,9 +961,9 @@ threads already use, so it adds no number.
 list across the whole table, and to its argument rules. The realized C
 probe installs each exported program through witnesses: `getppid` and
 `FIONREAD` on a socket succeed on any kernel without the filter, so
-their refusal can only be the filter's, and `fdatasync` on no
-descriptor, which any kernel answers `EBADF`, tells web's program from
-the others. It starts a thread under each. The QEMU leg runs that on the
+their refusal can only be the filter's, `memfd_create` tells mail's
+program from the others, and `fdatasync` on no descriptor answers
+`EBADF` under each, as any kernel does. It starts a thread under each. The QEMU leg runs that on the
 target kernel with no allowance for inherited confinement, as part of
 `TD-JAIL-SECCOMP-PROBE-OK`; `td-jail-test` also runs it, and skips it as
 it does the standard program's when its build is already confined. A
