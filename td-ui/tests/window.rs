@@ -48,6 +48,8 @@ enum Record {
     /// Phase, position, `extend`, `follow`.
     Pointer(PointerPhase, i64, i64, bool, bool),
     Context(i64, i64),
+    /// A middle press, which the recorder takes only when asked to.
+    Middle(i64, i64),
     CancelPointer,
     Hover(Option<(i64, i64)>),
     Wheel(isize, isize),
@@ -120,6 +122,8 @@ struct Recorder {
     show_keys: bool,
     /// Paints a prose glyph beside the corner's.
     prose: bool,
+    /// Takes the middle button's presses, as `Record::Middle`.
+    middle: bool,
 }
 
 impl Recorder {
@@ -150,6 +154,7 @@ impl Recorder {
             help_on: None,
             show_keys: false,
             prose: false,
+            middle: false,
         }
     }
     fn paints(&self) -> usize {
@@ -211,6 +216,19 @@ fn prose_glyph(surface: Surface) -> td_ui::raster::Draw {
 impl Handler for Recorder {
     fn title(&self) -> &str {
         &self.title
+    }
+    fn middle(&mut self, x: i64, y: i64) -> Flow {
+        if !self.middle {
+            return Flow::Continue;
+        }
+        let record = Record::Middle(x, y);
+        let quit = self.quit_on.as_ref() == Some(&record);
+        self.inputs.push(record);
+        if quit {
+            Flow::Quit
+        } else {
+            Flow::Continue
+        }
     }
     fn motion(&mut self, at: Option<(i64, i64)>) {
         self.motions.push(at);
@@ -1042,6 +1060,81 @@ fn the_key_list_ends_motion_until_it_closes() {
     w.end_turn(20_000, false).unwrap();
     assert!(w.help().is_open());
     assert_eq!(w.handler().motions.last(), Some(&None));
+}
+
+/// A handler that takes nothing but what every handler must.
+struct Plain;
+
+impl Handler for Plain {
+    fn app_id(&self) -> &str {
+        "td-plain"
+    }
+    fn title(&self) -> &str {
+        "Plain"
+    }
+    fn input(&mut self, _: Input<'_>, _: &mut dyn Clipboard) -> Flow {
+        Flow::Continue
+    }
+    fn poll(&mut self, _: u64) -> Flow {
+        Flow::Continue
+    }
+    fn wait_ms(&self, _: u64) -> u64 {
+        1000
+    }
+    fn needs_redraw(&self) -> bool {
+        false
+    }
+    fn paint(&mut self, _: &mut Raster<'_, '_>, _: Surface) -> td_ui::wayland::Result<()> {
+        Ok(())
+    }
+}
+
+/// The middle button's press goes to a handler that takes it, where the
+/// pointer is, but not while the left is held or the key list is open,
+/// and its release is nothing; a handler that does not take it hears
+/// nothing, no other input among it, as before the button was taken.
+#[test]
+fn the_middle_button_reaches_only_a_handler_that_takes_it() {
+    assert_eq!(
+        Plain.middle(3, 4),
+        Flow::Continue,
+        "the default does nothing"
+    );
+    let mut handler = Recorder::new();
+    let (mut w, _peer, _keyboard, pointer) = fixture(&mut handler);
+    configure(&mut w, 800, 480);
+    w.event(message(pointer, 0, &[2, SURFACE, fixed(20), fixed(35)]))
+        .unwrap();
+    let seen = w.handler().inputs.len();
+    w.event(message(pointer, 3, &[3, 0, 0x112, 1])).unwrap();
+    w.event(message(pointer, 3, &[4, 0, 0x112, 0])).unwrap();
+    assert_eq!(w.handler().inputs.len(), seen, "not taken, nothing heard");
+    w.handler_mut().middle = true;
+    w.event(message(pointer, 3, &[5, 0, 0x112, 1])).unwrap();
+    assert_eq!(last(&w), Some(&Record::Middle(20, 35)));
+    let seen = w.handler().inputs.len();
+    w.event(message(pointer, 3, &[6, 0, 0x112, 0])).unwrap();
+    assert_eq!(w.handler().inputs.len(), seen, "its release is nothing");
+    // While the left button is held, a middle press is nothing.
+    w.event(message(pointer, 3, &[7, 0, 0x110, 1])).unwrap();
+    let seen = w.handler().inputs.len();
+    w.event(message(pointer, 3, &[8, 0, 0x112, 1])).unwrap();
+    assert_eq!(w.handler().inputs.len(), seen);
+    w.event(message(pointer, 3, &[9, 0, 0x110, 0])).unwrap();
+    // Nor while the key list is open.
+    w.handler_mut().show_keys = true;
+    w.end_turn(20_000, false).unwrap();
+    assert!(w.help().is_open());
+    let seen = w.handler().inputs.len();
+    w.event(message(pointer, 3, &[10, 0, 0x112, 1])).unwrap();
+    assert_eq!(w.handler().inputs.len(), seen);
+    assert!(w.help().is_open(), "nor does it close the list");
+    // A handler may close the window from it.
+    w.event(message(pointer, 3, &[11, 0, 0x110, 1])).unwrap();
+    w.event(message(pointer, 3, &[12, 0, 0x110, 0])).unwrap();
+    w.handler_mut().quit_on = Some(Record::Middle(20, 35));
+    w.event(message(pointer, 3, &[13, 0, 0x112, 1])).unwrap();
+    assert!(w.client().closed());
 }
 
 #[test]

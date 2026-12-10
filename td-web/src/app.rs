@@ -4672,6 +4672,19 @@ impl App {
         })
     }
 
+    /// What waits on the person let go unsent by an act of theirs other
+    /// than a key (DESIGN.md, "Form controls"); whether its prompt was
+    /// shown, which the status row then says it is not sent in place of.
+    fn let_unsent(&mut self) -> bool {
+        let unsent = self.prompted();
+        self.current.pending = None;
+        if unsent {
+            self.message = Some(Cow::Borrowed("the form is not sent"));
+            self.redraw = true;
+        }
+        unsent
+    }
+
     /// Presses `node` if it is a button, an enabled one in a form doing
     /// what its type says (`controls::press`): a submit button submitting
     /// that form by itself, a plain one nothing. Whether it is a button.
@@ -6300,7 +6313,7 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
     ("Ctrl+Tab, Ctrl+Shift+Tab", "next or previous tab"),
     ("Ctrl+1..Ctrl+8, Ctrl+9", "that tab, or the last"),
     (
-        "Ctrl+click, Ctrl+Return",
+        "Ctrl+click, middle click, Ctrl+Return",
         "open a link in a tab behind, loaded when shown",
     ),
     ("Ctrl+W", "close the tab; the window with its last"),
@@ -6335,15 +6348,7 @@ impl Handler for App {
                 | Input::PasteImage { .. }
                 | Input::Context { .. }
         );
-        let mut unsent = false;
-        if acts && self.current.pending.is_some() {
-            unsent = self.prompted();
-            self.current.pending = None;
-            if unsent {
-                self.message = Some(Cow::Borrowed("the form is not sent"));
-                self.redraw = true;
-            }
-        }
+        let unsent = acts && self.let_unsent();
         match input {
             // A key held past the repeat delay repeats the press that
             // raised a prompt: never its answer, nor anything else while
@@ -6499,6 +6504,38 @@ impl Handler for App {
         self.frame(surface, raster);
         self.redraw = false;
         Ok(())
+    }
+
+    /// A middle press: on a link, or an image in no link, it opens in a
+    /// tab behind, as a Control press does; on a tab in the strip, it
+    /// closes that tab; elsewhere it does nothing, pasting no primary
+    /// selection (DESIGN.md, "Tabs").
+    fn middle(&mut self, x: i64, y: i64) -> Flow {
+        self.track_field();
+        // A press, as `input` takes one: a waiting submission goes unsent.
+        let unsent = self.let_unsent();
+        self.message = None;
+        if let Some(strip) = self.strip().filter(|strip| strip.rect().contains(x, y)) {
+            if let Some(TabHit::Select(at) | TabHit::Close(at)) = strip.hit(x, y) {
+                self.close_tab_at(at);
+            }
+        } else if self.page_rect().contains(x, y) {
+            // A form control in the ring has no address: it opens nothing.
+            match self.link_at(x, y) {
+                Some(link) => self.follow_link(link, true),
+                None => {
+                    if let Some(image) = self.image_at(x, y) {
+                        self.follow_src(image, true);
+                    }
+                }
+            }
+        }
+        if unsent {
+            self.message = Some(Cow::Borrowed("the form is not sent"));
+        }
+        self.track_field();
+        self.redraw = true;
+        self.flow()
     }
 
     fn motion(&mut self, at: Option<(i64, i64)>) {
@@ -7401,6 +7438,64 @@ mod tests {
         assert_eq!(app.address.text(), "https://example.org/pic");
         let lax = ("https://example.org/pic".to_string(), "l=1".to_string());
         assert_eq!(table.sent().last(), Some(&lax));
+        idle(&app);
+    }
+
+    /// A middle click opens a link, or an image in no link, in a tab
+    /// behind, as a Control click does, and closes a tab in the strip;
+    /// on text or a form control it does nothing.
+    #[test]
+    fn a_middle_click_opens_behind_and_closes_a_tab() {
+        let page = "<title>M</title><p>plain words <a href=/a>to a</a> \
+                    <img src=/p.png alt=pic> <input id=f value=field>";
+        let table = Arc::new(
+            site()
+                .page("https://example.org/m", "text/html", page)
+                .picture("https://example.org/p.png", &png(4, 4, [9, 9, 9])),
+        );
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/m");
+        wait(&mut app, |app| app.slots.out() == 0);
+        relaid(&mut app);
+        let (x, y) = point(&app, 0, 1);
+        assert_eq!(app.middle(x, y), Flow::Continue);
+        assert_eq!(app.tabs.len(), 1, "text opens nothing");
+        let at = on_control(&app, by_id(&app, "f"));
+        app.middle(at.0, at.1);
+        assert_eq!(app.tabs.len(), 1, "a control opens nothing");
+        // The link's first pixel, and then the image's, which is in no
+        // link, each found on the page as it is laid then (the strip
+        // comes with the first tab opened).
+        fn first(app: &mut App, on: fn(&mut App, i64, i64) -> bool) -> (i64, i64) {
+            let page = app.page_rect();
+            (page.y..page.y + i64::from(page.height))
+                .flat_map(|y| (0..i64::from(page.width)).map(move |x| (x, y)))
+                .find(|&(x, y)| on(app, x, y))
+                .unwrap()
+        }
+        let on_link: fn(&mut App, i64, i64) -> bool = |app, x, y| app.link_at(x, y) == Some(0);
+        let on_image: fn(&mut App, i64, i64) -> bool =
+            |app, x, y| app.link_at(x, y).is_none() && app.image_at(x, y).is_some();
+        for (on, url) in [
+            (on_link, "https://example.org/a"),
+            (on_image, "https://example.org/p.png"),
+        ] {
+            relaid(&mut app);
+            let at = first(&mut app, on);
+            let before = app.tabs.len();
+            assert_eq!(app.middle(at.0, at.1), Flow::Continue);
+            assert_eq!(app.tabs.len(), before + 1, "{url}");
+            assert_eq!(app.tabs.active(), 0, "behind");
+            let parked = app.tabs.iter().flatten().last().unwrap();
+            assert_eq!(parked.here.as_ref().unwrap().url.text(), url);
+        }
+        // A middle click on a tab in the strip closes it.
+        let count = app.tabs.len();
+        let strip = app.strip().unwrap();
+        let second = strip.tab(1).unwrap();
+        app.middle(second.x + 4, second.y + 4);
+        assert_eq!(app.tabs.len(), count - 1);
+        assert_eq!(app.tabs.active(), 0);
         idle(&app);
     }
 
@@ -12843,6 +12938,12 @@ mod tests {
             },
             &mut board,
         );
+        assert!(app.current.pending.is_none());
+        assert_eq!(app.status_text(), "the form is not sent");
+        // So does a middle press, on nothing it opens.
+        key(&mut app, "Return");
+        assert!(app.prompted());
+        assert_eq!(app.middle(0, 0), Flow::Continue);
         assert!(app.current.pending.is_none());
         assert_eq!(app.status_text(), "the form is not sent");
         // A prompt no longer shown (another message over it) is no

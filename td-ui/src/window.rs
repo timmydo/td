@@ -44,6 +44,8 @@ pub const DEFAULT_HEIGHT: usize = 600;
 const LEFT: u32 = 0x110;
 /// The right button, which asks for a context menu.
 const RIGHT: u32 = 0x111;
+/// The middle button, which a handler may take (`Handler::middle`).
+const MIDDLE: u32 = 0x112;
 
 /// The longest a turn waits while a clipboard transfer is pending: its
 /// endpoint is not in the loop's wait, so the transfer is stepped at
@@ -428,6 +430,13 @@ pub trait Handler {
     /// place again without its moving. Delivered on a change only; a
     /// handler with no use for it leaves it as it is.
     fn motion(&mut self, _at: Option<(i64, i64)>) {}
+    /// A middle-button press at a point of the surface, while the left
+    /// button is not held and the key list is closed, as `Context` is
+    /// the right's; its release is nothing. Not an `Input`, so a handler
+    /// that does not take it is unchanged: by default it does nothing.
+    fn middle(&mut self, _x: i64, _y: i64) -> Flow {
+        Flow::Continue
+    }
     /// Takes a request to withdraw the text the handler copied, asked
     /// after every input and after every poll before that turn steps a
     /// send, so a lock or a timer can take a secret back. An edge, not a
@@ -595,6 +604,15 @@ impl<'h, H: Handler> Window<'h, H> {
     /// that followed the input it quit on. A clipboard request the
     /// connection refused is the loop's error once the input is handled.
     fn deliver(&mut self, input: Input<'_>) -> Result<()> {
+        self.deliver_with(|handler, clipboard| handler.input(input, clipboard))
+    }
+
+    /// `deliver`, the handler told by `tell`, and the same edges asked
+    /// after it.
+    fn deliver_with(
+        &mut self,
+        tell: impl FnOnce(&mut H, &mut dyn Clipboard) -> Flow,
+    ) -> Result<()> {
         if self.client.closed() {
             return Ok(());
         }
@@ -610,7 +628,7 @@ impl<'h, H: Handler> Window<'h, H> {
             board,
             clock: *clock,
         };
-        let flow = handler.input(input, &mut clipboard);
+        let flow = tell(handler, &mut clipboard);
         if let Some(notice) = self.board.notice.take() {
             self.handler.notice(&notice);
         }
@@ -890,6 +908,22 @@ impl<'h, H: Handler> Window<'h, H> {
                 if !self.held && !self.keys.is_open() {
                     let (x, y) = self.pointer;
                     self.deliver_at(serial, Input::Context { x, y })?;
+                }
+            }
+            // A middle press is the handler's `middle` where the pointer
+            // is, under the same conditions; its release is nothing. A
+            // handler that does not take it hears nothing of it.
+            P::Button {
+                serial,
+                button: MIDDLE,
+                pressed: true,
+            } if self.client.entered().is_some() => {
+                if !self.held && !self.keys.is_open() {
+                    let (x, y) = self.pointer;
+                    self.board.serial = Some(serial);
+                    let delivered = self.deliver_with(|handler, _| handler.middle(x, y));
+                    self.board.serial = None;
+                    delivered?;
                 }
             }
             P::Axis(..) | P::Source(_) | P::Stop(_) | P::Discrete(..)

@@ -912,7 +912,8 @@ of its own files may name each module.
   handler reaches with each input, `WindowClipboard<'w>`, the window's,
   and `NoClipboard`, which refuses everything, for a test or a headless
   run; the `Handler` trait (`app_id`, `title`, `input` with a clipboard,
-  `poll`, `wait_ms`, `needs_redraw`, `paint`, `notice`,
+  `poll`, `wait_ms`, `needs_redraw`, `paint`, `notice`, `motion`,
+  `middle`, a middle-button press, doing nothing by default,
   `take_withdrawal`, `take_scrub`, `keys`, `take_show_keys`, `retry_live_pool_writes`,
   `frame_submitted`); `Object`,
   the empty tag; `Window<'h, H>` (`new`, `with_typeface`, `with_prose`,
@@ -2454,9 +2455,13 @@ device or seat goes, the left button is held, the list opens; a context
 press does not end it, the handler hearing `Context`), so a release or
 the list closing tells the place again without a move; it is for what a
 hover shows (a `chrome::Tooltip`), and a handler that does not take it
-never sees it; a second press while held, a release without a press, the
-right button's release, its press while the left is held, and every
-other button are nothing.
+never sees it; the middle button's press, while the left is not held
+and the key list is closed, goes to `Handler::middle` with the
+pointer's position, never as an `Input`, so only a handler that
+overrides it hears it, and one that does not hears nothing of it and
+is unchanged; a second press while held, a release without a press,
+the right and middle buttons' releases, their presses while the left
+is held or the list is open, and every other button are nothing.
 
 The loop, turn by turn: on `Bound` the window sets the title and app id,
 commits, and hands the handler the default `Resize`; on `Configure` it

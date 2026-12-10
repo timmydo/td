@@ -1381,19 +1381,21 @@ shown down (Styled documents, "Cuts"); it is not kept (Roadmap).
 
 `Ctrl+T` opens a tab with no page, last, and shows it, the address row
 focused. A link clicked with Control held, or the focused link's
-`Ctrl+Enter`, opens in a tab behind the one shown, after it and the
-tabs opened from it since it was shown, as an image with no link
-clicked with Control held opens its address; that tab fetches nothing
+`Ctrl+Enter`, or a link pressed with the middle button, opens in a tab
+behind the one shown, after it and the tabs opened from it since it
+was shown, as an image with no link so clicked opens its address
+(td-ui's window hands td-web the middle press, td-ui/DESIGN.md, "Widget
+window"; the seam has none); that tab fetches nothing
 until it is first shown, and then sends its cookies as the link followed
 from its page would have (State, "Cookies"), never as the person's own
 choice, but a link on a list of td-web's own, which is the person's
 choice there as in the tab shown (State, "Pages of td-web's own"). A
 link whose `target` is `_blank`, ASCII case-insensitively,
 opens in a new tab after the one it is on, shown at once, its history
-empty. td-ui's window delivers no middle button ("No primary selection"
-below), so a middle click opens nothing; a `target` naming another
-browsing context, and a `<base target>`, are not read, and such a link
-opens in the tab shown.
+empty. A middle press on a tab in the strip closes it, as `Ctrl+W` on
+it would; elsewhere, on text or a form control, it does nothing. A
+`target` naming another browsing context, and a `<base target>`, are
+not read, and such a link opens in the tab shown.
 
 `Ctrl+Tab` and `Ctrl+Shift+Tab` show the next and the previous tab,
 round; `Ctrl+1` to `Ctrl+8` the tab at that place and `Ctrl+9` the last,
@@ -1594,10 +1596,10 @@ relayout that keeps the page's tree, as the place at the top is.
   page cannot gather more than `MAX_COPY`; this storage is included in
   §3's root.
 - **No primary selection.** td-web sets no primary selection and pastes
-  none on a middle click: td-ui's widget window binds the primary
-  selection for no handler and delivers no middle button (td-ui/DESIGN.md,
-  "Widget window"), so that is td-ui's increment before it is td-web's
-  (§11).
+  none on a middle click, which opens a link behind ("Tabs"): td-ui's
+  widget window binds the primary selection for no handler
+  (td-ui/DESIGN.md, "Widget window"), so that is td-ui's increment
+  before it is td-web's (Roadmap).
 
 **Driving.** td-web takes td-ui's driven seam (td-ui/DESIGN.md,
 "Driving" and "The semantic seam"), so a test or an agent operates the
@@ -5076,10 +5078,9 @@ order; each is its own design amendment when it starts:
   are one party: a `$third-party` rule is not applied between them, and
   a `$~third-party` one is.
 - **Primary selection**: the page's selection offered as the primary
-  selection, and a middle click pasting it into the address row, once
-  td-ui's widget window binds it and delivers the middle button.
-- **More of tabs** (Window and keys, "Tabs"): a middle click on a link opening it
-  behind, once td-ui delivers the middle button; a `target` naming a
+  selection, and a middle click off a link pasting it into the address
+  row, once td-ui's widget window binds it.
+- **More of tabs** (Window and keys, "Tabs"): a `target` naming a
   browsing context, and `<base target>`; a parked tab's page kept while
   the root has room for it, let go first when a page needs the room,
   so a recent tab shows without a fetch and keeps its typed form text;
