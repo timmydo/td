@@ -39,7 +39,7 @@ use td_url::{Reference, Url};
 use crate::blocking::{self, Blocking, Lists, Screen, Tally};
 use crate::bookmarks;
 use crate::cookies::{self, Context, Cookies};
-use crate::document::{self, Answer, Body, Document, Dropped, Lane, Made, Renderer};
+use crate::document::{self, Answer, Body, Document, Dropped, Lane, Made, Renderer, MAX_MARKUP};
 use crate::fetch;
 use crate::forms::Forms;
 use crate::history;
@@ -121,7 +121,7 @@ struct Entry {
     /// a page shown, but, for one a navigation was cut short going to, as
     /// that navigation stood ("Cookies" under State).
     context: Context,
-    /// Its page's source shown, not the page (DESIGN.md §8, "Source").
+    /// Its page's source shown, not the page (DESIGN.md, "Source").
     source: bool,
 }
 
@@ -205,7 +205,7 @@ fn list_bytes(list: &[Entry], capacity: usize) -> usize {
     capacity * std::mem::size_of::<Entry>() + list.iter().map(Entry::held_bytes).sum::<usize>()
 }
 
-/// A tab not shown (DESIGN.md §8, "Tabs"): its history and the entry of
+/// A tab not shown (DESIGN.md, "Tabs"): its history and the entry of
 /// the page it showed or was going to, but no page; shown again, it loads
 /// that entry as a reload does.
 struct Parked {
@@ -388,6 +388,9 @@ enum Motion {
     Back,
     Forward,
     Reload,
+    /// The page shown's reader view, made beside it (DESIGN.md,
+    /// "Reader view").
+    Reader,
 }
 
 type Arrival = (Document, Option<String>);
@@ -1018,8 +1021,11 @@ pub struct App {
     back: Vec<Entry>,
     forward: Vec<Entry>,
     /// The window's tabs: the one shown is the state above, each other
-    /// parked (DESIGN.md §8, "Tabs").
+    /// parked (DESIGN.md, "Tabs").
     tabs: Tabs<Parked>,
+    /// The page and its title, kept while its reader view is shown in
+    /// its place (DESIGN.md, "Reader view").
+    reading: Option<(Current, String)>,
     loading: Option<Loading>,
     message: Option<Cow<'static, str>>,
     saving: Option<Saving>,
@@ -1059,6 +1065,10 @@ impl Drop for App {
     /// joins it, so closing does not wait for a page no one will see.
     fn drop(&mut self) {
         self.end_loading();
+        // A page kept beside its reader view goes on the render thread.
+        if let Some((page, _)) = self.reading.take() {
+            self.let_go_current(page);
+        }
         if let Some(relayout) = &self.current.relayout {
             relayout.cancel.store(true, Ordering::SeqCst);
         }
@@ -1089,17 +1099,18 @@ fn arrive(
     stopped: &Arc<AtomicBool>,
     told: &Told,
 ) -> Option<Arrival> {
-    // A source the page shown holds is made into its page with no fetch,
-    // decoded already: in UTF-8, as its label says.
+    // A source the page shown holds, or a reader view written of it, is
+    // made into its page with no fetch, in UTF-8, as its label says,
+    // under the status its page was answered with.
     if let Some((body, status)) = sheets.held.take() {
-        let reading = (Some("text/html; charset=utf-8"), None, true);
+        let reading = (Some("text/html; charset=utf-8"), None, sheets.source);
         let budget = renderer.budget();
         return match renderer
             .navigated_as(budget, url, status, reading, body, want, None, stopped)?
         {
             Ok(Made::Document(doc)) => Some((doc, fragment)),
-            // Not reached: a source is a text page, which has no sheets
-            // and no picture to make room for.
+            // Not reached: markup td-web wrote or holds, which names no
+            // sheet to fetch and is no picture to make room for.
             Ok(Made::Styles(styling)) => {
                 renderer.let_go(Dropped::Styling(styling));
                 None
@@ -1456,6 +1467,7 @@ impl App {
             back: Vec::new(),
             forward: Vec::new(),
             tabs,
+            reading: None,
             loading: None,
             message: None,
             saving: None,
@@ -1665,12 +1677,13 @@ impl App {
         }
     }
 
-    // Tabs (DESIGN.md §8, "Tabs").
+    // Tabs (DESIGN.md, "Tabs").
 
     /// The tab shown let go: its navigation out stopped, its page and
     /// what waited on the person let go; its history and the entry of
     /// the page it shows or was going to given back.
     fn leave_tab(&mut self) -> (Vec<Entry>, Vec<Entry>, Option<Entry>) {
+        self.leave_reader();
         self.let_pending_go();
         // A navigation out: the page it goes to is the tab's, a new
         // page's as it would have arrived, the page shown going back.
@@ -1767,9 +1780,12 @@ impl App {
     }
 
     /// The tab shown parked, as `leave_tab` leaves it, what it keeps
-    /// charged to the window's budget; none, and nothing changed, when
-    /// that budget refuses it.
+    /// charged to the window's budget, a reader view left for its page
+    /// first; none when that budget refuses it, the tab then shown as it
+    /// was but for its reader view, left all the same.
     fn park(&mut self) -> Option<Parked> {
+        // A tab keeps its page's entry, not its reader view's.
+        self.leave_reader();
         let budget = &self.window_budget;
         let label = td_alloc::BudgetString::copy(budget, tab_label(self.tab_name())).ok()?;
         // A new page's navigation out puts the page shown on Back.
@@ -2061,6 +2077,9 @@ impl App {
         if doc.source {
             return Err("this is a page's source already");
         }
+        if self.reading.is_some() {
+            return Err("a reader view shows no source; Ctrl+Alt+R shows the page");
+        }
         if self.loading.is_some() {
             return Err("no source while the page loads; Escape stops it");
         }
@@ -2129,6 +2148,96 @@ impl App {
         };
         // Stopped or refused, the paper holds it, which a reload fetches.
         self.start(entry, Motion::New, true, Context::SameSite, Some(body));
+    }
+
+    /// The page shown's reader view in its place, the page kept beside
+    /// it; or, shown, the page again as it was left (DESIGN.md,
+    /// "Reader view"). A reader view being made is stopped.
+    fn toggle_reader(&mut self) {
+        if self.reading.is_some() {
+            return self.leave_reader();
+        }
+        if let Some(loading) = &self.loading {
+            if loading.motion == Motion::Reader {
+                self.stop();
+            } else {
+                self.message = Some(Cow::Borrowed(
+                    "no reader view while the page loads; Escape stops it",
+                ));
+            }
+            return;
+        }
+        // Its answer is the page's, which the reader view would hide.
+        if self.current.picking.is_some() {
+            self.message = Some(Cow::Borrowed(
+                "no reader view while files are chosen; Escape lets the choice go",
+            ));
+            return;
+        }
+        let doc = &self.current.doc;
+        let page = match (&doc.body, &doc.url) {
+            _ if doc.source => Err("a page's source has no reader view"),
+            (Body::Page(page), Some(_)) => match page.tree.source() {
+                Source::Markup => Ok(page),
+                Source::Text => Err("a text page has no reader view: it is its text"),
+                Source::Own => Err("td-web's own page has no reader view"),
+            },
+            (Body::Picture(_), _) => Err("a picture has no reader view"),
+            _ => Err("no page from the web to read"),
+        };
+        let budget = &self.window_budget;
+        let written = page.and_then(|page| {
+            let base = self.base().ok_or("no page from the web to read")?;
+            let reader = crate::reader::markup(&page.tree, &base, budget, MAX_MARKUP)
+                .map_err(|_| "no reader view: no memory for it")?;
+            let url = self
+                .current
+                .doc
+                .url
+                .as_ref()
+                .and_then(|url| copy_url(budget, url));
+            let body = td_alloc::copy_vec(budget, reader.as_bytes()).ok();
+            url.zip(body).ok_or("no reader view: no memory for it")
+        });
+        let (url, body) = match written {
+            Ok(written) => written,
+            Err(why) => {
+                self.message = Some(Cow::Borrowed(why));
+                return;
+            }
+        };
+        // Under the page's status, as the status row says of the page.
+        let body = (body, self.current.doc.status);
+        let entry = Entry {
+            url,
+            fragment: None,
+            top: None,
+            posted: None,
+            encoding: None,
+            context: Context::SameSite,
+            source: false,
+        };
+        self.start(entry, Motion::Reader, false, Context::SameSite, Some(body));
+    }
+
+    /// The page kept beside its reader view shown again as it was left,
+    /// at its place, laid again if the window changed meanwhile; the
+    /// reader view let go on the render thread.
+    fn leave_reader(&mut self) {
+        let Some((page, title)) = self.reading.take() else {
+            return;
+        };
+        let reader = std::mem::replace(&mut self.current, page);
+        self.let_go_current(reader);
+        self.title = title;
+        self.press = None;
+        self.click = None;
+        self.hover = None;
+        self.hover_image = None;
+        self.relayout();
+        self.show_address();
+        self.refresh_hover();
+        self.redraw = true;
     }
 
     /// Scrolls to the element the fragment names, else the top.
@@ -2200,6 +2309,11 @@ impl App {
         context: Context,
         held: Option<(Vec<u8>, u16)>,
     ) {
+        // A navigation leaves a reader view for its page, so its entry is
+        // the page's.
+        if motion != Motion::Reader {
+            self.leave_reader();
+        }
         // A navigation begun, whoever asked it, lets what waited on the
         // person go, its prompt with it.
         self.let_pending_go();
@@ -2385,9 +2499,16 @@ impl App {
         let Some(loading) = self.loading.take() else {
             return;
         };
-        let here = match self.current.held.take() {
-            Some(held) => Some(held),
-            None => self.leaving(),
+        // A reader view is made beside the page, which stays, and moves
+        // no history.
+        let reader = loading.motion == Motion::Reader;
+        let here = if reader {
+            None
+        } else {
+            match self.current.held.take() {
+                Some(held) => Some(held),
+                None => self.leaving(),
+            }
         };
         match loading.motion {
             Motion::New => {
@@ -2408,11 +2529,14 @@ impl App {
                     push_bounded(&mut self.back, here);
                 }
             }
-            Motion::Reload => {}
+            Motion::Reload | Motion::Reader => {}
         }
         let posted = loading.posted;
-        self.install(doc, fragment, loading.top);
-        self.remember_visit();
+        self.install(doc, fragment, loading.top, reader);
+        // A reader view is no visit: its page was one as it arrived.
+        if !reader {
+            self.remember_visit();
+        }
         // The encoding the person chose stays with the page it decoded.
         self.current.encoding = loading.encoding;
         self.current.tally = Some(loading.tally);
@@ -2500,7 +2624,15 @@ impl App {
         };
     }
 
-    fn install(&mut self, doc: Document, fragment: Option<String>, top: Option<Anchor>) {
+    /// `doc` shown in place of the page shown, which is let go, or, as a
+    /// reader view's (`beside`), kept with its title to be shown again.
+    fn install(
+        &mut self,
+        doc: Document,
+        fragment: Option<String>,
+        top: Option<Anchor>,
+        beside: bool,
+    ) {
         // A press on the page before it is not on this one.
         self.press = None;
         self.click = None;
@@ -2508,8 +2640,15 @@ impl App {
         self.hover_image = None;
         self.let_pending_go();
         let old = std::mem::replace(&mut self.current, Current::new(doc, fragment));
-        // The page let go is dropped on the render thread.
-        self.let_go_current(old);
+        if beside {
+            if let Some((page, _)) = self.reading.take() {
+                self.let_go_current(page);
+            }
+            self.reading = Some((old, std::mem::take(&mut self.title)));
+        } else {
+            // The page let go is dropped on the render thread.
+            self.let_go_current(old);
+        }
         self.show_title();
         let pane = self.pane();
         // The anchor is used only where the same bytes gave the same tree.
@@ -2720,7 +2859,7 @@ impl App {
         match motion {
             Motion::Back => self.back.last(),
             Motion::Forward => self.forward.last(),
-            Motion::New | Motion::Reload => None,
+            Motion::New | Motion::Reload | Motion::Reader => None,
         }
     }
 
@@ -2730,10 +2869,12 @@ impl App {
     /// entry still the answer's, so history past it stays reachable both
     /// ways.
     fn step_to_unsent(&mut self, motion: Motion) {
+        // A step is the page's, not its reader view's.
+        self.leave_reader();
         let entry = match motion {
             Motion::Back => self.back.pop(),
             Motion::Forward => self.forward.pop(),
-            Motion::New | Motion::Reload => None,
+            Motion::New | Motion::Reload | Motion::Reader => None,
         };
         let Some(entry) = entry else {
             return;
@@ -2758,7 +2899,7 @@ impl App {
             ..
         } = entry;
         let doc = self.renderer.error(Some(url), FILES_NOT_KEPT, self.want());
-        self.install(doc, fragment, None);
+        self.install(doc, fragment, None, false);
         // The entry stays the answer's: its body's absence and its
         // encoding, for the step that leaves it; its place is the notice
         // page's, the answer's own not shown.
@@ -2790,6 +2931,8 @@ impl App {
     /// picture's room, that page, its entry held until the reload ends.
     /// A POST's answer's form is sent again only once the person says so.
     fn reload(&mut self) {
+        // The page's, not its reader view's.
+        self.leave_reader();
         let same = Context::SameSite;
         let posted = match &self.current.held {
             Some(held) => held.posted.as_ref(),
@@ -2815,6 +2958,8 @@ impl App {
     /// Opens the encoding row (DESIGN.md §5, "Encodings"), holding the
     /// encoding the person chose for the page, if any, selected.
     fn open_encoding(&mut self) {
+        // The page's, not its reader view's.
+        self.leave_reader();
         let chosen = match &self.current.held {
             Some(held) => held.encoding,
             None => self.current.encoding,
@@ -3139,6 +3284,9 @@ impl App {
     /// kept of a reply td-web does not show, else the document fetched
     /// again, as a reload fetches it.
     fn save(&mut self, admission: td_alloc::Alloc) {
+        // The page's, as it would be saved: a form's answer's rules and
+        // its status are the page's, not its reader view's.
+        self.leave_reader();
         if self.saving.is_some() {
             self.message = Some(Cow::Borrowed("a save is under way"));
             return;
@@ -5320,6 +5468,9 @@ impl App {
     /// loads is stopped, and the page shown is a step back.
     fn show_own(&mut self, doc: Document) {
         self.end_loading();
+        // A reader view gives its page back first, as a navigation's
+        // start does, so the step back is the page's entry.
+        self.leave_reader();
         // As a page arriving: the entry held on the paper a page let go
         // for a picture's room is the step back, else the page shown's;
         // `install` lets a prompt the page waited on go.
@@ -5331,7 +5482,7 @@ impl App {
             push_bounded(&mut self.back, here);
         }
         self.forward.clear();
-        self.install(doc, None, None);
+        self.install(doc, None, None, false);
         self.focus = Focus::Page;
     }
 
@@ -5402,6 +5553,10 @@ impl App {
         self.let_pending_go();
         let old = std::mem::replace(&mut self.current, Current::new(Document::blank(), None));
         self.let_go_current(old);
+        // A page kept beside its reader view goes with it.
+        if let Some((page, _)) = self.reading.take() {
+            self.let_go_current(page);
+        }
         self.press = None;
         self.click = None;
         self.hover = None;
@@ -5464,6 +5619,7 @@ impl App {
             }
             "C-f" => return self.open_find(),
             "C-u" => return self.view_source(),
+            "C-M-r" => return self.toggle_reader(),
             "C-S-e" => return self.open_encoding(),
             "C-c" => return self.copy(clipboard),
             "C-s" => return self.save(td_alloc::Alloc::UNLIMITED),
@@ -6037,6 +6193,9 @@ impl App {
                 }
             }
         }
+        if self.reading.is_some() {
+            add_part(format_args!("reader view; Ctrl+Alt+R shows the page"));
+        }
         if self.current.kept {
             add_part(format_args!("the page could not be laid out again"));
         }
@@ -6112,6 +6271,10 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
     ("Ctrl+S", "save the document in Downloads"),
     ("Ctrl+O", "open a PDF td-web does not show in td-pdf-view"),
     ("Ctrl+U", "the page's source in a new tab"),
+    (
+        "Ctrl+Alt+R",
+        "the page's main text alone, or the page again",
+    ),
     ("Ctrl+Shift+E", "the encoding the page is decoded in"),
     ("Ctrl+Shift+Delete", "forget every cookie"),
     ("Ctrl+H", "the history"),
@@ -7605,6 +7768,220 @@ mod tests {
         assert_eq!(app.current.doc.status, 404);
         key(&mut app, "C-s");
         assert_eq!(app.status_text(), "not saved: the server answered 404");
+        idle(&app);
+    }
+
+    /// A long page with a navigation beside its story.
+    fn story() -> Table {
+        let paragraphs: String = (0..120)
+            .map(|n| format!("<p>line {n} of the story, long enough to count</p>"))
+            .collect();
+        let page = format!(
+            "<title>Story</title><nav><a href=/a>menu entry</a></nav>\
+             <article>{paragraphs}<p><a href=/b>onward to b</a> is a link in its \
+             text</p></article>"
+        );
+        site().page("https://example.org/story", "text/html", &page)
+    }
+
+    /// `Ctrl+Alt+R` shows the page's main text in its place, made from
+    /// the page shown with no fetch, the page kept beside it; again, the
+    /// page comes back as it was left, at its place, with nothing laid or
+    /// fetched again.
+    #[test]
+    fn the_reader_view_shows_the_main_text_and_gives_the_page_back() {
+        let table = Arc::new(story());
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/story");
+        key(&mut app, "PageDown");
+        key(&mut app, "PageDown");
+        let (left_at, y) = (top(&app), app.current.view.y);
+        let page_laid = laid(&app) as *const Laid;
+        let from = table.urls().len();
+        key(&mut app, "C-M-r");
+        assert!(app.loading.is_some());
+        settle(&mut app);
+        assert_eq!(asked_since(&table, from), Vec::<String>::new(), "no fetch");
+        assert!(app.reading.is_some());
+        let text = page_text(&app);
+        assert!(text.starts_with("Story\nline 0 of the story"), "{text}");
+        assert!(!text.contains("menu entry"), "{text}");
+        assert!(app
+            .status_text()
+            .contains("reader view; Ctrl+Alt+R shows the page"));
+        assert_eq!(app.title(), "Story - td-web");
+        assert_eq!(history(&app), (vec![], vec![]), "no step");
+        key(&mut app, "C-M-r");
+        assert!(app.reading.is_none());
+        assert!(std::ptr::eq(laid(&app), page_laid), "the page as it was");
+        assert_eq!((top(&app), app.current.view.y), (left_at, y));
+        assert!(!app.status_text().contains("reader view"));
+        assert_eq!(asked_since(&table, from), Vec::<String>::new());
+        // Resized while the reader view is shown, the page comes back laid
+        // for the new width, at its place.
+        key(&mut app, "C-M-r");
+        settle(&mut app);
+        resize(&mut app, 500);
+        key(&mut app, "C-M-r");
+        relaid(&mut app);
+        assert_eq!(laid(&app).want, app.want());
+        assert_eq!(top(&app).place, left_at.place);
+        idle(&app);
+    }
+
+    /// A reader view is no visit; a page of td-web's own shown over it
+    /// steps back to its page, and the private toggle lets the page kept
+    /// beside it go with it, so neither is shown in the other mode.
+    #[test]
+    fn the_reader_view_is_no_visit_and_crosses_no_mode() {
+        let dir = td_fs::TempDir::new("td-web-reader").unwrap();
+        let mut app = app_with_profile(Arc::new(story()), &dir);
+        typed(&mut app, "example.org/story");
+        let kept = history_rows(&app);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        key(&mut app, "C-M-r");
+        settle(&mut app);
+        assert!(app.reading.is_some());
+        assert_eq!(history_rows(&app), kept, "no visit");
+        // Ctrl+D keeps the page.
+        key(&mut app, "C-d");
+        let mut kept_pages = Vec::new();
+        app.profile
+            .as_ref()
+            .unwrap()
+            .each(&profile::BOOKMARKS, |k, v| {
+                let row = bookmarks::read(k, v).unwrap();
+                kept_pages.push(format!("{} {}", row.url, row.title));
+            });
+        assert_eq!(kept_pages, ["https://example.org/story Story"]);
+        key(&mut app, "C-h");
+        settle(&mut app);
+        assert!(app.reading.is_none());
+        assert!(app.current.doc.own_list);
+        assert_eq!(history(&app).0, ["https://example.org/story"]);
+        key(&mut app, "M-Left");
+        settle(&mut app);
+        key(&mut app, "C-M-r");
+        settle(&mut app);
+        assert!(app.reading.is_some());
+        key(&mut app, "C-S-p");
+        assert!(app.private);
+        assert!(app.reading.is_none(), "the page kept beside goes");
+        key(&mut app, "C-M-r");
+        assert!(app.reading.is_none() && app.current.doc.url.is_none());
+        idle(&app);
+    }
+
+    /// A link followed from the reader view, a reload or a change of tab
+    /// leaves it for the page: the page goes on Back, or is fetched
+    /// again, or is what the tab keeps.
+    #[test]
+    fn the_reader_view_is_left_for_its_page() {
+        let table = Arc::new(story());
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/story");
+        key(&mut app, "C-M-r");
+        settle(&mut app);
+        let link = laid(&app).links().iter().position(|_| true).unwrap();
+        app.follow_link(link, false);
+        settle(&mut app);
+        assert!(app.reading.is_none());
+        assert_eq!(app.address.text(), "https://example.org/b");
+        assert_eq!(history(&app).0, ["https://example.org/story"]);
+        // A reload is the page's, its fragment with it.
+        typed(&mut app, "example.org/story#frag");
+        key(&mut app, "C-M-r");
+        settle(&mut app);
+        let from = table.urls().len();
+        key(&mut app, "C-r");
+        assert!(app.reading.is_none(), "left at once");
+        settle(&mut app);
+        assert_eq!(asked_since(&table, from), ["https://example.org/story"]);
+        assert_eq!(app.address.text(), "https://example.org/story#frag");
+        assert!(page_text(&app).contains("menu entry"), "the page");
+        // A tab keeps the page's entry, charged as it holds it.
+        key(&mut app, "C-M-r");
+        settle(&mut app);
+        key(&mut app, "C-t");
+        let parked = app.tabs.iter().flatten().next().unwrap();
+        let here = parked.here.as_ref().unwrap();
+        assert_eq!(here.fragment.as_deref(), Some("frag"));
+        let held = list_bytes(&parked.back, parked.back.capacity()) + here.held_bytes();
+        assert_eq!(parked._held.bytes(), held);
+        key(&mut app, "C-1");
+        settle(&mut app);
+        assert!(page_text(&app).contains("menu entry"), "the tab kept it");
+        // The encoding row and the source are the page's.
+        key(&mut app, "C-M-r");
+        settle(&mut app);
+        key(&mut app, "C-u");
+        assert_eq!(
+            app.status_text(),
+            "a reader view shows no source; Ctrl+Alt+R shows the page"
+        );
+        key(&mut app, "C-S-e");
+        assert!(app.reading.is_none());
+        assert_eq!(app.focus, Focus::Encoding);
+        idle(&app);
+    }
+
+    /// The reader view is shown under its page's status, and `Ctrl+S` in
+    /// it saves the page by the page's rules: a form's answer is not
+    /// fetched again, a 404 not saved.
+    #[test]
+    fn the_reader_view_saves_as_its_page() {
+        let mut app = app(latin_page());
+        typed(&mut app, "example.org/gone");
+        key(&mut app, "C-M-r");
+        settle(&mut app);
+        assert!(app.reading.is_some());
+        assert_eq!(app.current.doc.status, 404);
+        key(&mut app, "C-s");
+        assert!(app.reading.is_none(), "the page's");
+        assert_eq!(app.status_text(), "not saved: the server answered 404");
+        typed(&mut app, "example.org/f");
+        let at = on_control(&app, by_id(&app, "go"));
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        settle(&mut app);
+        key(&mut app, "C-M-r");
+        settle(&mut app);
+        key(&mut app, "C-s");
+        assert_eq!(
+            app.status_text(),
+            "not saved: this page is a form's answer, not fetched again to save"
+        );
+        idle(&app);
+    }
+
+    /// Where there is no page from the web whose markup can be read, the
+    /// reader view says so and nothing changes; one being made, `Escape`
+    /// or the key again stops it.
+    #[test]
+    fn the_reader_view_says_why_it_is_not_shown() {
+        let table = Arc::new(story().page("https://example.org/t", "text/plain", "plain"));
+        let mut app = app_over(table);
+        key(&mut app, "C-M-r");
+        assert_eq!(app.status_text(), "no page from the web to read");
+        typed(&mut app, "example.org/t");
+        key(&mut app, "C-M-r");
+        assert_eq!(
+            app.status_text(),
+            "a text page has no reader view: it is its text"
+        );
+        typed(&mut app, "example.org/story");
+        key(&mut app, "C-u");
+        settle(&mut app);
+        key(&mut app, "C-M-r");
+        assert_eq!(app.status_text(), "a page's source has no reader view");
+        key(&mut app, "C-1");
+        settle(&mut app);
+        key(&mut app, "C-M-r");
+        key(&mut app, "C-M-r");
+        assert!(app.loading.is_none(), "stopped");
+        assert_eq!(app.status_text(), "stopped");
+        assert!(app.reading.is_none());
+        assert!(page_text(&app).contains("menu entry"), "the page stays");
         idle(&app);
     }
 
@@ -12023,8 +12400,13 @@ mod tests {
         // next step goes on.
         typed(&mut app, "example.org/a");
         let at = |app: &App| app.current.doc.url.as_ref().map(Url::text);
+        // Stepped to from a reader view, which gives its page back first.
+        key(&mut app, "C-M-r");
+        settle(&mut app);
+        assert!(app.reading.is_some());
         key(&mut app, "M-Left");
         settle(&mut app);
+        assert!(app.reading.is_none(), "the reader view left");
         assert_eq!(at(&app).as_deref(), Some("https://example.org/p"));
         assert_eq!(app.status_text(), FILES_NOT_KEPT);
         key(&mut app, "M-Left");
@@ -12109,7 +12491,10 @@ mod tests {
                 ),
         );
         let mut app = app_over(table.clone());
-        app.picker = Chooser::answering(vec![Answer::Files(vec![("a.txt", b"hi".to_vec())])]);
+        app.picker = Chooser::answering(vec![
+            Answer::Files(vec![("a.txt", b"hi".to_vec())]),
+            Answer::WaitGone,
+        ]);
         typed(&mut app, "example.org/f");
         key(&mut app, "Tab");
         key(&mut app, "space");
@@ -12141,6 +12526,19 @@ mod tests {
                 assert_eq!(app.tabs.len(), 1);
             }
         }
+        // A choice of files out: no reader view, which would hide it.
+        typed(&mut app, "example.org/f");
+        key(&mut app, "Tab");
+        key(&mut app, "space");
+        assert!(app.current.picking.is_some());
+        key(&mut app, "C-M-r");
+        assert!(app.loading.is_none() && app.reading.is_none());
+        assert_eq!(
+            app.status_text(),
+            "no reader view while files are chosen; Escape lets the choice go"
+        );
+        key(&mut app, "Escape");
+        assert!(app.current.picking.is_none());
     }
 
     /// A POST is sent again only as it was first sent: a cross-site one,

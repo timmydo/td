@@ -105,7 +105,7 @@ pub struct Document {
     /// "Pages of td-web's own"): its links are absolute addresses the
     /// person chooses, as one typed is.
     pub own_list: bool,
-    /// A page's source shown as text, not the page (DESIGN.md §8,
+    /// A page's source shown as text, not the page (DESIGN.md,
     /// "Source").
     pub source: bool,
     /// Told the thread the document is dropped on, in tests.

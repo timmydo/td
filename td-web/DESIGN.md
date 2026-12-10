@@ -1264,6 +1264,7 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 | `Ctrl+S` | save the document into Downloads (§5, "Saving") |
 | `Ctrl+O` | open a kept PDF in the td-pdf-view beside td-web (§5, "Opening a PDF") |
 | `Ctrl+U` | the page's source as text in a new tab, as the page holds it ("Source") |
+| `Ctrl+Alt+R` | the page's main text alone in its place, or the page again as it was left ("Reader view") |
 | `Ctrl+Shift+E` | the encoding row: a label typed and `Enter` decode the page in that encoding, an empty one in its own (§5, "Encodings") |
 | `Ctrl+Shift+Delete` | forget every cookie, the profile's and, in a private window, both jars' (§6, "Cookies", "Private windows") |
 | `Ctrl+H` | the history page (§6, "Pages of td-web's own") |
@@ -1463,6 +1464,62 @@ show; its own pages; a page refused for memory, or let go for a
 picture's room (`Ctrl+R` loads it again); and a source, which is one
 already.
 
+**Reader view.** `Ctrl+Alt+R` (Firefox's reader key; `F9`, its other
+one, is the page's styles here) shows the page's main text alone in
+the page's place, in td's own style, and again shows the page as it
+was left: its layout, its place, its selection and what was typed in
+its forms, kept beside the reader view while that is shown, and laid
+again only if the window changed meanwhile. The reader view is made
+from the page shown, with nothing fetched (`reader.rs`): td-web writes
+markup of the page's main text on the window thread, a walk of the
+page's tree, and makes it into a page on the render thread as any page
+is, under the page's status, its body taking a worker's slot as a
+navigation's does (Account and confinement, "Memory"). The main text
+is chosen by a heuristic after Readability's: each paragraph (`p`,
+`pre`, `blockquote`) of at least `MIN_PARAGRAPH` (25) scalars of text
+scores that text less its links' text, its parent takes that score and
+its grandparent half of it, and the element with the greatest score is
+the main text, the first in tree order of equal ones, else the page's
+`body`; what the writing leaves out (below) scores nothing, so it is
+never the main text nor inside it. Under the page's title as a
+heading, where the main text has no `h1`, it is written as headings,
+paragraphs (a `figcaption` one), lists, definition lists, quotations,
+tables, preformatted text, emphasis, code, links joined against the
+page's base and each image as its `alt` text in brackets, each element
+written with its `id`, so a link within the page finds its target in
+the view; other containers pass their content on, and scripts, styles,
+forms and their controls, navigation, asides, footers, frames, media,
+drawings, and elements `hidden` or `aria-hidden`, are left out. Each
+walk over the tree visits a node once, so td-html's bounds
+(`MAX_NODES`, `MAX_DEPTH`) bound the choosing and the writing; the
+markup is held to `MAX_MARKUP`, cut in text or between tags, never in
+one, and a note ends it where it is cut. A navigation, a reload, a
+change of tab, `Ctrl+S` and the encoding row are the page's, not its
+reader view's: each first shows the page again, so the history,
+a parked tab and a reload hold the page's entry, and `Ctrl+S` saves the
+page by its own rules (Documents, "Saving"), a form's answer never
+fetched again; following a link from the reader view leaves it so,
+and so does a page of td-web's own shown over it (`Ctrl+H`,
+`Ctrl+Shift+O`), whose step back is the page. A reader view is no
+visit (State, "History"): only its page, as it arrived, is recorded.
+Making the window private or not lets the reader view and the page
+kept beside it go together (State, "Private windows"). `Ctrl+D` in a
+reader view keeps the page, its URL and title the page's.
+`Ctrl+U` in a reader view opens nothing: the status row says it shows
+no source and that `Ctrl+Alt+R` shows the page, whose source it then
+shows. The status row says `reader view; Ctrl+Alt+R shows the page`
+while it is shown. While a page loads there is no reader view; one
+being made, `Escape` or the key again stops it. Nor is there one while
+the person chooses files for the page, whose answer it would hide
+(`Escape` lets the choice go). A text page, a source, a picture and
+td-web's own pages have none, and the status row says so. The page
+kept and the reader view are both charged to the root while it is
+shown, as a page shown and a page being made are (Styled
+documents, "Memory"); a relayout of the reader view, at a resize,
+holds its old layout beside the new, so up to three page-sized
+holdings share `PAGES` then, the reader view's small as it is text
+alone.
+
 **Selection.** Text in the page is selected as two places (§10,
 "Places"): where it was begun and where it is now, in either order. So
 it is kept unchanged however far the page scrolls, and through a
@@ -1561,7 +1618,7 @@ prints the action table.
   `forget-cookies`, `history`, `forget-history`, `bookmark`,
   `file-bookmark`, `bookmarks`, `import-bookmarks`, `export-bookmarks`,
   `private`, `blocking`, `body-face`, `page-styles`, `new-tab`,
-  `next-tab`, `previous-tab`, `close-tab`, `reopen-tab`, `source` and `close`. The
+  `next-tab`, `previous-tab`, `close-tab`, `reopen-tab`, `source`, `reader` and `close`. The
   seam's inputs reach no
   clipboard, so a copy through it is refused and the status row says
   so; a paste is not one of its inputs.
@@ -1590,7 +1647,8 @@ prints the action table.
   `pictures`; `body`, `blank`, `page`, `picture` or `refused`;
   `status`, the response's; `back` and `forward`, the history's
   counts; `tabs`, how many are open, and `tab`, the place of the one
-  shown, from 1; `link`, the focused link's address, and `hover`, the one
+  shown, from 1; `reader`, `1` while a reader view is shown, else `0`;
+  `link`, the focused link's address, and `hover`, the one
   under the pointer; `selection`, `some` or `none`; `query` and
   `matches`, find's; `encoding`, the encoding row's text (§5,
   "Encodings"); `styles`, `page` or `none`; `face`, `sans` or
@@ -5026,6 +5084,12 @@ order; each is its own design amendment when it starts:
   the root has room for it, let go first when a page needs the room,
   so a recent tab shows without a fetch and keeps its typed form text;
   tabs reordered by dragging.
+- **More of the reader view and the source** (Window and keys,
+  "Reader view", "Source"): leaving out of the reader view what the
+  page's sheets hide (`display: none`), which it writes out; joining the main
+  text's siblings that score well, as Readability does; its pictures
+  shown rather than named; a text page's text, and a reply td-web does
+  not show where it is text, as its source.
 - **Environment changes**: td-css saying whether a changed width or
   scale alters which of a set's rules apply, so a resize that crosses
   no breakpoint lays a page out again without cascading it (§10).

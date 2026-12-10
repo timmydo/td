@@ -167,6 +167,12 @@ pub const BINDINGS: &[Binding] = &[
         help: "Show the page's source as text in a new tab, as the page holds it, nothing fetched; where it holds none, the status row says why.",
     },
     Binding {
+        name: "reader",
+        chord: Some("C-M-r"),
+        arguments: "",
+        help: "Show the page's main text alone in its place, made from the page shown with nothing fetched, or the page again as it was left.",
+    },
+    Binding {
         name: "forget-cookies",
         chord: Some("C-S-Delete"),
         arguments: "",
@@ -530,6 +536,7 @@ fn facts(app: &App, budget: &td_alloc::Budget) -> Result<String, td_alloc::Error
     fields.field("forward", app.forward.len())?;
     fields.field("tabs", app.tabs.len())?;
     fields.field("tab", app.tabs.active() + 1)?;
+    fields.field("reader", if app.reading.is_some() { "1" } else { "0" })?;
     let view = &app.current.view;
     match view.focus.and_then(|link| app.link_shown(link)) {
         Some(address) => fields.field("link", address)?,
@@ -993,6 +1000,20 @@ mod tests {
         assert!(has(&facts, "tabs=2"), "{facts:?}");
         let title = "title=source of https://example.org/ - td-web";
         assert!(has(&facts, title), "{facts:?}");
+    }
+
+    /// The seam's `reader` is `Ctrl+Alt+R`, and the state says the reader
+    /// view is shown.
+    #[test]
+    fn the_reader_action_shows_the_reader_view() {
+        let mut app = app(site());
+        open(&mut app, "example.org");
+        assert!(has(&state(&mut app), "reader=0"));
+        assert_eq!(body(&ask(&mut app, "1\t4\taction\treader")), "changed");
+        settle(&mut app);
+        assert!(has(&state(&mut app), "reader=1"));
+        ask(&mut app, "1\t5\taction\treader");
+        assert!(has(&state(&mut app), "reader=0"));
     }
 
     #[test]

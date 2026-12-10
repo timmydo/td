@@ -1,4 +1,4 @@
-//! A window's tabs (DESIGN.md §8, "Tabs"): their order, which is shown,
+//! A window's tabs (DESIGN.md, "Tabs"): their order, which is shown,
 //! and the tabs closed that `Ctrl+Shift+T` opens again. The tab shown is
 //! the window's own state; each other is parked as the caller's `T`. Its
 //! storage is taken once, at its bounds, from the window's budget.
