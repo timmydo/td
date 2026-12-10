@@ -6329,12 +6329,12 @@ const HOST_ONLY_ENGINE_SOURCES: &[&str] = &["builder/src/ready.rs"];
 /// gains a reader is no longer alone after reader closure, so it takes the
 /// whole list without the list changing, except where the first hop is
 /// precise: td-mta-schema reads only the migrations it names, so a change
-/// to td-mta's other existing `src` files leaves td-mta alone, and any other
-/// td-mta change takes td-mta-schema and the list. td-mta reads td-alloc, td-civil,
-/// td-crypto, td-header, td-html, td-json, td-mime, td-nfc and td-postgres
-/// directly, td-fs for fixtures, and td-mail through its native read
-/// fixture. td-agent left the
-/// list with its packaging (td-agent/DESIGN.md §17).
+/// to td-mta's other existing `src` or `tests` `.rs` files leaves td-mta
+/// alone, and any other td-mta change takes td-mta-schema and the list.
+/// td-mta reads td-alloc, td-civil, td-crypto, td-header, td-html, td-json,
+/// td-mime, td-nfc and td-postgres directly, td-fs for fixtures, and td-mail
+/// through its native read fixture. td-agent left the list with its
+/// packaging (td-agent/DESIGN.md §17).
 const WORKSPACE_EXEMPT: &[(&str, &[&str])] = &[(
     "td-mta",
     &[
@@ -6583,9 +6583,10 @@ fn changed_roster_crates(roster: &[GateCrate], changed: &[String]) -> Option<Vec
     (workspace_only || inventory || !selected.is_empty()).then_some(selected)
 }
 
-/// Only the initial changed source files have a precise scope. Once a
-/// consumer is affected, its whole output may change, so subsequent hops
-/// retain the existing crate-wide closure, including cycles back to a seed.
+/// Only the initial changed source files have a precise scope: existing
+/// `.rs` files under the donor's `src/` or `tests/`. Once a consumer is
+/// affected, its whole output may change, so subsequent hops retain the
+/// existing crate-wide closure, including cycles back to a seed.
 fn close_over_changed_readers(
     root: &Path,
     roster: &[GateCrate],
@@ -6612,7 +6613,8 @@ fn close_over_changed_readers(
         let precise = precise
             && !paths.is_empty()
             && paths.iter().all(|p| {
-                p.starts_with(&format!("{donor}/src/"))
+                p.strip_prefix(prefix.as_str())
+                    .is_some_and(|rest| rest.starts_with("src/") || rest.starts_with("tests/"))
                     && p.ends_with(".rs")
                     && root.join(p).is_file()
             });
@@ -10759,6 +10761,83 @@ mod tests {
         );
     }
 
+    /// td-aa has `src/shared.rs`, `src/other.rs`, `tests/x.rs`,
+    /// `tests/y.rs` and `tests/fixtures/data.txt`; td-bb names only `tests/x.rs` and td-cc only
+    /// `src/shared.rs`, each literally. Returns the crates `changed` selects.
+    fn donor_tests_selection(changed: &[&str]) -> Vec<String> {
+        let root = crate::test_temp::TempDir::new("td-reader-scope-tests").unwrap();
+        for (name, source) in [
+            ("td-aa", "pub fn value() {}\n"),
+            ("td-bb", "include_str!(\"../../td-aa/tests/x.rs\");"),
+            ("td-cc", "include_str!(\"../../td-aa/src/shared.rs\");"),
+        ] {
+            std::fs::create_dir_all(root.join(name).join("src")).unwrap();
+            std::fs::write(
+                root.join(name).join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+            )
+            .unwrap();
+            std::fs::write(root.join(name).join("src/lib.rs"), source).unwrap();
+        }
+        std::fs::create_dir_all(root.join("td-aa/tests/fixtures")).unwrap();
+        for file in [
+            "src/shared.rs",
+            "src/other.rs",
+            "tests/x.rs",
+            "tests/y.rs",
+            "tests/fixtures/data.txt",
+        ] {
+            std::fs::write(root.join("td-aa").join(file), "fn value() {}\n").unwrap();
+        }
+        let paths: Vec<String> = changed.iter().map(|p| p.to_string()).collect();
+        let cmds = cargo_test_cmds(&root, &paths).unwrap();
+        let mut names: Vec<String> = cmds
+            .iter()
+            .filter_map(|c| cmd_manifest_crate(c).map(str::to_string))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    #[test]
+    fn a_donor_tests_file_selects_the_reader_that_names_it() {
+        assert_eq!(
+            donor_tests_selection(&["td-aa/tests/x.rs"]),
+            ["td-aa", "td-bb"]
+        );
+    }
+
+    #[test]
+    fn an_unnamed_donor_tests_file_selects_no_reader() {
+        assert_eq!(donor_tests_selection(&["td-aa/tests/y.rs"]), ["td-aa"]);
+    }
+
+    #[test]
+    fn a_mixed_src_and_tests_diff_keeps_the_precise_first_hop() {
+        assert_eq!(
+            donor_tests_selection(&["td-aa/src/other.rs", "td-aa/tests/y.rs"]),
+            ["td-aa"]
+        );
+        assert_eq!(
+            donor_tests_selection(&["td-aa/src/shared.rs", "td-aa/tests/y.rs"]),
+            ["td-aa", "td-cc"]
+        );
+    }
+
+    #[test]
+    fn a_missing_or_non_rust_donor_tests_path_keeps_the_whole_edge() {
+        // data.txt exists and no reader names it: only its extension
+        // keeps the edge whole.
+        for path in ["td-aa/tests/gone.rs", "td-aa/tests/fixtures/data.txt"] {
+            assert_eq!(
+                donor_tests_selection(&[path]),
+                ["td-aa", "td-bb", "td-cc"],
+                "{path}"
+            );
+        }
+    }
+
     #[test]
     fn no_std_checks_follow_declared_libraries_and_their_dependencies() {
         let root = crate::test_temp::TempDir::new("td-no-std-reader").unwrap();
@@ -12241,9 +12320,13 @@ mod tests {
         if !roster.iter().any(|c| c.name == "td-mta") {
             return;
         }
-        // td-mta-schema reads only the migrations it names, so a source
-        // change elsewhere in td-mta is td-mta's alone.
-        for path in ["td-mta/src/format/mod.rs", "td-mta/src/lib.rs"] {
+        // td-mta-schema reads only the migrations it names, so a source or
+        // integration-test change elsewhere in td-mta is td-mta's alone.
+        for path in [
+            "td-mta/src/format/mod.rs",
+            "td-mta/src/lib.rs",
+            "td-mta/tests/rust_alloc_probe.rs",
+        ] {
             let commands = cargo_test_cmds(&root, &[path.to_string()]).unwrap();
             assert_eq!(commands.len(), 3, "{path}: {commands:?}");
             assert!(commands.first().is_some_and(|c| is_format_check(c)));
@@ -12263,7 +12346,6 @@ mod tests {
         for path in [
             "td-mta/src/postgres_schema.rs",
             "td-mta/src/postgres_mail.sql",
-            "td-mta/tests/rust_alloc_probe.rs",
             "td-mta/Cargo.toml",
             "td-mta/Cargo.lock",
         ] {

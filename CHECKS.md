@@ -325,10 +325,11 @@ defaults or other features, and no native fixture feature may be
 selected. Roster path dependencies cannot activate features, and host
 commands enable none in this shape. Any other feature arrangement keeps
 missing paths broad. Cargo dependencies and native-tool consumers always
-retain it. Only existing `src/*.rs` changes take this narrower first
-hop; manifests, deletions and other paths retain the whole-crate
-closure. Once a reader is selected, its downstream readers run by the
-whole-crate rule, including a cycle back to an initially changed crate.
+retain it. Only changes to existing `.rs` files under a crate's `src/`
+or `tests/` take this narrower first hop; manifests, deletions and
+other paths retain the whole-crate closure. Once a reader is selected,
+its downstream readers run by the whole-crate rule, including a cycle
+back to an initially changed crate.
 Workspace checks and recipe-check scope do not take this narrowing.
 Paths the mapping ignores, including documentation, do not broaden a
 mixed code diff. Thus a private SSH-policy edit in firstboot does not
