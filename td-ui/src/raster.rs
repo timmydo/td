@@ -18,6 +18,7 @@ use crate::prose::{bitmap_scale, AtSize, Faces, Metrics, Source, CELL_BASELINE};
 use crate::theme::{Theme, SAND};
 use crate::typeface::Typeface;
 use crate::{CELL_HEIGHT, CELL_WIDTH};
+use td_draw::XrgbBuffer;
 
 pub use td_draw::palette::{
     ACCENT, BORDER, BUBBLE, CHROME, INACTIVE_SELECTION, INK, LINE_NUMBER, MISSPELLED, PAPER,
@@ -49,18 +50,8 @@ pub use td_draw::{hint_run, text_run};
 /// `surface` at `stride` left them, three bytes per pixel, row-major, for
 /// a PPM body or a page of one. Validation mirrors `Raster::new`.
 pub fn rgb(pixels: &[u8], surface: Surface, stride: usize) -> Result<Vec<u8>, Error> {
-    surface.check()?;
+    surface.check_buffer(stride, pixels.len())?;
     let row_bytes = surface.width * 4;
-    if stride < row_bytes || !stride.is_multiple_of(4) {
-        return Err(Error::InvalidArgument);
-    }
-    let needed = stride.checked_mul(surface.height).ok_or(Error::Limit)?;
-    if needed > MAX_FRAME_BYTES {
-        return Err(Error::Limit);
-    }
-    if pixels.len() < needed {
-        return Err(Error::InvalidArgument);
-    }
     let mut out = Vec::with_capacity(surface.width * surface.height * 3);
     for row in pixels.chunks(stride).take(surface.height) {
         // The raster is XRGB little-endian ([B, G, R, X]); PPM wants RGB.
@@ -95,7 +86,7 @@ enum Shape {
 }
 
 pub struct Raster<'pixels, 'font> {
-    pixels: &'pixels mut [u8],
+    buffer: XrgbBuffer<'pixels>,
     font: &'font Font,
     face: Option<&'font mut Face>,
     /// The prose faces at this raster's scale, when it was given them.
@@ -103,8 +94,6 @@ pub struct Raster<'pixels, 'font> {
     /// The cell's metrics, lent when there are no prose faces.
     cell: Metrics,
     theme: &'static Theme,
-    surface: Surface,
-    stride: usize,
 }
 
 impl<'pixels, 'font> Raster<'pixels, 'font> {
@@ -115,29 +104,17 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
         surface: Surface,
         stride: usize,
     ) -> Result<Self, Error> {
-        surface.check()?;
-        if (font.width(), font.height()) != (CELL_WIDTH, CELL_HEIGHT)
-            || stride < surface.width * 4
-            || !stride.is_multiple_of(4)
-        {
-            return Err(Error::InvalidArgument);
-        }
-        let needed = stride.checked_mul(surface.height).ok_or(Error::Limit)?;
-        if needed > MAX_FRAME_BYTES {
-            return Err(Error::Limit);
-        }
-        if pixels.len() < needed {
+        if (font.width(), font.height()) != (CELL_WIDTH, CELL_HEIGHT) {
+            surface.check()?;
             return Err(Error::InvalidArgument);
         }
         Ok(Self {
-            pixels,
+            buffer: XrgbBuffer::new(pixels, surface, stride)?,
             font,
             face: None,
             prose: None,
             cell: Metrics::new(None, surface.scale),
             theme: &SAND,
-            surface,
-            stride,
         })
     }
 
@@ -161,7 +138,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
     /// raster's scale; the bitmap face still draws when there is no
     /// typeface or the fit is refused.
     pub fn with_typeface(self, typeface: Option<&'font mut Typeface>) -> Self {
-        let scale = self.surface.scale;
+        let scale = self.buffer.surface().scale;
         match typeface.and_then(|typeface| typeface.face(scale)) {
             Some(face) => self.with_face(face),
             None => self,
@@ -182,7 +159,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
     /// pages of other sizes (`prose::ATLAS`). Without faces, prose glyphs
     /// draw as `Cell` glyphs do.
     pub fn with_prose(mut self, faces: Option<&'font mut Faces>) -> Self {
-        let scale = self.surface.scale;
+        let scale = self.buffer.surface().scale;
         self.prose = faces.and_then(|faces| faces.at(scale));
         self
     }
@@ -211,7 +188,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
         scene: &(impl Composition + ?Sized),
         damage: Rect,
     ) -> Result<(), Error> {
-        if self.surface != scene.surface() {
+        if self.buffer.surface() != scene.surface() {
             return Err(Error::InvalidArgument);
         }
         scene.emit(damage, &mut |draw| match draw.primitive {
@@ -236,7 +213,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
             ..rect
         };
         let Some(area) = clip
-            .intersection(self.surface.bounds())
+            .intersection(self.buffer.surface().bounds())
             .and_then(|clip| clip.intersection(rect))
         else {
             return;
@@ -247,19 +224,16 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
         let (left, width) = ((area.x - rect.x) as usize, area.width as usize);
         for y in area.y..area.y + i64::from(area.height) {
             let from = ((y - rect.y) as usize * fitted.width + left) * 4;
-            let to = y as usize * self.stride + area.x as usize * 4;
+            let x = area.x as usize;
             let (Some(top), Some(under)) = (
                 fitted.bgra.get(from..from + width * 4),
-                self.pixels.get_mut(to..to + width * 4),
+                self.buffer
+                    .row_mut(y as usize)
+                    .and_then(|row| row.get_mut(x..x + width)),
             ) else {
                 continue;
             };
-            for (out, top) in under
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(top.as_chunks::<4>().0)
-            {
+            for (out, top) in under.iter_mut().zip(top.as_chunks::<4>().0) {
                 td_pixels::over_opaque(out, top);
             }
         }
@@ -280,7 +254,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
             ..rect
         };
         let Some(area) = clip
-            .intersection(self.surface.bounds())
+            .intersection(self.buffer.surface().bounds())
             .and_then(|clip| clip.intersection(rect))
         else {
             return;
@@ -294,14 +268,16 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
         let (first, phase) = (left / factor, left % factor);
         for y in area.y..area.y + i64::from(area.height) {
             let from = (y - rect.y) as usize / factor * fitted.width * 4;
-            let to = y as usize * self.stride + area.x as usize * 4;
+            let x = area.x as usize;
             let (Some(top), Some(under)) = (
                 fitted.bgra.get(from..from + fitted.width * 4),
-                self.pixels.get_mut(to..to + area.width as usize * 4),
+                self.buffer
+                    .row_mut(y as usize)
+                    .and_then(|row| row.get_mut(x..x + area.width as usize)),
             ) else {
                 continue;
             };
-            let mut rest = under.as_chunks_mut::<4>().0;
+            let mut rest = under;
             let mut run = factor - phase;
             for top in top.as_chunks::<4>().0.iter().skip(first) {
                 if rest.is_empty() {
@@ -324,7 +300,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
     }
 
     pub fn draw(&mut self, draw: Draw) {
-        let Some(clip) = draw.clip.intersection(self.surface.bounds()) else {
+        let Some(clip) = draw.clip.intersection(self.buffer.surface().bounds()) else {
             return;
         };
         let draw = Draw {
@@ -366,8 +342,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
                     y.saturating_add(cell.baseline as i64),
                 );
                 blend(
-                    self.pixels,
-                    self.stride,
+                    &mut self.buffer,
                     face.atlas().page(),
                     entry,
                     origin,
@@ -377,7 +352,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
             }
             Slot::Blank => {}
             Slot::Missing => {
-                let scale = self.surface.scale.value();
+                let scale = self.buffer.surface().scale.value();
                 let inset = |cell: usize, glyph: usize| (cell as i64 - (glyph * scale) as i64) / 2;
                 let primitive = Primitive::Glyph {
                     x: x.saturating_add(inset(cell.width, CELL_WIDTH)),
@@ -396,7 +371,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
         let Some(prose) = self.prose.as_deref_mut() else {
             return;
         };
-        let scale = self.surface.scale;
+        let scale = self.buffer.surface().scale;
         let pixels = style.size.pixels(scale);
         let baseline = i64::from(prose.metrics.line_at(style.size).baseline);
         let origin = (x, y.saturating_add(baseline));
@@ -411,7 +386,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
             match prose.glyph(face, pixels, style.font_style, scalar) {
                 Some((Slot::Placed(entry), atlas)) => {
                     let page = atlas.page();
-                    return blend(self.pixels, self.stride, page, entry, origin, clip, style);
+                    return blend(&mut self.buffer, page, entry, origin, clip, style);
                 }
                 Some((Slot::Blank, _)) => return,
                 Some((Slot::Missing, _)) | None => {}
@@ -434,7 +409,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
     }
 
     fn shape(&mut self, clip: Rect, primitive: Primitive) {
-        self.shape_at(clip, primitive, self.surface.scale.value());
+        self.shape_at(clip, primitive, self.buffer.surface().scale.value());
     }
 
     /// A fill, or a bitmap glyph or mark at a whole `scale`.
@@ -485,7 +460,9 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
             // at `prose::MAX_SIZE`) makes these differences small even
             // for hostile signed origins; a fill needs neither.
             let row = y.saturating_sub(rect.y) as usize / scale;
-            let start = y as usize * self.stride;
+            let Some(line) = self.buffer.row_mut(y as usize) else {
+                continue;
+            };
             for x in area.x..area.x + i64::from(area.width) {
                 let mut paint = &bytes;
                 match &shape {
@@ -532,8 +509,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
                         }
                     }
                 }
-                let at = start + x as usize * 4;
-                if let Some(pixel) = self.pixels.get_mut(at..at + 4) {
+                if let Some(pixel) = line.get_mut(x as usize) {
                     pixel.copy_from_slice(paint);
                 }
             }
@@ -545,8 +521,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
 /// `clip`: each pixel's colour is the style's background moved toward its
 /// ink by the coverage, never a read of the buffer.
 fn blend(
-    pixels: &mut [u8],
-    stride: usize,
+    buffer: &mut XrgbBuffer<'_>,
     page: &[u8],
     entry: Entry,
     (x, y): (i64, i64),
@@ -566,15 +541,16 @@ fn blend(
     // non-negative and its offsets into the glyph are within the entry.
     for py in area.y..area.y + i64::from(area.height) {
         let row = (entry.y + (py - rect.y) as usize) * PAGE_WIDTH + entry.x;
-        let start = py as usize * stride;
+        let Some(line) = buffer.row_mut(py as usize) else {
+            continue;
+        };
         for px in area.x..area.x + i64::from(area.width) {
             let alpha = page.get(row + (px - rect.x) as usize).copied().unwrap_or(0);
             if alpha == 0 {
                 continue;
             }
             let color = mix(style.background, style.ink, alpha) | 0xff000000;
-            let at = start + px as usize * 4;
-            if let Some(pixel) = pixels.get_mut(at..at + 4) {
+            if let Some(pixel) = line.get_mut(px as usize) {
                 pixel.copy_from_slice(&color.to_le_bytes());
             }
         }

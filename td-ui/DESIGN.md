@@ -377,7 +377,9 @@ of its own files may name each module.
   painted frame as tight RGB rows
   and as a binary PPM. A
   composition reports the surface it was laid out for and streams the draws
-  inside a damage rectangle; `Raster::new` validates surface, font, stride and
+  inside a damage rectangle. The raster stores its caller-owned pixels in
+  `td_draw::XrgbBuffer`, whose rows exclude padding and excess storage.
+  `Raster::new` validates surface, font, stride and
   buffer before any write, and `Raster::paint` refuses a composition laid out
   for another surface. `Raster::with_face` lends the raster an outline
   `face::Face`, through which it executes every `Glyph` from then on;

@@ -41,6 +41,21 @@ impl Surface {
         }
         Ok(())
     }
+    /// Validate a padded XRGB frame before reading or writing its storage.
+    pub fn check_buffer(self, stride: usize, len: usize) -> Result<(), Error> {
+        self.check()?;
+        if stride < self.width * 4 || !stride.is_multiple_of(4) {
+            return Err(Error::InvalidArgument);
+        }
+        let needed = stride.checked_mul(self.height).ok_or(Error::Limit)?;
+        if needed > MAX_FRAME_BYTES {
+            return Err(Error::Limit);
+        }
+        if len < needed {
+            return Err(Error::InvalidArgument);
+        }
+        Ok(())
+    }
     pub fn bounds(self) -> Rect {
         Rect {
             x: 0,
