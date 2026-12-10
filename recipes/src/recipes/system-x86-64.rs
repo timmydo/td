@@ -9261,7 +9261,9 @@ mod tests {
     #[test]
     fn the_placement_evidence_reads_the_report_the_compositor_writes() {
         let control = include_str!("../../../td-compositor/src/control.rs");
-        assert!(control.contains("\"workspace active={} occupied={}\\n\","));
+        assert!(control.contains(
+            "\"workspace active={} occupied={}\\nopen-with shown={shown} rows={} settled={settled}\\n\","
+        ));
         assert!(control.contains("occupied.join(\",\")"));
         assert!(control.contains("\"window id={} object={}:{} workspace={} x={} y={} width={} \\"));
         let layout = include_str!("../../../td-compositor/src/layout.rs");

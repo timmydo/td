@@ -1075,6 +1075,33 @@ pub struct ControlSnapshot {
     pub active_workspace: u8,
     pub occupied: Vec<u8>,
     pub windows: Vec<ControlWindow>,
+    /// The open-with card, if it is up.
+    pub open_with: Option<OpenWithReport>,
+}
+
+/// What the report says of the open-with card: the handlers it offers and
+/// whether it would take a key now. Never the file or the caller, which a
+/// reader waiting to press does not need and the session's other programs
+/// need not learn here.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OpenWithReport {
+    pub rows: crate::open_with::Handlers,
+    pub settled: bool,
+}
+
+/// A card's rows as the report spells them: comma-joined, in row order.
+struct Rows(crate::open_with::Handlers);
+
+impl std::fmt::Display for Rows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (at, name) in self.0.iter().enumerate() {
+            if at > 0 {
+                f.write_str(",")?;
+            }
+            f.write_str(name)?;
+        }
+        Ok(())
+    }
 }
 
 /// Render the report: one record per line, `key=value` fields in a fixed
@@ -1112,10 +1139,20 @@ pub fn report(snapshot: &ControlSnapshot) -> String {
         .iter()
         .map(|number| number.to_string())
         .collect();
+    // The open-with card follows on every report, up or not, so a reader
+    // waiting for it to close reads `shown=no` rather than a line gone
+    // missing. Its rows are the compositor's own handler names, never a
+    // client's text.
+    let (shown, settled) = match snapshot.open_with {
+        Some(card) => ("yes", if card.settled { "yes" } else { "no" }),
+        None => ("no", "no"),
+    };
+    let rows = snapshot.open_with.map(|card| card.rows).unwrap_or_default();
     out.push_str(&format!(
-        "workspace active={} occupied={}\n",
+        "workspace active={} occupied={}\nopen-with shown={shown} rows={} settled={settled}\n",
         snapshot.active_workspace,
-        occupied.join(",")
+        occupied.join(","),
+        Rows(rows)
     ));
     for window in &snapshot.windows {
         out.push_str(&format!(
@@ -2581,21 +2618,26 @@ fn split_answer_body(answer: &str, reported: bool) -> Result<&str, ControlFailur
             }
             return Ok("");
         }
-        // A report owes all three of its record kinds. The bar's line is
+        // A report owes all four of its record kinds. The bar's line is
         // derived from the same arrangement the windows are, so a report
-        // without it is not a shorter report but a broken one — and it is the
-        // one record the count is structurally unable to notice missing.
+        // without it is not a shorter report but a broken one; the open-with
+        // card's line follows it on every report, up or not, so one cut
+        // before it is not read as a report with no card. They are the two
+        // records the count is structurally unable to notice missing.
         //
-        // Only this one is checked by shape. That the OUTPUT line comes first
+        // Only these are checked by shape. That the OUTPUT line comes first
         // is already required by the count below, which is read from line one
         // and found nowhere else, so a second check for it could not fail.
-        if !body
-            .lines()
-            .nth(1)
-            .is_some_and(|line| line.starts_with("workspace "))
-        {
+        let mut lines = body.lines().skip(1);
+        let bar = lines
+            .next()
+            .is_some_and(|line| line.starts_with("workspace "));
+        let card = lines
+            .next()
+            .is_some_and(|line| line.starts_with("open-with "));
+        if !bar || !card {
             return Err(ControlFailure::Unreachable(
-                "control report carries no workspace line".to_string(),
+                "control report carries no workspace or open-with line".to_string(),
             ));
         }
         // And the count, which is what catches the truncation the terminator
@@ -3592,11 +3634,12 @@ mod tests {
                 app_id: None,
                 title: Some("evil\nwindow id=9:9 workspace=2".to_string()),
             }],
+            open_with: None,
         };
         let report = report(&snapshot);
         assert_eq!(
             report.lines().count(),
-            3,
+            4,
             "the title wrote a line of its own:\n{report}"
         );
         // The text itself survives, and must: a title is allowed to SAY
@@ -3673,11 +3716,13 @@ mod tests {
                     title: None,
                 },
             ],
+            open_with: None,
         };
         assert_eq!(
             report(&snapshot),
             "output width=800 height=600 windows=2\n\
              workspace active=2 occupied=1,2\n\
+             open-with shown=no rows= settled=no\n\
              window id=@11 object=1:5 workspace=1 x=0 y=24 width=800 \
              height=576 visible=false focused=false fullscreen=false \
              floating=false parent= app_id=org.td.term title=shell\n\
@@ -3685,6 +3730,34 @@ mod tests {
              height=576 visible=true focused=true fullscreen=false \
              floating=false parent= app_id= title=\n"
         );
+    }
+
+    /// An open-with card is one line, between the workspace and the windows:
+    /// its rows in the card's order, comma-joined, and whether it takes a key.
+    #[test]
+    fn the_report_names_the_open_with_cards_rows() {
+        let mut snapshot = ControlSnapshot {
+            width: 800,
+            height: 600,
+            active_workspace: 1,
+            occupied: vec![1],
+            windows: Vec::new(),
+            open_with: Some(OpenWithReport {
+                rows: crate::open_with::handlers("firefox pdf").unwrap(),
+                settled: false,
+            }),
+        };
+        assert_eq!(
+            report(&snapshot),
+            "output width=800 height=600 windows=0\n\
+             workspace active=1 occupied=1\n\
+             open-with shown=yes rows=pdf,firefox settled=no\n"
+        );
+        snapshot.open_with = snapshot.open_with.map(|card| OpenWithReport {
+            settled: true,
+            ..card
+        });
+        assert!(report(&snapshot).contains("\nopen-with shown=yes rows=pdf,firefox settled=yes\n"));
     }
 
     /// A framebuffer and a runtime behind a lock, which is what the compositor
@@ -5316,7 +5389,7 @@ mod tests {
             Err(ControlFailure::Unreachable(_))
         ));
         let empty = "output width=1 height=2 windows=0\nworkspace active=1 \
-                     occupied=\n";
+                     occupied=\nopen-with shown=no rows= settled=no\n";
         assert_eq!(
             split_answer(&format!("ok\n{empty}"), true),
             Ok(empty.to_string())
@@ -5327,6 +5400,7 @@ mod tests {
         // the sender's own count is the only thing that can say so.
         let short = "ok\noutput width=1 height=2 windows=2\n\
                      workspace active=1 occupied=1\n\
+                     open-with shown=no rows= settled=no\n\
                      window id=@1 object=1:1 workspace=1 x=0 y=0 width=1 \
                      height=1 \
                      visible=true focused=true fullscreen=false floating=false \
@@ -5342,7 +5416,7 @@ mod tests {
         assert!(matches!(
             split_answer(
                 "ok\noutput width=1 height=2 windows=3\nworkspace active=1 \
-                 occupied=1\n",
+                 occupied=1\nopen-with shown=no rows= settled=no\n",
                 true
             ),
             Err(ControlFailure::Unreachable(_))
@@ -5387,6 +5461,36 @@ mod tests {
             ),
             "a report with no workspace line read as complete"
         );
+        // And the open-with card's line after it: one cut there says nothing
+        // of the card, which a reader waiting for it must not take as none.
+        assert!(
+            matches!(
+                split_answer(
+                    "ok\noutput width=1 height=2 windows=0\nworkspace active=1 occupied=1\n",
+                    true
+                ),
+                Err(ControlFailure::Unreachable(_))
+            ),
+            "a report with no open-with line read as complete"
+        );
+        // Owed in its place: before the workspace line, or after a window,
+        // it is not where a reader looks for it.
+        for misplaced in [
+            "ok\noutput width=1 height=2 windows=0\nopen-with shown=no rows= settled=no\n\
+             workspace active=1 occupied=1\n",
+            "ok\noutput width=1 height=2 windows=1\nworkspace active=1 occupied=1\n\
+             window id=@1 object=1:1 workspace=1 x=0 y=0 width=1 height=1 \
+             visible=true focused=true fullscreen=false floating=false \
+             parent= app_id= title=\nopen-with shown=no rows= settled=no\n",
+        ] {
+            assert!(
+                matches!(
+                    split_answer(misplaced, true),
+                    Err(ControlFailure::Unreachable(_))
+                ),
+                "{misplaced:?}"
+            );
+        }
         // Order matters too: the output line is what carries the count, so a
         // body that does not begin with it has nothing to check against.
         assert!(matches!(
@@ -5689,7 +5793,7 @@ mod tests {
         // different things to have to fix.
         assert_eq!(split_answer("ok\n", false), Ok(String::new()));
         let empty = "output width=1 height=2 windows=0\nworkspace active=1 \
-                     occupied=\n";
+                     occupied=\nopen-with shown=no rows= settled=no\n";
         assert_eq!(
             split_answer(&format!("ok\n{empty}"), true),
             Ok(empty.to_string())

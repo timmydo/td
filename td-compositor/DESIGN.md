@@ -1368,7 +1368,9 @@ screenshot card is, and the one overlay that never rises over another:
 it is refused while the launcher, the sheet, the screenshot card, the
 attention screen or the lock surface is up, and any of them opening
 takes it down, which the bar's next one-second tick answers as
-cancelled.
+cancelled. The control report's `open-with` line says whether the card is
+up, its rows and whether the half second has passed ("The report"), so
+an oracle presses only when a key would pick.
 
 A pick takes the card down and sends `0d` for the handler, whether or
 not a window claiming its app id is mapped, since any client may claim
@@ -5606,7 +5608,7 @@ The control channel of §15 is proved as follows:
 - a `layout` answer cut to its status line is refused, which the count alone
   cannot catch: it is byte for byte a successful order's answer, so the check
   is told which request was sent. An order carrying a report is refused the
-  same way, and so is a report missing its workspace line;
+  same way, and so is a report missing its workspace or open-with line;
 - an app id carrying the text `title=` does not capture the title field from
   a reader that splits on the separator the record is written with;
 - an app id lives and dies exactly as a title does, across all three
@@ -5716,17 +5718,10 @@ report writes ends in a newline, so a body that does not is one the compositor
 abandoned part way through — which either the deadline or the socket's write
 timeout can leave behind. A client that read it anyway would print a shorter
 report and exit 0, with the missing windows indistinguishable from windows
-that are not there. A truncation landing exactly on a record boundary still
-reads as a shorter report; bounding that needs a length this protocol does not
-carry, and it is named here rather than left to be rediscovered. Its
-degenerate case is an `ok` abandoned before its first record, which reads as a
-successful report of nothing — an ordering request answers with an empty body
-legitimately, and `split_answer` reads the answer WITHOUT the request beside
-it, so it cannot tell the two apart. That is a choice and not a limit of the
-protocol: `layout` is the only general request with a body and `report` always writes
-an `output` and a `workspace` record, so a request-aware client could refuse
-an empty one. Keeping the answer readable on its own is worth more than
-closing the narrowest case of a bound already named.
+that are not there. A truncation landing exactly on a record boundary is
+caught by the window count and the records a report owes in place, and one
+cut to its status line by `ask`, which knows a question was asked ("The
+report").
 
 THREE statuses, not two. `ok`, then `error <text>` for a request that was
 wrong and `unavailable <text>` for a compositor that could not. They are apart
@@ -5966,10 +5961,21 @@ to a later phase's geometry.
 
 `layout` is the only question. It answers with one record per line and
 `key=value` fields in a fixed order: an `output` line, a `workspace` line
-naming the active workspace and the occupied ones, and a `window` line each.
-Occupancy is derived where the on-screen strip derives it, so the numbers a
-person reads off the bar and the numbers a program reads off this cannot
-disagree.
+naming the active workspace and the occupied ones, an `open-with` line, and
+a `window` line each. Occupancy is derived where the on-screen strip derives
+it, so the numbers a person reads off the bar and the numbers a program reads
+off this cannot disagree.
+
+The `open-with` line is on every report, `open-with shown=<yes|no>
+rows=<names> settled=<yes|no>`: whether the open-with card is up, the
+handlers it offers in row order, comma-joined, and whether a key or press
+would be taken now, its settling quiet past ("Open with"). The rows are the
+compositor's own handler names; the file and the caller the card shows are
+not reported. It is how a boot oracle knows the card is up and when its
+press would pick, which it reads here rather than off the screen's pixels,
+and reading it starts no wait. `td-ctl` requires it in its place after the
+`workspace` line, as it requires that one: a report cut before it says
+nothing of the card, and is not read as one without a card.
 
 The `output` line carries `windows=<n>`, the number of `window` records below
 it. That closes the truncation limit the first increment named and left
@@ -5994,19 +6000,24 @@ of all passed as a working compositor with nothing on screen. `ask` knows what
 it asked, so it says; a question's answer must carry a report and an order's
 must not, and each is refused when it carries the other.
 
-A report owes all three of its record kinds, in order: the `output` line
+A report owes all four of its record kinds, in order: the `output` line
 first, because it carries the count everything else is checked against, then
-the `workspace` line, then the windows. The bar's line is derived from the
-same arrangement the windows are, so a body without it is not a shorter
-report but a broken one, and it is the record the count is structurally unable
-to notice missing.
+the `workspace` line, then the `open-with` line, then the windows. The bar's
+line is derived from the same arrangement the windows are, so a body without
+it is not a shorter report but a broken one; the `open-with` line is on every
+report, up or not, so a body cut before it says nothing of the card rather
+than that none is up. They are the two records the count is structurally
+unable to notice missing.
 
 The cost is that a `td-ctl` carrying these checks refuses a `layout` from a
-compositor older than the count. They are one binary, so that pairing takes a
-session still running an executable the store has replaced, and the refusal
-says the body declares no window count rather than failing quietly. Worth
-naming because it is the first time the two halves of this protocol can
-disagree about what an answer looks like.
+compositor older than the count, or older than the `open-with` line. They are
+one binary, so that pairing takes a session still running an executable the
+store has replaced, and the refusal says the body declares no window count,
+or carries no workspace or open-with line, rather than failing quietly. Worth
+naming because these are where the two halves of this protocol can disagree
+about what an answer looks like. An older `td-ctl` reads a newer report: it
+checks the workspace line and counts the window records, and the
+`open-with` line is neither.
 
 Every window carries a rectangle, including one on a workspace nobody is
 looking at, where it is where the window WOULD be: a hidden workspace is laid

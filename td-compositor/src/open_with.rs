@@ -161,10 +161,21 @@ impl Card {
         self.shown
     }
 
+    /// The handlers it offers, in row order.
+    pub fn rows(&self) -> Handlers {
+        self.rows
+    }
+
+    /// Whether a key or press at `now` would be taken: `SETTLE` has passed
+    /// since the last input. Asked, it starts no wait.
+    pub fn takes_input(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.quiet) >= SETTLE
+    }
+
     /// Whether `SETTLE` has passed with no input; an input before then
     /// starts the wait again, so typing that began elsewhere picks nothing.
     fn settled(&mut self, now: Instant) -> bool {
-        let settled = now.saturating_duration_since(self.quiet) >= SETTLE;
+        let settled = self.takes_input(now);
         if !settled {
             self.quiet = now;
         }
@@ -373,6 +384,29 @@ mod tests {
         assert!(!file_name("\u{202e}fdp.exe"));
         assert!(file_name(&"a".repeat(MAX_FILE)));
         assert!(!file_name(&"a".repeat(MAX_FILE + 1)));
+    }
+
+    /// What the control report says agrees with what a key does at the
+    /// same instant, at the settling boundary and after a key that restarts
+    /// the wait; asking moves nothing.
+    #[test]
+    fn takes_input_says_exactly_when_a_key_would_pick() {
+        let shown = Instant::now();
+        let mut shown_card = card("pdf firefox", shown);
+        let before = shown + SETTLE - Duration::from_millis(1);
+        assert!(!shown_card.takes_input(before));
+        assert!(!shown_card.takes_input(before), "asking started a wait");
+        // A key just before the boundary is swallowed and restarts the wait,
+        // which the report then shows.
+        assert_eq!(shown_card.key(KEY_1, before), None);
+        assert!(!shown_card.takes_input(shown + SETTLE));
+        let after = before + SETTLE;
+        assert!(shown_card.takes_input(after));
+        assert_eq!(shown_card.key(KEY_1, after), Some(Answer::Pick(0)));
+        // Unprompted, the boundary itself takes the key.
+        let mut fresh = card("pdf firefox", shown);
+        assert!(fresh.takes_input(shown + SETTLE));
+        assert_eq!(fresh.key(KEY_1, shown + SETTLE), Some(Answer::Pick(0)));
     }
 
     #[test]

@@ -6271,6 +6271,9 @@ impl Runtime {
                 .toplevel_parent(window.key)
                 .and_then(|parent| self.scene.handle(parent));
         }
+        // The card, which no window record shows, with whether it would take
+        // a key now: an oracle presses only once it says so.
+        snapshot.open_with = self.scene.open_with_report(Instant::now());
         snapshot
     }
 
@@ -21102,6 +21105,41 @@ mod open_with_tests {
         assert_eq!(
             answer(&f.deliveries),
             (identity(30), ChoiceAnswer::Chosen("firefox"))
+        );
+    }
+
+    /// The control report says the card is up, with the rows it offers, and
+    /// says it settled only once a key would pick: an oracle reads it rather
+    /// than the screen, and a key it sends before then picks nothing.
+    #[test]
+    fn the_control_report_says_when_the_card_is_up_and_takes_a_key() {
+        let mut f = fixture();
+        let line = |runtime: &Runtime| {
+            crate::control::report(&runtime.control_snapshot())
+                .lines()
+                .find(|line| line.starts_with("open-with "))
+                .map(str::to_string)
+        };
+        assert_eq!(
+            line(&f.runtime).as_deref(),
+            Some("open-with shown=no rows= settled=no")
+        );
+        f.runtime.choose_handler(request(38, "firefox")).unwrap();
+        assert_eq!(
+            line(&f.runtime).as_deref(),
+            Some("open-with shown=yes rows=firefox settled=no")
+        );
+        settle();
+        assert_eq!(
+            line(&f.runtime).as_deref(),
+            Some("open-with shown=yes rows=firefox settled=yes")
+        );
+        // Reading the report starts no wait: the key still picks.
+        press(&mut f.runtime, KEY_1);
+        assert!(!f.runtime.scene.open_with_visible());
+        assert_eq!(
+            line(&f.runtime).as_deref(),
+            Some("open-with shown=no rows= settled=no")
         );
     }
 

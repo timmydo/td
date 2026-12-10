@@ -2561,6 +2561,18 @@ impl Scene {
         self.open_with.as_ref()?.row(index)
     }
 
+    /// What the control report says of the card at `now`, if it is up.
+    pub(crate) fn open_with_report(
+        &self,
+        now: std::time::Instant,
+    ) -> Option<crate::control::OpenWithReport> {
+        let card = self.open_with.as_ref()?;
+        Some(crate::control::OpenWithReport {
+            rows: card.rows(),
+            settled: card.takes_input(now),
+        })
+    }
+
     pub(crate) fn open_with_shown(&self) -> Option<std::time::Instant> {
         self.open_with.as_ref().map(crate::open_with::Card::shown)
     }
@@ -2888,6 +2900,7 @@ impl Scene {
             active_workspace: self.layout.active_workspace(),
             occupied: self.workspace_records().0,
             windows,
+            open_with: None,
         }
     }
 
